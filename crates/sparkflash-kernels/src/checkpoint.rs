@@ -161,7 +161,7 @@ impl Checkpoint {
                 cuda.copy_dtoh(&mut arena, &self.arena)?;
             }
         }
-        Ok(pack(&self.sizes, &arena))
+        Ok(pack(&self.sizes, arena))
     }
 
     /// Makes `packed` ([Checkpoint::read]'s bytes of a checkpoint with this layout) the copies
@@ -254,15 +254,18 @@ impl Checkpoint {
     }
 }
 
-/// The regions of `sizes` bytes out of an arena's bytes, one after another.
-fn pack(sizes: &[usize], arena: &[u8]) -> Vec<u8> {
-    let mut packed = Vec::with_capacity(sizes.iter().sum());
-    let mut at = 0usize;
+/// The regions of `sizes` bytes out of an arena's bytes, one after another. They are moved
+/// down within the arena's own buffer: a point is hundreds of megabytes on a large model, and
+/// the sequence it is read from waits for the copy.
+fn pack(sizes: &[usize], mut arena: Vec<u8>) -> Vec<u8> {
+    let (mut at, mut to) = (0usize, 0usize);
     for &bytes in sizes {
-        packed.extend_from_slice(&arena[at..at + bytes]);
+        arena.copy_within(at..at + bytes, to);
         at += bytes.next_multiple_of(ALIGN);
+        to += bytes;
     }
-    packed
+    arena.truncate(to);
+    arena
 }
 
 /// An arena's bytes for the regions of `sizes` bytes that `packed` holds one after another.
@@ -431,14 +434,14 @@ mod tests {
         arena[..100].fill(1);
         arena[256..556].fill(3);
         arena[768..1024].fill(4);
-        let packed = pack(&sizes, &arena);
+        let packed = pack(&sizes, arena.clone());
         assert_eq!(packed.len(), 656);
         assert!(packed[..100].iter().all(|byte| *byte == 1));
         assert!(packed[100..400].iter().all(|byte| *byte == 3));
         assert!(packed[400..].iter().all(|byte| *byte == 4));
         let back = unpack(&sizes, &packed).expect("the layout's bytes");
         assert_eq!(back.len(), arena.len());
-        assert_eq!(pack(&sizes, &back), packed);
+        assert_eq!(pack(&sizes, back.clone()), packed);
         // The padding is not carried: it comes back as zeros.
         assert!(back[100..256].iter().all(|byte| *byte == 0));
         assert!(unpack(&sizes, &packed[1..]).is_err());

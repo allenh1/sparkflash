@@ -33,6 +33,11 @@ use sparkflash_runtime::{
 };
 
 fn walk() -> ShapeWalk {
+    walk_of(64)
+}
+
+/// The walk with passes of `rows` rows.
+fn walk_of(rows: usize) -> ShapeWalk {
     ShapeWalk::new(
         StateLayout::new(vec![
             Region::Positional {
@@ -44,10 +49,28 @@ fn walk() -> ShapeWalk {
                 bytes: 8,
             },
         ]),
-        Limits::new(64, 4_096).with_members(4),
+        Limits::new(rows, 4_096).with_members(4),
         1,
     )
     .with_state()
+}
+
+/// A one-lane engine whose parts are 100 rows, so none ends on a page by itself; with `bulk`
+/// its prompts take the bulk chunks, and the exact steps otherwise.
+fn wide_engine(store: &Arc<MemoryStateStore>, bulk: bool) -> TickEngine<ShapeWalk> {
+    let engine = TickEngine::new(walk_of(100), 1).expect("the engine");
+    let mut config = *engine.config();
+    config.exchange = bulk;
+    if bulk {
+        config.bulk_cap = Some(100);
+        config.exact_tick_rows = 100;
+        config.busy_chunk = 100;
+    }
+    engine
+        .with_config(config)
+        .expect("the configuration")
+        .with_store(Arc::clone(store) as Arc<dyn StateStore>)
+        .expect("the store")
 }
 
 fn engine(store: &Arc<MemoryStateStore>, lanes: usize) -> TickEngine<ShapeWalk> {
@@ -136,7 +159,7 @@ fn a_finished_request_is_recorded_and_another_engine_goes_on_from_it() {
     let mut fresh = engine(&store, 1);
     let held = fresh.held(&next, None);
     assert_eq!(held, 0);
-    let state = store.resume(&next, held).expect("the recorded turn");
+    let state = store.resume(&next, held).state.expect("the recorded turn");
     assert_eq!(state.position, 200);
     let id = fresh
         .admit(&next, &[], Sampling::default())
@@ -238,6 +261,7 @@ fn a_lane_given_to_another_conversation_spills_its_state_first() {
         resume: true,
         record: false,
         spill: true,
+        fork: false,
     };
     let store = MemoryStateStore::new(spill_only, usize::MAX);
     let mut engine = engine(&store, 1);
@@ -273,7 +297,7 @@ fn a_lane_given_to_another_conversation_spills_its_state_first() {
     next.extend(ids(5, 40));
     let held = engine.held(&next, None);
     assert_eq!(held, 0);
-    let state = store.resume(&next, held).expect("the spilled state");
+    let state = store.resume(&next, held).state.expect("the spilled state");
     let id = engine
         .admit(&next, &[], Sampling::default())
         .expect("admitted");
@@ -345,7 +369,7 @@ fn a_state_the_lane_cannot_take_costs_the_hit_and_nothing_else() {
     drain(&mut engine);
     let mut next = tokens.clone();
     next.extend(ids(2, 10));
-    let behind = store.resume(&next, 0).expect("the recorded state");
+    let behind = store.resume(&next, 0).state.expect("the recorded state");
     assert_eq!(behind.position, 300);
     let id = engine
         .admit(&next, &[], Sampling::default())
@@ -354,6 +378,208 @@ fn a_state_the_lane_cannot_take_costs_the_hit_and_nothing_else() {
     first_step(&mut engine, id);
     assert_eq!(engine.cached(id), Some(300));
     assert_eq!(engine.kept_counts().resumed, 0);
+}
+
+/// A prompt of the ids every conversation here begins with, then `count` ids of its own.
+fn forked(seed: u32, count: usize) -> Vec<u32> {
+    let mut tokens = ids(50_000, 300);
+    tokens.extend(ids(seed, count));
+    tokens
+}
+
+/// The positions the engine's parts ended at, from the chunks its walk ran.
+fn part_ends(engine: &TickEngine<ShapeWalk>) -> Vec<usize> {
+    engine
+        .walk()
+        .chunks()
+        .iter()
+        .scan(0usize, |end, rows| {
+            *end += rows;
+            Some(*end)
+        })
+        .collect()
+}
+
+#[test]
+fn a_prompt_that_parts_from_a_recorded_one_leaves_its_state_at_the_fork() {
+    leaves_its_state_at_the_fork(false);
+}
+
+#[test]
+fn a_bulk_prompt_that_parts_from_a_recorded_one_leaves_its_state_at_the_fork() {
+    leaves_its_state_at_the_fork(true);
+}
+
+fn leaves_its_state_at_the_fork(bulk: bool) {
+    let store = MemoryStateStore::new(StateUses::ALL, usize::MAX);
+    let first = forked(1, 50);
+    {
+        let mut engine = wide_engine(&store, bulk);
+        turn(&mut engine, &first);
+        drain(&mut engine);
+        // Left to itself no part ends on the fourth page.
+        assert_eq!(part_ends(&engine)[..3], [100, 200, 300]);
+    }
+    assert_eq!(store.positions(), [first.len()]);
+    let recorded = store.puts().len();
+
+    // Another question after the same 300 ids: no state of the first conversation is one of
+    // this prompt's, and the four whole pages they share are in the store.
+    let second = forked(2, 60);
+    let answer = store.resume(&second, 0);
+    assert_eq!(answer.state, None);
+    assert_eq!(answer.fork, Some(4 * STATE_PAGE_TOKENS));
+    let mut engine = wide_engine(&store, bulk);
+    let id = engine
+        .admit(&second, &[], Sampling::default())
+        .expect("admitted");
+    engine.fork_at(id, 4 * STATE_PAGE_TOKENS);
+    let step = first_step(&mut engine, id);
+    assert_eq!(step.next_token, Some(pick(*second.last().expect("ids"))));
+    // A part ended at the fork, and the tail went out there with no page: the store has them.
+    assert_eq!(part_ends(&engine), [100, 200, 256, 356, 360]);
+    assert_eq!(
+        store.puts()[recorded..],
+        [StorePut::Tail {
+            ids: 4 * STATE_PAGE_TOKENS,
+            tier: StateTier::Durable
+        }]
+    );
+    assert_eq!(engine.kept_counts().forked, 1);
+    // Its own end is recorded from the fork's pages on.
+    engine.finish(id);
+    drain(&mut engine);
+    assert_eq!(
+        store.puts()[recorded + 1..],
+        [
+            StorePut::Pages {
+                ids: second.len(),
+                first: 4,
+                count: 1,
+                tier: StateTier::Durable
+            },
+            StorePut::Tail {
+                ids: second.len(),
+                tier: StateTier::Durable
+            }
+        ]
+    );
+    assert_eq!(
+        store.positions(),
+        [4 * STATE_PAGE_TOKENS, first.len(), second.len()]
+    );
+
+    // A third question resumes at the fork: the state left there is its ids' own, which the
+    // walk checks byte for byte, and there is nothing further to leave.
+    let third = forked(3, 40);
+    let answer = store.resume(&third, 0);
+    assert_eq!(answer.fork, None);
+    let state = answer.state.expect("the state at the fork");
+    assert_eq!(state.position, 4 * STATE_PAGE_TOKENS);
+    let mut fresh = wide_engine(&store, bulk);
+    let id = fresh
+        .admit(&third, &[], Sampling::default())
+        .expect("admitted");
+    fresh.offer(id, state);
+    let step = first_step(&mut fresh, id);
+    assert_eq!(step.next_token, Some(pick(*third.last().expect("ids"))));
+    assert_eq!(fresh.cached(id), Some(4 * STATE_PAGE_TOKENS));
+    assert_eq!(
+        fresh.walk().chunks().iter().sum::<usize>(),
+        third.len() - 4 * STATE_PAGE_TOKENS
+    );
+    assert_eq!(fresh.kept_counts().resumed, 1);
+    assert_eq!(fresh.kept_counts().forked, 0);
+}
+
+#[test]
+fn a_fork_is_left_only_where_the_prompt_passes_and_only_when_asked_for() {
+    let store = MemoryStateStore::new(StateUses::ALL, usize::MAX);
+    let first = forked(1, 50);
+    let mut engine = engine(&store, 1);
+    let reply = turn(&mut engine, &first);
+    drain(&mut engine);
+    let recorded = store.puts().len();
+
+    // The conversation's own next turn goes on from the lane, which is past the fork the
+    // caller names: no part ends there and nothing is left.
+    let mut next = first.clone();
+    next.push(reply);
+    next.extend(ids(9, 80));
+    let id = engine
+        .admit(&next, &[], Sampling::default())
+        .expect("admitted");
+    engine.fork_at(id, 4 * STATE_PAGE_TOKENS);
+    first_step(&mut engine, id);
+    assert_eq!(engine.kept_counts().forked, 0);
+    assert_eq!(store.puts().len(), recorded);
+    // Nor at a position the prompt does not reach.
+    engine.finish(id);
+    drain(&mut engine);
+    let recorded = store.puts().len();
+    let other = forked(4, 20);
+    let id = engine
+        .admit(&other, &[], Sampling::default())
+        .expect("admitted");
+    engine.fork_at(id, other.len());
+    first_step(&mut engine, id);
+    assert_eq!(engine.kept_counts().forked, 0);
+    assert_eq!(store.puts().len(), recorded);
+
+    // A store not used for forks names none, and an engine on it leaves none when told to.
+    let quiet = StateUses {
+        fork: false,
+        ..StateUses::ALL
+    };
+    let store = MemoryStateStore::new(quiet, usize::MAX);
+    let mut engine = self::engine(&store, 1);
+    turn(&mut engine, &first);
+    drain(&mut engine);
+    let second = forked(2, 60);
+    assert_eq!(store.resume(&second, 0).fork, None);
+    let mut fresh = wide_engine(&store, false);
+    let id = fresh
+        .admit(&second, &[], Sampling::default())
+        .expect("admitted");
+    fresh.fork_at(id, 4 * STATE_PAGE_TOKENS);
+    first_step(&mut fresh, id);
+    assert_eq!(fresh.kept_counts().forked, 0);
+    assert_eq!(store.positions(), [first.len()]);
+    assert_eq!(part_ends(&fresh), [100, 200, 300, 360]);
+}
+
+#[test]
+fn served_sessions_fork_where_their_prompts_part() {
+    let store = MemoryStateStore::new(StateUses::ALL, usize::MAX);
+    let first = forked(1, 50);
+    {
+        let serve = TickServe::start_ready(engine(&store, 1), 1).expect("serve");
+        let mut session = serve.open().expect("a session");
+        session.prefill(&first).expect("the prompt");
+        session.park();
+        wait_for("the recording", || store.positions() == [first.len()]);
+    }
+    // The next process is asked another question after the same beginning: it forwards the
+    // whole prompt, and leaves the fork's state on its way.
+    let second = forked(2, 60);
+    {
+        let serve = TickServe::start_ready(engine(&store, 1), 1).expect("serve");
+        let mut session = serve.open().expect("a session");
+        let step = session.prefill(&second).expect("the prompt");
+        assert_eq!(step.next_token, Some(pick(*second.last().expect("ids"))));
+        assert_eq!(session.cached_tokens(), 0);
+        assert_eq!(store.positions(), [4 * STATE_PAGE_TOKENS, first.len()]);
+        session.park();
+        wait_for("the recording", || store.positions().len() == 3);
+    }
+    // And the one after that resumes there.
+    let third = forked(3, 40);
+    let serve = TickServe::start_ready(engine(&store, 1), 1).expect("serve");
+    let mut session = serve.open().expect("a session");
+    let step = session.prefill(&third).expect("the prompt");
+    assert_eq!(step.next_token, Some(pick(*third.last().expect("ids"))));
+    assert_eq!(session.cached_tokens(), 4 * STATE_PAGE_TOKENS);
+    assert_eq!(store.positions().len(), 3);
 }
 
 #[test]

@@ -52,6 +52,9 @@ struct PromptState {
     images: Vec<VisionImage>,
     /// The images after the reused prefix, which the arm encoded once for the whole prompt.
     fresh: Vec<VisionImage>,
+    /// A position inside the prompt the sequence's state is handed out at as the prompt
+    /// passes ([Runtime::mark_waypoint]).
+    waypoint: Option<usize>,
 }
 
 /// One request's state: the arm's sequence, the runtime's history, and the prompt in flight.
@@ -292,10 +295,18 @@ impl<W: Walk> Runtime<W> {
             .take()
             .ok_or_else(|| BackendError::new("runtime", "the sequence has no prompt in parts"))?;
         let end = (prompt.next + rows).min(prompt.tokens.len());
+        // A part that would run past the waypoint gives it up: the state there is one no
+        // part ended on.
+        let waypoint = prompt
+            .waypoint
+            .filter(|at| prompt.next >= *at || end <= *at);
         let rows = &prompt.tokens[prompt.next..end];
         let mut hidden = {
             let mut segments = [Segment::with_images(&mut slot.seq, rows, &prompt.fresh)];
             let mut pass = Pass::bulk(rows.len()).with_prompt_end(prompt.tokens.len() - end);
+            if let Some(ahead) = waypoint.and_then(|at| at.checked_sub(end)) {
+                pass = pass.with_waypoint(ahead);
+            }
             if let Some(hook) = hook {
                 pass = pass.with_hook(hook);
             }
@@ -303,11 +314,15 @@ impl<W: Walk> Runtime<W> {
         };
         slot.history.extend_from_slice(rows);
         if end < prompt.tokens.len() {
+            if waypoint == Some(end) {
+                self.keep_waypoint(slot, end);
+            }
             slot.prompt = Some(PromptState {
                 tokens: prompt.tokens,
                 next: end,
                 images: prompt.images,
                 fresh: prompt.fresh,
+                waypoint,
             });
             return Ok(Part::More);
         }
@@ -321,6 +336,59 @@ impl<W: Walk> Runtime<W> {
             .ok_or_else(|| BackendError::new("runtime", "the head answered no step"))?;
         self.settle_prompt(slot, &prompt)?;
         Ok(Part::Done(step))
+    }
+
+    /// Asks for `slot`'s state to be one that can be handed out at position `at` of the
+    /// prompt it has in parts: the part that ends there keeps the rewind point there
+    /// ([Self::waypoint]), and the prompt goes on. The caller runs a part that ends at `at`
+    /// ([Self::run_part_rows]); one that runs past it gives the waypoint up.
+    ///
+    /// False when the slot hands no state out there: no rewind or no state at all, no prompt
+    /// in parts, a position the prompt is already at or past or does not reach, or an image
+    /// in the prompt or below it.
+    pub fn mark_waypoint(&self, slot: &mut RuntimeSlot<W>, at: usize) -> bool {
+        let hands_out = self.state_shape(slot).is_some() && slot.held_images.is_empty();
+        match slot.prompt.as_mut() {
+            Some(prompt)
+                if hands_out
+                    && prompt.images.is_empty()
+                    && prompt.next < at
+                    && at < prompt.tokens.len() =>
+            {
+                prompt.waypoint = Some(at);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The position `slot` stands at with its rewind point kept there for a state to be
+    /// handed out, its prompt still in parts ([Self::mark_waypoint]): the rows below it and
+    /// the recurrent state the arm kept ([Self::export_point_slot]) are that position's whole
+    /// state, until the next part runs.
+    #[must_use]
+    pub fn waypoint(&self, slot: &RuntimeSlot<W>) -> Option<usize> {
+        slot.prompt
+            .as_ref()
+            .and_then(|prompt| prompt.waypoint)
+            .filter(|at| *at == slot.history.len() && slot.point == Some(*at))
+    }
+
+    /// Keeps the rewind point at `at`, where a part of the slot's prompt has just ended. A
+    /// checkpoint the arm refuses costs the waypoint and nothing else: the arm then holds no
+    /// point, and the prompt's end takes its own.
+    fn keep_waypoint(&self, slot: &mut RuntimeSlot<W>, at: usize) {
+        let kept = match checkpoint_after(&self.layout, at) {
+            Some(at) => slot.seq.checkpoint(at),
+            None => Ok(()),
+        };
+        slot.point = match kept {
+            Ok(()) => Some(at),
+            Err(error) => {
+                eprintln!("sparkflash state: no rewind point at position {at}: {error}");
+                None
+            }
+        };
     }
 
     /// What a slot keeps once its prompt has ended and its first token is headed: the rewind
@@ -930,6 +998,7 @@ impl<W: Walk> Runtime<W> {
             next: start,
             images: images.to_vec(),
             fresh,
+            waypoint: None,
         });
         Ok(start)
     }

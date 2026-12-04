@@ -45,6 +45,15 @@
 //! ([StateStore::note_forward_rate]). A process that has measured neither uses the rate the
 //! tail was recorded with and the time its first part took. A state that loses is left in the
 //! pool and the prompt is forwarded; [PoolStateConfig::always] takes it regardless.
+//!
+//! The pool is also the index of what prompts share. A page's name is chained over every id
+//! before it, so the leading pages of a prompt that the pool holds are the ones some recorded
+//! sequence shares with it, whoever recorded them, and one probe finds where they end: the
+//! prompt's fork. No tree of ids is kept here or in the daemon, which never sees an id. An
+//! arm whose rows are its whole state ([StateShape::rows_alone]) is resumed at the fork from
+//! the pages. For any other the fork is answered to the engine ([Resumed::fork]), which hands
+//! a tail out there as its prompt passes, and the next prompt that parts at the same place
+//! finds that tail as it finds any other.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -54,7 +63,7 @@ use std::time::Instant;
 
 use parking_lot::{Condvar, Mutex};
 use sparkflash_model::state::{
-    STATE_PAGE_TOKENS, StateImage, StateShape, StateStore, StateTier, StateUses,
+    Resumed, STATE_PAGE_TOKENS, StateImage, StateShape, StateStore, StateTier, StateUses,
 };
 
 use super::client::{PoolClient, PoolConfig};
@@ -143,6 +152,8 @@ pub struct PoolStateTelemetry {
     pub resume_skips: AtomicU64,
     /// Bytes fetched by resumes.
     pub resumed_bytes: AtomicU64,
+    /// Prompts answered with a fork: a position to leave a state at as they pass.
+    pub forks: AtomicU64,
 }
 
 /// Most bytes the writer sends between two looks at whether a resume has begun, so a
@@ -236,8 +247,16 @@ impl Drop for Reading<'_> {
 struct Rates {
     /// Positions a second the engine forwards a prompt at, as `f64` bits; zero: not measured.
     forward: AtomicU64,
+    /// The rate the last tail read from the pool was recorded at, as `f64` bits; zero: none
+    /// read, or none that said. It stands for the engine's rate in a process that has
+    /// measured none: one that resumes its prompts forwards too few positions to measure, and
+    /// would otherwise weigh nothing and say nothing in the tails it records.
+    stamped: AtomicU64,
     /// Bytes a second a resume fetches at, as `f64` bits; zero: not measured.
     link: AtomicU64,
+    /// The bytes of the last tail this process handed over or fetched (its partial rows and
+    /// its point); zero: none yet. What a tail not yet made is expected to weigh.
+    tail: AtomicU64,
 }
 
 impl Rates {
@@ -245,8 +264,10 @@ impl Rates {
         Some(f64::from_bits(cell.load(Ordering::Relaxed))).filter(|rate| *rate > 0.0)
     }
 
+    /// The engine's prompt rate: its own when it measured one, else the rate the last tail it
+    /// read was recorded at.
     fn forward(&self) -> Option<f64> {
-        Self::known(&self.forward)
+        Self::known(&self.forward).or_else(|| Self::known(&self.stamped))
     }
 
     fn link(&self) -> Option<f64> {
@@ -256,14 +277,41 @@ impl Rates {
     /// The engine's rate leans to its fastest prompts: a prompt that waited on another
     /// lane's ticks says less of the engine than one that did not.
     fn note_forward(&self, rate: f64) {
-        let kept = self.forward().map_or(rate, |old| rate.max(old * 0.95));
+        let kept = Self::known(&self.forward).map_or(rate, |old| rate.max(old * 0.95));
         self.forward.store(kept.to_bits(), Ordering::Relaxed);
+    }
+
+    /// The rate a tail read from the pool was recorded at.
+    fn note_stamped(&self, rate: f64) {
+        if rate.is_finite() && rate > 0.0 {
+            self.stamped.store(rate.to_bits(), Ordering::Relaxed);
+        }
     }
 
     fn note_link(&self, rate: f64) {
         let kept = self.link().map_or(rate, |old| (old + rate) / 2.0);
         self.link.store(kept.to_bits(), Ordering::Relaxed);
     }
+
+    /// Whether fetching `bytes` is estimated to take less time than forwarding `positions`.
+    /// True while either rate is not measured: the first state says what the link gives.
+    fn pays(&self, bytes: usize, positions: usize) -> bool {
+        match (self.forward(), self.link()) {
+            (Some(forward), Some(link)) => bytes as f64 / link < positions as f64 / forward,
+            _ => true,
+        }
+    }
+}
+
+/// What the tails of a prompt came to ([PoolStateStore::tails]).
+#[derive(Default)]
+struct Tails {
+    /// The state taken, the highest that could be.
+    state: Option<StateImage>,
+    /// The highest position the pool holds a tail at, taken or not.
+    highest: Option<usize>,
+    /// A state was left where it is: forwarding was estimated the faster.
+    slower: bool,
 }
 
 /// Why a position the pool has a tail for was not taken.
@@ -726,17 +774,18 @@ fn write_loop(bound: &Bound, queue: &Queue, telemetry: &PoolStateTelemetry, lost
 
 impl Bound {
     /// The state at `position` of `prompt`, whose page uids are `uids`, when the pool holds
-    /// its tail and every page under it. With `weigh` (the positions the engine holds itself,
-    /// and the rates measured so far), a state that would take longer to fetch than its
-    /// positions take to forward is left where it is.
+    /// its tail and every page under it. With `weigh` (the positions the engine holds
+    /// itself), a state that would take longer to fetch than its positions take to forward, by
+    /// the `rates` measured so far, is left where it is.
     fn fetch(
         &self,
         prompt: &[u32],
         uids: &[PageUid],
         position: usize,
-        weigh: Option<(usize, &Rates)>,
+        rates: &Rates,
+        weigh: Option<usize>,
     ) -> Result<StateImage, Untaken> {
-        self.fetch_weighed(prompt, uids, position, weigh)
+        self.fetch_weighed(prompt, uids, position, rates, weigh)
             .unwrap_or(Err(Untaken::Missing))
     }
 
@@ -746,7 +795,8 @@ impl Bound {
         prompt: &[u32],
         uids: &[PageUid],
         position: usize,
-        weigh: Option<(usize, &Rates)>,
+        rates: &Rates,
+        weigh: Option<usize>,
     ) -> Option<Result<StateImage, Untaken>> {
         let whole = position / STATE_PAGE_TOKENS;
         let rest = position - whole * STATE_PAGE_TOKENS;
@@ -762,12 +812,12 @@ impl Bound {
         {
             return None;
         }
-        if let Some((above, rates)) = weigh {
-            // The engine's own rate when it has one, else the rate the state was recorded
-            // at; the link's own rate when a resume has measured it, else this first part's.
-            let forward = rates
-                .forward()
-                .or(Some(header.rate).filter(|rate| *rate > 0.0));
+        // The engine's own rate when it has measured one, else the rate this state was recorded
+        // at, which is kept for the next state too, and for the tails this process records.
+        rates.note_stamped(header.rate);
+        if let Some(above) = weigh {
+            // The link's own rate when a resume has measured it, else this first part's.
+            let forward = rates.forward();
             let link = rates
                 .link()
                 .or((first_seconds > 0.0).then(|| first.len() as f64 / first_seconds));
@@ -806,16 +856,39 @@ impl Bound {
         }
 
         let wanted = &uids[..whole];
-        for batch in wanted.chunks(MAX_PROBE_UIDS) {
-            if self.row_clients[0]
-                .probe(batch)
-                .ok()?
-                .iter()
-                .any(|held| !held)
-            {
-                return None;
+        if self.held_run(wanted) != whole {
+            return None;
+        }
+        let pages = self.fetch_pages(wanted)?;
+        Some(Ok(StateImage {
+            position,
+            pages,
+            partial: partial.to_vec(),
+            point: point.to_vec(),
+        }))
+    }
+
+    /// How many leading pages of `uids` the pool holds. A prompt's page uids are chained over
+    /// its ids, so this is how far some sequence the pool has pages of shares the prompt.
+    fn held_run(&self, uids: &[PageUid]) -> usize {
+        let mut run = 0usize;
+        for batch in uids.chunks(MAX_PROBE_UIDS) {
+            let Ok(held) = self.row_clients[0].probe(batch) else {
+                break;
+            };
+            let here = held.iter().take_while(|held| **held).count();
+            run += here;
+            if here < batch.len() {
+                break;
             }
         }
+        run
+    }
+
+    /// The pages `wanted` names, one after another, over every connection; `None` when one is
+    /// missing.
+    fn fetch_pages(&self, wanted: &[PageUid]) -> Option<Vec<u8>> {
+        let whole = wanted.len();
         let page_bytes = self.shape.page_bytes();
         let mut pages = vec![0u8; whole * page_bytes];
         let share = whole.div_ceil(self.row_clients.len()).max(1);
@@ -845,14 +918,75 @@ impl Bound {
                 .into_iter()
                 .all(|worker| worker.join().ok().flatten().is_some())
         });
-        fetched.then(|| {
-            Ok(StateImage {
-                position,
-                pages,
-                partial: partial.to_vec(),
-                point: point.to_vec(),
-            })
-        })
+        fetched.then_some(pages)
+    }
+}
+
+impl PoolStateStore {
+    /// The tails the pool holds of `prompt` at positions `lowest..=limit`, highest first: the
+    /// first that can be taken is, when the store resumes at all. `uids` are the page uids of
+    /// the prompt below `limit`, and `above` the positions the engine holds itself.
+    fn tails(
+        &self,
+        bound: &Bound,
+        prompt: &[u32],
+        uids: &[PageUid],
+        above: usize,
+        lowest: usize,
+        limit: usize,
+    ) -> Tails {
+        let mut found = Tails::default();
+        // Every position from the highest down, a batch of uids at a time: the last prompt of
+        // the conversation ended a turn or two back, so the first batch nearly always has it.
+        let mut tried = 0usize;
+        let mut high = limit;
+        while high >= lowest {
+            let low = high.saturating_sub(MAX_PROBE_UIDS - 1).max(lowest);
+            let positions: Vec<usize> = (low..=high).rev().collect();
+            let firsts: Vec<PageUid> = positions
+                .iter()
+                .map(|&position| tail_uid(bound.tails, uids, prompt, position, 0))
+                .collect();
+            let Ok(held) = bound.tail_client.probe(&firsts) else {
+                break;
+            };
+            for (position, _) in positions.iter().zip(held).filter(|(_, held)| *held) {
+                found.highest.get_or_insert(*position);
+                if !self.config.uses.resume {
+                    // Only where the highest tail is was asked: nothing is fetched.
+                    return found;
+                }
+                let weigh = (!self.config.always).then_some(above);
+                let fetching = Instant::now();
+                match bound.fetch(prompt, uids, *position, &self.rates, weigh) {
+                    Ok(image) => {
+                        let bytes = image.pages.len() + image.partial.len() + image.point.len();
+                        let seconds = fetching.elapsed().as_secs_f64();
+                        if seconds > 0.0 {
+                            self.rates.note_link(bytes as f64 / seconds);
+                        }
+                        let tail = (image.partial.len() + image.point.len()) as u64;
+                        self.rates.tail.store(tail, Ordering::Relaxed);
+                        found.state = Some(image);
+                        return found;
+                    }
+                    Err(Untaken::Slower) => {
+                        found.slower = true;
+                        return found;
+                    }
+                    Err(Untaken::Missing) => {}
+                }
+                tried += 1;
+                if tried == RESUME_TRIES {
+                    return found;
+                }
+            }
+            if low == lowest {
+                break;
+            }
+            high = low - 1;
+        }
+        found
     }
 }
 
@@ -955,6 +1089,9 @@ impl StateStore for PoolStateStore {
         point: Vec<u8>,
         tier: StateTier,
     ) -> bool {
+        self.rates
+            .tail
+            .store((partial.len() + point.len()) as u64, Ordering::Relaxed);
         self.push(Item::Tail {
             tokens: Arc::clone(tokens),
             partial,
@@ -974,80 +1111,116 @@ impl StateStore for PoolStateStore {
         self.lost.swap(false, Ordering::Relaxed)
     }
 
-    fn resume(&self, prompt: &[u32], above: usize) -> Option<StateImage> {
-        let bound = self.bound.get()?;
+    fn resume(&self, prompt: &[u32], above: usize) -> Resumed {
+        let uses = self.config.uses;
+        let (Some(bound), Some(limit)) = (self.bound.get(), prompt.len().checked_sub(1)) else {
+            return Resumed::NOTHING;
+        };
         // A resumed prompt still forwards its last id, whose row the first token is read from.
-        let limit = prompt.len().checked_sub(1)?;
-        let floor = above.saturating_add(self.config.min_gain.max(1));
-        if !self.config.uses.resume || limit < floor {
-            return None;
+        let gain = self.config.min_gain.max(1);
+        let floor = above.saturating_add(gain);
+        if !(uses.resume || uses.fork) || limit < floor {
+            return Resumed::NOTHING;
         }
         let started = Instant::now();
         // The recording in flight, if any, leaves the link to this until it returns.
         let _reading = bound.gate.read();
         let uids = chain_uids(bound.rows, &prompt[..limit]);
-        // Every position from the highest down, a batch of uids at a time: the last prompt of
-        // the conversation ended a turn or two back, so the first batch nearly always has it.
-        let mut tried = 0usize;
-        let mut high = limit;
-        'search: while high >= floor {
-            let low = high.saturating_sub(MAX_PROBE_UIDS - 1).max(floor);
-            let positions: Vec<usize> = (low..=high).rev().collect();
-            let firsts: Vec<PageUid> = positions
-                .iter()
-                .map(|&position| tail_uid(bound.tails, &uids, prompt, position, 0))
-                .collect();
-            let Ok(held) = bound.tail_client.probe(&firsts) else {
-                break;
-            };
-            for (position, _) in positions.iter().zip(held).filter(|(_, held)| *held) {
-                let weigh = (!self.config.always).then_some((above, &self.rates));
-                let fetching = Instant::now();
-                let image = match bound.fetch(prompt, &uids, *position, weigh) {
-                    Ok(image) => Some(image),
-                    Err(Untaken::Slower) => {
-                        // A shorter state of the same prompt costs as much a position.
-                        self.telemetry.resume_skips.fetch_add(1, Ordering::Relaxed);
-                        return None;
-                    }
-                    Err(Untaken::Missing) => None,
-                };
-                if let Some(image) = image {
-                    let bytes = image.pages.len() + image.partial.len() + image.point.len();
-                    let seconds = fetching.elapsed().as_secs_f64();
-                    if seconds > 0.0 {
-                        self.rates.note_link(bytes as f64 / seconds);
-                    }
-                    self.telemetry.resumes.fetch_add(1, Ordering::Relaxed);
-                    self.telemetry
-                        .resumed_tokens
-                        .fetch_add(image.position as u64, Ordering::Relaxed);
-                    self.telemetry
-                        .resumed_bytes
-                        .fetch_add(bytes as u64, Ordering::Relaxed);
-                    eprintln!(
-                        "sparkflash pool: resumed {} of {} positions from {} ({:.1} MiB in \
-                         {:.2} s)",
-                        image.position,
-                        prompt.len(),
-                        self.config.pool.addr,
-                        bytes as f64 / f64::from(1u32 << 20),
-                        started.elapsed().as_secs_f64()
-                    );
-                    return Some(image);
-                }
-                tried += 1;
-                if tried == RESUME_TRIES {
-                    break 'search;
-                }
-            }
-            if low == floor {
-                break;
-            }
-            high = low - 1;
+        let rows_alone = bound.shape.rows_alone;
+        // Where the prompt parts from every sequence the pool has pages of.
+        let shared = if rows_alone || uses.fork {
+            bound.held_run(&uids) * STATE_PAGE_TOKENS
+        } else {
+            0
+        };
+        // An arm whose rows are its whole state has one at the shared pages' end, so only a
+        // tail past it is the better.
+        let lowest = if rows_alone {
+            floor.max(shared + 1)
+        } else {
+            floor
+        };
+        let Tails {
+            mut state,
+            highest,
+            slower,
+        } = self.tails(bound, prompt, &uids, above, lowest, limit);
+        if slower {
+            // A shorter state of the same prompt costs as much a position, and one left at
+            // the fork would cost more than this one did.
+            self.telemetry.resume_skips.fetch_add(1, Ordering::Relaxed);
+            return Resumed::NOTHING;
         }
-        self.telemetry.resume_misses.fetch_add(1, Ordering::Relaxed);
-        None
+        let page_bytes = bound.shape.page_bytes();
+        let shared_bytes = shared / STATE_PAGE_TOKENS * page_bytes;
+        let pays = |bytes: usize| self.config.always || self.rates.pays(bytes, shared - above);
+        if state.is_none() && rows_alone && uses.resume && shared >= floor {
+            if pays(shared_bytes) {
+                let fetching = Instant::now();
+                let whole = shared / STATE_PAGE_TOKENS;
+                state = bound.fetch_pages(&uids[..whole]).map(|pages| StateImage {
+                    position: shared,
+                    pages,
+                    partial: Vec::new(),
+                    point: Vec::new(),
+                });
+                let seconds = fetching.elapsed().as_secs_f64();
+                if state.is_some() && seconds > 0.0 {
+                    self.rates.note_link(shared_bytes as f64 / seconds);
+                }
+            } else {
+                self.telemetry.resume_skips.fetch_add(1, Ordering::Relaxed);
+                return Resumed::NOTHING;
+            }
+        }
+        // A fork is worth a state when it is well past every state the pool has of the prompt
+        // and past what the engine holds, and when a state there would be worth fetching: its
+        // pages, and a tail the size of the last one seen.
+        let reached = state
+            .as_ref()
+            .map_or(0, |image| image.position)
+            .max(highest.unwrap_or(0))
+            .max(above);
+        let tail = self.rates.tail.load(Ordering::Relaxed) as usize;
+        let fork = (uses.fork
+            && !rows_alone
+            && shared >= reached.saturating_add(gain)
+            && pays(shared_bytes + tail))
+        .then_some(shared);
+        match &state {
+            Some(image) => {
+                let bytes = image.pages.len() + image.partial.len() + image.point.len();
+                self.telemetry.resumes.fetch_add(1, Ordering::Relaxed);
+                self.telemetry
+                    .resumed_tokens
+                    .fetch_add(image.position as u64, Ordering::Relaxed);
+                self.telemetry
+                    .resumed_bytes
+                    .fetch_add(bytes as u64, Ordering::Relaxed);
+                eprintln!(
+                    "sparkflash pool: resumed {} of {} positions from {} ({:.1} MiB in {:.2} s)",
+                    image.position,
+                    prompt.len(),
+                    self.config.pool.addr,
+                    bytes as f64 / f64::from(1u32 << 20),
+                    started.elapsed().as_secs_f64()
+                );
+            }
+            None if uses.resume => {
+                self.telemetry.resume_misses.fetch_add(1, Ordering::Relaxed);
+            }
+            None => {}
+        }
+        if let Some(fork) = fork {
+            self.telemetry.forks.fetch_add(1, Ordering::Relaxed);
+            eprintln!(
+                "sparkflash pool: {} holds the pages of {fork} of {} positions and no state \
+                 past {reached}: the prompt leaves one at {fork} as it passes",
+                self.config.pool.addr,
+                prompt.len(),
+            );
+        }
+        Resumed { state, fork }
     }
 
     fn spelling(&self, prompt: &[u32], above: usize) -> Option<Vec<u32>> {
@@ -1104,6 +1277,7 @@ impl StateStore for PoolStateStore {
             (uses.resume, "resume"),
             (uses.record, "record"),
             (uses.spill, "spill"),
+            (uses.fork, "fork"),
         ]
         .into_iter()
         .filter_map(|(on, name)| on.then_some(name))

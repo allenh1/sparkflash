@@ -57,7 +57,7 @@ use std::time::{Duration, Instant};
 
 use sparkflash_comm::control::Tp4ControlHub;
 use sparkflash_model::backend::{BackendError, ModelSession, Sampling, Speculation, StepOutput};
-use sparkflash_model::state::{StateImage, StateStore};
+use sparkflash_model::state::{Resumed, StateImage, StateStore};
 use sparkflash_model::vision::{ImageSpan, VisionImage};
 
 use crate::chunk::ChunkPolicy;
@@ -257,6 +257,9 @@ struct Request {
     /// A state of a beginning of the prompt, taken up from the state store for the lane the
     /// prompt is placed on.
     state: Option<StateImage>,
+    /// A position of the prompt the lane's state is handed to the state store at as the
+    /// prompt passes ([sparkflash_model::state::Resumed::fork]): a part ends there.
+    fork: Option<usize>,
 }
 
 impl Request {
@@ -516,8 +519,10 @@ impl<W: Walk> TogetherHost for Ticking<'_, W> {
             return None;
         };
         let left = self.engine.left(index);
+        // A prompt with a fork ahead stops there first, in a part of its own.
         (!request.done
             && request.images.is_empty()
+            && request.fork.is_none()
             && whole_chunk_fits(
                 left,
                 budget,
@@ -696,6 +701,21 @@ impl<W: Walk> TickEngine<W> {
             .find(|request| request.id == id && request.phase == Phase::Waiting)
         {
             request.state = Some(state);
+        }
+    }
+
+    /// Asks request `id`, admitted and not yet placed, to leave its state in the state store
+    /// at position `at` of its prompt, the fork the store named
+    /// ([sparkflash_model::state::Resumed::fork]): a part of the prompt ends there, the
+    /// recurrent state is handed over, and the prompt goes on. Nothing is asked of an engine
+    /// with no store, or of a lane that starts the prompt at or past `at`.
+    pub fn fork_at(&mut self, id: RequestId, at: usize) {
+        if let Some(request) = self
+            .requests
+            .iter_mut()
+            .find(|request| request.id == id && request.phase == Phase::Waiting)
+        {
+            request.fork = Some(at);
         }
     }
 
@@ -963,6 +983,7 @@ impl<W: Walk> TickEngine<W> {
                 ..sampling
             },
             state: None,
+            fork: None,
         });
         self.admissions.push_back(id);
         Ok(id)
@@ -1382,6 +1403,15 @@ impl<W: Walk> TickEngine<W> {
                 false,
                 self.config.chunk_min,
             );
+            // The fork is kept when the lane starts below it and can hand its state out there;
+            // rank 0 of a group has no store.
+            let forks = self.keep.as_ref().is_some_and(Keep::forks);
+            self.requests[index].fork = self.requests[index].fork.take().filter(|at| {
+                forks
+                    && self.slots[lane]
+                        .as_mut()
+                        .is_some_and(|slot| self.runtime.mark_waypoint(slot, *at))
+            });
             self.requests[index].phase = Phase::Prefill { target, bulk };
             self.free.retain(|free| *free != lane);
             let id = self.requests[index].id;
@@ -1496,6 +1526,7 @@ impl<W: Walk> TickEngine<W> {
             return 0;
         };
         let id = self.requests[index].id;
+        let fork = self.requests[index].fork;
         let mut ran = 0usize;
         let decoding = self.decoding();
         if bulk {
@@ -1522,7 +1553,9 @@ impl<W: Walk> TickEngine<W> {
             // The tick's chunks compute what they would one after the other, so they run that
             // way here; an arm that interleaves them does it inside its own pass.
             for (p, rows) in chunks {
-                let rows = rows.min(target - p);
+                // A part ends at the fork, where the lane's state is handed out.
+                let stop = fork.filter(|at| p < *at).unwrap_or(target);
+                let rows = rows.min(stop - p);
                 self.record(
                     now,
                     Decision::Prefill {
@@ -1563,6 +1596,12 @@ impl<W: Walk> TickEngine<W> {
                             self.finish_prompt(index, step, events);
                             break;
                         }
+                        if fork == Some(p + rows) {
+                            // The chunks planned past the fork began where this one would
+                            // have ended: the next tick plans them from here.
+                            self.leave_fork(index, lane, p + rows);
+                            break;
+                        }
                     }
                     Err(error) => {
                         // The frame went out before the rows ran: the worker is inside the same
@@ -1588,7 +1627,8 @@ impl<W: Walk> TickEngine<W> {
                 if p == target {
                     break;
                 }
-                let n = self.config.rows_max.min(target - p);
+                let stop = fork.filter(|at| p < *at).unwrap_or(target);
+                let n = self.config.rows_max.min(stop - p);
                 self.record(
                     now,
                     Decision::Prefill {
@@ -1624,6 +1664,9 @@ impl<W: Walk> TickEngine<W> {
                             self.finish_prompt(index, step, events);
                             break;
                         }
+                        if fork == Some(p) {
+                            self.leave_fork(index, lane, p);
+                        }
                     }
                     Err(error) => {
                         if let Some(group) = self.group.as_ref() {
@@ -1636,6 +1679,15 @@ impl<W: Walk> TickEngine<W> {
             }
         }
         ran
+    }
+
+    /// The prompt of request `index` stands at its fork, `at`, on `lane`: the lane's state
+    /// there is handed to the store, and the request has no fork ahead any more.
+    fn leave_fork(&mut self, index: usize, lane: usize, at: usize) {
+        self.requests[index].fork = None;
+        if let (Some(keep), Some(slot)) = (self.keep.as_mut(), self.slots[lane].as_mut()) {
+            keep.fork(&self.runtime, lane, slot, at);
+        }
     }
 
     /// The chunks a bulk tick may run at once: [TickConfig::ways] with a bulk path, and one for
@@ -2012,6 +2064,8 @@ enum Work {
         sampling: Sampling,
         /// The state of a beginning of the prompt, from the state store.
         state: Option<StateImage>,
+        /// The position the store asks for a state at as the prompt passes.
+        fork: Option<usize>,
     },
     /// Answer how many leading ids of a prompt the engine would not forward as it stands.
     Held {
@@ -2244,16 +2298,13 @@ impl<W: Walk> TickSession<W> {
     /// ahead of what the engine holds itself, and the positions the engine holds itself when
     /// the store was asked. The wait on the store is this thread's, the request's own, and no
     /// other request's.
-    fn pooled(
-        &self,
-        tokens: &[u32],
-        images: &[VisionImage],
-    ) -> (Option<StateImage>, Option<usize>) {
+    fn pooled(&self, tokens: &[u32], images: &[VisionImage]) -> (Resumed, Option<usize>) {
         let Some(store) = self.serve.store.as_ref() else {
-            return (None, None);
+            return (Resumed::NOTHING, None);
         };
-        if !store.uses().resume || !images.is_empty() {
-            return (None, None);
+        let uses = store.uses();
+        if !(uses.resume || uses.fork) || !images.is_empty() {
+            return (Resumed::NOTHING, None);
         }
         let (answer, held) = channel();
         self.post(Work::Held {
@@ -2261,7 +2312,7 @@ impl<W: Walk> TickSession<W> {
             answer,
         });
         let Ok(held) = held.recv() else {
-            return (None, None);
+            return (Resumed::NOTHING, None);
         };
         (store.resume(tokens, held), Some(held))
     }
@@ -2319,7 +2370,7 @@ where
         }
         self.fresh = false;
         self.drop_run();
-        let (state, held) = self.pooled(tokens, images);
+        let (Resumed { state, fork }, held) = self.pooled(tokens, images);
         // What this prompt forwards itself, when the engine could say what it held.
         let forwarded = held.map(|held| {
             let kept = state
@@ -2334,6 +2385,7 @@ where
                 images: images.to_vec(),
                 sampling: self.sampling,
                 state,
+                fork,
             })
             .and_then(first);
         // A long prompt measures the engine's prompt rate, which the store weighs the wait
@@ -2486,6 +2538,7 @@ fn serve<W>(
                     images,
                     sampling,
                     state,
+                    fork,
                 } => {
                     // A prompt on a handle ends the handle's last request, as a park does. Its
                     // lane keeps the history, so the prompt may continue it; left open, the old
@@ -2498,6 +2551,9 @@ fn serve<W>(
                         Ok(id) => {
                             if let Some(state) = state {
                                 engine.offer(id, state);
+                            }
+                            if let Some(at) = fork {
+                                engine.fork_at(id, at);
                             }
                             requests[job.handle] = Some(id);
                             waiting.insert(id, job.reply);
