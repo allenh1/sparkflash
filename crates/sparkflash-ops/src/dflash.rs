@@ -1452,6 +1452,7 @@ impl GpuDflash2 {
                 block as u64,
                 u64::from(scale.to_bits()),
                 scratch.floor as u64,
+                u64::from(config.causal),
             ],
         )?;
         self.gemv_e4m3(

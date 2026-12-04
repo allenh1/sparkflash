@@ -32,7 +32,10 @@ use half::bf16;
 use sparkflash_kernels::cuda_driver::{Cuda, Deviceptr};
 use sparkflash_kernels::images::Image;
 use sparkflash_kernels::test_io::{self, download, upload};
-use sparkflash_ops::attention::{GQA_GROUP_KERNELS, GQA_GROUP_SELECTED, gqa_group_shared_bytes};
+use sparkflash_ops::attention::{
+    GQA_GROUP_KERNELS, GQA_GROUP_SELECTED, GQA_MMA_HEADS, GQA_MMA_KERNEL, gqa_group_shared_bytes,
+    gqa_mma_shared_bytes, gqa_mma_takes,
+};
 use sparkflash_ops::calls::{Call, RmsNorm, Rope};
 use sparkflash_ops::indexer::MAX_SELECTED_TOKENS;
 use sparkflash_weights::{gqa, lowrank_hyper};
@@ -267,12 +270,13 @@ fn the_typed_mean_pool_holds_the_bar() {
     assert_bar("typed mean pool", &host, &device, dim);
 }
 
-/// The typed attention over selected positions, gated: the per-head kernel and each grouped body
-/// that divides the query groups, at a full head's share and a four-rank one.
+/// The typed attention over selected positions, gated: the per-head kernel, each grouped body
+/// that divides the query groups and the tensor-core body where it takes the configuration
+/// (Qwen4-35B-A3B's 16 over 2), at a full head's share and a four-rank one.
 #[test]
 fn the_typed_attention_holds_the_bar() {
     let Some(cuda) = open() else { return };
-    for (heads, kv_heads) in [(24usize, 2usize), (6, 1)] {
+    for (heads, kv_heads) in [(24usize, 2usize), (6, 1), (16, 2)] {
         let (context, groups) = (9000usize, heads / kv_heads);
         let counts = [1usize, 33, 700, 2047, GQA_GROUP_SELECTED];
         let tokens = counts.len();
@@ -369,5 +373,233 @@ fn the_typed_attention_holds_the_bar() {
             );
         }
         assert!(checked > 0, "no grouped body divides {groups} query groups");
+        if gqa_mma_takes(true, groups, HEAD_DIM, GQA_GROUP_SELECTED) {
+            let device = run(GQA_MMA_KERNEL, GQA_MMA_HEADS, Some(gqa_mma_shared_bytes()));
+            assert_bar(
+                &format!("typed {GQA_MMA_KERNEL}, {heads}/{kv_heads} heads"),
+                &host,
+                &device,
+                HEAD_DIM,
+            );
+        }
+    }
+}
+
+/// The typed bodies' times over a 128-row prompt chunk at Qwen4-35B-A3B's shape (16 over 2 heads,
+/// 2,048 picked positions of a 33,661-token context in 512 blocks of four), the rows' picks
+/// sharing none, half or nine tenths of their blocks. Run with `cargo test --release -p
+/// sparkflash-ops --test gqa_typed_device -- --ignored measure_the_typed_attention_bodies
+/// --nocapture`.
+#[test]
+#[ignore = "a timing, not a check"]
+fn measure_the_typed_attention_bodies() {
+    let Some(cuda) = open() else { return };
+    let (heads, kv_heads, tokens, context) = (16usize, 2usize, 128usize, 33_661usize);
+    let (groups, width, pools) = (heads / kv_heads, heads * HEAD_DIM, context / 4);
+    let mut rng = Lcg(0x6d65_6173);
+    let q: Vec<f32> = (0..tokens * width).map(|_| rng.bf16(4.0)).collect();
+    let gate: Vec<f32> = (0..tokens * width).map(|_| rng.bf16(3.0)).collect();
+    let keys: Vec<bf16> = (0..context * kv_heads * HEAD_DIM)
+        .map(|_| bf16::from_f32(rng.next()))
+        .collect();
+    let (q_d, gate_d) = (upload(&cuda, &q), upload(&cuda, &gate));
+    let keys_d = upload(&cuda, &keys);
+    let values_d = upload(&cuda, &keys);
+    let out = upload(&cuda, &vec![0.0f32; tokens * width]);
+    for overlap in [0.0f64, 0.5, 0.9] {
+        let common: Vec<usize> = {
+            let mut set: Vec<usize> = (0..512)
+                .map(|_| (rng.next_u64() % pools as u64) as usize)
+                .collect();
+            set.sort_unstable();
+            set.dedup();
+            set
+        };
+        let mut selected = vec![0i32; tokens * MAX_SELECTED_TOKENS];
+        let mut count = vec![0i32; tokens];
+        for token in 0..tokens {
+            let mut set: Vec<usize> = common
+                .iter()
+                .copied()
+                .filter(|_| (rng.next_u64() % 1000) as f64 / 1000.0 < overlap)
+                .collect();
+            while set.len() < 512 {
+                set.push((rng.next_u64() % pools as u64) as usize);
+                set.sort_unstable();
+                set.dedup();
+            }
+            for (slot, position) in set.iter().flat_map(|&p| 4 * p..4 * p + 4).enumerate() {
+                selected[token * MAX_SELECTED_TOKENS + slot] = position as i32;
+            }
+            count[token] = (set.len() * 4) as i32;
+        }
+        let (selected_d, count_d) = (upload(&cuda, &selected), upload(&cuda, &count));
+        let mut line = format!("overlap {overlap:.1}:");
+        let mut bodies: Vec<(usize, &'static str, u32)> = GQA_GROUP_KERNELS
+            .iter()
+            .filter(|&&(group, _)| groups.is_multiple_of(group))
+            .map(|&(group, name)| (group, name, gqa_group_shared_bytes(group)))
+            .collect();
+        bodies.push((GQA_MMA_HEADS, GQA_MMA_KERNEL, gqa_mma_shared_bytes()));
+        for (group, name, bytes) in bodies {
+            let (_module, kernel) = cuda
+                .load_named_shared(Image::TokenAttention.bytes(), name, bytes)
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let pass = || {
+                cuda.launch(
+                    kernel,
+                    ((heads / group) as u32, tokens as u32, 1),
+                    (256, 1, 1),
+                    &[
+                        q_d.0,
+                        gate_d.0,
+                        keys_d.0,
+                        values_d.0,
+                        selected_d.0,
+                        count_d.0,
+                        out.0,
+                        heads as u64,
+                        kv_heads as u64,
+                        HEAD_DIM as u64,
+                        groups as u64,
+                        MAX_SELECTED_TOKENS as u64,
+                        1,
+                    ],
+                )
+                .expect("launch");
+            };
+            pass();
+            cuda.synchronize().expect("sync");
+            let runs = 20;
+            let started = std::time::Instant::now();
+            for _ in 0..runs {
+                pass();
+            }
+            cuda.synchronize().expect("sync");
+            let us = started.elapsed().as_secs_f64() / f64::from(runs) * 1e6;
+            line.push_str(&format!(" {name} {us:.0} us;"));
+        }
+        println!("{line}");
+    }
+}
+
+/// The typed index scores on tensor cores (`token_qsa_scores_mma`, D169) against the scalar body
+/// and an f64 host sum, on BF16 queries and pooled keys at Qwen4's indexer (four heads of 128,
+/// pools of four). The bar, written before the first run: both bodies write exactly the pools
+/// each row sees and nothing past them; every score is within 2^-20 of its terms' magnitude of
+/// the host's (each dot's f32 sum is the only difference: the head fold and the divide are the
+/// scalar body's); and the tensor-core body is no further from the host than four times the
+/// scalar body's worst.
+#[test]
+fn the_typed_index_scores_on_tensor_cores_hold_the_host() {
+    use sparkflash_ops::indexer::{
+        IndexerPass, QSA_MMA_DIM, QSA_MMA_HEADS, QSA_MMA_KERNEL, qsa_mma_takes,
+    };
+    let Some(cuda) = open() else { return };
+    let (heads, dim, ratio) = (QSA_MMA_HEADS, QSA_MMA_DIM, 4usize);
+    assert!(qsa_mma_takes(true, heads, dim) && !qsa_mma_takes(false, heads, dim));
+    let mut rng = Lcg(0x7173_615f_6d6d_61);
+    let (_, scalar) = cuda
+        .load_named(Image::TokenAttention.bytes(), "token_qsa_scores")
+        .expect("token_qsa_scores");
+    let (_, mma) = cuda
+        .load_named(Image::TokenAttention.bytes(), QSA_MMA_KERNEL)
+        .expect(QSA_MMA_KERNEL);
+    for (position, rows) in [(4000usize, 128usize), (0, 77), (8190, 33), (130, 128)] {
+        let pass = IndexerPass::new(position, rows, ratio);
+        let pools = pass.pools().max(1);
+        let stride = pools.next_multiple_of(64) + 64;
+        let queries: Vec<f32> = (0..rows * heads * dim).map(|_| rng.bf16(1.5)).collect();
+        let keys: Vec<f32> = (0..(pools + 16) * dim).map(|_| rng.bf16(1.5)).collect();
+        let q = upload::<f32>(&cuda, &queries);
+        let k = upload::<f32>(&cuda, &keys);
+        let sentinel = f32::from_bits(0x7FC0_1234);
+        let run =
+            |kernel, launch: ((u32, u32, u32), (u32, u32, u32)), args: &dyn Fn(u64) -> Vec<u64>| {
+                let out = upload::<f32>(&cuda, &vec![sentinel; rows * stride]);
+                cuda.launch(kernel, launch.0, launch.1, &args(out.0))
+                    .expect("score launch");
+                download::<f32>(&cuda, &out, rows * stride)
+            };
+        let scalar_out = run(scalar, pass.scores(), &|out| {
+            vec![
+                q.0,
+                k.0,
+                out,
+                position as u64,
+                heads as u64,
+                dim as u64,
+                ratio as u64,
+                stride as u64,
+            ]
+        });
+        let mma_out = run(mma, pass.scores_mma(), &|out| {
+            vec![
+                q.0,
+                k.0,
+                out,
+                position as u64,
+                rows as u64,
+                ratio as u64,
+                stride as u64,
+            ]
+        });
+        let (mut worst_scalar, mut worst_mma, mut equal, mut written) = (0.0f64, 0.0f64, 0, 0);
+        for row in 0..rows {
+            let sees = (position + row + 1) / ratio;
+            for pool in 0..stride {
+                let (s, m) = (
+                    scalar_out[row * stride + pool],
+                    mma_out[row * stride + pool],
+                );
+                if pool >= sees {
+                    assert!(
+                        s.to_bits() == sentinel.to_bits() && m.to_bits() == sentinel.to_bits(),
+                        "row {row} pool {pool}: written past the {sees} pools the row sees"
+                    );
+                    continue;
+                }
+                written += 1;
+                let (mut score, mut magnitude) = (0.0f64, 0.0f64);
+                for head in 0..heads {
+                    let query = &queries[(row * heads + head) * dim..][..dim];
+                    let key = &keys[pool * dim..][..dim];
+                    let dot: f64 = query
+                        .iter()
+                        .zip(key)
+                        .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                        .sum();
+                    magnitude += query
+                        .iter()
+                        .zip(key)
+                        .map(|(&a, &b)| f64::from(a * b).abs())
+                        .sum::<f64>();
+                    score += dot.max(0.0);
+                }
+                let root = (dim as f64).sqrt();
+                let (score, bar) = (score / root, magnitude / root * f64::powi(2.0, -20));
+                let (es, em) = (
+                    (f64::from(s) - score).abs() / bar,
+                    (f64::from(m) - score).abs() / bar,
+                );
+                assert!(
+                    es <= 1.0 && em <= 1.0,
+                    "row {row} pool {pool}: scalar {s}, tensor cores {m}, host {score} (bar {bar:.3e})"
+                );
+                worst_scalar = worst_scalar.max(es);
+                worst_mma = worst_mma.max(em);
+                equal += usize::from(s.to_bits() == m.to_bits());
+            }
+        }
+        println!(
+            "{rows} rows at {position}: {written} scores, {equal} equal the scalar body's; worst \
+             {worst_scalar:.3} (scalar) and {worst_mma:.3} (tensor cores) of the bar"
+        );
+        assert!(written > 0, "{rows} rows at {position}: nothing scored");
+        assert!(
+            worst_mma <= 4.0 * worst_scalar.max(1e-3),
+            "the tensor-core scores sit {worst_mma:.3} of the bar from the host's, the scalar \
+             body's {worst_scalar:.3}"
+        );
     }
 }

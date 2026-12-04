@@ -305,6 +305,73 @@ pub trait DeviceCx: Launcher {
         ))
     }
 
+    /// The low-rank mix's up projection fused with its typed mix
+    /// ([crate::tiled::TiledProjection::project_mix]): `linear` the up weight with each column's
+    /// four streams' rows interleaved, `input` the bottleneck rows, `normed` the streams' normed
+    /// rows, the mix into `mixed`. Returns false, launching nothing, where the host does not fuse
+    /// them for these rows, and the body projects and mixes apart.
+    ///
+    /// # Errors
+    /// The driver's refusal.
+    fn project_mix(
+        &self,
+        linear: &Self::Linear,
+        (input, normed, mixed): (Deviceptr, Deviceptr, Deviceptr),
+        rows: usize,
+    ) -> Result<bool, BackendError> {
+        let _ = (linear, input, normed, mixed, rows);
+        Ok(false)
+    }
+
+    /// Whether [Self::project_bf16_rows] takes `linear` over `rows` rows.
+    fn takes_bf16_rows(&self, linear: &Self::Linear, rows: usize) -> bool {
+        let _ = (linear, rows);
+        false
+    }
+
+    /// Whether [Self::project_mix16] takes `linear` over `rows` rows.
+    fn takes_mix16(&self, linear: &Self::Linear, rows: usize) -> bool {
+        let _ = (linear, rows);
+        false
+    }
+
+    /// [Self::project] over input rows stored as BF16 words, the bits of f32 rows holding the
+    /// same (BF16) values, where [Self::takes_bf16_rows] says the host reads them.
+    ///
+    /// # Errors
+    /// A projection the host does not read BF16 rows into, or the driver's refusal.
+    fn project_bf16_rows(
+        &self,
+        linear: &Self::Linear,
+        input: Deviceptr,
+        output: Deviceptr,
+        rows: usize,
+    ) -> Result<(), BackendError> {
+        let _ = (linear, input, output);
+        Err(BackendError::new(
+            ROLE,
+            format!("this host does not project {rows} rows of BF16 words"),
+        ))
+    }
+
+    /// [Self::project_mix] over normed rows stored as BF16 words, where [Self::takes_mix16]
+    /// says the host fuses it.
+    ///
+    /// # Errors
+    /// A projection the host does not fuse so, or the driver's refusal.
+    fn project_mix16(
+        &self,
+        linear: &Self::Linear,
+        mix: (Deviceptr, Deviceptr, Deviceptr),
+        rows: usize,
+    ) -> Result<(), BackendError> {
+        let _ = (linear, mix);
+        Err(BackendError::new(
+            ROLE,
+            format!("this host does not fuse the mix over {rows} BF16 normed rows"),
+        ))
+    }
+
     /// Sums `rows` rows of `width` partial floats at `partial` over the group in rank order, in
     /// place: nothing at one rank.
     ///
@@ -1549,9 +1616,15 @@ impl ScaledExperts {
     pub const NATIVE_NARROW: KernelTable<4> = KernelTable {
         image: Image::BulkPrefill,
         symbols: [
-            ("bulk_moe_gate_up_capped_typed_nvf4_narrow", Precision::NvFp4),
+            (
+                "bulk_moe_gate_up_capped_typed_nvf4_narrow",
+                Precision::NvFp4,
+            ),
             ("bulk_moe_down_nvf4_narrow", Precision::NvFp4),
-            ("bulk_moe_gate_up_capped_typed_mxf8_narrow", Precision::MxFp8),
+            (
+                "bulk_moe_gate_up_capped_typed_mxf8_narrow",
+                Precision::MxFp8,
+            ),
             ("bulk_moe_down_mxf8_narrow", Precision::MxFp8),
         ],
     };
@@ -4285,6 +4358,14 @@ pub struct LowRankWeights<'a, L: ?Sized> {
     pub mix: Option<(&'a L, &'a L)>,
     /// The injection rows.
     pub inject: Option<&'a L>,
+    /// The up projection's rows with each column's four streams together (row
+    /// `4 * column + stream`), for a host that fuses the typed mix into it
+    /// ([DeviceCx::project_mix]); `None` projects and mixes apart.
+    pub up_interleaved: Option<&'a L>,
+    /// On a typed four-stream mix with `up_interleaved`, store the normed rows as BF16 words
+    /// (the same values in half the bytes) where the host's down, injection and fused up
+    /// projections all read them ([DeviceCx::takes_bf16_rows], [DeviceCx::takes_mix16]).
+    pub bf16_normed: bool,
 }
 
 /// A low-rank mix's rows, f32: the normed streams and the up projection's raw sums
@@ -4326,19 +4407,20 @@ pub struct LowRankMixer {
     /// whether a plain residual's gain multiplies the BF16-rounded normalised row
     /// ([Self::with_gains]).
     gains: (bool, bool),
-    kernels: [Bound; 4],
+    kernels: [Bound; 5],
 }
 
 impl LowRankMixer {
-    /// The mix's kernels: `token_rmsnorm`, `token_hyper_gates`, `token_hyper_mix` and
-    /// `token_inject`.
-    pub const TABLE: KernelTable<4> = KernelTable {
+    /// The mix's kernels: `token_rmsnorm`, `token_hyper_gates`, `token_hyper_mix`,
+    /// `token_inject` and the norm storing BF16 words, `token_rmsnorm_bf16o`.
+    pub const TABLE: KernelTable<5> = KernelTable {
         image: Image::Token,
         symbols: [
             ("token_rmsnorm", Precision::Bf16),
             ("token_hyper_gates", Precision::F32),
             ("token_hyper_mix", Precision::Bf16),
             ("token_inject", Precision::F32),
+            ("token_rmsnorm_bf16o", Precision::Bf16),
         ],
     };
 
@@ -4460,6 +4542,16 @@ impl LowRankMixer {
         cx: &C,
         (streams, norm, out): (Deviceptr, Deviceptr, Deviceptr),
     ) -> Result<(), BackendError> {
+        self.norm_with(cx, self.kernels[0], (streams, norm, out))
+    }
+
+    /// [Self::norm] through `kernel` (`token_rmsnorm` or its BF16-word store).
+    fn norm_with<C: DeviceCx>(
+        &self,
+        cx: &C,
+        kernel: Bound,
+        (streams, norm, out): (Deviceptr, Deviceptr, Deviceptr),
+    ) -> Result<(), BackendError> {
         let LowRankGeometry {
             streams: count,
             hidden,
@@ -4467,7 +4559,7 @@ impl LowRankMixer {
             ..
         } = self.geometry;
         cx.launch(
-            self.kernels[0],
+            kernel,
             (((cx.rows() * count) as u32, 1, 1), (BLOCK, 1, 1)),
             &[
                 streams.0,
@@ -4523,11 +4615,31 @@ impl LowRankMixer {
                 "a plain residual was given a bottleneck",
             ));
         }
-        self.norm(cx, (streams, weights.norm, rows.normed))?;
-        cx.project(down, rows.normed, rows.low, n)?;
+        // A typed norm's values are BF16 already: stored as words where every reader takes them.
+        let normed16 = weights.bf16_normed
+            && self.typed
+            && count == 4
+            && weights
+                .up_interleaved
+                .is_some_and(|interleaved| cx.takes_mix16(interleaved, n))
+            && cx.takes_bf16_rows(down, n)
+            && weights
+                .inject
+                .is_none_or(|inject| cx.takes_bf16_rows(inject, n));
+        if normed16 {
+            self.norm_with(cx, self.kernels[4], (streams, weights.norm, rows.normed))?;
+            cx.project_bf16_rows(down, rows.normed, rows.low, n)?;
+        } else {
+            self.norm(cx, (streams, weights.norm, rows.normed))?;
+            cx.project(down, rows.normed, rows.low, n)?;
+        }
         let injected = match weights.inject {
             Some(inject) => {
-                cx.project(inject, rows.normed, rows.injection, n)?;
+                if normed16 {
+                    cx.project_bf16_rows(inject, rows.normed, rows.injection, n)?;
+                } else {
+                    cx.project(inject, rows.normed, rows.injection, n)?;
+                }
                 n * count
             }
             None => 0,
@@ -4545,6 +4657,16 @@ impl LowRankMixer {
                 u64::from(self.typed),
             ],
         )?;
+        if normed16 && let Some(interleaved) = weights.up_interleaved {
+            return cx.project_mix16(interleaved, (rows.low, rows.normed, out), n);
+        }
+        if self.typed
+            && count == 4
+            && let Some(interleaved) = weights.up_interleaved
+            && cx.project_mix(interleaved, (rows.low, rows.normed, out), n)?
+        {
+            return Ok(());
+        }
         cx.project(up, rows.low, rows.raw, n)?;
         cx.launch(
             self.kernels[2],
@@ -4623,7 +4745,7 @@ pub struct StreamEntryWeights<'a, L: ?Sized> {
     pub embed_norm: Deviceptr,
     /// The projection of the normed embedding.
     pub embedding: &'a L,
-    /// The projection of the folded hidden row.
+    /// The projection of the folded hidden row, or of each of its streams.
     pub hidden: &'a L,
     /// The embedding table.
     pub table: Deviceptr,
@@ -4643,18 +4765,32 @@ pub struct StreamEntryRows {
     pub mixed: Deviceptr,
 }
 
+/// How a draft stage's entry carries the streams of the row it reads into its hidden projection.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum StreamFold {
+    /// Folded to one stream, `scale * sum_s normed_s`, projected once; the sum with the
+    /// embedding's projection is widened onto every stream.
+    Scaled(f32),
+    /// Not folded: the projection runs over each stream on its own, and the embedding's
+    /// projection is added to every one (the Qwen4 release's entry: vLLM's
+    /// `Qwen4ExpMultiTokenPredictor.forward`, where `fc_hidden` is shared by the streams and the
+    /// embedding enters as a pending block output combined with unit weight).
+    Each,
+}
+
 /// The entry of a draft stage over a widened residual: the hidden row the stage reads (a main
-/// row's streams, f32 `[streams][hidden]`) normed over its whole width under zero-centred gains
-/// and folded to one stream (`scale * sum_s normed_s`), the next token's embedding normed under
-/// its own zero-centred gains, the two projected and summed
-/// (`embedding(norm(embed)) + hidden(fold)`), and the sum widened back onto every stream as the
-/// stage's residual. The arithmetic is the hyper arm's own kernels: `token_rmsnorm`,
-/// `token_fold_streams`, `token_embed`, `token_add` and `token_widen_streams`, f32 throughout.
-/// An entry is replicated: every rank enters the same rows.
+/// row's streams, f32 `[streams][hidden]`) normed over its whole width under zero-centred gains,
+/// the next token's embedding normed under its own zero-centred gains, and the two projected and
+/// summed onto every stream as the stage's residual. Under [StreamFold::Scaled] the normed
+/// streams fold to one first (`embedding(norm(embed)) + hidden(fold)`, widened); under
+/// [StreamFold::Each] stream `s` is `hidden(normed_s) + embedding(norm(embed))`. The arithmetic
+/// is the hyper arm's own kernels: `token_rmsnorm`, `token_fold_streams`, `token_embed`,
+/// `token_add` and `token_widen_streams`, f32 throughout. An entry is replicated: every rank
+/// enters the same rows.
 #[derive(Debug, Clone, Copy)]
 pub struct StreamEntry {
     geometry: LowRankGeometry,
-    fold_scale: f32,
+    fold: StreamFold,
     kernels: [Bound; 5],
 }
 
@@ -4672,25 +4808,27 @@ impl StreamEntry {
         ],
     };
 
-    /// Opens the entry over a residual of `geometry` (its `norm_eps` the entry norms'), folding
-    /// by `fold_scale`.
+    /// Opens the entry over a residual of `geometry` (its `norm_eps` the entry norms'), carrying
+    /// the streams as `fold` says.
     ///
     /// # Errors
     /// A plain residual (a stage over one stream enters through its own projection, not a
     /// fold), a non-finite or zero fold scale, each by name; or as [KernelTable::load].
-    pub fn open(cuda: &Cuda, geometry: LowRankGeometry, fold_scale: f32) -> Result<Self, String> {
+    pub fn open(cuda: &Cuda, geometry: LowRankGeometry, fold: StreamFold) -> Result<Self, String> {
         if geometry.streams < 2 {
             return Err(format!(
                 "a draft stage's stream entry folds a widened residual, and this one has {} stream",
                 geometry.streams
             ));
         }
-        if !fold_scale.is_finite() || fold_scale == 0.0 {
-            return Err(format!("the stream entry's fold scale {fold_scale}"));
+        if let StreamFold::Scaled(scale) = fold
+            && (!scale.is_finite() || scale == 0.0)
+        {
+            return Err(format!("the stream entry's fold scale {scale}"));
         }
         Ok(Self {
             geometry,
-            fold_scale,
+            fold,
             kernels: Self::TABLE.load(cuda)?,
         })
     }
@@ -4727,18 +4865,20 @@ impl StreamEntry {
             .zero_centred(true)
             .call(n),
         )?;
-        cx.launch(
-            self.kernels[1],
-            ((calls::flat_blocks(n * hidden), 1, 1), (BLOCK, 1, 1)),
-            &[
-                rows.normed.0,
-                rows.folded.0,
-                hidden as u64,
-                streams as u64,
-                n as u64,
-                u64::from(self.fold_scale.to_bits()),
-            ],
-        )?;
+        if let StreamFold::Scaled(scale) = self.fold {
+            cx.launch(
+                self.kernels[1],
+                ((calls::flat_blocks(n * hidden), 1, 1), (BLOCK, 1, 1)),
+                &[
+                    rows.normed.0,
+                    rows.folded.0,
+                    hidden as u64,
+                    streams as u64,
+                    n as u64,
+                    u64::from(scale.to_bits()),
+                ],
+            )?;
+        }
         cx.call(
             self.kernels[2],
             calls::embed_rows(weights.table.0, rows.embed.0, tokens.0, (hidden, hidden), n),
@@ -4756,16 +4896,35 @@ impl StreamEntry {
             .call(n),
         )?;
         cx.project(weights.embedding, rows.embed, rows.mixed, n)?;
-        cx.project(weights.hidden, rows.folded, rows.embed, n)?;
-        cx.call(
-            self.kernels[3],
-            calls::add(rows.mixed.0, rows.embed.0, n * hidden),
-        )?;
-        cx.launch(
-            self.kernels[4],
-            ((calls::flat_blocks(width), n as u32, 1), (BLOCK, 1, 1)),
-            &[rows.mixed.0, out.0, hidden as u64, streams as u64],
-        )
+        let widen = |to: Deviceptr| {
+            cx.launch(
+                self.kernels[4],
+                ((calls::flat_blocks(width), n as u32, 1), (BLOCK, 1, 1)),
+                &[rows.mixed.0, to.0, hidden as u64, streams as u64],
+            )
+        };
+        match self.fold {
+            StreamFold::Scaled(_) => {
+                cx.project(weights.hidden, rows.folded, rows.embed, n)?;
+                cx.call(
+                    self.kernels[3],
+                    calls::add(rows.mixed.0, rows.embed.0, n * hidden),
+                )?;
+                widen(out)
+            }
+            StreamFold::Each => {
+                // The normed rows are `n * streams` packed rows of the projection's input.
+                // They go a pass's row count at a time, so the linear meets no more rows than a
+                // pass holds. The normed rows are free once projected and take the embedding's
+                // projection, widened, for the add onto every stream.
+                for part in 0..streams {
+                    let at = part * n * hidden * 4;
+                    cx.project(weights.hidden, rows.normed.offset(at), out.offset(at), n)?;
+                }
+                widen(rows.normed)?;
+                cx.call(self.kernels[3], calls::add(out.0, rows.normed.0, n * width))
+            }
+        }
     }
 }
 
@@ -5198,6 +5357,10 @@ pub struct MeanPoolIndexer {
     geometry: MeanPoolGeometry,
     kernels: [Bound; 5],
     groups: [Option<(usize, Bound)>; 2],
+    /// The typed body on tensor cores ([crate::attention::GQA_MMA_KERNEL]), when loaded.
+    tensor_cores: Option<Bound>,
+    /// The typed scores on tensor cores ([crate::indexer::QSA_MMA_KERNEL]), when loaded.
+    score_cores: Option<Bound>,
     typed: bool,
 }
 
@@ -5336,6 +5499,8 @@ impl MeanPoolIndexer {
             geometry,
             kernels,
             groups,
+            tensor_cores: None,
+            score_cores: None,
             typed: false,
         })
     }
@@ -5347,6 +5512,27 @@ impl MeanPoolIndexer {
     #[must_use]
     pub const fn typed(self, typed: bool) -> Self {
         Self { typed, ..self }
+    }
+
+    /// The typed body on tensor cores ([crate::attention::GQA_MMA_KERNEL]) a typed configuration
+    /// it takes ([crate::attention::gqa_mma_takes]) attends through, every row count alike; `None`
+    /// keeps the scalar bodies.
+    #[must_use]
+    pub const fn tensor_cores(self, tensor_cores: Option<Bound>) -> Self {
+        Self {
+            tensor_cores,
+            ..self
+        }
+    }
+
+    /// The same indexer scoring its pools on tensor cores ([crate::indexer::QSA_MMA_KERNEL])
+    /// where [crate::indexer::qsa_mma_takes] holds; `None` keeps the scalar score body.
+    #[must_use]
+    pub const fn score_cores(self, score_cores: Option<Bound>) -> Self {
+        Self {
+            score_cores,
+            ..self
+        }
     }
 
     /// The indexer's geometry.
@@ -5471,25 +5657,63 @@ impl MeanPoolIndexer {
             .flatten()
             .find(|&&(group, _)| group == body.heads)
             .map_or(per_head, |&(_, kernel)| kernel);
+        let tensor_cores = self.tensor_cores.filter(|_| {
+            crate::attention::gqa_mma_takes(
+                self.typed,
+                groups,
+                shape.head_dim,
+                self.geometry.selected(),
+            )
+        });
+        let (attend, grid) = match tensor_cores {
+            Some(kernel) => (
+                kernel,
+                crate::attention::GqaBody {
+                    heads: crate::attention::GQA_MMA_HEADS,
+                    symbol: crate::attention::GQA_MMA_KERNEL,
+                    shared_bytes: crate::attention::gqa_mma_shared_bytes(),
+                },
+            ),
+            None => (attend, body),
+        };
+        let score_cores = self
+            .score_cores
+            .filter(|_| crate::indexer::qsa_mma_takes(self.typed, heads, head_dim));
         let width = shape.query_width();
         let mut base = 0usize;
         while base < count {
             let chunk = scratch.chunk.min(count - base);
             let pass = crate::indexer::IndexerPass::new(position + base, chunk, pool);
-            cx.launch(
-                scores_body,
-                pass.scores(),
-                &[
-                    queries.offset(floats(base * query_width)).0,
-                    scratch.pooled.0,
-                    scratch.scores.0,
-                    pass.position as u64,
-                    heads as u64,
-                    head_dim as u64,
-                    pool as u64,
-                    score_stride as u64,
-                ],
-            )?;
+            let pass_queries = queries.offset(floats(base * query_width)).0;
+            match score_cores {
+                Some(kernel) => cx.launch(
+                    kernel,
+                    pass.scores_mma(),
+                    &[
+                        pass_queries,
+                        scratch.pooled.0,
+                        scratch.scores.0,
+                        pass.position as u64,
+                        chunk as u64,
+                        pool as u64,
+                        score_stride as u64,
+                    ],
+                )?,
+                None => cx.launch(
+                    scores_body,
+                    pass.scores(),
+                    &[
+                        pass_queries,
+                        scratch.pooled.0,
+                        scratch.scores.0,
+                        pass.position as u64,
+                        heads as u64,
+                        head_dim as u64,
+                        pool as u64,
+                        score_stride as u64,
+                    ],
+                )?,
+            }
             pick_pools(
                 cx,
                 pick,
@@ -5500,7 +5724,7 @@ impl MeanPoolIndexer {
             let row = |base_ptr: Deviceptr| base_ptr.offset(floats((first + base) * width)).0;
             cx.launch(
                 attend,
-                body.grid(shape.heads, chunk),
+                grid.grid(shape.heads, chunk),
                 &[
                     row(rows.query),
                     if shape.gated { row(rows.gate) } else { 0 },

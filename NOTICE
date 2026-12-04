@@ -210,6 +210,32 @@ Attribution:
   per-16-column FP8 E4M3 block scales, FP32 weight_scale_2, and 128-shard FP8
   E4M3 PLE n-gram table) follows NVIDIA's TensorRT ModelOpt 0.46 checkpoint
   format in nvidia/Qwen3.8-Flash-Next-NVFP4.
+- The Qwen4MoeForConditionalGeneration release served on the shared base
+  (models/layouts/qwen4-moe-fp8.toml; the softmax route under run-time
+  activation tiles in
+  crates/sparkflash-deepseek-forward/src/tp4_forward/stated.rs) follows
+  https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8 (Alibaba Cloud Qwen Team,
+  Apache-2.0) and its reference implementation in Hugging Face Transformers
+  (models/qwen4_moe and integrations/finegrained_fp8.py, Apache-2.0), which
+  were read for the arithmetic: FP8 E4M3 routed experts with a float32 scale
+  per 128 x 128 block, inputs quantised per 128-wide block at run time, each
+  expert's row weighted in BF16 and summed in ascending expert order.
+- The released configuration carried as
+  models/configs/qwen4_35b_a3b_fp8.hf.json is the config.json of
+  Qwen/Qwen4-35B-A3B-FP8 (Alibaba Cloud Qwen Team, Apache-2.0).
+- The Qwen4 chat protocol in crates/sparkflash-api/src/qwen4_prompt.rs (the
+  reasoning-effort system turn, the tool catalogue's prose, the tight think
+  block, tool turns ordered by the calls they answer, and scaffolding and data
+  tokenized as separate segments) follows encoding_qwen4.py and
+  tokenization_qwen4.py of the same release. The Rust code is an independent
+  implementation; the fixed prompt strings are the release's, because the
+  model was trained on them.
+- The Qwen4 draft stage's entry (StreamFold::Each in
+  crates/sparkflash-ops/src/roles.rs: fc_hidden over each stream on its own,
+  fc_embedding's output added to every stream) follows vLLM's
+  Qwen4ExpMultiTokenPredictor (vllm/models/qwen4_exp/nvidia/mtp.py, vLLM
+  Contributors, Apache-2.0), which was read for the arithmetic. The Rust code
+  is an independent implementation on this repository's own kernels.
 
 --------------------------------------------------------------------------------
 8. DFlash / DFlash 2 (Z Lab, Inco AI) and SGLang (Qwen3.8 and GLM-5.3 DFlash2)

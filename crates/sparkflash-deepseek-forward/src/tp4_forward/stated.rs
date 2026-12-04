@@ -90,6 +90,10 @@ pub(super) struct LowRankMix {
     /// The bottleneck's down and up; `None` on a plain residual.
     mix: Option<(TiledMatrix, TiledMatrix)>,
     inject: Option<TiledMatrix>,
+    /// `up`'s rows with each column's four streams together (row `4 * column + stream`), which
+    /// the bulk rows fuse the typed mix into ([LowRankWeights::up_interleaved]); `None` where the
+    /// mix is not four BF16 streams or SPARKFLASH_FUSED_MIX=0 turns the fusion off.
+    up_interleaved: Option<TiledMatrix>,
     /// The bottleneck's width, read from `down`'s rows; zero on a plain residual.
     lowrank: usize,
 }
@@ -276,6 +280,17 @@ pub(super) enum StatedRoute {
         /// experts' inputs wide (W4A16).
         inputs: Option<(Deviceptr, Deviceptr)>,
     },
+    /// The softmax top-k over 128-tile E4M3 experts whose inputs the release quantises at run
+    /// time (`quantize.activations = dynamic`, a Qwen4 FP8 release's): the experts on the
+    /// bodies the noaux route runs them on (the expert GEMV and the grouped q8 tile, from the
+    /// same `[experts][2]` tables, each input quantised on the stated tiles), under the softmax
+    /// route's weights and its shared expert's sigmoid gate.
+    SoftmaxTiled {
+        tables: [Deviceptr; 3],
+        shared_gate: TiledMatrix,
+        /// The experts' rows on this rank, the layer's own (a stage's run of whole tiles).
+        inter: usize,
+    },
     /// The noaux choice over the selection bias, each expert in its release's scaled form
     /// (NVFP4 under the outer factor, or MXFP8 on 32-column rows) on the scaled bodies, its
     /// interleaved gate/up read as stored (Inkling's, doc 09 M).
@@ -378,6 +393,16 @@ pub(super) struct StatedPle {
     /// The rows each rows state's codes hold for the pass about to run, `(codes, row0, rows)`:
     /// a pass whose rows were not staged is refused by name, never run over stale codes.
     pub(super) staged: RefCell<Vec<(u64, usize, usize)>>,
+    /// A bulk prompt's next chunk's rows, read on the prefill readers under the chunk before it,
+    /// alternating between the two ([DeviceLayer::ple_submit]).
+    pub(super) ahead: [PleAhead; 2],
+}
+
+/// One pinned buffer a bulk chunk's PLE rows land in ahead of the chunk, at rows 0.. of
+/// [StatedPle::staging_rows] per layer, and the event recorded after its copy into the codes.
+pub(super) struct PleAhead {
+    pub(super) staging: HostMapped,
+    pub(super) fence: StreamEvent,
 }
 
 /// A rows state's PLE rows: every PLE layer's looked-up codes for the state's rows, and a
@@ -418,8 +443,9 @@ pub(super) struct StatedDevice {
     pub(super) expert: Bound,
     /// The softmax route's expert bodies, opened when a layer routes by softmax.
     pub(super) experts: Option<StatedExperts>,
-    /// `token_copy_rows`, `token_swiglu_held`, `token_combine_held` and `token_narrow_bf16`.
-    pub(super) token: [Bound; 4],
+    /// `token_copy_rows`, `token_swiglu_held`, `token_combine_held`, `token_narrow_bf16` and
+    /// `token_combine_held_bf16y`.
+    pub(super) token: [Bound; 5],
     /// The bulk prefill's routed experts, opened when a stack with routed experts quantises its
     /// activations and the profile's chunk takes bulk rows.
     pub(super) grouped: Option<GroupedBulk>,
@@ -503,6 +529,10 @@ impl StatedDevice {
         if let Some(ple) = self.ple {
             cuda.free_host_mapped(&ple.staging);
             cuda.destroy_event(&ple.fence);
+            for ahead in &ple.ahead {
+                cuda.free_host_mapped(&ahead.staging);
+                cuda.destroy_event(&ahead.fence);
+            }
         }
     }
 }
@@ -655,6 +685,105 @@ pub(super) fn matrix(
     }
 }
 
+/// The fewest weights a dense BF16 matrix has for [DenseCopies] to copy it: 16 MiB of BF16 rows.
+/// The packed tensor-core tile reads 23% fewer bytes with three loads where the BF16 one has
+/// one, and a row's escapes wait on its offsets; measured at three rows
+/// (`measure_the_tiled_row_gemvs`), it is 5 to 16% quicker than the BF16 tile from 16 MiB up
+/// and level or slower on the 2 to 4 MiB matrices (a shared expert's, a residual mixer's).
+const DENSE_COPY_WEIGHTS: usize = 1 << 23;
+
+/// The packed copies of a stated stack's dense BF16 matrices ([sparkflash_ops::packed]), in the
+/// tiled layout beside the rows: what the tensor-core row GEMV reads at a decode step or a
+/// verify, the BF16 rows' bits from three quarters of their bytes, where the step is bound by
+/// those bytes. Every other body (the bulk tiles, a host read) keeps the BF16 rows.
+///
+/// A one-rank group takes the copies unless `SPARKFLASH_DENSE_WEIGHTS=checkpoint` says not to.
+/// A tensor-parallel group never does, whatever the switch says to the arms that pack their own
+/// rows: the copies are bytes on top (77% of the copied BF16 bytes a rank), a group's ranks were
+/// sized without them, and no group was measured with them (D166). Nor does a run with the
+/// decode tensor cores off, whose FMA tile reads the BF16 rows as fast.
+pub(super) struct DenseCopies {
+    set: sparkflash_ops::packed::PackedSet<sparkflash_ops::packed::Tiled>,
+    kernels: Option<sparkflash_ops::packed::Kernels>,
+}
+
+impl DenseCopies {
+    /// An empty set for a group of `world` ranks.
+    ///
+    /// # Errors
+    /// A switch that names no form.
+    pub(super) fn open(world: usize) -> Result<Self, String> {
+        use sparkflash_ops::packed::{Form, PackedSet, Placement};
+        let asked = Form::from_env()?;
+        let tensor_cores = sparkflash_model::active_profile().decode.tensor_cores != Some(false);
+        let form = if world == 1 && tensor_cores {
+            asked
+        } else {
+            Form::Checkpoint
+        };
+        Ok(Self {
+            set: PackedSet::new(form, Placement::Beside).tiled(),
+            kernels: None,
+        })
+    }
+
+    /// `matrix` with its packed copy, made (and checked against the BF16 rows) the first time
+    /// the matrix is seen: a BF16 matrix of [DENSE_COPY_WEIGHTS] weights or more in a shape the
+    /// form takes. Any other matrix comes back as it is.
+    ///
+    /// # Errors
+    /// A driver failure, or a copy that does not unpack to the BF16 rows.
+    pub(super) fn with_copy(
+        &mut self,
+        cuda: &Cuda,
+        mut matrix: TiledMatrix,
+    ) -> Result<TiledMatrix, String> {
+        if !self.set.packs()
+            || matrix.scales.is_some()
+            || matrix.rows * matrix.columns < DENSE_COPY_WEIGHTS
+            || !sparkflash_ops::packed::packable(matrix.rows, matrix.columns)
+        {
+            return Ok(matrix);
+        }
+        if self.set.get(matrix.weight).is_none() {
+            let kernels = match self.kernels {
+                Some(kernels) => kernels,
+                None => *self
+                    .kernels
+                    .insert(sparkflash_ops::packed::Kernels::load(cuda)?),
+            };
+            self.set.pack(
+                cuda,
+                &kernels,
+                &[(matrix.weight, matrix.rows, matrix.columns)],
+                0,
+            )?;
+        }
+        matrix.packed = self.copy_of(&matrix);
+        Ok(matrix)
+    }
+
+    /// The planes of the copy made for `matrix`'s rows, if one was: the whole copy's columns
+    /// and no more rows than it holds.
+    pub(super) fn copy_of(&self, matrix: &TiledMatrix) -> Option<[u64; 4]> {
+        let copy = self.set.get(matrix.weight)?;
+        copy.admits(matrix.rows, matrix.columns, Deviceptr(0))
+            .ok()
+            .map(|()| copy.tiled_planes())
+    }
+
+    /// One line for the boot log.
+    pub(super) fn summary(&self) -> String {
+        self.set.summary()
+    }
+
+    /// Frees the copies.
+    pub(super) fn release(&self, cuda: &Cuda) {
+        let held: Vec<Deviceptr> = self.set.allocations().collect();
+        cuda.free_buffers(&held.iter().collect::<Vec<_>>());
+    }
+}
+
 /// A `kv_b` (`[heads (nope + value), latent]` values) in the absorbed attention's f32 layout
 /// ([AbsorbedWeights::kv_b]): a head's key rows as stored, then its value rows transposed to
 /// `[latent][value]`, as little-endian bytes.
@@ -731,6 +860,7 @@ impl DeviceLayer<'_> {
                 norm: self.stated_vector(arena, norm, (width, false), allocations)?,
                 mix: None,
                 inject: None,
+                up_interleaved: None,
                 lowrank: 0,
             });
         }
@@ -753,12 +883,33 @@ impl DeviceLayer<'_> {
         let widened = RefCell::new(Vec::new());
         let m =
             |name: &str, shape: (usize, usize)| self.stated_matrix(arena, name, shape, &widened);
+        let up_name = name("up")?;
+        let up = m(up_name, (width, lowrank))?;
+        let up_interleaved = if hc == 4
+            && up.scales.is_none()
+            && std::env::var("SPARKFLASH_FUSED_MIX").ok().as_deref() != Some("0")
+        {
+            let mut stored = vec![0u8; width * lowrank * 2];
+            self.cuda
+                .copy_dtoh(&mut stored, &slice(arena, up_name)?.ptr)?;
+            let row = lowrank * 2;
+            let mut interleaved = vec![0u8; stored.len()];
+            for stream in 0..hc {
+                for column in 0..dim {
+                    let from = (stream * dim + column) * row;
+                    let to = (column * hc + stream) * row;
+                    interleaved[to..to + row].copy_from_slice(&stored[from..from + row]);
+                }
+            }
+            let ptr = self.stated_upload(&interleaved, allocations)?;
+            Some(TiledMatrix::whole(ptr, None, width, lowrank))
+        } else {
+            None
+        };
         let mix = LowRankMix {
             norm: self.stated_vector(arena, name("norm")?, (width, false), allocations)?,
-            mix: Some((
-                m(down_name, (lowrank, width))?,
-                m(name("up")?, (width, lowrank))?,
-            )),
+            mix: Some((m(down_name, (lowrank, width))?, up)),
+            up_interleaved,
             // A sublayer's connection injects its branch; the head's (the stack's, or a draft
             // stage's exit fold) folds alone.
             inject: match layer {
@@ -829,19 +980,60 @@ impl DeviceLayer<'_> {
     ) -> Result<StatedRoute, String> {
         use sparkflash_model::format::{NvFp4Wide, StoredFormat};
         let format = super::routed_expert_format(layer)?;
+        if shared_inter == 0 {
+            return Err(
+                "the softmax route sums a gated shared expert, and this layer has none".to_owned(),
+            );
+        }
+        let shared_gate = |allocations: &mut Vec<Deviceptr>| {
+            let widened = RefCell::new(Vec::new());
+            let gate = self.stated_matrix(
+                arena,
+                claim(layer, "ffn.shared_gate.weight")?,
+                (1, self.dim),
+                &widened,
+            )?;
+            allocations.extend(widened.into_inner());
+            Ok::<_, String>(gate)
+        };
+        // A release that quantises its FP8 linears' inputs at run time (D127): the experts are
+        // the 128-tile E4M3 ones the quantising bodies read, with the scale grid in either
+        // stored type (the tables widen a BF16 one exactly).
+        if crate::plan::description().values().stated().activation_tile != 0 {
+            let tile = format.same_arithmetic(StoredFormat::FP8_E4M3_TILE_128)
+                || format.same_arithmetic(StoredFormat::FP8_E4M3_TILE_128_BF16);
+            if !tile {
+                return Err(format!(
+                    "the softmax route under run-time activation tiles runs E4M3 experts with a \
+                     128 x 128 tile scale, and this layer stores {}",
+                    format.describe()
+                ));
+            }
+            if crate::plan::description()
+                .values()
+                .expert_activation_at(layer)
+                .is_some()
+            {
+                return Err(
+                    "the softmax route's tiled experts quantise their inputs on the stated \
+                     tiles, and this layer also states an activation rule of its own"
+                        .to_owned(),
+                );
+            }
+            return Ok(StatedRoute::SoftmaxTiled {
+                tables: self.tiled_expert_tables((layer, experts, inter), allocations)?,
+                shared_gate: shared_gate(allocations)?,
+                inter,
+            });
+        }
         let nvfp4 = format.same_arithmetic(StoredFormat::NVFP4_FOLDED_16)
             && format.tensor_wide() == NvFp4Wide::Folded;
         if !nvfp4 && !format.same_arithmetic(StoredFormat::FP8_E4M3_TILE_128_BF16) {
             return Err(format!(
                 "the softmax route's experts run NVFP4 with the folded weight global or E4M3 \
-                 with a BF16 128 x 128 tile scale, and this layer stores {}",
+                 with a BF16 128 x 128 tile scale on wide inputs, and this layer stores {}",
                 format.describe()
             ));
-        }
-        if shared_inter == 0 {
-            return Err(
-                "the softmax route sums a gated shared expert, and this layer has none".to_owned(),
-            );
         }
         // The release's activation rule on the experts' inputs: the static NVFP4 rule (N3) runs
         // on the typed walk, with each projection's calibrated input scale, the second of the
@@ -935,17 +1127,7 @@ impl DeviceLayer<'_> {
         Ok(StatedRoute::Softmax {
             table: self.stated_upload(&table, allocations)?,
             form,
-            shared_gate: {
-                let widened = RefCell::new(Vec::new());
-                let gate = self.stated_matrix(
-                    arena,
-                    claim(layer, "ffn.shared_gate.weight")?,
-                    (1, self.dim),
-                    &widened,
-                )?;
-                allocations.extend(widened.into_inner());
-                gate
-            },
+            shared_gate: shared_gate(allocations)?,
             inter,
             inputs,
         })
@@ -1007,6 +1189,75 @@ impl DeviceLayer<'_> {
             HeldGroupedExperts::open(cuda)?,
             self.stated_upload(&ones, allocations)?,
         )))
+    }
+
+    /// A layer's 128-tile E4M3 experts as the expert GEMV and the grouped tile read them: the
+    /// gate's, the up's and the down's `[experts][2]` (weight, scales) tables.
+    ///
+    /// The bodies read f32 block scales: a layer that stores its experts' 128 x 128 scales as
+    /// BF16 has them widened once, exactly, into one allocation the tables point into (as
+    /// [Self::stated_matrix] widens a matrix's). Read raw, two BF16 scales made one f32 and the
+    /// rows past the stored grid's half scaled by whatever followed it.
+    fn tiled_expert_tables(
+        &self,
+        (layer, experts, inter): (usize, &[[crate::resident_weights::MatrixBind; 3]], usize),
+        allocations: &mut Vec<Deviceptr>,
+    ) -> Result<[Deviceptr; 3], String> {
+        let dim = self.dim;
+        let values = crate::plan::description().values();
+        let format = super::routed_expert_format(layer)?;
+        let binds: Vec<[crate::resident_weights::MatrixBind; 3]> = if format
+            .same_arithmetic(sparkflash_model::format::StoredFormat::FP8_E4M3_TILE_128_BF16)
+        {
+            let gate_rows = if values.stated().interleaved_gate_up {
+                2 * inter
+            } else {
+                inter
+            };
+            let shapes = [(gate_rows, dim), (inter, dim), (dim, inter)];
+            let blocks = |(rows, columns): (usize, usize)| {
+                rows.div_ceil(ACTIVATION_TILE) * columns.div_ceil(ACTIVATION_TILE)
+            };
+            let mut wide = Vec::new();
+            let mut offsets = Vec::with_capacity(experts.len() * 3);
+            for pair in experts {
+                for (bound, &shape) in pair.iter().zip(&shapes) {
+                    offsets.push(wide.len());
+                    if bound.scales.0 != 0 {
+                        wide.extend(self.widened_block_scales(bound.scales, blocks(shape))?);
+                    }
+                }
+            }
+            let base = self.stated_upload(&wide, allocations)?;
+            experts
+                .iter()
+                .zip(offsets.chunks_exact(3))
+                .map(|(pair, offsets)| {
+                    std::array::from_fn(|index| {
+                        let mut bound = pair[index];
+                        if bound.scales.0 != 0 {
+                            bound.scales = base.offset(offsets[index]);
+                        }
+                        bound
+                    })
+                })
+                .collect()
+        } else {
+            experts.to_vec()
+        };
+        let mut tables = [Deviceptr(0); 3];
+        for (index, table) in tables.iter_mut().enumerate() {
+            let words: Vec<u8> = binds
+                .iter()
+                .flat_map(|pair| {
+                    let bind = pair[index];
+                    [bind.weight.0, bind.scales.0]
+                })
+                .flat_map(u64::to_le_bytes)
+                .collect();
+            *table = self.stated_upload(&words, allocations)?;
+        }
+        Ok(tables)
     }
 
     /// The draft stage's routed experts on this rank, bound from the arena by the stage's own
@@ -1078,7 +1329,7 @@ impl DeviceLayer<'_> {
             .slice(&format!("{stem}.scale"))
             .filter(|scales| scales.bytes == blocks * 2)
         else {
-            return matrix(arena, name, (rows, columns));
+            return self.matrix(arena, name, (rows, columns));
         };
         let weight = slice(arena, name)?;
         if weight.bytes != rows * columns {
@@ -1090,6 +1341,19 @@ impl DeviceLayer<'_> {
         let wide = self.widened_block_scales(scales.ptr, blocks)?;
         let ptr = self.stated_upload(&wide, &mut widened.borrow_mut())?;
         Ok(TiledMatrix::whole(weight.ptr, Some(ptr), rows, columns))
+    }
+
+    /// The rank's matrix `name` ([matrix]) with its packed copy where the stack takes one
+    /// ([DenseCopies]): what a body's row projections read.
+    pub(super) fn matrix(
+        &self,
+        arena: &sparkflash_device::arena::ResidentArena,
+        name: &str,
+        shape: (usize, usize),
+    ) -> Result<TiledMatrix, String> {
+        self.dense
+            .borrow_mut()
+            .with_copy(self.cuda, matrix(arena, name, shape)?)
     }
 
     /// `blocks` 128 x 128 block scales stored as BF16 at `scales`, widened to the f32 the E4M3
@@ -1280,11 +1544,6 @@ impl DeviceLayer<'_> {
                     "gates its shared expert by a sigmoid (moe.shared_gate)",
                 ),
                 (
-                    !quantise,
-                    "quantises its experts' input by the layer's activation rule, not on \
-                     activation tiles (quantize.activations)",
-                ),
-                (
                     values.swiglu_limit == 0.0,
                     "leaves its SwiGLU unclamped (swiglu_limit)",
                 ),
@@ -1320,7 +1579,10 @@ impl DeviceLayer<'_> {
         let tiled = TiledProjection::open(
             cuda,
             quantise,
-            tiled_activation(quantise, sparkflash_model::active_profile().prefill.activation),
+            tiled_activation(
+                quantise,
+                sparkflash_model::active_profile().prefill.activation,
+            ),
         )?;
         let split = |what: &str, count: usize| {
             if count.is_multiple_of(world) {
@@ -1373,6 +1635,7 @@ impl DeviceLayer<'_> {
                 ("token_swiglu_held", Precision::Bf16),
                 ("token_combine_held", Precision::Bf16),
                 ("token_narrow_bf16", Precision::Bf16),
+                ("token_combine_held_bf16y", Precision::Bf16),
             ],
         }
         .load(cuda)?;
@@ -1837,67 +2100,9 @@ impl DeviceLayer<'_> {
                         )
                         .map_err(what)?
                     } else {
-                        // The expert GEMVs read f32 block scales: a layer that stores its experts'
-                        // 128 x 128 scales as BF16 has them widened once, exactly, into one
-                        // allocation the tables point into (as [Self::stated_matrix] widens a
-                        // matrix's). Read raw, two BF16 scales made one f32 and the rows past the
-                        // stored grid's half scaled by whatever followed it.
-                        let format = super::routed_expert_format(layer).map_err(what)?;
-                        let binds: Vec<[crate::resident_weights::MatrixBind; 3]> = if format
-                            .same_arithmetic(
-                                sparkflash_model::format::StoredFormat::FP8_E4M3_TILE_128_BF16,
-                            ) {
-                            let gate_rows = if values.stated().interleaved_gate_up {
-                                2 * inter
-                            } else {
-                                inter
-                            };
-                            let shapes = [(gate_rows, dim), (inter, dim), (dim, inter)];
-                            let blocks = |(rows, columns): (usize, usize)| {
-                                rows.div_ceil(ACTIVATION_TILE) * columns.div_ceil(ACTIVATION_TILE)
-                            };
-                            let mut wide = Vec::new();
-                            let mut offsets = Vec::with_capacity(experts.len() * 3);
-                            for pair in experts {
-                                for (bound, &shape) in pair.iter().zip(&shapes) {
-                                    offsets.push(wide.len());
-                                    if bound.scales.0 != 0 {
-                                        wide.extend(
-                                            self.widened_block_scales(bound.scales, blocks(shape))
-                                                .map_err(what)?,
-                                        );
-                                    }
-                                }
-                            }
-                            let base = self.stated_upload(&wide, &mut allocations)?;
-                            experts
-                                .iter()
-                                .zip(offsets.chunks_exact(3))
-                                .map(|(pair, offsets)| {
-                                    std::array::from_fn(|index| {
-                                        let mut bound = pair[index];
-                                        if bound.scales.0 != 0 {
-                                            bound.scales = base.offset(offsets[index]);
-                                        }
-                                        bound
-                                    })
-                                })
-                                .collect()
-                        } else {
-                            experts.to_vec()
-                        };
-                        let mut tables = [Deviceptr(0); 3];
-                        for (index, table) in tables.iter_mut().enumerate() {
-                            let words: Vec<u8> = binds
-                                .iter()
-                                .flat_map(|pair| {
-                                    let bind = pair[index];
-                                    [bind.weight.0, bind.scales.0]
-                                })
-                                .flat_map(u64::to_le_bytes)
-                                .collect();
-                            *table = self.stated_upload(&words, &mut allocations)?;
-                        }
+                        let tables = self
+                            .tiled_expert_tables((layer, experts, inter), &mut allocations)
+                            .map_err(what)?;
                         StatedRoute::Noaux {
                             bias: self
                                 .stated_vector(
@@ -2110,10 +2315,15 @@ impl DeviceLayer<'_> {
                 let staging_rows = bulk_rows
                     .max(super::rows::R_MAX)
                     .max(super::draft::draft_rows());
-                let staging = cuda.alloc_host_mapped(
-                    (scales.len() * staging_rows * ple_geometry.embed).max(1),
-                    &mut 0,
-                )?;
+                let bytes = (scales.len() * staging_rows * ple_geometry.embed).max(1);
+                let staging = cuda.alloc_host_mapped(bytes, &mut 0)?;
+                let ahead = || -> Result<PleAhead, String> {
+                    Ok(PleAhead {
+                        staging: cuda.alloc_host_mapped(bytes, &mut 0)?,
+                        fence: cuda.stream_event()?,
+                    })
+                };
+                let ahead = [ahead()?, ahead()?];
                 Some(StatedPle {
                     kernels,
                     geometry: ple_geometry,
@@ -2123,6 +2333,7 @@ impl DeviceLayer<'_> {
                     fence: cuda.stream_event()?,
                     dirty: RefCell::default(),
                     staged: RefCell::default(),
+                    ahead,
                 })
             }
             None => None,
@@ -2140,6 +2351,18 @@ impl DeviceLayer<'_> {
                 self.dim
             ));
         }
+        // The width-free head is the stack's largest dense matrix: its copy is made here, and
+        // the head finds it by the rows' address ([DenseCopies::copy_of]).
+        if width_free.is_some()
+            && let Some(head) = arena.slice("head.weight")
+            && head.bytes.is_multiple_of(2 * self.dim)
+        {
+            let rows = head.bytes / (2 * self.dim);
+            self.dense
+                .borrow_mut()
+                .with_copy(cuda, TiledMatrix::whole(head.ptr, None, rows, self.dim))?;
+        }
+        eprintln!("[stated] {}", self.dense.borrow().summary());
         self.stated = Some(StatedDevice {
             residual,
             tiled,
@@ -2286,7 +2509,9 @@ impl StatedRows {
             matches!(
                 layer.ffn,
                 FfnTensors::Moe {
-                    route: StatedRoute::Noaux { .. } | StatedRoute::Softmax { .. },
+                    route: StatedRoute::Noaux { .. }
+                        | StatedRoute::Softmax { .. }
+                        | StatedRoute::SoftmaxTiled { .. },
                     ..
                 }
             )
@@ -2458,6 +2683,30 @@ impl StatedRows {
 }
 
 /// The rows `first..first + rows` of a pass's segments, each piece re-based to that chunk.
+/// Whether the bulk routed experts run gate, up, the SwiGLU and the activation's quantisation in
+/// one launch ([GroupedExperts::project_swiglu], the same bits); SPARKFLASH_FUSED_SWIGLU=0 runs
+/// the four launches.
+fn fused_swiglu() -> bool {
+    static FUSED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FUSED.get_or_init(|| std::env::var("SPARKFLASH_FUSED_SWIGLU").ok().as_deref() != Some("0"))
+}
+
+/// Whether the bulk routed experts' down projection stores each slot's row as BF16 words
+/// (`block_experts_q8_mma_bf16o`, read by `token_combine_held_bf16y`; the same bits in half the
+/// bytes); SPARKFLASH_BF16_CHOICES=0 stores and reads f32 rows.
+fn bf16_choices() -> bool {
+    static BF16: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *BF16.get_or_init(|| std::env::var("SPARKFLASH_BF16_CHOICES").ok().as_deref() != Some("0"))
+}
+
+/// Whether the bulk low-rank mix stores its typed normed rows as BF16 words (`token_rmsnorm_bf16o`,
+/// read by the down, injection and fused up projections; the same values in half the bytes);
+/// SPARKFLASH_BF16_NORMED=0 stores and reads f32 rows.
+fn bf16_normed() -> bool {
+    static BF16: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *BF16.get_or_init(|| std::env::var("SPARKFLASH_BF16_NORMED").ok().as_deref() != Some("0"))
+}
+
 fn chunk_segments(segments: &[LaneSegment], first: usize, rows: usize) -> Vec<LaneSegment> {
     segments
         .iter()
@@ -2623,6 +2872,8 @@ impl DeviceLayer<'_> {
                         norm: head.norm,
                         mix: bottleneck.as_ref().map(|(down, up)| (down, up)),
                         inject: None,
+                        up_interleaved: None,
+                        bf16_normed: false,
                     },
                     mix,
                     (Deviceptr(stream), state.head),
@@ -2650,10 +2901,14 @@ impl DeviceLayer<'_> {
     /// each chunk's best score and entry through the shared epilogue, capped at `cap` (0: none)
     /// and cut at the `scored` ids. These are the chunk maxima the rows head writes, so the fold
     /// and the pick that follow are the same code.
+    ///
+    /// `head` is this rank's head weight, or a draft stage's E4M3 copy of it: the copy's input is
+    /// read as it is ([TiledProjection::unquantised]), and its scores are a draft's, not the
+    /// stack's.
     pub(super) fn width_free_head(
         &self,
         rows: &RowsState,
-        head_weight: Deviceptr,
+        head: &TiledMatrix,
         n: usize,
         (scored, cap): (usize, f32),
         noise: calls::HeadNoise,
@@ -2678,12 +2933,22 @@ impl DeviceLayer<'_> {
             calls::widen_f32(b.lm_normed, state.head.0, n * self.dim),
         )
         .map_err(|error| format!("width-free head: {error}"))?;
-        stated
-            .tiled
+        if head.rows != vocab || head.columns != self.dim {
+            return Err(format!(
+                "width-free head: a [{}, {}] head for {vocab} ids at hidden {}",
+                head.rows, head.columns, self.dim
+            ));
+        }
+        let tiled = if head.scales.is_some() {
+            stated.tiled.unquantised()
+        } else {
+            stated.tiled
+        };
+        tiled
             .project(
                 &cx,
                 &state.scratch,
-                &TiledMatrix::whole(head_weight, None, vocab, self.dim),
+                head,
                 (state.head, Deviceptr(b.logits)),
                 n,
                 // Exact, and held when the head returns BF16 logits (N3): the maxima, the cap
@@ -2971,6 +3236,8 @@ impl DeviceLayer<'_> {
                                 .as_ref()
                                 .map(|(down, up)| (down, up)),
                             inject: mix.inject.map(raw).as_ref(),
+                            up_interleaved: mix.up_interleaved.map(raw).as_ref(),
+                            bf16_normed: bf16_normed(),
                         },
                         own_low_rank(rows_mix, mixer.geometry_of()),
                         (
@@ -3700,7 +3967,7 @@ impl DeviceLayer<'_> {
             |error: sparkflash_model::backend::BackendError| format!("rows layer {layer}: {error}");
         let dim = self.dim;
         let limit = crate::plan::description().values().swiglu_limit as f32;
-        let [_, swiglu, combine, narrow] = stated.token;
+        let [_, swiglu, combine, narrow, combine_bf16] = stated.token;
         let bulk = self.stated_bulk(state, n);
         let linear = |matrix: TiledMatrix, held: bool| TiledLinear::<'s> {
             body: &stated.tiled,
@@ -3764,7 +4031,7 @@ impl DeviceLayer<'_> {
                 shared,
             } => {
                 let widths = stated.widths;
-                let (mut experts, mut top_k, inter) =
+                let (mut experts, mut top_k, mut inter) =
                     (widths.experts, widths.top_k, widths.routed_inter);
                 let values = crate::plan::description().values();
                 let cx = RowsCx::new(self.cuda, n, share);
@@ -3782,7 +4049,9 @@ impl DeviceLayer<'_> {
                     cx.project(&router, normed, state.router.logits, n)
                         .map_err(what)?;
                 }
-                let (bias, tables) = match *route {
+                // The tiled experts' tables and, on the softmax route, the shared expert's gate
+                // (its row and every row's logit); each arm runs its own router.
+                let (tables, gated) = match *route {
                     StatedRoute::Noaux {
                         bias,
                         tables,
@@ -3798,7 +4067,62 @@ impl DeviceLayer<'_> {
                             }
                             (experts, top_k) = (own_experts, own_top_k);
                         }
-                        (bias, tables)
+                        stated
+                            .router
+                            .run(
+                                &cx,
+                                RouterRule::NoauxAscending {
+                                    bias,
+                                    renormalise: values.norm_topk_prob,
+                                    scaling: values.route_scale as f32,
+                                },
+                                &state.router,
+                                (experts, top_k),
+                                n,
+                            )
+                            .map_err(what)?;
+                        (tables, None)
+                    }
+                    StatedRoute::SoftmaxTiled {
+                        tables,
+                        shared_gate,
+                        inter: own,
+                    } => {
+                        // The softmax route's choice and weights (each row's renormalised
+                        // weights over the first slots of its probabilities), then the experts
+                        // as the noaux route runs them: the producer's FP8 experts are one
+                        // module under either router (`finegrained_fp8.py` FP8Experts).
+                        let (_, _, gate_logit) = state.runs.ok_or_else(|| {
+                            format!(
+                                "rows layer {layer}: a softmax route's rows carve no gate logits"
+                            )
+                        })?;
+                        if shared.is_none() {
+                            return Err(format!(
+                                "rows layer {layer}: the softmax route sums a gated shared expert, \
+                                 and this layer has none"
+                            ));
+                        }
+                        if own > inter {
+                            return Err(format!(
+                                "rows layer {layer}: experts {own} rows wide past the rows' {inter}"
+                            ));
+                        }
+                        inter = own;
+                        stated
+                            .router
+                            .run(
+                                &cx,
+                                RouterRule::Softmax,
+                                &RouterRows {
+                                    weights: state.router.logits,
+                                    ..state.router
+                                },
+                                (experts, top_k),
+                                n,
+                            )
+                            .map_err(what)?;
+                        (tables, Some((shared_gate, gate_logit)))
                     }
                     StatedRoute::Scaled {
                         bias,
@@ -4024,20 +4348,57 @@ impl DeviceLayer<'_> {
                             .map_err(what);
                     }
                 };
-                stated
-                    .router
-                    .run(
-                        &cx,
-                        RouterRule::NoauxAscending {
-                            bias,
-                            renormalise: values.norm_topk_prob,
-                            scaling: values.route_scale as f32,
-                        },
-                        &state.router,
-                        (experts, top_k),
-                        n,
-                    )
-                    .map_err(what)?;
+                // Rows `first..first + count`'s combine: each slot's held down row under its
+                // weight and the shared expert's row, gated on the softmax route (whose weights
+                // are the first slots of each row's probabilities, summed in ascending expert
+                // order, as the producer's loop over the experts hit sums them).
+                let combine_rows =
+                    |cx: &RowsCx<'_, TiledLinear<'s>>,
+                     first: usize,
+                     count: usize,
+                     combine: Bound|
+                     -> Result<(), sparkflash_model::backend::BackendError> {
+                        use sparkflash_ops::roles::DeviceCx;
+                        let out = b.attn_out + (first * dim * 2) as u64;
+                        let Some((shared_gate, gate_logit)) = gated else {
+                            return cx.call(
+                                combine,
+                                calls::combine_held(
+                                    (
+                                        state.expert_out.0,
+                                        state.router.weights.offset(first * top_k * 4).0,
+                                        state.shared.0,
+                                    ),
+                                    out,
+                                    (count, top_k, dim),
+                                ),
+                            );
+                        };
+                        // The gate's logit keeps the row GEMV's bits and stays f32.
+                        let gate = gate_logit.offset(first * 4);
+                        let gate_row = TiledLinear {
+                            exact: true,
+                            ..linear(shared_gate, false)
+                        };
+                        cx.project(&gate_row, normed.offset(first * dim * 4), gate, count)?;
+                        cx.call(
+                            combine,
+                            calls::combine_held_gated(
+                                (
+                                    state.expert_out.0,
+                                    state.router.logits.offset(first * experts * 4).0,
+                                    state.shared.0,
+                                ),
+                                (
+                                    gate.0,
+                                    state.router.indices.offset(first * top_k * 4).0,
+                                    experts,
+                                ),
+                                out,
+                                (count, top_k, dim),
+                            ),
+                        )
+                    };
                 // The coverage dump counts this layer's chosen experts. The ids are already on the
                 // device, where the router just wrote them, so a recording build pays one read-back
                 // a layer and every other build pays one `Option` check. This is the stated stack's
@@ -4062,6 +4423,9 @@ impl DeviceLayer<'_> {
                     let item_values = max_items * ITEM_ROWS * inter;
                     let scratch = &state.scratch;
                     let codes = (scratch.codes, scratch.code_scales, scratch.code_capacity);
+                    // By default the down projection stores each slot's row as BF16 words, the
+                    // value token_combine_held holds on its read, and the combine reads those.
+                    let bf16_rows = bf16_choices();
                     let run = || -> Result<(), sparkflash_model::backend::BackendError> {
                         // A slot no expert owns is dropped from the plan and its row zeroed: the
                         // down projection writes only the planned slots' rows.
@@ -4075,64 +4439,87 @@ impl DeviceLayer<'_> {
                                 ITEM_ROWS,
                                 max_items,
                             )
-                            .zeroing(state.expert_out.0, dim),
+                            .zeroing(state.expert_out.0, if bf16_rows { dim / 2 } else { dim }),
                         )?;
                         let items = (plan.items, plan.sorted, max_items);
                         // gate and up over the chunk's rows quantised once, each output held, as
                         // the producer's FP8 experts return BF16: token_swiglu_held, their one
                         // reader, rounds them on the read.
                         stated.tiled.quantise_into(&cx, normed, codes, n, dim)?;
-                        for (table, out) in [(tables[0], state.gate), (tables[1], state.up)] {
-                            grouped.body.project(
+                        // By default one launch computes the same codes the four in the other
+                        // arm do: the activation's codes land in `act`, its scales in `gate`,
+                        // both unread otherwise, while `codes` still holds the chunk's input.
+                        let activation = if fused_swiglu() {
+                            grouped.body.project_swiglu(
                                 &cx,
-                                table,
+                                (tables[0], tables[1]),
                                 items,
                                 (codes.0, codes.1),
-                                out,
+                                (state.act, state.gate),
                                 (inter, dim, top_k),
-                                None,
-                            )?;
-                        }
-                        cx.call(
-                            swiglu,
-                            calls::swiglu_held(
-                                state.gate.0,
-                                state.up.0,
-                                state.act.0,
-                                item_values,
                                 limit,
-                            ),
-                        )?;
+                            )?;
+                            (state.act, state.gate)
+                        } else {
+                            for (table, out) in [(tables[0], state.gate), (tables[1], state.up)] {
+                                grouped.body.project(
+                                    &cx,
+                                    table,
+                                    items,
+                                    (codes.0, codes.1),
+                                    out,
+                                    (inter, dim, top_k),
+                                    None,
+                                )?;
+                            }
+                            cx.call(
+                                swiglu,
+                                calls::swiglu_held(
+                                    state.gate.0,
+                                    state.up.0,
+                                    state.act.0,
+                                    item_values,
+                                    limit,
+                                ),
+                            )?;
+                            stated.tiled.quantise_into(
+                                &cx,
+                                state.act,
+                                codes,
+                                max_items * ITEM_ROWS,
+                                inter,
+                            )?;
+                            (codes.0, codes.1)
+                        };
                         // down over the item rows' activations into each slot's own row, at a
                         // unit route, then held by token_combine_held on the read, which applies
                         // the router's weight.
-                        stated.tiled.quantise_into(
-                            &cx,
-                            state.act,
-                            codes,
-                            max_items * ITEM_ROWS,
-                            inter,
-                        )?;
-                        grouped.body.project(
-                            &cx,
-                            tables[2],
-                            items,
-                            (codes.0, codes.1),
-                            state.expert_out,
-                            (dim, inter, top_k),
-                            Some(grouped.ones),
-                        )?;
+                        let down = (dim, inter, top_k);
+                        if bf16_rows {
+                            grouped.body.project_bf16_rows(
+                                &cx,
+                                tables[2],
+                                items,
+                                activation,
+                                state.expert_out,
+                                down,
+                                grouped.ones,
+                            )?;
+                        } else {
+                            grouped.body.project(
+                                &cx,
+                                tables[2],
+                                items,
+                                activation,
+                                state.expert_out,
+                                down,
+                                Some(grouped.ones),
+                            )?;
+                        }
                         if let Some(body) = shared {
                             mlp(&cx, body, normed, state.shared, n)?;
                         }
-                        cx.call(
-                            combine,
-                            calls::combine_held(
-                                (state.expert_out.0, state.router.weights.0, state.shared.0),
-                                b.attn_out,
-                                (n, top_k, dim),
-                            ),
-                        )
+                        combine_rows(&cx, 0, n, if bf16_rows { combine_bf16 } else { combine })
                     };
                     return run().map_err(what);
                 }
@@ -4213,19 +4600,7 @@ impl DeviceLayer<'_> {
                     if let Some(body) = shared {
                         mlp(&cx, body, input, state.shared, count).map_err(what)?;
                     }
-                    cx.call(
-                        combine,
-                        calls::combine_held(
-                            (
-                                state.expert_out.0,
-                                state.router.weights.offset(first * top_k * 4).0,
-                                state.shared.0,
-                            ),
-                            b.attn_out + (first * dim * 2) as u64,
-                            (count, top_k, dim),
-                        ),
-                    )
-                    .map_err(what)?;
+                    combine_rows(&cx, first, count, combine).map_err(what)?;
                 }
                 // The monitor probe: one row, read once the layer's combine has written it. The
                 // recorder's own checks make this a no-op outside the probe step and off rank 0, and
@@ -4234,7 +4609,13 @@ impl DeviceLayer<'_> {
                     self.record_probe_rows(
                         layer,
                         state.router.indices.0,
-                        state.router.weights.0,
+                        // One row's weights: the softmax route's are its probabilities' first
+                        // slots.
+                        if gated.is_some() {
+                            state.router.logits.0
+                        } else {
+                            state.router.weights.0
+                        },
                         state.expert_out.0,
                         b.attn_out,
                         top_k,

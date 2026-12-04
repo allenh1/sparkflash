@@ -74,8 +74,8 @@ pub use arm::{
 };
 pub use arms::{
     ARMS, Arm, Conversion, Converter, DeepSeek, Dense, Deployment, Dialect, Dory, GROUP_LANES, Glm,
-    GroupDefaults, Inkling, Qwen, Qwen36, QwenFp8, Route, Source, Tokenizer, arm_for_family,
-    arm_for_weights, crate_for, numerics_status, weights_numerics_status,
+    GroupDefaults, Inkling, Qwen, Qwen4Moe, Qwen36, QwenFp8, Route, Source, Tokenizer,
+    arm_for_family, arm_for_weights, crate_for, numerics_status, weights_numerics_status,
 };
 pub use backend::{BackendError, ModelBackend, ModelSession, Sampling, Speculation, StepOutput};
 pub use capabilities::Capabilities;
@@ -88,11 +88,12 @@ pub use descriptor::{
     DORY1_0_4B_CONTEXT_TOKENS, DORY1_0_4B_MAX_OUTPUT_TOKENS, DORY1_0_4B_VOCAB_SIZE,
     INKLING2_CONTEXT_TOKENS, INKLING2_MAX_OUTPUT_TOKENS, INKLING2_SMALL_ID,
     INKLING2_SMALL_WEIGHTS_ID, INKLING2_UNPADDED_VOCAB_SIZE, INKLING2_VOCAB_SIZE, MODELS,
-    ModelDescriptor, QWEN36_CONTEXT_TOKENS, QWEN36_FLASH_35B_A3B_FP8_ID,
-    QWEN36_FLASH_35B_A3B_FP8_WEIGHTS_ID, QWEN36_MAX_OUTPUT_TOKENS, QWEN36_VOCAB_SIZE,
-    V41_CONTEXT_TOKENS, V41_MAX_OUTPUT_TOKENS, V41_VOCAB_SIZE, WEIGHT_IDS, canonical_model_type,
-    default_model, find_model, find_model_by_type, find_model_by_weights, model_context_tokens,
-    model_max_output_tokens,
+    ModelDescriptor, QWEN4_35B_A3B_FP8_ID, QWEN4_35B_A3B_FP8_WEIGHTS_ID, QWEN4_35B_CONTEXT_TOKENS,
+    QWEN4_35B_MAX_OUTPUT_TOKENS, QWEN4_35B_VOCAB_SIZE, QWEN36_CONTEXT_TOKENS,
+    QWEN36_FLASH_35B_A3B_FP8_ID, QWEN36_FLASH_35B_A3B_FP8_WEIGHTS_ID, QWEN36_MAX_OUTPUT_TOKENS,
+    QWEN36_VOCAB_SIZE, V41_CONTEXT_TOKENS, V41_MAX_OUTPUT_TOKENS, V41_VOCAB_SIZE, WEIGHT_IDS,
+    canonical_model_type, default_model, find_model, find_model_by_type, find_model_by_weights,
+    model_context_tokens, model_max_output_tokens,
 };
 pub use engine::{DEFAULT_ENGINE_KIND, ENGINE_NAMES, EngineKind, parse_engine_kind};
 pub use format::{FormatLayout, FormatValues, ScaleKind, StoredFormat};

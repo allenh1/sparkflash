@@ -150,6 +150,8 @@ correctness tool, never a timing one.
 | variable | what it records |
 | :-- | :-- |
 | `SPARKFLASH_STAGE_TIMING=1` | a per-kernel ledger: CUDA events around every launch, attributed to a (phase, kernel) scope with calls, total, min and max, plus per-step rows with warm-up steps marked so cold and steady state are not averaged together. Byte-identical run when unset |
+| `SPARKFLASH_STAGE_GAPS=1` (with the ledger) | the device idle between consecutive bracketed launches, as `phase=idle` rows named `before>after`: a host wait that starves the device shows as one large pair (Qwen4's prefill chunk boundary was `token_inject>token_embed`, 366 ms each). The idle rows add to the ledger's totals, so read kernel totals from a run without it |
+| `SPARKFLASH_STAGE_GRID=<prefix>` (with the ledger) | a kernel whose name starts with the prefix is keyed by its grid's x too (`name@x`), so one GEMM body's launches over different output widths are told apart (`block_prefill` split Qwen4's prompt GEMMs into the hyper bottleneck's 8192-wide up and 256-wide down from the model's own projections) |
 | `SPARKFLASH_DEVICE_TRACE=1` (`_EVENTS=N`, a power of two) | the in-kernel trace ring: block 0 thread 0 of each seam kernel writes a 32-byte `%globaltimer` record into host-mapped memory, with a stage code in its payload. No synchronise and no copy, so it times the real, overlapped pipeline |
 | `SPARKFLASH_SPEC_TRACE=1`, `SPARKFLASH_BATCH_TRACE=1` | rank 0's per-step speculation and batching decisions |
 | `device-chain --profile` | the host timers of the TP=4 host harness |

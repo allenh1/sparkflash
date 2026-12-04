@@ -548,7 +548,9 @@ impl GroupedRows {
                     groups,
                 )
                 .map_err(what)?
-                .typed(typed);
+                .typed(typed)
+                .tensor_cores(typed_tensor_cores(cuda, typed)?)
+                .score_cores(typed_score_cores(cuda, typed)?);
                 let chunk = rows.clamp(1, MEAN_POOL_CHUNK);
                 let selected = sparkflash_ops::indexer::MAX_SELECTED_TOKENS;
                 Some((
@@ -592,6 +594,70 @@ impl GroupedRows {
             },
         })
     }
+}
+
+/// The typed grouped attention on tensor cores (sparkflash_ops::attention::GQA_MMA_KERNEL) a typed
+/// stack's indexed layers attend through: on by default; `SPARKFLASH_TYPED_ATTENTION=scalar` keeps
+/// the scalar bodies (their bits). A device that refuses the body's shared memory is refused, not
+/// quietly sent to the scalar bodies.
+fn typed_tensor_cores(
+    cuda: &Cuda,
+    typed: bool,
+) -> Result<Option<sparkflash_ops::roles::Bound>, String> {
+    use sparkflash_ops::images::{Image, token_attention_cubin};
+    let symbol = match std::env::var("SPARKFLASH_TYPED_ATTENTION").as_deref() {
+        Err(_) | Ok("mma") => sparkflash_ops::attention::GQA_MMA_KERNEL,
+        Ok("scalar") => return Ok(None),
+        Ok(other) => {
+            return Err(format!(
+                "SPARKFLASH_TYPED_ATTENTION={other}: takes mma (the default) or scalar"
+            ));
+        }
+    };
+    if !typed {
+        return Ok(None);
+    }
+    sparkflash_ops::roles::Bound::shared(
+        cuda,
+        Image::TokenAttention,
+        token_attention_cubin(),
+        symbol,
+        sparkflash_ops::plan::Precision::Bf16,
+        sparkflash_ops::attention::gqa_mma_shared_bytes(),
+    )
+    .map(Some)
+    .map_err(|error| format!("{symbol}: {error} (SPARKFLASH_TYPED_ATTENTION=scalar opts out)"))
+}
+
+/// The typed indexer's scores on tensor cores (`token_qsa_scores_mma`, D169) unless
+/// `SPARKFLASH_TYPED_INDEX_SCORES=scalar` keeps the scalar body (its bits); `None` on an untyped
+/// stack, whose queries and pooled keys are not BF16 values. Another value is refused.
+fn typed_score_cores(
+    cuda: &Cuda,
+    typed: bool,
+) -> Result<Option<sparkflash_ops::roles::Bound>, String> {
+    use sparkflash_ops::images::{Image, token_attention_cubin};
+    let symbol = match std::env::var("SPARKFLASH_TYPED_INDEX_SCORES").as_deref() {
+        Err(_) | Ok("mma") => sparkflash_ops::indexer::QSA_MMA_KERNEL,
+        Ok("scalar") => return Ok(None),
+        Ok(other) => {
+            return Err(format!(
+                "SPARKFLASH_TYPED_INDEX_SCORES={other}: takes mma (the default) or scalar"
+            ));
+        }
+    };
+    if !typed {
+        return Ok(None);
+    }
+    sparkflash_ops::roles::Bound::new(
+        cuda,
+        Image::TokenAttention,
+        token_attention_cubin(),
+        symbol,
+        sparkflash_ops::plan::Precision::Bf16,
+    )
+    .map(Some)
+    .map_err(|error| format!("{symbol}: {error} (SPARKFLASH_TYPED_INDEX_SCORES=scalar opts out)"))
 }
 
 /// A recurrent scan's launch: its grid and its block.
@@ -1591,6 +1657,76 @@ pub(super) trait RowsLinear {
 
     /// The output row's floats, the stride [sparkflash_ops::roles::DeviceCx::project] writes.
     fn outputs(&self) -> usize;
+
+    /// [sparkflash_ops::roles::DeviceCx::project_mix] on this projection: false, launching
+    /// nothing, where it does not fuse the mix.
+    ///
+    /// # Errors
+    /// The driver's refusal.
+    fn project_mix_rows(
+        &self,
+        cx: &RowsCx<'_, Self>,
+        mix: (Deviceptr, Deviceptr, Deviceptr),
+        rows: usize,
+    ) -> Result<bool, sparkflash_model::backend::BackendError>
+    where
+        Self: Sized,
+    {
+        let _ = (cx, mix, rows);
+        Ok(false)
+    }
+
+    /// Whether [Self::project_bf16_rows_on] takes this projection over `rows` rows.
+    fn takes_bf16_rows(&self, rows: usize) -> bool {
+        let _ = rows;
+        false
+    }
+
+    /// Whether [Self::project_mix16_rows] takes this projection over `rows` rows.
+    fn takes_mix16(&self, rows: usize) -> bool {
+        let _ = rows;
+        false
+    }
+
+    /// [sparkflash_ops::roles::DeviceCx::project_bf16_rows] on this projection.
+    ///
+    /// # Errors
+    /// A projection that does not read BF16 rows, or the driver's refusal.
+    fn project_bf16_rows_on(
+        &self,
+        cx: &RowsCx<'_, Self>,
+        (input, output): (Deviceptr, Deviceptr),
+        rows: usize,
+    ) -> Result<(), sparkflash_model::backend::BackendError>
+    where
+        Self: Sized,
+    {
+        let _ = (cx, input, output);
+        Err(sparkflash_model::backend::BackendError::new(
+            ROWS_CX,
+            format!("this projection does not read {rows} rows of BF16 words"),
+        ))
+    }
+
+    /// [sparkflash_ops::roles::DeviceCx::project_mix16] on this projection.
+    ///
+    /// # Errors
+    /// A projection that does not fuse the mix over BF16 normed rows, or the driver's refusal.
+    fn project_mix16_rows(
+        &self,
+        cx: &RowsCx<'_, Self>,
+        mix: (Deviceptr, Deviceptr, Deviceptr),
+        rows: usize,
+    ) -> Result<(), sparkflash_model::backend::BackendError>
+    where
+        Self: Sized,
+    {
+        let _ = (cx, mix);
+        Err(sparkflash_model::backend::BackendError::new(
+            ROWS_CX,
+            format!("this projection does not fuse the mix over {rows} BF16 normed rows"),
+        ))
+    }
 }
 
 impl RowsLinear for RouteLinear {
@@ -1692,6 +1828,46 @@ impl RowsLinear for TiledLinear<'_> {
     fn outputs(&self) -> usize {
         self.matrix.rows
     }
+
+    fn project_mix_rows(
+        &self,
+        cx: &RowsCx<'_, Self>,
+        mix: (Deviceptr, Deviceptr, Deviceptr),
+        rows: usize,
+    ) -> Result<bool, sparkflash_model::backend::BackendError> {
+        self.body
+            .project_mix(cx, &self.matrix, mix, rows, (self.exact, self.held))
+    }
+
+    fn takes_bf16_rows(&self, rows: usize) -> bool {
+        self.body
+            .takes_bf16_rows(&self.matrix, rows, (self.exact, self.held))
+    }
+
+    fn takes_mix16(&self, rows: usize) -> bool {
+        self.body
+            .takes_mix16(&self.matrix, rows, (self.exact, self.held))
+    }
+
+    fn project_bf16_rows_on(
+        &self,
+        cx: &RowsCx<'_, Self>,
+        io: (Deviceptr, Deviceptr),
+        rows: usize,
+    ) -> Result<(), sparkflash_model::backend::BackendError> {
+        self.body
+            .project_bf16_rows(cx, &self.matrix, io, rows, (self.exact, self.held))
+    }
+
+    fn project_mix16_rows(
+        &self,
+        cx: &RowsCx<'_, Self>,
+        mix: (Deviceptr, Deviceptr, Deviceptr),
+        rows: usize,
+    ) -> Result<(), sparkflash_model::backend::BackendError> {
+        self.body
+            .project_mix16(cx, &self.matrix, mix, rows, (self.exact, self.held))
+    }
 }
 
 /// The rows path as a role body's device ([sparkflash_ops::roles::DeviceCx]): the run's stream,
@@ -1788,6 +1964,42 @@ impl<L: RowsLinear> sparkflash_ops::roles::DeviceCx for RowsCx<'_, L> {
         rows: usize,
     ) -> Result<(), sparkflash_model::backend::BackendError> {
         linear.project_rows(self, input, (output, linear.outputs()), rows)
+    }
+
+    fn project_mix(
+        &self,
+        linear: &L,
+        mix: (Deviceptr, Deviceptr, Deviceptr),
+        rows: usize,
+    ) -> Result<bool, sparkflash_model::backend::BackendError> {
+        linear.project_mix_rows(self, mix, rows)
+    }
+
+    fn takes_bf16_rows(&self, linear: &L, rows: usize) -> bool {
+        linear.takes_bf16_rows(rows)
+    }
+
+    fn takes_mix16(&self, linear: &L, rows: usize) -> bool {
+        linear.takes_mix16(rows)
+    }
+
+    fn project_bf16_rows(
+        &self,
+        linear: &L,
+        input: Deviceptr,
+        output: Deviceptr,
+        rows: usize,
+    ) -> Result<(), sparkflash_model::backend::BackendError> {
+        linear.project_bf16_rows_on(self, (input, output), rows)
+    }
+
+    fn project_mix16(
+        &self,
+        linear: &L,
+        mix: (Deviceptr, Deviceptr, Deviceptr),
+        rows: usize,
+    ) -> Result<(), sparkflash_model::backend::BackendError> {
+        linear.project_mix16_rows(self, mix, rows)
     }
 
     fn project_strided(
@@ -6355,33 +6567,30 @@ impl DeviceLayer<'_> {
         constraints: &[Option<&sparkflash_api::constrained::TokenConstraint>],
         scored: &[bool],
     ) -> Result<HeadScored, String> {
-        self.head_rows_from(
-            rows,
-            tail,
-            transport,
-            samplers,
-            (constraints, scored),
-            false,
-        )
+        self.head_rows_from(rows, tail, transport, samplers, (constraints, scored), None)
     }
 
     /// The greedy head over rows a draft stage already folded into the BF16 rows the LM head
-    /// reads (`lm_normed`, its exit mixer's: doc 09 D1): (token, value) per row.
+    /// reads (`lm_normed`, its exit mixer's: doc 09 D1): (token, value) per row. With `copy`, the
+    /// stage's E4M3 copy of this rank's head weight, the rows are scored against the copy: a
+    /// draft is verified before it is kept, so its head need not be the stack's.
     pub(super) fn head_rows_folded(
         &self,
         rows: &RowsState,
         tail: &crate::tp4_tail::TailStage,
         transport: &dyn sparkflash_comm::transport::Transport,
         n: usize,
+        copy: Option<&sparkflash_ops::tiled::TiledMatrix>,
     ) -> Result<Vec<(u32, f32)>, String> {
         let samplers: Vec<_> = (0..n)
             .map(|row| (super::sample::Sampler::GREEDY, row))
             .collect();
-        self.head_rows_from(rows, tail, transport, &samplers, (&[], &[]), true)
+        self.head_rows_from(rows, tail, transport, &samplers, (&[], &[]), Some(copy))
             .map(|(picks, _)| picks)
     }
 
-    /// [`Self::head_rows_scored`] over rows whose fold into `lm_normed` is done when `folded`.
+    /// [`Self::head_rows_scored`] over rows whose fold into `lm_normed` is done when `folded`
+    /// (a draft stage's, with the copy of the head it scores them against, if it holds one).
     fn head_rows_from(
         &self,
         rows: &RowsState,
@@ -6392,7 +6601,7 @@ impl DeviceLayer<'_> {
             &[Option<&sparkflash_api::constrained::TokenConstraint>],
             &[bool],
         ),
-        folded: bool,
+        folded: Option<Option<&sparkflash_ops::tiled::TiledMatrix>>,
     ) -> Result<HeadScored, String> {
         let n = samplers.len();
         let Some(&(sampler, index0)) = samplers.first() else {
@@ -6423,7 +6632,7 @@ impl DeviceLayer<'_> {
             || samplers.iter().all(|(other, _)| other.is_greedy());
         let b = rows.b;
         let dim = self.dim;
-        if folded {
+        if folded.is_some() {
             // The draft stage's exit folded the rows already.
         } else if rows.stated.is_some() {
             // A stated stack folds its streams and norms them in its producer's types.
@@ -6515,10 +6724,21 @@ impl DeviceLayer<'_> {
         };
         // One launch: HEAD_ROWS rows a block, the row groups' blocks of a chunk reading its weight
         // rows from L2 after the first.
+        let copy = folded.flatten();
+        if copy.is_some() && !width_free {
+            return Err(format!(
+                "rows head: a draft stage's copy of the head is scored by the width-free head, \
+                 and this stack's head is the rows family's at {dim}"
+            ));
+        }
         let full_head = || {
             if width_free {
                 let cap = capped.map_or(0.0, |(_, cap)| cap);
-                return self.width_free_head(rows, tail.head_weight, n, (scored, cap), head_noise);
+                let mut whole =
+                    sparkflash_ops::tiled::TiledMatrix::whole(tail.head_weight, None, vocab, dim);
+                whole.packed = self.dense.borrow().copy_of(&whole);
+                let head = copy.unwrap_or(&whole);
+                return self.width_free_head(rows, head, n, (scored, cap), head_noise);
             }
             self.cuda.launch(
                 rows.kernels.lm_head,

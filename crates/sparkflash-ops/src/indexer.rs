@@ -52,6 +52,28 @@ pub const RUN_SCORE_ROWS: usize = 32;
 /// See [RUN_SCORE_HEADS].
 pub const RUN_SCORE_THREADS: u32 = 128;
 
+/// The tensor-core score body (`token_qsa_scores_mma`, D169): a typed stack's QSA scores at
+/// [QSA_MMA_HEADS] index heads of [QSA_MMA_DIM] channels, whose queries and pooled keys are BF16
+/// values. Its dots sum in the tensor cores' order; the head fold and the divide are the scalar
+/// body's.
+pub const QSA_MMA_KERNEL: &str = "token_qsa_scores_mma";
+/// The index heads [QSA_MMA_KERNEL] takes (`TOKEN_QSA_MMA_HEADS`).
+pub const QSA_MMA_HEADS: usize = 4;
+/// The index head width [QSA_MMA_KERNEL] takes (`TOKEN_QSA_MMA_DIM`).
+pub const QSA_MMA_DIM: usize = 128;
+/// The rows one [QSA_MMA_KERNEL] block scores (`TOKEN_QSA_MMA_ROWS`).
+pub const QSA_MMA_ROWS: usize = 32;
+/// The pools one [QSA_MMA_KERNEL] block walks (`TOKEN_QSA_MMA_POOLS`).
+pub const QSA_MMA_POOLS: usize = 128;
+/// The threads of a [QSA_MMA_KERNEL] block (`TOKEN_QSA_MMA_THREADS`).
+pub const QSA_MMA_THREADS: u32 = 128;
+
+/// Whether [QSA_MMA_KERNEL] takes an indexer: a typed stack at its heads and width.
+#[must_use]
+pub const fn qsa_mma_takes(typed: bool, heads: usize, head_dim: usize) -> bool {
+    typed && heads == QSA_MMA_HEADS && head_dim == QSA_MMA_DIM
+}
+
 /// A kernel's grid and block.
 pub type Launch = ((u32, u32, u32), (u32, u32, u32));
 
@@ -108,6 +130,21 @@ impl IndexerPass {
                 1,
             ),
             (INDEX_BLOCK, 1, 1),
+        )
+    }
+
+    /// [QSA_MMA_KERNEL]'s grid: a block a [QSA_MMA_POOLS] of pools and a [QSA_MMA_ROWS] of rows,
+    /// at least one block (a block past its rows' pools is a no-op).
+    #[must_use]
+    pub const fn scores_mma(&self) -> Launch {
+        let tiles = self.pools().div_ceil(QSA_MMA_POOLS);
+        (
+            (
+                if tiles == 0 { 1 } else { tiles } as u32,
+                self.rows.div_ceil(QSA_MMA_ROWS) as u32,
+                1,
+            ),
+            (QSA_MMA_THREADS, 1, 1),
         )
     }
 

@@ -30,9 +30,9 @@
 use crate::descriptor::{
     DEFAULT_WEIGHTS_ID, DORY1_0_4B_BF16_WEIGHTS_ID, DORY1_0_4B_CONTEXT_TOKENS,
     GLM53_CONTEXT_TOKENS, GLM53_FLASH_WEIGHTS_ID, INKLING2_CONTEXT_TOKENS,
-    INKLING2_SMALL_WEIGHTS_ID, QWEN36_CONTEXT_TOKENS, QWEN36_FLASH_35B_A3B_FP8_WEIGHTS_ID,
-    QWEN38_CONTEXT_TOKENS, QWEN38_FLASH_NEXT_FP8_WEIGHTS_ID, QWEN38_FLASH_NEXT_WEIGHTS_ID,
-    V41_CONTEXT_TOKENS,
+    INKLING2_SMALL_WEIGHTS_ID, QWEN4_35B_A3B_FP8_WEIGHTS_ID, QWEN4_35B_CONTEXT_TOKENS,
+    QWEN36_CONTEXT_TOKENS, QWEN36_FLASH_35B_A3B_FP8_WEIGHTS_ID, QWEN38_CONTEXT_TOKENS,
+    QWEN38_FLASH_NEXT_FP8_WEIGHTS_ID, QWEN38_FLASH_NEXT_WEIGHTS_ID, V41_CONTEXT_TOKENS,
 };
 use crate::ledger::{ArmLedger, ledger_for_arm};
 
@@ -64,6 +64,9 @@ pub enum Dialect {
     Deepseek,
     /// ChatML's `<|im_start|>`/`<|im_end|>` turns with Qwen's template.
     Qwen,
+    /// ChatML's turns under Qwen4's segment protocol: a reasoning-effort system turn, `tool`
+    /// turns, and data tokenized apart from the control tokens. Replies read as Qwen's.
+    Qwen4,
     /// GLM's `[gMASK]<sop>` and `<|user|>` turns.
     Glm,
     /// ChatML's turn tokens under Dory's released template; replies read as Qwen's.
@@ -79,6 +82,7 @@ impl Dialect {
         match self {
             Self::Deepseek => "deepseek",
             Self::Qwen => "qwen",
+            Self::Qwen4 => "qwen4",
             Self::Glm => "glm",
             Self::Dory => "dory",
             Self::Inkling => "inkling2",
@@ -117,6 +121,9 @@ pub enum Converter {
     /// Inkling-2's ranks in the base's converted format (its plan-ordered files went with its
     /// crate).
     Inkling,
+    /// The base's converted format, for a family that never had another: its ranks are planned
+    /// from its layout's stated splits at the world its registration names.
+    Base,
     /// The shared architecture walk: every tensor the dynamic path reads, in walk order, at TP1.
     Walk,
 }
@@ -549,6 +556,74 @@ impl Arm for Qwen36 {
     }
 }
 
+/// The official FP8 Qwen4-35B-A3B arm.
+///
+/// The Qwen4 family under its release name, served by the base from the checkpoint's own
+/// description (its layout is `models/layouts/qwen4-moe-fp8.toml`). It has no arm crate and no
+/// typed pack: the Qwen pack's kernels are sized for Qwen3.8-Flash-Next's NVFP4 experts.
+pub struct Qwen4Moe;
+impl Arm for Qwen4Moe {
+    fn id(&self) -> &'static str {
+        "Qwen4 (FP8)"
+    }
+    fn model_id(&self) -> &'static str {
+        crate::descriptor::QWEN4_35B_A3B_FP8_ID
+    }
+    fn weights(&self) -> &'static [&'static str] {
+        &[QWEN4_35B_A3B_FP8_WEIGHTS_ID]
+    }
+    fn families(&self) -> &'static [&'static str] {
+        &["qwen4_moe", "qwen4_moe_text"]
+    }
+    fn profile_toml(&self) -> Option<&'static str> {
+        Some(include_str!(
+            "../../../models/profiles/qwen4_35b_a3b_fp8.toml"
+        ))
+    }
+    fn default_context(&self) -> usize {
+        QWEN4_35B_CONTEXT_TOKENS
+    }
+    fn ledger(&self) -> &'static ArmLedger {
+        ledger_for_arm("Qwen").expect("the Qwen ledger is declared")
+    }
+    fn tokenizer(&self) -> Tokenizer {
+        Tokenizer {
+            tokenizer_id: crate::descriptor::QWEN4_35B_A3B_FP8_ID,
+            dialect: Some(Dialect::Qwen4),
+        }
+    }
+    fn conversion(&self) -> Conversion {
+        Conversion {
+            world_size: 1,
+            converter: Converter::Base,
+            name: "Qwen4-MoE",
+            takes_no_pad: false,
+        }
+    }
+    fn group(&self) -> GroupDefaults {
+        GroupDefaults {
+            context: None,
+            lanes: GROUP_LANES,
+        }
+    }
+    fn row_decode_report(&self) -> Option<&'static str> {
+        None
+    }
+    fn deployment(&self) -> Option<Deployment> {
+        // The console does not launch it yet: its launcher rows are per engine selector, and
+        // this release has been served only by hand at one rank.
+        None
+    }
+    fn source(&self) -> Source {
+        Source {
+            // The base carries the family; it has no arm crate of its own.
+            crate_name: "sparkflash-model-deepseek-v41",
+            route: Route::Base,
+            switches: &[],
+        }
+    }
+}
+
 /// The zai-org GLM-5.3-Flash arm.
 pub struct Glm;
 impl Arm for Glm {
@@ -711,9 +786,7 @@ impl Arm for Inkling {
         &["inkling2"]
     }
     fn profile_toml(&self) -> Option<&'static str> {
-        Some(include_str!(
-            "../../../models/profiles/inkling2_small.toml"
-        ))
+        Some(include_str!("../../../models/profiles/inkling2_small.toml"))
     }
     fn default_context(&self) -> usize {
         INKLING2_CONTEXT_TOKENS
@@ -837,11 +910,11 @@ impl Arm for Dense {
 
 /// Every serving arm this build knows, in the console's order.
 ///
-/// One entry per serving arm: the three Qwen releases are three entries because they are three
-/// selectors with their own checkpoints, and they share the Qwen ledger and profile. The dense
+/// One entry per serving arm: the Qwen releases are an entry each because they are selectors
+/// with their own checkpoints, and they share the Qwen ledger. The dense
 /// arm is last because it serves no registry model.
 pub static ARMS: &[&dyn Arm] = &[
-    &DeepSeek, &Qwen, &QwenFp8, &Qwen36, &Glm, &Dory, &Inkling, &Dense,
+    &DeepSeek, &Qwen, &QwenFp8, &Qwen36, &Qwen4Moe, &Glm, &Dory, &Inkling, &Dense,
 ];
 
 /// The arm whose carried profile answers for `family`, if any.

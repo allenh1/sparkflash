@@ -889,3 +889,414 @@ extern "C" __global__ void token_attn_group6(const float* __restrict__ q,
     token_attn_group_heads<6>(q, gate, keys, values, selected, selected_count, out, heads,
                             kv_heads, head_dim, groups, select_stride, typed != 0);
 }
+
+// ---------------------------------------------------------------------------------------------
+// The typed grouped attention on tensor cores (token_attn_group_mma): a typed stack's (bf16_stream)
+// selected attention for eight query heads of one KV head and one row, at a 256-wide head.
+//
+// The arithmetic is the typed body's: the logits are the BF16 queries' dots with the BF16 keys
+// over the head's 256 channels, over the square root of the head width; the softmax takes the
+// max, expf of the shifted logits, their f32 sum, and rounds each normalized weight to BF16; the
+// output is the f32 sum of the BF16 weights times the BF16 values, rounded, gated as
+// token_attn_typed_out gates. What moves is the order of the two f32 sums (mma.sync m16n8k16
+// accumulates the dots and the weighted values in its own order), so the outputs land within the
+// typed bar of the host's (crates/sparkflash-ops/tests/gqa_typed_device.rs), not on the scalar
+// bodies' bits. The queries a typed stack attends with are BF16 values already (the rounded head
+// norm and the typed turn), so reading them as BF16 is exact.
+//
+// The logits are the transpose, slots by heads: A is sixteen selected keys (a lane reads 16 bytes
+// of a key row, so a 32-channel chunk feeds two k-steps and the queries are read in the same
+// channel order), B the eight heads' queries. The weighted values are the transpose too, channels
+// by heads: A is the values' transpose, built from 16-byte loads of four slots' rows with byte
+// permutes, B the eight heads' BF16 weights, staged in shared memory.
+//
+// blockIdx.x is the group of eight heads (its first head is blockIdx.x * 8), blockIdx.y the row;
+// TOKEN_ATTN_MMA_THREADS threads. Each warp scores every eighth tile of sixteen slots and holds
+// its logits in registers; for the values, warp w takes 64 channels (w & 3) over half the slots
+// (w >> 2), and the second half's partial sums join the first's through shared memory.
+#include "opt_mma_bf16_sm121.cuh"
+
+#define TOKEN_ATTN_MMA_HEADS 8
+#define TOKEN_ATTN_MMA_DIM 256
+#define TOKEN_ATTN_MMA_WARPS 8
+#define TOKEN_ATTN_MMA_THREADS (32 * TOKEN_ATTN_MMA_WARPS)
+#define TOKEN_ATTN_MMA_TILES ((TOKEN_ATTN_GROUP_SELECTED + 15) / 16)
+#define TOKEN_ATTN_MMA_WARP_TILES ((TOKEN_ATTN_MMA_TILES + TOKEN_ATTN_MMA_WARPS - 1) / TOKEN_ATTN_MMA_WARPS)
+// A head's row of weights in shared memory: past the 2,064 slots of the last tile, and 1,036
+// words, so the eight heads' rows start 12 banks apart and a fragment load does not conflict.
+#define TOKEN_ATTN_MMA_STRIDE 2072
+
+__device__ __forceinline__ void token_attn_group_mma_body(
+    const float* __restrict__ q, const float* __restrict__ gate,
+    const __nv_bfloat16* __restrict__ keys, const __nv_bfloat16* __restrict__ values,
+    const int* __restrict__ selected, const int* __restrict__ selected_count,
+    float* __restrict__ out, int heads, int kv_heads, int head_dim, int groups,
+    int select_stride) {
+    constexpr int H = TOKEN_ATTN_MMA_HEADS;
+    constexpr int STRIDE = TOKEN_ATTN_MMA_STRIDE;
+    extern __shared__ __align__(16) unsigned char token_attn_mma_shared[];
+    __nv_bfloat16* probs = reinterpret_cast<__nv_bfloat16*>(token_attn_mma_shared);
+    int* sel = reinterpret_cast<int*>(probs + H * STRIDE);
+    float* reduce = reinterpret_cast<float*>(sel + TOKEN_ATTN_MMA_TILES * 16);
+    // After the weighted values, the second half's partial sums: H * 256 floats over the weights.
+    float* partial = reinterpret_cast<float*>(token_attn_mma_shared);
+
+    const int first = blockIdx.x * H;
+    const int token = blockIdx.y;
+    const int kv_head = first / groups;
+    const int nsel = selected_count[token];
+    if (head_dim != TOKEN_ATTN_MMA_DIM) {
+        return;
+    }
+    const unsigned long long row = ((unsigned long long)token * heads + first) * head_dim;
+    if (nsel <= 0) {
+        for (int index = threadIdx.x; index < H * head_dim; index += blockDim.x) {
+            out[row + index] = 0.0f;
+        }
+        return;
+    }
+    if (nsel > TOKEN_ATTN_GROUP_SELECTED) {
+        return;
+    }
+    const int tiles = (nsel + 15) >> 4;
+    {
+        // The last tile's slots past the selection read the last selected row (weight zero).
+        const int* source = selected + (unsigned long long)token * select_stride;
+        for (int slot = threadIdx.x; slot < tiles * 16; slot += blockDim.x) {
+            sel[slot] = source[slot < nsel ? slot : nsel - 1];
+        }
+    }
+    const unsigned long long kv_stride = (unsigned long long)kv_heads * head_dim;
+    const unsigned long long kv_offset = (unsigned long long)kv_head * head_dim;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int g = lane >> 2;
+    const int c = lane & 3;
+    const float scale = sqrtf((float)head_dim);
+
+    // Head g's query channels 32j + 8c .. 32j + 8c + 7, as BF16 pairs: k-step 2j takes the first
+    // two pairs, 2j + 1 the last two, in the order a lane reads a key's 16 bytes.
+    uint32_t query[8][4];
+    {
+        const float* head = q + row + (unsigned long long)g * head_dim;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float4 lo = *reinterpret_cast<const float4*>(head + 32 * j + 8 * c);
+            const float4 hi = *reinterpret_cast<const float4*>(head + 32 * j + 8 * c + 4);
+            query[j][0] = ob_pack(__float2bfloat16_rn(lo.x), __float2bfloat16_rn(lo.y));
+            query[j][1] = ob_pack(__float2bfloat16_rn(lo.z), __float2bfloat16_rn(lo.w));
+            query[j][2] = ob_pack(__float2bfloat16_rn(hi.x), __float2bfloat16_rn(hi.y));
+            query[j][3] = ob_pack(__float2bfloat16_rn(hi.z), __float2bfloat16_rn(hi.w));
+        }
+    }
+    __syncthreads();
+
+    // Logits: tile warp + 8i, slots 16 * tile + g and + 8, heads 2c and 2c + 1.
+    float logit[TOKEN_ATTN_MMA_WARP_TILES][4];
+#pragma unroll
+    for (int i = 0; i < TOKEN_ATTN_MMA_WARP_TILES; ++i) {
+        const int tile = warp + TOKEN_ATTN_MMA_WARPS * i;
+        if (tile < tiles) {
+            const uint4* k0 = reinterpret_cast<const uint4*>(
+                keys + (unsigned long long)sel[16 * tile + g] * kv_stride + kv_offset + 8 * c);
+            const uint4* k1 = reinterpret_cast<const uint4*>(
+                keys + (unsigned long long)sel[16 * tile + g + 8] * kv_stride + kv_offset + 8 * c);
+            uint4 x[8], y[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                x[j] = __ldg(k0 + 4 * j);
+                y[j] = __ldg(k1 + 4 * j);
+            }
+            float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const uint32_t lo[4] = {x[j].x, y[j].x, x[j].y, y[j].y};
+                ob_mma(d, lo, query[j][0], query[j][1]);
+                const uint32_t hi[4] = {x[j].z, y[j].z, x[j].w, y[j].w};
+                ob_mma(d, hi, query[j][2], query[j][3]);
+            }
+            const bool low = 16 * tile + g < nsel;
+            const bool high = 16 * tile + g + 8 < nsel;
+            logit[i][0] = low ? d[0] / scale : -INFINITY;
+            logit[i][1] = low ? d[1] / scale : -INFINITY;
+            logit[i][2] = high ? d[2] / scale : -INFINITY;
+            logit[i][3] = high ? d[3] / scale : -INFINITY;
+        } else {
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                logit[i][r] = -INFINITY;
+            }
+        }
+    }
+
+    // The max and the sum of each head (2c and 2c + 1 here): the lane's, the warp's over g, the
+    // block's over the warps.
+    float maximum[2] = {-INFINITY, -INFINITY};
+#pragma unroll
+    for (int i = 0; i < TOKEN_ATTN_MMA_WARP_TILES; ++i) {
+        maximum[0] = fmaxf(maximum[0], fmaxf(logit[i][0], logit[i][2]));
+        maximum[1] = fmaxf(maximum[1], fmaxf(logit[i][1], logit[i][3]));
+    }
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+#pragma unroll
+        for (int mask = 4; mask < 32; mask <<= 1) {
+            maximum[h] = fmaxf(maximum[h], __shfl_xor_sync(0xffffffffu, maximum[h], mask));
+        }
+    }
+    if (g == 0) {
+        reduce[warp * H + 2 * c] = maximum[0];
+        reduce[warp * H + 2 * c + 1] = maximum[1];
+    }
+    __syncthreads();
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        float m = reduce[2 * c + h];
+#pragma unroll
+        for (int w = 1; w < TOKEN_ATTN_MMA_WARPS; ++w) {
+            m = fmaxf(m, reduce[w * H + 2 * c + h]);
+        }
+        maximum[h] = m;
+    }
+    __syncthreads();
+    float total[2] = {0.0f, 0.0f};
+#pragma unroll
+    for (int i = 0; i < TOKEN_ATTN_MMA_WARP_TILES; ++i) {
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const float weight = expf(logit[i][r] - maximum[r & 1]);
+            logit[i][r] = weight;
+            total[r & 1] += weight;
+        }
+    }
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+#pragma unroll
+        for (int mask = 4; mask < 32; mask <<= 1) {
+            total[h] += __shfl_xor_sync(0xffffffffu, total[h], mask);
+        }
+    }
+    if (g == 0) {
+        reduce[warp * H + 2 * c] = total[0];
+        reduce[warp * H + 2 * c + 1] = total[1];
+    }
+    __syncthreads();
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int w = 0; w < TOKEN_ATTN_MMA_WARPS; ++w) {
+            sum += reduce[w * H + 2 * c + h];
+        }
+        total[h] = sum;
+    }
+    // The normalized weights, rounded to BF16, a head's row each (zero past the selection).
+#pragma unroll
+    for (int i = 0; i < TOKEN_ATTN_MMA_WARP_TILES; ++i) {
+        const int tile = warp + TOKEN_ATTN_MMA_WARPS * i;
+        if (tile < tiles) {
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const int head = 2 * c + (r & 1);
+                const int slot = 16 * tile + g + 8 * (r >> 1);
+                probs[head * STRIDE + slot] = __float2bfloat16_rn(logit[i][r] / total[r & 1]);
+            }
+        }
+    }
+    __syncthreads();
+
+    // Weighted values: channels 64 * (warp & 3) + 8g + 2t (row g of m-tile t) and + 1 (row
+    // g + 8), heads 2c and 2c + 1, over k-steps [begin, end) of sixteen slots.
+    const int quarter = warp & 3;
+    const int half = warp >> 2;
+    const int split = (tiles + 1) >> 1;
+    const int begin = half == 0 ? 0 : split;
+    const int end = half == 0 ? split : tiles;
+    float acc[4][4];
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            acc[t][r] = 0.0f;
+        }
+    }
+    const __nv_bfloat16* column = values + kv_offset + 64 * quarter + 8 * g;
+    const uint32_t* weights = reinterpret_cast<const uint32_t*>(probs + g * STRIDE + 2 * c);
+    for (int step = begin; step < end; ++step) {
+        const int base = 16 * step + 2 * c;
+        const uint4 v0 = __ldg(reinterpret_cast<const uint4*>(column + (unsigned long long)sel[base] * kv_stride));
+        const uint4 v1 = __ldg(reinterpret_cast<const uint4*>(column + (unsigned long long)sel[base + 1] * kv_stride));
+        const uint4 v2 = __ldg(reinterpret_cast<const uint4*>(column + (unsigned long long)sel[base + 8] * kv_stride));
+        const uint4 v3 = __ldg(reinterpret_cast<const uint4*>(column + (unsigned long long)sel[base + 9] * kv_stride));
+        const uint32_t b0 = weights[8 * step];
+        const uint32_t b1 = weights[8 * step + 4];
+        const uint32_t w0[4] = {v0.x, v0.y, v0.z, v0.w};
+        const uint32_t w1[4] = {v1.x, v1.y, v1.z, v1.w};
+        const uint32_t w2[4] = {v2.x, v2.y, v2.z, v2.w};
+        const uint32_t w3[4] = {v3.x, v3.y, v3.z, v3.w};
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            const uint32_t a[4] = {
+                __byte_perm(w0[t], w1[t], 0x5410),
+                __byte_perm(w0[t], w1[t], 0x7632),
+                __byte_perm(w2[t], w3[t], 0x5410),
+                __byte_perm(w2[t], w3[t], 0x7632),
+            };
+            ob_mma(acc[t], a, b0, b1);
+        }
+    }
+    __syncthreads();
+    if (half == 1) {
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            const int dim = 64 * quarter + 8 * g + 2 * t;
+            partial[(2 * c) * TOKEN_ATTN_MMA_DIM + dim] = acc[t][0];
+            partial[(2 * c + 1) * TOKEN_ATTN_MMA_DIM + dim] = acc[t][1];
+            partial[(2 * c) * TOKEN_ATTN_MMA_DIM + dim + 1] = acc[t][2];
+            partial[(2 * c + 1) * TOKEN_ATTN_MMA_DIM + dim + 1] = acc[t][3];
+        }
+    }
+    __syncthreads();
+    if (half == 0) {
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            const int dim = 64 * quarter + 8 * g + 2 * t;
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const int head = 2 * c + (r & 1);
+                const int at = head * TOKEN_ATTN_MMA_DIM + dim + (r >> 1);
+                const float sum = acc[t][r] + partial[at];
+                out[row + at] = token_attn_typed_out(sum, gate != nullptr ? &gate[row + at] : nullptr);
+            }
+        }
+    }
+}
+
+// Two blocks an SM (at most 128 registers a thread): 2.1x the four-head scalar body over a
+// 128-row chunk whose rows share no picks, against 1.5x at one block an SM.
+extern "C" __global__ void __launch_bounds__(TOKEN_ATTN_MMA_THREADS, 2) token_attn_group_mma(
+    const float* __restrict__ q, const float* __restrict__ gate,
+    const __nv_bfloat16* __restrict__ keys, const __nv_bfloat16* __restrict__ values,
+    const int* __restrict__ selected, const int* __restrict__ selected_count,
+    float* __restrict__ out, int heads, int kv_heads, int head_dim, int groups,
+    int select_stride, int typed) {
+    OPT_PDL_ENTRY();
+    // A typed stack's body only: the host launches it for typed configurations alone.
+    (void)typed;
+    token_attn_group_mma_body(q, gate, keys, values, selected, selected_count, out, heads,
+                              kv_heads, head_dim, groups, select_stride);
+}
+
+// token_qsa_scores_mma: token_qsa_scores on tensor cores, for a typed stack whose index queries
+// and pooled keys are BF16 values (their norms, rotaries and pool round each one), at four index
+// heads of 128 channels (Qwen4's indexer). A row's score for a pool is the scalar body's: per
+// head relu(q . k), folded over the heads in ascending order from zero, over sqrt(dim). The dots
+// are the MMA's (exact products, f32 sums in the tensor cores' order); the fold and the divide
+// are the scalar body's own, so only each dot's summation order differs from it.
+//
+// m16n8k16 BF16: A is sixteen pools' keys (rows) by sixteen channels, B one tile of two rows'
+// four heads (columns: row 2t + n / 4, head n % 4) by the same channels. Within a sixteen-channel
+// step lane c's four k slots are channels 4c .. 4c + 3 in both operands (a dot does not depend on
+// which slot carries which channel), so each operand is one 16-byte load a lane a step.
+//
+// Grid (ceil(pools / TOKEN_QSA_MMA_POOLS), ceil(rows / TOKEN_QSA_MMA_ROWS)), 128 threads: warp w
+// of block y owns rows 32 y + 8 w .. + 7 (four B tiles held in registers over the whole walk) and
+// walks the block's pools sixteen at a time, up to its widest row's reach; a row writes only the
+// pools it sees, as the scalar body does. The keys stream from global (the block's other warps
+// find them in L1).
+#define TOKEN_QSA_MMA_HEADS 4
+#define TOKEN_QSA_MMA_DIM 128
+#define TOKEN_QSA_MMA_WARP_ROWS 8
+#define TOKEN_QSA_MMA_THREADS 128
+#define TOKEN_QSA_MMA_ROWS 32
+#define TOKEN_QSA_MMA_POOLS 128
+
+__device__ __forceinline__ uint32_t token_qsa_bf16x2(float lo, float hi) {
+    return ob_pack(__float2bfloat16_rn(lo), __float2bfloat16_rn(hi));
+}
+
+extern "C" __global__ void __launch_bounds__(TOKEN_QSA_MMA_THREADS) token_qsa_scores_mma(
+    const float* __restrict__ index_q, const float* __restrict__ pooled_keys,
+    float* __restrict__ scores, int position, int rows, int ratio, int score_stride) {
+    OPT_PDL_ENTRY();
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int g = lane >> 2;
+    const int c = lane & 3;
+    const int row0 = blockIdx.y * TOKEN_QSA_MMA_ROWS + warp * TOKEN_QSA_MMA_WARP_ROWS;
+    if (row0 >= rows || ratio <= 0) return;
+    const int last_row = min(row0 + TOKEN_QSA_MMA_WARP_ROWS, rows) - 1;
+    const int reach = (position + last_row + 1) / ratio;
+    const int first = blockIdx.x * TOKEN_QSA_MMA_POOLS;
+    const int end = min(first + TOKEN_QSA_MMA_POOLS, reach);
+    if (first >= end) return;
+
+    // B: tile t, column g = row row0 + 2t + g / 4, head g % 4; step s, channels 16 s + 4 c ...
+    uint32_t query[4][8][2];
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        const int row = row0 + 2 * t + (g >> 2);
+        const float* qv =
+            index_q + ((unsigned long long)row * TOKEN_QSA_MMA_HEADS + (g & 3)) * TOKEN_QSA_MMA_DIM;
+#pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            if (row < rows) {
+                const float4 v = __ldg(reinterpret_cast<const float4*>(qv + 16 * s + 4 * c));
+                query[t][s][0] = token_qsa_bf16x2(v.x, v.y);
+                query[t][s][1] = token_qsa_bf16x2(v.z, v.w);
+            } else {
+                query[t][s][0] = 0u;
+                query[t][s][1] = 0u;
+            }
+        }
+    }
+    const float root = sqrtf((float)TOKEN_QSA_MMA_DIM);
+    for (int base = first; base < end; base += 16) {
+        // A: rows g and g + 8 are pools base + g and base + g + 8 (a pool past the reach reads the
+        // last one; its outputs are never written).
+        const float* key_lo =
+            pooled_keys + (unsigned long long)min(base + g, reach - 1) * TOKEN_QSA_MMA_DIM;
+        const float* key_hi =
+            pooled_keys + (unsigned long long)min(base + g + 8, reach - 1) * TOKEN_QSA_MMA_DIM;
+        float acc[4][4];
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            acc[t][0] = acc[t][1] = acc[t][2] = acc[t][3] = 0.0f;
+        }
+#pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            const float4 lo = __ldg(reinterpret_cast<const float4*>(key_lo + 16 * s + 4 * c));
+            const float4 hi = __ldg(reinterpret_cast<const float4*>(key_hi + 16 * s + 4 * c));
+            const uint32_t a[4] = {token_qsa_bf16x2(lo.x, lo.y), token_qsa_bf16x2(hi.x, hi.y),
+                                   token_qsa_bf16x2(lo.z, lo.w), token_qsa_bf16x2(hi.z, hi.w)};
+#pragma unroll
+            for (int t = 0; t < 4; ++t) ob_mma(acc[t], a, query[t][s][0], query[t][s][1]);
+        }
+        // acc[t][e]: pool base + g + 8 (e / 2), column 2c + e % 2 = row 2t + c / 2, head
+        // 2 (c % 2) + e % 2. An even lane folds its two heads and its odd neighbour's two.
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            float relu[4];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) relu[e] = fmaxf(acc[t][e], 0.0f);
+            float next[4];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) next[e] = __shfl_down_sync(0xffffffffu, relu[e], 1);
+            const int row = row0 + 2 * t + (c >> 1);
+            if ((c & 1) == 0 && row < rows) {
+                const int sees = (position + row + 1) / ratio;
+                float* out = scores + (unsigned long long)row * score_stride;
+#pragma unroll
+                for (int half = 0; half < 2; ++half) {
+                    const int pool = base + g + 8 * half;
+                    float score = 0.0f;
+                    score += relu[2 * half];
+                    score += relu[2 * half + 1];
+                    score += next[2 * half];
+                    score += next[2 * half + 1];
+                    if (pool < sees) out[pool] = score / root;
+                }
+            }
+        }
+    }
+}

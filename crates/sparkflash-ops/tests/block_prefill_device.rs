@@ -1143,6 +1143,66 @@ fn the_wide_bf16_gemm_is_the_128_column_tiles_bit_for_bit() {
     }
 }
 
+/// On rows whose every value is a BF16 already (a typed stream's activations), the split body's
+/// low plane is zero and its second chain adds exact zeros: the one-plane `_bf16a` bodies give
+/// the split bodies' bits, plain and held (D168). Signed zeros among the rows, partial row and
+/// column tiles.
+#[test]
+fn the_one_plane_bodies_are_the_split_bits_on_bf16_rows() {
+    let Some(cuda) = open() else { return };
+    let mut rng = Lcg(0x6266_3161);
+    for (rows, outs, columns) in [
+        (300usize, 512usize, 512usize),
+        (17, 768, 2048),
+        (513, 256, 1024),
+    ] {
+        let mut x: Vec<f32> = (0..rows * columns)
+            .map(|i| bf16_held(rng.next() * f32::powi(2.0, (i / columns % 17) as i32 - 8)))
+            .collect();
+        for (i, value) in x.iter_mut().enumerate().step_by(89) {
+            *value = if i % 2 == 0 { 0.0 } else { -0.0 };
+        }
+        let weights: Vec<u8> = (0..outs * columns)
+            .flat_map(|_| (((rng.next() * 0.05).to_bits() >> 16) as u16).to_le_bytes())
+            .collect();
+        let w = upload::<u8>(&cuda, &weights);
+        let input = upload::<f32>(&cuda, &x);
+        let grid = (outs.div_ceil(256) as u32, rows.div_ceil(128) as u32, 1);
+        for held in ["", "_held"] {
+            let run = |name: String| {
+                let name: &'static str = Box::leak(name.into_boxed_str());
+                let out = upload::<f32>(&cuda, &vec![f32::NAN; rows * outs]);
+                let args = [
+                    w.0,
+                    input.0,
+                    out.0,
+                    outs as u64,
+                    columns as u64,
+                    rows as u64,
+                ];
+                launch(&cuda, name, grid, 256, &args);
+                download::<f32>(&cuda, &out, rows * outs)
+            };
+            let split = run(format!("block_prefill_bf16_wide{held}"));
+            let one = run(format!("block_prefill_bf16_wide_bf16a{held}"));
+            assert!(
+                split.iter().all(|v| v.is_finite()) && split.iter().any(|v| *v != 0.0),
+                "{rows} x {outs} x {columns}{held}: an output the split body did not write"
+            );
+            for (at, (one, split)) in one.iter().zip(&split).enumerate() {
+                assert_eq!(
+                    one.to_bits(),
+                    split.to_bits(),
+                    "{rows} x {outs} x {columns}{held}: row {} output {} is {one} against the \
+                     split's {split}",
+                    at / outs,
+                    at % outs
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn the_exact_projection_is_the_tiled_gemvs_bit_for_bit() {
     let Some(cuda) = open() else { return };
@@ -1406,6 +1466,226 @@ fn the_packed_tiled_gemv_is_the_bf16_ones_bits() {
             }
         }
         eprintln!("{outs} x {columns}: packed tiled sums equal the BF16 ones");
+    }
+}
+
+/// The tensor-core row GEMV over the packed form (token_gemv_tiled_packed_mma_n{1,2,4}) gives the
+/// BF16 tensor-core kernel's bits: every walk shape the tiled layout holds, with escapes (zeros
+/// and weights far under their neighbours), a partial tile, one split and many, four parts, held
+/// and not, and batches on each of the n8 forms.
+#[test]
+fn the_packed_tensor_core_gemv_is_the_bf16_ones_bits() {
+    use sparkflash_ops::gemv::tiled_gemv_splits;
+    use sparkflash_ops::packed::{Form, Kernels, PackedSet, Placement};
+    let Some(cuda) = open() else { return };
+    if sparkflash_kernels::images::decode_cubin().is_empty() {
+        eprintln!("skipped: this build embeds no decode cubin");
+        return;
+    }
+    let kernels = Kernels::load(&cuda).expect("packed kernels");
+    let bf16 = |value: f32| (value.to_bits() >> 16) as u16;
+    for (outs, columns) in [
+        (300, 4096),
+        (64, 2560),
+        (40, 1536),
+        (33, 256),
+        (50, 1792),
+        (96, 7424),
+    ] {
+        let mut lcg = Lcg((outs * 37 + columns) as u64);
+        let words: Vec<u16> = (0..outs * columns)
+            .map(|i| match (i % 97, i % 89) {
+                (0, _) => 0,
+                (_, 0) => bf16(lcg.next() * 1e-7),
+                _ => bf16(lcg.next()),
+            })
+            .collect();
+        let w = upload::<u16>(&cuda, &words);
+        let mut set = PackedSet::new(Form::Packed, Placement::Beside).tiled();
+        set.pack(&cuda, &kernels, &[(w, outs, columns)], 0)
+            .expect("the packed copy unpacks to the BF16 rows");
+        let packed = set.get(w).expect("packed");
+        let tiles = outs.div_ceil(32);
+        let rounds = columns / 256;
+        let parts = [outs / 4, outs / 2, outs - 3];
+        for rows in [1usize, 3, 8, 13, 32] {
+            let input = upload::<f32>(&cuda, &Lcg(rows as u64).values(rows * columns));
+            let (plain, over_packed) = match rows {
+                0..=8 => (
+                    "token_gemv_tiled_bf16_mma_n1",
+                    "token_gemv_tiled_packed_mma_n1",
+                ),
+                9..=16 => (
+                    "token_gemv_tiled_bf16_mma_n2",
+                    "token_gemv_tiled_packed_mma_n2",
+                ),
+                _ => (
+                    "token_gemv_tiled_bf16_mma_n4",
+                    "token_gemv_tiled_packed_mma_n4",
+                ),
+            };
+            // The dispatcher's splits, a split a round, and three: a split that opens in the
+            // middle of one of the form's 1024-column steps.
+            for splits in [tiled_gemv_splits(tiles, columns), rounds, rounds.min(3)] {
+                let mut total = 0;
+                let partials = cuda
+                    .alloc(splits * tiles * 32 * 32 * 4, &mut total)
+                    .expect("alloc");
+                let counters = upload::<u8>(&cuda, &vec![0u8; tiles * 4]);
+                for hold in [false, true] {
+                    let mut outputs = Vec::new();
+                    for (name, mut args) in
+                        [(plain, vec![w.0]), (over_packed, packed.planes().to_vec())]
+                    {
+                        let y = upload::<f32>(&cuda, &vec![f32::NAN; rows * outs]);
+                        args.extend([
+                            input.0,
+                            y.0,
+                            outs as u64,
+                            columns as u64,
+                            rows as u64,
+                            partials.0,
+                            counters.0,
+                        ]);
+                        args.extend(parts.map(|start| start as u64));
+                        args.push(u64::from(hold));
+                        if name.contains("packed") {
+                            args.push(packed.row_bytes() as u64);
+                        }
+                        launch(&cuda, name, (tiles as u32, splits as u32, 1), 256, &args);
+                        outputs.push(download::<u32>(&cuda, &y, rows * outs));
+                    }
+                    let differ = outputs[0]
+                        .iter()
+                        .zip(&outputs[1])
+                        .filter(|(a, b)| a != b)
+                        .count();
+                    assert!(
+                        outputs[0]
+                            .iter()
+                            .all(|bits| f32::from_bits(*bits).is_finite()),
+                        "{outs} x {columns}, {rows} rows, {splits} splits: an output left \
+                         unwritten"
+                    );
+                    assert_eq!(
+                        differ, 0,
+                        "{outs} x {columns}, {rows} rows, {splits} splits, held {hold}: {differ} \
+                         sums differ"
+                    );
+                }
+            }
+        }
+        eprintln!("{outs} x {columns}: packed tensor-core sums equal the BF16 ones");
+    }
+}
+
+/// A measurement, not a check: the tiled row GEMVs' rates at a decode step's three rows, over
+/// enough copies of a matrix (a gibibyte of BF16) that none is read from a cache, each form over
+/// the same weights. Prints microseconds a launch and the BF16 gibibytes a second it stands for.
+/// `cargo test --release -p sparkflash-ops --test block_prefill_device -- --ignored
+/// measure_the_tiled_row_gemvs --nocapture`.
+#[test]
+#[ignore = "a measurement on a quiet device, not a check"]
+fn measure_the_tiled_row_gemvs() {
+    use sparkflash_ops::gemv::tiled_gemv_splits;
+    use sparkflash_ops::packed::{Form, Kernels, PackedSet, Placement};
+    let Some(cuda) = open() else { return };
+    let decode = sparkflash_kernels::images::decode_cubin();
+    if decode.is_empty() {
+        eprintln!("skipped: this build embeds no decode cubin");
+        return;
+    }
+    let kernels = Kernels::load(&cuda).expect("packed kernels");
+    let named = |name: &'static str| cuda.load_named(decode, name).expect(name).1;
+    let forms = [
+        ("bf16 mma", named("token_gemv_tiled_bf16_mma_n1"), false, true),
+        ("packed mma", named("token_gemv_tiled_packed_mma_n1"), true, true),
+        ("bf16 fma", named("token_gemv_tiled_bf16_parts"), false, false),
+        ("packed fma", named("token_gemv_tiled_packed_parts"), true, false),
+    ];
+    let rows = 3usize;
+    let bf16 = |value: f32| (value.to_bits() >> 16) as u16;
+    for (outs, columns) in [
+        (8192usize, 2048usize),
+        (4096, 2048),
+        (2048, 4096),
+        (512, 2048),
+        (256, 8192),
+        (8192, 256),
+    ] {
+        let mut lcg = Lcg((outs * 41 + columns) as u64);
+        // A real projection's escapes are a few a row: here one weight in 449.
+        let words: Vec<u16> = (0..outs * columns)
+            .map(|i| if i % 449 == 0 { 0 } else { bf16(lcg.next()) })
+            .collect();
+        let bytes = outs * columns * 2;
+        let copies = ((1usize << 30) / bytes).clamp(4, 256);
+        let weights: Vec<Deviceptr> = (0..copies).map(|_| upload::<u16>(&cuda, &words)).collect();
+        let mut set = PackedSet::new(Form::Packed, Placement::Beside).tiled();
+        let list: Vec<(Deviceptr, usize, usize)> =
+            weights.iter().map(|w| (*w, outs, columns)).collect();
+        set.pack(&cuda, &kernels, &list, 0).expect("packs");
+        let tiles = outs.div_ceil(32);
+        let splits = tiled_gemv_splits(tiles, columns);
+        let input = upload::<f32>(&cuda, &Lcg(7).values(rows * columns));
+        let y = upload::<f32>(&cuda, &vec![0.0f32; rows * outs]);
+        let mut total = 0;
+        let partials = cuda
+            .alloc(splits * tiles * 32 * 32 * 4, &mut total)
+            .expect("alloc");
+        let counters = upload::<u8>(&cuda, &vec![0u8; tiles * 4]);
+        let mut line = format!("{outs} x {columns} ({copies} copies, {splits} splits):");
+        for (what, kernel, packed, mma) in forms {
+            let pass = || {
+                for w in &weights {
+                    let copy = set.get(*w).expect("packed");
+                    let mut args = if packed {
+                        copy.planes().to_vec()
+                    } else {
+                        vec![w.0]
+                    };
+                    args.extend([
+                        input.0,
+                        y.0,
+                        outs as u64,
+                        columns as u64,
+                        rows as u64,
+                        partials.0,
+                        counters.0,
+                        outs as u64,
+                        outs as u64,
+                        outs as u64,
+                    ]);
+                    if mma {
+                        args.push(0);
+                    }
+                    if packed {
+                        args.push(copy.row_bytes() as u64);
+                    }
+                    cuda.launch(kernel, (tiles as u32, splits as u32, 1), (256, 1, 1), &args)
+                        .expect("launch");
+                }
+                cuda.synchronize().expect("sync");
+            };
+            pass();
+            let passes = 8;
+            let started = std::time::Instant::now();
+            for _ in 0..passes {
+                pass();
+            }
+            let seconds = started.elapsed().as_secs_f64();
+            let launches = (passes * copies) as f64;
+            line.push_str(&format!(
+                " {what} {:.1} us {:.0} GiB/s;",
+                seconds / launches * 1e6,
+                launches * bytes as f64 / seconds / (1u64 << 30) as f64
+            ));
+        }
+        eprintln!("{line}");
+        let mut held: Vec<Deviceptr> = set.allocations().collect();
+        held.extend(weights);
+        held.extend([input, y, partials, counters]);
+        cuda.free_buffers(&held.iter().collect::<Vec<_>>());
     }
 }
 

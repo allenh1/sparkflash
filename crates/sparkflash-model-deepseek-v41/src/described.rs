@@ -136,12 +136,12 @@ pub const BASE_RUNS: [(&str, &str); 9] = [
 /// (the value table's `score_func`, `norm_topk_prob` and `route_scale`, each checked against the
 /// fact), interleaved gate and up rows, the softcapped SwiGLU's sigmoid over the uncapped gate,
 /// and the embedding's RMSNorm (doc 09 M). A draft stage's mean stream fold at its entry (doc 09
-/// D1): the host drafts nothing through a stage, and the device's stage drafter runs it. The
+/// D1) or its projection of each stream (D163): the host drafts nothing through a stage, and the device's stage drafter runs it. The
 /// block-attention residual's BF16 layer boundary, with the producer's types inside the layer
 /// (D128: f32 mixes and residual, BF16 module outputs, the norm's f32 product rounded once).
 /// A plain norm gain, and on a BF16 stream the gain multiplying the input-typed normalised row
 /// (the Hugging Face decoders' RMSNorm, D138).
-pub const HOST_RUNS: [(&str, &str); 54] = [
+pub const HOST_RUNS: [(&str, &str); 55] = [
     BASE_RUNS[0],
     BASE_RUNS[1],
     BASE_RUNS[2],
@@ -179,6 +179,7 @@ pub const HOST_RUNS: [(&str, &str); 54] = [
     ("language.hyper_connection.inject", "two_sigmoid"),
     ("language.hyper_connection.head_fold", "mixer"),
     ("language.hyper_connection.draft_fold", "mean"),
+    ("language.hyper_connection.draft_fold", "each"),
     ("language.rms_norm.weight", "zero_centred"),
     ("language.rms_norm.weight", "plain"),
     ("language.rms_norm.weight_multiply", "f32"),
@@ -1001,9 +1002,18 @@ fn stated_wiring(
         );
     }
     // A draft stage entering the low-rank residual folds the streams it reads by their mean or
-    // their sum (doc 09 D1).
-    let draft_sum_fold = choose("language.hyper_connection.draft_fold", "mean", "sum")?;
-    if draft_sum_fold && !low_rank {
+    // their sum (doc 09 D1), or projects each one on its own (the release's entry, D163).
+    let (draft_sum_fold, draft_each) = match fact("language.hyper_connection.draft_fold") {
+        None | Some("mean") => (false, false),
+        Some("sum") => (true, false),
+        Some("each") => (false, true),
+        Some(other) => {
+            return Err(format!(
+                "the layout states language.hyper_connection.draft_fold = {other}; the base knows mean, sum and each"
+            ));
+        }
+    };
+    if (draft_sum_fold || draft_each) && !low_rank {
         return Err(
             "the layout states a draft stage's stream fold on a stack with no low-rank residual"
                 .to_owned(),
@@ -1158,6 +1168,7 @@ fn stated_wiring(
         interleaved_gate_up,
         embedding_norm,
         draft_sum_fold,
+        draft_each,
         wide_norm_product,
     })
 }

@@ -409,6 +409,8 @@ fn gate(cuda: &Cuda, shape: Shape, typed: bool) -> Result<usize, String> {
             norm: norm_d,
             mix: down_d.as_ref().zip(up_d.as_ref()),
             inject: inject_d.as_ref(),
+            up_interleaved: None,
+            bf16_normed: false,
         };
         mixer
             .enter(&cx, &weights, lanes, (streams_d, out))

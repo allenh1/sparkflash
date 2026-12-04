@@ -11,7 +11,7 @@ use super::draft::{DraftBlock, Drafts, KeepDrafting};
 use super::rows::{LaneSegment, RowsCx, RowsState, TiledLinear, span};
 use super::stated::{
     ACTIVATION_TILE, AbsorbedTensors, FfnTensors, IndexerTensors, LowRankMix, Mlp, StatedRoute,
-    matrix, slice,
+    slice,
 };
 use super::*;
 use sparkflash_kernels::cuda_driver::Kernel;
@@ -26,7 +26,7 @@ use sparkflash_ops::gemv::{
 use sparkflash_ops::plan::Precision;
 use sparkflash_ops::roles::{
     AbsorbedGeometry, Bound, KernelTable, Launcher, LowRankGeometry, StreamEntry, StreamEntryRows,
-    StreamEntryWeights,
+    StreamEntryWeights, StreamFold,
 };
 use sparkflash_ops::tiled::TiledMatrix;
 use std::cell::{Cell, RefCell};
@@ -736,7 +736,7 @@ impl MtpDraft {
         let attn_norm = vec_bf16("mtp.0.attn_norm.weight", &mut allocations)?;
         let ffn_norm = vec_bf16("mtp.0.ffn_norm.weight", &mut allocations)?;
         let head_norm = vec_bf16("mtp.0.norm.weight", &mut allocations)?;
-        let eh_proj = matrix(arena, "mtp.0.eh_proj.weight", (dim, 2 * dim))?;
+        let eh_proj = device.matrix(arena, "mtp.0.eh_proj.weight", (dim, 2 * dim))?;
         let (kv_b, kv_b_bf16) =
             device.stated_kv_b(arena, "mtp.0.attn.wkv_b.weight", geom, &mut allocations)?;
         let indexer = if arena.slice("mtp.0.attn.indexer.wk.weight").is_some() {
@@ -744,14 +744,14 @@ impl MtpDraft {
             let index_heads = values.index_n_heads;
             let pool = values.stated().index_pool.max(1);
             Some(IndexerTensors {
-                keys: matrix(arena, "mtp.0.attn.indexer.wk.weight", (index_dim, dim))?,
-                gates: matrix(arena, "mtp.0.attn.indexer.kpool_gate", (index_dim, dim))?,
-                head_weights: matrix(
+                keys: device.matrix(arena, "mtp.0.attn.indexer.wk.weight", (index_dim, dim))?,
+                gates: device.matrix(arena, "mtp.0.attn.indexer.kpool_gate", (index_dim, dim))?,
+                head_weights: device.matrix(
                     arena,
                     "mtp.0.attn.indexer.weights_proj.weight",
                     (index_heads, dim),
                 )?,
-                queries: matrix(
+                queries: device.matrix(
                     arena,
                     "mtp.0.attn.indexer.wq_b.weight",
                     (index_heads * index_dim, q_lora),
@@ -781,10 +781,10 @@ impl MtpDraft {
             None
         };
         let absorbed = AbsorbedTensors {
-            q_a: matrix(arena, "mtp.0.attn.wq_a.weight", (q_lora, dim))?,
-            kv_a: matrix(arena, "mtp.0.attn.wkv.weight", (latent, dim))?,
-            q_b: matrix(arena, "mtp.0.attn.wq_b.weight", (heads * nope, q_lora))?,
-            out: matrix(arena, "mtp.0.attn.wo.weight", (dim, heads * value))?,
+            q_a: device.matrix(arena, "mtp.0.attn.wq_a.weight", (q_lora, dim))?,
+            kv_a: device.matrix(arena, "mtp.0.attn.wkv.weight", (latent, dim))?,
+            q_b: device.matrix(arena, "mtp.0.attn.wq_b.weight", (heads * nope, q_lora))?,
+            out: device.matrix(arena, "mtp.0.attn.wo.weight", (dim, heads * value))?,
             norms: (
                 device.stated_vector(
                     arena,
@@ -826,17 +826,17 @@ impl MtpDraft {
             None
         } else {
             Some(Mlp {
-                gate: matrix(
+                gate: device.matrix(
                     arena,
                     "mtp.0.ffn.shared_experts.w1.weight",
                     (shared_inter, dim),
                 )?,
-                up: matrix(
+                up: device.matrix(
                     arena,
                     "mtp.0.ffn.shared_experts.w3.weight",
                     (shared_inter, dim),
                 )?,
-                down: matrix(
+                down: device.matrix(
                     arena,
                     "mtp.0.ffn.shared_experts.w2.weight",
                     (dim, shared_inter),
@@ -844,7 +844,7 @@ impl MtpDraft {
             })
         };
         let ffn = FfnTensors::Moe {
-            router: matrix(arena, "mtp.0.ffn.gate.weight", (experts, dim))?,
+            router: device.matrix(arena, "mtp.0.ffn.gate.weight", (experts, dim))?,
             route: StatedRoute::Noaux {
                 bias: device.stated_vector(
                     arena,
@@ -1642,6 +1642,9 @@ pub(super) struct StageDraft {
     embedding: TiledMatrix,
     hidden: TiledMatrix,
     exit: LowRankMix,
+    /// This rank's head weight as block-scaled E4M3 codes ([Self::head_copy]): what a draft
+    /// step's rows are scored against, half the bytes of the head a verify row reads.
+    head: Option<TiledMatrix>,
     table: Deviceptr,
     width: usize,
     /// `[R_MAX]` u32: a draft step's tokens.
@@ -1681,20 +1684,22 @@ impl StageDraft {
             device.stated_vector(arena, tail("hnorm")?, (width, false), &mut allocations)?;
         let embed_norm =
             device.stated_vector(arena, tail("enorm")?, (dim, false), &mut allocations)?;
-        let embedding = matrix(arena, tail("e_proj")?, (dim, dim))?;
-        let hidden = matrix(arena, tail("h_proj")?, (dim, dim))?;
+        let embedding = device.matrix(arena, tail("e_proj")?, (dim, dim))?;
+        let hidden = device.matrix(arena, tail("h_proj")?, (dim, dim))?;
         let exit =
             device.stated_low_rank(arena, (Some(at), "hc_head"), (hc, dim), &mut allocations)?;
-        // The fold the stage's entry reads: the layout's (`draft_fold`, the mean unless it states
-        // the sum), or the profile's `speculation.mtp_fold_scale` over it.
-        let fold = sparkflash_model::active_profile()
+        // The fold the stage's entry reads: the layout's (`draft_fold`: the mean unless it states
+        // the sum, or each stream on its own), or the profile's `speculation.mtp_fold_scale` over
+        // it, which folds whatever the layout states.
+        let fold = match sparkflash_model::active_profile()
             .speculation
             .mtp_fold_scale
-            .unwrap_or(if wiring.draft_sum_fold {
-                1.0
-            } else {
-                1.0 / hc as f32
-            });
+        {
+            Some(scale) => StreamFold::Scaled(scale),
+            None if wiring.draft_each => StreamFold::Each,
+            None if wiring.draft_sum_fold => StreamFold::Scaled(1.0),
+            None => StreamFold::Scaled(1.0 / hc as f32),
+        };
         let entry = StreamEntry::open(
             device.cuda,
             LowRankGeometry {
@@ -1708,6 +1713,7 @@ impl StageDraft {
         let table = resolve_embed_table(device, arena)?;
         let tokens = device.cuda.alloc(super::rows::R_MAX * 4, &mut 0)?;
         allocations.push(tokens);
+        let head = Self::head_copy(device, arena, &mut allocations)?;
         Ok(Self {
             stage,
             entry,
@@ -1716,6 +1722,7 @@ impl StageDraft {
             embedding,
             hidden,
             exit,
+            head,
             table,
             width,
             tokens,
@@ -1724,6 +1731,50 @@ impl StageDraft {
             grown: RefCell::new(Vec::new()),
             allocations,
         })
+    }
+
+    /// The E4M3 copy of this rank's head weight a draft step is scored against (D165), under
+    /// `drafter.head_fp8` (on unless the profile turns it off): a draft is verified against the
+    /// stack's own head before it is kept, so the copy changes which drafts are proposed and
+    /// never a token. `None` where the copy would not pay or cannot be read: a profile with the
+    /// tensor cores off (the FMA row GEMV reads BF16 as fast), or a head on the rows family's
+    /// own bodies (they read the head weight as it is).
+    fn head_copy(
+        device: &DeviceLayer<'_>,
+        arena: &sparkflash_device::arena::ResidentArena,
+        allocations: &mut Vec<Deviceptr>,
+    ) -> Result<Option<TiledMatrix>, String> {
+        if !sparkflash_model::active_profile().drafter.head_fp8() {
+            return Ok(None);
+        }
+        let Some(stated) = device.stated.as_ref() else {
+            return Ok(None);
+        };
+        let tiled = stated.tiled.unquantised();
+        if stated.width_free.is_none() || !tiled.fp8_rows_on_tensor_cores() {
+            return Ok(None);
+        }
+        let (vocab, dim) = (crate::plan::vocab_per_rank(), device.dim);
+        let weight = slice(arena, "head.weight")?;
+        if weight.bytes != vocab * dim * 2 {
+            return Err(format!(
+                "stated draft stage: head.weight holds {} bytes, not [{vocab}, {dim}] BF16",
+                weight.bytes
+            ));
+        }
+        let cuda = device.cuda;
+        let (code_bytes, scale_bytes) =
+            sparkflash_ops::tiled::TiledProjection::weight_bytes(vocab, dim);
+        let codes = cuda.alloc(code_bytes, &mut 0)?;
+        allocations.push(codes);
+        let scales = cuda.alloc(scale_bytes, &mut 0)?;
+        allocations.push(scales);
+        let cx = RowsCx::<TiledLinear<'_>>::new(cuda, 1, None);
+        tiled
+            .quantise_weight(&cx, weight.ptr, (codes, scales), vocab, dim)
+            .map_err(|error| format!("stated draft stage: the head's copy: {error}"))?;
+        cuda.synchronize()?;
+        Ok(Some(TiledMatrix::whole(codes, Some(scales), vocab, dim)))
     }
 
     /// The stage's rows for a pass of `n` rows. A wider pass allocates wider rows; the narrower
@@ -1971,7 +2022,8 @@ impl StageDraft {
                 (blocks[0].d + step, count),
             )?;
             device.stated_head(rows, None, eps, count, Some((&self.exit, pass.stream.0)))?;
-            let scored = device.head_rows_folded(rows, tail, transport, count)?;
+            let scored =
+                device.head_rows_folded(rows, tail, transport, count, self.head.as_ref())?;
             for ((pick, (ids, probs)), (id, _)) in picks.iter_mut().zip(&mut out).zip(scored) {
                 // The chain is greedy, as the crate's: a draft carries no confidence of its own.
                 ids.push(id);

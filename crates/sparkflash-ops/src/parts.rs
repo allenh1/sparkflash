@@ -200,6 +200,9 @@ const VISION_EPSILON_BITS: u64 = 1e-6f64.to_bits();
 /// serves: Qwen3.8 (2560, 512, 10) and Qwen3.5/3.6-35B-A3B (2048, 256, 8).
 const QWEN_ROUTED_SHAPES: &[(usize, usize, usize)] = &[(2560, 512, 10), (2048, 256, 8)];
 
+/// The hidden widths of the releases whose sparse indexer runs on the Qwen token-attention image.
+const QWEN_INDEXER_HIDDEN: &[usize] = &[2560, 2048];
+
 /// The grouped-query attention group sizes this tree has a proven body for.
 ///
 /// token_attn is generic, and token_attn_group / token_attn_group6 specialise four and six. The
@@ -289,8 +292,12 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
         // The DeepSeek indexer's compiled geometry: the 128-wide, 32-head score bodies and the
         // 512-id candidate list the select bodies are built for. Generated from the instances.
         (Part::SparseIndexer, Image::Deepseek) => CATALOGUE_DEEPSEEK_INDEXER,
+        // The pooled indexer's bodies read index-width rows (the pooled keys, the queries and
+        // the scores; `kernels/token_attention_sm121.cu` token_qsa_*): the hidden width reaches
+        // them only through the projections, which are Part::DenseGemm. The list is the widths
+        // of the releases that name them, Qwen3.8 (2,560) and Qwen4-35B-A3B (2,048).
         (Part::SparseIndexer, Image::TokenAttention) => ShapeConstraint::ANY
-            .hidden_equals(2560)
+            .hidden_in(QWEN_INDEXER_HIDDEN)
             .head_dim_equals(128)
             .max_heads(8),
         (Part::SparseIndexer, Image::Decode) => ShapeConstraint::ANY
@@ -812,6 +819,7 @@ pub const CATALOGUE: &[PartKernel] = &[
         &[
             sym("token_rmsnorm", &[Precision::Bf16, Precision::F32]),
             sym("token_rmsnorm_rows", &[Precision::Bf16, Precision::F32]),
+            sym("token_rmsnorm_bf16o", &[Precision::Bf16, Precision::F32]),
         ],
         false,
     ),
@@ -1030,6 +1038,8 @@ pub const CATALOGUE: &[PartKernel] = &[
         &[
             sym("token_qsa_pool", &[Precision::Bf16, Precision::Fp8E4M3]),
             sym("token_qsa_scores", &[Precision::Bf16, Precision::Fp8E4M3]),
+            // A typed stack's scores on tensor cores, at four index heads of 128 channels.
+            sym("token_qsa_scores_mma", &[Precision::Bf16]),
             sym("token_qsa_pick", &[Precision::Bf16, Precision::Fp8E4M3]),
         ],
         false,
@@ -1056,6 +1066,8 @@ pub const CATALOGUE: &[PartKernel] = &[
             sym("token_attn", &[Precision::Bf16, Precision::Fp8E4M3]),
             sym("token_attn_group", &[Precision::Bf16, Precision::Fp8E4M3]),
             sym("token_attn_group6", &[Precision::Bf16, Precision::Fp8E4M3]),
+            // A typed stack's eight heads of a KV head on tensor cores, at a 256-wide head.
+            sym("token_attn_group_mma", &[Precision::Bf16]),
             // Every causal position, split over the context: a layer with no sparse indexer.
             sym("token_attn_full", &[Precision::Bf16, Precision::Fp8E4M3]),
             sym(
@@ -1221,6 +1233,10 @@ pub const CATALOGUE: &[PartKernel] = &[
             tc_tile("block_prefill_bf16_wide_bf16a", &[Precision::Bf16]),
             tc_tile("block_prefill_bf16_wide_held", &[Precision::Bf16]),
             tc_tile("block_prefill_bf16_wide_bf16a_held", &[Precision::Bf16]),
+            tc_tile("block_prefill_bf16_wide_mix", &[Precision::Bf16]),
+            tc_tile("block_prefill_bf16_wide_bf16a_mix", &[Precision::Bf16]),
+            tc_tile("block_prefill_bf16_wide_bf16a_mix16", &[Precision::Bf16]),
+            tc_tile("block_prefill_bf16_wide_a16", &[Precision::Bf16]),
             tc_tile("block_prefill_fp8b128_mma", &[Precision::Fp8E4M3]),
             tc_tile("block_prefill_fp8b128_mma_bf16a", &[Precision::Fp8E4M3]),
             tc_tile("block_prefill_fp8b128_mma_held", &[Precision::Fp8E4M3]),
@@ -1273,9 +1289,18 @@ pub const CATALOGUE: &[PartKernel] = &[
             tc_token("decode_fp8b128_rows", &[Precision::Fp8E4M3]),
             // The BF16 tiled GEMV on the tensor cores: one to 32 rows a z-block, a row's bits
             // whatever the batch (sparkflash_ops::tiled).
-            tc_token("token_gemv_tiled_bf16_mma_n1", &[Precision::Bf16, Precision::F32]),
-            tc_token("token_gemv_tiled_bf16_mma_n2", &[Precision::Bf16, Precision::F32]),
-            tc_token("token_gemv_tiled_bf16_mma_n4", &[Precision::Bf16, Precision::F32]),
+            tc_token(
+                "token_gemv_tiled_bf16_mma_n1",
+                &[Precision::Bf16, Precision::F32],
+            ),
+            tc_token(
+                "token_gemv_tiled_bf16_mma_n2",
+                &[Precision::Bf16, Precision::F32],
+            ),
+            tc_token(
+                "token_gemv_tiled_bf16_mma_n4",
+                &[Precision::Bf16, Precision::F32],
+            ),
             row_dec(
                 "token_gemv_tiled_bf16_parts",
                 &[Precision::Bf16, Precision::F32],
@@ -1299,6 +1324,19 @@ pub const CATALOGUE: &[PartKernel] = &[
             tc_token(
                 "token_gemv_tiled_e4m3_block_mma_n4",
                 &[Precision::Fp8E4M3, Precision::F32],
+            ),
+            // The BF16 tensor-core row GEMV over the packed form's tiled planes: the same bits.
+            tc_token(
+                "token_gemv_tiled_packed_mma_n1",
+                &[Precision::Bf16, Precision::F32],
+            ),
+            tc_token(
+                "token_gemv_tiled_packed_mma_n2",
+                &[Precision::Bf16, Precision::F32],
+            ),
+            tc_token(
+                "token_gemv_tiled_packed_mma_n4",
+                &[Precision::Bf16, Precision::F32],
             ),
         ],
         false,
@@ -1385,6 +1423,10 @@ pub const CATALOGUE: &[PartKernel] = &[
             tc_tile("block_prefill_bf16_wide_bf16a", &[Precision::Bf16]),
             tc_tile("block_prefill_bf16_wide_held", &[Precision::Bf16]),
             tc_tile("block_prefill_bf16_wide_bf16a_held", &[Precision::Bf16]),
+            tc_tile("block_prefill_bf16_wide_mix", &[Precision::Bf16]),
+            tc_tile("block_prefill_bf16_wide_bf16a_mix", &[Precision::Bf16]),
+            tc_tile("block_prefill_bf16_wide_bf16a_mix16", &[Precision::Bf16]),
+            tc_tile("block_prefill_bf16_wide_a16", &[Precision::Bf16]),
             tc_tile("block_prefill_fp8b128_mma", &[Precision::Fp8E4M3]),
             tc_tile("block_prefill_fp8b128_mma_bf16a", &[Precision::Fp8E4M3]),
             tc_tile("block_prefill_fp8b128_mma_held", &[Precision::Fp8E4M3]),
@@ -1422,6 +1464,30 @@ pub const CATALOGUE: &[PartKernel] = &[
             ),
             KernelSymbol::prefill(
                 "block_prefill_skinny_bf16_4",
+                &[Precision::Bf16],
+                ComputeClass::Row,
+                RowBand::ALL,
+            ),
+            KernelSymbol::prefill(
+                "block_prefill_skinny_bf16_a16_1",
+                &[Precision::Bf16],
+                ComputeClass::Row,
+                RowBand::ALL,
+            ),
+            KernelSymbol::prefill(
+                "block_prefill_skinny_bf16_a16_2",
+                &[Precision::Bf16],
+                ComputeClass::Row,
+                RowBand::ALL,
+            ),
+            KernelSymbol::prefill(
+                "block_prefill_skinny_bf16_a16_3",
+                &[Precision::Bf16],
+                ComputeClass::Row,
+                RowBand::ALL,
+            ),
+            KernelSymbol::prefill(
+                "block_prefill_skinny_bf16_a16_4",
                 &[Precision::Bf16],
                 ComputeClass::Row,
                 RowBand::ALL,
@@ -1474,9 +1540,18 @@ pub const CATALOGUE: &[PartKernel] = &[
             tc_token("decode_fp8b128_rows", &[Precision::Fp8E4M3]),
             // The BF16 tiled GEMV on the tensor cores: one to 32 rows a z-block, a row's bits
             // whatever the batch (sparkflash_ops::tiled).
-            tc_token("token_gemv_tiled_bf16_mma_n1", &[Precision::Bf16, Precision::F32]),
-            tc_token("token_gemv_tiled_bf16_mma_n2", &[Precision::Bf16, Precision::F32]),
-            tc_token("token_gemv_tiled_bf16_mma_n4", &[Precision::Bf16, Precision::F32]),
+            tc_token(
+                "token_gemv_tiled_bf16_mma_n1",
+                &[Precision::Bf16, Precision::F32],
+            ),
+            tc_token(
+                "token_gemv_tiled_bf16_mma_n2",
+                &[Precision::Bf16, Precision::F32],
+            ),
+            tc_token(
+                "token_gemv_tiled_bf16_mma_n4",
+                &[Precision::Bf16, Precision::F32],
+            ),
             row_dec(
                 "token_gemv_tiled_bf16_parts",
                 &[Precision::Bf16, Precision::F32],
@@ -1500,6 +1575,19 @@ pub const CATALOGUE: &[PartKernel] = &[
             tc_token(
                 "token_gemv_tiled_e4m3_block_mma_n4",
                 &[Precision::Fp8E4M3, Precision::F32],
+            ),
+            // The BF16 tensor-core row GEMV over the packed form's tiled planes: the same bits.
+            tc_token(
+                "token_gemv_tiled_packed_mma_n1",
+                &[Precision::Bf16, Precision::F32],
+            ),
+            tc_token(
+                "token_gemv_tiled_packed_mma_n2",
+                &[Precision::Bf16, Precision::F32],
+            ),
+            tc_token(
+                "token_gemv_tiled_packed_mma_n4",
+                &[Precision::Bf16, Precision::F32],
             ),
             // SLM's L2 prefetch hint over the next kernels' weights: no arithmetic, and it
             // reads the same spans the projections do.
@@ -1549,6 +1637,7 @@ pub const CATALOGUE: &[PartKernel] = &[
             sym("token_copy_rows", &[Precision::F32]),
             sym("token_swiglu_held", &[Precision::Bf16]),
             sym("token_combine_held", &[Precision::Bf16]),
+            sym("token_combine_held_bf16y", &[Precision::Bf16]),
         ],
         false,
     ),
@@ -1931,9 +2020,15 @@ pub const CATALOGUE: &[PartKernel] = &[
             tc_tile("bulk_moe_gate_up_capped_typed_mxf8", &[Precision::MxFp8]),
             tc_tile("bulk_moe_down_mxf8", &[Precision::MxFp8]),
             // The same passes with BF16 slot rows (D160).
-            tc_tile("bulk_moe_gate_up_capped_typed_nvf4_narrow", &[Precision::NvFp4]),
+            tc_tile(
+                "bulk_moe_gate_up_capped_typed_nvf4_narrow",
+                &[Precision::NvFp4],
+            ),
             tc_tile("bulk_moe_down_nvf4_narrow", &[Precision::NvFp4]),
-            tc_tile("bulk_moe_gate_up_capped_typed_mxf8_narrow", &[Precision::MxFp8]),
+            tc_tile(
+                "bulk_moe_gate_up_capped_typed_mxf8_narrow",
+                &[Precision::MxFp8],
+            ),
             tc_tile("bulk_moe_down_mxf8_narrow", &[Precision::MxFp8]),
             // The down passes over the row split's gathered runs, with no join before them.
             tc_tile("bulk_moe_down_runs", &[Precision::NvFp4]),
@@ -1963,6 +2058,8 @@ pub const CATALOGUE: &[PartKernel] = &[
             // A BF16 document therefore has no routed-expert body in either pass.
             tc_tile("block_experts_fp8b128_mma_bf16a", &[Precision::Fp8E4M3]),
             tc_tile("block_experts_q8_mma", &[Precision::Fp8E4M3]),
+            tc_tile("block_experts_q8_swiglu_mma", &[Precision::Fp8E4M3]),
+            tc_tile("block_experts_q8_mma_bf16o", &[Precision::Fp8E4M3]),
         ],
         false,
     ),
@@ -2124,9 +2221,15 @@ pub const CATALOGUE: &[PartKernel] = &[
             tc_tile("bulk_moe_gate_up_capped_typed_mxf8", &[Precision::MxFp8]),
             tc_tile("bulk_moe_down_mxf8", &[Precision::MxFp8]),
             // The same passes with BF16 slot rows (D160).
-            tc_tile("bulk_moe_gate_up_capped_typed_nvf4_narrow", &[Precision::NvFp4]),
+            tc_tile(
+                "bulk_moe_gate_up_capped_typed_nvf4_narrow",
+                &[Precision::NvFp4],
+            ),
             tc_tile("bulk_moe_down_nvf4_narrow", &[Precision::NvFp4]),
-            tc_tile("bulk_moe_gate_up_capped_typed_mxf8_narrow", &[Precision::MxFp8]),
+            tc_tile(
+                "bulk_moe_gate_up_capped_typed_mxf8_narrow",
+                &[Precision::MxFp8],
+            ),
             tc_tile("bulk_moe_down_mxf8_narrow", &[Precision::MxFp8]),
             // The down passes over the row split's gathered runs, with no join before them.
             tc_tile("bulk_moe_down_runs", &[Precision::NvFp4]),
@@ -2156,6 +2259,8 @@ pub const CATALOGUE: &[PartKernel] = &[
             // A BF16 document therefore has no routed-expert body in either pass.
             tc_tile("block_experts_fp8b128_mma_bf16a", &[Precision::Fp8E4M3]),
             tc_tile("block_experts_q8_mma", &[Precision::Fp8E4M3]),
+            tc_tile("block_experts_q8_swiglu_mma", &[Precision::Fp8E4M3]),
+            tc_tile("block_experts_q8_mma_bf16o", &[Precision::Fp8E4M3]),
         ],
         false,
     ),
