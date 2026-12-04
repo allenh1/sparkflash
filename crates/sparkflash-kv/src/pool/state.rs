@@ -34,7 +34,9 @@
 //! holds is not sent again. A tail is written only once the pool holds every page under it, so
 //! a position is either whole in the pool or not there. Reading is the request's own thread:
 //! [StateStore::resume] finds the highest recorded position of the prompt, checks its pages
-//! are all still there, and fetches them over several connections.
+//! are all still there, and fetches them over several connections. The writer sends nothing
+//! while a resume reads, and looks every few megabytes: a request waits on its resume, and
+//! nothing waits on a recording.
 //!
 //! A state is weighed before it is fetched. Carrying it over the link can take longer than
 //! forwarding its positions again (a long sliding-window tail over a slow link does), so a
@@ -143,6 +145,10 @@ pub struct PoolStateTelemetry {
     pub resumed_bytes: AtomicU64,
 }
 
+/// Most bytes the writer sends between two looks at whether a resume has begun, so a
+/// recording in flight leaves the link to it within a moment.
+const WRITE_STEP_BYTES: usize = 8 << 20;
+
 /// One queued write.
 enum Item {
     Pages {
@@ -184,6 +190,45 @@ struct Queue {
     wake: Condvar,
     idle: Condvar,
     limit: usize,
+}
+
+/// Lets a resume have the link. A request waits on its resume and nothing waits on a
+/// recording, and on a link whose two directions share the air (measured over Wi-Fi) an upload
+/// beside a fetch takes a third of its rate, so the writer sends nothing while a resume reads.
+#[derive(Default)]
+struct Gate {
+    /// Resumes reading from the pool right now.
+    reading: Mutex<usize>,
+    clear: Condvar,
+}
+
+/// A resume in flight.
+struct Reading<'a>(&'a Gate);
+
+impl Gate {
+    /// Marks a resume as reading from the pool until the mark is dropped.
+    fn read(&self) -> Reading<'_> {
+        *self.reading.lock() += 1;
+        Reading(self)
+    }
+
+    /// Waits while a resume reads from the pool.
+    fn stand_aside(&self) {
+        let mut reading = self.reading.lock();
+        while *reading > 0 {
+            self.clear.wait(&mut reading);
+        }
+    }
+}
+
+impl Drop for Reading<'_> {
+    fn drop(&mut self) {
+        let mut reading = self.0.reading.lock();
+        *reading -= 1;
+        if *reading == 0 {
+            self.0.clear.notify_all();
+        }
+    }
 }
 
 /// What a resume is weighed with: the engine's prompt rate and the link's, as measured.
@@ -240,6 +285,8 @@ struct Bound {
     row_writer: PoolClient,
     tail_client: PoolClient,
     tail_writer: PoolClient,
+    /// What keeps the writer's connections quiet while a resume reads.
+    gate: Gate,
 }
 
 /// The pool as a serving engine's [StateStore].
@@ -515,19 +562,22 @@ fn write_pages(
     if missing.is_empty() {
         return true;
     }
-    let Ok(statuses) = client.put_to(tier_of(tier), &missing) else {
-        return false;
-    };
     let mut whole = true;
-    for status in statuses {
-        match status {
-            PutStatus::Stored => {
-                telemetry.pages_stored.fetch_add(1, Ordering::Relaxed);
+    for step in missing.chunks((WRITE_STEP_BYTES / page_bytes).max(1)) {
+        bound.gate.stand_aside();
+        let Ok(statuses) = client.put_to(tier_of(tier), step) else {
+            return false;
+        };
+        for status in statuses {
+            match status {
+                PutStatus::Stored => {
+                    telemetry.pages_stored.fetch_add(1, Ordering::Relaxed);
+                }
+                PutStatus::Exists => {
+                    telemetry.pages_already_held.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => whole = false,
             }
-            PutStatus::Exists => {
-                telemetry.pages_already_held.fetch_add(1, Ordering::Relaxed);
-            }
-            _ => whole = false,
         }
     }
     whole
@@ -584,8 +634,11 @@ fn write_tail(
             .all(|status| matches!(status, PutStatus::Stored | PutStatus::Exists))
     };
     let tier = tier_of(tier);
-    if !later.is_empty() && !stored(bound.tail_writer.put_to(tier, later).map_err(|_| ())?) {
-        return Err(());
+    for step in later.chunks(WRITE_STEP_BYTES / TAIL_PART_BYTES) {
+        bound.gate.stand_aside();
+        if !stored(bound.tail_writer.put_to(tier, step).map_err(|_| ())?) {
+            return Err(());
+        }
     }
     if !stored(bound.tail_writer.put_to(tier, &[*first]).map_err(|_| ())?) {
         return Err(());
@@ -846,6 +899,7 @@ impl StateStore for PoolStateStore {
             row_writer: client(rows, page_bytes),
             tail_client: client(tails, TAIL_PART_BYTES),
             tail_writer: client(tails, TAIL_PART_BYTES),
+            gate: Gate::default(),
         });
         // A pool that is there and refuses this consumer (another geometry, a secret it did
         // not prove) is a configuration error, and is said now. A pool that is away is not: it
@@ -929,6 +983,8 @@ impl StateStore for PoolStateStore {
             return None;
         }
         let started = Instant::now();
+        // The recording in flight, if any, leaves the link to this until it returns.
+        let _reading = bound.gate.read();
         let uids = chain_uids(bound.rows, &prompt[..limit]);
         // Every position from the highest down, a batch of uids at a time: the last prompt of
         // the conversation ended a turn or two back, so the first batch nearly always has it.
@@ -1080,6 +1136,30 @@ impl Drop for PoolStateStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_writer_stands_aside_until_no_resume_reads() {
+        let gate = Arc::new(Gate::default());
+        let passed = Arc::new(AtomicBool::new(false));
+        let (first, second) = (gate.read(), gate.read());
+        let writer = {
+            let (gate, passed) = (Arc::clone(&gate), Arc::clone(&passed));
+            std::thread::spawn(move || {
+                gate.stand_aside();
+                passed.store(true, Ordering::SeqCst);
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!passed.load(Ordering::SeqCst), "sent beside two resumes");
+        drop(first);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!passed.load(Ordering::SeqCst), "sent beside a resume");
+        drop(second);
+        writer.join().expect("the writer");
+        assert!(passed.load(Ordering::SeqCst));
+        // With nothing reading there is nothing to wait for.
+        gate.stand_aside();
+    }
 
     #[test]
     fn a_tail_round_trips_through_its_parts() {
