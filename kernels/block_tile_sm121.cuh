@@ -44,13 +44,13 @@ __device__ __forceinline__ void block_mma_body(
 
 // The q8 body (dynamic E4M3 activation, one block scale a 128 x 128 weight tile) is the same
 // 128 x 128 tile over a cp.async pipeline; the shared header states it once.
-template <bool MOE, typename ScaleT = float, bool HELD = false>
+template <bool MOE, typename ScaleT = float, bool HELD = false, bool BF16_OUT = false>
 __device__ __forceinline__ void block_q8_body(
     const uint8_t *__restrict__ a, const float *__restrict__ as, const uint8_t *__restrict__ w,
     const void *__restrict__ ws, const unsigned long long *__restrict__ table,
     const int4 *__restrict__ items, float *__restrict__ out, uint32_t cols, uint32_t inner,
     uint32_t tokens, const int *__restrict__ sorted, uint32_t topk,
     const float *__restrict__ route) {
-    shared_prefill_q8_body<MOE, ScaleT, 2, 0, HELD>(a, as, w, ws, table, items, out, cols, inner,
+    shared_prefill_q8_body<MOE, ScaleT, 2, 0, HELD, BF16_OUT>(a, as, w, ws, table, items, out, cols, inner,
                                                     tokens, sorted, topk, route);
 }
