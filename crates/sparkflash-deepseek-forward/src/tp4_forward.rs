@@ -306,6 +306,25 @@ impl sparkflash_comm::transport::Transport for SingleRankTransport {
             )))
         }
     }
+
+    fn scatter_bf16(
+        &self,
+        root: usize,
+        parts: &[u16],
+        out: &mut [u16],
+        _seq: u64,
+    ) -> Result<(), sparkflash_comm::CommError> {
+        if root == 0 && parts.len() == out.len() {
+            out.copy_from_slice(parts);
+            Ok(())
+        } else {
+            Err(sparkflash_comm::CommError::InvalidLayout(format!(
+                "a one-rank scatter from rank {root} of {} words has {} slots",
+                parts.len(),
+                out.len()
+            )))
+        }
+    }
 }
 
 #[cfg(feature = "cuda")]
