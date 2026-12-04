@@ -972,6 +972,16 @@ fn resolve_pool(
         };
         pool.free.extend(released);
     }
+    // SPARKFLASH_STAGE_GAPS=1 also reads the device idle between consecutive launches of the
+    // pool (one launch's stop to the next one's start), under phase `idle` and the pair's names.
+    if std::env::var("SPARKFLASH_STAGE_GAPS").ok().as_deref() == Some("1") {
+        for pair in reads.windows(2) {
+            let (before, after) = (&pair[0].0, &pair[1].0);
+            if let Ok(ns) = elapsed_ns(before.stop, after.start) {
+                record_gap(before.kernel, after.kernel, ns);
+            }
+        }
+    }
     for (bracket, read) in reads {
         if let Ok(ns) = read {
             record_launch(bracket.kernel, ns);
@@ -1133,6 +1143,34 @@ pub fn stage_timing_forward(phase: &'static str, rows: usize) {
         scope.step = FORWARD_STEP.fetch_add(1, Ordering::Relaxed);
         scope.rows = rows;
     });
+}
+
+/// Records the idle between two consecutive launches as a `phase=idle` row named for the pair.
+fn record_gap(before: &'static str, after: &'static str, ns: u64) {
+    static NAMES: Mutex<Option<HashMap<(&'static str, &'static str), &'static str>>> =
+        Mutex::new(None);
+    let name = {
+        let Ok(mut names) = NAMES.lock() else { return };
+        *names
+            .get_or_insert_with(HashMap::new)
+            .entry((before, after))
+            .or_insert_with(|| Box::leak(format!("{before}>{after}").into_boxed_str()))
+    };
+    let Ok(mut guard) = STAGE_RECORDER.lock() else {
+        return;
+    };
+    let Some(recorder) = guard.as_mut() else {
+        return;
+    };
+    let saved = recorder.scope.phase;
+    recorder.scope.phase = "idle";
+    drop(guard);
+    record_launch(name, ns);
+    if let Ok(mut guard) = STAGE_RECORDER.lock()
+        && let Some(recorder) = guard.as_mut()
+    {
+        recorder.scope.phase = saved;
+    }
 }
 
 /// Records one bracketed launch. Called by [Cuda::launch] only.
