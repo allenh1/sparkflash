@@ -1275,12 +1275,11 @@ impl AttentionDeviceBackend {
             })?,
             0,
         );
-        flash_mla_csa2_seq_launch::launch(&self.cuda, self.kernels.flash_seq, &params).map_err(
-            |detail| EngineError::Shape {
+        flash_mla_csa2_seq_launch::launch(&self.cuda, self.kernels.flash_seq, &params, heads)
+            .map_err(|detail| EngineError::Shape {
                 what: "csa2 sequence attention launch".to_owned(),
                 detail,
-            },
-        )?;
+            })?;
         let mut raw = vec![0u8; heads * head_dim * 2];
         self.cuda
             .copy_dtoh(&mut raw, &self.mla.out)

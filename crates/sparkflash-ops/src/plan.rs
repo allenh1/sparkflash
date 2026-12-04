@@ -1098,6 +1098,20 @@ pub struct ShapeConstraint {
     /// The routed-expert `(hidden, experts, top-k)` shapes this implementation is published at;
     /// empty means any.
     pub routed_shapes: &'static [(usize, usize, usize)],
+    /// The exact `(hidden, vocabulary)` pairs this implementation was built for; empty means any.
+    ///
+    /// The two fields are checked together: a head body compiled for one pair does not accept
+    /// either dimension beside the other pair's value.
+    pub hidden_vocab_pairs: &'static [(usize, usize)],
+    /// The exact `(hidden, residual streams)` pairs this implementation was built for; empty
+    /// means any.
+    pub hidden_streams_pairs: &'static [(usize, usize)],
+    /// The exact `(hidden, intermediate, experts, top-k)` routed shapes this implementation was
+    /// published at; empty means any.
+    pub routed_parts: &'static [(usize, usize, usize, usize)],
+    /// The largest context each hidden width was built for, as `(hidden, positions)`; empty means
+    /// any. A narrower build does not inherit a wider instance's context.
+    pub hidden_positions: &'static [(usize, usize)],
     /// The tensor-parallel world this implementation requires, when named.
     pub world_equals: Option<usize>,
     /// The smallest tensor-parallel world this implementation addresses.
@@ -1158,6 +1172,10 @@ impl ShapeConstraint {
         out_hidden_in: &[],
         head_pairs: &[],
         routed_shapes: &[],
+        hidden_vocab_pairs: &[],
+        hidden_streams_pairs: &[],
+        routed_parts: &[],
+        hidden_positions: &[],
         world_equals: None,
         world_min: None,
     };
@@ -1411,6 +1429,34 @@ impl ShapeConstraint {
     #[must_use]
     pub const fn routed_shapes(mut self, shapes: &'static [(usize, usize, usize)]) -> Self {
         self.routed_shapes = shapes;
+        self
+    }
+
+    /// Restrict the head to these exact `(hidden, vocabulary)` pairs.
+    #[must_use]
+    pub const fn hidden_vocab_pairs(mut self, pairs: &'static [(usize, usize)]) -> Self {
+        self.hidden_vocab_pairs = pairs;
+        self
+    }
+
+    /// Restrict the residual seams to these exact `(hidden, streams)` pairs.
+    #[must_use]
+    pub const fn hidden_streams_pairs(mut self, pairs: &'static [(usize, usize)]) -> Self {
+        self.hidden_streams_pairs = pairs;
+        self
+    }
+
+    /// Restrict the routed experts to these exact `(hidden, intermediate, experts, top-k)` shapes.
+    #[must_use]
+    pub const fn routed_parts(mut self, shapes: &'static [(usize, usize, usize, usize)]) -> Self {
+        self.routed_parts = shapes;
+        self
+    }
+
+    /// Bind each hidden width to the largest context its build serves.
+    #[must_use]
+    pub const fn hidden_positions(mut self, pairs: &'static [(usize, usize)]) -> Self {
+        self.hidden_positions = pairs;
         self
     }
 
@@ -1767,6 +1813,86 @@ impl ShapeConstraint {
                 return Err(format!(
                     "routed shape (hidden, experts, top-k) {shape:?} is not one of {:?}",
                     self.routed_shapes
+                ));
+            }
+        }
+        if !self.hidden_vocab_pairs.is_empty() {
+            if geometry.hidden == 0 || geometry.vocab == 0 {
+                return Err(format!(
+                    "head shape (hidden, vocabulary) ({}, {}) is unknown (zero) but the kernel was built for {:?}",
+                    geometry.hidden, geometry.vocab, self.hidden_vocab_pairs
+                ));
+            }
+            if !self
+                .hidden_vocab_pairs
+                .iter()
+                .any(|(hidden, vocab)| *hidden == geometry.hidden && *vocab == geometry.vocab)
+            {
+                return Err(format!(
+                    "head shape (hidden, vocabulary) ({}, {}) is not one of {:?}",
+                    geometry.hidden, geometry.vocab, self.hidden_vocab_pairs
+                ));
+            }
+        }
+        if !self.hidden_streams_pairs.is_empty() {
+            if geometry.hidden == 0 || geometry.streams == 0 {
+                return Err(format!(
+                    "seam shape (hidden, streams) ({}, {}) is unknown (zero) but the kernel was built for {:?}",
+                    geometry.hidden, geometry.streams, self.hidden_streams_pairs
+                ));
+            }
+            if !self
+                .hidden_streams_pairs
+                .iter()
+                .any(|(hidden, streams)| *hidden == geometry.hidden && *streams == geometry.streams)
+            {
+                return Err(format!(
+                    "seam shape (hidden, streams) ({}, {}) is not one of {:?}",
+                    geometry.hidden, geometry.streams, self.hidden_streams_pairs
+                ));
+            }
+        }
+        if !self.routed_parts.is_empty() {
+            let shape = (
+                geometry.hidden,
+                geometry.intermediate,
+                geometry.experts,
+                geometry.top_k,
+            );
+            if shape.0 == 0 || shape.1 == 0 || shape.2 == 0 || shape.3 == 0 {
+                return Err(format!(
+                    "routed shape (hidden, intermediate, experts, top-k) {shape:?} is unknown (zero) but the kernel is published at {:?}",
+                    self.routed_parts
+                ));
+            }
+            if !self.routed_parts.contains(&shape) {
+                return Err(format!(
+                    "routed shape (hidden, intermediate, experts, top-k) {shape:?} is not one of {:?}",
+                    self.routed_parts
+                ));
+            }
+        }
+        if !self.hidden_positions.is_empty() {
+            if geometry.hidden == 0 || geometry.positions == 0 {
+                return Err(format!(
+                    "positions are unknown (zero) but the kernel was built for {:?}",
+                    self.hidden_positions
+                ));
+            }
+            let Some((_, max)) = self
+                .hidden_positions
+                .iter()
+                .find(|(hidden, _)| *hidden == geometry.hidden)
+            else {
+                return Err(format!(
+                    "hidden width {} has no compiled context among {:?}",
+                    geometry.hidden, self.hidden_positions
+                ));
+            };
+            if geometry.positions > *max {
+                return Err(format!(
+                    "positions {} exceed the {} the {}-wide build serves",
+                    geometry.positions, max, geometry.hidden
                 ));
             }
         }

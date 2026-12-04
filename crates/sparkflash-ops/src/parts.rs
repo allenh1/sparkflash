@@ -5683,18 +5683,20 @@ mod tests {
         // constants. A rule that drifts from the list fails here before a checkpoint is scanned.
         assert!(CATALOGUE_DEEPSEEK_MOE.hidden_in.contains(&5120));
         assert!(CATALOGUE_DEEPSEEK_MOE.hidden_in.contains(&4096));
-        assert!(CATALOGUE_DEEPSEEK_MOE.intermediate_in.contains(&576));
-        assert!(CATALOGUE_DEEPSEEK_MOE.intermediate_in.contains(&128));
+        // The MoE rule carries the whole (hidden, intermediate, experts, top-k) shape: the
+        // body compiled for one width is not offered another shape's intermediate width.
         assert!(
             CATALOGUE_DEEPSEEK_MOE
-                .routed_shapes
-                .contains(&(5120, 384, 6))
+                .routed_parts
+                .contains(&(5120, 576, 384, 6))
         );
         assert!(
             CATALOGUE_DEEPSEEK_MOE
-                .routed_shapes
-                .contains(&(4096, 64, 4))
+                .routed_parts
+                .contains(&(4096, 128, 64, 4))
         );
+        assert!(CATALOGUE_DEEPSEEK_MOE.routed_shapes.is_empty());
+        assert!(CATALOGUE_DEEPSEEK_MOE.intermediate_in.is_empty());
         assert!(
             CATALOGUE_DEEPSEEK_ROUTER
                 .routed_shapes
@@ -5758,6 +5760,31 @@ mod tests {
             CATALOGUE_DEEPSEEK_MOE.accepts(&wrong_experts).is_err(),
             "an expert count no instance was built for is refused"
         );
+        for (what, mixed) in [
+            (
+                "a wider instance's intermediate width",
+                crate::PartGeometry {
+                    intermediate: 576,
+                    ..second
+                },
+            ),
+            (
+                "a wider instance's expert count",
+                crate::PartGeometry {
+                    experts: 384,
+                    ..second
+                },
+            ),
+            (
+                "a wider instance's top-k",
+                crate::PartGeometry { top_k: 6, ..second },
+            ),
+        ] {
+            assert!(
+                CATALOGUE_DEEPSEEK_MOE.accepts(&mixed).is_err(),
+                "{what} beside the 4096-wide build is refused: {mixed:?}"
+            );
+        }
     }
 
     #[test]
@@ -5766,8 +5793,19 @@ mod tests {
         // over four ranks, i.e. 129,280 rows. The generated rule is that exact pair, not the old
         // hidden_equals(5120).vocab_multiple(128), which accepted widths and vocabularies no head
         // body was compiled for.
-        assert_eq!(CATALOGUE_DEEPSEEK_HEAD.hidden_in, &[4096, 5120]);
-        assert_eq!(CATALOGUE_DEEPSEEK_HEAD.vocab_in, &[32_768, 129_280]);
+        assert!(
+            CATALOGUE_DEEPSEEK_HEAD
+                .hidden_vocab_pairs
+                .contains(&(4096, 32_768))
+        );
+        assert!(
+            CATALOGUE_DEEPSEEK_HEAD
+                .hidden_vocab_pairs
+                .contains(&(5120, 129_280))
+        );
+        assert_eq!(CATALOGUE_DEEPSEEK_HEAD.hidden_vocab_pairs.len(), 2);
+        assert!(CATALOGUE_DEEPSEEK_HEAD.hidden_in.is_empty());
+        assert!(CATALOGUE_DEEPSEEK_HEAD.vocab_in.is_empty());
         assert_eq!(CATALOGUE_DEEPSEEK_HEAD.vocab_multiple, 1);
 
         let served = crate::PartGeometry {
@@ -5791,6 +5829,16 @@ mod tests {
                 vocab: 131_072,
                 ..served
             },
+            // A width beside the other build's vocabulary is not a compiled head either.
+            crate::PartGeometry {
+                hidden: 4096,
+                ..served
+            },
+            crate::PartGeometry {
+                hidden: 5120,
+                vocab: 32_768,
+                ..served
+            },
         ] {
             assert!(
                 CATALOGUE_DEEPSEEK_HEAD.accepts(&wrong).is_err(),
@@ -5807,13 +5855,26 @@ mod tests {
         assert!(CATALOGUE_DEEPSEEK_MLA.hidden_in.contains(&5120));
         assert!(CATALOGUE_DEEPSEEK_MLA.hidden_in.contains(&4096));
         assert_eq!(CATALOGUE_DEEPSEEK_MLA.head_dim_in, &[512]);
-        assert_eq!(CATALOGUE_DEEPSEEK_MLA.max_positions, 1 << 21);
+        assert!(
+            CATALOGUE_DEEPSEEK_MLA
+                .hidden_positions
+                .contains(&(5120, 1 << 21))
+        );
+        assert!(
+            CATALOGUE_DEEPSEEK_MLA
+                .hidden_positions
+                .contains(&(4096, 1 << 20))
+        );
         assert!(CATALOGUE_DEEPSEEK_MLA.top_k_in.is_empty());
         assert!(CATALOGUE_DEEPSEEK_INDEXER.hidden_in.contains(&5120));
         assert_eq!(CATALOGUE_DEEPSEEK_INDEXER.head_dim_in, &[128]);
         assert_eq!(CATALOGUE_DEEPSEEK_INDEXER.top_k_in, &[512]);
         assert_eq!(CATALOGUE_DEEPSEEK_INDEXER.max_heads, Some(32));
-        assert_eq!(CATALOGUE_DEEPSEEK_INDEXER.max_positions, 1 << 21);
+        assert!(
+            CATALOGUE_DEEPSEEK_INDEXER
+                .hidden_positions
+                .contains(&(4096, 1 << 20))
+        );
 
         let mla = crate::PartGeometry {
             hidden: 5120,
@@ -5831,6 +5892,15 @@ mod tests {
         assert!(
             CATALOGUE_DEEPSEEK_MLA.accepts(&wrong_head_dim).is_err(),
             "a head dimension no instance was built for is refused"
+        );
+        let wider_context = crate::PartGeometry {
+            hidden: 4096,
+            positions: 1 << 21,
+            ..mla
+        };
+        assert!(
+            CATALOGUE_DEEPSEEK_MLA.accepts(&wider_context).is_err(),
+            "the 4096-wide build does not inherit the 5120-wide instance's context"
         );
 
         let indexer = crate::PartGeometry {
@@ -5851,6 +5921,58 @@ mod tests {
             CATALOGUE_DEEPSEEK_INDEXER.accepts(&wider_indexer).is_err(),
             "an index head width no instance was built for is refused"
         );
+    }
+
+    #[test]
+    fn the_seam_rule_binds_the_stream_count_to_its_width() {
+        // The mHC bodies compile the residual-stream count beside the hidden width. The
+        // generated rule is the pair, so the released four-stream seam is not offered to the
+        // 4096-wide proof build (and vice versa).
+        assert!(
+            CATALOGUE_DEEPSEEK_HYPERCONNECTION
+                .hidden_streams_pairs
+                .contains(&(5120, 4))
+        );
+        assert!(
+            CATALOGUE_DEEPSEEK_HYPERCONNECTION
+                .hidden_streams_pairs
+                .contains(&(4096, 2))
+        );
+        let released = crate::PartGeometry {
+            hidden: 5120,
+            streams: 4,
+            ..crate::PartGeometry::new()
+        };
+        assert_eq!(
+            CATALOGUE_DEEPSEEK_HYPERCONNECTION.accepts(&released),
+            Ok(())
+        );
+        let proof = crate::PartGeometry {
+            hidden: 4096,
+            streams: 2,
+            ..released
+        };
+        assert_eq!(CATALOGUE_DEEPSEEK_HYPERCONNECTION.accepts(&proof), Ok(()));
+        for mixed in [
+            crate::PartGeometry {
+                streams: 2,
+                ..released
+            },
+            crate::PartGeometry {
+                hidden: 4096,
+                streams: 4,
+                ..released
+            },
+            crate::PartGeometry {
+                streams: 3,
+                ..released
+            },
+        ] {
+            assert!(
+                CATALOGUE_DEEPSEEK_HYPERCONNECTION.accepts(&mixed).is_err(),
+                "a stream count no instance pairs with that width is refused: {mixed:?}"
+            );
+        }
     }
 
     #[test]

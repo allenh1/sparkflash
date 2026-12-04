@@ -3871,7 +3871,8 @@ fn run_layer_query_path(
             layer as u32,
             0,
         );
-        mxfp8_gemv_launch::launch(cuda, kernel, &params)?;
+        let max_inner = u32::try_from(crate::plan::hidden()).unwrap_or(u32::MAX);
+        mxfp8_gemv_launch::launch_within(cuda, kernel, &params, max_inner)?;
         let mut raw = vec![0u8; wq_b_cols * 2];
         cuda.copy_dtoh(&mut raw, &out)
             .map_err(|error| format!("layer-0 query path: wq_b dtoh: {error}"))?;
@@ -4345,7 +4346,8 @@ fn run_layer_attention_output(
             layer as u32,
             0,
         );
-        mxfp8_gemv_launch::launch(cuda, wo_b_kernel, &wo_b_params)?;
+        let max_inner = u32::try_from(crate::plan::hidden()).unwrap_or(u32::MAX);
+        mxfp8_gemv_launch::launch_within(cuda, wo_b_kernel, &wo_b_params, max_inner)?;
         partial_raw.clear();
         partial_raw.resize(crate::plan::hidden() * 2, 0);
         cuda.copy_dtoh(&mut partial_raw, &partial)
@@ -6250,6 +6252,8 @@ struct SeamDevice<'a> {
     cols: usize,
     /// The reduction width (`q_lora_rank`).
     inner: usize,
+    /// The plan's hidden width: the host-weight GEMV's compiled shared-row bound.
+    dim: usize,
     /// Every device allocation this arm owns, freed when the run scope drops it.
     allocations: Vec<Deviceptr>,
     /// The host arm, for the projections this arm does not serve.
@@ -6450,6 +6454,7 @@ impl<'a> SeamDevice<'a> {
             out,
             cols,
             inner,
+            dim: crate::plan::hidden(),
             allocations,
             host: sparkflash_engine::forward::attention::HostAttentionProjectionBackend,
             hostw,
@@ -6854,8 +6859,15 @@ impl<'a> SeamDevice<'a> {
             layer as u32,
             0,
         );
-        sparkflash_kernels::hostw_gemv_launch::launch_mode(self.cuda, kernel, staged.mode, &params)
-            .map_err(|error| shape(format!("launch: {error}")))?;
+        let max_inner = u32::try_from(self.dim).unwrap_or(u32::MAX);
+        sparkflash_kernels::hostw_gemv_launch::launch_mode_within(
+            self.cuda,
+            kernel,
+            staged.mode,
+            &params,
+            max_inner,
+        )
+        .map_err(|error| shape(format!("launch: {error}")))?;
         let mut raw = vec![0u8; cols * staged.mode.out_element_bytes()];
         self.cuda
             .copy_dtoh(&mut raw, &self.wide_out)
@@ -6882,13 +6894,16 @@ fn launch_hostw_row(
     out: Deviceptr,
     cols: u32,
     inner: u32,
+    max_inner: u32,
     layer: u32,
 ) -> Result<(), String> {
     let params = sparkflash_kernels::hostw_gemv_launch::HostwGemvParams::new(
         a_row, weight, out, 1, cols, inner, 0, layer, 0,
     );
-    sparkflash_kernels::hostw_gemv_launch::launch_mode(cuda, kernel, mode, &params)
-        .map_err(|error| format!("layer device: the seam's host-weight GEMV: {error}"))
+    sparkflash_kernels::hostw_gemv_launch::launch_mode_within(
+        cuda, kernel, mode, &params, max_inner,
+    )
+    .map_err(|error| format!("layer device: the seam's host-weight GEMV: {error}"))
 }
 
 /// Whether one host-weight statement's kernel stores its accumulator as f32 or as one bf16 round.
@@ -15410,6 +15425,7 @@ impl crate::layer_device::LayerStages for DeviceLayer<'_> {
                     Deviceptr(owner_wkv_base + offset),
                     u32::try_from(ring.head_dim).unwrap_or(u32::MAX),
                     u32::try_from(self.dim).unwrap_or(u32::MAX),
+                    u32::try_from(self.dim).unwrap_or(u32::MAX),
                     u32::try_from(layer).unwrap_or(u32::MAX),
                 )?;
             }
@@ -15422,6 +15438,7 @@ impl crate::layer_device::LayerStages for DeviceLayer<'_> {
                     weight,
                     Deviceptr(owner_wgate_base + offset),
                     u32::try_from(ring.head_dim).unwrap_or(u32::MAX),
+                    u32::try_from(self.dim).unwrap_or(u32::MAX),
                     u32::try_from(self.dim).unwrap_or(u32::MAX),
                     u32::try_from(layer).unwrap_or(u32::MAX),
                 )?;
@@ -15514,6 +15531,7 @@ impl crate::layer_device::LayerStages for DeviceLayer<'_> {
                     ring.wk_f32,
                     u32::try_from(self.index_head_dim).unwrap_or(u32::MAX),
                     self.head_width,
+                    u32::try_from(self.dim).unwrap_or(u32::MAX),
                     u32::try_from(layer).unwrap_or(u32::MAX),
                 )?;
                 sparkflash_kernels::pool_group_launch::launch_k_norm(
@@ -15646,6 +15664,7 @@ impl crate::layer_device::LayerStages for DeviceLayer<'_> {
                 weights_proj,
                 ring.weights_bf16,
                 u32::try_from(self.index_n_heads).unwrap_or(u32::MAX),
+                u32::try_from(self.dim).unwrap_or(u32::MAX),
                 u32::try_from(self.dim).unwrap_or(u32::MAX),
                 u32::try_from(layer).unwrap_or(u32::MAX),
             )?;

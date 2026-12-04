@@ -379,7 +379,6 @@ fn render(input: &Input, own: &[Part]) -> String {
     let _ = writeln!(out, "serving defaults (DEFAULTS): {defaults}");
 
     render_formats(&mut out, architecture, input, arm.is_some());
-    render_formats(&mut out, architecture, input, arm.is_some());
     // The parts the family writes itself, before the shared report and scan sections that
     // judge the catalogue's coverage.
     if !own.is_empty() {
@@ -658,6 +657,11 @@ mod tests {
     fn the_preview_names_a_stored_format_and_a_bytes_per_token_floor() {
         let text = preview();
         assert!(text.contains("stored formats: dense BF16"));
+        assert_eq!(
+            text.matches("stored formats: dense").count(),
+            1,
+            "the preview prints the stored-format block once:\n{text}"
+        );
         assert!(text.contains("bytes/token floor"), "no floor in:\n{text}");
         let floor_line = text
             .lines()

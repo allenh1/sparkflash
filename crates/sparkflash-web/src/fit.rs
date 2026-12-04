@@ -465,6 +465,17 @@ fn scan_gaps(
     world: usize,
     tensors: Option<&TensorIndex>,
 ) -> Result<(), Vec<String>> {
+    scan_gaps_with(config, architecture, world, tensors, None)
+}
+
+/// [scan_gaps], reusing a report the caller already computed for `(Sm121, world)`.
+fn scan_gaps_with(
+    config: &str,
+    architecture: &Architecture,
+    world: usize,
+    tensors: Option<&TensorIndex>,
+    report: Option<&ScanReport>,
+) -> Result<(), Vec<String>> {
     let profile = profile_for_model_type(&architecture.family);
     if let Some(profile) = profile
         && !profile.worlds.contains(&world)
@@ -482,12 +493,19 @@ fn scan_gaps(
         return sparkflash_ops::parts::host_reference_refusal(architecture)
             .map_or(Ok(()), |reason| Err(vec![reason]));
     }
-    let report = scan(ScanInputs {
-        config,
-        tensors,
-        target: Target::Sm121,
-        world,
-    });
+    let computed;
+    let report = match report {
+        Some(report) if report.target == Target::Sm121 && report.world == world => report,
+        _ => {
+            computed = scan(ScanInputs {
+                config,
+                tensors,
+                target: Target::Sm121,
+                world,
+            });
+            &computed
+        }
+    };
     if let Some(error) = &report.error {
         return Err(vec![format!("an execution plan at TP={world}: {error}")]);
     }
@@ -643,6 +661,11 @@ pub fn judge(evidence: &Evidence<'_>, cluster: &Cluster) -> Fit {
         text.hash(&mut hasher);
         hasher.finish()
     });
+    // One scan per (target, width) feeds the page, and the same reports are what each width's
+    // engine gate reads: a fit computes the matrix once instead of scanning it a second time.
+    let reports = evidence.config.map_or_else(Vec::new, |config| {
+        scan_reports(config, evidence.tensors, SCAN_TARGETS, &WORLDS)
+    });
     let configurations: Vec<Configuration> = WORLDS
         .iter()
         .map(|&world| {
@@ -656,6 +679,7 @@ pub fn judge(evidence: &Evidence<'_>, cluster: &Cluster) -> Fit {
                 tensors: evidence.tensors,
                 window,
                 cluster,
+                reports: &reports,
             })
         })
         .collect();
@@ -673,9 +697,7 @@ pub fn judge(evidence: &Evidence<'_>, cluster: &Cluster) -> Fit {
         cluster: *cluster,
         missing,
         configurations,
-        scans: evidence.config.map_or_else(Vec::new, |config| {
-            scan_views(config, evidence.tensors, SCAN_TARGETS, &WORLDS)
-        }),
+        scans: reports.iter().map(ScanView::of).collect(),
     };
     fit.summary = summary(&fit);
     fit
@@ -691,6 +713,7 @@ struct ConfigurationInputs<'a> {
     tensors: Option<&'a TensorIndex>,
     window: Option<usize>,
     cluster: &'a Cluster,
+    reports: &'a [ScanReport],
 }
 
 fn configuration(inputs: ConfigurationInputs<'_>) -> Configuration {
@@ -704,11 +727,16 @@ fn configuration(inputs: ConfigurationInputs<'_>) -> Configuration {
         tensors,
         window,
         cluster,
+        reports,
     } = inputs;
     let mut reasons = Vec::new();
     let mut notes = Vec::new();
-    let derived =
-        architecture.map(|(architecture, key)| derive(config, architecture, key, world, tensors));
+    let derived = architecture.map(|(architecture, key)| {
+        let report = reports
+            .iter()
+            .find(|report| report.target == Target::Sm121 && report.world == world);
+        derive(config, architecture, key, world, tensors, report)
+    });
     let architecture = architecture.map(|(architecture, _)| architecture);
     let engine_ready = match &derived {
         Some(derived) => match &derived.gaps {
@@ -882,12 +910,13 @@ fn derive(
     key: Option<u64>,
     world: usize,
     tensors: Option<&TensorIndex>,
+    report: Option<&ScanReport>,
 ) -> Derived {
     let compute = || Derived {
         // The architecture came from this same document; a report over no document is not a
         // claim that the checkpoint is clean.
         gaps: config.map_or(Ok(()), |config| {
-            scan_gaps(config, architecture, world, tensors)
+            scan_gaps_with(config, architecture, world, tensors, report)
         }),
         planned: planned_rank_bytes(architecture, world),
     };

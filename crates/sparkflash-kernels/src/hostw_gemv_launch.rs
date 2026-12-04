@@ -291,8 +291,26 @@ pub fn launch_mode(
     mode: Mode,
     params: &HostwGemvParams,
 ) -> Result<(), String> {
+    launch_mode_within(cuda, kernel, mode, params, MAX_INNER)
+}
+
+/// [launch_mode], refusing past `max_inner` instead of the released [MAX_INNER].
+///
+/// A second-shape cubin carries its own compiled shared row; a caller that knows the loaded
+/// instance's width passes it here so an over-wide launch is refused on the host, not by the
+/// kernel's silent shape contract.
+///
+/// # Errors
+/// As [check_within] and [grid].
+pub fn launch_mode_within(
+    cuda: &Cuda,
+    kernel: Kernel,
+    mode: Mode,
+    params: &HostwGemvParams,
+    max_inner: u32,
+) -> Result<(), String> {
     let _ = mode;
-    check(params)?;
+    check_within(params, max_inner)?;
     let grid = grid(params.rows(), params.cols())?;
     cuda.launch(kernel, grid, BLOCK, params.as_slice())
 }
@@ -304,6 +322,14 @@ pub fn launch_mode(
 /// column count, a zero reduction length, a reduction that is not whole 32-value blocks, or one
 /// longer than [MAX_INNER].
 pub fn check(params: &HostwGemvParams) -> Result<(), String> {
+    check_within(params, MAX_INNER)
+}
+
+/// [check], refusing a reduction longer than `max_inner` (the loaded instance's width).
+///
+/// # Errors
+/// As [check], with `max_inner` in place of the released bound.
+pub fn check_within(params: &HostwGemvParams, max_inner: u32) -> Result<(), String> {
     if params.rows() != ROWS {
         return Err(format!(
             "the host-weight GEMV computes exactly {ROWS} output row, the launch asked for {}",
@@ -327,9 +353,9 @@ pub fn check(params: &HostwGemvParams) -> Result<(), String> {
             params.inner()
         ));
     }
-    if params.inner() > MAX_INNER {
+    if params.inner() > max_inner {
         return Err(format!(
-            "the host-weight GEMV holds {MAX_INNER} activation values in shared memory, the launch asked for inner = {}",
+            "the host-weight GEMV holds {max_inner} activation values in shared memory, the launch asked for inner = {}",
             params.inner()
         ));
     }
@@ -397,6 +423,10 @@ mod tests {
         assert_eq!(params.as_slice()[2], 0x3000);
         assert_eq!(params.as_slice()[8], 42);
         assert!(check(&params).is_ok());
+        assert!(
+            check_within(&params, 4096).is_err(),
+            "the 4096-wide proof build refuses the released 5120 reduction"
+        );
         let wide = HostwGemvParams::new(
             Deviceptr(1),
             Deviceptr(2),

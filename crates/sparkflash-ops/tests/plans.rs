@@ -510,7 +510,12 @@ fn a_deepseek_moe_gemm_at_tp1_is_refused_by_its_intermediate_width() {
     requirement.geometry.top_k = 6;
     let error = GroupedMoeGemmPlan::new(CTX, &requirement, 8, StreamId(0))
         .expect_err("the b12x kernel is compiled at 576");
-    assert!(error.to_string().contains("intermediate 2304"), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("(hidden, intermediate, experts, top-k) (5120, 2304, 384, 6)"),
+        "{error}"
+    );
     assert!(error.to_string().contains("576"), "{error}");
 }
 

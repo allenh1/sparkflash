@@ -796,13 +796,12 @@ mod tests {
         let error = resolver
             .resolve(&requirement)
             .expect_err("the b12x kernel is compiled at 576");
-        // The routed rule is the set of rank-local widths the instance list built, so the full
-        // 2,304-wide expert intermediate is refused against that set by name.
+        // The routed rule is the set of rank-local shapes the instance list built, so the full
+        // 2,304-wide expert intermediate is refused against that set by name: the message names
+        // the whole (hidden, intermediate, experts, top-k) tuple, not one field of it.
         assert!(
-            error
-                .reasons
-                .iter()
-                .any(|reason| reason.contains("intermediate 2304")),
+            error.reasons.iter().any(|reason| reason
+                .contains("(hidden, intermediate, experts, top-k) (5120, 2304, 384, 6)")),
             "{error}"
         );
         assert_eq!(error.cause, ResolveCause::ShapeOrFormatRefused);

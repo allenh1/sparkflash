@@ -97,8 +97,12 @@ fn boolean(facts: &BTreeMap<String, FactValue>, name: &str, default: bool) -> bo
 /// Every field is read from [EnginePlan::model_facts]; no literal model value survives here.
 ///
 /// # Errors
-/// A fact the plan does not carry, or one of the wrong type. The forward refuses to open rather
-/// than inventing a value for a field the description left out.
+/// A required fact the plan does not carry, or one of the wrong type. The forward refuses to
+/// open rather than inventing a value for a field the description must state. A fact that
+/// describes an optional family (the sliding window, the DSpark stage, Engram) takes the
+/// family-absent value when the description leaves it unset or stores `null`: zero layers, zero
+/// taps, no Engram tables. Those defaults are the absence of the family, not a guessed model
+/// value.
 pub fn values_from_plan(plan: &EnginePlan) -> Result<ModelConfig, ConfigError> {
     let facts = plan.model_facts();
     let compress_ratios = integers(facts, "compress_ratios")?;
@@ -963,7 +967,7 @@ static DESCRIPTION: Mutex<Option<&'static Description>> = Mutex::new(None);
 /// A plan whose facts do not fill the value object.
 pub fn install(plan: EnginePlan) -> Result<&'static Description, ConfigError> {
     let description: &'static Description = Box::leak(Box::new(Description::new(plan)?));
-    check_language_parts(description)?;
+    check_parts(description)?;
     *DESCRIPTION
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(description);
@@ -1295,20 +1299,21 @@ pub const fn forward_has_body(part: Part) -> bool {
 /// Refuse, at open, a language block part the forward has no body for.
 ///
 /// # Errors
-/// The part is not in [forward_has_body]; the message names it and its block.
-pub fn check_language_parts(description: &Description) -> Result<(), ConfigError> {
+/// A part in any stack (language, draft or vision) is not in [forward_has_body]; the message
+/// names the stack, the block and the part. The fused-seam checks below are language-only.
+pub fn check_parts(description: &Description) -> Result<(), ConfigError> {
     for stack in description.plan().stacks() {
-        if stack.kind != sparkflash_model::StackKind::Language {
-            continue;
-        }
         for block in &stack.blocks {
             for instance in &block.parts {
                 if !forward_has_body(instance.part) {
                     return Err(format!(
-                        "forward open: block {} carries the part {:?}, which this forward has no body for",
-                        block.index, instance.part
+                        "forward open: the {:?} stack's block {} carries the part {:?}, which this forward has no body for",
+                        stack.kind, block.index, instance.part
                     ));
                 }
+            }
+            if stack.kind != sparkflash_model::StackKind::Language {
+                continue;
             }
             let has = |part| block.parts.iter().any(|instance| instance.part == part);
             // The fused attention-post/FFN seam is one body that spans the attention part and
@@ -1603,6 +1608,6 @@ mod tests {
             eprintln!("skipping: the released checkpoint is not on this host");
             return;
         };
-        check_language_parts(description).expect("every DeepSeek language part has a body");
+        check_parts(description).expect("every DeepSeek part has a body");
     }
 }

@@ -306,10 +306,10 @@ The catalogue keys and the generated rules are:
 
 | key | instances | generated rule |
 | --- | --- | --- |
-| `deepseek-hyperconnection` | the six mHC entries | `hidden_equals(5120).streams_between(4, 4)` |
-| `deepseek-rope` | `rope_rotate_bf16`, `kv_norm_rope_bf16`, `rope_rotate_rows_bf16` | `hidden_equals(5120)` |
+| `deepseek-hyperconnection` | the mHC entries | `hidden_in(&[4096, 5120]).hidden_streams_pairs(&[(4096, 2), (5120, 4)])` |
+| `deepseek-rope` | `rope_rotate_bf16`, `kv_norm_rope_bf16`, `rope_rotate_rows_bf16` | `hidden_in(&[4096, 5120])` |
 | `deepseek-quantize` | `w8a8_prologue_e4m3`, `w8a8_prologue_bf16_e4m3`, `window_quant_fp8_bf16` | `ANY` (`catalogue_hidden = false`) |
-| `deepseek-rows-norm` | `rmsnorm_sm121` | `hidden_equals(5120)` (the rows family's `opt_rmsnorm_bf16` shares it) |
+| `deepseek-rows-norm` | `rmsnorm_sm121` | `hidden_in(&[4096, 5120])` (the rows family's `opt_rmsnorm_bf16` shares it) |
 
 `catalogue_hidden = false` is the runtime-width escape: the quantiser entries state that their
 body has no compiled hidden shape, and `sparkflash-ops/build.rs` then emits an open rule rather
@@ -362,9 +362,11 @@ six so the compile group has one complete vocabulary; an entry reads only the on
 expert instances already prove that key's `(hidden, experts, top-k)` set, so
 `sparkflash-ops/build.rs` treats a `drafter` row as a hidden-width contributor only: it adds
 `hidden` but does not invent an experts/top-k triple the drafter does not have. The generated
-`CATALOGUE_DEEPSEEK_MTP` is unchanged — `hidden_equals(5120)`, `routed_shapes = [(5120, 128, 3)]`,
-no intermediate width — and `(Part::Mtp, Image::Deepseek)` keeps using it. A geometry whose hidden
-width is not 5120 is refused by name by `ShapeConstraint::accepts`; there is no silent fallback.
+`CATALOGUE_DEEPSEEK_MTP` carries the two released/proof shapes — `hidden_in(&[4096, 5120])`,
+`routed_shapes = [(4096, 32, 2), (5120, 128, 3)]`, no intermediate width — and
+`(Part::Mtp, Image::Deepseek)` keeps using it. A geometry whose hidden width is neither 5120 nor
+4096, or whose routed triple is not one of those pairs, is refused by name by
+`ShapeConstraint::accepts`; there is no silent fallback.
 
 **The source.** The no-instance `#error` lists every entry's macros. Each entry defines the
 shape macros it reads from its own `SPARK_INSTANCE_*` values and `#undef`s them at the end of its
@@ -411,7 +413,11 @@ instance macros, and a mixed-shape line in one cubin fails a `static_assert`. `o
 takes `OMR_EXPERTS`/`OMR_TOPK` and `OMM_HIDDEN`/`OMM_INTER`/`OMM_TOPK` the same way, and
 `opt_misc_sm121.cu`'s `OPT_LM_HIDDEN` comes from the LM-head instance. The two b12x GEMVs had a
 literal `MAX_INNER 5120`; each is now its instance's `hidden`, so the second shape moves the
-shared-memory array and the wrapper's refusal bound together. The generic bodies
+shared-memory array and the kernel's in-body shape contract together. The Rust launch wrappers
+keep `MAX_INNER = 5120` as the released instance's pre-check; a caller that knows the loaded
+instance passes its width to `check_within`/`launch_within` (the seam device arm and the
+layer-0 attention projections do), so a second-shape launch is refused on the host as well. The
+generic bodies
 (`opt_gemv_sm121.cu`, `b12x_mxfp8_dense_sm121.cu` and its M1 sibling) take their widths as
 runtime arguments; they are listed because they are released entries, and their macros are unused
 rather than defaulted. `b12x_hostw_gemv_m1_sm121.cu` is included by `opt_rows_sm121.cu`; the
@@ -488,12 +494,12 @@ takes its dimensions at run time (`ratio`, `head_dim`, `cols`, `blocks`, `count`
 zero extent with a message naming the symbol instead of launching a kernel that writes nothing.
 
 **The catalogue.** The instances that prove the released geometry carry
-`catalogue = "deepseek-head"`. `crates/sparkflash-ops/build.rs` reads the head family's
+`catalogue = "deepseek-head"`. `crates/sparkflash-ops/build.rs` reads each head instance's
 `(hidden, ranks * vocab_per_rank)` pair and emits `CATALOGUE_DEEPSEEK_HEAD =
-ShapeConstraint::ANY.hidden_equals(5120).vocab_equals(129280)`; `src/parts.rs` uses it for both
-the `LmHead` and `Embedding` DeepSeek entries. The old hand-written
-`hidden_equals(5120).vocab_multiple(128)` is gone, so a 4096-wide or differently sized head is
-refused by name before a weight is read.
+ShapeConstraint::ANY.hidden_vocab_pairs(&[(4096, 32768), (5120, 129280)])`; `src/parts.rs` uses
+it for both the `LmHead` and `Embedding` DeepSeek entries. The old hand-written
+`hidden_equals(5120).vocab_multiple(128)` is gone, so a width beside another build's vocabulary
+(4096 with 129,280, or 5120 with 32,768) is refused by name before a weight is read.
 
 **The proof.** The released cubins compile to the baseline bytes under their instance defines
 (nvcc 13.0.88, sm_121a), so the first proof step holds and neither disassembly nor launch outputs
@@ -514,9 +520,10 @@ that symbol; it is absent from the released cubin and from the baseline. The pro
 
 **What the next family should know.** A head-shape instance must carry `hidden` even for
 `lm_head_reduce`, which does not read it: the family key list is what the three readers validate.
-The generated `vocab_equals` is a new `ShapeConstraint` field; use it rather than
-`vocab_multiple` when a body's vocabulary is a compiled count, because a multiple still admits
-larger counts. The `m4_abi` static-assert scan resolves the released instance defines through
+The generated `hidden_vocab_pairs` binds a head's width to its vocabulary; use it rather than
+`vocab_multiple` or independent `vocab_in`/`hidden_in` sets, which would admit a width beside
+another build's vocabulary. The `m4_abi` static-assert scan resolves the released instance
+defines through
 `crate::instances::<CUBIN>_DEFINES`; a source whose asserts name a second-shape macro needs that
 cubin's generated defines too, or the scan sees an unknown identifier.
 
@@ -639,14 +646,16 @@ released branch last in the preprocessor chain because the Rust constant readers
 generates
 
 ```text
-CATALOGUE_DEEPSEEK_MLA = ANY.hidden_equals(5120).head_dim_equals(512).positions(0, 2097152)
+CATALOGUE_DEEPSEEK_MLA = ANY.hidden_in(&[4096, 5120]).head_dim_in(&[512])
+    .hidden_positions(&[(4096, 1048576), (5120, 2097152)])
 ```
 
 `deepseek-indexer` is carried by the eleven released selection entries and generates
 
 ```text
-CATALOGUE_DEEPSEEK_INDEXER = ANY.hidden_equals(5120).head_dim_equals(128)
-    .top_k_equals(512).max_heads(32).positions(0, 2097152)
+CATALOGUE_DEEPSEEK_INDEXER = ANY.hidden_in(&[4096, 5120]).head_dim_in(&[128])
+    .top_k_in(&[512]).max_heads(32)
+    .hidden_positions(&[(4096, 1048576), (5120, 2097152)])
 ```
 
 Those two rules replace the hand-written `(MlaAttention, Deepseek)` and
@@ -705,8 +714,8 @@ macros onto the included source's, the same pattern D.2 uses.
 **The catalogue.** `crates/sparkflash-ops/build.rs` emits
 
 ```text
-CATALOGUE_DEEPSEEK_CSA2 = ANY.hidden_equals(5120).head_dim_equals(512).min_ratio(1)
-    .positions(0, 2097152)
+CATALOGUE_DEEPSEEK_CSA2 = ANY.hidden_in(&[4096, 5120]).head_dim_in(&[512])
+    .min_ratio(1).hidden_positions(&[(4096, 1048576), (5120, 2097152)])
 ```
 
 and `src/parts.rs` uses it for `(Part::Csa2Compression, Image::Deepseek)`. The hand-written

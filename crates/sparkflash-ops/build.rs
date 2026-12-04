@@ -66,6 +66,24 @@ fn list(values: &BTreeSet<u64>) -> String {
     format!("&[{}]", items.join(", "))
 }
 
+/// One `&'static [(usize, usize)]` literal for a generated rule.
+fn pair_list(values: &BTreeSet<(u64, u64)>) -> String {
+    let items: Vec<String> = values
+        .iter()
+        .map(|(left, right)| format!("({left}usize, {right}usize)"))
+        .collect();
+    format!("&[{}]", items.join(", "))
+}
+
+/// One `&'static [(usize, usize, usize, usize)]` literal for a generated rule.
+fn quad_list(values: &BTreeSet<(u64, u64, u64, u64)>) -> String {
+    let items: Vec<String> = values
+        .iter()
+        .map(|(a, b, c, d)| format!("({a}usize, {b}usize, {c}usize, {d}usize)"))
+        .collect();
+    format!("&[{}]", items.join(", "))
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed={INSTANCES}");
@@ -108,7 +126,12 @@ fn generate() -> String {
     let mut head_dim: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
     let mut index_topk: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
     let mut index_heads: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
-    let mut positions: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+    // The correlations the independent field sets cannot express: a head's (hidden, vocab)
+    // pair, a seam's (hidden, streams) pair, the routed parts' (hidden, intermediate, experts,
+    // top-k) shape, and each width's compiled context.
+    let mut hidden_streams: BTreeMap<String, BTreeSet<(u64, u64)>> = BTreeMap::new();
+    let mut routed_parts: BTreeMap<String, BTreeSet<(u64, u64, u64, u64)>> = BTreeMap::new();
+    let mut hidden_positions: BTreeMap<String, BTreeSet<(u64, u64)>> = BTreeMap::new();
     // The compression ratio a CSA2 instance proves. The source takes the ratio at run time, so
     // the catalogue carries the minimum the released instances name rather than an equality.
     let mut ratio: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
@@ -200,12 +223,13 @@ fn generate() -> String {
                         panic!("sparkflash-ops: {key} has no positive integer ratio")
                     }));
             }
-            positions
+            let bound = positive("positions").unwrap_or_else(|| {
+                panic!("sparkflash-ops: {key} has no positive integer positions")
+            });
+            hidden_positions
                 .entry(key.clone())
                 .or_default()
-                .insert(positive("positions").unwrap_or_else(|| {
-                    panic!("sparkflash-ops: {key} has no positive integer positions")
-                }));
+                .insert((width, bound));
             continue;
         }
         if family == "head" {
@@ -287,6 +311,10 @@ fn generate() -> String {
             && let Some(count) = positive("hc")
         {
             streams.entry(key.clone()).or_default().insert(count);
+            hidden_streams
+                .entry(key.clone())
+                .or_default()
+                .insert((width, count));
         }
         if let Some(value) = positive("experts") {
             experts.entry(key.clone()).or_default().insert(value);
@@ -302,6 +330,14 @@ fn generate() -> String {
             && let (Some(e), Some(k)) = (positive("experts"), positive("top_k"))
         {
             shapes.entry(key.clone()).or_default().insert((width, e, k));
+            if let Some(intermediate) = positive("intermediate")
+                && claims
+            {
+                routed_parts
+                    .entry(key.clone())
+                    .or_default()
+                    .insert((width, intermediate, e, k));
+            }
         }
         if let Some(multiple) = table.get("intermediate_multiple") {
             let multiple = multiple
@@ -341,19 +377,17 @@ fn generate() -> String {
     for key in &keys {
         let name = format!("CATALOGUE_{}", key.to_ascii_uppercase().replace('-', "_"));
         if let Some(head) = head_shapes.get(key) {
-            // A head body is compiled for one (hidden, vocabulary) pair. Refuse to emit a looser
-            // rule if a key ever names two pairs: the generated rule is an equality, not a bound.
-            let hidden: BTreeSet<u64> = head.iter().map(|(hidden, _)| *hidden).collect();
-            let vocab: BTreeSet<u64> = head.iter().map(|(_, vocab)| *vocab).collect();
+            // A head body is compiled for one (hidden, vocabulary) pair. The pairs are emitted
+            // together: independent sets would accept a width beside another body's vocabulary,
+            // which is a shape no head cubin was built for.
             let _ = writeln!(
                 generated,
                 "#[allow(dead_code)] // a generated rule exists for every catalogue key, used or not"
             );
             let _ = writeln!(
                 generated,
-                "pub(crate) const {name}: ShapeConstraint = ShapeConstraint::ANY\n    .hidden_in({})\n    .vocab_in({});",
-                list(&hidden),
-                list(&vocab)
+                "pub(crate) const {name}: ShapeConstraint = ShapeConstraint::ANY\n    .hidden_vocab_pairs({});",
+                pair_list(head)
             );
             continue;
         }
@@ -443,9 +477,8 @@ fn generate() -> String {
                 let min = values.iter().min().expect("one compression ratio");
                 parts.push(format!(".min_ratio({min})"));
             }
-            if let Some(values) = positions.get(key) {
-                let max = values.iter().max().expect("one position bound");
-                parts.push(format!(".positions(0, {max})"));
+            if let Some(bounds) = hidden_positions.get(key) {
+                parts.push(format!(".hidden_positions({})", pair_list(bounds)));
             }
             let expression = if parts.is_empty() {
                 "ShapeConstraint::ANY".to_owned()
@@ -498,19 +531,28 @@ fn generate() -> String {
             {
                 parts.push(format!(".hidden_in({})", list(widths)));
             }
-            if let Some(multiple) = intermediate_multiple.get(key) {
+            let routed = routed_parts
+                .get(key)
+                .filter(|_| claims_intermediate.get(key).copied().unwrap_or(true));
+            if let Some(parts4) = routed {
+                parts.push(format!(".routed_parts({})", quad_list(parts4)));
+            } else if let Some(multiple) = intermediate_multiple.get(key) {
                 parts.push(format!(".intermediate_multiple({multiple})"));
             } else if claims_intermediate.get(key).copied().unwrap_or(false)
                 && let Some(widths) = intermediate.get(key)
             {
                 parts.push(format!(".intermediate_in({})", list(widths)));
             }
-            if let Some(counts) = streams.get(key) {
-                let min = counts.iter().min().expect("one stream count");
-                let max = counts.iter().max().expect("one stream count");
-                parts.push(format!(".streams_between({min}, {max})"));
+            if streams.contains_key(key) {
+                let Some(bounds) = hidden_streams.get(key) else {
+                    panic!(
+                        "sparkflash-ops: {key} names residual streams but no instance pairs them"
+                    );
+                };
+                parts.push(format!(".hidden_streams_pairs({})", pair_list(bounds)));
             }
-            if let Some(triples) = shapes.get(key)
+            if routed.is_none()
+                && let Some(triples) = shapes.get(key)
                 && !triples.is_empty()
             {
                 let list = triples

@@ -272,7 +272,7 @@ impl EnginePlan {
         // The layout states each part's stored dtype. That dtype, not the part's kind, decides
         // the operand precision: a block mixer stored in f32 and an attention stored in bf16 are
         // both exact even beside NVFP4 experts.
-        let formats = stored_formats(&architecture);
+        let formats = stored_formats(&architecture)?;
         let model = ModelFamily::of(&architecture.family, &architecture.architectures);
         let mut globals = global_requirements(&architecture, &tp, precision, &formats)?;
         for requirement in &mut globals {
@@ -333,7 +333,7 @@ impl EnginePlan {
             });
         }
         let model_facts = model_facts(&architecture);
-        let stacks = plan_stacks(&architecture);
+        let stacks = plan_stacks(&architecture)?;
         let tensors = plan_tensors(&architecture, &tp, &stacks);
         let symbols = part_symbols(&architecture);
         Ok(Self {
@@ -566,14 +566,20 @@ pub trait EngineBuilder {
 /// so a router's bf16 row does not describe the experts beside it. A scale or index tensor that
 /// names no arithmetic is skipped; an f32 part keeps f32 only when no sibling tensor states a
 /// narrower format.
-fn stored_formats(architecture: &Architecture) -> PartFormats {
+///
+/// # Errors
+/// A layout that matches but cannot be read: the plan refuses rather than reporting every part
+/// as format-less, which would hide a broken layout behind a plausible precision policy.
+fn stored_formats(architecture: &Architecture) -> Result<PartFormats, PlanError> {
     let mut totals = FormatTotals::new();
-    let Ok(Some(layout)) = sparkflash_model::layout::matching(architecture) else {
-        return BTreeMap::new();
+    let Some(layout) = sparkflash_model::layout::matching(architecture)
+        .map_err(|error| PlanError::Invalid(format!("the model layout: {error}")))?
+    else {
+        return Ok(BTreeMap::new());
     };
-    let Ok(tensors) = layout.tensors(architecture) else {
-        return BTreeMap::new();
-    };
+    let tensors = layout
+        .tensors(architecture)
+        .map_err(|error| PlanError::Invalid(format!("the model layout's tensors: {error}")))?;
     for tensor in tensors {
         let block = match tensor.stack {
             StackKind::Draft | StackKind::Vision | StackKind::Audio => None,
@@ -614,7 +620,7 @@ fn stored_formats(architecture: &Architecture) -> PartFormats {
     // A part's format is the one its claimed bytes mostly use: a router's bf16 row beside 256
     // NVFP4 experts does not make the block bf16. An exact tie keeps the later declaration, so a
     // part that states two same-sized classes is reported by the last one the layout names.
-    totals
+    Ok(totals
         .into_iter()
         .filter_map(|(key, formats)| {
             formats
@@ -622,7 +628,7 @@ fn stored_formats(architecture: &Architecture) -> PartFormats {
                 .max_by_key(|(_, weight)| *weight)
                 .map(|(format, _)| (key, format))
         })
-        .collect()
+        .collect())
 }
 
 /// The model-wide facts the open manifest names, read from the typed architecture and the
@@ -995,13 +1001,19 @@ fn model_facts(architecture: &Architecture) -> BTreeMap<String, FactValue> {
 }
 
 /// The description's stacks, preferring the layout's expanded claims when a layout matches.
-fn plan_stacks(architecture: &Architecture) -> Vec<Stack> {
-    if let Ok(Some(layout)) = sparkflash_model::layout::matching(architecture)
-        && let Ok(stacks) = layout.stacks(architecture)
-    {
-        return stacks;
-    }
-    architecture.stacks()
+///
+/// # Errors
+/// A layout that matches but whose stacks cannot be built. A document with no matching layout
+/// keeps the architecture's own stacks, which is a description choice rather than an error.
+fn plan_stacks(architecture: &Architecture) -> Result<Vec<Stack>, PlanError> {
+    let Some(layout) = sparkflash_model::layout::matching(architecture)
+        .map_err(|error| PlanError::Invalid(format!("the model layout: {error}")))?
+    else {
+        return Ok(architecture.stacks());
+    };
+    layout
+        .stacks(architecture)
+        .map_err(|error| PlanError::Invalid(format!("the model layout's stacks: {error}")))
 }
 
 /// Whether the four-rank device bind loads this tensor (the baseline manifest's `resident`

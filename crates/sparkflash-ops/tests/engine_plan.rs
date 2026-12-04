@@ -273,6 +273,11 @@ fn deepseek_moe_refuses_tp1_and_tp2_with_the_intermediate_width() {
     for world in [1, 2] {
         let plan = EnginePlan::from_json(DEEPSEEK, Target::Sm121, world, 0)
             .expect("the plan itself is well formed");
+        let moe = plan
+            .requirements()
+            .find(|requirement| requirement.part == Part::Moe)
+            .expect("a MoE requirement");
+        assert_eq!(moe.geometry.intermediate, 2304 / world);
         let resolver = KernelResolver::new(Target::Sm121, Availability::Catalogue);
         let failures = resolver.failures(&plan);
         assert!(!failures.is_empty(), "TP{world} must refuse");
@@ -283,18 +288,21 @@ fn deepseek_moe_refuses_tp1_and_tp2_with_the_intermediate_width() {
                 "TP{world} refused an unexpected part: {failure}"
             );
             let message = failure.to_string();
+            // The routed rule compares the whole rank-local tuple, so the refusal repeats the
+            // geometry the plan asked for and the set of compiled tuples it refused it against.
             assert!(
-                message.contains(&format!("intermediate {} ", 2304 / world)),
+                message.contains(&format!(
+                    "(hidden, intermediate, experts, top-k) ({}, {}, {}, {})",
+                    moe.geometry.hidden,
+                    moe.geometry.intermediate,
+                    moe.geometry.experts,
+                    moe.geometry.top_k
+                )),
                 "{message}"
             );
             assert!(message.contains("576"), "{message}");
             assert!(message.contains("deepseek_ptx"), "{message}");
         }
-        let moe = plan
-            .requirements()
-            .find(|requirement| requirement.part == Part::Moe)
-            .expect("a MoE requirement");
-        assert_eq!(moe.geometry.intermediate, 2304 / world);
     }
 }
 
