@@ -83,7 +83,11 @@ it (D164):
 - **Images, video and audio.** The tower is stored, and the base's grouped-query body does not
   run the multimodal rotary, so the serve opens text only and says so at load. The prompt
   builder refuses video and audio parts by name.
-- **A DFlash 2 drafter.** None exists at hidden 2048. The release's own MTP block drafts.
+- **The DFlash 2 drafter is opt-in.** The release's own MTP block drafts by default;
+  `SPARKFLASH_DRAFTER=<snapshot>` of RadixArk/Qwen4-35B-A3B-Dflash2 drafts instead. Its block
+  attention is causal (`is_causal: true`, SGLang's decoder attention), which the arm now runs.
+  It was trained against the NVFP4 build, and the taps are the mean of the hyper-connection
+  streams; the producer's tap build is not public, so that convention is unverified.
 
 ## Measured
 
@@ -110,6 +114,7 @@ one stream.
 | Cold prose prompt, 8,132 / 33,661 tokens, index scores on tensor cores (D169) | 4.31 s / 16.88 s (1.99K tok/s) |
 | Held-out NLL, 1,536 forced tokens after 9K-28K, scalar / tensor-core index scores (D169) | 1.6860 / 1.6875 (paired +0.0015 +- 0.0043) |
 | Cold prose prompt, 8,132 / 33,661 tokens, each chunk's PLE rows read under the chunk before | 3.77 s / 14.65 s (2.30K tok/s), same bits |
+| Drafted decode, MTP / the DFlash 2 drafter, same build back to back | 51.0 / 55.7-56.1 tok/s, 2.28 / 2.32 tokens a step, both identical to plain on 6 of 6 turns |
 
 A drafted step's device time (47 ms with every launch timed, three rows), by the stage ledger
 after D166: 15.4 ms the 118 launches over packed copies (the large projections and the verify
