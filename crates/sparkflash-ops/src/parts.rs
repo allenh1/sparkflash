@@ -1037,6 +1037,8 @@ pub const CATALOGUE: &[PartKernel] = &[
         &[
             sym("token_qsa_pool", &[Precision::Bf16, Precision::Fp8E4M3]),
             sym("token_qsa_scores", &[Precision::Bf16, Precision::Fp8E4M3]),
+            // A typed stack's scores on tensor cores, at four index heads of 128 channels.
+            sym("token_qsa_scores_mma", &[Precision::Bf16]),
             sym("token_qsa_pick", &[Precision::Bf16, Precision::Fp8E4M3]),
         ],
         false,

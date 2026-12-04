@@ -5243,6 +5243,8 @@ pub struct MeanPoolIndexer {
     groups: [Option<(usize, Bound)>; 2],
     /// The typed body on tensor cores ([crate::attention::GQA_MMA_KERNEL]), when loaded.
     tensor_cores: Option<Bound>,
+    /// The typed scores on tensor cores ([crate::indexer::QSA_MMA_KERNEL]), when loaded.
+    score_cores: Option<Bound>,
     typed: bool,
 }
 
@@ -5382,6 +5384,7 @@ impl MeanPoolIndexer {
             kernels,
             groups,
             tensor_cores: None,
+            score_cores: None,
             typed: false,
         })
     }
@@ -5402,6 +5405,16 @@ impl MeanPoolIndexer {
     pub const fn tensor_cores(self, tensor_cores: Option<Bound>) -> Self {
         Self {
             tensor_cores,
+            ..self
+        }
+    }
+
+    /// The same indexer scoring its pools on tensor cores ([crate::indexer::QSA_MMA_KERNEL])
+    /// where [crate::indexer::qsa_mma_takes] holds; `None` keeps the scalar score body.
+    #[must_use]
+    pub const fn score_cores(self, score_cores: Option<Bound>) -> Self {
+        Self {
+            score_cores,
             ..self
         }
     }
@@ -5547,25 +5560,44 @@ impl MeanPoolIndexer {
             ),
             None => (attend, body),
         };
+        let score_cores = self
+            .score_cores
+            .filter(|_| crate::indexer::qsa_mma_takes(self.typed, heads, head_dim));
         let width = shape.query_width();
         let mut base = 0usize;
         while base < count {
             let chunk = scratch.chunk.min(count - base);
             let pass = crate::indexer::IndexerPass::new(position + base, chunk, pool);
-            cx.launch(
-                scores_body,
-                pass.scores(),
-                &[
-                    queries.offset(floats(base * query_width)).0,
-                    scratch.pooled.0,
-                    scratch.scores.0,
-                    pass.position as u64,
-                    heads as u64,
-                    head_dim as u64,
-                    pool as u64,
-                    score_stride as u64,
-                ],
-            )?;
+            let pass_queries = queries.offset(floats(base * query_width)).0;
+            match score_cores {
+                Some(kernel) => cx.launch(
+                    kernel,
+                    pass.scores_mma(),
+                    &[
+                        pass_queries,
+                        scratch.pooled.0,
+                        scratch.scores.0,
+                        pass.position as u64,
+                        chunk as u64,
+                        pool as u64,
+                        score_stride as u64,
+                    ],
+                )?,
+                None => cx.launch(
+                    scores_body,
+                    pass.scores(),
+                    &[
+                        pass_queries,
+                        scratch.pooled.0,
+                        scratch.scores.0,
+                        pass.position as u64,
+                        heads as u64,
+                        head_dim as u64,
+                        pool as u64,
+                        score_stride as u64,
+                    ],
+                )?,
+            }
             pick_pools(
                 cx,
                 pick,

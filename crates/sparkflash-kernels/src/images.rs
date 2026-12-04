@@ -294,6 +294,7 @@ impl Image {
                 "token_qsa_pick",
                 "token_qsa_pool",
                 "token_qsa_scores",
+                "token_qsa_scores_mma",
             ],
             Self::TokenExperts => &[
                 "token_expert_down",

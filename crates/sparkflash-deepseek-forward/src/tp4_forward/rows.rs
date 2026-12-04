@@ -549,7 +549,8 @@ impl GroupedRows {
                 )
                 .map_err(what)?
                 .typed(typed)
-                .tensor_cores(typed_tensor_cores(cuda, typed)?);
+                .tensor_cores(typed_tensor_cores(cuda, typed)?)
+                .score_cores(typed_score_cores(cuda, typed)?);
                 let chunk = rows.clamp(1, MEAN_POOL_CHUNK);
                 let selected = sparkflash_ops::indexer::MAX_SELECTED_TOKENS;
                 Some((
@@ -626,6 +627,39 @@ fn typed_tensor_cores(
     )
     .map(Some)
     .map_err(|error| format!("{symbol}: {error} (SPARKFLASH_TYPED_ATTENTION=scalar opts out)"))
+}
+
+/// The typed indexer's scores on tensor cores (`token_qsa_scores_mma`, D169) unless
+/// `SPARKFLASH_TYPED_INDEX_SCORES=scalar` keeps the scalar body (its bits); `None` on an untyped
+/// stack, whose queries and pooled keys are not BF16 values. Another value is refused.
+fn typed_score_cores(
+    cuda: &Cuda,
+    typed: bool,
+) -> Result<Option<sparkflash_ops::roles::Bound>, String> {
+    use sparkflash_ops::images::{Image, token_attention_cubin};
+    let symbol = match std::env::var("SPARKFLASH_TYPED_INDEX_SCORES").as_deref() {
+        Err(_) | Ok("mma") => sparkflash_ops::indexer::QSA_MMA_KERNEL,
+        Ok("scalar") => return Ok(None),
+        Ok(other) => {
+            return Err(format!(
+                "SPARKFLASH_TYPED_INDEX_SCORES={other}: takes mma (the default) or scalar"
+            ));
+        }
+    };
+    if !typed {
+        return Ok(None);
+    }
+    sparkflash_ops::roles::Bound::new(
+        cuda,
+        Image::TokenAttention,
+        token_attention_cubin(),
+        symbol,
+        sparkflash_ops::plan::Precision::Bf16,
+    )
+    .map(Some)
+    .map_err(|error| {
+        format!("{symbol}: {error} (SPARKFLASH_TYPED_INDEX_SCORES=scalar opts out)")
+    })
 }
 
 /// A recurrent scan's launch: its grid and its block.
