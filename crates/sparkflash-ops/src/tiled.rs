@@ -213,9 +213,13 @@ pub struct TiledProjection {
     fp8_held: [Bound; 2],
     /// `block_prefill_skinny_bf16_1..4`: eight output columns a step.
     skinny: [Bound; 4],
+    /// `block_prefill_skinny_bf16_a16_{1,2,3,4}`: the skinny bodies over BF16-word rows.
+    skinny16: [Bound; 4],
     /// `block_prefill_q8_mma`, `block_prefill_bf16_wide(_bf16a)`, then the same three rounding
-    /// on their store (`_held`), then the two wide bodies storing the low-rank mix (`_mix`).
-    shared: [Bound; 8],
+    /// on their store (`_held`), then the two wide bodies storing the low-rank mix (`_mix`), then
+    /// the BF16-activation one storing it over BF16-word normed rows (`_bf16a_mix16`) and the
+    /// BF16-activation tile over BF16-word rows (`_a16`).
+    shared: [Bound; 10],
     /// `draft_round`: values rounded to BF16 in place.
     hold: Bound,
     /// Whether the release quantises its FP8 linears' input.
@@ -288,6 +292,17 @@ impl TiledProjection {
         ],
     };
 
+    /// The skinny bodies over BF16-word rows ([Self::project_bf16_rows]).
+    pub const SKINNY_A16: KernelTable<4> = KernelTable {
+        image: Image::BlockPrefill,
+        symbols: [
+            ("block_prefill_skinny_bf16_a16_1", Precision::Bf16),
+            ("block_prefill_skinny_bf16_a16_2", Precision::Bf16),
+            ("block_prefill_skinny_bf16_a16_3", Precision::Bf16),
+            ("block_prefill_skinny_bf16_a16_4", Precision::Bf16),
+        ],
+    };
+
     /// The rounding a held projection takes.
     pub const HOLD: KernelTable<1> = KernelTable {
         image: Image::RelativeStack,
@@ -295,7 +310,7 @@ impl TiledProjection {
     };
 
     /// The bodies loaded with a shared-memory reservation: symbol, arithmetic, bytes.
-    const SHARED: [(&'static str, Precision, u32); 8] = [
+    const SHARED: [(&'static str, Precision, u32); 10] = [
         ("block_prefill_q8_mma", Precision::Fp8E4M3, Q8_SHARED),
         ("block_prefill_bf16_wide", Precision::Bf16, WIDE_SHARED),
         (
@@ -316,6 +331,12 @@ impl TiledProjection {
             Precision::Bf16,
             WIDE_SHARED,
         ),
+        (
+            "block_prefill_bf16_wide_bf16a_mix16",
+            Precision::Bf16,
+            WIDE_SHARED,
+        ),
+        ("block_prefill_bf16_wide_a16", Precision::Bf16, WIDE_SHARED),
     ];
 
     /// Loads the kernels. `quantise` is the release's dynamic activation scheme; an
@@ -369,6 +390,7 @@ impl TiledProjection {
             )?);
         }
         let [hold] = Self::HOLD.load(cuda)?;
+        let skinny16 = Self::SKINNY_A16.load(cuda)?;
         Ok(Self {
             gemv,
             mma,
@@ -378,9 +400,10 @@ impl TiledProjection {
             prefill: [quantiser, fp8, fp8_bf16a, exact],
             fp8_held: [fp8_held, fp8_bf16a_held],
             skinny: [s1, s2, s3, s4],
+            skinny16,
             shared: [
                 shared[0], shared[1], shared[2], shared[3], shared[4], shared[5], shared[6],
-                shared[7],
+                shared[7], shared[8], shared[9],
             ],
             hold,
             quantise,
@@ -480,6 +503,136 @@ impl TiledProjection {
         args.push(normed.0);
         cx.launch(kernel, (tile.grid, (tile.block.0, 1, 1)), &args)?;
         Ok(true)
+    }
+
+    /// Whether [Self::project_mix16] takes `matrix` over `rows` rows: where [Self::project_mix]
+    /// would, on a BF16-activation reading.
+    #[must_use]
+    pub fn takes_mix16(
+        &self,
+        matrix: &TiledMatrix,
+        rows: usize,
+        (exact, held): (bool, bool),
+    ) -> bool {
+        self.activation == TiledActivation::Bf16
+            && !exact
+            && !held
+            && rows > GEMV_MAX_BATCH
+            && matrix.scales.is_none()
+            && matrix.parts == [matrix.rows; 3]
+            && matrix.rows.is_multiple_of(4)
+            && WidePolicy::GLM.bulk(matrix.rows, matrix.columns, rows) == Route::Wide
+    }
+
+    /// [Self::project_mix] over normed rows stored as BF16 words (`[rows][4][matrix.rows / 4]`),
+    /// the f32 rows' bits.
+    ///
+    /// # Errors
+    /// A projection [Self::takes_mix16] refuses, an input that is not 16-byte aligned, or the
+    /// driver's refusal.
+    pub fn project_mix16<L: Launcher + ?Sized>(
+        &self,
+        cx: &L,
+        matrix: &TiledMatrix,
+        (input, normed, mixed): (Deviceptr, Deviceptr, Deviceptr),
+        rows: usize,
+        (exact, held): (bool, bool),
+    ) -> Result<(), BackendError> {
+        if !self.takes_mix16(matrix, rows, (exact, held)) || !input.0.is_multiple_of(16) {
+            return Err(refusal(format!(
+                "the mix over BF16 normed rows takes a whole, unscaled, unheld BF16-activation wide \
+                 projection, not {} x {} over {rows} rows",
+                matrix.rows, matrix.columns
+            )));
+        }
+        let tile = WideTile::call(
+            matrix.weight.0,
+            input.0,
+            mixed.0,
+            matrix.rows,
+            matrix.columns,
+            rows,
+        )
+        .map_err(refusal)?;
+        let mut args = tile.args.to_vec();
+        args.push(normed.0);
+        cx.launch(self.shared[8], (tile.grid, (tile.block.0, 1, 1)), &args)
+    }
+
+    /// Whether [Self::project_bf16_rows] takes `matrix` over `rows` rows: a whole, unscaled
+    /// matrix on the bulk wide tile (unheld) or the skinny body, on a BF16-activation reading.
+    #[must_use]
+    pub fn takes_bf16_rows(
+        &self,
+        matrix: &TiledMatrix,
+        rows: usize,
+        (exact, held): (bool, bool),
+    ) -> bool {
+        self.activation == TiledActivation::Bf16
+            && !exact
+            && rows > GEMV_MAX_BATCH
+            && matrix.scales.is_none()
+            && matrix.parts == [matrix.rows; 3]
+            && matrix.columns.is_multiple_of(8)
+            && match WidePolicy::GLM.bulk(matrix.rows, matrix.columns, rows) {
+                Route::Wide => !held,
+                Route::Skinny => true,
+                _ => false,
+            }
+    }
+
+    /// [Self::project] over input rows stored as BF16 words (`[rows][matrix.columns]`), the
+    /// bits of the f32 rows that hold the same values: the wide tile reads them as its
+    /// fragments' heads, the skinny body widens them.
+    ///
+    /// # Errors
+    /// A projection [Self::takes_bf16_rows] refuses, an input that is not 16-byte aligned, or
+    /// the driver's refusal.
+    pub fn project_bf16_rows<L: Launcher + ?Sized>(
+        &self,
+        cx: &L,
+        matrix: &TiledMatrix,
+        (input, output): (Deviceptr, Deviceptr),
+        rows: usize,
+        (exact, held): (bool, bool),
+    ) -> Result<(), BackendError> {
+        if !self.takes_bf16_rows(matrix, rows, (exact, held)) || !input.0.is_multiple_of(16) {
+            return Err(refusal(format!(
+                "a projection over BF16 rows takes a whole, unscaled BF16-activation bulk \
+                 projection, not {} x {} over {rows} rows",
+                matrix.rows, matrix.columns
+            )));
+        }
+        let columns = matrix.columns;
+        if WidePolicy::GLM.bulk(matrix.rows, columns, rows) == Route::Wide {
+            let tile = WideTile::call(
+                matrix.weight.0,
+                input.0,
+                output.0,
+                matrix.rows,
+                columns,
+                rows,
+            )
+            .map_err(refusal)?;
+            return cx.launch(
+                self.shared[9],
+                (tile.grid, (tile.block.0, 1, 1)),
+                &tile.args,
+            );
+        }
+        cx.launch(
+            self.skinny16[matrix.rows.div_ceil(8) - 1],
+            ((rows.div_ceil(16) as u32, 1, 1), (BLOCK, 1, 1)),
+            &[
+                matrix.weight.0,
+                input.0,
+                output.0,
+                matrix.rows as u64,
+                columns as u64,
+                rows as u64,
+                u64::from(held),
+            ],
+        )
     }
 
     /// Rounds `count` f32 values at `values` to BF16 in place.
