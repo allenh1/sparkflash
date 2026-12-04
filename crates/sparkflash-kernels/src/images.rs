@@ -288,6 +288,7 @@ impl Image {
                 "token_attn_full_typed_combine",
                 "token_attn_group",
                 "token_attn_group6",
+                "token_attn_group_mma",
                 "token_cache_bf16",
                 "token_cache_rows_bf16",
                 "token_qsa_pick",

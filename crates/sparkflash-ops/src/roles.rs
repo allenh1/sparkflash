@@ -5241,6 +5241,8 @@ pub struct MeanPoolIndexer {
     geometry: MeanPoolGeometry,
     kernels: [Bound; 5],
     groups: [Option<(usize, Bound)>; 2],
+    /// The typed body on tensor cores ([crate::attention::GQA_MMA_KERNEL]), when loaded.
+    tensor_cores: Option<Bound>,
     typed: bool,
 }
 
@@ -5379,6 +5381,7 @@ impl MeanPoolIndexer {
             geometry,
             kernels,
             groups,
+            tensor_cores: None,
             typed: false,
         })
     }
@@ -5390,6 +5393,17 @@ impl MeanPoolIndexer {
     #[must_use]
     pub const fn typed(self, typed: bool) -> Self {
         Self { typed, ..self }
+    }
+
+    /// The typed body on tensor cores ([crate::attention::GQA_MMA_KERNEL]) a typed configuration
+    /// it takes ([crate::attention::gqa_mma_takes]) attends through, every row count alike; `None`
+    /// keeps the scalar bodies.
+    #[must_use]
+    pub const fn tensor_cores(self, tensor_cores: Option<Bound>) -> Self {
+        Self {
+            tensor_cores,
+            ..self
+        }
     }
 
     /// The indexer's geometry.
@@ -5514,6 +5528,25 @@ impl MeanPoolIndexer {
             .flatten()
             .find(|&&(group, _)| group == body.heads)
             .map_or(per_head, |&(_, kernel)| kernel);
+        let tensor_cores = self.tensor_cores.filter(|_| {
+            crate::attention::gqa_mma_takes(
+                self.typed,
+                groups,
+                shape.head_dim,
+                self.geometry.selected(),
+            )
+        });
+        let (attend, grid) = match tensor_cores {
+            Some(kernel) => (
+                kernel,
+                crate::attention::GqaBody {
+                    heads: crate::attention::GQA_MMA_HEADS,
+                    symbol: crate::attention::GQA_MMA_KERNEL,
+                    shared_bytes: crate::attention::gqa_mma_shared_bytes(),
+                },
+            ),
+            None => (attend, body),
+        };
         let width = shape.query_width();
         let mut base = 0usize;
         while base < count {
@@ -5543,7 +5576,7 @@ impl MeanPoolIndexer {
             let row = |base_ptr: Deviceptr| base_ptr.offset(floats((first + base) * width)).0;
             cx.launch(
                 attend,
-                body.grid(shape.heads, chunk),
+                grid.grid(shape.heads, chunk),
                 &[
                     row(rows.query),
                     if shape.gated { row(rows.gate) } else { 0 },

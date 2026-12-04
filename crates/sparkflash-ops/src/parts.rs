@@ -1063,6 +1063,8 @@ pub const CATALOGUE: &[PartKernel] = &[
             sym("token_attn", &[Precision::Bf16, Precision::Fp8E4M3]),
             sym("token_attn_group", &[Precision::Bf16, Precision::Fp8E4M3]),
             sym("token_attn_group6", &[Precision::Bf16, Precision::Fp8E4M3]),
+            // A typed stack's eight heads of a KV head on tensor cores, at a 256-wide head.
+            sym("token_attn_group_mma", &[Precision::Bf16]),
             // Every causal position, split over the context: a layer with no sparse indexer.
             sym("token_attn_full", &[Precision::Bf16, Precision::Fp8E4M3]),
             sym(

@@ -548,7 +548,8 @@ impl GroupedRows {
                     groups,
                 )
                 .map_err(what)?
-                .typed(typed);
+                .typed(typed)
+                .tensor_cores(typed_tensor_cores(cuda, typed)?);
                 let chunk = rows.clamp(1, MEAN_POOL_CHUNK);
                 let selected = sparkflash_ops::indexer::MAX_SELECTED_TOKENS;
                 Some((
@@ -592,6 +593,39 @@ impl GroupedRows {
             },
         })
     }
+}
+
+/// The typed grouped attention on tensor cores (sparkflash_ops::attention::GQA_MMA_KERNEL) a typed
+/// stack's indexed layers attend through: on by default; `SPARKFLASH_TYPED_ATTENTION=scalar` keeps
+/// the scalar bodies (their bits). A device that refuses the body's shared memory is refused, not
+/// quietly sent to the scalar bodies.
+fn typed_tensor_cores(
+    cuda: &Cuda,
+    typed: bool,
+) -> Result<Option<sparkflash_ops::roles::Bound>, String> {
+    use sparkflash_ops::images::{Image, token_attention_cubin};
+    let symbol = match std::env::var("SPARKFLASH_TYPED_ATTENTION").as_deref() {
+        Err(_) | Ok("mma") => sparkflash_ops::attention::GQA_MMA_KERNEL,
+        Ok("scalar") => return Ok(None),
+        Ok(other) => {
+            return Err(format!(
+                "SPARKFLASH_TYPED_ATTENTION={other}: takes mma (the default) or scalar"
+            ));
+        }
+    };
+    if !typed {
+        return Ok(None);
+    }
+    sparkflash_ops::roles::Bound::shared(
+        cuda,
+        Image::TokenAttention,
+        token_attention_cubin(),
+        symbol,
+        sparkflash_ops::plan::Precision::Bf16,
+        sparkflash_ops::attention::gqa_mma_shared_bytes(),
+    )
+    .map(Some)
+    .map_err(|error| format!("{symbol}: {error} (SPARKFLASH_TYPED_ATTENTION=scalar opts out)"))
 }
 
 /// A recurrent scan's launch: its grid and its block.

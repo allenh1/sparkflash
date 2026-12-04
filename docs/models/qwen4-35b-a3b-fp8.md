@@ -39,7 +39,9 @@ The experts run GLM's block-scaled bodies, the dense projections the tiled BF16 
 Gated DeltaNet and attention layers the bodies Qwen3.8 runs on the base. At one rank the
 projections of 16 MiB or more and the LM head are also held in the lossless packed form, beside
 their rows, and a decode step reads those copies on the tensor cores (D166, 2.8 GB;
-`SPARKFLASH_DENSE_WEIGHTS=checkpoint` serves without them, to the same bits).
+`SPARKFLASH_DENSE_WEIGHTS=checkpoint` serves without them, to the same bits). The indexed
+attention layers attend over their picked positions on tensor cores (D167,
+`token_attn_group_mma`; `SPARKFLASH_TYPED_ATTENTION=scalar` restores the scalar bodies' bits).
 
 ## Serving
 
@@ -95,6 +97,9 @@ one stream.
 | Drafted against plain | identical on 6 of 6 turns |
 | Prompt, 7.6K tokens | 3.8 s (2.0K tok/s) |
 | Prompt, 30.4K tokens | 17.8 s (1.7K tok/s) |
+| Cold prose prompt, 8,132 tokens, scalar attention / tensor cores (D167) | 5.41 s / 4.61 s (1.76K tok/s) |
+| Cold prose prompt, 33,661 tokens, scalar attention / tensor cores (D167) | 23.24 s / 19.23 s (1.75K tok/s) |
+| Held-out NLL, 768 forced tokens, scalar / tensor cores (D167) | 1.4797 / 1.4849 (paired +0.0051 +- 0.0079) |
 
 A drafted step's device time (47 ms with every launch timed, three rows), by the stage ledger
 after D166: 15.4 ms the 118 launches over packed copies (the large projections and the verify
