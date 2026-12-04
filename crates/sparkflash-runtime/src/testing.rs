@@ -35,7 +35,7 @@ use std::sync::{Arc, Mutex};
 use sparkflash_model::backend::{BackendError, Sampling, Speculation, StepOutput};
 use sparkflash_model::ledger::{Strategy, ledger_for_arm};
 use sparkflash_model::state::{
-    STATE_PAGE_TOKENS, StateImage, StateShape, StateStore, StateTier, StateUses,
+    Resumed, STATE_PAGE_TOKENS, StateImage, StateShape, StateStore, StateTier, StateUses,
 };
 use sparkflash_model::verdict;
 
@@ -343,6 +343,7 @@ impl LaneState for ShapeSeq {
         self.state.then(|| StateShape {
             row_bytes: SHAPE_ROW_BYTES,
             signature: "shape walk: id, position".to_owned(),
+            rows_alone: false,
         })
     }
 
@@ -784,10 +785,12 @@ impl StateStore for MemoryStateStore {
         true
     }
 
-    fn resume(&self, prompt: &[u32], above: usize) -> Option<StateImage> {
+    fn resume(&self, prompt: &[u32], above: usize) -> Resumed {
         let states = self.states();
-        let limit = prompt.len().checked_sub(1)?;
-        (above + 1..=limit).rev().find_map(|position| {
+        let Some(limit) = prompt.len().checked_sub(1) else {
+            return Resumed::NOTHING;
+        };
+        let state = (above + 1..=limit).rev().find_map(|position| {
             let (partial, point) = states.tails.get(&prompt[..position])?;
             let mut pages = Vec::new();
             for page in 1..=position / STATE_PAGE_TOKENS {
@@ -799,7 +802,24 @@ impl StateStore for MemoryStateStore {
                 partial: partial.clone(),
                 point: point.clone(),
             })
-        })
+        });
+        // The fork, as the pool finds it: the end of the leading pages held, when that is a
+        // page or more past every tail of the prompt and past what the engine holds.
+        let shared = (1..=limit / STATE_PAGE_TOKENS)
+            .take_while(|page| {
+                states
+                    .pages
+                    .contains_key(&prompt[..page * STATE_PAGE_TOKENS])
+            })
+            .count()
+            * STATE_PAGE_TOKENS;
+        let reached = (1..=limit)
+            .rev()
+            .find(|position| states.tails.contains_key(&prompt[..*position]))
+            .unwrap_or(0)
+            .max(above);
+        let fork = (self.uses.fork && shared >= reached + STATE_PAGE_TOKENS).then_some(shared);
+        Resumed { state, fork }
     }
 
     fn describe(&self) -> String {

@@ -3239,6 +3239,8 @@ impl DenseLane {
                 "dense lane, layout 1: rows {rows:?}; rewind point regions {:?}",
                 self.shared.linear_sizes
             ),
+            // No recurrent layer, no rewind point: the rows are the whole state.
+            rows_alone: self.checkpoint.is_none(),
         })
     }
 
@@ -3473,6 +3475,7 @@ fn step(
     let pass = PlanPass {
         kind: PassKind::TokenRows,
         prompt_end: None,
+        waypoint: None,
     };
     // The session's step keeps the row GEMV at every row count: no wide policy.
     walk_rows(
@@ -3559,6 +3562,7 @@ impl DenseDeviceSession {
                 PlanPass {
                     kind: PassKind::Bulk { rows: chunk.len() },
                     prompt_end: None,
+                    waypoint: None,
                 },
                 Some(shared.policy),
                 self.trace.as_mut(),
@@ -3604,6 +3608,7 @@ impl ModelSession for DenseDeviceSession {
                 PlanPass {
                     kind: PassKind::Bulk { rows: chunk.len() },
                     prompt_end: None,
+                    waypoint: None,
                 },
                 Some(shared.policy),
                 trace.as_mut(),

@@ -41,6 +41,7 @@ fn shape() -> StateShape {
     StateShape {
         row_bytes: ROW_BYTES,
         signature: "toy arm, one region of 100 bytes a position".to_owned(),
+        rows_alone: false,
     }
 }
 
@@ -155,14 +156,14 @@ fn a_recorded_position_is_resumed_whole_by_another_process_and_shares_its_beginn
     let mut next: Vec<u32> = first.to_vec();
     next.extend(prompt(2, 100).iter());
     let fresh = store(server.addr(), fingerprint);
-    let image = fresh.resume(&next, 0).expect("the recorded turn");
+    let image = fresh.resume(&next, 0).state.expect("the recorded turn");
     expect_image(&image, &first, (1 << 20) + 4000);
     assert_eq!(count(&fresh.telemetry().resumes), 1);
 
     // Nothing is fetched for an engine that already holds as much, or for a prompt that is
     // the recorded ids and nothing after them: its last id is still to be forwarded.
-    assert!(fresh.resume(&next, first.len()).is_none());
-    assert!(fresh.resume(&first, 0).is_none());
+    assert!(fresh.resume(&next, first.len()).state.is_none());
+    assert!(fresh.resume(&first, 0).state.is_none());
 
     // That turn is recorded in its own right from the page the first did not have, and the
     // pool takes one new page, not six.
@@ -172,7 +173,7 @@ fn a_recorded_position_is_resumed_whole_by_another_process_and_shares_its_beginn
     let mut third = next.to_vec();
     third.push(9);
     expect_image(
-        &fresh.resume(&third, 0).expect("the second turn"),
+        &fresh.resume(&third, 0).state.expect("the second turn"),
         &next,
         300,
     );
@@ -187,14 +188,14 @@ fn a_recorded_position_is_resumed_whole_by_another_process_and_shares_its_beginn
     let mut branch = next[..first.len() + 40].to_vec();
     branch.extend([4, 5, 6]);
     expect_image(
-        &fresh.resume(&branch, 0).expect("the first turn"),
+        &fresh.resume(&branch, 0).state.expect("the first turn"),
         &first,
         (1 << 20) + 4000,
     );
 
     // Another model, and another shape of this one, see none of it.
     let other = store(server.addr(), model("another model"));
-    assert!(other.resume(&third, 0).is_none());
+    assert!(other.resume(&third, 0).state.is_none());
     let reshaped = PoolStateStore::new(PoolStateConfig::new(pool_config(
         server.addr(),
         fingerprint,
@@ -203,9 +204,10 @@ fn a_recorded_position_is_resumed_whole_by_another_process_and_shares_its_beginn
         .bind(&StateShape {
             row_bytes: ROW_BYTES,
             signature: "toy arm, another layout".to_owned(),
+            rows_alone: false,
         })
         .expect("bind");
-    assert!(reshaped.resume(&third, 0).is_none());
+    assert!(reshaped.resume(&third, 0).state.is_none());
     server.shutdown();
 }
 
@@ -239,7 +241,7 @@ fn a_state_whose_last_id_the_next_prompt_merges_is_found_and_named() {
 
     // As the template wrote it, the prompt has no state: its ids part from the first one.
     let fresh = store(server.addr(), fingerprint);
-    assert!(fresh.resume(&asked, 0).is_none());
+    assert!(fresh.resume(&asked, 0).state.is_none());
     // The store names the first turn's ids; spelled with them the prompt reaches the second
     // turn's, and spelled with those it is a recorded conversation's next prompt.
     assert_eq!(fresh.spelling(&asked, 0).as_deref(), Some(&first[..]));
@@ -250,12 +252,12 @@ fn a_state_whose_last_id_the_next_prompt_merges_is_found_and_named() {
     twice.extend(prompt(5, 30).iter());
     assert!(fresh.spelling(&twice, 0).is_none());
     expect_image(
-        &fresh.resume(&once, 0).expect("the first turn"),
+        &fresh.resume(&once, 0).state.expect("the first turn"),
         &first,
         500,
     );
     expect_image(
-        &fresh.resume(&twice, 0).expect("the second turn"),
+        &fresh.resume(&twice, 0).state.expect("the second turn"),
         &second,
         500,
     );
@@ -284,7 +286,10 @@ fn a_position_with_a_page_missing_is_not_resumed_and_is_not_made_resumable() {
     record(&state, &second, 3, 64);
     let mut ask = second.to_vec();
     ask.push(1);
-    assert_eq!(state.resume(&ask, 0).expect("whole").position, second.len());
+    assert_eq!(
+        state.resume(&ask, 0).state.expect("whole").position,
+        second.len()
+    );
 
     // The pool gives up the last whole page of the second turn: the first is still whole.
     let (rows_section, _) = state_sections(fingerprint, &shape());
@@ -295,13 +300,17 @@ fn a_position_with_a_page_missing_is_not_resumed_and_is_not_made_resumable() {
     let uids = chain_uids(rows_section, &second);
     assert_eq!(pool.delete(&uids[4..5]).expect("delete"), 1);
     assert_eq!(
-        state.resume(&ask, 0).expect("the first turn").position,
+        state
+            .resume(&ask, 0)
+            .state
+            .expect("the first turn")
+            .position,
         first.len()
     );
 
     // And a page both turns stand on: neither is resumed.
     assert_eq!(pool.delete(&uids[1..2]).expect("delete"), 1);
-    assert!(state.resume(&ask, 0).is_none());
+    assert!(state.resume(&ask, 0).state.is_none());
     assert_eq!(count(&state.telemetry().resume_misses), 1);
 
     // A tail handed over for a position whose pages are not there is withheld, and the engine
@@ -320,7 +329,11 @@ fn a_position_with_a_page_missing_is_not_resumed_and_is_not_made_resumable() {
 
     // Recorded again from its first page, it is whole again.
     record(&state, &second, 0, 64);
-    expect_image(&state.resume(&ask, 0).expect("whole again"), &second, 64);
+    expect_image(
+        &state.resume(&ask, 0).state.expect("whole again"),
+        &second,
+        64,
+    );
     server.shutdown();
 }
 
@@ -354,7 +367,7 @@ fn a_spilled_state_goes_to_the_ram_tier_and_comes_back() {
     let mut ask = tokens.to_vec();
     ask.push(3);
     expect_image(
-        &state.resume(&ask, 0).expect("the spilled state"),
+        &state.resume(&ask, 0).state.expect("the spilled state"),
         &tokens,
         32,
     );
@@ -375,19 +388,19 @@ fn a_state_slower_to_fetch_than_to_forward_is_left_in_the_pool() {
     let fast = store(server.addr(), fingerprint);
     fast.note_forward_rate(1e15);
     record(&fast, &tokens, 0, 32);
-    assert!(fast.resume(&ask, 0).is_none());
+    assert!(fast.resume(&ask, 0).state.is_none());
     assert_eq!(count(&fast.telemetry().resume_skips), 1);
     assert_eq!(count(&fast.telemetry().resume_misses), 0);
 
     // Another process has measured nothing: the recorded rate stands in for its own.
     let fresh = store(server.addr(), fingerprint);
-    assert!(fresh.resume(&ask, 0).is_none());
+    assert!(fresh.resume(&ask, 0).state.is_none());
     assert_eq!(count(&fresh.telemetry().resume_skips), 1);
 
     // Its own measurement outweighs the recorded one.
     let slow = store(server.addr(), fingerprint);
     slow.note_forward_rate(1e-6);
-    expect_image(&slow.resume(&ask, 0).expect("the state"), &tokens, 32);
+    expect_image(&slow.resume(&ask, 0).state.expect("the state"), &tokens, 32);
 
     // And an operator may say the pool is always to be used.
     let mut config = PoolStateConfig::new(pool_config(server.addr(), fingerprint));
@@ -396,7 +409,178 @@ fn a_state_slower_to_fetch_than_to_forward_is_left_in_the_pool() {
     let always = PoolStateStore::new(config);
     always.bind(&shape()).expect("bind the shape");
     always.note_forward_rate(1e15);
-    expect_image(&always.resume(&ask, 0).expect("the state"), &tokens, 32);
+    expect_image(
+        &always.resume(&ask, 0).state.expect("the state"),
+        &tokens,
+        32,
+    );
+
+    // A process that resumes its prompts forwards too little to measure a rate of its own. It
+    // hands on the one its state was recorded at, in the tails it records, so the process
+    // after it still weighs them.
+    let mut config = PoolStateConfig::new(pool_config(server.addr(), fingerprint));
+    config.min_gain = 1;
+    config.always = true;
+    let relay = PoolStateStore::new(config);
+    relay.bind(&shape()).expect("bind the shape");
+    expect_image(
+        &relay.resume(&ask, 0).state.expect("the state"),
+        &tokens,
+        32,
+    );
+    let mut longer = tokens.to_vec();
+    longer.extend(prompt(12, 40).iter());
+    let longer: Arc<[u32]> = longer.into();
+    record(&relay, &longer, 3, 32);
+    let mut next = longer.to_vec();
+    next.push(3);
+    let after = store(server.addr(), fingerprint);
+    assert!(after.resume(&next, 0).state.is_none());
+    assert_eq!(count(&after.telemetry().resume_skips), 1);
+    assert_eq!(count(&after.telemetry().resume_misses), 0);
+    server.shutdown();
+}
+
+/// A prompt that shares its first `shared` ids with every other made here, then goes its
+/// own way for `own` more.
+fn parted(shared: usize, seed: u32, own: usize) -> Arc<[u32]> {
+    let mut tokens = prompt(77, shared).to_vec();
+    tokens.extend(prompt(seed, own).iter());
+    tokens.into()
+}
+
+#[test]
+fn a_prompt_that_parts_from_a_recorded_one_is_answered_its_fork_and_the_tail_left_there() {
+    let root = tempfile::tempdir().expect("root");
+    let server = serve(root.path());
+    let fingerprint = model("fork");
+    const SHARED: usize = 4 * STATE_PAGE_TOKENS + 30;
+    const FORK: usize = 4 * STATE_PAGE_TOKENS;
+
+    // One conversation is recorded: six whole pages and a tail at its end.
+    let first = parted(SHARED, 1, 100);
+    let recorder = store(server.addr(), fingerprint);
+    record(&recorder, &first, 0, 500);
+
+    // Another question after the same beginning. None of the first's states is its own, and
+    // the pool holds its first four pages under its own names: that is where it forks.
+    let second = parted(SHARED, 2, 120);
+    let fresh = store(server.addr(), fingerprint);
+    let answer = fresh.resume(&second, 0);
+    assert_eq!(answer.state, None);
+    assert_eq!(answer.fork, Some(FORK));
+    assert_eq!(count(&fresh.telemetry().forks), 1);
+    assert_eq!(count(&fresh.telemetry().resume_misses), 1);
+    // An engine that holds the prompt that far has nothing to leave there, and one that
+    // holds a little less does.
+    assert_eq!(fresh.resume(&second, FORK).fork, None);
+    assert_eq!(fresh.resume(&second, FORK - 1).fork, Some(FORK));
+    // The first conversation's own next turn has its state, and no fork past it.
+    let mut next = first.to_vec();
+    next.extend(prompt(5, 90).iter());
+    let answer = fresh.resume(&next, 0);
+    expect_image(&answer.state.expect("the recorded turn"), &first, 500);
+    assert_eq!(answer.fork, None);
+    // A store not used for forks names none.
+    let mut config = PoolStateConfig::new(pool_config(server.addr(), fingerprint));
+    config.min_gain = 1;
+    config.uses.fork = false;
+    let quiet = PoolStateStore::new(config);
+    quiet.bind(&shape()).expect("bind the shape");
+    assert_eq!(quiet.resume(&second, 0), Default::default());
+
+    // The engine leaves its state at the fork as the prompt passes: a tail and no page.
+    let at_fork: Arc<[u32]> = second[..FORK].into();
+    assert!(fresh.put_tail(
+        &at_fork,
+        Vec::new(),
+        point(&at_fork, 3000),
+        StateTier::Durable
+    ));
+    fresh.flush();
+    assert_eq!(count(&fresh.telemetry().tails_stored), 1);
+    assert_eq!(count(&fresh.telemetry().pages_stored), 0);
+
+    // A third question, in a third process, resumes there, and so does the second again.
+    let third = parted(SHARED, 3, 50);
+    let last = store(server.addr(), fingerprint);
+    for asked in [&third, &second] {
+        let answer = last.resume(asked, 0);
+        let image = answer.state.expect("the state at the fork");
+        assert_eq!(image.position, FORK);
+        assert_eq!(image.pages, rows(asked, 0, FORK));
+        assert!(image.partial.is_empty());
+        assert_eq!(image.point, point(&asked[..FORK], 3000));
+        assert_eq!(answer.fork, None);
+    }
+    assert_eq!(count(&last.telemetry().forks), 0);
+
+    // A fork whose state would take longer to fetch than its positions to forward is not
+    // worth leaving: the link is measured now, and this engine says it is far faster.
+    last.note_forward_rate(1e15);
+    let other = parted(2 * STATE_PAGE_TOKENS + 9, 8, 200);
+    record(&recorder, &other, 0, 64);
+    let mut parts = other[..2 * STATE_PAGE_TOKENS + 9].to_vec();
+    parts.extend(prompt(9, 70).iter());
+    assert_eq!(last.resume(&parts, 0), Default::default());
+    assert_eq!(fresh.resume(&parts, 0).fork, Some(2 * STATE_PAGE_TOKENS));
+    server.shutdown();
+}
+
+#[test]
+fn an_arm_whose_rows_are_its_whole_state_resumes_at_the_fork_from_pages_alone() {
+    let root = tempfile::tempdir().expect("root");
+    let server = serve(root.path());
+    let fingerprint = model("rows alone");
+    let rows_alone = || {
+        let mut config = PoolStateConfig::new(pool_config(server.addr(), fingerprint));
+        config.min_gain = 1;
+        let store = PoolStateStore::new(config);
+        store
+            .bind(&StateShape {
+                row_bytes: ROW_BYTES,
+                signature: "toy arm with no recurrent state".to_owned(),
+                rows_alone: true,
+            })
+            .expect("bind the shape");
+        store
+    };
+    const SHARED: usize = 4 * STATE_PAGE_TOKENS + 30;
+
+    let first = parted(SHARED, 1, 100);
+    let recorder = rows_alone();
+    record(&recorder, &first, 0, 0);
+
+    // Another question after the same beginning is resumed from the four pages they share,
+    // with nothing asked of the engine.
+    let second = parted(SHARED, 2, 120);
+    let fresh = rows_alone();
+    let answer = fresh.resume(&second, 0);
+    let image = answer.state.expect("the shared pages");
+    assert_eq!(image.position, 4 * STATE_PAGE_TOKENS);
+    assert_eq!(image.pages, rows(&second, 0, 4 * STATE_PAGE_TOKENS));
+    assert!(image.partial.is_empty() && image.point.is_empty());
+    assert_eq!(answer.fork, None);
+    assert_eq!(count(&fresh.telemetry().resumes), 1);
+    assert_eq!(count(&fresh.telemetry().forks), 0);
+    // Not for an engine that already holds them.
+    assert!(fresh.resume(&second, 4 * STATE_PAGE_TOKENS).state.is_none());
+
+    // The conversation's own next turn takes its tail, which is further than its pages.
+    let mut next = first.to_vec();
+    next.extend(prompt(5, 90).iter());
+    expect_image(&fresh.resume(&next, 0).state.expect("the tail"), &first, 0);
+
+    // Pages whose tail never arrived are still a state for this arm: every whole page.
+    let lone = parted(9, 6, 3 * STATE_PAGE_TOKENS + 20);
+    let whole = rows(&lone, 0, 3 * STATE_PAGE_TOKENS);
+    assert!(recorder.put_pages(&lone, 0, whole.clone(), StateTier::Durable));
+    recorder.flush();
+    let image = fresh.resume(&lone, 0).state.expect("the pages");
+    assert_eq!(
+        (image.position, image.pages),
+        (3 * STATE_PAGE_TOKENS, whole)
+    );
     server.shutdown();
 }
 
@@ -413,7 +597,7 @@ fn a_pool_that_is_away_or_a_full_queue_costs_the_recording_and_nothing_else() {
     assert_eq!(count(&away.telemetry().tails_stored), 0);
     let mut ask = tokens.to_vec();
     ask.push(1);
-    assert!(away.resume(&ask, 0).is_none());
+    assert!(away.resume(&ask, 0).state.is_none());
 
     // A peer that accepts and never answers holds the writer, and the queue fills behind it:
     // what does not fit is refused at once, and the engine's thread never waits.
@@ -456,6 +640,7 @@ fn a_store_refuses_a_shape_it_cannot_page_and_a_second_shape() {
         .bind(&StateShape {
             row_bytes: 2 << 20,
             signature: "an arm of 2 MiB a position".to_owned(),
+            rows_alone: false,
         })
         .expect_err("a page larger than a frame");
     assert!(error.contains("more than one frame"), "{error}");
@@ -463,6 +648,7 @@ fn a_store_refuses_a_shape_it_cannot_page_and_a_second_shape() {
         .bind(&StateShape {
             row_bytes: 0,
             signature: "an arm with no rows".to_owned(),
+            rows_alone: false,
         })
         .expect_err("no rows");
     assert!(error.contains("no rows"), "{error}");
@@ -476,7 +662,8 @@ fn a_store_refuses_a_shape_it_cannot_page_and_a_second_shape() {
         state
             .bind(&StateShape {
                 row_bytes: 8,
-                signature: "other".to_owned()
+                signature: "other".to_owned(),
+                rows_alone: false,
             })
             .is_err()
     );

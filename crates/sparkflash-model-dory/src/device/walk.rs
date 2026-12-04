@@ -48,9 +48,9 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 
+use sparkflash_kernels::cuda_driver::Deviceptr;
 use sparkflash_model::backend::BackendError;
 use sparkflash_model::ledger::State;
-use sparkflash_kernels::cuda_driver::Deviceptr;
 use sparkflash_model::state::StateShape;
 use sparkflash_model::{TpPlan, argmax};
 use sparkflash_runtime::{
@@ -63,8 +63,8 @@ use crate::config::KvCacheMode;
 
 use super::{
     DEVICE, DeviceShared, Edge, LANE_BATCH, OwnedScratch, PREFILL_BATCH, PREFILL_Q, Scratch,
-    StageCore, Step, TOKEN_ROWS, cache_rows, edge, embed_rows, floats, head_rows, logits_rows,
-    mlp, schedule,
+    StageCore, Step, TOKEN_ROWS, cache_rows, edge, embed_rows, floats, head_rows, logits_rows, mlp,
+    schedule,
 };
 
 /// The single-process Dory arm, exposed to the shared runtime as a Walk.
@@ -185,6 +185,7 @@ impl StageCore {
                 "dory stage, layout 1: {full} full-attention planes of {kv} bytes a position; \
                  sliding planes with windows {windows:?} in the point"
             ),
+            rows_alone: windows.is_empty(),
         }
     }
 
@@ -273,8 +274,7 @@ impl StageCore {
     fn export_state_point(&self, at: usize) -> Result<Vec<u8>, BackendError> {
         // A ring keeps its window and one prompt chunk, so a sequence further past `at` than
         // this has overwritten rows the point carries.
-        if at > self.position || self.position - at > PREFILL_BATCH - Self::POINT_ROWS_PAST_WINDOW
-        {
+        if at > self.position || self.position - at > PREFILL_BATCH - Self::POINT_ROWS_PAST_WINDOW {
             return Err(Self::state_error(format!(
                 "the window before position {at} was asked of a sequence at {}, whose sliding \
                  caches no longer hold it",
