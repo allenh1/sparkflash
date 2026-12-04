@@ -151,12 +151,13 @@ fn the_ops_crate_is_a_workspace_member() {
 /// the duplicate `crate_for`'s removal then settled at 35,997. The preview reads `--own` as
 /// the family states it, which with its test added 54, so the gate sat one above 36,051. The
 /// dense route's family row (its crate, so a workspace test can hold it) and its two tests
-/// added 94, so the gate sits one above 36,145. Still owed: DeepSeek's
+/// added 94, so the gate sat one above 36,145. The `--own` check that the checkpoint runs the
+/// part, and its test, added 36, so the gate sits one above 36,181. Still owed: DeepSeek's
 /// 14,545-line serving path (`device_chain.rs`, `tp4_host.rs`, `tp4_chain.rs`,
 /// `tp4_device_runner.rs`, `serve/device.rs`) folds into the common entry. The gate is lowered
 /// as those land; a change that adds CLI lines states why above and re-arms one above its measured
 /// count, so the debt never grows unstated.
-const CLI_SOURCE_LINE_LIMIT: usize = 36_146;
+const CLI_SOURCE_LINE_LIMIT: usize = 36_182;
 
 #[test]
 fn the_deepseek_forward_is_out_of_the_cli() {

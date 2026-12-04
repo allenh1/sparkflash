@@ -223,8 +223,8 @@ pub fn serve_command(id: &str) -> String {
 /// checkpoint ships it. Returns what was written and what is left, for the operator.
 ///
 /// # Errors
-/// A `dir` that exists, a catalogue-only checkpoint (nothing to write; the message is the serve
-/// command), or a write that fails.
+/// A `dir` that exists, or a write that fails. A catalogue-only checkpoint writes nothing and
+/// answers the serve command instead, which is a success and the operator's next step.
 pub fn emit(
     id: &str,
     config: &str,
@@ -232,14 +232,14 @@ pub fn emit(
     survey: &Survey,
     dir: &Path,
 ) -> Result<String, String> {
-    if survey.catalogue_only() {
-        return Err(serve_command(id));
-    }
     if dir.exists() {
         return Err(format!(
             "{} exists; --emit writes a new directory and touches nothing else",
             dir.display()
         ));
+    }
+    if survey.catalogue_only() {
+        return Ok(serve_command(id));
     }
     let family = architecture.family.as_str();
     if !is_crate_family(family) {
@@ -613,9 +613,14 @@ mod tests {
         let (architecture, survey) = surveyed(LLAMA);
         assert!(survey.catalogue_only(), "{survey:?}");
         let dir = std::env::temp_dir().join("sparkflash-onboard-never-written");
-        let answer = emit("made/up", LLAMA, &architecture, &survey, &dir).expect_err("no crate");
+        let answer = emit("made/up", LLAMA, &architecture, &survey, &dir).expect("the command");
         assert!(answer.contains("no crate is needed"), "{answer}");
         assert!(!dir.exists());
+        // Nothing would be written, and an existing directory is still refused.
+        std::fs::create_dir_all(&dir).expect("a directory");
+        let answer = emit("made/up", LLAMA, &architecture, &survey, &dir).expect_err("exists");
+        assert!(answer.contains("exists"), "{answer}");
+        std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
     /// The repository's every source file starts with its copyright, and an emitted crate is a

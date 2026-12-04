@@ -515,6 +515,11 @@ impl<W: Walk> Runtime<W> {
     /// A head past the first mismatch is never asked for: the check that a rejected draft costs
     /// no heading of the rows it invalidates is that the head's call count equals the kept rows.
     ///
+    /// The walk's [`Walk::head`] answers a verify pass here, one row at a time
+    /// ([`HeadRow::verify`]). An arm whose drafter settles its own verify rows (Qwen's and GLM's
+    /// rounds read the verify's logits themselves) drives its round through [`Drafter::verify`];
+    /// its head need not answer a verify row, and this path is the runtime's own verify.
+    ///
     /// # Errors
     /// A backend failure, or a pass the walk does not accept.
     pub fn verify(

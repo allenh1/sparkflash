@@ -1322,6 +1322,14 @@ impl Drop for StageCore {
     }
 }
 
+/// Whether `rows` rows at `from` fit the served context.
+///
+/// A window checks its rows from the point it rewinds to, not from the position the lane holds
+/// before the rewind: a prompt whose re-run rows reach exactly the context's end fits.
+pub(crate) fn chunk_fits(from: usize, rows: usize, context: usize) -> bool {
+    from.saturating_add(rows) <= context
+}
+
 impl StageCore {
     /// One sequence on a scratch set of its own: a session that shares no pass with another.
     #[cfg(test)]
@@ -1390,13 +1398,21 @@ impl StageCore {
 
     /// Refuses `rows` rows at the current position when they are not one chunk of the context.
     pub(crate) fn check_rows(&self, rows: usize) -> Result<(), BackendError> {
+        self.check_rows_at(self.position, rows)
+    }
+
+    /// Refuses `rows` rows at `from` when they are not one chunk of the context.
+    ///
+    /// A window that rewinds before it runs checks its rows from where it will start, which is
+    /// below the position the lane holds until the rewind.
+    pub(crate) fn check_rows_at(&self, from: usize, rows: usize) -> Result<(), BackendError> {
         if rows == 0 || rows > PREFILL_BATCH {
             return Err(BackendError::new(
                 DEVICE,
                 format!("a chunk of {rows} rows is outside 1..={PREFILL_BATCH}"),
             ));
         }
-        if self.position + rows > self.shared.context {
+        if !chunk_fits(from, rows, self.shared.context) {
             return Err(BackendError::new(
                 DEVICE,
                 format!(

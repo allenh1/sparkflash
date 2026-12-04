@@ -590,7 +590,10 @@ impl PlanHost for DoryHost {
                     Some(pad) => padded(&run, pad),
                     None => run,
                 };
-                seq.lane.check_rows(batch.len())?;
+                // The batch starts where the lane will rewind to, not where it stands: a prompt
+                // whose re-run rows reach exactly the context's end fits, and checking from the
+                // position would read it as past it.
+                seq.lane.check_rows_at(from, batch.len())?;
                 *open = Window {
                     batch,
                     first: start,
@@ -846,6 +849,20 @@ mod tests {
         // A history on a tile boundary re-runs nothing, and a single-process pass never leads.
         assert_eq!(window_lead(true, PREFILL_Q * 4), 0);
         assert_eq!(window_lead(false, 5), 0);
+    }
+
+    #[test]
+    fn a_window_checks_its_rows_from_the_rewind_point() {
+        // The window's batch runs from the rewind point, where the lane starts, not from the
+        // position it holds until the rewind: a batch reaching exactly the context's end fits,
+        // while the same batch measured from the history one tile in would not.
+        assert!(crate::device::chunk_fits(0, PREFILL_BATCH, PREFILL_BATCH));
+        assert!(!crate::device::chunk_fits(5, PREFILL_BATCH, PREFILL_BATCH));
+        assert!(crate::device::chunk_fits(
+            PREFILL_BATCH,
+            PREFILL_Q,
+            PREFILL_BATCH + PREFILL_Q
+        ));
     }
 
     /// The last window of a split prompt is headed at a pass-relative row: the runtime heads

@@ -34,6 +34,14 @@ class LaunchTraceTest(unittest.TestCase):
         self.assertNotIn("--lib bits_equal_the_record", text)
         self.assertIn("--include-ignored", text)
 
+    def test_a_failed_record_test_fails_the_trace(self):
+        # A record test can issue launches and still fail; comparing them and exiting 0 would
+        # report a trace as equal while the bits the test records moved.
+        with open(SCRIPT, encoding="utf-8") as handle:
+            text = handle.read()
+        self.assertIn("tested=$?", text)
+        self.assertIn("the record test failed", text)
+
 
 if __name__ == "__main__":
     unittest.main()

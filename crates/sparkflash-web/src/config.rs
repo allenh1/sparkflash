@@ -1514,6 +1514,11 @@ impl SparkConfig {
     /// The per-checkpoint child under `model.converted_dir`
     /// ([sparkflash_weights::home::converted_scope], which `sparkflash convert` names its default
     /// output with too).
+    ///
+    /// A checkpoint that does not resolve yet (a hub snapshot the node has not downloaded) is
+    /// named without the path marker: no conversion can have run on this node, and the console
+    /// hands its converter this same directory as `--output-dir`, so it reads only what it wrote.
+    /// Once the snapshot lands, the resolved path names it exactly as the converter does.
     #[must_use]
     pub fn conversion_scope(&self) -> String {
         let name = if crate::hf::is_model_id(&self.model.id) {

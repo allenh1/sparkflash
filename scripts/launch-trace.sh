@@ -26,6 +26,8 @@
 # `DIFFERS` with the first differing lines. The record tests compare their bits only when
 # SPARKFLASH_BITS_RECORD names the record directory: set it (and the fixtures' own switches) as
 # for the record itself. A trace with no launch is refused, never saved.
+# A record test that fails is the gate's failure too, even when it issued launches first: the
+# trace is not compared, and the test's log stays beside it.
 
 set -euo pipefail
 
@@ -39,11 +41,22 @@ mkdir -p "$dir"
 status=0
 for crate in "$@"; do
     raw="$dir/$crate.raw"
+    log="$dir/$crate.test.log"
     rm -f "$raw"
     echo "== $crate"
+    set +e
     SPARKFLASH_LAUNCH_TRACE="$raw" timeout 3000 cargo test -q -p "$crate" --tests bits_equal_the_record \
-        -- --include-ignored --nocapture --test-threads 1 2>&1 |
-        grep -E "^record:|panicked|^error|test result" | head -8 || true
+        -- --include-ignored --nocapture --test-threads 1 >"$log" 2>&1
+    tested=$?
+    set -e
+    grep -E "^record:|panicked|^error|test result" "$log" | head -8 || true
+    # A record test that failed is a failure of the trace gate: it may still have issued
+    # launches, and comparing them would report the trace as equal while the bits moved.
+    if [[ "$tested" -ne 0 ]]; then
+        echo "trace: $crate: the record test failed (exit $tested); see $log" >&2
+        status=1
+        continue
+    fi
     if [[ ! -s "$raw" ]]; then
         echo "trace: $crate: no launch was traced" >&2
         status=1

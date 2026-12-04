@@ -37,6 +37,7 @@
 //! [`crate::walk::WalkCapabilities`]; [`check_claims`] enforces that without booting anything.
 
 use std::any::Any;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use sparkflash_model::architecture::{Quantization, WeightFormat};
@@ -297,7 +298,7 @@ where
     O: Fn(usize) -> Result<W, BackendError> + Send + Sync + 'static,
     G: Fn() -> Box<dyn GroupWire> + Send + Sync + 'static,
 {
-    use std::sync::{Arc, Mutex, mpsc};
+    use std::sync::mpsc;
 
     use sparkflash_comm::control::{Tp4ControlHub, Tp4ControlWorker};
 
@@ -317,15 +318,25 @@ where
         .map_err(|error| failed(format!("the control port's address: {error}")))?;
     let open = Arc::new(open);
     let wire = Arc::new(wire);
-    let (opened, errors) = mpsc::channel::<String>();
+    // Every rank's failure, whether it never joined or its mirror ended early: a check that sees
+    // rank 0's step fail reads them back from the kept [LocalGroup].
+    let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let reported = |errors: &Arc<Mutex<Vec<String>>>| -> String {
+        errors
+            .lock()
+            .map(|errors| errors.join("; "))
+            .unwrap_or_default()
+    };
     let mut workers = Vec::with_capacity(world - 1);
     for rank in 1..world {
-        let (open, wire, opened) = (Arc::clone(&open), Arc::clone(&wire), opened.clone());
+        let (open, wire, errors) = (Arc::clone(&open), Arc::clone(&wire), Arc::clone(&errors));
         let worker = std::thread::Builder::new()
             .name(format!("local-rank-{rank}"))
             .spawn(move || {
                 let fail = |error: String| {
-                    let _ = opened.send(format!("rank {rank}: {error}"));
+                    if let Ok(mut errors) = errors.lock() {
+                        errors.push(format!("rank {rank}: {error}"));
+                    }
                 };
                 let walk = match open(rank) {
                     Ok(walk) => walk,
@@ -345,25 +356,60 @@ where
                     return fail(error.to_string());
                 }
                 let wire = wire();
-                // The mirror ends when rank 0's group closes the control channel.
-                let _ = crate::mirror_tick_lanes(&mut control, &runtime, &*wire, 1);
+                // The mirror ends when rank 0's group closes the control channel. An error here
+                // is this rank leaving the group, and its message is what explains rank 0's
+                // step, whose channel has then closed.
+                if let Err(error) = crate::mirror_tick_lanes(&mut control, &runtime, &*wire, 1) {
+                    fail(error);
+                }
             })
             .map_err(|error| failed(format!("rank {rank}'s thread: {error}")))?;
         workers.push(worker);
     }
-    drop(opened);
     let with_workers = |error: String| {
-        let mut detail = error;
-        for worker in errors.try_iter() {
-            detail.push_str("; ");
-            detail.push_str(&worker);
+        let detail = reported(&errors);
+        if detail.is_empty() {
+            failed(error)
+        } else {
+            failed(format!("{error}; {detail}"))
         }
-        failed(detail)
     };
+    // The hub starts in a thread of its own so a rank that fails before it joins ends the wait
+    // here rather than at the wait's ceiling: the rank's message arrives while the hub still
+    // accepts, and the hub's own timeout closes the thread.
+    let (ready, hub) = mpsc::channel();
+    let hub_thread = std::thread::Builder::new()
+        .name("local-group-hub".to_owned())
+        .spawn(move || {
+            let _ = ready.send(Tp4ControlHub::start_with_listener(
+                listener,
+                world,
+                LOCAL_GROUP_WAIT,
+            ));
+        })
+        .map_err(|error| failed(format!("the control hub's thread: {error}")))?;
+    let hub = loop {
+        match hub.try_recv() {
+            Ok(started) => break started,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                return Err(with_workers("the control hub's thread ended".to_owned()));
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                let detail = reported(&errors);
+                if !detail.is_empty() {
+                    // The worker's thread is left to its own timeout; the listener closes when
+                    // it ends, and no group was formed.
+                    drop(hub_thread);
+                    return Err(failed(detail));
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    };
+    let _ = hub_thread.join();
     // The hub starts before rank 0 opens: a rank-0 failure then drops a live hub, whose
     // channel closes the workers' handshakes at once instead of at the wait's ceiling.
-    let hub = Tp4ControlHub::start_with_listener(listener, world, LOCAL_GROUP_WAIT)
-        .map_err(|error| with_workers(format!("the control hub: {error}")))?;
+    let hub = hub.map_err(|error| with_workers(format!("the control hub: {error}")))?;
     let walk = match open(0) {
         Ok(walk) => walk,
         Err(error) => {
@@ -375,7 +421,36 @@ where
         }
     };
     let group = TickGroup::new(Arc::new(Mutex::new(hub)), wire());
-    Ok((walk, group, Box::new(workers)))
+    Ok((
+        walk,
+        group,
+        Box::new(LocalGroup {
+            _workers: workers,
+            errors,
+        }),
+    ))
+}
+
+/// The workers of a [`local_group`], and what they reported: kept alive by the fixture's
+/// `keep`, and read by a check whose rank-0 step failed on the closed channel.
+pub struct LocalGroup {
+    /// The rank threads' handles. They end on their own when rank 0's group closes the control
+    /// channel; dropping a handle detaches it.
+    _workers: Vec<std::thread::JoinHandle<()>>,
+    errors: Arc<Mutex<Vec<String>>>,
+}
+
+impl LocalGroup {
+    /// What the group's ranks reported, when one ended the group early: the message that
+    /// explains a rank-0 step the closed control channel made fail.
+    #[must_use]
+    pub fn failure(&self) -> Option<String> {
+        self.errors
+            .lock()
+            .ok()
+            .map(|errors| errors.join("; "))
+            .filter(|detail| !detail.is_empty())
+    }
 }
 
 /// The fixture contract: the arm supplies a walk the generated checks can boot with no server.
@@ -754,9 +829,10 @@ fn tp_within_exactness<A: ArmFixture>() -> Result<CheckOutcome, BackendError> {
         let Fixture {
             walk, group, keep, ..
         } = fixture;
-        let tokens = if A::tick_engine() {
-            group_run(walk, group, &CONFORMANCE_PROMPT, CONFORMANCE_TOKENS)?
+        let run = if A::tick_engine() {
+            group_run(walk, group, &CONFORMANCE_PROMPT, CONFORMANCE_TOKENS)
         } else if group.is_some() {
+            drop(keep);
             return Err(BackendError::new(
                 "conformance",
                 format!(
@@ -766,7 +842,25 @@ fn tp_within_exactness<A: ArmFixture>() -> Result<CheckOutcome, BackendError> {
             ));
         } else {
             let runtime = Runtime::new(walk, 0)?;
-            runtime_run(&runtime, &CONFORMANCE_PROMPT, CONFORMANCE_TOKENS)?
+            runtime_run(&runtime, &CONFORMANCE_PROMPT, CONFORMANCE_TOKENS)
+        };
+        let tokens = match run {
+            Ok(tokens) => tokens,
+            Err(error) => {
+                // A rank that left the group fails rank 0's step through the closed channel; its
+                // own message is what says why.
+                let detail = keep
+                    .as_ref()
+                    .and_then(|keep| keep.downcast_ref::<LocalGroup>())
+                    .and_then(LocalGroup::failure);
+                drop(keep);
+                return Err(match detail {
+                    Some(detail) => {
+                        BackendError::new(error.code(), format!("{}; {detail}", error.message()))
+                    }
+                    None => error,
+                });
+            }
         };
         // The workers end once rank 0's engine and group are gone.
         drop(keep);
@@ -1764,6 +1858,30 @@ mod tests {
             tp,
             CheckOutcome::Passed,
             "TP 2 and TP 4 run as local groups"
+        );
+    }
+
+    /// A rank that fails before it joins ends the group's wait at once, not at the handshake's
+    /// ceiling, and its message is the error the check reads.
+    #[test]
+    fn a_rank_that_fails_to_open_ends_the_group_wait() {
+        let started = std::time::Instant::now();
+        let error = match local_group::<TickToy, _, _>(
+            2,
+            |rank| match rank {
+                1 => Err(BackendError::new("conformance", "rank 1 cannot open")),
+                _ => Ok(TickToy::new()),
+            },
+            || Box::new(crate::TextWire::new("toy", "the tick toy", 1_024)),
+        ) {
+            Ok(_) => panic!("rank 1 fails to open"),
+            Err(error) => error,
+        };
+        assert!(error.message().contains("rank 1"), "{error}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "the group waited {}s for a rank that failed",
+            started.elapsed().as_secs()
         );
     }
 

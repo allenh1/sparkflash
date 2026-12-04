@@ -132,6 +132,16 @@ pub fn run(args: impl Iterator<Item = String>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // A part the checkpoint does not run would be listed and never stubbed: the family's
+    // registry holds it, and no layer reads it.
+    let needed = input.architecture.parts();
+    if let Some(part) = own.iter().copied().find(|part| !needed.contains(*part)) {
+        eprintln!(
+            "sparkflash onboard: --own {} names a part the checkpoint does not run",
+            part.name()
+        );
+        return ExitCode::FAILURE;
+    }
     print!("{}", render(&input, &own));
     let Some(dir) = emit else {
         return ExitCode::SUCCESS;
@@ -149,10 +159,6 @@ pub fn run(args: impl Iterator<Item = String>) -> ExitCode {
     ) {
         Ok(report) => {
             print!("{report}");
-            ExitCode::SUCCESS
-        }
-        Err(answer) if survey.catalogue_only() => {
-            print!("{answer}");
             ExitCode::SUCCESS
         }
         Err(error) => {
@@ -557,6 +563,24 @@ mod tests {
         render(&input, &[])
     }
 
+    /// A catalogue-shaped document, one layer: no part of its own, and no routed experts.
+    const CRATE_TOY: &str = r#"{
+        "model_type": "toy_family", "architectures": ["ToyForCausalLM"],
+        "hidden_size": 256, "intermediate_size": 512, "num_hidden_layers": 1,
+        "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 64,
+        "vocab_size": 512, "max_position_embeddings": 512,
+        "torch_dtype": "bfloat16"
+    }"#;
+
+    /// A temporary directory holding [CRATE_TOY] as its `config.json`.
+    fn crate_toy(name: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("a temp directory");
+        std::fs::write(root.join("config.json"), CRATE_TOY).expect("the config writes");
+        root
+    }
+
     #[test]
     fn the_preview_names_the_parts_the_catalogue_has_and_lacks() {
         let text = preview();
@@ -658,19 +682,8 @@ mod tests {
     /// that takes the executor over; without it the checkpoint reads as the catalogue's.
     #[test]
     fn the_own_flag_emits_the_crate_a_replaced_part_needs() {
-        const TOY: &str = r#"{
-            "model_type": "toy_family", "architectures": ["ToyForCausalLM"],
-            "hidden_size": 256, "intermediate_size": 512, "num_hidden_layers": 1,
-            "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 64,
-            "vocab_size": 512, "max_position_embeddings": 512,
-            "torch_dtype": "bfloat16"
-        }"#;
-        let root =
-            std::env::temp_dir().join(format!("sparkflash-onboard-own-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("a temp directory");
+        let root = crate_toy("sparkflash-onboard-own");
         let config = root.join("config.json");
-        std::fs::write(&config, TOY).expect("the config writes");
         let args = |emit: &std::path::Path, own: bool| {
             let mut args = vec![
                 "--config".to_owned(),
@@ -695,6 +708,29 @@ mod tests {
             lib.contains(".replace(Part::DenseMlp, DenseMlpPart::open)"),
             "the emitted crate does not take the part over:\n{lib}"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `--own` names a part the checkpoint runs: one it does not would be listed and never
+    /// stubbed, so the flag is refused rather than silently doing nothing.
+    #[test]
+    fn the_own_flag_refuses_a_part_the_checkpoint_does_not_run() {
+        let root = crate_toy("sparkflash-onboard-unrun");
+        let dir = root.join("crate");
+        let args = [
+            "--config".to_owned(),
+            root.join("config.json").display().to_string(),
+            "--emit".to_owned(),
+            dir.display().to_string(),
+            "--own".to_owned(),
+            "moe".to_owned(),
+        ];
+        assert_eq!(
+            run(args.into_iter()),
+            ExitCode::FAILURE,
+            "a part the checkpoint does not run is accepted"
+        );
+        assert!(!dir.exists(), "a refused emit wrote a crate");
         let _ = std::fs::remove_dir_all(&root);
     }
 }
