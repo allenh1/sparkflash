@@ -107,7 +107,7 @@ impl KvPoolOptions {
             return Ok(None);
         };
         let uses = StateUses::parse(uses).map_err(|error| format!("--kv-pool-uses: {error}"))?;
-        if !(uses.resume || uses.record || uses.spill) {
+        if !(uses.resume || uses.record || uses.spill || uses.fork) {
             return Err("--kv-pool-uses names no use of the pool".to_owned());
         }
         let queue_mib = queue_mib.unwrap_or(sparkflash_kv::pool::state::DEFAULT_QUEUE_BYTES >> 20);
@@ -286,7 +286,7 @@ mod tests {
             .expect("the flags")
             .expect("a pool");
         assert_eq!(pool.addr, "node1:7424");
-        assert!(pool.uses.resume && pool.uses.spill && !pool.uses.record);
+        assert!(pool.uses.resume && pool.uses.spill && !pool.uses.record && !pool.uses.fork);
         assert_eq!(pool.queue_bytes, 256 << 20);
         let all = flags(Some("node1:7424"), None, None)
             .expect("the flags")

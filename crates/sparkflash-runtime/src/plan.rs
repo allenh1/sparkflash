@@ -152,6 +152,19 @@ pub struct PlanPass {
     pub kind: PassKind,
     /// The rows of the prompt still to come after a prompt chunk ([`Pass::prompt_end`]).
     pub prompt_end: Option<usize>,
+    /// The rows still to come before the position the prompt's state is handed out at
+    /// ([`Pass::waypoint`]).
+    pub waypoint: Option<usize>,
+}
+
+impl PlanPass {
+    /// The rows still to come before the next position a sequence may be taken up at: the
+    /// waypoint while one is ahead, the prompt's end otherwise. A drafter's window of prompt
+    /// work reaches back from there.
+    #[must_use]
+    pub fn rows_to_point(&self) -> usize {
+        self.waypoint.or(self.prompt_end).unwrap_or(0)
+    }
 }
 
 /// One sequence of a planned walk: the host's lane, the ids its state holds and its sampler.
@@ -999,11 +1012,16 @@ impl<H: PlanHost> Walk for PlanWalk<H> {
             kind,
             constraint: _,
             prompt_end,
+            waypoint,
             hook,
         } = pass;
         let rows: usize = segments.iter().map(|segment| segment.rows.len()).sum();
         let scratch = self.scratch()?;
-        let plan = PlanPass { kind, prompt_end };
+        let plan = PlanPass {
+            kind,
+            prompt_end,
+            waypoint,
+        };
         let mut pairs: Vec<(&mut Self::Seq, &[u32])> = segments
             .iter_mut()
             .map(|segment| (&mut *segment.seq, segment.rows))

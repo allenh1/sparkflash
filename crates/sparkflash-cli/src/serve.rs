@@ -1470,7 +1470,8 @@ struct ServeArgs {
     /// own budget as the only bound.
     #[arg(long, value_name = "PAGES", env = "SPARKFLASH_POOL_PAGES")]
     kv_pool_pages: Option<String>,
-    /// What the pool is used for, comma separated: resume, record, spill. Default all three.
+    /// What the pool is used for, comma separated: resume, record, spill, fork. Default all
+    /// four.
     #[arg(long, value_name = "USES", env = "SPARKFLASH_POOL_USES")]
     kv_pool_uses: Option<String>,
     /// How many MiB of state may wait in host memory for the network; a state that does not

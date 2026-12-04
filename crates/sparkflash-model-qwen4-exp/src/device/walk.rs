@@ -838,7 +838,9 @@ impl QwenHost {
         if device.drafting() {
             // The drafter's commit window reaches the prompt's true end, as the old prompt
             // loop's did, so a non-final pass does not stop the window at the chunk boundary.
-            let end = start + batch + window.after + pass.prompt_end.unwrap_or(0);
+            // A position the state is handed out at before that end is an end too: the
+            // window before it is the nearer, and holds every row the later one reads here.
+            let end = start + batch + window.after + pass.rows_to_point();
             let commits: Vec<_> = device
                 .backend
                 .dflash
@@ -1706,6 +1708,7 @@ impl DeviceSequence {
                 config.indexer_head_dim * 2,
                 point.sizes()
             ),
+            rows_alone: false,
         })
     }
 

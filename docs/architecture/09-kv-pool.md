@@ -228,9 +228,14 @@ refuses to start over it. That is today's state of the base walk of `deepseek-fo
 (DeepSeek, GLM, Inkling and Qwen3.8 on the base), of a tensor-parallel group, and of a walk
 that skips the prompt decoder.
 
-### 6.2 Record, spill, resume
+An arm whose point is always empty says so in its shape (`StateShape::rows_alone`): the dense
+arm for a model with no recurrent layer, Dory with no sliding plane. Its rows are its whole
+state, so any whole page boundary below which the pool holds every page is a position it can
+be resumed at.
 
-The tick engine (`keep.rs`) uses the store three ways, each of which `--kv-pool-uses` can turn
+### 6.2 Record, spill, resume, fork
+
+The tick engine (`keep.rs`) uses the store four ways, each of which `--kv-pool-uses` can turn
 off:
 
 * **record.** When a request ends, its lane's state at the rewind point is handed over: the
@@ -244,6 +249,9 @@ off:
   rest. A state the lane cannot take costs the hit and nothing else. The state is written into
   the lane's own sequence, cleared in place as a prompt from the start clears it, so a resume
   opens no sequence.
+
+* **fork.** A prompt that shares whole pages with a recorded sequence, and no state, leaves
+  one where they end (below).
 
 A lane the engine does give up (an idle one evicted for room, or one whose prompt failed
 before it ran) gets a fresh sequence, and the runtime's `release_slot` gives the old one up
@@ -272,6 +280,45 @@ longer. The sequence is handed that spelling and takes the state up by its exact
 that the sequence then leaves in the pool costs the hit and nothing else: it forwards the
 conversation's own spelling. This needs the host's reuse by text, which is on by default.
 
+**Where prompts part.** Two prompts often share a beginning and no turn: one system prompt or
+document, then another question. The states recorded for the first end past the place they
+part at, so by name alone the second finds nothing. The pages are another matter: a page's
+uid is chained over the ids before and in it, so the second prompt's own page names are the
+first's as far as the two agree. The pool is therefore already the index of what prompts
+share, and no tree of ids is kept beside it, in the consumer or in the daemon (which never
+sees an id). A resume probes the prompt's page uids once; the leading run the pool holds is
+the shared part, and where it ends is the prompt's **fork**.
+
+What the fork is worth depends on the arm:
+
+* An arm whose rows are its whole state is resumed there from the pages alone, with an empty
+  tail, when no longer state of the prompt is held.
+* Any other arm needs its recurrent state at the fork, which nobody kept: the first prompt
+  passed that position in the middle of a chunk. The store answers the fork with the resume
+  (`Resumed::fork`) when it is at least `min_gain` positions past every state the pool holds
+  of the prompt and past what the engine holds itself, and when a state there would pay
+  (below). The engine then ends a part of the prompt exactly at the fork
+  (`TickEngine::fork_at`; the runtime calls the position a waypoint and keeps the rewind point
+  there, `Runtime::mark_waypoint`), exports the point, and hands it over as a tail with no
+  rows (`Keep::fork`): the pages under it are in the pool by definition, so nothing else is
+  sent. The prompt then goes on, and its rewind point moves to its end as always. The next
+  prompt that begins the same way finds that tail by name, like any recorded turn.
+
+A waypoint costs the prompt that leaves it one part boundary (the chunks before and after it
+are the sizes they would have been, cut once) and one export of the point, and the pool one
+tail, the size of the point: 63 MiB on Qwen3.6, 193 MiB on Qwen3.8 (section 10 has what that
+came to on the test bed). The drafter of the Qwen arm commits the rows
+of its sliding window before the prompt's end as the prompt is forwarded; a pass now carries
+the distance to a waypoint too (`PlanPass::rows_to_point`), so the window before the waypoint
+is committed and the point kept there holds the rings a resumed prompt drafts from.
+
+Nothing forks where it could not help. A conversation's next turn shares its pages up to its
+own recorded tail, so it has no fork past it. A prompt forwarded whole in one pass, one with
+images, and a group's prompts leave none. A fork whose tail would be slower to fetch than its
+positions are to forward is not left once both rates are measured (the size of the last tail
+seen stands for the one to come), so a link on which no state pays costs at most the first
+waypoint of a process. `--kv-pool-uses resume,record,spill` turns forks off.
+
 **Write-behind.** `put_pages` and `put_tail` push onto a queue bounded in bytes
 (`--kv-pool-queue-mib`, 1024 by default) and return; one thread drains it. A page or a tail the
 pool already holds is not sent again. What does not fit is dropped, counted, and recorded again
@@ -285,8 +332,11 @@ positions again. A resume therefore compares the bytes to fetch at the link's me
 with the positions it would save at the engine's measured prompt rate (the engine reports the
 rate of every prompt that forwards at least 1,024 positions). A process that has measured
 neither uses the rate stamped into the tail when it was recorded and the time the tail's first
-part took. A state that loses is left in the pool, the prompt is forwarded, and one line says
-so with both estimates. `--kv-pool-resume always` takes every state regardless.
+part took. A process that resumes its prompts forwards too few positions to measure a rate of
+its own: it keeps the rate of the last tail it read, weighs with that, and stamps it into the
+tails it records, so the process after it weighs too. A state that loses is left in the pool,
+the prompt is forwarded, and one line says so with both estimates. `--kv-pool-resume always`
+takes every state regardless.
 
 ### 6.3 `sparkflash serve`
 
@@ -295,7 +345,7 @@ so with both estimates. `--kv-pool-resume always` takes every state regardless.
 | `--kv-pool HOST:PORT` | `SPARKFLASH_POOL` | the pool; without it nothing below is accepted |
 | `--kv-pool-secret-file FILE` | `SPARKFLASH_POOL_SECRET_FILE` | the shared secret (owner-only file) |
 | `--kv-pool-pages N` | `SPARKFLASH_POOL_PAGES` | this consumer's cap on disk-tier pages |
-| `--kv-pool-uses LIST` | `SPARKFLASH_POOL_USES` | any of `resume`, `record`, `spill`; default all |
+| `--kv-pool-uses LIST` | `SPARKFLASH_POOL_USES` | any of `resume`, `record`, `spill`, `fork`; default all |
 | `--kv-pool-queue-mib N` | `SPARKFLASH_POOL_QUEUE_MIB` | the write queue, default 1024 |
 | `--kv-pool-namespace NAME` | `SPARKFLASH_POOL_NAMESPACE` | keeps deployments apart |
 | `--kv-pool-resume WHEN` | `SPARKFLASH_POOL_RESUME` | `faster` (default) or `always` |
@@ -321,12 +371,13 @@ sparkflash serve --model <id> --kv-pool 192.0.2.20:7424 --kv-pool-secret-file ~/
 | `KvCacheSnapshot` | `pool_disk_pages`, and `pool` (below) when the cache has one |
 | `PoolSnapshot` (consumer) | `puts`, `put_dedups`, `put_refusals`, `gets`, `get_hits`, `get_misses`, `digest_mismatches`, `probes`, `failures`, `connects`, `bytes_sent`, `bytes_received`, `degraded` |
 | `PoolStat` (daemon, by `Stat`) | `section_pages`, `pool_pages`, `capacity_bytes`, `used_bytes`, `puts`, `put_dedups`, `put_refusals`, `gets`, `get_hits`, `digest_mismatches`, `evictions`, `deletes`, `ram_capacity_bytes`, `ram_used_bytes`, `ram_hits`, `demotions` |
-| `PoolStateTelemetry` (serve path) | `pages_queued`, `pages_stored`, `pages_already_held`, `dropped`, `tails_stored`, `tails_withheld`, `resumes`, `resumed_tokens`, `resume_misses`, `resume_skips`, `resumed_bytes` |
-| `KeepCounts` (tick engine) | `recorded`, `spilled`, `dropped`, `resumed`, `refused` |
+| `PoolStateTelemetry` (serve path) | `pages_queued`, `pages_stored`, `pages_already_held`, `dropped`, `tails_stored`, `tails_withheld`, `resumes`, `resumed_tokens`, `resume_misses`, `resume_skips`, `resumed_bytes`, `forks` |
+| `KeepCounts` (tick engine) | `recorded`, `spilled`, `forked`, `dropped`, `resumed`, `refused` |
 
 A serving process logs one line when its write queue empties (bytes, seconds, pages stored and
-already held, positions resumable), one for each resume (positions, bytes, seconds), and one
-for each state left in the pool.
+already held, positions resumable), one for each resume (positions, bytes, seconds), one
+for each state left in the pool, and one for each fork answered (the pages held, the furthest
+state, where the prompt leaves one).
 
 ---
 
@@ -350,8 +401,13 @@ cache; a hole ends a resume at the hole; a pool that is away costs hits and noth
 `crates/sparkflash-kvpd/tests/state_store.rs` holds the serve path's store against the same
 daemon: a recorded position is resumed whole by another process and shares its beginning; a
 position with a page missing is neither resumed nor made resumable; a spill goes to the RAM
-tier and comes back; a state slower to fetch than to forward is left in the pool; a pool that
-is away or a full queue costs the recording and nothing else. A unit test beside the store
+tier and comes back; a state slower to fetch than to forward is left in the pool, and a
+process that only resumed hands the recorded rate on; a pool that
+is away or a full queue costs the recording and nothing else; a prompt that parts from a
+recorded one is answered its fork, a tail put there with no page is found by a third process,
+and no fork is answered below a held state, to a store not asked for forks, or where the fetch
+would not pay; an arm whose rows are its whole state is resumed at the fork from the pages
+alone. A unit test beside the store
 (`the_writer_stands_aside_until_no_resume_reads`) holds the writer's wait.
 
 `crates/sparkflash-runtime/tests/tick_engine_state.rs` holds the engine: a finished request is
@@ -359,7 +415,10 @@ recorded and another engine goes on from it; a conversation that stays on its la
 only its new pages; a lane given to another conversation spills first, and the state that
 comes back is written into the lane's own sequence with no other opened; a state the lane
 cannot take costs the hit; an engine that cannot use a store refuses it; a served session records at
-its park and the next process resumes.
+its park and the next process resumes; a prompt that parts from a recorded one ends a part at
+the fork on both prompt paths, hands a lone tail over there, and a third prompt resumes from
+it with every byte checked; a fork is left only where the prompt passes and only when asked
+for; served sessions fork where their prompts part.
 
 ---
 
@@ -406,8 +465,8 @@ that two lanes fit beside its weights.
 
 | | Dory1.0-4B (single-process arm) | Qwen3.6-35B-A3B FP8 | Qwen3.8-Flash-Next NVFP4 |
 | :--- | ---: | ---: | ---: |
-| state a position | 56 KiB | 19.5 KiB | 40 KiB |
-| tail a recorded position | 172 MiB | 63 MiB | 126 MiB |
+| state a position | 56 KiB | 19.5 KiB | 29 KiB |
+| tail a recorded position | 172 MiB | 63 MiB | 193 MiB |
 | first token, nothing held | 2.83 to 2.99 s | 6.2 to 6.9 s | 7.3 to 8.5 s |
 | first token, restarted, default | 2.97 to 3.00 s, state left in the pool | 6.6 s, state left in the pool | 8.5 s, state left in the pool |
 | first token, restarted, `always` | 23.9 s: 6,593 of 6,594 positions, 531 MiB | 6.6 to 7.1 s: 6,527 of 6,558 positions, 190 MiB | 15.7 s: 6,527 of 6,558 positions, 379 MiB |
@@ -470,7 +529,50 @@ at once across evictions. The change is in the path every model's lanes take; wh
 for it is the runtime crate's tests and this Qwen3.6 run, and the cluster's models (base
 walk, groups of ranks) wait for the battery at the merge.
 
-Not measured: the shared dense arm (no checkpoint for it on the model host).
+**Forks.** One 6.5k-token document and four questions about it, each a conversation of its
+own (greedy, 96 tokens). A first process was asked questions 1 and 2: the first is recorded,
+and the second finds the document's 101 pages under its own names with no state past them and
+leaves one at the fork. A second process, started with `--kv-pool-resume always`, was asked
+questions 3 and 4. A third, with no pool, was asked 2, 3 and 4.
+
+| | Dory1.0-4B | Qwen3.6-35B-A3B FP8 | Qwen3.8-Flash-Next NVFP4, drafting |
+| :--- | ---: | ---: | ---: |
+| the fork | 6,464 of 6,518 | 6,464 of 6,502 | 6,464 of 6,502 |
+| the tail left there | 170.6 MiB | 62.8 MiB | 192.9 MiB |
+| question 2, first token: leaving the state / no pool | 2.97 / 2.82 s | 6.43 / 6.21 s | 9.25 / 8.48 s |
+| questions 3 and 4, first token: resumed at the fork | 29.9, 30.4 s | 10.9, 10.9 s | 26.5, 27.2 s |
+| the same, no pool | 2.84, 3.38 s | 6.57, 7.36 s | 7.82, 7.96 s |
+| fetched for each | 524 MiB | 189 MiB in 10.6 s | 378 MiB in 24.5 to 25.8 s |
+| replies | equal | equal | equal |
+
+Every reply is, token for token, the one the same prompt gets from a process with no pool:
+question 2, whose prompt was cut at the fork, and questions 3 and 4, which began there. On the
+drafting arm the decode steps are equal in number too (20, 24 and 17 for the three questions
+either way), so the point kept at the fork holds the drafter's window as the prompt's end
+would. The engine's trace shows the cut and nothing else moved: question 2 forwards 4,096,
+2,368 and 38 positions where the run with no pool forwards 4,096 and 2,406, and questions 3
+and 4 forward 34 and 39.
+
+A fork is found and left as designed, and on this link it is not worth resuming, as no state
+is (above; the link carried 14 to 18 MiB/s from the pool that night). With the default
+weighing the second process leaves the fork's state in the pool and forwards: "fetching
+187.0 MiB at 20.5 MiB/s would take 9.11 s, forwarding 6400 positions at 1005 a second 6.37 s"
+on Qwen3.6, first token 6.7 s. On Dory that run first showed the gap the handed-on rate closes
+(section 6.2): a process that only resumes had stamped no rate into its tails, so the next one
+fetched 528 MiB in 23 s to save 3.4 s of forwarding. With the rate handed on it leaves the
+state (34.8 s to fetch against 2.82 s to forward) and answers in 2.99 s.
+
+What the waypoint costs the prompt that leaves it: the checkpoint itself took 0.00, 0.12 and
+0.03 s (Dory, Qwen3.6, Qwen3.8), and the point is read out for the pool on the engine's
+thread once the device has reached the fork. First tokens came 0.15 s later on Dory and
+0.22 s on Qwen3.6. On Qwen3.8 three runs read 0.8, 1.7 and 5.8 s later (the middle one
+against the question before it in the same process, the others against no pool); that host
+has 4 to 6 GiB left under its weights and its timings move by seconds between runs with no
+pool at all, so the figure is not a clean one. The 193 MiB point is read out through one buffer (it was two
+before this run: `Checkpoint::read` now packs its regions in place).
+
+Not measured: the shared dense arm (no checkpoint for it on the model host), so the
+rows-alone resume at a fork is held by the gating tests only.
 
 ---
 
@@ -498,11 +600,18 @@ Added while building, to be reviewed:
   (`--kv-pool-resume always` opts out);
 * a tail is named by the ids before its last, and the host spells a fresh sequence's prompt
   with a stored state's ids (section 6.2). Two states that differ in their last id alone share
-  a name; the pool keeps the first and the second costs its own hits.
+  a name; the pool keeps the first and the second costs its own hits;
+* a prompt that shares whole pages with a recorded sequence, and no state, leaves one where
+  they end, found by probing the prompt's own page names (section 6.2). It is a use of its
+  own, `fork`, on by default.
 
 Left:
 
 * state export for the base walk (section 9), then for a group's ranks;
+* a fork inside one process: a lane holds its sequence at its prompt's end, so a second prompt
+  over the same document is forwarded from the start unless the pool's state at the fork pays
+  for the fetch. A waypoint kept on the lane, or copied between lanes, would serve it with no
+  network at all;
 * a drain at shutdown: a state still on the write queue when the process stops is lost, so a
   conversation's last turn is resumable only once its tail has reached the pool;
 * a device-side gather for an arm's rows: today each region of each page is its own copy off

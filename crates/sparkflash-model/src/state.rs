@@ -27,6 +27,15 @@
 //! page and the recurrent state at the position, and it is written last, so a store never
 //! answers a position whose pages are missing.
 //!
+//! A prompt may share a beginning with a recorded sequence and part from it before any state
+//! was recorded: the same system prompt or document, then another question. Whole pages are
+//! named by the ids before and in them, so the store holds the shared ones under the prompt's
+//! own names, and the position they end at is a fork. An arm whose state is its rows alone
+//! ([StateShape::rows_alone]) resumes there from the pages. Any other needs its recurrent state
+//! at that position, which nobody kept, so the store names the fork ([Resumed::fork]) and the
+//! engine stops its prompt there once, to hand a tail out for the next prompt that parts at
+//! the same place.
+//!
 //! Two rules bound what a store may do. It can only lose hits: a state it does not hold, or
 //! cannot fetch, is a prompt forwarded from the start, never an error and never other bytes.
 //! And nothing in a decode step waits on it: [StateStore::put_pages] and
@@ -48,6 +57,10 @@ pub struct StateShape {
     /// The arm and the layout of its rows and recurrent state, spelled out. Two engines whose
     /// signatures differ never read each other's states.
     pub signature: String,
+    /// Whether a position's rows are its whole state: the arm keeps no recurrent state, so
+    /// its point is always empty and a store resumes it at any whole page it holds every page
+    /// below.
+    pub rows_alone: bool,
 }
 
 impl StateShape {
@@ -80,6 +93,27 @@ pub struct StateImage {
     pub point: Vec<u8>,
 }
 
+/// What a store answers a prompt with ([StateStore::resume]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Resumed {
+    /// The state of the longest beginning of the prompt the store holds whole.
+    pub state: Option<StateImage>,
+    /// A position past the state, a whole number of pages, below which the store holds every
+    /// page of the prompt and at which it holds no state: another sequence shares the prompt
+    /// that far. An engine that forwards the prompt hands its state out there
+    /// ([StateStore::put_tail], the pages being held already), so the next prompt that parts
+    /// from the others at the same place resumes from it.
+    pub fork: Option<usize>,
+}
+
+impl Resumed {
+    /// Nothing held and nowhere to fork.
+    pub const NOTHING: Self = Self {
+        state: None,
+        fork: None,
+    };
+}
+
 /// What a store is used for. Each use is asked for by name; none is implied by another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StateUses {
@@ -89,6 +123,9 @@ pub struct StateUses {
     pub record: bool,
     /// A sequence about to be given up for another is sent to the store first.
     pub spill: bool,
+    /// A prompt that shares whole pages with a recorded sequence, and no state, leaves one
+    /// where they end ([Resumed::fork]).
+    pub fork: bool,
 }
 
 impl StateUses {
@@ -97,16 +134,17 @@ impl StateUses {
         resume: true,
         record: true,
         spill: true,
+        fork: true,
     };
 
-    /// The uses a comma-separated list names: `resume`, `record` and `spill`. Unset or empty
-    /// is every use.
+    /// The uses a comma-separated list names: `resume`, `record`, `spill` and `fork`. Unset
+    /// or empty is every use.
     ///
     /// ```
     /// use sparkflash_model::state::StateUses;
     /// assert_eq!(StateUses::parse(None), Ok(StateUses::ALL));
     /// let uses = StateUses::parse(Some("resume, record")).unwrap();
-    /// assert!(uses.resume && uses.record && !uses.spill);
+    /// assert!(uses.resume && uses.record && !uses.spill && !uses.fork);
     /// assert!(StateUses::parse(Some("resume,all")).is_err());
     /// ```
     ///
@@ -120,16 +158,18 @@ impl StateUses {
             resume: false,
             record: false,
             spill: false,
+            fork: false,
         };
         for name in value.split(',').map(str::trim) {
             match name {
                 "resume" => uses.resume = true,
                 "record" => uses.record = true,
                 "spill" => uses.spill = true,
+                "fork" => uses.fork = true,
                 other => {
                     return Err(format!(
-                        "{other:?} is not a use of the pool: name any of resume, record and \
-                         spill, separated by commas"
+                        "{other:?} is not a use of the pool: name any of resume, record, spill \
+                         and fork, separated by commas"
                     ));
                 }
             }
@@ -187,9 +227,10 @@ pub trait StateStore: Send + Sync {
     }
 
     /// The state of the longest beginning of `prompt` the store holds whole, when one ends
-    /// past position `above` and before the prompt's last id. This is the one method that may
-    /// wait on a network; the request's own thread calls it.
-    fn resume(&self, prompt: &[u32], above: usize) -> Option<StateImage>;
+    /// past position `above` and before the prompt's last id, and the position the prompt
+    /// forks from the store's sequences at, when that is further still ([Resumed]). This is
+    /// the one method that may wait on a network; the request's own thread calls it.
+    fn resume(&self, prompt: &[u32], above: usize) -> Resumed;
 
     /// The ids of the longest state the store holds past position `above` that agree with
     /// `prompt` id for id up to their last, when that last id is another than the prompt's
@@ -236,6 +277,7 @@ mod tests {
         let shape = StateShape {
             row_bytes: 1000,
             signature: "toy".to_owned(),
+            rows_alone: false,
         };
         assert_eq!(shape.page_bytes(), 64_000);
     }
@@ -244,7 +286,9 @@ mod tests {
     fn the_uses_are_named_one_by_one() {
         assert_eq!(StateUses::parse(Some("  ")), Ok(StateUses::ALL));
         let spill = StateUses::parse(Some("spill")).unwrap();
-        assert!(spill.spill && !spill.resume && !spill.record);
+        assert!(spill.spill && !spill.resume && !spill.record && !spill.fork);
+        let fork = StateUses::parse(Some("record,fork")).unwrap();
+        assert!(fork.fork && fork.record && !fork.resume);
         assert!(StateUses::parse(Some("resume;record")).is_err());
     }
 }

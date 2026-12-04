@@ -14,7 +14,8 @@
 
 //! A tick engine's sequence states in a state store ([sparkflash_model::state]): what the
 //! engine records when a request ends, spills when a lane is given to another conversation,
-//! and takes up when a prompt goes on from a state it no longer holds.
+//! and takes up when a prompt goes on from a state it no longer holds; and what it leaves at
+//! a fork, where a prompt parts from the sequences the store has pages of.
 //!
 //! A sequence's state is handed out at its rewind point, the end of its last prompt: the rows
 //! below it are positional and never rewritten, and the arm kept the recurrent state there.
@@ -31,6 +32,8 @@
 use std::sync::Arc;
 
 use sparkflash_model::backend::BackendError;
+#[cfg(doc)]
+use sparkflash_model::state::Resumed;
 use sparkflash_model::state::{
     STATE_PAGE_TOKENS, StateImage, StateShape, StateStore, StateTier, StateUses,
 };
@@ -85,6 +88,8 @@ pub struct KeepCounts {
     pub resumed: u64,
     /// States the store answered that the lane could not take.
     pub refused: u64,
+    /// States handed over at a fork, as a prompt passed it.
+    pub forked: u64,
 }
 
 /// One engine's use of a state store.
@@ -135,6 +140,11 @@ impl Keep {
 
     pub(crate) fn counts(&self) -> KeepCounts {
         self.counts
+    }
+
+    /// Whether a prompt is stopped at a fork the store names, to leave a state there.
+    pub(crate) fn forks(&self) -> bool {
+        self.uses.fork
     }
 
     pub(crate) fn resumed(&mut self, taken: bool) {
@@ -236,6 +246,60 @@ impl Keep {
     ) {
         if self.uses.record {
             self.begin(runtime, lane, slot, StateTier::Durable);
+        }
+    }
+
+    /// `slot`'s prompt has reached `at`, the fork the store named ([Resumed::fork]), and
+    /// stands there with its rewind point kept ([Runtime::waypoint]): the recurrent state is
+    /// handed over as that position's tail, and the prompt goes on. The pages are not sent.
+    /// The store answered that it holds every one below the fork, and it withholds a tail
+    /// whose pages have gone since ([StateStore::lost]).
+    pub(crate) fn fork<W: Walk>(
+        &mut self,
+        runtime: &Runtime<W>,
+        lane: usize,
+        slot: &mut RuntimeSlot<W>,
+        at: usize,
+    ) {
+        if !self.uses.fork || at % STATE_PAGE_TOKENS != 0 || runtime.waypoint(slot) != Some(at) {
+            return;
+        }
+        let began = std::time::Instant::now();
+        let handed = runtime.export_point_slot(slot, at).map(|point| {
+            let tokens: Arc<[u32]> = Arc::from(&slot.history()[..at]);
+            let bytes = point.len();
+            let handed = bytes <= self.store.room()
+                && self
+                    .store
+                    .put_tail(&tokens, Vec::new(), point, StateTier::Durable);
+            (handed, tokens, bytes)
+        });
+        match handed {
+            Ok((true, tokens, bytes)) => {
+                self.counts.forked += 1;
+                // What the prompt itself pays for the fork, so it is said. The time takes in
+                // the wait for the device to reach the fork, which the prompt has either way.
+                eprintln!(
+                    "sparkflash state: lane {lane} left its state at the fork at {at}: {:.1} MiB \
+                     out in {:.2} s, the device's own work up to there counted",
+                    bytes as f64 / f64::from(1u32 << 20),
+                    began.elapsed().as_secs_f64(),
+                );
+                // A job in flight is an earlier state of the same lane, and what it has sent
+                // is counted when it ends.
+                let kept = &mut self.lanes[lane];
+                if kept.job.is_none() {
+                    kept.sent = Some((tokens, at / STATE_PAGE_TOKENS));
+                    kept.whole = Some(at);
+                }
+            }
+            Ok((false, ..)) => self.counts.dropped += 1,
+            Err(error) => {
+                self.counts.dropped += 1;
+                eprintln!(
+                    "sparkflash state: lane {lane} left no state at the fork at {at}: {error}"
+                );
+            }
         }
     }
 
