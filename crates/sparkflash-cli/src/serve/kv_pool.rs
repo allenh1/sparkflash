@@ -52,6 +52,8 @@ pub struct KvPoolOptions {
     pub pages: Option<String>,
     /// What the pool is used for.
     pub uses: StateUses,
+    /// Whether the operator named the uses (`--kv-pool-uses`); else every use the serve has.
+    pub uses_named: bool,
     /// Bytes of pages and tails that may wait for the network.
     pub queue_bytes: usize,
     /// The operator's own name for this deployment's states, part of the section.
@@ -106,6 +108,7 @@ impl KvPoolOptions {
             .map_err(|error| error.to_string())?;
             return Ok(None);
         };
+        let uses_flag = uses.is_some();
         let uses = StateUses::parse(uses).map_err(|error| format!("--kv-pool-uses: {error}"))?;
         if !(uses.resume || uses.record || uses.spill || uses.fork) {
             return Err("--kv-pool-uses names no use of the pool".to_owned());
@@ -131,6 +134,7 @@ impl KvPoolOptions {
             secret_file,
             pages,
             uses,
+            uses_named: uses_flag,
             queue_bytes: queue_mib << 20,
             namespace: namespace.unwrap_or_default(),
             always,
@@ -225,6 +229,42 @@ pub(super) fn install(options: &ServeOptions, arm: &str, directory: &Path) -> Re
     Ok(())
 }
 
+/// [install] for rank 0 of a device group of `world` ranks, whose scheduler keeps every rank's
+/// share of its lanes through rank 0. It does not stop a prompt at a fork: a pool given no
+/// `--kv-pool-uses` is used for everything else, and one that names fork is refused.
+///
+/// # Errors
+/// A named fork, or [install]'s refusal.
+pub(super) fn install_group(
+    options: &ServeOptions,
+    world: usize,
+    directory: &Path,
+) -> Result<(), String> {
+    let Some(pool) = options.kv_pool.as_ref() else {
+        return Ok(());
+    };
+    if pool.uses.fork {
+        if pool.uses_named {
+            return Err(
+                "--kv-pool-uses names fork, and a device group does not stop a prompt at a fork:                  name resume, record and spill only"
+                    .to_owned(),
+            );
+        }
+        eprintln!(
+            "sparkflash serve: kv pool uses resume, record and spill: a device group does not              stop a prompt at a fork"
+        );
+    }
+    let mut options = options.clone();
+    if let Some(pool) = options.kv_pool.as_mut() {
+        pool.uses.fork = false;
+    }
+    install(
+        &options,
+        &format!("base device group of {world}"),
+        directory,
+    )
+}
+
 /// Refuses a serve that was given a pool and started no engine that uses it.
 ///
 /// # Errors
@@ -240,9 +280,10 @@ pub(super) fn check_bound(options: &ServeOptions) -> Result<(), String> {
 pub(super) fn unused_refusal() -> String {
     format!(
         "--kv-pool (or {POOL_ENV}) was given and this serve would not use it. The pool keeps \
-         the tick engine's sequence states at TP=1: the Qwen arm with --fuse-batch and \
-         --concurrency of at least 2, the shared dense arm and the single-process Dory arm. \
-         Serve one of those, or drop the pool"
+         the tick engine's sequence states at TP=1 (the Qwen arm with --fuse-batch and \
+         --concurrency of at least 2, the shared dense arm and the single-process Dory arm) and \
+         a base device group's (--tp4-rank with --tp4-device). Serve one of those, or drop the \
+         pool"
     )
 }
 

@@ -38,7 +38,7 @@ pub mod chunk;
 pub mod conformance;
 pub mod engine;
 pub mod group;
-mod keep;
+pub mod keep;
 pub mod layout;
 pub mod ledger;
 pub mod part;
@@ -67,7 +67,7 @@ pub use group::{
     GroupWire, Split, TextWire, TickGroup, end_group, mirror_tick_lanes, mirror_tick_lanes_seen,
     mirror_ticks_until_the_group_ends, watched_hub,
 };
-pub use keep::KeepCounts;
+pub use keep::{BUSY_BUDGET, IDLE_BUDGET, Keep, KeepCounts, KeptSource, worth_taking};
 pub use layout::{
     LaneState, Limits, Region, StateKind, StateLayout, carve, check_checkpoint, check_rewind,
     recurrent_sizes,

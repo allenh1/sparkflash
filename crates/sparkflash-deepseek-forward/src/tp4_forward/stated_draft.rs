@@ -2227,6 +2227,31 @@ impl StatedDraftState {
         }
     }
 
+    /// Why a lane whose positions came from a state store cannot draft from them, when it
+    /// cannot. The MTP layer reads its own kept rows from the sequence's first position, which a
+    /// store does not hold; every other drafter seeds what it needs from the rows that follow.
+    pub(super) fn state_refusal(&self) -> Option<&'static str> {
+        matches!(self.kind, StatedDraftKind::Mtp(_)).then_some(
+            "the MTP drafter reads its own rows from a sequence's first position, and a state \
+             store holds the target's rows only",
+        )
+    }
+
+    /// Lane `lane` took its positions from a state store: what the drafter kept for the lane
+    /// before belongs to other tokens and is dropped. Its next commit starts a fresh span; the
+    /// drafts are verified, so this changes acceptance only.
+    pub(super) fn forget_lane(&self, lane: usize) {
+        match &self.kind {
+            StatedDraftKind::DFlash2(d) => {
+                d.spans.borrow_mut().remove(&lane);
+            }
+            StatedDraftKind::Dfly2(d) => d.forget(lane),
+            // The DFlare rings travel with the lane's rows; the draft stage's rings are seeded
+            // again by the prompt's own rows.
+            StatedDraftKind::Mtp(_) | StatedDraftKind::Dflare(_) | StatedDraftKind::Stage(_) => {}
+        }
+    }
+
     /// Carries `src`'s drafter lane state to `own` for an adoption at `start` (D145).
     pub(super) fn adopt(
         &self,

@@ -317,6 +317,11 @@ pub struct Tp4DeviceAdmit {
     /// collective, so every rank must know.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub scored: bool,
+    /// The position of the state of the prompt's first tokens rank 0 found in its state store:
+    /// every rank's scheduler decides alike whether the prompt's lane takes it up, and the
+    /// state's bytes reach the workers through the group's own gathers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_at: Option<u64>,
 }
 
 /// One image span of an admission: where it sits in the prompt and the canvas it is made from.

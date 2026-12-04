@@ -1099,6 +1099,28 @@ impl DeviceLayer<'_> {
         (span.device, span.device + table_bytes as u64)
     }
 
+    /// Why the drafter cannot draft for a lane whose positions came from a state store, when it
+    /// cannot ([super::stated_draft::StatedDraftState::state_refusal]).
+    pub(super) fn draft_state_refusal(draft: &DraftState) -> Option<&'static str> {
+        match draft {
+            DraftState::DSpark(_) => None,
+            DraftState::Stated(s) => s.state_refusal(),
+        }
+    }
+
+    /// Lane `lane` took its positions from a state store: the drafter's own record of the lane
+    /// is dropped, as an adoption from a lane with none drops it.
+    pub(super) fn draft_forget(&self, draft: &DraftState, lane: usize) {
+        match draft {
+            DraftState::DSpark(d) => {
+                if let Some(read) = d.dfly2.as_ref() {
+                    read.forget(lane);
+                }
+            }
+            DraftState::Stated(s) => s.forget_lane(lane),
+        }
+    }
+
     /// Writes rows p0..p0+n's window KV into every stage's ring: main_x = main_norm(main_proj(taps))
     /// (model.py:1128-1135), then each stage's wkv, kv_norm, rope and window round trip at the
     /// rows' own positions (dspark_seed_ring).

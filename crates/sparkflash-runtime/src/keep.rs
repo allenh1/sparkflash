@@ -12,10 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! A tick engine's sequence states in a state store ([sparkflash_model::state]): what the
-//! engine records when a request ends, spills when a lane is given to another conversation,
-//! and takes up when a prompt goes on from a state it no longer holds; and what it leaves at
-//! a fork, where a prompt parts from the sequences the store has pages of.
+//! An engine's sequence states in a state store ([sparkflash_model::state]): what the engine
+//! records when a request ends, spills when a lane is given to another conversation, and takes
+//! up when a prompt goes on from a state it no longer holds; and what it leaves at a fork,
+//! where a prompt parts from the sequences the store has pages of. Every engine keeps its
+//! states through this one [Keep]: the tick engine's lanes and the base scheduler's alike read
+//! as a [KeptSource].
 //!
 //! A sequence's state is handed out at its rewind point, the end of its last prompt: the rows
 //! below it are positional and never rewritten, and the arm kept the recurrent state there.
@@ -42,9 +44,75 @@ use crate::runtime::{Runtime, RuntimeSlot};
 use crate::walk::Walk;
 
 /// Bytes of pages one turn of the engine's loop copies out while a request waits on a tick.
-pub(crate) const BUSY_BUDGET: usize = 4 << 20;
+pub const BUSY_BUDGET: usize = 4 << 20;
 /// Bytes of pages one turn copies out while the engine has nothing else to do.
-pub(crate) const IDLE_BUDGET: usize = 64 << 20;
+pub const IDLE_BUDGET: usize = 64 << 20;
+
+/// One lane as [Keep] reads it: the ids it holds and the state it hands out at its rewind
+/// point. The rows below the point are positional and stay as they are while the lane goes on
+/// past it, so [Keep] may copy them a few pages a turn.
+pub trait KeptSource {
+    /// The ids whose state the lane holds, position by position.
+    fn history(&self) -> &[u32];
+
+    /// The position the lane's state can be handed out at: its rewind point, while the lane
+    /// can still reach it and holds no image below it.
+    fn state_point(&self) -> Option<usize>;
+
+    /// The position the lane's prompt stands at with its rewind point kept there, its prompt
+    /// still in parts (a fork the store named).
+    fn waypoint(&self) -> Option<usize>;
+
+    /// The recurrent state the lane keeps for its rewind point `at`.
+    ///
+    /// # Errors
+    /// A point the lane does not hold, or a device failure.
+    fn export_point(&mut self, at: usize) -> Result<Vec<u8>, BackendError>;
+
+    /// Positions `[first, first + count)` of the lane's rows, into `out`.
+    ///
+    /// # Errors
+    /// Positions the lane does not hold, or a device failure.
+    fn export_rows(
+        &mut self,
+        first: usize,
+        count: usize,
+        out: &mut [u8],
+    ) -> Result<(), BackendError>;
+}
+
+/// A tick engine's lane: its runtime and its slot.
+pub(crate) struct SlotSource<'a, W: Walk> {
+    pub(crate) runtime: &'a Runtime<W>,
+    pub(crate) slot: &'a mut RuntimeSlot<W>,
+}
+
+impl<W: Walk> KeptSource for SlotSource<'_, W> {
+    fn history(&self) -> &[u32] {
+        self.slot.history()
+    }
+
+    fn state_point(&self) -> Option<usize> {
+        self.runtime.state_point(self.slot)
+    }
+
+    fn waypoint(&self) -> Option<usize> {
+        self.runtime.waypoint(self.slot)
+    }
+
+    fn export_point(&mut self, at: usize) -> Result<Vec<u8>, BackendError> {
+        self.runtime.export_point_slot(self.slot, at)
+    }
+
+    fn export_rows(
+        &mut self,
+        first: usize,
+        count: usize,
+        out: &mut [u8],
+    ) -> Result<(), BackendError> {
+        self.runtime.export_rows_slot(self.slot, first, count, out)
+    }
+}
 
 /// A recording or a spill in progress: the pages still to hand over, then the tail.
 struct Job {
@@ -93,7 +161,7 @@ pub struct KeepCounts {
 }
 
 /// One engine's use of a state store.
-pub(crate) struct Keep {
+pub struct Keep {
     store: Arc<dyn StateStore>,
     uses: StateUses,
     shape: StateShape,
@@ -117,7 +185,7 @@ impl Keep {
     ///
     /// # Errors
     /// A store that refuses the shape.
-    pub(crate) fn new(
+    pub fn new(
         store: Arc<dyn StateStore>,
         shape: StateShape,
         lanes: usize,
@@ -134,20 +202,20 @@ impl Keep {
         })
     }
 
-    pub(crate) fn store(&self) -> &Arc<dyn StateStore> {
+    pub fn store(&self) -> &Arc<dyn StateStore> {
         &self.store
     }
 
-    pub(crate) fn counts(&self) -> KeepCounts {
+    pub fn counts(&self) -> KeepCounts {
         self.counts
     }
 
     /// Whether a prompt is stopped at a fork the store names, to leave a state there.
-    pub(crate) fn forks(&self) -> bool {
+    pub fn forks(&self) -> bool {
         self.uses.fork
     }
 
-    pub(crate) fn resumed(&mut self, taken: bool) {
+    pub fn resumed(&mut self, taken: bool) {
         if taken {
             self.counts.resumed += 1;
         } else {
@@ -156,24 +224,18 @@ impl Keep {
     }
 
     /// Whether a job waits for [Self::pump], and whether the store has room for its next page.
-    pub(crate) fn pending(&self) -> Option<bool> {
+    pub fn pending(&self) -> Option<bool> {
         self.lanes
             .iter()
             .any(|lane| lane.job.is_some())
             .then(|| self.store.room() >= self.shape.page_bytes())
     }
 
-    /// Begins handing out what `slot` holds at its rewind point, unless the store already has
+    /// Begins handing out what `source` holds at its rewind point, unless the store already has
     /// that position from this lane. The tail is copied now; the pages follow in
     /// [Self::pump].
-    fn begin<W: Walk>(
-        &mut self,
-        runtime: &Runtime<W>,
-        lane: usize,
-        slot: &mut RuntimeSlot<W>,
-        tier: StateTier,
-    ) {
-        let Some(at) = runtime.state_point(slot) else {
+    fn begin(&mut self, lane: usize, source: &mut impl KeptSource, tier: StateTier) {
+        let Some(at) = source.state_point() else {
             return;
         };
         // A state shorter than a page saves a prompt nothing worth a round trip.
@@ -189,7 +251,7 @@ impl Keep {
             }
         }
         let kept = &mut self.lanes[lane];
-        let tokens: Arc<[u32]> = Arc::from(&slot.history()[..at]);
+        let tokens: Arc<[u32]> = Arc::from(&source.history()[..at]);
         if let Some(job) = kept.job.take() {
             if job.tokens == tokens {
                 kept.job = Some(job);
@@ -214,9 +276,9 @@ impl Keep {
         }
         let whole = at / STATE_PAGE_TOKENS * STATE_PAGE_TOKENS;
         let mut partial = vec![0u8; (at - whole) * self.shape.row_bytes];
-        let taken = runtime.export_point_slot(slot, at).and_then(|point| {
+        let taken = source.export_point(at).and_then(|point| {
             if at > whole {
-                runtime.export_rows_slot(slot, whole, at - whole, &mut partial)?;
+                source.export_rows(whole, at - whole, &mut partial)?;
             }
             Ok(point)
         });
@@ -238,35 +300,24 @@ impl Keep {
     }
 
     /// A request on `lane` ended: its state is recorded, a few pages a turn.
-    pub(crate) fn parked<W: Walk>(
-        &mut self,
-        runtime: &Runtime<W>,
-        lane: usize,
-        slot: &mut RuntimeSlot<W>,
-    ) {
+    pub fn parked(&mut self, lane: usize, source: &mut impl KeptSource) {
         if self.uses.record {
-            self.begin(runtime, lane, slot, StateTier::Durable);
+            self.begin(lane, source, StateTier::Durable);
         }
     }
 
-    /// `slot`'s prompt has reached `at`, the fork the store named ([Resumed::fork]), and
-    /// stands there with its rewind point kept ([Runtime::waypoint]): the recurrent state is
+    /// `source`'s prompt has reached `at`, the fork the store named ([Resumed::fork]), and
+    /// stands there with its rewind point kept ([KeptSource::waypoint]): the recurrent state is
     /// handed over as that position's tail, and the prompt goes on. The pages are not sent.
     /// The store answered that it holds every one below the fork, and it withholds a tail
     /// whose pages have gone since ([StateStore::lost]).
-    pub(crate) fn fork<W: Walk>(
-        &mut self,
-        runtime: &Runtime<W>,
-        lane: usize,
-        slot: &mut RuntimeSlot<W>,
-        at: usize,
-    ) {
-        if !self.uses.fork || at % STATE_PAGE_TOKENS != 0 || runtime.waypoint(slot) != Some(at) {
+    pub fn fork(&mut self, lane: usize, source: &mut impl KeptSource, at: usize) {
+        if !self.uses.fork || at % STATE_PAGE_TOKENS != 0 || source.waypoint() != Some(at) {
             return;
         }
         let began = std::time::Instant::now();
-        let handed = runtime.export_point_slot(slot, at).map(|point| {
-            let tokens: Arc<[u32]> = Arc::from(&slot.history()[..at]);
+        let handed = source.export_point(at).map(|point| {
+            let tokens: Arc<[u32]> = Arc::from(&source.history()[..at]);
             let bytes = point.len();
             let handed = bytes <= self.store.room()
                 && self
@@ -306,13 +357,7 @@ impl Keep {
     /// `lane` is about to lose every position past `keep` (zero when it is given up whole).
     /// A state that ends at or below `keep` is untouched and its job goes on; any other is
     /// spilled now, whole, or dropped when the store has no room for it.
-    pub(crate) fn overwriting<W: Walk>(
-        &mut self,
-        runtime: &Runtime<W>,
-        lane: usize,
-        slot: &mut RuntimeSlot<W>,
-        keep: usize,
-    ) {
+    pub fn overwriting(&mut self, lane: usize, source: &mut impl KeptSource, keep: usize) {
         if self.lanes[lane]
             .job
             .as_ref()
@@ -323,10 +368,8 @@ impl Keep {
         if self.uses.spill {
             // A recording in flight is finished as it began; a lane with none (recording is
             // off, or its state was already whole in the store) is asked afresh.
-            if self.lanes[lane].job.is_none()
-                && runtime.state_point(slot).is_some_and(|at| at > keep)
-            {
-                self.begin(runtime, lane, slot, StateTier::Fast);
+            if self.lanes[lane].job.is_none() && source.state_point().is_some_and(|at| at > keep) {
+                self.begin(lane, source, StateTier::Fast);
             }
             if let Some(job) = self.lanes[lane].job.as_ref() {
                 let left = (job.pages() - job.next_page) * self.shape.page_bytes()
@@ -335,7 +378,7 @@ impl Keep {
                 if left <= self.store.room() {
                     let spill = job.tier == StateTier::Fast;
                     while self.lanes[lane].job.is_some() {
-                        if !self.advance(runtime, lane, slot, usize::MAX) {
+                        if !self.advance(lane, source, usize::MAX) {
                             break;
                         }
                     }
@@ -354,14 +397,14 @@ impl Keep {
     }
 
     /// `lane`'s state is gone with nothing to hand out (a failed prompt).
-    pub(crate) fn lost_lane(&mut self, lane: usize) {
+    pub fn lost_lane(&mut self, lane: usize) {
         if self.lanes[lane].job.take().is_some() {
             self.counts.dropped += 1;
         }
     }
 
     /// `lane` took `tokens`' state up from the store, which therefore holds all of it.
-    pub(crate) fn took(&mut self, lane: usize, tokens: &[u32]) {
+    pub fn took(&mut self, lane: usize, tokens: &[u32]) {
         let kept = &mut self.lanes[lane];
         kept.job = None;
         kept.sent = Some((Arc::from(tokens), tokens.len() / STATE_PAGE_TOKENS));
@@ -370,13 +413,7 @@ impl Keep {
 
     /// Hands the store up to `budget` bytes of `lane`'s job, and its tail once the pages are
     /// out. False when the job is over (done, or dropped) or cannot move.
-    fn advance<W: Walk>(
-        &mut self,
-        runtime: &Runtime<W>,
-        lane: usize,
-        slot: &mut RuntimeSlot<W>,
-        budget: usize,
-    ) -> bool {
+    fn advance(&mut self, lane: usize, source: &mut impl KeptSource, budget: usize) -> bool {
         let page_bytes = self.shape.page_bytes();
         let Some(job) = self.lanes[lane].job.as_mut() else {
             return false;
@@ -395,8 +432,7 @@ impl Keep {
                     .chunks_exact_mut(page_bytes)
                     .enumerate()
                     .try_for_each(|(index, page)| {
-                        runtime.export_rows_slot(
-                            slot,
+                        source.export_rows(
                             (job.next_page + index) * STATE_PAGE_TOKENS,
                             STATE_PAGE_TOKENS,
                             page,
@@ -434,19 +470,21 @@ impl Keep {
         false
     }
 
-    /// One turn of the engine's loop: up to `budget` bytes of one lane's job.
-    pub(crate) fn pump<W: Walk>(
-        &mut self,
-        runtime: &Runtime<W>,
-        slots: &mut [Option<RuntimeSlot<W>>],
-        budget: usize,
-    ) {
-        let Some(lane) = self.lanes.iter().position(|lane| lane.job.is_some()) else {
+    /// The lane whose job the next turn moves, when one waits ([Self::pump]).
+    #[must_use]
+    pub fn pumped(&self) -> Option<usize> {
+        self.lanes.iter().position(|lane| lane.job.is_some())
+    }
+
+    /// One turn of the engine's loop: up to `budget` bytes of [Self::pumped]'s job, read from
+    /// `source`, that lane (none when the lane holds nothing any more).
+    pub fn pump(&mut self, lane: usize, source: Option<&mut impl KeptSource>, budget: usize) {
+        if self.lanes.get(lane).is_none_or(|kept| kept.job.is_none()) {
             return;
-        };
-        match slots[lane].as_mut() {
-            Some(slot) => {
-                self.advance(runtime, lane, slot, budget);
+        }
+        match source {
+            Some(source) => {
+                self.advance(lane, source, budget);
             }
             None => self.lost_lane(lane),
         }
@@ -455,6 +493,6 @@ impl Keep {
 
 /// Whether `image` is the state of a beginning of `prompt` that leaves a row to head and is
 /// ahead of the `held` positions the lane would resume from by itself.
-pub(crate) fn worth_taking(image: &StateImage, prompt_rows: usize, held: usize) -> bool {
+pub fn worth_taking(image: &StateImage, prompt_rows: usize, held: usize) -> bool {
     image.position > held && image.position < prompt_rows
 }

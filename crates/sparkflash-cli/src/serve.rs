@@ -1183,11 +1183,11 @@ impl ServeOptions {
             cli.kv_pool_resume.as_deref(),
         )?;
         if kv_pool.is_some() {
-            // The pool keeps one process's sequence states: a group's ranks each hold a share
-            // of a state, and a fixture has no identity to keep one under.
+            // A fixture has no identity to keep a state under, and a recurrence group's ranks
+            // each hold a share of a state no rank gathers. A device group's rank 0 gathers
+            // its ranks' shares (the host TP=4 arm is refused where it starts).
             let refused = [
                 (cli.synthetic, "--synthetic"),
-                (cli.tp4_rank.is_some(), "--tp4-rank"),
                 (cli.recurrence_rank.is_some(), "--recurrence-rank"),
             ]
             .into_iter()
@@ -5344,9 +5344,13 @@ pub fn run(args: impl IntoIterator<Item = String>) -> ExitCode {
             }
         }
     }
-    // Past this point is the V4.1 reference engine and its TP=4 group, neither of which hands a
-    // sequence's state out.
-    if options.kv_pool.is_some() {
+    // Past this point is the V4.1 reference engine and its TP=4 groups: only a device group
+    // hands its sequences' states out (its scheduler's lanes, through rank 0).
+    #[cfg(feature = "tp4-serve")]
+    let device_group = options.tp4.as_ref().is_some_and(|tp4| tp4.device.is_some());
+    #[cfg(not(feature = "tp4-serve"))]
+    let device_group = false;
+    if options.kv_pool.is_some() && !device_group {
         eprintln!("sparkflash serve: {}", kv_pool::unused_refusal());
         return ExitCode::from(EXIT_REFUSED);
     }
