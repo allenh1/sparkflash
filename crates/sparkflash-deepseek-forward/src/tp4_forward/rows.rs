@@ -657,9 +657,7 @@ fn typed_score_cores(
         sparkflash_ops::plan::Precision::Bf16,
     )
     .map(Some)
-    .map_err(|error| {
-        format!("{symbol}: {error} (SPARKFLASH_TYPED_INDEX_SCORES=scalar opts out)")
-    })
+    .map_err(|error| format!("{symbol}: {error} (SPARKFLASH_TYPED_INDEX_SCORES=scalar opts out)"))
 }
 
 /// A recurrent scan's launch: its grid and its block.
@@ -1685,6 +1683,58 @@ pub(super) trait RowsLinear {
         let _ = (cx, mix, rows);
         Ok(false)
     }
+
+    /// Whether [Self::project_bf16_rows_on] takes this projection over `rows` rows.
+    fn takes_bf16_rows(&self, rows: usize) -> bool {
+        let _ = rows;
+        false
+    }
+
+    /// Whether [Self::project_mix16_rows] takes this projection over `rows` rows.
+    fn takes_mix16(&self, rows: usize) -> bool {
+        let _ = rows;
+        false
+    }
+
+    /// [sparkflash_ops::roles::DeviceCx::project_bf16_rows] on this projection.
+    ///
+    /// # Errors
+    /// A projection that does not read BF16 rows, or the driver's refusal.
+    fn project_bf16_rows_on(
+        &self,
+        cx: &RowsCx<'_, Self>,
+        (input, output): (Deviceptr, Deviceptr),
+        rows: usize,
+    ) -> Result<(), sparkflash_model::backend::BackendError>
+    where
+        Self: Sized,
+    {
+        let _ = (cx, input, output);
+        Err(sparkflash_model::backend::BackendError::new(
+            ROWS_CX,
+            format!("this projection does not read {rows} rows of BF16 words"),
+        ))
+    }
+
+    /// [sparkflash_ops::roles::DeviceCx::project_mix16] on this projection.
+    ///
+    /// # Errors
+    /// A projection that does not fuse the mix over BF16 normed rows, or the driver's refusal.
+    fn project_mix16_rows(
+        &self,
+        cx: &RowsCx<'_, Self>,
+        mix: (Deviceptr, Deviceptr, Deviceptr),
+        rows: usize,
+    ) -> Result<(), sparkflash_model::backend::BackendError>
+    where
+        Self: Sized,
+    {
+        let _ = (cx, mix);
+        Err(sparkflash_model::backend::BackendError::new(
+            ROWS_CX,
+            format!("this projection does not fuse the mix over {rows} BF16 normed rows"),
+        ))
+    }
 }
 
 impl RowsLinear for RouteLinear {
@@ -1796,6 +1846,36 @@ impl RowsLinear for TiledLinear<'_> {
         self.body
             .project_mix(cx, &self.matrix, mix, rows, (self.exact, self.held))
     }
+
+    fn takes_bf16_rows(&self, rows: usize) -> bool {
+        self.body
+            .takes_bf16_rows(&self.matrix, rows, (self.exact, self.held))
+    }
+
+    fn takes_mix16(&self, rows: usize) -> bool {
+        self.body
+            .takes_mix16(&self.matrix, rows, (self.exact, self.held))
+    }
+
+    fn project_bf16_rows_on(
+        &self,
+        cx: &RowsCx<'_, Self>,
+        io: (Deviceptr, Deviceptr),
+        rows: usize,
+    ) -> Result<(), sparkflash_model::backend::BackendError> {
+        self.body
+            .project_bf16_rows(cx, &self.matrix, io, rows, (self.exact, self.held))
+    }
+
+    fn project_mix16_rows(
+        &self,
+        cx: &RowsCx<'_, Self>,
+        mix: (Deviceptr, Deviceptr, Deviceptr),
+        rows: usize,
+    ) -> Result<(), sparkflash_model::backend::BackendError> {
+        self.body
+            .project_mix16(cx, &self.matrix, mix, rows, (self.exact, self.held))
+    }
 }
 
 /// The rows path as a role body's device ([sparkflash_ops::roles::DeviceCx]): the run's stream,
@@ -1901,6 +1981,33 @@ impl<L: RowsLinear> sparkflash_ops::roles::DeviceCx for RowsCx<'_, L> {
         rows: usize,
     ) -> Result<bool, sparkflash_model::backend::BackendError> {
         linear.project_mix_rows(self, mix, rows)
+    }
+
+    fn takes_bf16_rows(&self, linear: &L, rows: usize) -> bool {
+        linear.takes_bf16_rows(rows)
+    }
+
+    fn takes_mix16(&self, linear: &L, rows: usize) -> bool {
+        linear.takes_mix16(rows)
+    }
+
+    fn project_bf16_rows(
+        &self,
+        linear: &L,
+        input: Deviceptr,
+        output: Deviceptr,
+        rows: usize,
+    ) -> Result<(), sparkflash_model::backend::BackendError> {
+        linear.project_bf16_rows_on(self, (input, output), rows)
+    }
+
+    fn project_mix16(
+        &self,
+        linear: &L,
+        mix: (Deviceptr, Deviceptr, Deviceptr),
+        rows: usize,
+    ) -> Result<(), sparkflash_model::backend::BackendError> {
+        linear.project_mix16_rows(self, mix, rows)
     }
 
     fn project_strided(
@@ -6468,14 +6575,7 @@ impl DeviceLayer<'_> {
         constraints: &[Option<&sparkflash_api::constrained::TokenConstraint>],
         scored: &[bool],
     ) -> Result<HeadScored, String> {
-        self.head_rows_from(
-            rows,
-            tail,
-            transport,
-            samplers,
-            (constraints, scored),
-            None,
-        )
+        self.head_rows_from(rows, tail, transport, samplers, (constraints, scored), None)
     }
 
     /// The greedy head over rows a draft stage already folded into the BF16 rows the LM head
