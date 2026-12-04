@@ -331,13 +331,33 @@ fn hold_back(buffer: &str, markers: &[&str]) -> usize {
 /// decode-event shape is rewritten.
 pub struct QwenResponseEngine {
     inner: Arc<dyn InferenceEngine>,
+    /// Whether the wrapped engine already splits the reasoning channel, so this layer only
+    /// lifts the calls out of the content ([Self::calls]).
+    calls_only: bool,
 }
 
 impl QwenResponseEngine {
     /// Wraps an engine serving Qwen3.8-Flash-Next.
     #[must_use]
     pub fn new(inner: Arc<dyn InferenceEngine>) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            calls_only: false,
+        }
+    }
+
+    /// Wraps an engine that splits the reasoning channel itself (the device driver, which closes
+    /// it on the `</think>` id): only the calls are lifted out of the content.
+    ///
+    /// Where the `<tool_call>` markers are control tokens of the tokenizer (Qwen4's), the wrapped
+    /// engine keeps them in its text because the codec names them
+    /// ([sparkflash_model::PromptCodec::reply_markers]).
+    #[must_use]
+    pub fn calls(inner: Arc<dyn InferenceEngine>) -> Arc<dyn InferenceEngine> {
+        Arc::new(Self {
+            inner,
+            calls_only: true,
+        })
     }
 
     /// Wraps an engine as a shared trait object.
@@ -353,7 +373,7 @@ impl InferenceEngine for QwenResponseEngine {
     }
 
     fn generate(&self, request: EngineRequest) -> BoxStream<'static, EngineEvent> {
-        let thinking = request.thinking;
+        let thinking = request.thinking && !self.calls_only;
         let inner = Arc::clone(&self.inner);
         Box::pin(async_stream::stream! {
             let mut parser = QwenStreamParser::new(thinking);
@@ -497,6 +517,47 @@ mod tests {
         assert_eq!(tool_calls[0].0, 0);
         assert_eq!(tool_calls[0].2.as_deref(), Some("read"));
         assert_eq!(tool_calls[0].3, r#"{"path":"src/lib.rs"}"#);
+        assert_eq!(finish, Some(FinishReason::ToolCalls));
+    }
+
+    #[test]
+    fn the_calls_layer_lifts_calls_and_leaves_the_reasoning_split_to_the_engine() {
+        // The wrapped engine has already split the reasoning channel: its content is the answer
+        // alone, even on a thinking request, and must not be held as reasoning.
+        let engine = MockEngine::new("qwen")
+            .content(&[
+                "I'll look.",
+                "<tool_call>\n<function=read>\n<parameter=path>\nsrc/lib.rs\n</parameter>\n",
+                "</function>\n</tool_call>",
+            ])
+            .with_finish_reason(FinishReason::Stop);
+        let engine = QwenResponseEngine::calls(Arc::new(engine));
+        let events =
+            futures::executor::block_on(engine.generate(request(true)).collect::<Vec<_>>());
+        let mut content = String::new();
+        let mut calls = Vec::new();
+        let mut finish = None;
+        for event in events {
+            match event {
+                EngineEvent::ReasoningDelta(text) => panic!("held as reasoning: {text:?}"),
+                EngineEvent::ContentDelta(text) => content.push_str(&text),
+                EngineEvent::ToolCallDelta {
+                    name,
+                    arguments_delta,
+                    ..
+                } => calls.push((name, arguments_delta)),
+                EngineEvent::Finished { finish_reason, .. } => finish = Some(finish_reason),
+                _ => {}
+            }
+        }
+        assert_eq!(content, "I'll look.");
+        assert_eq!(
+            calls,
+            [(
+                Some("read".to_owned()),
+                r#"{"path":"src/lib.rs"}"#.to_owned()
+            )]
+        );
         assert_eq!(finish, Some(FinishReason::ToolCalls));
     }
 
