@@ -68,7 +68,7 @@ use sparkflash_model::state::{
 
 use super::client::{PoolClient, PoolConfig};
 use super::uid::{ModelFingerprint, POOL_ID_BYTES, PageUid, chain_uids};
-use super::wire::{MAX_BODY_BYTES, MAX_PROBE_UIDS, PoolTier, PutStatus, batch_pages};
+use super::wire::{MAX_BODY_BYTES, MAX_PROBE_UIDS, PoolTier, PutStatus};
 
 /// Bytes in one part of a tail.
 pub const TAIL_PART_BYTES: usize = 1 << 20;
@@ -77,7 +77,7 @@ pub const TAIL_PART_BYTES: usize = 1 << 20;
 pub const DEFAULT_QUEUE_BYTES: usize = 1 << 30;
 
 /// Connections a resume fetches pages over by default.
-pub const DEFAULT_CONNECTIONS: usize = 4;
+pub const DEFAULT_CONNECTIONS: usize = 8;
 
 /// Positions a pooled state must be ahead of what the engine already holds to be fetched.
 pub const DEFAULT_MIN_GAIN: usize = 256;
@@ -898,19 +898,10 @@ impl Bound {
                 .zip(pages.chunks_mut(share * page_bytes))
                 .zip(&self.row_clients)
                 .map(|((uids, out), client)| {
+                    // Straight from the socket into the state's pages.
                     scope.spawn(move || {
-                        // A frame at a time, so a long state is never held twice.
-                        let batch = batch_pages(page_bytes);
-                        for (uids, out) in
-                            uids.chunks(batch).zip(out.chunks_mut(batch * page_bytes))
-                        {
-                            let got = client.get(uids).ok()?;
-                            for (page, out) in got.into_iter().zip(out.chunks_exact_mut(page_bytes))
-                            {
-                                out.copy_from_slice(&page?);
-                            }
-                        }
-                        Some(())
+                        let held = client.get_into(uids, out).ok()?;
+                        held.iter().all(|held| *held).then_some(())
                     })
                 })
                 .collect();
