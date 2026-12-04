@@ -937,6 +937,9 @@ pub struct Shared {
     sums: Option<RowSums>,
     /// Which share of each sharded axis this rank holds.
     shard: Shard,
+    /// The ids the checkpoint names as end of sequence: the head answers `None` for them, so a
+    /// reply ends where the model says it does.
+    eos: Vec<u32>,
 }
 
 impl Drop for Shared {
@@ -1308,6 +1311,7 @@ impl DenseDeviceBackend {
                 packed,
                 sums,
                 shard,
+                eos: architecture.tokens.eos_token_ids.clone(),
             }),
         })
     }

@@ -602,6 +602,11 @@ impl<W: Walk> Runtime<W> {
                     "a verify segment holds no rows",
                 ));
             }
+            // The pass walked every row; the caller keeps the anchor and the accepted drafts.
+            // The rest are dropped from the sequence's own state too, or the next row would be
+            // written past them and attend to them.
+            let kept_to = slot.history.len() + kept;
+            self.walk.keep(&mut slot.seq, kept_to)?;
             slot.history.extend_from_slice(&rows[..kept]);
             steps.push(
                 anchor.ok_or_else(|| {

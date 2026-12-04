@@ -969,6 +969,12 @@ impl<H: PlanHost> Walk for PlanWalk<H> {
         let scratch = self.scratch()?;
         plan_head(&*self.host, &scratch, rows)
     }
+
+    /// The rows a pass did not keep are forgotten, not rewound: a verify pass's rejected rows
+    /// sit past the kept prefix in the lane, and the next row overwrites them.
+    fn keep(&self, seq: &mut Self::Seq, to: usize) -> Result<(), BackendError> {
+        seq.keep(to)
+    }
 }
 
 #[cfg(test)]
@@ -1257,6 +1263,26 @@ mod tests {
         assert_eq!(windows[3].3, vec![0], "the pass ends with this window");
         assert_eq!(first.history(), &[1, 2, 3]);
         assert_eq!(second.history(), &[4, 5, 6, 7]);
+    }
+
+    /// A verify pass's rejected rows are dropped from the plan sequence: [Walk::keep] forgets
+    /// them without a device rewind, and the next row is written at the kept prefix's end.
+    #[test]
+    fn a_kept_prefix_drops_the_rows_a_pass_did_not_keep() {
+        let host = Arc::new(ToyHost {
+            windows: std::sync::Mutex::new(Vec::new()),
+        });
+        let walk = PlanWalk::new(Arc::clone(&host), 1).expect("the toy walk opens");
+        let mut seq = walk.open().expect("a sequence");
+        walk.walk(
+            &mut [Segment::new(&mut seq, &[1, 2, 3, 4])],
+            Pass::verify(4, crate::OutputConstraint::new(&[], 4)),
+        )
+        .expect("the verify pass");
+        assert_eq!(seq.position(), 4);
+        walk.keep(&mut seq, 2).expect("the kept prefix");
+        assert_eq!(seq.position(), 2);
+        assert_eq!(seq.history(), &[1, 2]);
     }
     /// A request that reads the row keeps it: the device head may choose a greedy row on the
     /// device only when nothing scores it afterwards.

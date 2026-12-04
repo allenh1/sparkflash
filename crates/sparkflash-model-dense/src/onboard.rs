@@ -205,7 +205,7 @@ pub fn outside_edits(family: &str) -> Vec<String> {
             "crates/sparkflash-cli: {krate} as a dependency, and one DENSE_FAMILIES row in \
              src/serve/dynamic.rs, (\"{family}\", \"{krate}\", {library}::parts), so the \
              dynamic route opens the dense arm with the family's parts; the row is held by \
-             sparkflash-cli's every_family_crate_has_a_dense_row"
+             sparkflash-cli's every_family_crate_that_builds_on_the_dense_host_has_a_row"
         ),
     ]
 }
@@ -311,8 +311,20 @@ pub fn emit(
     Ok(report)
 }
 
+/// [HEADER] with TOML's comment marker: each line's leading `//` becomes `#`, and the
+/// license URL's `//` stays where it is.
+fn toml_header() -> String {
+    let mut header = String::with_capacity(HEADER.len());
+    for line in HEADER.lines() {
+        header.push('#');
+        header.push_str(line.strip_prefix("//").unwrap_or(line));
+        header.push('\n');
+    }
+    header
+}
+
 fn cargo_toml(krate: &str) -> String {
-    let header = HEADER.replace("// ", "# ").replace("//", "#");
+    let header = toml_header();
     format!(
         "{header}
 [package]
@@ -645,6 +657,10 @@ mod tests {
             assert!(
                 file.starts_with(&format!("{comment}Copyright (c) 2026 Hunter L. Allen")),
                 "{path} does not carry the repository's copyright:\n{file}"
+            );
+            assert!(
+                file.contains("http://www.apache.org/licenses/LICENSE-2.0"),
+                "{path} does not carry the license URL intact:\n{file}"
             );
         }
         let _ = std::fs::remove_dir_all(&dir);

@@ -132,13 +132,31 @@ pub fn run(args: impl Iterator<Item = String>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // A part the checkpoint does not run would be listed and never stubbed: the family's
-    // registry holds it, and no layer reads it.
-    let needed = input.architecture.parts();
-    if let Some(part) = own.iter().copied().find(|part| !needed.contains(*part)) {
+    // A part the shared walk opens as a layer's token mixer or feed-forward can be the family's;
+    // anything else is a step the walk does not run (an indexer, a side lookup, a residual
+    // mixer) or no step at all (the head), and `--emit` would write no stub for it.
+    let survey = sparkflash_model_dense::onboard::survey_with(
+        &input.architecture,
+        input.unmodelled.clone(),
+        &own,
+    );
+    for part in &own {
+        if survey.own.contains(part) {
+            continue;
+        }
+        let unhosted = survey
+            .unhosted
+            .iter()
+            .find(|(_, unhosted)| unhosted == part)
+            .map(|(role, _)| {
+                format!("runs as the {role:?} step, which the shared walk does not run yet")
+            });
         eprintln!(
-            "sparkflash onboard: --own {} names a part the checkpoint does not run",
-            part.name()
+            "sparkflash onboard: --own {} {}; the emitted crate writes no stub for the part",
+            part.name(),
+            unhosted.as_deref().unwrap_or(
+                "is not a layer's token mixer or feed-forward, so the shared walk never opens it"
+            )
         );
         return ExitCode::FAILURE;
     }
@@ -147,8 +165,6 @@ pub fn run(args: impl Iterator<Item = String>) -> ExitCode {
         return ExitCode::SUCCESS;
     };
     let architecture = &input.architecture;
-    let survey =
-        sparkflash_model_dense::onboard::survey_with(architecture, input.unmodelled.clone(), &own);
     let title = input.id.as_deref().unwrap_or(architecture.family.as_str());
     match sparkflash_model_dense::onboard::emit(
         title,
@@ -731,6 +747,33 @@ mod tests {
             "a part the checkpoint does not run is accepted"
         );
         assert!(!dir.exists(), "a refused emit wrote a crate");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A part the layer walk never opens (the head) is refused too, with or without `--emit`:
+    /// the preview would list it as the family's own and the crate would carry no stub.
+    #[test]
+    fn the_own_flag_refuses_a_part_the_layer_walk_never_opens() {
+        let root = crate_toy("sparkflash-onboard-head");
+        let dir = root.join("crate");
+        let config = root.join("config.json").display().to_string();
+        let emit = [
+            "--config".to_owned(),
+            config.clone(),
+            "--emit".to_owned(),
+            dir.display().to_string(),
+            "--own".to_owned(),
+            "lm_head".to_owned(),
+        ];
+        assert_eq!(run(emit.into_iter()), ExitCode::FAILURE);
+        assert!(!dir.exists(), "a refused emit wrote a crate");
+        let preview = [
+            "--config".to_owned(),
+            config,
+            "--own".to_owned(),
+            "lm_head".to_owned(),
+        ];
+        assert_eq!(run(preview.into_iter()), ExitCode::FAILURE);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

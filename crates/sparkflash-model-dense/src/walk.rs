@@ -171,6 +171,11 @@ impl PlanHost for Shared {
         Ok(Absent("dense has no draft head"))
     }
 
+    /// A checkpoint's end-of-sequence token ends the reply: the head answers `None` for it.
+    fn ends(&self, token: u32) -> bool {
+        self.eos.contains(&token)
+    }
+
     fn mode(&self, pass: PlanPass, _rows: usize) -> Option<WidePolicy> {
         policy_for_kind(pass.kind, self.policy)
     }

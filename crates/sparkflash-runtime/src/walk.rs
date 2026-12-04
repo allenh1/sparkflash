@@ -901,6 +901,20 @@ pub trait Walk: 'static {
         rows: &mut [HeadRow<'_, Self::Seq>],
     ) -> Result<Vec<StepOutput>, BackendError>;
 
+    /// Drops `seq`'s rows past `to`, the rows a pass kept: the walk took more than the caller
+    /// did, and the next row is written at `to`.
+    ///
+    /// The default rewinds the sequence's state. A walk whose device rows past `to` are
+    /// overwritten by its next pass only forgets them ([`crate::PlanWalk`]'s does): a verify
+    /// pass the runtime kept a prefix of leaves the rejected rows in the lane, and they must not
+    /// be attended to by the next row.
+    ///
+    /// # Errors
+    /// A walk that cannot drop the rows.
+    fn keep(&self, seq: &mut Self::Seq, to: usize) -> Result<(), BackendError> {
+        seq.rewind(to)
+    }
+
     /// What the arm declares, by value.
     #[must_use]
     fn capabilities(&self) -> WalkCapabilities {
