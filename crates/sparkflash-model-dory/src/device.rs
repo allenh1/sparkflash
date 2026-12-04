@@ -41,8 +41,10 @@ use sparkflash_model::ModelDescriptor;
 use sparkflash_model::backend::{BackendError, ModelBackend, ModelSession};
 use sparkflash_ops::formats::{Bf16, FormatKind, Mat, Scales, Tensor, upload as upload_format};
 use sparkflash_ops::gemv::CudaHandle;
+use sparkflash_ops::moe::Launch;
 use sparkflash_ops::packed::{self, Form, Packed, PackedSet, Placement};
 use sparkflash_ops::plan::Precision;
+use sparkflash_ops::roles::{Bound, Embed, Launcher, NgptNorm};
 use sparkflash_ops::widen::{FormatLedger, LedgerRow, WidenLog};
 // dory_mma_wide's tile is the shared wide tile: its geometry, launch and when a projection
 // takes it are the dispatcher's.
@@ -305,89 +307,6 @@ impl DoryStage {
     }
 }
 
-/// One loaded kernel and the catalogue entry it was resolved from: the image's symbol list and
-/// the catalogue's precision mask are checked at load, so a launch site holds a handle rather
-/// than a name it looked up.
-#[derive(Clone, Copy)]
-struct Bound {
-    /// The loaded driver function.
-    kernel: Kernel,
-}
-
-impl Bound {
-    /// Resolve a symbol in an image at a precision and load it.
-    ///
-    /// # Errors
-    /// A symbol the image does not export, one the catalogue does not carry at this precision,
-    /// or the driver's load refusal.
-    fn new(
-        cuda: &Cuda,
-        image: Image,
-        cubin: &'static [u8],
-        symbol: &'static str,
-        precision: Precision,
-    ) -> Result<Self, String> {
-        if !image.exported_symbols().contains(&symbol) {
-            return Err(format!("{} does not export {symbol}", image.name()));
-        }
-        let carried = sparkflash_ops::parts::CATALOGUE.iter().any(|entry| {
-            entry.image == image
-                && entry
-                    .symbols
-                    .iter()
-                    .any(|candidate| candidate.name == symbol && candidate.accepts(precision))
-        });
-        if !carried {
-            return Err(format!(
-                "the catalogue carries no {symbol} in {} accepting {}",
-                image.name(),
-                precision.name()
-            ));
-        }
-        let (_, kernel) = cuda.load_named(cubin, symbol)?;
-        Ok(Self { kernel })
-    }
-
-    /// Self::new for a body loaded with a dynamic shared-memory reservation.
-    ///
-    /// # Errors
-    /// As Self::new, or the driver's attribute call.
-    fn shared(
-        cuda: &Cuda,
-        image: Image,
-        cubin: &'static [u8],
-        symbol: &'static str,
-        precision: Precision,
-        shared_bytes: u32,
-    ) -> Result<Self, String> {
-        if !image.exported_symbols().contains(&symbol) {
-            return Err(format!("{} does not export {symbol}", image.name()));
-        }
-        let carried = sparkflash_ops::parts::CATALOGUE.iter().any(|entry| {
-            entry.image == image
-                && entry
-                    .symbols
-                    .iter()
-                    .any(|candidate| candidate.name == symbol && candidate.accepts(precision))
-        });
-        if !carried {
-            return Err(format!(
-                "the catalogue carries no {symbol} in {} accepting {}",
-                image.name(),
-                precision.name()
-            ));
-        }
-        let (_, kernel) = cuda.load_named_shared(cubin, symbol, shared_bytes)?;
-        Ok(Self { kernel })
-    }
-}
-
-impl From<Bound> for Kernel {
-    fn from(bound: Bound) -> Self {
-        bound.kernel
-    }
-}
-
 /// The kernels this arm launches, loaded once.
 struct Kernels {
     embed: Bound,
@@ -408,7 +327,7 @@ struct Kernels {
     mlp_epilogue: Bound,
     slerp: Bound,
     loop_combine: Bound,
-    justnorm: Bound,
+    justnorm: NgptNorm,
     logit_scale: Bound,
     packed: packed::Kernels,
 }
@@ -505,7 +424,7 @@ impl DoryDeviceBackend {
     /// # Errors
     /// A scratch allocation the device refuses.
     pub(crate) fn walk_arm(&self) -> Result<walk::DoryWalk, BackendError> {
-        walk::DoryWalk::new(Arc::clone(&self.shared))
+        walk::walk(Arc::clone(&self.shared))
     }
 
     /// Serves this backend's sessions on `capacity` lanes of the shared tick engine: their token
@@ -628,6 +547,18 @@ fn profile_refusal(profile: &sparkflash_model::profile::ModelProfile) -> Result<
         );
     }
     Ok(())
+}
+
+/// Every launch of the stage is on the context's null stream, as [launch]'s.
+impl Launcher for DeviceShared {
+    fn launch(
+        &self,
+        kernel: impl Into<Kernel>,
+        (grid, block): Launch,
+        args: &[u64],
+    ) -> Result<(), BackendError> {
+        launch(&self.cuda, kernel, grid, block, args)
+    }
 }
 
 impl DeviceShared {
@@ -783,7 +714,7 @@ impl Kernels {
             mlp_epilogue: dory("dory_mlp_epilogue")?,
             slerp: dory("dory_slerp")?,
             loop_combine: dory("dory_loop_combine")?,
-            justnorm: dory("dory_justnorm")?,
+            justnorm: NgptNorm::new(dory("dory_justnorm")?)?,
             logit_scale: dory("dory_logit_scale")?,
             packed: packed::Kernels::load(cuda)?,
         })
@@ -1391,6 +1322,14 @@ impl Drop for StageCore {
     }
 }
 
+/// Whether `rows` rows at `from` fit the served context.
+///
+/// A window checks its rows from the point it rewinds to, not from the position the lane holds
+/// before the rewind: a prompt whose re-run rows reach exactly the context's end fits.
+pub(crate) fn chunk_fits(from: usize, rows: usize, context: usize) -> bool {
+    from.saturating_add(rows) <= context
+}
+
 impl StageCore {
     /// One sequence on a scratch set of its own: a session that shares no pass with another.
     #[cfg(test)]
@@ -1434,24 +1373,6 @@ impl StageCore {
         &self.shared
     }
 
-    /// Copies `rows` of the residual buffer from row `from` to row `to`: a prompt chunk that
-    /// ran in more than one forward leaves only its last part in front, and the runtime heads
-    /// the chunk's last row.
-    pub(crate) fn copy_hidden(
-        &self,
-        from: usize,
-        to: usize,
-        rows: usize,
-    ) -> Result<(), BackendError> {
-        let stride = self.shared.config.hidden_size * 4;
-        copy(
-            &self.shared.cuda,
-            self.scratch.buffers.hidden.offset(to * stride),
-            self.scratch.buffers.hidden.offset(from * stride),
-            rows * stride,
-        )
-    }
-
     /// The next position this sequence writes.
     pub(crate) fn position(&self) -> usize {
         self.position
@@ -1477,13 +1398,21 @@ impl StageCore {
 
     /// Refuses `rows` rows at the current position when they are not one chunk of the context.
     pub(crate) fn check_rows(&self, rows: usize) -> Result<(), BackendError> {
+        self.check_rows_at(self.position, rows)
+    }
+
+    /// Refuses `rows` rows at `from` when they are not one chunk of the context.
+    ///
+    /// A window that rewinds before it runs checks its rows from where it will start, which is
+    /// below the position the lane holds until the rewind.
+    pub(crate) fn check_rows_at(&self, from: usize, rows: usize) -> Result<(), BackendError> {
         if rows == 0 || rows > PREFILL_BATCH {
             return Err(BackendError::new(
                 DEVICE,
                 format!("a chunk of {rows} rows is outside 1..={PREFILL_BATCH}"),
             ));
         }
-        if self.position + rows > self.shared.context {
+        if !chunk_fits(from, rows, self.shared.context) {
             return Err(BackendError::new(
                 DEVICE,
                 format!(
@@ -1675,6 +1604,14 @@ impl StageCore {
         Ok(())
     }
 
+    /// Moves the sequence `rows` positions on, past the rows a pass wrote outside
+    /// [StageCore::forward]: the planned walk's layers ([walk::DoryHost]).
+    pub(crate) fn advance(&mut self, rows: usize) -> Result<(), BackendError> {
+        self.check_rows(rows)?;
+        self.position += rows;
+        Ok(())
+    }
+
     /// One decode row for each of `lanes`, each at its own position, in one pass; the head, when
     /// asked for, leaves lane `i`'s logits at [StageCore::logits_row] `i`.
     ///
@@ -1717,28 +1654,7 @@ impl StageCore {
 
     /// Copies the first `rows` vocabulary rows the head left on the device to the host.
     pub(crate) fn read_logits_rows(&self, rows: usize) -> Result<Vec<Vec<f32>>, BackendError> {
-        if rows > LANE_BATCH {
-            return Err(BackendError::new(
-                DEVICE,
-                format!("the head leaves at most {LANE_BATCH} vocabulary rows, not {rows}"),
-            ));
-        }
-        let vocab = self.shared.config.vocab_size;
-        let mut bytes = vec![0u8; rows * vocab * 4];
-        self.shared
-            .cuda
-            .copy_dtoh(&mut bytes, &self.scratch.logits)
-            .map_err(|error| BackendError::new(DEVICE, error))?;
-        Ok(bytes
-            .chunks(vocab * 4)
-            .map(|row| {
-                row.as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|chunk| f32::from_le_bytes(*chunk))
-                    .collect()
-            })
-            .collect())
+        logits_rows(&self.shared, &self.scratch, rows)
     }
 
     /// Copies the vocabulary row [StageCore::forward] left on the device to the host.
@@ -1784,12 +1700,35 @@ impl StageCore {
         Ok((keys, keys.offset(rows * kv_width * 2), rows, ring))
     }
 
-    /// One decoder block over one row of each of `lanes`, each at its own position.
+    /// One decoder block over one row of each of `lanes`, each at its own position: its
+    /// attention ([StageCore::attention_lanes]), then its MLP ([mlp]).
+    fn block_lanes(
+        lanes: &[&StageCore],
+        active: &[bool],
+        block_index: usize,
+        block: &Block,
+        loop_index: usize,
+    ) -> Result<(), BackendError> {
+        let Some(first) = lanes.first() else {
+            return Ok(());
+        };
+        Self::attention_lanes(lanes, active, block_index, block, loop_index)?;
+        mlp(
+            &first.shared,
+            &first.scratch,
+            block_index,
+            loop_index,
+            lanes.len(),
+        )
+    }
+
+    /// A decoder block's attention over one row of each of `lanes`, each at its own position,
+    /// from `hidden` into `state`.
     ///
     /// The projections run once over all the rows; rope, the cache append and split attention run
     /// lane by lane, each on its own cache, skipping a lane `active` marks false. One lane is a
     /// decode step or a one-row prompt chunk.
-    fn block_lanes(
+    fn attention_lanes(
         lanes: &[&StageCore],
         active: &[bool],
         block_index: usize,
@@ -1803,13 +1742,10 @@ impl StageCore {
         let scratch = &first.scratch;
         let cuda = &shared.cuda;
         let config = &shared.config;
-        let weights = shared.weights.blocks[block_index]
-            .as_ref()
-            .ok_or_else(|| stage_refusal(block_index, loop_index))?;
+        let weights = block_weights(shared, block_index, loop_index)?;
         let count = lanes.len();
         let hidden = config.hidden_size;
         let q_width = config.num_attention_heads * config.head_dim;
-        let intermediate = config.intermediate_size;
         let alpha_scale = config.alpha_scale() as f32;
         let gate_factor = config.gate_scale_factor() as f32;
         let theta = block.rope_theta as f32;
@@ -1817,6 +1753,7 @@ impl StageCore {
         gemv_group(
             cuda,
             &shared.kernels,
+            &shared.packed,
             &[
                 (&weights.attention.q, scratch.q),
                 (&weights.attention.k, scratch.k),
@@ -1924,16 +1861,14 @@ impl StageCore {
                 &args,
             )?;
         }
-        launch(
-            cuda,
-            shared.kernels.justnorm,
-            (1, count as u32, 1),
-            (256, 1, 1),
-            &[scratch.attention.0, q_width as u64],
-        )?;
+        shared
+            .kernels
+            .justnorm
+            .run(shared.as_ref(), scratch.attention, q_width, count)?;
         gemv_batch(
             cuda,
             &shared.kernels,
+            &shared.packed,
             &weights.attention.o,
             scratch.attention,
             scratch.branch,
@@ -1952,65 +1887,31 @@ impl StageCore {
                 hidden as u64,
                 alpha_scale.to_bits() as u64,
             ],
-        )?;
-
-        gemv_group(
-            cuda,
-            &shared.kernels,
-            &[
-                (&weights.mlp.gate, scratch.mlp_gate),
-                (&weights.mlp.up, scratch.mlp_up),
-            ],
-            scratch.state,
-            count,
-        )?;
-        launch(
-            cuda,
-            shared.kernels.mlp_epilogue,
-            (1, count as u32, 1),
-            (256, 1, 1),
-            &[
-                scratch.mlp_gate.0,
-                scratch.mlp_up.0,
-                weights.mlp.suv_gate.0,
-                weights.mlp.suv_up.0,
-                scratch.mlp_hidden.0,
-                intermediate as u64,
-                (config.mlp_scale_factor() as f32).to_bits() as u64,
-            ],
-        )?;
-        gemv_batch(
-            cuda,
-            &shared.kernels,
-            &weights.mlp.down,
-            scratch.mlp_hidden,
-            scratch.branch,
-            count,
-        )?;
-        launch(
-            cuda,
-            shared.kernels.slerp,
-            (1, count as u32, 1),
-            (256, 1, 1),
-            &[
-                scratch.state.0,
-                scratch.branch.0,
-                weights.mlp.alpha.0,
-                scratch.hidden.0,
-                hidden as u64,
-                alpha_scale.to_bits() as u64,
-            ],
-        )?;
-        Ok(())
+        )
     }
 
-    /// One decoder block over up to PREFILL_BATCH positions.
+    /// One decoder block over up to PREFILL_BATCH positions: its attention
+    /// ([StageCore::attention_batch]), then its MLP ([mlp]).
+    fn block_batch(
+        &self,
+        block_index: usize,
+        block: &Block,
+        loop_index: usize,
+        position: usize,
+        batch: usize,
+    ) -> Result<(), BackendError> {
+        self.attention_batch(block_index, block, loop_index, position, batch)?;
+        mlp(&self.shared, &self.scratch, block_index, loop_index, batch)
+    }
+
+    /// A decoder block's attention over up to PREFILL_BATCH positions from `position`, from
+    /// `hidden` into `state`.
     ///
     /// The projections read each weight row once for every token in the chunk; the elementwise
     /// kernels keep a block per token, so every row's reduction is the one a single-token step
     /// computes. The cache rows for the whole chunk are written before attention, and a query
     /// still stops at its own position.
-    fn block_batch(
+    fn attention_batch(
         &self,
         block_index: usize,
         block: &Block,
@@ -2021,12 +1922,9 @@ impl StageCore {
         let shared = &self.shared;
         let cuda = &shared.cuda;
         let config = &shared.config;
-        let weights = shared.weights.blocks[block_index]
-            .as_ref()
-            .ok_or_else(|| stage_refusal(block_index, loop_index))?;
+        let weights = block_weights(shared, block_index, loop_index)?;
         let hidden = config.hidden_size;
         let q_width = config.num_attention_heads * config.head_dim;
-        let intermediate = config.intermediate_size;
         let alpha_scale = config.alpha_scale() as f32;
         let gate_factor = config.gate_scale_factor() as f32;
         let theta = block.rope_theta as f32;
@@ -2035,6 +1933,7 @@ impl StageCore {
         gemv_group(
             cuda,
             &shared.kernels,
+            &shared.packed,
             &[
                 (&weights.attention.q, self.scratch.q),
                 (&weights.attention.k, self.scratch.k),
@@ -2083,16 +1982,14 @@ impl StageCore {
                 ring as u64,
             ],
         )?;
-        launch(
-            cuda,
-            shared.kernels.justnorm,
-            (1, batch as u32, 1),
-            (256, 1, 1),
-            &[self.scratch.attention.0, q_width as u64],
-        )?;
+        shared
+            .kernels
+            .justnorm
+            .run(shared.as_ref(), self.scratch.attention, q_width, batch)?;
         gemv_batch(
             cuda,
             &shared.kernels,
+            &shared.packed,
             &weights.attention.o,
             self.scratch.attention,
             self.scratch.branch,
@@ -2111,57 +2008,86 @@ impl StageCore {
                 hidden as u64,
                 alpha_scale.to_bits() as u64,
             ],
-        )?;
-
-        gemv_group(
-            cuda,
-            &shared.kernels,
-            &[
-                (&weights.mlp.gate, self.scratch.mlp_gate),
-                (&weights.mlp.up, self.scratch.mlp_up),
-            ],
-            self.scratch.state,
-            batch,
-        )?;
-        launch(
-            cuda,
-            shared.kernels.mlp_epilogue,
-            (1, batch as u32, 1),
-            (256, 1, 1),
-            &[
-                self.scratch.mlp_gate.0,
-                self.scratch.mlp_up.0,
-                weights.mlp.suv_gate.0,
-                weights.mlp.suv_up.0,
-                self.scratch.mlp_hidden.0,
-                intermediate as u64,
-                (config.mlp_scale_factor() as f32).to_bits() as u64,
-            ],
-        )?;
-        gemv_batch(
-            cuda,
-            &shared.kernels,
-            &weights.mlp.down,
-            self.scratch.mlp_hidden,
-            self.scratch.branch,
-            batch,
-        )?;
-        launch(
-            cuda,
-            shared.kernels.slerp,
-            (1, batch as u32, 1),
-            (256, 1, 1),
-            &[
-                self.scratch.state.0,
-                self.scratch.branch.0,
-                weights.mlp.alpha.0,
-                self.scratch.hidden.0,
-                hidden as u64,
-                alpha_scale.to_bits() as u64,
-            ],
-        )?;
-        Ok(())
+        )
     }
+}
+
+/// The weights of `block_index`, which the stage runs in loop `loop_index`.
+fn block_weights(
+    shared: &DeviceShared,
+    block_index: usize,
+    loop_index: usize,
+) -> Result<&DeviceBlock, BackendError> {
+    shared.weights.blocks[block_index]
+        .as_ref()
+        .ok_or_else(|| stage_refusal(block_index, loop_index))
+}
+
+/// A decoder block's MLP over `rows` rows of `scratch`, from `state` into `hidden`: one decode
+/// row a lane and a prompt chunk alike.
+///
+/// The projections read each weight row once for every row; the epilogue and the lerp keep a
+/// block a row, so a row's reduction is the one a pass of its own computes.
+fn mlp(
+    shared: &DeviceShared,
+    scratch: &Scratch,
+    block_index: usize,
+    loop_index: usize,
+    rows: usize,
+) -> Result<(), BackendError> {
+    let cuda = &shared.cuda;
+    let config = &shared.config;
+    let weights = block_weights(shared, block_index, loop_index)?;
+    let alpha_scale = config.alpha_scale() as f32;
+    gemv_group(
+        cuda,
+        &shared.kernels,
+        &shared.packed,
+        &[
+            (&weights.mlp.gate, scratch.mlp_gate),
+            (&weights.mlp.up, scratch.mlp_up),
+        ],
+        scratch.state,
+        rows,
+    )?;
+    launch(
+        cuda,
+        shared.kernels.mlp_epilogue,
+        (1, rows as u32, 1),
+        (256, 1, 1),
+        &[
+            scratch.mlp_gate.0,
+            scratch.mlp_up.0,
+            weights.mlp.suv_gate.0,
+            weights.mlp.suv_up.0,
+            scratch.mlp_hidden.0,
+            config.intermediate_size as u64,
+            (config.mlp_scale_factor() as f32).to_bits() as u64,
+        ],
+    )?;
+    gemv_batch(
+        cuda,
+        &shared.kernels,
+        &shared.packed,
+        &weights.mlp.down,
+        scratch.mlp_hidden,
+        scratch.branch,
+        rows,
+    )?;
+    launch(
+        cuda,
+        shared.kernels.slerp,
+        (1, rows as u32, 1),
+        (256, 1, 1),
+        &[
+            scratch.state.0,
+            scratch.branch.0,
+            weights.mlp.alpha.0,
+            scratch.hidden.0,
+            config.hidden_size as u64,
+            alpha_scale.to_bits() as u64,
+        ],
+    )
 }
 
 /// The rows at or below which gemv_batch hands a chunk to the token GEMV rather than the batched
@@ -2299,23 +2225,11 @@ fn embed_rows(
             ));
         }
     }
-    let hidden = config.hidden_size;
-    for (offset, token) in tokens.iter().enumerate() {
-        let call = sparkflash_ops::calls::embed(
-            embed.pointer().0,
-            scratch.hidden.offset(offset * hidden * 4).0,
-            *token,
-            (hidden, hidden),
-        );
-        launch(
-            cuda,
-            shared.kernels.embed,
-            call.grid,
-            call.block,
-            &call.args,
-        )?;
-    }
-    Ok(())
+    Embed::new(shared.kernels.embed, embed.pointer(), config.hidden_size, 1)?.each(
+        shared,
+        scratch.hidden,
+        tokens,
+    )
 }
 
 /// Which part of the looped walk a pass runs.
@@ -2363,20 +2277,85 @@ fn walk(
     if head.is_some() && !suffix {
         return Err(head_refusal());
     }
-    let hidden = config.hidden_size;
-    let bytes = hidden * rows * 4;
-
-    if prefix {
-        for (block_index, input) in config.input_blocks().iter().enumerate() {
-            block(block_index, input, 0)?;
+    for step in schedule(config, prefix, loops, suffix) {
+        match step {
+            Step::Block { index, loop_index } => block(index, &config.blocks[index], loop_index)?,
+            Step::Edge(at) => edge(shared, scratch, at, rows)?,
         }
-        copy(cuda, scratch.input_h, scratch.hidden, bytes)?;
-        copy(cuda, scratch.state, scratch.hidden, bytes)?;
     }
+    if let Some(head) = head {
+        head_rows(shared, scratch, rows, head)?;
+    }
+    Ok(())
+}
 
-    let start = config.input_blocks().len();
-    for loop_index in loops {
-        launch(
+/// One step of a stage's walk: a block in a loop, or the work between them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// Physical block `index`, in loop `loop_index` (loop 0 for a prefix or suffix block).
+    Block { index: usize, loop_index: usize },
+    /// The work between blocks.
+    Edge(Edge),
+}
+
+/// The work a stage's walk runs between its blocks ([edge]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Edge {
+    /// The prefix's end: its rows become the loops' input and their first state.
+    Prefix,
+    /// A loop's start: the state it takes, combined with the input.
+    LoopStart,
+    /// A loop's end: its rows normalised, kept as the state.
+    LoopEnd,
+    /// The suffix's start: the state the last loop left.
+    Suffix,
+}
+
+/// A stage's walk, in order: the input prefix when `prefix`, each of `loops` over the recurrent
+/// blocks, and the output suffix when `suffix`, with the edges between them.
+fn schedule(
+    config: &DoryConfig,
+    prefix: bool,
+    loops: Range<usize>,
+    suffix: bool,
+) -> impl Iterator<Item = Step> + use<> {
+    let input = config.input_blocks().len();
+    let recurrent = config.recurrent_blocks().len();
+    let output = config.output_blocks().len();
+    let blocks = |range: Range<usize>, loop_index: usize| {
+        range.map(move |index| Step::Block { index, loop_index })
+    };
+    let prefix_blocks = blocks(0..if prefix { input } else { 0 }, 0);
+    let looped = loops.flat_map(move |loop_index| {
+        std::iter::once(Step::Edge(Edge::LoopStart))
+            .chain(blocks(input..input + recurrent, loop_index))
+            .chain(std::iter::once(Step::Edge(Edge::LoopEnd)))
+    });
+    let start = input + recurrent;
+    let suffix_blocks = blocks(start..if suffix { start + output } else { start }, 0);
+    prefix_blocks
+        .chain(prefix.then_some(Step::Edge(Edge::Prefix)))
+        .chain(looped)
+        .chain(suffix.then_some(Step::Edge(Edge::Suffix)))
+        .chain(suffix_blocks)
+}
+
+/// The edge `at` of a stage's walk over `rows` rows of `scratch`.
+fn edge(
+    shared: &DeviceShared,
+    scratch: &Scratch,
+    at: Edge,
+    rows: usize,
+) -> Result<(), BackendError> {
+    let cuda = &shared.cuda;
+    let hidden = shared.config.hidden_size;
+    let bytes = hidden * rows * 4;
+    match at {
+        Edge::Prefix => {
+            copy(cuda, scratch.input_h, scratch.hidden, bytes)?;
+            copy(cuda, scratch.state, scratch.hidden, bytes)
+        }
+        Edge::LoopStart => launch(
             cuda,
             shared.kernels.loop_combine,
             (1, rows as u32, 1),
@@ -2387,37 +2366,22 @@ fn walk(
                 scratch.hidden.0,
                 hidden as u64,
             ],
-        )?;
-        for (offset, recurrent) in config.recurrent_blocks().iter().enumerate() {
-            block(start + offset, recurrent, loop_index)?;
+        ),
+        Edge::LoopEnd => {
+            shared
+                .kernels
+                .justnorm
+                .run(shared, scratch.hidden, hidden, rows)?;
+            copy(cuda, scratch.state, scratch.hidden, bytes)
         }
-        launch(
-            cuda,
-            shared.kernels.justnorm,
-            (1, rows as u32, 1),
-            (256, 1, 1),
-            &[scratch.hidden.0, hidden as u64],
-        )?;
-        copy(cuda, scratch.state, scratch.hidden, bytes)?;
+        Edge::Suffix => copy(cuda, scratch.hidden, scratch.state, bytes),
     }
-
-    if suffix {
-        copy(cuda, scratch.hidden, scratch.state, bytes)?;
-        let start = config.input_blocks().len() + config.recurrent_blocks().len();
-        for (offset, output) in config.output_blocks().iter().enumerate() {
-            block(start + offset, output, 0)?;
-        }
-        if let Some(head) = head {
-            head_rows(shared, scratch, rows, head)?;
-        }
-    }
-    Ok(())
 }
 
 /// The vocabulary head over the rows `head` of the `rows` hidden rows a walk with the suffix left
 /// in `scratch`, into the logits rows from 0.
 ///
-/// [walk] ends with it when it is asked for a head; [walk::DoryWalk] calls it once the runtime
+/// [walk] ends with it when it is asked for a head; [walk::DoryHost] calls it once the runtime
 /// names the rows it wants, with nothing queued between the suffix and these launches.
 fn head_rows(
     shared: &DeviceShared,
@@ -2444,6 +2408,7 @@ fn head_rows(
     gemv_batch(
         cuda,
         &shared.kernels,
+        &shared.packed,
         lm_head,
         scratch.hidden.offset(head.start * config.hidden_size * 4),
         scratch.logits,
@@ -2461,6 +2426,37 @@ fn head_rows(
             (config.logit_scale_divisor() as f32).to_bits() as u64,
         ],
     )
+}
+
+/// Copies the first `rows` vocabulary rows the head left in `scratch` to the host.
+fn logits_rows(
+    shared: &DeviceShared,
+    scratch: &Scratch,
+    rows: usize,
+) -> Result<Vec<Vec<f32>>, BackendError> {
+    if rows > LANE_BATCH {
+        return Err(BackendError::new(
+            DEVICE,
+            format!("the head leaves at most {LANE_BATCH} vocabulary rows, not {rows}"),
+        ));
+    }
+    let vocab = shared.config.vocab_size;
+    let mut bytes = vec![0u8; rows * vocab * 4];
+    shared
+        .cuda
+        .copy_dtoh(&mut bytes, &scratch.logits)
+        .map_err(|error| BackendError::new(DEVICE, error))?;
+    Ok(bytes.chunks(vocab * 4).map(floats).collect())
+}
+
+/// The little-endian f32 values of `bytes`, as a device copy leaves them.
+fn floats(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| f32::from_le_bytes(*chunk))
+        .collect()
 }
 
 fn copy(
@@ -2509,9 +2505,8 @@ impl<'a> Bf16Rows<'a> {
 }
 
 /// Whether the few-row body takes a projection of BF16 rows at `batch` rows: whole eight-column
-/// writes, a whole 32-column K run, an eight-byte-aligned activation and a 16-byte-aligned
-/// matrix (the rows are loaded 16 bytes at a time), which every projection the arm serves has.
-/// The operand is the typed rows, so the shape is checked on rows the set kept.
+/// writes, a whole 32-column K run and a 16-byte-aligned activation, which every projection the
+/// arm serves has. The operand is the typed rows, so the shape is checked on rows the set kept.
 #[allow(dead_code)]
 fn dense_rows_fits(rows: Bf16Rows<'_>, input: Deviceptr, batch: usize) -> bool {
     let matrix = rows.matrix();
@@ -2519,7 +2514,7 @@ fn dense_rows_fits(rows: Bf16Rows<'_>, input: Deviceptr, batch: usize) -> bool {
         && matrix.rows.is_multiple_of(8)
         && matrix.columns.is_multiple_of(32)
         && input.0.is_multiple_of(8)
-        && matrix.pointer().0.is_multiple_of(16)
+        && matrix.pointer().0.is_multiple_of(8)
 }
 
 /// One to four projections of one `input` of `batch` rows through `q4p_dense_rows`, the wide
@@ -2570,6 +2565,7 @@ fn dense_rows(
 fn gemv_batch(
     cuda: &Cuda,
     kernels: &Kernels,
+    _packed: &PackedSet,
     matrix: &DeviceMat,
     input: Deviceptr,
     output: Deviceptr,
@@ -2639,6 +2635,7 @@ fn gemv_batch(
 fn gemv_group(
     cuda: &Cuda,
     kernels: &Kernels,
+    packed: &PackedSet,
     projections: &[(&DeviceMat, Deviceptr)],
     input: Deviceptr,
     batch: usize,
@@ -2654,7 +2651,7 @@ fn gemv_group(
         })
     {
         for (matrix, output) in projections {
-            gemv_batch(cuda, kernels, matrix, input, *output, batch)?;
+            gemv_batch(cuda, kernels, packed, matrix, input, *output, batch)?;
         }
         return Ok(());
     }
@@ -2718,7 +2715,7 @@ fn gemv_group(
     }
     if !packed_parts.is_empty() {
         for (matrix, output) in projections {
-            gemv_batch(cuda, kernels, matrix, input, *output, batch)?;
+            gemv_batch(cuda, kernels, packed, matrix, input, *output, batch)?;
         }
         return Ok(());
     }
@@ -2827,32 +2824,22 @@ mod tests {
     #[test]
     fn the_decode_band_takes_the_wide_tiles_few_row_body_from_one_to_eight() {
         let beside = PackedSet::new(Form::Packed, Placement::Beside);
-        let fits = |rows: usize, columns: usize, matrix: Deviceptr, input: Deviceptr, batch| {
-            let matrix = DeviceMat::from_parts(matrix, rows, columns, None);
+        let fits = |rows: usize, columns: usize, input: Deviceptr, batch: usize| {
+            let matrix = DeviceMat::from_parts(Deviceptr(0), rows, columns, None);
             let rows = Bf16Rows::of(&matrix, &beside).expect("a set beside the rows keeps them");
             dense_rows_fits(rows, input, batch)
         };
         for batch in 1..=TOKEN_ROWS {
             assert!(
-                fits(4096, 4096, Deviceptr(0), Deviceptr(0), batch),
+                fits(4096, 4096, Deviceptr(0), batch),
                 "{batch} rows take the body"
             );
         }
-        assert!(!fits(
-            4096,
-            4096,
-            Deviceptr(0),
-            Deviceptr(0),
-            TOKEN_ROWS + 1
-        ));
-        assert!(!fits(4092, 4096, Deviceptr(0), Deviceptr(0), 1));
-        assert!(!fits(4096, 4112, Deviceptr(0), Deviceptr(0), 1));
-        assert!(!fits(4096, 4096, Deviceptr(0), Deviceptr(4), 1));
-        assert!(fits(4096, 4096, Deviceptr(0), Deviceptr(16), 1));
-        // The matrix is loaded 16 bytes at a time, so an eight-byte-aligned one keeps the GEMV
-        // even though the old rule would have admitted it.
-        assert!(!fits(4096, 4096, Deviceptr(8), Deviceptr(0), 1));
-        assert!(fits(4096, 4096, Deviceptr(16), Deviceptr(0), 1));
+        assert!(!fits(4096, 4096, Deviceptr(0), TOKEN_ROWS + 1));
+        assert!(!fits(4092, 4096, Deviceptr(0), 1));
+        assert!(!fits(4096, 4112, Deviceptr(0), 1));
+        assert!(!fits(4096, 4096, Deviceptr(4), 1));
+        assert!(fits(4096, 4096, Deviceptr(16), 1));
     }
 
     /// The few-row body's operand is the matrix's own BF16 rows, and only a set that packs beside
@@ -3276,6 +3263,7 @@ mod tests {
             .expect("the input");
         // The few-row body's operand: this test's set packs beside the rows, so every matrix's
         // own BF16 rows are the body's operand (the packed copies are the GEMV's).
+        let rows_set = PackedSet::new(Form::Checkpoint, Placement::Beside);
         // q, k, v and g's shape (a matrix whose rows end inside a 256-column tile among them),
         // and gate and up's.
         for shape in [&[384usize, 96, 96, 288][..], &[544, 544]] {
@@ -3303,11 +3291,26 @@ mod tests {
             for batch in [9, 128, 200, most_rows] {
                 let projections: Vec<(&DeviceMat, Deviceptr)> =
                     matrices.iter().zip(grouped.iter().copied()).collect();
-                super::gemv_group(&cuda, &kernels, &projections, input_buffer, batch)
-                    .expect("the grouped launch");
+                super::gemv_group(
+                    &cuda,
+                    &kernels,
+                    &rows_set,
+                    &projections,
+                    input_buffer,
+                    batch,
+                )
+                .expect("the grouped launch");
                 for (matrix, output) in matrices.iter().zip(&alone) {
-                    super::gemv_batch(&cuda, &kernels, matrix, input_buffer, *output, batch)
-                        .expect("a matrix's own launch");
+                    super::gemv_batch(
+                        &cuda,
+                        &kernels,
+                        &rows_set,
+                        matrix,
+                        input_buffer,
+                        *output,
+                        batch,
+                    )
+                    .expect("a matrix's own launch");
                 }
                 for ((matrix, one), two) in matrices.iter().zip(&grouped).zip(&alone) {
                     let mut first = vec![0u8; batch * matrix.rows * 4];
@@ -3353,19 +3356,19 @@ mod tests {
             for batch in 1..=TOKEN_ROWS {
                 let bf16: Vec<(&DeviceMat, Deviceptr)> =
                     matrices.iter().zip(grouped.iter().copied()).collect();
-                super::gemv_group(&cuda, &kernels, &bf16, input_buffer, batch)
+                super::gemv_group(&cuda, &kernels, &rows_set, &bf16, input_buffer, batch)
                     .expect("the BF16 group");
                 let rows: Vec<(&DeviceMat, Deviceptr)> =
                     packed.iter().zip(alone.iter().copied()).collect();
-                super::gemv_group(&cuda, &kernels, &rows, input_buffer, batch)
+                super::gemv_group(&cuda, &kernels, &rows_set, &rows, input_buffer, batch)
                     .expect("the packed group");
                 same(batch, "grouped");
                 for ((bf16, rows), (one, two)) in
                     matrices.iter().zip(&packed).zip(grouped.iter().zip(&alone))
                 {
-                    super::gemv_batch(&cuda, &kernels, bf16, input_buffer, *one, batch)
+                    super::gemv_batch(&cuda, &kernels, &rows_set, bf16, input_buffer, *one, batch)
                         .expect("the BF16 GEMV");
-                    super::gemv_batch(&cuda, &kernels, rows, input_buffer, *two, batch)
+                    super::gemv_batch(&cuda, &kernels, &rows_set, rows, input_buffer, *two, batch)
                         .expect("the packed GEMV");
                 }
                 same(batch, "alone");

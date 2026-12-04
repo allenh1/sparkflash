@@ -37,7 +37,13 @@
 #   Qwen      the synthetic tiny checkpoint the arm writes
 #   Inkling   the tiny source fixture the device tests share
 # A check with no fixture on this host prints NEEDS-FIXTURE and fails the gate; it never passes
-# silently. TP 1 = TP 2 = TP 4 prints SKIP with the reason when there is no group.
+# silently. TP 1 = TP 2 = TP 4 runs each arm's TP 2 and TP 4 as an in-process group on this one
+# host (sparkflash_runtime::local_group); an arm whose fixture cannot split prints SKIP with the
+# reason. A served group on one host is scripts/one-host-group.sh.
+#
+# The conformance command runs every test target of the crate, not only its lib: a released arm
+# writes its generated checks in its lib (the conformance! invocation), an emitted crate in
+# tests/conformance.rs, and --lib would run none of an emitted crate's.
 #
 # The default is --dry-run on every host: the script prints the exact commands it would run and
 # touches nothing. Pass --apply on the serving host to execute them.
@@ -77,6 +83,7 @@ STRICT=""
 APPLY=0
 FORCE=0
 CRATE=""
+CRATE_GIVEN=0
 FIXTURE=""
 
 usage() {
@@ -92,7 +99,7 @@ while [ "$#" -gt 0 ]; do
         --model) MODEL="${2:?--model needs a value}"; shift 2 ;;
         --world) WORLD="${2:?--world needs a value}"; shift 2 ;;
         --evidence) EVIDENCE="${2:?--evidence needs a value}"; shift 2 ;;
-        --crate) CRATE="${2:?--crate needs a crate}"; shift 2 ;;
+        --crate) CRATE="${2:?--crate needs a crate}"; CRATE_GIVEN=1; shift 2 ;;
         --fixture) FIXTURE="${2:?--fixture needs a path}"; shift 2 ;;
         --strict) STRICT="--strict"; shift ;;
         --apply) APPLY=1; shift ;;
@@ -158,9 +165,13 @@ fi
 # The arm's conformance crate, read from the registration (`sparkflash arms --crate`, which
 # matches an arm's id, its model id or its crate's name). --crate names one directly, for an arm
 # not registered yet; `runtime` is the runtime's own toy walk.
+RUNTIME_WALK=0
+lower="$(printf '%s' "$ARM" | tr '[:upper:]' '[:lower:]')"
+if [ "$lower" = "runtime" ]; then
+    RUNTIME_WALK=1
+fi
 if [ -z "$CRATE" ]; then
-    lower="$(printf '%s' "$ARM" | tr '[:upper:]' '[:lower:]')"
-    if [ "$lower" = "runtime" ]; then
+    if [ "$RUNTIME_WALK" -eq 1 ]; then
         CRATE="sparkflash-runtime"
     elif [ -n "$BIN" ] && [ -x "$BIN" ]; then
         CRATE="$("$BIN" arms --crate "$ARM")" || {
@@ -175,12 +186,15 @@ if [ -z "$CRATE" ]; then
     fi
 fi
 
-if [ -z "$MODEL" ] && [ -n "$BIN" ] && [ -x "$BIN" ]; then
+if [ -z "$MODEL" ] && [ "$RUNTIME_WALK" -eq 0 ] && [ -n "$BIN" ] && [ -x "$BIN" ]; then
     row="$("$BIN" arms --list 2>/dev/null | awk -F'|' -v want="$ARM" '
-        { for (i = 1; i <= NF; i++) { gsub(/^ +| +$/, "", $i) } if ($2 == want) print $3 }')"
+        { for (i = 1; i <= NF; i++) { gsub(/^ +| +$/, "", $i) }
+          if (tolower($2) == tolower(want)) print $3 }')"
     if [ -n "$row" ]; then
         MODEL="$row"
-    else
+    elif [ "$CRATE_GIVEN" -eq 0 ]; then
+        # --crate already names the arm's crate; only a lookup the operator did not replace has
+        # to find the arm, and only that one needs the model.
         echo "onboard-gate: no registered arm named $ARM; pass --model ORG/REPO" >&2
         exit 2
     fi
@@ -228,7 +242,16 @@ if [ -n "$STRICT" ]; then
     SERVED+=("$STRICT")
 fi
 NUMERICS=(python3 "$ROOT/scripts/numerics.py" capture --url "$URL" --out "$REFERENCE" --evidence "$EVIDENCE")
-CONFORMANCE=(cargo test -p "$CRATE" --lib "conformance::" -- --ignored --nocapture --test-threads=1)
+# Every test target: the arm's lib and an emitted crate's tests/ alike (an emitted crate writes
+# its checks in tests/conformance.rs, which --lib does not build).
+CONFORMANCE=(cargo test -p "$CRATE" --tests "conformance::" -- --ignored --nocapture --test-threads=1)
+
+# The runtime's toy walk is no serving arm: it has no checkpoint, port or registry model, so its
+# conformance checks are the whole gate. Naming it used to stop at the registry lookup instead.
+if [ "$RUNTIME_WALK" -eq 1 ]; then
+    SERVED=()
+    NUMERICS=()
+fi
 
 # The direct test invocation writes this checkpoint too (WalkFixture for DenseWalk), so a
 # partial or missing directory is rewritten here rather than left to the checks. A directory
@@ -250,7 +273,7 @@ if [ -n "$FIXTURE" ]; then
     echo "onboard-gate: fixture $FIXTURE"
 fi
 echo "onboard-gate: device tests need SPARKFLASH_KERNEL_DIR pointed at a scratch cubin dir assembled with ptxas -arch=sm_121a from the build's .ptx (see --help)"
-if [ -e "$REFERENCE" ] && [ "$FORCE" -ne 1 ]; then
+if [ "$RUNTIME_WALK" -eq 0 ] && [ -e "$REFERENCE" ] && [ "$FORCE" -ne 1 ]; then
     echo "onboard-gate: $REFERENCE exists; a first reference would be a recapture (pass --force)" >&2
     if [ "$APPLY" -eq 1 ]; then
         exit 1
@@ -262,10 +285,14 @@ if [ "${#FIXTURE_CMD[@]}" -gt 0 ]; then
     echo "onboard-gate: writes the dense fixture first:"
     printf '  '; printf '%q ' "${FIXTURE_CMD[@]}"; printf '\n'
 fi
-echo "onboard-gate: served checks:"
-printf '  '; printf '%q ' "${SERVED[@]}"; printf '\n'
-echo "onboard-gate: first numerics reference:"
-printf '  '; printf '%q ' "${NUMERICS[@]}"; printf '\n'
+if [ "$RUNTIME_WALK" -eq 1 ]; then
+    echo "onboard-gate: the runtime's toy walk has no served path; the conformance checks are the gate"
+else
+    echo "onboard-gate: served checks:"
+    printf '  '; printf '%q ' "${SERVED[@]}"; printf '\n'
+    echo "onboard-gate: first numerics reference:"
+    printf '  '; printf '%q ' "${NUMERICS[@]}"; printf '\n'
+fi
 
 if [ "$APPLY" -eq 0 ]; then
     echo
@@ -274,8 +301,10 @@ if [ "$APPLY" -eq 0 ]; then
         printf '%q ' "${FIXTURE_CMD[@]}"; printf '\n'
     fi
     printf '%q ' "${CONFORMANCE[@]}"; printf '\n'
-    printf '%q ' "${SERVED[@]}"; printf '\n'
-    printf '%q ' "${NUMERICS[@]}"; printf '\n'
+    if [ "$RUNTIME_WALK" -eq 0 ]; then
+        printf '%q ' "${SERVED[@]}"; printf '\n'
+        printf '%q ' "${NUMERICS[@]}"; printf '\n'
+    fi
     exit 0
 fi
 
@@ -313,10 +342,18 @@ if [ "$conformance_exit" -ne 0 ]; then
     exit "$conformance_exit"
 fi
 
-echo
-echo "+ "; printf '%q ' "${SERVED[@]}"; printf '\n'
-"${SERVED[@]}"
-echo "+ "; printf '%q ' "${NUMERICS[@]}"; printf '\n'
-"${NUMERICS[@]}"
+# The bits record is a separate artifact: without the variable the record check skips, and a
+# PASS here is the checks' verdict, not the record's.
+if [ -z "${SPARKFLASH_BITS_RECORD:-}" ]; then
+    echo "onboard-gate: SPARKFLASH_BITS_RECORD is unset, so bits_equal_the_record SKIPped; set it to the record directory to include the bits evidence"
+fi
+
+if [ "$RUNTIME_WALK" -eq 0 ]; then
+    echo
+    echo "+ "; printf '%q ' "${SERVED[@]}"; printf '\n'
+    "${SERVED[@]}"
+    echo "+ "; printf '%q ' "${NUMERICS[@]}"; printf '\n'
+    "${NUMERICS[@]}"
+fi
 
 exit "$conformance_exit"

@@ -29,7 +29,7 @@
 //! operator who opts out with [DENSE_DEVICE_ENV]`=0`, are served by
 //! [super::dynamic_host::DynamicHostBackend], the CPU reference path that runs [Architecture]'s
 //! parts. The boot line names which one answers and, on the host, why the device arm did not;
-//! docs/adding-a-model.md section 7 states the limits. The dense arm serves on the shared
+//! docs/arm-reference.md section 6 states the limits. The dense arm serves on the shared
 //! [sparkflash_runtime::TickEngine] with [dense_lanes] lanes; the host reference answers one
 //! request at a time and refuses `--concurrency` and `--fuse-batch`.
 
@@ -42,6 +42,7 @@ use sparkflash_model::prompt::PromptError;
 use sparkflash_model::{
     Architecture, Capabilities, ModelBackend, ModelDescriptor, ModelProfile, PromptCodec, Target,
 };
+use sparkflash_model_dense::{Dense, DenseFamily, DenseParts};
 use sparkflash_ops::engine_plan::EnginePlan;
 use sparkflash_ops::plan::KernelPhase;
 use sparkflash_ops::resolver::{Availability, KernelResolver};
@@ -346,6 +347,27 @@ fn codec(
     ))
 }
 
+/// The families the shared dense arm serves with parts of their own, by `config.json`'s
+/// `model_type`: the crate that carries each one's registry (its `parts()`), and the registry
+/// itself. A family crate adds its row here, and `every_family_crate_that_builds_on_the_dense_host_has_a_row`
+/// holds every crate that builds on the dense host to one.
+const DENSE_FAMILIES: &[DenseFamily] = &[];
+
+/// The executors the dense arm opens `architecture` with: its family's registry, or the
+/// catalogue's.
+fn dense_parts(architecture: &Architecture) -> DenseParts {
+    dense_parts_from(DENSE_FAMILIES, architecture)
+}
+
+/// [dense_parts] over `table`, so a test can name a family whose crate it does not have.
+fn dense_parts_from(table: &[DenseFamily], architecture: &Architecture) -> DenseParts {
+    let family = sparkflash_model::canonical_model_type(&architecture.family);
+    table
+        .iter()
+        .find(|(name, _, _)| *name == family)
+        .map_or_else(Dense::catalogue, |(_, _, parts)| parts())
+}
+
 /// Whether a checkpoint family is served by a released device arm (rather than the host
 /// reference), and therefore judged by the kernel catalogue: a typed pack that takes the
 /// checkpoint ([pack::typed_for_checkpoint]; a Qwen3.5-MoE checkpoint is one when the device arm
@@ -421,7 +443,10 @@ pub(crate) fn serve(options: &ServeOptions) -> Result<ExitCode, String> {
         // The host reference is the executor for a novel family. The CUDA catalogue answers a
         // different question (whether a kernel image carries the part) and used to over-accept a
         // catalogue-shaped MLA while refusing a host-runnable GQA at another hidden width.
-        let parts = crate::dynamic::unsupported_parts(&checkpoint.architecture);
+        // A part the family registers runs on the dense arm, not the host reference.
+        let own = Dense::own(&dense_parts(&checkpoint.architecture));
+        let mut parts = crate::dynamic::unsupported_parts(&checkpoint.architecture);
+        parts.retain(|part| !own.contains(part));
         if parts.is_empty() {
             Vec::new()
         } else {
@@ -612,25 +637,31 @@ fn serve_novel(
     let reason = if wanted == DenseDevice::Off {
         format!("{DENSE_DEVICE_ENV}=0")
     } else {
-        let opened = sparkflash_ops::parts::dynamic_device_arm(&checkpoint.architecture)
-            .and_then(|arm| {
-                if arm == sparkflash_ops::parts::DENSE_DEVICE_ARM {
-                    Ok(())
-                } else {
-                    Err(format!("{arm} is not this path's"))
-                }
-            })
-            .and_then(|()| {
-                let source =
-                    sparkflash_weights::safetensors::open_checkpoint(&checkpoint.directory)
-                        .map_err(|error| format!("{}: {error}", checkpoint.directory.display()))?;
-                sparkflash_model_dense::DenseDeviceBackend::open(
-                    descriptor.clone(),
-                    &checkpoint.architecture,
-                    &source,
-                    context,
-                )
-            });
+        let parts = dense_parts(&checkpoint.architecture);
+        let own = Dense::own(&parts);
+        let opened =
+            sparkflash_ops::parts::dynamic_device_arm_hosting(&checkpoint.architecture, &own)
+                .and_then(|arm| {
+                    if arm == sparkflash_ops::parts::DENSE_DEVICE_ARM {
+                        Ok(())
+                    } else {
+                        Err(format!("{arm} is not this path's"))
+                    }
+                })
+                .and_then(|()| {
+                    let source =
+                        sparkflash_weights::safetensors::open_checkpoint(&checkpoint.directory)
+                            .map_err(|error| {
+                                format!("{}: {error}", checkpoint.directory.display())
+                            })?;
+                    sparkflash_model_dense::DenseDeviceBackend::open_with(
+                        descriptor.clone(),
+                        &checkpoint.architecture,
+                        &source,
+                        context,
+                        &parts,
+                    )
+                });
         match opened {
             Ok(mut backend) => {
                 let lanes = dense_lanes(
@@ -717,8 +748,10 @@ fn serve_dense_group(
              device arm's group takes none of it"
         ));
     }
-    let arm =
-        sparkflash_ops::parts::dynamic_device_arm(&checkpoint.architecture).map_err(|reason| {
+    let parts = dense_parts(&checkpoint.architecture);
+    let own = Dense::own(&parts);
+    let arm = sparkflash_ops::parts::dynamic_device_arm_hosting(&checkpoint.architecture, &own)
+        .map_err(|reason| {
             format!(
                 "--model {model}: a --tp4-rank group needs the shared dense device arm: {reason}"
             )
@@ -753,12 +786,13 @@ fn serve_dense_group(
     let label = tp.label();
     let source = sparkflash_weights::safetensors::open_checkpoint(&checkpoint.directory)
         .map_err(|error| format!("{}: {error}", checkpoint.directory.display()))?;
-    let mut backend = sparkflash_model_dense::DenseDeviceBackend::open_rank(
+    let mut backend = sparkflash_model_dense::DenseDeviceBackend::open_rank_with(
         descriptor.clone(),
         &checkpoint.architecture,
         &source,
         context,
         tp,
+        &parts,
     )
     .map_err(|error| format!("--model {model} rank {}: {error}", tp4.rank))?;
     eprintln!(
@@ -1085,7 +1119,8 @@ pub(crate) fn names_deepseek(options: &ServeOptions) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        DenseDevice, dense_device, dense_lanes, device_family, one_request_at_a_time, profile_with,
+        DENSE_FAMILIES, DenseDevice, dense_device, dense_lanes, dense_parts_from, device_family,
+        one_request_at_a_time, profile_with,
     };
     use sparkflash_model::Target;
     use sparkflash_ops::engine_plan::EnginePlan;
@@ -1191,6 +1226,92 @@ mod tests {
                 device_family("qwen3_5_moe", directory.path()),
                 on_device,
                 "{format:?}"
+            );
+        }
+    }
+
+    /// The row a test owns: it counts the lookups, so a table that answers it is visible.
+    static TOY_LOOKUPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    fn toy_parts() -> sparkflash_model_dense::DenseParts {
+        TOY_LOOKUPS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        sparkflash_model_dense::Dense::catalogue()
+    }
+
+    /// A family a catalogue-shaped checkpoint can name, for the table tests.
+    const TOY: &str = r#"{
+        "model_type": "toy_dense_family", "architectures": ["ToyForCausalLM"],
+        "hidden_size": 256, "intermediate_size": 512, "num_hidden_layers": 1,
+        "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 64,
+        "vocab_size": 512, "max_position_embeddings": 512, "torch_dtype": "bfloat16"
+    }"#;
+
+    /// The route opens a family's own registry when the table names it, and the catalogue when
+    /// the family has no row: the row is what decides which arithmetic is served.
+    #[test]
+    fn a_family_row_opens_that_familys_registry() {
+        let table: &[sparkflash_model_dense::DenseFamily] =
+            &[("toy_dense_family", "sparkflash-model-toy", toy_parts)];
+        let toy = sparkflash_model::Architecture::from_json(TOY).expect("the toy parses");
+        let before = TOY_LOOKUPS.load(std::sync::atomic::Ordering::SeqCst);
+        let _ = dense_parts_from(table, &toy);
+        assert_eq!(
+            TOY_LOOKUPS.load(std::sync::atomic::Ordering::SeqCst),
+            before + 1,
+            "the family's row did not answer for its own checkpoint"
+        );
+        let other = sparkflash_model::Architecture::from_json(
+            &TOY.replace("toy_dense_family", "other_family"),
+        )
+        .expect("the other family parses");
+        let _ = dense_parts_from(table, &other);
+        assert_eq!(
+            TOY_LOOKUPS.load(std::sync::atomic::Ordering::SeqCst),
+            before + 1,
+            "a family the table lacks did not read as the catalogue's"
+        );
+    }
+
+    /// A crate that builds on the dense host and is not the host or the route is a family: its
+    /// parts are only opened through a row, and a missing row would serve the catalogue's
+    /// arithmetic in place of the family's with nothing to say so.
+    #[test]
+    fn every_family_crate_that_builds_on_the_dense_host_has_a_row() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut families = Vec::new();
+        for entry in std::fs::read_dir(root.join("crates")).expect("the workspace's crates") {
+            let directory = entry.expect("a crate").path();
+            let Ok(manifest) = std::fs::read_to_string(directory.join("Cargo.toml")) else {
+                // A crate with no manifest is not a workspace member.
+                continue;
+            };
+            let name = manifest
+                .split("[package]")
+                .nth(1)
+                .and_then(|package| {
+                    package.lines().find_map(|line| {
+                        line.trim()
+                            .strip_prefix("name = \"")
+                            .and_then(|rest| rest.strip_suffix('"'))
+                    })
+                })
+                .unwrap_or_default();
+            if name == "sparkflash-model-dense" || name == "sparkflash-cli" {
+                continue;
+            }
+            if manifest
+                .lines()
+                .any(|line| line.trim_start().starts_with("sparkflash-model-dense "))
+            {
+                families.push(name.to_owned());
+            }
+        }
+        for name in &families {
+            assert!(
+                DENSE_FAMILIES.iter().any(|(_, krate, _)| krate == name),
+                "{name} builds on the dense host but names no DENSE_FAMILIES row in \
+                 serve/dynamic.rs, so the route would open the catalogue's parts in place of \
+                 the family's"
             );
         }
     }

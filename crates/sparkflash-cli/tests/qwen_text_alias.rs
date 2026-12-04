@@ -225,13 +225,15 @@ fn a_text_only_qwen_checkpoint_serves_through_the_qwen_arm() {
         "the text-only Qwen fixture was refused by its tokenizer/codec: {lines}"
     );
     // On a host without the Qwen CUDA image the pack's own gate refuses before it dispatches:
-    // either the device open names the arm, a Qwen rank reports its loaded step, or the Qwen
-    // pack's loadable-image check reports the parts this build does not carry. The pre-arm
-    // profile line also contains "Qwen3.8-Flash-Next", so it must not be accepted as proof:
-    // match the post-profile refusal/load spellings instead. Either is the Qwen path; the
-    // dynamic host fallback (and its HOST_REFERENCE_PARTS gate) must not be the refusal.
+    // the checkpoint's execution plan names the parts this build does not carry, the device open
+    // names the arm, a Qwen rank reports its loaded step, or the pack's loadable-image check
+    // reports the missing parts. The pre-arm profile line also contains
+    // "Qwen3.8-Flash-Next", so it must not be accepted as proof: match the post-profile
+    // refusal/load spellings instead. Either is the Qwen path; the dynamic host fallback (and
+    // its HOST_REFERENCE_PARTS gate) must not be the refusal.
     assert!(
-        lines.contains("cannot open Qwen3.8-Flash-Next at")
+        lines.contains("Qwen3.8-Flash-Next cannot execute ")
+            || lines.contains("cannot open Qwen3.8-Flash-Next at")
             || lines.contains("Qwen rank ")
             || lines.contains("parts this build does not carry for sm121"),
         "the refusal did not reach the Qwen pack gate: {lines}"

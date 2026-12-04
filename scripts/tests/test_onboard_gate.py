@@ -77,6 +77,17 @@ class OnboardGateTest(unittest.TestCase):
         self.assertIn("sparkflash-model-dory", done.stdout)
         self.assertIn("scripts/numerics.py capture", done.stdout)
 
+    def test_the_conformance_command_runs_every_test_target(self):
+        # An emitted crate writes its generated checks in tests/conformance.rs, which a --lib run
+        # never builds; the gate would then report "produced no check result" for a crate the
+        # generated checks do hold.
+        done = self.run_gate(
+            "runtime", "--dry-run", env={"SPARKFLASH_BIN": os.path.join(ROOT, "no-binary-here")}
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("cargo test -p sparkflash-runtime --tests", done.stdout)
+        self.assertNotIn("--lib", done.stdout)
+
     def test_an_unknown_arm_names_the_crate_flag(self):
         # With no binary the gate cannot read the registration, and it says how to proceed.
         done = self.run_gate(
@@ -84,6 +95,32 @@ class OnboardGateTest(unittest.TestCase):
         )
         self.assertEqual(done.returncode, 2, done.stdout)
         self.assertIn("pass --crate", done.stderr)
+
+    def test_a_named_crate_does_not_need_a_model(self):
+        # --crate names an arm the registration does not carry yet; a binary that answers for
+        # other arms must not send the operator back for --model.
+        with tempfile.TemporaryDirectory() as scratch:
+            binary = os.path.join(scratch, "sparkflash")
+            with open(binary, "w", encoding="utf-8") as handle:
+                handle.write(
+                    "#!/bin/sh\n"
+                    "case \"$1 $2\" in\n"
+                    "  'arms --list') echo '| id | arm | model |'; "
+                    "echo '| 1 | other | org/other |' ;;\n"
+                    "  'arms --crate') exit 1 ;;\n"
+                    "esac\n"
+                    "exit 0\n"
+                )
+            os.chmod(binary, 0o755)
+            done = self.run_gate(
+                "acme",
+                "--dry-run",
+                "--crate",
+                "sparkflash-model-acme",
+                env={"SPARKFLASH_BIN": binary},
+            )
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("sparkflash-model-acme", done.stdout)
 
     def test_a_url_without_a_port_is_refused(self):
         done = self.run_gate("Dory", "--dry-run", "--url", "http://127.0.0.1")

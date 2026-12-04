@@ -31,15 +31,30 @@
 use sparkflash_kernels::cuda_driver::Deviceptr;
 use sparkflash_model::BackendError;
 use sparkflash_ops::attention::GqaBody;
-use sparkflash_ops::calls::{self, Rope};
+use sparkflash_ops::calls::{self, RmsNorm, Rope};
+use sparkflash_ops::gdn::ConvRows;
 use sparkflash_ops::indexer::IndexerPass;
-use sparkflash_ops::moe::{MoePlanCall, combine_grid, token};
+use sparkflash_ops::roles::{
+    ExpertRows, ExpertShape, GqaRows, GqaShape, Injection, Launcher, RouterRows, RouterRule,
+};
 
 use super::prefill::{ATTENTION_CHUNK, Projection};
 use super::{
     Dense, DeviceSequence, ExpertOperand, GEMM_MIN_BATCH, GEMV_MAX_BATCH, GpuBranch, GpuMoe,
-    MAX_SELECTED_TOKENS,
+    MAX_SELECTED_TOKENS, Qwen4ExpConfig,
 };
+
+/// A sparse layer's grouped-query attention shape: every query head interleaves its gate.
+fn gqa_shape(config: &Qwen4ExpConfig) -> GqaShape {
+    GqaShape {
+        heads: config.num_attention_heads,
+        kv_heads: config.num_key_value_heads,
+        head_dim: config.head_dim,
+        gated: true,
+        rotary: config.rotary_dim(),
+        theta: config.rope_theta as f32,
+    }
+}
 
 impl DeviceSequence {
     /// One sparse-attention block over `batch` rows of `mixed`, whose positions start at
@@ -90,8 +105,6 @@ impl DeviceSequence {
         };
         let config = &self.backend.config;
         let kernels = &*self.backend.kernels;
-        let kv_width = config.kv_proj_width();
-        let attn_width = config.attn_out_width();
         self.dense4(
             [
                 q_proj.clone(),
@@ -106,33 +119,13 @@ impl DeviceSequence {
         // The whole chunk goes through each projection once, instead of the chunk
         // going through every projection once per token: 13 launches per chunk
         // rather than 13 per token on every sparse layer.
-        self.call(
-            kernels.deinterleave,
-            calls::deinterleave(
-                self.qg.0,
-                (self.query.0, self.gate.0),
-                (config.num_attention_heads, config.head_dim),
-                batch,
-            ),
-        )?;
-        self.norm(
-            self.query,
-            *q_norm,
-            self.query,
-            attn_width,
-            config.head_dim,
-            true,
-            true,
-            batch,
-        )?;
-        self.norm(
-            self.kv_row,
-            *k_norm,
-            self.kv_row,
-            kv_width,
-            config.head_dim,
-            true,
-            true,
+        kernels.gqa.heads(
+            self,
+            &kernels.norm,
+            gqa_shape(config),
+            &self.gqa_rows(),
+            (Some(*q_norm), Some(*k_norm)),
+            (config.rms_norm_eps as f32, true),
             batch,
         )?;
         self.prof_mark("sparse_proj")?;
@@ -173,53 +166,16 @@ impl DeviceSequence {
         let idx_q_width = config.indexer_n_heads * config.indexer_head_dim;
         let ratio = config.indexer_compress_ratio.max(1);
         let score_stride = self.score_stride;
-        self.call(
-            kernels.rope,
-            Rope {
-                rows: self.query.0,
-                heads: config.num_attention_heads,
-                head_dim: config.head_dim,
-                rotary: config.rotary_dim(),
-                position,
-                theta: config.rope_theta as f32,
-                row_stride: attn_width,
-                tokens: batch,
-            }
-            .call(),
-        )?;
-        self.call(
-            kernels.rope,
-            Rope {
-                rows: self.kv_row.0,
-                heads: config.num_key_value_heads,
-                head_dim: config.head_dim,
-                rotary: config.rotary_dim(),
-                position,
-                theta: config.rope_theta as f32,
-                row_stride: kv_width,
-                tokens: batch,
-            }
-            .call(),
-        )?;
         // The chunk's keys and values land in the cache as one contiguous run, so the append
         // narrows batch * kv_width f32 projections to BF16 in one pass rather than one copy per
         // token. The cache holds the model dtype, not the kernels' working f32.
-        let kv_elems = batch * kv_width;
-        self.call(
-            kernels.cache_bf16,
-            calls::cache_bf16(
-                keys.offset(position * kv_width * 2).0,
-                self.kv_row.0,
-                kv_elems,
-            ),
-        )?;
-        self.call(
-            kernels.cache_bf16,
-            calls::cache_bf16(
-                values.offset(position * kv_width * 2).0,
-                self.value_row.0,
-                kv_elems,
-            ),
+        kernels.gqa.append(
+            self,
+            gqa_shape(config),
+            &self.gqa_rows(),
+            (keys, values),
+            position,
+            (0, batch),
         )?;
         if config.full_attention() {
             self.probe_finite(slot, "sparse_query", self.query, batch * attn_width)?;
@@ -229,29 +185,22 @@ impl DeviceSequence {
         }
         // The indexer's query is the leading slice of the wider per-token index
         // row, so it is normed with an explicit source stride, then rotated in place.
-        self.launch(
-            kernels.rmsnorm_rows,
-            (
-                (idx_q_width / config.indexer_head_dim).max(1) as u32,
-                batch as u32,
-                1,
-            ),
-            (256, 1, 1),
-            &[
+        kernels.norm.strided(
+            self,
+            RmsNorm::new(
                 self.index_row.0,
                 index_q_norm.0,
                 self.index_query.0,
-                idx_q_width as u64,
-                config.indexer_head_dim as u64,
-                (config.rms_norm_eps as f32).to_bits() as u64,
-                1,
-                1,
-                idx_row_width as u64,
-                idx_q_width as u64,
-            ],
+                idx_q_width,
+                config.rms_norm_eps as f32,
+            )
+            .zero_centred(true)
+            .groups(config.indexer_head_dim, true),
+            batch,
+            (idx_row_width, idx_q_width),
         )?;
         self.call(
-            kernels.rope,
+            kernels.gqa.rope(),
             Rope {
                 rows: self.index_query.0,
                 heads: config.indexer_n_heads,
@@ -400,35 +349,29 @@ impl DeviceSequence {
         position: usize,
         batch: usize,
     ) -> Result<(), BackendError> {
-        let config = &self.backend.config;
-        let kernels = &*self.backend.kernels;
-        let attn_width = config.attn_out_width();
-        let mut base = 0usize;
-        while base < batch {
-            let rows = ATTENTION_CHUNK.min(batch - base);
-            let attention = calls::FullAttention {
-                query: self.query.offset(base * attn_width * 4).0,
-                keys: keys.0,
-                values: values.0,
-                partials: self.qsa_block_scores.0,
-                position: position + base,
-                rows,
-                heads: config.num_attention_heads,
-                kv_heads: config.num_key_value_heads,
-                head_dim: config.head_dim,
-            };
-            self.call(kernels.attn_full, attention.call())?;
-            self.call(
-                kernels.attn_full_combine,
-                attention.combine(
-                    self.gate.offset(base * attn_width * 4).0,
-                    self.attention_out.offset(base * attn_width * 4).0,
-                ),
-            )?;
-            self.prof_mark("sparse_attn")?;
-            base += rows;
+        self.backend.kernels.gqa.attend(
+            self,
+            gqa_shape(&self.backend.config),
+            &self.gqa_rows(),
+            (keys, values),
+            position,
+            (0, batch),
+            || self.prof_mark("sparse_attn"),
+        )
+    }
+
+    /// The session's grouped-query attention rows: the interleaved projection, the queries,
+    /// gates, keys and values, the full attention's partials and the attended heads.
+    fn gqa_rows(&self) -> GqaRows {
+        GqaRows {
+            interleaved: self.qg,
+            query: self.query,
+            gate: self.gate,
+            key: self.kv_row,
+            value: self.value_row,
+            partials: self.qsa_block_scores,
+            attended: self.attention_out,
         }
-        Ok(())
     }
 
     /// The row-independent tail of a sparse block: the output projection of `attention_out` into
@@ -557,22 +500,17 @@ impl DeviceSequence {
                 (conv_snapshot, snapshot_rows, region_stride),
             )?;
         if !chunked {
-            self.launch(
-                kernels.gdn_conv,
-                (config.linear_conv_width().div_ceil(256).max(1) as u32, 1, 1),
-                (256, 1, 1),
-                &[
-                    self.linear_qkv.0,
-                    conv_state.0,
-                    conv.0,
-                    conv_out.0,
-                    config.linear_conv_width() as u64,
-                    config.linear_conv_kernel_dim as u64,
-                    batch as u64,
-                    conv_snapshot,
-                    snapshot_rows as u64,
-                    region_stride,
-                ],
+            kernels.gdn_conv.run(
+                self,
+                &ConvRows {
+                    raw: self.linear_qkv,
+                    history: conv_state,
+                    weight: *conv,
+                    out: conv_out,
+                },
+                (config.linear_conv_width(), config.linear_conv_kernel_dim),
+                batch,
+                (conv_snapshot, snapshot_rows, region_stride),
             )?;
             self.probe_finite(
                 index,
@@ -727,17 +665,16 @@ impl DeviceSequence {
             self.probabilities,
             batch * config.num_experts,
         )?;
-        self.launch(
-            kernels.router,
-            (batch as u32, 1, 1),
-            (256, 1, 1),
-            &[
-                self.probabilities.0,
-                self.probabilities.0,
-                self.expert_indices.0,
-                config.num_experts as u64,
-                config.num_experts_per_tok as u64,
-            ],
+        kernels.router.run(
+            self,
+            RouterRule::Softmax,
+            &RouterRows {
+                logits: self.probabilities,
+                indices: self.expert_indices,
+                weights: self.probabilities,
+            },
+            (config.num_experts, config.num_experts_per_tok),
+            batch,
         )?;
         self.prof_mark("router")?;
         // One hit a chosen expert, into the input this forward opened (docs/NUMERICS.md §5);
@@ -770,22 +707,21 @@ impl DeviceSequence {
         // One rank's combination is its share of the sum: it is summed over the world before it
         // is injected, so the combine only writes it ([Self::inject_branch]).
         let sharded = self.backend.tp.is_some();
-        let (grid, block) = combine_grid(config.hidden_size, batch);
-        self.launch(
-            kernels.moe_combine,
-            grid,
-            block,
-            &[
-                self.branch.0,
-                self.expert_accumulator.0,
-                self.shared_out.0,
-                self.expert_gate.0,
-                if sharded { 0 } else { hyper.0 },
-                injection.0,
-                config.num_experts_per_tok as u64,
-                config.hidden_size as u64,
-                config.hc_count as u64,
-            ],
+        kernels.combine.run(
+            self,
+            self.branch,
+            (
+                self.expert_accumulator,
+                self.shared_out,
+                Some(self.expert_gate),
+            ),
+            Injection {
+                hyper: (!sharded).then_some(hyper),
+                weights: injection,
+                streams: config.hc_count,
+            },
+            (config.num_experts_per_tok, config.hidden_size),
+            batch,
         )?;
         self.probe_finite(
             layer,
@@ -812,113 +748,50 @@ impl DeviceSequence {
     ) -> Result<(), BackendError> {
         let config = &self.backend.config;
         let kernels = &*self.backend.kernels;
-        let topk = config.num_experts_per_tok;
-        let hidden = config.hidden_size;
-        let intermediate = config.moe_intermediate_size;
         // The expert dot is latency-bound on its weight rows, so `expert_bench` reads best with
         // rows to spare in flight: two rows per warp and eight warps a block - one sixteen-row
         // panel - beat one row per warp at every sharing level, and beat wider blocks too. The
-        // shared token rule ([token]) holds those counts beside the kernel's.
-        let count = batch;
-        let indices = self.expert_indices;
-        let weights = self.probabilities;
-        let input = mixed;
-        let partials = self.expert_accumulator;
-        // The plan writes both outputs this path reads: `sorted` (the run order, which its
-        // expert kernels take as `perm`) and the run bounds. Qwen passes no item list and no
-        // segments, so its slice of the shared kernel is the token path's.
-        let plan = MoePlanCall::runs(
-            indices.0,
-            self.expert_perm.0,
-            self.expert_run.0,
-            (count * topk, config.num_experts, topk),
-        );
-        let (grid, block) = MoePlanCall::launch();
-        self.launch(kernels.moe_plan, grid, block, &plan.args())?;
-        let (gate_up_grid, block) = token::gate_up_grid(intermediate, topk, count);
-        let (down_grid, _) = token::down_grid(hidden, topk, count);
+        // shared token rule ([sparkflash_ops::moe::token]) holds those counts beside the
+        // kernel's. The plan writes both outputs the passes read: `sorted` (the run order, which
+        // the expert kernels take as `perm`) and the run bounds. Qwen passes no item list and no
+        // segments, so its slice of the shared kernel is the token path's. The router writes a
+        // row's probabilities over every expert, the routing weights' stride.
+        let rows = ExpertRows {
+            indices: self.expert_indices,
+            weights: self.probabilities,
+            input: mixed,
+            sorted: self.expert_perm,
+            runs: self.expert_run,
+            activated: self.expert_activated,
+            partials: self.expert_accumulator,
+        };
+        let shape = ExpertShape {
+            experts: config.num_experts,
+            top_k: config.num_experts_per_tok,
+            hidden: config.hidden_size,
+            intermediate: config.moe_intermediate_size,
+            weight_stride: config.num_experts,
+        };
+        // The FP8 body tiles Q4E_DOWN_ROWS_PER_WARP rows a warp as the NVFP4 one does, so both
+        // take the same down grid.
         match experts {
-            ExpertOperand::NvFp4(experts) => {
-                let (table, scales) = (experts.table, experts.scales);
-                self.launch(
-                    kernels.expert_gate_up,
-                    gate_up_grid,
-                    block,
-                    &[
-                        table.0,
-                        scales.0,
-                        indices.0,
-                        self.expert_perm.0,
-                        self.expert_run.0,
-                        input.0,
-                        self.expert_activated.0,
-                        topk as u64,
-                        hidden as u64,
-                        intermediate as u64,
-                    ],
-                )?;
-                self.launch(
-                    kernels.expert_down,
-                    down_grid,
-                    block,
-                    &[
-                        table.0,
-                        scales.0,
-                        indices.0,
-                        self.expert_perm.0,
-                        self.expert_run.0,
-                        weights.0,
-                        self.expert_activated.0,
-                        partials.0,
-                        topk as u64,
-                        hidden as u64,
-                        intermediate as u64,
-                        config.num_experts as u64,
-                    ],
-                )?;
-            }
-            ExpertOperand::Fp8(experts) => {
-                let table = experts.table;
-                self.launch(
-                    kernels.expert_gate_up_fp8,
-                    gate_up_grid,
-                    block,
-                    &[
-                        table.0,
-                        indices.0,
-                        self.expert_perm.0,
-                        self.expert_run.0,
-                        input.0,
-                        self.expert_activated.0,
-                        topk as u64,
-                        hidden as u64,
-                        intermediate as u64,
-                    ],
-                )?;
-                self.launch(
-                    kernels.expert_down_fp8,
-                    // The shared body tiles Q4E_DOWN_ROWS_PER_WARP rows a warp for both formats,
-                    // so this grid is the NVFP4 one; it used to launch ROWS because the FP8 body
-                    // was its own copy with the narrower tile.
-                    down_grid,
-                    block,
-                    &[
-                        table.0,
-                        indices.0,
-                        self.expert_perm.0,
-                        self.expert_run.0,
-                        weights.0,
-                        self.expert_activated.0,
-                        partials.0,
-                        topk as u64,
-                        hidden as u64,
-                        intermediate as u64,
-                        config.num_experts as u64,
-                    ],
-                )?;
-            }
+            ExpertOperand::NvFp4(experts) => kernels.experts_nvfp4.run(
+                self,
+                (experts.table, experts.scales),
+                &rows,
+                shape,
+                batch,
+                None,
+            ),
+            ExpertOperand::Fp8(experts) => kernels.experts_fp8.run(
+                self,
+                (experts.table, Deviceptr(0)),
+                &rows,
+                shape,
+                batch,
+                None,
+            ),
         }
-        Ok(())
     }
 
     /// The shared expert: SwiGLU of the gate and up projections, its sigmoid gate's logit in
@@ -938,14 +811,11 @@ impl DeviceSequence {
             // The same argument as the hyper passes: one weight pass per chunk instead of one per
             // group of eight tokens. A decode step on the chunk path comes here too, so its row
             // gets a chunk row's bits.
-            self.call(
-                kernels.swiglu,
-                calls::swiglu(
-                    self.shared_hidden.0,
-                    self.shared_up.0,
-                    self.shared_up.0,
-                    batch * intermediate,
-                ),
+            kernels.swiglu.run(
+                self,
+                (self.shared_hidden, self.shared_up, self.shared_up),
+                batch * intermediate,
+                None,
             )?;
         } else {
             // Same register-accumulator bound as the hyper passes: one launch per group of

@@ -12,37 +12,38 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The dense arm as a Walk.
+//! The dense arm as a host of the shared walk.
 //!
 //! The runtime drives it: the arm's serving entry opens a [`sparkflash_runtime::Runtime`] over
-//! this walk, and the runtime owns the prompt parts, history, reuse, rewind, lane pool and
-//! ledger. This walk
-//! routes every Pass to the same free walk the old serving loop called, with the arm's
-//! [`WidePolicy::DENSE`] for every pass: a prompt chunk takes the wide tile, and a token step
-//! takes the tile once it batches more than the row GEMV's eight rows (below that the policy still
-//! picks the row GEMV, so a one-to-eight-row step is the kernel it always was). Its head turns
-//! the final residual row into the token on the device for a greedy request, and only copies a
-//! logits row when the request samples with temperature or penalties.
+//! [`DenseWalk`], the runtime's [`PlanWalk`] over this host, and the runtime owns the prompt
+//! parts, history, reuse, rewind, lane pool, ledger, the layer loop and the head's
+//! record-then-choose. This file supplies only what needs the device: the embed, each branch's
+//! frame (the norm before the part; the group's sum of its partial and the residual add after),
+//! the head's logits and its device pick, and a sequence's lane memory.
+//!
+//! Every pass takes the arm's [`WidePolicy::DENSE`]: a prompt chunk takes the wide tile, and a
+//! token step takes the tile once it batches more than the row GEMV's eight rows (below that the
+//! policy still picks the row GEMV, so a one-to-eight-row step is the kernel it always was).
 //!
 //! The layout and limits are the arm's: attention layers are positional BF16 key/value caches,
 //! Gated DeltaNet layers are recurrent, the context is the served context, and a pass is the
 //! chunk [super::chunk_rows] takes from [sparkflash_runtime::ChunkPolicy] (256 rows by default).
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use sparkflash_model::backend::{BackendError, Sampling, StepOutput};
+use sparkflash_model::backend::BackendError;
 use sparkflash_model::ledger::State;
+use sparkflash_ops::calls::{self, RmsNorm};
 use sparkflash_ops::projection::WidePolicy;
-use sparkflash_ops::sampler::Sampler;
+use sparkflash_ops::roles::{Embed, Launcher};
 use sparkflash_runtime::{
-    Absent, ComputeDeclaration, HeadRow, Hidden, LaneState, Limits, NoVision, Pass, PassKind,
-    PassMask, Region, Segment, Segments, StateKind, StateLayout, Walk, WalkCapabilities,
-    check_checkpoint, check_rewind,
+    Absent, ComputeDeclaration, Limits, NoVision, PassKind, PassMask, PlanBranch, PlanHost,
+    PlanLane, PlanPass, PlanSeq, PlanWalk, Segments, StateKind, WalkCapabilities,
 };
 
 use super::{
-    CHUNK_ROWS, DEVICE, Scratch, Sequence, Shared, TOKEN_DECODE, head as dense_head,
-    head_choices as dense_head_choices, walk as dense_walk,
+    CHUNK_ROWS, DEVICE, Dense, DenseFrame, DenseLane, Landing, PassCx, Scratch, Shared,
+    TOKEN_DECODE, floats, head as dense_head, head_choices as dense_head_choices,
 };
 
 /// The refusal for a sequence whose recurrent state has no arena to restore it from. The remedy
@@ -50,26 +51,8 @@ use super::{
 const NO_ARENA: &str =
     "the sequence has recurrent state but no rewind arena; set SPARKFLASH_REWIND=on to keep one";
 
-/// The rows of one walk, as offsets into the pass's residual buffer. The existing walk and this
-/// adapter use this one layout, so a pass has the same rows whichever one runs it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RowPlan {
-    /// The total rows.
-    pub rows: usize,
-    /// The first row of each segment.
-    pub offsets: Vec<usize>,
-}
-
-/// The row layout of a pass with one segment of each length.
-pub(crate) fn row_plan(lengths: &[usize]) -> RowPlan {
-    let mut offsets = Vec::with_capacity(lengths.len());
-    let mut rows = 0;
-    for &length in lengths {
-        offsets.push(rows);
-        rows += length;
-    }
-    RowPlan { rows, offsets }
-}
+/// The dense arm, exposed to the shared runtime as a Walk: the runtime's walk over [Shared].
+pub type DenseWalk = PlanWalk<Shared>;
 
 /// The wide policy the existing loop uses for a pass shape.
 ///
@@ -84,65 +67,18 @@ pub(crate) fn policy_for_kind(kind: PassKind, policy: Option<WidePolicy>) -> Opt
     }
 }
 
-/// The dense arm, exposed to the shared runtime as a Walk.
-pub struct DenseWalk {
-    shared: Arc<Shared>,
-    layout: StateLayout,
-    limits: Limits,
-    scratch: Mutex<Scratch>,
-    /// The arm publishes no draft head.
-    drafter: Absent<&'static str>,
-}
-
-impl DenseWalk {
-    /// A walk over shared's weights, with scratch for capacity rows.
-    ///
-    /// # Errors
-    /// A device allocation the scratch cannot make.
-    pub(crate) fn new(shared: Arc<Shared>, capacity: usize) -> Result<Self, BackendError> {
-        let rows = capacity.clamp(1, CHUNK_ROWS);
-        let scratch = Scratch::new(Arc::clone(&shared), rows)
-            .map_err(|error| BackendError::new(DEVICE, error))?;
-        let layout = layout_of(&shared);
-        let limits = Limits::new(shared.chunk, shared.context);
-        Ok(Self {
-            shared,
-            layout,
-            limits,
-            scratch: Mutex::new(scratch),
-            drafter: Absent("dense has no draft head"),
-        })
-    }
-
-    fn scratch(&self) -> Result<std::sync::MutexGuard<'_, Scratch>, BackendError> {
-        self.scratch
-            .lock()
-            .map_err(|_| BackendError::new(DEVICE, "the walk's scratch is poisoned"))
-    }
-}
-
 /// The dense walk for `shared`'s weights and `capacity` lanes, for the tick engine's thread.
 ///
 /// # Errors
 /// A device allocation the walk's scratch cannot make.
 pub(crate) fn walk(shared: Arc<Shared>, capacity: usize) -> Result<DenseWalk, BackendError> {
-    DenseWalk::new(shared, capacity)
+    PlanWalk::new(shared, capacity)
 }
 
-/// The arm's state, as the runtime needs to see it: what each part of the walk declares, in walk
-/// order.
-fn layout_of(shared: &Shared) -> StateLayout {
-    let regions: Vec<Region> = shared.state();
-    StateLayout::new(regions)
-}
+impl PlanLane for DenseLane {
+    const DEVICE: &'static str = DEVICE;
 
-impl LaneState for Sequence {
-    fn position(&self) -> usize {
-        self.history.len()
-    }
-
-    fn checkpoint(&mut self, at: usize) -> Result<(), BackendError> {
-        check_checkpoint(DEVICE, at, self.history.len())?;
+    fn save(&mut self, at: usize) -> Result<(), BackendError> {
         let live = self.linear_regions();
         if self.checkpoint.is_none() && !live.is_empty() {
             return Err(BackendError::new(DEVICE, NO_ARENA));
@@ -155,45 +91,38 @@ impl LaneState for Sequence {
         Ok(())
     }
 
-    fn rewind(&mut self, to: usize) -> Result<(), BackendError> {
-        check_rewind(DEVICE, to, self.history.len())?;
-        if to == 0 {
-            self.clear_linear()?;
-        } else {
-            let live = self.linear_regions();
-            if self.checkpoint.is_none() && !live.is_empty() {
-                return Err(BackendError::new(DEVICE, NO_ARENA));
-            }
-            if let Some(checkpoint) = &self.checkpoint {
-                checkpoint
-                    .restore(&self.shared.cuda, None, &live, to)
-                    .map_err(|error| {
-                        BackendError::new(DEVICE, format!("the rewind point: {error}"))
-                    })?;
-            }
+    fn restore(&mut self, to: usize) -> Result<(), BackendError> {
+        let live = self.linear_regions();
+        if self.checkpoint.is_none() && !live.is_empty() {
+            return Err(BackendError::new(DEVICE, NO_ARENA));
         }
-        self.history.truncate(to);
-        self.sampler.truncate(to);
+        if let Some(checkpoint) = &self.checkpoint {
+            checkpoint
+                .restore(&self.shared.cuda, None, &live, to)
+                .map_err(|error| BackendError::new(DEVICE, format!("the rewind point: {error}")))?;
+        }
         Ok(())
     }
 
+    fn clear(&mut self) -> Result<(), BackendError> {
+        self.clear_linear()
+    }
+
     fn room(&self, positions: usize, reset: bool) -> bool {
-        self.lane.room(positions, reset)
+        self.memory.room(positions, reset)
     }
 }
 
-/// Whether the head may choose this row on the device and leave the logits there: the sampler
-/// is greedy with penalties that change nothing, and the request reads no row (no logprobs).
-fn chooses_on_the_device(sampler: &Sampler, sampling: &Sampling) -> bool {
-    !sampling.logprobs && sampler.takes_argmax(sampling)
-}
-
-impl Walk for DenseWalk {
-    type Seq = Sequence;
-    type Hidden = Hidden;
+impl PlanHost for Shared {
+    type Parts = Dense;
+    type Frame = DenseFrame;
+    type Lane = DenseLane;
+    type Scratch = Scratch;
+    type Mode = Option<WidePolicy>;
     type Drafter = Absent<&'static str>;
     type Vision = NoVision;
 
+    const DEVICE: &'static str = DEVICE;
     const CAPABILITIES: WalkCapabilities = WalkCapabilities {
         passes: PassMask::ALL,
         segments: Segments::Many,
@@ -210,160 +139,187 @@ impl Walk for DenseWalk {
         },
     };
 
-    fn layout(&self) -> &StateLayout {
-        &self.layout
+    fn layers(&self) -> usize {
+        self.layers.len()
     }
 
-    fn open(&self) -> Result<Self::Seq, BackendError> {
-        Sequence::open(Arc::clone(&self.shared)).map_err(|error| BackendError::new(DEVICE, error))
+    fn branches(&self, layer: usize) -> &[PlanBranch<Dense, DenseFrame>] {
+        &self.layers[layer].branches
+    }
+
+    fn vocab(&self) -> usize {
+        self.vocab
+    }
+
+    fn pass_rows(&self) -> usize {
+        CHUNK_ROWS
     }
 
     fn limits(&self) -> Limits {
-        self.limits
+        Limits::new(self.chunk, self.context)
     }
 
-    fn drafter(&self) -> &Self::Drafter {
-        &self.drafter
+    fn scratch(this: &Arc<Self>, rows: usize) -> Result<Scratch, BackendError> {
+        Scratch::new(Arc::clone(this), rows).map_err(|error| BackendError::new(DEVICE, error))
     }
 
-    fn set_sampling(&self, seq: &mut Self::Seq, sampling: Sampling) {
-        seq.sampling = sampling;
-        seq.sampler.reset();
+    fn lane(this: &Arc<Self>) -> Result<DenseLane, BackendError> {
+        DenseLane::open(Arc::clone(this)).map_err(|error| BackendError::new(DEVICE, error))
     }
 
-    fn walk(
+    fn drafter(_: &Arc<Self>) -> Result<Self::Drafter, BackendError> {
+        Ok(Absent("dense has no draft head"))
+    }
+
+    /// A checkpoint's end-of-sequence token ends the reply: the head answers `None` for it.
+    fn ends(&self, token: u32) -> bool {
+        self.eos.contains(&token)
+    }
+
+    fn mode(&self, pass: PlanPass, _rows: usize) -> Option<WidePolicy> {
+        policy_for_kind(pass.kind, self.policy)
+    }
+
+    fn back(&self, lane: &mut DenseLane, reach: usize) -> Result<(), BackendError> {
+        lane.memory
+            .back(&self.cuda, reach)
+            .map_err(|error| BackendError::new(DEVICE, format!("the lane memory: {error}")))
+    }
+
+    fn embed(&self, scratch: &Scratch, ids: &[u32]) -> Result<(), BackendError> {
+        let b = &scratch.buffers;
+        let bytes: Vec<u8> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
+        self.cuda
+            .copy_htod(&b.tokens, &bytes)
+            .map_err(|error| BackendError::new(DEVICE, error))?;
+        Embed::new(self.kernels.embed, self.embed.data(), self.hidden, 1)?.rows(
+            self,
+            b.x,
+            b.tokens,
+            ids.len(),
+        )
+    }
+
+    fn enter(
         &self,
-        segments: &mut [Segment<'_, Self::Seq>],
-        pass: Pass<'_>,
-    ) -> Result<Hidden, BackendError> {
-        let Pass {
-            kind,
-            constraint: _,
-            prompt_end: _,
-            hook,
-        } = pass;
-        let lengths: Vec<usize> = segments.iter().map(|segment| segment.rows.len()).collect();
-        let plan = row_plan(&lengths);
-        let scratch = self.scratch()?;
-        let policy = policy_for_kind(kind, self.shared.policy);
-        let mut pairs: Vec<(&mut Sequence, &[u32])> = segments
-            .iter_mut()
-            .map(|segment| (&mut *segment.seq, segment.rows))
-            .collect();
-        let body = sparkflash_runtime::PartBody::of(kind);
-        dense_walk(
-            &self.shared,
-            &scratch.buffers,
-            &mut pairs,
-            body,
-            policy,
-            None,
-        )?;
-        drop(pairs);
-        let hidden = Hidden::new(plan.rows);
-        if let Some(hook) = hook {
-            hook.after_layers(&hidden)?;
+        scratch: &Scratch,
+        frame: &DenseFrame,
+        rows: usize,
+    ) -> Result<(), BackendError> {
+        if let Some(streams) = &frame.streams {
+            return Err(streams.refusal());
         }
-        Ok(hidden)
+        let b = &scratch.buffers;
+        self.norm(
+            RmsNorm::new(b.x.0, frame.norm.0, b.normed.0, self.hidden, self.eps),
+            rows,
+        )
     }
 
-    fn head(
+    fn pass<'a>(
+        &'a self,
+        scratch: &'a Scratch,
+        segments: &'a [(&'a mut PlanSeq<DenseLane>, &'a [u32])],
+        layer: usize,
+        slot: usize,
+        rows: usize,
+        mode: Option<WidePolicy>,
+    ) -> PassCx<'a> {
+        PassCx {
+            shared: self,
+            b: &scratch.buffers,
+            segments,
+            index: layer,
+            slot,
+            rows,
+            policy: mode,
+        }
+    }
+
+    fn leave(
         &self,
-        hidden: &mut Hidden,
-        rows: &mut [HeadRow<'_, Self::Seq>],
-    ) -> Result<Vec<StepOutput>, BackendError> {
-        if hidden.rows == 0 {
-            return Ok(Vec::new());
+        scratch: &Scratch,
+        frame: &DenseFrame,
+        _next: Option<&DenseFrame>,
+        summed: bool,
+        rows: usize,
+    ) -> Result<(), BackendError> {
+        if let Some(streams) = &frame.streams {
+            return Err(streams.refusal());
         }
-        let scratch = self.scratch()?;
-        let contiguous = rows.iter().enumerate().all(|(index, row)| row.row == index);
-        // Record each row's token before asking whether its sampler is greedy: a prompt's record
-        // resets and fills the history the penalty check reads. This is the one place a row is
-        // recorded; the host path below chooses from this history and does not record again.
-        for row in rows.iter_mut() {
-            row.input.record(&mut row.seq.sampler);
-        }
-        // A greedy sampler whose penalties change nothing takes the row's argmax as it stands,
-        // and a request that reads no logits row lets the device choose it and leave the row
-        // there: one u32 a row crosses, not the vocabulary. A logprob request reads the row, so
-        // the host head below copies it whatever the sampler would have chosen.
-        if rows
-            .iter()
-            .all(|row| chooses_on_the_device(&row.seq.sampler, &row.seq.sampling))
-        {
-            let picks: Vec<u32> = if contiguous {
-                dense_head_choices(&self.shared, &scratch.buffers, 0, rows.len())?
-            } else {
-                rows.iter()
-                    .map(|row| dense_head_choices(&self.shared, &scratch.buffers, row.row, 1))
-                    .collect::<Result<Vec<_>, _>>()?
-                    .into_iter()
-                    .flatten()
-                    .collect()
-            };
-            if picks.len() != rows.len() {
+        match frame.landing {
+            Landing::Added => {}
+            Landing::Landed if summed => {
                 return Err(BackendError::new(
                     DEVICE,
-                    format!(
-                        "the head was asked for {} rows and made {}",
-                        rows.len(),
-                        picks.len()
-                    ),
+                    "a part that writes the residual itself sums its own rows, and this one asks \
+                     the frame to",
                 ));
             }
-            return Ok(rows
-                .iter()
-                .zip(picks)
-                .map(|(_, pick)| StepOutput {
-                    logits: Vec::new(),
-                    next_token: Some(pick),
-                    draft: Vec::new(),
-                })
-                .collect());
+            Landing::Landed => return Ok(()),
         }
-        // A sampling request needs the row: temperature, top-k, top-p, penalties and the draw
-        // stay on the host over the logits the step copies back.
-        let logits: Vec<Vec<f32>> = if contiguous {
-            dense_head(&self.shared, &scratch.buffers, 0, rows.len())?
-                .chunks(self.shared.vocab)
-                .map(<[f32]>::to_vec)
-                .collect()
-        } else {
-            rows.iter()
-                .map(|row| dense_head(&self.shared, &scratch.buffers, row.row, 1))
-                .collect::<Result<Vec<_>, _>>()?
+        let b = &scratch.buffers;
+        if summed {
+            self.sum(b.projected, rows)?;
+        }
+        // A norm after the sublayer reads the summed rows and leaves them in the part's input,
+        // which nothing reads after the part.
+        let landed = match frame.post_norm {
+            None => b.projected,
+            Some(post_norm) => {
+                self.norm(
+                    RmsNorm::new(
+                        b.projected.0,
+                        post_norm.0,
+                        b.normed.0,
+                        self.hidden,
+                        self.eps,
+                    ),
+                    rows,
+                )?;
+                b.normed
+            }
         };
-        if logits.len() != rows.len() {
-            return Err(BackendError::new(
-                DEVICE,
-                format!(
-                    "the head was asked for {} rows and made {}",
-                    rows.len(),
-                    logits.len()
-                ),
-            ));
-        }
-        rows.iter_mut()
-            .zip(logits)
-            .map(|(row, logits)| {
-                // The row's token is already recorded above, once: a second record here would
-                // count every sampled token twice in the penalties and leave the history a token
-                // a step ahead of the position a rewind truncates it to.
-                let chosen = row.seq.sampler.choose(&logits, &row.seq.sampling);
-                Ok(StepOutput {
-                    logits,
-                    next_token: Some(chosen),
-                    draft: Vec::new(),
-                })
-            })
-            .collect()
+        self.call(
+            self.kernels.add,
+            calls::add(b.x.0, landed.0, rows * self.hidden),
+        )
+    }
+
+    fn residual(&self, scratch: &Scratch, rows: usize) -> Result<Vec<f32>, BackendError> {
+        let mut bytes = vec![0u8; rows * self.hidden * 4];
+        self.cuda
+            .copy_dtoh(&mut bytes, &scratch.buffers.x)
+            .map_err(|error| BackendError::new(DEVICE, error))?;
+        Ok(floats(&bytes))
+    }
+
+    fn logits(
+        &self,
+        scratch: &Scratch,
+        first: usize,
+        count: usize,
+    ) -> Result<Vec<f32>, BackendError> {
+        dense_head(self, &scratch.buffers, first, count)
+    }
+
+    fn choices(
+        &self,
+        scratch: &Scratch,
+        first: usize,
+        count: usize,
+    ) -> Result<Vec<u32>, BackendError> {
+        dense_head_choices(self, &scratch.buffers, first, count)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use sparkflash_runtime::testing::ArmProfile;
-    use sparkflash_runtime::{Fixture, FormatRule, Runtime, WalkFixture};
+    use sparkflash_runtime::{ArmFixture, Fixture, FormatRule, Runtime};
+
+    use sparkflash_model::backend::Sampling;
+    use sparkflash_runtime::{Region, StateLayout, Walk};
 
     use super::*;
 
@@ -479,19 +435,62 @@ mod tests {
         }
     }
 
+    /// The dense fixture at `world` ranks: a [`sparkflash_runtime::local_group`] whose ranks sum
+    /// over one in-process bus on the exact f32 wire, the host leg a served group's TCP sums
+    /// take. Each rank opens its own share of the checkpoint. The TP check reads its tokens only,
+    /// so the fixture states no byte counts.
+    fn group_fixture(
+        world: usize,
+        path: std::path::PathBuf,
+        architecture: sparkflash_model::Architecture,
+        descriptor: sparkflash_model::ModelDescriptor,
+        from: String,
+    ) -> Result<Fixture<DenseWalk>, BackendError> {
+        use sparkflash_weights::tp::{LocalBus, LocalRank, TpLayout, TpRuntime, Wire};
+
+        let context = architecture.max_position_embeddings;
+        let bus = Arc::new(LocalBus::new(world).with_wire(Wire::F32));
+        let open = move |rank: usize| {
+            let failed =
+                |error: String| BackendError::new("fixture", format!("rank {rank}: {error}"));
+            let source = sparkflash_weights::safetensors::open_checkpoint(&path)
+                .map_err(|error| failed(error.to_string()))?;
+            let local = LocalRank {
+                rank,
+                bus: Arc::clone(&bus),
+            };
+            let layout = TpLayout {
+                rank,
+                world_size: world,
+            };
+            let tp = TpRuntime::new(layout, Box::new(local))
+                .map_err(|error| failed(error.to_string()))?;
+            crate::DenseDeviceBackend::open_rank(
+                descriptor.clone(),
+                &architecture,
+                &source,
+                context,
+                tp,
+            )
+            .map_err(failed)?
+            .walk_arm(64)
+        };
+        let (walk, group, workers) =
+            sparkflash_runtime::local_group(world, open, move || Box::new(crate::wire(context)))?;
+        Ok(Fixture::new(walk, from, 0, 0, Vec::new(), Some(workers)).in_group(group))
+    }
+
     /// The dense fixture: the checkpoint `scripts/dense-synthetic-checkpoint.py` writes. When
     /// `SPARKFLASH_CONFORMANCE_CHECKPOINT` is unset the fixture writes it into the same cache
     /// directory `scripts/onboard-gate.sh dense` uses and names the path; a named path that is
     /// not a checkpoint is a fixture error that names the exact command which writes one. A
     /// missing fixture is never a skipped check.
-    impl WalkFixture for DenseWalk {
-        fn fixture(world: usize) -> Result<Fixture<Self>, BackendError> {
-            if world > 1 {
-                return Err(BackendError::new(
-                    "group",
-                    "the dense fixture is one rank; TP 2 and TP 4 need a group",
-                ));
-            }
+    pub struct DenseFixture;
+
+    impl ArmFixture for DenseFixture {
+        type Walk = DenseWalk;
+
+        fn fixture(world: usize) -> Result<Fixture<DenseWalk>, BackendError> {
             let path = match std::env::var_os("SPARKFLASH_CONFORMANCE_CHECKPOINT") {
                 Some(path) if !path.is_empty() => std::path::PathBuf::from(path),
                 _ => {
@@ -544,6 +543,10 @@ mod tests {
                 architecture.max_position_embeddings,
                 sparkflash_model::Capabilities::ALL,
             );
+            let from = format!("the dense synthetic checkpoint at {}", path.display());
+            if world > 1 {
+                return group_fixture(world, path, architecture, descriptor, from);
+            }
             let backend = crate::DenseDeviceBackend::open(
                 descriptor,
                 &architecture,
@@ -555,7 +558,7 @@ mod tests {
             let bytes = backend.weight_bytes() as u64;
             Ok(Fixture::new(
                 walk,
-                format!("the dense synthetic checkpoint at {}", path.display()),
+                from,
                 bytes,
                 bytes,
                 FormatRule::classes(&architecture.quantization),
@@ -598,7 +601,6 @@ mod tests {
         assert_eq!(architecture.hidden_size, 1024);
         assert_eq!(architecture.layers.len(), 2);
     }
-
     /// Token and verify steps take the row GEMV whatever the arm's policy is, so a member's
     /// bits are its lone row's at any lane count; a prompt pass takes the wide policy.
     #[test]
@@ -611,22 +613,6 @@ mod tests {
             policy_for_kind(PassKind::Paired { chunks: 2 }, policy),
             policy
         );
-    }
-
-    /// A request that reads the row keeps it: the device head may choose a greedy row on the
-    /// device only when nothing scores it afterwards.
-    #[test]
-    fn a_logprob_request_keeps_the_row_the_sampler_would_have_chosen_on_the_device() {
-        let sampler = Sampler::new();
-        let greedy = Sampling::default();
-        assert!(chooses_on_the_device(&sampler, &greedy));
-        assert!(!chooses_on_the_device(
-            &sampler,
-            &Sampling {
-                logprobs: true,
-                ..greedy
-            }
-        ));
     }
 
     /// The policy's own threshold is dense's legacy input: eight rows or fewer keep the row
@@ -666,23 +652,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_adapter_rows_are_the_existing_walks_rows() {
-        // A token step: one row a member, the shape step builds.
-        let step_rows = row_plan(&[1, 1, 1, 1]);
-        assert_eq!(step_rows.rows, 4);
-        assert_eq!(step_rows.offsets, [0, 1, 2, 3]);
-        // A bulk prompt chunk: CHUNK_ROWS rows, the shape Sequence::part builds.
-        let bulk_rows = row_plan(&[CHUNK_ROWS]);
-        assert_eq!(bulk_rows.rows, CHUNK_ROWS);
-        assert_eq!(bulk_rows.offsets, [0]);
-        // Several prompts' chunks: each segment at its own offset, the shape the runtime asks
-        // for when it pairs prompts.
-        let paired = row_plan(&[CHUNK_ROWS, 1, 17]);
-        assert_eq!(paired.rows, CHUNK_ROWS + 18);
-        assert_eq!(paired.offsets, [0, CHUNK_ROWS, CHUNK_ROWS + 1]);
-    }
-
     /// The walk's Limits come from the arm's chunk rule: the default profile gets 256 rows a
     /// pass, and a profile switch the policy documents gets the smaller pass. The generated
     /// profile tests run a prompt at each.
@@ -704,7 +673,7 @@ mod tests {
     #[test]
     #[ignore = "boots the arm's fixture; run scripts/onboard-gate.sh dense"]
     fn a_sampled_step_records_its_token_once() {
-        let fixture = <DenseWalk as WalkFixture>::fixture(1).expect("the dense fixture");
+        let fixture = DenseFixture::fixture(1).expect("the dense fixture");
         let runtime = Runtime::new(fixture.walk, 0).expect("the runtime starts");
         let mut slot = runtime.open_slot().expect("a slot");
         let sampling = Sampling {
@@ -812,5 +781,5 @@ mod tests {
         .prompt(Limits::new(SWITCHED_CHUNK, 32_768), 150, &[64, 64, 22])
     }
 
-    sparkflash_runtime::conformance!(super::DenseWalk, profile: stated());
+    sparkflash_runtime::conformance!(DenseFixture, profile: stated());
 }

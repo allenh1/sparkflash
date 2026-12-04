@@ -62,6 +62,8 @@ the other rows.
   console, conversion, scripts, tests and CI from `ARMS`; it does not derive the serving
   dispatch, so a new family still edits these sites.
 * `docs/adding-a-model.md` §6 is a 15-item checklist kept by hand (15 `- [ ]` lines, :386-410).
+  The onboarding slice replaces it: the rewritten file's §4 is a table of each rule and the test,
+  gate or refusal that holds it.
 * Each arm carries its own run loop:
 
 | Crate | Source lines |
