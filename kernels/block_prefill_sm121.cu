@@ -86,6 +86,24 @@ extern "C" __global__ __launch_bounds__(OM_THREADS) void block_prefill_bf16_wide
     shared_prefill_wide_body<false, true>(w, a, out, cols, inner, tokens);
 }
 
+// The low-rank hyper-connection's up projection fused with its typed mix (the wide tile's kMix):
+// w the up weight with a column's four streams' rows interleaved, a the bottleneck rows, normed
+// the streams' normed rows [tokens][4][cols / 4], out the mix [tokens][cols / 4]. The sums are
+// the two above's; the mix is token_hyper_mix's typed bits.
+extern "C" __global__ __launch_bounds__(OM_THREADS) void block_prefill_bf16_wide_mix(
+    const __nv_bfloat16 *__restrict__ w, const float *__restrict__ a,
+    float *__restrict__ out, uint32_t cols, uint32_t inner, uint32_t tokens,
+    const float *__restrict__ normed) {
+    shared_prefill_wide_body<true, false, true>(w, a, out, cols, inner, tokens, normed);
+}
+
+extern "C" __global__ __launch_bounds__(OM_THREADS) void block_prefill_bf16_wide_bf16a_mix(
+    const __nv_bfloat16 *__restrict__ w, const float *__restrict__ a,
+    float *__restrict__ out, uint32_t cols, uint32_t inner, uint32_t tokens,
+    const float *__restrict__ normed) {
+    shared_prefill_wide_body<false, false, true>(w, a, out, cols, inner, tokens, normed);
+}
+
 extern "C" __global__ __launch_bounds__(OM_THREADS) void block_prefill_fp8b128_mma(
     const uint8_t *__restrict__ w, const float *__restrict__ ws,
     const float *__restrict__ a, float *__restrict__ out, uint32_t cols, uint32_t inner,

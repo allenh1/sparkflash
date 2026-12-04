@@ -1173,6 +1173,30 @@ fn record_gap(before: &'static str, after: &'static str, ns: u64) {
     }
 }
 
+/// The ledger's name for a launch: the kernel's own, or with SPARKFLASH_STAGE_GRID=<prefix> a
+/// kernel whose name starts with the prefix keyed by its grid's x as well (`name@x`), so one
+/// kernel's launches over different shapes (a GEMM's output widths) are told apart. The names
+/// are interned, and the ledger's kernel cap still bounds them.
+fn stage_grid_name(kernel: &'static str, grid: (u32, u32, u32)) -> &'static str {
+    static PREFIX: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    static NAMES: Mutex<BTreeMap<(&'static str, u32), &'static str>> = Mutex::new(BTreeMap::new());
+    let Some(prefix) = PREFIX
+        .get_or_init(|| std::env::var("SPARKFLASH_STAGE_GRID").ok().filter(|p| !p.is_empty()))
+    else {
+        return kernel;
+    };
+    if !kernel.starts_with(prefix.as_str()) {
+        return kernel;
+    }
+    let mut names = match NAMES.lock() {
+        Ok(names) => names,
+        Err(error) => error.into_inner(),
+    };
+    names
+        .entry((kernel, grid.0))
+        .or_insert_with(|| Box::leak(format!("{kernel}@{}", grid.0).into_boxed_str()))
+}
+
 /// Records one bracketed launch. Called by [Cuda::launch] only.
 fn record_launch(kernel: &'static str, elapsed_ns: u64) {
     let Ok(mut guard) = STAGE_RECORDER.lock() else {
@@ -5200,7 +5224,7 @@ impl Cuda {
         let full = {
             let mut pool = self.lock_stage_brackets();
             pool.pending.push(StageBracket {
-                kernel: kernel.name,
+                kernel: stage_grid_name(kernel.name, grid),
                 start,
                 stop,
             });
