@@ -37,6 +37,7 @@ use std::time::Duration;
 
 use sparkflash_kv::layout::{GLOBAL_PAGE_BYTES, MemoryBudget, PageId};
 use sparkflash_kv::pool::auth::AUTH_BYTES;
+use sparkflash_kv::pool::client::GET_FRAME_BYTES;
 use sparkflash_kv::pool::wire::{
     FrameHeader, Hello, HelloReply, Op, PROTOCOL_VERSION, Status, read_frame, write_frame,
 };
@@ -231,6 +232,49 @@ fn a_page_comes_back_byte_for_byte_across_the_wire_and_a_restart() {
         (slot_bytes * 8) as u64,
         "a deleted page's room is given back, and the budget counts only pages held"
     );
+}
+
+#[test]
+fn a_long_get_comes_back_in_place_over_pipelined_frames_with_its_misses_marked() {
+    let root = tempfile::tempdir().expect("root");
+    let model = fingerprint("pipelined");
+    let page_bytes = 1 << 20;
+    // More pages than three pipelined frames carry, so requests overlap, and every third page
+    // was never stored, so the pool closes up misses inside each frame.
+    let asked = 3 * GET_FRAME_BYTES / page_bytes + 5;
+    let pages: Vec<(PageUid, Vec<u8>)> = (0..asked as u64)
+        .filter(|seed| seed % 3 != 1)
+        .map(|seed| (uid(seed), payload(seed, page_bytes)))
+        .collect();
+    let server = serve(root.path(), 1 << 30, 1 << 26);
+    let pool = client(server.addr(), model, page_bytes);
+    assert!(
+        put_all(&pool, &pages)
+            .iter()
+            .all(|status| *status == PutStatus::Stored)
+    );
+    let uids: Vec<PageUid> = (0..asked as u64).map(uid).collect();
+    let mut out = vec![0u8; asked * page_bytes];
+    let held = pool.get_into(&uids, &mut out).expect("get");
+    for (seed, (held, got)) in held.iter().zip(out.chunks_exact(page_bytes)).enumerate() {
+        if seed % 3 == 1 {
+            assert!(!held, "page {seed} was never stored");
+        } else {
+            assert!(held, "page {seed} is held");
+            assert!(
+                got == payload(seed as u64, page_bytes),
+                "page {seed}'s bytes"
+            );
+        }
+    }
+    assert!(matches!(
+        pool.get_into(&uids, &mut out[page_bytes..]),
+        Err(KvError::InvalidLength { .. })
+    ));
+    // The connection is still in step: the same get on it answers the same.
+    out.fill(0);
+    assert_eq!(pool.get_into(&uids, &mut out).expect("again"), held);
+    assert!(out[..page_bytes] == payload(0, page_bytes));
 }
 
 /// A pool that held two acknowledged pages when it stopped: slots 0 and 1 of slab 0.

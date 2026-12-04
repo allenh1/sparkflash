@@ -178,6 +178,73 @@ fn hello(
     }
 }
 
+/// Threads one get reads its pages with.
+const GET_READERS: usize = 4;
+
+/// A get's reply: for each uid its tier byte (0 for a page the pool does not hold), and for a
+/// held page its digest and bytes. The pages go straight into their places in the reply, read
+/// [GET_READERS] at a time, and the places of pages not held are closed up after.
+fn get_reply(
+    store: &PoolStore,
+    fingerprint: ModelFingerprint,
+    uids: &[PageUid],
+    page_bytes: usize,
+) -> io::Result<Vec<u8>> {
+    let record = 1 + POOL_ID_BYTES + page_bytes;
+    let mut reply = vec![0u8; uids.len() * record];
+    let fill = |uids: &[PageUid], out: &mut [u8]| -> io::Result<Vec<bool>> {
+        uids.iter()
+            .zip(out.chunks_exact_mut(record))
+            .map(|(uid, record)| {
+                let (lead, payload) = record.split_at_mut(1 + POOL_ID_BYTES);
+                Ok(match store.get_into(fingerprint, *uid, payload)? {
+                    Some((digest, tier)) => {
+                        lead[0] = tier as u8;
+                        lead[1..].copy_from_slice(&digest.0);
+                        true
+                    }
+                    None => false,
+                })
+            })
+            .collect()
+    };
+    let readers = uids.len().clamp(1, GET_READERS);
+    let held: Vec<bool> = if readers == 1 {
+        fill(uids, &mut reply)?
+    } else {
+        let share = uids.len().div_ceil(readers);
+        thread::scope(|scope| {
+            let workers: Vec<_> = uids
+                .chunks(share)
+                .zip(reply.chunks_mut(share * record))
+                .map(|(uids, out)| scope.spawn(move || fill(uids, out)))
+                .collect();
+            let mut held = Vec::with_capacity(uids.len());
+            for worker in workers {
+                held.extend(
+                    worker
+                        .join()
+                        .map_err(|_| io::Error::other("a page reader panicked"))??,
+                );
+            }
+            Ok::<_, io::Error>(held)
+        })?
+    };
+    let mut at = 0usize;
+    for (index, held) in held.into_iter().enumerate() {
+        let from = index * record;
+        if held {
+            reply.copy_within(from..from + record, at);
+            at += record;
+        } else {
+            reply[at] = 0;
+            at += 1;
+        }
+    }
+    reply.truncate(at);
+    Ok(reply)
+}
+
 /// Carries out one request and builds its reply.
 fn handle(
     store: &PoolStore,
@@ -221,20 +288,10 @@ fn handle(
                 Ok(uids) => uids,
                 Err(reply) => return reply,
             };
-            let mut reply =
-                Vec::with_capacity(uids.len() * (1 + POOL_ID_BYTES + section.page_bytes));
-            for uid in uids {
-                match store.get(fingerprint, uid) {
-                    Ok(Some((digest, payload))) => {
-                        reply.push(payload.tier() as u8);
-                        reply.extend_from_slice(&digest.0);
-                        reply.extend_from_slice(payload.as_slice());
-                    }
-                    Ok(None) => reply.push(0),
-                    Err(error) => return failed(&error),
-                }
+            match get_reply(store, fingerprint, &uids, section.page_bytes) {
+                Ok(reply) => (Status::Ok, reply),
+                Err(error) => failed(&error),
             }
-            (Status::Ok, reply)
         }
         Op::Put => {
             let Some((tier, body)) = body.split_first() else {

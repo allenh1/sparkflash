@@ -31,8 +31,8 @@
 //! [PageId] and the pool by [PageUid], so the backend reads the uid from the [PageUidBook] its
 //! cache fills in as it writes pages.
 
-use std::collections::{HashMap, HashSet};
-use std::io;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{self, Read};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -44,8 +44,8 @@ use serde::{Deserialize, Serialize};
 use super::auth::{AUTH_BYTES, AuthKey, nonce, proofs_match};
 use super::uid::{KV_LAYOUT_VERSION, ModelFingerprint, POOL_ID_BYTES, PageDigest, PageUid};
 use super::wire::{
-    Hello, HelloReply, MAX_PROBE_UIDS, Op, PROTOCOL_VERSION, PoolStat, PoolTier, PutStatus, Status,
-    batch_pages, read_frame, write_frame,
+    FrameHeader, HEADER_BYTES, Hello, HelloReply, MAX_PROBE_UIDS, Op, PROTOCOL_VERSION, PoolStat,
+    PoolTier, PutStatus, Status, batch_pages, read_frame, write_frame,
 };
 use crate::error::KvError;
 use crate::layout::PageId;
@@ -296,6 +296,25 @@ fn add(counter: &AtomicU64, amount: u64) {
     counter.fetch_add(amount, Ordering::Relaxed);
 }
 
+/// The next request id off a connection's counter, which skips 0.
+fn next_request(counter: &mut u32) -> u32 {
+    let id = *counter;
+    *counter = counter.wrapping_add(1).max(1);
+    id
+}
+
+/// Get requests one connection keeps in flight, so the pool reads the next while this side
+/// takes in the last.
+pub const GET_PIPELINE: usize = 2;
+
+/// The most bytes one pipelined get asks for.
+pub const GET_FRAME_BYTES: usize = 16 << 20;
+
+/// Pages a pipelined get asks for at once.
+fn get_batch(page_bytes: usize) -> usize {
+    (GET_FRAME_BYTES / (1 + POOL_ID_BYTES + page_bytes)).clamp(1, batch_pages(page_bytes))
+}
+
 impl PoolClient {
     /// Builds a client. Nothing is sent until the first request.
     #[must_use]
@@ -515,8 +534,16 @@ impl PoolClient {
         Ok((header.status, reply))
     }
 
-    /// Sends one request, connecting first when needed, and returns the body of an Ok reply.
-    fn exchange(&self, op: Op, body: &[&[u8]]) -> Result<Vec<u8>, KvError> {
+    /// Runs `talk` on the connection, connecting first when needed. `talk` is handed the open
+    /// stream and the connection's request counter. An I/O error from it is the pool being away:
+    /// a stream left from an earlier request may have gone stale, so a failure on one earns one
+    /// fresh connection, and a failure on a fresh connection is the pool being away. A
+    /// [KvError] it returns is what the pool answered; the stream is dropped after one, since
+    /// a refusal partway through pipelined requests leaves their replies unread on it.
+    fn converse<T>(
+        &self,
+        mut talk: impl FnMut(&mut TcpStream, &mut u32) -> io::Result<Result<T, KvError>>,
+    ) -> Result<T, KvError> {
         let mut connection = self.connection.lock();
         if let Some(retry_at) = connection.retry_at {
             if Instant::now() < retry_at {
@@ -525,33 +552,31 @@ impl PoolClient {
             }
             connection.retry_at = None;
         }
-        // A stream left from an earlier request may have gone stale, so a failure on it earns
-        // one fresh connection. A failure on a fresh connection is the pool being away.
         let mut attempts = if connection.stream.is_some() { 2 } else { 1 };
         loop {
             attempts -= 1;
-            let outcome = (|| -> Result<Result<(Status, Vec<u8>), io::Error>, KvError> {
+            let outcome = (|| -> Result<io::Result<Result<T, KvError>>, KvError> {
                 if connection.stream.is_none() {
                     connection.stream = Some(self.connect()?);
                 }
-                let request_id = connection.next_request;
-                connection.next_request = connection.next_request.wrapping_add(1).max(1);
-                let stream = connection.stream.as_mut().expect("just connected");
-                Ok(self.round_trip(stream, request_id, op, body))
+                let Connection {
+                    stream,
+                    next_request,
+                    ..
+                } = &mut *connection;
+                let stream = stream.as_mut().expect("just connected");
+                Ok(talk(stream, next_request))
             })();
             let error = match outcome {
-                Ok(Ok((Status::Ok, reply))) => {
+                Ok(Ok(Ok(value))) => {
                     self.telemetry.degraded.store(false, Ordering::Relaxed);
-                    return Ok(reply);
+                    return Ok(value);
                 }
-                Ok(Ok((status, reply))) => {
+                Ok(Ok(Err(answer))) => {
                     // The pool answered, so it is there; what it said is a refusal.
                     self.telemetry.degraded.store(false, Ordering::Relaxed);
-                    return Err(KvError::PoolRefused(format!(
-                        "the pool at {} refused {op:?} ({status:?}): {}",
-                        self.config.addr,
-                        String::from_utf8_lossy(&reply)
-                    )));
+                    connection.stream = None;
+                    return Err(answer);
                 }
                 Ok(Err(io_error)) => self.away(io_error),
                 Err(error) => error,
@@ -565,6 +590,27 @@ impl PoolClient {
             connection.retry_at = Some(Instant::now() + self.config.retry_interval);
             return Err(error);
         }
+    }
+
+    /// What the pool said when it refused `op`.
+    fn refused(&self, op: Op, status: Status, reply: &[u8]) -> KvError {
+        KvError::PoolRefused(format!(
+            "the pool at {} refused {op:?} ({status:?}): {}",
+            self.config.addr,
+            String::from_utf8_lossy(reply)
+        ))
+    }
+
+    /// Sends one request, connecting first when needed, and returns the body of an Ok reply.
+    fn exchange(&self, op: Op, body: &[&[u8]]) -> Result<Vec<u8>, KvError> {
+        self.converse(|stream, counter| {
+            let (status, reply) = self.round_trip(stream, next_request(counter), op, body)?;
+            Ok(if matches!(status, Status::Ok) {
+                Ok(reply)
+            } else {
+                Err(self.refused(op, status, &reply))
+            })
+        })
     }
 
     fn uid_bytes(uids: &[PageUid]) -> Vec<u8> {
@@ -621,45 +667,119 @@ impl PoolClient {
     /// came with them, is `None`.
     ///
     /// # Errors
-    /// Returns [KvError::PoolUnavailable] or [KvError::PoolRefused].
+    /// As [PoolClient::get_into].
     pub fn get(&self, uids: &[PageUid]) -> Result<Vec<Option<Vec<u8>>>, KvError> {
-        let mut pages = Vec::with_capacity(uids.len());
-        let mut corrupt = Vec::new();
-        for batch in uids.chunks(batch_pages(self.page_bytes)) {
-            let reply = self.exchange(Op::Get, &[&Self::uid_bytes(batch)])?;
-            add(&self.telemetry.gets, batch.len() as u64);
-            let mut at = 0usize;
-            for uid in batch {
-                let present = *reply.get(at).ok_or_else(|| self.malformed("get"))?;
-                at += 1;
-                if present == 0 {
-                    add(&self.telemetry.get_misses, 1);
-                    pages.push(None);
-                    continue;
-                }
-                let end = at + POOL_ID_BYTES + self.page_bytes;
-                let record = reply.get(at..end).ok_or_else(|| self.malformed("get"))?;
-                at = end;
-                let (digest, payload) = record.split_at(POOL_ID_BYTES);
-                add(&self.telemetry.bytes_received, payload.len() as u64);
-                if PageDigest::of(payload).0 == digest {
-                    add(&self.telemetry.get_hits, 1);
-                    pages.push(Some(payload.to_vec()));
-                } else {
-                    add(&self.telemetry.digest_mismatches, 1);
-                    corrupt.push(*uid);
-                    pages.push(None);
-                }
-            }
-            if at != reply.len() {
-                return Err(self.malformed("get"));
-            }
+        let mut pages = vec![0u8; uids.len() * self.page_bytes];
+        let held = self.get_into(uids, &mut pages)?;
+        Ok(held
+            .into_iter()
+            .zip(pages.chunks_exact(self.page_bytes))
+            .map(|(held, page)| held.then(|| page.to_vec()))
+            .collect())
+    }
+
+    /// Reads pages into `out`, one page after another, and says which the pool held. A page it
+    /// does not hold, or whose bytes do not match the digest that came with them, is false, and
+    /// its place in `out` holds nothing to read.
+    ///
+    /// Up to [GET_PIPELINE] requests of at most [GET_FRAME_BYTES] are in flight at once, so the
+    /// pool reads the next while this side takes in the last, and each page goes from the
+    /// socket straight to its place.
+    ///
+    /// # Errors
+    /// Returns [KvError::InvalidLength] when `out` is not one page for each uid, and
+    /// [KvError::PoolUnavailable] or [KvError::PoolRefused].
+    pub fn get_into(&self, uids: &[PageUid], out: &mut [u8]) -> Result<Vec<bool>, KvError> {
+        let page = self.page_bytes;
+        if out.len() != uids.len() * page {
+            return Err(KvError::InvalidLength {
+                context: "pool get",
+                expected: uids.len() * page,
+                actual: out.len(),
+            });
         }
+        let batch = get_batch(page);
+        let requests: Vec<Vec<u8>> = uids.chunks(batch).map(Self::uid_bytes).collect();
+        let mut held = vec![false; uids.len()];
+        let mut corrupt = Vec::new();
+        self.converse(|stream, counter| {
+            held.fill(false);
+            corrupt.clear();
+            let mut ids = VecDeque::with_capacity(GET_PIPELINE);
+            let mut sent = 0usize;
+            for (index, (uids, out)) in uids
+                .chunks(batch)
+                .zip(out.chunks_mut(batch * page))
+                .enumerate()
+            {
+                while sent < requests.len() && sent < index + GET_PIPELINE {
+                    let id = next_request(counter);
+                    write_frame(
+                        stream,
+                        Op::Get,
+                        Status::Ok,
+                        id,
+                        self.config.fingerprint,
+                        &[&requests[sent]],
+                    )?;
+                    ids.push_back(id);
+                    sent += 1;
+                }
+                let id = ids.pop_front().expect("every frame read was asked for");
+                let mut raw = [0u8; HEADER_BYTES];
+                stream.read_exact(&mut raw)?;
+                let header = FrameHeader::decode(&raw)?;
+                if header.op != Op::Get || header.request_id != id {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "the pool answered a different request",
+                    ));
+                }
+                let mut left = header.body_len as usize;
+                if !matches!(header.status, Status::Ok) {
+                    let mut reply = vec![0u8; left];
+                    stream.read_exact(&mut reply)?;
+                    return Ok(Err(self.refused(Op::Get, header.status, &reply)));
+                }
+                add(&self.telemetry.gets, uids.len() as u64);
+                let first = index * batch;
+                for (at, (uid, slot)) in uids.iter().zip(out.chunks_exact_mut(page)).enumerate() {
+                    let mut lead = [0u8; 1 + POOL_ID_BYTES];
+                    if left == 0 {
+                        return Ok(Err(self.malformed("get")));
+                    }
+                    stream.read_exact(&mut lead[..1])?;
+                    left -= 1;
+                    if lead[0] == 0 {
+                        add(&self.telemetry.get_misses, 1);
+                        continue;
+                    }
+                    if left < POOL_ID_BYTES + page {
+                        return Ok(Err(self.malformed("get")));
+                    }
+                    stream.read_exact(&mut lead[1..])?;
+                    stream.read_exact(slot)?;
+                    left -= POOL_ID_BYTES + page;
+                    add(&self.telemetry.bytes_received, page as u64);
+                    if PageDigest::of(slot).0[..] == lead[1..] {
+                        add(&self.telemetry.get_hits, 1);
+                        held[first + at] = true;
+                    } else {
+                        add(&self.telemetry.digest_mismatches, 1);
+                        corrupt.push(*uid);
+                    }
+                }
+                if left != 0 {
+                    return Ok(Err(self.malformed("get")));
+                }
+            }
+            Ok(Ok(()))
+        })?;
         if !corrupt.is_empty() {
             // Best effort: the page is already a miss here, and the pool checks its own reads.
             let _ = self.delete(&corrupt);
         }
-        Ok(pages)
+        Ok(held)
     }
 
     /// Stores pages in the pool's disk tier, which is where a recording goes. Each is sent

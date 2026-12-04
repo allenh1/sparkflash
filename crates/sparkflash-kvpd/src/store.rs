@@ -822,6 +822,22 @@ impl PageBytes {
     }
 }
 
+/// Where [PoolStore::find] found a page.
+enum Held {
+    /// A RAM tier page: its digest and bytes.
+    Ram(PageDigest, Arc<[u8]>),
+    /// A disk page, to read without the lock.
+    Disk(DiskPage),
+}
+
+/// A disk page's slot, its slab file and offset, and the section's page size.
+struct DiskPage {
+    entry: Entry,
+    file: Arc<File>,
+    offset: u64,
+    page_bytes: usize,
+}
+
 /// The pool's storage: every section, both tiers.
 pub struct PoolStore {
     root: PathBuf,
@@ -1005,57 +1021,121 @@ impl PoolStore {
         fingerprint: ModelFingerprint,
         uid: PageUid,
     ) -> io::Result<Option<(PageDigest, PageBytes)>> {
-        self.counters.gets.fetch_add(1, Ordering::Relaxed);
-        let (entry, file, offset, page_bytes) = {
-            let mut state = self.state.lock();
-            let stamp = state.tick();
-            let section = state
-                .sections
-                .get_mut(&fingerprint)
-                .ok_or_else(no_section)?;
-            if let Some(held) = section.ram.get(&uid) {
-                let found = (held.digest, PageBytes::Ram(Arc::clone(&held.payload)));
-                section.touch_ram(uid, stamp);
-                section.touch(uid, stamp);
-                self.counters.get_hits.fetch_add(1, Ordering::Relaxed);
-                self.counters.ram_hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(Some(found));
+        match self.find(fingerprint, uid)? {
+            None => Ok(None),
+            Some(Held::Ram(digest, payload)) => Ok(Some((digest, PageBytes::Ram(payload)))),
+            Some(Held::Disk(disk)) => {
+                let mut payload = vec![0u8; disk.page_bytes];
+                Ok(self
+                    .read_disk(fingerprint, uid, &disk, &mut payload)?
+                    .then_some((disk.entry.digest, PageBytes::Disk(payload))))
             }
-            let Some(entry) = section.pages.get(&uid).copied() else {
-                return Ok(None);
-            };
-            section.touch(uid, stamp);
-            let (file, offset) = section.slab(entry.slot)?;
-            (entry, file, offset, section.meta.page_bytes as usize)
+        }
+    }
+
+    /// [Self::get] into `out`, which is one page long: the page's digest and tier, or `None`
+    /// for a page the pool does not hold. A page read from disk goes straight into `out`.
+    ///
+    /// # Errors
+    /// As [Self::get], and `InvalidInput` when `out` is not one page of the section.
+    pub fn get_into(
+        &self,
+        fingerprint: ModelFingerprint,
+        uid: PageUid,
+        out: &mut [u8],
+    ) -> io::Result<Option<(PageDigest, PoolTier)>> {
+        let wrong = |page_bytes: usize| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("a {}-byte place for a {page_bytes}-byte page", out.len()),
+            )
         };
+        match self.find(fingerprint, uid)? {
+            None => Ok(None),
+            Some(Held::Ram(digest, payload)) => {
+                if payload.len() != out.len() {
+                    return Err(wrong(payload.len()));
+                }
+                out.copy_from_slice(&payload);
+                Ok(Some((digest, PoolTier::Ram)))
+            }
+            Some(Held::Disk(disk)) => {
+                if disk.page_bytes != out.len() {
+                    return Err(wrong(disk.page_bytes));
+                }
+                Ok(self
+                    .read_disk(fingerprint, uid, &disk, out)?
+                    .then_some((disk.entry.digest, PoolTier::Disk)))
+            }
+        }
+    }
+
+    /// Where a page is held, under the lock: a RAM tier page's bytes, or a disk page's slot.
+    fn find(&self, fingerprint: ModelFingerprint, uid: PageUid) -> io::Result<Option<Held>> {
+        self.counters.gets.fetch_add(1, Ordering::Relaxed);
+        let mut state = self.state.lock();
+        let stamp = state.tick();
+        let section = state
+            .sections
+            .get_mut(&fingerprint)
+            .ok_or_else(no_section)?;
+        if let Some(held) = section.ram.get(&uid) {
+            let found = Held::Ram(held.digest, Arc::clone(&held.payload));
+            section.touch_ram(uid, stamp);
+            section.touch(uid, stamp);
+            self.counters.get_hits.fetch_add(1, Ordering::Relaxed);
+            self.counters.ram_hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(Some(found));
+        }
+        let Some(entry) = section.pages.get(&uid).copied() else {
+            return Ok(None);
+        };
+        section.touch(uid, stamp);
+        let (file, offset) = section.slab(entry.slot)?;
+        Ok(Some(Held::Disk(DiskPage {
+            entry,
+            file,
+            offset,
+            page_bytes: section.meta.page_bytes as usize,
+        })))
+    }
+
+    /// Reads a disk page found by [Self::find] into `out`, which is one page long, and says
+    /// whether its bytes match the digest it was admitted with. One that does not is removed.
+    fn read_disk(
+        &self,
+        fingerprint: ModelFingerprint,
+        uid: PageUid,
+        disk: &DiskPage,
+        out: &mut [u8],
+    ) -> io::Result<bool> {
         // Read without the lock. If the page is evicted and its slot reused or given back
         // meanwhile, the digest below does not match and the answer is a miss, which is also
         // the truth.
-        let mut payload = vec![0u8; page_bytes];
-        let intact = match file.read_exact_at(&mut payload, offset) {
-            Ok(()) => PageDigest::of(&payload) == entry.digest,
+        let intact = match disk.file.read_exact_at(out, disk.offset) {
+            Ok(()) => PageDigest::of(out) == disk.entry.digest,
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => false,
             Err(error) => return Err(error),
         };
         if intact {
             self.counters.get_hits.fetch_add(1, Ordering::Relaxed);
-            return Ok(Some((entry.digest, PageBytes::Disk(payload))));
+            return Ok(true);
         }
         let mut state = self.state.lock();
         if let Some(section) = state.sections.get_mut(&fingerprint)
-            && section.pages.get(&uid).map(|held| held.slot) == Some(entry.slot)
+            && section.pages.get(&uid).map(|held| held.slot) == Some(disk.entry.slot)
         {
             // Still the same page in the same slot, so the bytes on disk are wrong.
             section.forget(uid);
-            section.release_slot(entry.slot);
+            section.release_slot(disk.entry.slot);
             // Best effort: a removal that misses the manifest only means a later replay admits
             // the page again and the next get finds the same mismatch.
-            let _ = section.append(&[remove_record(entry.slot, uid)]);
+            let _ = section.append(&[remove_record(disk.entry.slot, uid)]);
             self.counters
                 .digest_mismatches
                 .fetch_add(1, Ordering::Relaxed);
         }
-        Ok(None)
+        Ok(false)
     }
 
     /// Stores a batch of pages in the tier asked for.
