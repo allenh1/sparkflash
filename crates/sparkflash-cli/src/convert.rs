@@ -233,6 +233,9 @@ pub fn run_lines(args: &[&str]) -> Result<Vec<String>, String> {
             // without --base: the flag states what they already do. Inkling's expert stacks split
             // by the layout's stated intermediate share, read in their stored order.
             Converter::DeepSeek | Converter::Glm | Converter::Inkling => {}
+            // A family with no converter but the base's: its registration's world (or the
+            // flag's), with or without --base.
+            Converter::Base => base_world = Some(world),
             // W1: Qwen's ranks in the base's converted format, planned from the layout's stated
             // splits; the PLE table shards stay on disk (the Engram table's placement).
             Converter::Qwen if base => base_world = Some(world),

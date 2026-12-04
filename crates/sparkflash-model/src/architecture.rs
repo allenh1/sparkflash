@@ -2035,7 +2035,8 @@ impl Architecture {
     /// DeltaNet's gated norm is a separate, conventionally centred tensor and is not covered.
     ///
     /// This is a family fact the released document does not spell out: the Transformers config
-    /// classes hard-code `Qwen3_5MoeRMSNorm`/`Qwen4ExpRMSNorm` with a zero-initialised weight.
+    /// classes hard-code `Qwen3_5MoeRMSNorm`/`Qwen4ExpRMSNorm`/`Qwen4MoeRMSNorm` with a
+    /// zero-initialised weight.
     /// The released layouts state it as `rms_norm.weight = zero_centred` (milestone 5 V1); the
     /// family rule stays until the BF16 checkpoints, which match no layout yet, have theirs
     /// (doc 09 N1), and a layout that states the fact must agree with it.
@@ -2043,7 +2044,12 @@ impl Architecture {
     pub fn zero_centered_norms(&self) -> bool {
         matches!(
             self.family.as_str(),
-            "qwen3_5_moe" | "qwen3_5_moe_text" | "qwen4_exp" | "qwen4_exp_text"
+            "qwen3_5_moe"
+                | "qwen3_5_moe_text"
+                | "qwen4_exp"
+                | "qwen4_exp_text"
+                | "qwen4_moe"
+                | "qwen4_moe_text"
         )
     }
 
@@ -3140,6 +3146,9 @@ fn hashed_engram_geometry(text: &Value) -> Result<EngramGeometry, ConfigError> {
     })
 }
 
+/// The n-gram hash seed of a release whose configuration does not state one.
+const PLE_DEFAULT_SEED: u64 = 1234;
+
 fn ple_geometry(text: &Value) -> Result<PleGeometry, ConfigError> {
     Ok(PleGeometry {
         embed_dim: optional_usize(text, "ple_embed_dim")?.unwrap_or(0),
@@ -3147,7 +3156,10 @@ fn ple_geometry(text: &Value) -> Result<PleGeometry, ConfigError> {
         ngram_size: optional_usize(text, "ngram_size")?.unwrap_or(0),
         heads_per_ngram: optional_usize(text, "heads_per_ngram")?.unwrap_or(0),
         vocab_base: optional_usize(text, "ngram_vocab_size_base")?.unwrap_or(0) as u64,
-        seed: optional_usize(text, "seed")?.unwrap_or(0) as u64,
+        // A release that leaves the seed out takes the producer's class default
+        // (`configuration_qwen4_moe.py:156`, `configuration_qwen4_exp.py:151`: 1234); the
+        // multipliers it derives are held against the checkpoint's stored ones on every pass.
+        seed: optional_usize(text, "seed")?.unwrap_or(PLE_DEFAULT_SEED as usize) as u64,
         split_parts: optional_usize(text, "split_ngram_parts")?.unwrap_or(1),
         vocab_multiple: optional_usize(text, "make_ngram_vocab_size_divisible_by")?.unwrap_or(0)
             as u64,

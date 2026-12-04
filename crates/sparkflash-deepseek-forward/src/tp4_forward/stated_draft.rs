@@ -26,7 +26,7 @@ use sparkflash_ops::gemv::{
 use sparkflash_ops::plan::Precision;
 use sparkflash_ops::roles::{
     AbsorbedGeometry, Bound, KernelTable, Launcher, LowRankGeometry, StreamEntry, StreamEntryRows,
-    StreamEntryWeights,
+    StreamEntryWeights, StreamFold,
 };
 use sparkflash_ops::tiled::TiledMatrix;
 use std::cell::{Cell, RefCell};
@@ -1685,16 +1685,18 @@ impl StageDraft {
         let hidden = matrix(arena, tail("h_proj")?, (dim, dim))?;
         let exit =
             device.stated_low_rank(arena, (Some(at), "hc_head"), (hc, dim), &mut allocations)?;
-        // The fold the stage's entry reads: the layout's (`draft_fold`, the mean unless it states
-        // the sum), or the profile's `speculation.mtp_fold_scale` over it.
-        let fold = sparkflash_model::active_profile()
+        // The fold the stage's entry reads: the layout's (`draft_fold`: the mean unless it states
+        // the sum, or each stream on its own), or the profile's `speculation.mtp_fold_scale` over
+        // it, which folds whatever the layout states.
+        let fold = match sparkflash_model::active_profile()
             .speculation
             .mtp_fold_scale
-            .unwrap_or(if wiring.draft_sum_fold {
-                1.0
-            } else {
-                1.0 / hc as f32
-            });
+        {
+            Some(scale) => StreamFold::Scaled(scale),
+            None if wiring.draft_each => StreamFold::Each,
+            None if wiring.draft_sum_fold => StreamFold::Scaled(1.0),
+            None => StreamFold::Scaled(1.0 / hc as f32),
+        };
         let entry = StreamEntry::open(
             device.cuda,
             LowRankGeometry {

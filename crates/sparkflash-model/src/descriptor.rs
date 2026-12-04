@@ -64,6 +64,26 @@ pub const QWEN36_MAX_OUTPUT_TOKENS: usize = 32_768;
 /// The vocabulary of Qwen3.6-35B-A3B (padded).
 pub const QWEN36_VOCAB_SIZE: usize = 248_320;
 
+/// The served id of the official Qwen4-35B-A3B FP8 checkpoint.
+///
+/// The Qwen4 family Qwen3.8-Flash-Next introduced (hybrid Gated DeltaNet/sparse attention,
+/// low-rank hyper-connections, the n-gram PLE table, an MTP stage), released under the
+/// `qwen4_moe` name: 40 layers at hidden 2048, 256 routed experts of 512 with 8 chosen. It has no
+/// arm crate: the base serves it from the checkpoint's own description.
+pub const QWEN4_35B_A3B_FP8_ID: &str = "Qwen/Qwen4-35B-A3B-FP8";
+
+/// The control-plane weight selector for Qwen4-35B-A3B (FP8).
+pub const QWEN4_35B_A3B_FP8_WEIGHTS_ID: &str = "qwen4-35b-a3b-fp8";
+
+/// The context window of Qwen4-35B-A3B (its `max_position_embeddings`).
+pub const QWEN4_35B_CONTEXT_TOKENS: usize = 1_048_576;
+
+/// The output ceiling this build serves for Qwen4-35B-A3B.
+pub const QWEN4_35B_MAX_OUTPUT_TOKENS: usize = 32_768;
+
+/// The vocabulary of Qwen4-35B-A3B (padded).
+pub const QWEN4_35B_VOCAB_SIZE: usize = 248_320;
+
 /// The served id of the Z.ai GLM-5.3-Flash checkpoint.
 pub const GLM53_FLASH_ID: &str = "zai-org/GLM-5.3-Flash";
 
@@ -129,6 +149,7 @@ pub const WEIGHT_IDS: &[&str] = &[
     QWEN38_FLASH_NEXT_WEIGHTS_ID,
     QWEN38_FLASH_NEXT_FP8_WEIGHTS_ID,
     QWEN36_FLASH_35B_A3B_FP8_WEIGHTS_ID,
+    QWEN4_35B_A3B_FP8_WEIGHTS_ID,
     GLM53_FLASH_WEIGHTS_ID,
     DORY1_0_4B_BF16_WEIGHTS_ID,
     INKLING2_SMALL_WEIGHTS_ID,
@@ -238,6 +259,26 @@ impl ModelDescriptor {
             context_tokens: QWEN36_CONTEXT_TOKENS,
             max_output_tokens: QWEN36_MAX_OUTPUT_TOKENS,
             vocab_size: QWEN36_VOCAB_SIZE,
+            capabilities: Capabilities::ALL,
+        }
+    }
+
+    /// The official Qwen4-35B-A3B FP8 descriptor.
+    ///
+    /// The base serves the text language model and its MTP stage from the checkpoint's own
+    /// description; the vision tower is in the checkpoint and is not loaded, so vision is not
+    /// served.
+    #[must_use]
+    pub fn qwen4_35b_a3b_fp8() -> Self {
+        Self {
+            id: QWEN4_35B_A3B_FP8_ID.to_owned(),
+            family: "qwen4-moe".to_owned(),
+            model_type: "qwen4_moe".to_owned(),
+            label: "Qwen".to_owned(),
+            weights_id: QWEN4_35B_A3B_FP8_WEIGHTS_ID.to_owned(),
+            context_tokens: QWEN4_35B_CONTEXT_TOKENS,
+            max_output_tokens: QWEN4_35B_MAX_OUTPUT_TOKENS,
+            vocab_size: QWEN4_35B_VOCAB_SIZE,
             capabilities: Capabilities::ALL,
         }
     }
@@ -396,6 +437,7 @@ pub static MODELS: LazyLock<Vec<ModelDescriptor>> = LazyLock::new(|| {
         ModelDescriptor::qwen38_flash_next_nvfp4(),
         ModelDescriptor::qwen38_flash_next_fp8(),
         ModelDescriptor::qwen36_flash_35b_a3b_fp8(),
+        ModelDescriptor::qwen4_35b_a3b_fp8(),
         ModelDescriptor::glm53_flash(),
         ModelDescriptor::dory1_0_4b_bf16(),
         ModelDescriptor::inkling2_small(),
@@ -424,6 +466,8 @@ pub fn canonical_model_type(model_type: &str) -> &str {
         "qwen4_exp"
     } else if model_type.eq_ignore_ascii_case("qwen3_5_moe_text") {
         "qwen3_5_moe"
+    } else if model_type.eq_ignore_ascii_case("qwen4_moe_text") {
+        "qwen4_moe"
     } else {
         model_type
     }
@@ -555,6 +599,25 @@ mod tests {
             Some(QWEN36_FLASH_35B_A3B_FP8_WEIGHTS_ID)
         );
         assert_eq!(WEIGHT_IDS.len(), MODELS.len());
+    }
+
+    #[test]
+    fn qwen4_moe_is_registered_by_its_own_model_type() {
+        let model = find_model_by_type("qwen4_moe").expect("the Qwen4-MoE family");
+        assert_eq!(model.id, QWEN4_35B_A3B_FP8_ID);
+        assert_eq!(model.weights_id, QWEN4_35B_A3B_FP8_WEIGHTS_ID);
+        assert_eq!(model.context_tokens, QWEN4_35B_CONTEXT_TOKENS);
+        // The nested text stack's spelling folds to the family, and the release name is not
+        // Qwen3.8-Flash-Next's: the two are served by different arms.
+        assert_eq!(canonical_model_type("qwen4_moe_text"), "qwen4_moe");
+        assert_eq!(
+            find_model("Qwen4-35B-A3B-FP8").map(|model| model.weights_id.as_str()),
+            Some(QWEN4_35B_A3B_FP8_WEIGHTS_ID)
+        );
+        assert_ne!(
+            find_model_by_type("qwen4_exp").map(|model| model.weights_id.as_str()),
+            Some(QWEN4_35B_A3B_FP8_WEIGHTS_ID)
+        );
     }
 
     #[test]
