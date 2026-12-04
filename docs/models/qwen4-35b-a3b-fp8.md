@@ -41,7 +41,9 @@ projections of 16 MiB or more and the LM head are also held in the lossless pack
 their rows, and a decode step reads those copies on the tensor cores (D166, 2.8 GB;
 `SPARKFLASH_DENSE_WEIGHTS=checkpoint` serves without them, to the same bits). The indexed
 attention layers attend over their picked positions on tensor cores (D167,
-`token_attn_group_mma`; `SPARKFLASH_TYPED_ATTENTION=scalar` restores the scalar bodies' bits).
+`token_attn_group_mma`; `SPARKFLASH_TYPED_ATTENTION=scalar` restores the scalar bodies' bits). The prompt projections take one BF16 plane of their inputs,
+which are BF16 values already, so the split's second chain is skipped to the same bits (D168,
+`SPARKFLASH_PREFILL_ACTIVATION=split` runs it).
 
 ## Serving
 
@@ -100,6 +102,7 @@ one stream.
 | Cold prose prompt, 8,132 tokens, scalar attention / tensor cores (D167) | 5.41 s / 4.61 s (1.76K tok/s) |
 | Cold prose prompt, 33,661 tokens, scalar attention / tensor cores (D167) | 23.24 s / 19.23 s (1.75K tok/s) |
 | Held-out NLL, 768 forced tokens, scalar / tensor cores (D167) | 1.4797 / 1.4849 (paired +0.0051 +- 0.0079) |
+| Cold prose prompt, 8,132 / 33,661 tokens, one BF16 plane (D168) | 4.46 s / 18.17 s (1.85K tok/s), same bits |
 
 A drafted step's device time (47 ms with every launch timed, three rows), by the stage ledger
 after D166: 15.4 ms the 118 launches over packed copies (the large projections and the verify
