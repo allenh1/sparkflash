@@ -74,7 +74,8 @@ It reports, in order:
   tiny checkpoint and open the arm with `sparkflash_model_hy_v4_flash::parts()`");
 - the four edits outside the crate: the workspace member, the two CI files, a `MODELS`
   descriptor with its `ARMS` entry to serve under a registry id, and the CLI dependency with one
-  `DENSE_FAMILIES` row (`("hy_v4_flash", sparkflash_model_hy_v4_flash::parts)`).
+  `DENSE_FAMILIES` row
+  (`("hy_v4_flash", "sparkflash-model-hy-v4-flash", sparkflash_model_hy_v4_flash::parts)`).
 
 With the MLA part registered, the dense host's structure gate takes the attention layers: a
 family's own mixer is the family's (`dense_device_refusal_hosting`). What it still refuses is

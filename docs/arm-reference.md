@@ -310,7 +310,11 @@ Three classes stay raw, and none of them moves a served response's arithmetic:
   `SPARKFLASH_CHECKPOINT` name *where* the process runs, not what it computes.
 - **Harness-only knobs.** `tp4_host`'s reference-thread, prefill-mode and prompt-logprob probe
   variables, and `tp4_forward`'s sampler (`SPARKFLASH_DSPARK_TEMPERATURE`, `_TOP_P`, `_TOP_K`,
-  `_SEED`) belong to a diagnostic subcommand, which the profile does not describe.
+  `_SEED`) belong to a diagnostic subcommand, which the profile does not describe. The
+  onboarding diagnostics are the same: `SPARKFLASH_LAUNCH_TRACE` (the file
+  `scripts/launch-trace.sh` writes), `SPARKFLASH_BITS_RECORD` (the directory the generated
+  checks record an arm's bits in) and `SPARKFLASH_CONFORMANCE_CHECKPOINT` (the dense arm's
+  fixture path) name where an artefact is kept, not what a served request computes.
 
 ## 4. Bring-up parity
 

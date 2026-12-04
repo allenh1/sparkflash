@@ -118,10 +118,11 @@ Each item the old checklist named is now refused by the compiler, a test or the 
 | every `MODELS` descriptor has an `ARMS` entry, every weights selector resolves | `every_registered_model_has_an_arm`, `every_weights_selector_resolves_in_the_registry` |
 | a ledger states every strategy once; its weights are the `ARMS` entries naming it | `ledger.rs` `every_arm_states_every_strategy_once`, `ArmLedger::weights` (derived, not listed) |
 | a `Route::Pack` arm has a `TYPED_PACKS` row, and only those do | `serve/pack.rs` `every_pack_route_arm_has_a_typed_pack_row` |
+| a crate that builds on the dense host has its `DENSE_FAMILIES` row, so `sparkflash serve` opens the family's parts and not the catalogue's | `serve/dynamic.rs` `every_family_crate_that_builds_on_the_dense_host_has_a_row`, and the row's crate is what the route reads |
 | a carried profile parses and keeps its registry identity | `every_carried_profile_parses_and_keeps_its_registry_identity` |
 | a profile departs from DeepSeek's defaults only with `measured = "docs/…"` | the profile parser (`defaults.rs`, `an_override_without_a_measured_key_is_refused_by_name`) |
 | a new switch is one typed field with one environment alias | `profile.rs` `every_override_settles_on_one_typed_field`, `every_override_moves_its_field` |
-| the walk's compute rows, tick configuration, prompt chunks and rounds | the checks `conformance!` generates for the crate |
+| the profile the arm states: its compute rows, tick configuration, prompt chunks and rounds | the checks `conformance!` generates for the crate, on the CPU shape walk those limits describe; the device checks hold the walk to it |
 | lanes, sampled lanes, interleaved prompts and kept turns, served | `scripts/served-gate.py`, through `scripts/onboard-gate.sh` |
 | an option the arm does not apply | refused at parse time (`Pack::unapplied`) |
 

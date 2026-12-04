@@ -63,9 +63,13 @@ pub type DensePart = Box<dyn PartExec<Dense> + Send + Sync>;
 /// The executors a dense backend builds its walk from, by part kind.
 pub type DenseParts = PartRegistry<Dense>;
 
-/// A family the dense arm serves with parts of its own: its `config.json` `model_type`, and its
-/// crate's registry (the catalogue plus the family's parts).
-pub type DenseFamily = (&'static str, fn() -> DenseParts);
+/// A family the dense arm serves with parts of its own: its `config.json` `model_type`, the
+/// crate that carries its registry, and that registry (the catalogue plus the family's parts).
+///
+/// The crate's name is the row's answer to the workspace: every crate that builds on the dense
+/// host is held to a row by `sparkflash-cli`'s `every_family_crate_has_a_dense_row`, which
+/// reads the manifests, so a family that replaces a catalogue part cannot be served without it.
+pub type DenseFamily = (&'static str, &'static str, fn() -> DenseParts);
 
 impl Dense {
     /// The catalogue parts' executors: every part the arm runs without a model crate.

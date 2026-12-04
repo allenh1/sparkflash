@@ -2519,7 +2519,7 @@ The recount is of the edits outside its own crate that a new family makes. The e
 above, about 25 edits in about 15 files, is for a family with an arm of its own. A family with
 one part of its own on the dense host now makes 4 edits (workspace member, the CI files, the CLI
 dependency and its `DENSE_FAMILIES` row), plus `MODELS` and `ARMS` only to serve under a
-registry id. Each is held by cargo or a test except the last:
+registry id. Each is held by cargo or a test:
 
 | edit outside the crate | before this sprint | now |
 | --- | --- | --- |
@@ -2531,7 +2531,7 @@ registry id. Each is held by cargo or a test except the last:
 | the CLI's crate table (`--crate`) | hand edit | derived: `sparkflash_model::crate_for` |
 | numerics status by weights | CLI copy | `sparkflash_model::weights_numerics_status` |
 | the dense structure gate, layer shapes and tensor names, for a new mixer kind | three edits (`dense_device_refusal`, `Shape::of`, `naming::names`) | none: a registered part's mixer is the family's (`dense_device_refusal_hosting`, `AttentionNames::Own`) |
-| reaching the family's parts from `sparkflash serve` | no registration point; the open calls themselves | one `DENSE_FAMILIES` row and the CLI dependency (no test holds it yet) |
+| reaching the family's parts from `sparkflash serve` | no registration point; the open calls themselves | one `DENSE_FAMILIES` row and the CLI dependency; `every_family_crate_that_builds_on_the_dense_host_has_a_row` reads the manifests, so a crate that builds on the dense host without a row fails |
 
 `sparkflash onboard <id> [--own PART] --emit DIR` writes the crate (config, `architecture()`,
 `parts()` with one stub per own part, a conformance test whose fixture refuses by name) and

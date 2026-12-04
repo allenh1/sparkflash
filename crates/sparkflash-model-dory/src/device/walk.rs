@@ -416,15 +416,22 @@ fn lane_refusal(lanes: usize) -> BackendError {
     )
 }
 
+/// The rows of a per-loop prompt's first query tile a pass re-runs: where its history sits in
+/// the tile. [PlanHost::windows] and [PlanHost::begin_window] both take the lead from the
+/// history, so a lane a failed window left behind its history plans the same split it re-runs.
+fn window_lead(per_loop: bool, history: usize) -> usize {
+    if per_loop { history % PREFILL_Q } else { 0 }
+}
+
 /// How a per-loop prompt's rows split into windows that each fit one batch with the rows of
 /// their first query tile re-run: the first window takes the batch less the tile position, and
 /// every later one the whole batch, since a batch is a whole number of tiles.
-fn window_split(per_loop: bool, position: usize, rows: usize) -> Vec<usize> {
+fn window_split(per_loop: bool, history: usize, rows: usize) -> Vec<usize> {
     if !per_loop || rows == 0 {
         return vec![rows];
     }
     let mut left = rows;
-    let mut lead = position % PREFILL_Q;
+    let mut lead = window_lead(per_loop, history);
     let mut windows = Vec::new();
     while left > 0 {
         let take = left.min(PREFILL_BATCH - lead);
@@ -502,7 +509,10 @@ impl PlanHost for DoryHost {
         if !self.per_loop || !matches!(pass.kind, PassKind::Bulk { .. }) {
             return Ok(vec![rows]);
         }
-        Ok(window_split(self.per_loop, seq.lane.position(), ids.len()))
+        // The lead is the sequence's history's, as [Self::begin_window] takes it: a window that
+        // failed before its tail can leave the lane at the tile lead it rewound to, which is
+        // below the history and a whole tile, while the pass still starts at the history's end.
+        Ok(window_split(self.per_loop, seq.history().len(), ids.len()))
     }
 
     fn limits(&self) -> Limits {
@@ -549,7 +559,7 @@ impl PlanHost for DoryHost {
                 // that does not start on a query tile re-runs the few rows of the tile before
                 // it, and a pass too narrow for the wide tile is padded to one.
                 let kept = seq.history().len();
-                let start = if self.per_loop { kept % PREFILL_Q } else { 0 };
+                let start = window_lead(self.per_loop, kept);
                 // The pass starts where the sequence's history ends. A window that failed
                 // before its tail may have left the lane at its tile lead; the same lead is
                 // computed again from the history, and the rewind below is idempotent.
@@ -819,6 +829,23 @@ mod tests {
             }
             assert_eq!(position, start + 9_000);
         }
+    }
+
+    #[test]
+    fn a_pass_plans_the_lead_its_window_re_runs() {
+        // A window that failed before its tail leaves the lane at the tile lead it rewound to,
+        // which is a whole tile below the history. Both the split and the window take the lead
+        // from the history, so the first window still takes the batch less it and re-runs the
+        // rows it left room for, rather than a whole batch plus them.
+        let history = (PREFILL_Q * 3) + 5;
+        let lead = window_lead(true, history);
+        assert_eq!(lead, 5);
+        let split = window_split(true, history, 5_000);
+        assert_eq!(split[0], PREFILL_BATCH - lead);
+        assert_eq!(split[0] + lead, PREFILL_BATCH);
+        // A history on a tile boundary re-runs nothing, and a single-process pass never leads.
+        assert_eq!(window_lead(true, PREFILL_Q * 4), 0);
+        assert_eq!(window_lead(false, 5), 0);
     }
 
     /// The last window of a split prompt is headed at a pass-relative row: the runtime heads

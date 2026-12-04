@@ -1933,6 +1933,7 @@ fn layers(text: &Value, family: &str) -> Result<Vec<Layer>, ConfigError> {
 /// an MLP sublayer. The shared layer walk wants one Layer per block, so the pair becomes one
 /// layer whose attention and dense MLP are the pair's two stored sublayers.
 fn dory_layers(text: &Value) -> Result<Vec<Layer>, ConfigError> {
+    refuse_unmodelled_switches(text)?;
     let count = required_usize(text, "num_hidden_layers", "text_config")?;
     if !count.is_multiple_of(2) {
         return Err(invalid(
@@ -1980,6 +1981,41 @@ fn dory_layers(text: &Value) -> Result<Vec<Layer>, ConfigError> {
         });
     }
     Ok(layers)
+}
+
+/// Refuse, by name, every switch a looped Dory document declares that its collapsed block
+/// schedule does not model.
+///
+/// [dory_layers] builds each block plain (a plain residual, no sides, no post norm), so a
+/// document that turned one of these on would parse as a plain model and
+/// [Architecture::refuse_switches] - which reads the parsed layers - would see nothing to refuse.
+fn refuse_unmodelled_switches(text: &Value) -> Result<(), ConfigError> {
+    let mut declared = Vec::new();
+    if optional_bool(text, "sandwich_norm")?.unwrap_or(false) {
+        declared.push("sandwich_norm");
+    }
+    if optional_usize(text, "hc_mult")?.unwrap_or(0) > 0 {
+        declared.push("hc_mult");
+    }
+    if optional_f64(text, "hc_magnitude")?.is_some() {
+        declared.push("hc_magnitude");
+    }
+    if optional_bool(text, "enable_ihc")?.unwrap_or(false) {
+        declared.push("enable_ihc");
+    }
+    if !usize_list(text.get("engram_layer_ids"))?.is_empty() {
+        declared.push("engram_layer_ids");
+    }
+    if optional_usize(text, "swa_num_attention_heads")?.unwrap_or(0) > 0 {
+        declared.push("swa_num_attention_heads");
+    }
+    if declared.is_empty() {
+        return Ok(());
+    }
+    Err(invalid(format!(
+        "a looped Dory checkpoint declares {}, which its collapsed block schedule does not model",
+        declared.join(", ")
+    )))
 }
 
 /// The loop metadata of a looped Dory checkpoint.
@@ -4526,5 +4562,30 @@ mod tests {
         let ragged = text.replace("[[11, 13], [17, 19]]", "[[11, 13]]");
         let error = Architecture::from_json(&ragged).expect_err("a missing order");
         assert!(error.to_string().contains("2 n-gram orders"), "{error}");
+    }
+
+    /// A looped Dory document parses through its own collapsed schedule, which builds every
+    /// block plain: a switch it declares is refused by name there, since `refuse_switches` reads
+    /// the parsed layers and would see nothing to refuse.
+    #[test]
+    fn a_dory_checkpoint_that_turns_on_a_switch_is_refused_by_name() {
+        const DORY: &str = include_str!(
+            "../../sparkflash-model-dory/config/nvidia_nemotron_labs_dory1_0_4b_bf16.hf.json"
+        );
+        Architecture::from_json(DORY).expect("the released Dory config parses");
+        for (field, declared) in [
+            ("sandwich_norm", "\"sandwich_norm\": true,"),
+            ("hc_mult", "\"hc_mult\": 4,"),
+            ("hc_magnitude", "\"hc_magnitude\": 2.0,"),
+            ("enable_ihc", "\"enable_ihc\": true,"),
+            ("engram_layer_ids", "\"engram_layer_ids\": [1],"),
+            ("swa_num_attention_heads", "\"swa_num_attention_heads\": 8,"),
+        ] {
+            let text = DORY.replacen('{', &format!("{{{declared}"), 1);
+            let error = Architecture::from_json(&text)
+                .expect_err("the collapsed schedule does not model the switch")
+                .to_string();
+            assert!(error.contains(field), "{field} is not named: {error}");
+        }
     }
 }
