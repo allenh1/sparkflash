@@ -2613,6 +2613,7 @@ fn serve_ticks(
         }
     }
     batch.refuse_unbackable_lanes(inputs.rank)?;
+    batch.open_keep()?;
     if inputs.rank == 0 {
         let ledger = batch.ledger();
         ledger.require_complete()?;
@@ -2625,7 +2626,12 @@ fn serve_ticks(
         .prefill
         .tick_ahead
         .unwrap_or(true);
-    while let Some(tick) = link.tick(batch.idle(), batch.room(), batch.hold_prefill())? {
+    // An idle scheduler whose keep still has pages for the store ticks on to hand them over.
+    while let Some(tick) = link.tick(
+        batch.idle() && !batch.keep_pending(),
+        batch.room(),
+        batch.hold_prefill(),
+    )? {
         for id in tick.cancel {
             if let Some(outcome) = batch.cancel(id)? {
                 link.finish(id, Ok(&outcome.device()))?;

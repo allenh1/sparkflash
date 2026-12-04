@@ -479,6 +479,8 @@ impl ApiInferenceEngine for DeviceDriver {
             constraint,
             forced_tokens: request.forced_tokens,
             scored: request.logprobs.wants_sample(),
+            state_at: None,
+            state: None,
         };
         let (events, answers) = tokio::sync::mpsc::unbounded_channel();
         let pending = Pending {
@@ -491,21 +493,16 @@ impl ApiInferenceEngine for DeviceDriver {
             enqueued_at: Instant::now(),
             events,
         };
-        self.metrics.request_enqueued();
-        if let Err(error) = self.jobs.try_send(pending) {
-            self.metrics.request_enqueue_refused();
-            return match error {
-                mpsc::TrySendError::Full(_) => refused(
-                    &format!(
-                        "the device queue is full: {DEVICE_JOB_QUEUE} requests are waiting for the device"
-                    ),
-                    REFUSED_CODE,
-                ),
-                mpsc::TrySendError::Disconnected(_) => {
-                    refused("the device loop stopped", ENGINE_GONE_CODE)
+        // A request the store may hold a state for is queued once it has been asked.
+        let asking = match pool_store(&pending.job) {
+            Some(store) => Some((store, pending)),
+            None => {
+                if let Some(refusal) = enqueue(&self.jobs, &self.metrics, pending) {
+                    return refusal;
                 }
-            };
-        }
+                None
+            }
+        };
         let head = stream::once(async move {
             EngineEvent::Started {
                 prompt_tokens,
@@ -533,7 +530,30 @@ impl ApiInferenceEngine for DeviceDriver {
                 )),
             }
         });
-        head.chain(answers).boxed()
+        let body = head.chain(answers).boxed();
+        let Some((store, mut pending)) = asking else {
+            return body;
+        };
+        // The store is asked on a blocking thread of the request's own, before the request is
+        // queued: the device loop never waits on the network.
+        let (jobs, metrics) = (self.jobs.clone(), Arc::clone(&self.metrics));
+        stream::once(async move {
+            let prompt = pending.job.prompt.clone();
+            let found = tokio::task::spawn_blocking(move || {
+                let held = crate::device_link::lanes_hold(&prompt);
+                store.resume(&prompt, held).state
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(state) = found {
+                pending.job.state_at = Some(state.position);
+                pending.job.state = Some(Arc::new(state));
+            }
+            enqueue(&jobs, &metrics, pending).unwrap_or(body)
+        })
+        .flatten()
+        .boxed()
     }
 
     fn cluster_stats(&self) -> ClusterStatsSnapshot {
@@ -928,6 +948,36 @@ impl Live {
     }
 }
 
+/// The process's state store, when it is asked for a state of `job`'s prompt: one that takes
+/// states up, for a prompt with no image and longer than a page (a shorter state saves nothing).
+fn pool_store(job: &DeviceJob) -> Option<Arc<dyn sparkflash_model::state::StateStore>> {
+    let store = sparkflash_model::state::installed()?;
+    (store.uses().resume
+        && job.images.is_empty()
+        && job.prompt.len() > sparkflash_model::state::STATE_PAGE_TOKENS)
+        .then_some(store)
+}
+
+/// Queues `pending` for the device loop: the refusal to stream instead when it cannot be.
+fn enqueue(
+    jobs: &mpsc::SyncSender<Pending>,
+    metrics: &Metrics,
+    pending: Pending,
+) -> Option<BoxStream<'static, EngineEvent>> {
+    metrics.request_enqueued();
+    let error = jobs.try_send(pending).err()?;
+    metrics.request_enqueue_refused();
+    Some(match error {
+        mpsc::TrySendError::Full(_) => refused(
+            &format!(
+                "the device queue is full: {DEVICE_JOB_QUEUE} requests are waiting for the device"
+            ),
+            REFUSED_CODE,
+        ),
+        mpsc::TrySendError::Disconnected(_) => refused("the device loop stopped", ENGINE_GONE_CODE),
+    })
+}
+
 /// The admission every worker runs.
 fn admit_frame(seq: u64, job: &DeviceJob) -> Tp4DeviceAdmit {
     Tp4DeviceAdmit {
@@ -959,6 +1009,7 @@ fn admit_frame(seq: u64, job: &DeviceJob) -> Tp4DeviceAdmit {
         constraint: job.constraint.as_ref().map(|spec| spec.schema.to_string()),
         forced_tokens: job.forced_tokens.clone(),
         scored: job.scored,
+        state_at: job.state_at.map(|at| at as u64),
     }
 }
 
@@ -1033,6 +1084,10 @@ fn admitted_job(
             images,
             forced_tokens: admit.forced_tokens,
             scored: admit.scored,
+            state_at: admit
+                .state_at
+                .map(|at| usize::try_from(at).unwrap_or(usize::MAX)),
+            state: None,
         },
     ))
 }
@@ -1632,6 +1687,13 @@ pub(super) fn run(
             // Before the control channel: an admit frame may carry a constraint schema on the
             // first tick, and a rank without the table would have to refuse it (D64).
             install_constraint_vocabulary(options)?;
+            if let Some(pool) = &options.kv_pool {
+                eprintln!(
+                    "sparkflash serve: rank {}: kv pool {} is rank 0's; this rank's share of each \
+                     state goes through it",
+                    tp4.rank, pool.addr
+                );
+            }
             let rank = u32::try_from(tp4.rank).map_err(|_| "rank does not fit in u32")?;
             let mut worker =
                 Tp4ControlWorker::connect(control, rank, tp4.world_size, TP4_CONTROL_TIMEOUT)
@@ -1723,6 +1785,9 @@ fn start_leader(
     let architecture = sparkflash_model::Architecture::from_checkpoint_dir(checkpoint)
         .map_err(|error| format!("{}: {error}", checkpoint.display()))?;
     let codec = crate::serve::dynamic::codec(checkpoint, &architecture, Some(&tokenizer_path))?;
+    // Rank 0 holds the group's state store; its scheduler binds it to the lanes (every rank's
+    // share gathered through rank 0) or refuses to serve.
+    super::kv_pool::install_group(options, tp4.world_size, checkpoint)?;
     // The vocabulary table a structured-output constraint masks with: built once here from the
     // same tokenizer every rank loads, so every rank admits the same ids.
     crate::device_link::install_vocabulary(Arc::new(
@@ -1986,6 +2051,8 @@ mod tests {
             // Every rank feeds the forced ids and joins the scored row's gather, so both travel.
             forced_tokens: vec![11, 12],
             scored: true,
+            state_at: None,
+            state: None,
         };
         let frame = Tp4ControlFrame::DeviceTick {
             admit: vec![admit_frame(9, &job)],
@@ -2067,6 +2134,8 @@ mod tests {
             constraint: None,
             forced_tokens: Vec::new(),
             scored: false,
+            state_at: None,
+            state: None,
         };
         assert_eq!(bad_spans(&job.prompt, &job.images, Some(PLACEHOLDER)), None);
         let wire = serde_json::to_vec(&admit_frame(3, &job)).unwrap();
@@ -2193,6 +2262,8 @@ mod tests {
             constraint: None,
             forced_tokens: Vec::new(),
             scored: false,
+            state_at: None,
+            state: None,
         };
         let pending = Pending {
             job,

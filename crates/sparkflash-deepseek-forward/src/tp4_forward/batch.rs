@@ -84,7 +84,10 @@ type Drafted = (Vec<u32>, Vec<f32>);
 /// A verify step's rows, its segments and each row's pick with its probability.
 type Verified = (usize, Vec<Seg>, Vec<(u32, f32)>);
 
+mod keep;
 mod walk;
+
+use keep::{GroupKeep, KeepCall};
 
 /// What a tick sends through rank 0's link before its own device work has ended.
 pub(super) trait Under {
@@ -365,6 +368,11 @@ struct Seq {
     /// The end of the walk's last bulk chunk of this sequence, while nothing else has run on it
     /// since ([Batch::walk_mode]): a chunk that starts there appends to the packed-key store.
     walk_bulk_end: Option<usize>,
+    /// The position of the state rank 0 found in the store for this prompt
+    /// ([DeviceJob::state_at]), until the sequence is placed.
+    state_at: Option<usize>,
+    /// That state, on rank 0.
+    state: Option<Arc<sparkflash_model::state::StateImage>>,
 }
 
 impl Seq {
@@ -425,6 +433,8 @@ impl Seq {
             saved: false,
             outgrew: None,
             walk_bulk_end: None,
+            state_at: None,
+            state: None,
         }
     }
 
@@ -526,6 +536,23 @@ fn declared_rows(
         })
         .collect();
     (arm.map_or(family, |declared| declared.arm), rows)
+}
+
+/// Where lane `lane`'s state can be handed to a store ([sparkflash_runtime::KeptSource]): a
+/// recurrent stack's saved point within the positions the lane holds, else the last resume
+/// boundary of them. None for a lane holding an image (its positions' ids do not name it) or
+/// rows a decoder skip left.
+fn kept_point(device: &DeviceLayer<'_>, held: &Lane, lane: usize) -> Option<usize> {
+    if !held.spans.is_empty() || held.skip_end > 0 {
+        return None;
+    }
+    if device.has_recurrent() {
+        device
+            .recurrent_point(lane)
+            .filter(|&at| at <= held.resident.len())
+    } else {
+        Some(device.resume_boundary(held.resident.len()))
+    }
 }
 
 /// A lane as the scheduler sees it.
@@ -668,6 +695,8 @@ pub(super) struct Batch<'b, 'a, 'r> {
     /// The ms the running tick's prefill waited for Engram reads, for the trace.
     read_wait_ms: f64,
     preemptions: usize,
+    /// The process's state store, when rank 0 has one ([Self::open_keep]).
+    keep: Option<GroupKeep>,
 }
 
 impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
@@ -755,12 +784,24 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             tick_trace: trace_sink(inputs.rank),
             read_wait_ms: 0.0,
             preemptions: 0,
+            keep: None,
         })
     }
 
     /// True when no sequence runs or waits.
     pub(super) fn idle(&self) -> bool {
         self.seqs.is_empty()
+    }
+
+    /// True when rank 0's keep has pages to hand the store and the store has room for them: an
+    /// idle scheduler then ticks on, each tick handing over [sparkflash_runtime::IDLE_BUDGET]
+    /// bytes, rather than wait for the next request.
+    pub(super) fn keep_pending(&self) -> bool {
+        self.keep
+            .as_ref()
+            .and_then(GroupKeep::keep)
+            .and_then(sparkflash_runtime::Keep::pending)
+            .unwrap_or(false)
     }
 
     /// Keeps the Engram drive awake exactly while a sequence is on the scheduler.
@@ -1001,6 +1042,11 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             .ok_or("admit: the sequence was not queued")?;
         seq.forced.clone_from(&job.forced_tokens);
         seq.scored = job.scored;
+        // A state is taken only by a scheduler that keeps states, for a prompt with no image.
+        if self.keep.is_some() && job.images.is_empty() {
+            seq.state_at = job.state_at;
+            seq.state.clone_from(&job.state);
+        }
         Ok(())
     }
 
@@ -1285,6 +1331,13 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             );
         }
         self.seqs.retain(|seq| !seq.done);
+        // A turn's share of the pages rank 0's keep hands the store, more when nothing runs.
+        let budget = if self.seqs.is_empty() {
+            sparkflash_runtime::IDLE_BUDGET
+        } else {
+            sparkflash_runtime::BUSY_BUDGET
+        };
+        self.keep_call(KeepCall::Pump(budget))?;
         self.keep_awake();
         // The tick's decisions are complete now; write them before the next tick can fail.
         if let Some(trace) = self.tick_trace.as_mut() {
@@ -1389,8 +1442,13 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         Ok(())
     }
 
-    /// Lane `lane` holds nothing any more (its memory goes back to the pool).
+    /// Lane `lane` holds nothing any more (its memory goes back to the pool). A state store
+    /// is handed what it holds first ([KeepCall::Overwriting]).
     fn forget(&mut self, lane: usize) -> Result<(), String> {
+        self.keep_call(KeepCall::Overwriting(lane, 0))?;
+        if let Some(keep) = &self.keep {
+            keep.publish(lane, &[]);
+        }
         self.lanes[lane].resident.clear();
         self.lanes[lane].spans.clear();
         self.lanes[lane].skip_end = 0;
@@ -1399,6 +1457,121 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             self.device.release_lane(lane)?;
         }
         Ok(())
+    }
+
+    /// Binds rank 0's state store to the scheduler's lanes, on every rank alike
+    /// ([GroupKeep::open]); nothing when rank 0 has none. A scheduler that cannot hand its
+    /// lanes to a store refuses the pool rather than serve without it.
+    ///
+    /// # Errors
+    /// The refusal, or the transport failed.
+    pub(super) fn open_keep(&mut self) -> Result<(), String> {
+        let (attached, decoder_skip, draft) = (self.attached, self.decoder_skip, self.draft);
+        let keep = GroupKeep::open(
+            self.inputs.transport,
+            self.device,
+            self.lanes.len(),
+            |store| {
+                let uses = store.uses();
+                if !attached {
+                    return Some(
+                        "this run steps one sequence and keeps no lanes (SPARKFLASH_LANES)"
+                            .to_owned(),
+                    );
+                }
+                if decoder_skip {
+                    return Some(
+                    "the prefill's decoder skip leaves rows only the encoder layers ran                      (SPARKFLASH_PREFILL_DECODER_SKIP); turn it off to keep states"
+                        .to_owned(),
+                );
+                }
+                if uses.fork {
+                    return Some(
+                    "this scheduler does not stop a prompt at a fork: name --kv-pool-uses                      without fork"
+                        .to_owned(),
+                );
+                }
+                if uses.resume
+                    && let Some(why) = draft.and_then(DeviceLayer::draft_state_refusal)
+                {
+                    return Some(format!(
+                        "{why}: name --kv-pool-uses record,spill to keep states without taking                      them up, or serve another drafter"
+                    ));
+                }
+                None
+            },
+        )?;
+        if let Some(store) = keep
+            .as_ref()
+            .and_then(GroupKeep::keep)
+            .map(sparkflash_runtime::Keep::store)
+        {
+            let uses = store.uses();
+            let named: Vec<&str> = [
+                (uses.resume, "resume"),
+                (uses.record, "record"),
+                (uses.spill, "spill"),
+            ]
+            .into_iter()
+            .filter_map(|(on, name)| on.then_some(name))
+            .collect();
+            println!(
+                "sparkflash serve: sequence states in the {} ({}), every rank's share through rank 0",
+                store.describe(),
+                named.join(",")
+            );
+        }
+        self.keep = keep;
+        Ok(())
+    }
+
+    /// Runs `call` on the group's keep ([GroupKeep::call]); nothing without one.
+    fn keep_call(&mut self, call: KeepCall) -> Result<(), String> {
+        let Some(group) = self.keep.as_mut() else {
+            return Ok(());
+        };
+        let device: &DeviceLayer<'_> = self.device;
+        let lanes = &self.lanes;
+        group.call(self.inputs.transport, device, call, |lane| {
+            let held = &lanes[lane];
+            (held.resident.as_slice(), kept_point(device, held, lane))
+        })
+    }
+
+    /// Lane `lane` takes up the state of sequence `index`'s first `at` positions from the store
+    /// ([GroupKeep::import]): what the lane held goes first, handed to the store. True when every
+    /// rank took it; the lane then holds those positions and their recurrent point.
+    fn take_state(&mut self, index: usize, lane: usize, at: usize) -> Result<bool, String> {
+        let image = self.seqs[index].state.take();
+        self.forget(lane)?;
+        let Some(group) = self.keep.as_mut() else {
+            return Ok(false);
+        };
+        let taken = group.import(
+            self.inputs.transport,
+            self.device,
+            lane,
+            at,
+            image.as_deref(),
+        )?;
+        let ids = self.seqs[index].tokens[..at].to_vec();
+        if let Some(keep) = group.keep_mut() {
+            if taken {
+                keep.took(lane, &ids);
+            }
+            keep.resumed(taken);
+        }
+        if !taken {
+            // A share some rank could not take leaves the lane's memory as it stands.
+            self.forget(lane)?;
+            return Ok(false);
+        }
+        group.publish(lane, &ids);
+        self.lanes[lane].resident = ids;
+        if let Some(draft) = self.draft {
+            self.device.draft_forget(draft, lane);
+        }
+        Ok(true)
     }
 
     /// Points the device at lane `lane` for a step of its own.
@@ -1452,8 +1625,8 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 by_depth.join("/"),
             );
         }
-        if let Some(lane) = seq.lane.take() {
-            let lane = &mut self.lanes[lane];
+        let parked = if let Some(index_lane) = seq.lane.take() {
+            let lane = &mut self.lanes[index_lane];
             lane.seq = None;
             lane.used = self.ticks;
             lane.resident.clear();
@@ -1467,7 +1640,17 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                     .map(|image| image.span)
                     .filter(|span| span.start < valid),
             );
+            Some(index_lane)
+        } else {
+            None
+        };
+        if let Some(lane) = parked {
+            if let Some(keep) = &self.keep {
+                keep.publish(lane, &self.lanes[lane].resident);
+            }
+            self.keep_call(KeepCall::Parked(lane))?;
         }
+        let seq = &self.seqs[index];
         Ok(SpecOutcome {
             emitted: seq.tokens[seq.prompt_len..].to_vec(),
             finish,
@@ -1676,6 +1859,20 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 self.forget(lane)?;
                 start = 0;
             }
+            // A state from the store that is ahead of what the lane resumes from by itself is
+            // taken up instead (the same decision on every rank), and the prompt's last row
+            // still runs.
+            if let Some(at) = self.seqs[index].state_at.take()
+                && at > start
+                && at < target
+            {
+                start = if self.take_state(index, lane, at)? {
+                    at
+                } else {
+                    0
+                };
+            }
+            self.seqs[index].state = None;
             let bulk = self.bulk_from(target, start);
             // A long prompt's lane grows a tick's rows at a time as it prefills (its window rows
             // sliding back behind it), so placing it backs the first tick only; one that cannot
@@ -1720,6 +1917,9 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 });
                 continue;
             }
+            // The lane is about to lose its positions past `start` and its saved point: a state
+            // store is handed what it holds first.
+            self.keep_call(KeepCall::Overwriting(lane, start))?;
             self.enter(lane)?;
             self.device.rewind_rows(start);
             // The live state already stands at a live point; a saved one is put back.
@@ -1729,8 +1929,8 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             // A prompt that adds few rows keeps the lane's point where it resumed: the state
             // standing there is saved now (a point put back is already the saved one), and the
             // prefill runs to the prompt's end uncut.
-            let saved = self.device.has_recurrent()
-                && saves_at_start(start, target, SAVE_AT_START_ROWS);
+            let saved =
+                self.device.has_recurrent() && saves_at_start(start, target, SAVE_AT_START_ROWS);
             if saved && self.device.recurrent_point(lane) != Some(start) {
                 self.device.recurrent_save(lane, start)?;
             }
@@ -1741,6 +1941,9 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             lane_state.seq = Some(id);
             lane_state.resident.truncate(start);
             lane_state.spans.retain(|span| span.start < start);
+            if let Some(keep) = &self.keep {
+                keep.publish(lane, &self.lanes[lane].resident);
+            }
             let seq = &mut self.seqs[index];
             seq.lane = Some(lane);
             seq.pos = start;

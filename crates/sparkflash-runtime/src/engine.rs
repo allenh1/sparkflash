@@ -62,7 +62,7 @@ use sparkflash_model::vision::{ImageSpan, VisionImage};
 
 use crate::chunk::ChunkPolicy;
 use crate::group::{GroupWire, TickGroup, watched_hub};
-use crate::keep::{BUSY_BUDGET, IDLE_BUDGET, Keep, KeepCounts, worth_taking};
+use crate::keep::{BUSY_BUDGET, IDLE_BUDGET, Keep, KeepCounts, SlotSource, worth_taking};
 use crate::ledger::{Ledger, Mode, Strategy};
 use crate::runtime::Part;
 use crate::runtime::{Runtime, RuntimeSlot, StepMode};
@@ -747,8 +747,14 @@ impl<W: Walk> TickEngine<W> {
         } else {
             IDLE_BUDGET
         };
-        if let Some(keep) = self.keep.as_mut() {
-            keep.pump(&self.runtime, &mut self.slots, budget);
+        if let Some(keep) = self.keep.as_mut()
+            && let Some(lane) = keep.pumped()
+        {
+            let runtime = &self.runtime;
+            let mut source = self.slots[lane]
+                .as_mut()
+                .map(|slot| SlotSource { runtime, slot });
+            keep.pump(lane, source.as_mut(), budget);
         }
     }
 
@@ -1033,7 +1039,13 @@ impl<W: Walk> TickEngine<W> {
             self.free.push(lane);
         }
         if let (Some(keep), Some(slot)) = (self.keep.as_mut(), self.slots[lane].as_mut()) {
-            keep.parked(&self.runtime, lane, slot);
+            keep.parked(
+                lane,
+                &mut SlotSource {
+                    runtime: &self.runtime,
+                    slot,
+                },
+            );
         }
     }
 
@@ -1275,9 +1287,11 @@ impl<W: Walk> TickEngine<W> {
                 .filter(|state| new_images.is_empty() && worth_taking(state, target, held));
             if let (Some(keep), Some(slot)) = (self.keep.as_mut(), self.slots[lane].as_mut()) {
                 keep.overwriting(
-                    &self.runtime,
                     lane,
-                    slot,
+                    &mut SlotSource {
+                        runtime: &self.runtime,
+                        slot,
+                    },
                     if state.is_some() { 0 } else { held },
                 );
             }
@@ -1461,7 +1475,14 @@ impl<W: Walk> TickEngine<W> {
                 return false;
             };
             if let Some(keep) = self.keep.as_mut() {
-                keep.overwriting(&self.runtime, victim, slot, 0);
+                keep.overwriting(
+                    victim,
+                    &mut SlotSource {
+                        runtime: &self.runtime,
+                        slot,
+                    },
+                    0,
+                );
             }
             // Every rank gives up the same lane before rank 0's own half does: a worker that
             // kept it would hold a lane rank 0 is about to reuse for a different prompt.
@@ -1686,7 +1707,14 @@ impl<W: Walk> TickEngine<W> {
     fn leave_fork(&mut self, index: usize, lane: usize, at: usize) {
         self.requests[index].fork = None;
         if let (Some(keep), Some(slot)) = (self.keep.as_mut(), self.slots[lane].as_mut()) {
-            keep.fork(&self.runtime, lane, slot, at);
+            keep.fork(
+                lane,
+                &mut SlotSource {
+                    runtime: &self.runtime,
+                    slot,
+                },
+                at,
+            );
         }
     }
 

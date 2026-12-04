@@ -181,6 +181,21 @@ pub(super) struct LanePointers {
     pub(super) dflare: Option<super::stated_dflare::DflareLanePointers>,
 }
 
+/// What a lane hands a state store on this rank ([Lanes::state_layout]): its positional parts,
+/// each `(offset from the lane's base, bytes a position)`, a position's rows being each part's
+/// row in this order, and the checkpoint's packed recurrent state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct LaneStateLayout {
+    parts: Vec<(usize, usize)>,
+    /// The bytes one position's rows take, over every part.
+    pub(super) row_bytes: usize,
+    /// The bytes of the recurrent state at a point ([Checkpoint::read]); 0 for a stack with no
+    /// recurrent block.
+    pub(super) point_bytes: usize,
+    /// The parts and the checkpoint's regions, spelled out.
+    pub(super) signature: String,
+}
+
 /// The host counters of a lane's device state, swapped in and out with its pointers.
 #[derive(Clone, Debug, Default)]
 pub(super) struct LaneHost {
@@ -481,6 +496,166 @@ impl Lanes<'_> {
         if let Some(host) = self.host.get_mut(lane) {
             host.positions_begun = 0;
             host.appended_rows.iter_mut().for_each(|count| *count = 0);
+        }
+        Ok(())
+    }
+
+    /// What one lane hands a state store, or why it cannot: the positional parts a position's
+    /// rows are read from, and the checkpoint's packed bytes for its recurrent state. A part
+    /// only the drafter reads (a draft stage's ring) stays behind: a lane that takes a state up
+    /// drafts from what its prompt's rows seed, and every draft is verified. Any other part a
+    /// position does not address on its own (a window ring, a compressor's ring or store, an
+    /// absorbed latent cache, a relative-attention cache) is refused by name.
+    fn state_layout(&self) -> Result<LaneStateLayout, String> {
+        let o = &self.offsets;
+        let mut carried: Vec<usize> = Vec::new();
+        for (keys, values) in o.grouped.iter().flatten() {
+            carried.extend([*keys, *values]);
+        }
+        carried.extend(o.grouped_index.iter().flatten());
+        if let Some(dflare) = &o.dflare {
+            for &(keys, values, whole) in &dflare.rings {
+                if whole {
+                    carried.extend([keys, values]);
+                }
+            }
+        }
+        let drafted: Vec<usize> = o
+            .draft
+            .iter()
+            .flat_map(|&(codes, scales)| [codes, scales])
+            .collect();
+        let named = |offset: usize| -> &'static str {
+            if o.absorbed
+                .iter()
+                .flatten()
+                .any(|regions| regions.contains(&Some(offset)))
+            {
+                "an absorbed MLA block's latent or indexer cache"
+            } else if o
+                .relative
+                .iter()
+                .flatten()
+                .any(|regions| regions.contains(&offset))
+            {
+                "a relative-attention block's cache or key tables"
+            } else if offset < o.wkv {
+                "a layer's packed window ring"
+            } else if offset == o.wkv || offset == o.wgate {
+                "the compressor rings"
+            } else if offset <= o.index_keys {
+                "a compressed store or its index keys"
+            } else {
+                "a part this layout does not name"
+            }
+        };
+        let mut parts = Vec::new();
+        for region in self.shape.regions.iter().filter(|region| region.len > 0) {
+            if region.state || drafted.contains(&region.offset) {
+                continue;
+            }
+            if !carried.contains(&region.offset) {
+                return Err(format!(
+                    "a lane keeps {} at offset {}, which a state store cannot carry a position at \
+                     a time",
+                    named(region.offset),
+                    region.offset
+                ));
+            }
+            if region.row_bytes == 0 || region.slides {
+                return Err(format!(
+                    "the lane part at offset {} is not addressed a position a row",
+                    region.offset
+                ));
+            }
+            parts.push((region.offset, region.row_bytes));
+        }
+        Ok(LaneStateLayout {
+            row_bytes: parts.iter().map(|&(_, row)| row).sum(),
+            point_bytes: if self.checkpoints.is_empty() {
+                0
+            } else {
+                self.checkpoint_sizes.iter().sum()
+            },
+            signature: format!(
+                "parts {:?} checkpoint {:?}",
+                parts.iter().map(|&(_, row)| row).collect::<Vec<_>>(),
+                self.checkpoint_sizes
+            ),
+            parts,
+        })
+    }
+
+    /// Positions `[first, first + count)` of lane `lane`'s positional parts into `out`, part by
+    /// part ([LaneStateLayout]). The device must have finished every write to them.
+    fn export_rows(
+        &self,
+        layout: &LaneStateLayout,
+        lane: usize,
+        first: usize,
+        count: usize,
+        out: &mut [u8],
+    ) -> Result<(), String> {
+        if out.len() != count * layout.row_bytes {
+            return Err(format!(
+                "lanes: {count} rows of {} bytes into {} bytes",
+                layout.row_bytes,
+                out.len()
+            ));
+        }
+        if first + count > self.backed(lane) {
+            return Err(format!(
+                "lanes: lane {lane} backs {} rows, not {}",
+                self.backed(lane),
+                first + count
+            ));
+        }
+        let base = self.base + (lane * self.shape.stride) as u64;
+        let mut at = 0;
+        for &(offset, row) in &layout.parts {
+            let bytes = count * row;
+            self.cuda.copy_dtoh(
+                &mut out[at..at + bytes],
+                &Deviceptr(base + (offset + first * row) as u64),
+            )?;
+            at += bytes;
+        }
+        Ok(())
+    }
+
+    /// Writes `rows` ([Self::export_rows]'s bytes) as positions `[first, first + count)` of
+    /// lane `lane`, which backs them already.
+    fn import_rows(
+        &self,
+        layout: &LaneStateLayout,
+        lane: usize,
+        first: usize,
+        count: usize,
+        rows: &[u8],
+    ) -> Result<(), String> {
+        if rows.len() != count * layout.row_bytes {
+            return Err(format!(
+                "lanes: {} bytes are not {count} rows of {}",
+                rows.len(),
+                layout.row_bytes
+            ));
+        }
+        if first + count > self.backed(lane) {
+            return Err(format!(
+                "lanes: lane {lane} backs {} rows, not {}",
+                self.backed(lane),
+                first + count
+            ));
+        }
+        let base = self.base + (lane * self.shape.stride) as u64;
+        let mut at = 0;
+        for &(offset, row) in &layout.parts {
+            let bytes = count * row;
+            self.cuda.copy_htod(
+                &Deviceptr(base + (offset + first * row) as u64),
+                &rows[at..at + bytes],
+            )?;
+            at += bytes;
         }
         Ok(())
     }
@@ -1295,6 +1470,122 @@ impl<'a> DeviceLayer<'a> {
         }
         Ok(true)
     }
+    /// What a lane hands a state store on this rank, or why it cannot ([Lanes::state_layout]).
+    ///
+    /// # Errors
+    /// No lanes, or a lane part a store cannot carry.
+    pub(super) fn lane_state_layout(&self) -> Result<LaneStateLayout, String> {
+        self.lanes
+            .as_ref()
+            .ok_or("lanes: none attached")?
+            .state_layout()
+    }
+
+    /// Positions `[first, first + count)` of lane `lane`'s rows, part by part, after the device
+    /// finished every write queued to them.
+    ///
+    /// # Errors
+    /// No lanes, rows the lane does not back, or a driver failure.
+    pub(super) fn export_lane_rows(
+        &self,
+        layout: &LaneStateLayout,
+        lane: usize,
+        first: usize,
+        count: usize,
+        out: &mut [u8],
+    ) -> Result<(), String> {
+        self.cuda.synchronize()?;
+        self.lanes
+            .as_ref()
+            .ok_or("lanes: none attached")?
+            .export_rows(layout, lane, first, count, out)
+    }
+
+    /// The recurrent state lane `lane`'s checkpoint keeps for `at`, packed; nothing for a stack
+    /// with no recurrent block.
+    ///
+    /// # Errors
+    /// A checkpoint that holds another point, or a driver failure.
+    pub(super) fn export_lane_point(&self, lane: usize, at: usize) -> Result<Vec<u8>, String> {
+        let lanes = self.lanes.as_ref().ok_or("lanes: none attached")?;
+        match lanes.checkpoint(lane) {
+            Some(checkpoint) => checkpoint
+                .read(self.cuda, None, at)
+                .map_err(|error| format!("lanes: lane {lane}: {error}")),
+            None if lanes.checkpoints.is_empty() => Ok(Vec::new()),
+            None => Err(format!("lanes: no checkpoint for lane {lane}")),
+        }
+    }
+
+    /// Makes lane `lane` the one that ran `rows` positions whose state is `pages` (whole
+    /// [Self::export_lane_rows] blocks of `page_rows` positions, one after another), `partial`
+    /// (the rows past them) and `point` (the recurrent state at `rows`): it backs them, takes
+    /// the rows and keeps the point in its checkpoint, where a prompt resumes from it
+    /// ([Self::recurrent_resume]). The lane must hold nothing a running sequence reads. False,
+    /// writing nothing, when the budget cannot back the rows.
+    ///
+    /// # Errors
+    /// No lanes, bytes that are not this layout's, or a driver failure (the lane then holds
+    /// nothing a prompt resumes from).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn import_lane(
+        &mut self,
+        layout: &LaneStateLayout,
+        lane: usize,
+        rows: usize,
+        page_rows: usize,
+        pages: &[u8],
+        partial: &[u8],
+        point: &[u8],
+    ) -> Result<bool, String> {
+        let whole = rows / page_rows * page_rows;
+        if pages.len() != whole * layout.row_bytes
+            || partial.len() != (rows - whole) * layout.row_bytes
+            || point.len() != layout.point_bytes
+        {
+            return Err(format!(
+                "lanes: a state of {rows} positions brought {} + {} row bytes and {} point bytes, \
+                 not {} + {} and {}",
+                pages.len(),
+                partial.len(),
+                point.len(),
+                whole * layout.row_bytes,
+                (rows - whole) * layout.row_bytes,
+                layout.point_bytes
+            ));
+        }
+        if !self.ensure_lane(lane, rows)? {
+            return Ok(false);
+        }
+        self.cuda.synchronize()?;
+        let cuda = self.cuda;
+        let lanes = self.lanes.as_mut().ok_or("lanes: none attached")?;
+        for (page, bytes) in pages.chunks_exact(page_rows * layout.row_bytes).enumerate() {
+            lanes.import_rows(layout, lane, page * page_rows, page_rows, bytes)?;
+        }
+        if rows > whole {
+            lanes.import_rows(layout, lane, whole, rows - whole, partial)?;
+        }
+        if let Some(checkpoint) = lanes.checkpoints.get_mut(lane) {
+            checkpoint
+                .write(cuda, None, rows, point)
+                .map_err(|error| format!("lanes: lane {lane}: {error}"))?;
+        }
+        if lanes.selected == lane {
+            self.positions_begun = rows;
+            self.appended_rows
+                .iter_mut()
+                .for_each(|count| *count = rows);
+        } else {
+            let host = &mut lanes.host[lane];
+            host.positions_begun = rows;
+            host.appended_rows
+                .iter_mut()
+                .for_each(|count| *count = rows);
+        }
+        Ok(true)
+    }
+
     /// Whether the lanes hold recurrent state: the stack has a Gated DeltaNet block.
     pub(super) fn has_recurrent(&self) -> bool {
         self.lanes
