@@ -583,7 +583,11 @@ impl<'r> Pools<'r> {
             .is_some_and(|state| state.engram_staging.is_some());
         Self {
             decode: inputs.engram.map(|_| Reads::decode(scope)),
-            prefill: (inputs.engram.is_some() && bulk_staging).then(|| Reads::prefill(scope)),
+            // A PLE stack's bulk chunks read their table rows on these too, under the chunk before.
+            prefill: inputs
+                .engram
+                .is_some_and(|reader| bulk_staging || !reader.ple.is_empty())
+                .then(|| Reads::prefill(scope)),
             keepalive: inputs
                 .engram
                 .and_then(|reader| Keepalive::start(scope, reader)),
@@ -623,6 +627,9 @@ pub(super) struct Batch<'b, 'a, 'r> {
     /// position, reads), started at the end of its last step to run under the draft.
     ahead: Option<(u64, usize, Arc<GatherTask<'r>>)>,
     prefill_next: Option<PrefillReads<'r>>,
+    /// The next bulk chunk's PLE table rows, read under the chunk before it into one of the
+    /// device's two ahead buffers ([DeviceLayer::ple_submit]).
+    ple_next: Option<PrefillReads<'r>>,
     /// The later chunks' reads of the next bulk tick that runs several (each staged in its own
     /// rows state, SpecInputs::bulk_more).
     prefill_more: Vec<Option<PrefillReads<'r>>>,
@@ -706,6 +713,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             scores: Vec::new(),
             ahead: None,
             prefill_next: None,
+            ple_next: None,
             prefill_more: Vec::new(),
             ticks: 0,
             exchange,
@@ -1487,6 +1495,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         if self
             .prefill_next
             .iter()
+            .chain(&self.ple_next)
             .chain(self.prefill_more.iter().flatten())
             .any(|next| next.seq == id)
         {
@@ -1506,8 +1515,13 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
     /// Waits for (and drops) the next bulk chunks' reads in flight.
     fn wait_prefill_next(&mut self) -> Result<(), String> {
         self.wait_prefill_more()?;
-        if let (Some(next), Some(reads)) = (self.prefill_next.take(), self.pools.prefill.as_ref()) {
-            reads.wait_all(&next.task)?;
+        if let Some(reads) = self.pools.prefill.as_ref() {
+            for next in [self.prefill_next.take(), self.ple_next.take()]
+                .into_iter()
+                .flatten()
+            {
+                reads.wait_all(&next.task)?;
+            }
         }
         Ok(())
     }
@@ -2355,16 +2369,53 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             let staged = &inputs.staged[..self.prefill_layers(lane, p, n, target)];
             // A later slot's reads are for a chunk this tick runs on the first rows state.
             self.wait_prefill_more()?;
-            let ids = upload_ids(&self.seqs[index].tokens[p..p + n]);
+            let tokens = &self.seqs[index].tokens;
+            // A PLE stack's rows: read under the chunk before this one when it submitted them
+            // (the walk below holds the launch thread to the device, so reading them here would
+            // idle it), else here. The same reads either way.
+            let ple_reads = pools.prefill.as_ref().filter(|_| reads.is_none());
+            let mut ple_buffer = None;
+            if let Some(reader) = inputs.engram {
+                match (self.ple_next.take(), ple_reads) {
+                    (Some(ahead), Some(pool))
+                        if ahead.seq == id && ahead.p == p && ahead.n == n =>
+                    {
+                        self.device.ple_take_ahead(
+                            state,
+                            pool,
+                            reader,
+                            &ahead.task,
+                            ahead.buffer,
+                            n,
+                        )?;
+                        ple_buffer = Some(ahead.buffer);
+                    }
+                    // Nothing went out ahead (the prompt's first chunk): the pool's readers
+                    // still take the reads, many more at once than the in-line read's.
+                    (stale, Some(pool)) => {
+                        let buffer = stale.as_ref().map_or(0, |stale| stale.buffer ^ 1);
+                        if let Some(stale) = stale {
+                            pool.wait_all(&stale.task)?;
+                        }
+                        if let Some(task) =
+                            self.device
+                                .ple_submit(state, pool, reader, tokens, (p, n), buffer)?
+                        {
+                            self.device
+                                .ple_take_ahead(state, pool, reader, &task, buffer, n)?;
+                            ple_buffer = Some(buffer);
+                        }
+                    }
+                    (_, None) => self.device.ple_set_rows(state, reader, tokens, (p, n), 0)?,
+                }
+            }
+            let ids = upload_ids(&tokens[p..p + n]);
             self.device
                 .cuda
                 .copy_htod(&Deviceptr(state.b.row_ids), &ids)?;
             let seq = &self.seqs[index];
             self.device.vision_begin(seq.id, &seq.images, p, n)?;
             let tokens = &self.seqs[index].tokens;
-            if let Some(reader) = inputs.engram {
-                self.device.ple_set_rows(state, reader, tokens, (p, n), 0)?;
-            }
             self.device.begin_rows_device(
                 state,
                 p,
@@ -2374,6 +2425,21 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 exchange,
             )?;
             let after = p + n;
+            if let (Some(reader), Some(pool)) = (inputs.engram, ple_reads)
+                && after < target
+            {
+                let (rows, buffer) = (chunk(after, 0), ple_buffer.map_or(0, |b| b ^ 1));
+                self.ple_next = self
+                    .device
+                    .ple_submit(state, pool, reader, tokens, (after, rows), buffer)?
+                    .map(|task| PrefillReads {
+                        seq: id,
+                        p: after,
+                        n: rows,
+                        task,
+                        buffer,
+                    });
+            }
             let mut next = None;
             // The chunk's rows are one prompt's positions, for the walk and the drafter's seed: a
             // body with a chunk form takes it ([DeviceLayer::prompt_rows]).
