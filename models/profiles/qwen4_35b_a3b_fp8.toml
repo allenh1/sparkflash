@@ -31,8 +31,9 @@ selected_tokens = 2304
 enabled = true
 # The release's own MTP stage is the drafter (no DFlash 2 block exists at hidden 2048). Two
 # drafts a step is the stage's default and the measured best (D165: four reach 2.32 tokens a
-# step against 2.22 and lose 10% of the rate). A base arm takes only [prefill] from this file;
-# the depth is stated here for the record and set by SPARKFLASH_DRAFT_DEPTH.
+# step against 2.22 and lose 10% of the rate). The base serves this family from the default
+# profile and the environment's overrides and installs nothing from this file (D166), so the
+# depth is stated here for the record and set by SPARKFLASH_DRAFT_DEPTH.
 depth = 2
 
 [sequence]
