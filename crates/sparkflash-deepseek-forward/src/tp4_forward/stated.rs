@@ -889,7 +889,8 @@ impl DeviceLayer<'_> {
             && std::env::var("SPARKFLASH_FUSED_MIX").ok().as_deref() != Some("0")
         {
             let mut stored = vec![0u8; width * lowrank * 2];
-            self.cuda.copy_dtoh(&mut stored, &slice(arena, up_name)?.ptr)?;
+            self.cuda
+                .copy_dtoh(&mut stored, &slice(arena, up_name)?.ptr)?;
             let row = lowrank * 2;
             let mut interleaved = vec![0u8; stored.len()];
             for stream in 0..hc {
@@ -2357,10 +2358,9 @@ impl DeviceLayer<'_> {
             && head.bytes.is_multiple_of(2 * self.dim)
         {
             let rows = head.bytes / (2 * self.dim);
-            self.dense.borrow_mut().with_copy(
-                cuda,
-                TiledMatrix::whole(head.ptr, None, rows, self.dim),
-            )?;
+            self.dense
+                .borrow_mut()
+                .with_copy(cuda, TiledMatrix::whole(head.ptr, None, rows, self.dim))?;
         }
         eprintln!("[stated] {}", self.dense.borrow().summary());
         self.stated = Some(StatedDevice {
@@ -2683,6 +2683,14 @@ impl StatedRows {
 }
 
 /// The rows `first..first + rows` of a pass's segments, each piece re-based to that chunk.
+/// Whether the bulk routed experts run gate, up, the SwiGLU and the activation's quantisation in
+/// one launch ([GroupedExperts::project_swiglu], the same bits); SPARKFLASH_FUSED_SWIGLU=0 runs
+/// the four launches.
+fn fused_swiglu() -> bool {
+    static FUSED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FUSED.get_or_init(|| std::env::var("SPARKFLASH_FUSED_SWIGLU").ok().as_deref() != Some("0"))
+}
+
 fn chunk_segments(segments: &[LaneSegment], first: usize, rows: usize) -> Vec<LaneSegment> {
     segments
         .iter()
@@ -4416,6 +4424,33 @@ impl DeviceLayer<'_> {
                         // the producer's FP8 experts return BF16: token_swiglu_held, their one
                         // reader, rounds them on the read.
                         stated.tiled.quantise_into(&cx, normed, codes, n, dim)?;
+                        // By default one launch computes the same codes the four below do: the
+                        // activation's codes land in `act`, its scales in `gate`, both unread
+                        // otherwise, while `codes` still holds the chunk's input.
+                        if fused_swiglu() {
+                            grouped.body.project_swiglu(
+                                &cx,
+                                (tables[0], tables[1]),
+                                items,
+                                (codes.0, codes.1),
+                                (state.act, state.gate),
+                                (inter, dim, top_k),
+                                limit,
+                            )?;
+                            grouped.body.project(
+                                &cx,
+                                tables[2],
+                                items,
+                                (state.act, state.gate),
+                                state.expert_out,
+                                (dim, inter, top_k),
+                                Some(grouped.ones),
+                            )?;
+                            if let Some(body) = shared {
+                                mlp(&cx, body, normed, state.shared, n)?;
+                            }
+                            return combine_rows(&cx, 0, n);
+                        }
                         for (table, out) in [(tables[0], state.gate), (tables[1], state.up)] {
                             grouped.body.project(
                                 &cx,
