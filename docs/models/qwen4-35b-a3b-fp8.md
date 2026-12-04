@@ -85,13 +85,16 @@ one stream.
 | Plain decode (`SPARKFLASH_DRAFT=0`) | 32.7 tok/s |
 | Drafted decode, mean-fold entry (before D163) | 21.4 tok/s, accept length 1.07-1.26 |
 | Drafted decode, the producer's entry (D163) | 44.2 tok/s, accept length 1.95-2.44 |
+| Drafted decode, drafts scored against the E4M3 head copy (D165) | 48.0 tok/s, 2.22 tokens a step |
+| Drafted decode, four drafts a step | 43.4 tok/s, 2.32 tokens a step |
 | Drafted against plain | identical on 6 of 6 turns |
 | Prompt, 7.6K tokens | 3.8 s (2.0K tok/s) |
 | Prompt, 30.4K tokens | 17.8 s (1.7K tok/s) |
 
-A decode step's device time, by the stage ledger of the first drafted run: 70% is the dense
-BF16 row projections (about 3.4 GiB of weights a step, and the 970 MiB LM head once for the
-verify and once a draft), 16% the routed experts.
+A drafted step's device time (45 ms, three rows), by the stage ledger after D165: 21 ms the
+dense BF16 row projections (about 3.4 GiB of weights a step), 9.4 ms the routed experts of the
+three rows, 4.5 ms the verify rows' LM head (970 MiB), 4.1 ms the two drafts' head passes over
+the E4M3 copy, and 6.5 ms the small kernels (norms, mixers, the recurrent scan, the router).
 
 ## Not verified
 
