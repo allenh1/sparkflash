@@ -1104,6 +1104,25 @@ impl Transport for TcpTransport {
         let mut exchange = TcpExchange::new(self);
         exchange::all_gather(&mut exchange, self.rank, local, out, seq, self.world_size)
     }
+
+    fn scatter_bf16(
+        &self,
+        root: usize,
+        parts: &[u16],
+        out: &mut [u16],
+        seq: u64,
+    ) -> Result<(), CommError> {
+        if self.async_shared.is_some() {
+            return Err(CommError::Protocol(
+                "synchronous scatter after post_reduce_bf16: the async readers own the sockets"
+                    .to_owned(),
+            ));
+        }
+        self.check_frame(out.len())?;
+        let mut exchange = TcpExchange::new(self);
+        let (rank, world) = (self.rank, self.world_size);
+        exchange::scatter(&mut exchange, rank, root, parts, out, seq, world)
+    }
 }
 
 /// Accepts one connection, polling so a peer that never appears becomes a Timeout.

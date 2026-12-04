@@ -25,6 +25,8 @@
 //! A prompt takes a state up at its placement, the same decision on every rank: rank 0 holds
 //! the image ([crate::device_link::DeviceJob::state]) and hands each worker its share.
 
+use std::time::Instant;
+
 use sparkflash_comm::transport::Transport;
 use sparkflash_model::backend::BackendError;
 use sparkflash_model::state::{STATE_PAGE_TOKENS, StateImage, StateShape, StateStore};
@@ -62,25 +64,41 @@ struct Wire {
     fatal: Option<String>,
 }
 
+/// `bytes` as little-endian words at the head of `out`, an odd last byte as the low half of a word
+/// of its own; the words past them are left as they stand.
+fn put_words(bytes: &[u8], out: &mut [u16]) {
+    let (pairs, odd) = bytes.as_chunks::<2>();
+    for (word, pair) in out.iter_mut().zip(pairs) {
+        *word = u16::from_le_bytes(*pair);
+    }
+    if let [last] = odd {
+        out[pairs.len()] = u16::from(*last);
+    }
+}
+
 fn to_words(bytes: &[u8], words: usize) -> Vec<u16> {
     let mut out = vec![0u16; words];
-    for (word, pair) in out.iter_mut().zip(bytes.chunks(2)) {
-        *word = u16::from_le_bytes([pair[0], pair.get(1).copied().unwrap_or(0)]);
-    }
+    put_words(bytes, &mut out);
     out
 }
 
+/// Appends the first `take` bytes `words` carry, little-endian, to `out`.
 fn append_bytes(words: &[u16], take: usize, out: &mut Vec<u8>) {
-    let mut left = take;
-    for word in words {
-        if left == 0 {
-            break;
-        }
-        let pair = word.to_le_bytes();
-        let n = left.min(2);
-        out.extend_from_slice(&pair[..n]);
-        left -= n;
+    let take = take.min(words.len() * 2);
+    out.reserve(take);
+    for word in &words[..take / 2] {
+        out.extend_from_slice(&word.to_le_bytes());
     }
+    if take % 2 == 1 {
+        out.push(words[take / 2].to_le_bytes()[0]);
+    }
+}
+
+/// The `span` bytes of `bytes` from `offset`, or as many as it has there.
+fn window(bytes: &[u8], offset: usize, span: usize) -> &[u8] {
+    bytes
+        .get(offset..)
+        .map_or(&[][..], |rest| &rest[..rest.len().min(span)])
 }
 
 impl Wire {
@@ -102,10 +120,7 @@ impl Wire {
         while offset < most {
             let span = (most - offset).min(chunk);
             let words = span.div_ceil(2);
-            let mine = local
-                .get(offset..)
-                .map_or(&[][..], |rest| &rest[..rest.len().min(span)]);
-            let mine = to_words(mine, words);
+            let mine = to_words(window(local, offset, span), words);
             let mut out = vec![0u16; words * self.world];
             let seq = KEEP_SEQ.wrapping_sub(self.calls % 0x1_0000);
             self.calls = self.calls.wrapping_add(1);
@@ -121,6 +136,46 @@ impl Wire {
             offset += span;
         }
         Ok(got)
+    }
+
+    /// Hands each rank its own of rank 0's `shares` (`lens[rank]` bytes each, every rank's in
+    /// rank order; a worker passes none), in chunks: only rank 0 sends, and each worker receives
+    /// its own share alone. This rank's share.
+    fn scatter(
+        &mut self,
+        transport: &dyn Transport,
+        shares: &[Vec<u8>],
+        lens: &[usize],
+    ) -> Result<Vec<u8>, String> {
+        if let Some(fatal) = &self.fatal {
+            return Err(fatal.clone());
+        }
+        let own = lens[self.rank];
+        let most = lens.iter().copied().max().unwrap_or(0);
+        let mut mine = Vec::with_capacity(own);
+        // One rank's words fill at most one one-shot frame.
+        let chunk = sparkflash_comm::ROCENANTE_MAX_BYTES;
+        let mut offset = 0;
+        while offset < most {
+            let span = (most - offset).min(chunk);
+            let words = span.div_ceil(2);
+            let held = if self.rank == 0 { self.world } else { 0 };
+            let mut parts = vec![0u16; words * held];
+            for (part, share) in parts.chunks_exact_mut(words.max(1)).zip(shares) {
+                put_words(window(share, offset, span), part);
+            }
+            let mut out = vec![0u16; words];
+            let seq = KEEP_SEQ.wrapping_sub(self.calls % 0x1_0000);
+            self.calls = self.calls.wrapping_add(1);
+            if let Err(error) = transport.scatter_bf16(0, &parts, &mut out, seq) {
+                let error = format!("state keep scatter: {error}");
+                self.fatal = Some(error.clone());
+                return Err(error);
+            }
+            append_bytes(&out, own.saturating_sub(offset).min(span), &mut mine);
+            offset += span;
+        }
+        Ok(mine)
     }
 
     /// Every rank's header: rank 0's names the operation, a worker's answers with its own words.
@@ -546,6 +601,7 @@ impl GroupKeep {
         }
         // Rank 0 cuts each rank's share out of the image: every page, then the tail's rows, then
         // the point, each the ranks' shares one after another.
+        let started = Instant::now();
         let shares: Vec<Vec<u8>> = match image.filter(|_| wire.rank == 0) {
             Some(image) => {
                 let mut row_offset = 0;
@@ -571,17 +627,15 @@ impl GroupKeep {
             }
             None => Vec::new(),
         };
-        let mut mine = shares.first().cloned().unwrap_or_default();
-        for worker in 1..wire.world {
-            let (row_bytes, point_bytes) = wire.shares[worker];
-            let mut lens = vec![0; wire.world];
-            lens[0] = at * row_bytes + point_bytes;
-            let local = shares.get(worker).map_or(&[][..], Vec::as_slice);
-            let mut got = wire.exchange(transport, local, &lens)?;
-            if wire.rank == worker {
-                mine = got.swap_remove(0);
-            }
-        }
+        let cut = started.elapsed();
+        let lens: Vec<usize> = wire
+            .shares
+            .iter()
+            .map(|&(row_bytes, point_bytes)| at * row_bytes + point_bytes)
+            .collect();
+        let mine = wire.scatter(transport, &shares, &lens)?;
+        drop(shares);
+        let handed = started.elapsed();
         let (row_bytes, _) = wire.shares[wire.rank];
         let (pages, rest) = mine.split_at(whole * row_bytes);
         let (partial, point) = rest.split_at(tail * row_bytes);
@@ -603,7 +657,22 @@ impl GroupKeep {
                 false
             }
         };
+        let own = started.elapsed();
         let oks = wire.statuses(transport, taken)?;
+        if wire.rank == 0 {
+            let seconds = |at: std::time::Duration| at.as_secs_f64();
+            eprintln!(
+                "sparkflash state: lane {lane} took {at} positions ({:.1} MiB over {} ranks): cut \
+                 in {:.2} s, handed out by {:.2} s, rank 0's taken by {:.2} s, every rank's by \
+                 {:.2} s",
+                lens.iter().sum::<usize>() as f64 / f64::from(1u32 << 20),
+                wire.world,
+                seconds(cut),
+                seconds(handed),
+                seconds(own),
+                seconds(started.elapsed()),
+            );
+        }
         Ok(oks.iter().all(|ok| *ok))
     }
 }
@@ -664,5 +733,44 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn a_scatter_hands_each_rank_its_own_share_alone() {
+        use sparkflash_comm::transport::{LoopbackCluster, LoopbackConfig};
+        let chunk = sparkflash_comm::ROCENANTE_MAX_BYTES;
+        let lens = [chunk + 1, 2 * chunk + 3, 0, 5];
+        let cluster = LoopbackCluster::new(LoopbackConfig {
+            world_size: lens.len(),
+            ..LoopbackConfig::default()
+        })
+        .expect("cluster");
+        let shares: Vec<Vec<u8>> = (0..lens.len())
+            .map(|rank| share(rank, lens[rank]))
+            .collect();
+        std::thread::scope(|scope| {
+            for rank in 0..lens.len() {
+                let transport = cluster.handle(rank).expect("handle");
+                let held = if rank == 0 { &shares[..] } else { &[][..] };
+                scope.spawn(move || {
+                    let mut wire = Wire {
+                        rank,
+                        world: lens.len(),
+                        shares: Vec::new(),
+                        calls: 0,
+                        fatal: None,
+                    };
+                    let mine = wire.scatter(&transport, held, &lens).expect("scatter");
+                    assert_eq!(mine, share(rank, lens[rank]), "rank {rank}");
+                    // The longest share's three chunks, the same calls on every rank.
+                    assert_eq!(wire.calls, 3);
+                });
+            }
+        });
+        // Rank 0 sent each worker its chunks' words and nothing came back: three rounds of three
+        // frames of the chunk's words.
+        let ledger = cluster.rail_ledger();
+        let words = |span: usize| span.div_ceil(2) as u64 * 2;
+        assert_eq!(ledger.total_bytes(), 3 * (2 * words(chunk) + words(3)));
     }
 }
