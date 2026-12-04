@@ -305,6 +305,24 @@ pub trait DeviceCx: Launcher {
         ))
     }
 
+    /// The low-rank mix's up projection fused with its typed mix
+    /// ([crate::tiled::TiledProjection::project_mix]): `linear` the up weight with each column's
+    /// four streams' rows interleaved, `input` the bottleneck rows, `normed` the streams' normed
+    /// rows, the mix into `mixed`. Returns false, launching nothing, where the host does not fuse
+    /// them for these rows, and the body projects and mixes apart.
+    ///
+    /// # Errors
+    /// The driver's refusal.
+    fn project_mix(
+        &self,
+        linear: &Self::Linear,
+        (input, normed, mixed): (Deviceptr, Deviceptr, Deviceptr),
+        rows: usize,
+    ) -> Result<bool, BackendError> {
+        let _ = (linear, input, normed, mixed, rows);
+        Ok(false)
+    }
+
     /// Sums `rows` rows of `width` partial floats at `partial` over the group in rank order, in
     /// place: nothing at one rank.
     ///
@@ -4291,6 +4309,10 @@ pub struct LowRankWeights<'a, L: ?Sized> {
     pub mix: Option<(&'a L, &'a L)>,
     /// The injection rows.
     pub inject: Option<&'a L>,
+    /// The up projection's rows with each column's four streams together (row
+    /// `4 * column + stream`), for a host that fuses the typed mix into it
+    /// ([DeviceCx::project_mix]); `None` projects and mixes apart.
+    pub up_interleaved: Option<&'a L>,
 }
 
 /// A low-rank mix's rows, f32: the normed streams and the up projection's raw sums
@@ -4551,6 +4573,13 @@ impl LowRankMixer {
                 u64::from(self.typed),
             ],
         )?;
+        if self.typed
+            && count == 4
+            && let Some(interleaved) = weights.up_interleaved
+            && cx.project_mix(interleaved, (rows.low, rows.normed, out), n)?
+        {
+            return Ok(());
+        }
         cx.project(up, rows.low, rows.raw, n)?;
         cx.launch(
             self.kernels[2],

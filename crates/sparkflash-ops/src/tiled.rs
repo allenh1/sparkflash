@@ -214,8 +214,8 @@ pub struct TiledProjection {
     /// `block_prefill_skinny_bf16_1..4`: eight output columns a step.
     skinny: [Bound; 4],
     /// `block_prefill_q8_mma`, `block_prefill_bf16_wide(_bf16a)`, then the same three rounding
-    /// on their store (`_held`).
-    shared: [Bound; 6],
+    /// on their store (`_held`), then the two wide bodies storing the low-rank mix (`_mix`).
+    shared: [Bound; 8],
     /// `draft_round`: values rounded to BF16 in place.
     hold: Bound,
     /// Whether the release quantises its FP8 linears' input.
@@ -295,7 +295,7 @@ impl TiledProjection {
     };
 
     /// The bodies loaded with a shared-memory reservation: symbol, arithmetic, bytes.
-    const SHARED: [(&'static str, Precision, u32); 6] = [
+    const SHARED: [(&'static str, Precision, u32); 8] = [
         ("block_prefill_q8_mma", Precision::Fp8E4M3, Q8_SHARED),
         ("block_prefill_bf16_wide", Precision::Bf16, WIDE_SHARED),
         (
@@ -307,6 +307,12 @@ impl TiledProjection {
         ("block_prefill_bf16_wide_held", Precision::Bf16, WIDE_SHARED),
         (
             "block_prefill_bf16_wide_bf16a_held",
+            Precision::Bf16,
+            WIDE_SHARED,
+        ),
+        ("block_prefill_bf16_wide_mix", Precision::Bf16, WIDE_SHARED),
+        (
+            "block_prefill_bf16_wide_bf16a_mix",
             Precision::Bf16,
             WIDE_SHARED,
         ),
@@ -373,7 +379,8 @@ impl TiledProjection {
             fp8_held: [fp8_held, fp8_bf16a_held],
             skinny: [s1, s2, s3, s4],
             shared: [
-                shared[0], shared[1], shared[2], shared[3], shared[4], shared[5],
+                shared[0], shared[1], shared[2], shared[3], shared[4], shared[5], shared[6],
+                shared[7],
             ],
             hold,
             quantise,
@@ -423,6 +430,56 @@ impl TiledProjection {
         } else {
             self.bulk(cx, scratch, matrix, (input, output), rows, held)
         }
+    }
+
+    /// The low-rank mix's up projection and its typed mix in one launch, where [Self::project]
+    /// would run it on the wide tile: `matrix` is the up weight with each column's four streams'
+    /// rows interleaved (row `4 * column + stream`), `input` the bottleneck rows, `normed` the
+    /// streams' normed rows (`[rows][4][matrix.rows / 4]`), and `mixed` takes the mix
+    /// (`[rows][matrix.rows / 4]`), `token_hyper_mix`'s typed bits over the sums
+    /// [Self::project] would have written. Returns false, launching nothing, where the
+    /// projection would take another body (few rows, an exact or held projection, a scaled
+    /// matrix or another tile), so the caller projects and mixes apart.
+    ///
+    /// # Errors
+    /// The driver's refusal.
+    pub fn project_mix<L: Launcher + ?Sized>(
+        &self,
+        cx: &L,
+        matrix: &TiledMatrix,
+        (input, normed, mixed): (Deviceptr, Deviceptr, Deviceptr),
+        rows: usize,
+        (exact, held): (bool, bool),
+    ) -> Result<bool, BackendError> {
+        if exact
+            || held
+            || rows <= GEMV_MAX_BATCH
+            || matrix.scales.is_some()
+            || matrix.parts != [matrix.rows; 3]
+            || !matrix.rows.is_multiple_of(4)
+            || !input.0.is_multiple_of(16)
+            || WidePolicy::GLM.bulk(matrix.rows, matrix.columns, rows) != Route::Wide
+        {
+            return Ok(false);
+        }
+        let kernel = if self.activation == TiledActivation::Bf16 {
+            self.shared[7]
+        } else {
+            self.shared[6]
+        };
+        let tile = WideTile::call(
+            matrix.weight.0,
+            input.0,
+            mixed.0,
+            matrix.rows,
+            matrix.columns,
+            rows,
+        )
+        .map_err(refusal)?;
+        let mut args = tile.args.to_vec();
+        args.push(normed.0);
+        cx.launch(kernel, (tile.grid, (tile.block.0, 1, 1)), &args)?;
+        Ok(true)
     }
 
     /// Rounds `count` f32 values at `values` to BF16 in place.

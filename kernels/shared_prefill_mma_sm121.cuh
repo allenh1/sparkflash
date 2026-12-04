@@ -151,6 +151,13 @@ __device__ __forceinline__ float spm_held(float value) {
     return __bfloat162float(__float2bfloat16_rn(value));
 }
 
+// One stream's term of the typed low-rank mix (token_hyper_mix's typed branch, same
+// expressions): the raw sum, its sigmoid and the gated stream each rounded to BF16.
+__device__ __forceinline__ float spm_hyper_mix_term(float raw, float normed) {
+    const float gate = spm_held(1.0f / (1.0f + __expf(-spm_held(raw))));
+    return spm_held(gate * normed);
+}
+
 template <typename ScaleT>
 __device__ __forceinline__ float spm_scale(const ScaleT value) {
     if constexpr (sizeof(ScaleT) == 2) {
@@ -741,12 +748,20 @@ __device__ __forceinline__ float block_bf16_hi(uint32_t v) {
 // shared_prefill_wide_tile is one block's tile at output column n0 and token row m0, so a caller
 // whose grid covers several matrices (dory_mma_wide4) places each block itself; an output's
 // chain does not depend on which grid computed it.
-template <bool kLow, bool kHeld = false>
+//
+// kMix stores no sums: the low-rank hyper-connection's up projection over its weight rows
+// interleaved a column's four streams together (row 4 * column + stream), each output row's mix
+// (token_hyper_mix, typed: spm_hyper_mix_term per stream in stream order from zero, the mean
+// rounded) is written to mix_out[token][cols / 4] from the streams' normed rows
+// mix_normed[token][stream][cols / 4]. A lane holds two adjacent sums of a row, so a column's four
+// are its own pair and its quad neighbour's (lane ^ 1), and the even lane of the two mixes it.
+template <bool kLow, bool kHeld = false, bool kMix = false>
 __device__ __forceinline__ void shared_prefill_wide_tile(const __nv_bfloat16 *__restrict__ w,
                                                          const float *__restrict__ a,
                                                          float *__restrict__ out, uint32_t cols,
                                                          uint32_t inner, uint32_t tokens,
-                                                         uint32_t n0, uint32_t m0) {
+                                                         uint32_t n0, uint32_t m0,
+                                                         const float *__restrict__ mix_normed = nullptr) {
     extern __shared__ __align__(128) uint8_t block_wide_shared[];
     auto s_a = [&](uint32_t buf) { return block_wide_shared + buf * BLOCK_WIDE_STAGE_BYTES; };
     auto s_w = [&](uint32_t buf) { return s_a(buf) + BLOCK_BM * 128u; };
@@ -859,6 +874,35 @@ __device__ __forceinline__ void shared_prefill_wide_tile(const __nv_bfloat16 *__
     }
 
     if (!active) return;
+    if constexpr (kMix) {
+        const uint32_t hidden = cols >> 2;
+#pragma unroll
+        for (uint32_t mt = 0; mt < 4u; ++mt) {
+#pragma unroll
+            for (uint32_t half = 0; half < 2u; ++half) {
+                // Every lane takes part in the exchange; a row past the tokens stores nothing.
+                const uint32_t token = m0 + wm * 64u + mt * 16u + g + 8u * half;
+#pragma unroll
+                for (uint32_t nt = 0; nt < 8u; ++nt) {
+                    if (nt >= nt_live) break;
+                    const float own0 = acc[mt][nt][2u * half];
+                    const float own1 = acc[mt][nt][2u * half + 1u];
+                    const float far0 = __shfl_xor_sync(0xffffffffu, own0, 1);
+                    const float far1 = __shfl_xor_sync(0xffffffffu, own1, 1);
+                    if ((q & 1u) != 0u || token >= tokens) continue;
+                    const uint32_t column = (n0 + wn * 64u + nt * 8u + 2u * q) >> 2;
+                    const float *normed = mix_normed + (uint64_t)token * cols + column;
+                    float accumulator = 0.0f;
+                    accumulator += spm_hyper_mix_term(own0, normed[0]);
+                    accumulator += spm_hyper_mix_term(own1, normed[hidden]);
+                    accumulator += spm_hyper_mix_term(far0, normed[2u * hidden]);
+                    accumulator += spm_hyper_mix_term(far1, normed[3u * hidden]);
+                    out[(uint64_t)token * hidden + column] = spm_held(accumulator / 4.0f);
+                }
+            }
+        }
+        return;
+    }
 #pragma unroll
     for (uint32_t mt = 0; mt < 4u; ++mt) {
 #pragma unroll
@@ -877,14 +921,16 @@ __device__ __forceinline__ void shared_prefill_wide_tile(const __nv_bfloat16 *__
     }
 }
 
-template <bool kLow, bool kHeld = false>
+template <bool kLow, bool kHeld = false, bool kMix = false>
 __device__ __forceinline__ void shared_prefill_wide_body(const __nv_bfloat16 *__restrict__ w,
                                                          const float *__restrict__ a,
                                                          float *__restrict__ out, uint32_t cols,
-                                                         uint32_t inner, uint32_t tokens) {
+                                                         uint32_t inner, uint32_t tokens,
+                                                         const float *__restrict__ mix_normed = nullptr) {
     const uint2 place = block_raster();
-    shared_prefill_wide_tile<kLow, kHeld>(w, a, out, cols, inner, tokens, place.x * BLOCK_WIDE_BN,
-                                   place.y * BLOCK_BM);
+    shared_prefill_wide_tile<kLow, kHeld, kMix>(w, a, out, cols, inner, tokens,
+                                                place.x * BLOCK_WIDE_BN, place.y * BLOCK_BM,
+                                                mix_normed);
 }
 
 

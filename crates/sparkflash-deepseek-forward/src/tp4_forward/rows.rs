@@ -1667,6 +1667,24 @@ pub(super) trait RowsLinear {
 
     /// The output row's floats, the stride [sparkflash_ops::roles::DeviceCx::project] writes.
     fn outputs(&self) -> usize;
+
+    /// [sparkflash_ops::roles::DeviceCx::project_mix] on this projection: false, launching
+    /// nothing, where it does not fuse the mix.
+    ///
+    /// # Errors
+    /// The driver's refusal.
+    fn project_mix_rows(
+        &self,
+        cx: &RowsCx<'_, Self>,
+        mix: (Deviceptr, Deviceptr, Deviceptr),
+        rows: usize,
+    ) -> Result<bool, sparkflash_model::backend::BackendError>
+    where
+        Self: Sized,
+    {
+        let _ = (cx, mix, rows);
+        Ok(false)
+    }
 }
 
 impl RowsLinear for RouteLinear {
@@ -1768,6 +1786,16 @@ impl RowsLinear for TiledLinear<'_> {
     fn outputs(&self) -> usize {
         self.matrix.rows
     }
+
+    fn project_mix_rows(
+        &self,
+        cx: &RowsCx<'_, Self>,
+        mix: (Deviceptr, Deviceptr, Deviceptr),
+        rows: usize,
+    ) -> Result<bool, sparkflash_model::backend::BackendError> {
+        self.body
+            .project_mix(cx, &self.matrix, mix, rows, (self.exact, self.held))
+    }
 }
 
 /// The rows path as a role body's device ([sparkflash_ops::roles::DeviceCx]): the run's stream,
@@ -1864,6 +1892,15 @@ impl<L: RowsLinear> sparkflash_ops::roles::DeviceCx for RowsCx<'_, L> {
         rows: usize,
     ) -> Result<(), sparkflash_model::backend::BackendError> {
         linear.project_rows(self, input, (output, linear.outputs()), rows)
+    }
+
+    fn project_mix(
+        &self,
+        linear: &L,
+        mix: (Deviceptr, Deviceptr, Deviceptr),
+        rows: usize,
+    ) -> Result<bool, sparkflash_model::backend::BackendError> {
+        linear.project_mix_rows(self, mix, rows)
     }
 
     fn project_strided(

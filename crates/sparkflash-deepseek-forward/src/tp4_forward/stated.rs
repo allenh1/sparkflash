@@ -90,6 +90,10 @@ pub(super) struct LowRankMix {
     /// The bottleneck's down and up; `None` on a plain residual.
     mix: Option<(TiledMatrix, TiledMatrix)>,
     inject: Option<TiledMatrix>,
+    /// `up`'s rows with each column's four streams together (row `4 * column + stream`), which
+    /// the bulk rows fuse the typed mix into ([LowRankWeights::up_interleaved]); `None` where the
+    /// mix is not four BF16 streams or SPARKFLASH_FUSED_MIX=0 turns the fusion off.
+    up_interleaved: Option<TiledMatrix>,
     /// The bottleneck's width, read from `down`'s rows; zero on a plain residual.
     lowrank: usize,
 }
@@ -855,6 +859,7 @@ impl DeviceLayer<'_> {
                 norm: self.stated_vector(arena, norm, (width, false), allocations)?,
                 mix: None,
                 inject: None,
+                up_interleaved: None,
                 lowrank: 0,
             });
         }
@@ -877,12 +882,32 @@ impl DeviceLayer<'_> {
         let widened = RefCell::new(Vec::new());
         let m =
             |name: &str, shape: (usize, usize)| self.stated_matrix(arena, name, shape, &widened);
+        let up_name = name("up")?;
+        let up = m(up_name, (width, lowrank))?;
+        let up_interleaved = if hc == 4
+            && up.scales.is_none()
+            && std::env::var("SPARKFLASH_FUSED_MIX").ok().as_deref() != Some("0")
+        {
+            let mut stored = vec![0u8; width * lowrank * 2];
+            self.cuda.copy_dtoh(&mut stored, &slice(arena, up_name)?.ptr)?;
+            let row = lowrank * 2;
+            let mut interleaved = vec![0u8; stored.len()];
+            for stream in 0..hc {
+                for column in 0..dim {
+                    let from = (stream * dim + column) * row;
+                    let to = (column * hc + stream) * row;
+                    interleaved[to..to + row].copy_from_slice(&stored[from..from + row]);
+                }
+            }
+            let ptr = self.stated_upload(&interleaved, allocations)?;
+            Some(TiledMatrix::whole(ptr, None, width, lowrank))
+        } else {
+            None
+        };
         let mix = LowRankMix {
             norm: self.stated_vector(arena, name("norm")?, (width, false), allocations)?,
-            mix: Some((
-                m(down_name, (lowrank, width))?,
-                m(name("up")?, (width, lowrank))?,
-            )),
+            mix: Some((m(down_name, (lowrank, width))?, up)),
+            up_interleaved,
             // A sublayer's connection injects its branch; the head's (the stack's, or a draft
             // stage's exit fold) folds alone.
             inject: match layer {
@@ -2823,6 +2848,7 @@ impl DeviceLayer<'_> {
                         norm: head.norm,
                         mix: bottleneck.as_ref().map(|(down, up)| (down, up)),
                         inject: None,
+                        up_interleaved: None,
                     },
                     mix,
                     (Deviceptr(stream), state.head),
@@ -3185,6 +3211,7 @@ impl DeviceLayer<'_> {
                                 .as_ref()
                                 .map(|(down, up)| (down, up)),
                             inject: mix.inject.map(raw).as_ref(),
+                            up_interleaved: mix.up_interleaved.map(raw).as_ref(),
                         },
                         own_low_rank(rows_mix, mixer.geometry_of()),
                         (
