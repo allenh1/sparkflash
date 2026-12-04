@@ -2545,7 +2545,8 @@ holding each old checklist item.
 
 Two policy changes to confirm: `one_stack`'s model-to-model rule now exempts
 `sparkflash-model-dense`, since it is the host an emitted crate builds on; and the CLI source
-gate stands at 35,997 of 35,998.
+gate stood at 35,997 of 35,998 when W3 was reviewed. The slice's own additions re-arm it as
+they land, each stated in `one_stack.rs`; it now sits one above 36,224.
 
 Not done from W3.2: the launch scripts' environment pattern still repeats `Arm` fields (the web
 console's world sizes already read `Arm::deployment`).

@@ -907,7 +907,9 @@ pub trait Walk: 'static {
     /// The default rewinds the sequence's state. A walk whose device rows past `to` are
     /// overwritten by its next pass only forgets them ([`crate::PlanWalk`]'s does): a verify
     /// pass the runtime kept a prefix of leaves the rejected rows in the lane, and they must not
-    /// be attended to by the next row.
+    /// be attended to by the next row. Forgetting is a truncation of positional state only; a
+    /// recurrent region holds one live value, so [`crate::Runtime::verify`] refuses a partial
+    /// keep on a walk that has one.
     ///
     /// # Errors
     /// A walk that cannot drop the rows.

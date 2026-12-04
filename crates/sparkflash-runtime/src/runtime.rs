@@ -520,8 +520,13 @@ impl<W: Walk> Runtime<W> {
     /// rounds read the verify's logits themselves) drives its round through [`Drafter::verify`];
     /// its head need not answer a verify row, and this path is the runtime's own verify.
     ///
+    /// A walk whose state has a recurrent region cannot keep a prefix of the pass: the region
+    /// holds one live value, which the pass advanced over every row. A verify that rejects a
+    /// draft on such a walk is refused by name, and the arm's drafter settles it on its device.
+    ///
     /// # Errors
-    /// A backend failure, or a pass the walk does not accept.
+    /// A backend failure, a pass the walk does not accept, or a rejected draft on a walk whose
+    /// state has a recurrent region.
     pub fn verify(
         &self,
         members: &mut [(RuntimeSlot<W>, u32, &[u32])],
@@ -600,6 +605,25 @@ impl<W: Walk> Runtime<W> {
                 return Err(BackendError::new(
                     "runtime",
                     "a verify segment holds no rows",
+                ));
+            }
+            // A lane whose state is positional can forget the rejected rows: their cache rows
+            // are addressed by position, and the next row overwrites them. A recurrent region
+            // holds one live value, which the pass advanced over every row, so a prefix cannot
+            // be kept by forgetting: the arm's own Drafter settles a rejected chain on its
+            // device.
+            if kept < rows.len()
+                && let Some(region) = self.walk.layout().recurrent().next()
+            {
+                return Err(BackendError::new(
+                    "runtime",
+                    format!(
+                        "a verify that rejects a draft cannot be kept on {}: its {} region holds \
+                         the state the pass advanced past the rejected rows; settle through the \
+                         arm's Drafter",
+                        std::any::type_name::<W>(),
+                        region.name()
+                    ),
                 ));
             }
             // The pass walked every row; the caller keeps the anchor and the accepted drafts.
@@ -1948,6 +1972,23 @@ mod tests {
         fn rejecting() -> Self {
             Self::new(3, Some(1))
         }
+
+        /// The same walk over a lane with a recurrent region beside its positional one, as every
+        /// arm's lane has.
+        fn with_recurrence(reject_at: Option<usize>) -> Self {
+            let mut walk = Self::new(3, reject_at);
+            walk.layout = StateLayout::new(vec![
+                Region::Positional {
+                    name: "toy",
+                    bytes_per_row: 4,
+                },
+                Region::Recurrent {
+                    name: "toy-recurrence",
+                    bytes: 16,
+                },
+            ]);
+            walk
+        }
     }
 
     impl Walk for DraftWalk {
@@ -2441,6 +2482,33 @@ mod tests {
             .lock()
             .expect("the head record");
         assert_eq!(&*headed, &[0, 1], "no row past the mismatch was headed");
+    }
+
+    /// A whole verify keeps every row, so a recurrent lane's one live value is the kept end. A
+    /// verify that rejects a draft keeps a prefix, which a recurrent region cannot hold: the
+    /// runtime refuses it by name instead of leaving the lane ahead of the history.
+    #[test]
+    fn a_verify_keeps_a_prefix_only_on_a_positional_lane() {
+        let runtime =
+            Runtime::new(DraftWalk::with_recurrence(None), 0).expect("the runtime starts");
+        let mut slot = runtime.open_slot().expect("a slot");
+        runtime.prefill_slot(&mut slot, &[1]).expect("the prompt");
+        let mut members = [(slot, 11u32, &[12u32, 13, 14][..])];
+        runtime
+            .verify(&mut members, OutputConstraint::new(&[], 8))
+            .expect("every draft was accepted");
+
+        let runtime =
+            Runtime::new(DraftWalk::with_recurrence(Some(1)), 0).expect("the runtime starts");
+        let mut slot = runtime.open_slot().expect("a slot");
+        runtime.prefill_slot(&mut slot, &[1]).expect("the prompt");
+        let mut members = [(slot, 11u32, &[12u32, 200, 201][..])];
+        let error = match runtime.verify(&mut members, OutputConstraint::new(&[], 8)) {
+            Ok(_) => panic!("a rejected draft was kept on a recurrent lane"),
+            Err(error) => error,
+        };
+        assert!(error.message().contains("toy-recurrence"), "{error}");
+        assert!(error.message().contains("Drafter"), "{error}");
     }
 
     /// The round path's first policy: one member verifies the drafter's own depth, with no row
