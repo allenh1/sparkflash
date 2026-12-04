@@ -220,6 +220,9 @@ Attribution:
   were read for the arithmetic: FP8 E4M3 routed experts with a float32 scale
   per 128 x 128 block, inputs quantised per 128-wide block at run time, each
   expert's row weighted in BF16 and summed in ascending expert order.
+- The released configuration carried as
+  models/configs/qwen4_35b_a3b_fp8.hf.json is the config.json of
+  Qwen/Qwen4-35B-A3B-FP8 (Alibaba Cloud Qwen Team, Apache-2.0).
 - The Qwen4 chat protocol in crates/sparkflash-api/src/qwen4_prompt.rs (the
   reasoning-effort system turn, the tool catalogue's prose, the tight think
   block, tool turns ordered by the calls they answer, and scaffolding and data

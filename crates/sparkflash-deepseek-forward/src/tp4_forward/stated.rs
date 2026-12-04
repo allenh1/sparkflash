@@ -2705,10 +2705,14 @@ impl DeviceLayer<'_> {
     /// each chunk's best score and entry through the shared epilogue, capped at `cap` (0: none)
     /// and cut at the `scored` ids. These are the chunk maxima the rows head writes, so the fold
     /// and the pick that follow are the same code.
+    ///
+    /// `head` is this rank's head weight, or a draft stage's E4M3 copy of it: the copy's input is
+    /// read as it is ([TiledProjection::unquantised]), and its scores are a draft's, not the
+    /// stack's.
     pub(super) fn width_free_head(
         &self,
         rows: &RowsState,
-        head_weight: Deviceptr,
+        head: &TiledMatrix,
         n: usize,
         (scored, cap): (usize, f32),
         noise: calls::HeadNoise,
@@ -2733,12 +2737,22 @@ impl DeviceLayer<'_> {
             calls::widen_f32(b.lm_normed, state.head.0, n * self.dim),
         )
         .map_err(|error| format!("width-free head: {error}"))?;
-        stated
-            .tiled
+        if head.rows != vocab || head.columns != self.dim {
+            return Err(format!(
+                "width-free head: a [{}, {}] head for {vocab} ids at hidden {}",
+                head.rows, head.columns, self.dim
+            ));
+        }
+        let tiled = if head.scales.is_some() {
+            stated.tiled.unquantised()
+        } else {
+            stated.tiled
+        };
+        tiled
             .project(
                 &cx,
                 &state.scratch,
-                &TiledMatrix::whole(head_weight, None, vocab, self.dim),
+                head,
                 (state.head, Deviceptr(b.logits)),
                 n,
                 // Exact, and held when the head returns BF16 logits (N3): the maxima, the cap

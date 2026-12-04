@@ -585,6 +585,16 @@ impl TiledProjection {
         })
     }
 
+    /// This projection for a reader's own E4M3 copy of a BF16 matrix ([Self::quantise_weight]):
+    /// the input is read as it is, whatever the release does before its own FP8 linears, so the
+    /// copy's rows take the tensor cores ([Self::mma_kernel]). The copy is the reader's
+    /// approximation (a drafter's head), never a matrix the release states as FP8.
+    #[must_use]
+    pub const fn unquantised(mut self) -> Self {
+        self.quantise = false;
+        self
+    }
+
     /// Whether a row projection of an E4M3 matrix takes the tensor cores here
     /// ([Self::mma_kernel]): what makes an FP8 copy of a BF16 matrix worth its reader's while.
     #[must_use]
