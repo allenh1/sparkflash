@@ -177,6 +177,9 @@ rank_env() {
     # rather than hard-coded so a web-driven launch and a hand-written one run the same flags.
     [ -n "${SPARK_MAX_SEQ_LEN:-}" ] && printf ' SPARK_MAX_SEQ_LEN=%s' "$SPARK_MAX_SEQ_LEN"
     [ -n "${SPARKFLASH_LANES:-}" ] && printf ' SPARKFLASH_LANES=%s' "$SPARKFLASH_LANES"
+    # Every rank checks that it can back its lane budget, so a budget set on the launching shell
+    # alone left the workers refusing the default one.
+    [ -n "${SPARKFLASH_LANE_MEMORY_MB:-}" ] && printf ' SPARKFLASH_LANE_MEMORY_MB=%s' "$SPARKFLASH_LANE_MEMORY_MB"
     [ -n "${SPARKFLASH_SERVE_API_KEY:-}" ] && printf ' SPARKFLASH_SERVE_API_KEY=%q' "$SPARKFLASH_SERVE_API_KEY"
     # The build identifier the model card reports, so a served card names the binary that
     # answered and not just the package version (DECISIONS.md D61).
