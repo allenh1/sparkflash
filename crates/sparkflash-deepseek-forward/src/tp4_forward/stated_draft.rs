@@ -11,7 +11,7 @@ use super::draft::{DraftBlock, Drafts, KeepDrafting};
 use super::rows::{LaneSegment, RowsCx, RowsState, TiledLinear, span};
 use super::stated::{
     ACTIVATION_TILE, AbsorbedTensors, FfnTensors, IndexerTensors, LowRankMix, Mlp, StatedRoute,
-    matrix, slice,
+    slice,
 };
 use super::*;
 use sparkflash_kernels::cuda_driver::Kernel;
@@ -736,7 +736,7 @@ impl MtpDraft {
         let attn_norm = vec_bf16("mtp.0.attn_norm.weight", &mut allocations)?;
         let ffn_norm = vec_bf16("mtp.0.ffn_norm.weight", &mut allocations)?;
         let head_norm = vec_bf16("mtp.0.norm.weight", &mut allocations)?;
-        let eh_proj = matrix(arena, "mtp.0.eh_proj.weight", (dim, 2 * dim))?;
+        let eh_proj = device.matrix(arena, "mtp.0.eh_proj.weight", (dim, 2 * dim))?;
         let (kv_b, kv_b_bf16) =
             device.stated_kv_b(arena, "mtp.0.attn.wkv_b.weight", geom, &mut allocations)?;
         let indexer = if arena.slice("mtp.0.attn.indexer.wk.weight").is_some() {
@@ -744,14 +744,14 @@ impl MtpDraft {
             let index_heads = values.index_n_heads;
             let pool = values.stated().index_pool.max(1);
             Some(IndexerTensors {
-                keys: matrix(arena, "mtp.0.attn.indexer.wk.weight", (index_dim, dim))?,
-                gates: matrix(arena, "mtp.0.attn.indexer.kpool_gate", (index_dim, dim))?,
-                head_weights: matrix(
+                keys: device.matrix(arena, "mtp.0.attn.indexer.wk.weight", (index_dim, dim))?,
+                gates: device.matrix(arena, "mtp.0.attn.indexer.kpool_gate", (index_dim, dim))?,
+                head_weights: device.matrix(
                     arena,
                     "mtp.0.attn.indexer.weights_proj.weight",
                     (index_heads, dim),
                 )?,
-                queries: matrix(
+                queries: device.matrix(
                     arena,
                     "mtp.0.attn.indexer.wq_b.weight",
                     (index_heads * index_dim, q_lora),
@@ -781,10 +781,10 @@ impl MtpDraft {
             None
         };
         let absorbed = AbsorbedTensors {
-            q_a: matrix(arena, "mtp.0.attn.wq_a.weight", (q_lora, dim))?,
-            kv_a: matrix(arena, "mtp.0.attn.wkv.weight", (latent, dim))?,
-            q_b: matrix(arena, "mtp.0.attn.wq_b.weight", (heads * nope, q_lora))?,
-            out: matrix(arena, "mtp.0.attn.wo.weight", (dim, heads * value))?,
+            q_a: device.matrix(arena, "mtp.0.attn.wq_a.weight", (q_lora, dim))?,
+            kv_a: device.matrix(arena, "mtp.0.attn.wkv.weight", (latent, dim))?,
+            q_b: device.matrix(arena, "mtp.0.attn.wq_b.weight", (heads * nope, q_lora))?,
+            out: device.matrix(arena, "mtp.0.attn.wo.weight", (dim, heads * value))?,
             norms: (
                 device.stated_vector(
                     arena,
@@ -826,17 +826,17 @@ impl MtpDraft {
             None
         } else {
             Some(Mlp {
-                gate: matrix(
+                gate: device.matrix(
                     arena,
                     "mtp.0.ffn.shared_experts.w1.weight",
                     (shared_inter, dim),
                 )?,
-                up: matrix(
+                up: device.matrix(
                     arena,
                     "mtp.0.ffn.shared_experts.w3.weight",
                     (shared_inter, dim),
                 )?,
-                down: matrix(
+                down: device.matrix(
                     arena,
                     "mtp.0.ffn.shared_experts.w2.weight",
                     (dim, shared_inter),
@@ -844,7 +844,7 @@ impl MtpDraft {
             })
         };
         let ffn = FfnTensors::Moe {
-            router: matrix(arena, "mtp.0.ffn.gate.weight", (experts, dim))?,
+            router: device.matrix(arena, "mtp.0.ffn.gate.weight", (experts, dim))?,
             route: StatedRoute::Noaux {
                 bias: device.stated_vector(
                     arena,
@@ -1684,8 +1684,8 @@ impl StageDraft {
             device.stated_vector(arena, tail("hnorm")?, (width, false), &mut allocations)?;
         let embed_norm =
             device.stated_vector(arena, tail("enorm")?, (dim, false), &mut allocations)?;
-        let embedding = matrix(arena, tail("e_proj")?, (dim, dim))?;
-        let hidden = matrix(arena, tail("h_proj")?, (dim, dim))?;
+        let embedding = device.matrix(arena, tail("e_proj")?, (dim, dim))?;
+        let hidden = device.matrix(arena, tail("h_proj")?, (dim, dim))?;
         let exit =
             device.stated_low_rank(arena, (Some(at), "hc_head"), (hc, dim), &mut allocations)?;
         // The fold the stage's entry reads: the layout's (`draft_fold`: the mean unless it states

@@ -2,7 +2,7 @@
 
 Status: **served on the base at one rank.** The checkpoint is `Qwen/Qwen4-35B-A3B-FP8`
 (weight selector `qwen4-35b-a3b-fp8`, Apache-2.0), a `qwen4_moe` model. It has no model crate:
-the base builds it at load from the checkpoint's own description (decisions D162 to D164).
+the base builds it at load from the checkpoint's own description (decisions D162 to D166).
 
 ## The model
 
@@ -35,8 +35,11 @@ is no conversion step.
 | Draft stage entry | `StreamFold::Each`, `crates/sparkflash-ops/src/roles.rs` |
 | Chat protocol | `crates/sparkflash-api/src/qwen4_prompt.rs`, `Dialect::Qwen4` |
 
-No kernel is new. The experts run GLM's block-scaled bodies, the dense projections the tiled
-BF16 row GEMV, the Gated DeltaNet and attention layers the bodies Qwen3.8 runs on the base.
+The experts run GLM's block-scaled bodies, the dense projections the tiled BF16 row GEMV, the
+Gated DeltaNet and attention layers the bodies Qwen3.8 runs on the base. At one rank the
+projections of 16 MiB or more and the LM head are also held in the lossless packed form, beside
+their rows, and a decode step reads those copies on the tensor cores (D166, 2.8 GB;
+`SPARKFLASH_DENSE_WEIGHTS=checkpoint` serves without them, to the same bits).
 
 ## Serving
 
@@ -87,14 +90,19 @@ one stream.
 | Drafted decode, the producer's entry (D163) | 44.2 tok/s, accept length 1.95-2.44 |
 | Drafted decode, drafts scored against the E4M3 head copy (D165) | 48.0 tok/s, 2.22 tokens a step |
 | Drafted decode, four drafts a step | 43.4 tok/s, 2.32 tokens a step |
+| Drafted decode, packed copies of the large projections (D166) | 48.6 tok/s (48.0 without them in the same build) |
+| Plain decode, packed copies (D166) | 33.4 tok/s |
 | Drafted against plain | identical on 6 of 6 turns |
 | Prompt, 7.6K tokens | 3.8 s (2.0K tok/s) |
 | Prompt, 30.4K tokens | 17.8 s (1.7K tok/s) |
 
-A drafted step's device time (45 ms, three rows), by the stage ledger after D165: 21 ms the
-dense BF16 row projections (about 3.4 GiB of weights a step), 9.4 ms the routed experts of the
-three rows, 4.5 ms the verify rows' LM head (970 MiB), 4.1 ms the two drafts' head passes over
-the E4M3 copy, and 6.5 ms the small kernels (norms, mixers, the recurrent scan, the router).
+A drafted step's device time (47 ms with every launch timed, three rows), by the stage ledger
+after D166: 15.4 ms the 118 launches over packed copies (the large projections and the verify
+rows' head, 2.8 GB a step), 9.6 ms the routed experts (126 launches, each expert read once a
+step), 9.1 ms the 586 small BF16 projections (the residual mixers, the shared expert, the
+router, the key and value projections: about 1 GiB, most of the time launch and split overhead),
+4.1 ms the two drafts' head passes over the E4M3 copy, and 6.5 ms the 700 small kernels (norms,
+mixers, the recurrent scan). The step is bound by the bytes it reads, at 170 to 230 GiB/s.
 
 ## Not verified
 

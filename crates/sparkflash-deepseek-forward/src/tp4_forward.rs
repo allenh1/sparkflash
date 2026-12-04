@@ -11890,6 +11890,8 @@ struct DeviceLayer<'a> {
     native_shared: bool,
     /// The released routed geometry, asserted at open.
     routed_geometry: RoutedGeometry,
+    /// The packed copies of a stated stack's dense BF16 matrices, made as its tensors are bound.
+    dense: std::cell::RefCell<stated::DenseCopies>,
     /// (layer, expert, matrix) arena pointers for this rank's shard of every routed expert:
     /// attached once after open, never copied. None means the routed stage refuses by name.
     routed: Option<Vec<Vec<[crate::resident_weights::MatrixBind; 3]>>>,
@@ -13273,6 +13275,7 @@ impl<'a> DeviceLayer<'a> {
             capacity_rows,
             kv_cache_bytes,
             routed_geometry,
+            dense: std::cell::RefCell::new(stated::DenseCopies::open(world)?),
             routed: None,
             router: None,
             router_vl: None,
@@ -15747,6 +15750,7 @@ impl Drop for DeviceLayer<'_> {
         if let Some(stated) = self.stated.take() {
             stated.release(self.cuda);
         }
+        self.dense.borrow().release(self.cuda);
         if let Some(mut ring) = self.seam_ring.take() {
             // With lanes the rings, stores and keys are the selected lane's, inside the lanes'
             // reservation (they drop with it); the single sequence's were freed at attach.

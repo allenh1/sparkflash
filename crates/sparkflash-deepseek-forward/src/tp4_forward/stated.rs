@@ -666,6 +666,105 @@ pub(super) fn matrix(
     }
 }
 
+/// The fewest weights a dense BF16 matrix has for [DenseCopies] to copy it: 16 MiB of BF16 rows.
+/// The packed tensor-core tile reads 23% fewer bytes with three loads where the BF16 one has
+/// one, and a row's escapes wait on its offsets; measured at three rows
+/// (`measure_the_tiled_row_gemvs`), it is 5 to 16% quicker than the BF16 tile from 16 MiB up
+/// and level or slower on the 2 to 4 MiB matrices (a shared expert's, a residual mixer's).
+const DENSE_COPY_WEIGHTS: usize = 1 << 23;
+
+/// The packed copies of a stated stack's dense BF16 matrices ([sparkflash_ops::packed]), in the
+/// tiled layout beside the rows: what the tensor-core row GEMV reads at a decode step or a
+/// verify, the BF16 rows' bits from three quarters of their bytes, where the step is bound by
+/// those bytes. Every other body (the bulk tiles, a host read) keeps the BF16 rows.
+///
+/// A one-rank group takes the copies unless `SPARKFLASH_DENSE_WEIGHTS=checkpoint` says not to.
+/// A tensor-parallel group never does, whatever the switch says to the arms that pack their own
+/// rows: the copies are bytes on top (77% of the copied BF16 bytes a rank), a group's ranks were
+/// sized without them, and no group was measured with them (D166). Nor does a run with the
+/// decode tensor cores off, whose FMA tile reads the BF16 rows as fast.
+pub(super) struct DenseCopies {
+    set: sparkflash_ops::packed::PackedSet<sparkflash_ops::packed::Tiled>,
+    kernels: Option<sparkflash_ops::packed::Kernels>,
+}
+
+impl DenseCopies {
+    /// An empty set for a group of `world` ranks.
+    ///
+    /// # Errors
+    /// A switch that names no form.
+    pub(super) fn open(world: usize) -> Result<Self, String> {
+        use sparkflash_ops::packed::{Form, PackedSet, Placement};
+        let asked = Form::from_env()?;
+        let tensor_cores = sparkflash_model::active_profile().decode.tensor_cores != Some(false);
+        let form = if world == 1 && tensor_cores {
+            asked
+        } else {
+            Form::Checkpoint
+        };
+        Ok(Self {
+            set: PackedSet::new(form, Placement::Beside).tiled(),
+            kernels: None,
+        })
+    }
+
+    /// `matrix` with its packed copy, made (and checked against the BF16 rows) the first time
+    /// the matrix is seen: a BF16 matrix of [DENSE_COPY_WEIGHTS] weights or more in a shape the
+    /// form takes. Any other matrix comes back as it is.
+    ///
+    /// # Errors
+    /// A driver failure, or a copy that does not unpack to the BF16 rows.
+    pub(super) fn with_copy(
+        &mut self,
+        cuda: &Cuda,
+        mut matrix: TiledMatrix,
+    ) -> Result<TiledMatrix, String> {
+        if !self.set.packs()
+            || matrix.scales.is_some()
+            || matrix.rows * matrix.columns < DENSE_COPY_WEIGHTS
+            || !sparkflash_ops::packed::packable(matrix.rows, matrix.columns)
+        {
+            return Ok(matrix);
+        }
+        if self.set.get(matrix.weight).is_none() {
+            let kernels = match self.kernels {
+                Some(kernels) => kernels,
+                None => *self
+                    .kernels
+                    .insert(sparkflash_ops::packed::Kernels::load(cuda)?),
+            };
+            self.set.pack(
+                cuda,
+                &kernels,
+                &[(matrix.weight, matrix.rows, matrix.columns)],
+                0,
+            )?;
+        }
+        matrix.packed = self.copy_of(&matrix);
+        Ok(matrix)
+    }
+
+    /// The planes of the copy made for `matrix`'s rows, if one was: the whole copy's columns
+    /// and no more rows than it holds.
+    pub(super) fn copy_of(&self, matrix: &TiledMatrix) -> Option<[u64; 4]> {
+        let copy = self.set.get(matrix.weight)?;
+        copy.admits(matrix.rows, matrix.columns, Deviceptr(0))
+            .ok()
+            .map(|()| copy.tiled_planes())
+    }
+
+    /// One line for the boot log.
+    pub(super) fn summary(&self) -> String {
+        self.set.summary()
+    }
+
+    /// Frees the copies.
+    pub(super) fn release(&self, cuda: &Cuda) {
+        let held: Vec<Deviceptr> = self.set.allocations().collect();
+        cuda.free_buffers(&held.iter().collect::<Vec<_>>());
+    }
+}
+
 /// A `kv_b` (`[heads (nope + value), latent]` values) in the absorbed attention's f32 layout
 /// ([AbsorbedWeights::kv_b]): a head's key rows as stored, then its value rows transposed to
 /// `[latent][value]`, as little-endian bytes.
@@ -1189,7 +1288,7 @@ impl DeviceLayer<'_> {
             .slice(&format!("{stem}.scale"))
             .filter(|scales| scales.bytes == blocks * 2)
         else {
-            return matrix(arena, name, (rows, columns));
+            return self.matrix(arena, name, (rows, columns));
         };
         let weight = slice(arena, name)?;
         if weight.bytes != rows * columns {
@@ -1201,6 +1300,19 @@ impl DeviceLayer<'_> {
         let wide = self.widened_block_scales(scales.ptr, blocks)?;
         let ptr = self.stated_upload(&wide, &mut widened.borrow_mut())?;
         Ok(TiledMatrix::whole(weight.ptr, Some(ptr), rows, columns))
+    }
+
+    /// The rank's matrix `name` ([matrix]) with its packed copy where the stack takes one
+    /// ([DenseCopies]): what a body's row projections read.
+    pub(super) fn matrix(
+        &self,
+        arena: &sparkflash_device::arena::ResidentArena,
+        name: &str,
+        shape: (usize, usize),
+    ) -> Result<TiledMatrix, String> {
+        self.dense
+            .borrow_mut()
+            .with_copy(self.cuda, matrix(arena, name, shape)?)
     }
 
     /// `blocks` 128 x 128 block scales stored as BF16 at `scales`, widened to the f32 the E4M3
@@ -2191,6 +2303,19 @@ impl DeviceLayer<'_> {
                 self.dim
             ));
         }
+        // The width-free head is the stack's largest dense matrix: its copy is made here, and
+        // the head finds it by the rows' address ([DenseCopies::copy_of]).
+        if width_free.is_some()
+            && let Some(head) = arena.slice("head.weight")
+            && head.bytes.is_multiple_of(2 * self.dim)
+        {
+            let rows = head.bytes / (2 * self.dim);
+            self.dense.borrow_mut().with_copy(
+                cuda,
+                TiledMatrix::whole(head.ptr, None, rows, self.dim),
+            )?;
+        }
+        eprintln!("[stated] {}", self.dense.borrow().summary());
         self.stated = Some(StatedDevice {
             residual,
             tiled,

@@ -66,6 +66,9 @@ pub const GEMV_GROUPS: usize = GEMV_GROUP_ROWS / GEMV_MAX_BATCH;
 const TILE_ROWS: usize = 32;
 /// The tokens one z-block of the tensor-core row GEMV takes (`TGM_GROUP`).
 pub const MMA_GROUP_ROWS: usize = 32;
+/// The most rows a launch takes over a matrix's packed copy ([TiledProjection::packed_rows]):
+/// one z-block, whose tokens share one read of the weight.
+pub const PACKED_MMA_ROWS: usize = MMA_GROUP_ROWS;
 /// The side of a block-scaled FP8 tile, and of an activation's quantised block.
 pub const FP8_BLOCK: usize = 128;
 /// BLOCK_Q8_SHARED: the q8 GEMM's cp.async stages and a column tile's weight scales.
@@ -105,7 +108,9 @@ pub struct TiledMatrix {
     pub columns: usize,
     /// The first rows of the second, third and fourth parts (`rows` for a part that is absent).
     pub parts: [usize; 3],
-    /// A packed copy of a BF16 matrix's rows ([crate::packed]): its four tiled planes.
+    /// A packed copy of a BF16 matrix's rows ([crate::packed]) beside them: its four tiled
+    /// planes. The row GEMV reads it where it has a packed reader, and the BF16 rows stay for
+    /// every other body; the bits are the BF16 rows' either way.
     pub packed: Option<[u64; 4]>,
 }
 
@@ -197,6 +202,9 @@ pub struct TiledProjection {
     /// `token_gemv_tiled_e4m3_block_mma_n{1,2,4}`: an E4M3 matrix's, for an input the release
     /// does not quantise; absent with [Self::mma].
     mma_fp8: Option<[Bound; 3]>,
+    /// `token_gemv_tiled_packed_mma_n{1,2,4}`: [Self::mma] over a matrix's packed copy, the same
+    /// bits from three quarters of the bytes; absent with [Self::mma].
+    mma_packed: Option<[Bound; 3]>,
     /// `token_quantise_e4m3_blocks`: a BF16 matrix to that form.
     blocks: Bound,
     /// `block_quantise_rows`, `block_prefill_fp8b128_mma(_bf16a)`, `block_prefill_exact_bf16`.
@@ -244,6 +252,16 @@ impl TiledProjection {
             ("token_gemv_tiled_e4m3_block_mma_n1", Precision::Fp8E4M3),
             ("token_gemv_tiled_e4m3_block_mma_n2", Precision::Fp8E4M3),
             ("token_gemv_tiled_e4m3_block_mma_n4", Precision::Fp8E4M3),
+        ],
+    };
+
+    /// The BF16 row GEMV's tensor-core forms over the packed form, as [Self::MMA].
+    pub const MMA_PACKED: KernelTable<3> = KernelTable {
+        image: Image::Decode,
+        symbols: [
+            ("token_gemv_tiled_packed_mma_n1", Precision::Bf16),
+            ("token_gemv_tiled_packed_mma_n2", Precision::Bf16),
+            ("token_gemv_tiled_packed_mma_n4", Precision::Bf16),
         ],
     };
 
@@ -309,11 +327,15 @@ impl TiledProjection {
         }
         let gemv = Self::GEMV.load(cuda)?;
         // The decode rows take the tensor cores unless the profile turns them off.
-        let (mma, mma_fp8) =
+        let (mma, mma_fp8, mma_packed) =
             if sparkflash_model::active_profile().decode.tensor_cores == Some(false) {
-                (None, None)
+                (None, None, None)
             } else {
-                (Some(Self::MMA.load(cuda)?), Some(Self::MMA_FP8.load(cuda)?))
+                (
+                    Some(Self::MMA.load(cuda)?),
+                    Some(Self::MMA_FP8.load(cuda)?),
+                    Some(Self::MMA_PACKED.load(cuda)?),
+                )
             };
         let [blocks] = Self::BLOCKS.load(cuda)?;
         let [
@@ -345,6 +367,7 @@ impl TiledProjection {
             gemv,
             mma,
             mma_fp8,
+            mma_packed,
             blocks,
             prefill: [quantiser, fp8, fp8_bf16a, exact],
             fp8_held: [fp8_held, fp8_bf16a_held],
@@ -485,7 +508,11 @@ impl TiledProjection {
     ) -> Result<bool, BackendError> {
         let tiles = matrix.rows.div_ceil(TILE_ROWS);
         if let Some(kernel) = self.mma_kernel(matrix, rows) {
-            let mut args = vec![matrix.weight.0];
+            let packed = self.packed_rows(matrix, rows);
+            let mut args = match packed {
+                Some(planes) => planes[..3].to_vec(),
+                None => vec![matrix.weight.0],
+            };
             args.extend(matrix.scales.map(|scales| scales.0));
             args.extend([
                 input.0,
@@ -498,6 +525,7 @@ impl TiledProjection {
             ]);
             args.extend(matrix.parts.map(|start| start as u64));
             args.push(u64::from(held));
+            args.extend(packed.map(|planes| planes[3]));
             cx.launch(
                 kernel,
                 (
@@ -554,16 +582,30 @@ impl TiledProjection {
         Ok(false)
     }
 
+    /// The packed copy the tensor-core row GEMV reads for `rows` rows of `matrix`: a BF16
+    /// matrix's, up to [PACKED_MMA_ROWS] rows. The row GEMV is bound by the weight's bytes there,
+    /// and the packed kernel gives the BF16 one's bits from three quarters of them; past that the
+    /// tiles are bound by their products and read the BF16 rows.
+    fn packed_rows(&self, matrix: &TiledMatrix, rows: usize) -> Option<[u64; 4]> {
+        self.mma_packed?;
+        matrix
+            .packed
+            .filter(|_| matrix.scales.is_none() && rows <= PACKED_MMA_ROWS)
+    }
+
     /// The tensor-core row GEMV for `rows` rows of `matrix`, when it takes them, under a profile
-    /// that keeps `decode.tensor_cores` on: a plain BF16 matrix (no packed copy) of whole 16-byte
-    /// steps, or an E4M3 matrix of whole 128-column blocks whose parts start on a band of blocks,
-    /// when the release does not quantise its input (the quantising row GEMV is the FMA one).
-    /// The n8 tiles cover the launch's tokens, up to a group's 32.
+    /// that keeps `decode.tensor_cores` on: a BF16 matrix of whole 16-byte steps (over its packed
+    /// copy where [Self::packed_rows] has it), or an E4M3 matrix of whole 128-column blocks whose
+    /// parts start on a band of blocks, when the release does not quantise its input (the
+    /// quantising row GEMV is the FMA one). The n8 tiles cover the launch's tokens, up to a
+    /// group's 32.
     fn mma_kernel(&self, matrix: &TiledMatrix, rows: usize) -> Option<Bound> {
-        if matrix.packed.is_some() || !matrix.weight.0.is_multiple_of(16) {
+        if !matrix.weight.0.is_multiple_of(16) {
             return None;
         }
-        let [n1, n2, n4] = if matrix.scales.is_some() {
+        let [n1, n2, n4] = if self.packed_rows(matrix, rows).is_some() {
+            self.mma_packed?
+        } else if matrix.scales.is_some() {
             let banded = |start: &usize| start.is_multiple_of(FP8_BLOCK) || *start == matrix.rows;
             if self.quantise
                 || !matrix.columns.is_multiple_of(FP8_BLOCK)

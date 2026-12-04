@@ -6529,7 +6529,9 @@ impl DeviceLayer<'_> {
         let full_head = || {
             if width_free {
                 let cap = capped.map_or(0.0, |(_, cap)| cap);
-                let whole = sparkflash_ops::tiled::TiledMatrix::whole(tail.head_weight, None, vocab, dim);
+                let mut whole =
+                    sparkflash_ops::tiled::TiledMatrix::whole(tail.head_weight, None, vocab, dim);
+                whole.packed = self.dense.borrow().copy_of(&whole);
                 let head = copy.unwrap_or(&whole);
                 return self.width_free_head(rows, head, n, (scored, cap), head_noise);
             }
