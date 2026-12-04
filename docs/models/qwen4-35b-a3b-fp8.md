@@ -44,7 +44,10 @@ attention layers attend over their picked positions on tensor cores (D167,
 `token_attn_group_mma`; `SPARKFLASH_TYPED_ATTENTION=scalar` restores the scalar bodies' bits). The prompt projections take one BF16 plane of their inputs,
 which are BF16 values already, so the split's second chain is skipped to the same bits (D168,
 `SPARKFLASH_PREFILL_ACTIVATION=split` runs it). The indexer's pooled scores take the tensor cores too (D169,
-`token_qsa_scores_mma`; `SPARKFLASH_TYPED_INDEX_SCORES=scalar` restores the scalar body's bits).
+`token_qsa_scores_mma`; `SPARKFLASH_TYPED_INDEX_SCORES=scalar` restores the scalar body's bits). A prompt chunk's n-gram
+embedding rows (about 65K random 128-byte reads from the 19 GiB table) are read on the prefill
+readers while the chunk before it runs, into one of two pinned buffers; read in line they idled
+the device about 0.45 s a 4,096-row chunk.
 
 ## Serving
 
@@ -106,6 +109,7 @@ one stream.
 | Cold prose prompt, 8,132 / 33,661 tokens, one BF16 plane (D168) | 4.46 s / 18.17 s (1.85K tok/s), same bits |
 | Cold prose prompt, 8,132 / 33,661 tokens, index scores on tensor cores (D169) | 4.31 s / 16.88 s (1.99K tok/s) |
 | Held-out NLL, 1,536 forced tokens after 9K-28K, scalar / tensor-core index scores (D169) | 1.6860 / 1.6875 (paired +0.0015 +- 0.0043) |
+| Cold prose prompt, 8,132 / 33,661 tokens, each chunk's PLE rows read under the chunk before | 3.77 s / 14.65 s (2.30K tok/s), same bits |
 
 A drafted step's device time (47 ms with every launch timed, three rows), by the stage ledger
 after D166: 15.4 ms the 118 launches over packed copies (the large projections and the verify

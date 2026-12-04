@@ -29,10 +29,11 @@ use super::batch::{Batch, Emission, Pools, Under};
 use super::draft::DraftState;
 use super::rows::{R_MAX, RowsState};
 use super::sample::Sampler;
+use super::stated::{StatedPle, StatedPleRows};
 use super::*;
 use crate::device_link::{DeviceFinish, DeviceLink, DeviceOutcome};
 use sparkflash_engram::store::AlignedBuffer;
-use sparkflash_kernels::cuda_driver::HostMapped;
+use sparkflash_kernels::cuda_driver::{HostMapped, StreamEvent};
 use sparkflash_model::speculation::{DepthPolicy, StepCost};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1561,11 +1562,108 @@ impl DeviceLayer<'_> {
         (p0, n): (usize, usize),
         row0: usize,
     ) -> Result<(), String> {
+        let Some((ple, ple_rows)) = self.ple_parts(rows, reader, row0 + n)? else {
+            return Ok(());
+        };
+        let cap = ple.staging_rows;
+        let Some(gather) = Self::ple_plan(reader, history, (p0, n), (row0, cap))? else {
+            return Ok(());
+        };
+        Self::ple_stride(ple, &gather)?;
+        {
+            let mut dirty = ple.dirty.borrow_mut();
+            if dirty
+                .iter()
+                .any(|&(start, end)| start < row0 + n && row0 < end)
+            {
+                self.cuda.host_wait(&ple.fence)?;
+                dirty.clear();
+            }
+        }
+        gather.read_all(&Staging::of(&ple.staging), ENGRAM_READ_THREADS)?;
+        self.ple_upload(ple, ple_rows, (&ple.staging, &ple.fence), row0, n)?;
+        ple.dirty.borrow_mut().push((row0, row0 + n));
+        Ok(())
+    }
+
+    /// Starts a bulk chunk's PLE reads (rows p0..p0+n of `history`) on the prefill readers into
+    /// ahead buffer `buffer`, to run under the chunk before it; [Self::ple_take_ahead] uploads
+    /// them. The same reads as [Self::ple_set_rows], so the same codes. None for a stack with no
+    /// PLE.
+    ///
+    /// # Errors
+    /// As [Self::ple_set_rows], or a buffer past the two.
+    pub(super) fn ple_submit<'r>(
+        &self,
+        rows: &RowsState,
+        reads: &Reads<'r>,
+        reader: &'r EngramReader,
+        history: &[u32],
+        (p0, n): (usize, usize),
+        buffer: usize,
+    ) -> Result<Option<Arc<GatherTask<'r>>>, String> {
+        let Some((ple, _)) = self.ple_parts(rows, reader, n)? else {
+            return Ok(None);
+        };
+        let ahead = ple
+            .ahead
+            .get(buffer)
+            .ok_or_else(|| format!("ple submit: buffer {buffer} of two"))?;
+        let Some(gather) = Self::ple_plan(reader, history, (p0, n), (0, ple.staging_rows))? else {
+            return Ok(None);
+        };
+        Self::ple_stride(ple, &gather)?;
+        // The buffer's last copy (two chunks back) has run before its rows are written again.
+        self.cuda.host_wait(&ahead.fence)?;
+        reads
+            .submit(gather, Staging::of(&ahead.staging), prefill_read_threads())
+            .map(Some)
+    }
+
+    /// Waits for `task`'s reads ([Self::ple_submit] into `buffer`, `n` rows) and queues them into
+    /// `rows`' codes at row 0.., as [Self::ple_set_rows] does with its own.
+    ///
+    /// # Errors
+    /// A failed read, a buffer past the two, or the driver's refusal.
+    pub(super) fn ple_take_ahead<'r>(
+        &self,
+        rows: &RowsState,
+        reads: &Reads<'r>,
+        reader: &EngramReader,
+        task: &GatherTask<'r>,
+        buffer: usize,
+        n: usize,
+    ) -> Result<(), String> {
+        reads.wait_all(task)?;
+        let Some((ple, ple_rows)) = self.ple_parts(rows, reader, n)? else {
+            return Ok(());
+        };
+        if task.gather.n != n || task.gather.row0 != 0 {
+            return Err(format!(
+                "ple take: the reads hold {} rows at {}, the chunk takes {n} at 0",
+                task.gather.n, task.gather.row0
+            ));
+        }
+        let ahead = ple
+            .ahead
+            .get(buffer)
+            .ok_or_else(|| format!("ple take: buffer {buffer} of two"))?;
+        self.ple_upload(ple, ple_rows, (&ahead.staging, &ahead.fence), 0, n)
+    }
+
+    /// The device's PLE half and `rows`' PLE rows, checked against the reader's tables and rows
+    /// 0..`end` of both: None for a stack with no PLE.
+    fn ple_parts<'s>(
+        &'s self,
+        rows: &'s RowsState,
+        reader: &EngramReader,
+        end: usize,
+    ) -> Result<Option<(&'s StatedPle, &'s StatedPleRows)>, String> {
         let device = self.stated.as_ref().and_then(|stated| stated.ple.as_ref());
         let state = rows.stated.as_ref().and_then(|state| state.ple.as_ref());
         let (ple, ple_rows) = match (device, state) {
             (Some(ple), Some(ple_rows)) => (ple, ple_rows),
-            (None, _) if reader.ple.is_empty() => return Ok(()),
+            (None, _) if reader.ple.is_empty() => return Ok(None),
             (None, _) => {
                 return Err(format!(
                     "ple set: the reader holds {} PLE tables and the device runs no PLE",
@@ -1594,16 +1692,16 @@ impl DeviceLayer<'_> {
             ));
         }
         let cap = ple.staging_rows;
-        if row0 + n > cap.min(ple_rows.rows) {
+        if end > cap.min(ple_rows.rows) {
             return Err(format!(
-                "ple set: step rows {row0}..{} past the {cap}-row staging or the {}-row state",
-                row0 + n,
+                "ple set: step rows ..{end} past the {cap}-row staging or the {}-row state",
                 ple_rows.rows
             ));
         }
-        let Some(gather) = Self::ple_plan(reader, history, (p0, n), (row0, cap))? else {
-            return Ok(());
-        };
+        Ok(Some((ple, ple_rows)))
+    }
+
+    fn ple_stride(ple: &StatedPle, gather: &EngramGather<'_>) -> Result<(), String> {
         let embed = ple.geometry.embed;
         if gather.stride != embed {
             return Err(format!(
@@ -1611,27 +1709,29 @@ impl DeviceLayer<'_> {
                 gather.stride
             ));
         }
-        {
-            let mut dirty = ple.dirty.borrow_mut();
-            if dirty
-                .iter()
-                .any(|&(start, end)| start < row0 + n && row0 < end)
-            {
-                self.cuda.host_wait(&ple.fence)?;
-                dirty.clear();
-            }
-        }
-        gather.read_all(&Staging::of(&ple.staging), ENGRAM_READ_THREADS)?;
-        for slot in 0..gather.slots() {
+        Ok(())
+    }
+
+    /// Queues rows row0..row0+n of `staging` into `ple_rows`' codes, marks `fence` after them and
+    /// notes the rows the codes now hold.
+    fn ple_upload(
+        &self,
+        ple: &StatedPle,
+        ple_rows: &StatedPleRows,
+        (staging, fence): (&HostMapped, &StreamEvent),
+        row0: usize,
+        n: usize,
+    ) -> Result<(), String> {
+        let (cap, embed) = (ple.staging_rows, ple.geometry.embed);
+        for slot in 0..ple.scales.len() {
             self.cuda.copy_htod_async(
                 &Deviceptr(ple_rows.codes.0 + ((slot * ple_rows.rows + row0) * embed) as u64),
-                &ple.staging,
+                staging,
                 (slot * cap + row0) * embed,
                 n * embed,
             )?;
         }
-        self.cuda.run_mark(&ple.fence)?;
-        ple.dirty.borrow_mut().push((row0, row0 + n));
+        self.cuda.run_mark(fence)?;
         let mut staged = ple.staged.borrow_mut();
         staged.retain(|&(codes, start, count)| {
             codes != ple_rows.codes.0 || start + count <= row0 || row0 + n <= start

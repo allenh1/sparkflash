@@ -389,6 +389,16 @@ pub(super) struct StatedPle {
     /// The rows each rows state's codes hold for the pass about to run, `(codes, row0, rows)`:
     /// a pass whose rows were not staged is refused by name, never run over stale codes.
     pub(super) staged: RefCell<Vec<(u64, usize, usize)>>,
+    /// A bulk prompt's next chunk's rows, read on the prefill readers under the chunk before it,
+    /// alternating between the two ([DeviceLayer::ple_submit]).
+    pub(super) ahead: [PleAhead; 2],
+}
+
+/// One pinned buffer a bulk chunk's PLE rows land in ahead of the chunk, at rows 0.. of
+/// [StatedPle::staging_rows] per layer, and the event recorded after its copy into the codes.
+pub(super) struct PleAhead {
+    pub(super) staging: HostMapped,
+    pub(super) fence: StreamEvent,
 }
 
 /// A rows state's PLE rows: every PLE layer's looked-up codes for the state's rows, and a
@@ -514,6 +524,10 @@ impl StatedDevice {
         if let Some(ple) = self.ple {
             cuda.free_host_mapped(&ple.staging);
             cuda.destroy_event(&ple.fence);
+            for ahead in &ple.ahead {
+                cuda.free_host_mapped(&ahead.staging);
+                cuda.destroy_event(&ahead.fence);
+            }
         }
     }
 }
@@ -2275,10 +2289,15 @@ impl DeviceLayer<'_> {
                 let staging_rows = bulk_rows
                     .max(super::rows::R_MAX)
                     .max(super::draft::draft_rows());
-                let staging = cuda.alloc_host_mapped(
-                    (scales.len() * staging_rows * ple_geometry.embed).max(1),
-                    &mut 0,
-                )?;
+                let bytes = (scales.len() * staging_rows * ple_geometry.embed).max(1);
+                let staging = cuda.alloc_host_mapped(bytes, &mut 0)?;
+                let ahead = || -> Result<PleAhead, String> {
+                    Ok(PleAhead {
+                        staging: cuda.alloc_host_mapped(bytes, &mut 0)?,
+                        fence: cuda.stream_event()?,
+                    })
+                };
+                let ahead = [ahead()?, ahead()?];
                 Some(StatedPle {
                     kernels,
                     geometry: ple_geometry,
@@ -2288,6 +2307,7 @@ impl DeviceLayer<'_> {
                     fence: cuda.stream_event()?,
                     dirty: RefCell::default(),
                     staged: RefCell::default(),
+                    ahead,
                 })
             }
             None => None,
