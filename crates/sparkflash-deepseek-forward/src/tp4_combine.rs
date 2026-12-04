@@ -599,7 +599,8 @@ impl fmt::Display for CombineRefusal {
         match self {
             Self::MissingStoredCubin { dir, expected } => write!(
                 f,
-                "stored-layout combine kernel unavailable: {expected} is not staged in {dir} (task-6 kernel). Refusing the four-rank combine rather than launching {PRE_ADDED_COMBINE_KERNEL} on stored rows, which would misindex every row after the first."
+                "stored-layout combine kernel unavailable: {expected} is not staged in {dir} (task-6 kernel). Refusing the four-rank combine rather than launching {} on stored rows, which would misindex every row after the first.",
+                pre_added_combine_kernel()
             ),
             Self::MissingStoredAbi { kernel } => write!(
                 f,

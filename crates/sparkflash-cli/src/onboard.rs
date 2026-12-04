@@ -40,7 +40,7 @@ use sparkflash_model::{
     ARMS, Architecture, DEFAULTS, MEMORY_FLOOR_BYTES, NODE_MEMORY_BUDGET_BYTES, Part, Target,
     canonical_model_type, find_model_by_type, gib,
 };
-use sparkflash_ops::{EnginePlan, bytes_per_token_floor, stored_bytes_floor};
+use sparkflash_ops::{EnginePlan, stored_bytes_floor};
 
 /// The device target the catalogue is read at. The phase-8 preview is a build-time question, so it
 /// asks the target this tree compiles kernels for.

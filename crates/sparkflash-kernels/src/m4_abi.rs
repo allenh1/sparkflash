@@ -1585,7 +1585,6 @@ fn every_static_assert_in_the_milestone_holds_under_rust_too() {
         let stripped = crate::c_decl::strip_comments(source);
         let mut table = Consts::parse(&stripped);
         table.extend(COMMON_HEADER);
-<<<<<<< HEAD
         // The certified head's shapes are instance arguments now: resolve its bounds through
         // the defines kernels/instances.toml gave the released compile group.
         if name == "cert_lm_head_sm121.cu" {
@@ -1594,11 +1593,11 @@ fn every_static_assert_in_the_milestone_holds_under_rust_too() {
             table.extend(crate::instances::CERT_LM_HEAD_SM121_DEFINES);
             table.extend(crate::instances::CERT_LM_HEAD_4096V16384_SM121_DEFINES);
         }
-=======
-        // A converted kernel's asserts read instance arguments; the generated defines are the same
-        // table the build passes to the compiler.
-        table.extend(crate::instances::FLASH_MLA_CSA2_SM121_DEFINES);
->>>>>>> 385f5df4 (kernels: take attention and selection shapes from kernel instances)
+        // The CSA2 sequence attention's asserts read its instance arguments too; the generated
+        // defines are the same table the build passes to the compiler.
+        if name == "flash_mla_csa2_sm121.cu" {
+            table.extend(crate::instances::FLASH_MLA_CSA2_SM121_DEFINES);
+        }
         let asserts = crate::c_decl::static_asserts(&stripped);
         let expected = ASSERT_COUNTS
             .iter()

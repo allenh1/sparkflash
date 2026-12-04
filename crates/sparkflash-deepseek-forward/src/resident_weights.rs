@@ -1505,14 +1505,16 @@ pub fn bind_rank_moe(
             "class": "routed_experts_down",
             "launch_compatible": false,
             "reason": format!(
-                "b12x_mxfp4_moe_sm121 reads the A8 pre-padded {padded_inter}-K row layout ({} packed bytes and {} scale bytes per output row); this rank's unconverted plan stores the checkpoint's {}-byte rows and {}-byte grid",
+                "{} reads the A8 pre-padded {padded_inter}-K row layout ({} packed bytes and {} scale bytes per output row); this rank's unconverted plan stores the checkpoint's {}-byte rows and {}-byte grid",
+                crate::plan::handles().moe_fallback,
                 padded_inter / 2,
                 padded_inter / 32,
                 local_inter / 2,
                 local_inter / 32,
             ),
             "remaining": format!(
-                "either launch the stored-layout kernel variant (b12x_mxfp4_moe_stored_sm121) or run `sparkflash convert` once offline to pre-pad w2 to the {padded_inter}-wide layout with no boot repack"
+                "either launch the stored-layout kernel variant ({}) or run `sparkflash convert` once offline to pre-pad w2 to the {padded_inter}-wide layout with no boot repack",
+                crate::tp4_combine::STORED_COMBINE_KERNEL
             ),
         })
     };
@@ -1531,7 +1533,8 @@ pub fn bind_rank_moe(
             "class": "shared_experts",
             "launch_compatible": true,
             "note": format!(
-                "b12x_mxfp8_dense_sm121 is runtime-shaped: w1/w3 launch with cols={local_inter}, inner={hidden} and w2 with cols={hidden}, inner={local_inter}, which is exactly the B12x arena slice shape"
+                "{} is runtime-shaped: w1/w3 launch with cols={local_inter}, inner={hidden} and w2 with cols={hidden}, inner={local_inter}, which is exactly the B12x arena slice shape",
+                crate::plan::handles().dense_fallback
             ),
         }),
         serde_json::json!({

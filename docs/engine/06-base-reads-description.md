@@ -309,7 +309,7 @@ The catalogue keys and the generated rules are:
 | `deepseek-hyperconnection` | the six mHC entries | `hidden_equals(5120).streams_between(4, 4)` |
 | `deepseek-rope` | `rope_rotate_bf16`, `kv_norm_rope_bf16`, `rope_rotate_rows_bf16` | `hidden_equals(5120)` |
 | `deepseek-quantize` | `w8a8_prologue_e4m3`, `w8a8_prologue_bf16_e4m3`, `window_quant_fp8_bf16` | `ANY` (`catalogue_hidden = false`) |
-| `deepseek-rmsnorm` | `rmsnorm_sm121` | `hidden_equals(5120)` |
+| `deepseek-rows-norm` | `rmsnorm_sm121` | `hidden_equals(5120)` (the rows family's `opt_rmsnorm_bf16` shares it) |
 
 `catalogue_hidden = false` is the runtime-width escape: the quantiser entries state that their
 body has no compiled hidden shape, and `sparkflash-ops/build.rs` then emits an open rule rather
@@ -340,7 +340,7 @@ width the kernel reads at run time.
 
 #### D.3 drafter
 
-The drafter is the second family moved: one source, `kernels/opt_draft_sm121.cu`, and the
+The drafter is the third family moved: one source, `kernels/opt_draft_sm121.cu`, and the
 fifteen entry symbols the DeepSeek MTP stage loads from `opt_draft_sm121.cubin` — `opt_draft_taps`,
 `norm_quant`, `attn`, `logits`, `head_fp8`, `head_fp8t`, `logits_fp8`, `markov`,
 `fold_prob`, `pick_prob`, `embed_blocks`, `markov_seqs`, `markov_seqs_mma`, `fold_seqs`
@@ -394,9 +394,10 @@ window 64 and Markov rank 128 are named but not read by the tap body). It builds
 with the k3 routed rows, so a change to one must be made with the other in view; a new key would
 have to be named by `shape_for` in `parts.rs`. The released cubin stayed at the baseline bytes
 without a baseline edit, and the second-shape cubin is outside the baseline by construction.
-#### D.2 Rows and bulk
 
-The second family is the multi-row decode twins, the bulk-prefill MMA bodies and the generic
+#### D.4 Rows and bulk
+
+The fourth family is the multi-row decode twins, the bulk-prefill MMA bodies and the generic
 dense/GEMV projections. Its sources are `opt_rows_sm121.cu`, `opt_mma_sm121.cu`,
 `opt_gemv_sm121.cu`, `opt_misc_sm121.cu`, `b12x_mxfp8_dense_sm121.cu`,
 `b12x_mxfp8_dense_m1_sm121.cu`, `b12x_mxfp8_gemv_m1_sm121.cu` and
@@ -458,7 +459,8 @@ alias block that D.2 uses, or the combined probe sees one family's macros in the
 Finally, a generic body that reads a width at run time does not have to claim the released width:
 the generated rule should carry the source's multiple (DenseMlp's `intermediate_multiple = 16`)
 rather than an equality the body does not require.
-#### D.2 head: the certified LM head and its reduction
+
+#### D.5 head: the certified LM head and its reduction
 
 **Sources and shapes.** `kernels/cert_lm_head_sm121.cu` owns the scalar and K8-batched certified
 screens; `kernels/lm_head_reduce_sm121.cu` owns the four-shard device reduction. Both take the
@@ -517,7 +519,9 @@ The generated `vocab_equals` is a new `ShapeConstraint` field; use it rather tha
 larger counts. The `m4_abi` static-assert scan resolves the released instance defines through
 `crate::instances::<CUBIN>_DEFINES`; a source whose asserts name a second-shape macro needs that
 cubin's generated defines too, or the scan sees an unknown identifier.
-#### D.2 vision
+
+
+#### D.6 vision
 
 The vision tower is the second family moved. `kernels/opt_vision_sm121.cu` exports ten entry
 symbols that the forward and the Inkling tower load by name from `opt_vision_sm121.cubin`:
@@ -587,7 +591,9 @@ before the include, and must put its own aliases after it, because the converted
 reduction width that is not a positive multiple of 32, an output width that is not a positive
 multiple of 8, or strides that are not multiples of 8, by name before the launch instead of
 silently computing a truncated tile.
-#### D.2 Attention and selection
+
+
+#### D.7 Attention and selection
 
 The attention and candidate-selection family follows D.1 with two new shape vocabularies:
 `mla` (the three CSA2 attention entries, the split-KV decode entry and D49's ring entry) and

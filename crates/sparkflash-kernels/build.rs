@@ -157,6 +157,28 @@ fn read_instances() -> Vec<Instance> {
         let keys: &[&str] = match family.as_str() {
             "router" => &["hidden", "experts", "top_k"],
             "routed" => &["hidden", "intermediate", "padded", "experts", "top_k"],
+            "seams" => &["hidden"],
+            // The DSpark drafter's one-rank geometry: the stream width and its copies, the tap
+            // layers, the attention latent and window, and the Markov head's rank.
+            "drafter" => &["hidden", "hc", "taps", "latent", "window", "markov_rank"],
+            // The multi-row/bulk family: every body is built for a hidden width; the
+            // routed-expert bodies also name the intermediate width, experts and slots.
+            "rows" => &["hidden", "intermediate", "experts", "top_k"],
+            // The certified head and the device reduction: the hidden width, this rank's
+            // vocabulary shard, and the rank shards the reduction folds.
+            "head" => &["hidden", "vocab_per_rank", "ranks"],
+            // The vision tower: width, query heads, patch side, MLP and aligner widths, and the
+            // expert count the image-token route selects over.
+            "vision" => &[
+                "hidden",
+                "heads",
+                "patch",
+                "intermediate",
+                "out_hidden",
+                "experts",
+                "top_k",
+            ],
+            // MLA / CSA2 attention: latent width, query and index head shapes, window, HSI pool.
             "mla" => &[
                 "hidden",
                 "heads",
@@ -171,6 +193,7 @@ fn read_instances() -> Vec<Instance> {
                 "ring_capacity",
                 "positions",
             ],
+            // Candidate selection: indexer head shape, position bound and part geometry.
             "select" => &[
                 "hidden",
                 "index_heads",

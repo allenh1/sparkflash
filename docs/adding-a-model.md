@@ -42,7 +42,6 @@ Before any code is written it prints:
 - the fit at TP 1, 2 and 4, and the stored bytes-per-token floor.
 
 `--config FILE` reads the document from disk; otherwise it uses the hub cache and only then the
-<<<<<<< HEAD
 Hub. `--own PART` names a part the family writes itself, in the catalogue's spelling
 (`dense_mlp`, `gqa_attention`, ...), and repeats for each. It matters for a family that
 replaces a part the catalogue also carries: the checkpoint's shape cannot tell that family's
@@ -52,7 +51,6 @@ the checkpoint does not run, or a step the shared walk does not host yet (an ind
 lookup, a residual mixer), is refused rather than listed and never stubbed. The tensor check
 reads safetensors headers (local, or ranged Hub reads) without weights; when no header is
 available the report says `tensors not checked` and is not clean.
->>>>>>> c7222c7b (scan: report what the checkpoint and target can actually run (#27))
 
 `--emit DIR` adds the last step:
 

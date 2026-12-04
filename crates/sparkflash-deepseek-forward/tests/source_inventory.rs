@@ -102,7 +102,7 @@ const BUDGET: &[(&str, Counts)] = &[
             model_constants: 0,
             shape_literals: 0,
             tensor_names: 1,
-            kernel_symbols: 0,
+            kernel_symbols: 17,
         },
     ),
     (
@@ -155,7 +155,7 @@ const BUDGET: &[(&str, Counts)] = &[
             model_config: 0,
             config_reads: 0,
             model_constants: 0,
-            shape_literals: 1,
+            shape_literals: 0,
             tensor_names: 0,
             kernel_symbols: 10,
         },
@@ -197,7 +197,7 @@ const BUDGET: &[(&str, Counts)] = &[
         "src/tp4_forward/spec.rs",
         Counts {
             model_config: 4,
-            config_reads: 3,
+            config_reads: 1,
             model_constants: 0,
             shape_literals: 1,
             tensor_names: 2,
