@@ -37,10 +37,12 @@
 //! [`crate::walk::WalkCapabilities`]; [`check_claims`] enforces that without booting anything.
 
 use std::any::Any;
+use std::time::Duration;
 
 use sparkflash_model::architecture::{Quantization, WeightFormat};
 use sparkflash_model::backend::{BackendError, StepOutput};
 
+use crate::group::{GroupWire, TickGroup};
 use crate::layout::StateKind;
 use crate::runtime::{Runtime, RuntimeSlot};
 use crate::walk::{Drafter, HeadRow, Pass, PassMask, Residual, Segment, Segments, Walk};
@@ -233,6 +235,9 @@ pub struct Fixture<W: Walk> {
     pub formats: Vec<FormatRule>,
     /// Files, sources or a device handle the walk borrows from, kept alive beside it.
     pub keep: Option<Box<dyn Any>>,
+    /// The tick group rank 0's walk steps with, when the fixture is a group's ([`local_group`]):
+    /// the checks then drive it as the group's rank 0.
+    pub group: Option<TickGroup>,
 }
 
 impl<W: Walk> Fixture<W> {
@@ -253,8 +258,122 @@ impl<W: Walk> Fixture<W> {
             floor_bytes_per_token,
             formats,
             keep,
+            group: None,
         }
     }
+
+    /// The same fixture as rank 0 of `group`, the tick group its peers mirror.
+    #[must_use]
+    pub fn in_group(mut self, group: TickGroup) -> Self {
+        self.group = Some(group);
+        self
+    }
+}
+
+/// How long a rank of a [`local_group`] has to open its walk and join rank 0.
+const LOCAL_GROUP_WAIT: Duration = Duration::from_secs(300);
+
+/// A tensor-parallel group of `world` ranks in this one process, for an arm's
+/// [`WalkFixture::fixture`] at TP 2 and TP 4.
+///
+/// `open(rank)` opens rank `rank`'s walk over the arm's in-process collective; every rank runs
+/// it at once, rank 0 on the calling thread and each worker on a thread of its own. The workers
+/// mirror rank 0's frames over one lane with the arm's wire, through a control hub on a loopback
+/// port, exactly as a served group's workers do over the network, and end when rank 0's group
+/// is dropped. Answers rank 0's walk, the group it steps with and the workers to keep alive
+/// (the fixture's `keep`).
+///
+/// # Errors
+/// A rank that does not open (its error, by rank), or a control channel that does not form.
+pub fn local_group<W, O, G>(
+    world: usize,
+    open: O,
+    wire: G,
+) -> Result<(W, TickGroup, Box<dyn Any>), BackendError>
+where
+    W: Walk,
+    O: Fn(usize) -> Result<W, BackendError> + Send + Sync + 'static,
+    G: Fn() -> Box<dyn GroupWire> + Send + Sync + 'static,
+{
+    use std::sync::{Arc, Mutex, mpsc};
+
+    use sparkflash_comm::control::{Tp4ControlHub, Tp4ControlWorker};
+
+    // Only a world the group cannot have is code `group`, which the TP check reports as a named
+    // skip; a rank that fails to open or join is a failure of the check, never a skip.
+    if world < 2 {
+        return Err(BackendError::new(
+            "group",
+            format!("a local group has two ranks or more, not {world}"),
+        ));
+    }
+    let failed = |what: String| BackendError::new("conformance", what);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")
+        .map_err(|error| failed(format!("a loopback control port: {error}")))?;
+    let address = listener
+        .local_addr()
+        .map_err(|error| failed(format!("the control port's address: {error}")))?;
+    let open = Arc::new(open);
+    let wire = Arc::new(wire);
+    let (opened, errors) = mpsc::channel::<String>();
+    let mut workers = Vec::with_capacity(world - 1);
+    for rank in 1..world {
+        let (open, wire, opened) = (Arc::clone(&open), Arc::clone(&wire), opened.clone());
+        let worker = std::thread::Builder::new()
+            .name(format!("local-rank-{rank}"))
+            .spawn(move || {
+                let fail = |error: String| {
+                    let _ = opened.send(format!("rank {rank}: {error}"));
+                };
+                let walk = match open(rank) {
+                    Ok(walk) => walk,
+                    Err(error) => return fail(error.to_string()),
+                };
+                let runtime = match Runtime::new(walk, 0) {
+                    Ok(runtime) => runtime,
+                    Err(error) => return fail(error.to_string()),
+                };
+                let rank_id = u32::try_from(rank).unwrap_or(u32::MAX);
+                let mut control =
+                    match Tp4ControlWorker::connect(address, rank_id, world, LOCAL_GROUP_WAIT) {
+                        Ok(control) => control,
+                        Err(error) => return fail(error.to_string()),
+                    };
+                if let Err(error) = control.handshake() {
+                    return fail(error.to_string());
+                }
+                let wire = wire();
+                // The mirror ends when rank 0's group closes the control channel.
+                let _ = crate::mirror_tick_lanes(&mut control, &runtime, &*wire, 1);
+            })
+            .map_err(|error| failed(format!("rank {rank}'s thread: {error}")))?;
+        workers.push(worker);
+    }
+    drop(opened);
+    let with_workers = |error: String| {
+        let mut detail = error;
+        for worker in errors.try_iter() {
+            detail.push_str("; ");
+            detail.push_str(&worker);
+        }
+        failed(detail)
+    };
+    // The hub starts before rank 0 opens: a rank-0 failure then drops a live hub, whose
+    // channel closes the workers' handshakes at once instead of at the wait's ceiling.
+    let hub = Tp4ControlHub::start_with_listener(listener, world, LOCAL_GROUP_WAIT)
+        .map_err(|error| with_workers(format!("the control hub: {error}")))?;
+    let walk = match open(0) {
+        Ok(walk) => walk,
+        Err(error) => {
+            drop(hub);
+            for worker in workers {
+                let _ = worker.join();
+            }
+            return Err(with_workers(format!("rank 0: {error}")));
+        }
+    };
+    let group = TickGroup::new(Arc::new(Mutex::new(hub)), wire());
+    Ok((walk, group, Box::new(workers)))
 }
 
 /// The fixture contract: the arm supplies a walk the generated checks can boot with no server.
@@ -283,6 +402,37 @@ pub trait WalkFixture: Walk {
     }
 }
 
+/// What the generated checks boot: a walk and its fixture.
+///
+/// Every [`WalkFixture`] walk is one. A crate whose walk is a type it does not own (an arm on the
+/// runtime's [`crate::PlanWalk`], or a family on a host it plugs into) states its fixture on a
+/// marker of its own instead, since it cannot implement [`WalkFixture`] for a foreign walk.
+pub trait ArmFixture {
+    /// The walk the checks drive.
+    type Walk: Walk;
+
+    /// As [`WalkFixture::fixture`].
+    ///
+    /// # Errors
+    /// As [`WalkFixture::fixture`].
+    fn fixture(world: usize) -> Result<Fixture<Self::Walk>, BackendError>;
+
+    /// As [`WalkFixture::tick_engine`].
+    fn tick_engine() -> bool;
+}
+
+impl<W: WalkFixture> ArmFixture for W {
+    type Walk = W;
+
+    fn fixture(world: usize) -> Result<Fixture<W>, BackendError> {
+        <W as WalkFixture>::fixture(world)
+    }
+
+    fn tick_engine() -> bool {
+        <W as WalkFixture>::tick_engine()
+    }
+}
+
 /// The answer one generated check gives.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CheckOutcome {
@@ -303,21 +453,23 @@ pub enum CheckOutcome {
 ///
 /// # Errors
 /// The arm's fixture is missing (code `fixture`), or a check ran and the arm disagreed.
-pub fn run_check<W: WalkFixture>(check: ConformanceCheck) -> Result<CheckOutcome, BackendError> {
-    if check == ConformanceCheck::DraftedEqualsPlain && !W::Drafter::PRESENT {
+pub fn run_check<A: ArmFixture>(check: ConformanceCheck) -> Result<CheckOutcome, BackendError> {
+    if check == ConformanceCheck::DraftedEqualsPlain
+        && !<<A::Walk as Walk>::Drafter as Drafter<A::Walk>>::PRESENT
+    {
         return Ok(CheckOutcome::Skipped(
             "the arm declares no drafter".to_owned(),
         ));
     }
-    check_claims::<W>(&[check]).map_err(|why| BackendError::new("conformance", why))?;
+    check_claims::<A::Walk>(&[check]).map_err(|why| BackendError::new("conformance", why))?;
     match check {
-        ConformanceCheck::WholePromptEqualsChunked => whole_prompt_equals_chunked::<W>(),
-        ConformanceCheck::AloneEqualsFour => alone_equals_four::<W>(),
-        ConformanceCheck::ContinuedEqualsCold => continued_equals_cold::<W>(),
-        ConformanceCheck::RewoundEqualsCold => rewound_equals_cold::<W>(),
-        ConformanceCheck::TpWithinExactness => tp_within_exactness::<W>(),
-        ConformanceCheck::NoUnrecordedWidening => no_unrecorded_widening::<W>(),
-        ConformanceCheck::DraftedEqualsPlain => drafted_equals_plain::<W>(),
+        ConformanceCheck::WholePromptEqualsChunked => whole_prompt_equals_chunked::<A>(),
+        ConformanceCheck::AloneEqualsFour => alone_equals_four::<A>(),
+        ConformanceCheck::ContinuedEqualsCold => continued_equals_cold::<A>(),
+        ConformanceCheck::RewoundEqualsCold => rewound_equals_cold::<A>(),
+        ConformanceCheck::TpWithinExactness => tp_within_exactness::<A>(),
+        ConformanceCheck::NoUnrecordedWidening => no_unrecorded_widening::<A>(),
+        ConformanceCheck::DraftedEqualsPlain => drafted_equals_plain::<A>(),
     }
 }
 
@@ -325,9 +477,9 @@ pub fn run_check<W: WalkFixture>(check: ConformanceCheck) -> Result<CheckOutcome
 ///
 /// The generated tests call this, so `onboard-gate.sh` can report per check pass, fail, skip or
 /// needs-fixture from the test output instead of treating an `#[ignore]`d test as a pass.
-pub fn run_generated<W: WalkFixture>(check: ConformanceCheck) {
+pub fn run_generated<A: ArmFixture>(check: ConformanceCheck) {
     let name = check.name();
-    match run_check::<W>(check) {
+    match run_check::<A>(check) {
         Ok(CheckOutcome::Passed) => {
             println!("conformance: {name}: PASS");
         }
@@ -372,8 +524,8 @@ enum PromptMode {
 }
 
 /// Whole prompt = chunked = token by token, with the same greedy tokens after the prompt.
-fn whole_prompt_equals_chunked<W: WalkFixture>() -> Result<CheckOutcome, BackendError> {
-    let fixture = W::fixture(1)?;
+fn whole_prompt_equals_chunked<A: ArmFixture>() -> Result<CheckOutcome, BackendError> {
+    let fixture = A::fixture(1)?;
     let whole = direct_run(&fixture.walk, &CONFORMANCE_PROMPT, PromptMode::Whole)?;
     let chunked = direct_run(&fixture.walk, &CONFORMANCE_PROMPT, PromptMode::Chunked)?;
     let token = direct_run(&fixture.walk, &CONFORMANCE_PROMPT, PromptMode::Token)?;
@@ -395,8 +547,8 @@ fn whole_prompt_equals_chunked<W: WalkFixture>() -> Result<CheckOutcome, Backend
     }
     // An arm that serves on the tick engine runs the prompt through it too: the engine's own
     // chunk choices must leave the same tokens the arm's direct chunks do.
-    if W::tick_engine() {
-        let engine = engine_run(W::fixture(1)?.walk, &CONFORMANCE_PROMPT, CONFORMANCE_TOKENS)?;
+    if A::tick_engine() {
+        let engine = engine_run(A::fixture(1)?.walk, &CONFORMANCE_PROMPT, CONFORMANCE_TOKENS)?;
         if whole != engine {
             return Err(disagreement(
                 "the tick engine = the whole prompt",
@@ -415,18 +567,18 @@ fn whole_prompt_equals_chunked<W: WalkFixture>() -> Result<CheckOutcome, Backend
 }
 
 /// One request alone and four in one runtime answer the same tokens.
-fn alone_equals_four<W: WalkFixture>() -> Result<CheckOutcome, BackendError> {
-    let fixture = W::fixture(1)?;
+fn alone_equals_four<A: ArmFixture>() -> Result<CheckOutcome, BackendError> {
+    let fixture = A::fixture(1)?;
     let prompts = [
         CONFORMANCE_PROMPT,
         CONFORMANCE_OTHER,
         CONFORMANCE_THIRD,
         CONFORMANCE_FOURTH,
     ];
-    let (alone, together) = if W::tick_engine() {
+    let (alone, together) = if A::tick_engine() {
         let mut alone = Vec::with_capacity(prompts.len());
         for prompt in &prompts {
-            alone.push(engine_run(W::fixture(1)?.walk, prompt, CONFORMANCE_TOKENS)?);
+            alone.push(engine_run(A::fixture(1)?.walk, prompt, CONFORMANCE_TOKENS)?);
         }
         let together = engine_four(fixture.walk, &prompts, CONFORMANCE_TOKENS)?;
         (alone, together)
@@ -457,11 +609,11 @@ fn alone_equals_four<W: WalkFixture>() -> Result<CheckOutcome, BackendError> {
 }
 
 /// A continued turn's tokens equal a cold turn's.
-fn continued_equals_cold<W: WalkFixture>() -> Result<CheckOutcome, BackendError> {
-    let fixture = W::fixture(1)?;
-    let (cold, continued) = if W::tick_engine() {
-        let cold = engine_run(W::fixture(1)?.walk, &CONFORMANCE_PROMPT, CONFORMANCE_TOKENS)?;
-        let mut engine = crate::TickEngine::new(W::fixture(1)?.walk, 1)?;
+fn continued_equals_cold<A: ArmFixture>() -> Result<CheckOutcome, BackendError> {
+    let fixture = A::fixture(1)?;
+    let (cold, continued) = if A::tick_engine() {
+        let cold = engine_run(A::fixture(1)?.walk, &CONFORMANCE_PROMPT, CONFORMANCE_TOKENS)?;
+        let mut engine = crate::TickEngine::new(A::fixture(1)?.walk, 1)?;
         let prefix = CONFORMANCE_PROMPT[..4].to_vec();
         let (id, _) = engine_turn(&mut engine, &prefix)?;
         engine.finish(id);
@@ -513,12 +665,12 @@ fn continued_equals_cold<W: WalkFixture>() -> Result<CheckOutcome, BackendError>
 }
 
 /// A rewound turn's tokens equal a cold turn's.
-fn rewound_equals_cold<W: WalkFixture>() -> Result<CheckOutcome, BackendError> {
-    let fixture = W::fixture(1)?;
+fn rewound_equals_cold<A: ArmFixture>() -> Result<CheckOutcome, BackendError> {
+    let fixture = A::fixture(1)?;
     let changed = [7, 9, 11, 13, 15, 17, 23];
-    let (cold, rewound) = if W::tick_engine() {
-        let cold = engine_run(W::fixture(1)?.walk, &changed, CONFORMANCE_TOKENS)?;
-        let mut engine = crate::TickEngine::new(W::fixture(1)?.walk, 1)?;
+    let (cold, rewound) = if A::tick_engine() {
+        let cold = engine_run(A::fixture(1)?.walk, &changed, CONFORMANCE_TOKENS)?;
+        let mut engine = crate::TickEngine::new(A::fixture(1)?.walk, 1)?;
         let mut first_turn = CONFORMANCE_PROMPT;
         *first_turn.last_mut().expect("a prompt") = 29;
         let (id, _) = engine_turn(&mut engine, &first_turn)?;
@@ -572,9 +724,9 @@ fn rewound_equals_cold<W: WalkFixture>() -> Result<CheckOutcome, BackendError> {
 }
 
 /// TP 1 = TP 2 = TP 4, or a named skip when the host has no group.
-fn tp_within_exactness<W: WalkFixture>() -> Result<CheckOutcome, BackendError> {
-    let one = W::fixture(1)?;
-    let baseline = if W::tick_engine() {
+fn tp_within_exactness<A: ArmFixture>() -> Result<CheckOutcome, BackendError> {
+    let one = A::fixture(1)?;
+    let baseline = if A::tick_engine() {
         engine_run(one.walk, &CONFORMANCE_PROMPT, CONFORMANCE_TOKENS)?
     } else {
         let runtime = Runtime::new(one.walk, 0)?;
@@ -582,22 +734,40 @@ fn tp_within_exactness<W: WalkFixture>() -> Result<CheckOutcome, BackendError> {
     };
     let mut compared = vec![1usize];
     for world in [2usize, 4] {
-        let fixture = match W::fixture(world) {
+        let fixture = match A::fixture(world) {
             Ok(fixture) => fixture,
             Err(error) if error.code() == "group" => {
+                let agreed = if compared.len() > 1 {
+                    format!("world(s) {compared:?} agree; ")
+                } else {
+                    String::new()
+                };
                 return Ok(CheckOutcome::Skipped(format!(
-                    "TP {world}: {}",
+                    "{agreed}TP {world}: {}",
                     error.message()
                 )));
             }
             Err(error) => return Err(error),
         };
-        let tokens = if W::tick_engine() {
-            engine_run(fixture.walk, &CONFORMANCE_PROMPT, CONFORMANCE_TOKENS)?
+        let Fixture {
+            walk, group, keep, ..
+        } = fixture;
+        let tokens = if A::tick_engine() {
+            group_run(walk, group, &CONFORMANCE_PROMPT, CONFORMANCE_TOKENS)?
+        } else if group.is_some() {
+            return Err(BackendError::new(
+                "conformance",
+                format!(
+                    "TP {world}: a group's fixture steps on the tick engine; {} says it does not",
+                    std::any::type_name::<A::Walk>()
+                ),
+            ));
         } else {
-            let runtime = Runtime::new(fixture.walk, 0)?;
+            let runtime = Runtime::new(walk, 0)?;
             runtime_run(&runtime, &CONFORMANCE_PROMPT, CONFORMANCE_TOKENS)?
         };
+        // The workers end once rank 0's engine and group are gone.
+        drop(keep);
         if tokens != baseline {
             return Err(disagreement(
                 &format!("TP 1 = TP {world}"),
@@ -608,20 +778,27 @@ fn tp_within_exactness<W: WalkFixture>() -> Result<CheckOutcome, BackendError> {
         }
         compared.push(world);
     }
-    println!("conformance: TP within exactness: world(s) {compared:?} agree");
+    let distinct = baseline
+        .iter()
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    println!(
+        "conformance: TP within exactness: world(s) {compared:?} agree on {} tokens ({distinct} distinct)",
+        baseline.len()
+    );
     Ok(CheckOutcome::Passed)
 }
 
 /// No stored format widened without a record, and the token pass reads at least its floor.
-fn no_unrecorded_widening<W: WalkFixture>() -> Result<CheckOutcome, BackendError> {
-    let fixture = W::fixture(1)?;
-    let stored = W::CAPABILITIES.compute.stored;
+fn no_unrecorded_widening<A: ArmFixture>() -> Result<CheckOutcome, BackendError> {
+    let fixture = A::fixture(1)?;
+    let stored = <A::Walk as Walk>::CAPABILITIES.compute.stored;
     if !stored.runs() {
         return Err(BackendError::new(
             "conformance",
             format!(
                 "no unrecorded widening: {} declares stored-format arithmetic {stored}",
-                std::any::type_name::<W>()
+                std::any::type_name::<A::Walk>()
             ),
         ));
     }
@@ -631,7 +808,7 @@ fn no_unrecorded_widening<W: WalkFixture>() -> Result<CheckOutcome, BackendError
                 "conformance",
                 format!(
                     "no unrecorded widening: {} runs {} as {} with no record",
-                    std::any::type_name::<W>(),
+                    std::any::type_name::<A::Walk>(),
                     rule.stored,
                     rule.arithmetic
                 ),
@@ -643,7 +820,7 @@ fn no_unrecorded_widening<W: WalkFixture>() -> Result<CheckOutcome, BackendError
             "conformance",
             format!(
                 "no unrecorded widening: {}'s fixture states no bytes-per-token floor",
-                std::any::type_name::<W>()
+                std::any::type_name::<A::Walk>()
             ),
         ));
     }
@@ -671,21 +848,16 @@ fn no_unrecorded_widening<W: WalkFixture>() -> Result<CheckOutcome, BackendError
 /// The drafted side is [`Runtime`]'s step: a prompt, then a fed token a step. The plain side is
 /// a second fixture driven a row at a time through [`Walk::walk`] and [`Walk::head`]. The two
 /// token runs must be equal, which is the property a rejected draft can break.
-fn drafted_equals_plain<W: WalkFixture>() -> Result<CheckOutcome, BackendError> {
-    let drafted = W::fixture(1)?;
-    if !W::Drafter::PRESENT {
-        return Ok(CheckOutcome::Skipped(
-            "the arm declares no drafter".to_owned(),
-        ));
-    }
+fn drafted_equals_plain<A: ArmFixture>() -> Result<CheckOutcome, BackendError> {
+    let drafted = A::fixture(1)?;
     if !drafted.walk.drafter().drafts() {
         return Ok(CheckOutcome::Skipped(
             "the arm's drafter is configured off".to_owned(),
         ));
     }
-    let plain = W::fixture(1)?;
+    let plain = A::fixture(1)?;
     let expected = plain_run(&plain.walk, &CONFORMANCE_PROMPT, CONFORMANCE_TOKENS)?;
-    let actual = if W::tick_engine() {
+    let actual = if A::tick_engine() {
         engine_run(drafted.walk, &CONFORMANCE_PROMPT, CONFORMANCE_TOKENS)?
     } else {
         let runtime = Runtime::new(drafted.walk, 0)?;
@@ -705,6 +877,50 @@ fn drafted_equals_plain<W: WalkFixture>() -> Result<CheckOutcome, BackendError> 
         drafted.source
     );
     Ok(CheckOutcome::Passed)
+}
+
+/// `tokens` greedy tokens on rank 0 of a group's fixture, through the tick engine: the bit
+/// record's group run.
+pub(crate) fn group_tokens<W: Walk>(
+    walk: W,
+    group: Option<TickGroup>,
+    prompt: &[u32],
+    tokens: usize,
+) -> Result<Vec<Option<u32>>, BackendError> {
+    group_run(walk, group, prompt, tokens)
+}
+
+/// The four conformance prompts stepped together on a fresh fixture, as the arm serves them:
+/// the bit record's four-at-once run.
+pub(crate) fn four_tokens<A: ArmFixture>(
+    tokens: usize,
+) -> Result<Vec<Vec<Option<u32>>>, BackendError> {
+    let prompts = [
+        CONFORMANCE_PROMPT,
+        CONFORMANCE_OTHER,
+        CONFORMANCE_THIRD,
+        CONFORMANCE_FOURTH,
+    ];
+    let walk = A::fixture(1)?.walk;
+    if A::tick_engine() {
+        engine_four(walk, &prompts, tokens)
+    } else {
+        runtime_four(&Runtime::new(walk, 0)?, &prompts, tokens)
+    }
+}
+
+/// `prompt` and `tokens` greedy tokens on a fresh fixture through the runtime's step, drafted
+/// when the arm drafts: the bit record's drafted run.
+pub(crate) fn drafted_tokens<A: ArmFixture>(
+    prompt: &[u32],
+    tokens: usize,
+) -> Result<Vec<Option<u32>>, BackendError> {
+    let walk = A::fixture(1)?.walk;
+    if A::tick_engine() {
+        engine_run(walk, prompt, tokens)
+    } else {
+        runtime_run(&Runtime::new(walk, 0)?, prompt, tokens)
+    }
 }
 
 /// A failure that names the two token runs.
@@ -849,13 +1065,15 @@ fn decode_slot<W: Walk>(
     let mut run = vec![first.next_token];
     let mut member = [(slot, first.next_token.unwrap_or_default())];
     while run.len() < tokens {
-        let steps = runtime.step_slots(&mut member)?;
-        let next = steps.first().and_then(|step| step.next_token);
-        run.push(next);
-        let Some(token) = next else {
+        // A prompt whose first token ends the reply is not stepped again with a made-up token:
+        // the run stops where [plain_run] stops.
+        let Some(token) = run.last().copied().flatten() else {
             break;
         };
         member[0].1 = token;
+        let steps = runtime.step_slots(&mut member)?;
+        let next = steps.first().and_then(|step| step.next_token);
+        run.push(next);
     }
     Ok(run)
 }
@@ -874,14 +1092,23 @@ fn runtime_four<W: Walk>(
         runs[index].push(first.next_token);
         members.push((slot, first.next_token.unwrap_or_default()));
     }
-    while runs[0].len() < tokens {
-        let steps = runtime.step_slots(&mut members)?;
-        for (index, step) in steps.iter().enumerate() {
-            runs[index].push(step.next_token);
+    while runs.iter().any(|run| run.len() < tokens) {
+        // A member that ended its reply keeps its run as it is; the others keep stepping.
+        if runs
+            .iter()
+            .all(|run| run.last().copied().flatten().is_none())
+        {
+            break;
         }
-        for ((_, token), step) in members.iter_mut().zip(&steps) {
-            if let Some(next) = step.next_token {
-                *token = next;
+        for (member, run) in members.iter_mut().zip(&runs) {
+            if let Some(token) = run.last().copied().flatten() {
+                member.1 = token;
+            }
+        }
+        let steps = runtime.step_slots(&mut members)?;
+        for (run, step) in runs.iter_mut().zip(&steps) {
+            if run.len() < tokens && run.last().copied().flatten().is_some() {
+                run.push(step.next_token);
             }
         }
     }
@@ -895,7 +1122,20 @@ fn engine_run<W: Walk>(
     prompt: &[u32],
     tokens: usize,
 ) -> Result<Vec<Option<u32>>, BackendError> {
+    group_run(walk, None, prompt, tokens)
+}
+
+/// [`engine_run`] on rank 0 of `group`, when the fixture is a group's.
+fn group_run<W: Walk>(
+    walk: W,
+    group: Option<TickGroup>,
+    prompt: &[u32],
+    tokens: usize,
+) -> Result<Vec<Option<u32>>, BackendError> {
     let mut engine = crate::TickEngine::new(walk, 1)?;
+    if let Some(group) = group {
+        engine = engine.with_group(group);
+    }
     let (id, first) = engine_turn(&mut engine, prompt)?;
     engine_decode(&mut engine, id, first, tokens)
 }
@@ -1104,7 +1344,7 @@ macro_rules! conformance {
 
             #[test]
             fn the_declared_compute_rows_are_the_arm_ledger_rows() {
-                $crate::testing::check_compute_rows::<$arm>(&$profile);
+                $crate::testing::check_compute_rows::<<$arm as $crate::ArmFixture>::Walk>(&$profile);
             }
 
             #[test]
@@ -1114,7 +1354,7 @@ macro_rules! conformance {
 
             #[test]
             fn the_runtime_ledger_states_every_row_the_walk_declares() {
-                $crate::testing::check_ledger::<$arm>(&$profile);
+                $crate::testing::check_ledger::<<$arm as $crate::ArmFixture>::Walk>(&$profile);
             }
 
             #[test]
@@ -1185,11 +1425,11 @@ macro_rules! conformance {
             pub const ARM: &str = stringify!($arm);
 
             /// The checks the arm claims; checkable without a device.
-            pub const CHECKS: &[$crate::ConformanceCheck] = $crate::checks_for::<$arm>();
+            pub const CHECKS: &[$crate::ConformanceCheck] = $crate::checks_for::<<$arm as $crate::ArmFixture>::Walk>();
 
             #[test]
             fn the_arm_claims_every_generated_check() {
-                $crate::check_claims::<$arm>(CHECKS).unwrap_or_else(|why| panic!("{}: {why}", ARM));
+                $crate::check_claims::<<$arm as $crate::ArmFixture>::Walk>(CHECKS).unwrap_or_else(|why| panic!("{}: {why}", ARM));
             }
 
             #[test]
@@ -1220,6 +1460,15 @@ macro_rules! conformance {
             #[ignore = "boots the arm's fixture; run scripts/onboard-gate.sh <arm>"]
             fn tp_one_two_four() {
                 $crate::run_generated::<$arm>($crate::ConformanceCheck::TpWithinExactness);
+            }
+
+            #[test]
+            #[ignore = "boots the arm's fixture; set SPARKFLASH_BITS_RECORD=<dir>"]
+            fn bits_equal_the_record() {
+                match $crate::record::check_record::<$arm>(ARM) {
+                    Ok(report) => println!("record: {}: {report}", ARM),
+                    Err(error) => panic!("record: {}: {}", ARM, error.message()),
+                }
             }
 
             #[test]
@@ -1469,18 +1718,21 @@ mod tests {
     }
 
     impl WalkFixture for TickToy {
+        /// One rank, or a [`local_group`] of toys: the toy sums nothing, so its group checks
+        /// the frames and the mirror, not a collective.
         fn fixture(world: usize) -> Result<Fixture<Self>, BackendError> {
-            if world > 1 {
-                return Err(BackendError::new("group", "the tick toy is one rank"));
+            let fixture = |walk, keep| {
+                Fixture::new(walk, "the tick engine's CPU toy", 4, 4, Vec::new(), keep)
+            };
+            if world == 1 {
+                return Ok(fixture(Self::new(), None));
             }
-            Ok(Fixture::new(
-                Self::new(),
-                "the tick engine's CPU toy",
-                4,
-                4,
-                Vec::new(),
-                None,
-            ))
+            let (walk, group, workers) = local_group(
+                world,
+                |_| Ok(Self::new()),
+                || Box::new(crate::TextWire::new("toy", "the tick toy", 1_024)),
+            )?;
+            Ok(fixture(walk, Some(workers)).in_group(group))
         }
 
         fn tick_engine() -> bool {
@@ -1505,8 +1757,12 @@ mod tests {
             assert_eq!(outcome, CheckOutcome::Passed, "{}", check.name());
         }
         let tp = run_check::<TickToy>(ConformanceCheck::TpWithinExactness)
-            .expect("the TP check skips, it does not fail");
-        assert!(matches!(&tp, CheckOutcome::Skipped(reason) if reason.contains("one rank")));
+            .unwrap_or_else(|error| panic!("TP: {}", error.message()));
+        assert_eq!(
+            tp,
+            CheckOutcome::Passed,
+            "TP 2 and TP 4 run as local groups"
+        );
     }
 
     #[test]

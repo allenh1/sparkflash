@@ -96,7 +96,6 @@ const PICK_SLOT: usize = 4;
 
 /// The drafter's kernels.
 struct DraftKernels {
-    _modules: Vec<Module>,
     capture: Bound,
     mix_norm: Bound,
     masks: Bound,
@@ -134,15 +133,12 @@ impl DraftKernels {
                     .to_owned(),
             );
         }
-        let mut modules = Vec::new();
-        let mut load = |image: Image,
-                        cubin: &'static [u8],
-                        name: &'static str,
-                        precision: Precision|
+        let load = |image: Image,
+                    cubin: &'static [u8],
+                    name: &'static str,
+                    precision: Precision|
          -> Result<Bound, String> {
-            let (module, bound) = Bound::new(cuda, image, cubin, name, precision)?;
-            modules.push(module);
-            Ok(bound)
+            Bound::new(cuda, image, cubin, name, precision)
         };
         Ok(Self {
             capture: load(
@@ -241,7 +237,6 @@ impl DraftKernels {
                 "q4d_attn_span_merge",
                 Precision::Bf16,
             )?,
-            _modules: modules,
         })
     }
 }
@@ -1229,15 +1224,11 @@ impl DraftState {
         // Row 0: the anchor's normed embedding, which only the rank that owns the id holds.
         match (anchor as usize).checked_sub(first_id) {
             Some(local) if local < rank_vocab => {
-                run(shared.call(
-                    shared.kernels.embed,
-                    sparkflash_ops::calls::embed(
-                        model.embed_table.0,
-                        self.block.0,
-                        local as u32,
-                        (hidden, hidden),
-                    ),
-                ))?;
+                Embed::new(shared.kernels.embed, model.embed_table, hidden, 1)?.row(
+                    shared,
+                    self.block,
+                    local as u32,
+                )?;
                 run(shared.rmsnorm(self.block, model.embed_norm, self.block, 1, hidden))?;
             }
             _ => run(shared.cuda.memset_d8_async(self.block, 0, hidden * f))?,

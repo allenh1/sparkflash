@@ -8,7 +8,8 @@
 | [thermal-fan-control.md](thermal-fan-control.md) | The GB10 fan path that actually works (EC mailbox over FF-A eSPI), the max-RPM setup on all four nodes, measured temperatures and the firmware caveat |
 | [serving.md](serving.md) | Converting weights, launching the four ranks, the HTTP API, behaviour and tuning knobs |
 | [web.md](web.md) | The `sparkflash --web` lead-node control plane: TOML, mDNS/SSH discovery, launch/convert actions and live graphs |
-| [adding-a-model.md](adding-a-model.md) | The one-stack bring-up path: typed ops, per-model profiles, the environment override table, and the parity harness |
+| [adding-a-model.md](adding-a-model.md) | Onboarding a family: the `onboard` command, what a family supplies, the worked example, and the test or gate that holds each rule |
+| [arm-reference.md](arm-reference.md) | The arm internals behind it: the one stack, typed ops and the execution plan, the serving contract, profiles and switches, parity, shared homes, the dynamic Hugging Face path |
 | [agent-setup.md](agent-setup.md) | Step-by-step instructions for an AI agent to build, configure, stage and launch a four-node cluster (or one local Qwen server) |
 | [rdma-exchange.md](rdma-exchange.md) | The direct-RDMA exchange: the hardware gate, the four-rank measurements, the two wait bugs, the A/B that returned 2% and not 20%, and why |
 | [DECISIONS.md](DECISIONS.md) | The decision register: one row per hard-to-reverse choice, cited from source comments as `Dnn` |
@@ -17,6 +18,7 @@
 | [models/dory1-4b-bf16.md](models/dory1-4b-bf16.md) | NVIDIA Nemotron Labs Dory1.0-4B (BF16): looped nGPT arithmetic, the 507-name tensor plan, the TP=1 device arm and the CPU host reference |
 | [models/qwen36-35b-a3b-fp8.md](models/qwen36-35b-a3b-fp8.md) | Qwen3.6-35B-A3B (FP8): the Qwen3.5-MoE hybrid on the generalised Qwen device arm at TP=1 (plain residual, full attention, FP8 dense), and what it still refuses |
 | [models/inkling2-small-tp4.md](models/inkling2-small-tp4.md) | Inkling 2 Small (NVFP4): the 594B/17B-active hybrid, four-Spark memory feasibility, and the parts, kernels and arm it needs |
+| [models/hy4-flash-onboarding.md](models/hy4-flash-onboarding.md) | Tencent Hy4-Flash (FP8): the onboarding proof of concept; what `sparkflash onboard --emit` wrote, the four outside edits, and the roles the shared walk still refuses |
 | [../crates/sparkflash-model-inkling2/](../crates/sparkflash-model-inkling2/) | Inkling-2-Small: the typed config, exact 390 GB tensor plan and TP4 slices, the f32 host reference, the released prompt template, and the device kernel catalogue |
 | [../crates/sparkflash-model-glm5-next/](../crates/sparkflash-model-glm5-next/) | GLM-5.3-Flash: the pack's tensor plan, host reference, device arm and rank-file converter, documented in its crate root |
 | [../crates/sparkflash-deepseek-forward/](../crates/sparkflash-deepseek-forward/) | The V4.1 device forward, moved out of sparkflash-cli and composed from the model pack and the shared kernel stack |

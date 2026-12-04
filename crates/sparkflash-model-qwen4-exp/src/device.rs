@@ -105,12 +105,17 @@ pub use prefill::{
 };
 use prefill::{PrefillKernels, PrefillScratch, Projection};
 use sparkflash_ops::attention::{GQA_GROUP_KERNELS, gqa_group_shared_bytes};
-use sparkflash_ops::calls::{self, Call, RmsNorm};
+use sparkflash_ops::calls::{self, RmsNorm};
 pub use sparkflash_ops::dflash::{DraftDevice, DraftScratch, GpuDflash2};
+use sparkflash_ops::gdn::TokenConv;
 pub use sparkflash_ops::gemv::gemv_e4m3;
 use sparkflash_ops::gemv::gemv_e4m3_tile;
+use sparkflash_ops::moe::Launch;
 use sparkflash_ops::packed::{Form, PackedSet, Placement, Tiled};
 use sparkflash_ops::plan::Precision;
+use sparkflash_ops::roles::{
+    Bound, Combine, Embed, GqaAttention, Launcher, Norm, Router, SplitSwiGlu, TokenExperts,
+};
 
 /// Whether `SPARKFLASH_QWEN4_PROBE=hash` asks every probe for a hash of its buffer's bytes
 /// instead of the finite check: two runs of one prompt then diff line by line, and the first line
@@ -585,107 +590,6 @@ pub(crate) struct GpuWeights {
     labels: Vec<(u64, String)>,
 }
 
-/// One loaded kernel and the catalogue entry it was resolved from: the image's symbol list and
-/// the catalogue's precision mask are checked at load, so a launch site holds a handle rather
-/// than a name it looked up.
-#[derive(Clone, Copy)]
-struct Bound {
-    /// The loaded driver function.
-    kernel: Kernel,
-    /// The arithmetic the catalogue entry accepts this body at.
-    precision: Precision,
-    /// The dynamic shared-memory reservation the handle was loaded with, 0 for none.
-    shared: u32,
-}
-
-impl Bound {
-    /// Whether `image` exports `symbol` and the catalogue carries it at `precision`.
-    fn carried(image: Image, symbol: &'static str, precision: Precision) -> Result<(), String> {
-        if !image.exported_symbols().contains(&symbol) {
-            return Err(format!("{} does not export {symbol}", image.name()));
-        }
-        let carried = sparkflash_ops::parts::CATALOGUE.iter().any(|entry| {
-            entry.image == image
-                && entry
-                    .symbols
-                    .iter()
-                    .any(|candidate| candidate.name == symbol && candidate.accepts(precision))
-        });
-        if !carried {
-            return Err(format!(
-                "the catalogue carries no {symbol} in {} accepting {}",
-                image.name(),
-                precision.name()
-            ));
-        }
-        Ok(())
-    }
-
-    /// Resolve `symbol` in `image` at `precision` and load it.
-    ///
-    /// # Errors
-    /// A symbol the image does not export, one the catalogue does not carry at this precision,
-    /// or the driver's load refusal.
-    fn new(
-        cuda: &Cuda,
-        image: Image,
-        cubin: &'static [u8],
-        symbol: &'static str,
-        precision: Precision,
-    ) -> Result<Self, String> {
-        Self::carried(image, symbol, precision)?;
-        let (_, kernel) = cuda.load_named(cubin, symbol)?;
-        Ok(Self {
-            kernel,
-            precision,
-            shared: 0,
-        })
-    }
-
-    /// [Self::new] for a body loaded with a dynamic shared-memory reservation.
-    ///
-    /// # Errors
-    /// As [Self::new], or the driver's attribute call.
-    fn shared(
-        cuda: &Cuda,
-        image: Image,
-        cubin: &'static [u8],
-        symbol: &'static str,
-        precision: Precision,
-        shared: u32,
-    ) -> Result<Self, String> {
-        Self::carried(image, symbol, precision)?;
-        let (_, kernel) = cuda.load_named_shared(cubin, symbol, shared)?;
-        Ok(Self {
-            kernel,
-            precision,
-            shared,
-        })
-    }
-
-    /// The dynamic shared-memory reservation the handle carries.
-    const fn shared_bytes(&self) -> u32 {
-        self.shared
-    }
-}
-
-impl From<Bound> for Kernel {
-    fn from(bound: Bound) -> Self {
-        bound.kernel
-    }
-}
-
-impl std::fmt::Debug for Bound {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("Bound")
-            .field("kernel", &self.kernel)
-            .field("precision", &self.precision)
-            .field("shared", &self.shared)
-            .finish()
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
 #[allow(dead_code)]
 struct Kernels {
@@ -698,7 +602,7 @@ struct Kernels {
     gemm_bf16: Bound,
     gemm_reduce: Bound,
     shared_gate_up: Bound,
-    rmsnorm: Bound,
+    norm: Norm,
     zero: Bound,
     add: Bound,
     hyper_down: Bound,
@@ -710,21 +614,23 @@ struct Kernels {
     inject: Bound,
     /// The row sums' in-place sum of this rank's chunk ([sparkflash_ops::tp::RowSums]).
     sum_slots: Bound,
-    swiglu: Bound,
-    router: Bound,
+    swiglu: SplitSwiGlu,
+    router: Router,
     /// The shared routed-expert plan (kernels/moe_plan_sm121.cu): the run order its expert
     /// kernels read and the run bounds that tell each block where its run starts.
     moe_plan: Bound,
-    expert_gate_up: Bound,
-    expert_down: Bound,
-    expert_gate_up_fp8: Bound,
-    expert_down_fp8: Bound,
+    /// The token expert passes in the NVFP4 and the FP8 formats, on [Self::moe_plan].
+    experts_nvfp4: TokenExperts,
+    experts_fp8: TokenExperts,
     fold_streams: Bound,
     widen_streams: Bound,
-    moe_combine: Bound,
-    gdn_conv: Bound,
+    combine: Combine,
+    /// The token path's conv; the recurrence is Qwen's own.
+    gdn_conv: TokenConv,
     gdn_recur: Bound,
-    rope: Bound,
+    /// The sparse layers' grouped-query attention after their projections, ATTENTION_CHUNK rows a
+    /// full attention launch.
+    gqa: GqaAttention,
     qsa_pool: Bound,
     qsa_scores: Bound,
     qsa_pick: Bound,
@@ -734,17 +640,10 @@ struct Kernels {
     /// a configuration launches is ops' rule
     /// ([sparkflash_ops::attention::GqaBody::choose]), the one its boot plan names.
     attn_group: [Option<(usize, Bound)>; GQA_GROUP_KERNELS.len()],
-    /// Every causal position, split over the context, and the splits' fold: the attention of a
-    /// configuration with no sparse indexer ([Qwen4ExpConfig::full_attention]).
-    attn_full: Bound,
-    attn_full_combine: Bound,
     ple_gate: Bound,
     ple_conv: Bound,
-    deinterleave: Bound,
-    rmsnorm_rows: Bound,
     copy_flat: Bound,
-    /// Narrow a f32 projection row into the BF16 KV cache, flat or one row at a time.
-    cache_bf16: Bound,
+    /// Narrow a f32 projection row into the BF16 KV cache one row at a time.
     cache_rows_bf16: Bound,
     /// The tensor-core forms a prefill chunk takes (kernels/qwen4_prefill_sm121.cu).
     prefill: PrefillKernels,
@@ -830,6 +729,20 @@ impl Kernels {
                 }
             }
         };
+        if sparkflash_kernels::images::moe_plan_cubin().is_empty() {
+            return Err(
+                "this build has no routed-expert plan cubin: rebuild on a host with nvcc \
+                 (or set SPARKFLASH_NVCC) so build.rs compiles kernels/moe_plan_sm121.cu"
+                    .to_owned(),
+            );
+        }
+        let moe_plan = Bound::new(
+            cuda,
+            Image::MoePlan,
+            sparkflash_kernels::images::moe_plan_cubin(),
+            "moe_plan",
+            Precision::Bf16,
+        )?;
         Ok(Self {
             embed: token("q4e_embed", Precision::Bf16)?,
             gemv_bf16: token("q4e_gemv_bf16", Precision::Bf16)?,
@@ -839,7 +752,10 @@ impl Kernels {
             gemm_bf16: token("q4e_gemm_bf16", Precision::Bf16)?,
             gemm_reduce: token("q4e_gemm_reduce", Precision::Bf16)?,
             shared_gate_up: token("q4e_shared_gate_up", Precision::Bf16)?,
-            rmsnorm: token("q4e_rmsnorm", Precision::Bf16)?,
+            norm: Norm::new(
+                token("q4e_rmsnorm", Precision::Bf16)?,
+                Some(token("q4e_rmsnorm_rows", Precision::Bf16)?),
+            )?,
             zero: token("q4e_zero", Precision::Bf16)?,
             add: token("q4e_add", Precision::Bf16)?,
             hyper_down: token("q4e_hyper_down", Precision::Bf16)?,
@@ -850,42 +766,47 @@ impl Kernels {
             hyper_inject: token("q4e_hyper_inject", Precision::Bf16)?,
             inject: token("q4e_inject", Precision::F32)?,
             sum_slots: token("q4e_sum_slots", Precision::Bf16)?,
-            swiglu: token("q4e_swiglu", Precision::Bf16)?,
-            router: moe("q4e_router", Precision::Bf16)?,
-            moe_plan: {
-                if sparkflash_kernels::images::moe_plan_cubin().is_empty() {
-                    return Err(
-                        "this build has no routed-expert plan cubin: rebuild on a host with nvcc \
-                         (or set SPARKFLASH_NVCC) so build.rs compiles kernels/moe_plan_sm121.cu"
-                            .to_owned(),
-                    );
-                }
-                Bound::new(
-                    cuda,
-                    Image::MoePlan,
-                    sparkflash_kernels::images::moe_plan_cubin(),
-                    "moe_plan",
-                    Precision::Bf16,
-                )?
-            },
-            expert_gate_up: moe_staged("q4e_expert_gate_up", Precision::NvFp4, expert_stage_bytes)?,
-            expert_down: moe_staged("q4e_expert_down", Precision::NvFp4, expert_stage_bytes)?,
-            expert_gate_up_fp8: moe_staged(
-                "q4e_expert_gate_up_fp8",
-                Precision::Fp8E4M3,
-                expert_stage_bytes,
+            swiglu: SplitSwiGlu::new(token("q4e_swiglu", Precision::Bf16)?, None)?,
+            router: Router::new(moe("q4e_router", Precision::Bf16)?)?,
+            moe_plan,
+            experts_nvfp4: TokenExperts::new(
+                moe_plan,
+                moe_staged("q4e_expert_gate_up", Precision::NvFp4, expert_stage_bytes)?,
+                None,
+                moe_staged("q4e_expert_down", Precision::NvFp4, expert_stage_bytes)?,
             )?,
-            expert_down_fp8: moe_staged(
-                "q4e_expert_down_fp8",
-                Precision::Fp8E4M3,
-                expert_stage_bytes,
+            experts_fp8: TokenExperts::new(
+                moe_plan,
+                moe_staged(
+                    "q4e_expert_gate_up_fp8",
+                    Precision::Fp8E4M3,
+                    expert_stage_bytes,
+                )?,
+                None,
+                moe_staged(
+                    "q4e_expert_down_fp8",
+                    Precision::Fp8E4M3,
+                    expert_stage_bytes,
+                )?,
             )?,
             fold_streams: token("q4e_fold_streams", Precision::F32)?,
             widen_streams: token("q4e_widen_streams", Precision::F32)?,
-            moe_combine: moe("q4e_moe_combine", Precision::Bf16)?,
-            gdn_conv: token("q4e_gdn_conv", Precision::Bf16)?,
+            combine: Combine::new(moe("q4e_moe_combine", Precision::Bf16)?)?,
+            gdn_conv: TokenConv::new(token("q4e_gdn_conv", Precision::Bf16)?)?,
             gdn_recur: staged("q4e_gdn_recur", Precision::Bf16, gdn_stage_bytes)?,
-            rope: token("q4e_rope", Precision::Bf16)?,
+            // Every causal position, split over the context, and the splits' fold, is the
+            // attention of a configuration with no sparse indexer
+            // ([Qwen4ExpConfig::full_attention]).
+            gqa: GqaAttention::new(
+                [
+                    token("q4e_deinterleave", Precision::Bf16)?,
+                    token("q4e_rope", Precision::Bf16)?,
+                    attn("q4e_cache_bf16", Precision::Bf16)?,
+                    attn("q4e_attn_full", Precision::Bf16)?,
+                    attn("q4e_attn_full_combine", Precision::Bf16)?,
+                ],
+                Some(ATTENTION_CHUNK),
+            )?,
             qsa_pool: attn("q4e_qsa_pool", Precision::Bf16)?,
             qsa_scores: attn("q4e_qsa_scores", Precision::Bf16)?,
             qsa_pick: attn("q4e_qsa_pick", Precision::Bf16)?,
@@ -907,14 +828,9 @@ impl Kernels {
                 .ok()
                 .map(|bound| (heads, bound))
             }),
-            attn_full: attn("q4e_attn_full", Precision::Bf16)?,
-            attn_full_combine: attn("q4e_attn_full_combine", Precision::Bf16)?,
             ple_gate: token("q4e_ple_gate", Precision::Bf16)?,
             ple_conv: token("q4e_ple_conv", Precision::Bf16)?,
-            deinterleave: token("q4e_deinterleave", Precision::Bf16)?,
-            rmsnorm_rows: token("q4e_rmsnorm_rows", Precision::Bf16)?,
             copy_flat: token("q4e_copy_flat", Precision::F32)?,
-            cache_bf16: attn("q4e_cache_bf16", Precision::Bf16)?,
             cache_rows_bf16: attn("q4e_cache_rows_bf16", Precision::Bf16)?,
             prefill: PrefillKernels::load(cuda)?,
         })
@@ -2557,7 +2473,7 @@ impl sparkflash_runtime::WalkArm for Qwen4ExpDeviceBackend {
         &self,
         capacity: usize,
     ) -> Result<impl sparkflash_runtime::Walk<Seq: Send> + Send + Sync, BackendError> {
-        walk::QwenWalk::new(Arc::clone(&self.shared), self.context_limit, capacity)
+        walk::QwenHost::walk(Arc::clone(&self.shared), self.context_limit, capacity)
     }
 
     /// The arm serves text.
@@ -3340,7 +3256,7 @@ impl Qwen4ExpDeviceBackend {
     /// A configuration the walk cannot honour, or a token pass whose buffers have no room.
     #[cfg(test)]
     fn walk_arm(&self, capacity: usize) -> Result<walk::QwenWalk, BackendError> {
-        walk::QwenWalk::new(Arc::clone(&self.shared), self.context_limit, capacity)
+        walk::QwenHost::walk(Arc::clone(&self.shared), self.context_limit, capacity)
     }
 
     /// Whether this backend steps its sessions together.
@@ -3413,7 +3329,7 @@ impl Qwen4ExpDeviceBackend {
         self.shared
             .cuda
             .launch(
-                self.shared.kernels.rmsnorm.kernel,
+                self.shared.kernels.norm.contiguous().kernel(),
                 norm.grid,
                 norm.block,
                 &norm.args,
@@ -4172,22 +4088,12 @@ fn pack_dense(
     Ok((set, rows))
 }
 
-impl DeviceSequence {
-    /// Launch a typed call of the shared token kernels ([sparkflash_ops::calls]).
-    fn call<const N: usize>(
-        &self,
-        kernel: impl Into<Kernel>,
-        call: Call<N>,
-    ) -> Result<(), BackendError> {
-        self.launch(kernel, call.grid, call.block, &call.args)
-    }
-
-    #[allow(clippy::too_many_arguments)]
+/// Every launch of the sequence is on its clock ([DeviceSequence::clock]).
+impl Launcher for DeviceSequence {
     fn launch(
         &self,
         kernel: impl Into<Kernel>,
-        grid: (u32, u32, u32),
-        block: (u32, u32, u32),
+        (grid, block): Launch,
         args: &[u64],
     ) -> Result<(), BackendError> {
         let kernel = kernel.into();
@@ -4205,6 +4111,18 @@ impl DeviceSequence {
             eprintln!("qwen4: {kernel:?} grid {grid:?} block {block:?}");
         }
         Ok(())
+    }
+}
+
+impl DeviceSequence {
+    fn launch(
+        &self,
+        kernel: impl Into<Kernel>,
+        grid: (u32, u32, u32),
+        block: (u32, u32, u32),
+        args: &[u64],
+    ) -> Result<(), BackendError> {
+        Launcher::launch(self, kernel, (grid, block), args)
     }
 
     /// The stream this session's work goes on: its own, or the batch's while it is a member.
@@ -4759,7 +4677,7 @@ impl DeviceSequence {
             let count = GEMV_MAX_BATCH.min(batch - base);
             gemv_e4m3_tile(
                 self,
-                self.backend.kernels.gemv_tiled_e4m3_tile.kernel,
+                self.backend.kernels.gemv_tiled_e4m3_tile.kernel(),
                 &tile,
                 input.offset(base * matrix.columns() * 4),
                 output.offset(base * matrix.rows() * 4),
@@ -4881,7 +4799,7 @@ impl DeviceSequence {
         )
         .zero_centred(zero_centred)
         .groups(group, weight_per_group);
-        self.call(self.backend.kernels.rmsnorm, norm.call(batch))
+        self.backend.kernels.norm.run(self, norm, batch)
     }
 
     fn hyper(
@@ -5213,17 +5131,11 @@ impl DeviceSequence {
                 self.mtp_fold_scale.to_bits() as u64,
             ],
         )?;
-        for (t, &token) in tokens.iter().enumerate() {
-            self.call(
-                kernels.embed,
-                calls::embed(
-                    weights.embed.data().0,
-                    self.mtp_embed.offset(t * hidden * 4).0,
-                    token,
-                    (hidden, hidden),
-                ),
-            )?;
-        }
+        Embed::new(kernels.embed, weights.embed.data(), hidden, 1)?.each(
+            self,
+            self.mtp_embed,
+            tokens,
+        )?;
         self.norm(
             self.mtp_embed,
             mtp.pre_norm_embedding,
@@ -5576,16 +5488,13 @@ impl DeviceSequence {
         self.token_staging
             .write_at(0, bytemuck::cast_slice::<u32, u8>(tokens))
             .map_err(|error| BackendError::new("qwen4_device", error))?;
-        self.call(
+        Embed::new(
             kernels.embed,
-            calls::embed_rows(
-                weights.embed.data().0,
-                self.hyper.0,
-                self.token_staging.device().0,
-                (config.hidden_size, width),
-                batch,
-            ),
-        )?;
+            weights.embed.data(),
+            config.hidden_size,
+            config.hc_count,
+        )?
+        .rows(self, self.hyper, self.token_staging.device(), batch)?;
         cuda.record_event_on(self.clock(), &self.tokens_staged.0)
             .map_err(|error| BackendError::new("qwen4_device", error))?;
         self.probe_finite(0, "embed", self.hyper, batch * width)?;
@@ -5995,7 +5904,7 @@ impl DeviceSequence {
             let blocks = elements.div_ceil(256).max(1) as u32;
             cuda.launch_on(
                 &stream,
-                shared.kernels.zero.kernel,
+                shared.kernels.zero.kernel(),
                 (blocks, 1, 1),
                 (256, 1, 1),
                 &[pointer.0, elements as u64],
@@ -7115,8 +7024,13 @@ pub fn device_self_test() -> Result<(), BackendError> {
     .zero_centred(true)
     .groups(width, true)
     .call(1);
-    cuda.launch(kernels.rmsnorm.kernel, norm.grid, norm.block, &norm.args)
-        .map_err(|error| BackendError::new("qwen4_device", error))?;
+    cuda.launch(
+        kernels.norm.contiguous().kernel(),
+        norm.grid,
+        norm.block,
+        &norm.args,
+    )
+    .map_err(|error| BackendError::new("qwen4_device", error))?;
     let mut bytes = vec![0u8; width * 4];
     cuda.copy_dtoh(&mut bytes, &device_output)
         .map_err(|error| BackendError::new("qwen4_device", error))?;

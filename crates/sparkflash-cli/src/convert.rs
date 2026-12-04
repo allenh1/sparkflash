@@ -34,7 +34,7 @@
 //! ([Converter]): a released family keeps its pack converter, DeepSeek keeps the B12x converter,
 //! and any other resolved architecture goes to the generic dynamic writer
 //! (raw tensors in `Architecture` walk order through the same rank-file container). That writer
-//! is the phase-4 placeholder documented in `docs/adding-a-model.md` section 7.
+//! is the phase-4 placeholder documented in `docs/arm-reference.md` section 6.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -283,7 +283,7 @@ pub fn run_lines(args: &[&str]) -> Result<Vec<String>, String> {
                 // Phase 4's ArchitectureTensorPlan is merged, but its builder names the released
                 // Qwen/GLM families; a novel family still needs this raw-tensor form: every
                 // tensor the dynamic host path reads, in walk order, in the rank file container.
-                // The limitation is stated in docs/adding-a-model.md section 7.
+                // The limitation is stated in docs/arm-reference.md section 6.
                 let unsupported = crate::dynamic::unsupported_parts(&architecture);
                 if !unsupported.is_empty() {
                     let names: Vec<String> = unsupported.iter().map(ToString::to_string).collect();
@@ -355,9 +355,9 @@ pub fn run_lines(args: &[&str]) -> Result<Vec<String>, String> {
 /// The output directory a conversion gets when the operator names none.
 ///
 /// Writing beside the checkpoint used to put rank files inside the Hugging Face cache (and, for a
-/// snapshot, inside the read-only revision directory). The default is a sibling in the current
-/// working directory, named after the repository (or the checkpoint directory for an explicit
-/// path), so a cache is never modified by a conversion.
+/// snapshot, inside the read-only revision directory). The default is the directory the console
+/// names for the same checkpoint under the node's shared converted root
+/// ([sparkflash_weights::home::converted_dir]), so a cache is never modified by a conversion.
 fn default_output_dir(checkpoint: &Path) -> PathBuf {
     let checkpoint_name = checkpoint.file_name().map_or_else(
         || "checkpoint".to_owned(),
@@ -378,9 +378,7 @@ fn default_output_dir(checkpoint: &Path) -> PathBuf {
             }),
         _ => checkpoint_name,
     };
-    std::env::current_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join(format!("{scope}-converted"))
+    sparkflash_weights::home::converted_dir(&scope, checkpoint)
 }
 
 /// The checkpoint a `--model ORG/REPO` selects, through the one hub resolver.

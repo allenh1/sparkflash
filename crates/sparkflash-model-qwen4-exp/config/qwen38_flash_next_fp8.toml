@@ -2,7 +2,7 @@
 #
 # The typed source of truth for this release. A field left unset takes the arm's default; the
 # environment variables listed in sparkflash_model::profile::ENV_OVERRIDES remain overrides and
-# are documented in docs/adding-a-model.md.
+# are documented in docs/arm-reference.md.
 #
 # This release serves the arithmetic it was measured under (numerics version 2): the token
 # kernels decode, as the NVFP4 checkpoint's version 2 did. Version 3's tensor-core decode is

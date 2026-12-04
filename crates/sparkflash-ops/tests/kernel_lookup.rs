@@ -22,7 +22,8 @@
 //! Phase 7 converts one arm at a time. [EXEMPTIONS] is the measured list: one line per file,
 //! its site count and why the string is still there. A conversion deletes lines and the test
 //! fails until the table agrees, so the ban tightens with each arm rather than drifting. The
-//! remaining lines are DeepSeek's and the two loaders each converted arm keeps in Bound.
+//! remaining lines are DeepSeek's: every other arm loads through its bound handle and the
+//! catalogue, and records none.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -41,18 +42,10 @@ struct Exemption {
 
 /// Every string kernel lookup in a model crate at this tip.
 ///
-/// The dense arm is the first converted arm: its two sites are the loaders in `Bound`, which
-/// checks the image's symbol list and the catalogue's precision mask before loading, and every
-/// launch in the crate holds the `Bound`. The other arms still load in their device files;
-/// phase 7 converts them one at a time and deletes their lines.
+/// Dense was the first converted arm and the other four followed: each loads through the
+/// catalogue and a bound handle, so only DeepSeek's forward crate still names a symbol. Phase 7
+/// converts it last and deletes its lines.
 const EXEMPTIONS: &[Exemption] = &[
-    Exemption {
-        crate_name: "sparkflash-model-dense",
-        file: "src/lib.rs",
-        sites: 2,
-        why: "the two loaders in Bound: the catalogue and the image are checked once, and every \
-              launch holds the resolved handle",
-    },
     Exemption {
         crate_name: "sparkflash-deepseek-forward",
         file: "src/tp4_forward.rs",
@@ -88,34 +81,6 @@ const EXEMPTIONS: &[Exemption] = &[
         file: "src/tp4_tail.rs",
         sites: 1,
         why: "not converted yet: phase 7 runs by arm",
-    },
-    Exemption {
-        crate_name: "sparkflash-model-glm5-next",
-        file: "src/device.rs",
-        sites: 2,
-        why: "the two loaders in Bound: the catalogue and the image are checked once, and every \
-              launch in the crate holds the resolved handle",
-    },
-    Exemption {
-        crate_name: "sparkflash-model-qwen4-exp",
-        file: "src/device.rs",
-        sites: 2,
-        why: "the two loaders in Bound: the catalogue and the image are checked once, and every \
-              launch in the crate holds the resolved handle",
-    },
-    Exemption {
-        crate_name: "sparkflash-model-inkling2",
-        file: "src/device.rs",
-        sites: 2,
-        why: "the two loaders in Bound: the catalogue and the image are checked once, and the \
-              tower and the drafter load through the same bound handle",
-    },
-    Exemption {
-        crate_name: "sparkflash-model-dory",
-        file: "src/device.rs",
-        sites: 2,
-        why: "the two loaders in Bound: the catalogue and the image are checked once, and every \
-              launch in the crate holds the resolved handle",
     },
 ];
 
@@ -244,11 +209,23 @@ fn a_converted_model_crate_does_not_look_a_kernel_up_by_string() {
 }
 
 #[test]
-fn the_dense_arms_two_sites_are_its_binder() {
+fn every_converted_arm_records_no_string_lookup() {
     let found = lookups();
-    assert_eq!(
-        found.get(&("sparkflash-model-dense".to_owned(), "src/lib.rs".to_owned())),
-        Some(&2),
-        "dense's only string lookups are Bound::new and Bound::shared"
-    );
+    for crate_name in [
+        "sparkflash-model-dense",
+        "sparkflash-model-dory",
+        "sparkflash-model-glm5-next",
+        "sparkflash-model-inkling2",
+        "sparkflash-model-qwen4-exp",
+    ] {
+        let sites: usize = found
+            .iter()
+            .filter(|((name, _), _)| name == crate_name)
+            .map(|(_, sites)| *sites)
+            .sum();
+        assert_eq!(
+            sites, 0,
+            "{crate_name} loads through its bound handle and the catalogue"
+        );
+    }
 }
