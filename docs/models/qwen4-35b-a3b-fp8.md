@@ -47,7 +47,10 @@ which are BF16 values already, so the split's second chain is skipped to the sam
 `token_qsa_scores_mma`; `SPARKFLASH_TYPED_INDEX_SCORES=scalar` restores the scalar body's bits). A prompt chunk's n-gram
 embedding rows (about 65K random 128-byte reads from the 19 GiB table) are read on the prefill
 readers while the chunk before it runs, into one of two pinned buffers; read in line they idled
-the device about 0.45 s a 4,096-row chunk.
+the device about 0.45 s a 4,096-row chunk. A prompt chunk's hyper-connection mix runs in the up
+projection's store (`block_prefill_bf16_wide_bf16a_mix`, over a copy of the up weight with each
+column's four streams' rows together), so the four streams' raw sums (32 KiB a row) are never
+written or read back; the same bits, `SPARKFLASH_FUSED_MIX=0` projects and mixes apart.
 
 ## Serving
 
@@ -114,6 +117,7 @@ one stream.
 | Cold prose prompt, 8,132 / 33,661 tokens, index scores on tensor cores (D169) | 4.31 s / 16.88 s (1.99K tok/s) |
 | Held-out NLL, 1,536 forced tokens after 9K-28K, scalar / tensor-core index scores (D169) | 1.6860 / 1.6875 (paired +0.0015 +- 0.0043) |
 | Cold prose prompt, 8,132 / 33,661 tokens, each chunk's PLE rows read under the chunk before | 3.77 s / 14.65 s (2.30K tok/s), same bits |
+| Cold prose prompt, 8,132 / 33,661 tokens, the mix in the up projection's store (off / on, back to back) | 3.44 / 3.36 s, 13.98 / 13.45 s (2.50K tok/s), same bits (held-out paired diff 0, same top choice on every token) |
 | Drafted decode, MTP / the DFlash 2 drafter, same build back to back | 51.0 / 55.7-56.1 tok/s, 2.28 / 2.32 tokens a step, both identical to plain on 6 of 6 turns |
 
 A drafted step's device time (47 ms with every launch timed, three rows), by the stage ledger

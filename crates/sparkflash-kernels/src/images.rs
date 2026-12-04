@@ -400,6 +400,8 @@ impl Image {
                 "block_prefill_bf16_wide_bf16a",
                 "block_prefill_bf16_wide_held",
                 "block_prefill_bf16_wide_bf16a_held",
+                "block_prefill_bf16_wide_mix",
+                "block_prefill_bf16_wide_bf16a_mix",
                 "block_prefill_fp8b128_mma",
                 "block_prefill_fp8b128_mma_bf16a",
                 "block_prefill_fp8b128_mma_held",
