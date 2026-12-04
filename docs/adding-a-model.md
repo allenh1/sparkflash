@@ -133,6 +133,6 @@ Each item the old checklist named is now refused by the compiler, a test or the 
 The dense host runs a layer's attention and feed-forward roles. A family whose config names a
 compression, an indexer, a residual mixer (hyper-connections) or a side lookup (Engram, PLE)
 gets its skeleton from `--emit`, and `onboard` names those roles as unhosted; such a family is
-served today only by a released arm that owns its own walk (DeepSeek, GLM, Qwen, Inkling, Dory).
-Their move onto the shared walk is tracked in
+served today only by a released arm: DeepSeek's own forward, or a `PlanWalk` host (GLM, Qwen,
+Inkling, Dory) that frames the roles it needs. Their move onto the shared walk is tracked in
 [engine/04-onboarding-review.md](engine/04-onboarding-review.md).

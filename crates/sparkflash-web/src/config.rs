@@ -1082,14 +1082,14 @@ impl SparkConfig {
     /// Saves the configuration atomically: write a sibling temp file, then rename.
     ///
     /// A `path` that is a link saves to the file it names, so a checkout's link to the shared
-    /// file stays a link instead of being replaced by a copy.
+    /// file stays a link instead of being replaced by a copy; the target need not exist yet.
     ///
     /// # Errors
     /// Returns [`ConfigError`] when validation, directory creation, writing or renaming fails.
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
         let text = self.to_toml()?;
-        let resolved = std::fs::canonicalize(path).ok();
-        let path = resolved.as_deref().unwrap_or(path);
+        let resolved = follow_link(path);
+        let path = resolved.as_path();
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -1893,6 +1893,24 @@ pub fn shell_quote(value: &str) -> String {
     quoted
 }
 
+/// `path` with its links followed, whether or not the file they name exists yet:
+/// [std::fs::canonicalize] needs the target, and a checkout's link to a shared file that is not
+/// there yet is still the file to write.
+fn follow_link(path: &Path) -> std::path::PathBuf {
+    let mut path = path.to_path_buf();
+    for _ in 0..8 {
+        let Ok(target) = std::fs::read_link(&path) else {
+            break;
+        };
+        path = if target.is_absolute() {
+            target
+        } else {
+            path.parent().unwrap_or(Path::new("")).join(target)
+        };
+    }
+    std::fs::canonicalize(&path).unwrap_or(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2354,6 +2372,23 @@ mod tests {
                 .is_symlink()
         );
         SparkConfig::load(&shared).expect("the shared file reads back");
+
+        // A link whose target does not exist yet is still the file to write: `canonicalize`
+        // cannot resolve it, and the rename must not replace the link with a copy.
+        let missing = dir.path().join("not-written-yet.toml");
+        let dangling = dir.path().join("dangling.toml");
+        std::os::unix::fs::symlink(&missing, &dangling).expect("link");
+        config
+            .save(&dangling)
+            .expect("save through a dangling link");
+        assert!(
+            std::fs::symlink_metadata(&dangling)
+                .expect("link")
+                .file_type()
+                .is_symlink(),
+            "a dangling link was replaced by a file"
+        );
+        SparkConfig::load(&missing).expect("the target reads back");
     }
 
     #[test]

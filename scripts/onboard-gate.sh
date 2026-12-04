@@ -83,6 +83,7 @@ STRICT=""
 APPLY=0
 FORCE=0
 CRATE=""
+CRATE_GIVEN=0
 FIXTURE=""
 
 usage() {
@@ -98,7 +99,7 @@ while [ "$#" -gt 0 ]; do
         --model) MODEL="${2:?--model needs a value}"; shift 2 ;;
         --world) WORLD="${2:?--world needs a value}"; shift 2 ;;
         --evidence) EVIDENCE="${2:?--evidence needs a value}"; shift 2 ;;
-        --crate) CRATE="${2:?--crate needs a crate}"; shift 2 ;;
+        --crate) CRATE="${2:?--crate needs a crate}"; CRATE_GIVEN=1; shift 2 ;;
         --fixture) FIXTURE="${2:?--fixture needs a path}"; shift 2 ;;
         --strict) STRICT="--strict"; shift ;;
         --apply) APPLY=1; shift ;;
@@ -191,7 +192,9 @@ if [ -z "$MODEL" ] && [ "$RUNTIME_WALK" -eq 0 ] && [ -n "$BIN" ] && [ -x "$BIN" 
           if (tolower($2) == tolower(want)) print $3 }')"
     if [ -n "$row" ]; then
         MODEL="$row"
-    else
+    elif [ "$CRATE_GIVEN" -eq 0 ]; then
+        # --crate already names the arm's crate; only a lookup the operator did not replace has
+        # to find the arm, and only that one needs the model.
         echo "onboard-gate: no registered arm named $ARM; pass --model ORG/REPO" >&2
         exit 2
     fi

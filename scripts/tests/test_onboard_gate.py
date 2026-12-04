@@ -96,6 +96,32 @@ class OnboardGateTest(unittest.TestCase):
         self.assertEqual(done.returncode, 2, done.stdout)
         self.assertIn("pass --crate", done.stderr)
 
+    def test_a_named_crate_does_not_need_a_model(self):
+        # --crate names an arm the registration does not carry yet; a binary that answers for
+        # other arms must not send the operator back for --model.
+        with tempfile.TemporaryDirectory() as scratch:
+            binary = os.path.join(scratch, "sparkflash")
+            with open(binary, "w", encoding="utf-8") as handle:
+                handle.write(
+                    "#!/bin/sh\n"
+                    "case \"$1 $2\" in\n"
+                    "  'arms --list') echo '| id | arm | model |'; "
+                    "echo '| 1 | other | org/other |' ;;\n"
+                    "  'arms --crate') exit 1 ;;\n"
+                    "esac\n"
+                    "exit 0\n"
+                )
+            os.chmod(binary, 0o755)
+            done = self.run_gate(
+                "acme",
+                "--dry-run",
+                "--crate",
+                "sparkflash-model-acme",
+                env={"SPARKFLASH_BIN": binary},
+            )
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("sparkflash-model-acme", done.stdout)
+
     def test_a_url_without_a_port_is_refused(self):
         done = self.run_gate("Dory", "--dry-run", "--url", "http://127.0.0.1")
         self.assertEqual(done.returncode, 2, done.stdout)

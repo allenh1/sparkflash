@@ -825,7 +825,9 @@ pub fn plan_head<H: PlanHost>(
     // request that reads no logits row lets the device choose it and leave the row there: one u32
     // a row crosses, not the vocabulary. A logprob request reads the row, so the host head
     // below copies it whatever the sampler would have chosen.
-    if !H::KEEPS_LOGITS
+    // A batch the host answered whole has nothing to choose: no row is asked for.
+    if !open.is_empty()
+        && !H::KEEPS_LOGITS
         && open
             .iter()
             .all(|&at| chooses_on_the_device(&rows[at].seq.sampler, &rows[at].seq.sampling))
@@ -930,10 +932,22 @@ impl<H: PlanHost> Walk for PlanWalk<H> {
     ) -> Result<Hidden, BackendError> {
         let Pass {
             kind,
-            constraint: _,
+            constraint,
             prompt_end,
             hook,
         } = pass;
+        // No plan host or part sees the constraint: a forced token would be silently ignored.
+        if let Some(constraint) = &constraint
+            && !constraint.fixed.is_empty()
+        {
+            return Err(BackendError::new(
+                H::DEVICE,
+                format!(
+                    "a planned walk does not apply an output constraint's {} fixed tokens",
+                    constraint.fixed.len()
+                ),
+            ));
+        }
         let rows: usize = segments.iter().map(|segment| segment.rows.len()).sum();
         let scratch = self.scratch()?;
         let plan = PlanPass { kind, prompt_end };
@@ -1283,6 +1297,26 @@ mod tests {
         walk.keep(&mut seq, 2).expect("the kept prefix");
         assert_eq!(seq.position(), 2);
         assert_eq!(seq.history(), &[1, 2]);
+    }
+
+    /// No plan host or part sees a pass's output constraint, so a fixed token would be silently
+    /// ignored: the walk refuses one by name before any host runs.
+    #[test]
+    fn a_planned_walk_refuses_a_fixed_output_constraint() {
+        let host = Arc::new(ToyHost {
+            windows: std::sync::Mutex::new(Vec::new()),
+        });
+        let walk = PlanWalk::new(Arc::clone(&host), 1).expect("the toy walk opens");
+        let mut seq = walk.open().expect("a sequence");
+        let error = match walk.walk(
+            &mut [Segment::new(&mut seq, &[1, 2])],
+            Pass::verify(2, crate::OutputConstraint::new(&[7, 8], 2)),
+        ) {
+            Ok(_) => panic!("the planned walk applied a fixed token it cannot see"),
+            Err(error) => error,
+        };
+        assert!(error.message().contains("fixed tokens"), "{error}");
+        assert_eq!(seq.position(), 0, "the refused pass walked its rows");
     }
     /// A request that reads the row keeps it: the device head may choose a greedy row on the
     /// device only when nothing scores it afterwards.

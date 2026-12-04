@@ -3249,6 +3249,8 @@ impl Scratch {
             rows * linear(|geometry| geometry.heads),
             linear(|geometry| geometry.qk_floats(CHUNK_ROWS)),
             rows * linear(|geometry| 2 * geometry.heads),
+            // The greedy head's picks: one u32 a head row, and the scratch's rows are wide
+            // enough for every head row [head_logits] admits.
             rows,
         ];
         let fixed = floats.len();

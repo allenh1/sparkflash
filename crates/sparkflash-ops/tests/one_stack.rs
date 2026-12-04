@@ -63,11 +63,9 @@ fn cuda_sources(directory: &Path, out: &mut Vec<PathBuf>) {
 fn no_model_crate_owns_cuda_or_a_kernel_build_script() {
     let root = workspace_root();
     for crate_dir in model_crates() {
+        // The whole crate, not only `src`: a `cuda/` or `tests/` tree is still the crate's.
         let mut sources = Vec::new();
-        cuda_sources(&crate_dir.join("src"), &mut sources);
-        if crate_dir.join("kernels").is_dir() {
-            cuda_sources(&crate_dir.join("kernels"), &mut sources);
-        }
+        cuda_sources(&crate_dir, &mut sources);
         assert!(
             sources.is_empty(),
             "{} still owns CUDA sources: {sources:?}",
@@ -76,10 +74,16 @@ fn no_model_crate_owns_cuda_or_a_kernel_build_script() {
                 .unwrap_or(&crate_dir)
                 .display()
         );
+        let manifest = std::fs::read_to_string(crate_dir.join("Cargo.toml")).expect("a manifest");
+        let build = manifest
+            .lines()
+            .map(str::trim)
+            .find(|line| line.starts_with("build = \""));
         assert!(
-            !crate_dir.join("build.rs").is_file(),
-            "{} still has a kernel build script",
-            crate_dir.display()
+            build.is_none(),
+            "{} still names a build script: {}",
+            crate_dir.display(),
+            build.unwrap_or_default()
         );
     }
 }
