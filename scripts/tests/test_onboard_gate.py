@@ -77,6 +77,17 @@ class OnboardGateTest(unittest.TestCase):
         self.assertIn("sparkflash-model-dory", done.stdout)
         self.assertIn("scripts/numerics.py capture", done.stdout)
 
+    def test_the_conformance_command_runs_every_test_target(self):
+        # An emitted crate writes its generated checks in tests/conformance.rs, which a --lib run
+        # never builds; the gate would then report "produced no check result" for a crate the
+        # generated checks do hold.
+        done = self.run_gate(
+            "runtime", "--dry-run", env={"SPARKFLASH_BIN": os.path.join(ROOT, "no-binary-here")}
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("cargo test -p sparkflash-runtime --tests", done.stdout)
+        self.assertNotIn("--lib", done.stdout)
+
     def test_an_unknown_arm_names_the_crate_flag(self):
         # With no binary the gate cannot read the registration, and it says how to proceed.
         done = self.run_gate(

@@ -132,7 +132,7 @@ pub fn run(args: impl Iterator<Item = String>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    print!("{}", render(&input));
+    print!("{}", render(&input, &own));
     let Some(dir) = emit else {
         return ExitCode::SUCCESS;
     };
@@ -177,18 +177,22 @@ fn load(id: Option<&str>, config: Option<&Path>) -> Result<Input, String> {
     }
     if let Some(directory) = sparkflash_weights::hub::cached_model_dir(id) {
         let path = directory.join("config.json");
-        let text = std::fs::read_to_string(&path)
-            .map_err(|error| format!("{}: {error}", path.display()))?;
-        let architecture = Architecture::from_checkpoint_dir(&directory)
-            .map_err(|error| format!("{}: {error}", path.display()))?;
-        let unmodelled = unmodelled(&text);
-        return Ok(Input {
-            id: Some(id.to_owned()),
-            source: format!("hub cache {}", directory.display()),
-            architecture,
-            unmodelled,
-            text,
-        });
+        // A snapshot the cache holds without its document (a partial download) is not the
+        // cache's answer: fall through to the Hub, as the cache-then-Hub order says.
+        if path.is_file() {
+            let text = std::fs::read_to_string(&path)
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+            let architecture = Architecture::from_checkpoint_dir(&directory)
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+            let unmodelled = unmodelled(&text);
+            return Ok(Input {
+                id: Some(id.to_owned()),
+                source: format!("hub cache {}", directory.display()),
+                architecture,
+                unmodelled,
+                text,
+            });
+        }
     }
     let text = fetch(id)?;
     from_text(Some(id), &text, format!("the Hub ({id})"))
@@ -241,8 +245,8 @@ fn fetch(id: &str) -> Result<String, String> {
     }
 }
 
-/// Render the preview for one parsed checkpoint.
-fn render(input: &Input) -> String {
+/// Render the preview for one parsed checkpoint, with the parts `--own` names the family's.
+fn render(input: &Input, own: &[Part]) -> String {
     let architecture = &input.architecture;
     let mut out = String::new();
     let title = input.id.as_deref().unwrap_or(architecture.family.as_str());
@@ -323,7 +327,7 @@ fn render(input: &Input) -> String {
     let _ = writeln!(out, "serving defaults (DEFAULTS): {defaults}");
 
     render_formats(&mut out, architecture, input, arm.is_some());
-    render_parts(&mut out, architecture);
+    render_parts(&mut out, architecture, own);
     render_fit(&mut out, architecture, arm.map(|arm| arm.default_context()));
     out
 }
@@ -393,14 +397,27 @@ fn render_formats(out: &mut String, architecture: &Architecture, input: &Input, 
 }
 
 /// Which named parts the catalogue carries, which it lacks, and which need a tensor-core body.
-fn render_parts(out: &mut String, architecture: &Architecture) {
+///
+/// A part `--own` names is the family's own: it is listed apart, not as the catalogue's or as
+/// one the catalogue lacks, because the checkpoint's shape cannot tell the two apart.
+fn render_parts(out: &mut String, architecture: &Architecture, own: &[Part]) {
     let available = carried(TARGET);
     let needed = architecture.parts();
     let missing = architecture.missing(&available);
+    if !own.is_empty() {
+        let _ = writeln!(
+            out,
+            "parts the family writes itself (--own):\n  {}",
+            own.iter()
+                .map(|part| part.name())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
     let _ = writeln!(out, "parts CATALOGUE has ({}):", TARGET);
     let present: Vec<&str> = needed
         .iter()
-        .filter(|part| available.contains(*part))
+        .filter(|part| available.contains(*part) && !own.contains(part))
         .map(Part::name)
         .collect();
     let _ = writeln!(
@@ -412,6 +429,10 @@ fn render_parts(out: &mut String, architecture: &Architecture) {
             present.join(", ")
         }
     );
+    let missing: Vec<Part> = missing
+        .into_iter()
+        .filter(|part| !own.contains(part))
+        .collect();
     let _ = writeln!(out, "parts CATALOGUE lacks ({TARGET}):");
     let _ = writeln!(
         out,
@@ -533,7 +554,7 @@ mod tests {
             "test fixture".to_owned(),
         )
         .expect("the released Dory document parses");
-        render(&input)
+        render(&input, &[])
     }
 
     #[test]
@@ -560,7 +581,7 @@ mod tests {
     fn the_preview_names_every_missing_part() {
         let input = from_text(None, DORY, "test fixture".to_owned())
             .expect("the released Dory document parses");
-        let text = render(&input);
+        let text = render(&input, &[]);
         let missing = input.architecture.missing(&carried(TARGET));
         if missing.is_empty() {
             assert!(
@@ -576,6 +597,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The preview reads `--own` the way a family states it: a part the catalogue also carries
+    /// is listed as the family's own, not under the catalogue's, because the checkpoint's shape
+    /// cannot tell the two bodies apart.
+    #[test]
+    fn the_preview_lists_a_part_the_family_writes_apart_from_the_catalogues() {
+        let input = from_text(None, DORY, "test fixture".to_owned())
+            .expect("the released Dory document parses");
+        let plain = render(&input, &[]);
+        let own = render(&input, &[Part::DenseMlp]);
+        assert!(!plain.contains("parts the family writes itself"));
+        assert!(
+            own.contains("parts the family writes itself (--own):\n  dense_mlp"),
+            "the family's part is not listed apart:\n{own}"
+        );
+        let catalogued = |text: &str| -> String {
+            let mut lines = text.lines();
+            while let Some(line) = lines.next() {
+                if line.starts_with("parts CATALOGUE has") {
+                    return lines.next().unwrap_or_default().to_owned();
+                }
+            }
+            String::new()
+        };
+        assert!(
+            catalogued(&plain).contains("dense_mlp"),
+            "the catalogue's own body is not named:\n{plain}"
+        );
+        assert!(
+            !catalogued(&own).contains("dense_mlp"),
+            "the family's part still reads as the catalogue's:\n{own}"
+        );
     }
 
     #[test]

@@ -44,7 +44,8 @@ Before any code is written it prints:
 Hub. `--own PART` names a part the family writes itself, in the catalogue's spelling
 (`dense_mlp`, `gqa_attention`, ...), and repeats for each. It matters for a family that
 replaces a part the catalogue also carries: the checkpoint's shape cannot tell that family's
-body from the catalogue's copy, so without the flag the family reads as catalogue-only.
+body from the catalogue's copy, so without the flag the family reads as catalogue-only. The
+preview lists those parts as the family's own, and `--emit` writes their bodies' stubs.
 
 `--emit DIR` adds the last step:
 

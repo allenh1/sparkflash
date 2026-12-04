@@ -22,10 +22,12 @@
 //! `SPARKFLASH_BITS_RECORD=<dir>` the generated check writes `<dir>/<arm>-tp<world>.txt` the first
 //! time and compares every later run line for line; without it the check says it skipped.
 //!
-//! The script covers what a walk decides: a short prompt and a long one, each whole, in chunks
-//! and a token at a time; a sampled run whose logits come back; four at once; and, for a drafting
-//! arm, the drafted run. A world the host cannot build is one line naming why, so a record made
-//! on one GPU and checked on a cluster says which worlds it holds.
+//! At TP 1 the script covers what a walk decides: a short prompt and a long one, each whole, in
+//! chunks and a token at a time; a sampled run whose logits come back; four at once; and, for a
+//! drafting arm, the drafted run. A world above TP 1 records the tokens its group's lane answers
+//! for a short prompt and a long one: a group's walk steps on rank 0's engine, so the direct
+//! script's one-sequence runs are not its to drive. A world the host cannot build is one line
+//! naming why, so a record made on one GPU and checked on a cluster says which worlds it holds.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};

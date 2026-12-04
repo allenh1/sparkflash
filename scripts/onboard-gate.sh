@@ -41,6 +41,10 @@
 # host (sparkflash_runtime::local_group); an arm whose fixture cannot split prints SKIP with the
 # reason. A served group on one host is scripts/one-host-group.sh.
 #
+# The conformance command runs every test target of the crate, not only its lib: a released arm
+# writes its generated checks in its lib (the conformance! invocation), an emitted crate in
+# tests/conformance.rs, and --lib would run none of an emitted crate's.
+#
 # The default is --dry-run on every host: the script prints the exact commands it would run and
 # touches nothing. Pass --apply on the serving host to execute them.
 #
@@ -235,7 +239,9 @@ if [ -n "$STRICT" ]; then
     SERVED+=("$STRICT")
 fi
 NUMERICS=(python3 "$ROOT/scripts/numerics.py" capture --url "$URL" --out "$REFERENCE" --evidence "$EVIDENCE")
-CONFORMANCE=(cargo test -p "$CRATE" --lib "conformance::" -- --ignored --nocapture --test-threads=1)
+# Every test target: the arm's lib and an emitted crate's tests/ alike (an emitted crate writes
+# its checks in tests/conformance.rs, which --lib does not build).
+CONFORMANCE=(cargo test -p "$CRATE" --tests "conformance::" -- --ignored --nocapture --test-threads=1)
 
 # The runtime's toy walk is no serving arm: it has no checkpoint, port or registry model, so its
 # conformance checks are the whole gate. Naming it used to stop at the registry lookup instead.

@@ -498,6 +498,10 @@ impl PlanHost for Shared {
     type Mode = ();
 
     const DEVICE: &'static str = DEVICE;
+    /// A greedy head row's logits are the arm's: the head reads every row back whatever the
+    /// pick (the rank leaves the last rows' logits, and [Self::choices] reads one a row), and
+    /// GLM's sessions have always answered a greedy row's logits.
+    const KEEPS_LOGITS: bool = true;
     const CAPABILITIES: WalkCapabilities = WalkCapabilities {
         // A prompt runs in bulk chunks and a step runs token rows; a verify pass is the round
         // the drafter runs, for a runtime caller that has rows to check.
@@ -949,7 +953,8 @@ impl PlanHost for Shared {
     }
 
     /// Each row's argmax over the logits the host reads back, as the sampler's greedy choice
-    /// takes it.
+    /// takes it. This host keeps every row's logits ([Self::KEEPS_LOGITS]), so the head takes
+    /// the host path and this answers the pick that path's sampler would take.
     fn choices(
         &self,
         scratch: &Scratch,

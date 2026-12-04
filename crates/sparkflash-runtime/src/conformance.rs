@@ -16,10 +16,10 @@
 //!
 //! `conformance!` expands to the checks every arm must have, lifted from Qwen's device tests:
 //! whole prompt = chunked = token by token, alone = four at once, a continued turn = cold, a
-//! rewound turn = cold, TP 1 = TP 2 = TP 4 within the arm's declared exactness, and no
-//! unrecorded widening. The macro emits them `#[ignore]`d, because they boot the arm's fixture,
-//! and a const list of the checks the arm claims. The token is a compile gate: an arm that
-//! invokes it is on the conformance path; the list is checkable on a GPU-less host.
+//! rewound turn = cold, TP 1 = TP 2 = TP 4 agree on tokens, and no unrecorded widening. The
+//! macro emits them `#[ignore]`d, because they boot the arm's fixture, and a const list of the
+//! checks the arm claims. The token is a compile gate: an arm that invokes it is on the
+//! conformance path; the list is checkable on a GPU-less host.
 //!
 //! # The fixture contract
 //!
@@ -50,15 +50,17 @@ use crate::walk::{Drafter, HeadRow, Pass, PassMask, Residual, Segment, Segments,
 /// One check the generated arm tests cover.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ConformanceCheck {
-    /// A prompt run whole, in chunks and a token at a time leaves the same state and tokens.
+    /// A prompt run whole, in chunks and a token at a time keeps the same history and answers
+    /// the same tokens.
     WholePromptEqualsChunked,
     /// One request alone and four in one walk answer the same tokens.
     AloneEqualsFour,
-    /// A continued turn's state equals a cold turn's.
+    /// A continued turn's history and tokens equal a cold turn's.
     ContinuedEqualsCold,
-    /// A rewound turn's state equals a cold turn's.
+    /// A rewound turn's history and tokens equal a cold turn's.
     RewoundEqualsCold,
-    /// TP 1, TP 2 and TP 4 agree within the arm's declared exactness.
+    /// TP 1, TP 2 and TP 4 answer the same tokens; a world whose group the host cannot build
+    /// is a named skip.
     TpWithinExactness,
     /// No format widened without a record, and bytes per token within the floor.
     NoUnrecordedWidening,
@@ -87,7 +89,7 @@ impl ConformanceCheck {
             Self::AloneEqualsFour => "alone = four at once",
             Self::ContinuedEqualsCold => "continued turn = cold",
             Self::RewoundEqualsCold => "rewound turn = cold",
-            Self::TpWithinExactness => "TP 1 = TP 2 = TP 4 within exactness",
+            Self::TpWithinExactness => "TP 1 = TP 2 = TP 4 agree on tokens",
             Self::NoUnrecordedWidening => "no unrecorded widening",
             Self::DraftedEqualsPlain => "drafted = plain",
         }

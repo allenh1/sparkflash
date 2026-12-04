@@ -149,6 +149,18 @@ pub fn crate_name(family: &str) -> String {
     )
 }
 
+/// Whether `family` names the emitted crate and its config file: one path component of
+/// letters, digits, `_` and `-`.
+///
+/// The family is also the emitted `config/{family}.json` and the crate's name, so a separator
+/// would write outside the new directory and a `.` would make a crate cargo refuses.
+fn is_crate_family(family: &str) -> bool {
+    !family.is_empty()
+        && family
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
 /// `family` as a type-name prefix: `hy_v4_flash` is `HyV4Flash`.
 fn camel(name: &str) -> String {
     name.split(['_', '-'])
@@ -219,6 +231,14 @@ pub fn emit(
         ));
     }
     let family = architecture.family.as_str();
+    if !is_crate_family(family) {
+        return Err(format!(
+            "the checkpoint's model_type {family:?} is no crate name: --emit names the crate \
+             {} and writes config/{family}.json, so the family holds letters, digits, `_` and \
+             `-` only",
+            crate_name(family)
+        ));
+    }
     let krate = crate_name(family);
     let files = [
         ("Cargo.toml".to_owned(), cargo_toml(&krate)),
@@ -563,6 +583,31 @@ mod tests {
         let answer = emit("made/up", LLAMA, &architecture, &survey, &dir).expect_err("no crate");
         assert!(answer.contains("no crate is needed"), "{answer}");
         assert!(!dir.exists());
+    }
+
+    /// The family is the crate's name and the emitted config file's, so a document whose
+    /// `model_type` is not one path component is refused before anything is written: a
+    /// separator would write outside the directory the caller named.
+    #[test]
+    fn a_family_that_is_no_crate_name_is_refused_before_anything_is_written() {
+        let text = LLAMA.replace("made_up_llama", "../../../../tmp/sparkflash-onboard-escape");
+        let (architecture, _) = surveyed(&text);
+        let survey = survey_with(&architecture, Vec::new(), &[Part::DenseMlp]);
+        let dir =
+            std::env::temp_dir().join(format!("sparkflash-onboard-escape-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let escape = std::path::Path::new("/tmp/sparkflash-onboard-escape.json");
+        let _ = std::fs::remove_file(escape);
+        let answer = emit("made/up", &text, &architecture, &survey, &dir).expect_err("refused");
+        assert!(answer.contains("model_type"), "{answer}");
+        assert!(answer.contains("no crate name"), "{answer}");
+        assert!(!dir.exists(), "a refused emit wrote its directory");
+        assert!(
+            !escape.exists(),
+            "a refused emit wrote outside its directory"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(escape);
     }
 
     /// An MLA checkpoint gets a stub for its token mixer and refuses an existing directory.
