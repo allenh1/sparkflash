@@ -428,6 +428,7 @@ impl Image {
                 "block_experts_q8_mma",
                 "block_experts_swiglu",
                 "block_experts_swiglu_q8",
+                "block_experts_q8_swiglu_mma",
             ],
             Self::TemporalVision => &[
                 "opt_vision_attn",

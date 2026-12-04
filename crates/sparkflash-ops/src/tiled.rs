@@ -992,7 +992,14 @@ pub const fn grouped_items(slots: usize, experts: usize) -> usize {
 pub struct GroupedExperts {
     plan: Bound,
     mma: Bound,
+    /// `block_experts_q8_swiglu_mma`: gate, up, the held SwiGLU and the activation's E4M3
+    /// codes in one launch, [Self::project_swiglu].
+    swiglu: Bound,
 }
+
+/// BLOCK_Q8_STAGES stages of `block_experts_q8_swiglu_mma`'s 64 rows over 256 weight rows, its
+/// row map, both tables' weight scales and the rows' largest magnitudes.
+const SWIGLU_Q8_SHARED: u32 = 4 * (64 * 64 + 256 * 64 + 64 * 4) + 64 * 4 + 2 * 128 * 4 + 4 * 64 * 4;
 
 impl GroupedExperts {
     /// Loads the plan and the q8 expert tile.
@@ -1014,7 +1021,15 @@ impl GroupedExperts {
             Precision::Fp8E4M3,
             Q8_SHARED,
         )?;
-        Ok(Self { plan, mma })
+        let swiglu = Bound::shared(
+            cuda,
+            image,
+            image.bytes(),
+            "block_experts_q8_swiglu_mma",
+            Precision::Fp8E4M3,
+            SWIGLU_Q8_SHARED,
+        )?;
+        Ok(Self { plan, mma, swiglu })
     }
 
     /// Orders and cuts the slots `call` names.
@@ -1073,6 +1088,58 @@ impl GroupedExperts {
                 sorted.0,
                 top_k as u64,
                 route.map_or(0, |route| route.0),
+            ],
+        )
+    }
+
+    /// [Self::project] over the gate table and again over the up table, `token_swiglu_held`
+    /// (clamped at `limit` when it is positive) over both outputs and `block_quantise_rows` over
+    /// the result, in one launch with the same bits: the activation's E4M3 codes and 128-column
+    /// scales land in `activation` for the item rows alone, the down projection's input, and the
+    /// gate, up and activation rows are never written. `codes` must not overlap `activation`.
+    ///
+    /// # Errors
+    /// Outputs that are not whole 128-column blocks, an inner the tile does not hold, or the
+    /// driver's refusal.
+    #[allow(clippy::too_many_arguments)]
+    pub fn project_swiglu<L: Launcher + ?Sized>(
+        &self,
+        cx: &L,
+        (gate, up): (Deviceptr, Deviceptr),
+        (items, sorted, max_items): (Deviceptr, Deviceptr, usize),
+        (codes, scales): (Deviceptr, Deviceptr),
+        activation: (Deviceptr, Deviceptr),
+        (cols, inner, top_k): (usize, usize, usize),
+        limit: f32,
+    ) -> Result<(), BackendError> {
+        if !cols.is_multiple_of(FP8_BLOCK)
+            || !inner.is_multiple_of(FP8_BLOCK)
+            || inner > Q8_MAX_INNER
+        {
+            return Err(refusal(format!(
+                "a fused gate and up of {cols} outputs over {inner} columns: the tile takes whole \
+                 128-column outputs over whole 128-column blocks up to {Q8_MAX_INNER}"
+            )));
+        }
+        cx.launch(
+            self.swiglu,
+            (
+                ((cols / FP8_BLOCK * 2) as u32, 1, max_items as u32),
+                (BLOCK, 1, 1),
+            ),
+            &[
+                gate.0,
+                up.0,
+                items.0,
+                codes.0,
+                scales.0,
+                activation.0.0,
+                activation.1.0,
+                cols as u64,
+                inner as u64,
+                sorted.0,
+                top_k as u64,
+                u64::from(limit.to_bits()),
             ],
         )
     }

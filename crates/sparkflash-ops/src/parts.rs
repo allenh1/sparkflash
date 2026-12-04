@@ -2036,6 +2036,7 @@ pub const CATALOGUE: &[PartKernel] = &[
             // A BF16 document therefore has no routed-expert body in either pass.
             tc_tile("block_experts_fp8b128_mma_bf16a", &[Precision::Fp8E4M3]),
             tc_tile("block_experts_q8_mma", &[Precision::Fp8E4M3]),
+            tc_tile("block_experts_q8_swiglu_mma", &[Precision::Fp8E4M3]),
         ],
         false,
     ),
@@ -2235,6 +2236,7 @@ pub const CATALOGUE: &[PartKernel] = &[
             // A BF16 document therefore has no routed-expert body in either pass.
             tc_tile("block_experts_fp8b128_mma_bf16a", &[Precision::Fp8E4M3]),
             tc_tile("block_experts_q8_mma", &[Precision::Fp8E4M3]),
+            tc_tile("block_experts_q8_swiglu_mma", &[Precision::Fp8E4M3]),
         ],
         false,
     ),
