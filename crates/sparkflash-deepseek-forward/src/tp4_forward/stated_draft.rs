@@ -1656,6 +1656,9 @@ pub(super) struct StageDraft {
     embedding: TiledMatrix,
     hidden: TiledMatrix,
     exit: LowRankMix,
+    /// This rank's head weight as block-scaled E4M3 codes ([Self::head_copy]): what a draft
+    /// step's rows are scored against, half the bytes of the head a verify row reads.
+    head: Option<TiledMatrix>,
     table: Deviceptr,
     width: usize,
     /// `[R_MAX]` u32: a draft step's tokens.
@@ -1724,6 +1727,7 @@ impl StageDraft {
         let table = resolve_embed_table(device, arena)?;
         let tokens = device.cuda.alloc(super::rows::R_MAX * 4, &mut 0)?;
         allocations.push(tokens);
+        let head = Self::head_copy(device, arena, &mut allocations)?;
         Ok(Self {
             stage,
             entry,
@@ -1732,6 +1736,7 @@ impl StageDraft {
             embedding,
             hidden,
             exit,
+            head,
             table,
             width,
             tokens,
@@ -1740,6 +1745,50 @@ impl StageDraft {
             grown: RefCell::new(Vec::new()),
             allocations,
         })
+    }
+
+    /// The E4M3 copy of this rank's head weight a draft step is scored against (D165), under
+    /// `drafter.head_fp8` (on unless the profile turns it off): a draft is verified against the
+    /// stack's own head before it is kept, so the copy changes which drafts are proposed and
+    /// never a token. `None` where the copy would not pay or cannot be read: a profile with the
+    /// tensor cores off (the FMA row GEMV reads BF16 as fast), or a head on the rows family's
+    /// own bodies (they read the head weight as it is).
+    fn head_copy(
+        device: &DeviceLayer<'_>,
+        arena: &sparkflash_device::arena::ResidentArena,
+        allocations: &mut Vec<Deviceptr>,
+    ) -> Result<Option<TiledMatrix>, String> {
+        if !sparkflash_model::active_profile().drafter.head_fp8() {
+            return Ok(None);
+        }
+        let Some(stated) = device.stated.as_ref() else {
+            return Ok(None);
+        };
+        let tiled = stated.tiled.unquantised();
+        if stated.width_free.is_none() || !tiled.fp8_rows_on_tensor_cores() {
+            return Ok(None);
+        }
+        let (vocab, dim) = (crate::plan::vocab_per_rank(), device.dim);
+        let weight = slice(arena, "head.weight")?;
+        if weight.bytes != vocab * dim * 2 {
+            return Err(format!(
+                "stated draft stage: head.weight holds {} bytes, not [{vocab}, {dim}] BF16",
+                weight.bytes
+            ));
+        }
+        let cuda = device.cuda;
+        let (code_bytes, scale_bytes) =
+            sparkflash_ops::tiled::TiledProjection::weight_bytes(vocab, dim);
+        let codes = cuda.alloc(code_bytes, &mut 0)?;
+        allocations.push(codes);
+        let scales = cuda.alloc(scale_bytes, &mut 0)?;
+        allocations.push(scales);
+        let cx = RowsCx::<TiledLinear<'_>>::new(cuda, 1, None);
+        tiled
+            .quantise_weight(&cx, weight.ptr, (codes, scales), vocab, dim)
+            .map_err(|error| format!("stated draft stage: the head's copy: {error}"))?;
+        cuda.synchronize()?;
+        Ok(Some(TiledMatrix::whole(codes, Some(scales), vocab, dim)))
     }
 
     /// The stage's rows for a pass of `n` rows. A wider pass allocates wider rows; the narrower
@@ -1987,7 +2036,8 @@ impl StageDraft {
                 (blocks[0].d + step, count),
             )?;
             device.stated_head(rows, None, eps, count, Some((&self.exit, pass.stream.0)))?;
-            let scored = device.head_rows_folded(rows, tail, transport, count)?;
+            let scored =
+                device.head_rows_folded(rows, tail, transport, count, self.head.as_ref())?;
             for ((pick, (ids, probs)), (id, _)) in picks.iter_mut().zip(&mut out).zip(scored) {
                 // The chain is greedy, as the crate's: a draft carries no confidence of its own.
                 ids.push(id);

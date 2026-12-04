@@ -1320,6 +1320,7 @@ mod tests {
     const GLM_CONFIG: &str = include_str!("../../../../models/configs/glm53_flash.hf.json");
     const QWEN_CONFIG: &str =
         include_str!("../../../../models/configs/qwen38_flash_next_nvfp4.hf.json");
+    const QWEN4_CONFIG: &str = include_str!("../../../../models/configs/qwen4_35b_a3b_fp8.hf.json");
     const DEEPSEEK_CONFIG: &str = include_str!(
         "../../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
     );
@@ -1615,6 +1616,7 @@ mod tests {
                 "DeepSeek" => sparkflash_model::Architecture::from_json(DEEPSEEK_CONFIG),
                 "Qwen" | "Qwen (FP8)" => sparkflash_model::Architecture::from_json(QWEN_CONFIG),
                 "Qwen3.6 (FP8)" => sparkflash_model::Architecture::from_json(QWEN36_FP8),
+                "Qwen4 (FP8)" => sparkflash_model::Architecture::from_json(QWEN4_CONFIG),
                 "GLM" => sparkflash_model::Architecture::from_json(GLM_CONFIG),
                 "Dory" => sparkflash_model::Architecture::from_json(DORY),
                 "Inkling" => sparkflash_model::Architecture::from_json(INKLING_CONFIG),

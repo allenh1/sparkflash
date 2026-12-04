@@ -6369,27 +6369,31 @@ impl DeviceLayer<'_> {
             transport,
             samplers,
             (constraints, scored),
-            false,
+            None,
         )
     }
 
     /// The greedy head over rows a draft stage already folded into the BF16 rows the LM head
-    /// reads (`lm_normed`, its exit mixer's: doc 09 D1): (token, value) per row.
+    /// reads (`lm_normed`, its exit mixer's: doc 09 D1): (token, value) per row. With `copy`, the
+    /// stage's E4M3 copy of this rank's head weight, the rows are scored against the copy: a
+    /// draft is verified before it is kept, so its head need not be the stack's.
     pub(super) fn head_rows_folded(
         &self,
         rows: &RowsState,
         tail: &crate::tp4_tail::TailStage,
         transport: &dyn sparkflash_comm::transport::Transport,
         n: usize,
+        copy: Option<&sparkflash_ops::tiled::TiledMatrix>,
     ) -> Result<Vec<(u32, f32)>, String> {
         let samplers: Vec<_> = (0..n)
             .map(|row| (super::sample::Sampler::GREEDY, row))
             .collect();
-        self.head_rows_from(rows, tail, transport, &samplers, (&[], &[]), true)
+        self.head_rows_from(rows, tail, transport, &samplers, (&[], &[]), Some(copy))
             .map(|(picks, _)| picks)
     }
 
-    /// [`Self::head_rows_scored`] over rows whose fold into `lm_normed` is done when `folded`.
+    /// [`Self::head_rows_scored`] over rows whose fold into `lm_normed` is done when `folded`
+    /// (a draft stage's, with the copy of the head it scores them against, if it holds one).
     fn head_rows_from(
         &self,
         rows: &RowsState,
@@ -6400,7 +6404,7 @@ impl DeviceLayer<'_> {
             &[Option<&sparkflash_api::constrained::TokenConstraint>],
             &[bool],
         ),
-        folded: bool,
+        folded: Option<Option<&sparkflash_ops::tiled::TiledMatrix>>,
     ) -> Result<HeadScored, String> {
         let n = samplers.len();
         let Some(&(sampler, index0)) = samplers.first() else {
@@ -6431,7 +6435,7 @@ impl DeviceLayer<'_> {
             || samplers.iter().all(|(other, _)| other.is_greedy());
         let b = rows.b;
         let dim = self.dim;
-        if folded {
+        if folded.is_some() {
             // The draft stage's exit folded the rows already.
         } else if rows.stated.is_some() {
             // A stated stack folds its streams and norms them in its producer's types.
@@ -6523,10 +6527,19 @@ impl DeviceLayer<'_> {
         };
         // One launch: HEAD_ROWS rows a block, the row groups' blocks of a chunk reading its weight
         // rows from L2 after the first.
+        let copy = folded.flatten();
+        if copy.is_some() && !width_free {
+            return Err(format!(
+                "rows head: a draft stage's copy of the head is scored by the width-free head, \
+                 and this stack's head is the rows family's at {dim}"
+            ));
+        }
         let full_head = || {
             if width_free {
                 let cap = capped.map_or(0.0, |(_, cap)| cap);
-                return self.width_free_head(rows, tail.head_weight, n, (scored, cap), head_noise);
+                let whole = sparkflash_ops::tiled::TiledMatrix::whole(tail.head_weight, None, vocab, dim);
+                let head = copy.unwrap_or(&whole);
+                return self.width_free_head(rows, head, n, (scored, cap), head_noise);
             }
             self.cuda.launch(
                 rows.kernels.lm_head,
