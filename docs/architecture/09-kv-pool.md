@@ -268,7 +268,10 @@ conversation's own spelling. This needs the host's reuse by text, which is on by
 **Write-behind.** `put_pages` and `put_tail` push onto a queue bounded in bytes
 (`--kv-pool-queue-mib`, 1024 by default) and return; one thread drains it. A page or a tail the
 pool already holds is not sent again. What does not fit is dropped, counted, and recorded again
-by the next request.
+by the next request. The writer sends nothing while a resume reads from the pool, and looks
+every 8 MiB: a request waits on its resume and nothing waits on a recording, and on a link
+whose two directions share the air an upload beside a fetch takes a third of its rate
+(section 10).
 
 **Weighing a resume.** Carrying a state over the link can take longer than forwarding its
 positions again. A resume therefore compares the bytes to fetch at the link's measured rate
@@ -341,7 +344,8 @@ cache; a hole ends a resume at the hole; a pool that is away costs hits and noth
 daemon: a recorded position is resumed whole by another process and shares its beginning; a
 position with a page missing is neither resumed nor made resumable; a spill goes to the RAM
 tier and comes back; a state slower to fetch than to forward is left in the pool; a pool that
-is away or a full queue costs the recording and nothing else.
+is away or a full queue costs the recording and nothing else. A unit test beside the store
+(`the_writer_stands_aside_until_no_resume_reads`) holds the writer's wait.
 
 `crates/sparkflash-runtime/tests/tick_engine_state.rs` holds the engine: a finished request is
 recorded and another engine goes on from it; a conversation that stays on its lane hands over
@@ -366,9 +370,25 @@ its park and the next process resumes.
 ## 10. Measured on the test bed
 
 One model host (a 48-SM GB10 laptop on Wi-Fi) and one pool host (x86-64, ZFS, 1 GbE), 200 GiB
-of disk and 20 GiB of RAM tier, a secret and a one-address allow-list. The link is the
-laptop's Wi-Fi: about 20 MiB/s down and 12 to 15 MiB/s up, which is what the pool's transfers
-ran at.
+of disk and 20 GiB of RAM tier, a secret and a one-address allow-list.
+
+**The link.** The laptop's radio and the regulatory domain allow 160 MHz channels, but the
+access point's 5 GHz radio it joined announces 40 MHz ones, and nothing of that network was
+seen in the 6 GHz band: the radio reports 344 Mbit/s towards the laptop and 206 Mbit/s from
+it. Measured back to back, 256 MiB each way:
+
+| | to the pool | from the pool |
+| :--- | ---: | ---: |
+| a plain TCP stream, one connection | 16.0 to 16.9 MiB/s | 31.7 to 32.2 MiB/s |
+| plain TCP, four connections | 16.3 to 17.0 MiB/s | 30.7 to 31.9 MiB/s |
+| the pool's pages, one connection | 16.3 to 16.9 MiB/s | 28.8 to 29.9 MiB/s |
+| the pool's pages, four connections | 16.7 MiB/s | 31.0 to 31.6 MiB/s |
+
+The pool rows are the `pool_link` example of `sparkflash-kv` (2,560 KiB pages of noise written
+to the disk tier, read back, compared and removed). The pool moves pages at the rate the link
+moves bytes, so what bounds every figure below is the link and not the protocol; the several
+connections of a resume are worth the last few percent, the gap of one connection being the
+pause between a frame and the next request.
 
 Each model served one conversation of three turns over a 6.5k-token document (greedy, 96
 tokens a turn) with the pool, was restarted and asked turn 3 again with the default weighing,
@@ -383,13 +403,25 @@ that two lanes fit beside its weights.
 | tail a recorded position | 172 MiB | 63 MiB | 126 MiB |
 | first token, nothing held | 2.83 to 2.99 s | 6.2 to 6.9 s | 7.3 to 8.5 s |
 | first token, restarted, default | 2.97 to 3.00 s, state left in the pool | 6.6 s, state left in the pool | 8.5 s, state left in the pool |
-| first token, restarted, `always` | 23.9 s: 6,593 of 6,594 positions, 531 MiB | 8.9 to 9.4 s: 6,527 of 6,558 positions, 190 MiB | 15.7 s: 6,527 of 6,558 positions, 379 MiB |
-| the weighing's estimate | | fetch 9.3 s, forward 6.2 s | fetch 18.3 s, forward 7.3 s |
+| first token, restarted, `always` | 23.9 s: 6,593 of 6,594 positions, 531 MiB | 6.6 to 7.1 s: 6,527 of 6,558 positions, 190 MiB | 15.7 s: 6,527 of 6,558 positions, 379 MiB |
+| the weighing's estimate | | fetch 9.6 s, forward 6.2 s | fetch 18.3 s, forward 7.3 s |
 | reply after the resume | equal to the in-process turn and to no pool | equal to forwarding the same ids from nothing | equal to forwarding the same ids from nothing and to the in-process turn |
 
 On both Qwen models the restart was also asked turn 3 after two other conversations had taken
 both lanes, so the state was written into a lane that had held another conversation: the reply
 was the same again.
+
+That run is also where a recording and a resume meet on the link, the two other conversations'
+255 MiB still going up while turn 3's state comes down. Beside an upload, a 256 MiB read from
+the pool ran at 22.2 MiB/s against 31. Qwen3.6's resume took 9.28 s there (first token
+10.2 s) while the writer kept sending, and 6.31 s (7.0 s) once it stood aside (section 6.2),
+which is what a resume with the link to itself takes (6.23 s); the recording was done in the
+same 18.3 s either way.
+
+The weighing's first estimate reads the link low here: it times the tail's first 1 MiB part
+on a connection that has carried only probes, and got 19.9 to 26.5 MiB/s where the fetches
+that followed ran at 29 to 30.5. It errs towards forwarding, and a process that has fetched
+once uses the fetch's own rate.
 
 Qwen's template merges a prompt's last id (section 6.2): the restarted turn 3 was found
 through two spellings, the first turn's state and then the second's. Qwen3.6's reply differs from the no-pool run's, as an in-process continuation's does, because the
@@ -401,10 +433,11 @@ whose point lies before the prompt's last id (Dory's does). An arm whose point i
 end has no row to read the first token from and forwards the prompt.
 
 On this link the pool is correct and not worth using for these models: fetching a state is
-slower than forwarding it, and the default leaves it in the pool at a cost of about a tenth of
-a second. The arithmetic turns on the link. These prompts break even at about 30 MiB/s for
-Qwen3.6, 52 MiB/s for Qwen3.8 and 180 MiB/s for Dory, which a wired 2.5 GbE link passes for
-the Qwen models and a 10 GbE link for all three several times over.
+as slow as forwarding it on Qwen3.6 and slower on the other two, and the default leaves it in
+the pool at a cost of about a tenth of a second. The arithmetic turns on the link, and the
+link is what the access point's 40 MHz channel gives. These prompts break even at about
+30 MiB/s for Qwen3.6, 52 MiB/s for Qwen3.8 and 180 MiB/s for Dory, which a wired 2.5 GbE link
+passes for the Qwen models and a 10 GbE link for all three several times over.
 
 Memory is the other cost, and Qwen3.8 is where it shows: its weights leave this host about
 7.5 GiB. A resume lowered the host's available memory by 1.0 GiB on Qwen3.6 and 1.7 GiB on
