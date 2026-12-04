@@ -242,9 +242,16 @@ off:
 * **resume.** A prompt's thread asks the store for the state of the longest beginning of the
   prompt that ends past what the engine holds itself. The lane imports it and forwards the
   rest. A state the lane cannot take costs the hit and nothing else. The state is written into
-  the lane's own sequence, cleared in place as a prompt from the start clears it: releasing
-  the lane for a fresh sequence would open a second one beside it, and a sequence holds
-  buffers of its own (2.2 GiB on Qwen3.6, about twice that on Qwen3.8).
+  the lane's own sequence, cleared in place as a prompt from the start clears it, so a resume
+  opens no sequence.
+
+A lane the engine does give up (an idle one evicted for room, or one whose prompt failed
+before it ran) gets a fresh sequence, and the runtime's `release_slot` gives the old one up
+before it opens the next. It used to open first, and a sequence holds buffers of its own
+(2.2 GiB on Qwen3.6, about twice that on Qwen3.8), so at each release a process held one
+sequence more than it has lanes. The Qwen arm keeps a dropped sequence's buffers for the next
+one opened, and held that extra one for good from its first eviction on; in the new order the
+fresh sequence takes the old one's buffers.
 
 A state is whole in the pool or not there: pages are named by the chained uid of their ids, a
 tail (the rows past the last whole page, then the point, in 1 MiB parts) is written only once
@@ -446,6 +453,22 @@ own rows), against 1.4 GiB for forwarding the same prompt on Qwen3.8 with no poo
 build took 3.1 GiB on Qwen3.6 and more than the host had left on Qwen3.8, because the engine
 released the lane before it wrote the state (section 6.2); a gating test now counts the
 sequences an engine opens across a resume.
+
+The same order cost every eviction, pool or no pool, and is fixed in the runtime (section
+6.2). Two 19.5k-token conversations taking turns on Qwen3.6's two lanes, which cannot hold
+both, with no pool bound:
+
+| Server resident memory, GiB | Old order | New order |
+|---|---|---|
+| after the first conversation | 38.93 | 38.93 |
+| after the second (first eviction) | 41.05 | 38.93 |
+| after four more evictions | 41.05 | 38.94 |
+
+Each reply equals its conversation's first in both builds, and the first tokens are level
+(45.2 s for the first prompt, then 47.7 to 48.6 s). A gating test counts the sequences alive
+at once across evictions. The change is in the path every model's lanes take; what was run
+for it is the runtime crate's tests and this Qwen3.6 run, and the cluster's models (base
+walk, groups of ranks) wait for the battery at the merge.
 
 Not measured: the shared dense arm (no checkpoint for it on the model host).
 

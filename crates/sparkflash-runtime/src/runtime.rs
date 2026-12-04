@@ -1027,17 +1027,30 @@ impl<W: Walk> Runtime<W> {
         Ok(steps)
     }
 
-    /// Clears `slot` for another request, keeping the request's sampler.
+    /// Clears the slot in `place` for another request, keeping the request's sampler: its
+    /// sequence is given up and a fresh one opened in its place.
+    ///
+    /// The old sequence goes before the new one is opened. An arm's sequence holds device
+    /// buffers of its own, and an arm may keep a dropped sequence's buffers for the next one
+    /// it opens (the Qwen arm keeps one set): opened first, the new sequence was allocated
+    /// beside the old one, and the process held a sequence more than its lanes from its first
+    /// release on. A place a failed opening left empty is filled.
     ///
     /// # Errors
-    /// An exhausted lane pool, or a sequence the arm cannot open.
-    pub fn release_slot(&self, slot: &mut RuntimeSlot<W>) -> Result<(), BackendError> {
-        let fresh = self.open_slot()?;
-        let sampling = slot.sampling;
-        let old = std::mem::replace(slot, fresh);
-        slot.sampling = sampling;
-        self.walk.set_sampling(&mut slot.seq, sampling);
-        self.release_lane(old.lane);
+    /// A sequence the arm cannot open. The place is then empty.
+    pub fn release_slot(&self, place: &mut Option<RuntimeSlot<W>>) -> Result<(), BackendError> {
+        let sampling = place.take().map(|old| {
+            let (lane, sampling) = (old.lane, old.sampling);
+            drop(old);
+            self.release_lane(lane);
+            sampling
+        });
+        let mut fresh = self.open_slot()?;
+        if let Some(sampling) = sampling {
+            fresh.sampling = sampling;
+            self.walk.set_sampling(&mut fresh.seq, sampling);
+        }
+        *place = Some(fresh);
         Ok(())
     }
 
@@ -1328,9 +1341,9 @@ where
     /// ([Self::release_slot]).
     ///
     /// # Errors
-    /// An exhausted lane pool, or a sequence the arm cannot open.
-    pub fn renew(&self, slot: &mut RuntimeSlot<W>) -> Result<(), BackendError> {
-        self.release_slot(slot)
+    /// A sequence the arm cannot open. The place is then empty.
+    pub fn renew(&self, place: &mut Option<RuntimeSlot<W>>) -> Result<(), BackendError> {
+        self.release_slot(place)
     }
 
     /// Sets the sampler `slot` serves with, on the arm's sequence as well as the slot.
@@ -2340,8 +2353,8 @@ mod tests {
             seed: 9,
             ..Sampling::default()
         };
-        let mut slot = runtime.open_slot().expect("a slot");
-        runtime.set_sampling(&mut slot, sampling);
+        let mut slot = Some(runtime.open_slot().expect("a slot"));
+        runtime.set_sampling(slot.as_mut().expect("a slot"), sampling);
         assert_eq!(
             *runtime
                 .walk()
