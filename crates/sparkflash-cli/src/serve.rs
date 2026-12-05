@@ -5192,6 +5192,10 @@ fn run_tp4(options: &ServeOptions, tp4: Tp4ServeOptions) -> ExitCode {
             return ExitCode::from(EXIT_REFUSED);
         }
     };
+    if let Err(message) = sampling::engine(&sampling, &driver) {
+        eprintln!("sparkflash serve: {message}");
+        return ExitCode::from(EXIT_REFUSED);
+    }
     let metrics = driver.metrics();
     let state = AppState::new(Arc::new(driver))
         .with_sampling(sampling)
@@ -5701,6 +5705,10 @@ fn serve_with_seam(
         options.max_tokens,
         descriptor.context_tokens,
     );
+    if let Err(message) = sampling::engine(&sampling, engine.as_ref()) {
+        eprintln!("sparkflash serve: {message}");
+        return ExitCode::from(EXIT_REFUSED);
+    }
     let state = AppState::new(engine)
         .with_reply(reply, sparkflash_api::reply::Layer::Full)
         .with_sampling(sampling)
@@ -8068,6 +8076,7 @@ mod tests {
             temperature,
             top_p: 1.0,
             top_k: 0,
+            min_p: 0.0,
             repetition_penalty: 1.0,
             presence_penalty: 0.0,
             frequency_penalty: 0.0,

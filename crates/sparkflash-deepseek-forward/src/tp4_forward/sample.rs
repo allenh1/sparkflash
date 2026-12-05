@@ -20,12 +20,13 @@
 //! - greedy (temperature 0): the head's argmax, the unchanged path;
 //! - temperature only (top_p 1, top_k 0): the noise is added inside the head kernel and the
 //!   cross-rank argmax picks the sample;
-//! - truncated (top_k or top_p): the head writes raw logits, each rank keeps its slice's
-//!   [`TOPC`] largest with its slice normaliser (`opt_rows_topc`), the slots are exchanged, and every
-//!   rank cuts and samples on the host ([`Sampler::pick_truncated`]) from the same bytes.
+//! - truncated (min_p, top_k or top_p; vLLM v1's order, D193): the head writes raw logits, each
+//!   rank keeps its slice's [`TOPC`] largest with its slice normaliser (`opt_rows_topc`), the
+//!   slots are exchanged, and every rank cuts and samples on the host
+//!   ([`Sampler::pick_truncated`]) from the same bytes.
 //!
-//! The truncated cut is exact while the nucleus fits in the merged candidate list (at least
-//! [`TOPC`] tokens are guaranteed); a nucleus wider than that is cut at the list, which only a
+//! The truncated cut is exact while the nucleus, or the min_p set, fits in the merged candidate
+//! list (at least [`TOPC`] tokens are guaranteed); a wider one is cut at the list, which only a
 //! near-flat distribution reaches.
 
 #[allow(unused_imports)] // every user of the re-export is behind the device feature

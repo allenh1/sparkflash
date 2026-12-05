@@ -27,14 +27,19 @@
 //! - greedy (temperature 0): the argmax;
 //! - temperature only (top_p 1, top_k 0): the argmax of the perturbed scores over every token
 //!   ([`GumbelSampler::pick_row`] on the host; DeepSeek adds the noise inside its head kernel);
-//! - truncated (top_k or top_p): the cut is taken over a list of the largest logits with the row's
+//! - truncated (min_p, top_k or top_p): the cut is taken over a list of the largest logits with the row's
 //!   maximum and normaliser - DeepSeek's ranks each keep their slice's [`TOPC`] largest
 //!   (`opt_rows_topc`) and [`GumbelSampler::pick_truncated`] merges the exchanged slots; a whole
 //!   row on the host goes through [`GumbelSampler::pick_row`].
 //!
-//! [`GumbelSampler::pick_truncated`] cuts a nucleus wider than the merged list at the list, which
-//! only a near-flat distribution reaches; [`GumbelSampler::pick_row`] has the whole row and widens
-//! to it instead, so its cut is always exact.
+//! The cut runs in vLLM v1's order: min_p over the tempered distribution, then top_k, then top_p
+//! over what is left renormalised (D193).
+//!
+//! [`GumbelSampler::pick_truncated`] cuts a nucleus, or a min_p set, wider than the merged list at
+//! the list: only a near-flat distribution reaches it (a min_p of p keeps at most
+//! 1 / (p * p_max) tokens, so a row whose best token holds 1 / (p * [`TOPC`]) of the mass or more
+//! never does). [`GumbelSampler::pick_row`] has the whole row and widens to it instead, so its cut
+//! is always exact.
 
 /// Candidates each rank keeps per row for the truncated cut (`OR_TOPC` in `opt_rows_sm121.cu`).
 pub const TOPC: usize = 128;
@@ -76,6 +81,9 @@ pub struct GumbelSampler {
     pub top_p: f32,
     /// 0 keeps every token.
     pub top_k: u32,
+    /// The least probability a kept token has, as a fraction of the most likely token's; 0 keeps
+    /// every token.
+    pub min_p: f32,
     /// The Gumbel stream's seed: two requests with the same seed draw the same noise.
     pub seed: u64,
 }
@@ -94,6 +102,7 @@ impl GumbelSampler {
         temperature: 0.0,
         top_p: 1.0,
         top_k: 0,
+        min_p: 0.0,
         seed: 0,
     };
 
@@ -102,9 +111,9 @@ impl GumbelSampler {
         self.temperature <= 0.0
     }
 
-    /// True when the candidate set is cut (top-k or top-p) and the host picks.
+    /// True when the candidate set is cut (min-p, top-k or top-p) and the host picks.
     pub fn truncated(&self) -> bool {
-        !self.is_greedy() && (self.top_k > 0 || self.top_p < 1.0)
+        !self.is_greedy() && (self.top_k > 0 || self.top_p < 1.0 || self.min_p > 0.0)
     }
 
     /// 1 / T, or 0 for greedy (the kernels' "no noise" value).
@@ -194,9 +203,9 @@ impl GumbelSampler {
     /// kept prefix. `m` and `z` are the whole row's maximum and normaliser, `floor` the least logit
     /// the list is known to hold every token above, `complete` whether it holds the whole row.
     ///
-    /// The second value is whether the cut is the whole row's: the top-k set and the nucleus each
-    /// end strictly above `floor` (a token outside the list at the floor's logit could otherwise
-    /// belong in them), or the list is complete.
+    /// The second value is whether the cut is the whole row's: the min-p set, the top-k set and
+    /// the nucleus each end strictly above `floor` (a token outside the list at the floor's logit
+    /// could otherwise belong in them), or the list is complete.
     fn cut(
         &self,
         merged: &mut Vec<(f32, u32)>,
@@ -207,13 +216,29 @@ impl GumbelSampler {
         position: u32,
     ) -> (u32, bool) {
         let inv_t = self.inv_t();
+        // p_i / p_max: `m` is the row's maximum.
+        let weight = |logit: f32| ((logit - m) * inv_t).exp();
+        // min_p first (vLLM v1, D193): every token whose probability is under min_p of the best's.
+        // The list holds every survivor when it drops one itself, or when its floor is below the
+        // ratio (every token outside it is at or under the floor).
+        let mut survivors_known = false;
+        let mut min_p_whole = true;
+        if self.min_p > 0.0 {
+            let keep = merged
+                .iter()
+                .take_while(|&&(logit, _)| weight(logit) >= self.min_p)
+                .count()
+                .max(1);
+            min_p_whole = keep < merged.len() || weight(floor) < self.min_p;
+            survivors_known = min_p_whole;
+            merged.truncate(keep);
+        }
         let listed = merged.len();
         if self.top_k > 0 {
             merged.truncate(self.top_k as usize);
         }
-        let weight = |logit: f32| ((logit - m) * inv_t).exp();
-        // top_p over the top-k renormalised distribution (vLLM's order), else over the whole one.
-        let mass = if self.top_k > 0 {
+        // top_p over the cut set renormalised (vLLM's order), else over the whole distribution.
+        let mass = if self.top_k > 0 || self.min_p > 0.0 {
             merged.iter().map(|&(logit, _)| weight(logit)).sum()
         } else {
             z
@@ -235,10 +260,16 @@ impl GumbelSampler {
             .map(|&(logit, id)| (logit * inv_t + gumbel(self.seed, position, id), id))
             .fold(None, better)
             .map_or(0, |(_, id)| id);
+        // A known survivor set is the whole candidate set, so a top-k or a nucleus of it is too.
         let top_k_whole = self.top_k == 0
+            || survivors_known
             || (listed >= self.top_k as usize && merged[self.top_k as usize - 1].0 > floor);
-        let nucleus_whole = merged[kept - 1].0 > floor && (reached || self.top_k > 0);
-        (id, complete || (top_k_whole && nucleus_whole))
+        let nucleus_whole =
+            survivors_known || (merged[kept - 1].0 > floor && (reached || self.top_k > 0));
+        (
+            id,
+            complete || (min_p_whole && top_k_whole && nucleus_whole),
+        )
     }
 
     /// The sample from one whole row of logits, whose token lands at sequence index `position`:
@@ -290,6 +321,11 @@ impl GumbelSampler {
                 last = (at + 1).min(BUCKETS - 1);
                 break;
             }
+        }
+        // A min_p survivor is at most -ln(min_p) nats below the best: no later bucket holds one.
+        if self.min_p > 0.0 {
+            let reach = (-self.min_p.ln() * 8.0).ceil() as usize + 1;
+            last = last.min(reach.min(BUCKETS - 1));
         }
         // Every token left out is below every token kept (the bucket falls as the logit does),
         // so the list holds every token above the largest left out.
@@ -387,6 +423,7 @@ mod tests {
             temperature: 1.0,
             top_p: 1.0,
             top_k: 1,
+            min_p: 0.0,
             seed: 42,
         };
         let row: Vec<f32> = a.iter().chain(&b).copied().collect();
@@ -408,6 +445,7 @@ mod tests {
             temperature: 0.8,
             top_p: 0.95,
             top_k: 40,
+            min_p: 0.0,
             seed: 1234,
         };
         assert_eq!(sampler.pick_truncated(&[], 1, 0, 0, 0), None);
@@ -426,6 +464,7 @@ mod tests {
             temperature: 1.0,
             top_p: 0.9,
             top_k: 0,
+            min_p: 0.0,
             seed: 1,
         };
         let row: Vec<f32> = a.iter().chain(&b).copied().collect();
@@ -475,6 +514,59 @@ mod tests {
             .0
     }
 
+    /// vLLM v1's sampler written out step by step over the whole row, independent of
+    /// [GumbelSampler::cut]: temperature, min_p against the best token's probability, top_k, then
+    /// top_p over the survivors renormalised (over the whole distribution when nothing cut first),
+    /// and the perturbed argmax over what is kept.
+    fn vllm_v1(sampler: &GumbelSampler, logits: &[f32], position: u32) -> u32 {
+        let m = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        if sampler.is_greedy() {
+            return logits.iter().position(|&l| l == m).unwrap_or(0) as u32;
+        }
+        let inv_t = sampler.inv_t();
+        let score = |id: u32| {
+            let l = logits[id as usize];
+            let g = gumbel(sampler.seed, position, id);
+            if sampler.truncated() {
+                l * inv_t + g
+            } else {
+                l.mul_add(inv_t, g)
+            }
+        };
+        let weight = |id: u32| ((logits[id as usize] - m) * inv_t).exp();
+        let mut ids: Vec<u32> = (0..logits.len() as u32).collect();
+        ids.sort_by(|&a, &b| {
+            logits[b as usize]
+                .total_cmp(&logits[a as usize])
+                .then(a.cmp(&b))
+        });
+        if sampler.min_p > 0.0 {
+            ids.retain(|&id| weight(id) >= sampler.min_p);
+        }
+        if sampler.top_k > 0 {
+            ids.truncate(sampler.top_k as usize);
+        }
+        let mass: f32 = if sampler.min_p > 0.0 || sampler.top_k > 0 {
+            ids.iter().map(|&id| weight(id)).sum()
+        } else {
+            logits.iter().map(|&l| ((l - m) * inv_t).exp()).sum()
+        };
+        let mut cum = 0.0f32;
+        let mut kept = 0;
+        for &id in &ids {
+            kept += 1;
+            cum += weight(id) / mass;
+            if cum >= sampler.top_p {
+                break;
+            }
+        }
+        ids[..kept.max(1)]
+            .iter()
+            .map(|&id| (score(id), id))
+            .fold(None, better)
+            .map_or(0, |(_, id)| id)
+    }
+
     /// A row of bf16-rounded logits (many ties), sharp or flat by `scale`.
     fn row(seed: u64, n: usize, scale: f32) -> Vec<f32> {
         (0..n)
@@ -490,33 +582,45 @@ mod tests {
 
     #[test]
     fn a_whole_row_pick_equals_the_sorted_definition() {
-        let mut widened = 0;
+        let (mut widened, mut truncated) = (0, 0);
         for case in 0..60u64 {
             let scale = [0.05, 0.5, 1.5, 4.0][case as usize % 4];
             let logits = row(case, 5_000, scale);
-            for &(temperature, top_p, top_k) in &[
-                (1.0, 0.95, 0),
-                (0.7, 0.8, 0),
-                (1.0, 1.0, 50),
-                (1.0, 0.9, 300),
-                (1.3, 0.5, 20),
-                (1.0, 1.0, 0),
-                (0.6, 1.0, 0),
+            for &(temperature, top_p, top_k, min_p) in &[
+                (1.0, 0.95, 0, 0.0),
+                (0.7, 0.8, 0, 0.0),
+                (1.0, 1.0, 50, 0.0),
+                (1.0, 0.9, 300, 0.0),
+                (1.3, 0.5, 20, 0.0),
+                (1.0, 1.0, 0, 0.0),
+                (0.6, 1.0, 0, 0.0),
+                (1.0, 1.0, 0, 0.1),
+                (0.7, 0.9, 0, 0.05),
+                (1.0, 0.82, 40, 0.2),
+                (1.0, 1.0, 0, 0.001),
             ] {
                 let sampler = GumbelSampler {
                     temperature,
                     top_p,
                     top_k,
+                    min_p,
                     seed: case * 31 + 7,
                 };
                 for position in [0u32, 9, 1000] {
+                    let pick = sampler.pick_row(&logits, position);
                     assert_eq!(
-                        sampler.pick_row(&logits, position),
+                        pick,
                         by_sorting(&sampler, &logits, position),
-                        "case {case} T {temperature} p {top_p} k {top_k} at {position}"
+                        "case {case} T {temperature} p {top_p} k {top_k} min_p {min_p} at {position}"
+                    );
+                    assert_eq!(
+                        pick,
+                        vllm_v1(&sampler, &logits, position),
+                        "case {case} T {temperature} p {top_p} k {top_k} min_p {min_p} at {position}"
                     );
                 }
                 if sampler.truncated() {
+                    truncated += 1;
                     let m = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                     let z: f32 = logits.iter().map(|&l| ((l - m) / temperature).exp()).sum();
                     let mut list: Vec<(f32, u32)> = logits
@@ -534,7 +638,118 @@ mod tests {
             }
         }
         // The flat rows widen; the sharp ones decide on the list.
-        assert!(widened > 0 && widened < 60 * 5, "{widened}");
+        assert!(
+            widened > 0 && widened < truncated,
+            "{widened} of {truncated}"
+        );
+    }
+
+    /// Logits whose probabilities at T = 1 are `probs` (normalised).
+    fn logits_of(probs: &[f32]) -> Vec<f32> {
+        probs.iter().map(|p| p.ln()).collect()
+    }
+
+    /// The ids `pick` draws over `positions` sequence indices.
+    fn drawn(pick: impl Fn(u32) -> u32, positions: u32) -> std::collections::BTreeSet<u32> {
+        (0..positions).map(pick).collect()
+    }
+
+    #[test]
+    fn min_p_alone_is_a_truncated_cut() {
+        let sampler = GumbelSampler {
+            temperature: 1.0,
+            min_p: 0.05,
+            ..GumbelSampler::GREEDY
+        };
+        assert!(sampler.truncated());
+        assert_eq!(sampler.head_noise(), (0, 0));
+        assert!(
+            !GumbelSampler {
+                min_p: 0.05,
+                ..GumbelSampler::GREEDY
+            }
+            .truncated()
+        );
+    }
+
+    #[test]
+    fn min_p_keeps_only_tokens_within_the_ratio() {
+        // Weights against the best at T = 1: 1, 0.37, 0.14, 0.050, 0.0067.
+        // The rest of the row, far below, fills a rank's slot.
+        let mut logits = vec![-40.0f32; 2 * TOPC];
+        logits[..5].copy_from_slice(&[0.0, -1.0, -2.0, -3.0, -5.0]);
+        let sampler = GumbelSampler {
+            temperature: 1.0,
+            top_p: 1.0,
+            top_k: 0,
+            min_p: 0.1,
+            seed: 5,
+        };
+        let row = drawn(|p| sampler.pick_row(&logits, p), 512);
+        assert_eq!(row, [0, 1, 2].into());
+        let slots = slot(&logits, 0, 1.0);
+        let list = drawn(|p| sampler.pick_truncated(&slots, 1, 0, 1, p).unwrap(), 512);
+        assert_eq!(list, row);
+        // At T = 2 the ratios are square roots: 0.050^0.5 = 0.22 survives too.
+        let warm = GumbelSampler {
+            temperature: 2.0,
+            ..sampler
+        };
+        assert_eq!(
+            drawn(|p| warm.pick_row(&logits, p), 512),
+            [0, 1, 2, 3].into()
+        );
+    }
+
+    /// vLLM v1's order: min_p cuts first, and top_p takes the nucleus of what survives
+    /// renormalised. Here min_p 0.2 drops the 0.05 token, the survivors renormalise to 0.526,
+    /// 0.316, 0.158, and top_p 0.82 stops after the second; over the whole distribution the
+    /// nucleus would have needed the third.
+    #[test]
+    fn min_p_applies_before_top_p() {
+        let logits = logits_of(&[0.5, 0.3, 0.15, 0.05]);
+        let sampler = GumbelSampler {
+            temperature: 1.0,
+            top_p: 0.82,
+            top_k: 0,
+            min_p: 0.2,
+            seed: 11,
+        };
+        assert_eq!(drawn(|p| sampler.pick_row(&logits, p), 1024), [0, 1].into());
+        let without = GumbelSampler {
+            min_p: 0.0,
+            ..sampler
+        };
+        assert_eq!(
+            drawn(|p| without.pick_row(&logits, p), 1024),
+            [0, 1, 2].into()
+        );
+    }
+
+    /// On rows sharp enough that the min_p set fits the merged list (the module's stated limit).
+    #[test]
+    fn the_merged_list_cut_equals_the_whole_row_with_min_p() {
+        for case in 0..24u64 {
+            let logits = row(case, 600, [3.0, 4.0][case as usize % 2]);
+            let mut slots = slot(&logits[..300], 0, 1.0);
+            slots.extend(slot(&logits[300..], 300, 1.0));
+            for (top_p, top_k, min_p) in [(1.0, 0, 0.1), (0.9, 0, 0.05), (0.8, 30, 0.2)] {
+                let sampler = GumbelSampler {
+                    temperature: 1.0,
+                    top_p,
+                    top_k,
+                    min_p,
+                    seed: case,
+                };
+                for position in 0..16 {
+                    assert_eq!(
+                        sampler.pick_truncated(&slots, 1, 0, 2, position),
+                        Some(sampler.pick_row(&logits, position)),
+                        "case {case} p {top_p} k {top_k} min_p {min_p} at {position}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

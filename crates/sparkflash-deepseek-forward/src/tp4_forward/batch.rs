@@ -1018,6 +1018,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             temperature: job.temperature,
             top_p: job.top_p,
             top_k: job.top_k,
+            min_p: job.min_p,
             seed: job.seed,
         };
         if job.scored && self.exchange.is_none() {
