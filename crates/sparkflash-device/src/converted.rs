@@ -56,7 +56,7 @@ pub use sparkflash_weights::rank_file::{
     read_index,
 };
 use sparkflash_weights::rank_file::{
-    FNV_OFFSET, PayloadDigest, RankFileWriter, data_offset_for, fold_digest, verify_payloads,
+    FNV_OFFSET, PayloadDigest, RankFileWriter, data_offset_for, fnv1a, fold_digest, verify_payloads,
 };
 use sparkflash_weights::tp::TpLayout;
 
@@ -142,6 +142,28 @@ pub struct ConvertedRankHeader {
     pub groups: Vec<ConvertedGroupEntry>,
     /// All resident tensors in slab order (with scales immediately adjacent to their weights).
     pub tensors: Vec<ConvertedTensorEntry>,
+}
+
+impl ConvertedRankHeader {
+    /// FNV-1a 64 over the index with every value that depends on the weights' bytes set to its
+    /// placeholder: the tensor and group digests, the file digest and the data offset. Two files
+    /// with equal layout digests hold the same tensors in the same places, groups, layouts,
+    /// dtypes and shapes; unlike [`ResidentPlan::plan_hash`] it sees B12x tiling, 640 padding and
+    /// the group order.
+    #[must_use]
+    pub fn layout_digest(&self) -> u64 {
+        let mut layout = self.clone();
+        layout.file_digest = u64::MAX;
+        layout.data_offset = DATA_ALIGN_BYTES as u64;
+        for tensor in &mut layout.tensors {
+            tensor.digest = u64::MAX;
+        }
+        for group in &mut layout.groups {
+            group.digest = u64::MAX;
+        }
+        // A struct of numbers, strings and enums always serialises.
+        serde_json::to_vec(&layout).map_or(u64::MAX, |bytes| fnv1a(&bytes))
+    }
 }
 
 /// Summary of one converted rank file in `sparkflash-converted-manifest.json`.
@@ -619,40 +641,45 @@ fn place_table_shards(
         .collect()
 }
 
-/// Converts a single rank into `output_dir/rank-{rank}-of-{world}.bin`.
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
-pub fn convert_rank_with_source(
-    source: &SafeTensorsSource,
-    entries: Vec<HeaderEntry>,
+/// One resident tensor's place in a planned rank file and how its stored bytes become its payload.
+pub(crate) struct PlannedSlot {
+    name: String,
+    group: ResidentGroup,
+    stored_bytes: u64,
+    layout: TensorLayout,
+    b12x: Option<(usize, usize)>,
+    moe_pad: Option<(usize, usize, usize)>,
+    fill: Option<crate::resident::ShareFill>,
+    payload_bytes: usize,
+    dtype: String,
+    stored_shape: Vec<usize>,
+    shard_shape: Vec<usize>,
+}
+
+/// A rank file planned from its [`ResidentPlan`] before any weight byte is read: every tensor's
+/// slot, the group order the slab follows, and the header the file will carry with placeholder
+/// digests and data offset. [`convert_rank_with_source`] writes exactly this plan, so the planned
+/// header's [`ConvertedRankHeader::layout_digest`] is the written file's.
+pub struct PlannedRankFile {
+    pub(crate) slots: Vec<PlannedSlot>,
+    pub(crate) by_group: BTreeMap<ResidentGroup, Vec<usize>>,
+    /// The file's index with every digest unknown (`u64::MAX`) and the smallest data offset.
+    pub header: ConvertedRankHeader,
+}
+
+/// Plans rank `rank` of `world`'s converted file from `plan`, 640-padding the MoE down
+/// projections when `pad_moe_640`.
+///
+/// # Errors
+/// A shard the plan both holds as a padded share and tiles or pads, or one whose bytes do not fit
+/// `usize`.
+#[allow(clippy::too_many_lines)]
+pub fn plan_rank_file(
+    plan: &ResidentPlan,
     rank: usize,
     world: usize,
-    output_dir: &Path,
     pad_moe_640: bool,
-    verify: bool,
-    progress: Option<fn(u64, u64, &str)>,
-) -> Result<ConvertedRankSummary, String> {
-    let started = Instant::now();
-    let plan = ResidentPlan::plan(rank, world, entries)
-        .map_err(|error| format!("plan rank {rank}/{world}: {error}"))?;
-    let shard_plan = plan
-        .shard_plan()
-        .map_err(|error| format!("shard plan rank {rank}/{world}: {error}"))?;
-
-    struct PlannedSlot {
-        planned_index: usize,
-        name: String,
-        group: ResidentGroup,
-        stored_bytes: u64,
-        layout: TensorLayout,
-        b12x: Option<(usize, usize)>,
-        moe_pad: Option<(usize, usize, usize)>,
-        fill: Option<crate::resident::ShareFill>,
-        payload_bytes: usize,
-        dtype: String,
-        stored_shape: Vec<usize>,
-        shard_shape: Vec<usize>,
-    }
-
+) -> Result<PlannedRankFile, String> {
     let planned_shards = plan.shards();
     // The 640-wide MXFP4 kernel reads a down projection's codes and its ue8m0 plane together, so
     // the pair pads together or not at all. The scale row alone (18 ue8m0 bytes) is also an MXFP8
@@ -681,7 +708,7 @@ pub fn convert_rank_with_source(
         .map(|planned| planned.name.as_str())
         .collect();
     let mut raw_slots: Vec<PlannedSlot> = Vec::new();
-    for (index, planned) in planned_shards.iter().enumerate() {
+    for planned in planned_shards {
         if planned.placement != Placement::Resident {
             continue;
         }
@@ -726,7 +753,6 @@ pub fn convert_rank_with_source(
             (TensorLayout::Stored, len, planned.shard_shape.clone())
         };
         raw_slots.push(PlannedSlot {
-            planned_index: index,
             name: planned.name.clone(),
             group: planned.group,
             stored_bytes: planned.shard_bytes,
@@ -818,9 +844,51 @@ pub fn convert_rank_with_source(
         tiled_tensors,
         padded_moe_tensors,
         file_digest: u64::MAX,
-        groups: group_entries.clone(),
-        tensors: tensor_entries.clone(),
+        groups: group_entries,
+        tensors: tensor_entries,
     };
+    Ok(PlannedRankFile {
+        slots: raw_slots,
+        by_group,
+        header: placeholder_header,
+    })
+}
+
+/// Converts a single rank into `output_dir/rank-{rank}-of-{world}.bin`.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+pub fn convert_rank_with_source(
+    source: &SafeTensorsSource,
+    entries: Vec<HeaderEntry>,
+    rank: usize,
+    world: usize,
+    output_dir: &Path,
+    pad_moe_640: bool,
+    verify: bool,
+    progress: Option<fn(u64, u64, &str)>,
+) -> Result<ConvertedRankSummary, String> {
+    let started = Instant::now();
+    let plan = ResidentPlan::plan(rank, world, entries)
+        .map_err(|error| format!("plan rank {rank}/{world}: {error}"))?;
+    let shard_plan = plan
+        .shard_plan()
+        .map_err(|error| format!("shard plan rank {rank}/{world}: {error}"))?;
+
+    let PlannedRankFile {
+        slots: raw_slots,
+        by_group,
+        header: placeholder_header,
+    } = plan_rank_file(&plan, rank, world, pad_moe_640)?;
+    let mut group_entries = placeholder_header.groups.clone();
+    let mut tensor_entries = placeholder_header.tensors.clone();
+    let ConvertedRankHeader {
+        stored_bytes: total_stored_bytes,
+        payload_bytes: total_payload_bytes,
+        allocated_bytes,
+        padded_data_bytes,
+        tiled_tensors,
+        padded_moe_tensors,
+        ..
+    } = placeholder_header;
     let placeholder_json = serde_json::to_vec(&placeholder_header)
         .map_err(|error| format!("serialise header placeholder: {error}"))?;
     let data_offset = data_offset_for(placeholder_json.len());
@@ -855,7 +923,6 @@ pub fn convert_rank_with_source(
             let entry = &mut tensor_entries[tensor_cursor];
             tensor_cursor += 1;
 
-            let _ = &planned_shards[slot.planned_index];
             let stored_len = usize::try_from(slot.stored_bytes)
                 .map_err(|_| format!("{}: stored bytes do not fit usize", slot.name))?;
             shard_plan
@@ -1449,6 +1516,33 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    /// The planned header's layout digest is the written file's, and it sees the 640 padding
+    /// the plan hash cannot (doc 11 W0a).
+    #[test]
+    fn the_layout_digest_of_the_planned_header_equals_the_written_file() {
+        let ckpt_dir = tempfile::tempdir().expect("ckpt_dir");
+        write_synthetic_checkpoint(ckpt_dir.path());
+        let (_source, entries) =
+            load_checkpoint_headers_once(ckpt_dir.path()).expect("the synthetic headers");
+        let mut seen = Vec::new();
+        for pad in [true, false] {
+            let out_dir = tempfile::tempdir().expect("out_dir");
+            let mut options = ConvertOptions::new(ckpt_dir.path(), out_dir.path());
+            options.ranks = vec![0];
+            options.pad_moe_640 = pad;
+            convert_checkpoint(&options).expect("convert_checkpoint");
+            let (_preamble, written) =
+                inspect_converted_rank(&out_dir.path().join("rank-0-of-4.bin")).expect("inspect");
+            let plan = ResidentPlan::plan(0, 4, entries.clone()).expect("the plan");
+            let planned = plan_rank_file(&plan, 0, 4, pad).expect("the planned file");
+            assert_eq!(written.layout_digest(), planned.header.layout_digest());
+            assert_eq!(written.plan_hash, plan.plan_hash());
+            seen.push((written.plan_hash, written.layout_digest()));
+        }
+        assert_eq!(seen[0].0, seen[1].0, "the plan hash cannot see the padding");
+        assert_ne!(seen[0].1, seen[1].1, "the layout digest sees it");
     }
 
     #[test]
