@@ -25,8 +25,8 @@ use sparkflash_ops::gemv::{
 };
 use sparkflash_ops::plan::Precision;
 use sparkflash_ops::roles::{
-    AbsorbedGeometry, Bound, KernelTable, Launcher, LowRankGeometry, StreamEntry, StreamEntryRows,
-    StreamEntryWeights, StreamFold,
+    AbsorbedGeometry, Bound, JoinedEntry, JoinedEntryRows, KernelTable, Launcher, LowRankGeometry,
+    StreamEntry, StreamEntryRows, StreamEntryWeights, StreamFold,
 };
 use sparkflash_ops::tiled::TiledMatrix;
 use std::cell::{Cell, RefCell};
@@ -1619,7 +1619,8 @@ impl StageRing {
 
 /// A draft stage's pass rows, f32, grown to the widest pass it has run: the hidden rows it reads
 /// and its own stream (`[cap][streams * dim]` each), the entry's normed hidden rows (the same
-/// width), and its folded, embedded and mixed rows (`[cap][dim]` each).
+/// width, and at least `2 * dim`: a joined entry's side-by-side rows), its folded, embedded
+/// and mixed rows, and a plain stack's main rows under its final norm (`[cap][dim]` each).
 #[derive(Clone, Copy)]
 struct StageRows {
     cap: usize,
@@ -1629,22 +1630,43 @@ struct StageRows {
     folded: Deviceptr,
     embed: Deviceptr,
     mixed: Deviceptr,
+    finals: Deviceptr,
+}
+
+/// How a draft stage enters its residual.
+enum StageEntry {
+    /// A widened residual's (Qwen3.8's, Qwen4's): the main row's streams normed and folded (or
+    /// each projected), the next token's embedding normed, `e_proj` and `h_proj` summed and
+    /// widened ([StreamEntry]).
+    Streams {
+        entry: StreamEntry,
+        embedding: TiledMatrix,
+        hidden: TiledMatrix,
+    },
+    /// A plain residual's (Qwen3.6's): the normed embedding and hidden row side by side through
+    /// the joined `eh_proj` ([JoinedEntry]).
+    Joined {
+        entry: JoinedEntry,
+        projection: TiledMatrix,
+    },
 }
 
 /// D1 for a stack whose MTP is a copy of one of its grouped-query blocks (doc 09 D1, Qwen's): the
-/// stage enters through [StreamEntry] (the main row's streams normed and folded, the next token's
-/// embedding normed, `e_proj` and `h_proj` summed and widened), runs as the block it copies at
-/// its own index past the language blocks ([DeviceLayer::run_block_stated], split as a layer on
-/// every rank), and folds through its own `hc_head` connection to the rows the LM head reads.
+/// stage enters through its [StageEntry], runs as the block it copies at its own index past the
+/// language blocks ([DeviceLayer::run_block_stated], split as a layer on every rank), and folds
+/// through its own `hc_head` connection (on a plain residual, its own final norm) to the rows
+/// the LM head reads.
 /// A seed caches the stage's keys and values over the pass's rows (its attention sublayer
 /// alone); a draft chains the stage over its own stream, one row a sequence a step.
 pub(super) struct StageDraft {
     stage: (usize, crate::plan::StatedBlock),
-    entry: StreamEntry,
+    entry: StageEntry,
+    /// The stack's residual is plain: the stage reads the main rows under the stack's final
+    /// norm, and a chained step its own rows under its own (`Qwen3_5MoeMTP`'s input and output,
+    /// the hidden states the producer's model returns), where a widened stage reads the streams.
+    plain: bool,
     hidden_norm: Deviceptr,
     embed_norm: Deviceptr,
-    embedding: TiledMatrix,
-    hidden: TiledMatrix,
     exit: LowRankMix,
     /// This rank's head weight as block-scaled E4M3 codes ([Self::head_copy]): what a draft
     /// step's rows are scored against, half the bytes of the head a verify row reads.
@@ -1668,13 +1690,6 @@ impl StageDraft {
     ) -> Result<Self, String> {
         let values = crate::plan::description().values();
         let wiring = values.stated();
-        if wiring.plain_residual {
-            return Err(
-                "stated draft stage: the stage enters a widened residual through its fold, and \
-                 this stack's residual is plain (a plain stage's entry is not built)"
-                    .to_owned(),
-            );
-        }
         let (at, _) = stage;
         let (hc, dim) = (values.hc_mult, device.dim);
         let width = hc * dim;
@@ -1688,13 +1703,65 @@ impl StageDraft {
             device.stated_vector(arena, tail("hnorm")?, (width, false), &mut allocations)?;
         let embed_norm =
             device.stated_vector(arena, tail("enorm")?, (dim, false), &mut allocations)?;
-        let embedding = device.matrix(arena, tail("e_proj")?, (dim, dim))?;
-        let hidden = device.matrix(arena, tail("h_proj")?, (dim, dim))?;
         let exit =
             device.stated_low_rank(arena, (Some(at), "hc_head"), (hc, dim), &mut allocations)?;
-        // The fold the stage's entry reads: the layout's (`draft_fold`: the mean unless it states
-        // the sum, or each stream on its own), or the profile's `speculation.mtp_fold_scale` over
-        // it, which folds whatever the layout states.
+        let entry = if wiring.plain_residual {
+            if let Some(scale) = sparkflash_model::active_profile()
+                .speculation
+                .mtp_fold_scale
+            {
+                return Err(format!(
+                    "speculation.mtp_fold_scale={scale}: this stack's residual is plain, so its \
+                     draft stage folds no streams; unset it"
+                ));
+            }
+            StageEntry::Joined {
+                entry: JoinedEntry::open(
+                    device.cuda,
+                    dim,
+                    values.norm_eps as f32,
+                    wiring.zero_centred,
+                )?,
+                projection: device.matrix(arena, tail("eh_proj")?, (dim, 2 * dim))?,
+            }
+        } else {
+            Self::stream_entry(device, arena, (tail("e_proj")?, tail("h_proj")?), &exit)?
+        };
+        let table = resolve_embed_table(device, arena)?;
+        let tokens = device.cuda.alloc(super::rows::R_MAX * 4, &mut 0)?;
+        allocations.push(tokens);
+        let head = Self::head_copy(device, arena, &mut allocations)?;
+        Ok(Self {
+            stage,
+            entry,
+            plain: wiring.plain_residual,
+            hidden_norm,
+            embed_norm,
+            exit,
+            head,
+            table,
+            width,
+            tokens,
+            rows: RefCell::new(None),
+            rings: RefCell::new(BTreeMap::new()),
+            grown: RefCell::new(Vec::new()),
+            allocations,
+        })
+    }
+
+    /// A widened residual's entry: `e_proj` and `h_proj` (the claims `projections` names), and
+    /// the fold the stage's entry reads: the layout's (`draft_fold`: the mean unless it states
+    /// the sum, or each stream on its own), or the profile's `speculation.mtp_fold_scale` over
+    /// it, which folds whatever the layout states.
+    fn stream_entry(
+        device: &DeviceLayer<'_>,
+        arena: &sparkflash_device::arena::ResidentArena,
+        (embedding, hidden): (&str, &str),
+        exit: &LowRankMix,
+    ) -> Result<StageEntry, String> {
+        let values = crate::plan::description().values();
+        let wiring = values.stated();
+        let (hc, dim) = (values.hc_mult, device.dim);
         let fold = match sparkflash_model::active_profile()
             .speculation
             .mtp_fold_scale
@@ -1714,26 +1781,10 @@ impl StageDraft {
             },
             fold,
         )?;
-        let table = resolve_embed_table(device, arena)?;
-        let tokens = device.cuda.alloc(super::rows::R_MAX * 4, &mut 0)?;
-        allocations.push(tokens);
-        let head = Self::head_copy(device, arena, &mut allocations)?;
-        Ok(Self {
-            stage,
+        Ok(StageEntry::Streams {
             entry,
-            hidden_norm,
-            embed_norm,
-            embedding,
-            hidden,
-            exit,
-            head,
-            table,
-            width,
-            tokens,
-            rows: RefCell::new(None),
-            rings: RefCell::new(BTreeMap::new()),
-            grown: RefCell::new(Vec::new()),
-            allocations,
+            embedding: device.matrix(arena, embedding, (dim, dim))?,
+            hidden: device.matrix(arena, hidden, (dim, dim))?,
         })
     }
 
@@ -1802,10 +1853,11 @@ impl StageDraft {
             cap,
             hidden: alloc(cap * width)?,
             stream: alloc(cap * width)?,
-            normed: alloc(cap * width)?,
+            normed: alloc(cap * width.max(2 * dim))?,
             folded: alloc(cap * dim)?,
             embed: alloc(cap * dim)?,
             mixed: alloc(cap * dim)?,
+            finals: alloc(cap * dim)?,
         };
         *rows = Some(grown_rows);
         Ok(grown_rows)
@@ -1858,26 +1910,47 @@ impl StageDraft {
             held: true,
             stage: None,
         };
-        let (embedding, projected) = (linear(self.embedding), linear(self.hidden));
-        self.entry
-            .enter(
-                &RowsCx::<TiledLinear<'_>>::new(device.cuda, n, None),
-                &StreamEntryWeights {
-                    hidden_norm: self.hidden_norm,
-                    embed_norm: self.embed_norm,
-                    embedding: &embedding,
-                    hidden: &projected,
-                    table: self.table,
-                },
-                StreamEntryRows {
-                    normed: pass.normed,
-                    folded: pass.folded,
-                    embed: pass.embed,
-                    mixed: pass.mixed,
-                },
-                (hidden, tokens, pass.stream),
-            )
-            .map_err(|error| format!("stated draft stage entry: {error}"))
+        let cx = RowsCx::<TiledLinear<'_>>::new(device.cuda, n, None);
+        let weights = |embedding, hidden| StreamEntryWeights {
+            hidden_norm: self.hidden_norm,
+            embed_norm: self.embed_norm,
+            embedding,
+            hidden,
+            table: self.table,
+        };
+        match &self.entry {
+            StageEntry::Streams {
+                entry,
+                embedding,
+                hidden: projection,
+            } => {
+                let (embedding, projected) = (linear(*embedding), linear(*projection));
+                entry.enter(
+                    &cx,
+                    &weights(&embedding, &projected),
+                    StreamEntryRows {
+                        normed: pass.normed,
+                        folded: pass.folded,
+                        embed: pass.embed,
+                        mixed: pass.mixed,
+                    },
+                    (hidden, tokens, pass.stream),
+                )
+            }
+            StageEntry::Joined { entry, projection } => {
+                let joined = linear(*projection);
+                entry.enter(
+                    &cx,
+                    &weights(&joined, &joined),
+                    JoinedEntryRows {
+                        embed: pass.embed,
+                        joined: pass.normed,
+                    },
+                    (hidden, tokens, pass.stream),
+                )
+            }
+        }
+        .map_err(|error| format!("stated draft stage entry: {error}"))
     }
 
     /// Caches the stage's keys and values over the pass's rows p0..p0+n: row `q` enters with the
@@ -1903,7 +1976,12 @@ impl StageDraft {
         let row = width * 4;
         let pass = self.pass_rows(device, n)?;
         let segs = device.step_segs(p0, n);
-        let main = Deviceptr(rows.b.stream);
+        let main = if self.plain {
+            device.stated_fold(rows, None, (rows.b.stream, pass.finals), n)?;
+            pass.finals
+        } else {
+            Deviceptr(rows.b.stream)
+        };
         for seg in &segs {
             let ring = self.ring(device, Self::lane_of(device, seg.lane))?;
             let first = pass.hidden.offset(seg.row0 * row);
@@ -2006,7 +2084,13 @@ impl StageDraft {
         for step in 0..k {
             let words: Vec<u8> = picks.iter().flat_map(|id| id.to_le_bytes()).collect();
             cuda.copy_htod(&self.tokens, &words)?;
-            let hidden = if step == 0 { pass.hidden } else { pass.stream };
+            // A chained step reads the stage's last output: its streams, or on a plain residual
+            // its rows under its own final norm, which the last step's head left.
+            let hidden = match step {
+                0 => pass.hidden,
+                _ if self.plain => state.head,
+                _ => pass.stream,
+            };
             self.enter(device, state, pass, (hidden, self.tokens), count)?;
             let segs: Vec<super::lanes::Seg> = blocks
                 .iter()

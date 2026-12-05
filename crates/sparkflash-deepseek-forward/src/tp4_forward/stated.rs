@@ -849,6 +849,9 @@ impl DeviceLayer<'_> {
                 (Some(layer), "hc_attn") => claim(layer, &sublayer_norm("attn"))?,
                 (Some(layer), "hc_ffn") => claim(layer, &sublayer_norm("ffn"))?,
                 (None, "hc_head") => named("norm.weight")?,
+                // A draft stage's exit on a plain residual is its own final norm (Qwen3.6's
+                // `mtp.norm`), as the stack's is the head's.
+                (Some(layer), "hc_head") => claim(layer, "norm.weight")?,
                 _ => {
                     return Err(format!(
                         "stated: {stem} is not a plain residual's sublayer or head connection"
@@ -2858,6 +2861,67 @@ impl DeviceLayer<'_> {
         Ok((attention, indexer))
     }
 
+    /// A low-rank stack's head fold of `n` rows of `stream` (f32) into `out` (f32 `[n][dim]`):
+    /// through the stack's own `hc_head` connection, or `exit`, a draft stage's own (doc 09 D1).
+    /// On a plain residual the fold is the final norm itself (the stack's, or the stage's), so a
+    /// plain stack's draft stage reads the main rows through it, as the producer's MTP reads the
+    /// model's normed output.
+    ///
+    /// # Errors
+    /// A stack whose residual is not the low-rank one, or the driver's refusal.
+    pub(super) fn stated_fold(
+        &self,
+        rows: &RowsState,
+        exit: Option<&LowRankMix>,
+        (stream, out): (u64, Deviceptr),
+        n: usize,
+    ) -> Result<(), String> {
+        let stated = self.stated.as_ref().ok_or("rows fold: no stated device")?;
+        let state = rows.stated.as_ref().ok_or("rows fold: no stated rows")?;
+        let cx = RowsCx::<TiledLinear<'_>>::new(self.cuda, n, None);
+        let (StatedResidual::LowRank { mixer, head }, RowsMix::LowRank(mix)) =
+            (&stated.residual, state.mix)
+        else {
+            return Err("rows fold: the stack's residual is not the low-rank one".to_owned());
+        };
+        // The fold through hc_head is the stack's last norm: no final norm follows it. On a
+        // plain residual the fold is the final norm itself.
+        let linear = |matrix| TiledLinear {
+            body: &stated.tiled,
+            scratch: &state.scratch,
+            matrix,
+            exact: true,
+            held: false,
+            stage: None,
+        };
+        let head = match exit {
+            Some(own) if own.lowrank != head.lowrank => {
+                return Err(format!(
+                    "rows fold: the draft stage's exit mixes through {} rows, and the rows \
+                     carved the stack's {}",
+                    own.lowrank, head.lowrank
+                ));
+            }
+            Some(own) => own,
+            None => head,
+        };
+        let bottleneck = head.mix.map(|(down, up)| (linear(down), linear(up)));
+        mixer
+            .enter(
+                &cx,
+                &LowRankWeights {
+                    norm: head.norm,
+                    mix: bottleneck.as_ref().map(|(down, up)| (down, up)),
+                    inject: None,
+                    up_interleaved: None,
+                    bf16_normed: false,
+                },
+                mix,
+                (Deviceptr(stream), out),
+            )
+            .map_err(|error| format!("rows fold: {error}"))
+    }
+
     /// The head's input in a stated stack: the first `n` rows' streams folded by their mean and
     /// normed with the producer's two rounds ([ManifoldMixer::head]), or folded through the
     /// low-rank stack's `hc_head` connection (its own norm; `norm_weight` is not read), narrowed
@@ -2904,41 +2968,20 @@ impl DeviceLayer<'_> {
                 )?;
                 mixer.head(&cx, (Deviceptr(b.stream), norm, state.head), (eps, true))
             }
-            (StatedResidual::LowRank { mixer, head }, RowsMix::LowRank(mix)) => {
-                // The fold through hc_head is the stack's last norm: no final norm follows it. On a
-                // plain residual the fold is the final norm itself.
-                let linear = |matrix| TiledLinear {
-                    body: &stated.tiled,
-                    scratch: &state.scratch,
-                    matrix,
-                    exact: true,
-                    held: false,
-                    stage: None,
-                };
+            (StatedResidual::LowRank { .. }, RowsMix::LowRank(_)) => {
                 let (head, stream) = match exit {
-                    Some((own, _)) if own.lowrank != head.lowrank => {
-                        return Err(format!(
-                            "rows head: the draft stage's exit mixes through {} rows, and the rows \
-                             carved the stack's {}",
-                            own.lowrank, head.lowrank
-                        ));
-                    }
-                    Some((own, stream)) => (own, stream),
-                    None => (head, b.stream),
+                    Some((own, stream)) => (Some(own), stream),
+                    None => (None, b.stream),
                 };
-                let bottleneck = head.mix.map(|(down, up)| (linear(down), linear(up)));
-                mixer.enter(
-                    &cx,
-                    &LowRankWeights {
-                        norm: head.norm,
-                        mix: bottleneck.as_ref().map(|(down, up)| (down, up)),
-                        inject: None,
-                        up_interleaved: None,
-                        bf16_normed: false,
-                    },
-                    mix,
-                    (Deviceptr(stream), state.head),
-                )
+                return self
+                    .stated_fold(rows, head, (stream, state.head), n)
+                    .and_then(|()| {
+                        cx.call(
+                            stated.token[3],
+                            calls::narrow(b.lm_normed, state.head.0, n * self.dim),
+                        )
+                        .map_err(|error| format!("rows head: {error}"))
+                    });
             }
             (StatedResidual::LowRank { .. }, _) => {
                 return Err("rows head: a low-rank stack's rows carved another mix".to_owned());
