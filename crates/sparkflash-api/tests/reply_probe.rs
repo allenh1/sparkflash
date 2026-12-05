@@ -86,6 +86,25 @@ fn the_deepseek_encoder_writes_dsml_under_each_release() {
 }
 
 #[test]
+fn dsml_closes_reasoning_on_the_id_the_device_always_split_on() {
+    let tokenizer = load_hf_tokenizer(&reference_tokenizer_path()).expect("tokenizer");
+    let reasoning = Reply::router_default()
+        .reasoning_ids(|spelling| tokenizer.tokenizer().token_to_id(spelling))
+        .expect("DSML has a reasoning block");
+    assert_eq!(
+        Some(reasoning.close),
+        tokenizer.tokenizer().token_to_id("</think>")
+    );
+    assert_eq!(reasoning.close_text, "</think>");
+    // DSML keeps no control token in a decoded reply: its markers are plain text.
+    assert!(
+        Reply::router_default()
+            .marker_ids(|spelling| tokenizer.tokenizer().token_to_id(spelling))
+            .is_empty()
+    );
+}
+
+#[test]
 fn the_seams_text_is_what_it_tokenizes() {
     let seam =
         TokenizerSeam::new(load_hf_tokenizer(&reference_tokenizer_path()).expect("tokenizer"));
@@ -214,6 +233,16 @@ fn every_released_template_takes_one_reply_format() {
             Ok(reply) => {
                 // Doc 11 T2: the format's forced opening is the template's own.
                 let tool = serde_json::json!({"name": "lookup", "parameters": {"type": "object"}});
+                // Doc 11 T3: a format with a reasoning block closes it on one token here.
+                let vocabulary = tokenizers::Tokenizer::from_file(directory.join("tokenizer.json"))
+                    .expect("the tokenizer reads");
+                if reply.format().is_some_and(|format| format.think.is_some())
+                    && reply
+                        .reasoning_ids(|spelling| vocabulary.token_to_id(spelling))
+                        .is_none()
+                {
+                    failures.push(format!("{label}: the reasoning close is not one token"));
+                }
                 if let Err(error) =
                     reply
                         .forced_call(&tool)

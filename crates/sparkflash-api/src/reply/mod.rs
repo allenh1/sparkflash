@@ -621,6 +621,48 @@ impl Reply {
     pub fn markers(&self) -> &'static [&'static str] {
         self.format.map_or(&[], |format| format.markers)
     }
+
+    /// The format's reasoning spellings as the vocabulary's ids (doc 11 T3), for a decoder that
+    /// splits the reasoning channel by id; `token_to_id` is the tokenizer's own lookup.
+    ///
+    /// None where the reply has no reasoning block, or where the close is not one token of this
+    /// vocabulary: such a decoder does not split by id, as a checkpoint without a `</think>`
+    /// token is served today (D189). The open is None where it alone is not one token.
+    #[must_use]
+    pub fn reasoning_ids(&self, token_to_id: impl Fn(&str) -> Option<u32>) -> Option<ReasoningIds> {
+        let (open_text, close_text) = self.format?.think?;
+        Some(ReasoningIds {
+            open: token_to_id(open_text),
+            close: token_to_id(close_text)?,
+            open_text,
+            close_text,
+        })
+    }
+
+    /// The ids of the format's markers that are special tokens of this vocabulary: the ids a
+    /// decode that skips special tokens must still keep for the format's parser (D189).
+    /// `special_id` names a spelling's id only where the tokenizer marks it special; a marker
+    /// that is ordinary text survives the skip and needs no id.
+    #[must_use]
+    pub fn marker_ids(&self, special_id: impl Fn(&str) -> Option<u32>) -> Vec<u32> {
+        self.markers()
+            .iter()
+            .filter_map(|marker| special_id(marker))
+            .collect()
+    }
+}
+
+/// A format's reasoning spellings resolved to one vocabulary's ids ([Reply::reasoning_ids]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReasoningIds {
+    /// The id of the reasoning block's open, when it is one token.
+    pub open: Option<u32>,
+    /// The id of the reasoning block's close.
+    pub close: u32,
+    /// The open's spelling.
+    pub open_text: &'static str,
+    /// The close's spelling: the text a quoted close is passed on as.
+    pub close_text: &'static str,
 }
 
 #[cfg(test)]
@@ -764,5 +806,70 @@ mod tests {
         assert!(!Reply::plain().at_router());
         assert!(Reply::named("dsml").expect("dsml").at_router());
         assert!(Reply::named("dsml").expect("dsml").markers().is_empty());
+    }
+
+    /// A vocabulary lookup over `(spelling, id)` pairs.
+    fn vocabulary(pairs: &'static [(&'static str, u32)]) -> impl Fn(&str) -> Option<u32> {
+        move |spelling| {
+            pairs
+                .iter()
+                .find(|(known, _)| *known == spelling)
+                .map(|(_, id)| *id)
+        }
+    }
+
+    #[test]
+    fn reasoning_ids_resolve_by_spelling() {
+        let ids = vocabulary(&[(THINK_OPEN, 7), (THINK_CLOSE, 8)]);
+        for name in ["dsml", "tool_call_arg_key", "tool_call_function"] {
+            let reasoning = Reply::named(name)
+                .expect("a format")
+                .reasoning_ids(&ids)
+                .unwrap_or_else(|| panic!("{name} has a reasoning block"));
+            assert_eq!(
+                reasoning,
+                ReasoningIds {
+                    open: Some(7),
+                    close: 8,
+                    open_text: "<think>",
+                    close_text: "</think>",
+                },
+                "{name}"
+            );
+        }
+        // Typed messages have no reasoning block, and a plain reply none to split.
+        assert_eq!(
+            Reply::named("typed_messages")
+                .expect("typed messages")
+                .reasoning_ids(&ids),
+            None
+        );
+        assert_eq!(Reply::plain().reasoning_ids(&ids), None);
+    }
+
+    #[test]
+    fn a_close_that_is_not_one_token_is_not_split_by_id() {
+        let reply = Reply::named("tool_call_function").expect("function");
+        assert_eq!(reply.reasoning_ids(vocabulary(&[(THINK_OPEN, 7)])), None);
+        let open_split = reply
+            .reasoning_ids(vocabulary(&[(THINK_CLOSE, 8)]))
+            .expect("the close is a token");
+        assert_eq!((open_split.open, open_split.close), (None, 8));
+    }
+
+    #[test]
+    fn special_markers_keep_only_special_tokens() {
+        // Qwen4 marks its call tags special; Qwen3.8 and GLM keep them as ordinary added text.
+        let special = vocabulary(&[(CALL_OPEN, 248_058), (CALL_CLOSE, 248_059)]);
+        let function = Reply::named("tool_call_function").expect("function");
+        assert_eq!(function.marker_ids(&special), [248_058, 248_059]);
+        assert!(function.marker_ids(vocabulary(&[])).is_empty());
+        assert!(
+            Reply::named("dsml")
+                .expect("dsml")
+                .marker_ids(&special)
+                .is_empty()
+        );
+        assert!(Reply::plain().marker_ids(&special).is_empty());
     }
 }

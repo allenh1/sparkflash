@@ -54,12 +54,7 @@ enum Template {
     Qwen38,
     /// Qwen4's segment protocol ([crate::qwen4_prompt]): scaffolding and data are tokenized
     /// apart, and the reasoning block opens on the `<think>` control token alone.
-    Qwen4 {
-        think_open: u32,
-        /// `<tool_call>` and `</tool_call>`, which a reply's text keeps
-        /// ([PromptCodec::reply_markers]).
-        calls: [u32; 2],
-    },
+    Qwen4 { think_open: u32 },
 }
 
 /// A ChatML prompt codec over a HuggingFace tokenizer.
@@ -220,11 +215,11 @@ impl QwenCodec {
         };
         let think_open = control(crate::qwen4_prompt::THINK_OPEN)?;
         control(crate::qwen4_prompt::THINK_CLOSE)?;
-        let calls = [
-            control(crate::reply::tool_block::CALL_OPEN)?,
-            control(crate::reply::tool_block::CALL_CLOSE)?,
-        ];
-        codec.template = Template::Qwen4 { think_open, calls };
+        // The call tags are control tokens a reply's text keeps: the reply format's markers
+        // ([crate::reply::Reply::marker_ids], D189).
+        control(crate::reply::tool_block::CALL_OPEN)?;
+        control(crate::reply::tool_block::CALL_CLOSE)?;
+        codec.template = Template::Qwen4 { think_open };
         Ok(codec)
     }
 
@@ -791,19 +786,12 @@ impl PromptCodec for QwenCodec {
     /// Qwen4's block opens on the `<think>` control token with nothing after it, and a prompt
     /// with thinking off ends on `</think>`.
     fn opens_thinking(&self, ids: &[u32]) -> bool {
-        if let Template::Qwen4 { think_open, .. } = self.template {
+        if let Template::Qwen4 { think_open } = self.template {
             return ids.last() == Some(&think_open);
         }
         match self.encode_text("<think>\n", false) {
             Ok(open) if !open.is_empty() => ids.ends_with(&open),
             _ => false,
-        }
-    }
-
-    fn reply_markers(&self) -> Vec<u32> {
-        match self.template {
-            Template::Qwen38 => Vec::new(),
-            Template::Qwen4 { calls, .. } => calls.to_vec(),
         }
     }
 
