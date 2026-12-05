@@ -765,8 +765,8 @@ out_hidden = 5120
 experts = 384
 top_k = 6
 
-# GLM's image patch embedding: the two-frame, CLIP-normalised, block-major patchify its processor
-# produces. The patch side is the instance; the temporal count (2) and the feature order are the
+# GLM's image patch embedding: the two-frame, block-major patchify its processor produces, its
+# samples read from the host's normalised table (doc 11 V1e). The patch side is the instance; the temporal count (2) and the feature order are the
 # body's, because the reference fixes both for this family.
 [[instance]]
 source = "opt_vision_sm121.cu"
@@ -930,7 +930,7 @@ top_k = 6
 
 # The axial-rope tower (Inkling-2's ViT, docs/engine/09-qwen-inkling-dense-on-the-base.md I) as
 # the base loads it: one run-time image beside opt_vision_sm121, built and staged the way
-# temporal_vision_sm121 is. Its four own stages - the zero-padded 20-pixel patchify, the biased
+# temporal_vision_sm121 is. Its four own stages - the 20-pixel patchify (its past-edge samples the table's pad), the biased
 # two-pass LayerNorm, the axial rotary over (row, column) halves and the layer-scaled residual add
 # - with the shared GEMM and attention the tower also runs, and the span-row copy at the language
 # model's 4,608-wide row. The same rows the crate's image states with #defines
@@ -1038,8 +1038,8 @@ top_k = 8
 # Qwen's vision tower (Qwen4's ViT, the released Qwen3.8 tower's geometry) as the base loads it: one
 # run-time image beside opt_vision_sm121, built and staged as axial_vision_sm121 is. 27 blocks at
 # 1,152 wide with 16 heads of 72, a 4,304-wide tanh-GELU MLP, 16-pixel two-frame patches and a
-# 2 x 2 merge into a two-layer merger. Its own stage is the patchify with the processor's centred
-# normalisation; the GEMM (with its tanh-GELU epilogue), the biased LayerNorm, the rope and the
+# 2 x 2 merge into a two-layer merger. Its own stage is the two-frame patchify, its samples read from
+# the host's normalised table; the GEMM (with its tanh-GELU epilogue), the biased LayerNorm, the rope and the
 # attention are the shared bodies at this width. Every rank runs it (the 2,048-wide stack has no
 # exchanged gather), so no span-row copy is built. Each entry names its own catalogue key, so the
 # boot gate's Qwen rules are this image's compiled shapes; the merger's widths are claimed by hand

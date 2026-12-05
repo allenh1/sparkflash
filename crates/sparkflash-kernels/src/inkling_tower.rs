@@ -46,7 +46,10 @@
 use crate::cuda_driver::{Cuda, Deviceptr, Kernel, Module};
 use sparkflash_engine::quant::{bf16_to_f32, f32_to_bf16_bits};
 use sparkflash_engine::{DType, WeightSource};
+use sparkflash_vision::front_end::SampleTable;
 use sparkflash_vision::plan::inkling::{Cells, axial_rope_tables, interpolate_positions};
+
+use crate::vision_tower::SAMPLES_BYTES;
 
 /// The RoPE base the released tower's axial tables use.
 pub const AXIAL_ROPE_THETA: f32 = 10_000.0;
@@ -272,6 +275,8 @@ pub struct InklingTower {
     blocks: Vec<Block>,
     proj_in: Deviceptr,
     proj_out: Deviceptr,
+    /// The patch kernel's [SampleTable], in the arena.
+    samples: Deviceptr,
     /// The class row, class_embedding + cls_position_embedding, in f32.
     class_row: Vec<f32>,
     /// The learned position grid, `[side * side][1024]` f32, resampled per canvas.
@@ -321,6 +326,7 @@ impl InklingTower {
         geometry: &TowerGeometry,
         cubin: &[u8],
         source: &dyn WeightSource,
+        samples: &SampleTable,
     ) -> Result<Self, String> {
         geometry.check()?;
         let config = geometry;
@@ -414,6 +420,8 @@ impl InklingTower {
             config.projection_hidden_dim,
         );
         let Arena { placed, at } = arena;
+        let samples_at = at;
+        let at = at + SAMPLES_BYTES;
 
         let read = |name: &str, shape: &[usize]| -> Result<Vec<u8>, String> {
             let spec = source
@@ -471,7 +479,7 @@ impl InklingTower {
                     cuda.copy_htod(&destination, &padded)?;
                 }
             }
-            Ok(())
+            cuda.copy_htod(&arena.offset(samples_at), &samples.bytes())
         };
         if let Err(error) = upload() {
             cuda.free_buffers(&[&arena]);
@@ -523,6 +531,7 @@ impl InklingTower {
                 .collect(),
             proj_in: pointer(proj_in),
             proj_out: pointer(proj_out),
+            samples: pointer(samples_at),
             class_row,
             position,
             scratch: None,
@@ -617,6 +626,7 @@ impl InklingTower {
             (BLOCK, 1, 1),
             &[
                 canvas_d.0,
+                self.samples.0,
                 mlp.0,
                 height as u64,
                 width as u64,

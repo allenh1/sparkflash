@@ -198,19 +198,6 @@ pub fn content_key(grid: &Grid, pixels: &[u8]) -> [u8; 32] {
     hash.finalize().into()
 }
 
-/// The bf16 bits the ViT input takes for each byte value: `load_image`'s f32
-/// `(v / 255 - 0.5) / 0.5`, rounded to nearest even.
-#[must_use]
-pub fn normalized_bf16() -> [u16; 256] {
-    let mut lut = [0; 256];
-    for (v, out) in lut.iter_mut().enumerate() {
-        let x = (v as f32 / 255.0 - 0.5) / 0.5;
-        let bits = x.to_bits();
-        *out = ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16;
-    }
-    lut
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,18 +219,6 @@ mod tests {
         let out = pad(&img, 4, 9);
         let col: Vec<u8> = (0..9).map(|y| out.data[y * 12]).collect();
         assert_eq!(col, [PAD, PAD, 9, 9, 9, 9, PAD, PAD, PAD]);
-    }
-
-    #[test]
-    fn the_bf16_table_spans_minus_one_to_one() {
-        let lut = normalized_bf16();
-        assert_eq!(lut[0], 0xbf80); // -1.0
-        assert_eq!(lut[255], 0x3f80); // 1.0
-        assert_eq!(lut[127], 0xbb81); // -1/255 = -0.0039216 -> -0.0039215 (rounded up)
-        assert!(lut.windows(2).all(|w| {
-            let f = |b: u16| f32::from_bits(u32::from(b) << 16);
-            f(w[0]) <= f(w[1])
-        }));
     }
 
     #[test]

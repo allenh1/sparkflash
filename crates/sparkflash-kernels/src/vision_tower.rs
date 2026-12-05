@@ -31,6 +31,7 @@
 
 use crate::cuda_driver::{Cuda, Deviceptr, Kernel, Module};
 use sparkflash_engine::{DType, WeightSource};
+use sparkflash_vision::front_end::SampleTable;
 
 /// The prefix a released checkpoint spells a `model.visual` tower with (GLM's and Inkling's).
 pub const RELEASED_PREFIX: &str = "model.visual.";
@@ -81,6 +82,11 @@ const QKV: usize = 3 * DIM;
 const UNFOLD: usize = DOWNSAMPLE * DOWNSAMPLE * DIM;
 const BF16: usize = 2;
 const ALIGN: usize = 256;
+
+/// The arena bytes every tower keeps its patch kernel's [SampleTable] in (doc 11 V1e): the
+/// release's normalisation and pad, bf16, uploaded with the weights.
+pub(crate) const SAMPLES_BYTES: usize =
+    (sparkflash_vision::front_end::SAMPLE_TABLE_LEN * 2).next_multiple_of(ALIGN);
 
 const GEMM_RESIDUAL: u64 = 1;
 const GEMM_GELU: u64 = 2;
@@ -245,6 +251,8 @@ pub struct VisionTower {
     aligner_w2: Deviceptr,
     aligner_b2: Deviceptr,
     delimiters: [Deviceptr; 3],
+    /// The patch kernel's [SampleTable], in the arena.
+    samples: Deviceptr,
     scratch: Option<(Deviceptr, usize)>,
     layout: Option<Layout>,
     /// The tower's patch side and its derived GEMM K width.
@@ -263,13 +271,18 @@ struct Placed {
 
 impl VisionTower {
     /// Loads the kernels from `cubin` (`opt_vision_sm121.cubin`) and uploads every vision weight
-    /// `source` holds.
+    /// `source` holds, with the release's `samples` (its processor's normalisation).
     ///
     /// # Errors
     /// A missing symbol, a missing tensor or one whose dtype or shape is not the checkpoint's, or
     /// the driver's allocation or copy failure.
-    pub fn load(cuda: &Cuda, cubin: &[u8], source: &dyn WeightSource) -> Result<Self, String> {
-        Self::load_with_patch(cuda, cubin, source, PATCH)
+    pub fn load(
+        cuda: &Cuda,
+        cubin: &[u8],
+        source: &dyn WeightSource,
+        samples: &SampleTable,
+    ) -> Result<Self, String> {
+        Self::load_with_patch(cuda, cubin, source, PATCH, samples)
     }
 
     /// [VisionTower::load] for a tower whose patch side is 14 or 16. The kernel image carries
@@ -282,6 +295,7 @@ impl VisionTower {
         cubin: &[u8],
         source: &dyn WeightSource,
         patch: usize,
+        samples: &SampleTable,
     ) -> Result<Self, String> {
         let patchify_name = match patch {
             14 => "opt_vision_patchify",
@@ -353,6 +367,8 @@ impl VisionTower {
             place("image_newline".into(), &[ROW], ROW),
             place("image_end".into(), &[ROW], ROW),
         ];
+        let samples_at = at;
+        at += SAMPLES_BYTES;
 
         let mut total = 0usize;
         let arena = cuda.alloc(at, &mut total)?;
@@ -383,7 +399,7 @@ impl VisionTower {
                     cuda.copy_htod(&dst, &padded)?;
                 }
             }
-            Ok(())
+            cuda.copy_htod(&arena.offset(samples_at), &samples.bytes())
         };
         if let Err(error) = upload() {
             cuda.free_buffers(&[&arena]);
@@ -416,6 +432,7 @@ impl VisionTower {
             aligner_w2: ptr(aligner_w2),
             aligner_b2: ptr(aligner_b2),
             delimiters: delimiters.map(ptr),
+            samples: ptr(samples_at),
             scratch: None,
             layout: None,
             patch,
@@ -507,6 +524,7 @@ impl VisionTower {
             (256, 1, 1),
             &[
                 canvas_d.0,
+                self.samples.0,
                 g.0,
                 shape.n_vit_w as u64,
                 width as u64,

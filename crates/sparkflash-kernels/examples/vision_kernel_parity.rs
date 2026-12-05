@@ -21,6 +21,11 @@
 //! those towers launch (1,024 wide, 16 heads of 64; partial row, column and key tiles included),
 //! and requires every output word to be equal.
 //!
+//! The patchify entries changed their arguments when the normalisation moved to the host's table
+//! (doc 11 V1e): each runs from the old build with its own arithmetic and from the new build with
+//! the table its release's shipped layout makes, on a canvas that is not whole cells where the
+//! entry pads its edge, and every output word must again be equal.
+//!
 //! Usage (on a CUDA node):
 //!
 //! ```text
@@ -30,28 +35,59 @@
 #![forbid(unsafe_code)]
 
 use sparkflash_kernels::cuda_driver::{Cuda, Deviceptr, Kernel, Module};
+use sparkflash_model::image_processor::{Normalise, SampleTable};
+use sparkflash_model::layout::Layout;
 use std::path::{Path, PathBuf};
 
 #[path = "support/golden.rs"]
 mod golden;
 use golden::{download, read};
 
-/// The images that carried the shared entries before the change, with whether each carries the
-/// two-frame patchify.
-const IMAGES: &[(&str, bool)] = &[
-    ("opt_vision_sm121", false),
-    ("opt_vision_sm121_s2", false),
-    ("axial_vision_sm121", false),
-    ("temporal_vision_sm121", true),
-    ("relative_stack_sm121", false),
+/// The images that carried the shared entries before the change.
+const IMAGES: &[&str] = &[
+    "opt_vision_sm121",
+    "opt_vision_sm121_s2",
+    "axial_vision_sm121",
+    "temporal_vision_sm121",
+    "relative_stack_sm121",
+];
+
+/// A patchify entry's arguments and canvas.
+#[derive(Clone, Copy)]
+enum Shape {
+    /// `(canvas, out, n_vit_w, width, patches)` over whole patches, rows in raster order.
+    Raster(usize),
+    /// `(canvas, out, height, width, cells_w, tokens)`: two frames, block-major, whole cells.
+    Temporal(usize),
+    /// `(canvas, out, height, width, cells_w, patches)`: one frame, merge-block order, the canvas
+    /// short of whole cells on the right and the bottom so the pad is read.
+    Padded(usize),
+}
+
+/// Every patchify entry, the image it is checked in and the layout whose table the new build
+/// reads. The patch-16 raster entry computed the same `(v / 255 - 0.5) / 0.5` as the 14 one.
+const PATCHIFY: &[(&str, &str, &str, Shape)] = &[
+    ("opt_vision_sm121", "opt_vision_patchify", "deepseek-v41.toml", Shape::Raster(14)),
+    ("opt_vision_sm121", "opt_vision_patchify_16", "deepseek-v41.toml", Shape::Raster(16)),
+    ("opt_vision_sm121_s2", "opt_vision_patchify", "deepseek-v41.toml", Shape::Raster(14)),
+    (
+        "temporal_vision_sm121",
+        "opt_vision_patchify_temporal",
+        "glm5-next.toml",
+        Shape::Temporal(14),
+    ),
+    (
+        "centred_vision_sm121",
+        "opt_vision_patchify_temporal_centred",
+        "qwen4-moe-fp8.toml",
+        Shape::Temporal(16),
+    ),
+    ("axial_vision_sm121", "opt_vision_patchify_padded", "inkling2.toml", Shape::Padded(20)),
 ];
 
 /// The old towers' width and heads (every old image's attention instance).
 const DIM: usize = 1024;
 const HEADS: usize = 16;
-/// The two-frame patchify's patch side in the temporal image, and its padded feature row.
-const PATCH: usize = 14;
-const PATCH_STRIDE: usize = (2 * 3 * PATCH * PATCH).div_ceil(32) * 32;
 
 fn main() {
     if let Err(error) = run() {
@@ -151,7 +187,7 @@ fn run() -> Result<(), String> {
     let mut seeded = Seeded(0x5eed_f00d);
     let mut failures = Vec::new();
     let mut checked = 0usize;
-    for &(image, temporal) in IMAGES {
+    for &image in IMAGES {
         let cubin = |dir: &Path| read(&dir.join(format!("{image}.cubin")));
         let (old, new) = (cubin(&old_dir)?, cubin(&new_dir)?);
         let mut total = 0usize;
@@ -211,41 +247,108 @@ fn run() -> Result<(), String> {
             compare(&cuda, &attn, out, &initial, &launch)?,
         );
 
-        if temporal {
-            // GLM's two-frame patchify over a 5 x 7 cell canvas.
-            let patchify = pair(&cuda, &old, &new, "opt_vision_patchify_temporal")?;
-            let (height, width) = (5 * 2 * PATCH, 7 * 2 * PATCH);
-            let tokens = (height / PATCH) * (width / PATCH);
-            let canvas = upload(&cuda, &seeded.bytes(height * width * 3), &mut total)?;
-            let initial = vec![0u8; tokens * PATCH_STRIDE * 2];
-            let out = cuda.alloc(initial.len(), &mut total)?;
-            buffers.extend([canvas, out]);
-            let launch = |kernel| {
-                cuda.launch(
-                    kernel,
-                    ((tokens * PATCH_STRIDE).div_ceil(256) as u32, 1, 1),
-                    (256, 1, 1),
-                    &[
-                        canvas.0,
-                        out.0,
-                        height as u64,
-                        width as u64,
-                        (width / (2 * PATCH)) as u64,
-                        tokens as u64,
-                    ],
-                )
-            };
-            verdict(
-                "opt_vision_patchify_temporal".to_string(),
-                compare(&cuda, &patchify, out, &initial, &launch)?,
-            );
-        }
         let refs: Vec<&Deviceptr> = buffers.iter().collect();
         cuda.free_buffers(&refs);
+    }
+    for &(image, entry, layout, shape) in PATCHIFY {
+        let (differing, words) = patchify(&cuda, &old_dir, &new_dir, image, entry, layout, shape, &mut seeded)?;
+        checked += 1;
+        println!("{image} {entry} ({layout}'s table): {differing} of {words} words differ");
+        if differing != 0 {
+            failures.push(format!("{image} {entry}"));
+        }
     }
     if !failures.is_empty() {
         return Err(format!("outputs differ: {}", failures.join(", ")));
     }
     println!("{checked} launches bit-identical between the builds");
     Ok(())
+}
+
+/// The table `layout`'s `[image]` section makes: its form, mean, std and fill, as the served
+/// processor resolves them before any processor document.
+fn table(layout: &str) -> Result<SampleTable, String> {
+    // The layouts are compiled in, so the check reads the shipped text wherever it runs.
+    let text = match layout {
+        "deepseek-v41.toml" => include_str!("../../../models/layouts/deepseek-v41.toml"),
+        "glm5-next.toml" => include_str!("../../../models/layouts/glm5-next.toml"),
+        "qwen4-moe-fp8.toml" => include_str!("../../../models/layouts/qwen4-moe-fp8.toml"),
+        "inkling2.toml" => include_str!("../../../models/layouts/inkling2.toml"),
+        other => return Err(format!("{other} is not a layout this check names")),
+    };
+    let image = Layout::parse(layout, text)
+        .map_err(|error| format!("{layout}: {error}"))?
+        .image
+        .ok_or_else(|| format!("{layout} states no [image]"))?;
+    let normalise = Normalise {
+        form: image.form,
+        rescale_factor: 1.0 / 255.0,
+        mean: image.mean,
+        std: image.std,
+    };
+    Ok(SampleTable::new(&normalise, image.pad.fill))
+}
+
+/// One patchify entry from both builds: the old with its own arithmetic, the new reading
+/// `layout`'s table. Answers the differing words and the words compared.
+#[allow(clippy::too_many_arguments)]
+fn patchify(
+    cuda: &Cuda,
+    old_dir: &Path,
+    new_dir: &Path,
+    image: &str,
+    entry: &'static str,
+    layout: &str,
+    shape: Shape,
+    seeded: &mut Seeded,
+) -> Result<(usize, usize), String> {
+    let cubin = |dir: &Path| read(&dir.join(format!("{image}.cubin")));
+    let kernels = pair(cuda, &cubin(old_dir)?, &cubin(new_dir)?, entry)?;
+    let row = |features: usize| features.div_ceil(32) * 32;
+    // (height, width, the fourth argument, the work items, a work item's padded features)
+    let (height, width, third, items, stride) = match shape {
+        Shape::Raster(patch) => {
+            let (rows, columns) = (5, 7);
+            (rows * patch, columns * patch, columns, rows * columns, row(3 * patch * patch))
+        }
+        Shape::Temporal(patch) => {
+            let (cells_h, cells_w) = (5, 7);
+            let tokens = 4 * cells_h * cells_w;
+            (cells_h * 2 * patch, cells_w * 2 * patch, cells_w, tokens, row(6 * patch * patch))
+        }
+        Shape::Padded(patch) => {
+            let (cells_h, cells_w) = (3, 4);
+            let cell = 2 * patch;
+            (cells_h * cell - 7, cells_w * cell - 3, cells_w, 4 * cells_h * cells_w, row(3 * patch * patch))
+        }
+    };
+    let mut total = 0usize;
+    let canvas = upload(cuda, &seeded.bytes(height * width * 3), &mut total)?;
+    let samples = upload(cuda, &table(layout)?.bytes(), &mut total)?;
+    let initial = vec![0u8; items * stride * 2];
+    let out = cuda.alloc(initial.len(), &mut total)?;
+    let launch = |kernel: Kernel, with_table: bool| {
+        let mut args = vec![canvas.0];
+        if with_table {
+            args.push(samples.0);
+        }
+        args.push(out.0);
+        match shape {
+            Shape::Raster(_) => args.extend([third as u64, width as u64, items as u64]),
+            Shape::Temporal(_) | Shape::Padded(_) => {
+                args.extend([height as u64, width as u64, third as u64, items as u64]);
+            }
+        }
+        cuda.launch(kernel, ((items * stride).div_ceil(256) as u32, 1, 1), (256, 1, 1), &args)
+    };
+    let mut results = Vec::new();
+    for (kernel, with_table) in [(kernels.old, false), (kernels.new, true)] {
+        cuda.copy_htod(&out, &initial)?;
+        launch(kernel, with_table)?;
+        cuda.synchronize()?;
+        results.push(download(cuda, out, initial.len() / 2)?);
+    }
+    cuda.free_buffers(&[&canvas, &samples, &out]);
+    let differing = results[0].iter().zip(&results[1]).filter(|(a, b)| a != b).count();
+    Ok((differing, results[0].len()))
 }

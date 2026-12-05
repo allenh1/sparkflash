@@ -59,8 +59,8 @@ pub enum Image {
     /// beside `opt_vision_sm121` and loaded from the run-time cubin directory, as
     /// [`Image::TemporalVision`] is.
     AxialVision,
-    /// Qwen's vision tower (Qwen4's and Qwen3.8's ViT): the two-frame patchify with its
-    /// processor's centred normalisation, with the shared gemm (its tanh-GELU epilogue), biased
+    /// Qwen's vision tower (Qwen4's and Qwen3.8's ViT): the two-frame patchify (its samples
+    /// read from the host's normalised table), with the shared gemm (its tanh-GELU epilogue), biased
     /// LayerNorm, rope and attention at the tower's 1,152 width and 72-wide heads. Built beside
     /// `opt_vision_sm121` and loaded from the run-time cubin directory, as
     /// [`Image::AxialVision`] is.

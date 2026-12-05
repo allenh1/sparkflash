@@ -25,10 +25,15 @@
 // and round their outputs. The GEMMs and the attention sum in their own order, so the tower
 // matches torch to accumulation-order rounding, not bit for bit.
 //
+// Every patchify entry reads its samples' values from `samples`, the release's normalisation as
+// the host's processor computes it (doc 11 V1e, `SampleTable`): bf16 [3 * 256 + 3], entry
+// c * 256 + v the normalised byte v of channel c, entry 768 + c the pad past the canvas's edge in
+// channel c. No mean, std or fill is spelled here.
+//
 // opt_vision_patchify: the canvas (u8 RGB, rows top to bottom) to the ViT patches, bf16
-//   [patches][608]: feature (c, py, px) at c * 196 + py * 14 + px is load_image's
-//   (v / 255 - 0.5) / 0.5, and features 588.. are zero (K padded to a multiple of 32). Patches are
-//   in row-major (vh, vw) order. One thread per element.
+//   [patches][608]: feature (c, py, px) at c * 196 + py * 14 + px is the table's value of its
+//   byte, and features 588.. are zero (K padded to a multiple of 32). Patches are in row-major
+//   (vh, vw) order. One thread per element.
 // opt_vision_gemm: out[m][n] = A[m][:k] . W[n][:k] (+ bias[n]), W row-major bf16 [n][k], with
 //   mma.sync m16n8k16 bf16 into f32. flags: 1 adds the result to out (the residual), 2 applies the
 //   erf GELU to the rounded result, 4 the tanh GELU (gelu_pytorch_tanh) instead. k is a multiple of 32, n of 8, lda and ldo of 8. Grid
@@ -66,7 +71,7 @@
 // opt_vision_patchify_padded: a single-frame canvas (u8 RGB) to patches in 2 x 2 merge-block
 //   order, bf16 [patches][KP]: patch p is cell p / 4 of a cells_w-wide raster, then row and column
 //   in the cell; feature f < 3 * patch^2 at (py, px, c) = (f / (3 patch), f / 3 % patch, f % 3)
-//   is (x - 127.5) / 127.5 in f32 rounded once, a sample past the right or bottom edge the -1 pad;
+//   is the table's value of its byte, a sample past the right or bottom edge the table's pad;
 //   features past it zero (K padded to a multiple of 32). One thread an element. (Inkling-2's
 //   processor: it pads rather than resizes.)
 // opt_vision_layernorm_bias: LayerNorm with a weight and a bias over rows of the instance width,
@@ -184,8 +189,9 @@ __device__ __forceinline__ float ov_silu(float x) {
 
 template <uint32_t PATCH>
 __device__ __forceinline__ void opt_vision_patchify_body(
-    const uint8_t *__restrict__ canvas, __nv_bfloat16 *__restrict__ out, const uint32_t n_vit_w,
-    const uint32_t width, const uint32_t patches) {
+    const uint8_t *__restrict__ canvas, const __nv_bfloat16 *__restrict__ samples,
+    __nv_bfloat16 *__restrict__ out, const uint32_t n_vit_w, const uint32_t width,
+    const uint32_t patches) {
     static_assert(PATCH > 0u, "the instance names a positive patch side");
     constexpr uint32_t kFeatures = 3u * PATCH * PATCH;
     constexpr uint32_t kStride = (kFeatures + 31u) / 32u * 32u;
@@ -193,37 +199,38 @@ __device__ __forceinline__ void opt_vision_patchify_body(
     const uint64_t patch = t / kStride;
     const uint32_t f = (uint32_t)(t % kStride);
     if (patch >= patches) return;
-    float v = 0.0f;
+    __nv_bfloat16 v = __float2bfloat16_rn(0.0f);
     if (f < kFeatures) {
         const uint32_t c = f / (PATCH * PATCH);
         const uint32_t r = f % (PATCH * PATCH);
         const uint64_t y = (patch / n_vit_w) * PATCH + r / PATCH;
         const uint64_t x = (patch % n_vit_w) * PATCH + r % PATCH;
-        const float byte = (float)canvas[(y * width + x) * 3u + c];
-        v = __fdiv_rn(__fsub_rn(__fdiv_rn(byte, 255.0f), 0.5f), 0.5f);
+        v = samples[c * 256u + canvas[(y * width + x) * 3u + c]];
     }
-    out[t] = __float2bfloat16_rn(v);
+    out[t] = v;
 }
 
 // The 14-pixel patch DeepSeek's and GLM's towers declare.
 #if defined(SPARK_INSTANCE_OPT_VISION_PATCHIFY_HIDDEN)
 extern "C" __global__ void __launch_bounds__(256) opt_vision_patchify(
-    const uint8_t *__restrict__ canvas, __nv_bfloat16 *__restrict__ out, const uint32_t n_vit_w,
-    const uint32_t width, const uint32_t patches) {
+    const uint8_t *__restrict__ canvas, const __nv_bfloat16 *__restrict__ samples,
+    __nv_bfloat16 *__restrict__ out, const uint32_t n_vit_w, const uint32_t width,
+    const uint32_t patches) {
     OPT_PDL_ENTRY();
     opt_vision_patchify_body<SPARK_INSTANCE_OPT_VISION_PATCHIFY_PATCH>(
-        canvas, out, n_vit_w, width, patches);
+        canvas, samples, out, n_vit_w, width, patches);
 }
 #endif
 
 // The 16-pixel patch Qwen's tower declares (D85): the same body, its own instantiation.
 #if defined(SPARK_INSTANCE_OPT_VISION_PATCHIFY_16_HIDDEN)
 extern "C" __global__ void __launch_bounds__(256) opt_vision_patchify_16(
-    const uint8_t *__restrict__ canvas, __nv_bfloat16 *__restrict__ out, const uint32_t n_vit_w,
-    const uint32_t width, const uint32_t patches) {
+    const uint8_t *__restrict__ canvas, const __nv_bfloat16 *__restrict__ samples,
+    __nv_bfloat16 *__restrict__ out, const uint32_t n_vit_w, const uint32_t width,
+    const uint32_t patches) {
     OPT_PDL_ENTRY();
     opt_vision_patchify_body<SPARK_INSTANCE_OPT_VISION_PATCHIFY_16_PATCH>(
-        canvas, out, n_vit_w, width, patches);
+        canvas, samples, out, n_vit_w, width, patches);
 }
 #endif
 
@@ -440,31 +447,24 @@ extern "C" __global__ void __launch_bounds__(256) opt_vision_rmsnorm_eps(
 
 // GLM's image patch embedding: the canvas to the two-frame patches its reference's torch
 // processor makes (Glm5NextImageProcessor.patchify over an image expanded across the temporal
-// axis). Three differences from the released patchify above, each of which is why this is its own
+// axis). Two differences from the released patchify above, each of which is why this is its own
 // entry rather than a flag:
 //   * a token carries channel, frame, patch row, patch column — 3 * 2 * 14 * 14 = 1,176 values,
 //     where the released body carries channel, patch row, patch column (588);
-//   * a sample is normalised with the processor's CLIP mean and std (`(v / 255 - mean[c]) /
-//     std[c]`), not the released body's `(v / 255 - 0.5) / 0.5`;
 //   * tokens are in the reference's block-major order: the merge block's column varies outside its
 //     row, so a block's four tokens are not consecutive patches.
-// A sample past the right or bottom edge is zero, which is the processor's `fill=0` pad after its
-// normalisation. Both temporal slots of an image token carry the same frame.
-// Qwen's processor (Qwen2VLImageProcessorFast) cuts the same two-frame, block-major tokens, and
-// normalises with mean and std 0.5, which its fused rescale makes (v - 127.5) / 127.5 in f32:
-// opt_vision_patchify_temporal_centred is that entry, the same body with the other normalisation.
+// A sample's value is the table's (GLM's CLIP mean and std there); one past the right or bottom
+// edge is the table's pad, which a canvas the processor resized to whole cells never reaches.
+// Both temporal slots of an image token carry the same frame.
+// Qwen's processor (Qwen2VLImageProcessorFast) cuts the same two-frame, block-major tokens at its
+// own patch: opt_vision_patchify_temporal_centred is that entry, the same body at Qwen's patch side.
 #if defined(SPARK_INSTANCE_OPT_VISION_PATCHIFY_TEMPORAL_HIDDEN) || \
     defined(SPARK_INSTANCE_OPT_VISION_PATCHIFY_TEMPORAL_CENTRED_HIDDEN)
-__device__ __forceinline__ float ov_clip_normalise(uint32_t v, uint32_t c) {
-    // OPENAI_CLIP_MEAN / OPENAI_CLIP_STD, per channel, as the processor carries them.
-    const float mean[3] = {0.48145466f, 0.4578275f, 0.40821073f};
-    const float std[3] = {0.26862954f, 0.2613026f, 0.2757771f};
-    return __fdiv_rn(__fsub_rn(__fmul_rn((float)v, 0.00392156862745098f), mean[c]), std[c]);
-}
-template <uint32_t PATCH, bool kClip>
+template <uint32_t PATCH>
 __device__ __forceinline__ void ov_patchify_temporal_body(
-    const uint8_t *__restrict__ canvas, __nv_bfloat16 *__restrict__ out, const uint32_t height,
-    const uint32_t width, const uint32_t cells_w, const uint32_t patches) {
+    const uint8_t *__restrict__ canvas, const __nv_bfloat16 *__restrict__ samples,
+    __nv_bfloat16 *__restrict__ out, const uint32_t height, const uint32_t width,
+    const uint32_t cells_w, const uint32_t patches) {
     constexpr uint32_t kCh = 3u;
     constexpr uint32_t kTf = 2u;
     constexpr uint32_t kP2 = PATCH * PATCH;
@@ -480,7 +480,7 @@ __device__ __forceinline__ void ov_patchify_temporal_body(
     const uint64_t token = t / kKpad;
     const uint32_t f = (uint32_t)(t % kKpad);
     if (token >= patches) return;
-    float value = 0.0f;
+    __nv_bfloat16 value = __float2bfloat16_rn(0.0f);
     if (f < kKp) {
         const uint32_t px = f % PATCH;
         const uint32_t py = (f / PATCH) % PATCH;
@@ -496,34 +496,31 @@ __device__ __forceinline__ void ov_patchify_temporal_body(
         const uint32_t patch_w = (block % cells_w) * 2u + (inner & 1u);
         const uint32_t row = patch_h * PATCH + py;
         const uint32_t col = patch_w * PATCH + px;
-        if (row < height && col < width) {
-            const uint32_t sample = canvas[((uint64_t)row * width + col) * kCh + channel];
-            if constexpr (kClip) {
-                value = ov_clip_normalise(sample, channel);
-            } else {
-                value = __fdiv_rn(__fsub_rn((float)sample, 127.5f), 127.5f);
-            }
-        }
+        value = row < height && col < width
+                    ? samples[channel * 256u + canvas[((uint64_t)row * width + col) * kCh + channel]]
+                    : samples[3u * 256u + channel];
     }
-    out[token * kKpad + f] = __float2bfloat16_rn(value);
+    out[token * kKpad + f] = value;
 }
 #endif
 #if defined(SPARK_INSTANCE_OPT_VISION_PATCHIFY_TEMPORAL_HIDDEN)
 extern "C" __global__ void __launch_bounds__(256) opt_vision_patchify_temporal(
-    const uint8_t *__restrict__ canvas, __nv_bfloat16 *__restrict__ out, const uint32_t height,
-    const uint32_t width, const uint32_t cells_w, const uint32_t patches) {
+    const uint8_t *__restrict__ canvas, const __nv_bfloat16 *__restrict__ samples,
+    __nv_bfloat16 *__restrict__ out, const uint32_t height, const uint32_t width,
+    const uint32_t cells_w, const uint32_t patches) {
     OPT_PDL_ENTRY();
-    ov_patchify_temporal_body<SPARK_INSTANCE_OPT_VISION_PATCHIFY_TEMPORAL_PATCH, true>(
-        canvas, out, height, width, cells_w, patches);
+    ov_patchify_temporal_body<SPARK_INSTANCE_OPT_VISION_PATCHIFY_TEMPORAL_PATCH>(
+        canvas, samples, out, height, width, cells_w, patches);
 }
 #endif
 #if defined(SPARK_INSTANCE_OPT_VISION_PATCHIFY_TEMPORAL_CENTRED_HIDDEN)
 extern "C" __global__ void __launch_bounds__(256) opt_vision_patchify_temporal_centred(
-    const uint8_t *__restrict__ canvas, __nv_bfloat16 *__restrict__ out, const uint32_t height,
-    const uint32_t width, const uint32_t cells_w, const uint32_t patches) {
+    const uint8_t *__restrict__ canvas, const __nv_bfloat16 *__restrict__ samples,
+    __nv_bfloat16 *__restrict__ out, const uint32_t height, const uint32_t width,
+    const uint32_t cells_w, const uint32_t patches) {
     OPT_PDL_ENTRY();
-    ov_patchify_temporal_body<SPARK_INSTANCE_OPT_VISION_PATCHIFY_TEMPORAL_CENTRED_PATCH, false>(
-        canvas, out, height, width, cells_w, patches);
+    ov_patchify_temporal_body<SPARK_INSTANCE_OPT_VISION_PATCHIFY_TEMPORAL_CENTRED_PATCH>(
+        canvas, samples, out, height, width, cells_w, patches);
 }
 #endif
 
@@ -1119,23 +1116,25 @@ __device__ __forceinline__ void ov_patch_position_2x2(const uint32_t patch, cons
 #define OV_K (3u * OV_PATCH * OV_PATCH)
 #define OV_KP ((OV_K + 31u) / 32u * 32u)
 extern "C" __global__ void __launch_bounds__(256) opt_vision_patchify_padded(
-    const uint8_t *__restrict__ canvas, __nv_bfloat16 *__restrict__ out, const uint32_t height,
-    const uint32_t width, const uint32_t cells_w, const uint32_t patches) {
+    const uint8_t *__restrict__ canvas, const __nv_bfloat16 *__restrict__ samples,
+    __nv_bfloat16 *__restrict__ out, const uint32_t height, const uint32_t width,
+    const uint32_t cells_w, const uint32_t patches) {
     OPT_PDL_ENTRY();
     const uint64_t t = (uint64_t)blockIdx.x * 256u + threadIdx.x;
     const uint64_t patch = t / OV_KP;
     const uint32_t f = (uint32_t)(t % OV_KP);
     if (patch >= patches) return;
-    float v = 0.0f;
+    __nv_bfloat16 v = __float2bfloat16_rn(0.0f);
     if (f < OV_K) {
         uint32_t row, col;
         ov_patch_position_2x2((uint32_t)patch, cells_w, row, col);
         const uint64_t y = (uint64_t)row * OV_PATCH + f / (3u * OV_PATCH);
         const uint64_t x = (uint64_t)col * OV_PATCH + (f / 3u) % OV_PATCH;
-        const float sample = y < height && x < width ? (float)canvas[(y * width + x) * 3u + f % 3u] : -1.0f;
-        v = __fdiv_rn(__fsub_rn(sample, 127.5f), 127.5f);
+        const uint32_t c = f % 3u;
+        v = y < height && x < width ? samples[c * 256u + canvas[(y * width + x) * 3u + c]]
+                                    : samples[3u * 256u + c];
     }
-    out[t] = __float2bfloat16_rn(v);
+    out[t] = v;
 }
 #undef OV_KP
 #undef OV_K

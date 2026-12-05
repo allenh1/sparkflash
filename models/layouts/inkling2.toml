@@ -1930,8 +1930,9 @@ off = ["none"]
 # The image processor (doc 11 V1a, D212), from image_processing_inkling2.py: no resize (the
 # image's own pixels on the patch x merge cell grid, which the processor's size restates),
 # convert_to_rgb composites alpha onto an 8-pixel checkerboard of 204 and 153 (the top-left
-# square light), the kernel pads the cells' right and bottom edges with the sample -1.0, and the
-# rescale and normalisation fuse into (v - 127.5) / 127.5. The template writes
+# square light), the cells' right and bottom edges are padded with the sample -1.0, and the
+# rescale and normalisation fuse into (v - 127.5) / 127.5; the host's sample table holds both, the
+# pad normalised once (doc 11 V1e), and the kernel only reads it. The template writes
 # <|content_image|> and <|end_message|> around the placeholder (D211).
 [image]
 plan = "cells"

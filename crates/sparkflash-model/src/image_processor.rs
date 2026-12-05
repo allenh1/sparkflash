@@ -172,7 +172,14 @@ impl Normalise {
     /// One byte's normalised value in f32, in the release's own arithmetic.
     #[must_use]
     pub fn sample(&self, value: u8, channel: usize) -> f32 {
-        let v = f32::from(value);
+        self.value(f32::from(value), channel)
+    }
+
+    /// A sample on the 0-255 scale, a byte or not (a pad such as Inkling's -1), normalised in
+    /// f32 in the release's own arithmetic: every operation rounds to nearest, as the kernels'
+    /// `__fdiv_rn`, `__fsub_rn` and `__fmul_rn` do.
+    #[must_use]
+    pub fn value(&self, v: f32, channel: usize) -> f32 {
         match self.form {
             NormaliseForm::Divide => {
                 (v / 255.0 - self.mean[channel] as f32) / self.std[channel] as f32
@@ -234,8 +241,75 @@ pub enum Alpha {
 pub enum PadFill {
     /// A byte, before normalisation.
     Byte(u8),
-    /// A normalised sample the kernel writes past the image.
+    /// A sample on the 0-255 scale that is not a byte (Inkling's -1), padded past the image's
+    /// edge before normalisation; the kernel writes its normalised value there.
     Sample(f32),
+}
+
+impl PadFill {
+    /// The fill on the 0-255 scale.
+    #[must_use]
+    pub fn level(self) -> f32 {
+        match self {
+            Self::Byte(byte) => f32::from(byte),
+            Self::Sample(sample) => sample,
+        }
+    }
+}
+
+/// The values in the table: three channels of 256 bytes, then the pad of each channel.
+pub const SAMPLE_TABLE_LEN: usize = 3 * 256 + 3;
+
+/// A release's normalisation as the patch kernels read it (doc 11 V1e): entry `c * 256 + b` is
+/// byte `b` of channel `c` normalised and rounded to bf16 once, and entry `768 + c` is the pad
+/// past the image's edge in channel `c`, the release's fill normalised the same way. The kernels
+/// hold no mean, std or fill of their own; the processor's arithmetic runs here, once a load.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SampleTable {
+    bits: [u16; SAMPLE_TABLE_LEN],
+}
+
+impl std::fmt::Debug for SampleTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SampleTable")
+            .field("pad", &[self.pad(0), self.pad(1), self.pad(2)])
+            .finish_non_exhaustive()
+    }
+}
+
+impl SampleTable {
+    /// The table `normalise` makes, padded with `fill`.
+    #[must_use]
+    pub fn new(normalise: &Normalise, fill: PadFill) -> Self {
+        let mut bits = [0; SAMPLE_TABLE_LEN];
+        for channel in 0..3 {
+            for byte in 0..=u8::MAX {
+                bits[channel * 256 + usize::from(byte)] =
+                    sparkflash_weights::quant::f32_to_bf16_bits(normalise.sample(byte, channel));
+            }
+            bits[3 * 256 + channel] =
+                sparkflash_weights::quant::f32_to_bf16_bits(normalise.value(fill.level(), channel));
+        }
+        Self { bits }
+    }
+
+    /// Byte `byte` of channel `channel`, as bf16 bits.
+    #[must_use]
+    pub fn sample(&self, byte: u8, channel: usize) -> u16 {
+        self.bits[channel * 256 + usize::from(byte)]
+    }
+
+    /// The pad of channel `channel`, as bf16 bits.
+    #[must_use]
+    pub fn pad(&self, channel: usize) -> u16 {
+        self.bits[3 * 256 + channel]
+    }
+
+    /// The table as the kernels read it: little-endian bf16, in entry order.
+    #[must_use]
+    pub fn bytes(&self) -> Vec<u8> {
+        self.bits.iter().flat_map(|bits| bits.to_le_bytes()).collect()
+    }
 }
 
 /// Where the content sits on a padded canvas.
@@ -377,6 +451,12 @@ fn delimiter(tokens: &Tokens, delimiter: &LayoutDelimiter) -> Result<Delimiter, 
 }
 
 impl ImageProcessor {
+    /// The normalisation and pad the patch kernels read ([SampleTable]).
+    #[must_use]
+    pub fn sample_table(&self) -> SampleTable {
+        SampleTable::new(&self.normalise, self.pad.fill)
+    }
+
     /// The processor a layout's `[image]` section and the tower describe, before any processor
     /// document: `budget` holds the section's budget, its keys read.
     ///
@@ -894,6 +974,63 @@ mod tests {
             )
             .expect_err("CLIP mean under the fused form");
         assert!(error.contains("fused"), "{error}");
+    }
+
+    /// Every shipped layout's table holds the values the patch kernels computed before they read
+    /// one (opt_vision_sm121.cu before doc 11 V1e, its literals copied here), for every byte and
+    /// channel: the table moves the arithmetic to the host without moving a bit. The pad is the
+    /// fill normalised; a kernel past the edge of a resized or host-padded canvas never reads it,
+    /// and Inkling's is its processor's -1 sample normalised, as its kernel wrote.
+    #[test]
+    #[allow(clippy::excessive_precision, reason = "the kernel's literals, as it wrote them")]
+    fn every_layouts_table_holds_the_kernels_values() {
+        let bits = sparkflash_weights::quant::f32_to_bf16_bits;
+        let divide = |v: f32| (v / 255.0 - 0.5) / 0.5;
+        let clip = |v: f32, c: usize| {
+            let mean = [0.481_454_66_f32, 0.457_827_5, 0.408_210_73];
+            let std = [0.268_629_54_f32, 0.261_302_6, 0.275_777_1];
+            (v * 0.003_921_568_627_450_98_f32 - mean[c]) / std[c]
+        };
+        let centred = |v: f32| (v - 127.5) / 127.5;
+        for (name, text) in [
+            ("deepseek-v41.toml", include_str!("../../../models/layouts/deepseek-v41.toml")),
+            ("glm5-next.toml", include_str!("../../../models/layouts/glm5-next.toml")),
+            ("qwen36.toml", include_str!("../../../models/layouts/qwen36.toml")),
+            ("qwen38.toml", include_str!("../../../models/layouts/qwen38.toml")),
+            ("qwen38-fp8.toml", include_str!("../../../models/layouts/qwen38-fp8.toml")),
+            ("qwen4-moe-fp8.toml", include_str!("../../../models/layouts/qwen4-moe-fp8.toml")),
+            ("inkling2.toml", include_str!("../../../models/layouts/inkling2.toml")),
+        ] {
+            let layout = crate::layout::Layout::parse(name, text).expect("a shipped layout");
+            let image = layout.image.expect("every shipped vision layout states [image]");
+            let normalise = Normalise {
+                form: image.form,
+                rescale_factor: 1.0 / 255.0,
+                mean: image.mean,
+                std: image.std,
+            };
+            normalise.check().expect("a shipped normalisation");
+            let table = SampleTable::new(&normalise, image.pad.fill);
+            let kernel = |v: f32, c: usize| match image.form {
+                NormaliseForm::Divide => divide(v),
+                NormaliseForm::Multiply => clip(v, c),
+                NormaliseForm::Fused => centred(v),
+            };
+            for c in 0..3 {
+                for b in 0..=u8::MAX {
+                    assert_eq!(table.sample(b, c), bits(kernel(f32::from(b), c)), "{name} {c} {b}");
+                }
+            }
+            let pad = match (image.pad.fill, image.pad.placement) {
+                (PadFill::Sample(sample), _) => {
+                    assert_eq!(table.pad(0), bits(centred(-1.0)), "{name}");
+                    sample
+                }
+                (PadFill::Byte(byte), _) => f32::from(byte),
+            };
+            assert!((0..3).all(|c| table.pad(c) == bits(kernel(pad, c))), "{name}");
+            assert_eq!(table.bytes().len(), 2 * SAMPLE_TABLE_LEN);
+        }
     }
 
     #[test]

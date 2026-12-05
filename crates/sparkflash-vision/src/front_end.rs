@@ -30,6 +30,8 @@ use sparkflash_model::vision::{
     ImageGrid, ImageSpan, PreparedImage, VisionCodec, VisionError, VisionOptions,
 };
 
+pub use sparkflash_model::image_processor::{SAMPLE_TABLE_LEN, SampleTable};
+
 use crate::decode::{AlphaPolicy, DecodeLimits, decode_with_alpha};
 use crate::plan::{Geometry, Grid, glm, inkling::Cells, plan_grid, smart_resize::smart_resize};
 use crate::prep::{content_key, pad_with, shrink_long_side, top_left};
@@ -83,6 +85,7 @@ pub struct ImageFrontEnd {
     placement: Placement,
     image_token: u32,
     span: Span,
+    samples: SampleTable,
 }
 
 fn alpha_policy(alpha: Alpha) -> AlphaPolicy {
@@ -191,6 +194,7 @@ impl ImageFrontEnd {
             placement: processor.pad.placement,
             image_token,
             span,
+            samples: processor.sample_table(),
         })
     }
 
@@ -230,6 +234,12 @@ impl ImageFrontEnd {
             Span::Rows => None,
             Span::Enclosed { open, close } => Some((open, close)),
         }
+    }
+
+    /// The release's normalisation and pad as the patch kernels read them (doc 11 V1e).
+    #[must_use]
+    pub const fn samples(&self) -> &SampleTable {
+        &self.samples
     }
 
     /// The plan this front end runs, its budget resolved against the engine's limits.

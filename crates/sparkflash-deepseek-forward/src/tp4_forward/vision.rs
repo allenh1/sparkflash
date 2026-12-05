@@ -429,13 +429,15 @@ impl DeviceLayer<'_> {
             let (mut tower, height, width) = if kind == TowerKind::Axial {
                 // One merge cell's canvas: the scratch grows to a canvas when one comes, so the
                 // warm-up only has to fail a launch at open.
-                let mut tower = InklingTower::load(cuda, &axial_geometry()?, &cubin, source)?;
+                let mut tower =
+                    InklingTower::load(cuda, &axial_geometry()?, &cubin, source, front.samples())?;
                 tower.bind_span_rows(cuda, &cubin)?;
                 (Tower::Axial(tower), cell, cell)
             } else if kind == TowerKind::Qwen {
                 // Qwen allocates its scratch a canvas too: the warm-up is one 2 x 2-cell canvas
                 // that fails a launch at open, not a sizing pass.
-                let tower = QwenTower::load(cuda, &qwen_geometry()?, &cubin, source)?;
+                let tower =
+                    QwenTower::load(cuda, &qwen_geometry()?, &cubin, source, front.samples())?;
                 (Tower::Qwen(tower), 2 * cell, 2 * cell)
             } else if kind == TowerKind::Glm {
                 // GLM allocates its scratch a canvas, so its warm-up is one small canvas rather
@@ -450,6 +452,7 @@ impl DeviceLayer<'_> {
                             })?
                             .0,
                         source,
+                        front.samples(),
                     )?),
                     2 * cell,
                     2 * cell,
@@ -462,7 +465,7 @@ impl DeviceLayer<'_> {
                      the release's plan states none",
                 )?;
                 (
-                    Tower::Deepseek(VisionTower::load(cuda, &cubin, source)?),
+                    Tower::Deepseek(VisionTower::load(cuda, &cubin, source, front.samples())?),
                     height,
                     width,
                 )
