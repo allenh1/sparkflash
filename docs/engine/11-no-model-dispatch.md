@@ -436,6 +436,14 @@ Serving cannot lose its model dispatch while a released model still serves from 
     layouts. Found on the way: since D200 the base no longer refused Qwen3.8's tower, though no
     2,560-wide merger is built, so a staged vision cubin stopped the boot. The tower refusal now
     asks the catalogue (D201).
+  * **C1c, recorded 2026-12-05.** The flip (D202): the NVFP4 arm states `Route::Base`, the base's
+    converter at world 4 and a four-rank lane group, and the FP8 and Qwen3.6 releases keep their
+    own crate rows. `runtime.on_base` is deleted and `SPARKFLASH_ON_BASE` refused by name. Readers
+    with an architecture ask the release (`sparkflash_model::arm_for`), so the carried prefill,
+    the converter, the sampling section and the dynamic profile cannot take the FP8 release's
+    settings for the NVFP4 one. The release without a rank is refused by name. The web console's
+    one-node pack is read from the registration. The numerics registry retires the crate's three
+    entries and registers world 4 version 2, captured in the C1c window.
 * **C2. The FP8 releases move to the base** (Q1: the owner's answer of 2026-12-04 replaces D150).
   * Qwen3.6 FP8 is on the laptop already. Qwen3.8 FP8 needs a download, which Q1 approves.
   * Their move reuses Qwen4's FP8 tile route (`StatedRoute::SoftmaxTiled`, D162).

@@ -98,9 +98,6 @@ pub struct RuntimeProfile {
     pub arena_hostmapped: Option<bool>,
     /// Verify every weight after loading.
     pub verify_weights: Option<bool>,
-    /// Serve a checkpoint whose family has a typed pack on the base forward from its description
-    /// instead (docs/engine/08-glm-on-the-base.md, S1).
-    pub on_base: Option<bool>,
     /// Directory holding converted rank files, which must hold this rank's file. Unset, the
     /// checkpoint's own home under `~/.cache/sparkflash/converted` is used when it holds one; `""`
     /// serves from the checkpoint ([sparkflash_weights::home::ConvertedHome]).
@@ -810,7 +807,6 @@ pub const ENV_OVERRIDES: &[(&str, &str)] = &[
     ("SPARKFLASH_ARENA_MMAP", "runtime.arena_mmap"),
     ("SPARKFLASH_ARENA_HOSTMAPPED", "runtime.arena_hostmapped"),
     ("SPARKFLASH_VERIFY_WEIGHTS", "runtime.verify_weights"),
-    ("SPARKFLASH_ON_BASE", "runtime.on_base"),
     ("SPARKFLASH_CONVERTED_DIR", "runtime.converted_dir"),
     ("SPARKFLASH_ROWS", "runtime.rows"),
     ("SPARKFLASH_ROWS_FROM", "runtime.rows_from"),
@@ -1083,6 +1079,12 @@ pub const REFUSED_ENV: &[(&str, &str)] = &[
         "SPARKFLASH_INKLING_RESIDUAL_CHAIN",
         "nothing (unset it): the base's block residual has one walk",
     ),
+    // It served a family with a typed pack on the base instead; Qwen3.8 NVFP4, the family it was
+    // for, serves on the base by its registration (doc 11 C1), so the switch selects nothing.
+    (
+        "SPARKFLASH_ON_BASE",
+        "nothing (unset it): a family the base serves is served there by its registration",
+    ),
 ];
 
 /// Reads and writes one `Option<bool>` field of a [ModelProfile].
@@ -1243,7 +1245,6 @@ const BOOL_FIELDS: &[(&str, BoolField)] = &[
         &mut p.runtime.arena_hostmapped
     }),
     ("runtime.verify_weights", |p| &mut p.runtime.verify_weights),
-    ("runtime.on_base", |p| &mut p.runtime.on_base),
     ("drafter.head_tiled", |p| &mut p.drafter.head_tiled),
     ("drafter.markov_mma", |p| &mut p.drafter.markov_mma),
     ("drafter.moe_dedup", |p| &mut p.drafter.moe_dedup),

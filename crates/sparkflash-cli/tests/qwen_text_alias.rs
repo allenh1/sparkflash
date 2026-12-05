@@ -36,10 +36,11 @@ fn binary() -> Command {
 
 /// A tiny text-only Qwen checkpoint: the synthetic fixture's tensors, with the configuration
 /// flattened to the released text-only schema (`model_type: qwen4_exp_text`, no `text_config`).
-fn text_only_checkpoint() -> (tempfile::TempDir, PathBuf) {
+/// A flat text-only checkpoint of the tiny Qwen3.8 document. The FP8 fixture is the crate pack's
+/// release; the NVFP4 one serves on the base (doc 11 C1).
+fn text_only_checkpoint_of(config: &Qwen4ExpConfig) -> (tempfile::TempDir, PathBuf) {
     let directory = tempfile::tempdir().expect("tempdir");
-    let config = Qwen4ExpConfig::tiny();
-    write_synthetic_checkpoint(directory.path(), &config, 7).expect("the tiny Qwen checkpoint");
+    write_synthetic_checkpoint(directory.path(), config, 7).expect("the tiny Qwen checkpoint");
     let nested: Value = serde_json::from_str(&config.to_json()).expect("the tiny document");
     let mut flat = nested["text_config"].clone();
     flat["model_type"] = json!("qwen4_exp_text");
@@ -67,6 +68,33 @@ fn text_only_checkpoint() -> (tempfile::TempDir, PathBuf) {
     .expect("the tokenizer");
     let path = directory.path().to_path_buf();
     (directory, path)
+}
+
+fn text_only_checkpoint() -> (tempfile::TempDir, PathBuf) {
+    text_only_checkpoint_of(&Qwen4ExpConfig::tiny_fp8())
+}
+
+/// The flat NVFP4 document names the base's release (D199): without a rank it is refused by
+/// name, never served on DeepSeek's reference path or the crate's pack.
+#[test]
+fn a_text_only_qwen_nvfp4_checkpoint_is_the_base_release() {
+    let (_directory, checkpoint) = text_only_checkpoint_of(&Qwen4ExpConfig::tiny());
+    let hub_cache = tempfile::tempdir().expect("hub cache");
+    let serve = binary()
+        .arg("serve")
+        .arg("--checkpoint")
+        .arg(&checkpoint)
+        .arg("--bind")
+        .arg("127.0.0.1:0")
+        .env("HF_HUB_CACHE", hub_cache.path())
+        .output()
+        .expect("serve runs");
+    let stderr = String::from_utf8_lossy(&serve.stderr);
+    assert!(!serve.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("nvidia/Qwen3.8-Flash-Next-NVFP4 serves on the base as a device group"),
+        "{stderr}"
+    );
 }
 
 fn tokenizer() -> Value {
@@ -235,7 +263,7 @@ fn a_text_only_qwen_checkpoint_serves_through_the_qwen_arm() {
     // match the post-profile refusal/load spellings instead. Either is the Qwen path; the
     // dynamic host fallback (and its HOST_REFERENCE_PARTS gate) must not be the refusal.
     assert!(
-        lines.contains("cannot open Qwen3.8-Flash-Next at")
+        lines.contains("cannot open Qwen3.8-Flash-Next")
             || lines.contains("Qwen3.8-Flash-Next cannot execute")
             || lines.contains("Qwen rank ")
             || lines.contains("parts this build does not carry for sm121"),

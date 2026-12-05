@@ -425,7 +425,8 @@ fn profile_with(
     architecture: &Architecture,
     lookup: impl Fn(&str) -> Option<String>,
 ) -> Result<ModelProfile, String> {
-    let mut profile = match pack::profile_toml_for_family(&architecture.family) {
+    let arm = sparkflash_model::arm_for(architecture)?;
+    let mut profile = match arm.and_then(|arm| arm.profile_toml()) {
         Some(toml) => ModelProfile::from_toml(toml)
             .map_err(|error| format!("the {} profile: {error}", architecture.family))?,
         None => ModelProfile::default(),
@@ -435,7 +436,7 @@ fn profile_with(
         .map_err(|error| format!("the {} profile: {error}", architecture.family))?;
     // An arm whose decode is the row GEMV refuses the tensor-core switch where its profile is
     // read, in the one message every such arm gives.
-    if let Some(arm) = sparkflash_model::arm_for_family(&architecture.family) {
+    if let Some(arm) = arm {
         sparkflash_model::arms::check_profile(arm, &profile)?;
     }
     Ok(profile)
@@ -1221,7 +1222,9 @@ mod tests {
         assert_eq!(plan.architecture().layers.len(), 36);
         assert!(plan.architecture().looped.is_some());
         assert_eq!(
-            super::super::pack::profile_toml_for_family("dory").map(str::len),
+            super::super::pack::profile_toml_for(plan.architecture())
+                .expect("Dory is one release")
+                .map(str::len),
             Some(include_str!("../../../sparkflash-model-dory/config/dory1_0_4b_bf16.toml").len())
         );
     }

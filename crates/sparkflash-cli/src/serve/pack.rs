@@ -65,15 +65,20 @@ pub(super) const DEEPSEEK_PROFILE_TOML: &str =
 pub(super) const DORY_PROFILE_TOML: &str =
     include_str!("../../../sparkflash-model-dory/config/dory1_0_4b_bf16.toml");
 
-/// The carried profile a checkpoint family serves, when this build carries one.
+/// The carried profile the release a checkpoint describes serves, when this build carries one.
 ///
-/// A dynamic checkpoint whose `model_type` names a released family still reads that family's
+/// A dynamic checkpoint whose `model_type` names a released family still reads that release's
 /// typed profile; a novel family gets `ModelProfile::default()` plus the declared environment
-/// overrides, which is the documented fallback (issue #17 step 2.2).
-pub(super) fn profile_toml_for_family(family: &str) -> Option<&'static str> {
-    // The family spelling and the profile beside it are one fact in `ARMS`; a [`Release`] reads
-    // its profile from the same entry.
-    sparkflash_model::arm_for_family(family).and_then(|arm| arm.profile_toml())
+/// overrides, which is the documented fallback (issue #17 step 2.2). A family with two releases (Qwen3.8's NVFP4 and FP8 checkpoints) names each by its layout
+/// (D199), so a reader with the architecture in hand asks here rather than by family, which
+/// would answer the family's first release for both.
+///
+/// # Errors
+/// A family with releases whose layout matches none of them ([sparkflash_model::arm_for]).
+pub(super) fn profile_toml_for(
+    architecture: &sparkflash_model::Architecture,
+) -> Result<Option<&'static str>, String> {
+    Ok(sparkflash_model::arm_for(architecture)?.and_then(|arm| arm.profile_toml()))
 }
 
 /// Opens one rank of a pack's group stepping `lanes` fused lanes ([`PackArm::open_lanes`]).
@@ -361,28 +366,19 @@ impl PackArm for QwenArm {
     }
 }
 
-impl Release for sparkflash_model::Qwen {
-    type Arm = QwenArm;
-    const ARM: &'static dyn sparkflash_model::Arm = &Self;
-    const NAME: &'static str = sparkflash_model_qwen4_exp::rank::ARM_NAME;
-    const FIXTURE: &'static str = "qwen4";
-
-    fn tiny() -> Qwen4ExpConfig {
-        Qwen4ExpConfig::tiny()
-    }
-}
-
-/// Qwen3.8-Flash-Next, the official FP8 checkpoint: the same arm and profile with the FP8
-/// release's served id, so --model qwen3.8-flash-next-fp8 resolves the FP8 snapshot rather than
-/// the NVFP4 one. The checkpoint's own quantization_config selects the expert format.
+/// Qwen3.8-Flash-Next, the official FP8 checkpoint: the crate's arm and the NVFP4 release's
+/// profile with the FP8 release's served id, so --model qwen3.8-flash-next-fp8 resolves the FP8
+/// snapshot rather than the NVFP4 one. The checkpoint's own quantization_config selects the
+/// expert format. (The NVFP4 release serves on the base, doc 11 C1; this one moves in C2.)
 impl Release for sparkflash_model::QwenFp8 {
     type Arm = QwenArm;
     const ARM: &'static dyn sparkflash_model::Arm = &Self;
     const NAME: &'static str = "Qwen3.8-Flash-Next (FP8)";
     const FIXTURE: &'static str = "qwen4";
 
+    /// The tiny fixture states the FP8 quantizer, the field its layout names it by (D199).
     fn tiny() -> Qwen4ExpConfig {
-        Qwen4ExpConfig::tiny()
+        Qwen4ExpConfig::tiny_fp8()
     }
 }
 
@@ -456,7 +452,6 @@ impl TypedPack {
 /// build already serves is the `ARMS` entry, a `Release` impl and a row. Both the preset route
 /// ([Pack::serve]) and the dynamic route ([typed_for_checkpoint]) read this table.
 static TYPED_PACKS: &[TypedPack] = &[
-    TypedPack::of::<sparkflash_model::Qwen>(),
     TypedPack::of::<sparkflash_model::QwenFp8>(),
     TypedPack::of::<sparkflash_model::Qwen36>(),
 ];
@@ -1336,7 +1331,7 @@ fn serve_group_lanes<R: Release>(
 
 #[cfg(test)]
 mod tests {
-    use sparkflash_model::{Glm, Qwen, Qwen36, QwenFp8};
+    use sparkflash_model::{Glm, Qwen36, QwenFp8};
 
     use super::*;
 
@@ -1414,42 +1409,50 @@ mod tests {
 
     #[test]
     fn the_arms_table_carries_the_same_profile_as_the_pack() {
-        for pack in TYPED_PACKS {
-            // A typed pack reads its own entry's profile. A family with two releases - Qwen3.8's
-            // NVFP4 and FP8 checkpoints - carries one profile each, and the dynamic route selects
-            // between them by the checkpoint's stored dense format; the family default below is
-            // the first release's.
-            let weights = pack.arm.weights().first().expect("a release has weights");
-            let registered = sparkflash_model::arm_for_weights(weights)
-                .unwrap_or_else(|| panic!("{weights} has no arm"));
-            assert_eq!(
-                registered.profile_toml(),
-                pack.arm.profile_toml(),
-                "{weights}: the pack and the arms table carry two profiles"
-            );
-        }
+        // A typed pack reads its own entry and the dynamic route reads the release the
+        // checkpoint's layout names (D199): each release of a family serves its own
+        // registration's profile, and a family of one release reads that release's.
+        let profile_of = |config: &str| {
+            let architecture =
+                sparkflash_model::Architecture::from_json(config).expect("the released config");
+            profile_toml_for(&architecture).expect("the release is named")
+        };
+        assert_eq!(
+            profile_of(QWEN_CONFIG),
+            sparkflash_model::Arm::profile_toml(&sparkflash_model::Qwen)
+        );
+        assert_eq!(
+            profile_of(include_str!(
+                "../../../../models/configs/qwen38_flash_next_fp8.hf.json"
+            )),
+            Some(toml::<QwenFp8>())
+        );
+        assert_eq!(profile_of(DEEPSEEK_CONFIG), Some(DEEPSEEK_PROFILE_TOML));
+        assert_eq!(
+            profile_of(include_str!(
+                "../../../../models/configs/glm53_flash.hf.json"
+            )),
+            Some(GLM_PROFILE_TOML)
+        );
         for (family, toml) in [
-            ("deepseek_v41", DEEPSEEK_PROFILE_TOML),
-            ("qwen4_exp", toml::<Qwen>()),
             ("qwen3_5_moe", toml::<Qwen36>()),
-            ("glm5_next", GLM_PROFILE_TOML),
             ("dory", DORY_PROFILE_TOML),
             ("inkling2", INKLING_PROFILE_TOML),
         ] {
             assert_eq!(
-                profile_toml_for_family(family),
+                sparkflash_model::arm_for_family(family).and_then(|arm| arm.profile_toml()),
                 Some(toml),
                 "{family} moved out of ARMS"
             );
         }
-        assert_eq!(profile_toml_for_family("a_dynamic_family"), None);
+        assert!(sparkflash_model::arm_for_family("a_dynamic_family").is_none());
     }
 
     #[test]
     fn every_carried_profile_parses_and_keeps_its_registry_identity() {
         for (name, toml) in [
             ("DeepSeek-V4.1-Flash", DEEPSEEK_PROFILE_TOML),
-            ("Qwen3.8-Flash-Next", toml::<Qwen>()),
+            ("Qwen3.8-Flash-Next", toml::<QwenFp8>()),
             ("GLM-5.3-Flash", GLM_PROFILE_TOML),
             ("Dory1.0-4B", DORY_PROFILE_TOML),
         ] {
@@ -1482,12 +1485,12 @@ mod tests {
 
     #[test]
     fn a_profile_environment_override_wins_over_the_carried_toml() {
-        let carried = ModelProfile::from_toml(toml::<Qwen>()).expect("the carried profile");
+        let carried = ModelProfile::from_toml(toml::<QwenFp8>()).expect("the carried profile");
         assert_eq!(carried.prefill.chunk, Some(8192));
         // The block drafter's whole width: seven drafts, with the adaptive policy choosing how
         // many of them a step verifies (the measured table is beside the setting).
         assert_eq!(carried.speculation.depth, Some(7));
-        let overridden = Qwen::profile_from(|name| match name {
+        let overridden = QwenFp8::profile_from(|name| match name {
             "SPARKFLASH_QWEN4_PREFILL_CHUNK" => Some("2048".to_owned()),
             "SPARKFLASH_DRAFT_DEPTH" => Some("5".to_owned()),
             _ => None,
@@ -1721,9 +1724,9 @@ mod tests {
         let cache = tempfile::tempdir().expect("an empty hub cache");
         unsafe { std::env::set_var("HF_HUB_CACHE", cache.path()) };
         let directory = tempfile::tempdir().expect("a temporary checkpoint");
-        let config = fixture::<Qwen>(directory.path());
+        let config = fixture::<QwenFp8>(directory.path());
         let context = <QwenArm as PackArm>::window(&config).min(4_096);
-        let profile = Qwen::profile_from(|_| None).expect("the profile");
+        let profile = QwenFp8::profile_from(|_| None).expect("the profile");
         let backend =
             <QwenArm as PackArm>::open_host(directory.path(), config, context, &profile, None)
                 .expect("the Qwen fixture opens");
@@ -1882,7 +1885,7 @@ mod tests {
     #[test]
     fn the_single_rank_serve_open_uses_the_engine_builder() {
         let qwen_directory = tempfile::tempdir().expect("a temporary Qwen checkpoint");
-        let qwen_config = fixture::<Qwen>(qwen_directory.path());
+        let qwen_config = fixture::<QwenFp8>(qwen_directory.path());
         // The tiny fixture's heads do not tile over two ranks, so the plan itself is what
         // refuses, by name: the tensor plan states the split it cannot make, rather than handing
         // the builder a plan built on class arithmetic. The builder's own TP1 gate is held by
@@ -1909,24 +1912,24 @@ mod tests {
             return;
         }
         let directory = tempfile::tempdir().expect("a temporary Qwen checkpoint");
-        let config = fixture::<Qwen>(directory.path());
+        let config = fixture::<QwenFp8>(directory.path());
         let window = <QwenArm as PackArm>::window(&config);
         let context = window / 2;
         assert!(context < window);
         let options = ServeOptions::parse(vec![
             "--model".to_owned(),
-            Qwen::model_id().to_owned(),
+            QwenFp8::model_id().to_owned(),
             "--checkpoint".to_owned(),
             directory.path().to_string_lossy().into_owned(),
             "--context".to_owned(),
             context.to_string(),
         ])
         .expect("the Qwen serve options parse");
-        let admitted = pack_context::<Qwen>(&options, &config).expect("the context is admitted");
+        let admitted = pack_context::<QwenFp8>(&options, &config).expect("the context is admitted");
         assert_eq!(admitted, context);
         let plan = EnginePlan::for_architecture(config.architecture.clone(), Target::Sm121, 1, 0)
             .expect("the tiny Qwen architecture plans");
-        let profile = Qwen::profile_from(|_| None).expect("the Qwen profile");
+        let profile = QwenFp8::profile_from(|_| None).expect("the Qwen profile");
         let backend = <QwenArm as PackArm>::open_host(
             directory.path(),
             config,

@@ -214,7 +214,8 @@ pub fn run_lines(args: &[&str]) -> Result<Vec<String>, String> {
         // The registration states how the checkpoint converts: the world the release shards at,
         // the converter it goes through and what an error calls it. A family with no entry is a
         // novel one, converted through the shared architecture walk.
-        let conversion = sparkflash_model::arm_for_family(&architecture.family)
+        let conversion = sparkflash_model::arm_for(&architecture)
+            .map_err(&unparsed)?
             .map_or(sparkflash_model::Dense.conversion(), |arm| arm.conversion());
         let world = world_size.unwrap_or(conversion.world_size);
         if !conversion.released() && world != 1 {
@@ -791,19 +792,54 @@ mod tests {
         );
     }
 
-    /// A checkpoint whose `config.json` names Qwen4-Exp is the Qwen pack's to convert: TP=1 by
-    /// default, and one file a rank of the world `--tp-world-size` names. `--inspect` reads a
-    /// rank file by the model and layout its own index names.
+    /// The Qwen3.8 NVFP4 release converts through the base's converter (doc 11 C1): its
+    /// registration names the base, so the rank file is the base's, with its plan hash.
     #[test]
-    fn a_qwen_checkpoint_and_rank_file_go_to_the_qwen_pack() {
+    fn the_qwen_nvfp4_release_converts_on_the_base() {
         let directory = tempfile::tempdir().expect("a temporary directory");
-        // Four heads, four key-value heads and a 128-wide expert split over 1, 2 and 4 ranks.
         let config = sparkflash_model_qwen4_exp::Qwen4ExpConfig {
             num_key_value_heads: 4,
             linear_num_key_heads: 4,
             linear_num_value_heads: 4,
-            moe_intermediate_size: 128,
             ..sparkflash_model_qwen4_exp::Qwen4ExpConfig::tiny()
+        };
+        sparkflash_model_qwen4_exp::write_synthetic_checkpoint(directory.path(), &config, 7)
+            .expect("the fixture writes");
+        let output = tempfile::tempdir().expect("an output directory");
+        let lines = run_lines(&[
+            "--checkpoint",
+            directory.path().to_str().unwrap(),
+            "--output-dir",
+            output.path().to_str().unwrap(),
+            "--tp-world-size",
+            "1",
+        ])
+        .expect("the NVFP4 fixture converts on the base");
+        assert!(
+            lines[0].starts_with("sparkflash convert: rank 0/1: wrote"),
+            "{}",
+            lines[0]
+        );
+        let file = output.path().join("rank-0-of-1.bin");
+        let inspected =
+            run_lines(&["--inspect", file.to_str().unwrap()]).expect("the base rank file inspects");
+        assert!(inspected[0].contains("plan_hash="), "{}", inspected[0]);
+    }
+
+    /// A checkpoint whose `config.json` names the Qwen3.8 FP8 release is the crate pack's to
+    /// convert: TP=1 by default, and one file a rank of the world `--tp-world-size` names.
+    /// `--inspect` reads a rank file by the model and layout its own index names.
+    #[test]
+    fn a_qwen_checkpoint_and_rank_file_go_to_the_qwen_pack() {
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        // Four heads, four key-value heads and a 256-wide expert split over 1 and 2 ranks of
+        // whole 128-column FP8 tiles.
+        let config = sparkflash_model_qwen4_exp::Qwen4ExpConfig {
+            num_key_value_heads: 4,
+            linear_num_key_heads: 4,
+            linear_num_value_heads: 4,
+            moe_intermediate_size: 256,
+            ..sparkflash_model_qwen4_exp::Qwen4ExpConfig::tiny_fp8()
         };
         sparkflash_model_qwen4_exp::write_synthetic_checkpoint(directory.path(), &config, 7)
             .expect("the fixture writes");

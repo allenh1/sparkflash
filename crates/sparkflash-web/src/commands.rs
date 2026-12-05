@@ -732,9 +732,9 @@ mod tests {
     #[test]
     fn a_solo_qwen_launch_uses_the_local_script_and_no_ssh() {
         let mut config = SparkConfig::default();
-        config.model.weights = crate::config::QWEN_WEIGHTS_ID.to_owned();
-        config.model.id = crate::config::QWEN_MODEL_ID.to_owned();
-        config.model.checkpoint = "/data/Qwen3.8-Flash-Next-NVFP4".to_owned();
+        config.model.weights = crate::config::QWEN_FP8_WEIGHTS_ID.to_owned();
+        config.model.id = crate::config::QWEN_FP8_MODEL_ID.to_owned();
+        config.model.checkpoint = "/data/Qwen3.8-Flash-Next-FP8".to_owned();
         config.model.cubins.clear();
         config.engine.kind = crate::config::QWEN_ENGINE_ID.to_owned();
         config.runtime.max_context_tokens = crate::config::QWEN_CONTEXT_TOKENS;
@@ -745,7 +745,7 @@ mod tests {
         assert_eq!(command.args[1], "launch");
         assert_eq!(
             command.env["SPARKFLASH_MODEL"],
-            crate::config::QWEN_WEIGHTS_ID
+            crate::config::QWEN_FP8_WEIGHTS_ID
         );
         assert_eq!(
             command.env["SPARKFLASH_CONTEXT"],
@@ -763,9 +763,9 @@ mod tests {
     #[test]
     fn a_solo_qwen_conversion_writes_one_rank_file() {
         let mut config = SparkConfig::default();
-        config.model.weights = crate::config::QWEN_WEIGHTS_ID.to_owned();
-        config.model.id = crate::config::QWEN_MODEL_ID.to_owned();
-        config.model.checkpoint = "/data/Qwen3.8-Flash-Next-NVFP4".to_owned();
+        config.model.weights = crate::config::QWEN_FP8_WEIGHTS_ID.to_owned();
+        config.model.id = crate::config::QWEN_FP8_MODEL_ID.to_owned();
+        config.model.checkpoint = "/data/Qwen3.8-Flash-Next-FP8".to_owned();
         config.model.cubins.clear();
         config.engine.kind = crate::config::QWEN_ENGINE_ID.to_owned();
         config.runtime.max_context_tokens = crate::config::QWEN_CONTEXT_TOKENS;

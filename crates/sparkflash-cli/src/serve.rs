@@ -750,10 +750,10 @@ impl ServeOptions {
                 // server launches no kernel, so the loadable-image check belongs to the boot
                 // plan check (`check_checkpoint_plan`) and not to detection: a DeepSeek
                 // checkpoint with no SPARKFLASH_CUBINS still serves on the host.
-                if pack.is_reference()
-                    || pack.is_base()
-                    || sparkflash_model::peek_profile().runtime.on_base == Some(true)
-                {
+                if pack.is_base() {
+                    Self::refuse_base_without_rank(&cli, &directory, pack.model_id())?;
+                    // Keep `cli.model` unset so `run` takes the base's TP4 path.
+                } else if pack.is_reference() {
                     // Keep `cli.model` unset so `run` takes the V4.1 reference/TP4 path.
                 } else {
                     let missing = pack::Pack::missing_parts(&directory);
@@ -816,6 +816,25 @@ impl ServeOptions {
         Self::with_model(cli)
     }
 
+    /// Refuses, by name, a family the base serves when no `--tp4-rank` makes this process a rank
+    /// of the base's device group: without one, `run` would take the V4.1 reference path, whose
+    /// seam, profile and host engine are DeepSeek's, and serve the checkpoint as DeepSeek.
+    fn refuse_base_without_rank(
+        cli: &ServeArgs,
+        directory: &Path,
+        model_id: &str,
+    ) -> Result<(), String> {
+        if cli.tp4_rank.is_some() || cli.synthetic {
+            return Ok(());
+        }
+        Err(format!(
+            "--checkpoint {}: {model_id} serves on the base as a device group; pass --tp4-rank \
+             and --tp4-world-size (--tp4-rank 0 --tp4-world-size 1 for one rank), or launch it \
+             with scripts/serve-four-node.sh",
+            directory.display()
+        ))
+    }
+
     /// A checkpoint no pack detects and the base does not serve: its plan, the host path's
     /// parts, and the dynamic path's id.
     fn novel_model(
@@ -853,12 +872,17 @@ impl ServeOptions {
         // describe, so the name is refused rather than served as the wrong family.
         let pack = match pack {
             Some(base) if base.is_base() => {
-                if cli.checkpoint.is_none() {
+                let Some(checkpoint) = cli.checkpoint.as_deref() else {
                     return Err(format!(
                         "--model {}: this family serves on the base from its own checkpoint; pass --checkpoint <dir>",
                         cli.model.as_deref().unwrap_or_default()
                     ));
-                }
+                };
+                Self::refuse_base_without_rank(
+                    &cli,
+                    &pack::checkpoint_directory(checkpoint),
+                    base.model_id(),
+                )?;
                 cli.model = None;
                 None
             }
@@ -7805,14 +7829,25 @@ mod tests {
     #[cfg(feature = "tp4-serve")]
     #[test]
     fn a_tp4_group_takes_the_context_from_the_arm_it_serves() {
-        let directory = tempfile::tempdir().expect("a temporary checkpoint");
-        for (model, expected) in [
+        // A family served on the base is named by its checkpoint (`--model` is cleared once its
+        // name resolves), so the Qwen3.8 NVFP4 group's window comes from the release its
+        // checkpoint's own config describes.
+        let qwen = tempfile::tempdir().expect("a temporary Qwen checkpoint");
+        std::fs::write(
+            qwen.path().join(CHECKPOINT_CONFIG_NAME),
+            include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json"),
+        )
+        .expect("the released config writes");
+        let empty = tempfile::tempdir().expect("a temporary checkpoint");
+        for (model, directory, expected) in [
             (
                 sparkflash_model::descriptor::GLM53_FLASH_ID,
+                &empty,
                 sparkflash_model::descriptor::GLM53_CONTEXT_TOKENS,
             ),
             (
                 sparkflash_model::descriptor::QWEN38_FLASH_NEXT_ID,
+                &qwen,
                 sparkflash_model::descriptor::QWEN38_CONTEXT_TOKENS,
             ),
         ] {
@@ -8725,13 +8760,13 @@ mod tests {
     fn a_pack_model_parses_and_carries_its_window() {
         let options = ServeOptions::parse(vec![
             "--model".to_owned(),
-            "qwen3.8-flash-next-nvfp4".to_owned(),
+            "qwen3.8-flash-next-fp8".to_owned(),
             "--synthetic".to_owned(),
             "--context".to_owned(),
             "4096".to_owned(),
         ])
         .expect("a pack model parses");
-        assert_eq!(options.model.as_deref(), Some("qwen3.8-flash-next-nvfp4"));
+        assert_eq!(options.model.as_deref(), Some("qwen3.8-flash-next-fp8"));
         assert_eq!(options.context, Some(4096));
         assert!(options.synthetic, "the fixture is the synthetic source");
     }
@@ -8747,7 +8782,7 @@ mod tests {
         ] {
             let mut args = vec![
                 "--model".to_owned(),
-                "qwen3.8-flash-next-nvfp4".to_owned(),
+                "qwen3.8-flash-next-fp8".to_owned(),
                 "--synthetic".to_owned(),
             ];
             args.extend(flag.iter().map(|value| (*value).to_owned()));
@@ -8768,9 +8803,10 @@ mod tests {
             args.extend_from_slice(extra);
             ServeOptions::parse(args.into_iter().map(str::to_owned))
         };
-        // The Qwen3.8-Flash-Next host arm fuses its sessions and sizes them against the budget.
+        // The Qwen3.8-Flash-Next FP8 host arm fuses its sessions and sizes them against the
+        // budget.
         let qwen = parse(
-            sparkflash_model_qwen4_exp::MODEL_ID,
+            sparkflash_model::descriptor::QWEN38_FLASH_NEXT_FP8_ID,
             &[
                 "--concurrency",
                 "2",
@@ -8794,12 +8830,17 @@ mod tests {
         let error = parse(sparkflash_model::descriptor::GLM53_FLASH_ID, &[])
             .expect_err("a base-served family has no pack to serve");
         assert!(error.contains("serves on the base"), "{error}");
+        // Qwen3.8 NVFP4 serves on the base too (doc 11 C1): its name resolves to its own
+        // registration and is refused without a checkpoint.
         assert_eq!(
             pack::Pack::named(sparkflash_model_qwen4_exp::WEIGHTS_ID).map(arm_id),
             Some("Qwen")
         );
-        // The official FP8 release is the same arm: the checkpoint's own quantisation field
-        // selects the expert format, not a second pack.
+        let error = parse(sparkflash_model_qwen4_exp::MODEL_ID, &[])
+            .expect_err("a base-served release has no pack to serve");
+        assert!(error.contains("serves on the base"), "{error}");
+        // The official FP8 release has its own registration on the crate's arm: the
+        // checkpoint's own quantisation field selects the expert format.
         assert_eq!(
             pack::Pack::named(sparkflash_model::descriptor::QWEN38_FLASH_NEXT_FP8_WEIGHTS_ID)
                 .map(arm_id),
@@ -8865,7 +8906,7 @@ mod tests {
     fn the_kv_budget_is_a_packed_model_flag_and_counts_gib() {
         let parsed = ServeOptions::parse(vec![
             "--model".to_owned(),
-            "qwen3.8-flash-next-nvfp4".to_owned(),
+            "qwen3.8-flash-next-fp8".to_owned(),
             "--synthetic".to_owned(),
             "--kv-budget-gib".to_owned(),
             "24".to_owned(),
@@ -8887,7 +8928,7 @@ mod tests {
 
         let zero = ServeOptions::parse(vec![
             "--model".to_owned(),
-            "qwen3.8-flash-next-nvfp4".to_owned(),
+            "qwen3.8-flash-next-fp8".to_owned(),
             "--synthetic".to_owned(),
             "--kv-budget-gib".to_owned(),
             "0".to_owned(),
@@ -8900,7 +8941,7 @@ mod tests {
     fn concurrency_is_a_packed_model_flag() {
         let parsed = ServeOptions::parse(vec![
             "--model".to_owned(),
-            "qwen3.8-flash-next-nvfp4".to_owned(),
+            "qwen3.8-flash-next-fp8".to_owned(),
             "--synthetic".to_owned(),
             "--concurrency".to_owned(),
             "4".to_owned(),
@@ -8918,7 +8959,7 @@ mod tests {
 
         let zero = ServeOptions::parse(vec![
             "--model".to_owned(),
-            "qwen3.8-flash-next-nvfp4".to_owned(),
+            "qwen3.8-flash-next-fp8".to_owned(),
             "--synthetic".to_owned(),
             "--concurrency".to_owned(),
             "0".to_owned(),

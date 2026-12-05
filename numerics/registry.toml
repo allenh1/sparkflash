@@ -100,56 +100,23 @@ candidate = "numerics/monitors/glm53-tp4-v2-candidate.json"
 layer_bar = 0.5
 expert_bar = 0.5
 
-# Qwen3.8-Flash-Next: the host driver at world 1, the TP driver at 2 and 4. Each world sums in its
-# own order, so each has its own reference. Version 1 decodes on the tensor cores, in the
-# arithmetic its prefill already used (D68), so a continued chat turn is the bits of a cold one;
-# v1-tc-decode.md measures that against the anchor, which keeps the token-kernel decode
-# (SPARKFLASH_DECODE_MMA=off), and v1-tp-floor.md the reassociation floor docs/NUMERICS.md §4
-# names. Version 2 served the token kernels for a measured 2.45% at one lane but broke resumed =
-# fresh; version 3 is version 1's arithmetic again, and v3-tensor-core-decode.md records why the
-# speed rule does not keep version 2.
-[[config]]
-model = "nvidia/Qwen3.8-Flash-Next-NVFP4"
-world = 1
-profile = "reference"
-plan = "tp"
-arch = "sm_121a"
-version = 3
-evidence = "logprobs"
-reference = "references/qwen38-tp1-sm121a.json"
-fingerprint = "37578a09102537e51b3ff5ba0d5bef2becbf1c7578459e5fbe9c5e53c872901b"
-captured = "2026-11-03"
-report = "docs/numerics/qwen38/v3-tensor-core-decode.md"
-approved = { decision = "The token-kernel decode breaks resumed = fresh; version 3 returns world 1 to version 1's tensor-core decode", date = "2026-11-20", report = "docs/numerics/qwen38/v3-tensor-core-decode.md" }
-note = "Version 3 is version 1's arithmetic again: the reference is version 1's own card (37578a09), and the tensor-core decode is the default. Version 2's 2.45% win at one lane does not hold it: the token kernels match the tile to a tolerance, not to its bits, so a resumed turn stopped matching a cold prefill (device_parity::a_continued_conversation_is_the_bits_of_a_cold_prefill, with the shipped profile's plan at version 2's default, fails 64 of 64 logits on the 73-token prompt). Version 2 is retired with its own reference and fingerprint; docs/numerics/qwen38/v3-tensor-core-decode.md records the run."
-
-[[config]]
-model = "nvidia/Qwen3.8-Flash-Next-NVFP4"
-world = 2
-profile = "reference"
-plan = "tp"
-arch = "sm_121a"
-version = 1
-evidence = "logprobs"
-reference = "references/qwen38-tp2-sm121a.json"
-fingerprint = "d1d546aed4e8f285494cddcdcd1b9b788a60af3494ee260ba68deda5f936b425"
-report = "docs/numerics/qwen38/v1-tc-decode.md"
-captured = "2026-11-03"
-note = "The TP driver on two nodes over NCCL, context 65,536."
-
+# Qwen3.8-Flash-Next NVFP4 serves on the base as a four-rank group (doc 11 C1); the crate's host
+# driver (world 1) and TP driver (worlds 2 and 4) are retired below with their references. Version
+# 2 at world 4 is the base's arithmetic: drift against the crate's version 1 was accepted at
+# 97.43% top-1 (D149, the owner's), and D169 has moved the base's bits since, so the capture is
+# taken fresh on the base and reported. It is registered before that capture, the registry's
+# uncaptured state (docs/NUMERICS.md section 5), as Inkling's and Dory's first entries were.
 [[config]]
 model = "nvidia/Qwen3.8-Flash-Next-NVFP4"
 world = 4
 profile = "reference"
 plan = "tp"
 arch = "sm_121a"
-version = 1
+version = 2
 evidence = "logprobs"
-reference = "references/qwen38-tp4-sm121a.json"
-fingerprint = "007e70467d0d4b0667191ffc5e896b34cd1769c333bf42916b0eef2327bbca5b"
-report = "docs/numerics/qwen38/v1-tc-decode.md"
-captured = "2026-11-03"
-note = "The TP driver on four nodes over NCCL, context 65,536."
+captured = "2026-12-05"
+report = "docs/numerics/qwen38/w4-v2-base.md"
+note = "The base engine (doc 11 C1c): the crate's walk is retired at every world; the reference is captured at temperature 0 on the base's cold prefill."
 
 # DeepSeek-V4.1-Flash's TP=4 device path serves greedy text only, so its evidence is text and it
 # has no anchor. Its greedy text depends on the server's history: a request resumed from the
@@ -262,6 +229,39 @@ version = 2
 reference = "references/qwen38-tp1-sm121a-v2.json"
 fingerprint = "9e122aa7c12b1c13bc5d338a5f16c65b9af463dbdc544e888bbfffdf49835381"
 reason = "breaks resumed = fresh: the token kernels do not compute a row to the tensor cores' bits"
+
+[[retired]]
+model = "nvidia/Qwen3.8-Flash-Next-NVFP4"
+world = 1
+profile = "reference"
+plan = "tp"
+arch = "sm_121a"
+version = 3
+reference = "references/qwen38-tp1-sm121a.json"
+fingerprint = "37578a09102537e51b3ff5ba0d5bef2becbf1c7578459e5fbe9c5e53c872901b"
+reason = "the release serves on the base as a four-rank group (doc 11 C1); the crate's one-rank host driver no longer serves it"
+
+[[retired]]
+model = "nvidia/Qwen3.8-Flash-Next-NVFP4"
+world = 2
+profile = "reference"
+plan = "tp"
+arch = "sm_121a"
+version = 1
+reference = "references/qwen38-tp2-sm121a.json"
+fingerprint = "d1d546aed4e8f285494cddcdcd1b9b788a60af3494ee260ba68deda5f936b425"
+reason = "the release serves on the base as a four-rank group (doc 11 C1); the crate's TP driver no longer serves it"
+
+[[retired]]
+model = "nvidia/Qwen3.8-Flash-Next-NVFP4"
+world = 4
+profile = "reference"
+plan = "tp"
+arch = "sm_121a"
+version = 1
+reference = "references/qwen38-tp4-sm121a.json"
+fingerprint = "007e70467d0d4b0667191ffc5e896b34cd1769c333bf42916b0eef2327bbca5b"
+reason = "the crate's TP driver is retired; version 2 serves the release on the base engine (doc 11 C1)"
 
 [[retired]]
 model = "nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16"

@@ -393,9 +393,9 @@ impl Arm for Qwen {
     }
     fn conversion(&self) -> Conversion {
         Conversion {
-            world_size: 1,
-            converter: Converter::Qwen,
-            name: "Qwen4-Exp",
+            world_size: 4,
+            converter: Converter::Base,
+            name: "Qwen3.8-NVFP4",
         }
     }
     fn group(&self) -> GroupDefaults {
@@ -411,19 +411,25 @@ impl Arm for Qwen {
         Some(Deployment {
             engine: engine::QWEN,
             search: "Qwen3.8-Flash",
-            world_size: 1,
-            // The pack's single-node arm and its TP=2/TP=4 group (!205, !207).
+            world_size: 4,
+            // Served by the base's four-rank group from the checkpoint's own description (doc 11
+            // C1): the base's kernels are the external cubin directory, as the released
+            // DeepSeek's are.
             org: "Qwen",
             requires_conversion: true,
-            requires_cubins: false,
-            lane_group: false,
+            requires_cubins: true,
+            lane_group: true,
         })
     }
     fn source(&self) -> Source {
         Source {
-            crate_name: "sparkflash-model-qwen4-exp",
-            route: Route::Pack,
-            switches: &["SPARKFLASH_QWEN4_"],
+            // The base carries the family (doc 09 S1-S5, doc 11 C1); the crate still serves the
+            // FP8 releases until they move (C2).
+            crate_name: "sparkflash-model-deepseek-v41",
+            route: Route::Base,
+            // The family's SPARKFLASH_QWEN4_ names map onto the shared switches through
+            // profile.rs's ENV_OVERRIDES, which the launcher forwards.
+            switches: &[],
         }
     }
 }
@@ -482,10 +488,24 @@ impl Arm for QwenFp8 {
         Some("docs/numerics/qwen38/v2-token-kernels.md")
     }
     fn deployment(&self) -> Option<Deployment> {
-        Qwen.deployment()
+        Some(Deployment {
+            engine: engine::QWEN,
+            search: "Qwen3.8-Flash",
+            world_size: 1,
+            // The pack's single-node arm and its TP=2/TP=4 group (!205, !207), until the release
+            // moves to the base (doc 11 C2).
+            org: "Qwen",
+            requires_conversion: true,
+            requires_cubins: false,
+            lane_group: false,
+        })
     }
     fn source(&self) -> Source {
-        Qwen.source()
+        Source {
+            crate_name: "sparkflash-model-qwen4-exp",
+            route: Route::Pack,
+            switches: &["SPARKFLASH_QWEN4_"],
+        }
     }
 }
 
@@ -552,7 +572,11 @@ impl Arm for Qwen36 {
         })
     }
     fn source(&self) -> Source {
-        Qwen.source()
+        Source {
+            crate_name: "sparkflash-model-qwen4-exp",
+            route: Route::Pack,
+            switches: &["SPARKFLASH_QWEN4_"],
+        }
     }
 }
 
@@ -926,6 +950,24 @@ pub fn arm_for_weights(weights: &str) -> Option<&'static dyn Arm> {
     ARMS.iter()
         .copied()
         .find(|arm| arm.weights().contains(&weights))
+}
+
+/// The arm that serves the checkpoint `architecture` describes: its release's arm, where the
+/// registry knows the release ([crate::find_model_for], which tells a family's releases apart by
+/// the matched layout, D199), else the arm whose carried profile answers for its family.
+///
+/// Ask this, not [arm_for_family], for what differs between a family's releases: the profile,
+/// the converter, the route.
+///
+/// # Errors
+/// As [crate::find_model_for]: a family with several releases that no layout names.
+pub fn arm_for(architecture: &crate::Architecture) -> Result<Option<&'static dyn Arm>, String> {
+    if let Some(model) = crate::find_model_for(architecture)?
+        && let Some(arm) = arm_for_weights(&model.weights_id)
+    {
+        return Ok(Some(arm));
+    }
+    Ok(arm_for_family(&architecture.family))
 }
 
 /// The crate an arm's code lives in, by the arm's id, its model id, its crate's name or that

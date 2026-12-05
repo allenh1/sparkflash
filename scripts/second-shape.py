@@ -1062,9 +1062,6 @@ def env_for_world(
         # the checkpoint does not hold. The variants serve text, as the released cubin set they
         # stage would otherwise make them open images.
         "SPARKFLASH_VISION": "0",
-        # Every variant is the base's: GLM is served by the base from its description, which is
-        # what the variant proves.
-        "SPARKFLASH_ON_BASE": "1",
         # Parity against the host reference compares f32 latents; an operator may override this
         # to fp8 to exercise the serving default (E4M3 latent cache).
         "SPARKFLASH_LATENT_CACHE": os.environ.get("SPARKFLASH_LATENT_CACHE", "f32"),
