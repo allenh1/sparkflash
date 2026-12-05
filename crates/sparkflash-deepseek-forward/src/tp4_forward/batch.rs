@@ -943,13 +943,14 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         }
         ledger.set(Strategy::PromptParts, Mode::native(parts));
         let depth = super::spec::depth_policy(self.k);
-        if self.draft.is_none() {
+        let Some(draft) = self.draft else {
             ledger.drafting(None, false, false, false);
             return self.ledger_rest(ledger);
-        }
+        };
         ledger.drafting(
             Some(format!(
-                "DSpark, up to {} drafts, {} depth",
+                "{}, up to {} drafts, {} depth",
+                draft.kind(),
                 self.k,
                 if depth.is_adaptive() {
                     "adaptive"

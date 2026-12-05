@@ -33,7 +33,7 @@
 //!   expert. A layer's attention writes the block's latents into its paired target layer's cache
 //!   at the block's positions (at and past the anchor, which the verify rewrites) and reads, a
 //!   row each, the paired layer's picks of the anchor's previous row then the block's positions
-//!   up to its own ([Dfly2Glm::sel_tap] keeps those picks from the target's step).
+//!   up to its own ([StatedDfly2::sel_tap] keeps those picks from the target's step).
 //! * **The fusion.** The block's first row adds `gate * eh_proj([enorm(embed(anchor));
 //!   hnorm(h)])`, h the target's final-normed hidden at the anchor's previous row.
 //! * **The correction.** The final-normed block rows are corrected by a SwiGLU and an absorbed
@@ -62,7 +62,7 @@ use super::*;
 use sparkflash_kernels::cuda_driver::{HostMapped, Kernel, Module};
 use sparkflash_kernels::images::Image;
 use sparkflash_model::backend::BackendError;
-use sparkflash_model::dfly2::Dfly2GlmConfig;
+use sparkflash_model::dfly2::StatedDfly2Config;
 use sparkflash_ops::calls;
 use sparkflash_ops::gemv::{GpuMatE4m3, TILED_GEMV_BLOCKS, TILED_GEMV_PARTIALS, gemv_e4m3};
 use sparkflash_ops::indexer::MAX_SELECTED_TOKENS;
@@ -146,7 +146,7 @@ struct Tally {
 }
 
 /// The GLM DFly2 drafter's operands, its read of the target and its scratch.
-pub(super) struct Dfly2Glm {
+pub(super) struct StatedDfly2 {
     kernels: GlmKernels,
     /// Rows a block: the anchor and its drafts.
     block: usize,
@@ -252,7 +252,7 @@ fn quantize_pieces(
             out.extend(
                 handle
                     .join()
-                    .map_err(|_| "dfly2 glm: a quantising thread panicked".to_owned())??,
+                    .map_err(|_| "stated dfly2: a quantising thread panicked".to_owned())??,
             );
         }
         Ok(out)
@@ -288,7 +288,7 @@ impl Loader<'_, '_, '_> {
         let bytes = self.pack.read(name, "BF16", &[shape.0, shape.1], cut)?;
         let (rows, columns) = Self::local(shape, cut, self.world);
         let (codes, scales) = quantize_weight_fp8_tiles(&widened(&bytes), rows, columns)
-            .map_err(|error| format!("dfly2 glm {name}: {error}"))?;
+            .map_err(|error| format!("stated dfly2 {name}: {error}"))?;
         let weight = self.upload(&codes)?;
         let scales = self.upload(&f32_bytes(&scales))?;
         Ok(TiledMatrix::whole(weight, Some(scales), rows, columns))
@@ -379,7 +379,7 @@ impl Loader<'_, '_, '_> {
             .collect::<Result<Vec<_>, String>>()?;
         let (rows, columns) = Self::local(shape, cut, self.world);
         let quantised = quantize_pieces(&pieces, (rows, columns))
-            .map_err(|error| format!("dfly2 glm layer {layer} {leaf}: {error}"))?;
+            .map_err(|error| format!("stated dfly2 layer {layer} {leaf}: {error}"))?;
         drop(pieces);
         let code_bytes = rows * columns;
         let scale_bytes = quantised.first().map_or(0, |(_, scales)| scales.len() * 4);
@@ -407,14 +407,7 @@ impl Loader<'_, '_, '_> {
     }
 }
 
-impl Dfly2Glm {
-    /// Whether the drafter directory `dir` holds the GLM DFly2 release (its config names the
-    /// class); an unreadable config is not one, and the caller's own open reports it.
-    pub(super) fn names(dir: &Path) -> bool {
-        std::fs::read_to_string(dir.join("config.json"))
-            .is_ok_and(|text| Dfly2GlmConfig::names_class(&text))
-    }
-
+impl StatedDfly2 {
     /// Opens the release in `dir` on this rank: its config checked against the target's bodies,
     /// its tensors cut, quantised and resident, its kernels loaded and its scratch carved.
     ///
@@ -431,18 +424,18 @@ impl Dfly2Glm {
         let cuda = device.cuda;
         let shown = dir.display();
         let document = std::fs::read_to_string(dir.join("config.json"))
-            .map_err(|error| format!("dfly2 glm {shown}: {error}"))?;
-        let config = Dfly2GlmConfig::from_json(&document)
-            .map_err(|error| format!("dfly2 glm {shown}: {error}"))?;
+            .map_err(|error| format!("stated dfly2 {shown}: {error}"))?;
+        let config = StatedDfly2Config::from_json(&document)
+            .map_err(|error| format!("stated dfly2 {shown}: {error}"))?;
         let stated = device
             .stated
             .as_ref()
-            .ok_or("dfly2 glm: the target is not a stated stack")?;
+            .ok_or("stated dfly2: the target is not a stated stack")?;
         let body = stated
             .absorbed
-            .ok_or("dfly2 glm: the target runs no absorbed attention")?;
+            .ok_or("stated dfly2: the target runs no absorbed attention")?;
         let geometry = body.geometry_of();
-        let mixer = stated.residual.manifold("dfly2 glm")?;
+        let mixer = stated.residual.manifold("stated dfly2")?;
         let hc = mixer.geometry_of();
         let values = crate::plan::description().values();
         let world = crate::plan::world();
@@ -455,7 +448,7 @@ impl Dfly2Glm {
             .target_kv_layers
             .clone()
             .try_into()
-            .map_err(|_| "dfly2 glm: the arm runs three draft layers".to_owned())?;
+            .map_err(|_| "stated dfly2: the arm runs three draft layers".to_owned())?;
         // Every fact a kernel or a body runs by, refused by name when the release differs.
         let checks = [
             (config.hidden_size == dim, "hidden width"),
@@ -540,13 +533,13 @@ impl Dfly2Glm {
         ];
         if let Some((_, what)) = checks.iter().find(|(ok, _)| !ok) {
             return Err(format!(
-                "dfly2 glm {shown}: the release's {what} is not the one this arm runs \
+                "stated dfly2 {shown}: the release's {what} is not the one this arm runs \
                  (docs/models/glm53-dfly2-b6.md)"
             ));
         }
 
         let source = sparkflash_weights::safetensors::open_checkpoint(dir)
-            .map_err(|error| format!("dfly2 glm {shown}: {error}"))?;
+            .map_err(|error| format!("stated dfly2 {shown}: {error}"))?;
         let mut load = Loader {
             device,
             pack: Pack::new(&source, world, rank),
@@ -706,7 +699,7 @@ impl Dfly2Glm {
             let mut modules = Vec::new();
             let mut load = |file: &str, name: &'static str| -> Result<Kernel, String> {
                 let (cubin, _sha) = cached_cubin(&kernel_dir.join(file))
-                    .map_err(|error| format!("dfly2 glm: {error}"))?;
+                    .map_err(|error| format!("stated dfly2: {error}"))?;
                 let (module, kernel) = cuda.load_named(&cubin, name)?;
                 modules.push(module);
                 Ok(kernel)
@@ -781,7 +774,7 @@ impl Dfly2Glm {
         let counters = alloc(TILED_GEMV_BLOCKS * 4)?;
         let params = cuda.alloc_host_mapped(32, &mut 0)?;
         eprintln!(
-            "dfly2 glm: {shown} on rank {rank}: {} MiB resident (E4M3 projections and experts), \
+            "stated dfly2: {shown} on rank {rank}: {} MiB resident (E4M3 projections and experts), \
              {} MiB scratch, blocks of {block}, layers {layers:?}, loaded in {:.1} s",
             resident >> 20,
             scratch >> 20,
@@ -843,18 +836,17 @@ impl Dfly2Glm {
 
     /// The kept-rows slot of `lane` ([NO_LANE]: the selected lane).
     fn slot(&self, device: &DeviceLayer<'_>, lane: usize) -> Result<usize, String> {
-        let slot = if lane == NO_LANE {
-            device
-                .lanes
-                .as_ref()
-                .map(|lanes| lanes.selected)
-                .ok_or("dfly2 glm: the drafter keeps rows a lane, and no lanes are attached")?
-        } else {
-            lane
-        };
+        let slot =
+            if lane == NO_LANE {
+                device.lanes.as_ref().map(|lanes| lanes.selected).ok_or(
+                    "stated dfly2: the drafter keeps rows a lane, and no lanes are attached",
+                )?
+            } else {
+                lane
+            };
         if slot >= self.slots {
             return Err(format!(
-                "dfly2 glm: lane {slot} is past the {} lanes the drafter keeps rows for \
+                "stated dfly2: lane {slot} is past the {} lanes the drafter keeps rows for \
                  (runtime.concurrency)",
                 self.slots
             ));
@@ -928,8 +920,8 @@ impl Dfly2Glm {
         let stated = device
             .stated
             .as_ref()
-            .ok_or("dfly2 glm seed: no stated device")?;
-        let mixer = stated.residual.manifold("dfly2 glm seed")?;
+            .ok_or("stated dfly2 seed: no stated device")?;
+        let mixer = stated.residual.manifold("stated dfly2 seed")?;
         let dim = device.dim;
         let hc = mixer.geometry_of().hc_mult;
         let stride = MAX_SELECTED_TOKENS;
@@ -963,7 +955,7 @@ impl Dfly2Glm {
                     ),
                     (self.eps, true),
                 )
-                .map_err(|error| format!("dfly2 glm seed head: {error}"))?;
+                .map_err(|error| format!("stated dfly2 seed head: {error}"))?;
             self.ctx.borrow_mut()[slot] = Some((seg.p0 + seg.n - kept, kept));
         }
         Ok(())
@@ -984,7 +976,7 @@ impl Dfly2Glm {
         more: KeepDrafting<'_>,
     ) -> Result<Vec<Drafts>, String> {
         let exchange = device.device_exchange().ok_or(
-            "dfly2 glm: the drafter's picks ride the device exchange, which this run does not \
+            "stated dfly2: the drafter's picks ride the device exchange, which this run does not \
              carry (diagnostics.device_gather)",
         )?;
         let more = if blocks.len() == 1 { more } else { None };
@@ -1078,7 +1070,7 @@ impl Dfly2Glm {
             self.logits,
             drafts,
         )
-        .map_err(|error| format!("dfly2 glm head: {error}"))?;
+        .map_err(|error| format!("stated dfly2 head: {error}"))?;
         let vocab = crate::plan::vocab_per_rank();
         let chunks = vocab.div_ceil(SCAN_CHUNK);
         let slots = rows.b.argmax_gather;
@@ -1111,7 +1103,7 @@ impl Dfly2Glm {
                 slots + (rank * drafts * 12) as u64,
             ],
         )?;
-        device.exchange_slots(slots, 6 * drafts, rank, "dfly2 glm argmax gather")?;
+        device.exchange_slots(slots, 6 * drafts, rank, "stated dfly2 argmax gather")?;
         cuda.launch(
             self.kernels.pick,
             (drafts as u32, 1, 1),
@@ -1143,13 +1135,13 @@ impl Dfly2Glm {
         let b = rows.b;
         let n = self.block;
         let dim = device.dim;
-        let mixer = stated.residual.manifold("dfly2 glm")?;
+        let mixer = stated.residual.manifold("stated dfly2")?;
         let (mixes, hc) = (mixer.mixes(), mixer.geometry_of().hc_mult);
         let values = crate::plan::description().values();
-        let what = |error: BackendError| format!("dfly2 glm: {error}");
+        let what = |error: BackendError| format!("stated dfly2: {error}");
         let pooled = state
             .pooled
-            .ok_or("dfly2 glm: the rows carve no selection for the draft layers")?;
+            .ok_or("stated dfly2: the rows carve no selection for the draft layers")?;
         let cx = RowsCx::<TiledLinear<'_>>::new(cuda, n, share);
         let enter = |mix: &Mix, coeffs: Deviceptr| {
             mixer
@@ -1219,7 +1211,7 @@ impl Dfly2Glm {
                 (&attention, &indexer),
                 Deviceptr(b.normed),
                 n,
-                "dfly2 glm attention",
+                "stated dfly2 attention",
                 true,
             )?;
             cx.call(
@@ -1290,7 +1282,7 @@ impl Dfly2Glm {
         let b = rows.b;
         let n = self.block;
         let dim = device.dim;
-        let what = |error: BackendError| format!("dfly2 glm correction: {error}");
+        let what = |error: BackendError| format!("stated dfly2 correction: {error}");
         let c = &self.correction;
         cuda.launch(
             self.kernels.cat_norm,
@@ -1338,13 +1330,13 @@ impl Dfly2Glm {
         // the last paired layer's picks of the anchor's previous row, and the gated block read.
         let body = stated
             .absorbed
-            .ok_or("dfly2 glm correction: no absorbed attention was opened")?;
+            .ok_or("stated dfly2 correction: no absorbed attention was opened")?;
         let scratch = state
             .absorbed
-            .ok_or("dfly2 glm correction: no absorbed rows were carved")?;
+            .ok_or("stated dfly2 correction: no absorbed rows were carved")?;
         let pooled = state
             .pooled
-            .ok_or("dfly2 glm correction: the rows carve no selection")?;
+            .ok_or("stated dfly2 correction: the rows carve no selection")?;
         let (q_a, kv_a, q_b, out) = (
             linear(c.attn.q_a, true),
             linear(c.attn.kv_a, true),
@@ -1407,7 +1399,7 @@ impl Dfly2Glm {
                     u64::from(self.score_div.to_bits()),
                 ],
             )
-            .map_err(|error| BackendError::new("dfly2 glm block read", error))
+            .map_err(|error| BackendError::new("stated dfly2 block read", error))
         };
         body.attend_with(
             &RowsCx::<TiledLinear<'_>>::new(cuda, n, share).with_segments(&attention),
@@ -1464,20 +1456,20 @@ impl Dfly2Glm {
         let dim = device.dim;
         if k == 0 || k > drafts || d + n > device.max_positions {
             return Err(format!(
-                "dfly2 glm: a block at {d} with {k} drafts is outside the run or the block's \
+                "stated dfly2: a block at {d} with {k} drafts is outside the run or the block's \
                  {drafts} drafts"
             ));
         }
         let stated = device
             .stated
             .as_ref()
-            .ok_or("dfly2 glm: no stated device")?;
-        let state = rows.stated.as_ref().ok_or("dfly2 glm: no stated rows")?;
+            .ok_or("stated dfly2: no stated device")?;
+        let state = rows.stated.as_ref().ok_or("stated dfly2: no stated rows")?;
         let share = device.stated_share()?;
         let slot = self.slot(device, block.lane)?;
         let row = self.holds(slot, d).ok_or_else(|| {
             format!(
-                "dfly2 glm: lane {slot} keeps no row before position {d}; its step must be a \
+                "stated dfly2: lane {slot} keeps no row before position {d}; its step must be a \
                  plain one"
             )
         })?;
@@ -1527,8 +1519,12 @@ impl Dfly2Glm {
                 self.fused,
                 1,
             )
-            .map_err(|error| format!("dfly2 glm fusion: {error}"))?;
-        let hc = stated.residual.manifold("dfly2 glm")?.geometry_of().hc_mult;
+            .map_err(|error| format!("stated dfly2 fusion: {error}"))?;
+        let hc = stated
+            .residual
+            .manifold("stated dfly2")?
+            .geometry_of()
+            .hc_mult;
         cuda.launch(
             self.kernels.block_in,
             (dim.div_ceil(256) as u32, n as u32, 1),
@@ -1609,7 +1605,7 @@ impl Dfly2Glm {
         if tally.blocks.is_multiple_of(256) && exchange.1 == 0 {
             let blocks = tally.blocks as f64;
             eprintln!(
-                "dfly2 glm: {} blocks, {:.2} correction passes and {:.2} drafts a block ({:.1}% \
+                "stated dfly2: {} blocks, {:.2} correction passes and {:.2} drafts a block ({:.1}% \
                  ended by the depth rule), {:.2} ms to the first pass's read, {:.2} ms a later \
                  pass",
                 tally.blocks,

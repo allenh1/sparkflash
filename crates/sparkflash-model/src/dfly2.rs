@@ -51,6 +51,7 @@
 use serde::Deserialize;
 
 use crate::config::ConfigError;
+use crate::drafters::{DraftKind, DraftStack};
 
 /// The most rows a draft block may have. The verify takes the block's rows as one pass, and
 /// every row of a step is a row of the target's forward, so a wider block buys nothing a
@@ -203,63 +204,6 @@ pub struct Dfly2Rope {
     pub beta_slow: f64,
 }
 
-/// Name a document that is a DFly2 drafter rather than a model, for a reader's refusal.
-///
-/// A drafter checkpoint copies the target's 'model_type' (and, for DeepSeek, its 'text_config'),
-/// so a reader that only looks at those describes a backbone that is not in the file. This reads
-/// the facts that identify the document as one of the two releases' drafters and describes it,
-/// with its document, or returns 'None' for anything else. It is a description for a message,
-/// not a validation: [Dfly2Config::from_json] and [Dfly2GlmConfig::from_json] are the parses a
-/// body uses.
-#[must_use]
-pub fn drafter_note(root: &serde_json::Value) -> Option<String> {
-    let classes = root.get("architectures")?.as_array()?;
-    let names = |class: &str| classes.iter().any(|name| name.as_str() == Some(class));
-    if names(Dfly2GlmConfig::ARCHITECTURE) {
-        let detailed = (
-            root.get("num_hidden_layers")
-                .and_then(serde_json::Value::as_u64),
-            root.get("dflash_config")
-                .and_then(|section| section.get("block_size"))
-                .and_then(serde_json::Value::as_u64),
-        );
-        let what = match detailed {
-            (Some(drafts), Some(block)) => format!(
-                "{} is GLM-5.3-Flash's DFly2 drafter: {drafts} draft layers drafting blocks of \
-                 {block} ({} drafts)",
-                Dfly2GlmConfig::ARCHITECTURE,
-                block.saturating_sub(1)
-            ),
-            _ => format!("{} is a DFly2 drafter", Dfly2GlmConfig::ARCHITECTURE),
-        };
-        return Some(format!("{what} (docs/models/glm53-dfly2-b6.md)"));
-    }
-    if !names(Dfly2Config::ARCHITECTURE) {
-        return None;
-    }
-    let detailed = (
-        root.get("text_config")
-            .and_then(|text| text.get("num_nextn_predict_layers"))
-            .and_then(serde_json::Value::as_u64),
-        root.get("dfly_config")
-            .and_then(|section| section.get("block_size"))
-            .and_then(serde_json::Value::as_u64),
-        root.get("text_config")
-            .and_then(|text| text.get("num_hidden_layers"))
-            .and_then(serde_json::Value::as_u64),
-    );
-    let what = match detailed {
-        (Some(drafts), Some(block), Some(target)) => format!(
-            "{} is a DFly2 drafter for a {target}-layer target: {drafts} draft layers drafting \
-             blocks of {block} ({} drafts)",
-            Dfly2Config::ARCHITECTURE,
-            block.saturating_sub(1)
-        ),
-        _ => format!("{} is a DFly2 drafter", Dfly2Config::ARCHITECTURE),
-    };
-    Some(format!("{what} (docs/models/ds41-dfly2-b6.md)"))
-}
-
 /// A DFly2 drafter's shape and wiring, as the checkpoint's 'config.json' states them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Dfly2Config {
@@ -329,10 +273,6 @@ struct TargetRoot {
 
 #[derive(Deserialize)]
 struct RootConfig {
-    #[serde(default)]
-    architectures: Vec<String>,
-    #[serde(default)]
-    model_type: String,
     text_config: TextSection,
     dfly_config: DflySection,
     #[serde(default)]
@@ -341,8 +281,6 @@ struct RootConfig {
 
 #[derive(Deserialize)]
 struct TextSection {
-    #[serde(default)]
-    model_type: String,
     hidden_size: usize,
     vocab_size: usize,
     num_hidden_layers: usize,
@@ -420,9 +358,6 @@ struct QuantSection {
 }
 
 impl Dfly2Config {
-    /// The checkpoint class this module runs.
-    pub const ARCHITECTURE: &'static str = "DFlyDeepseekV41DraftModel";
-
     /// Parse a DFly2 drafter's 'config.json'.
     ///
     /// # Errors
@@ -431,33 +366,11 @@ impl Dfly2Config {
     /// is not implemented, a layer list that disagrees with the drafter's layer count, or a
     /// shape past a limit.
     pub fn from_json(text: &str) -> Result<Self, ConfigError> {
-        let root: RootConfig =
-            serde_json::from_str(text).map_err(|error| ConfigError::Json(error.to_string()))?;
+        let document = crate::drafters::require_text(text, DraftKind::Dfly2, DraftStack::Released)?;
+        let root: RootConfig = serde_json::from_value(document)
+            .map_err(|error| ConfigError::Json(error.to_string()))?;
         let invalid = |message: String| Err(ConfigError::Invalid(message));
-        if !root
-            .architectures
-            .iter()
-            .any(|name| name == Self::ARCHITECTURE)
-        {
-            return invalid(format!(
-                "architectures {:?} do not name {}",
-                root.architectures,
-                Self::ARCHITECTURE
-            ));
-        }
-        if !root.model_type.is_empty() && root.model_type != "deepseek_v41" {
-            return invalid(format!(
-                "model_type {:?}; a DFly2 drafter is stored as deepseek_v41",
-                root.model_type
-            ));
-        }
         let text = root.text_config;
-        if !text.model_type.is_empty() && text.model_type != "deepseek_v41_text" {
-            return invalid(format!(
-                "text_config.model_type {:?}; the drafter reuses the target's MLA",
-                text.model_type
-            ));
-        }
         let section = root.dfly_config;
         if section.causal_block {
             return invalid(
@@ -811,7 +724,7 @@ impl Dfly2Config {
 ///
 /// [AngelSlim/GLM-5.3-Flash-DFly2-B6]: https://huggingface.co/AngelSlim/GLM-5.3-Flash-DFly2-B6
 #[derive(Debug, Clone, PartialEq)]
-pub struct Dfly2GlmConfig {
+pub struct StatedDfly2Config {
     /// Model hidden width.
     pub hidden_size: usize,
     /// Target vocabulary size.
@@ -865,11 +778,7 @@ pub struct Dfly2GlmConfig {
 }
 
 #[derive(Deserialize)]
-struct GlmRoot {
-    #[serde(default)]
-    architectures: Vec<String>,
-    #[serde(default)]
-    model_type: String,
+struct StatedRoot {
     hidden_size: usize,
     vocab_size: usize,
     num_hidden_layers: usize,
@@ -927,24 +836,7 @@ struct GlmAttentiveSection {
     block_kv_in: String,
 }
 
-impl Dfly2GlmConfig {
-    /// The checkpoint class this module runs.
-    pub const ARCHITECTURE: &'static str = "DFlyGlm53DraftModel";
-
-    /// Whether a 'config.json' document names this drafter's class.
-    #[must_use]
-    pub fn names_class(text: &str) -> bool {
-        serde_json::from_str::<serde_json::Value>(text).is_ok_and(|root| {
-            root.get("architectures")
-                .and_then(serde_json::Value::as_array)
-                .is_some_and(|classes| {
-                    classes
-                        .iter()
-                        .any(|class| class.as_str() == Some(Self::ARCHITECTURE))
-                })
-        })
-    }
-
+impl StatedDfly2Config {
     /// Parse the GLM DFly2 drafter's 'config.json'.
     ///
     /// # Errors
@@ -953,26 +845,10 @@ impl Dfly2GlmConfig {
     /// correction mode other than the release's, a route other than the sigmoid noaux top-k, a
     /// dense layer, or a block past [MIN_BLOCK_SIZE]..=[MAX_BLOCK_SIZE].
     pub fn from_json(text: &str) -> Result<Self, ConfigError> {
-        let root: GlmRoot =
-            serde_json::from_str(text).map_err(|error| ConfigError::Json(error.to_string()))?;
+        let document = crate::drafters::require_text(text, DraftKind::Dfly2, DraftStack::Stated)?;
+        let root: StatedRoot = serde_json::from_value(document)
+            .map_err(|error| ConfigError::Json(error.to_string()))?;
         let refuse = |what: String| Err(ConfigError::Invalid(what));
-        if !root
-            .architectures
-            .iter()
-            .any(|name| name == Self::ARCHITECTURE)
-        {
-            return refuse(format!(
-                "architectures {:?} do not name {}",
-                root.architectures,
-                Self::ARCHITECTURE
-            ));
-        }
-        if !root.model_type.is_empty() && root.model_type != "glm5_next_text" {
-            return refuse(format!(
-                "model_type {:?}; the GLM drafter is stored as glm5_next_text",
-                root.model_type
-            ));
-        }
         let section = root.dflash_config;
         let attentive = &section.hidden_correction.attentive;
         let checks: [(bool, String); 12] = [
@@ -1160,17 +1036,23 @@ mod tests {
 
     #[test]
     fn the_released_glm_drafter_parses_and_a_rope_is_refused() {
-        assert!(Dfly2GlmConfig::names_class(RELEASED_GLM));
-        let config = Dfly2GlmConfig::from_json(RELEASED_GLM).unwrap();
+        let class = |text: &str| {
+            crate::drafters::classify(&serde_json::from_str(text).expect("JSON"))
+                .map(|class| class.id.as_str())
+        };
+        assert_eq!(class(RELEASED_GLM), Some("dfly2-causal"));
+        let config = StatedDfly2Config::from_json(RELEASED_GLM).unwrap();
         assert_eq!(config.target_kv_layers, vec![35, 39, 43]);
         assert_eq!(config.drafts(), 5);
         assert_eq!(config.correction_inter, 4096);
         let roped = RELEASED_GLM.replace("\"qk_rope_head_dim\": 0", "\"qk_rope_head_dim\": 64");
-        let error = Dfly2GlmConfig::from_json(&roped).unwrap_err().to_string();
+        let error = StatedDfly2Config::from_json(&roped)
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("qk_rope_head_dim 64"), "{error}");
         let parallel = RELEASED_GLM.replace("\"causal\": true", "\"causal\": false");
-        assert!(Dfly2GlmConfig::from_json(&parallel).is_err());
-        assert!(!Dfly2GlmConfig::names_class(RELEASED));
+        assert!(StatedDfly2Config::from_json(&parallel).is_err());
+        assert_eq!(class(RELEASED), Some("dfly2-parallel"));
     }
 
     #[test]
@@ -1322,33 +1204,37 @@ mod tests {
 
     #[test]
     fn a_drafter_only_checkpoint_is_named_for_the_reader() {
-        let root: serde_json::Value =
-            serde_json::from_str(RELEASED).expect("the test document parses");
-        let note = drafter_note(&root).expect("the released document is a drafter");
-        assert!(note.contains("3 draft layers"), "{note}");
-        assert!(note.contains("blocks of 6"), "{note}");
-        assert!(note.contains("5 drafts"), "{note}");
-        assert!(note.contains("a 40-layer target"), "{note}");
-        let target: serde_json::Value = serde_json::from_str(
-            r#"{"architectures":["DeepseekV41ForCausalLM"],"model_type":"deepseek_v41"}"#,
-        )
-        .expect("the target document parses");
-        assert_eq!(drafter_note(&target), None);
-        let root: serde_json::Value =
-            serde_json::from_str(RELEASED_GLM).expect("the GLM test document parses");
-        let note = drafter_note(&root).expect("the released GLM document is a drafter");
-        assert!(note.contains("GLM-5.3-Flash's DFly2 drafter"), "{note}");
-        assert!(note.contains("3 draft layers"), "{note}");
-        assert!(note.contains("blocks of 6"), "{note}");
-        assert!(note.contains("docs/models/glm53-dfly2-b6.md"), "{note}");
+        let note = |text: &str| {
+            crate::drafters::note(&serde_json::from_str(text).expect("the test document parses"))
+        };
+        let parallel = note(RELEASED).expect("the released document is a drafter");
+        assert!(
+            parallel.contains("a dfly2 drafter for a released stack"),
+            "{parallel}"
+        );
+        assert!(
+            parallel.contains("docs/models/ds41-dfly2-b6.md"),
+            "{parallel}"
+        );
+        assert_eq!(
+            note(r#"{"architectures":["DeepseekV41ForCausalLM"],"model_type":"deepseek_v41"}"#),
+            None
+        );
+        let causal = note(RELEASED_GLM).expect("the released GLM document is a drafter");
+        assert!(
+            causal.contains("a dfly2 drafter for a stated stack"),
+            "{causal}"
+        );
+        assert!(causal.contains("docs/models/glm53-dfly2-b6.md"), "{causal}");
     }
 
     #[test]
     fn another_drafters_document_is_refused() {
         let dflash = RELEASED.replace("DFlyDeepseekV41DraftModel", "DFlash2DraftModel");
         let error = Dfly2Config::from_json(&dflash).expect_err("DFlash 2 is not DFly2");
+        let error = error.to_string();
         assert!(
-            error.to_string().contains("DFlyDeepseekV41DraftModel"),
+            error.contains("drafter dflash2") && error.contains("not a dfly2 drafter"),
             "{error}"
         );
     }

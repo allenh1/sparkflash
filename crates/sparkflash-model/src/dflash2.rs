@@ -120,8 +120,6 @@ pub struct Dflash2Config {
 
 #[derive(Deserialize)]
 struct RootConfig {
-    #[serde(default)]
-    architectures: Vec<String>,
     hidden_size: usize,
     intermediate_size: usize,
     num_hidden_layers: usize,
@@ -183,19 +181,14 @@ impl Dflash2Config {
     /// arm does not run: another architecture, unstated causality or full attention, an option whose
     /// arithmetic is not implemented, or a shape past the kernels' limits.
     pub fn from_json(text: &str) -> Result<Self, ConfigError> {
-        let root: RootConfig =
-            serde_json::from_str(text).map_err(|error| ConfigError::Json(error.to_string()))?;
+        let document = crate::drafters::require_text(
+            text,
+            crate::drafters::DraftKind::Dflash2,
+            crate::drafters::DraftStack::Stated,
+        )?;
+        let root: RootConfig = serde_json::from_value(document)
+            .map_err(|error| ConfigError::Json(error.to_string()))?;
         let invalid = |message: String| Err(ConfigError::Invalid(message));
-        if !root
-            .architectures
-            .iter()
-            .any(|name| name == "DFlash2DraftModel")
-        {
-            return invalid(format!(
-                "architectures {:?} do not name DFlash2DraftModel",
-                root.architectures
-            ));
-        }
         if root.hidden_act.as_deref().unwrap_or("silu") != "silu" {
             return invalid(format!(
                 "hidden_act {:?}; only silu is run",

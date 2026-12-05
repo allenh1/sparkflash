@@ -788,6 +788,16 @@ impl DraftState {
         )?)))
     }
 
+    /// What drafts: the kind the ledger and the boot line name.
+    pub(super) fn kind(&self) -> sparkflash_model::drafters::DraftKind {
+        use sparkflash_model::drafters::DraftKind;
+        match self {
+            Self::DSpark(d) if d.dfly2.is_some() => DraftKind::Dfly2,
+            Self::DSpark(_) => DraftKind::Dspark,
+            Self::Stated(s) => s.kind(),
+        }
+    }
+
     /// The DFly2 drafter's selection tap (copy kernel, `[3][R_MAX][selected_stride]` u32
     /// buffer, the layers whose seam it runs before), for the decode rows state.
     pub(super) fn dfly2_sel_tap(&self) -> Option<(Kernel, u64, [usize; 3])> {
@@ -809,6 +819,7 @@ impl DraftState {
     pub(super) fn open_stated(
         device: &DeviceLayer<'_>,
         (arena, rows): (&sparkflash_device::arena::ResidentArena, &RowsState),
+        pick: &sparkflash_model::drafters::Pick,
         dflare: Option<(&std::path::Path, &sparkflash_ops::dflare::DflareConfig)>,
         max_rows: usize,
         kernel_dir: &std::path::Path,
@@ -817,6 +828,7 @@ impl DraftState {
             super::stated_draft::StatedDraftState::open(
                 device,
                 (arena, rows),
+                pick,
                 dflare,
                 max_rows,
                 kernel_dir,

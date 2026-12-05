@@ -672,6 +672,16 @@ Serving cannot lose its model dispatch while a released model still serves from 
   equals today's, with the same drafter chosen. Dory's loop-1 drafting stays in its crate (Q2).
 * **Done when:** no drafter is named in Rust for a model, and the boot line says which drafter was
   attached and why.
+* **Taken (D210).** `sparkflash_model::drafters::pick` reads `speculation.drafter` as a kind word,
+  a directory or a cached hub id; the class strings live in `models/drafters/*.toml`, and the
+  parsers check a document with `drafters::require`. Unset, the checkpoint's own stack drafts in
+  today's order (DSpark; DFlare, then the draft stage or MTP layer). The ranks gather the pick's
+  fingerprint before any drafter loads. Rank 0 prints `sparkflash serve: drafter <kind> (...),
+  <why>`, and the ledger's drafting row names the kind. The scan's listing is the refusal: a kind
+  with no fitting drafter lists every one the cache holds of that kind and why it does not fit.
+  `drafter_order` was not added (one value covers every launch). The Qwen crate's lookup went
+  with the crate, so the spec's D2c is void; a model profile's `[speculation]` reaches the base
+  with S3, and until then a launch names Qwen3.8's DFlash 2 by kind.
 
 ### W. Weights follow the description (L)
 

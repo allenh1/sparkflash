@@ -3,7 +3,7 @@
 Status: **drafts served GLM-5.3-Flash at TP=4, lossless; below the DFlash 2 bar (§6-§7).**
 Written 2026-12-01 from the release's own files (snapshot `d714f8ed`) and AngelSpec at `9f11dd0`
 (the producer). The arm is `crates/sparkflash-deepseek-forward/src/tp4_forward/stated_dfly2.rs`;
-the document parser and its refusals are `Dfly2GlmConfig` in `crates/sparkflash-model/src/dfly2.rs`.
+the document parser and its refusals are `StatedDfly2Config` in `crates/sparkflash-model/src/dfly2.rs`.
 The DeepSeek release of the same family is [ds41-dfly2-b6.md](ds41-dfly2-b6.md).
 
 Path abbreviations: `HF/` = the release's files; `AS/` = AngelSpec at `9f11dd0`.
@@ -24,7 +24,7 @@ License: Apache-2.0. The weights are loaded from the user's copy; this tree redi
 ## 1. Constants
 
 From `HF/config.json` (top level: the drafter's layers; `dflash_config`: the drafting facts).
-`Dfly2GlmConfig` refuses, by name, a release whose numbers differ from the ones the arm runs by.
+`StatedDfly2Config` refuses, by name, a release whose numbers differ from the ones the arm runs by.
 
 | symbol | value | |
 |---|---|---|

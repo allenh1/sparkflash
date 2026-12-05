@@ -110,7 +110,7 @@ pub(super) fn resolve_embed_table(
 }
 
 /// All-gathers a `count`-element slice of 32-bit values across `world` ranks through `transport`.
-fn all_gather_u32_words(
+pub(super) fn all_gather_u32_words(
     transport: &dyn sparkflash_comm::transport::Transport,
     local: &[u32],
     world: usize,
@@ -2158,7 +2158,7 @@ pub(super) enum StatedDraftKind {
     Stage(Box<StageDraft>),
     DFlash2(Box<DFlash2Draft>),
     Dflare(Box<super::stated_dflare::DflareDraft>),
-    Dfly2(Box<super::stated_dfly2::Dfly2Glm>),
+    Dfly2(Box<super::stated_dfly2::StatedDfly2>),
 }
 
 /// The MTP layer's chain, the most drafts a step proposes: the run's `speculation.dspark_k`
@@ -2197,52 +2197,71 @@ pub(super) struct StatedDraftState {
 }
 
 impl StatedDraftState {
-    /// The stack's drafter: the profile's drafter directory (a DFly2 release, its kernels from
-    /// `kernel_dir`, else DFlash 2), else the DFlare drafter the checkpoint at `checkpoint`
-    /// holds (`dflare`, [super::stated_dflare::checkpoint_drafter], opened over `rows`), else
-    /// the stack's draft stage or its MTP layer.
+    /// The stack's drafter, as [sparkflash_model::drafters::pick] chose it: a side-loaded
+    /// DFly2 drafter (its kernels from `kernel_dir`) or DFlash 2 block from its directory, the
+    /// DFlare drafter the checkpoint holds (`dflare`, opened over `rows`), or the stack's own MTP
+    /// stack: its draft stage when the plan has one, else its MTP layer.
     pub(super) fn open(
         device: &DeviceLayer<'_>,
         (arena, rows): (&sparkflash_device::arena::ResidentArena, &RowsState),
+        pick: &sparkflash_model::drafters::Pick,
         dflare: Option<(&Path, &sparkflash_ops::dflare::DflareConfig)>,
         max_rows: usize,
         kernel_dir: &Path,
     ) -> Result<Self, String> {
-        let drafter_dir = sparkflash_model::active_profile()
-            .speculation
-            .drafter
-            .clone();
-        let (kind, block_size) = if let Some(dir) = drafter_dir
-            .as_deref()
-            .filter(|dir| super::stated_dfly2::Dfly2Glm::names(Path::new(dir)))
-        {
-            let draft =
-                super::stated_dfly2::Dfly2Glm::open(device, arena, kernel_dir, Path::new(dir))?;
-            let block = draft.drafts();
-            (StatedDraftKind::Dfly2(Box::new(draft)), block)
-        } else if let Some(dir) = drafter_dir {
-            let dflash = DFlash2Draft::open(device, arena, Path::new(&dir), max_rows)?;
-            let block = dflash.block_size().clamp(1, super::rows::R_MAX - 1);
-            (StatedDraftKind::DFlash2(Box::new(dflash)), block)
-        } else if let Some(checkpoint) = dflare {
-            let draft =
-                super::stated_dflare::DflareDraft::open(device, rows, arena, checkpoint, max_rows)?;
-            let block = draft.block_size().clamp(1, super::rows::R_MAX - 1);
-            (StatedDraftKind::Dflare(Box::new(draft)), block)
-        } else if let Some(stage) = grouped_draft_stage() {
-            let draft = StageDraft::open(device, arena, stage)?;
-            // The chain's depth: the profile's, else two (the crate's chain, one stage stepped
-            // twice over its own stream).
-            let block = sparkflash_model::active_profile()
-                .speculation
-                .depth
-                .unwrap_or(2)
-                .clamp(1, super::rows::R_MAX - 1);
-            (StatedDraftKind::Stage(Box::new(draft)), block)
-        } else {
-            let mtp = MtpDraft::open(device, arena)?;
-            let block = mtp_chain(&sparkflash_model::active_profile().speculation)?;
-            (StatedDraftKind::Mtp(Box::new(mtp)), block)
+        use sparkflash_model::drafters::DraftKind;
+        let directory = || {
+            pick.directory
+                .as_deref()
+                .ok_or_else(|| format!("{pick}: a side-loaded drafter names no directory"))
+        };
+        let (kind, block_size) = match pick.kind {
+            DraftKind::Dfly2 => {
+                let draft = super::stated_dfly2::StatedDfly2::open(
+                    device,
+                    arena,
+                    kernel_dir,
+                    directory()?,
+                )?;
+                let block = draft.drafts();
+                (StatedDraftKind::Dfly2(Box::new(draft)), block)
+            }
+            DraftKind::Dflash2 => {
+                let dflash = DFlash2Draft::open(device, arena, directory()?, max_rows)?;
+                let block = dflash.block_size().clamp(1, super::rows::R_MAX - 1);
+                (StatedDraftKind::DFlash2(Box::new(dflash)), block)
+            }
+            DraftKind::Dflare => {
+                let checkpoint = dflare
+                    .ok_or_else(|| format!("{pick}: the checkpoint holds no DFlare drafter"))?;
+                let draft = super::stated_dflare::DflareDraft::open(
+                    device, rows, arena, checkpoint, max_rows,
+                )?;
+                let block = draft.block_size().clamp(1, super::rows::R_MAX - 1);
+                (StatedDraftKind::Dflare(Box::new(draft)), block)
+            }
+            DraftKind::Mtp => {
+                if let Some(stage) = grouped_draft_stage() {
+                    let draft = StageDraft::open(device, arena, stage)?;
+                    // The chain's depth: the profile's, else two (the crate's chain, one stage
+                    // stepped twice over its own stream).
+                    let block = sparkflash_model::active_profile()
+                        .speculation
+                        .depth
+                        .unwrap_or(2)
+                        .clamp(1, super::rows::R_MAX - 1);
+                    (StatedDraftKind::Stage(Box::new(draft)), block)
+                } else {
+                    let mtp = MtpDraft::open(device, arena)?;
+                    let block = mtp_chain(&sparkflash_model::active_profile().speculation)?;
+                    (StatedDraftKind::Mtp(Box::new(mtp)), block)
+                }
+            }
+            DraftKind::Dspark => {
+                return Err(format!(
+                    "{pick}: a DSpark block drafts on the released stack, not a stated one"
+                ));
+            }
         };
         crate::plan::set_stated_draft_block(block_size);
         let ids = device.cuda.alloc((block_size + 1) * 4, &mut 0)?;
@@ -2259,6 +2278,17 @@ impl StatedDraftState {
 
     pub(super) fn ids(&self) -> u64 {
         self.ids.0
+    }
+
+    /// What drafts: the kind the ledger and the boot line name.
+    pub(super) fn kind(&self) -> sparkflash_model::drafters::DraftKind {
+        use sparkflash_model::drafters::DraftKind;
+        match &self.kind {
+            StatedDraftKind::Mtp(_) | StatedDraftKind::Stage(_) => DraftKind::Mtp,
+            StatedDraftKind::DFlash2(_) => DraftKind::Dflash2,
+            StatedDraftKind::Dflare(_) => DraftKind::Dflare,
+            StatedDraftKind::Dfly2(_) => DraftKind::Dfly2,
+        }
     }
 
     pub(super) fn dflash_tap(&self) -> Option<(Kernel, Deviceptr, Vec<usize>, usize)> {
