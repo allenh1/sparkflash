@@ -117,6 +117,31 @@ fn golden_vector_5_vision_numeric_effort() {
     assert_golden(5);
 }
 
+/// The 1017 release's own five vectors (reference/encoding-1017/tests), rendered by the port
+/// following that release: its effort table, turn rule, tool namespaces and image order.
+#[test]
+fn golden_vectors_of_the_1017_release() {
+    let directory =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../reference/encoding-1017/tests");
+    for case_id in 1..=5 {
+        let read = |name: String| {
+            std::fs::read_to_string(directory.join(&name))
+                .unwrap_or_else(|error| panic!("{name}: {error}"))
+        };
+        let case = load_first_case(&read(format!("test_input_{case_id}.json")))
+            .unwrap_or_else(|error| panic!("1017 vector {case_id}: {error}"));
+        let rendered = SparkV41Encoding::new()
+            .with_release(sparkflash_model_deepseek_v41::encoding::Release::V41_1017)
+            .render_case(&case, None)
+            .unwrap_or_else(|error| panic!("1017 vector {case_id} failed to render: {error}"));
+        assert_prompt_eq(
+            case_id,
+            &rendered.prompt,
+            &read(format!("test_output_{case_id}.txt")),
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Conversation-path cross checks
 //

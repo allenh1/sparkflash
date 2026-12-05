@@ -278,7 +278,7 @@ fn chat_template_refuses_unsupported_effort_loudly() {
         }))
         .expect_err("unsupported effort must be refused");
     assert!(
-        matches!(error, TokenizerSeamError::InvalidReasoningEffort),
+        matches!(error, TokenizerSeamError::InvalidReasoningEffort { .. }),
         "{error:?}"
     );
     assert_eq!(

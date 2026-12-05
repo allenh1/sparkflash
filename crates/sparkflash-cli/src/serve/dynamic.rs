@@ -340,11 +340,17 @@ pub(crate) fn prompt_codec(
     .map(|(codec, _)| codec)
 }
 
-/// DeepSeek's encoder port, the `dsml` prompt format.
+/// DeepSeek's encoder port, the `dsml` prompt format, following the encoder release the
+/// checkpoint ships beside its tokenizer (the boot line names it).
 fn open_dsml(path: &Path, _: &Architecture) -> Result<Arc<dyn PromptCodec>, String> {
-    sparkflash_model_deepseek_v41::encoding::TokenizerSeam::from_path(path)
-        .map(|seam| Arc::new(seam) as Arc<dyn PromptCodec>)
-        .map_err(|error| format!("{}: {error}", path.display()))
+    let (release, line) = sparkflash_model_deepseek_v41::encoding::Release::beside(path)?;
+    let tokenizer = sparkflash_model_deepseek_v41::encoding::load_hf_tokenizer(path)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    eprintln!("sparkflash serve: {line}");
+    Ok(Arc::new(
+        sparkflash_model_deepseek_v41::encoding::TokenizerSeam::new(tokenizer)
+            .with_release(release),
+    ))
 }
 
 /// The built-in prompt formats a layout may name: the api's, and DeepSeek's from its crate.

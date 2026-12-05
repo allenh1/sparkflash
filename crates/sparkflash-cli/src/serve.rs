@@ -2045,6 +2045,15 @@ fn load_tokenizer(path: &Path) -> Result<HfTokenizerEncoder, String> {
     load_hf_tokenizer(path).map_err(|error| format!("--tokenizer {}: {error}", path.display()))
 }
 
+/// DeepSeek's prompt seam over the tokenizer at `path`, following the encoder its checkpoint
+/// ships beside it (the boot line names which); an encoder the port does not follow refuses.
+fn load_seam(path: &Path) -> Result<TokenizerSeam, String> {
+    let (release, line) = sparkflash_model_deepseek_v41::encoding::Release::beside(path)?;
+    let seam = TokenizerSeam::new(load_tokenizer(path)?).with_release(release);
+    eprintln!("sparkflash serve: {line}");
+    Ok(seam)
+}
+
 /// Splits a decoded stream into the pieces a device window's token ids contribute, in order.
 ///
 /// The seam decodes the ids it is given; a piece is the text decode(prefix + [id]) adds over
@@ -5126,8 +5135,8 @@ fn run_tp4(options: &ServeOptions, tp4: Tp4ServeOptions) -> ExitCode {
             load_started.elapsed().as_secs_f64()
         ),
     );
-    let seam = match load_tokenizer(&tokenizer) {
-        Ok(loaded) => Arc::new(TokenizerSeam::new(loaded)),
+    let seam = match load_seam(&tokenizer) {
+        Ok(loaded) => Arc::new(loaded),
         Err(message) => {
             eprintln!("sparkflash serve: {message}");
             return ExitCode::from(EXIT_REFUSED);
@@ -5595,8 +5604,8 @@ fn serve_with_engine(
     // /v1/completions text becomes the checkpoint's token ids and /v1/chat/completions renders
     // the released server's V4.1 template. Failing to load it refuses startup instead of serving
     // placeholder ids.
-    let seam = match load_tokenizer(tokenizer) {
-        Ok(loaded) => Arc::new(TokenizerSeam::new(loaded)),
+    let seam = match load_seam(tokenizer) {
+        Ok(loaded) => Arc::new(loaded),
         Err(message) => {
             eprintln!("sparkflash serve: {message}");
             return ExitCode::from(EXIT_REFUSED);

@@ -80,8 +80,11 @@ pub enum CaseError {
     #[error("a case with tools must contain at least one message")]
     ToolsWithoutMessages,
     /// A reasoning effort outside 1..=100 or the alias set.
-    #[error("invalid reasoning effort {0}: expected an integer in 1..=100 or low/high/xhigh/max")]
-    InvalidReasoningEffort(String),
+    #[error("invalid reasoning effort {0}: expected an integer in 1..=100 or {1}")]
+    InvalidReasoningEffort(String, String),
+    /// A tool name or namespace the 1017 encoder refuses (a second `::`, or two namespaces).
+    #[error("{0}")]
+    InvalidToolName(String),
     /// The top-level JSON is neither a case object nor a message list.
     #[error("case JSON must be an object with messages or an array of messages")]
     InvalidCaseShape,
@@ -115,6 +118,9 @@ impl MessageContent {
 pub struct OpenAiTool {
     /// The function schema rendered into the system prompt.
     pub function: Value,
+    /// The tool's namespace (1017): a string, or `{name, description}`.
+    #[serde(default)]
+    pub namespace: Option<Value>,
 }
 
 /// One OpenAI-format tool call attached to an assistant message.
@@ -125,6 +131,9 @@ pub struct OpenAiToolCall {
     pub id: Option<String>,
     /// Function name and arguments.
     pub function: OpenAiFunctionCall,
+    /// The called tool's namespace (1017).
+    #[serde(default)]
+    pub namespace: Option<Value>,
 }
 
 /// The function object of a tool call.
@@ -138,6 +147,9 @@ pub struct OpenAiFunctionCall {
     /// Arguments, normally a JSON-encoded string but tolerated as any value.
     #[serde(default)]
     pub arguments: Value,
+    /// The called tool's namespace, where a client nests it here (1017).
+    #[serde(default)]
+    pub namespace: Option<Value>,
 }
 
 /// One message in the Python reference schema.
@@ -267,7 +279,7 @@ pub fn load_first_case(json: &str) -> Result<EncodingCase, CaseError> {
     Ok(cases.remove(0))
 }
 
-fn validate_no_image_placeholder(message: &EncodingMessage) -> Result<(), CaseError> {
+pub(crate) fn validate_no_image_placeholder(message: &EncodingMessage) -> Result<(), CaseError> {
     if let Some(MessageContent::Text(content)) = &message.content
         && content.contains(IMAGE_PLACEHOLDER)
     {

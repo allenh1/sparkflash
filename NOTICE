@@ -148,6 +148,7 @@ Attribution:
 --------------------------------------------------------------------------------
 Repositories:
 - https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash
+- https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017
 - https://github.com/deepseek-ai/deepseek-recipe
 Papers:
 - DeepSeek-V4.1-Flash Technical Report (arXiv:2609.19969)
@@ -159,6 +160,11 @@ License: MIT License
 Attribution:
 - Upstream model configuration, tokenizer, and Python encoding reference files
   under reference/ are Copyright (c) DeepSeek and licensed under the MIT License.
+  reference/encoding-1017/ is the 1017 release's encoding/ directory
+  (encoding.py, test_encoding.py, tests/), copied unchanged; the release's
+  repository states the MIT License. The 1017 rules in
+  crates/sparkflash-model-deepseek-v41/src/encoding/ (effort table, tool
+  namespaces, tool-result turns) follow that encoder.
 - Prompt formatting, DSML tool-call parsing, thinking-mode sampling defaults,
   and dynamic-resolution vision preprocessing in crates/sparkflash-api,
   crates/sparkflash-model-deepseek-v41, and crates/sparkflash-vision follow the

@@ -112,16 +112,18 @@
 use serde_json::{Map, Value};
 use sparkflash_model::{PromptCodec, PromptError};
 
+use super::release::Release;
 use super::render::encode_messages_text;
 use super::{
     CaseError, EncodingMessage, HfTokenizerEncoder, IMAGE_PLACEHOLDER, MessageContent, OpenAiTool,
     OpenAiToolCall, ThinkingMode, load_hf_tokenizer,
 };
 
-/// Alias budgets of the official V4.1 encoder (encoding.py): low 25, high 50,
+/// Alias budgets of the first V4.1 release's encoder (encoding.py): low 25, high 50,
 /// xhigh 75, max 100. This is NOT the recipe-scale surface table in
-/// crate::reasoning; the chat template renders this scale because that is what
-/// the released server renders.
+/// crate::reasoning. A checkpoint that ships another release's encoder renders that
+/// release's budgets ([Release::effort_names]); the 1017 release's are low 50,
+/// high 75, max 100.
 pub const TEMPLATE_EFFORT_LOW: u8 = 25;
 /// Numeric budget for "high", the encoder's default.
 pub const TEMPLATE_EFFORT_HIGH: u8 = 50;
@@ -179,12 +181,20 @@ pub enum TokenizerSeamError {
     InvalidToolCalls,
     /// The requested reasoning effort is outside the encoder's accepted set.
     ///
-    /// The text matches vllm/tokenizers/deepseek_v41.py exactly (that file
-    /// raises this message before the encoder does).
+    /// For the first release the text matches vllm/tokenizers/deepseek_v41.py
+    /// exactly (that file raises this message before the encoder does); a later
+    /// release lists its own names.
     #[error(
-        "DeepSeek V4.1 reasoning_effort must be low, high, xhigh, max, or an integer within [1, 100] in chat_template_kwargs"
+        "DeepSeek V4.1 reasoning_effort must be {accepted}, or an integer within [1, 100] in chat_template_kwargs"
     )]
-    InvalidReasoningEffort,
+    InvalidReasoningEffort {
+        /// The release's effort names, comma separated.
+        accepted: String,
+    },
+    /// A continuation flag the encoder cannot honour: not a boolean, both set, a final
+    /// message that is not the assistant's, or no generation header after a user turn.
+    #[error("{0}")]
+    Continuation(String),
     /// The official encoder refused the message set.
     #[error(transparent)]
     Render(#[from] CaseError),
@@ -206,6 +216,8 @@ pub struct TokenizerSeam {
     chat_tokenizer: tokenizers::Tokenizer,
     /// The image placeholder's id, when the vocabulary has one.
     image_id: Option<u32>,
+    /// The encoder release the prompts follow.
+    release: Release,
 }
 
 impl std::fmt::Debug for TokenizerSeam {
@@ -216,12 +228,14 @@ impl std::fmt::Debug for TokenizerSeam {
                 "vocabulary",
                 &self.tokenizer.tokenizer().get_vocab_size(true),
             )
+            .field("release", &self.release)
             .finish()
     }
 }
 
 impl TokenizerSeam {
-    /// Wrap an already loaded checkpoint tokenizer.
+    /// Wrap an already loaded checkpoint tokenizer, following the first V4.1 release's encoder;
+    /// [TokenizerSeam::with_release] follows another.
     #[must_use]
     pub fn new(tokenizer: HfTokenizerEncoder) -> Self {
         let image_id = tokenizer.tokenizer().token_to_id(IMAGE_PLACEHOLDER);
@@ -231,16 +245,33 @@ impl TokenizerSeam {
             tokenizer,
             chat_tokenizer,
             image_id,
+            release: Release::V41,
         }
     }
 
-    /// Load the seam from a tokenizer.json path.
+    /// Follow `release`'s encoder.
+    #[must_use]
+    pub fn with_release(mut self, release: Release) -> Self {
+        self.release = release;
+        self
+    }
+
+    /// The encoder release the prompts follow.
+    #[must_use]
+    pub fn release(&self) -> Release {
+        self.release
+    }
+
+    /// Load the seam from a tokenizer.json path, following the encoder its directory ships
+    /// ([Release::beside]).
     ///
     /// # Errors
     ///
-    /// Propagates the loader's error, which names the path.
+    /// Propagates the loader's error, which names the path, and refuses an encoder this port
+    /// does not follow.
     pub fn from_path(path: &std::path::Path) -> anyhow::Result<Self> {
-        Ok(Self::new(load_hf_tokenizer(path)?))
+        let (release, _) = Release::beside(path).map_err(anyhow::Error::msg)?;
+        Ok(Self::new(load_hf_tokenizer(path)?).with_release(release))
     }
 
     /// Tokenize raw completion prompt text the way vLLM tokenizes it.
@@ -334,9 +365,14 @@ impl TokenizerSeam {
         attach_tools(&mut messages, request.get("tools"))?;
 
         let kwargs = apply_chat_template_kwargs(request)?;
+        if continue_final_message(request, &kwargs, &messages)?
+            && let Some(last) = messages.last_mut()
+        {
+            last.wo_eos = true;
+        }
         let thinking = resolve_thinking(&kwargs);
         let drop_thinking = kwargs.get("drop_thinking").is_none_or(python_truthy);
-        let effort = resolve_effort(&kwargs, thinking)?;
+        let effort = resolve_effort(&kwargs, thinking, self.release)?;
 
         let mode = if effort.thinking {
             ThinkingMode::Thinking
@@ -350,6 +386,7 @@ impl TokenizerSeam {
             drop_thinking,
             true,
             Some(effort.score),
+            self.release,
         )?;
         let mut ids = Vec::new();
         for (index, text) in prompt.split(image_text.as_str()).enumerate() {
@@ -591,6 +628,53 @@ fn apply_chat_template_kwargs(request: &Value) -> Result<Map<String, Value>, Tok
     Ok(kwargs)
 }
 
+/// Whether the request continues its final (assistant) message, read as the template path reads
+/// it: `continue_final_message` and `add_generation_prompt` from chat_template_kwargs or the top
+/// level. The encoder writes an assistant message without its end-of-sentence token
+/// (`wo_eos`) and adds no generation header after one, which is what a continuation is; it has
+/// no way to leave a user turn without a header, so that is refused rather than ignored.
+fn continue_final_message(
+    request: &Value,
+    kwargs: &Map<String, Value>,
+    messages: &[EncodingMessage],
+) -> Result<bool, TokenizerSeamError> {
+    let flag = |key: &str, default: bool| match kwargs.get(key).or_else(|| request.get(key)) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(flag)) => Ok(*flag),
+        Some(_) => Err(TokenizerSeamError::Continuation(format!(
+            "{key} must be a boolean"
+        ))),
+    };
+    let add_generation_prompt = flag("add_generation_prompt", true)?;
+    let continue_final = flag("continue_final_message", false)?;
+    if continue_final && add_generation_prompt {
+        return Err(TokenizerSeamError::Continuation(
+            "continue_final_message and add_generation_prompt are not compatible. Use \
+             continue_final_message when you want the model to continue the final message, \
+             and add_generation_prompt when you want to add a header that will prompt it to \
+             start a new assistant message instead."
+                .to_owned(),
+        ));
+    }
+    let ends_on_assistant = messages
+        .last()
+        .is_some_and(|message| message.role == "assistant");
+    if continue_final && !ends_on_assistant {
+        return Err(TokenizerSeamError::Continuation(
+            "continue_final_message needs the conversation to end on an assistant message"
+                .to_owned(),
+        ));
+    }
+    if !add_generation_prompt && !ends_on_assistant {
+        return Err(TokenizerSeamError::Continuation(
+            "add_generation_prompt false needs the conversation to end on an assistant message: \
+             DeepSeek's encoder always opens the assistant's turn after a user's"
+                .to_owned(),
+        ));
+    }
+    Ok(continue_final)
+}
+
 /// Thinking resolution of deepseek_v41.py: bool(thinking or enable_thinking),
 /// and True when neither key is present.
 fn resolve_thinking(kwargs: &Map<String, Value>) -> bool {
@@ -612,7 +696,11 @@ fn resolve_thinking(kwargs: &Map<String, Value>) -> bool {
 fn resolve_effort(
     kwargs: &Map<String, Value>,
     mut thinking: bool,
+    release: Release,
 ) -> Result<ResolvedEffort, TokenizerSeamError> {
+    let invalid = || TokenizerSeamError::InvalidReasoningEffort {
+        accepted: release.effort_list(),
+    };
     let raw = kwargs
         .get("reasoning_effort")
         .cloned()
@@ -624,24 +712,18 @@ fn resolve_effort(
         raw
     };
     let score = match &effective {
-        Value::Null => TEMPLATE_EFFORT_DEFAULT,
-        Value::String(name) => match name.as_str() {
-            "low" => TEMPLATE_EFFORT_LOW,
-            "high" => TEMPLATE_EFFORT_HIGH,
-            "xhigh" => TEMPLATE_EFFORT_XHIGH,
-            "max" => TEMPLATE_EFFORT_MAX,
-            _ => return Err(TokenizerSeamError::InvalidReasoningEffort),
-        },
+        Value::Null => release.default_effort(),
+        Value::String(name) => release.effort_score(name).ok_or_else(invalid)?,
         Value::Number(number) => {
             let Some(integer) = number.as_i64() else {
-                return Err(TokenizerSeamError::InvalidReasoningEffort);
+                return Err(invalid());
             };
             if !(1..=100).contains(&integer) {
-                return Err(TokenizerSeamError::InvalidReasoningEffort);
+                return Err(invalid());
             }
-            u8::try_from(integer).map_err(|_| TokenizerSeamError::InvalidReasoningEffort)?
+            u8::try_from(integer).map_err(|_| invalid())?
         }
-        _ => return Err(TokenizerSeamError::InvalidReasoningEffort),
+        _ => return Err(invalid()),
     };
     Ok(ResolvedEffort { thinking, score })
 }
@@ -662,16 +744,20 @@ impl From<TokenizerSeamError> for PromptError {
                 Some("invalid_chat_template_kwargs"),
             ),
             TokenizerSeamError::InvalidTools => (Some("tools"), Some("invalid_tools")),
-            TokenizerSeamError::InvalidReasoningEffort => {
+            TokenizerSeamError::Continuation(_) => {
+                (Some("messages"), Some("invalid_request_error"))
+            }
+            TokenizerSeamError::InvalidReasoningEffort { .. } => {
                 (Some("reasoning_effort"), Some("invalid_reasoning_effort"))
             }
             TokenizerSeamError::Render(case) => match case {
-                CaseError::InvalidReasoningEffort(_) => {
+                CaseError::InvalidReasoningEffort(..) => {
                     (Some("reasoning_effort"), Some("invalid_reasoning_effort"))
                 }
                 CaseError::InvalidThinkingMode(_) => {
                     (Some("chat_template_kwargs"), Some("invalid_thinking"))
                 }
+                CaseError::InvalidToolName(_) => (Some("tools"), Some("invalid_tools")),
                 CaseError::ImagePlaceholderInContent
                 | CaseError::ImagePlaceholderInReasoning
                 | CaseError::InvalidImageBlock

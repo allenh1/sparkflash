@@ -39,6 +39,7 @@ use deepseek_recipe_encoding::v4::{
 use serde_json::{Value, json};
 
 use super::case::{CaseError, EncodingMessage, MessageContent, OpenAiToolCall, ThinkingMode};
+use super::release::Release;
 
 /// V4.1 tool call block name (leading space is significant).
 pub const TOOL_CALLS_BLOCK_NAME: &str = " calls";
@@ -47,7 +48,8 @@ pub const TOOL_CALL_TAG_NAME: &str = " invoke";
 /// V4.1 tool parameter tag name (leading space is significant).
 pub const TOOL_PARAMETER_TAG_NAME: &str = " parameter";
 
-/// Default numeric budget the reference encoder uses when none is requested.
+/// Default numeric budget the first release's encoder uses when none is requested
+/// ([Release::default_effort] gives each release's own).
 pub const DEFAULT_EFFORT_SCORE: u8 = 50;
 
 const TOOLS_TEMPLATE: &str = r#"## Tools
@@ -85,9 +87,10 @@ pub(crate) fn render_reasoning_effort(
     index: usize,
     thinking_mode: ThinkingMode,
     effort_score: Option<u8>,
+    release: Release,
 ) -> String {
     if index == 0 && thinking_mode == ThinkingMode::Thinking {
-        let score = effort_score.unwrap_or(DEFAULT_EFFORT_SCORE);
+        let score = effort_score.unwrap_or_else(|| release.default_effort());
         format!(
             "Reasoning Effort: {score} (range 1-100, the higher the value, the more thorough the reasoning)\n\n"
         )
@@ -247,19 +250,152 @@ fn message_content_text(content: &Option<MessageContent>) -> String {
     }
 }
 
-fn find_last_user_index(messages: &[EncodingMessage]) -> i64 {
+/// The last message that starts a turn: a user message, or a system message after the first.
+/// From 1017 on, a user message whose blocks are all tool results does not start one.
+fn find_last_user_index(messages: &[EncodingMessage], release: Release) -> i64 {
     for index in (0..messages.len()).rev() {
         let role = messages[index].role.as_str();
         if role == "user" || (role == "system" && index > 0) {
+            if !release.tool_results_start_a_turn()
+                && let Some(blocks) = messages[index]
+                    .content_blocks
+                    .as_ref()
+                    .filter(|blocks| !blocks.is_empty())
+                && !blocks.iter().any(|block| {
+                    matches!(
+                        block.get("type").and_then(Value::as_str),
+                        Some("text" | "image" | "image_url")
+                    )
+                })
+            {
+                continue;
+            }
             return index as i64;
         }
     }
     -1
 }
 
+/// `_split_tool_name` of the 1017 encoder: a qualified `namespace::name` splits on its first
+/// `::`, and must agree with an explicit namespace; neither part may hold another `::`.
+fn split_tool_name(
+    name: &str,
+    namespace: Option<String>,
+) -> Result<(Option<String>, String), CaseError> {
+    let (namespace, name) = match name.split_once("::") {
+        Some((prefix, bare)) => {
+            if namespace
+                .as_deref()
+                .is_some_and(|explicit| explicit != prefix)
+            {
+                return Err(CaseError::InvalidToolName(format!(
+                    "Conflicting tool namespaces: {} != {prefix}",
+                    namespace.unwrap_or_default()
+                )));
+            }
+            (Some(prefix.to_owned()), bare.to_owned())
+        }
+        None => (namespace, name.to_owned()),
+    };
+    if name.contains("::") {
+        return Err(CaseError::InvalidToolName(format!(
+            "Tool name must not contain '::': {name}"
+        )));
+    }
+    if let Some(namespace) = namespace.as_deref()
+        && namespace.contains("::")
+    {
+        return Err(CaseError::InvalidToolName(format!(
+            "Tool namespace must not contain '::': {namespace}"
+        )));
+    }
+    Ok((namespace, name))
+}
+
+/// A namespace member: a string, or an object whose `name` is one (1017's `{name, description}`).
+fn namespace_name(namespace: Option<&Value>) -> Result<Option<String>, CaseError> {
+    match namespace {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(name)) => Ok(Some(name.clone())),
+        Some(Value::Object(object)) => match object.get("name") {
+            Some(Value::String(name)) => Ok(Some(name.clone())),
+            _ => Err(CaseError::InvalidToolName(
+                "a tool namespace object must carry a string name".to_owned(),
+            )),
+        },
+        Some(other) => Err(CaseError::InvalidToolName(format!(
+            "a tool namespace must be a string or an object with a name, got {other}"
+        ))),
+    }
+}
+
+/// `_tool_name_for_encoding`: the name as the prompt spells it, `namespace::name` or `name`.
+fn tool_name_for_encoding(name: &str, namespace: Option<&Value>) -> Result<String, CaseError> {
+    let (namespace, name) = split_tool_name(name, namespace_name(namespace)?)?;
+    Ok(match namespace {
+        Some(namespace) => format!("{namespace}::{name}"),
+        None => name,
+    })
+}
+
+/// Python truthiness, for the encoder's `a or b` between namespace members.
+fn truthy(value: Option<&Value>) -> Option<&Value> {
+    value.filter(|value| match value {
+        Value::Null => false,
+        Value::Bool(flag) => *flag,
+        Value::String(text) => !text.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+        Value::Number(number) => number.as_f64().is_some_and(|n| n != 0.0),
+    })
+}
+
+/// `tools_from_openai_format` of the 1017 encoder: each function with its qualified name, its
+/// namespace member removed, and a namespace object's description put before its own.
+fn tool_function_for_encoding(tool: &super::case::OpenAiTool) -> Result<Value, CaseError> {
+    let mut function = tool.function.clone();
+    let Some(object) = function.as_object_mut() else {
+        return Ok(function);
+    };
+    if let Some(namespace) = tool.namespace.as_ref().filter(|value| !value.is_null()) {
+        object.insert("namespace".to_owned(), namespace.clone());
+    }
+    let name = object
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let qualified = tool_name_for_encoding(&name, object.get("namespace"))?;
+    object.insert("name".to_owned(), Value::String(qualified));
+    let namespace = object.shift_remove("namespace");
+    if let Some(Value::Object(namespace)) = namespace
+        && let Some(description) = truthy(namespace.get("description"))
+    {
+        let own = object
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let prefix = description
+            .as_str()
+            .map_or_else(|| description.to_string(), str::to_owned);
+        object.insert(
+            "description".to_owned(),
+            Value::String(format!("{prefix}\n{own}")),
+        );
+    }
+    Ok(function)
+}
+
 /// Merge tool messages into the preceding user message, mirroring
 /// merge_tool_messages in the reference encoder.
-pub(crate) fn merge_tool_messages(messages: &[EncodingMessage]) -> Vec<EncodingMessage> {
+///
+/// From 1017 on, a tool message's blocks stand in for content that is not a string, and a user
+/// message whose content is a block list keeps those blocks.
+pub(crate) fn merge_tool_messages(
+    messages: &[EncodingMessage],
+    release: Release,
+) -> Vec<EncodingMessage> {
     let mut merged: Vec<EncodingMessage> = Vec::new();
     for message in messages {
         let mut message = message.clone();
@@ -268,10 +404,15 @@ pub(crate) fn merge_tool_messages(messages: &[EncodingMessage]) -> Vec<EncodingM
                 let tool_block = json!({
                     "type": "tool_result",
                     "tool_use_id": message.tool_call_id.clone().unwrap_or_default(),
-                    "content": match &message.content {
-                        Some(MessageContent::Text(text)) => Value::String(text.clone()),
-                        Some(MessageContent::Blocks(blocks)) => Value::Array(blocks.clone()),
-                        None => Value::String(String::new()),
+                    "content": match (&message.content, message.content_blocks.as_ref()) {
+                        (Some(MessageContent::Text(text)), _) => Value::String(text.clone()),
+                        (_, Some(blocks))
+                            if !release.tool_results_start_a_turn() && !blocks.is_empty() =>
+                        {
+                            Value::Array(blocks.clone())
+                        }
+                        (Some(MessageContent::Blocks(blocks)), _) => Value::Array(blocks.clone()),
+                        (None, _) => Value::String(String::new()),
                     },
                 });
                 let append = merged
@@ -292,9 +433,14 @@ pub(crate) fn merge_tool_messages(messages: &[EncodingMessage]) -> Vec<EncodingM
                 }
             }
             "user" => {
-                let blocks = match message.content_blocks.take() {
-                    Some(blocks) => blocks,
-                    None => vec![json!({
+                let blocks = match (message.content_blocks.take(), &message.content) {
+                    (Some(blocks), _) => blocks,
+                    (None, Some(MessageContent::Blocks(blocks)))
+                        if !release.tool_results_start_a_turn() =>
+                    {
+                        blocks.clone()
+                    }
+                    (None, _) => vec![json!({
                         "type": "text",
                         "text": message_content_text(&message.content),
                     })],
@@ -380,8 +526,8 @@ pub(crate) fn sort_tool_results_by_call_order(messages: &mut [EncodingMessage]) 
     }
 }
 
-fn drop_thinking_messages(messages: &[EncodingMessage]) -> Vec<EncodingMessage> {
-    let last_user_index = find_last_user_index(messages);
+fn drop_thinking_messages(messages: &[EncodingMessage], release: Release) -> Vec<EncodingMessage> {
+    let last_user_index = find_last_user_index(messages, release);
     let mut result = Vec::with_capacity(messages.len());
     for (index, message) in messages.iter().enumerate() {
         let role = message.role.as_str();
@@ -406,21 +552,25 @@ fn render_message(
     thinking_mode: ThinkingMode,
     drop_thinking: bool,
     effort_score: Option<u8>,
+    release: Release,
 ) -> Result<String, CaseError> {
     let message = &messages[index];
-    let last_user_index = find_last_user_index(messages);
+    let last_user_index = find_last_user_index(messages, release);
     let role = message.role.as_str();
     let content = message_content_text(&message.content);
-    let tool_functions: Vec<&Value> = message
-        .tools
-        .as_ref()
-        .map(|tools| tools.iter().map(|tool| &tool.function).collect())
-        .unwrap_or_default();
+    let tool_functions: Vec<Value> = match message.tools.as_deref() {
+        None => Vec::new(),
+        Some(tools) if release.namespaced_tools() => tools
+            .iter()
+            .map(tool_function_for_encoding)
+            .collect::<Result<_, _>>()?,
+        Some(tools) => tools.iter().map(|tool| tool.function.clone()).collect(),
+    };
     let tool_calls: &[OpenAiToolCall] = message.tool_calls.as_deref().unwrap_or_default();
     let reasoning_content = message.reasoning_content.clone().unwrap_or_default();
     let wo_eos = message.wo_eos;
 
-    let effort_prompt = render_reasoning_effort(index, thinking_mode, effort_score);
+    let effort_prompt = render_reasoning_effort(index, thinking_mode, effort_score, release);
     let mut prompt = if index == 0 && (!effort_prompt.is_empty() || role == "system") {
         SYSTEM_SP_TOKEN.to_owned()
     } else {
@@ -435,12 +585,8 @@ fn render_message(
             }
             prompt.push_str(&content);
             if !tool_functions.is_empty() {
-                let functions: Vec<Value> = tool_functions
-                    .iter()
-                    .map(|value| (*value).clone())
-                    .collect();
                 prompt.push_str("\n\n");
-                prompt.push_str(&render_tools(&functions));
+                prompt.push_str(&render_tools(&tool_functions));
             }
             if let Some(response_format) = &message.response_format {
                 prompt.push_str("\n\n");
@@ -476,12 +622,19 @@ fn render_message(
                 let rendered: Vec<String> = tool_calls
                     .iter()
                     .map(|tool_call| {
-                        tool_call_template(
-                            &tool_call.function.name,
+                        let name = if release.namespaced_tools() {
+                            let namespace = truthy(tool_call.namespace.as_ref())
+                                .or_else(|| truthy(tool_call.function.namespace.as_ref()));
+                            tool_name_for_encoding(&tool_call.function.name, namespace)?
+                        } else {
+                            tool_call.function.name.clone()
+                        };
+                        Ok(tool_call_template(
+                            &name,
                             &encode_arguments_to_dsml(tool_call),
-                        )
+                        ))
                     })
-                    .collect();
+                    .collect::<Result<_, CaseError>>()?;
                 tool_calls_content.push_str("\n\n");
                 tool_calls_content.push_str(&tool_calls_template(&rendered.join("\n")));
             }
@@ -551,10 +704,11 @@ pub(crate) fn encode_messages_text(
     drop_thinking: bool,
     add_default_bos_token: bool,
     effort_score: Option<u8>,
+    release: Release,
 ) -> Result<String, CaseError> {
     let context = context.unwrap_or_default();
 
-    let mut messages = merge_tool_messages(messages);
+    let mut messages = merge_tool_messages(messages, release);
     {
         let mut combined: Vec<EncodingMessage> = context.to_vec();
         combined.extend(messages);
@@ -564,7 +718,7 @@ pub(crate) fn encode_messages_text(
     let merged_context = if context.is_empty() {
         Vec::new()
     } else {
-        let mut merged_context = merge_tool_messages(context);
+        let mut merged_context = merge_tool_messages(context, release);
         sort_tool_results_by_call_order(&mut merged_context);
         merged_context
     };
@@ -592,8 +746,8 @@ pub(crate) fn encode_messages_text(
 
     let (num_to_render, context_len);
     if thinking_mode == ThinkingMode::Thinking && effective_drop_thinking {
-        let dropped_context_len = drop_thinking_messages(&merged_context).len();
-        full_messages = drop_thinking_messages(&full_messages);
+        let dropped_context_len = drop_thinking_messages(&merged_context, release).len();
+        full_messages = drop_thinking_messages(&full_messages, release);
         num_to_render = full_messages.len().saturating_sub(dropped_context_len);
         context_len = full_messages.len() - num_to_render;
     } else {
@@ -608,6 +762,7 @@ pub(crate) fn encode_messages_text(
             thinking_mode,
             effective_drop_thinking,
             effort_score,
+            release,
         )?);
     }
 
@@ -625,6 +780,14 @@ pub fn render_single_message(
     thinking_mode: ThinkingMode,
     drop_thinking: bool,
     effort_score: Option<u8>,
+    release: Release,
 ) -> Result<String, CaseError> {
-    render_message(index, messages, thinking_mode, drop_thinking, effort_score)
+    render_message(
+        index,
+        messages,
+        thinking_mode,
+        drop_thinking,
+        effort_score,
+        release,
+    )
 }
