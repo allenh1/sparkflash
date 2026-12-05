@@ -422,47 +422,81 @@ fn every_derived_fixture_serves_on_the_base_as_the_host_reference_answers() {
     let mut failures = Vec::new();
     for fixture in derived_fixtures() {
         let (family, directory) = checkpoint(&fixture, root.path());
-        let prompts: Vec<Vec<u32>> = PROMPTS
-            .iter()
-            .map(|&(length, salt)| prompt_of(length, salt))
-            .collect();
-        let host: Vec<Answer> = {
-            let server = Server::host(&directory);
-            prompts
+        let before = failures.len();
+        // A fixture that cannot boot or answer is recorded and the gate goes on, so one window
+        // names every fixture's state, not the first refusal's.
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let prompts: Vec<Vec<u32>> = PROMPTS
                 .iter()
-                .map(|prompt| server.answer(prompt, false))
-                .collect()
-        };
-        let server = Server::base(&directory, &cubins);
-        let alone: Vec<Answer> = prompts
-            .iter()
-            .map(|prompt| server.answer(prompt, true))
-            .collect();
-        for ((&(length, _), base), host) in PROMPTS.iter().zip(&alone).zip(&host) {
-            if let Some(reason) = parting(base, host) {
-                failures.push(format!("{family}, a {length}-id prompt: {reason}"));
-            }
-        }
-        // Lanes: the prompts at once answer as each did alone, to the bit.
-        let server = &server;
-        let together: Vec<Answer> = std::thread::scope(|scope| {
-            let handles: Vec<_> = prompts
-                .iter()
-                .map(|prompt| scope.spawn(move || server.answer(prompt, true)))
+                .map(|&(length, salt)| prompt_of(length, salt))
                 .collect();
-            handles
-                .into_iter()
-                .map(|handle| handle.join().expect("a lane's request"))
-                .collect()
-        });
-        for ((&(length, _), alone), together) in PROMPTS.iter().zip(&alone).zip(&together) {
-            if alone != together {
-                failures.push(format!(
+            let host: Vec<Answer> = {
+                let server = Server::host(&directory);
+                prompts
+                    .iter()
+                    .map(|prompt| server.answer(prompt, false))
+                    .collect()
+            };
+            let server = Server::base(&directory, &cubins);
+            let alone: Vec<Answer> = prompts
+                .iter()
+                .map(|prompt| server.answer(prompt, true))
+                .collect();
+            for ((&(length, _), base), host) in PROMPTS.iter().zip(&alone).zip(&host) {
+                if let Some(reason) = parting(base, host) {
+                    failures.push(format!("{family}, a {length}-id prompt: {reason}"));
+                }
+            }
+            // Lanes: the prompts at once answer as each did alone, to the bit.
+            let server = &server;
+            let together: Vec<Answer> = std::thread::scope(|scope| {
+                let handles: Vec<_> = prompts
+                    .iter()
+                    .map(|prompt| scope.spawn(move || server.answer(prompt, true)))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| handle.join().expect("a lane's request"))
+                    .collect()
+            });
+            for ((&(length, _), alone), together) in PROMPTS.iter().zip(&alone).zip(&together) {
+                if alone != together {
+                    failures.push(format!(
                     "{family}, a {length}-id prompt beside the others: {together:?}, alone {alone:?}"
                 ));
+                }
             }
+        }));
+        if let Err(payload) = ran {
+            let text = payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| {
+                    payload
+                        .downcast_ref::<&str>()
+                        .map(|text| (*text).to_owned())
+                })
+                .unwrap_or_default();
+            // The panic carries the server's whole log: its refusals and errors name the cause.
+            let cause: Vec<&str> = text
+                .lines()
+                .filter(|line| {
+                    line.contains("refus")
+                        || line.contains("rror")
+                        || line.contains("panicked")
+                        || line.contains("cannot")
+                })
+                .take(4)
+                .collect();
+            let head = text.lines().next().unwrap_or("");
+            failures.push(format!("{family}: {head} | {}", cause.join(" | ")));
         }
-        eprintln!("conformance: base parity {family}: PASS");
+        let verdict = if failures.len() == before {
+            "PASS"
+        } else {
+            "FAIL"
+        };
+        eprintln!("conformance: base parity {family}: {verdict}");
     }
     assert!(
         failures.is_empty(),

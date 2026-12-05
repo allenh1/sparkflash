@@ -927,7 +927,22 @@ mod device {
             let (head_module, head) = cert_lm_head_launch::load(cuda, &head_bytes)?;
             let diagnostics = &sparkflash_model::active_profile().diagnostics;
             let check = diagnostics.head_screen_check.unwrap_or(false);
-            let screen_width = head_screen_ref::screens(crate::plan::hidden());
+            // The screen bounds the fused head's arithmetic: a width-free head scores every id
+            // itself, so it has no screen to run.
+            let width = crate::plan::hidden();
+            let bf16_logits = crate::plan::description().values().stated().bf16_logits;
+            let screen_width = if crate::rows_family::head_is_width_free(width, bf16_logits) {
+                Err(format!(
+                    "the head at hidden {width}{} is the width-free head, which has no screen",
+                    if bf16_logits {
+                        " returning BF16 logits"
+                    } else {
+                        ""
+                    }
+                ))
+            } else {
+                head_screen_ref::screens(width)
+            };
             let screen_supported = screen_width.is_ok();
             let want_screen = match (diagnostics.head_screen, screen_width) {
                 (Some(true), Err(error)) => {

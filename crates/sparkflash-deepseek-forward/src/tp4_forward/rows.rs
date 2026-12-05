@@ -6820,11 +6820,10 @@ impl DeviceLayer<'_> {
         // leaves the head's arithmetic to the entries a bound cannot rule out (tp4_tail.rs
         // HeadScreen): the chunk maxima fold to the same value and index. Every other step needs
         // the raw logits and takes the head whole.
+        // The tail opens no screen over a width-free head (rows_family::head_is_width_free).
         if width_free && tail.head_screen.is_some() {
             return Err(format!(
-                "rows head: the head screen's bodies are built at hidden {} only, and this \
-                 stack's head is width-free at {dim}",
-                sparkflash_kernels::rows_family::RELEASED_WIDTH
+                "rows head: a head screen is open over the width-free head at {dim}"
             ));
         }
         match tail

@@ -58,8 +58,7 @@ fn qwen_bf16() -> String {
 struct Released {
     name: &'static str,
     text: String,
-    /// Worlds whose kernels this document resolves. Empty means the document is an explicit
-    /// boot-check refusal: GLM BF16 has no BF16 routed-expert body in either pass.
+    /// Worlds whose kernels this document resolves.
     worlds: &'static [usize],
     /// The arm's architecture correction. A no-op for every document but the Qwen FP8 ones:
     /// Qwen3.8's global `fp8` flag quantises only the routed experts, and the Qwen arm computes
@@ -86,13 +85,15 @@ fn released() -> Vec<Released> {
         Released {
             name: "GLM BF16",
             text: glm_bf16(),
-            worlds: &[],
+            // The token route's BF16 passes (D214).
+            worlds: &[1, 2, 4],
             correct: unchanged,
         },
         Released {
             name: "Qwen BF16",
             text: qwen_bf16(),
-            worlds: &[],
+            // The token route's BF16 passes (D214).
+            worlds: &[1, 2, 4],
             correct: unchanged,
         },
         Released {
@@ -645,67 +646,34 @@ fn the_glm_fp8_grouped_requirement_accepts_a_prefill_activation_override() {
 }
 
 /// Every released document is boot-checked here, so a document whose experts have no body in
-/// one pass cannot hide behind a "Both"-pass resolution. GLM BF16 and Qwen BF16 are the
-/// explicit refusals: their routed experts are only catalogued as quantized weight bodies
-/// (the GLM block MMA and q8 prefill bodies, and the Qwen E2M1/E4M3 bodies), and
-/// `block_experts_fp8b128_mma_bf16a` is one of those - its `_bf16a` suffix names BF16 activations,
-/// not a BF16 weight class - so both passes refuse the MoE. The Qwen document's 16-patch tower
-/// is still refused by the catalogue on the plan itself.
+/// one pass cannot hide behind a "Both"-pass resolution. The BF16 documents (GLM BF16, Qwen BF16)
+/// resolve their routed experts to the token route's BF16 passes in both passes (D214).
 #[test]
-fn every_released_document_boot_checks_or_is_an_explicit_refusal() {
+fn every_released_document_boot_checks_in_both_passes() {
     let resolver = KernelResolver::new(Target::Sm121, Availability::Catalogue);
     for document in released() {
         let world = document.worlds.first().copied().unwrap_or(4);
         let plan = plan_for(&document, world);
-        let result = resolver.boot_check_serving(
-            &plan,
-            &sparkflash_ops::parts::serving_language(Target::Sm121),
-        );
-        if document.worlds.is_empty() {
-            let errors = result.expect_err("a BF16 document has no routed-expert body");
+        let resolved = resolver
+            .boot_check_serving(
+                &plan,
+                &sparkflash_ops::parts::serving_language(Target::Sm121),
+            )
+            .unwrap_or_else(|errors| panic!("{}: {errors:?}", document.name));
+        if document.name.ends_with("BF16") {
+            let experts: Vec<_> = resolved
+                .iter()
+                .filter(|kernel| kernel.part == Part::Moe)
+                .map(|kernel| kernel.symbol.name)
+                .collect();
             assert!(
-                !errors.is_empty(),
-                "{}: the refusal names no part",
+                !experts.is_empty()
+                    && experts
+                        .iter()
+                        .all(|name| name.starts_with("token_expert_") && name.contains("_bf16")),
+                "{}: {experts:?}",
                 document.name
             );
-            // The vision tower is a separate refusal: the Qwen document still names a 16-patch
-            // tower that the catalogue refuses on the plan itself, and the weight-format
-            // refusal below is the language model's.
-            let mut phases = Vec::new();
-            for error in errors.iter().filter(|error| error.part != Part::Vision) {
-                assert_eq!(error.part, Part::Moe, "{}: {error}", document.name);
-                assert_eq!(
-                    sparkflash_ops::engine_plan::precision_of_stored(error.format),
-                    Precision::Bf16,
-                    "{}: {error}",
-                    document.name
-                );
-                // The refusal is keyed on the stored format, so it names the format the
-                // catalogue cannot decode as well as the precision no body accepts; the wording
-                // is either "no symbol accepting bf16 in the <pass> pass" or "<image> exports no
-                // symbol decoding BF16 (...)".
-                let message = error.to_string();
-                assert!(
-                    message.contains(&format!(
-                        "no symbol accepting bf16 in the {} pass",
-                        error.phase.name()
-                    )) || (message.contains("exports no symbol decoding BF16")
-                        && message.contains(&format!("in the {} pass", error.phase.name()))),
-                    "{}: {error}",
-                    document.name
-                );
-                phases.push(error.phase);
-            }
-            for phase in [KernelPhase::Prefill, KernelPhase::Decode] {
-                assert!(
-                    phases.contains(&phase),
-                    "{}: no {phase:?} refusal; an FP8 weight body must not serve BF16 ({} refusals)",
-                    document.name,
-                    errors.len()
-                );
-            }
-        } else {
-            result.unwrap_or_else(|errors| panic!("{}: {errors:?}", document.name));
         }
     }
 }

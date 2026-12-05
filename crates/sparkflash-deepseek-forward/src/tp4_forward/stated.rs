@@ -298,6 +298,155 @@ pub(super) enum StatedRoute {
         bias: Deviceptr,
         layer: sparkflash_ops::roles::ScaledLayer,
     },
+    /// Any routed layer the routes above do not run (D214): the layer's own rule (its score,
+    /// selection bias, renormalisation and scale) on the shared `token_route`, each expert on the
+    /// shared token passes of its stored form (BF16, or E4M3 under a BF16 128 x 128 tile grid)
+    /// from one `[experts][6]` table with its SwiGLU clamped where the release clamps, and the
+    /// shared expert (gated by its sigmoid where the release gates it) summed by the f32 combine,
+    /// as the deleted dense arm composed the same bodies.
+    Token {
+        table: Deviceptr,
+        form: ExpertForm,
+        bias: Option<Deviceptr>,
+        shared_gate: Option<TiledMatrix>,
+        /// The experts' rows on this rank, the layer's own.
+        inter: usize,
+        rule: TokenRule,
+    },
+}
+
+/// A token route's rule ([StatedRoute::Token]): the layer's routing and its SwiGLU clamp.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct TokenRule {
+    /// The score's code ([sparkflash_ops::moe::router_score]).
+    score: u64,
+    /// The picked weights sum to one.
+    renormalise: bool,
+    /// The routed scaling factor.
+    scaling: f32,
+    /// The SwiGLU clamp, where the release declares one.
+    clamp: Option<f32>,
+}
+
+/// The token route's bodies ([StatedRoute::Token]): the shared router and the token passes of
+/// each form a token-routed layer stores.
+pub(super) struct TokenRouteBodies {
+    router: Router,
+    bf16: Option<TokenExperts>,
+    fp8: Option<TokenExperts>,
+}
+
+impl TokenRouteBodies {
+    /// The passes that read `form`'s table, refused by name when the stack opened none.
+    fn passes(&self, form: ExpertForm) -> Result<&TokenExperts, String> {
+        match form {
+            ExpertForm::Bf16 => self.bf16.as_ref(),
+            ExpertForm::Fp8 => self.fp8.as_ref(),
+            ExpertForm::Nvfp4 { .. } => None,
+        }
+        .ok_or_else(|| format!("a token route's {form:?} experts opened no token passes"))
+    }
+}
+
+/// Why a routed layer takes the token route (D214), or `None` where a specialised route runs
+/// its rule and its experts' form: the softmax route runs Qwen's recipe over NVFP4 experts under
+/// the folded global or E4M3 ones under a BF16 tile grid, the noaux route GLM's biased sigmoid
+/// choice over 128-tile E4M3 experts beside an ungated shared expert, and the scaled route
+/// Inkling's scaled forms. The specialised routes are their releases' tuned walks; the token
+/// route is the shared bodies' general one, the order D209 gives kernels: the body made for a
+/// shape first, the general one for what it does not take.
+fn token_route_reason(layer: usize, softmax: bool) -> Result<Option<String>, String> {
+    use sparkflash_model::architecture::Score;
+    use sparkflash_model::format::{NvFp4Wide, StoredFormat};
+    if super::stated_block::routes_scaled(layer)? {
+        return Ok(None);
+    }
+    let description = crate::plan::description();
+    let values = description.values();
+    let wiring = values.stated();
+    let moe = layer_moe(layer)?;
+    let format = super::routed_expert_format(layer)?;
+    let tile = format.same_arithmetic(StoredFormat::FP8_E4M3_TILE_128)
+        || format.same_arithmetic(StoredFormat::FP8_E4M3_TILE_128_BF16);
+    let route = if softmax { "softmax" } else { "noaux" };
+    let not = |what: &str| Ok(Some(format!("the {route} route runs a layer that {what}")));
+    if softmax {
+        for (holds, what) in [
+            (
+                wiring.unbiased_router,
+                "selects on its scores alone (no selection_bias)",
+            ),
+            (
+                values.norm_topk_prob,
+                "renormalises its top-k weights (norm_topk_prob)",
+            ),
+            (
+                values.route_scale == 1.0,
+                "scales its weights by one (route_scale)",
+            ),
+            (
+                wiring.shared_gate,
+                "gates its shared expert by a sigmoid (moe.shared_gate)",
+            ),
+            (
+                values.swiglu_limit == 0.0,
+                "leaves its SwiGLU unclamped (swiglu_limit)",
+            ),
+        ] {
+            if !holds {
+                return not(what);
+            }
+        }
+        let runs = if wiring.activation_tile != 0 {
+            tile
+        } else {
+            (format.same_arithmetic(StoredFormat::NVFP4_FOLDED_16)
+                && format.tensor_wide() == NvFp4Wide::Folded)
+                || format.same_arithmetic(StoredFormat::FP8_E4M3_TILE_128_BF16)
+        };
+        if !runs {
+            return Ok(Some(format!(
+                "the softmax route runs NVFP4 or BF16-gridded E4M3 experts, and this layer stores {}",
+                format.describe()
+            )));
+        }
+        return Ok(None);
+    }
+    for (holds, what) in [
+        (moe.score == Score::Sigmoid, "scores by a sigmoid"),
+        (
+            !wiring.unbiased_router,
+            "adds a selection bias (selection_bias)",
+        ),
+        (
+            !wiring.shared_gate,
+            "leaves its shared expert ungated (no moe.shared_gate)",
+        ),
+    ] {
+        if !holds {
+            return not(what);
+        }
+    }
+    if !tile {
+        return Ok(Some(format!(
+            "the noaux route runs 128-tile E4M3 experts, and this layer stores {}",
+            format.describe()
+        )));
+    }
+    Ok(None)
+}
+
+/// Layer `layer`'s routed experts as the description states them (a stage past the language
+/// layers reads the first routed layer's).
+fn layer_moe(layer: usize) -> Result<&'static sparkflash_model::architecture::Moe, String> {
+    use sparkflash_model::architecture::Ffn;
+    let architecture = crate::plan::description().plan().architecture();
+    match architecture.layers.get(layer).map(|layer| &layer.ffn) {
+        Some(Ffn::Moe(moe)) => Some(moe),
+        Some(Ffn::Dense(_)) => None,
+        None => architecture.first_moe(),
+    }
+    .ok_or_else(|| format!("stated layer {layer}: the description states no routed experts"))
 }
 
 /// A softmax route's expert form: which token expert passes read its table.
@@ -309,6 +458,9 @@ pub(super) enum ExpertForm {
     /// E4M3 codes and the BF16 `[rows / 128][columns / 128]` inverse-scale grid (Qwen's FP8
     /// release, and the MTP stage of the NVFP4 one).
     Fp8,
+    /// Plain BF16 rows with no scale (the table's scale entries are unread): a BF16 release's
+    /// experts, which only the token route runs (D214).
+    Bf16,
 }
 
 impl ExpertForm {
@@ -317,7 +469,7 @@ impl ExpertForm {
     fn globals(self) -> Deviceptr {
         match self {
             Self::Nvfp4 { globals } => globals,
-            Self::Fp8 => Deviceptr(0),
+            Self::Fp8 | Self::Bf16 => Deviceptr(0),
         }
     }
 }
@@ -341,6 +493,8 @@ pub(super) struct StatedExperts {
     /// typed walk when a layer's softmax route stores E4M3 experts and the profile's chunk takes
     /// bulk rows (`SPARKFLASH_EXPERT_WALK=items` keeps the token passes).
     pub(super) fp8_grouped: Option<sparkflash_ops::roles::GroupedFp8Experts>,
+    /// The token route's bodies, when a layer takes it (D214).
+    pub(super) token: Option<TokenRouteBodies>,
 }
 
 impl StatedExperts {
@@ -349,6 +503,7 @@ impl StatedExperts {
         match form {
             ExpertForm::Nvfp4 { .. } => self.nvfp4.as_ref(),
             ExpertForm::Fp8 => self.fp8.as_ref(),
+            ExpertForm::Bf16 => None,
         }
         .ok_or_else(|| format!("a softmax route's {form:?} experts opened no token passes"))
     }
@@ -501,7 +656,7 @@ impl WidthFree {
         hidden: usize,
         bf16_logits: bool,
     ) -> Result<Option<Self>, String> {
-        if crate::rows_family::is_built(hidden) && !bf16_logits {
+        if !crate::rows_family::head_is_width_free(hidden, bf16_logits) {
             return Ok(None);
         }
         let [widen, scores] = KernelTable {
@@ -1147,6 +1302,101 @@ impl DeviceLayer<'_> {
         })
     }
 
+    /// A token-routed layer's route (D214): its experts' `[experts][6]` table from the routed
+    /// slices just attached, its selection bias and its shared expert's gate where the release
+    /// states them, and its rule.
+    fn stated_token_route(
+        &self,
+        arena: &sparkflash_device::arena::ResidentArena,
+        (layer, experts, inter): (usize, &[[crate::resident_weights::MatrixBind; 3]], usize),
+        shared_inter: usize,
+        allocations: &mut Vec<Deviceptr>,
+    ) -> Result<StatedRoute, String> {
+        use sparkflash_model::architecture::Activation;
+        use sparkflash_model::format::StoredFormat;
+        let moe = layer_moe(layer)?;
+        if crate::plan::description().values().stated().bf16_stream {
+            return Err(
+                "the token route runs the f32 walk (its passes weigh each slot's f32 row and the \
+                 f32 combine sums them), and this stack states a BF16 stream (bf16_stream)"
+                    .to_owned(),
+            );
+        }
+        if let Some(limit) = moe.group_limit {
+            return Err(format!(
+                "the token route picks over every expert, and this layer picks from {} of {} \
+                 expert groups",
+                limit.kept, limit.groups
+            ));
+        }
+        if moe.activation != Activation::Silu {
+            return Err(format!(
+                "the token route's passes run a SwiGLU, and this layer's experts run {:?}",
+                moe.activation
+            ));
+        }
+        let format = super::routed_expert_format(layer)?;
+        let form = if format.same_arithmetic(StoredFormat::BF16) {
+            ExpertForm::Bf16
+        } else if format.same_arithmetic(StoredFormat::FP8_E4M3_TILE_128_BF16) {
+            ExpertForm::Fp8
+        } else {
+            return Err(format!(
+                "the token route's passes read BF16 experts or E4M3 ones under a BF16 128 x 128 \
+                 tile grid, and this layer stores {}",
+                format.describe()
+            ));
+        };
+        let shared_gate = if moe.shared_gated {
+            if shared_inter == 0 {
+                return Err(
+                    "the layer gates a shared expert, and it states none to gate".to_owned(),
+                );
+            }
+            let widened = RefCell::new(Vec::new());
+            let gate = self.stated_matrix(
+                arena,
+                claim(layer, "ffn.shared_gate.weight")?,
+                (1, self.dim),
+                &widened,
+            )?;
+            allocations.extend(widened.into_inner());
+            Some(gate)
+        } else {
+            None
+        };
+        let bias = if moe.selection_bias {
+            Some(self.stated_vector(
+                arena,
+                claim(layer, "ffn.gate.bias")?,
+                (self.routed_geometry.experts, true),
+                allocations,
+            )?)
+        } else {
+            None
+        };
+        let mut table = Vec::with_capacity(experts.len() * 6 * 8);
+        for matrices in experts {
+            for bound in matrices {
+                table.extend(bound.weight.0.to_le_bytes());
+                table.extend(bound.scales.0.to_le_bytes());
+            }
+        }
+        Ok(StatedRoute::Token {
+            table: self.stated_upload(&table, allocations)?,
+            form,
+            bias,
+            shared_gate,
+            inter,
+            rule: TokenRule {
+                score: sparkflash_ops::moe::router_score(moe.score),
+                renormalise: moe.norm_topk,
+                scaling: moe.routed_scaling as f32,
+                clamp: moe.clamp.map(|clamp| clamp as f32),
+            },
+        })
+    }
+
     /// The held grouped experts a typed softmax route's prompt chunks take (doc 09 N3), when
     /// `wanted` (the typed walk, a layer under the static rule, NVFP4 experts) and the profile's
     /// chunk takes bulk rows: `None` under `SPARKFLASH_EXPERT_WALK=items`, refused by name under
@@ -1581,47 +1831,10 @@ impl DeviceLayer<'_> {
         let quantise = wiring.activation_tile != 0;
         // The router the description's score names: the softmax top-k (Qwen's) runs on the
         // shared token router and the NVFP4 token experts, any other score on the noaux choice
-        // and the block-scaled expert GEMV (GLM's). Each half refuses a fact it does not run.
+        // and the block-scaled expert GEMV (GLM's).
         let softmax = values.score_func == "softmax";
-        let refuse = |what: &str| {
-            format!(
-                "stated: the device's {} route runs a stack that {what}, and this description \
-                 states otherwise",
-                if softmax { "softmax" } else { "noaux" }
-            )
-        };
-        if softmax {
-            for (holds, what) in [
-                (
-                    wiring.unbiased_router,
-                    "selects on its scores alone (no selection_bias)",
-                ),
-                (
-                    values.norm_topk_prob,
-                    "renormalises its top-k weights (norm_topk_prob)",
-                ),
-                (
-                    values.route_scale == 1.0,
-                    "scales its weights by one (route_scale)",
-                ),
-                (
-                    wiring.shared_gate,
-                    "gates its shared expert by a sigmoid (moe.shared_gate)",
-                ),
-                (
-                    values.swiglu_limit == 0.0,
-                    "leaves its SwiGLU unclamped (swiglu_limit)",
-                ),
-            ] {
-                if !holds {
-                    return Err(refuse(what));
-                }
-            }
-        } else if wiring.shared_gate {
-            return Err(refuse(
-                "leaves its shared expert ungated (no moe.shared_gate)",
-            ));
-        }
+        // A layer the softmax or noaux route does not run takes the token route
+        // ([token_route_reason], D214); the scaled route's own facts are its attach's.
         let cuda = self.cuda;
         let world = self.routed_geometry.world;
         let dim = self.dim;
@@ -1743,6 +1956,8 @@ impl DeviceLayer<'_> {
             }
         };
         let mut layers = Vec::with_capacity(values.n_layers);
+        // The routed layers that take the token route, and why (D214).
+        let mut token_layers: Vec<(usize, String)> = Vec::new();
         let mut any_absorbed = false;
         let mut any_indexer = false;
         let mut columns = (hc * dim).max(dim);
@@ -2141,7 +2356,17 @@ impl DeviceLayer<'_> {
                                 format!("stated layer {layer}: no routed experts were attached")
                             })?,
                     };
-                    let route = if softmax {
+                    let token = token_route_reason(layer, softmax).map_err(what)?;
+                    let route = if let Some(reason) = token {
+                        token_layers.push((layer, reason));
+                        self.stated_token_route(
+                            arena,
+                            (layer, experts, inter),
+                            shared_inter,
+                            &mut allocations,
+                        )
+                        .map_err(what)?
+                    } else if softmax {
                         self.stated_softmax_route(
                             arena,
                             bind,
@@ -2236,7 +2461,14 @@ impl DeviceLayer<'_> {
         let any_moe = layers
             .iter()
             .any(|layer| matches!(layer.ffn, FfnTensors::Moe { .. }));
-        let experts = if softmax && any_moe {
+        let any_token = !token_layers.is_empty();
+        if let Some((first, reason)) = token_layers.first() {
+            eprintln!(
+                "[stated] token route (D214): {} routed layer(s) from layer {first}: {reason}",
+                token_layers.len()
+            );
+        }
+        let experts = if (softmax || any_token) && any_moe {
             // One reservation stages the widest row either pass reads (the shared token rule).
             let stage = sparkflash_ops::moe::token::stage_bytes(dim, routed_inter)?;
             let staged = |symbol: &'static str, precision: Precision| {
@@ -2331,6 +2563,66 @@ impl DeviceLayer<'_> {
                     &layers,
                     !values.stated().bf16_stream && stores(false),
                 )?,
+                token: if any_token {
+                    // Each form a token-routed layer stores opens its passes once, with the
+                    // clamped gate/up where a layer clamps.
+                    let token_forms = |bf16: bool| {
+                        let mut stored = (false, false);
+                        for layer in &layers {
+                            if let FfnTensors::Moe {
+                                route: StatedRoute::Token { form, rule, .. },
+                                ..
+                            } = layer.ffn
+                                && matches!(form, ExpertForm::Bf16) == bf16
+                            {
+                                stored.0 = true;
+                                stored.1 |= rule.clamp.is_some();
+                            }
+                        }
+                        stored
+                    };
+                    let open = |(gate_up, clamped, down, _, _): (
+                        &'static str,
+                        Option<&'static str>,
+                        &'static str,
+                        bool,
+                        bool,
+                    ),
+                                precision: Precision,
+                                (stored, clamps): (bool, bool)| {
+                        if !stored {
+                            return Ok::<_, String>(None);
+                        }
+                        let clamped = match (clamps, clamped) {
+                            (false, _) => None,
+                            (true, Some(symbol)) => Some(staged(symbol, precision)?),
+                            (true, None) => {
+                                return Err(format!(
+                                    "the token passes {gate_up} have no clamped form"
+                                ));
+                            }
+                        };
+                        Ok(Some(TokenExperts::new(
+                            plan,
+                            staged(gate_up, precision)?,
+                            clamped,
+                            staged(down, precision)?,
+                        )?))
+                    };
+                    let [_, fp8_token, bf16_token, _, _] = TokenExperts::FORMS;
+                    let [route] = KernelTable {
+                        image: Image::TokenExperts,
+                        symbols: [("token_route", Precision::Bf16)],
+                    }
+                    .load(cuda)?;
+                    Some(TokenRouteBodies {
+                        router: Router::new(route)?,
+                        bf16: open(bf16_token, Precision::Bf16, token_forms(true))?,
+                        fp8: open(fp8_token, Precision::Fp8E4M3, token_forms(false))?,
+                    })
+                } else {
+                    None
+                },
             })
         } else {
             None
@@ -2573,7 +2865,8 @@ impl StatedRows {
                 FfnTensors::Moe {
                     route: StatedRoute::Noaux { .. }
                         | StatedRoute::Softmax { .. }
-                        | StatedRoute::SoftmaxTiled { .. },
+                        | StatedRoute::SoftmaxTiled { .. }
+                        | StatedRoute::Token { .. },
                     ..
                 }
             )
@@ -4246,6 +4539,125 @@ impl DeviceLayer<'_> {
                         )?;
                         if wired {
                             return Ok(());
+                        }
+                        return RowsCx::<TiledLinear<'_>>::new(self.cuda, n, share)
+                            .call(narrow, calls::narrow(b.attn_out, state.branch.0, n * dim))
+                            .map_err(what);
+                    }
+                    StatedRoute::Token {
+                        table,
+                        form,
+                        bias,
+                        shared_gate,
+                        inter: own,
+                        rule,
+                    } => {
+                        // The layer's own rule on the shared router, the token passes of its
+                        // form (each slot's down row weighted), the shared expert (zero where the
+                        // layer has none) and its gate's logit, the f32 combine, then the one
+                        // narrow onto the BF16 wire (D214).
+                        let bodies = stated.experts.as_ref().ok_or_else(|| {
+                            format!("rows layer {layer}: a token route opened no expert bodies")
+                        })?;
+                        let token = bodies.token.as_ref().ok_or_else(|| {
+                            format!("rows layer {layer}: a token route opened no token bodies")
+                        })?;
+                        let passes = token
+                            .passes(form)
+                            .map_err(|error| format!("rows layer {layer}: {error}"))?;
+                        let (sorted, runs, gate_logit) = state.runs.ok_or_else(|| {
+                            format!("rows layer {layer}: a token route's rows carve no expert plan")
+                        })?;
+                        if own > inter {
+                            return Err(format!(
+                                "rows layer {layer}: experts {own} rows wide past the rows' {inter}"
+                            ));
+                        }
+                        token
+                            .router
+                            .run(
+                                &cx,
+                                RouterRule::Route {
+                                    score: rule.score,
+                                    bias,
+                                    renormalise: rule.renormalise,
+                                    scaling: rule.scaling,
+                                },
+                                &state.router,
+                                (experts, top_k),
+                                n,
+                            )
+                            .map_err(what)?;
+                        if !draft {
+                            self.record_routing(state.router.indices.0, layer, n, top_k);
+                        }
+                        let shape = ExpertShape {
+                            experts,
+                            top_k,
+                            hidden: dim,
+                            intermediate: own,
+                            weight_stride: top_k,
+                        };
+                        for first in (0..n).step_by(CHUNK) {
+                            use sparkflash_ops::roles::DeviceCx;
+                            let count = CHUNK.min(n - first);
+                            let cx = RowsCx::new(self.cuda, count, share);
+                            let input = normed.offset(first * dim * 4);
+                            passes
+                                .run(
+                                    &cx,
+                                    (table, form.globals()),
+                                    &ExpertRows {
+                                        indices: state.router.indices.offset(first * top_k * 4),
+                                        weights: state.router.weights.offset(first * top_k * 4),
+                                        input,
+                                        sorted,
+                                        runs,
+                                        activated: state.act,
+                                        partials: state.expert_out,
+                                    },
+                                    shape,
+                                    count,
+                                    (rule.clamp, None),
+                                )
+                                .map_err(what)?;
+                            match shared.as_ref() {
+                                Some(body) => {
+                                    mlp(&cx, body, input, state.shared, count).map_err(what)?;
+                                }
+                                // The combine always adds a shared row: a layer without one
+                                // adds zeros.
+                                None => self
+                                    .cuda
+                                    .memset_d8_async(state.shared, 0, count * dim * 4)
+                                    .map_err(|error| {
+                                        format!("rows layer {layer}: the shared row: {error}")
+                                    })?,
+                            }
+                            let gate = match shared_gate {
+                                Some(matrix) => {
+                                    // The gate's logit keeps the row GEMV's bits and stays f32.
+                                    let gate = gate_logit.offset(first * 4);
+                                    let gate_row = TiledLinear {
+                                        exact: true,
+                                        ..linear(matrix, false)
+                                    };
+                                    cx.project(&gate_row, input, gate, count).map_err(what)?;
+                                    Some(gate)
+                                }
+                                None => None,
+                            };
+                            bodies
+                                .combine
+                                .run(
+                                    &cx,
+                                    state.branch.offset(first * dim * 4),
+                                    (state.expert_out, state.shared, gate),
+                                    Injection::NONE,
+                                    (top_k, dim),
+                                    count,
+                                )
+                                .map_err(what)?;
                         }
                         return RowsCx::<TiledLinear<'_>>::new(self.cuda, n, share)
                             .call(narrow, calls::narrow(b.attn_out, state.branch.0, n * dim))
