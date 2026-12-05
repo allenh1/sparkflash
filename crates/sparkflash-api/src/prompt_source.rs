@@ -147,6 +147,7 @@ pub fn open(
             delimiters,
             keep_specials: dialect == Dialect::Inkling,
             thinking_switch: prompt.thinking.clone(),
+            efforts: prompt.effort.clone(),
         };
         let file = templates.file.clone();
         let sha256 = format!(
@@ -156,6 +157,7 @@ pub fn open(
             )
         );
         let codec = TemplateCodec::from_parts(templates, config, tokenizer, options)?;
+        codec.check_layout(&layout.id, prompt)?;
         let origin = Origin::Template {
             file,
             sha256,
@@ -176,6 +178,19 @@ pub fn open(
                     inputs.dialects.iter().map(|entry| entry.name).collect::<Vec<_>>().join(", ")
                 )
             })?;
+            let named = prompt
+                .thinking
+                .iter()
+                .chain(prompt.effort.iter().map(|effort| &effort.variable));
+            for variable in named {
+                if !entry.variables.contains(&variable.as_str()) {
+                    return Err(format!(
+                        "layout {} says the prompt format {name:?} reads `{variable}`; it reads only: {}",
+                        layout.id,
+                        entry.variables.join(", ")
+                    ));
+                }
+            }
             let codec = (entry.open)(inputs.tokenizer, inputs.architecture)?;
             Ok(PromptSource {
                 codec,
@@ -458,6 +473,78 @@ mod tests {
             .expect("refused");
         assert!(error.contains("\"other\""), "{error}");
         assert!(error.contains("stub-format"), "{error}");
+    }
+
+    const EFFORT_TEMPLATE: &str = "{% if reasoning_effort == 'high' %}H {% endif %}\
+        {% for m in messages %}{{ m.content }} {% endfor %}";
+
+    #[test]
+    fn a_layout_variable_the_template_never_reads_is_refused_at_load() {
+        let dir = checkpoint(Some(EFFORT_TEMPLATE));
+        let error = open_with(
+            dir.path(),
+            Some(&layout("[prompt]\nthinking = \"enable_thinking\"\n")),
+        )
+        .err()
+        .expect("refused");
+        assert!(
+            error.contains("layout toy says the template reads `enable_thinking`"),
+            "{error}"
+        );
+        assert!(error.contains("never reads it"), "{error}");
+    }
+
+    #[test]
+    fn an_effort_name_absent_from_the_template_text_is_refused_at_load() {
+        let dir = checkpoint(Some(EFFORT_TEMPLATE));
+        let effort = |names: &str| {
+            layout(&format!(
+                "[prompt]\n[prompt.effort]\nvariable = \"reasoning_effort\"\nnames = {names}\n"
+            ))
+        };
+        open_with(dir.path(), Some(&effort("[\"high\"]"))).expect("high is spelled");
+        let error = open_with(dir.path(), Some(&effort("[\"high\", \"max\"]")))
+            .err()
+            .expect("refused");
+        assert!(error.contains("lists the effort \"max\""), "{error}");
+    }
+
+    #[test]
+    fn a_dialect_variable_outside_the_dialects_list_is_refused() {
+        let dir = checkpoint(None);
+        let error = open_with(
+            dir.path(),
+            Some(&layout(
+                "[prompt]\ndialect = \"stub-format\"\nthinking = \"enable_thinking\"\n",
+            )),
+        )
+        .err()
+        .expect("refused");
+        assert!(
+            error.contains("the prompt format \"stub-format\" reads `enable_thinking`"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn controls_carry_the_template_variables() {
+        let dir = checkpoint(Some(EFFORT_TEMPLATE));
+        let source = open_with(
+            dir.path(),
+            Some(&layout(
+                "[prompt]\n[prompt.effort]\nvariable = \"reasoning_effort\"\nnames = [\"high\"]\n",
+            )),
+        )
+        .expect("opens");
+        let controls = source.codec.controls().expect("a template has controls");
+        assert!(controls.variables.contains("reasoning_effort"));
+        assert!(controls.variables.contains("messages"));
+        assert_eq!(controls.thinking_switch, None);
+        assert_eq!(
+            controls.efforts.as_ref().map(|effort| effort.names.clone()),
+            Some(vec!["high".to_string()])
+        );
+        assert!(!controls.can_close, "no switch and no reasoning delimiters");
     }
 
     #[test]

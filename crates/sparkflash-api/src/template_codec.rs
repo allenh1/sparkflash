@@ -29,7 +29,8 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use sparkflash_model::PromptError;
 use sparkflash_model::chat_files::{ChatTemplates, TokenizerConfig};
-use sparkflash_model::prompt::PromptCodec;
+use sparkflash_model::layout::{LayoutEffort, LayoutPrompt};
+use sparkflash_model::prompt::{PromptCodec, PromptControls};
 use sparkflash_model::vision::VisionCodec;
 use tokenizers::Tokenizer;
 
@@ -85,6 +86,8 @@ pub struct TemplateOptions {
     pub keep_specials: bool,
     /// The template variable that switches thinking off when false, if it has one.
     pub thinking_switch: Option<String>,
+    /// The reasoning efforts the layout says the template accepts.
+    pub efforts: Option<LayoutEffort>,
 }
 
 impl Default for TemplateOptions {
@@ -95,6 +98,7 @@ impl Default for TemplateOptions {
             delimiters: None,
             keep_specials: false,
             thinking_switch: None,
+            efforts: None,
         }
     }
 }
@@ -125,6 +129,7 @@ pub struct TemplateCodec {
     options: TemplateOptions,
     delimiter_ids: Option<(u32, u32)>,
     probe: Probe,
+    controls: PromptControls,
 }
 
 impl std::fmt::Debug for TemplateCodec {
@@ -234,6 +239,12 @@ impl TemplateCodec {
             options,
             delimiter_ids,
             probe: Probe::default(),
+            controls: PromptControls {
+                variables: Default::default(),
+                thinking_switch: None,
+                efforts: None,
+                can_close: false,
+            },
         };
         codec.probe = codec.compute_probe().map_err(|error| {
             format!(
@@ -242,7 +253,53 @@ impl TemplateCodec {
                 error.message()
             )
         })?;
+        let opens = codec.delimiter_ids.map(|(open, _)| open);
+        codec.controls = PromptControls {
+            variables: codec.variables().into_iter().collect(),
+            thinking_switch: codec.options.thinking_switch.clone(),
+            efforts: codec.options.efforts.clone(),
+            can_close: codec.options.thinking_switch.is_some()
+                || (opens.is_some() && codec.probe.suffix_on.last().copied() == opens),
+        };
         Ok(codec)
+    }
+
+    /// Refuses a layout whose `[prompt]` names a variable no template reads, or an effort name
+    /// the template text never spells (P3b). `layout` names the layout in the message.
+    pub fn check_layout(&self, layout: &str, prompt: &LayoutPrompt) -> Result<(), String> {
+        let variables = self.variables();
+        let file = self.file.display();
+        let named = prompt
+            .thinking
+            .iter()
+            .chain(prompt.effort.iter().map(|effort| &effort.variable));
+        for variable in named {
+            if !variables.contains(variable) {
+                return Err(format!(
+                    "layout {layout} says the template reads `{variable}`; {file} never reads it (it reads: {})",
+                    variables.join(", ")
+                ));
+            }
+        }
+        if let Some(effort) = &prompt.effort {
+            let sources: Vec<&String> = self
+                .templates
+                .default
+                .iter()
+                .chain(self.templates.named.values())
+                .collect();
+            for name in &effort.names {
+                let spelled = sources.iter().any(|source| {
+                    source.contains(&format!("'{name}'")) || source.contains(&format!("\"{name}\""))
+                });
+                if !spelled {
+                    return Err(format!(
+                        "layout {layout} lists the effort {name:?}; {file} never spells it as a quoted value"
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The template file in use, for the boot line.
@@ -250,12 +307,14 @@ impl TemplateCodec {
         &self.file
     }
 
-    /// Every template variable the default template reads.
+    /// Every variable the checkpoint's templates read.
     pub fn variables(&self) -> Vec<String> {
-        self.compiled
-            .get("default")
-            .map(|compiled| compiled.template.variables().iter().cloned().collect())
-            .unwrap_or_default()
+        let variables: std::collections::BTreeSet<&String> = self
+            .compiled
+            .values()
+            .flat_map(|compiled| compiled.template.variables())
+            .collect();
+        variables.into_iter().cloned().collect()
     }
 
     fn compute_probe(&self) -> Result<Probe, PromptError> {
@@ -654,6 +713,10 @@ impl PromptCodec for TemplateCodec {
 
     fn vision_codec(&self) -> Option<Arc<dyn VisionCodec>> {
         self.options.vision.clone()
+    }
+
+    fn controls(&self) -> Option<&PromptControls> {
+        Some(&self.controls)
     }
 }
 
