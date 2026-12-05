@@ -1371,7 +1371,7 @@ pub mod replay {
                     self.lanes[lane].live = self
                         .cfg
                         .save_step
-                        .filter(|&step| decoding && step > 0 && held % step == 0)
+                        .filter(|&step| decoding && step > 0 && held.is_multiple_of(step))
                         .map(|_| held);
                 }
             }

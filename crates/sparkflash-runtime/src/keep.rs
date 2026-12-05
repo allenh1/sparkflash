@@ -312,7 +312,7 @@ impl Keep {
     /// The store answered that it holds every one below the fork, and it withholds a tail
     /// whose pages have gone since ([StateStore::lost]).
     pub fn fork(&mut self, lane: usize, source: &mut impl KeptSource, at: usize) {
-        if !self.uses.fork || at % STATE_PAGE_TOKENS != 0 || source.waypoint() != Some(at) {
+        if !self.uses.fork || !at.is_multiple_of(STATE_PAGE_TOKENS) || source.waypoint() != Some(at) {
             return;
         }
         let began = std::time::Instant::now();
