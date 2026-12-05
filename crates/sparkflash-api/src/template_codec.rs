@@ -630,6 +630,10 @@ impl PromptCodec for TemplateCodec {
             .map_err(|error| PromptError::internal(format!("tokenizer: {error}")))
     }
 
+    fn render_text(&self, request: &Value) -> Option<Result<String, PromptError>> {
+        Some(TemplateCodec::render_text(self, request))
+    }
+
     fn encode_text(&self, text: &str, add_special_tokens: bool) -> Result<Vec<u32>, PromptError> {
         let mut ids = self
             .tokenizer

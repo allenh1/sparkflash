@@ -85,6 +85,9 @@ pub struct Layout {
     pub origin: String,
     /// How the model's prompt is built (milestone 6, D173), when the file says.
     pub prompt: Option<LayoutPrompt>,
+    /// `[reply] format`: the reply format to take when the load-time probe finds the model's
+    /// reply parses under more than one (doc 11 T1). Nothing else picks a format.
+    pub reply_format: Option<String>,
 }
 
 /// A layout's `[prompt]` section: where the prompt comes from and the request controls the
@@ -594,6 +597,14 @@ struct RawLayout {
     tensors: Vec<RawTensor>,
     #[serde(default)]
     prompt: Option<RawPrompt>,
+    #[serde(default)]
+    reply: Option<RawReply>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawReply {
+    format: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1151,6 +1162,7 @@ impl Layout {
                 .prompt
                 .map(|prompt| LayoutPrompt::read(origin, prompt))
                 .transpose()?,
+            reply_format: raw.reply.map(|reply| reply.format),
         })
     }
 
@@ -3933,6 +3945,25 @@ model_types = ["synthetic"]
                 .prompt
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_reply_section_names_a_format_and_nothing_else() {
+        let layout = Layout::parse("one.toml", &format!("{SOURCE}[reply]\nformat = \"dsml\"\n"))
+            .expect("a layout");
+        assert_eq!(layout.reply_format.as_deref(), Some("dsml"));
+        assert!(
+            Layout::parse("one.toml", SOURCE)
+                .expect("a layout")
+                .reply_format
+                .is_none()
+        );
+        let refused = Layout::parse(
+            "one.toml",
+            &format!("{SOURCE}[reply]\nformat = \"dsml\"\nparser = \"x\"\n"),
+        )
+        .expect_err("an unknown reply key");
+        assert!(refused.to_string().contains("parser"), "{refused}");
     }
 
     #[test]

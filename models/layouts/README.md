@@ -138,6 +138,22 @@ The precedence: `source = "legacy"`, then a shipped template (unless `ignore_tem
 the dialect, else the model is refused. Each value is read from the release's template or
 encoder, never from today's codecs, and carries a comment naming the file and line.
 
+## The reply section
+
+`[reply]` names the reply format (doc 11 T1) only where the load-time probe leaves a choice. At
+load the server renders one probe conversation (a reasoning block, an answer and a tool call)
+through the model's prompt and parses the reply back with every format it knows (`dsml`,
+`tool_call_arg_key`, `tool_call_function`, `typed_messages`). The one that gives the probe's call
+back is the model's. When none does the model is refused; when more than one does, the layout
+must name one of them:
+
+```toml
+[reply]
+format = "tool_call_function"     # one of the formats the probe matched
+```
+
+A name the probe did not match is refused, so the section cannot override the template.
+
 ## Sourcing rule
 
 Each wiring fact and key carries a comment naming where it came from: the producer's

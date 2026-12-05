@@ -346,6 +346,32 @@ impl TokenizerSeam {
     /// A typed TokenizerSeamError for every refusal path; callers map it to an
     /// OpenAI-shaped 400.
     pub fn encode_chat(&self, request: &Value) -> Result<Vec<u32>, TokenizerSeamError> {
+        let prompt = self.render_text(request)?;
+        let image_text = image_marker(request);
+        let mut ids = Vec::new();
+        for (index, text) in prompt.split(image_text.as_str()).enumerate() {
+            if index > 0 {
+                match self.image_id {
+                    Some(id) => ids.push(id),
+                    None => ids.extend(self.encode_text(IMAGE_PLACEHOLDER)?),
+                }
+            }
+            let encoding = self
+                .chat_tokenizer
+                .encode(text, false)
+                .map_err(|error| TokenizerSeamError::Tokenize(error.to_string()))?;
+            ids.extend_from_slice(encoding.get_ids());
+        }
+        Ok(ids)
+    }
+
+    /// The prompt text [TokenizerSeam::encode_chat] tokenizes: the encoder's text, with each
+    /// image part at a marker of its own that encode_chat turns into the image's id.
+    ///
+    /// # Errors
+    ///
+    /// As [TokenizerSeam::encode_chat], short of tokenizing.
+    pub fn render_text(&self, request: &Value) -> Result<String, TokenizerSeamError> {
         let messages_value = request
             .get("messages")
             .ok_or(TokenizerSeamError::MissingMessages)?;
@@ -379,7 +405,7 @@ impl TokenizerSeam {
         } else {
             ThinkingMode::Chat
         };
-        let prompt = encode_messages_text(
+        Ok(encode_messages_text(
             &messages,
             mode,
             None,
@@ -387,22 +413,7 @@ impl TokenizerSeam {
             true,
             Some(effort.score),
             self.release,
-        )?;
-        let mut ids = Vec::new();
-        for (index, text) in prompt.split(image_text.as_str()).enumerate() {
-            if index > 0 {
-                match self.image_id {
-                    Some(id) => ids.push(id),
-                    None => ids.extend(self.encode_text(IMAGE_PLACEHOLDER)?),
-                }
-            }
-            let encoding = self
-                .chat_tokenizer
-                .encode(text, false)
-                .map_err(|error| TokenizerSeamError::Tokenize(error.to_string()))?;
-            ids.extend_from_slice(encoding.get_ids());
-        }
-        Ok(ids)
+        )?)
     }
 }
 
@@ -777,6 +788,10 @@ impl From<TokenizerSeamError> for PromptError {
 impl PromptCodec for TokenizerSeam {
     fn encode_chat(&self, request: &Value) -> Result<Vec<u32>, PromptError> {
         TokenizerSeam::encode_chat(self, request).map_err(PromptError::from)
+    }
+
+    fn render_text(&self, request: &Value) -> Option<Result<String, PromptError>> {
+        Some(TokenizerSeam::render_text(self, request).map_err(PromptError::from))
     }
 
     fn encode_text(&self, text: &str, add_special_tokens: bool) -> Result<Vec<u32>, PromptError> {
