@@ -36,6 +36,7 @@ pub mod loop_abort;
 pub mod metrics;
 pub mod multimodal;
 pub mod prompt;
+pub mod prompt_capture;
 pub mod prompt_plan;
 pub mod qwen;
 pub mod qwen4_prompt;
