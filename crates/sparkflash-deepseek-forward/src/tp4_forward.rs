@@ -5364,16 +5364,10 @@ fn routed_slice_base(
     })?;
     let weight_name =
         crate::plan::layer_claim(layer, &format!("ffn.experts.{expert}.{leaf}.weight"));
-    let scale_name =
-        crate::plan::layer_scale_claim(layer, &format!("ffn.experts.{expert}.{leaf}.weight"));
     let slice_values = slice_shape[0] * slice_shape[1];
-    let scale_slice = format.scale_count(values[0], values[1]);
     let weight_shape = plan_index
         .shard_shape(weight_name)
         .ok_or_else(|| format!("MoE: the rank plan does not carry {weight_name}"))?;
-    let scale_shape = plan_index
-        .shard_shape(scale_name)
-        .ok_or_else(|| format!("MoE: the rank plan does not carry {scale_name}"))?;
     let weight_values = weight_shape.iter().product::<usize>();
     let weight = if weight_values == slice_values {
         pair.weight
@@ -5390,6 +5384,17 @@ fn routed_slice_base(
             "MoE: {weight_name} shard shape {weight_shape:?} is neither this rank's {slice_shape:?} nor the released full shape; refusing to guess"
         ));
     };
+    // An unscaled format (BF16 experts) stores no scale plane and claims none: its bind's scale
+    // pointer is the weight's own (bind_plan_pair), which no unscaled body reads.
+    if format.is_unscaled() {
+        return Ok((weight, weight));
+    }
+    let scale_name =
+        crate::plan::layer_scale_claim(layer, &format!("ffn.experts.{expert}.{leaf}.weight"));
+    let scale_slice = format.scale_count(values[0], values[1]);
+    let scale_shape = plan_index
+        .shard_shape(scale_name)
+        .ok_or_else(|| format!("MoE: the rank plan does not carry {scale_name}"))?;
     let scale_values = scale_shape.iter().product::<usize>();
     let scales = if scale_values == scale_slice {
         pair.scales
@@ -18467,9 +18472,13 @@ fn run_forward_loop(
     // Same rule as head_total: the counters must be read before the prewarm moves them.
     let shared_prewarm_timer = BlockTimer::start(probe_on);
     // A stack with no shared expert (Inkling's) gathers none, as the device staging below stages
-    // none; the release seam's per-layer read refuses such a layer by name.
+    // none; the release seam's per-layer read refuses such a layer by name. A stated stack's walk
+    // runs its own shared expert in its stored form on every route (the layer device takes none,
+    // rows.rs), so the release's FP8 gather and staging are the release's alone: run over a stated
+    // stack they read its shared expert as the release's encoding and refuse a BF16 one.
+    let release_shared = config.n_shared_experts >= 1 && !crate::plan::stated_stack();
     let mut shared_gathers: Vec<SharedExpertGather> = Vec::with_capacity(n_layers);
-    if config.n_shared_experts >= 1 {
+    if release_shared {
         for layer in 0..n_layers {
             shared_gathers.push(gather_shared_expert_source(
                 &cuda, arena, request, layer, transport,
@@ -18486,7 +18495,7 @@ fn run_forward_loop(
     // arm (coded native vs f32 reference) is selected per token by --native-rounding. A missing
     // --kernel-cubin-dir or a cubin that does not match the baseline is a hard error here, never a
     // fallback to the host f32 seam.
-    let shared_device = if config.n_shared_experts >= 1 {
+    let shared_device = if release_shared {
         Some(build_shared_expert_device(&cuda, request, &shared_gathers)?)
     } else {
         None
