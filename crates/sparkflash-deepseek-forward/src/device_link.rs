@@ -95,6 +95,25 @@ pub fn tower_refusal(plan: &sparkflash_ops::EnginePlan) -> Option<String> {
     {
         return Some(refusal);
     }
+    // A group's canvases ride the control channel to a rank that runs the tower, in one frame
+    // each: a plan whose widest canvas passes the frame would fail the tick that sends it and take
+    // the group down, so it is refused here, by name, with the remedy. One process sends none.
+    if plan.tp().world() > 1 {
+        match sparkflash_vision::front_end::ImageFrontEnd::served(plan.architecture()) {
+            Err(error) => return Some(format!("vision: {error}")),
+            Ok(Some(front))
+                if front.max_canvas_bytes() > sparkflash_comm::control::TP4_CONTROL_MAX_PIXELS =>
+            {
+                return Some(format!(
+                    "vision: the release's widest canvas is {} bytes and a control frame carries \
+                     {}: lower the image processor's budget (`max_pixels` or `max_image_tokens`)",
+                    front.max_canvas_bytes(),
+                    sparkflash_comm::control::TP4_CONTROL_MAX_PIXELS
+                ));
+            }
+            Ok(_) => {}
+        }
+    }
     let resolver = sparkflash_ops::resolver::KernelResolver::new(
         plan.target(),
         sparkflash_ops::resolver::Availability::Catalogue,

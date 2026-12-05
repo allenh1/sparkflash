@@ -51,9 +51,12 @@ pub const CONTROL_CONNECT_RETRY: Duration = Duration::from_millis(100);
 /// is a protocol error, not an allocation request.
 pub const TP4_CONTROL_MAX_FRAME: usize = 8 << 20;
 
-/// The largest canvas a [`Tp4ControlFrame::DevicePixels`] frame carries: the largest span
-/// (`vision_max_n_token` tokens) is about 1024 cells of 42 x 42 RGB pixels, 5.4 MB.
-pub const TP4_CONTROL_MAX_PIXELS: usize = 16 << 20;
+/// The largest canvas a [`Tp4ControlFrame::DevicePixels`] frame carries. The widest canvases the
+/// served releases plan are a cell of RGB for every merged token their processors admit: DeepSeek
+/// V4.1 about 5.4 MB (1024 cells of 42 x 42), GLM-5.3 18.8 MB (8000 of 28 x 28), Inkling-2 39.3
+/// MB (8192 of 40 x 40). A release whose widest canvas passes this is refused images at boot, by
+/// name, rather than failing the tick that would send one.
+pub const TP4_CONTROL_MAX_PIXELS: usize = 64 << 20;
 
 /// The prompt ids one device tick's admissions carry at most (about 7 bytes each in JSON): a
 /// request past this joins at the next tick.

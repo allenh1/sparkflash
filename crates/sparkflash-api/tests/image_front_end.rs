@@ -43,44 +43,22 @@ fn architecture(path: &str) -> Architecture {
 /// Every release's front end, from its description alone, with the delimiters its template writes
 /// around one placeholder.
 fn front_ends() -> Vec<(&'static str, ImageFrontEnd, Vec<u32>)> {
-    // The host reference tower's grid limit, which the Qwen releases are served under.
-    let qwen = FrontEndLimits {
-        max_merged_tokens: Some(sparkflash_api::qwen_codec::MAX_MERGED_TOKENS),
-    };
     let mut ends = Vec::new();
-    for (name, config, limits) in [
+    for (name, config) in [
         (
             "deepseek-v41",
             "crates/sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json",
-            FrontEndLimits::default(),
         ),
-        (
-            "glm53-flash",
-            "models/configs/glm53_flash.hf.json",
-            FrontEndLimits::default(),
-        ),
+        ("glm53-flash", "models/configs/glm53_flash.hf.json"),
         (
             "qwen38-nvfp4",
             "models/configs/qwen38_flash_next_nvfp4.hf.json",
-            qwen,
         ),
-        (
-            "qwen38-fp8",
-            "models/configs/qwen38_flash_next_fp8.hf.json",
-            qwen,
-        ),
-        (
-            "qwen36-fp8",
-            "models/configs/qwen36_35b_a3b_fp8.hf.json",
-            qwen,
-        ),
-        (
-            "qwen4-fp8",
-            "models/configs/qwen4_35b_a3b_fp8.hf.json",
-            qwen,
-        ),
+        ("qwen38-fp8", "models/configs/qwen38_flash_next_fp8.hf.json"),
+        ("qwen36-fp8", "models/configs/qwen36_35b_a3b_fp8.hf.json"),
+        ("qwen4-fp8", "models/configs/qwen4_35b_a3b_fp8.hf.json"),
     ] {
-        let front = ImageFrontEnd::from_architecture(&architecture(config), limits)
+        let front = ImageFrontEnd::served(&architecture(config))
             .unwrap_or_else(|error| panic!("{name}: {error}"))
             .unwrap_or_else(|| panic!("{name} has a tower"));
         ends.push((name, front));
@@ -97,7 +75,7 @@ fn front_ends() -> Vec<(&'static str, ImageFrontEnd, Vec<u32>)> {
         "<|end_message|>" => Some(200_011),
         _ => None,
     };
-    let front = ImageFrontEnd::new(&processor, &resolve, FrontEndLimits::default())
+    let front = ImageFrontEnd::new(&processor, &resolve, FrontEndLimits::engine(processor.plan))
         .expect("Inkling's front end");
     ends.push(("inkling2-small", front));
     ends.into_iter()

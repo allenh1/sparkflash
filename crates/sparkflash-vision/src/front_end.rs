@@ -43,6 +43,28 @@ pub struct FrontEndLimits {
     pub max_merged_tokens: Option<usize>,
 }
 
+impl FrontEndLimits {
+    /// The engine's own limits for a plan, the one place a codec or the device takes them from:
+    /// the smart-resize plan's towers take at most [smart_resize::ENGINE_MAX_MERGED_TOKENS]
+    /// merged tokens an image, and the cells plan applies its tower's limit itself
+    /// ([crate::plan::inkling::MAX_MERGED_TOKENS]); the other plans' budgets are the release's.
+    ///
+    /// [smart_resize::ENGINE_MAX_MERGED_TOKENS]: crate::plan::smart_resize::ENGINE_MAX_MERGED_TOKENS
+    #[must_use]
+    pub const fn engine(plan: ImagePlan) -> Self {
+        Self {
+            max_merged_tokens: match plan {
+                ImagePlan::SmartResize { .. } => {
+                    Some(crate::plan::smart_resize::ENGINE_MAX_MERGED_TOKENS)
+                }
+                ImagePlan::PadToGrid { .. }
+                | ImagePlan::TokenBudget { .. }
+                | ImagePlan::Cells { .. } => None,
+            },
+        }
+    }
+}
+
 /// The span's delimiters, resolved to ids.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Span {
@@ -187,6 +209,20 @@ impl ImageFrontEnd {
         Self::new(processor, &|_| None, limits).map(Some)
     }
 
+    /// The front end a release serves with: its processor under the engine's limits for its plan
+    /// ([FrontEndLimits::engine]). None for a release with no tower.
+    ///
+    /// # Errors
+    /// As [Self::from_architecture].
+    pub fn served(architecture: &sparkflash_model::Architecture) -> Result<Option<Self>, String> {
+        match architecture.image_processor.as_ref() {
+            None => Ok(None),
+            Some(processor) => {
+                Self::from_architecture(architecture, FrontEndLimits::engine(processor.plan))
+            }
+        }
+    }
+
     /// The span's delimiters `(open, close)`, when the template writes them.
     #[must_use]
     pub const fn delimiters(&self) -> Option<(u32, u32)> {
@@ -215,6 +251,31 @@ impl ImageFrontEnd {
                 ..
             } => max_pixels.unwrap_or(0) / (patch * merge * patch * merge),
             ImagePlan::Cells { .. } => crate::plan::inkling::MAX_MERGED_TOKENS,
+        }
+    }
+
+    /// The most canvas bytes one image plans: a cell of RGB for every merged token the plan
+    /// admits. A bound every planned canvas is under, which a transport of canvases sizes by.
+    #[must_use]
+    pub fn max_canvas_bytes(&self) -> usize {
+        let cell = self.plan.cell();
+        self.max_merged_tokens() * cell * cell * 3
+    }
+
+    /// The widest canvas the plan admits for one token row `(height, width)`, the canvas whose
+    /// tower pass has the most patches in a row: the pad-to-grid plan's span counts a newline a
+    /// row and two delimiters, so one row holds `max_tokens - 3` cells. None for a plan whose
+    /// tower sizes its scratch a canvas.
+    #[must_use]
+    pub const fn widest_row_canvas(&self) -> Option<(usize, usize)> {
+        match self.plan {
+            ImagePlan::PadToGrid { max_tokens, .. } => {
+                let cell = self.plan.cell();
+                Some((cell, (max_tokens - 3) * cell))
+            }
+            ImagePlan::TokenBudget { .. }
+            | ImagePlan::SmartResize { .. }
+            | ImagePlan::Cells { .. } => None,
         }
     }
 
