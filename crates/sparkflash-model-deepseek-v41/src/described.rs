@@ -1387,7 +1387,7 @@ fn ple_stack(architecture: &Architecture) -> Result<Option<crate::config::PleSta
             ple.conv_kernel, ple.split_parts, ple.vocab_base
         ));
     }
-    let Some(&eos) = architecture.tokens.eos_token_ids.first() else {
+    let Some(eos) = architecture.tokens.end_of_sequence() else {
         return Err(
             "the stack carries a PLE but states no end-of-sequence id, which the hash's segment rule needs"
                 .to_owned(),
