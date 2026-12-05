@@ -234,8 +234,7 @@ mod tests {
     #[test]
     fn a_stated_penalty_refuses_the_boot() {
         let directory = checkpoint(r#"{"repetition_penalty": 1.05}"#);
-        let error =
-            policy(Some(&directory), &SamplingProfile::default()).expect_err("refused");
+        let error = policy(Some(&directory), &SamplingProfile::default()).expect_err("refused");
         assert!(error.contains("repetition_penalty"), "{error}");
         let _ = std::fs::remove_dir_all(&directory);
     }

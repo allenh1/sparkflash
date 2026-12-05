@@ -587,7 +587,7 @@ fn inspect_file(path: &Path, verify_weights: bool) -> Result<Vec<String>, String
         verify_converted_file(path)?;
     }
     Ok(vec![format!(
-        "sparkflash convert inspect {}: rank {}/{}, {} tensors ({} B12x, {} 640-padded MoE), data_offset={}, allocated_bytes={}, padded_data_bytes={}, header_hash={:#018x}, file_digest={:#018x}, weights_verified={verify_weights}",
+        "sparkflash convert inspect {}: rank {}/{}, {} tensors ({} B12x, {} 640-padded MoE), data_offset={}, allocated_bytes={}, padded_data_bytes={}, header_hash={:#018x}, file_digest={:#018x}, weights_verified={verify_weights}, plan_hash={:#018x}, layout_digest={:#018x}",
         path.display(),
         header.rank,
         header.world,
@@ -599,6 +599,8 @@ fn inspect_file(path: &Path, verify_weights: bool) -> Result<Vec<String>, String
         header.padded_data_bytes,
         preamble.header_hash,
         header.file_digest,
+        header.plan_hash,
+        header.layout_digest(),
     )])
 }
 
@@ -687,6 +689,8 @@ mod tests {
         let inspect_lines = run_lines(&["--inspect", rank0.to_str().unwrap(), "--verify-weights"])
             .expect("inspect rank 0");
         assert!(inspect_lines[0].contains("weights_verified=true"));
+        assert!(inspect_lines[0].contains("plan_hash=0x"));
+        assert!(inspect_lines[0].contains("layout_digest=0x"));
     }
 
     /// `--base` sends a Qwen checkpoint through the base's converter (W1): the base's rank files
