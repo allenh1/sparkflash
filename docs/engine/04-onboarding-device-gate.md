@@ -16,6 +16,12 @@ limitations under the License.
 
 # 04-onboarding — device gate for the moved arms
 
+> **History.** The GLM, Qwen and dense crates this page names are deleted (milestones 4 and 6,
+> doc 11 C-del). The rows below are the record of what ran then. A checkpoint no arm names now
+> serves on the base, and its conformance check is the base parity gate
+> (`crates/sparkflash-cli/tests/base_parity.rs`, doc 11 C3b), which `scripts/onboard-gate.sh dense`
+> runs.
+
 The three arms that moved onto `Runtime<Walk>` (dense, Qwen, GLM) owe device evidence for the
 behaviour changes listed in [04-onboarding-review.md](04-onboarding-review.md). This page records
 the run at `09dda17a` on the CUDA host, the exact result of each command, and what remains

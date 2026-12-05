@@ -494,6 +494,13 @@ Serving cannot lose its model dispatch while a released model still serves from 
     opened shards, for every derived fixture. A file there is never overwritten; a checkpoint a
     shipped or cached layout describes needs none; no headers, or a part the derivation lacks, is
     refused by name. The dense crate's crate writer is no longer called.
+  * **C-del's dense half and C5a, recorded 2026-12-05.** `sparkflash-model-dense` is deleted:
+    nothing served from it after C3a, the base parity gate replaced its parity report (C3b) and
+    `onboard --emit` its crate writer (C3c). The shared dense arm's device refusals and kernel
+    lists in `sparkflash-ops` went with it; `scripts/onboard-gate.sh dense` runs the base parity
+    gate. The moved releases take the base group's pool as Qwen4 does (D208): fork is refused by
+    name, and the store's section name changes, so a state the crate arms recorded misses once.
+    Their pool resume is proved in a cluster window.
 * **C4. Inkling's open bar: not in this milestone.** The block-residual gate's entry accuracy is
   1.032e-5 against a 1e-5 bar (doc 09 section 9). The owner will revisit it later (Q8). Milestone 6
   neither fixes nor accepts it, and Inkling serves as it does today. Inkling's prefill ceiling is

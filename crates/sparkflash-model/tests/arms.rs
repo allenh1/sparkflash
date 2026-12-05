@@ -24,20 +24,11 @@ use std::path::{Path, PathBuf};
 
 use sparkflash_model::{ARMS, ModelProfile, Strategy, arm_for_weights};
 
-/// The model crates whose arms still read the environment at the point of use.
-///
-/// This table is phase 2's *first* commit, not the end state: the plan moves these reads
-/// through `profile.rs` in phase 7. The counts are the audit's measured values (20 / 2 / 1,
-/// plus the one `env::var_os` in Qwen's test helper) and are asserted exactly so a new read
-/// cannot hide behind the exception.
-const ENV_READ_EXCEPTIONS: &[(&str, usize)] = &[
-    // The generated conformance checks name the dense arm's synthetic checkpoint by
-    // SPARKFLASH_CONFORMANCE_CHECKPOINT and the tokenizer it is written from by
-    // SPARKFLASH_TOKENIZER_DIR; both are the check's fixture, not a served setting, so they stay
-    // out of the profile. The third is the part plug-in's integration test, which boots the same
-    // synthetic checkpoint through the same switch.
-    ("sparkflash-model-dense", 3),
-];
+/// The model crates whose arms still read the environment at the point of use, with their
+/// measured counts, asserted exactly so a new read cannot hide behind the exception. Empty since
+/// the shared dense crate went (doc 11 C-del): every model crate's settings come through
+/// `profile.rs`.
+const ENV_READ_EXCEPTIONS: &[(&str, usize)] = &[];
 
 /// The repository root, from this crate's manifest directory.
 fn root() -> PathBuf {

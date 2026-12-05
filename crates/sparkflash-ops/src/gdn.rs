@@ -19,7 +19,7 @@
 //! ([conv_rows]), the history advanced past them ([conv_history]), the normalised queries and keys
 //! and each row's decay and beta ([GdnGeometry::prep]), the scan with the state in registers
 //! ([GdnGeometry::scan_args], on the grid [crate::scan::ScanPlan] resolves) and the gated norm
-//! ([gated_norm]). Qwen's, GLM's and the shared dense arm's launches are built here, so each
+//! ([gated_norm]). Every Gated DeltaNet launch is built here, so each
 //! spells the kernels' argument order once.
 
 use sparkflash_kernels::cuda_driver::Deviceptr;

@@ -15,11 +15,12 @@
 //! The dynamic host backend: a model-independent reference forward over the parts the dynamic
 //! path supports.
 //!
-//! A checkpoint that is not one of the released presets is served on the device by the shared
-//! dense arm (`sparkflash_model_dense`) when it is the dense grouped-query decoder that arm
-//! executes; everything else, and an operator who opts out (`SPARKFLASH_DENSE_DEVICE=0`), lands
-//! here. This module is the honest host path the issue allows when a device serve is unavailable,
-//! and the reference the dense arm's per-layer parity report is taken against: it runs [Architecture]'s layer walk over a [WeightSource] with f32 arithmetic, on the CPU. It
+//! A checkpoint that is not one of the released presets serves on the base when its derived
+//! layout opens there (doc 11 C3); one the base refuses, and an operator who opts out
+//! (`SPARKFLASH_DENSE_DEVICE=0`), lands here. This module is the honest host path the issue allows
+//! when a device serve is unavailable, and the reference the base's parity gate is taken against
+//! (`tests/base_parity.rs`): it runs [Architecture]'s layer walk over a [WeightSource] with f32
+//! arithmetic, on the CPU. It
 //! is a correctness and bring-up path, not a performance claim; every weight is read per step, so
 //! it is meant for the tiny synthetic checkpoints the zero-code test writes.
 //!

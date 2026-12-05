@@ -1031,7 +1031,7 @@ mod tests {
     #[test]
     fn only_dory_is_judged_as_a_released_device_family_here() {
         // Every other released family serves on the base (doc 11 C2b), whose boot check judges
-        // its parts; a novel family is the shared dense arm's or the host reference's.
+        // its parts; a novel family is the base's, or the host reference's when the base refuses it.
         for family in [
             "qwen4_exp",
             "qwen4_exp_text",

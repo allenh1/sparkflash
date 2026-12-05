@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Dense BF16 projections in the packed form (kernels/bf16_packed_sm121.cuh), for every arm whose
-//! decode GEMVs walk `token_gemv_bf16` / `token_gemv4_bf16` (Inkling, Dory, the dense arm), in the
+//! decode GEMVs walk `token_gemv_bf16` / `token_gemv4_bf16` (Inkling, Dory), in the
 //! row walk's [Layout], or a tiled reader (GLM's `token_gemv_tiled_packed_parts`, Qwen's few-row
 //! tensor-core tile), in the tiled one: the same bytes and bits, ordered for the reader.
 //!

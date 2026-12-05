@@ -4138,7 +4138,7 @@ mod tests {
     }
 
     /// The decoder skip runs only on a stack with an encoder half (DeepSeek's compressed-key
-    /// owners) and no recurrent decoder block. A stack without one (Inkling, GLM, the dense arm)
+    /// owners) and no recurrent decoder block. A stack without one (Inkling, GLM, a derived dense one)
     /// never skips, and asking for it there is refused: the skipped rows would leave the upper
     /// layers' caches holding an earlier sequence's rows.
     #[test]

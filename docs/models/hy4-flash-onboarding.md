@@ -25,7 +25,9 @@ refuses at boot. The web console's Hugging Face browser previews it like any oth
 The release's `config.json` is not in the repository (its license is not this tree's); the
 run below read a local copy with `--config`. The unit test
 `sparkflash_model_dense::onboard::tests::a_hyper_connected_engram_checkpoint_names_the_roles_left`
-holds the same result on a small config of the same structure written for the test.
+held the same result on a small config of the same structure written for the test, until the
+dense crate and its crate writer were deleted (doc 11 C3c, C-del): `onboard --emit` now writes
+the layout the base derives, and writes no crate.
 
 ## The release, as the parser reads it
 

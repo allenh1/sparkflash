@@ -2431,7 +2431,6 @@ dependencies = [
  "sparkflash-kv",
  "sparkflash-model",
  "sparkflash-model-deepseek-v41",
- "sparkflash-model-dense",
  "sparkflash-model-dory",
  "sparkflash-ops",
  "sparkflash-runtime",
@@ -2628,19 +2627,6 @@ dependencies = [
  "sparkflash-weights",
  "thiserror 2.0.21",
  "tokenizers",
-]
-
-[[package]]
-name = "sparkflash-model-dense"
-version = "0.1.0"
-dependencies = [
- "serde_json",
- "sparkflash-comm",
- "sparkflash-kernels",
- "sparkflash-model",
- "sparkflash-ops",
- "sparkflash-runtime",
- "sparkflash-weights",
 ]
 
 [[package]]

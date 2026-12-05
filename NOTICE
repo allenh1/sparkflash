@@ -471,7 +471,7 @@ Attribution:
   block, rather than one slot after another, is this repository's.
 - The GLM-5.3-Flash DFly2 drafter in
   crates/sparkflash-deepseek-forward/src/tp4_forward/stated_dfly2.rs and the
-  dfly2_glm_* kernels in kernels/dfly2_sm121.cu (three MLA and routed-expert
+  dfly2_hc_* kernels in kernels/dfly2_sm121.cu (three MLA and routed-expert
   layers under staggered manifold hyper-connections that attend the paired
   target layers' latent cache at the indexer's picks of the anchor's previous
   row with the block's own latents, the gated fusion into the block's first
