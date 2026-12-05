@@ -71,9 +71,10 @@ pub(super) fn todays() -> Result<Arc<SamplingPolicy>, String> {
 /// The policy of a model served from `checkpoint` with profile section `section`.
 ///
 /// Refuses the boot, by name, for a `generation_config.json` key no reader applies, and for a
-/// stated `min_p` or `repetition_penalty` no served engine applies as a default yet; the
-/// profile's `sampling.ignore_generation_keys` serves without a named key instead. Refuses a
-/// `sampling.thinking_greedy` on a model whose profile states no recipe for it to change.
+/// stated `repetition_penalty` no served engine applies as a default yet; the profile's
+/// `sampling.ignore_generation_keys` serves without a named key instead. Refuses a
+/// `sampling.thinking_greedy` on a model whose profile states no recipe for it to change. A
+/// stated `min_p` is the engine's to apply: [`engine`] checks it once the engine is known.
 pub(super) fn served(
     checkpoint: Option<&Path>,
     section: &SamplingProfile,
@@ -106,8 +107,9 @@ fn policy(checkpoint: Option<&Path>, section: &SamplingProfile) -> Result<Sampli
     };
     let mut stated = generation.sampling;
     let mut refusals = generation.refusals(&ignored);
+    // min_p is checked against the engine's capability (engine), not here.
     for name in stated.departures() {
-        if !waived(name) {
+        if name != "min_p" && !waived(name) {
             refusals.push(format!(
                 "generation_config.json {name}: no served engine applies a stated {name} as a \
                  default yet"
@@ -136,6 +138,17 @@ fn policy(checkpoint: Option<&Path>, section: &SamplingProfile) -> Result<Sampli
         stated.top_k = None;
     }
     Ok(SamplingPolicy { stated, thinking })
+}
+
+/// Refuses `policy` on an engine that cannot apply it (a stated min_p the engine does not
+/// declare), by name. Every builder that pairs an engine with a policy calls this before serving.
+pub(super) fn engine(
+    policy: &SamplingPolicy,
+    engine: &dyn sparkflash_api::engine::InferenceEngine,
+) -> Result<(), String> {
+    policy
+        .refusal_for(&engine.capabilities())
+        .map_or(Ok(()), Err)
 }
 
 #[cfg(test)]
@@ -219,16 +232,31 @@ mod tests {
     }
 
     #[test]
-    fn a_stated_penalty_or_min_p_refuses_the_boot() {
-        for (document, key) in [
-            (r#"{"repetition_penalty": 1.05}"#, "repetition_penalty"),
-            (r#"{"min_p": 0.05}"#, "min_p"),
-        ] {
-            let directory = checkpoint(document);
-            let error = policy(Some(&directory), &SamplingProfile::default()).expect_err(key);
-            assert!(error.contains(key), "{error}");
-            let _ = std::fs::remove_dir_all(&directory);
-        }
+    fn a_stated_penalty_refuses_the_boot() {
+        let directory = checkpoint(r#"{"repetition_penalty": 1.05}"#);
+        let error =
+            policy(Some(&directory), &SamplingProfile::default()).expect_err("refused");
+        assert!(error.contains("repetition_penalty"), "{error}");
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// A stated min_p is the policy's; an engine without the capability refuses it.
+    #[test]
+    fn a_stated_min_p_refuses_an_engine_without_it() {
+        let directory = checkpoint(r#"{"min_p": 0.05}"#);
+        let served = policy(Some(&directory), &SamplingProfile::default()).expect("a policy");
+        assert_eq!(served.stated.min_p, Some(0.05));
+        let without = sparkflash_api::engine::MockEngine::new("m");
+        let error = engine(&served, &without).expect_err("refused");
+        assert!(error.contains("min_p"), "{error}");
+        let with = sparkflash_api::engine::MockEngine::new("m").with_capabilities(
+            sparkflash_model::Capabilities {
+                min_p: true,
+                ..sparkflash_model::Capabilities::ALL
+            },
+        );
+        assert_eq!(engine(&served, &with), Ok(()));
+        let _ = std::fs::remove_dir_all(&directory);
     }
 
     #[test]

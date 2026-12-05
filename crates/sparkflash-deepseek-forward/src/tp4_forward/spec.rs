@@ -2569,6 +2569,7 @@ fn sampler_from_env() -> Result<Sampler, String> {
         temperature: var("SPARKFLASH_DSPARK_TEMPERATURE", 0.0)?,
         top_p: var("SPARKFLASH_DSPARK_TOP_P", 1.0)?,
         top_k: var("SPARKFLASH_DSPARK_TOP_K", 0)?,
+        min_p: 0.0,
         seed: var("SPARKFLASH_DSPARK_SEED", 0)?,
     })
 }

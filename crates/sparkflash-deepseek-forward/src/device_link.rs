@@ -183,6 +183,9 @@ pub struct DeviceJob {
     pub top_p: f32,
     /// 0 keeps every token.
     pub top_k: u32,
+    /// 0 keeps every token; else the least probability a candidate keeps, as a fraction of the
+    /// best token's (vLLM v1's order, D193).
+    pub min_p: f32,
     /// The sampler seed (rank 0 draws one for an unseeded request).
     pub seed: u64,
     /// Token ids that end the request (emitted, then stop): the end-of-sequence id unless the

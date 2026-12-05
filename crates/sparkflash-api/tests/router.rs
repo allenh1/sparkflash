@@ -162,6 +162,16 @@ impl RecordingRequestEngine {
             inner: MockEngine::new(MODEL),
         }
     }
+
+    /// A recorder whose engine declares it applies min_p (the device path's Gumbel cut).
+    fn applying_min_p() -> Self {
+        let mut engine = Self::new();
+        engine.inner = MockEngine::new(MODEL).with_capabilities(Capabilities {
+            min_p: true,
+            ..Capabilities::ALL
+        });
+        engine
+    }
 }
 
 impl InferenceEngine for RecordingRequestEngine {
@@ -2723,6 +2733,60 @@ async fn stated_defaults_fill_unnamed_members_on_every_endpoint() {
             .map(|r| r.top_p),
         Some(0.5)
     );
+}
+
+/// An engine that declares min_p receives the request's value on chat and completions, and a
+/// stated default fills a request that names none (D193).
+#[tokio::test]
+async fn min_p_reaches_an_engine_that_applies_it() {
+    let chat = json!({"model": MODEL, "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 4, "min_p": 0.05});
+    let completions = json!({"model": MODEL, "prompt": "hi", "max_tokens": 4, "min_p": 0.05});
+    for (path, body) in [
+        ("/v1/chat/completions", chat.clone()),
+        ("/v1/completions", completions),
+    ] {
+        let engine = RecordingRequestEngine::applying_min_p();
+        let requests = engine.requests.clone();
+        let served = router(AppState::new(Arc::new(engine)).with_fixed_time(FIXED_TIME));
+        let (status, _, bytes) = send(served, json_request(path, &body)).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{path}: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        assert_eq!(
+            requests.lock().expect("the recorder")[0].min_p,
+            0.05,
+            "{path}"
+        );
+    }
+    let policy = Arc::new(sparkflash_model::SamplingPolicy {
+        stated: sparkflash_model::StatedSampling {
+            min_p: Some(0.1),
+            ..sparkflash_model::StatedSampling::default()
+        },
+        thinking: None,
+    });
+    let mut unnamed = chat;
+    unnamed.as_object_mut().expect("an object").remove("min_p");
+    let engine = RecordingRequestEngine::applying_min_p();
+    let requests = engine.requests.clone();
+    let served = router(
+        AppState::new(Arc::new(engine))
+            .with_fixed_time(FIXED_TIME)
+            .with_sampling(policy),
+    );
+    let (status, _, _) = send(served, json_request("/v1/chat/completions", &unnamed)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(requests.lock().expect("the recorder")[0].min_p, 0.1);
+    // An engine without the capability still refuses a named min_p, typed.
+    let mut body = chat_body("hi");
+    body["min_p"] = json!(0.05);
+    let (status, _, bytes) = send(app(), json_request("/v1/chat/completions", &body)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(&bytes)["error"]["param"], "min_p");
 }
 
 /// The completions endpoint maps and validates the same five sampling parameters.

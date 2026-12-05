@@ -750,15 +750,18 @@ pub(crate) fn resolve_tool_policy(
 
 /// Validates OpenAI's `logit_bias`/`min_p` and refuses the values this engine cannot apply.
 ///
-/// Both need a logits processor inside the sampling path: vLLM applies `logit_bias` to the raw
-/// logits before the penalties and `min_p` as a candidate filter after `top_p`. The engine seam this
-/// server owns has no such hook, so a request that would change generation is refused typed instead
-/// of being silently dropped. The disabled values (`logit_bias: {}` and `min_p: 0.0`) are accepted
-/// as the no-ops they are, and the malformed forms get vLLM's own conversion errors first.
+/// vLLM applies `logit_bias` to the raw logits before the penalties, and `min_p` (v1's sampler) to
+/// the tempered distribution before `top_k` and `top_p` (D193). No engine seam here has a hook for
+/// `logit_bias`, so a request that would change generation is refused typed instead of being
+/// silently dropped. `min_p` is the shared Gumbel cut's on an engine that declares
+/// [`crate::engine::Capabilities::min_p`] (`applies_min_p`), and refused the same way on one that
+/// does not. The disabled values (`logit_bias: {}` and `min_p: 0.0`) are accepted as the no-ops
+/// they are, and the malformed forms get vLLM's own conversion errors first.
 fn check_sampling_extensions(
     logit_bias: Option<&Map<String, Value>>,
     min_p: Option<f32>,
     vocab_size: Option<usize>,
+    applies_min_p: bool,
 ) -> Result<(), ApiError> {
     if let Some(bias) = logit_bias.filter(|bias| !bias.is_empty()) {
         let mut bad_keys: Vec<&str> = Vec::new();
@@ -821,8 +824,10 @@ fn check_sampling_extensions(
             Some("min_p".to_owned()),
             Some("invalid_min_p".to_owned()),
         )),
-        Some(value) if value > 0.0 => Err(ApiError::invalid_request(
-            "min_p needs a candidate filter in the sampling path, and this engine seam has none; it              is refused instead of being silently ignored. The reference deployment refuses it too,              reporting min_p and logit_bias as unsupported for its speculative decoder",
+        Some(value) if value > 0.0 && !applies_min_p => Err(ApiError::invalid_request(
+            "min_p needs a candidate filter in the sampling path, and this engine has none; it is \
+             refused instead of being silently ignored. Serve the model on the TP=4 device path, \
+             whose sampler applies it, or omit min_p",
             Some("min_p".to_owned()),
             Some("unsupported_parameter".to_owned()),
         )),
@@ -1319,6 +1324,7 @@ struct RequestBuilder {
     temperature: Option<f32>,
     top_p: Option<f32>,
     top_k: Option<i32>,
+    min_p: Option<f32>,
     repetition_penalty: Option<f32>,
     presence_penalty: Option<f32>,
     frequency_penalty: Option<f32>,
@@ -1352,7 +1358,7 @@ impl RequestBuilder {
                 temperature: self.temperature,
                 top_p: self.top_p,
                 top_k: self.top_k,
-                min_p: None,
+                min_p: self.min_p,
                 repetition_penalty: self.repetition_penalty,
             },
             self.spec.thinking,
@@ -1367,6 +1373,7 @@ impl RequestBuilder {
             temperature: sampling.temperature,
             top_p: validate_top_p(sampling.top_p)?,
             top_k: validate_top_k(sampling.top_k)?,
+            min_p: sampling.min_p,
             repetition_penalty: validate_repetition_penalty(sampling.repetition_penalty)?,
             presence_penalty: validate_penalty(self.presence_penalty, "presence_penalty")?,
             frequency_penalty: validate_penalty(self.frequency_penalty, "frequency_penalty")?,
@@ -2166,9 +2173,14 @@ async fn chat_completions(
     // an impossible request (too many alternatives, out-of-vocabulary ids, streaming prompt
     // logprobs) is a 400, never a truncated answer.
     let vocab_size = state.engine.vocab_size();
-    // logit_bias/min_p are validated against the stated vocabulary, then refused typed: the engine
-    // seam has no logits processor (see the function's own comment).
-    check_sampling_extensions(request.logit_bias.as_ref(), request.min_p, vocab_size)?;
+    // logit_bias/min_p are validated against the stated vocabulary, then refused typed where the
+    // engine cannot apply them (see the function's own comment).
+    check_sampling_extensions(
+        request.logit_bias.as_ref(),
+        request.min_p,
+        vocab_size,
+        state.engine.capabilities().min_p,
+    )?;
     let logprobs_requested = request.logprobs.unwrap_or(false);
     let explicit_token_ids = request
         .logprob_token_ids
@@ -2318,6 +2330,7 @@ async fn chat_completions(
         temperature: request.temperature,
         top_p: request.top_p,
         top_k: request.top_k,
+        min_p: request.min_p,
         repetition_penalty: request.repetition_penalty,
         presence_penalty: request.presence_penalty,
         frequency_penalty: request.frequency_penalty,
@@ -3280,7 +3293,12 @@ async fn completions(
     // S2: the completions schema now carries response_format with the chat refusal rule, and S5's
     // best_of is accepted as vLLM's documented no-op. logit_bias/min_p follow the chat validation.
     refuse_unenforceable_response_format(request.response_format.as_ref(), false)?;
-    check_sampling_extensions(request.logit_bias.as_ref(), request.min_p, vocab_size)?;
+    check_sampling_extensions(
+        request.logit_bias.as_ref(),
+        request.min_p,
+        vocab_size,
+        state.engine.capabilities().min_p,
+    )?;
     let explicit_token_ids = request
         .logprob_token_ids
         .as_ref()
@@ -3418,6 +3436,7 @@ async fn completions(
                 },
                 top_p: request.top_p,
                 top_k: request.top_k,
+                min_p: request.min_p,
                 repetition_penalty: request.repetition_penalty,
                 presence_penalty: request.presence_penalty,
                 frequency_penalty: request.frequency_penalty,
@@ -6051,6 +6070,7 @@ async fn responses(
         temperature: request.temperature,
         top_p: request.top_p,
         top_k: None,
+        min_p: None,
         repetition_penalty: None,
         presence_penalty: None,
         frequency_penalty: None,
@@ -6772,6 +6792,7 @@ async fn messages(
         temperature: request.temperature,
         top_p: request.top_p,
         top_k: request.top_k,
+        min_p: None,
         repetition_penalty: None,
         presence_penalty: None,
         frequency_penalty: None,

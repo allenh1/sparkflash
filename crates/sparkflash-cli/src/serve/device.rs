@@ -464,6 +464,12 @@ impl ApiInferenceEngine for DeviceDriver {
             } else {
                 u32::try_from(request.top_k).unwrap_or(0)
             },
+            // +0.0 unless it cuts, so a request without min_p admits the frame it did before.
+            min_p: if greedy || request.min_p <= 0.0 {
+                0.0
+            } else {
+                request.min_p.min(1.0)
+            },
             seed,
             stop_ids: if forced {
                 Vec::new()
@@ -575,6 +581,9 @@ impl ApiInferenceEngine for DeviceDriver {
             // Teacher forcing: every rank feeds the forced ids in place of its pick and gathers
             // each row whole for its logprobs (DeviceJob::forced_tokens, DeviceJob::scored).
             forced_decoding: true,
+            // The shared Gumbel cut applies min_p on every row (D193): a min_p row takes the
+            // host cut over the exchanged candidates, as a top_p or top_k row does.
+            min_p: true,
             ..Capabilities::ALL
         }
     }
@@ -988,6 +997,7 @@ fn admit_frame(seq: u64, job: &DeviceJob) -> Tp4DeviceAdmit {
         temperature_bits: job.temperature.to_bits(),
         top_p_bits: job.top_p.to_bits(),
         top_k: job.top_k,
+        min_p_bits: job.min_p.to_bits(),
         seed: job.seed,
         stop_ids: job.stop_ids.clone(),
         images: job
@@ -1080,6 +1090,7 @@ fn admitted_job(
             temperature: f32::from_bits(admit.temperature_bits),
             top_p: f32::from_bits(admit.top_p_bits),
             top_k: admit.top_k,
+            min_p: f32::from_bits(admit.min_p_bits),
             seed: admit.seed,
             stop_ids: admit.stop_ids,
             images,
@@ -1892,6 +1903,7 @@ fn start_leader(
         Some(checkpoint),
         &super::sampling::family_section(&architecture.family)?,
     )?;
+    super::sampling::engine(&sampling, &driver)?;
     let state = AppState::new(Arc::new(driver))
         .with_sampling(sampling)
         .with_reply(reply, sparkflash_api::reply::Layer::CallsOnly)
@@ -2045,6 +2057,7 @@ mod tests {
             temperature: 0.7,
             top_p: 0.95,
             top_k: 20,
+            min_p: 0.05,
             seed: u64::MAX - 3,
             stop_ids: vec![1],
             images: Vec::new(),
@@ -2074,6 +2087,38 @@ mod tests {
         let [admit] = <[Tp4DeviceAdmit; 1]>::try_from(admit).unwrap();
         let mut pixels = std::collections::HashMap::new();
         assert_eq!(admitted_job(admit, &mut pixels), Ok((9, job)));
+    }
+
+    /// A frame without min_p is the bytes it was before the field (DeepSeek's admissions do not
+    /// change), and a frame from before the field admits with min_p 0.
+    #[test]
+    fn an_admission_without_min_p_is_the_frame_it_was() {
+        let mut job = DeviceJob {
+            prompt: vec![0, 5],
+            max_tokens: 8,
+            temperature: 0.7,
+            top_p: 0.95,
+            top_k: 0,
+            min_p: 0.0,
+            seed: 1,
+            stop_ids: vec![1],
+            images: Vec::new(),
+            constraint: None,
+            forced_tokens: Vec::new(),
+            scored: false,
+            state_at: None,
+            state: None,
+        };
+        let wire = serde_json::to_string(&admit_frame(3, &job)).unwrap();
+        assert!(!wire.contains("min_p"), "{wire}");
+        let mut pixels = std::collections::HashMap::new();
+        let admit: Tp4DeviceAdmit = serde_json::from_str(&wire).unwrap();
+        assert_eq!(admitted_job(admit, &mut pixels), Ok((3, job.clone())));
+        job.min_p = 0.1;
+        let wire = serde_json::to_string(&admit_frame(3, &job)).unwrap();
+        assert!(wire.contains("min_p_bits"), "{wire}");
+        let admit: Tp4DeviceAdmit = serde_json::from_str(&wire).unwrap();
+        assert_eq!(admitted_job(admit, &mut pixels), Ok((3, job)));
     }
 
     /// The released tower's placeholder id (V4.1's `image_token_id`).
@@ -2129,6 +2174,7 @@ mod tests {
             temperature: 0.0,
             top_p: 1.0,
             top_k: 0,
+            min_p: 0.0,
             seed: 1,
             stop_ids: vec![1],
             images: vec![image(2)],
@@ -2257,6 +2303,7 @@ mod tests {
             temperature: 0.0,
             top_p: 1.0,
             top_k: 0,
+            min_p: 0.0,
             seed: 0,
             stop_ids: vec![1],
             images: Vec::new(),

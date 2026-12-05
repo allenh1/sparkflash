@@ -317,6 +317,10 @@ pub struct EngineRequest {
     /// zero keep that many. vLLM refuses values below -1 (`sampling_params.py`: "top_k must be 0
     /// (disable), or at least 1").
     pub top_k: i32,
+    /// The least probability a candidate keeps, as a fraction of the most likely token's, over the
+    /// tempered distribution and before `top_k`/`top_p` (vLLM v1's order, D193): 0.0 disables it.
+    /// Above zero only on an engine that declares [`Capabilities::min_p`].
+    pub min_p: f32,
     /// Repetition penalty over the prompt and the generated tokens so far: 1.0 disables it, above 1
     /// discourages a repeated token, below 1 encourages it (`sampling_params.py` lines 248-253).
     pub repetition_penalty: f32,
@@ -1255,6 +1259,7 @@ pub fn test_request(model: &str, thinking: bool) -> EngineRequest {
         temperature: 1.0,
         top_p: 1.0,
         top_k: 0,
+        min_p: 0.0,
         repetition_penalty: 1.0,
         presence_penalty: 0.0,
         frequency_penalty: 0.0,
@@ -1289,6 +1294,7 @@ mod tests {
             temperature: 1.0,
             top_p: 1.0,
             top_k: 0,
+            min_p: 0.0,
             repetition_penalty: 1.0,
             presence_penalty: 0.0,
             frequency_penalty: 0.0,
@@ -1347,6 +1353,7 @@ mod tests {
         let every_text_channel = Capabilities {
             constrained: false,
             forced_decoding: false,
+            min_p: false,
             tools: true,
             thinking: true,
             reasoning_effort: true,

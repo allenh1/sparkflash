@@ -24,6 +24,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
+use crate::capabilities::Capabilities;
 use crate::config::{ConfigError, OneOrMany};
 use crate::coverage::{ConfigCoverage, read_key, with_recording};
 use crate::profile::{SamplingProfile, ThinkingGreedy};
@@ -295,6 +296,21 @@ pub struct SamplingPolicy {
 }
 
 impl SamplingPolicy {
+    /// Why an engine with `engine`'s capabilities cannot serve this policy, if it cannot: a
+    /// stated `min_p` above 0 needs an engine that declares [`Capabilities::min_p`]. Every
+    /// serving path checks this where it pairs its engine with the policy, before it serves.
+    #[must_use]
+    pub fn refusal_for(&self, engine: &Capabilities) -> Option<String> {
+        let min_p = self.stated.min_p.filter(|&value| value > 0.0)?;
+        (!engine.min_p).then(|| {
+            format!(
+                "generation_config.json min_p {min_p}: this engine applies no min_p, so the \
+                 stated default cannot be served; serve the model on the TP=4 device path, or \
+                 name min_p in the profile's sampling.ignore_generation_keys to serve without it"
+            )
+        })
+    }
+
     /// The sampling `request` is served with.
     #[must_use]
     pub fn resolve(&self, request: RequestSampling, thinking: bool) -> ResolvedSampling {
@@ -712,5 +728,37 @@ mod tests {
             );
             assert_eq!(greedy.temperature, 0.0);
         }
+    }
+
+    #[test]
+    fn a_stated_min_p_needs_an_engine_that_applies_it() {
+        let policy = SamplingPolicy {
+            stated: StatedSampling {
+                min_p: Some(0.05),
+                ..StatedSampling::default()
+            },
+            thinking: None,
+        };
+        let refusal = policy
+            .refusal_for(&Capabilities::ALL)
+            .expect("an engine without min_p refuses");
+        assert!(refusal.contains("min_p"), "{refusal}");
+        let applies = Capabilities {
+            min_p: true,
+            ..Capabilities::ALL
+        };
+        assert_eq!(policy.refusal_for(&applies), None);
+        assert_eq!(
+            SamplingPolicy::default().refusal_for(&Capabilities::ALL),
+            None
+        );
+        let zero = SamplingPolicy {
+            stated: StatedSampling {
+                min_p: Some(0.0),
+                ..StatedSampling::default()
+            },
+            thinking: None,
+        };
+        assert_eq!(zero.refusal_for(&Capabilities::ALL), None);
     }
 }

@@ -282,6 +282,12 @@ impl Tp4FrameSampler {
     }
 }
 
+/// Whether an f32's bits are +0.0's, for a field the wire leaves off at its default.
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde passes the field by reference
+fn is_zero_bits(bits: &u32) -> bool {
+    *bits == 0
+}
+
 /// One request on the device path, with its sampler, as a device tick admits it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tp4DeviceAdmit {
@@ -297,6 +303,10 @@ pub struct Tp4DeviceAdmit {
     pub top_p_bits: u32,
     /// The candidate count (0 keeps every token).
     pub top_k: u32,
+    /// The min_p threshold's f32 bits (0 keeps every token, and leaves the field off the wire so
+    /// a frame without min_p is the bytes it was before the field).
+    #[serde(default, skip_serializing_if = "is_zero_bits")]
+    pub min_p_bits: u32,
     /// The sampler seed every rank draws its noise from.
     pub seed: u64,
     /// The ids that end the request once emitted.

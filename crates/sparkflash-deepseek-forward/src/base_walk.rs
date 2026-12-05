@@ -258,6 +258,8 @@ impl Walk for BaseWalk {
                 temperature: sampling.temperature,
                 top_p: sampling.top_p.clamp(0.0, 1.0),
                 top_k: u32::try_from(sampling.top_k).unwrap_or(0),
+                // The runtime groups declare no min_p (Capabilities::min_p): the router refuses it.
+                min_p: 0.0,
                 seed: sampling.seed,
             }
         };

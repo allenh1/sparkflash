@@ -40,6 +40,9 @@ pub struct Capabilities {
     /// served configuration against a frozen reference sequence (docs/NUMERICS.md §4). A property
     /// of the serving driver, not the model: the driver that implements it declares it.
     pub forced_decoding: bool,
+    /// Whether the engine applies `min_p` (the shared Gumbel cut, in vLLM v1's order, D193). An
+    /// engine without it refuses a request's `min_p` above zero and a checkpoint's stated one.
+    pub min_p: bool,
 }
 
 impl Capabilities {
@@ -53,6 +56,7 @@ impl Capabilities {
         vision: false,
         constrained: false,
         forced_decoding: false,
+        min_p: false,
     };
 
     /// The same text channels plus vision.
