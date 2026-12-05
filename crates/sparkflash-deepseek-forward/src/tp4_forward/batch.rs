@@ -539,20 +539,41 @@ fn declared_rows(
 }
 
 /// Where lane `lane`'s state can be handed to a store ([sparkflash_runtime::KeptSource]): a
-/// recurrent stack's saved point within the positions the lane holds, else the last resume
-/// boundary of them. None for a lane holding an image (its positions' ids do not name it) or
-/// rows a decoder skip left.
+/// recurrent stack's saved point within the positions the lane holds. Any other stack's is its
+/// last prompt's save point, where a recurrent stack's would be ([save_point]): a prompt that
+/// repeats or continues that one (a later turn, whose history need not hold the reply's ids as
+/// they ran) resumes there, its last row running for its first token. Past rows a decoder skip
+/// left, that point needs decoder windows whole again (as a resume on the lane itself,
+/// [decoder_resume]); without them the point is the last resume boundary at the lane's skip end,
+/// where the prompt's decoder rows started: every row before it ran the encoder layers alone, so
+/// a resume there runs the rows the prompt itself ran past it, its decoder rows from the same row
+/// (the state's word, [GroupKeep::import]). Past the positions the lane holds, or once its window
+/// rings slid past it, it is the last resume boundary of them. None for a lane holding an image
+/// (its positions' ids do not name it), and for a recurrent stack past skipped rows.
 fn kept_point(device: &DeviceLayer<'_>, held: &Lane, lane: usize) -> Option<usize> {
-    if !held.spans.is_empty() || held.skip_end > 0 {
+    if !held.spans.is_empty() {
         return None;
     }
     if device.has_recurrent() {
-        device
+        return device
             .recurrent_point(lane)
-            .filter(|&at| at <= held.resident.len())
-    } else {
-        Some(device.resume_boundary(held.resident.len()))
+            .filter(|&at| held.skip_end == 0 && at <= held.resident.len());
     }
+    let end = device.resume_boundary(held.resident.len());
+    let whole = |at: &usize| held.skip_end == 0 || *at >= held.skip_end + decoder_warm();
+    let held_at = |at: &usize| {
+        *at > 0
+            && *at <= end
+            && device.resume_boundary(*at) == *at
+            && !slid_past(device.lane_floor(lane), *at, device.lane_window_need())
+    };
+    let skipped = Some(held.skip_end)
+        .filter(|at| !whole(at))
+        .map(|at| device.resume_boundary(at));
+    held.prompt_point
+        .filter(|at| held_at(at) && whole(at))
+        .or_else(|| skipped.filter(held_at))
+        .or_else(|| Some(end).filter(whole))
 }
 
 /// A lane as the scheduler sees it.
@@ -575,6 +596,9 @@ struct Lane {
     /// resumes there with the state as it stands ([recurrent_start]), so a continued turn does
     /// not run the reply's rows again from the prompt's saved point.
     live: Option<usize>,
+    /// A stack with no recurrent block: the save point of the last prompt placed on the lane
+    /// ([kept_point]).
+    prompt_point: Option<usize>,
 }
 
 /// What one sequence did in a tick.
@@ -1453,6 +1477,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         self.lanes[lane].spans.clear();
         self.lanes[lane].skip_end = 0;
         self.lanes[lane].live = None;
+        self.lanes[lane].prompt_point = None;
         if self.attached {
             self.device.release_lane(lane)?;
         }
@@ -1466,23 +1491,17 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
     /// # Errors
     /// The refusal, or the transport failed.
     pub(super) fn open_keep(&mut self) -> Result<(), String> {
-        let (attached, decoder_skip, draft) = (self.attached, self.decoder_skip, self.draft);
+        let (attached, draft) = (self.attached, self.draft);
         let keep = GroupKeep::open(
             self.inputs.transport,
             self.device,
             self.lanes.len(),
+            self.decoder_skip,
             |store| {
                 let uses = store.uses();
                 if !attached {
                     return Some(
                         "this run steps one sequence and keeps no lanes (SPARKFLASH_LANES)"
-                            .to_owned(),
-                    );
-                }
-                if decoder_skip {
-                    return Some(
-                        "the prefill's decoder skip leaves rows only the encoder layers ran \
-                         (SPARKFLASH_PREFILL_DECODER_SKIP); turn it off to keep states"
                             .to_owned(),
                     );
                 }
@@ -1537,26 +1556,56 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         let lanes = &self.lanes;
         group.call(self.inputs.transport, device, call, |lane| {
             let held = &lanes[lane];
-            (held.resident.as_slice(), kept_point(device, held, lane))
+            (
+                held.resident.as_slice(),
+                kept_point(device, held, lane),
+                held.skip_end,
+            )
         })
     }
 
     /// Lane `lane` takes up the state of sequence `index`'s first `at` positions from the store
-    /// ([GroupKeep::import]): what the lane held goes first, handed to the store. True when every
-    /// rank took it; the lane then holds those positions and their recurrent point.
-    fn take_state(&mut self, index: usize, lane: usize, at: usize) -> Result<bool, String> {
+    /// ([GroupKeep::import]) for a prompt to `target`: what the lane held goes first, handed to
+    /// the store. Under the decoder skip the state's word is the lane's skip end, and a state
+    /// the lane would not resume at itself ([decoder_resume]: its decoder windows not whole, the
+    /// prompt's rest too short to warm them) is not taken. True when every rank took it; the
+    /// lane then holds those positions and their recurrent point.
+    fn take_state(
+        &mut self,
+        index: usize,
+        lane: usize,
+        at: usize,
+        target: usize,
+    ) -> Result<bool, String> {
         let image = self.seqs[index].state.take();
         self.forget(lane)?;
         let Some(group) = self.keep.as_mut() else {
             return Ok(false);
         };
-        let taken = group.import(
+        let decoder_skip = self.decoder_skip;
+        let word = group.import(
             self.inputs.transport,
             self.device,
             lane,
             at,
             image.as_deref(),
+            |skip_end| {
+                let start = if decoder_skip {
+                    decoder_resume(skip_end, at, target, decoder_warm())
+                } else {
+                    at
+                };
+                if start == at {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "its decoder rows start at {skip_end}, and a prompt to {target} would run \
+                         them again from {start}"
+                    ))
+                }
+            },
         )?;
+        let taken = word.is_some();
         let ids = self.seqs[index].tokens[..at].to_vec();
         if let Some(keep) = group.keep_mut() {
             if taken {
@@ -1571,6 +1620,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         }
         group.publish(lane, &ids);
         self.lanes[lane].resident = ids;
+        self.lanes[lane].skip_end = word.unwrap_or(0).min(at);
         if let Some(draft) = self.draft {
             self.device.draft_forget(draft, lane);
         }
@@ -1869,7 +1919,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 && at > start
                 && at < target
             {
-                start = if self.take_state(index, lane, at)? {
+                start = if self.take_state(index, lane, at, target)? {
                     at
                 } else {
                     0
@@ -1939,8 +1989,10 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             }
             self.seqs[index].saved = saved;
             let id = self.seqs[index].id;
+            let prompt_point = self.prompt_point(target);
             let lane_state = &mut self.lanes[lane];
             lane_state.live = None;
+            lane_state.prompt_point = prompt_point;
             lane_state.seq = Some(id);
             lane_state.resident.truncate(start);
             lane_state.spans.retain(|span| span.start < start);
@@ -2010,6 +2062,15 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             return None;
         }
         save_point(target, self.device.resume_step(), R_MAX)
+    }
+
+    /// Where a stack with no recurrent block keeps the state of a prompt to `target` for a state
+    /// store ([kept_point]): where a recurrent stack's prefill saves it ([save_point]).
+    fn prompt_point(&self, target: usize) -> Option<usize> {
+        if self.device.has_recurrent() {
+            return None;
+        }
+        save_point(target, self.device.resume_step(), 0)
     }
 
     /// Whether a prefill from `start` to `target` takes the bulk chunks.
