@@ -20,10 +20,17 @@
 //! collectives: at each point rank 0 sends the operations its Keep asks of the lane (a run of
 //! rows, a recurrent point) as headers, every rank answers with its share, and rank 0 ends the
 //! point with a header of its own. A state's bytes are the ranks' shares one after another,
-//! rank by rank, in each call the Keep makes: a whole page, a tail's rows, a point.
+//! rank by rank, in each call the Keep makes: a whole page, a tail's rows, a point. When every
+//! rank holds the same bytes ([LaneStateLayout::replicated]) the state is rank 0's share alone:
+//! each copy checks every rank's digest against rank 0's, and a state taken up hands rank 0's
+//! share to every rank.
 //!
 //! A prompt takes a state up at its placement, the same decision on every rank: rank 0 holds
 //! the image ([crate::device_link::DeviceJob::state]) and hands each worker its share.
+//!
+//! On a stack whose prefill skips the decoder layers for its early rows, a point ends with the
+//! lane's word ([LANE_WORD]): the row its decoder rows start from. A lane that takes the state up
+//! holds it as its own, so it resumes where the lane that kept it would have.
 
 use std::time::Instant;
 
@@ -53,12 +60,20 @@ const OP_POINT: u64 = 3;
 const OP_IMPORT: u64 = 4;
 const OP_SETUP: u64 = 5;
 
+/// The bytes of a lane's word at the end of each rank's point: the row its decoder rows start
+/// from (the scheduler's skip end), rank 0's on every rank, little-endian.
+const LANE_WORD: usize = 8;
+
 /// One rank's end of the group's gathers.
 struct Wire {
     rank: usize,
     world: usize,
     /// Every rank's (row bytes, point bytes).
     shares: Vec<(usize, usize)>,
+    /// Every rank holds the same bytes: a state is rank 0's share alone.
+    single: bool,
+    /// Each rank's point ends with the lane's word ([LANE_WORD]).
+    word: bool,
     calls: u64,
     /// The transport failed: the ranks may stand at different collectives, and the group stops.
     fatal: Option<String>,
@@ -94,6 +109,20 @@ fn append_bytes(words: &[u16], take: usize, out: &mut Vec<u8>) {
     }
 }
 
+/// A 64-bit FNV-1a hash over `bytes` a little-endian word at a time, to compare the ranks'
+/// copies of the same bytes in one word.
+fn digest(bytes: &[u8]) -> u64 {
+    let (words, tail) = bytes.as_chunks::<8>();
+    let step = |hash: u64, word: u64| (hash ^ word).wrapping_mul(0x0100_0000_01b3);
+    let hash = words.iter().fold(0xcbf2_9ce4_8422_2325, |hash, word| {
+        step(hash, u64::from_le_bytes(*word))
+    });
+    let hash = tail
+        .iter()
+        .fold(hash, |hash, &byte| step(hash, u64::from(byte)));
+    step(hash, bytes.len() as u64)
+}
+
 /// The `span` bytes of `bytes` from `offset`, or as many as it has there.
 fn window(bytes: &[u8], offset: usize, span: usize) -> &[u8] {
     bytes
@@ -102,6 +131,21 @@ fn window(bytes: &[u8], offset: usize, span: usize) -> &[u8] {
 }
 
 impl Wire {
+    /// The (row bytes, point bytes) of each share a state keeps: rank 0's alone when every rank
+    /// holds the same bytes, else every rank's in rank order.
+    fn stored(&self) -> &[(usize, usize)] {
+        if self.single {
+            &self.shares[..self.shares.len().min(1)]
+        } else {
+            &self.shares
+        }
+    }
+
+    /// The share of [Self::stored] rank `rank` takes.
+    fn stored_of(&self, rank: usize) -> usize {
+        if self.single { 0 } else { rank }
+    }
+
     /// Gathers each rank's `local` (`lens[rank]` bytes) to every rank, in chunks: every rank's
     /// bytes, in rank order.
     fn exchange(
@@ -144,7 +188,7 @@ impl Wire {
     fn scatter(
         &mut self,
         transport: &dyn Transport,
-        shares: &[Vec<u8>],
+        shares: &[&[u8]],
         lens: &[usize],
     ) -> Result<Vec<u8>, String> {
         if let Some(fatal) = &self.fatal {
@@ -207,7 +251,9 @@ impl Wire {
     }
 
     /// Runs the export `header` names on this rank and gathers every rank's share: the shares,
-    /// and the ranks whose export failed (with this rank's own error).
+    /// and the ranks whose export failed (with this rank's own error). When every rank holds
+    /// the same bytes only their digests go round, and the shares are this rank's own alone: a
+    /// rank whose digest is not this rank's fails the copy.
     fn export(
         &mut self,
         transport: &dyn Transport,
@@ -232,22 +278,41 @@ impl Wire {
                     .export_lane_rows(layout, lane, a, b, &mut out)
                     .map(|()| out)
             }
-            OP_POINT => device.export_lane_point(lane, a).and_then(|point| {
-                if point.len() == own {
-                    Ok(point)
-                } else {
-                    Err(format!(
-                        "lane {lane}'s point at {a} is {} bytes, not {own}",
-                        point.len()
-                    ))
-                }
-            }),
+            OP_POINT => device
+                .export_lane_point(layout, lane, a)
+                .and_then(|mut point| {
+                    if self.word {
+                        point.extend_from_slice(&header[4].to_le_bytes());
+                    }
+                    if point.len() == own {
+                        Ok(point)
+                    } else {
+                        Err(format!(
+                            "lane {lane}'s point at {a} is {} bytes, not {own}",
+                            point.len()
+                        ))
+                    }
+                }),
             other => Err(format!("state keep: operation {other} is no export")),
         };
-        let (bytes, error) = match local {
+        let (bytes, mut error) = match local {
             Ok(bytes) => (bytes, None),
             Err(error) => (vec![0u8; own], Some(error)),
         };
+        if self.single {
+            let mine = digest(&bytes).to_le_bytes();
+            let digests = self.exchange(transport, &mine, &vec![mine.len(); self.world])?;
+            let oks = self.statuses(transport, error.is_none())?;
+            if oks.iter().all(|ok| *ok)
+                && let Some(rank) = digests.iter().position(|other| other[..] != mine[..])
+            {
+                error = Some(format!(
+                    "rank {rank}'s copy of lane {lane} is not rank {}'s: the ranks do not hold                      the same lane state, so the group cannot keep one copy of it",
+                    self.rank
+                ));
+            }
+            return Ok((vec![bytes], oks, error));
+        }
         let got = self.exchange(transport, &bytes, &lens)?;
         let oks = self.statuses(transport, error.is_none())?;
         Ok((got, oks, error))
@@ -284,12 +349,21 @@ struct GroupSource<'s, 'a> {
     lane: usize,
     history: &'s [u32],
     point: Option<usize>,
+    /// The lane's word ([LANE_WORD]).
+    word: usize,
 }
 
 impl GroupSource<'_, '_> {
     fn copy(&mut self, op: u64, a: usize, b: usize) -> Result<Vec<u8>, BackendError> {
         let failed = |why: String| BackendError::new("state", why);
-        let header = [op, self.lane as u64, a as u64, b as u64, 0, 0];
+        let header = [
+            op,
+            self.lane as u64,
+            a as u64,
+            b as u64,
+            self.word as u64,
+            0,
+        ];
         self.wire.headers(self.transport, header).map_err(failed)?;
         let (got, oks, error) = self
             .wire
@@ -359,7 +433,8 @@ fn fnv(text: &str) -> u64 {
 impl GroupKeep {
     /// The group's keep when rank 0 has a state store, the same answer on every rank. Every rank
     /// calls it at the same point; rank 0's `refusal` (what its scheduler cannot hand a store)
-    /// and any rank's lane part a store cannot carry refuse the pool on every rank.
+    /// and any rank's lane part a store cannot carry refuse the pool on every rank. `lane_word`
+    /// ends each point with the lane's word ([LANE_WORD]).
     ///
     /// # Errors
     /// A refusal, or the transport failed.
@@ -367,6 +442,7 @@ impl GroupKeep {
         transport: &dyn Transport,
         device: &DeviceLayer<'_>,
         lanes: usize,
+        lane_word: bool,
         refusal: impl FnOnce(&dyn StateStore) -> Option<String>,
     ) -> Result<Option<Self>, String> {
         let (rank, world) = (transport.rank(), transport.world_size());
@@ -383,12 +459,25 @@ impl GroupKeep {
             _ => None,
         };
         let (row_bytes, point_bytes, signature) = layout.as_ref().map_or((0, 0, 0), |layout| {
-            (layout.row_bytes, layout.point_bytes, fnv(&layout.signature))
+            let word = if lane_word { LANE_WORD } else { 0 };
+            (
+                layout.row_bytes,
+                layout.point_bytes + word,
+                fnv(&layout.signature),
+            )
         });
+        // 0 refuses, 1 takes the pool, 2 takes it holding the same bytes as every other rank.
+        let answer = match (&own_error, &layout) {
+            (Some(_), _) => 0,
+            (None, Ok(layout)) if layout.replicated => 2,
+            (None, _) => 1,
+        };
         let mut wire = Wire {
             rank,
             world,
             shares: Vec::new(),
+            single: false,
+            word: lane_word,
             calls: 0,
             fatal: None,
         };
@@ -397,7 +486,7 @@ impl GroupKeep {
             [
                 OP_SETUP,
                 u64::from(store.is_some()),
-                u64::from(own_error.is_none()),
+                answer,
                 row_bytes as u64,
                 point_bytes as u64,
                 signature,
@@ -426,16 +515,26 @@ impl GroupKeep {
             .iter()
             .map(|header| (header[3] as usize, header[4] as usize))
             .collect();
+        wire.single = headers.iter().all(|header| header[2] == 2)
+            && wire.shares.iter().all(|&share| share == wire.shares[0]);
         let layout = layout?;
         let keep = match store {
             Some(store) => {
+                let stored = wire.stored();
+                let mut signature = format!(
+                    "base group of {world}: {}; shares {stored:?}",
+                    layout.signature
+                );
+                if wire.single {
+                    signature.push_str("; one copy every rank holds");
+                }
+                if wire.word {
+                    signature.push_str("; each point ends with the lane's decoder start");
+                }
                 let shape = StateShape {
-                    row_bytes: wire.shares.iter().map(|share| share.0).sum(),
-                    signature: format!(
-                        "base group of {world}: {}; shares {:?}",
-                        layout.signature, wire.shares
-                    ),
-                    rows_alone: wire.shares.iter().all(|share| share.1 == 0),
+                    row_bytes: stored.iter().map(|share| share.0).sum(),
+                    signature,
+                    rows_alone: stored.iter().all(|share| share.1 == 0),
                 };
                 Some(Keep::new(store, shape, lanes).map_err(|error| error.to_string()))
             }
@@ -479,8 +578,8 @@ impl GroupKeep {
 
     /// Runs `call` on rank 0's keep, every rank answering its copies: rank 0 reads lane
     /// `lane`'s `history`, whose state stands at `point` ([KeptSource]); a worker follows rank
-    /// 0's headers until it ends the point. `lane_of` gives a lane's history and point, for the
-    /// lane a [KeepCall::Pump] moves.
+    /// 0's headers until it ends the point. `lane_of` gives a lane's history, point and word
+    /// ([LANE_WORD]), for the lane a [KeepCall::Pump] moves.
     ///
     /// # Errors
     /// The transport failed: the group cannot go on.
@@ -489,7 +588,7 @@ impl GroupKeep {
         transport: &dyn Transport,
         device: &DeviceLayer<'_>,
         call: KeepCall,
-        lane_of: impl Fn(usize) -> (&'h [u32], Option<usize>),
+        lane_of: impl Fn(usize) -> (&'h [u32], Option<usize>, usize),
     ) -> Result<(), String> {
         let Self {
             keep, wire, layout, ..
@@ -502,7 +601,7 @@ impl GroupKeep {
             KeepCall::Pump(_) => keep.pumped(),
         };
         if let Some(lane) = lane {
-            let (history, point) = lane_of(lane);
+            let (history, point, word) = lane_of(lane);
             let mut source = GroupSource {
                 wire: &mut *wire,
                 transport,
@@ -511,6 +610,7 @@ impl GroupKeep {
                 lane,
                 history,
                 point,
+                word,
             };
             match call {
                 KeepCall::Parked(_) => keep.parked(lane, &mut source),
@@ -556,8 +656,11 @@ impl GroupKeep {
     }
 
     /// Lane `lane` takes up the state of its prompt's first `at` positions, on every rank at
-    /// the same placement: rank 0 holds the `image` and hands each worker its share. True when
-    /// every rank took it; otherwise the lane holds nothing the scheduler may resume.
+    /// the same placement: rank 0 holds the `image` and hands each worker its share. With lane
+    /// words, rank 0 first asks `resumes` whether the scheduler resumes at `at` over the state's
+    /// word, and a state it would not resume at is not taken. The state's word (0 without lane
+    /// words) when every rank took it; otherwise None, and the lane holds nothing the scheduler
+    /// may resume.
     ///
     /// # Errors
     /// The transport failed, or the ranks stand at different placements.
@@ -568,11 +671,12 @@ impl GroupKeep {
         lane: usize,
         at: usize,
         image: Option<&StateImage>,
-    ) -> Result<bool, String> {
+        resumes: impl Fn(usize) -> Result<(), String>,
+    ) -> Result<Option<usize>, String> {
         let wire = &mut self.wire;
         let page_rows = self.page_rows;
-        let total: usize = wire.shares.iter().map(|share| share.0).sum();
-        let points: usize = wire.shares.iter().map(|share| share.1).sum();
+        let total: usize = wire.stored().iter().map(|share| share.0).sum();
+        let points: usize = wire.stored().iter().map(|share| share.1).sum();
         let whole = at / page_rows * page_rows;
         let tail = at - whole;
         let valid = image.is_some_and(|image| {
@@ -587,6 +691,23 @@ impl GroupKeep {
                  not match this group's layout"
             );
         }
+        // The word ends rank 0's share of the point, the first stored one.
+        let word = image
+            .filter(|_| valid && wire.word)
+            .and_then(|image| image.point.get(..wire.stored()[0].1))
+            .map_or(0, lane_word);
+        let valid = valid
+            && match resumes(word) {
+                Ok(()) => true,
+                Err(why) => {
+                    if self.keep.is_some() {
+                        eprintln!(
+                            "sparkflash state: lane {lane} left a state of {at} positions: {why}"
+                        );
+                    }
+                    false
+                }
+            };
         let header = [OP_IMPORT, lane as u64, at as u64, u64::from(valid), 0, 0];
         let headers = wire.headers(transport, header)?;
         let sent = headers[0];
@@ -597,16 +718,16 @@ impl GroupKeep {
             ));
         }
         if sent[3] == 0 {
-            return Ok(false);
+            return Ok(None);
         }
-        // Rank 0 cuts each rank's share out of the image: every page, then the tail's rows, then
-        // the point, each the ranks' shares one after another.
+        // Rank 0 cuts each stored share out of the image: every page, then the tail's rows, then
+        // the point, each the stored shares one after another.
         let started = Instant::now();
         let shares: Vec<Vec<u8>> = match image.filter(|_| wire.rank == 0) {
             Some(image) => {
                 let mut row_offset = 0;
                 let mut point_offset = 0;
-                wire.shares
+                wire.stored()
                     .iter()
                     .map(|&(row_bytes, point_bytes)| {
                         let mut share = Vec::with_capacity(at * row_bytes + point_bytes);
@@ -628,17 +749,32 @@ impl GroupKeep {
             None => Vec::new(),
         };
         let cut = started.elapsed();
-        let lens: Vec<usize> = wire
-            .shares
-            .iter()
-            .map(|&(row_bytes, point_bytes)| at * row_bytes + point_bytes)
+        let lens: Vec<usize> = (0..wire.world)
+            .map(|rank| {
+                let (row_bytes, point_bytes) = wire.stored()[wire.stored_of(rank)];
+                at * row_bytes + point_bytes
+            })
             .collect();
-        let mine = wire.scatter(transport, &shares, &lens)?;
+        let handing: Vec<&[u8]> = if shares.is_empty() {
+            Vec::new()
+        } else {
+            (0..wire.world)
+                .map(|rank| shares[wire.stored_of(rank)].as_slice())
+                .collect()
+        };
+        let mine = wire.scatter(transport, &handing, &lens)?;
+        drop(handing);
         drop(shares);
         let handed = started.elapsed();
-        let (row_bytes, _) = wire.shares[wire.rank];
+        let (row_bytes, _) = wire.stored()[wire.stored_of(wire.rank)];
         let (pages, rest) = mine.split_at(whole * row_bytes);
         let (partial, point) = rest.split_at(tail * row_bytes);
+        let (point, word) = if wire.word {
+            let device_bytes = point.len().saturating_sub(LANE_WORD);
+            (&point[..device_bytes], lane_word(point))
+        } else {
+            (point, 0)
+        };
         let taken = match device.import_lane(
             &self.layout,
             lane,
@@ -673,13 +809,44 @@ impl GroupKeep {
                 seconds(started.elapsed()),
             );
         }
-        Ok(oks.iter().all(|ok| *ok))
+        Ok(oks.iter().all(|ok| *ok).then_some(word))
     }
+}
+
+/// The lane's word that ends `point` ([LANE_WORD]); 0 for a point too short to hold one.
+fn lane_word(point: &[u8]) -> usize {
+    point
+        .len()
+        .checked_sub(LANE_WORD)
+        .and_then(|from| point[from..].try_into().ok())
+        .map_or(0, |word: [u8; LANE_WORD]| {
+            usize::try_from(u64::from_le_bytes(word)).unwrap_or(usize::MAX)
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lane_word_ends_its_point() {
+        let mut point = vec![7u8; 13];
+        point.extend_from_slice(&4321u64.to_le_bytes());
+        assert_eq!(lane_word(&point), 4321);
+        assert_eq!(lane_word(&4321u64.to_le_bytes()), 4321);
+        assert_eq!(lane_word(&point[..LANE_WORD - 1]), 0);
+    }
+
+    #[test]
+    fn a_digest_tells_bytes_and_lengths_apart() {
+        let bytes: Vec<u8> = (0..23u8).collect();
+        assert_eq!(digest(&bytes), digest(&bytes.clone()));
+        let mut other = bytes.clone();
+        other[20] ^= 1;
+        assert_ne!(digest(&bytes), digest(&other));
+        assert_ne!(digest(&[0; 8]), digest(&[0; 16]));
+        assert_ne!(digest(&[]), digest(&[0]));
+    }
 
     #[test]
     fn bytes_go_through_words_and_back() {
@@ -715,6 +882,8 @@ mod tests {
                         rank,
                         world: lens.len(),
                         shares: Vec::new(),
+                        single: false,
+                        word: false,
                         calls: 0,
                         fatal: None,
                     };
@@ -751,16 +920,19 @@ mod tests {
         std::thread::scope(|scope| {
             for rank in 0..lens.len() {
                 let transport = cluster.handle(rank).expect("handle");
-                let held = if rank == 0 { &shares[..] } else { &[][..] };
+                let all: Vec<&[u8]> = shares.iter().map(Vec::as_slice).collect();
+                let held = if rank == 0 { all } else { Vec::new() };
                 scope.spawn(move || {
                     let mut wire = Wire {
                         rank,
                         world: lens.len(),
                         shares: Vec::new(),
+                        single: false,
+                        word: false,
                         calls: 0,
                         fatal: None,
                     };
-                    let mine = wire.scatter(&transport, held, &lens).expect("scatter");
+                    let mine = wire.scatter(&transport, &held, &lens).expect("scatter");
                     assert_eq!(mine, share(rank, lens[rank]), "rank {rank}");
                     // The longest share's three chunks, the same calls on every rank.
                     assert_eq!(wire.calls, 3);
