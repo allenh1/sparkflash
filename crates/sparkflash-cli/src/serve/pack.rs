@@ -794,7 +794,12 @@ fn pack_seam<R: Release>(
             tokenizer.display()
         ));
     }
-    let seam = R::Arm::codec(&tokenizer, config)?;
+    // The checkpoint's prompt by doc 11's precedence (D173); the pack's own codec is today's.
+    let architecture = sparkflash_model::Architecture::from_checkpoint_dir(directory)
+        .map_err(|error| format!("{}: {error}", directory.display()))?;
+    let (seam, _) = super::dynamic::prompt_source(directory, &tokenizer, &architecture, || {
+        Ok((R::Arm::codec(&tokenizer, config)?, dialect::<R>()))
+    })?;
     Ok((tokenizer, seam))
 }
 

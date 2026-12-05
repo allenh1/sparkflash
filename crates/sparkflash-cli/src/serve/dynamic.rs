@@ -309,11 +309,54 @@ pub(super) fn codec(
     let tokenizer = tokenizer_path(directory, architecture, configured)?;
     let declared = sparkflash_model::arm_for_family(&architecture.family)
         .and_then(|arm| arm.tokenizer().dialect);
-    sparkflash_api::prompt_source::legacy_codec(&tokenizer, architecture, declared, &|path| {
-        sparkflash_model_deepseek_v41::encoding::TokenizerSeam::from_path(path)
-            .map(|seam| Arc::new(seam) as Arc<dyn PromptCodec>)
-            .map_err(|error| format!("{}: {error}", path.display()))
+    prompt_source(directory, &tokenizer, architecture, || {
+        sparkflash_api::prompt_source::legacy_codec(&tokenizer, architecture, declared, &|path| {
+            open_dsml(path, architecture)
+        })
     })
+}
+
+/// DeepSeek's encoder port, the `dsml` prompt format.
+fn open_dsml(path: &Path, _: &Architecture) -> Result<Arc<dyn PromptCodec>, String> {
+    sparkflash_model_deepseek_v41::encoding::TokenizerSeam::from_path(path)
+        .map(|seam| Arc::new(seam) as Arc<dyn PromptCodec>)
+        .map_err(|error| format!("{}: {error}", path.display()))
+}
+
+/// The built-in prompt formats a layout may name: the api's, and DeepSeek's from its crate.
+const DSML: sparkflash_api::dialect::DialectEntry = sparkflash_api::dialect::DialectEntry {
+    name: "dsml",
+    variables: &[
+        "thinking",
+        "enable_thinking",
+        "reasoning_effort",
+        "drop_thinking",
+    ],
+    open: open_dsml,
+};
+
+/// A checkpoint's prompt by doc 11's precedence (D173), its source named on the boot line.
+/// `legacy` builds today's codec.
+pub(super) fn prompt_source(
+    directory: &Path,
+    tokenizer: &Path,
+    architecture: &Architecture,
+    legacy: impl FnOnce() -> Result<(Arc<dyn PromptCodec>, Dialect), String>,
+) -> Result<(Arc<dyn PromptCodec>, Dialect), String> {
+    let layout =
+        sparkflash_model::layout::matching(architecture).map_err(|error| error.to_string())?;
+    let mut dialects = sparkflash_api::dialect::API_DIALECTS.to_vec();
+    dialects.push(DSML);
+    let inputs = sparkflash_api::prompt_source::SourceInputs {
+        directory,
+        tokenizer,
+        architecture,
+        layout: layout.as_ref(),
+        dialects: &dialects,
+    };
+    let source = sparkflash_api::prompt_source::open(&inputs, legacy)?;
+    eprintln!("sparkflash serve: {}", source.origin.boot_line());
+    Ok((source.codec, source.dialect))
 }
 
 /// The families the shared dense arm serves with parts of their own, by `config.json`'s
