@@ -33,7 +33,9 @@ use sparkflash_model::vision::{
 pub use sparkflash_model::image_processor::{SAMPLE_TABLE_LEN, SampleTable};
 
 use crate::decode::{AlphaPolicy, DecodeLimits, decode_with_alpha};
-use crate::plan::{Geometry, Grid, glm, inkling::Cells, plan_grid, smart_resize::smart_resize};
+use crate::plan::{
+    Geometry, Grid, inkling::Cells, plan_grid, smart_resize::smart_resize, token_budget,
+};
 use crate::prep::{content_key, pad_with, shrink_long_side, top_left};
 use crate::resample::{RgbImage, resize_bicubic};
 
@@ -76,16 +78,24 @@ enum Span {
     Enclosed { open: u32, close: u32 },
 }
 
+/// The part of a release's front end the tower reads: the plan under the engine's limits, the
+/// sizes it bounds, and the sample table. It needs no tokenizer: the span is the prompt's, so a
+/// release that spells its delimiters sizes and loads its tower from the description alone.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TowerSide {
+    plan: ImagePlan,
+    samples: SampleTable,
+}
+
 /// A release's image front end: decode, plan, canvas and span, from its [ImageProcessor].
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImageFrontEnd {
-    plan: ImagePlan,
+    tower: TowerSide,
     alpha: AlphaPolicy,
     fill: [u8; 3],
     placement: Placement,
     image_token: u32,
     span: Span,
-    samples: SampleTable,
 }
 
 fn alpha_policy(alpha: Alpha) -> AlphaPolicy {
@@ -104,35 +114,13 @@ fn alpha_policy(alpha: Alpha) -> AlphaPolicy {
     }
 }
 
-impl ImageFrontEnd {
-    /// The front end `processor` describes, its spelled delimiters resolved by `resolve` (the
-    /// tokenizer beside the checkpoint).
+impl TowerSide {
+    /// The tower's side of the front end `processor` describes, its budget resolved against the
+    /// engine's `limits`.
     ///
     /// # Errors
-    /// A processor that names no image token, a delimiter `resolve` does not know, a smart resize
-    /// with no largest image from the release or the engine, or a canvas fill the plan cannot
-    /// write as a byte.
-    pub fn new(
-        processor: &ImageProcessor,
-        resolve: &dyn Fn(&str) -> Option<u32>,
-        limits: FrontEndLimits,
-    ) -> Result<Self, String> {
-        let image_token = processor
-            .image_token
-            .ok_or("the checkpoint carries a vision tower but names no image token")?;
-        let delimiter = |delimiter: &Delimiter| match delimiter {
-            Delimiter::Id(id) => Ok(*id),
-            Delimiter::Spelling(spelling) => resolve(spelling).ok_or_else(|| {
-                format!("the tokenizer has no {spelling}, which the image span needs")
-            }),
-        };
-        let span = match &processor.span {
-            SpanShape::Rows => Span::Rows,
-            SpanShape::Enclosed { open, close } => Span::Enclosed {
-                open: delimiter(open)?,
-                close: delimiter(close)?,
-            },
-        };
+    /// A smart resize with no largest image from the release or the engine.
+    pub fn new(processor: &ImageProcessor, limits: FrontEndLimits) -> Result<Self, String> {
         let cap = limits.max_merged_tokens;
         let plan = match processor.plan {
             ImagePlan::SmartResize {
@@ -176,64 +164,23 @@ impl ImageFrontEnd {
             },
             plan @ (ImagePlan::PadToGrid { .. } | ImagePlan::Cells { .. }) => plan,
         };
-        let fill = match (processor.pad.fill, processor.pad.placement) {
-            (PadFill::Byte(byte), _) => [byte; 3],
-            // The kernel pads a cell grid's edges itself; the host canvas is the content.
-            (PadFill::Sample(_), Placement::None) => [0; 3],
-            (PadFill::Sample(sample), placement) => {
-                return Err(format!(
-                    "the image processor pads with the sample {sample}, which a {placement:?} \
-                     canvas cannot hold as a byte"
-                ));
-            }
-        };
         Ok(Self {
             plan,
-            alpha: alpha_policy(processor.alpha),
-            fill,
-            placement: processor.pad.placement,
-            image_token,
-            span,
             samples: processor.sample_table(),
         })
     }
 
-    /// The front end a checkpoint's description resolves, or None without a tower or an image
-    /// description.
+    /// The tower's side of the front end a release serves with: its processor under the engine's
+    /// limits for its plan ([FrontEndLimits::engine]). None for a release with no tower.
     ///
     /// # Errors
-    /// As [Self::new]; a spelled delimiter is refused here, where no tokenizer resolves it.
-    pub fn from_architecture(
-        architecture: &sparkflash_model::Architecture,
-        limits: FrontEndLimits,
-    ) -> Result<Option<Self>, String> {
-        let Some(processor) = architecture.image_processor.as_ref() else {
-            return Ok(None);
-        };
-        Self::new(processor, &|_| None, limits).map(Some)
-    }
-
-    /// The front end a release serves with: its processor under the engine's limits for its plan
-    /// ([FrontEndLimits::engine]). None for a release with no tower.
-    ///
-    /// # Errors
-    /// As [Self::from_architecture].
+    /// As [Self::new].
     pub fn served(architecture: &sparkflash_model::Architecture) -> Result<Option<Self>, String> {
-        match architecture.image_processor.as_ref() {
-            None => Ok(None),
-            Some(processor) => {
-                Self::from_architecture(architecture, FrontEndLimits::engine(processor.plan))
-            }
-        }
-    }
-
-    /// The span's delimiters `(open, close)`, when the template writes them.
-    #[must_use]
-    pub const fn delimiters(&self) -> Option<(u32, u32)> {
-        match self.span {
-            Span::Rows => None,
-            Span::Enclosed { open, close } => Some((open, close)),
-        }
+        architecture
+            .image_processor
+            .as_ref()
+            .map(|processor| Self::new(processor, FrontEndLimits::engine(processor.plan)))
+            .transpose()
     }
 
     /// The release's normalisation and pad as the patch kernels read them (doc 11 V1e).
@@ -288,10 +235,108 @@ impl ImageFrontEnd {
             | ImagePlan::Cells { .. } => None,
         }
     }
+}
+
+impl ImageFrontEnd {
+    /// The front end `processor` describes, its spelled delimiters resolved by `resolve` (the
+    /// tokenizer beside the checkpoint).
+    ///
+    /// # Errors
+    /// A processor that names no image token, a delimiter `resolve` does not know, a smart resize
+    /// with no largest image from the release or the engine, or a canvas fill the plan cannot
+    /// write as a byte.
+    pub fn new(
+        processor: &ImageProcessor,
+        resolve: &dyn Fn(&str) -> Option<u32>,
+        limits: FrontEndLimits,
+    ) -> Result<Self, String> {
+        let image_token = processor
+            .image_token
+            .ok_or("the checkpoint carries a vision tower but names no image token")?;
+        let delimiter = |delimiter: &Delimiter| match delimiter {
+            Delimiter::Id(id) => Ok(*id),
+            Delimiter::Spelling(spelling) => resolve(spelling).ok_or_else(|| {
+                format!("the tokenizer has no {spelling}, which the image span needs")
+            }),
+        };
+        let span = match &processor.span {
+            SpanShape::Rows => Span::Rows,
+            SpanShape::Enclosed { open, close } => Span::Enclosed {
+                open: delimiter(open)?,
+                close: delimiter(close)?,
+            },
+        };
+        let tower = TowerSide::new(processor, limits)?;
+        let fill = match (processor.pad.fill, processor.pad.placement) {
+            (PadFill::Byte(byte), _) => [byte; 3],
+            // The kernel pads a cell grid's edges itself; the host canvas is the content.
+            (PadFill::Sample(_), Placement::None) => [0; 3],
+            (PadFill::Sample(sample), placement) => {
+                return Err(format!(
+                    "the image processor pads with the sample {sample}, which a {placement:?} \
+                     canvas cannot hold as a byte"
+                ));
+            }
+        };
+        Ok(Self {
+            tower,
+            alpha: alpha_policy(processor.alpha),
+            fill,
+            placement: processor.pad.placement,
+            image_token,
+            span,
+        })
+    }
+
+    /// The front end a checkpoint's description resolves, or None without a tower or an image
+    /// description.
+    ///
+    /// # Errors
+    /// As [Self::new]; a spelled delimiter is refused here, where no tokenizer resolves it: a
+    /// release that spells its delimiters builds its front end with [Self::new] beside its
+    /// tokenizer, and its tower reads [TowerSide::served].
+    pub fn from_architecture(
+        architecture: &sparkflash_model::Architecture,
+        limits: FrontEndLimits,
+    ) -> Result<Option<Self>, String> {
+        let Some(processor) = architecture.image_processor.as_ref() else {
+            return Ok(None);
+        };
+        Self::new(processor, &|_| None, limits).map(Some)
+    }
+
+    /// The front end a release serves with: its processor under the engine's limits for its plan
+    /// ([FrontEndLimits::engine]). None for a release with no tower.
+    ///
+    /// # Errors
+    /// As [Self::from_architecture].
+    pub fn served(architecture: &sparkflash_model::Architecture) -> Result<Option<Self>, String> {
+        match architecture.image_processor.as_ref() {
+            None => Ok(None),
+            Some(processor) => {
+                Self::from_architecture(architecture, FrontEndLimits::engine(processor.plan))
+            }
+        }
+    }
+
+    /// The span's delimiters `(open, close)`, when the template writes them.
+    #[must_use]
+    pub const fn delimiters(&self) -> Option<(u32, u32)> {
+        match self.span {
+            Span::Rows => None,
+            Span::Enclosed { open, close } => Some((open, close)),
+        }
+    }
+
+    /// The part of this front end the tower reads.
+    #[must_use]
+    pub const fn tower(&self) -> &TowerSide {
+        &self.tower
+    }
 
     /// The canvas and its token grid `(n_llm_h, n_llm_w)` for one decoded image.
     fn canvas(&self, image: RgbImage) -> Result<(RgbImage, usize, usize), VisionError> {
-        match self.plan {
+        match self.tower.plan {
             ImagePlan::PadToGrid {
                 patch,
                 downsample,
@@ -319,7 +364,7 @@ impl ImageFrontEnd {
                 let (height, width) = (image.height, image.width);
                 // The reference plans an image as `temporal` frames of one picture, its budgets
                 // counted in tokens.
-                let (canvas_height, canvas_width) = glm::smart_resize(
+                let (canvas_height, canvas_width) = token_budget::smart_resize(
                     temporal, height, width, temporal, cell, min_tokens, max_tokens,
                 )
                 .ok_or_else(|| {
@@ -328,7 +373,7 @@ impl ImageFrontEnd {
                          {min_tokens} to {max_tokens} token budget"
                     ))
                 })?;
-                let (box_height, box_width) = glm::content_box(
+                let (box_height, box_width) = token_budget::content_box(
                     height,
                     width,
                     canvas_height,

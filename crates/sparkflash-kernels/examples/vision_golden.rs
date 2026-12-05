@@ -21,7 +21,7 @@
 //! the aligner rows (bf16 [rows, 5120]); `delims.bin` holds image_start, image_newline and
 //! image_end (bf16 [3, 5120]).
 //!
-//! The canvas comes from sparkflash-vision's `prepare`, so the patch check covers the front end and
+//! The canvas comes from the release's served front end, so the patch check covers the front end and
 //! the patchify kernel together. It must be exact for a lossless file; a JPEG decodes within 4
 //! levels of libjpeg-turbo (D59), so its patches are reported, not judged. The delimiter rows must
 //! be exact too. The later
@@ -42,13 +42,14 @@ use sparkflash_kernels::cuda_driver::{Cuda, Deviceptr};
 use sparkflash_kernels::vision_tower::{
     DIM, Delimiter, PATCH, PATCH_FEATURES, PATCH_STRIDE, Probe, ROW, VisionShape, VisionTower,
 };
-use sparkflash_vision::{ImageFormat, PrepOptions, prepare};
+use sparkflash_model::vision::{VisionCodec as _, VisionOptions};
+use sparkflash_vision::{DecodeLimits, ImageFormat};
 use std::path::PathBuf;
 use std::time::Instant;
 
 #[path = "support/golden.rs"]
 mod golden;
-use golden::{bf16s, download, read, report, samples};
+use golden::{bf16s, download, front, read, report};
 
 struct Args {
     checkpoint: PathBuf,
@@ -98,7 +99,8 @@ fn run() -> Result<(), String> {
         .map_err(|error| format!("checkpoint source: {error}"))?;
     let cubin = read(&args.cubin)?;
     let started = Instant::now();
-    let mut tower = VisionTower::load(&cuda, &cubin, &source, &samples(&args.checkpoint)?)?;
+    let front = front(&args.checkpoint)?;
+    let mut tower = VisionTower::load(&cuda, &cubin, &source, front.tower().samples())?;
     println!(
         "loaded {:.0} MB of weights in {:.1} s",
         tower.device_bytes() as f64 / 1e6,
@@ -132,7 +134,14 @@ fn run() -> Result<(), String> {
         let image = meta["image"]
             .as_str()
             .ok_or_else(|| format!("{name}.json: no image"))?;
-        let prepared = prepare(&read(&args.images.join(image))?, &PrepOptions::default())
+        let bytes = read(&args.images.join(image))?;
+        let options = VisionOptions {
+            max_bytes: DecodeLimits::RECIPE.max_bytes,
+            max_dimension: DecodeLimits::RECIPE.max_dimension,
+            max_long_side: None,
+        };
+        let prepared = front
+            .prepare(&bytes, &options)
             .map_err(|error| format!("{image}: {error}"))?;
         let (height, width) = (prepared.grid.best_height, prepared.grid.best_width);
         let shape = VisionShape::of_with_patch(height, width, PATCH)?;
@@ -165,7 +174,7 @@ fn run() -> Result<(), String> {
                 .count();
             mismatched += got[PATCH_FEATURES..].iter().filter(|v| **v != 0).count();
         }
-        let lossy = prepared.format == ImageFormat::Jpeg;
+        let lossy = ImageFormat::sniff(&bytes) == Some(ImageFormat::Jpeg);
         println!(
             "  patches: {mismatched} values differ{}",
             if lossy {

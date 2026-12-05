@@ -12,91 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Image file to ViT canvas: decode, plan, then `ImageOps.pad` as the reference's `load_image`
-//! does, and the content key the prefix cache matches images by.
-
-use std::sync::Arc;
+//! The canvas steps the front end ([crate::front_end]) shares: the low-detail shrink, the
+//! centred and top-left pads (`ImageOps.pad` and `tvF.pad`), and the content key the prefix cache
+//! matches images by. The fill, the plan and the placement are the release's.
 
 use sha2::{Digest, Sha256};
 
-use crate::VisionError;
-use crate::decode::{DecodeLimits, ImageFormat, decode};
-use crate::plan::{Geometry, Grid, plan_grid};
+use crate::plan::Grid;
 use crate::resample::{RgbImage, resize_bicubic};
-
-/// The fill `load_image` pads with.
-pub const PAD: u8 = 127;
-
-/// How [`prepare`] treats an image.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PrepOptions {
-    /// Size limits checked before decoding.
-    pub limits: DecodeLimits,
-    /// Low detail: shrink the decoded image so that its long side is at most this many pixels
-    /// before planning. The recipe shrinks with OpenCV's `INTER_AREA`; this uses the same Pillow
-    /// BICUBIC as the pad, so a low-detail canvas is not the recipe's bit for bit.
-    pub max_long_side: Option<u32>,
-    /// The vision tower's shape.
-    pub geometry: Geometry,
-}
-
-impl Default for PrepOptions {
-    fn default() -> Self {
-        Self {
-            limits: DecodeLimits::RECIPE,
-            max_long_side: None,
-            geometry: Geometry::V41,
-        }
-    }
-}
-
-/// One image ready for the ViT.
-#[derive(Clone, PartialEq, Eq)]
-pub struct PreparedImage {
-    /// Canvas size and token grid.
-    pub grid: Grid,
-    /// The canvas: `best_height * best_width * 3` bytes of RGB, rows top to bottom.
-    pub pixels: Arc<[u8]>,
-    /// [`content_key`] of the canvas.
-    pub key: [u8; 32],
-    /// The file's format.
-    pub format: ImageFormat,
-    /// Decoded width and height, before any low-detail shrink.
-    pub source: (usize, usize),
-}
-
-impl std::fmt::Debug for PreparedImage {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PreparedImage")
-            .field("grid", &self.grid)
-            .field("format", &self.format)
-            .field("source", &self.source)
-            .finish_non_exhaustive()
-    }
-}
-
-/// Decodes, plans and pads one image file.
-///
-/// # Errors
-///
-/// Whatever [`decode`] refuses.
-pub fn prepare(bytes: &[u8], options: &PrepOptions) -> Result<PreparedImage, VisionError> {
-    let format = ImageFormat::sniff(bytes);
-    let mut image = decode(bytes, &options.limits)?;
-    let source = (image.width, image.height);
-    if let Some(limit) = options.max_long_side {
-        image = shrink_long_side(&image, limit as usize);
-    }
-    let grid = plan_grid(image.width, image.height, &options.geometry);
-    let canvas = pad(&image, grid.best_width, grid.best_height);
-    Ok(PreparedImage {
-        grid,
-        key: content_key(&grid, &canvas.data),
-        pixels: canvas.data.into(),
-        format: format.expect("decode sniffed it"),
-        source,
-    })
-}
 
 /// The recipe's `limit_image_mat` size: the long side scaled to `limit`, both sides rounded half
 /// away from zero and at least 1. An image already within the limit is returned as it is.
@@ -112,13 +35,6 @@ pub fn shrink_long_side(image: &RgbImage, limit: usize) -> RgbImage {
     let w = ((image.width as f64 * ratio).round() as usize).max(1);
     let h = ((image.height as f64 * ratio).round() as usize).max(1);
     resize_bicubic(image, w, h)
-}
-
-/// `ImageOps.pad(image, (width, height), color=(127, 127, 127))` with its default BICUBIC and
-/// centring.
-#[must_use]
-pub fn pad(image: &RgbImage, width: usize, height: usize) -> RgbImage {
-    pad_with(image, width, height, [PAD; 3])
 }
 
 /// `content` in the top-left corner of a `width` x `height` canvas of `fill`, the rest of the
@@ -202,28 +118,36 @@ pub fn content_key(grid: &Grid, pixels: &[u8]) -> [u8; 32] {
 mod tests {
     use super::*;
 
+    /// A fill no release states, so the pads below are told apart from the content by it alone.
+    const PAD: u8 = 127;
+
     #[test]
     fn a_canvas_sized_image_is_not_resampled() {
         let mut img = RgbImage::filled(14, 28, [1, 2, 3]);
         img.data[5] = 77;
-        assert_eq!(pad(&img, 14, 28), img);
+        assert_eq!(pad_with(&img, 14, 28, [PAD; 3]), img);
     }
 
     #[test]
     fn padding_centres_with_ties_to_even() {
         // 3 spare columns: round(1.5) = 2. 5 spare: round(2.5) = 2.
         let img = RgbImage::filled(4, 4, [9, 9, 9]);
-        let out = pad(&img, 7, 4);
+        let out = pad_with(&img, 7, 4, [PAD; 3]);
         let row: Vec<u8> = out.data[..21].iter().step_by(3).copied().collect();
         assert_eq!(row, [PAD, PAD, 9, 9, 9, 9, PAD]);
-        let out = pad(&img, 4, 9);
+        let out = pad_with(&img, 4, 9, [PAD; 3]);
         let col: Vec<u8> = (0..9).map(|y| out.data[y * 12]).collect();
         assert_eq!(col, [PAD, PAD, 9, 9, 9, 9, PAD, PAD, PAD]);
     }
 
     #[test]
     fn the_key_covers_the_grid_and_the_pixels() {
-        let g = plan_grid(640, 480, &Geometry::V41);
+        let g = Grid {
+            n_llm_h: 12,
+            n_llm_w: 16,
+            best_height: 504,
+            best_width: 672,
+        };
         let px = vec![3_u8; g.best_height * g.best_width * 3];
         let k = content_key(&g, &px);
         let mut px2 = px.clone();

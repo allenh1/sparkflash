@@ -862,3 +862,136 @@ fn kernel_files_symbols_and_images_name_no_more_model_families_than_before() {
         );
     }
 }
+
+/// The served part of a Rust source: everything before its first `#[cfg(test)]`.
+fn served_part(source: &str) -> &str {
+    source.split("#[cfg(test)]").next().unwrap_or_default()
+}
+
+/// Every `.rs` file under `directory`, recursively.
+fn rust_sources(directory: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if path.is_dir() {
+            rust_sources(&path, out);
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            out.push(path);
+        }
+    }
+}
+
+/// Doc 11 V3: the image path spells no model's geometry, normalisation or placeholder. They are
+/// the release's (its processor documents, or its layout's `[image]` section), and the kernels
+/// read the normalisation from the host's table (V1e). Test modules may spell any of them.
+#[test]
+fn no_image_geometry_or_normalisation_in_rust() {
+    const SPELLINGS: [&str; 12] = [
+        "0.48145466",
+        "0.481_454_66",
+        "0.26862954",
+        "0.268_629_54",
+        "127.5",
+        "127.0 / 255",
+        "295_936",
+        "295936",
+        "129_264",
+        "129264",
+        "Geometry::V41",
+        "0.003_921",
+    ];
+    let root = workspace_root();
+    let mut files = Vec::new();
+    rust_sources(&root.join("crates/sparkflash-vision/src"), &mut files);
+    for file in [
+        "crates/sparkflash-api/src/vision.rs",
+        "crates/sparkflash-deepseek-forward/src/tp4_forward/vision.rs",
+        "crates/sparkflash-model/src/image_processor.rs",
+        "crates/sparkflash-kernels/src/vision_tower.rs",
+        "crates/sparkflash-kernels/src/glm_tower.rs",
+        "crates/sparkflash-kernels/src/qwen_tower.rs",
+        "crates/sparkflash-kernels/src/inkling_tower.rs",
+    ] {
+        files.push(root.join(file));
+    }
+    let mut found = Vec::new();
+    for path in &files {
+        let source = std::fs::read_to_string(path)
+            .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        for spelling in SPELLINGS {
+            if served_part(&source).contains(spelling) {
+                found.push(format!("{} spells {spelling}", path.display()));
+            }
+        }
+    }
+    assert!(files.len() > 10, "the scan reads the vision tree");
+    assert!(found.is_empty(), "{found:#?}");
+}
+
+/// Doc 11 V3: the per-family image front ends are gone; one front end
+/// (`sparkflash_vision::front_end`) serves every release.
+#[test]
+fn no_family_named_vision_modules() {
+    const NAMES: [&str; 3] = ["glm_vision", "qwen_vision", "inkling_vision"];
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(workspace_root().join("crates"))
+        .expect("the workspace has a crates directory")
+        .filter_map(Result::ok)
+    {
+        rust_sources(&entry.path().join("src"), &mut files);
+    }
+    let mut found = Vec::new();
+    for path in &files {
+        let stem = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("");
+        if NAMES.contains(&stem) {
+            found.push(format!("{} is a family's front end", path.display()));
+        }
+        let source = std::fs::read_to_string(path).expect("source");
+        for name in NAMES {
+            if source.contains(&format!("mod {name}")) {
+                found.push(format!("{} declares mod {name}", path.display()));
+            }
+        }
+        if source.contains("V41Vision") {
+            found.push(format!("{} names V41Vision", path.display()));
+        }
+    }
+    assert!(found.is_empty(), "{found:#?}");
+}
+
+/// Doc 11 V3: every shipped layout with a vision stack states its image processor, so a release
+/// that ships no processor document still has one to serve from.
+#[test]
+fn every_vision_layout_has_an_image_section() {
+    let directory = workspace_root().join("models/layouts");
+    let mut vision = 0;
+    for entry in std::fs::read_dir(&directory)
+        .expect("models/layouts")
+        .filter_map(Result::ok)
+    {
+        let path = entry.path();
+        if path.extension().is_none_or(|extension| extension != "toml") {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let text = std::fs::read_to_string(&path).expect("layout");
+        let layout = sparkflash_model::layout::Layout::parse(&name, &text)
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        if layout.stacks.contains_key("vision") {
+            vision += 1;
+            assert!(
+                layout.image.is_some(),
+                "{name} has a vision stack and no [image]"
+            );
+        }
+    }
+    assert!(
+        vision >= 7,
+        "the shipped vision layouts are read ({vision})"
+    );
+}

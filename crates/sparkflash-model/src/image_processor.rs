@@ -138,7 +138,7 @@ pub enum NormaliseForm {
     Divide,
     /// `(v * rescale_factor - mean) / std`.
     Multiply,
-    /// `(v - 127.5) / 127.5`: the rescale folded into a mean and std of one half.
+    /// `(v - 255 mean) / (255 std)` with a mean and std of one half: the rescale folded in.
     Fused,
 }
 
@@ -188,7 +188,11 @@ impl Normalise {
                 (v * self.rescale_factor as f32 - self.mean[channel] as f32)
                     / self.std[channel] as f32
             }
-            NormaliseForm::Fused => (v - 127.5) / 127.5,
+            // The stated mean and std are one half (checked), so this is the centred form
+            // exactly: 255 times one half is exact in f64 and in f32.
+            NormaliseForm::Fused => {
+                (v - (255.0 * self.mean[channel]) as f32) / (255.0 * self.std[channel]) as f32
+            }
         }
     }
 
@@ -308,7 +312,10 @@ impl SampleTable {
     /// The table as the kernels read it: little-endian bf16, in entry order.
     #[must_use]
     pub fn bytes(&self) -> Vec<u8> {
-        self.bits.iter().flat_map(|bits| bits.to_le_bytes()).collect()
+        self.bits
+            .iter()
+            .flat_map(|bits| bits.to_le_bytes())
+            .collect()
     }
 }
 
@@ -750,11 +757,13 @@ impl ImageProcessor {
     }
 }
 
-/// Keys that name the document's writer, never a fact.
-const WRITER_KEYS: [&str; 3] = [
+/// Keys that name the document's writer, never a fact: its class, and `auto_map`, the classes
+/// a remote-code release loads it with (Qwen4's names its own processor module).
+const WRITER_KEYS: [&str; 4] = [
     "processor_class",
     "image_processor_type",
     "_processor_class",
+    "auto_map",
 ];
 
 /// Keys a processor document carries for video, which the engine refuses (doc 11 V2).
@@ -874,6 +883,23 @@ mod tests {
         assert_eq!(processor.sources, ["preprocessor_config.json"]);
     }
 
+    /// Qwen4's released document names its remote-code processor in `auto_map`: a writer, applied
+    /// as the same document without it.
+    #[test]
+    fn an_auto_map_names_the_writer() {
+        let mut mapped = json(FLAT);
+        mapped["auto_map"] = json(r#"{"AutoProcessor": "processing_qwen4.Qwen4VLProcessor"}"#);
+        let mut with_map = qwen();
+        with_map
+            .apply_documents(&[("preprocessor_config.json", &mapped)], &vision(16, 2))
+            .expect("auto_map is the writer's");
+        let mut flat = qwen();
+        flat.apply_documents(&[("preprocessor_config.json", &json(FLAT))], &vision(16, 2))
+            .expect("flat");
+        assert_eq!(with_map.plan, flat.plan);
+        assert_eq!(with_map.normalise, flat.normalise);
+    }
+
     #[test]
     fn a_nested_processor_config_resolves() {
         let nested = json(&format!(
@@ -982,7 +1008,10 @@ mod tests {
     /// fill normalised; a kernel past the edge of a resized or host-padded canvas never reads it,
     /// and Inkling's is its processor's -1 sample normalised, as its kernel wrote.
     #[test]
-    #[allow(clippy::excessive_precision, reason = "the kernel's literals, as it wrote them")]
+    #[allow(
+        clippy::excessive_precision,
+        reason = "the kernel's literals, as it wrote them"
+    )]
     fn every_layouts_table_holds_the_kernels_values() {
         let bits = sparkflash_weights::quant::f32_to_bf16_bits;
         let divide = |v: f32| (v / 255.0 - 0.5) / 0.5;
@@ -993,16 +1022,39 @@ mod tests {
         };
         let centred = |v: f32| (v - 127.5) / 127.5;
         for (name, text) in [
-            ("deepseek-v41.toml", include_str!("../../../models/layouts/deepseek-v41.toml")),
-            ("glm5-next.toml", include_str!("../../../models/layouts/glm5-next.toml")),
-            ("qwen36.toml", include_str!("../../../models/layouts/qwen36.toml")),
-            ("qwen38.toml", include_str!("../../../models/layouts/qwen38.toml")),
-            ("qwen38-fp8.toml", include_str!("../../../models/layouts/qwen38-fp8.toml")),
-            ("qwen4-moe-fp8.toml", include_str!("../../../models/layouts/qwen4-moe-fp8.toml")),
-            ("inkling2.toml", include_str!("../../../models/layouts/inkling2.toml")),
+            (
+                "deepseek-v41.toml",
+                include_str!("../../../models/layouts/deepseek-v41.toml"),
+            ),
+            (
+                "glm5-next.toml",
+                include_str!("../../../models/layouts/glm5-next.toml"),
+            ),
+            (
+                "qwen36.toml",
+                include_str!("../../../models/layouts/qwen36.toml"),
+            ),
+            (
+                "qwen38.toml",
+                include_str!("../../../models/layouts/qwen38.toml"),
+            ),
+            (
+                "qwen38-fp8.toml",
+                include_str!("../../../models/layouts/qwen38-fp8.toml"),
+            ),
+            (
+                "qwen4-moe-fp8.toml",
+                include_str!("../../../models/layouts/qwen4-moe-fp8.toml"),
+            ),
+            (
+                "inkling2.toml",
+                include_str!("../../../models/layouts/inkling2.toml"),
+            ),
         ] {
             let layout = crate::layout::Layout::parse(name, text).expect("a shipped layout");
-            let image = layout.image.expect("every shipped vision layout states [image]");
+            let image = layout
+                .image
+                .expect("every shipped vision layout states [image]");
             let normalise = Normalise {
                 form: image.form,
                 rescale_factor: 1.0 / 255.0,
@@ -1018,7 +1070,11 @@ mod tests {
             };
             for c in 0..3 {
                 for b in 0..=u8::MAX {
-                    assert_eq!(table.sample(b, c), bits(kernel(f32::from(b), c)), "{name} {c} {b}");
+                    assert_eq!(
+                        table.sample(b, c),
+                        bits(kernel(f32::from(b), c)),
+                        "{name} {c} {b}"
+                    );
                 }
             }
             let pad = match (image.pad.fill, image.pad.placement) {
@@ -1028,7 +1084,10 @@ mod tests {
                 }
                 (PadFill::Byte(byte), _) => f32::from(byte),
             };
-            assert!((0..3).all(|c| table.pad(c) == bits(kernel(pad, c))), "{name}");
+            assert!(
+                (0..3).all(|c| table.pad(c) == bits(kernel(pad, c))),
+                "{name}"
+            );
             assert_eq!(table.bytes().len(), 2 * SAMPLE_TABLE_LEN);
         }
     }

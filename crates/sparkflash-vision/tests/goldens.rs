@@ -19,9 +19,18 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
-use sparkflash_vision::prep::pad;
+use sparkflash_vision::prep::pad_with;
 use sparkflash_vision::{
     AlphaPolicy, DecodeLimits, Geometry, Grid, RgbImage, decode, decode_with_alpha, plan_grid,
+};
+
+/// DeepSeek V4.1 Flash's geometry, as `models/layouts/deepseek-v41.toml` states it; the goldens
+/// are its reference `load_image`'s, which pads with a 127 grey.
+const V41: Geometry = Geometry {
+    patch: 14,
+    downsample: 3,
+    max_tokens: 1024,
+    min_pixels: 295_936,
 };
 
 fn fixtures() -> PathBuf {
@@ -80,9 +89,14 @@ fn canvases_match_the_reference_load_image() {
             best_height: n[5],
             best_width: n[6],
         };
-        let grid = plan_grid(w, h, &Geometry::V41);
+        let grid = plan_grid(w, h, &V41);
         assert_eq!(grid, want, "{w}x{h}");
-        let canvas = pad(&procedural(w, h, seed), grid.best_width, grid.best_height);
+        let canvas = pad_with(
+            &procedural(w, h, seed),
+            grid.best_width,
+            grid.best_height,
+            [127; 3],
+        );
         assert_eq!(hex(&canvas.data), case[7], "{w}x{h} seed {seed}");
     }
 }

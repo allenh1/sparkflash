@@ -33,14 +33,6 @@ pub struct Geometry {
 }
 
 impl Geometry {
-    /// DeepSeek V4.1 Flash (`reference/inference_config.json`; `vision_max_wh_ratio` is null).
-    pub const V41: Self = Self {
-        patch: 14,
-        downsample: 3,
-        max_tokens: 1024,
-        min_pixels: 295_936,
-    };
-
     /// Pixels per side of one LLM token.
     #[must_use]
     pub const fn cell(&self) -> usize {
@@ -151,13 +143,127 @@ pub fn plan_grid(width: usize, height: usize, geometry: &Geometry) -> Grid {
 pub mod inkling;
 pub mod smart_resize;
 
-/// GLM-5.3-Flash's plan constants (`Glm5NextImageProcessor`, `image_processing_glm5_next.py`).
+/// The token-budget plan (`ImagePlan::TokenBudget`), as GLM-5.3-Flash's reference processor runs
+/// it (`Glm5NextImageProcessor`, `image_processing_glm5_next.py`).
 ///
 /// Its budgets are counted in **tokens**, not pixels: one token is `temporal * cell * cell`
-/// pixels, where the cell is `patch * merge` = 28. V4.1's plan ([`plan_grid`]) is the other
+/// pixels, where the cell is `patch * merge`. V4.1's plan ([`plan_grid`]) is the other
 /// convention - pixels in, tokens out - so the two are separate functions rather than one with a
-/// flag, and a checkpoint states which one it takes.
-pub mod glm {
+/// flag, and a checkpoint states which one it takes. Every number is the caller's, from the
+/// release's description.
+pub mod token_budget {
+    /// Python's `round`: half to even, which `f64::round` is not.
+    fn python_round(value: f64) -> f64 {
+        let floor = value.floor();
+        if value - floor == 0.5 {
+            if (floor as i64) % 2 == 0 {
+                floor
+            } else {
+                floor + 1.0
+            }
+        } else {
+            value.round()
+        }
+    }
+
+    /// `math.ceil(value / factor) * factor` for positive integers, without the float.
+    fn align(value: usize, factor: usize) -> usize {
+        value.div_ceil(factor) * factor
+    }
+
+    /// `smart_resize`: the canvas a frame batch is resized to, in pixels.
+    ///
+    /// `None` where the reference raises `ValueError`: a budget too small for one aligned patch.
+    /// `min_tokens` and `max_tokens` are in tokens; this is where the reference multiplies both
+    /// by `pixels_per_token`.
+    #[must_use]
+    pub fn smart_resize(
+        num_frames: usize,
+        height: usize,
+        width: usize,
+        temporal_factor: usize,
+        factor: usize,
+        min_tokens: usize,
+        max_tokens: usize,
+    ) -> Option<(usize, usize)> {
+        let pixels_per_token = temporal_factor * factor * factor;
+        let min_pixels = min_tokens * pixels_per_token;
+        let max_pixels = max_tokens * pixels_per_token;
+        let frames = python_round(num_frames as f64 / temporal_factor as f64) as usize;
+        let aligned_frames = temporal_factor.max(frames * temporal_factor);
+        let mut aligned_height = align(height, factor);
+        let mut aligned_width = align(width, factor);
+        let mut budget = aligned_frames * aligned_height * aligned_width;
+        // Readjust the budget when the image is under the floor.
+        if budget < min_pixels {
+            let area = (num_frames * height * width) as f64;
+            let scale = (min_pixels as f64 / area).sqrt();
+            aligned_height = align(1.max((height as f64 * scale).ceil() as usize), factor);
+            aligned_width = align(1.max((width as f64 * scale).ceil() as usize), factor);
+            budget = aligned_frames * aligned_height * aligned_width;
+        }
+        // Cut the canvas into the budget with the reference's bisection over the content height.
+        if budget > max_pixels {
+            if max_pixels < aligned_frames * factor * factor {
+                return None;
+            }
+            let (mut best_height, mut best_width) = (factor, factor);
+            let (mut low, mut high) = (1usize, height);
+            while low <= high {
+                let content_height = (low + high) / 2;
+                let content_width =
+                    1.max(((width * content_height) as f64 / height as f64).floor() as usize);
+                let candidate_height = align(content_height, factor);
+                let candidate_width = align(content_width, factor);
+                if aligned_frames * candidate_height * candidate_width <= max_pixels {
+                    best_height = candidate_height;
+                    best_width = candidate_width;
+                    low = content_height + 1;
+                } else {
+                    high = content_height - 1;
+                }
+            }
+            aligned_height = best_height;
+            aligned_width = best_width;
+        }
+        Some((aligned_height, aligned_width))
+    }
+
+    /// `Glm5NextImageProcessor.resize`'s content box: the part of the canvas the image fills,
+    /// the rest zero-padded.
+    ///
+    /// The reference passes `num_frames = temporal_factor` for an image, so the canvas it plans is
+    /// two frames' worth; the scale it then applies is measured on `temporal_factor * height *
+    /// width`, which is the frame count it planned with - not the caller's.
+    #[must_use]
+    pub fn content_box(
+        height: usize,
+        width: usize,
+        target_height: usize,
+        target_width: usize,
+        temporal_factor: usize,
+        factor: usize,
+        min_tokens: usize,
+    ) -> (usize, usize) {
+        let pixels_per_token = temporal_factor * factor * factor;
+        let mut scale =
+            (target_height as f64 / height as f64).min(target_width as f64 / width as f64);
+        if temporal_factor * height * width >= pixels_per_token * min_tokens {
+            scale = scale.min(1.0);
+        }
+        (
+            1.max(target_height.min((height as f64 * scale) as usize)),
+            1.max(target_width.min((width as f64 * scale) as usize)),
+        )
+    }
+}
+
+/// GLM-5.3-Flash's processor as its reference writes it, the numbers its release states: the host
+/// reference the token-budget plan and the tower's patch layout are checked against.
+#[cfg(test)]
+mod glm {
+    pub use crate::plan::token_budget::{content_box, smart_resize};
+
     /// ViT patch side in pixels (`patch_size`).
     pub const PATCH: usize = 14;
     /// Downsample per side into the LLM (`merge_size`).
@@ -290,116 +396,20 @@ pub mod glm {
         }
         tokens
     }
-
-    /// Python's `round`: half to even, which `f64::round` is not.
-    fn python_round(value: f64) -> f64 {
-        let floor = value.floor();
-        if value - floor == 0.5 {
-            if (floor as i64) % 2 == 0 {
-                floor
-            } else {
-                floor + 1.0
-            }
-        } else {
-            value.round()
-        }
-    }
-
-    /// `math.ceil(value / factor) * factor` for positive integers, without the float.
-    fn align(value: usize, factor: usize) -> usize {
-        value.div_ceil(factor) * factor
-    }
-
-    /// `smart_resize`: the canvas a frame batch is resized to, in pixels.
-    ///
-    /// `None` where the reference raises `ValueError`: a budget too small for one aligned patch.
-    /// `min_tokens` and `max_tokens` are in tokens; this is where the reference multiplies both
-    /// by `pixels_per_token`.
-    #[must_use]
-    pub fn smart_resize(
-        num_frames: usize,
-        height: usize,
-        width: usize,
-        temporal_factor: usize,
-        factor: usize,
-        min_tokens: usize,
-        max_tokens: usize,
-    ) -> Option<(usize, usize)> {
-        let pixels_per_token = temporal_factor * factor * factor;
-        let min_pixels = min_tokens * pixels_per_token;
-        let max_pixels = max_tokens * pixels_per_token;
-        let frames = python_round(num_frames as f64 / temporal_factor as f64) as usize;
-        let aligned_frames = temporal_factor.max(frames * temporal_factor);
-        let mut aligned_height = align(height, factor);
-        let mut aligned_width = align(width, factor);
-        let mut budget = aligned_frames * aligned_height * aligned_width;
-        // Readjust the budget when the image is under the floor.
-        if budget < min_pixels {
-            let area = (num_frames * height * width) as f64;
-            let scale = (min_pixels as f64 / area).sqrt();
-            aligned_height = align(1.max((height as f64 * scale).ceil() as usize), factor);
-            aligned_width = align(1.max((width as f64 * scale).ceil() as usize), factor);
-            budget = aligned_frames * aligned_height * aligned_width;
-        }
-        // Cut the canvas into the budget with the reference's bisection over the content height.
-        if budget > max_pixels {
-            if max_pixels < aligned_frames * factor * factor {
-                return None;
-            }
-            let (mut best_height, mut best_width) = (factor, factor);
-            let (mut low, mut high) = (1usize, height);
-            while low <= high {
-                let content_height = (low + high) / 2;
-                let content_width =
-                    1.max(((width * content_height) as f64 / height as f64).floor() as usize);
-                let candidate_height = align(content_height, factor);
-                let candidate_width = align(content_width, factor);
-                if aligned_frames * candidate_height * candidate_width <= max_pixels {
-                    best_height = candidate_height;
-                    best_width = candidate_width;
-                    low = content_height + 1;
-                } else {
-                    high = content_height - 1;
-                }
-            }
-            aligned_height = best_height;
-            aligned_width = best_width;
-        }
-        Some((aligned_height, aligned_width))
-    }
-
-    /// `Glm5NextImageProcessor.resize`'s content box: the part of the canvas the image fills,
-    /// the rest zero-padded.
-    ///
-    /// The reference passes `num_frames = temporal_factor` for an image, so the canvas it plans is
-    /// two frames' worth; the scale it then applies is measured on `temporal_factor * height *
-    /// width`, which is the frame count it planned with - not the caller's.
-    #[must_use]
-    pub fn content_box(
-        height: usize,
-        width: usize,
-        target_height: usize,
-        target_width: usize,
-        temporal_factor: usize,
-        factor: usize,
-        min_tokens: usize,
-    ) -> (usize, usize) {
-        let pixels_per_token = temporal_factor * factor * factor;
-        let mut scale =
-            (target_height as f64 / height as f64).min(target_width as f64 / width as f64);
-        if temporal_factor * height * width >= pixels_per_token * min_tokens {
-            scale = scale.min(1.0);
-        }
-        (
-            1.max(target_height.min((height as f64 * scale) as usize)),
-            1.max(target_width.min((width as f64 * scale) as usize)),
-        )
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// DeepSeek V4.1 Flash's geometry, as `models/layouts/deepseek-v41.toml` states it (its
+    /// `reference/inference_config.json`; `vision_max_wh_ratio` is null).
+    const V41: Geometry = Geometry {
+        patch: 14,
+        downsample: 3,
+        max_tokens: 1024,
+        min_pixels: 295_936,
+    };
 
     /// deepseek-recipe-core 0.2.0 `token_spec.rs`: width, height, token count, best width, best
     /// height, n_llm_h, n_llm_w. The recipe iterates its plan to a fixed point; the reference plans
@@ -445,7 +455,7 @@ mod tests {
 
     #[test]
     fn the_plan_matches_the_recipe_vectors() {
-        let g = Geometry::V41;
+        let g = V41;
         for &(w, h, tokens, best_w, best_h, n_h, n_w) in RECIPE {
             let grid = plan_grid(w, h, &g);
             assert_eq!(
@@ -464,7 +474,7 @@ mod tests {
 
     #[test]
     fn a_planned_canvas_plans_to_itself() {
-        let g = Geometry::V41;
+        let g = V41;
         for &(w, h, ..) in RECIPE {
             let grid = plan_grid(w, h, &g);
             assert_eq!(plan_grid(grid.best_width, grid.best_height, &g), grid);
@@ -473,7 +483,7 @@ mod tests {
 
     #[test]
     fn extreme_aspect_ratios_collapse_to_one_row_or_column() {
-        let g = Geometry::V41;
+        let g = V41;
         let wide = plan_grid(8192, 1, &g);
         assert_eq!((wide.n_llm_h, wide.n_llm_w), (1, 1021));
         assert_eq!((wide.best_height, wide.best_width), (42, 42882));
@@ -485,7 +495,7 @@ mod tests {
 
     #[test]
     fn no_size_up_to_the_limit_exceeds_the_budget() {
-        let g = Geometry::V41;
+        let g = V41;
         let sides = [
             1, 2, 3, 13, 14, 15, 41, 42, 43, 100, 543, 544, 545, 1000, 4097, 8192,
         ];
