@@ -5457,7 +5457,37 @@ fn served_descriptor(
             .map(|family| family.model_id().to_owned())
             .or_else(|| family_of_checkpoint(directory))
     });
+    if model.is_none()
+        && detected.is_none()
+        && let Some(novel) = checkpoint.and_then(novel_descriptor)
+    {
+        return novel;
+    }
     reference_descriptor(model.or(detected.as_deref()))
+}
+
+/// The descriptor of a checkpoint no registry family names (doc 11 C3a): its own id (the hub
+/// repository a cache snapshot sits in, else the directory's name), the family, `model_type` and
+/// vocabulary its `config.json` states, and its own position window as both the context and the
+/// output ceiling. Nothing is read from the default arm's card but the capabilities, which the
+/// engine narrows: answering as DeepSeek, or under DeepSeek's window, would misname the weights
+/// and the numerics key. `None` when the directory has no usable configuration.
+fn novel_descriptor(checkpoint: &std::path::Path) -> Option<sparkflash_model::ModelDescriptor> {
+    let directory = pack::checkpoint_directory(checkpoint);
+    let text = std::fs::read_to_string(directory.join(CHECKPOINT_CONFIG_NAME)).ok()?;
+    let architecture = sparkflash_model::Architecture::from_json(&text).ok()?;
+    let mut descriptor = sparkflash_model::default_model().clone();
+    descriptor.id = dynamic::directory_id(&directory);
+    descriptor.family.clone_from(&architecture.family);
+    descriptor.model_type.clone_from(&architecture.family);
+    descriptor.label.clone_from(&architecture.family);
+    descriptor.weights_id.clone_from(&descriptor.id);
+    descriptor.vocab_size = architecture.vocab_size;
+    if architecture.max_position_embeddings > 0 {
+        descriptor.context_tokens = architecture.max_position_embeddings;
+        descriptor.max_output_tokens = architecture.max_position_embeddings;
+    }
+    Some(descriptor)
 }
 
 /// The family a checkpoint's own `config.json` declares, whether or not this build carries a pack
@@ -10363,6 +10393,34 @@ mod device_token_serve_tests {
         // release's protocol bound (V4.1's 393,216) is not this model's.
         assert_eq!(output_ceiling(1_048_576, None, 1_048_576), 1_048_576);
         assert_eq!(output_ceiling(1_048_576, None, 262_144), 262_144);
+    }
+
+    #[test]
+    fn a_checkpoint_no_family_names_is_served_under_its_own_id_and_window() {
+        // doc 11 C3a: a dense Qwen3.6 that no arm names answered as DeepSeek, under DeepSeek's
+        // 1M window, and announced DeepSeek's numerics key.
+        let text = include_str!("../../sparkflash-model/config/qwen36_flash_35b_a3b_fp8.hf.json")
+            .replace("\"qwen3_5_moe_text\"", "\"qwen3_5_text\"")
+            .replace("\"qwen3_5_moe\"", "\"qwen3_5\"");
+        let window = sparkflash_model::Architecture::from_json(&text)
+            .expect("the dense spelling parses")
+            .max_position_embeddings;
+        let root = tempfile::tempdir().expect("a scratch directory");
+        let snapshot = root
+            .path()
+            .join("models--acme--Dense-27B/snapshots/0123abcd");
+        std::fs::create_dir_all(&snapshot).expect("the snapshot directory");
+        std::fs::write(snapshot.join(CHECKPOINT_CONFIG_NAME), &text).expect("the config");
+        let descriptor = served_descriptor(None, Some(&snapshot));
+        assert_eq!(descriptor.id, "acme/Dense-27B");
+        assert_eq!(descriptor.family, "qwen3_5");
+        assert_eq!(descriptor.context_tokens, window);
+        assert_eq!(descriptor.max_output_tokens, window);
+        // The operator's --model still names it.
+        assert_eq!(
+            served_descriptor(Some("acme/Other"), Some(&snapshot)).id,
+            "acme/Other"
+        );
     }
 
     #[test]

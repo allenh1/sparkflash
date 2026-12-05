@@ -2066,8 +2066,8 @@ impl Architecture {
     /// DeltaNet's gated norm is a separate, conventionally centred tensor and is not covered.
     ///
     /// This is a family fact the released document does not spell out: the Transformers config
-    /// classes hard-code `Qwen3_5MoeRMSNorm`/`Qwen4ExpRMSNorm`/`Qwen4MoeRMSNorm` with a
-    /// zero-initialised weight.
+    /// classes hard-code `Qwen3_5RMSNorm`/`Qwen3_5MoeRMSNorm`/`Qwen4ExpRMSNorm`/`Qwen4MoeRMSNorm`
+    /// with a zero-initialised weight (the dense Qwen3.5/3.6 releases, `qwen3_5`, share it).
     /// The released layouts state it as `rms_norm.weight = zero_centred` (milestone 5 V1); the
     /// family rule stays until the BF16 checkpoints, which match no layout yet, have theirs
     /// (doc 09 N1), and a layout that states the fact must agree with it.
@@ -2075,7 +2075,9 @@ impl Architecture {
     pub fn zero_centered_norms(&self) -> bool {
         matches!(
             self.family.as_str(),
-            "qwen3_5_moe"
+            "qwen3_5"
+                | "qwen3_5_text"
+                | "qwen3_5_moe"
                 | "qwen3_5_moe_text"
                 | "qwen4_exp"
                 | "qwen4_exp_text"
@@ -4083,6 +4085,21 @@ mod tests {
         include_str!("../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json");
     const GLM: &str = include_str!("../../../models/configs/glm53_flash.hf.json");
     const QWEN: &str = include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json");
+
+    /// The dense Qwen3.5/3.6 releases (`qwen3_5`, Qwen3.6-27B among them) store their RMSNorm
+    /// gains around zero as the MoE releases do; read plain, every norm scales the stream to near
+    /// zero and the head answers a near-uniform distribution (doc 11 C3a).
+    #[test]
+    fn the_dense_qwen3_5_family_has_zero_centred_norms() {
+        let text = include_str!("../config/qwen36_flash_35b_a3b_fp8.hf.json")
+            .replace("\"qwen3_5_moe_text\"", "\"qwen3_5_text\"")
+            .replace("\"qwen3_5_moe\"", "\"qwen3_5\"");
+        let dense = Architecture::from_json(&text).expect("the dense spelling parses");
+        assert_eq!(dense.family, "qwen3_5");
+        assert!(dense.zero_centered_norms());
+        let glm = Architecture::from_json(GLM).expect("GLM");
+        assert!(!glm.zero_centered_norms(), "GLM's gains are plain");
+    }
 
     #[test]
     fn weight_only_fp8_clears_only_the_activation_scheme() {
