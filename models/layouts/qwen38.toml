@@ -18,6 +18,9 @@
 
 schema = 1
 id = "qwen38-flash-next-nvfp4"
+# The release this layout describes: Qwen3.8 has two releases of one architecture, and the
+# checkpoint's matched layout names which it serves as (D199).
+served_id = "nvidia/Qwen3.8-Flash-Next-NVFP4"
 
 [match]
 architectures = ["Qwen4ExpForConditionalGeneration"]

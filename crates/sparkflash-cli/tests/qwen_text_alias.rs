@@ -44,11 +44,14 @@ fn text_only_checkpoint() -> (tempfile::TempDir, PathBuf) {
     let mut flat = nested["text_config"].clone();
     flat["model_type"] = json!("qwen4_exp_text");
     flat["architectures"] = json!(["Qwen4ExpTextForCausalLM"]);
+    // The quantizer is what tells Qwen3.8's two releases apart (D199): a text-only checkpoint
+    // carries it at the root as the nested one does.
     for field in [
         "tie_word_embeddings",
         "image_token_id",
         "vision_start_token_id",
         "vision_end_token_id",
+        "quantization_config",
     ] {
         flat[field] = nested[field].clone();
     }

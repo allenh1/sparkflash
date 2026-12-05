@@ -369,10 +369,9 @@ impl DeviceLayer<'_> {
         source: Option<&sparkflash_engine::safetensors::SafeTensorsSource>,
         cap: usize,
     ) -> Result<(), String> {
-        // The base's grouped-query bodies turn the multimodal rotary as a text token's (its three
-        // positions equal); an image's positions differ by axis, which the base does not carry.
-        if let Some(refusal) =
-            crate::device_link::tower_refusal(crate::plan::description().values())
+        // A tower the base cannot open (no tower stated, a rotary the base does not turn over
+        // image positions, or no catalogued kernel at its shape) is refused by name.
+        if let Some(refusal) = crate::device_link::tower_refusal(crate::plan::description().plan())
         {
             return Err(refusal);
         }

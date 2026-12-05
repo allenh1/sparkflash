@@ -58,34 +58,61 @@ pub const CENTRED_VISION_CUBIN: &str = "centred_vision_sm121.cubin";
 /// Whether the device path serves images with the cubins in `cubins`: every rank asks the same
 /// question of the same staged directory, so every rank gives the same answer.
 ///
-/// `values` are the served model's: the serve's front reads them from the checkpoint it planned,
-/// before an epoch installs the plan; the epoch reads the installed description's.
+/// `plan` is the served model's: the serve's front plans the checkpoint before an epoch installs
+/// the plan; the epoch reads the installed description's.
 #[must_use]
-pub fn vision_enabled(cubins: &Path, values: &sparkflash_engine::config::ModelConfig) -> bool {
+pub fn vision_enabled(cubins: &Path, plan: &sparkflash_ops::EnginePlan) -> bool {
     sparkflash_model::active_profile()
         .diagnostics
         .vision
         .unwrap_or(true)
         && cubins.join(VISION_CUBIN).is_file()
-        && tower_refusal(values).is_none()
+        && tower_refusal(plan).is_none()
 }
 
-/// Why the base opens no tower for the model whose values are `values`, if it opens none. Such a
-/// serve takes text only: a request carrying an image is refused by name, and the boot check
-/// judges the language parts alone.
+/// Why the base opens no tower for the model `plan` describes, if it opens none. Such a serve
+/// takes text only: a request carrying an image is refused by name, and the boot check judges the
+/// language parts alone.
 ///
 /// A checkpoint that states no tower (no `vision_config`, so no `vision_n_layers`) has none to
-/// open, whatever cubins are staged: a text-only decoder is one. A grouped-query stack with a
-/// multimodal rotary is the other (Qwen3.8's): the base turns a text token's rotary with its
-/// three positions equal, and an image's positions differ by axis.
+/// open, whatever cubins are staged: a text-only decoder is one. A grouped-query stack whose
+/// multimodal rotary the base does not turn over image positions is another. The third is a
+/// tower the catalogue builds no kernel for at the checkpoint's shape (Qwen3.8's 2,560-wide
+/// merger beside Qwen4's 2,048): its parts are named with the catalogue's own reasons, the same
+/// answer the whole-plan boot check gives.
 #[must_use]
-pub fn tower_refusal(values: &sparkflash_engine::config::ModelConfig) -> Option<String> {
+pub fn tower_refusal(plan: &sparkflash_ops::EnginePlan) -> Option<String> {
+    let values = match crate::plan::values_from_plan(plan) {
+        Ok(values) => values,
+        Err(error) => return Some(format!("vision: the plan states no values: {error}")),
+    };
     if !values.vision_enabled() {
         return Some("vision: the checkpoint states no vision tower".to_owned());
     }
-    values
+    if let Some(refusal) = values
         .gqa
         .and_then(|geometry| geometry.refuse_unbuilt("vision", false).err())
+    {
+        return Some(refusal);
+    }
+    let resolver = sparkflash_ops::resolver::KernelResolver::new(
+        plan.target(),
+        sparkflash_ops::resolver::Availability::Catalogue,
+    );
+    let unbuilt: Vec<String> = resolver
+        .boot_check(plan)
+        .err()
+        .unwrap_or_default()
+        .iter()
+        .filter(|error| sparkflash_ops::parts::is_vision_part(error.part))
+        .map(ToString::to_string)
+        .collect();
+    (!unbuilt.is_empty()).then(|| {
+        format!(
+            "vision: the catalogue builds no kernel for this tower: {}",
+            unbuilt.join("; ")
+        )
+    })
 }
 
 /// The image placeholder's id, from the plan's own description.

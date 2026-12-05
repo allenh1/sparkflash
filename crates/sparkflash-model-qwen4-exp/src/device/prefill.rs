@@ -284,7 +284,7 @@ impl PrefillPlan {
         };
         let ours = |name: &str| SWITCHES.contains(&name).then(|| lookup(name)).flatten();
         let mut profile = sparkflash_model::profile::ModelProfile::from_toml(include_str!(
-            "../../config/qwen38_flash_next_nvfp4.toml"
+            "../../../../models/profiles/qwen38_flash_next_nvfp4.toml"
         ))
         .map_err(refuse)?;
         profile.apply_env(ours).map_err(refuse)?;

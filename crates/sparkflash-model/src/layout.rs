@@ -86,6 +86,10 @@ pub struct Layout {
     pub id: String,
     /// The shipped layout this cache file replaces, if any.
     pub replaces: Option<String>,
+    /// The served id of the release this layout describes, where a family has more than one
+    /// release (D199): the checkpoint's matched layout, not the first descriptor of its family,
+    /// names what it serves as.
+    pub served_id: Option<String>,
     /// The architectures values this layout describes.
     pub architectures: Vec<String>,
     /// The root model_type values this layout describes.
@@ -662,6 +666,8 @@ struct RawLayout {
     id: String,
     #[serde(default)]
     replaces: Option<String>,
+    #[serde(default)]
+    served_id: Option<String>,
     #[serde(rename = "match")]
     matcher: RawMatch,
     #[serde(default)]
@@ -1259,6 +1265,7 @@ impl Layout {
         Ok(Self {
             id: raw.id,
             replaces: raw.replaces,
+            served_id: raw.served_id,
             architectures: raw.matcher.architectures,
             model_types: raw.matcher.model_types,
             quantizations: raw.matcher.quantization,
@@ -1295,7 +1302,12 @@ impl Layout {
                 .architectures
                 .iter()
                 .any(|name| architecture.architectures.iter().any(|have| have == name))
-                || self.model_types.contains(&architecture.family))
+                || {
+                    // A text-only release names its family `<family>_text` (one alias, folded by
+                    // the registry's helper for every lookup).
+                    let family = crate::canonical_model_type(&architecture.family);
+                    self.model_types.iter().any(|name| name == family)
+                })
     }
 
     /// Read the layout's keys into coverage, apply its wiring facts to architecture, and return
@@ -3217,11 +3229,19 @@ fn layout_value(value: &Value, layout: &Layout, what: &str) -> Result<LayoutValu
 }
 
 /// Read a dotted config path, recording every member along it.
+///
+/// A text-only release writes its language configuration at the document root, with no
+/// `text_config` wrapper: there a `text_config.` path reads from the root, as
+/// [Architecture::from_json] reads either form.
 fn read_path<'a>(
     root: &'a Value,
     path: &str,
     layout: &Layout,
 ) -> Result<Option<&'a Value>, LayoutError> {
+    let path = match path.strip_prefix("text_config.") {
+        Some(rest) if read_key(root, "text_config").is_none() => rest,
+        _ => path,
+    };
     let mut value = root;
     for segment in path.split('.') {
         if segment.is_empty() {

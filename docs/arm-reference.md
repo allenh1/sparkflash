@@ -210,7 +210,7 @@ Every arm has one typed TOML profile:
 
 | model | profile |
 | :-- | :-- |
-| Qwen3.8-Flash-Next (NVFP4 and FP8) | `crates/sparkflash-model-qwen4-exp/config/qwen38_flash_next_nvfp4.toml` |
+| Qwen3.8-Flash-Next (NVFP4 and FP8) | `models/profiles/qwen38_flash_next_nvfp4.toml` |
 | GLM-5.3-Flash | `models/profiles/glm53_flash.toml` |
 | DeepSeek-V4.1-Flash | `crates/sparkflash-model-deepseek-v41/config/deepseek_v41_flash.toml` |
 | NVIDIA Nemotron Labs Dory1.0-4B (BF16) | `crates/sparkflash-model-dory/config/dory1_0_4b_bf16.toml` |
