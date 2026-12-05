@@ -318,6 +318,7 @@ role = "norm"
 dtype = "bf16"
 shape = ["hidden"]
 split = "whole"
+resident = "special-tokens"
 
 [[tensor]]
 name = "lm_head.weight"
@@ -597,6 +598,7 @@ role = "mtp"
 dtype = "dense"
 shape = ["q_lora", "hidden"]
 split = "whole"
+resident = "attention-replicated"
 repeat = "mtp"
 when = { attention = "mla" }
 
@@ -619,6 +621,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["q_lora"]
 split = "whole"
+resident = "attention-replicated"
 repeat = "mtp"
 when = { attention = "mla" }
 
@@ -641,6 +644,7 @@ role = "mtp"
 dtype = "dense"
 shape = ["heads * nope", "q_lora"]
 split = "rows"
+resident = "attention-column"
 repeat = "mtp"
 when = { attention = "mla" }
 
@@ -663,6 +667,7 @@ role = "mtp"
 dtype = "dense"
 shape = ["kv_lora", "hidden"]
 split = "whole"
+resident = "attention-replicated"
 repeat = "mtp"
 when = { attention = "mla" }
 
@@ -685,6 +690,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["kv_lora"]
 split = "whole"
+resident = "attention-replicated"
 repeat = "mtp"
 when = { attention = "mla" }
 
@@ -707,6 +713,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["heads * (nope + v_head)", "kv_lora"]
 split = "rows"
+resident = "attention-column"
 repeat = "mtp"
 when = { attention = "mla" }
 
@@ -730,6 +737,7 @@ role = "mtp"
 dtype = "dense"
 shape = ["hidden", "heads * v_head"]
 split = "columns"
+resident = "attention-row"
 repeat = "mtp"
 when = { attention = "mla" }
 
@@ -753,6 +761,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["index_heads * index_dim", "q_lora"]
 split = "whole"
+resident = "attention-aux"
 repeat = "mtp"
 when = { attention = "mla", indexer = true }
 
@@ -775,6 +784,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["index_dim", "hidden"]
 split = "whole"
+resident = "attention-aux"
 repeat = "mtp"
 when = { attention = "mla", indexer = true }
 
@@ -797,6 +807,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["index_dim"]
 split = "whole"
+resident = "attention-aux"
 repeat = "mtp"
 when = { attention = "mla", indexer = true }
 
@@ -819,6 +830,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["index_dim"]
 split = "whole"
+resident = "attention-aux"
 repeat = "mtp"
 when = { attention = "mla", indexer = true }
 
@@ -841,6 +853,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["index_heads", "hidden"]
 split = "whole"
+resident = "attention-aux"
 repeat = "mtp"
 when = { attention = "mla", indexer = true }
 
@@ -863,6 +876,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["index_dim", "hidden"]
 split = "whole"
+resident = "attention-aux"
 repeat = "mtp"
 when = { attention = "mla", indexer = true }
 
@@ -886,6 +900,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["index_pool", "index_dim"]
 split = "whole"
+resident = "attention-aux"
 repeat = "mtp"
 when = { attention = "mla", indexer = true }
 
@@ -942,6 +957,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["routed", "hidden"]
 split = "whole"
+resident = "router"
 repeat = "mtp"
 when = { ffn = "moe" }
 
@@ -964,6 +980,7 @@ role = "mtp"
 dtype = "f32"
 shape = ["routed"]
 split = "whole"
+resident = "router"
 repeat = "mtp"
 when = { ffn = "moe" }
 
@@ -986,6 +1003,7 @@ role = "mtp"
 dtype = "dense"
 shape = ["shared_width", "hidden"]
 split = "rows"
+resident = "shared-column"
 repeat = "mtp"
 when = { ffn = "moe" }
 
@@ -1008,6 +1026,7 @@ role = "mtp"
 dtype = "dense"
 shape = ["shared_width", "hidden"]
 split = "rows"
+resident = "shared-column"
 repeat = "mtp"
 when = { ffn = "moe" }
 
@@ -1030,6 +1049,7 @@ role = "mtp"
 dtype = "dense"
 shape = ["hidden", "shared_width"]
 split = "columns"
+resident = "shared-row"
 repeat = "mtp"
 when = { ffn = "moe" }
 
@@ -1077,6 +1097,7 @@ role = "mtp"
 dtype = "expert"
 shape = ["moe_intermediate", "hidden"]
 split = "expert_rows"
+resident = "experts-column"
 repeat = "mtp_experts"
 when = { ffn = "moe" }
 
@@ -1088,6 +1109,7 @@ role = "mtp"
 dtype = "expert"
 shape = ["moe_intermediate", "hidden"]
 split = "expert_rows"
+resident = "experts-column"
 repeat = "mtp_experts"
 when = { ffn = "moe" }
 
@@ -1099,6 +1121,7 @@ role = "mtp"
 dtype = "expert"
 shape = ["hidden", "moe_intermediate"]
 split = "expert_columns"
+resident = "experts-row"
 repeat = "mtp_experts"
 when = { ffn = "moe" }
 
@@ -1151,6 +1174,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["hidden"]
 split = "whole"
+resident = "norms"
 repeat = "mtp"
 
 [[tensor]]
@@ -1161,6 +1185,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["hidden"]
 split = "whole"
+resident = "norms"
 repeat = "mtp"
 
 # The vision tower (modeling_glm5_next.py:1525-1890).

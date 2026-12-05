@@ -479,6 +479,7 @@ role = "norm"
 dtype = "bf16"
 shape = ["hidden"]
 split = "whole"
+resident = "special-tokens"
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.input_layernorm.weight"
@@ -585,6 +586,7 @@ role = "shared_expert"
 dtype = "bf16"
 shape = [1, "hidden"]
 split = "whole"
+resident = "router"
 repeat = "layers"
 when = { ffn = "moe" }
 
@@ -937,6 +939,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["hidden"]
 split = "whole"
+resident = "norms"
 repeat = "mtp"
 
 [[tensor]]
@@ -947,6 +950,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["hidden"]
 split = "whole"
+resident = "norms"
 repeat = "mtp"
 
 [[tensor]]
@@ -957,6 +961,7 @@ role = "mtp"
 dtype = "f8e4m3"
 shape = ["2 * heads * head_dim", "hidden"]
 split = "rows"
+resident = "attention-column"
 repeat = "mtp"
 when = { attention = "gqa" }
 
@@ -968,6 +973,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["(2 * heads * head_dim + 127) / 128", "(hidden + 127) / 128"]
 split = "rows"
+resident = "attention-column"
 repeat = "mtp"
 when = { attention = "gqa" }
 
@@ -979,6 +985,7 @@ role = "mtp"
 dtype = "f8e4m3"
 shape = ["kv_heads * head_dim", "hidden"]
 split = "kv_rows"
+resident = "attention-column"
 repeat = "mtp"
 when = { attention = "gqa" }
 
@@ -990,6 +997,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["(kv_heads * head_dim + 127) / 128", "(hidden + 127) / 128"]
 split = "kv_rows"
+resident = "attention-column"
 repeat = "mtp"
 when = { attention = "gqa" }
 
@@ -1001,6 +1009,7 @@ role = "mtp"
 dtype = "f8e4m3"
 shape = ["kv_heads * head_dim", "hidden"]
 split = "kv_rows"
+resident = "attention-column"
 repeat = "mtp"
 when = { attention = "gqa" }
 
@@ -1012,6 +1021,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["(kv_heads * head_dim + 127) / 128", "(hidden + 127) / 128"]
 split = "kv_rows"
+resident = "attention-column"
 repeat = "mtp"
 when = { attention = "gqa" }
 
@@ -1023,6 +1033,7 @@ role = "mtp"
 dtype = "f8e4m3"
 shape = ["hidden", "heads * head_dim"]
 split = "columns"
+resident = "attention-row"
 repeat = "mtp"
 when = { attention = "gqa" }
 
@@ -1034,6 +1045,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["(hidden + 127) / 128", "(heads * head_dim + 127) / 128"]
 split = "columns"
+resident = "attention-row"
 repeat = "mtp"
 when = { attention = "gqa" }
 
@@ -1045,6 +1057,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["head_dim"]
 split = "whole"
+resident = "attention-replicated"
 repeat = "mtp"
 when = { attention = "gqa" }
 
@@ -1056,6 +1069,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["head_dim"]
 split = "whole"
+resident = "attention-replicated"
 repeat = "mtp"
 when = { attention = "gqa" }
 
@@ -1067,6 +1081,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["routed", "hidden"]
 split = "whole"
+resident = "router"
 repeat = "mtp"
 when = { ffn = "moe" }
 
@@ -1078,6 +1093,7 @@ role = "mtp"
 dtype = "f8e4m3"
 shape = ["shared_width", "hidden"]
 split = "rows"
+resident = "shared-column"
 repeat = "mtp"
 when = { ffn = "moe" }
 
@@ -1089,6 +1105,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["(shared_width + 127) / 128", "(hidden + 127) / 128"]
 split = "rows"
+resident = "shared-column"
 repeat = "mtp"
 when = { ffn = "moe" }
 
@@ -1100,6 +1117,7 @@ role = "mtp"
 dtype = "f8e4m3"
 shape = ["shared_width", "hidden"]
 split = "rows"
+resident = "shared-column"
 repeat = "mtp"
 when = { ffn = "moe" }
 
@@ -1111,6 +1129,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["(shared_width + 127) / 128", "(hidden + 127) / 128"]
 split = "rows"
+resident = "shared-column"
 repeat = "mtp"
 when = { ffn = "moe" }
 
@@ -1122,6 +1141,7 @@ role = "mtp"
 dtype = "f8e4m3"
 shape = ["hidden", "shared_width"]
 split = "columns"
+resident = "shared-row"
 repeat = "mtp"
 when = { ffn = "moe" }
 
@@ -1133,6 +1153,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["(hidden + 127) / 128", "(shared_width + 127) / 128"]
 split = "columns"
+resident = "shared-row"
 repeat = "mtp"
 when = { ffn = "moe" }
 
@@ -1144,6 +1165,7 @@ role = "mtp"
 dtype = "bf16"
 shape = [1, "hidden"]
 split = "whole"
+resident = "router"
 repeat = "mtp"
 when = { ffn = "moe" }
 
@@ -1155,6 +1177,7 @@ role = "mtp"
 dtype = "f8e4m3"
 shape = ["moe_intermediate", "hidden"]
 split = "rows"
+resident = "experts-column"
 repeat = "mtp_stage_experts"
 when = { ffn = "moe" }
 
@@ -1166,6 +1189,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["(moe_intermediate + 127) / 128", "(hidden + 127) / 128"]
 split = "rows"
+resident = "experts-column"
 repeat = "mtp_stage_experts"
 when = { ffn = "moe" }
 
@@ -1177,6 +1201,7 @@ role = "mtp"
 dtype = "f8e4m3"
 shape = ["moe_intermediate", "hidden"]
 split = "rows"
+resident = "experts-column"
 repeat = "mtp_stage_experts"
 when = { ffn = "moe" }
 
@@ -1188,6 +1213,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["(moe_intermediate + 127) / 128", "(hidden + 127) / 128"]
 split = "rows"
+resident = "experts-column"
 repeat = "mtp_stage_experts"
 when = { ffn = "moe" }
 
@@ -1199,6 +1225,7 @@ role = "mtp"
 dtype = "f8e4m3"
 shape = ["hidden", "moe_intermediate"]
 split = "columns"
+resident = "experts-row"
 repeat = "mtp_stage_experts"
 when = { ffn = "moe" }
 
@@ -1210,6 +1237,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["(hidden + 127) / 128", "(moe_intermediate + 127) / 128"]
 split = "columns"
+resident = "experts-row"
 repeat = "mtp_stage_experts"
 when = { ffn = "moe" }
 

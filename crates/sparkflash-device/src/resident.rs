@@ -126,6 +126,33 @@ pub enum ResidentGroup {
 }
 
 impl ResidentGroup {
+    /// Every group, in the order the rank file files them.
+    pub const ALL: [Self; 17] = [
+        Self::AttentionReplicated,
+        Self::AttentionColumn,
+        Self::AttentionRow,
+        Self::AttentionSink,
+        Self::AttentionAux,
+        Self::Norms,
+        Self::Mhc,
+        Self::Router,
+        Self::ExpertsColumn,
+        Self::ExpertsRow,
+        Self::SharedColumn,
+        Self::SharedRow,
+        Self::Embedding,
+        Self::EngramTable,
+        Self::EngramOther,
+        Self::MtpHeads,
+        Self::SpecialTokens,
+    ];
+
+    /// The group a layout's `resident` or `one_rank` key names ([Self::as_str]'s spelling).
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|group| group.as_str() == name)
+    }
+
     /// A one-word name for evidence.
     #[must_use]
     pub fn as_str(self) -> &'static str {
@@ -227,6 +254,9 @@ pub struct HeaderEntry {
     /// stride (the scaled bodies read the experts that way), where name order would put expert
     /// 10 between experts 1 and 2. `None` keeps the name's place.
     pub stacked: Option<(String, usize)>,
+    /// The class the layout's row states for this tensor ([layout_class]), when the entry was
+    /// built from a described checkpoint; `None` for a name-only entry.
+    pub class: Option<Classification>,
 }
 
 /// The tile a tensor's split share is stated in (an expert split's `tile`).
@@ -332,7 +362,15 @@ impl HeaderEntry {
             sections: Vec::new(),
             tile: None,
             stacked: None,
+            class: None,
         }
+    }
+
+    /// The same entry with the class its layout row states ([layout_class]).
+    #[must_use]
+    pub fn with_class(mut self, class: Option<Classification>) -> Self {
+        self.class = class;
+        self
     }
 
     /// The same entry as run `run` of the stacked tensor `stored` ([Self::stacked]).
@@ -406,6 +444,89 @@ fn is_wide_leaf(leaf: &str) -> bool {
             .into_iter()
             .filter_map(NvFp4Wide::leaves)
             .any(|leaves| leaves.contains(&factor))
+}
+
+/// The class a layout row states for its tensor: the group, placement and rule the rank-file
+/// plan files it by, read from the row's role, split and part, and its `paged`, `resident` and
+/// `one_rank` keys, never from its name.
+///
+/// * `paged`: the n-gram table on disk ([ResidentGroup::EngramTable], [Placement::Disk]).
+/// * `one_rank`, or a recurrent scan's own tensor (`gdn_scan`, `kda_scan`, `short_conv`) with no
+///   `resident`: one rank holds it whole in that group (attention-replicated for a scan's); past
+///   one rank the plan files it as attention by its split ([Classification::stated]).
+/// * Otherwise the rule is the split's cut ([ShardRule::cut]) and the group the row's `resident`,
+///   else its role's: attention, experts and the shared or dense MLP by the cut's axis; norm,
+///   hyper, indexer, router, the n-gram side's tensors and an MTP head by role alone. The
+///   embedding and LM head are vocabulary-parallel on every rank count, whatever split the row
+///   states for a planner that holds them whole.
+///
+/// `Ok(None)` for a tower tensor (role `vision`) and a tensor in a file of its own (a drafter's
+/// `file`), which the rank-file plan does not hold.
+///
+/// # Errors
+/// [ShardError::Plan], by the tensor's name, for a group name no group has, an `expert_axis`
+/// split, and a role and split that place the tensor in no group without a `resident` key.
+pub fn layout_class(
+    tensor: &sparkflash_model::layout::LayoutTensor,
+) -> Result<Option<Classification>, ShardError> {
+    use ResidentGroup as Group;
+    use sparkflash_model::Part;
+
+    if tensor.role == "vision" || tensor.file.is_some() {
+        return Ok(None);
+    }
+    let refuse = |why: String| ShardError::Plan(format!("{}: {why}", tensor.name));
+    let named = |key: &str, name: &str| {
+        Group::parse(name).ok_or_else(|| refuse(format!("{key} {name:?} names no resident group")))
+    };
+    if tensor.paged {
+        return Ok(Some(Classification::disk(Group::EngramTable)));
+    }
+    let one_rank = match (&tensor.one_rank, &tensor.resident) {
+        (Some(name), _) => Some(named("one_rank", name)?),
+        (None, None) if matches!(tensor.part, Part::GdnScan | Part::KdaScan | Part::ShortConv) => {
+            Some(Group::AttentionReplicated)
+        }
+        (None, _) => None,
+    };
+    if let Some(group) = one_rank {
+        return Ok(Some(Classification::stated(group)));
+    }
+    let rule = ShardRule::cut(tensor.split).ok_or_else(|| {
+        refuse(format!(
+            "its {} split cuts no share of one tensor",
+            tensor.split.name()
+        ))
+    })?;
+    if tensor.resident.is_none() && matches!(tensor.role.as_str(), "embedding" | "lm_head") {
+        return Ok(Some(Classification::resident(
+            Group::Embedding,
+            ShardRule::Column,
+        )));
+    }
+    let group = match (&tensor.resident, tensor.role.as_str(), rule) {
+        (Some(name), _, _) => named("resident", name)?,
+        (None, "norm", _) => Group::Norms,
+        (None, "hyper", _) => Group::Mhc,
+        (None, "indexer", _) => Group::AttentionAux,
+        (None, "router", _) => Group::Router,
+        (None, "ple_aux" | "ple_table", _) => Group::EngramOther,
+        (None, "mtp", _) => Group::MtpHeads,
+        (None, "attention", ShardRule::Replicated) => Group::AttentionReplicated,
+        (None, "attention", ShardRule::Column) => Group::AttentionColumn,
+        (None, "attention", ShardRule::Row) => Group::AttentionRow,
+        (None, "experts", ShardRule::Column) => Group::ExpertsColumn,
+        (None, "experts", ShardRule::Row) => Group::ExpertsRow,
+        (None, "shared_expert" | "dense_mlp", ShardRule::Column) => Group::SharedColumn,
+        (None, "shared_expert" | "dense_mlp", ShardRule::Row) => Group::SharedRow,
+        (None, role, _) => {
+            return Err(refuse(format!(
+                "role {role:?} split {} places it in no resident group; state the row's resident",
+                tensor.split.name()
+            )));
+        }
+    };
+    Ok(Some(Classification::resident(group, rule)))
 }
 
 /// Classifies one checkpoint tensor name.
@@ -1547,6 +1668,128 @@ fn slice_geometry(
 
 #[cfg(test)]
 mod tests {
+    /// The released configurations the repository carries, one per shipped layout the rank-file
+    /// plan serves (Dory's layout is its own crate's).
+    fn released_architectures() -> Vec<(&'static str, sparkflash_model::Architecture)> {
+        use sparkflash_model::Architecture;
+        let parse = |text: &str| Architecture::from_json(text).expect("a released config");
+        let mut inkling = parse(include_str!(
+            "../../../models/configs/inkling2_small.hf.json"
+        ));
+        let quant: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../models/configs/inkling2_small.hf_quant.json"
+        ))
+        .expect("Inkling's quantization document");
+        inkling
+            .apply_quant_config(&quant)
+            .expect("Inkling's per-layer formats");
+        vec![
+            (
+                "deepseek-v41",
+                parse(include_str!(
+                    "../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
+                )),
+            ),
+            (
+                "glm5-next",
+                parse(include_str!("../../../models/configs/glm53_flash.hf.json")),
+            ),
+            ("inkling2", inkling),
+            (
+                "qwen36",
+                parse(include_str!(
+                    "../../sparkflash-model/config/qwen36_flash_35b_a3b_fp8.hf.json"
+                )),
+            ),
+            (
+                "qwen38-fp8",
+                parse(include_str!(
+                    "../../../models/configs/qwen38_flash_next_fp8.hf.json"
+                )),
+            ),
+            (
+                "qwen38",
+                parse(include_str!(
+                    "../../../models/configs/qwen38_flash_next_nvfp4.hf.json"
+                )),
+            ),
+            (
+                "qwen4-moe-fp8",
+                parse(include_str!(
+                    "../../../models/configs/qwen4_35b_a3b_fp8.hf.json"
+                )),
+            ),
+        ]
+    }
+
+    /// Doc 11 W2a: every tensor of every released layout states, by its row, the class its name
+    /// classifies to today, so the plan can read the row in place of the name.
+    #[test]
+    fn the_layout_classes_equal_the_name_classes() {
+        use sparkflash_model::layout::SlotExperts;
+        let mut differences = Vec::new();
+        let mut compared = 0usize;
+        for (label, architecture) in released_architectures() {
+            let tensors = sparkflash_model::layout::described_tensors(&architecture)
+                .unwrap_or_else(|error| panic!("{label}: {error}"))
+                .unwrap_or_else(|| panic!("{label}: no layout describes it"));
+            for tensor in &tensors {
+                let class = super::layout_class(tensor);
+                let base = tensor.slot.as_deref().unwrap_or(&tensor.name);
+                let names: Vec<String> = match tensor.slot_experts {
+                    Some(SlotExperts::Stacked { experts } | SlotExperts::Shared { experts }) => (0
+                        ..experts)
+                        .map(|expert| base.replace("{expert}", &expert.to_string()))
+                        .collect(),
+                    None => vec![base.to_owned()],
+                };
+                for name in names {
+                    // A drafter's own file is no rank file's: the row states no class.
+                    if tensor.file.is_some() {
+                        if !matches!(class, Ok(None)) {
+                            differences
+                                .push(format!("{label} {name}: a file of its own, {class:?}"));
+                        }
+                        continue;
+                    }
+                    match (super::classify(&name), &class) {
+                        (Ok(by_name), Ok(by_row)) if by_name == *by_row => compared += 1,
+                        (by_name, by_row) => differences.push(format!(
+                            "{label} {name}: the name classifies {by_name:?}, the row {by_row:?}"
+                        )),
+                    }
+                }
+            }
+        }
+        assert!(
+            differences.is_empty(),
+            "{} of {} tensors differ:\n{}",
+            differences.len(),
+            differences.len() + compared,
+            differences[..differences.len().min(40)].join("\n")
+        );
+        assert!(compared > 100_000, "compared only {compared} tensors");
+    }
+
+    #[test]
+    fn the_layout_names_every_resident_group_as_the_plan_spells_it() {
+        let spelled: Vec<&str> = ResidentGroup::ALL
+            .iter()
+            .map(|group| group.as_str())
+            .collect();
+        assert_eq!(spelled, sparkflash_model::layout::RESIDENT_GROUPS);
+        let mut ordered = ResidentGroup::ALL.to_vec();
+        ordered.sort();
+        assert_eq!(
+            ordered,
+            ResidentGroup::ALL,
+            "ALL is in the rank file's order"
+        );
+        for group in ResidentGroup::ALL {
+            assert_eq!(ResidentGroup::parse(group.as_str()), Some(group));
+        }
+        assert_eq!(ResidentGroup::parse("attention"), None);
+    }
     use super::*;
 
     fn entry(name: &str, dtype: &str, shape: &[usize]) -> HeaderEntry {

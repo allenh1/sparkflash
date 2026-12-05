@@ -96,6 +96,10 @@ repeat = "layers"                # once, layers, listed_layers, experts, mtp, mt
 when = { attention = "kda" }     # attention, ffn, indexer, layers, residual, side,
                                  # or array + gt (an array entry above a threshold)
 unloaded = "the producer keeps a duplicate for its converter"
+paged = true                     # stays on disk and is paged in at serve time
+resident = "special-tokens"      # the rank file's group, when role and split don't place it
+one_rank = "mhc"                 # one rank holds it whole in this group; past one rank it is
+                                 # attention, cut by its split
 ```
 
 `name` and `shape` may use `{expression}` arithmetic over the tensor's facts, for example
@@ -112,6 +116,28 @@ type take different files. A `tiles` split is the whole-`tile` columns a rank ho
 `expert_axis` split cuts a stacked expert tensor on axis 0; `stacked_rows` and
 `stacked_columns` give every rank every expert's run of the intermediate axis, on axis 1 or the
 last axis, in whole `tile` blocks when a tile is stated.
+
+A rank file files each tensor under a resident group (doc 11 W2a). The row's role and split
+give it:
+* attention, routed experts and the shared or dense MLP take the group of the split's cut
+  (whole, then the output-row splits, then the input-column splits);
+* norm, hyper, indexer, router, the n-gram side's `ple_aux` and `ple_table`, and an `mtp` head
+  take their role's group;
+* the embedding and LM head are vocabulary-parallel on every rank count.
+
+A row that this does not place states one of three keys:
+* `paged = true` keeps the tensor on disk (an n-gram table).
+* `resident` names its group at every rank count, as the plan spells it: attention-replicated,
+  attention-column, attention-row, attention-sink, attention-aux, norms, mhc, router,
+  experts-column, experts-row, shared-column, shared-row, embedding, engram-table, engram-other,
+  mtp-heads or special-tokens. An MTP stage's attention and FFN rows state theirs, as do the
+  final norm, a sink and an NVFP4 expert's tensor-wide factors.
+* `one_rank` names the group one rank holds the tensor in, whole; past one rank the plan files
+  it as attention by its split. A recurrent scan's tensors (`gdn_scan`, `kda_scan`, `short_conv`)
+  take `one_rank = "attention-replicated"` without stating it.
+
+A tower's rows and a drafter's file are not in the rank file. A split states the cut the rank
+file holds, so a scale plane takes its weight's split.
 
 ## The prompt section
 

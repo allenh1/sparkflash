@@ -657,6 +657,13 @@ Serving cannot lose its model dispatch while a released model still serves from 
     stays as an override, and the Qwen crate's variable goes with the crate.
 * **Done when:** every pinned plan hash holds; one rank file per model is byte-identical on its
   node; load time is no slower; and `convert` dispatches on nothing.
+* **W0c, recorded 2026-12-05.** `convert --inspect` ran against every rank file in the four nodes'
+  converted homes. Each home's plan hash and layout digest equal its world-4 pin: DeepSeek (the
+  release and a fine-tune, 95,818 tensors, 344 B12x), GLM-5.3-Flash (75,761), Inkling-2
+  (a fine-tune's home, 136,164) and Qwen4 (63,900). None holds a 640-padded MoE, so W3a's
+  retirement leaves every deployed file loadable. One older Inkling-2 home is in the retired
+  plan-ordered format; `--inspect` names it as retired, and it is reconverted before it serves
+  again. So W5's refusal touches no file that serves today.
 
 ### S. One server construction (L; last)
 

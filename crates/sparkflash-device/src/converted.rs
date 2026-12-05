@@ -320,6 +320,9 @@ struct DescribedHeader {
     /// The stated rank splits by base name, each with the runs a column split's rows stack when
     /// it states several.
     splits: BTreeMap<String, (crate::shard::ShardRule, Vec<usize>)>,
+    /// The class each tensor's layout row states, by the name the plan reads it by
+    /// ([described_classes]).
+    classes: BTreeMap<String, crate::resident::Classification>,
     /// The stored formats for the projections that state one (the attention path and the FFN),
     /// dense then expert.
     formats: Option<(
@@ -369,6 +372,8 @@ fn described_header_metadata(checkpoint_dir: &Path) -> Result<DescribedHeader, S
         .map_err(|error| format!("layout {}: {error}", checkpoint_dir.display()))?
     {
         for tensor in tensors {
+            insert_class(&mut described.classes, &tensor)
+                .map_err(|error| format!("layout {}: {error}", checkpoint_dir.display()))?;
             let base_name = tensor.slot.as_deref().unwrap_or(&tensor.name);
             use crate::resident::ShareKind;
             let axis = match tensor.split {
@@ -435,6 +440,49 @@ fn described_header_metadata(checkpoint_dir: &Path) -> Result<DescribedHeader, S
     Ok(described)
 }
 
+/// The class each tensor of `architecture`'s description states ([crate::resident::layout_class]),
+/// by the name the rank-file plan reads it by: its slot, else its name, and a stacked tensor's
+/// per-expert slot once per expert. A tensor the plan does not hold (a tower's, a drafter file's)
+/// has none. Empty for an architecture no layout describes.
+///
+/// # Errors
+/// The description does not expand, or a row states no class ([crate::resident::layout_class]).
+pub fn described_classes(
+    architecture: &sparkflash_model::Architecture,
+) -> Result<BTreeMap<String, crate::resident::Classification>, String> {
+    let mut classes = BTreeMap::new();
+    for tensor in sparkflash_model::layout::described_tensors(architecture)
+        .map_err(|error| error.to_string())?
+        .unwrap_or_default()
+    {
+        insert_class(&mut classes, &tensor)?;
+    }
+    Ok(classes)
+}
+
+fn insert_class(
+    classes: &mut BTreeMap<String, crate::resident::Classification>,
+    tensor: &sparkflash_model::layout::LayoutTensor,
+) -> Result<(), String> {
+    use sparkflash_model::layout::SlotExperts;
+    let Some(class) = crate::resident::layout_class(tensor).map_err(|error| error.to_string())?
+    else {
+        return Ok(());
+    };
+    let base_name = tensor.slot.as_deref().unwrap_or(&tensor.name);
+    match tensor.slot_experts {
+        Some(SlotExperts::Stacked { experts } | SlotExperts::Shared { experts }) => {
+            for expert in 0..experts {
+                classes.insert(base_name.replace("{expert}", &expert.to_string()), class);
+            }
+        }
+        None => {
+            classes.insert(base_name.to_owned(), class);
+        }
+    }
+    Ok(())
+}
+
 /// The rank splits and share tiles a checkpoint's description states, by layout slot: what the
 /// converter plans each tensor with, so a loader that builds its own header entries plans the
 /// shares the conversion wrote. Both maps are empty without `config.json`.
@@ -446,6 +494,7 @@ pub fn described_shares(checkpoint_dir: &Path) -> Result<DescribedShares, String
     Ok(DescribedShares {
         splits: described.splits,
         tiles: described.tiles,
+        classes: described.classes,
     })
 }
 
@@ -456,6 +505,9 @@ pub struct DescribedShares {
     pub splits: BTreeMap<String, (crate::shard::ShardRule, Vec<usize>)>,
     /// The tile each tiled share is stated in (a padded expert share or a tile run).
     pub tiles: BTreeMap<String, crate::resident::SplitTile>,
+    /// The class each tensor's layout row states, by the name the plan reads it by
+    /// ([described_classes]).
+    pub classes: BTreeMap<String, crate::resident::Classification>,
 }
 
 /// The stored format a checkpoint tensor binds as, from its safetensors dtype word: `routed` is
@@ -499,6 +551,7 @@ pub fn load_checkpoint_headers_once(
         .map_err(|error| format!("preload headers in {}: {error}", checkpoint_dir.display()))?;
     let DescribedHeader {
         splits,
+        classes,
         formats,
         expert_ranges,
         tiles,
@@ -533,6 +586,7 @@ pub fn load_checkpoint_headers_once(
                         .unwrap_or_default(),
                 )
                 .with_tile(tiles.get(name).copied())
+                .with_class(classes.get(name).copied())
                 .with_stacked(
                     source
                         .stacked_run(name)

@@ -247,6 +247,7 @@ role = "norm"
 dtype = "bf16"
 shape = ["hidden"]
 split = "whole"
+resident = "special-tokens"
 
 [[tensor]]
 name = "head.weight"
@@ -358,7 +359,8 @@ part = "mla_attention"
 role = "attention"
 dtype = "f32"
 shape = ["heads"]
-split = "whole"
+split = "vector"
+resident = "attention-sink"
 repeat = "layers"
 when = { attention = "mla" }
 
@@ -400,7 +402,7 @@ part = "mla_attention"
 role = "attention"
 dtype = "f8e8m0"
 shape = ["(heads * head_dim) / quant_block[0]", "(q_lora) / quant_block[0]"]
-split = "whole"
+split = "rows"
 repeat = "layers"
 when = { attention = "mla" }
 
@@ -440,7 +442,7 @@ part = "mla_attention"
 role = "attention"
 dtype = "f8e8m0"
 shape = ["(o_groups * o_lora) / quant_block[0]", "(heads * head_dim / o_groups) / quant_block[0]"]
-split = "whole"
+split = "rows"
 repeat = "layers"
 when = { attention = "mla" }
 
@@ -460,7 +462,7 @@ part = "mla_attention"
 role = "attention"
 dtype = "f8e8m0"
 shape = ["(hidden) / quant_block[0]", "(o_groups * o_lora) / quant_block[0]"]
-split = "whole"
+split = "columns"
 repeat = "layers"
 when = { attention = "mla" }
 
@@ -1083,6 +1085,7 @@ role = "attention"
 dtype = "bf16"
 shape = ["head_dim", "hidden"]
 split = "whole"
+resident = "attention-aux"
 repeat = "listed_layers"
 layers = "kv_source_ids"
 when = { attention = "mla" }
@@ -1094,6 +1097,7 @@ role = "attention"
 dtype = "bf16"
 shape = ["head_dim"]
 split = "whole"
+resident = "attention-aux"
 repeat = "listed_layers"
 layers = "kv_source_ids"
 when = { attention = "mla" }
@@ -1107,6 +1111,7 @@ role = "attention"
 dtype = "bf16"
 shape = ["head_dim", "hidden"]
 split = "whole"
+resident = "attention-aux"
 repeat = "listed_layers"
 layers = "kv_source_ids"
 when = { attention = "mla", array = "compress_ratios", gt = 1 }
@@ -1181,6 +1186,7 @@ role = "ple_table"
 dtype = "f8e4m3"
 shape = ["engram_rows[list]", "engram_head_dim"]
 split = "whole"
+paged = true
 repeat = "listed_layers"
 layers = "engram_ids"
 when = { side = "engram" }
@@ -1192,6 +1198,7 @@ role = "ple_table"
 dtype = "f8e8m0"
 shape = ["engram_rows[list]", "engram_head_dim / quant_block[0]"]
 split = "whole"
+paged = true
 repeat = "listed_layers"
 layers = "engram_ids"
 when = { side = "engram" }
@@ -1251,6 +1258,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["hidden"]
 split = "whole"
+resident = "norms"
 repeat = "mtp_stages"
 when = { attention = "mla", ffn = "moe" }
 
@@ -1261,6 +1269,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["hidden"]
 split = "whole"
+resident = "norms"
 repeat = "mtp_stages"
 when = { attention = "mla", ffn = "moe" }
 
@@ -1271,6 +1280,7 @@ role = "mtp"
 dtype = "f32"
 shape = ["hyper_rows", "hyper_width"]
 split = "whole"
+resident = "mhc"
 repeat = "mtp_stages"
 when = { attention = "mla", ffn = "moe" }
 
@@ -1281,6 +1291,7 @@ role = "mtp"
 dtype = "f32"
 shape = ["hyper_rows"]
 split = "whole"
+resident = "mhc"
 repeat = "mtp_stages"
 when = { attention = "mla", ffn = "moe" }
 
@@ -1291,6 +1302,7 @@ role = "mtp"
 dtype = "f32"
 shape = [3]
 split = "whole"
+resident = "mhc"
 repeat = "mtp_stages"
 when = { attention = "mla", ffn = "moe" }
 
@@ -1301,6 +1313,7 @@ role = "mtp"
 dtype = "f32"
 shape = ["hyper_rows", "hyper_width"]
 split = "whole"
+resident = "mhc"
 repeat = "mtp_stages"
 when = { attention = "mla", ffn = "moe" }
 
@@ -1311,6 +1324,7 @@ role = "mtp"
 dtype = "f32"
 shape = ["hyper_rows"]
 split = "whole"
+resident = "mhc"
 repeat = "mtp_stages"
 when = { attention = "mla", ffn = "moe" }
 
@@ -1321,6 +1335,7 @@ role = "mtp"
 dtype = "f32"
 shape = [3]
 split = "whole"
+resident = "mhc"
 repeat = "mtp_stages"
 when = { attention = "mla", ffn = "moe" }
 
@@ -1331,6 +1346,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["q_lora"]
 split = "whole"
+resident = "attention-replicated"
 repeat = "mtp_stages"
 when = { attention = "mla", ffn = "moe" }
 
@@ -1341,6 +1357,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["head_dim"]
 split = "whole"
+resident = "attention-replicated"
 repeat = "mtp_stages"
 when = { attention = "mla", ffn = "moe" }
 
@@ -1350,7 +1367,8 @@ part = "mtp"
 role = "mtp"
 dtype = "f32"
 shape = ["heads"]
-split = "whole"
+split = "vector"
+resident = "attention-sink"
 repeat = "mtp_stages"
 when = { attention = "mla", ffn = "moe" }
 
@@ -1361,6 +1379,7 @@ role = "mtp"
 dtype = "dense"
 shape = ["q_lora", "hidden"]
 split = "whole"
+resident = "attention-replicated"
 repeat = "mtp_stages"
 when = { attention = "mla", ffn = "moe" }
 
@@ -1371,6 +1390,7 @@ role = "mtp"
 dtype = "f8e8m0"
 shape = ["(q_lora) / quant_block[0]", "(hidden) / quant_block[0]"]
 split = "whole"
+resident = "attention-replicated"
 repeat = "mtp_stages"
 when = { attention = "mla", ffn = "moe" }
 
@@ -1380,7 +1400,8 @@ part = "mtp"
 role = "mtp"
 dtype = "dense"
 shape = ["heads * head_dim", "q_lora"]
-split = "whole"
+split = "rows"
+resident = "attention-column"
 repeat = "mtp_stages"
 when = { attention = "mla", ffn = "moe" }
 
@@ -1390,7 +1411,8 @@ part = "mtp"
 role = "mtp"
 dtype = "f8e8m0"
 shape = ["(heads * head_dim) / quant_block[0]", "(q_lora) / quant_block[0]"]
-split = "whole"
+split = "rows"
+resident = "attention-column"
 repeat = "mtp_stages"
 when = { attention = "mla", ffn = "moe" }
 
@@ -1401,6 +1423,7 @@ role = "mtp"
 dtype = "dense"
 shape = ["head_dim", "hidden"]
 split = "whole"
+resident = "attention-replicated"
 repeat = "mtp_stages"
 when = { attention = "mla", ffn = "moe" }
 
@@ -1411,6 +1434,7 @@ role = "mtp"
 dtype = "f8e8m0"
 shape = ["(head_dim) / quant_block[0]", "(hidden) / quant_block[0]"]
 split = "whole"
+resident = "attention-replicated"
 repeat = "mtp_stages"
 when = { attention = "mla", ffn = "moe" }
 
@@ -1420,7 +1444,8 @@ part = "mtp"
 role = "mtp"
 dtype = "dense"
 shape = ["o_groups * o_lora", "heads * head_dim / o_groups"]
-split = "whole"
+split = "rows"
+resident = "attention-column"
 repeat = "mtp_stages"
 when = { attention = "mla", ffn = "moe" }
 
@@ -1430,7 +1455,8 @@ part = "mtp"
 role = "mtp"
 dtype = "f8e8m0"
 shape = ["(o_groups * o_lora) / quant_block[0]", "(heads * head_dim / o_groups) / quant_block[0]"]
-split = "whole"
+split = "rows"
+resident = "attention-column"
 repeat = "mtp_stages"
 when = { attention = "mla", ffn = "moe" }
 
@@ -1440,7 +1466,8 @@ part = "mtp"
 role = "mtp"
 dtype = "dense"
 shape = ["hidden", "o_groups * o_lora"]
-split = "whole"
+split = "columns"
+resident = "attention-row"
 repeat = "mtp_stages"
 when = { attention = "mla", ffn = "moe" }
 
@@ -1450,7 +1477,8 @@ part = "mtp"
 role = "mtp"
 dtype = "f8e8m0"
 shape = ["(hidden) / quant_block[0]", "(o_groups * o_lora) / quant_block[0]"]
-split = "whole"
+split = "columns"
+resident = "attention-row"
 repeat = "mtp_stages"
 when = { attention = "mla", ffn = "moe" }
 
@@ -1461,6 +1489,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["mtp_routed", "hidden"]
 split = "whole"
+resident = "router"
 repeat = "mtp_stages"
 when = { attention = "mla", ffn = "moe" }
 
@@ -1471,6 +1500,7 @@ role = "mtp"
 dtype = "f32"
 shape = ["mtp_routed"]
 split = "whole"
+resident = "router"
 repeat = "mtp_stages"
 when = { attention = "mla", ffn = "moe" }
 
@@ -1481,6 +1511,7 @@ role = "mtp"
 dtype = "f32"
 shape = ["mtp_routed"]
 split = "whole"
+resident = "router"
 repeat = "mtp_stages"
 when = { attention = "mla", ffn = "moe" }
 
@@ -1490,7 +1521,8 @@ part = "mtp"
 role = "mtp"
 dtype = "dense"
 shape = ["shared_width", "hidden"]
-split = "whole"
+split = "rows"
+resident = "shared-column"
 repeat = "mtp_stages"
 when = { attention = "mla", ffn = "moe" }
 
@@ -1500,7 +1532,8 @@ part = "mtp"
 role = "mtp"
 dtype = "f8e8m0"
 shape = ["(shared_width) / quant_block[0]", "(hidden) / quant_block[0]"]
-split = "whole"
+split = "rows"
+resident = "shared-column"
 repeat = "mtp_stages"
 when = { attention = "mla", ffn = "moe" }
 
@@ -1510,7 +1543,8 @@ part = "mtp"
 role = "mtp"
 dtype = "dense"
 shape = ["hidden", "shared_width"]
-split = "whole"
+split = "columns"
+resident = "shared-row"
 repeat = "mtp_stages"
 when = { attention = "mla", ffn = "moe" }
 
@@ -1520,7 +1554,8 @@ part = "mtp"
 role = "mtp"
 dtype = "f8e8m0"
 shape = ["(hidden) / quant_block[0]", "(shared_width) / quant_block[0]"]
-split = "whole"
+split = "columns"
+resident = "shared-row"
 repeat = "mtp_stages"
 when = { attention = "mla", ffn = "moe" }
 
@@ -1530,7 +1565,8 @@ part = "mtp"
 role = "mtp"
 dtype = "dense"
 shape = ["shared_width", "hidden"]
-split = "whole"
+split = "rows"
+resident = "shared-column"
 repeat = "mtp_stages"
 when = { attention = "mla", ffn = "moe" }
 
@@ -1540,7 +1576,8 @@ part = "mtp"
 role = "mtp"
 dtype = "f8e8m0"
 shape = ["(shared_width) / quant_block[0]", "(hidden) / quant_block[0]"]
-split = "whole"
+split = "rows"
+resident = "shared-column"
 repeat = "mtp_stages"
 when = { attention = "mla", ffn = "moe" }
 
@@ -1551,6 +1588,7 @@ role = "mtp"
 dtype = "f4e2m1"
 shape = ["moe_intermediate", "hidden"]
 split = "rows"
+resident = "experts-column"
 repeat = "mtp_stage_experts"
 when = { attention = "mla", ffn = "moe" }
 
@@ -1561,6 +1599,7 @@ role = "mtp"
 dtype = "f8e8m0"
 shape = ["moe_intermediate", "hidden / quant_block[0]"]
 split = "rows"
+resident = "experts-column"
 repeat = "mtp_stage_experts"
 when = { attention = "mla", ffn = "moe" }
 
@@ -1571,6 +1610,7 @@ role = "mtp"
 dtype = "f4e2m1"
 shape = ["hidden", "moe_intermediate"]
 split = "columns"
+resident = "experts-row"
 repeat = "mtp_stage_experts"
 when = { attention = "mla", ffn = "moe" }
 
@@ -1581,6 +1621,7 @@ role = "mtp"
 dtype = "f8e8m0"
 shape = ["hidden", "moe_intermediate / quant_block[0]"]
 split = "columns"
+resident = "experts-row"
 repeat = "mtp_stage_experts"
 when = { attention = "mla", ffn = "moe" }
 
@@ -1591,6 +1632,7 @@ role = "mtp"
 dtype = "f4e2m1"
 shape = ["moe_intermediate", "hidden"]
 split = "rows"
+resident = "experts-column"
 repeat = "mtp_stage_experts"
 when = { attention = "mla", ffn = "moe" }
 
@@ -1601,6 +1643,7 @@ role = "mtp"
 dtype = "f8e8m0"
 shape = ["moe_intermediate", "hidden / quant_block[0]"]
 split = "rows"
+resident = "experts-column"
 repeat = "mtp_stage_experts"
 when = { attention = "mla", ffn = "moe" }
 
@@ -1818,6 +1861,7 @@ role = "embedding"
 dtype = "bf16"
 shape = ["hidden"]
 split = "whole"
+resident = "special-tokens"
 stack = "vision"
 unloaded = "the resident image path reads this delimiter directly; the language plan never loads it"
 
@@ -1828,6 +1872,7 @@ role = "embedding"
 dtype = "bf16"
 shape = ["hidden"]
 split = "whole"
+resident = "special-tokens"
 stack = "vision"
 unloaded = "the resident image path reads this delimiter directly; the language plan never loads it"
 
@@ -1838,6 +1883,7 @@ role = "embedding"
 dtype = "bf16"
 shape = ["hidden"]
 split = "whole"
+resident = "special-tokens"
 stack = "vision"
 unloaded = "the resident image path reads this delimiter directly; the language plan never loads it"
 

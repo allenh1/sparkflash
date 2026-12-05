@@ -30,13 +30,14 @@
 //! gate's `SPARKFLASH_RELEASE_SKELETON`: the build root (one directory per tag) checks every tag,
 //! and a single tag's directory checks that tag. A tag whose directory is missing from the root
 //! fails by name. `SPARKFLASH_PIN_PRINT=1` prints the computed table as the literal below instead
-//! of comparing it. Run with `--ignored`.
+//! of comparing it. Every tensor's class, as its layout row states it, must equal the name
+//! classifier's (doc 11 W2a). Run with `--ignored`.
 
 use std::path::{Path, PathBuf};
 
 use sparkflash_deepseek_forward::tp4_operands::RELEASED_PLAN_HASH;
 use sparkflash_device::converted::{load_checkpoint_headers_once, plan_rank_file};
-use sparkflash_device::resident::ResidentPlan;
+use sparkflash_device::resident::{ResidentPlan, classify};
 
 const WORLDS: [usize; 3] = [1, 2, 4];
 
@@ -184,6 +185,22 @@ fn every_release_keeps_its_pinned_plans() {
                 continue;
             }
         };
+        // The layout's row states each tensor's class (doc 11 W2a); it must agree with the name
+        // classifier on every tensor of a real checkpoint before the plan reads it instead.
+        // A packed weight's escape list is planned with its weight, never classified alone.
+        for entry in entries
+            .iter()
+            .filter(|entry| !entry.name.ends_with(".escape"))
+        {
+            match classify(&entry.name) {
+                Ok(named) if named == entry.class => {}
+                Ok(named) => failures.push(format!(
+                    "{tag} {}: the layout states {:?}, the name classifier {named:?}",
+                    entry.name, entry.class
+                )),
+                Err(error) => failures.push(format!("{tag} {}: {error}", entry.name)),
+            }
+        }
         for world in WORLDS {
             for rank in 0..world {
                 let at = format!("{tag} rank {rank}/{world}");

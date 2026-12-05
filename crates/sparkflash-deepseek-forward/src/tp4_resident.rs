@@ -1503,6 +1503,7 @@ fn load_entries(args: &ResidentArgs) -> Result<(Vec<HeaderEntry>, String, usize)
                         .with_split(split)
                         .with_sections(sections)
                         .with_tile(described.tiles.get(name).copied())
+                        .with_class(described.classes.get(name).copied())
                         .with_stacked(
                             source
                                 .stacked_run(name)
@@ -1549,6 +1550,12 @@ pub fn entries_from_tensor_index(path: &Path) -> Result<Vec<HeaderEntry>, String
     let splits = installed
         .map(|description| tensor_splits(description.plan()))
         .unwrap_or_default();
+    let classes = installed
+        .map(|description| {
+            sparkflash_device::converted::described_classes(description.plan().architecture())
+        })
+        .transpose()?
+        .unwrap_or_default();
     Ok(map
         .into_iter()
         .map(|(name, tensor)| {
@@ -1559,10 +1566,12 @@ pub fn entries_from_tensor_index(path: &Path) -> Result<Vec<HeaderEntry>, String
                 .map_or((None, Vec::new()), |(rule, sections)| {
                     (Some(*rule), sections.clone())
                 });
+            let class = classes.get(&name).copied();
             HeaderEntry::new(name, tensor.dtype, tensor.shape)
                 .with_format(format)
                 .with_split(split)
                 .with_sections(sections)
+                .with_class(class)
         })
         .collect())
 }
