@@ -165,7 +165,8 @@ pub struct AppState {
     fixed_time_unix: Option<u64>,
     max_logprobs: usize,
     sse_keep_alive: Option<Duration>,
-    tokenizer: Option<Arc<dyn PromptCodec>>,
+    /// The prompt codec every route sizes and tokenizes its prompt through (doc 11 P6).
+    codec: Arc<dyn PromptCodec>,
     api_key: Option<Arc<str>>,
     cors: Option<CorsConfig>,
     device_token_source: Option<Arc<dyn DeviceTokenSource>>,
@@ -197,9 +198,11 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Builds state around an engine with a fresh metric registry.
+    /// Builds state around an engine and the checkpoint's prompt codec, with a fresh metric
+    /// registry. The router has no prompt path of its own (doc 11 P6): a test that serves no
+    /// checkpoint passes [crate::MockCodec].
     #[must_use]
-    pub fn new(engine: Arc<dyn InferenceEngine>) -> Self {
+    pub fn new(engine: Arc<dyn InferenceEngine>, codec: Arc<dyn PromptCodec>) -> Self {
         let model = Arc::new(ModelDescriptor::for_id(engine.model_id()));
         Self {
             engine,
@@ -210,7 +213,7 @@ impl AppState {
             fixed_time_unix: None,
             max_logprobs: crate::server::DEFAULT_MAX_LOGPROBS,
             sse_keep_alive: Some(DEFAULT_SSE_KEEP_ALIVE),
-            tokenizer: None,
+            codec,
             api_key: None,
             cors: Some(CorsConfig::any()),
             device_token_source: None,
@@ -405,22 +408,11 @@ impl AppState {
         self
     }
 
-    /// Attaches the checkpoint tokenizer and V4.1 chat template.
-    ///
-    /// A production `sparkflash serve` always attaches one, so /v1/completions prompt text
-    /// becomes the checkpoint's token ids and /v1/chat/completions renders the released
-    /// server's template. Leaving it off keeps the Milestone 1 placeholder path that the
-    /// weight-free router tests pin (`prompt.rs`).
+    /// The prompt codec: the checkpoint's template or dialect, its tokenizer and its image front
+    /// end.
     #[must_use]
-    pub fn with_tokenizer(mut self, tokenizer: Arc<dyn PromptCodec>) -> Self {
-        self.tokenizer = Some(tokenizer);
-        self
-    }
-
-    /// The attached tokenizer seam, if any.
-    #[must_use]
-    pub fn tokenizer(&self) -> Option<&Arc<dyn PromptCodec>> {
-        self.tokenizer.as_ref()
+    pub fn codec(&self) -> &Arc<dyn PromptCodec> {
+        &self.codec
     }
 
     /// Pins the `created`/`created_at` timestamp so tests can assert exact bytes.
@@ -609,20 +601,21 @@ mod tests {
 
     #[test]
     fn ids_are_monotonic_and_deterministic() {
-        let state = AppState::new(Arc::new(MockEngine::new("m")));
+        let state = AppState::new(Arc::new(MockEngine::new("m")), Arc::new(crate::MockCodec));
         assert_eq!(state.next_id("chatcmpl-dsv41-"), "chatcmpl-dsv41-00000000");
         assert_eq!(state.next_id("chatcmpl-dsv41-"), "chatcmpl-dsv41-00000001");
     }
 
     #[test]
     fn fixed_time_overrides_the_wall_clock() {
-        let state = AppState::new(Arc::new(MockEngine::new("m"))).with_fixed_time(1_700_000_000);
+        let state = AppState::new(Arc::new(MockEngine::new("m")), Arc::new(crate::MockCodec))
+            .with_fixed_time(1_700_000_000);
         assert_eq!(state.now_unix(), 1_700_000_000);
     }
 
     #[test]
     fn the_default_descriptor_takes_its_id_from_the_engine() {
-        let state = AppState::new(Arc::new(MockEngine::new("m")));
+        let state = AppState::new(Arc::new(MockEngine::new("m")), Arc::new(crate::MockCodec));
         assert_eq!(state.model_id(), "m");
         assert_eq!(state.descriptor().id, "m");
         assert_eq!(
@@ -637,13 +630,14 @@ mod tests {
 
     #[test]
     fn the_build_identity_defaults_to_the_embedded_commit_and_an_override_replaces_it() {
-        let state = AppState::new(Arc::new(MockEngine::new("m")));
+        let state = AppState::new(Arc::new(MockEngine::new("m")), Arc::new(crate::MockCodec));
         assert_eq!(state.build_id(), Some(crate::build::id().as_str()));
         // The serve paths pass the optional SPARKFLASH_BUILD_ID override; unset is `None`, which
         // must keep the embedded commit rather than clear it.
-        let state = AppState::new(Arc::new(MockEngine::new("m"))).with_build_id(None);
+        let state = AppState::new(Arc::new(MockEngine::new("m")), Arc::new(crate::MockCodec))
+            .with_build_id(None);
         assert_eq!(state.build_id(), Some(crate::build::id().as_str()));
-        let state = AppState::new(Arc::new(MockEngine::new("m")))
+        let state = AppState::new(Arc::new(MockEngine::new("m")), Arc::new(crate::MockCodec))
             .with_build_id(Some("operator-build".to_owned()));
         assert_eq!(state.build_id(), Some("operator-build"));
     }
@@ -661,7 +655,7 @@ mod tests {
             vocab_size: 32_000,
             capabilities: Default::default(),
         };
-        let state = AppState::new(Arc::new(MockEngine::new("m")))
+        let state = AppState::new(Arc::new(MockEngine::new("m")), Arc::new(crate::MockCodec))
             .with_model_descriptor(Arc::new(descriptor));
         assert_eq!(state.model_id(), "tiny-dense");
         assert_eq!(state.max_seq_len(), 4096);

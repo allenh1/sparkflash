@@ -399,7 +399,7 @@ impl ApiInferenceEngine for DeviceDriver {
         if let Err(reason) = self.health.check() {
             return refused(&reason, ENGINE_GONE_CODE);
         }
-        if !request.images.is_empty() || (!request.vision.is_empty() && !self.vision) {
+        if !request.vision.is_empty() && !self.vision {
             let missing = MissingCapability::vision();
             return refused(&missing.to_string(), missing.code());
         }
@@ -1916,7 +1916,7 @@ fn start_leader(
         &super::sampling::release_section(&architecture)?,
     )?;
     super::sampling::engine(&sampling, &driver)?;
-    let state = AppState::new(Arc::new(driver))
+    let state = AppState::new(Arc::new(driver), codec)
         .with_sampling(sampling)
         .with_media(super::dynamic::media_policy())
         .with_reply(reply, sparkflash_api::reply::Layer::CallsOnly)
@@ -1927,8 +1927,6 @@ fn start_leader(
         // what three windows measured before this line existed.
         .with_model_descriptor(descriptor)
         .with_max_logprobs(options.max_logprobs)
-        // The checkpoint's own codec: its template, its vision front end and its tokenizer.
-        .with_tokenizer(codec)
         .with_api_key(options.api_key.clone())
         .with_cors(options.cors.clone())
         .with_model_aliases(crate::serve::model_aliases())

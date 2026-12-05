@@ -12,57 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Multimodal helpers: image-placeholder normalisation, image content-part parsing and
-//! visual-token accounting.
+//! Image content parts: parsing an `image_url` (or an Anthropic image source) into an
+//! [ImagePart] the vision front end decodes.
 //!
-//! The authoritative placeholder is `<｜deepseek_image｜>` (token id 129264), built from
-//! U+FF5C FULLWIDTH VERTICAL LINE, matching reference/encoding/encoding.py line 39 and the
-//! added token row in the vendored tokenizer. Two upstream spellings have to be folded onto
-//! it before any text reaches the engine:
-//!
-//! * `<｜image｜>`, the full-width placeholder exported by deepseek-recipe-core.
-//! * ASCII-pipe variants such as `<|deepseek_image|>`.
-//!
-//! `<｜rl_image_start｜>` (129263) and `<｜rl_image_pad｜>` (129262) are distinct real
-//! tokens used by the vision path; only their ASCII spellings are normalised.
-//!
-//! # No visual-token count is fabricated here
-//!
-//! The vision path is 263 `vision.*`/`aligner.*` tensors plus the three image delimiters, none of
-//! which the tensor plan loads (DECISIONS.md D18), so no engine in this workspace can turn an image
-//! part into visual tokens. This module therefore parses, normalises and labels image parts and
-//! stops there: it does not assume a 32x32 patch grid or charge the 121 tokens such a grid would
-//! imply. The router parses the parts, carries them (with the decoded payload bytes for inline
-//! images) to the engine seam, and the engine refuses the request with a typed
-//! [`crate::engine::MissingCapability`] naming the missing vision channel; a future vision front
-//! end decodes those bytes into pixels and derives the real grid.
+//! Where an image sits in a prompt is the served codec's to say (doc 11 P6): its vision codec
+//! names the image token and the delimiters, and the template places them. This module holds no
+//! model's placeholder spelling.
 
 use std::fmt;
 use std::sync::Arc;
 
 use thiserror::Error;
-
-/// Canonical DeepSeek image placeholder (U+FF5C fullwidth vertical lines).
-pub const IMAGE_PLACEHOLDER: &str = "<｜deepseek_image｜>";
-/// Canonical start-of-image run marker.
-pub const RL_IMAGE_START: &str = "<｜rl_image_start｜>";
-/// Canonical image padding marker.
-pub const RL_IMAGE_PAD: &str = "<｜rl_image_pad｜>";
-/// Raw-text image tag recognised by the official encoder (encoding.py lines 225-226).
-pub const IMAGE_TAG_OPEN: &str = "<image>";
-/// Closing raw-text image tag.
-pub const IMAGE_TAG_CLOSE: &str = "</image>";
-
-/// Full-width aliases that mean the same image placeholder as the canonical spelling.
-const CANONICAL_ALIASES: [(&str, &str); 1] = [("<｜image｜>", IMAGE_PLACEHOLDER)];
-
-/// ASCII-pipe spellings and the canonical full-width forms they normalise to.
-const ASCII_VARIANTS: [(&str, &str); 4] = [
-    ("<|deepseek_image|>", IMAGE_PLACEHOLDER),
-    ("<|image|>", IMAGE_PLACEHOLDER),
-    ("<|rl_image_start|>", RL_IMAGE_START),
-    ("<|rl_image_pad|>", RL_IMAGE_PAD),
-];
 
 /// Why an image content part could not be understood.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -132,74 +92,6 @@ impl fmt::Debug for ImagePart {
             Self::Placeholder => f.write_str("Placeholder"),
         }
     }
-}
-
-/// Rewrites every known placeholder spelling onto its canonical U+FF5C form.
-///
-/// The result never contains an ASCII `|` that came from a placeholder spelling, and the
-/// two `rl_image_*` markers are preserved as themselves.
-#[must_use]
-pub fn normalize_image_placeholders(text: &str) -> String {
-    let mut out = text.to_owned();
-    for (alias, canonical) in CANONICAL_ALIASES {
-        if out.contains(alias) {
-            out = out.replace(alias, canonical);
-        }
-    }
-    for (ascii, canonical) in ASCII_VARIANTS {
-        if out.contains(ascii) {
-            out = out.replace(ascii, canonical);
-        }
-    }
-    out
-}
-
-/// Replaces every complete `<image>...</image>` span with the canonical placeholder, as the
-/// official encoder does. An unterminated opening tag is left untouched.
-#[must_use]
-pub fn replace_image_tags(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find(IMAGE_TAG_OPEN) {
-        out.push_str(&rest[..start]);
-        let after_open = &rest[start + IMAGE_TAG_OPEN.len()..];
-        let Some(end) = after_open.find(IMAGE_TAG_CLOSE) else {
-            out.push_str(&rest[start..]);
-            return out;
-        };
-        out.push_str(IMAGE_PLACEHOLDER);
-        rest = &after_open[end + IMAGE_TAG_CLOSE.len()..];
-    }
-    out.push_str(rest);
-    out
-}
-
-/// Full text preparation applied before token estimation: expand raw image tags, then
-/// normalise every placeholder spelling.
-#[must_use]
-pub fn prepare_text(text: &str) -> String {
-    normalize_image_placeholders(&replace_image_tags(text))
-}
-
-/// Counts canonical image placeholders in prepared text.
-#[must_use]
-pub fn count_image_placeholders(text: &str) -> usize {
-    text.matches(IMAGE_PLACEHOLDER).count()
-}
-
-/// The first image marker in raw prompt text, named for a refusal message.
-///
-/// A marker is a complete `<image>...</image>` tag or a placeholder in any known spelling. A
-/// route that takes a prompt rather than messages has no image part to pair a marker with, so it
-/// refuses the marker instead of letting it reach the model with no canvas behind it
-/// (DECISIONS.md D59).
-#[must_use]
-pub fn image_marker_in(text: &str) -> Option<&'static str> {
-    if replace_image_tags(text) != text {
-        return Some("<image>...</image> tag");
-    }
-    (count_image_placeholders(&normalize_image_placeholders(text)) > 0)
-        .then_some("image placeholder")
 }
 
 /// Parses an OpenAI `image_url` value.
@@ -288,102 +180,6 @@ fn decode_base64(payload: &str) -> Result<Vec<u8>, MultimodalError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn every_placeholder_spelling_normalises_onto_u_ff5c() {
-        assert_eq!(
-            normalize_image_placeholders("<｜image｜>"),
-            "<｜deepseek_image｜>"
-        );
-        assert_eq!(
-            normalize_image_placeholders("<|deepseek_image|>"),
-            "<｜deepseek_image｜>"
-        );
-        assert_eq!(
-            normalize_image_placeholders("<|image|>"),
-            "<｜deepseek_image｜>"
-        );
-        assert_eq!(
-            normalize_image_placeholders("<|rl_image_start|>"),
-            "<｜rl_image_start｜>"
-        );
-        assert_eq!(
-            normalize_image_placeholders("<|rl_image_pad|>"),
-            "<｜rl_image_pad｜>"
-        );
-    }
-
-    #[test]
-    fn normalisation_output_never_keeps_an_ascii_pipe() {
-        let mixed = normalize_image_placeholders(
-            "before <|image|> mid <|rl_image_pad|> end <|deepseek_image|>",
-        );
-        assert!(!mixed.contains('|'));
-        assert!(mixed.contains(IMAGE_PLACEHOLDER));
-        assert!(mixed.contains(RL_IMAGE_PAD));
-        assert_eq!(normalize_image_placeholders(&mixed), mixed, "idempotent");
-    }
-
-    #[test]
-    fn canonical_markers_never_contain_an_ascii_pipe() {
-        assert!(!IMAGE_PLACEHOLDER.contains('|'));
-        assert!(IMAGE_PLACEHOLDER.contains('\u{ff5c}'));
-        assert!(!RL_IMAGE_START.contains('|'));
-        assert!(!RL_IMAGE_PAD.contains('|'));
-    }
-
-    #[test]
-    fn rl_image_markers_are_not_rewritten_to_the_main_placeholder() {
-        let out = normalize_image_placeholders("<|rl_image_start|>");
-        assert_eq!(out, RL_IMAGE_START);
-        assert_ne!(out, IMAGE_PLACEHOLDER);
-    }
-
-    #[test]
-    fn image_tags_are_replaced_by_the_placeholder() {
-        assert_eq!(
-            replace_image_tags("a<image>xyz</image>b"),
-            format!("a{IMAGE_PLACEHOLDER}b")
-        );
-        assert_eq!(
-            replace_image_tags("<image>1</image><image>2</image>"),
-            format!("{IMAGE_PLACEHOLDER}{IMAGE_PLACEHOLDER}")
-        );
-        assert_eq!(replace_image_tags("a<image>b"), "a<image>b");
-        assert_eq!(replace_image_tags("no tags"), "no tags");
-    }
-
-    #[test]
-    fn prepare_text_handles_tags_and_ascii_placeholders_together() {
-        let prepared = prepare_text("<image>x</image> plus <|image|>");
-        assert!(!prepared.contains('|'));
-        assert!(!prepared.contains("<image>"));
-        assert_eq!(count_image_placeholders(&prepared), 2);
-    }
-
-    #[test]
-    fn markers_are_found_in_every_spelling_and_named() {
-        assert_eq!(
-            image_marker_in("a<image>xyz</image>b"),
-            Some("<image>...</image> tag")
-        );
-        assert_eq!(
-            image_marker_in("a <|deepseek_image|> b"),
-            Some("image placeholder")
-        );
-        assert_eq!(image_marker_in("<|image|>"), Some("image placeholder"));
-        assert_eq!(
-            image_marker_in("<image>1</image> <|deepseek_image|>"),
-            Some("<image>...</image> tag"),
-            "a tag is named as a tag even beside a placeholder"
-        );
-        // An unterminated tag is text (the reference encoder leaves it alone), and prose that
-        // mentions an image, or carries a data: URL, is text too (D27's fail-open rule).
-        assert_eq!(image_marker_in("a<image>b"), None);
-        assert_eq!(image_marker_in("an image of a cat"), None);
-        assert_eq!(image_marker_in("data:image/png;base64,aGVsbG8="), None);
-        assert_eq!(image_marker_in("<|rl_image_start|>"), None);
-    }
 
     #[test]
     fn data_urls_are_decoded_to_their_payload_bytes() {

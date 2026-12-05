@@ -51,9 +51,7 @@ use crate::engine::{
     MODEL_MAX_OUTPUT_TOKENS, MODEL_OWNED_BY, PromptLogprobs, TokenLogprob,
 };
 use crate::error::ApiError;
-use crate::prompt::{
-    PromptSummary, find_image_carrier, summarize_chat_messages, summarize_prompt_text,
-};
+use crate::image_carrier::find_image_carrier;
 use crate::prompt_plan;
 use crate::prompt_plan::check_template_kwargs;
 use crate::reasoning::{self, ReasoningSpec};
@@ -71,7 +69,7 @@ use crate::vision::{
     refuse_unread_image, take_chat_images,
 };
 use sparkflash_model::prompt::PromptControls;
-use sparkflash_model::{PromptCodec, PromptError, RequestSampling, SamplingPolicy};
+use sparkflash_model::{PromptError, RequestSampling, SamplingPolicy};
 
 /// Decode-side trace request header.
 pub const TRACE_HEADER: &str = "x-sparkflash-trace";
@@ -444,10 +442,10 @@ fn refuse_image_carrier(carrier: Option<String>, vision: bool) -> Result<(), Api
     }
     Err(ApiError::invalid_request(
         format!(
-            "this engine does not implement the vision capability: the request body carries an \
-             image at {shape}, and the 263 vision/aligner tensors and the three image delimiters \
-             are not wired into the tensor plan (DECISIONS.md D18), so it cannot be turned into \
-             visual tokens; the request is refused rather than answered from its text tokens alone"
+            "this engine does not serve the vision capability: the request body carries an \
+             image at {shape}, and the served model has no vision tower (its startup line names \
+             why), so the image cannot be turned into visual tokens; the request is refused \
+             rather than answered from its text tokens alone"
         ),
         None,
         Some("unsupported_capability".to_owned()),
@@ -475,14 +473,11 @@ async fn prepare_and_place_images(
     images: Vec<ChatImage>,
     summary: &mut PromptSummary,
 ) -> Result<Vec<VisionImage>, ApiError> {
-    let codec = state
-        .tokenizer()
-        .and_then(|seam| seam.vision_codec())
-        .ok_or_else(|| {
-            ApiError::internal(
-                "the engine advertises vision but the prompt codec has no vision front end",
-            )
-        })?;
+    let codec = state.codec().vision_codec().ok_or_else(|| {
+        ApiError::internal(
+            "the engine advertises vision but the prompt codec has no vision front end",
+        )
+    })?;
     let prepared = prepare_images(images, image_fetch_enabled(), Arc::clone(&codec)).await?;
     let (ids, placed) = place_images(&summary.token_ids, prepared, codec.as_ref())?;
     summary.token_ids = ids;
@@ -513,8 +508,8 @@ fn refuse_unbridged_image(body: &Value, rendered: &[&str]) -> Result<(), ApiErro
 
 /// Refuses an image on `/v1/completions`, which takes a prompt rather than messages.
 ///
-/// The route has no image part to read, so two spellings are refused by name: a marker inside
-/// the prompt (an `<image>...</image>` tag, a placeholder in any spelling, or the image token in
+/// The route has no image part to read, so two spellings are refused by name: the served vision
+/// codec's image token inside the prompt (in its text as the tokenizer reads it, or in
 /// pre-tokenized ids) and an image carrier in the body. Either would reach the model with no
 /// canvas behind it, and the request would be answered from its text alone (DECISIONS.md D59);
 /// the conversation routes read images.
@@ -531,19 +526,20 @@ fn refuse_completion_image(
     carrier: Option<String>,
 ) -> Result<(), ApiError> {
     let image_token = state
-        .tokenizer()
-        .and_then(|seam| seam.vision_codec())
+        .codec()
+        .vision_codec()
         .map(|codec| codec.image_token_id());
     let marked = match prompt {
         None => None,
         Some(PromptSpec::Text(text)) => {
-            completion_prompt_marker(text, None, image_token).map(|marker| (1, marker))
+            completion_prompt_marker(state, text, None, image_token).map(|marker| (1, marker))
         }
         Some(PromptSpec::Many(items)) => items.iter().enumerate().find_map(|(index, text)| {
-            completion_prompt_marker(text, None, image_token).map(|marker| (index + 1, marker))
+            completion_prompt_marker(state, text, None, image_token)
+                .map(|marker| (index + 1, marker))
         }),
         Some(PromptSpec::Tokens(ids)) => {
-            completion_prompt_marker("", Some(ids), image_token).map(|marker| (1, marker))
+            completion_prompt_marker(state, "", Some(ids), image_token).map(|marker| (1, marker))
         }
     };
     let Some(shape) = marked
@@ -564,19 +560,26 @@ fn refuse_completion_image(
     ))
 }
 
-/// The image marker in one completion prompt, named for a refusal message.
+/// Whether one completion prompt carries the image token, named for a refusal message.
 ///
-/// A pre-tokenized prompt is checked by id - the placeholder's spelling need not survive a decode
-/// - and a text prompt by its spelling.
+/// The prompt is read as the model reads it: a text prompt through the served codec, so the
+/// token is found in whatever spelling the checkpoint's tokenizer matches, and a pre-tokenized
+/// prompt by id. A model that serves no vision states no image token, and its prompts are text.
 fn completion_prompt_marker(
+    state: &AppState,
     text: &str,
     tokens: Option<&[u32]>,
     image_token: Option<u32>,
 ) -> Option<&'static str> {
-    if tokens.is_some_and(|ids| image_token.is_some_and(|id| ids.contains(&id))) {
-        return Some("image token id");
-    }
-    crate::multimodal::image_marker_in(text)
+    let image_token = image_token?;
+    let carries = match tokens {
+        Some(ids) => ids.contains(&image_token),
+        None => state
+            .codec()
+            .encode_text(text, false)
+            .is_ok_and(|ids| ids.contains(&image_token)),
+    };
+    carries.then_some("image token")
 }
 
 /// The chat-shape image path: take the body's image parts, refuse a carrier left behind, then
@@ -1382,7 +1385,6 @@ impl RequestBuilder {
             request_id: self.id,
             model: self.model,
             prompt_tokens: self.summary.token_ids,
-            images: self.summary.images,
             vision: self.vision,
             max_tokens: self.max_tokens,
             temperature: sampling.temperature,
@@ -2135,12 +2137,18 @@ pub(crate) fn prompt_codec_error(error: PromptError) -> ApiError {
     )
 }
 
+/// A sized prompt: the checkpoint's ids, and the UTF-8 bytes of the text they came from.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct PromptSummary {
+    token_ids: Vec<u32>,
+    text_bytes: usize,
+}
+
 /// A prompt summary carrying the checkpoint's real ids.
 fn tokenizer_prompt_summary(ids: Vec<u32>, text_bytes: usize) -> PromptSummary {
     PromptSummary {
         token_ids: ids,
         text_bytes,
-        images: Vec::new(),
     }
 }
 
@@ -2150,15 +2158,14 @@ async fn chat_completions(
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let value = admit_media(&state, parse_json(&body)?)?;
-    let controls = state.tokenizer().and_then(|codec| codec.controls());
+    let controls = state.codec().controls();
     check_template_kwargs(&value, controls)?;
     let spec = resolve_reasoning(&value, controls)?;
     let image_carrier = find_image_carrier(&value);
     // The chat template reads the raw body (chat_template_kwargs and the top-level
-    // reasoning_effort decide thinking and the rendered budget), so keep a copy only when a
-    // tokenizer seam is attached; the placeholder path does not need it.
-    let seam = state.tokenizer().cloned();
-    let mut raw_for_seam = seam.as_ref().map(|_| value.clone());
+    // reasoning_effort decide thinking and the rendered budget), so the codec renders a copy.
+    let seam = Arc::clone(state.codec());
+    let mut raw = value.clone();
     let mut spec = spec;
     let request: ChatCompletionRequest = serde_json::from_value(value).map_err(invalid_body)?;
     // vLLM's auto tool choice is enabled by `--enable-auto-tool-choice --tool-call-parser
@@ -2169,11 +2176,11 @@ async fn chat_completions(
         request.tools.as_ref(),
         request.tool_choice.as_ref(),
         request.parallel_tool_calls,
-        constrained && seam.is_some(),
+        constrained,
         &state.reply(),
     )?;
     let tools_offered = tool_policy.tools_offered;
-    prompt_plan::strip_unoffered_tools(raw_for_seam.as_mut(), tools_offered);
+    prompt_plan::strip_unoffered_tools(Some(&mut raw), tools_offered);
     prompt_plan::refuse_empty_messages(&request)?;
     let n = resolve_choice_count(request.n, state.engine.as_ref())?;
     // A guided-decoding engine enforces the schema; one without a logits processor must refuse
@@ -2273,22 +2280,16 @@ async fn chat_completions(
     };
     let model = resolve_model(&state, request.model.as_deref())?;
     let trace = trace_context(&headers)?;
-    // With the seam attached, the prompt is the released server's template rendered by the
-    // official encoder port and tokenized with the checkpoint tokenizer. Without it (the
-    // weight-free router tests), the Milestone 1 heuristic keeps the placeholder path.
-    let (mut summary, prompt_token_ids) = match (seam.as_ref(), raw_for_seam.as_ref()) {
-        (Some(seam), Some(raw)) => {
-            let plan = prompt_plan::PromptPlan {
-                raw: raw.clone(),
-                thinking: spec.thinking,
-                suppress_thinking,
-                forced_prefix: tool_policy.forced_prefix.clone(),
-            };
-            let ids = prompt_plan::chat_prompt_ids(seam.as_ref(), &plan)?;
-            (tokenizer_prompt_summary(ids.clone(), 0), Some(ids))
-        }
-        _ => (summarize_chat_messages(&request.messages)?, None),
+    // The prompt is the checkpoint's template or dialect, rendered and tokenized by its codec.
+    let plan = prompt_plan::PromptPlan {
+        raw: raw.clone(),
+        thinking: spec.thinking,
+        suppress_thinking,
+        forced_prefix: tool_policy.forced_prefix.clone(),
     };
+    let ids = prompt_plan::chat_prompt_ids(seam.as_ref(), &plan)?;
+    let mut summary = tokenizer_prompt_summary(ids.clone(), 0);
+    let prompt_token_ids = Some(ids);
     // Device-chain scaffold: a plain chat request may be served from a claimed four-rank token
     // envelope; an unclaimed envelope, a missing source or any advanced field continues to the host
     // twin below, so the existing serve path stays byte-identical.
@@ -2316,12 +2317,10 @@ async fn chat_completions(
     // shape this route does not read, refused rather than answered without its image.
     let mut vision = Vec::new();
     let capabilities = state.engine.capabilities();
-    match raw_for_seam
-        .as_ref()
-        .filter(|_| image_carrier.is_some() && capabilities.vision)
-    {
-        Some(raw) => vision = apply_chat_images(&state, raw, &mut summary).await?,
-        None => refuse_image_carrier(image_carrier, capabilities.vision)?,
+    if image_carrier.is_some() && capabilities.vision {
+        vision = apply_chat_images(&state, &raw, &mut summary).await?;
+    } else {
+        refuse_image_carrier(image_carrier, capabilities.vision)?;
     }
     let id = state.next_id("chatcmpl-dsv41-");
     let created = state.now_unix();
@@ -3258,8 +3257,7 @@ async fn completions(
     // vLLM's completion batch contract: a list prompt is a list of independent prompts, each
     // producing its own choice in one response (vllm/entrypoints/openai/completion/serving.py
     // builds one choice per prompt and sums usage over the batch). `tokens` carries the pre-tokenized form straight through;
-    // text is tokenized with the checkpoint seam when attached, and the Milestone 1 heuristic keeps
-    // the weight-free placeholder path.
+    // text is tokenized with the checkpoint's codec.
     let prompts = match request.prompt.as_ref() {
         Some(PromptSpec::Text(text)) => vec![CompletionPrompt {
             text: text.clone(),
@@ -3280,10 +3278,7 @@ async fn completions(
             })
             .collect(),
         Some(PromptSpec::Tokens(ids)) => {
-            let text = state
-                .tokenizer()
-                .and_then(|seam| seam.decode(ids))
-                .unwrap_or_default();
+            let text = state.codec().decode(ids).unwrap_or_default();
             vec![CompletionPrompt {
                 text,
                 tokens: Some(ids.clone()),
@@ -3378,15 +3373,13 @@ async fn completions(
     for (prompt_index, prompt) in prompts.iter().enumerate() {
         let summary = match &prompt.tokens {
             Some(ids) => tokenizer_prompt_summary(ids.clone(), prompt.text.len()),
-            None => match state.tokenizer() {
-                Some(seam) => {
-                    let ids = seam
-                        .encode_text(&prompt.text, request.add_special_tokens.unwrap_or(true))
-                        .map_err(prompt_codec_error)?;
-                    tokenizer_prompt_summary(ids, prompt.text.len())
-                }
-                None => summarize_prompt_text(&prompt.text),
-            },
+            None => {
+                let ids = state
+                    .codec()
+                    .encode_text(&prompt.text, request.add_special_tokens.unwrap_or(true))
+                    .map_err(prompt_codec_error)?;
+                tokenizer_prompt_summary(ids, prompt.text.len())
+            }
         };
         // A forced request generates exactly its forced tokens: resolve_forced_tokens has refused
         // a different explicit max_tokens, and the ceilings below refuse rather than cut it.
@@ -5146,19 +5139,13 @@ fn anthropic_bridge(
     chat_bridge(Value::Object(chat), policy.tools_offered, policy.parallel)
 }
 
-/// Sizes a bridged request with the checkpoint tokenizer, or the Milestone 1 estimator for the
-/// weight-free router. Mirrors the chat handler's seam choice exactly.
-fn bridge_prompt_summary(
-    state: &AppState,
-    bridge: &ChatBridge,
-) -> Result<(PromptSummary, Option<Vec<u32>>), ApiError> {
-    match state.tokenizer() {
-        Some(seam) => {
-            let ids = seam.encode_chat(&bridge.chat).map_err(prompt_codec_error)?;
-            Ok((tokenizer_prompt_summary(ids.clone(), 0), Some(ids)))
-        }
-        None => Ok((summarize_chat_messages(&bridge.messages)?, None)),
-    }
+/// Sizes a bridged request with the checkpoint's codec, as the chat handler does.
+fn bridge_prompt_summary(state: &AppState, bridge: &ChatBridge) -> Result<PromptSummary, ApiError> {
+    let ids = state
+        .codec()
+        .encode_chat(&bridge.chat)
+        .map_err(prompt_codec_error)?;
+    Ok(tokenizer_prompt_summary(ids, 0))
 }
 
 /// Response-appropriate ids for the tool calls of a buffered output.
@@ -6024,7 +6011,7 @@ async fn responses(
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let value = admit_media(&state, parse_json(&body)?)?;
-    let controls = state.tokenizer().and_then(|codec| codec.controls());
+    let controls = state.codec().controls();
     check_template_kwargs(&value, controls)?;
     let spec = resolve_reasoning(&value, controls)?;
     let image_carrier = find_image_carrier(&value);
@@ -6046,7 +6033,7 @@ async fn responses(
     }
     let model = resolve_model(&state, request.model.as_deref())?;
     let trace = trace_context(&headers)?;
-    let (mut summary, _prompt_ids) = bridge_prompt_summary(&state, &bridge)?;
+    let mut summary = bridge_prompt_summary(&state, &bridge)?;
     // The bridge renders every input_image as a chat image_url part, so a request with an image
     // takes the chat vision path (DECISIONS.md D59). A carrier the bridge left behind is a shape
     // this route does not read, refused by name.
@@ -6765,12 +6752,12 @@ async fn messages(
             Some("invalid_messages".to_owned()),
         ));
     }
-    let controls = state.tokenizer().and_then(|codec| codec.controls());
+    let controls = state.codec().controls();
     check_template_kwargs(&bridge.chat, controls)?;
     let spec = resolve_reasoning(&bridge.chat, controls)?;
     let model = resolve_model(&state, request.model.as_deref())?;
     let trace = trace_context(&headers)?;
-    let (mut summary, _prompt_ids) = bridge_prompt_summary(&state, &bridge)?;
+    let mut summary = bridge_prompt_summary(&state, &bridge)?;
     // The bridge renders every Anthropic image block as a chat image_url part, so a request with
     // an image takes the chat vision path (DECISIONS.md D59). A carrier the bridge left behind is
     // a shape this route does not read, refused by name.
@@ -7068,19 +7055,6 @@ async fn cluster_stats(State(state): State<AppState>) -> Response {
     Json(state.engine.cluster_stats()).into_response()
 }
 
-/// The tokenizer seam a token-level route needs, or the typed 503 that says why it is absent.
-///
-/// `sparkflash serve` always attaches one; the weight-free router tests (and the synthetic tiny
-/// plan's decode path) do not, so the route has to say that instead of answering from the
-/// Milestone 1 placeholder estimate, which would report ids that are not the checkpoint's.
-fn require_tokenizer(state: &AppState) -> Result<Arc<dyn PromptCodec>, ApiError> {
-    state.tokenizer().cloned().ok_or_else(|| {
-        ApiError::service_unavailable(
-            "this server was started without a tokenizer, so it cannot report checkpoint token ids;              start `sparkflash serve` with a tokenizer attached (the default is              reference/tokenizer.json)",
-        )
-    })
-}
-
 /// `POST /tokenize`: the checkpoint tokenizer's ids for a prompt or a rendered chat request.
 ///
 /// Wire shape is the reference server's: `{count, max_model_len, tokens, token_strs}`. vLLM's
@@ -7091,7 +7065,7 @@ fn require_tokenizer(state: &AppState) -> Result<Arc<dyn PromptCodec>, ApiError>
 async fn tokenize(State(state): State<AppState>, body: Bytes) -> Result<Response, ApiError> {
     let value = parse_json(&body)?;
     let _model = resolve_model(&state, value.get("model").and_then(Value::as_str))?;
-    let seam = require_tokenizer(&state)?;
+    let seam = Arc::clone(state.codec());
     let add_special_tokens = value
         .get("add_special_tokens")
         .and_then(Value::as_bool)
@@ -7152,7 +7126,7 @@ async fn tokenize(State(state): State<AppState>, body: Bytes) -> Result<Response
 async fn detokenize(State(state): State<AppState>, body: Bytes) -> Result<Response, ApiError> {
     let value = parse_json(&body)?;
     let _model = resolve_model(&state, value.get("model").and_then(Value::as_str))?;
-    let seam = require_tokenizer(&state)?;
+    let seam = Arc::clone(state.codec());
     let Some(tokens_value) = value.get("tokens") else {
         return Err(ApiError::invalid_request(
             "the request must carry `tokens` (an array of token ids)",

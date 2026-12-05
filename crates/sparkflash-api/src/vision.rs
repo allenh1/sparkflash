@@ -142,7 +142,7 @@ pub fn take_chat_images(body: &Value) -> Result<(Vec<ChatImage>, Value), ApiErro
 ///
 /// An unsupported_capability 400 naming the shape and its JSON path.
 pub fn refuse_unread_image(stripped: &Value) -> Result<(), ApiError> {
-    let Some(shape) = crate::prompt::find_image_carrier(stripped) else {
+    let Some(shape) = crate::image_carrier::find_image_carrier(stripped) else {
         return Ok(());
     };
     Err(ApiError::invalid_request(

@@ -183,7 +183,6 @@ fn engine_request(prompt: &[u32], max_tokens: usize) -> EngineRequest {
         model: MODEL_ID.to_owned(),
         prompt_tokens: prompt.to_vec(),
         logprobs: LogprobsRequest::default(),
-        images: Vec::new(),
         vision: Vec::new(),
         max_tokens,
         temperature: 0.0,

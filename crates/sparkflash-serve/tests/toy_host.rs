@@ -171,9 +171,8 @@ fn app_with(backend: Box<dyn ModelBackend>) -> Router {
         },
     )
     .expect("the host driver starts");
-    let state = AppState::new(Arc::new(driver))
+    let state = AppState::new(Arc::new(driver), Arc::new(ToyCodec))
         .with_model_descriptor(Arc::new(descriptor()))
-        .with_tokenizer(Arc::new(ToyCodec))
         .with_fixed_time(1_700_000_000);
     router(state)
 }

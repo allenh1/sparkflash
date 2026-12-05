@@ -311,10 +311,6 @@ impl InferenceEngine for HostDriver {
                 ENGINE_GONE_CODE,
             );
         }
-        if !request.images.is_empty() {
-            let missing = MissingCapability::vision();
-            return refused(&missing.to_string(), missing.code());
-        }
         // The API prepares images into `vision` only for an engine that advertises vision, and the
         // session writes their rows over the placeholders ([ModelSession::prefill_images]). A
         // backend that does not advertise it would read the placeholders as ordinary text, so

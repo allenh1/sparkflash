@@ -404,7 +404,6 @@ fn request(id: &str, prompt: Vec<u32>, max_tokens: usize) -> EngineRequest {
         model: MODEL.to_owned(),
         prompt_tokens: prompt,
         logprobs: sparkflash_api::engine::LogprobsRequest::default(),
-        images: Vec::new(),
         vision: Vec::new(),
         max_tokens,
         temperature: 0.0,

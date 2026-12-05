@@ -27,6 +27,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt as _;
 use serde_json::{Value, json};
+use sparkflash_api::MockCodec;
 use sparkflash_api::engine::{
     Capabilities, ClusterStatsSnapshot, EngineEvent, EngineRequest, InferenceEngine,
     LogprobAlternative, MockEngine, TokenLogprob,
@@ -122,7 +123,7 @@ impl InferenceEngine for Recorder {
 
 fn app(engine: Recorder) -> (Router, Arc<Mutex<Vec<EngineRequest>>>) {
     let requests = Arc::clone(&engine.requests);
-    let state = AppState::new(Arc::new(engine)).with_fixed_time(FIXED_TIME);
+    let state = AppState::new(Arc::new(engine), Arc::new(MockCodec)).with_fixed_time(FIXED_TIME);
     (router(state), requests)
 }
 
@@ -385,7 +386,7 @@ async fn the_model_card_reports_the_numerics_identity() {
         ConfigKey::tp(MODEL, 4, NumericsProfile::Reference, "sm_121a"),
         |name| (name == "SPARKFLASH_DECODE_MMA").then(|| "0".to_owned()),
     );
-    let state = AppState::new(Arc::new(Recorder::new(false)))
+    let state = AppState::new(Arc::new(Recorder::new(false)), Arc::new(MockCodec))
         .with_fixed_time(FIXED_TIME)
         .with_numerics(identity);
     let card = get(router(state), "/v1/models").await;
