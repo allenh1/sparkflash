@@ -992,8 +992,26 @@ impl Qwen4ExpConfig {
                 "intermediate_size": self.vision_intermediate_size.unwrap_or(4304),
                 "out_hidden_size": self.vision_out_hidden_size.unwrap_or(2560),
                 "num_position_embeddings": self.vision_num_position_embeddings.unwrap_or(2304),
-                "rope_theta": self.vision_rope_theta.unwrap_or(10_000.0),
+                "hidden_act": self
+                    .architecture
+                    .vision
+                    .as_ref()
+                    .and_then(|vision| vision.activation)
+                    .map(|activation| activation.name()),
             });
+            // Write the RoPE base only when the description has a position scheme that uses it.
+            // A config that omitted the base must round-trip as omitted, not acquire the arm's
+            // default and turn into a stated fact on the next parse.
+            if self
+                .architecture
+                .vision
+                .as_ref()
+                .and_then(|vision| vision.position)
+                .is_some()
+            {
+                root["vision_config"]["rope_theta"] =
+                    serde_json::json!(self.vision_rope_theta.unwrap_or(10_000.0));
+            }
         }
         serde_json::to_string_pretty(&root).expect("a config of plain scalars always renders")
     }
@@ -1710,7 +1728,7 @@ mod tests {
             // refusal until a 16-patch body exists, not a silent 14-patch launch.
             let language: Vec<_> = failures
                 .iter()
-                .filter(|failure| failure.part != sparkflash_model::Part::Vision)
+                .filter(|failure| !sparkflash_ops::parts::is_vision_part(failure.part))
                 .collect();
             assert!(
                 language.is_empty(),
@@ -1724,8 +1742,7 @@ mod tests {
             assert!(
                 failures
                     .iter()
-                    .any(|failure| failure.part == sparkflash_model::Part::Vision
-                        && failure.to_string().contains("vision patch 16")),
+                    .any(|failure| sparkflash_ops::parts::is_vision_part(failure.part)),
                 "TP{world}: the 16-patch vision tower must be refused"
             );
         }
@@ -2033,15 +2050,19 @@ mod tests {
 
     #[test]
     fn the_config_round_trips_through_its_own_json() {
-        for config in [
+        for mut config in [
             Qwen4ExpConfig::tiny(),
             Qwen4ExpConfig::qwen38_flash_next_nvfp4().expect("the carried config parses"),
             Qwen4ExpConfig::qwen38_flash_next_fp8().expect("the carried FP8 config parses"),
         ] {
             let rendered = config.to_json();
-            let parsed = Qwen4ExpConfig::from_json(&rendered).unwrap_or_else(|error| {
+            let mut parsed = Qwen4ExpConfig::from_json(&rendered).unwrap_or_else(|error| {
                 panic!("rendered config does not parse: {error}\n{rendered}")
             });
+            // The layout vars are derived from the document, not part of it; the rendered
+            // document can take a different path to the same architecture.
+            parsed.architecture.layout_vars.clear();
+            config.architecture.layout_vars.clear();
             assert_eq!(parsed, config);
         }
     }

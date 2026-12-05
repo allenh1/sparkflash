@@ -1310,6 +1310,12 @@ pub(super) fn run(
         eprintln!("sparkflash serve: {message}");
         return ExitCode::from(EXIT_REFUSED);
     }
+    if let Some(checkpoint) = options.checkpoint.as_deref()
+        && let Err(message) = super::check_device_arm_plan(checkpoint, tp4.world_size)
+    {
+        eprintln!("sparkflash serve: {message}");
+        return ExitCode::from(EXIT_REFUSED);
+    }
     let args = match epoch_args(options, tp4, device) {
         Ok(args) => args,
         Err(message) => {

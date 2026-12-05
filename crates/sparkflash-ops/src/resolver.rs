@@ -42,7 +42,7 @@ use sparkflash_model::{Part, Target};
 use crate::engine_plan::{EnginePlan, PartRequirement};
 use crate::error::OpError;
 use crate::parts::{self, CATALOGUE};
-use crate::plan::{KernelId, KernelPhase, KernelSymbol, PartGeometry, Precision};
+use crate::plan::{KernelId, KernelPhase, KernelSymbol, ModelFamily, PartGeometry, Precision};
 
 /// Which implementations a resolver treats as loadable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,6 +145,30 @@ impl ResolvedKernel {
     }
 }
 
+/// Why a part did not resolve, without the per-candidate prose.
+///
+/// The scan needs to tell a missing part kind from a kernel that is not built for this shape or
+/// target, and parsing [ResolveError::reasons] cannot do that reliably. The prose stays for the
+/// display a user reads; this is the classification a caller can match on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolveCause {
+    /// The catalogue has no entry for the part on any target.
+    NoCatalogueEntry,
+    /// The catalogue has an entry on this target, but none accepted the shape, stored format,
+    /// precision or pass.
+    ///
+    /// Under a non-catalogue [Availability] policy an entry this build cannot load also lands
+    /// here, and so does a [KernelResolver::resolve_symbol] request whose symbol no entry
+    /// exports: the three causes classify the catalogue, and the caller that named the policy or
+    /// the symbol owns that remedy.
+    ShapeOrFormatRefused,
+    /// The catalogue has entries for the part, but only on other targets.
+    OtherTargetOnly {
+        /// The targets that do have an entry, in catalogue order.
+        targets: Vec<Target>,
+    },
+}
+
 /// A part no implementation could serve.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolveError {
@@ -158,6 +182,8 @@ pub struct ResolveError {
     pub phase: KernelPhase,
     /// Why each candidate was refused, or that there were no candidates.
     pub reasons: Vec<String>,
+    /// The classification of the refusal, independent of the prose in [Self::reasons].
+    pub cause: ResolveCause,
 }
 
 impl fmt::Display for ResolveError {
@@ -285,8 +311,28 @@ impl PlanContext {
             precision: requirement.precision,
             phase,
             reasons,
+            cause: cause_for(requirement.part, self.target),
         }))
     }
+}
+
+/// Classify a refusal from the catalogue, without reading the candidate prose.
+fn cause_for(part: Part, target: Target) -> ResolveCause {
+    let mut targets = Vec::new();
+    let mut any = false;
+    for entry in CATALOGUE.iter().filter(|entry| entry.part == part) {
+        any = true;
+        if entry.target == target {
+            return ResolveCause::ShapeOrFormatRefused;
+        }
+        if !targets.contains(&entry.target) {
+            targets.push(entry.target);
+        }
+    }
+    if !any {
+        return ResolveCause::NoCatalogueEntry;
+    }
+    ResolveCause::OtherTargetOnly { targets }
 }
 
 /// Resolves execution-plan parts to loadable catalogue entries.
@@ -380,6 +426,7 @@ impl KernelResolver {
                 precision: requirement.precision,
                 phase,
                 reasons: Vec::new(),
+                cause: cause_for(requirement.part, self.target),
             });
         }
         let mut reasons = Vec::new();
@@ -409,6 +456,7 @@ impl KernelResolver {
             precision: requirement.precision,
             phase,
             reasons,
+            cause: cause_for(requirement.part, self.target),
         })
     }
 
@@ -443,6 +491,32 @@ impl KernelResolver {
                 self.availability.name()
             ));
         }
+        // The canonical DeepSeek body is the DeepSeek arm's. Two arms can share a width (the
+        // second shape and GLM are both 4,096 wide), and the shape alone cannot tell them apart;
+        // a plan names its family so its own bodies answer for it.
+        if requirement
+            .geometry
+            .model
+            .is_some_and(|model| model != ModelFamily::Deepseek && model != ModelFamily::Other)
+            && entry.image == Image::Deepseek
+        {
+            return Err(format!(
+                "{} is the DeepSeek arm's body, not this plan's",
+                entry.image.name()
+            ));
+        }
+        // The guard is symmetric: a DeepSeek plan answers only from the DeepSeek image. The shared
+        // parts also have looser Qwen and GLM entries (the head and embedding accept any shape), so
+        // without this a DeepSeek checkpoint outside its own rule could boot-check through another
+        // arm's body while the forward still launched the DeepSeek symbol it names.
+        if requirement.geometry.model == Some(ModelFamily::Deepseek)
+            && entry.image != Image::Deepseek
+        {
+            return Err(format!(
+                "{} is not the DeepSeek arm's body",
+                entry.image.name()
+            ));
+        }
         if let Err(reason) = entry.shape.accepts(&requirement.geometry) {
             return Err(format!("{}: {reason}", entry.image.name()));
         }
@@ -452,7 +526,12 @@ impl KernelResolver {
                 && symbol.phase.serves(phase)
         });
         match found {
-            Some(symbol) => Ok(symbol),
+            Some(symbol) => {
+                if let Err(reason) = symbol.shape.accepts(&requirement.geometry) {
+                    return Err(format!("{} {}: {reason}", entry.image.name(), symbol.name));
+                }
+                Ok(symbol)
+            }
             None => Err(match name {
                 Some(name) => format!(
                     "{} exports no {name} accepting {} in the {} pass",
@@ -643,6 +722,49 @@ mod tests {
     }
 
     #[test]
+    fn a_deepseek_plan_does_not_resolve_another_arms_body() {
+        let resolver = KernelResolver::new(Target::Sm121, Availability::Catalogue);
+        // The Qwen head accepts any (hidden, vocabulary) pair; without the symmetric guard it
+        // would answer a DeepSeek plan whose head is outside the DeepSeek rule, while the forward
+        // launches the DeepSeek handle it names.
+        let error = resolver
+            .resolve(&requirement(
+                Part::LmHead,
+                PartGeometry {
+                    hidden: 5120,
+                    vocab: 32_768,
+                    model: Some(ModelFamily::Deepseek),
+                    world: 4,
+                    rank: 0,
+                    ..PartGeometry::new()
+                },
+                Precision::Bf16,
+            ))
+            .expect_err("a DeepSeek plan answers only from the DeepSeek image");
+        assert!(
+            error
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("not the DeepSeek arm's body")),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_deepseek_plan_still_resolves_its_own_body() {
+        let resolver = KernelResolver::new(Target::Sm121, Availability::Catalogue);
+        let mut requirement = deepseek_moe();
+        requirement.geometry.model = Some(ModelFamily::Deepseek);
+        assert_eq!(
+            resolver
+                .resolve(&requirement)
+                .expect("the DeepSeek body")
+                .image,
+            Image::Deepseek
+        );
+    }
+
+    #[test]
     fn a_catalogue_entry_resolves_for_its_target() {
         let resolver = KernelResolver::new(Target::Sm121, Availability::Catalogue);
         let resolved = resolver
@@ -729,13 +851,15 @@ mod tests {
         let error = resolver
             .resolve(&requirement)
             .expect_err("the b12x kernel is compiled at 576");
+        // The routed rule is the set of rank-local shapes the instance list built, so the full
+        // 2,304-wide expert intermediate is refused against that set by name: the message names
+        // the whole (hidden, intermediate, experts, top-k) tuple, not one field of it.
         assert!(
-            error
-                .reasons
-                .iter()
-                .any(|reason| reason.contains("does not equal 576")),
+            error.reasons.iter().any(|reason| reason
+                .contains("(hidden, intermediate, experts, top-k) (5120, 2304, 384, 6)")),
             "{error}"
         );
+        assert_eq!(error.cause, ResolveCause::ShapeOrFormatRefused);
     }
 
     #[test]
@@ -778,5 +902,35 @@ mod tests {
             ))
             .expect_err("sm120 is empty");
         assert!(error.reasons.is_empty());
+        assert_eq!(
+            error.cause,
+            ResolveCause::OtherTargetOnly {
+                targets: vec![Target::Sm121]
+            }
+        );
+    }
+
+    #[test]
+    fn a_recorded_cause_does_not_change_the_display() {
+        let error = ResolveError {
+            part: Part::Moe,
+            target: Target::Sm121,
+            precision: Precision::NvFp4,
+            phase: KernelPhase::Decode,
+            reasons: vec!["first".to_owned(), "second".to_owned()],
+            cause: ResolveCause::ShapeOrFormatRefused,
+        };
+        assert_eq!(
+            error.to_string(),
+            "moe on sm121 at nvfp4 in the decode pass: first; second"
+        );
+        let empty = ResolveError {
+            reasons: Vec::new(),
+            ..error
+        };
+        assert_eq!(
+            empty.to_string(),
+            "moe on sm121 at nvfp4 in the decode pass: no catalogue entry"
+        );
     }
 }

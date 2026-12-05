@@ -14,10 +14,11 @@
 
 //! The tensor plan of an [Architecture] at one tensor-parallel rank.
 //!
-//! The Qwen, GLM and DeepSeek arms all read the same released `config.json` through
-//! [Architecture]. This module turns that walk into names, shapes and rank slices, so a released
-//! index's tensor count and byte total are checked against the shared vocabulary rather than a
-//! second family parser. The family-specific names live here, not in a model crate.
+//! The arms all read the same released `config.json` through [Architecture]. This module turns
+//! that walk into names, shapes and rank slices, so a released index's tensor count and byte
+//! total are checked against the shared vocabulary rather than a second family parser. A
+//! checkpoint with a layout takes its names from `sparkflash_model::layout`; the planners here
+//! are the structural fallback and the test oracle for the worked layout.
 //!
 //! [ArchitectureTensorPlan::served] is what a rank uploads, [ArchitectureTensorPlan::checkpoint]
 //! adds the unserved vision tower, and [ArchitectureTensorPlan::rank_spec_at] is the rank-local
@@ -25,16 +26,20 @@
 //! intermediate widths divide evenly, an FP8 expert is a run of whole `block_n`-wide tiles (D91),
 //! and an NVFP4 expert is padded to the 64-column MMA tile above TP1.
 
-use sparkflash_model::architecture::{
-    Architecture, AttentionKind, DenseMlp, Ffn, Kda, Layer, Moe, PleGeometry, Residual, ScaleDType,
-    Side, WeightFormat,
-};
+use std::collections::{BTreeMap, BTreeSet};
+
+use sparkflash_model::architecture::{Architecture, AttentionKind, Ffn, ScaleDType, WeightFormat};
+#[cfg(test)]
+use sparkflash_model::architecture::{DenseMlp, Kda, Layer, Moe, PleGeometry, Residual, Side};
+use sparkflash_model::layout::{LayoutDtype, LayoutTensor, TensorSplit};
 use sparkflash_model::{TpAxis, TpPlan};
+#[cfg(test)]
 use sparkflash_weights::rng::is_prime;
 use sparkflash_weights::{DType, TensorPlan, TensorSpec};
 
 use crate::engine_plan::PlanError;
 use crate::naming::{AttentionNames, ExpertNames, FfnNames, NamingDialect, TensorNames};
+use crate::scan_report::{TensorEntry, TensorIndex};
 
 /// The prefix every language-model tensor carries in the released checkpoints.
 pub const LM_PREFIX: &str = "model.language_model";
@@ -108,7 +113,7 @@ impl ExpertFormat {
                 block: block_n.max(1),
                 scale: scale_dtype_of(scale_dtype),
             },
-            WeightFormat::MxFp8 { .. } | WeightFormat::Bf16 => Self::Bf16,
+            WeightFormat::MxFp8 { .. } | WeightFormat::Bf16 | WeightFormat::F32 => Self::Bf16,
         }
     }
 }
@@ -210,18 +215,15 @@ impl ArchitectureTensorPlan {
         } else {
             experts
         };
-        match architecture.family.as_str() {
-            "qwen4_exp" | "qwen3_5_moe" => builder.qwen(architecture, mtp)?,
-            "glm5_next" => builder.glm(architecture, mtp)?,
-            _ => {
-                // A family no pack transcribes is planned in the canonical spelling; a caller
-                // holding the checkpoint plans its own spelling through [Self::named].
-                let names = NamingDialect::canonical(architecture)
-                    .names(architecture)
-                    .map_err(PlanError::Invalid)?;
-                builder.generic(architecture, &names)?;
-            }
+        if builder.read_layout(architecture)? {
+            return Ok(builder.finish());
         }
+        // A family no pack transcribes is planned in the canonical spelling; a caller
+        // holding the checkpoint plans its own spelling through [Self::named].
+        let names = NamingDialect::canonical(architecture)
+            .names(architecture)
+            .map_err(PlanError::Invalid)?;
+        builder.generic(architecture, &names)?;
         Ok(builder.finish())
     }
 
@@ -383,12 +385,254 @@ impl Builder {
         }
     }
 
+    /// Whether this plan carries the MTP stage at this rank.
+    fn serves_mtp(&self, architecture: &Architecture) -> bool {
+        self.mtp
+            && (self.mtp_all_worlds
+                || self.tp.world() == 1
+                || architecture.mtp.as_ref().is_some_and(|mtp| mtp.replicated))
+    }
+
     fn finish(self) -> ArchitectureTensorPlan {
         ArchitectureTensorPlan {
             plan: self.plan,
             rank: self.rank,
             runs: self.runs,
             tp: self.tp,
+        }
+    }
+
+    /// Build the checkpoint's tensors from its layout, when one describes it.
+    ///
+    /// Returns false when no layout matches, so a checkpoint with no file still runs the
+    /// structural reader. A layout that matches but describes no tensor is a refusal: a file
+    /// exists to say what the structural reader could not.
+    fn read_layout(&mut self, arch: &Architecture) -> Result<bool, PlanError> {
+        let set = sparkflash_model::layout::LayoutSet::load()
+            .map_err(|error| PlanError::Invalid(error.to_string()))?;
+        let layout = set
+            .select(arch)
+            .map_err(|error| PlanError::Invalid(error.to_string()))?;
+        let Some(layout) = layout else {
+            // A family with shipped layouts but no match is a release this tree does not
+            // describe, not a model to hand to the canonical fallback.
+            if set.describes_family(&arch.family) {
+                return Err(PlanError::Invalid(format!(
+                    "the tree carries layouts for family {:?}, but none matches this release's                      architectures or quantization",
+                    arch.family
+                )));
+            }
+            return Ok(false);
+        };
+        let tensors = layout
+            .tensors(arch)
+            .map_err(|error| PlanError::Invalid(error.to_string()))?;
+        if tensors.is_empty() {
+            return Err(PlanError::Invalid(format!(
+                "layout {} describes no tensor for this checkpoint",
+                layout.id
+            )));
+        }
+        for tensor in tensors {
+            if tensor.stack == sparkflash_model::StackKind::Vision && !self.vision {
+                continue;
+            }
+            if tensor.stack == sparkflash_model::StackKind::Draft && !self.serves_mtp(arch) {
+                continue;
+            }
+            if tensor.unloaded.is_some() {
+                continue;
+            }
+            self.layout_tensor(&tensor)?;
+        }
+        Ok(true)
+    }
+
+    fn layout_tensor(&mut self, tensor: &LayoutTensor) -> Result<(), PlanError> {
+        let role = tensor_role(&tensor.role).ok_or_else(|| {
+            PlanError::Invalid(format!(
+                "tensor {} names unknown role {:?}",
+                tensor.name, tensor.role
+            ))
+        })?;
+        match tensor.dtype {
+            LayoutDtype::Dense => {
+                let [rows, columns] = two(&tensor.name, &tensor.shape)?;
+                let split = match tensor.split {
+                    TensorSplit::Whole => LinearSplit::Whole,
+                    TensorSplit::Rows => LinearSplit::Rows,
+                    TensorSplit::Columns => LinearSplit::Columns,
+                    TensorSplit::KvRows => LinearSplit::KvRows,
+                    other => {
+                        return Err(PlanError::Invalid(format!(
+                            "tensor {} is a dense projection with split {other:?}",
+                            tensor.name
+                        )));
+                    }
+                };
+                let prefix = tensor.name.strip_suffix(".weight").ok_or_else(|| {
+                    PlanError::Invalid(format!(
+                        "dense tensor {} does not end in .weight",
+                        tensor.name
+                    ))
+                })?;
+                self.dense_linear(prefix, rows, columns, self.dense_format, role, split)?;
+            }
+            LayoutDtype::Expert => {
+                let format = ExpertFormat::of(self.expert_format);
+                let (width, hidden, rows) = match tensor.split {
+                    TensorSplit::ExpertRows => {
+                        let [width, hidden] = two(&tensor.name, &tensor.shape)?;
+                        (width, hidden, true)
+                    }
+                    TensorSplit::ExpertColumns => {
+                        let [hidden, width] = two(&tensor.name, &tensor.shape)?;
+                        (width, hidden, false)
+                    }
+                    other => {
+                        return Err(PlanError::Invalid(format!(
+                            "expert tensor {} has split {other:?}",
+                            tensor.name
+                        )));
+                    }
+                };
+                let prefix = tensor.name.strip_suffix(".weight").ok_or_else(|| {
+                    PlanError::Invalid(format!(
+                        "expert tensor {} does not end in .weight",
+                        tensor.name
+                    ))
+                })?;
+                self.expert(prefix, width, hidden, format, rows, role)?;
+            }
+            LayoutDtype::Bf16
+            | LayoutDtype::F32
+            | LayoutDtype::F8E4M3
+            | LayoutDtype::F8E8M0
+            | LayoutDtype::F4E2M1
+            | LayoutDtype::U8
+            | LayoutDtype::I64 => {
+                let dtype = match tensor.dtype {
+                    LayoutDtype::Bf16 => DType::BF16,
+                    LayoutDtype::F32 => DType::F32,
+                    LayoutDtype::F8E4M3 => DType::F8E4M3,
+                    LayoutDtype::F8E8M0 => DType::F8E8M0,
+                    LayoutDtype::F4E2M1 => DType::F4E2M1,
+                    LayoutDtype::U8 => DType::U8,
+                    LayoutDtype::I64 => DType::I64,
+                    LayoutDtype::Dense | LayoutDtype::Expert => unreachable!(),
+                };
+                self.layout_split(
+                    &tensor.name,
+                    dtype,
+                    &tensor.shape,
+                    tensor.split,
+                    tensor.tile,
+                    role,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn layout_split(
+        &mut self,
+        name: &str,
+        dtype: DType,
+        shape: &[usize],
+        split: TensorSplit,
+        tile: Option<usize>,
+        role: Role,
+    ) -> Result<(), PlanError> {
+        match split {
+            TensorSplit::Whole => {
+                self.whole(name.to_owned(), dtype, shape.to_vec(), role);
+                Ok(())
+            }
+            TensorSplit::Rows => {
+                let [a, b] = two(name, shape)?;
+                self.rows(name.to_owned(), dtype, [a, b], role)
+            }
+            TensorSplit::Columns => {
+                let [a, b] = two(name, shape)?;
+                self.columns(name.to_owned(), dtype, [a, b], role)
+            }
+            TensorSplit::KvRows => {
+                let [a, b] = two(name, shape)?;
+                self.kv_rows(name.to_owned(), dtype, [a, b], role)
+            }
+            TensorSplit::Vector => {
+                let [a] = one(name, shape)?;
+                self.row_vector(name.to_owned(), dtype, a, role)
+            }
+            TensorSplit::Conv => {
+                let [width, _, taps] = three(name, shape)?;
+                self.conv_rows(name.to_owned(), dtype, width, taps, role)
+            }
+            TensorSplit::Tiles => {
+                let [rows, columns] = two(name, shape)?;
+                let tile = tile.ok_or_else(|| {
+                    PlanError::Invalid(format!("tensor {name} has a tiles split but no tile width"))
+                })?;
+                let split = self
+                    .tp
+                    .split_tiles(columns, tile, TpAxis::Intermediate)
+                    .map_err(|error| PlanError::Invalid(error.to_string()))?;
+                self.push(
+                    name.to_owned(),
+                    dtype,
+                    vec![rows, columns],
+                    vec![rows, split.padded],
+                    Some(RankRun::tiled(split)),
+                    role,
+                );
+                Ok(())
+            }
+            TensorSplit::TileRows => {
+                let [rows, columns] = two(name, shape)?;
+                let tile = tile.ok_or_else(|| {
+                    PlanError::Invalid(format!(
+                        "tensor {name} has a tile_rows split but no tile width"
+                    ))
+                })?;
+                let split = self
+                    .tp
+                    .split_tiles(rows, tile, TpAxis::Heads)
+                    .map_err(|error| PlanError::Invalid(error.to_string()))?;
+                self.push(
+                    name.to_owned(),
+                    dtype,
+                    vec![rows, columns],
+                    vec![split.padded, columns],
+                    Some(RankRun::tiled(split)),
+                    role,
+                );
+                Ok(())
+            }
+            TensorSplit::ExpertAxis => {
+                if shape.is_empty() {
+                    return Err(PlanError::Invalid(format!(
+                        "tensor {name} has an empty expert-axis shape"
+                    )));
+                }
+                let split = self
+                    .tp
+                    .split(shape[0], TpAxis::Experts, 1)
+                    .map_err(|error| PlanError::Invalid(error.to_string()))?;
+                let mut rank = shape.to_vec();
+                rank[0] = split.padded;
+                self.push(
+                    name.to_owned(),
+                    dtype,
+                    shape.to_vec(),
+                    rank,
+                    Some(RankRun::even(split)),
+                    role,
+                );
+                Ok(())
+            }
+            TensorSplit::ExpertRows | TensorSplit::ExpertColumns => Err(PlanError::Invalid(
+                format!("tensor {name} has an expert split but no expert dtype"),
+            )),
         }
     }
 
@@ -1014,6 +1258,7 @@ impl Builder {
         )
     }
 
+    #[cfg(test)]
     fn qwen(&mut self, arch: &Architecture, include_mtp: bool) -> Result<(), PlanError> {
         let hidden = arch.hidden_size;
         let Some(reference) = arch.layers.first() else {
@@ -1172,12 +1417,7 @@ impl Builder {
                 }
             }
         }
-        if include_mtp
-            && self.mtp
-            && (self.mtp_all_worlds
-                || self.tp.world() == 1
-                || arch.mtp.as_ref().is_some_and(|mtp| mtp.replicated))
-        {
+        if include_mtp && self.serves_mtp(arch) {
             self.qwen_mtp(arch, hidden, hyper_width, dense)?;
         }
         if self.vision {
@@ -1187,6 +1427,7 @@ impl Builder {
     }
 
     /// A plain-residual layer's two pre-norms.
+    #[cfg(test)]
     fn qwen_branch_norms(&mut self, prefix: &str, hidden: usize, role: Role) {
         for name in ["input_layernorm", "post_attention_layernorm"] {
             self.whole(
@@ -1202,6 +1443,7 @@ impl Builder {
     ///
     /// `stage` is the MTP role: an MTP block keeps every tensor whole, because a multi-rank
     /// serve replicates the stage rather than splitting it.
+    #[cfg(test)]
     fn qwen_moe(
         &mut self,
         prefix: &str,
@@ -1274,6 +1516,7 @@ impl Builder {
     ///
     /// A rank's share of the fused gate/up axis is two runs (its gate rows and its up rows), not
     /// one, so that tensor reports no run; the down projection's share is one run of columns.
+    #[cfg(test)]
     fn qwen_fused_experts(
         &mut self,
         prefix: &str,
@@ -1304,6 +1547,7 @@ impl Builder {
 
     /// A Gated DeltaNet branch. The three wide projections take the dense format; the decay and
     /// beta projections, the convolution and the norms stay BF16 in every release.
+    #[cfg(test)]
     fn qwen_gdn(
         &mut self,
         p: &str,
@@ -1374,6 +1618,7 @@ impl Builder {
     /// head, so it is twice the attention width. Qwen3.8's sparse layers add the QSA indexer.
     ///
     /// `stage` is the MTP role, under which every tensor stays whole.
+    #[cfg(test)]
     fn qwen_gqa(
         &mut self,
         p: &str,
@@ -1445,6 +1690,7 @@ impl Builder {
         }
         Ok(())
     }
+    #[cfg(test)]
     fn qwen_hyper(
         &mut self,
         prefix: &str,
@@ -1483,6 +1729,7 @@ impl Builder {
         }
     }
 
+    #[cfg(test)]
     fn qwen_mtp(
         &mut self,
         arch: &Architecture,
@@ -1609,14 +1856,18 @@ impl Builder {
         Ok(())
     }
 
+    #[cfg(test)]
     fn qwen_vision(&mut self, arch: &Architecture) -> Result<(), PlanError> {
         let Some(vision) = &arch.vision else {
             return Ok(());
         };
         let width = vision.hidden_size;
         let prefix = VISION_PREFIX;
-        let patch =
-            vision.in_channels * vision.temporal_patch_size * vision.patch_size * vision.patch_size;
+        let frames = vision
+            .patch_temporal
+            .unwrap_or(vision.temporal_patch_size)
+            .max(1);
+        let patch = vision.in_channels * frames * vision.patch_size * vision.patch_size;
         self.whole(
             format!("{prefix}.patch_embed.proj.weight"),
             DType::BF16,
@@ -1733,7 +1984,8 @@ impl Builder {
         Ok(())
     }
 
-    fn glm(&mut self, arch: &Architecture, include_mtp: bool) -> Result<(), PlanError> {
+    #[cfg(test)]
+    fn oracle(&mut self, arch: &Architecture, include_mtp: bool) -> Result<(), PlanError> {
         let hidden = arch.hidden_size;
         self.whole(
             format!("{LM_PREFIX}.embed_tokens.weight"),
@@ -1765,11 +2017,11 @@ impl Builder {
             }
             let hyper = hyper_of(layer)?;
             for branch in ["attn", "ffn"] {
-                self.glm_hyper(&format!("{prefix}.hc_{branch}"), hyper, hidden)?;
+                self.oracle_hyper(&format!("{prefix}.hc_{branch}"), hyper, hidden)?;
             }
             match &layer.attention.kind {
                 AttentionKind::Kda(kda) => {
-                    self.glm_kda(&format!("{prefix}.self_attn"), kda, hidden, Role::Attention)?;
+                    self.oracle_kda(&format!("{prefix}.self_attn"), kda, hidden, Role::Attention)?;
                 }
                 AttentionKind::Mla { .. } => {
                     let indexer = layer
@@ -1777,7 +2029,7 @@ impl Builder {
                         .indexer
                         .as_ref()
                         .is_some_and(|indexer| !indexer.reuse);
-                    self.glm_dsa(
+                    self.oracle_dsa(
                         &format!("{prefix}.self_attn"),
                         layer,
                         hidden,
@@ -1787,7 +2039,7 @@ impl Builder {
                     )?;
                 }
                 AttentionKind::Gqa { kv_heads, .. } => {
-                    self.glm_gqa(
+                    self.oracle_gqa(
                         &format!("{prefix}.self_attn"),
                         layer,
                         *kv_heads,
@@ -1804,9 +2056,9 @@ impl Builder {
             }
             match &layer.ffn {
                 Ffn::Dense(dense) => {
-                    self.glm_dense_mlp(&format!("{prefix}.mlp"), dense, hidden, Role::DenseMlp)?;
+                    self.oracle_dense_mlp(&format!("{prefix}.mlp"), dense, hidden, Role::DenseMlp)?;
                 }
-                Ffn::Moe(moe) => self.glm_moe(
+                Ffn::Moe(moe) => self.oracle_moe(
                     &format!("{prefix}.mlp"),
                     moe,
                     hidden,
@@ -1816,16 +2068,17 @@ impl Builder {
                 )?,
             }
         }
-        if include_mtp && self.mtp {
-            self.glm_mtp(arch, hidden)?;
+        if include_mtp && self.serves_mtp(arch) {
+            self.oracle_mtp(arch, hidden)?;
         }
         if self.vision {
-            self.glm_vision(arch)?;
+            self.oracle_vision(arch)?;
         }
         Ok(())
     }
 
-    fn glm_hyper(
+    #[cfg(test)]
+    fn oracle_hyper(
         &mut self,
         prefix: &str,
         hyper: &sparkflash_model::architecture::HyperConnection,
@@ -1849,7 +2102,8 @@ impl Builder {
         Ok(())
     }
 
-    fn glm_kda(
+    #[cfg(test)]
+    fn oracle_kda(
         &mut self,
         prefix: &str,
         kda: &Kda,
@@ -1909,7 +2163,8 @@ impl Builder {
         Ok(())
     }
 
-    fn glm_gqa(
+    #[cfg(test)]
+    fn oracle_gqa(
         &mut self,
         prefix: &str,
         layer: &Layer,
@@ -1949,7 +2204,8 @@ impl Builder {
         Ok(())
     }
 
-    fn glm_dsa(
+    #[cfg(test)]
+    fn oracle_dsa(
         &mut self,
         prefix: &str,
         layer: &Layer,
@@ -2075,7 +2331,8 @@ impl Builder {
         Ok(())
     }
 
-    fn glm_dense_mlp(
+    #[cfg(test)]
+    fn oracle_dense_mlp(
         &mut self,
         prefix: &str,
         dense: &DenseMlp,
@@ -2104,7 +2361,8 @@ impl Builder {
         Ok(())
     }
 
-    fn glm_moe(
+    #[cfg(test)]
+    fn oracle_moe(
         &mut self,
         prefix: &str,
         moe: &Moe,
@@ -2163,7 +2421,8 @@ impl Builder {
         Ok(())
     }
 
-    fn glm_mtp(&mut self, arch: &Architecture, hidden: usize) -> Result<(), PlanError> {
+    #[cfg(test)]
+    fn oracle_mtp(&mut self, arch: &Architecture, hidden: usize) -> Result<(), PlanError> {
         let Some(mtp) = &arch.mtp else { return Ok(()) };
         if mtp.stages == 0 {
             return Ok(());
@@ -2198,7 +2457,7 @@ impl Builder {
                 Role::Mtp,
             );
         }
-        self.glm_dsa(
+        self.oracle_dsa(
             &format!("{prefix}.self_attn"),
             reference,
             hidden,
@@ -2214,7 +2473,7 @@ impl Builder {
                 "the GLM MTP stage needs a MoE layer".to_owned(),
             ));
         };
-        self.glm_moe(
+        self.oracle_moe(
             &format!("{prefix}.mlp"),
             moe,
             hidden,
@@ -2224,7 +2483,8 @@ impl Builder {
         )
     }
 
-    fn glm_vision(&mut self, arch: &Architecture) -> Result<(), PlanError> {
+    #[cfg(test)]
+    fn oracle_vision(&mut self, arch: &Architecture) -> Result<(), PlanError> {
         let Some(vision) = &arch.vision else {
             return Ok(());
         };
@@ -2247,7 +2507,10 @@ impl Builder {
             vec![
                 width,
                 vision.in_channels,
-                vision.temporal_patch_size,
+                vision
+                    .patch_temporal
+                    .unwrap_or(vision.temporal_patch_size)
+                    .max(1),
                 vision.patch_size,
                 vision.patch_size,
             ]
@@ -2286,6 +2549,365 @@ impl Builder {
     }
 }
 
+// ---------------------------------------------------------------------------------
+// Tensor coverage: the claim set and the checkpoint index
+// ---------------------------------------------------------------------------------
+
+/// The tensors a model description takes, as one comparable set.
+///
+/// This is the seam between the scan and the description. The set is
+/// [ArchitectureTensorPlan::checkpoint]'s names, which a matching layout supplies when one
+/// exists. The scan compares [TensorClaims] with an index and never learns how the claims were
+/// built.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TensorClaims {
+    specs: Vec<TensorSpec>,
+}
+
+impl TensorClaims {
+    /// The claim set of the shared checkpoint plan.
+    ///
+    /// # Errors
+    /// As [ArchitectureTensorPlan::checkpoint].
+    pub fn from_checkpoint(architecture: &Architecture, tp: TpPlan) -> Result<Self, PlanError> {
+        let plan = ArchitectureTensorPlan::checkpoint(architecture, tp)?;
+        let mut specs = plan.specs().to_vec();
+        // A stored-but-unloaded tensor is not a plan member, but the index still holds it: the
+        // claim set must name it or the scan reports it unclaimed.
+        if let Some(layout) = sparkflash_model::layout::matching(architecture)
+            .map_err(|error| PlanError::Invalid(error.to_string()))?
+        {
+            for tensor in layout
+                .tensors(architecture)
+                .map_err(|error| PlanError::Invalid(error.to_string()))?
+            {
+                if tensor.unloaded.is_none() || specs.iter().any(|spec| spec.name == tensor.name) {
+                    continue;
+                }
+                let dtype = match tensor.dtype {
+                    LayoutDtype::Bf16 => DType::BF16,
+                    LayoutDtype::F32 => DType::F32,
+                    LayoutDtype::F8E4M3 => DType::F8E4M3,
+                    LayoutDtype::F8E8M0 => DType::F8E8M0,
+                    LayoutDtype::F4E2M1 => DType::F4E2M1,
+                    LayoutDtype::U8 => DType::U8,
+                    LayoutDtype::I64 => DType::I64,
+                    LayoutDtype::Dense | LayoutDtype::Expert => {
+                        return Err(PlanError::Invalid(format!(
+                            "unloaded tensor {} names a checkpoint-derived dtype; the claim set                              needs an explicit one",
+                            tensor.name
+                        )));
+                    }
+                };
+                specs.push(TensorSpec {
+                    name: tensor.name,
+                    dtype,
+                    shape: tensor.shape,
+                });
+            }
+        }
+        Ok(Self::from_specs(specs))
+    }
+
+    /// A claim set over the given specs, in the given order.
+    #[must_use]
+    pub fn from_specs(specs: Vec<TensorSpec>) -> Self {
+        Self { specs }
+    }
+
+    /// Every claimed tensor, in construction order.
+    #[must_use]
+    pub fn specs(&self) -> &[TensorSpec] {
+        &self.specs
+    }
+
+    /// The number of claimed tensors.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.specs.len()
+    }
+
+    /// Whether the description claims no tensor at all.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.specs.is_empty()
+    }
+
+    /// Whether the description claims `name`.
+    #[must_use]
+    pub fn contains(&self, name: &str) -> bool {
+        self.specs.iter().any(|spec| spec.name == name)
+    }
+}
+
+/// One planned tensor the index does not match: absent, or stored at another shape or dtype.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TensorDisagreement {
+    /// The planned tensor's name.
+    pub tensor: String,
+    /// The dtype the plan expects, as [DType::name].
+    pub expected_dtype: String,
+    /// The logical shape the plan expects.
+    pub expected_shape: Vec<usize>,
+    /// The dtype the checkpoint stores, when the name is present.
+    pub found_dtype: Option<String>,
+    /// The shape the checkpoint stores, when the name is present.
+    pub found_shape: Option<Vec<usize>>,
+    /// Why the two do not agree, in one sentence.
+    pub reason: String,
+}
+
+/// A set of unclaimed tensors that shares a prefix: one row for a large group, one row a tensor
+/// for a small one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TensorGroup {
+    /// The exact common prefix, without a trailing dot.
+    pub prefix: String,
+    /// The names the group covers, in name order.
+    pub names: Vec<String>,
+}
+
+/// Groups smaller than this are emitted tensor by tensor; a larger one is one row naming its
+/// prefix and count.
+const SMALL_UNCLAIMED_GROUP: usize = 8;
+
+impl TensorGroup {
+    /// How many tensors the group covers.
+    #[must_use]
+    pub fn count(&self) -> usize {
+        self.names.len()
+    }
+
+    /// The label the report prints: the exact tensor name for a single row, or the exact prefix,
+    /// a `*` and the count for a group.
+    #[must_use]
+    pub fn label(&self) -> String {
+        if self.names.len() == 1 {
+            self.prefix.clone()
+        } else {
+            format!("{}.* ({} tensors)", self.prefix, self.names.len())
+        }
+    }
+}
+
+/// The result of checking a description's claims against a checkpoint index, in both directions.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TensorCoverage {
+    /// How many planned tensors the index holds at the planned dtype and shape.
+    pub matched: usize,
+    /// Planned tensors the index does not match, in claim order.
+    pub disagreements: Vec<TensorDisagreement>,
+    /// Index tensors no planned part takes, grouped by common prefix.
+    pub unclaimed: Vec<TensorGroup>,
+}
+
+impl TensorCoverage {
+    /// Whether every planned tensor matched and every indexed tensor was claimed.
+    #[must_use]
+    pub fn is_clean(&self) -> bool {
+        self.disagreements.is_empty() && self.unclaimed.is_empty()
+    }
+
+    /// How many indexed tensors no part took.
+    #[must_use]
+    pub fn unclaimed_count(&self) -> usize {
+        self.unclaimed.iter().map(TensorGroup::count).sum()
+    }
+}
+
+/// Compare a description's claims with a checkpoint index, in both directions.
+///
+/// A planned tensor must be in the index at the planned dtype and shape; a container's reshape
+/// (a stacked expert block, a convolution's unit axis) and NVFP4's `U8` packing are accepted by
+/// [TensorSpec::is_stored_as], exactly as the loader accepts them. Every indexed tensor the claim
+/// set does not name is unclaimed.
+#[must_use]
+pub fn compare_tensor_claims(claims: &TensorClaims, index: &TensorIndex) -> TensorCoverage {
+    let mut by_name: BTreeMap<&str, &TensorEntry> = BTreeMap::new();
+    for entry in &index.tensors {
+        by_name.entry(entry.name.as_str()).or_insert(entry);
+    }
+    let mut coverage = TensorCoverage::default();
+    for spec in claims.specs() {
+        let Some(entry) = by_name.get(spec.name.as_str()) else {
+            coverage.disagreements.push(TensorDisagreement {
+                tensor: spec.name.clone(),
+                expected_dtype: spec.dtype.name().to_owned(),
+                expected_shape: spec.shape.clone(),
+                found_dtype: None,
+                found_shape: None,
+                reason: "the index has no tensor with this name".to_owned(),
+            });
+            continue;
+        };
+        match entry.logical_spec() {
+            Ok(found) if stored_as_plan(spec, &found) => coverage.matched += 1,
+            Ok(found) => {
+                let reason = if found.dtype != spec.dtype {
+                    format!(
+                        "the index stores {} where the plan expects {}",
+                        found.dtype.name(),
+                        spec.dtype.name()
+                    )
+                } else {
+                    format!(
+                        "the index stores shape {} where the plan expects {}",
+                        shape_text(&found.shape),
+                        shape_text(&spec.shape)
+                    )
+                };
+                coverage.disagreements.push(TensorDisagreement {
+                    tensor: spec.name.clone(),
+                    expected_dtype: spec.dtype.name().to_owned(),
+                    expected_shape: spec.shape.clone(),
+                    found_dtype: Some(entry.dtype.clone()),
+                    found_shape: Some(entry.shape.clone()),
+                    reason,
+                });
+            }
+            Err(error) => coverage.disagreements.push(TensorDisagreement {
+                tensor: spec.name.clone(),
+                expected_dtype: spec.dtype.name().to_owned(),
+                expected_shape: spec.shape.clone(),
+                found_dtype: Some(entry.dtype.clone()),
+                found_shape: Some(entry.shape.clone()),
+                reason: error.to_string(),
+            }),
+        }
+    }
+    let claimed: BTreeSet<&str> = claims
+        .specs()
+        .iter()
+        .map(|spec| spec.name.as_str())
+        .collect();
+    let unclaimed: Vec<TensorEntry> = index
+        .tensors
+        .iter()
+        .filter(|entry| !claimed.contains(entry.name.as_str()))
+        .cloned()
+        .collect();
+    coverage.unclaimed = group_unclaimed(&unclaimed);
+    coverage
+}
+
+/// Whether a checkpoint descriptor holds a planned tensor: [TensorSpec::is_stored_as], or a
+/// stored collapse of the plan's last axis into a trailing run of dimensions.
+///
+/// A patch embedding is the case that needs the second rule: the plan keeps the arithmetic's
+/// `[width, in * frames * patch * patch]` matrix, while a released shard stores the same values
+/// as `[width, in, frames, patch, patch]`. The first axis and the total width must agree, so a
+/// reshape that moves the row axis or changes the element count is still a different tensor.
+fn stored_as_plan(spec: &TensorSpec, found: &TensorSpec) -> bool {
+    if spec.is_stored_as(found) {
+        return true;
+    }
+    if spec.dtype != found.dtype {
+        return false;
+    }
+    let [rows, columns] = spec.shape.as_slice() else {
+        return false;
+    };
+    let Some((first, rest)) = found.shape.split_first() else {
+        return false;
+    };
+    found.shape.len() > 2
+        && first == rows
+        && rest.iter().map(|&dim| dim as u128).product::<u128>() == *columns as u128
+}
+
+/// Group unclaimed tensors by the prefix their names share.
+///
+/// The grouping key is the tower root for a tower (`vision`, `visual`, `audio`, `aligner`,
+/// or `model.visual` / `model.audio`) and the first two dotted components otherwise. A group of
+/// [SMALL_UNCLAIMED_GROUP] tensors or fewer is emitted one row per tensor, so a single stray
+/// tensor is named exactly; a larger group is one row naming the exact common prefix and its
+/// count. Nothing here knows a model or a family: the prefix comes from the names.
+#[must_use]
+pub fn group_unclaimed(entries: &[TensorEntry]) -> Vec<TensorGroup> {
+    let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for entry in entries {
+        grouped
+            .entry(group_key(&entry.name))
+            .or_default()
+            .push(entry.name.clone());
+    }
+    let mut groups = Vec::new();
+    for (key, mut names) in grouped {
+        names.sort();
+        names.dedup();
+        if names.len() <= SMALL_UNCLAIMED_GROUP {
+            for name in names {
+                groups.push(TensorGroup {
+                    prefix: name.clone(),
+                    names: vec![name],
+                });
+            }
+            continue;
+        }
+        let prefix = common_prefix(&names).unwrap_or(key);
+        groups.push(TensorGroup { prefix, names });
+    }
+    groups.sort_by(|left, right| left.prefix.cmp(&right.prefix));
+    groups
+}
+
+/// Whether a tensor belongs to a tower rather than the language backbone. The scan uses this
+/// only to report a checkpoint whose shared plan could not be built: its tower tensors are
+/// still unclaimed, while the tensors the missing plan would have claimed are the plan error's
+/// subject, not tens of thousands of rows.
+#[must_use]
+pub fn is_tower_tensor(name: &str) -> bool {
+    name.starts_with("aligner.")
+        || name
+            .split('.')
+            .any(|part| matches!(part, "vision" | "visual" | "audio"))
+}
+
+/// The grouping key of one tensor name.
+fn group_key(name: &str) -> String {
+    let parts: Vec<&str> = name.split('.').collect();
+    let tower = |part: &str| matches!(part, "vision" | "visual" | "audio" | "aligner");
+    match parts.as_slice() {
+        [] => name.to_owned(),
+        [only] => (*only).to_owned(),
+        [first, second, ..] if tower(first) => (*first).to_owned(),
+        [first, second, ..] if first == &"model" && tower(second) => format!("{first}.{second}"),
+        [first, second, ..] => format!("{first}.{second}"),
+    }
+}
+
+/// The longest dotted-component prefix every name shares.
+fn common_prefix(names: &[String]) -> Option<String> {
+    let first: Vec<&str> = names.first()?.split('.').collect();
+    let mut length = first.len();
+    for name in &names[1..] {
+        let parts: Vec<&str> = name.split('.').collect();
+        let mut shared = 0;
+        while shared < length && shared < parts.len() && first[shared] == parts[shared] {
+            shared += 1;
+        }
+        length = shared;
+        if length == 0 {
+            return Some(String::new());
+        }
+    }
+    Some(first[..length].join("."))
+}
+
+/// A shape in the report's `128x5120` spelling.
+#[must_use]
+pub fn shape_text(shape: &[usize]) -> String {
+    if shape.is_empty() {
+        "scalar".to_owned()
+    } else {
+        shape
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("x")
+    }
+}
+
 /// A layer's hyper-connection, or `None` for a plain residual stream.
 /// A weight's name without its `.weight`, the prefix the linear helpers spell scales under.
 fn stem(name: &str) -> Result<&str, PlanError> {
@@ -2293,6 +2915,7 @@ fn stem(name: &str) -> Result<&str, PlanError> {
         .ok_or_else(|| PlanError::Invalid(format!("{name} is not a weight the plan can scale")))
 }
 
+#[cfg(test)]
 fn hyper_or_plain(layer: &Layer) -> Option<&sparkflash_model::architecture::HyperConnection> {
     match &layer.residual {
         Residual::Hyper(hyper) => Some(hyper),
@@ -2303,6 +2926,7 @@ fn hyper_or_plain(layer: &Layer) -> Option<&sparkflash_model::architecture::Hype
 /// Qwen's official FP8 releases store one BF16 inverse scale a 128x128 tile, for the dense
 /// projections and the experts alike, whatever scale dtype the quantization table names for the
 /// same arithmetic.
+#[cfg(test)]
 fn qwen_dense_format(format: WeightFormat) -> WeightFormat {
     match format {
         WeightFormat::Fp8Tile {
@@ -2321,6 +2945,7 @@ fn qwen_dense_format(format: WeightFormat) -> WeightFormat {
 }
 
 /// The routed experts' stored format, with Qwen's BF16 tile scale.
+#[cfg(test)]
 fn qwen_expert_format(format: WeightFormat) -> ExpertFormat {
     match ExpertFormat::of(format) {
         ExpertFormat::Fp8 { block, .. } => ExpertFormat::Fp8 {
@@ -2331,6 +2956,7 @@ fn qwen_expert_format(format: WeightFormat) -> ExpertFormat {
     }
 }
 
+#[cfg(test)]
 fn hyper_of(layer: &Layer) -> Result<&sparkflash_model::architecture::HyperConnection, PlanError> {
     match &layer.residual {
         Residual::Hyper(hyper) => Ok(hyper),
@@ -2341,6 +2967,7 @@ fn hyper_of(layer: &Layer) -> Result<&sparkflash_model::architecture::HyperConne
     }
 }
 
+#[cfg(test)]
 fn ple_padded_rows(ple: &PleGeometry) -> u64 {
     let heads = ple.ngram_size.saturating_sub(1) * ple.heads_per_ngram;
     let mut offset = 0u64;
@@ -2356,4 +2983,227 @@ fn ple_padded_rows(ple: &PleGeometry) -> u64 {
     }
     let divisor = ple.vocab_multiple.max(ple.split_parts as u64).max(1);
     offset.div_ceil(divisor) * divisor
+}
+
+fn tensor_role(name: &str) -> Option<Role> {
+    Some(match name {
+        "embedding" => Role::Embedding,
+        "lm_head" => Role::LmHead,
+        "norm" => Role::Norm,
+        "hyper" => Role::Hyper,
+        "router" => Role::Router,
+        "shared_expert" => Role::SharedExpert,
+        "experts" => Role::Experts,
+        "attention" => Role::Attention,
+        "indexer" => Role::Indexer,
+        "dense_mlp" => Role::DenseMlp,
+        "ple_aux" => Role::PleAux,
+        "ple_table" => Role::PleTable,
+        "mtp" => Role::Mtp,
+        "vision" => Role::Vision,
+        _ => return None,
+    })
+}
+
+fn one(name: &str, shape: &[usize]) -> Result<[usize; 1], PlanError> {
+    shape
+        .try_into()
+        .map_err(|_| PlanError::Invalid(format!("tensor {name} is a vector with shape {shape:?}")))
+}
+
+fn two(name: &str, shape: &[usize]) -> Result<[usize; 2], PlanError> {
+    shape
+        .try_into()
+        .map_err(|_| PlanError::Invalid(format!("tensor {name} is not a matrix: shape {shape:?}")))
+}
+
+fn three(name: &str, shape: &[usize]) -> Result<[usize; 3], PlanError> {
+    shape.try_into().map_err(|_| {
+        PlanError::Invalid(format!(
+            "tensor {name} is not a 3-D convolution: shape {shape:?}"
+        ))
+    })
+}
+
+#[cfg(test)]
+mod layout_equality {
+    use super::*;
+
+    fn reference(arch: &Architecture, tp: TpPlan) -> ArchitectureTensorPlan {
+        let mut builder = Builder::new(tp, true, true, true);
+        let dense = arch.quantization.dense_format;
+        let experts = arch.quantization.expert_format;
+        builder.dense_format = dense;
+        builder.expert_format = if matches!(experts, WeightFormat::Bf16)
+            && matches!(dense, WeightFormat::Fp8Tile { .. })
+        {
+            dense
+        } else {
+            experts
+        };
+        builder.oracle(arch, true).expect("the reference planner");
+        builder.finish()
+    }
+
+    type PlanRow = (String, Vec<usize>, Vec<usize>, Option<RankRun>, String);
+
+    fn table(plan: &ArchitectureTensorPlan) -> BTreeMap<String, PlanRow> {
+        let mut out = BTreeMap::new();
+        for index in 0..plan.len() {
+            let spec = plan.spec_at(index);
+            out.insert(
+                spec.name.clone(),
+                (
+                    format!("{:?}", spec.dtype),
+                    spec.shape.clone(),
+                    plan.rank_spec_at(index).shape.clone(),
+                    plan.rank_run_at(index),
+                    format!("{:?}", plan.plan().role(index)),
+                ),
+            );
+        }
+        out
+    }
+
+    fn family_reference(arch: &Architecture, tp: TpPlan) -> ArchitectureTensorPlan {
+        let mut builder = Builder::new(tp, true, true, true);
+        let dense = arch.quantization.dense_format;
+        let experts = arch.quantization.expert_format;
+        builder.dense_format = dense;
+        builder.expert_format = if matches!(experts, WeightFormat::Bf16)
+            && matches!(dense, WeightFormat::Fp8Tile { .. })
+        {
+            dense
+        } else {
+            experts
+        };
+        builder.qwen(arch, true).expect("the reference planner");
+        builder.finish()
+    }
+
+    #[test]
+    fn the_second_worked_layout_reproduces_the_family_planner() {
+        let cases = [
+            (
+                "nvfp4",
+                include_str!(
+                    "../../sparkflash-model-qwen4-exp/config/qwen38_flash_next_nvfp4.hf.json"
+                ),
+                false,
+                false,
+            ),
+            (
+                "fp8",
+                include_str!(
+                    "../../sparkflash-model-qwen4-exp/config/qwen38_flash_next_fp8.hf.json"
+                ),
+                true,
+                false,
+            ),
+            (
+                "plain-fp8",
+                include_str!("../../sparkflash-model/config/qwen36_flash_35b_a3b_fp8.hf.json"),
+                false,
+                true,
+            ),
+        ];
+        for (label, text, experts_only, weight_only) in cases {
+            let mut architecture = Architecture::from_json(text).expect("the carried config");
+            if experts_only {
+                architecture.experts_only_fp8();
+            }
+            if weight_only {
+                architecture.weight_only_fp8();
+            }
+            // Both Qwen families are served at one rank, but the layout's tile splits must
+            // still reproduce the reference planner at every world.
+            for world in [1usize, 2, 4] {
+                let tp = TpPlan::for_architecture(&architecture, world, 0).expect("a TP plan");
+                let expected = family_reference(&architecture, tp);
+                let actual = ArchitectureTensorPlan::checkpoint(&architecture, tp)
+                    .expect("the layout checkpoint plan");
+                let want = table(&expected);
+                let have = table(&actual);
+                let missing: Vec<&String> = want
+                    .keys()
+                    .filter(|name| !have.contains_key(*name))
+                    .collect();
+                let extra: Vec<&String> = have
+                    .keys()
+                    .filter(|name| !want.contains_key(*name))
+                    .collect();
+                assert!(
+                    missing.is_empty() && extra.is_empty(),
+                    "{label} TP{world}: missing {} {:?}, extra {} {:?}",
+                    missing.len(),
+                    &missing[..missing.len().min(8)],
+                    extra.len(),
+                    &extra[..extra.len().min(8)],
+                );
+                for (name, expected) in &want {
+                    let actual = &have[name];
+                    assert_eq!(
+                        expected.0, actual.0,
+                        "{label} TP{world}: {name} stored dtype differs"
+                    );
+                    assert_eq!(
+                        expected.1, actual.1,
+                        "{label} TP{world}: {name} logical shape differs"
+                    );
+                    assert_eq!(
+                        expected.2, actual.2,
+                        "{label} TP{world}: {name} rank shape differs"
+                    );
+                    assert_eq!(
+                        expected.3, actual.3,
+                        "{label} TP{world}: {name} rank run differs"
+                    );
+                    assert_eq!(
+                        expected.4, actual.4,
+                        "{label} TP{world}: {name} role differs"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_worked_layout_reproduces_the_family_planner() {
+        let text = include_str!("../../sparkflash-model-glm5-next/config/glm53_flash.hf.json");
+        let architecture = Architecture::from_json(text).expect("the carried config");
+        for world in [1usize, 2, 4] {
+            let tp = TpPlan::for_architecture(&architecture, world, 0).expect("a TP plan");
+            let expected = reference(&architecture, tp);
+            let actual = ArchitectureTensorPlan::checkpoint(&architecture, tp)
+                .expect("the layout checkpoint plan");
+            let want = table(&expected);
+            let have = table(&actual);
+            let missing: Vec<&String> = want
+                .keys()
+                .filter(|name| !have.contains_key(*name))
+                .collect();
+            let extra: Vec<&String> = have
+                .keys()
+                .filter(|name| !want.contains_key(*name))
+                .collect();
+            assert!(
+                missing.is_empty() && extra.is_empty(),
+                "TP{world}: missing {missing:?}, extra {extra:?}"
+            );
+            for (name, expected) in &want {
+                let actual = &have[name];
+                assert_eq!(
+                    expected.0, actual.0,
+                    "TP{world}: {name} stored dtype differs"
+                );
+                assert_eq!(
+                    expected.1, actual.1,
+                    "TP{world}: {name} logical shape differs"
+                );
+                assert_eq!(expected.2, actual.2, "TP{world}: {name} rank shape differs");
+                assert_eq!(expected.3, actual.3, "TP{world}: {name} rank run differs");
+                assert_eq!(expected.4, actual.4, "TP{world}: {name} role differs");
+            }
+        }
+    }
 }

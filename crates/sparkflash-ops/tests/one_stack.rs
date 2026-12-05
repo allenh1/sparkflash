@@ -123,6 +123,383 @@ fn no_model_crate_depends_on_another_model_crate() {
 }
 
 #[test]
+fn the_language_stack_walk_matches_the_scan_and_the_plan_order() {
+    use sparkflash_model::{Architecture, Part, Target};
+    use sparkflash_ops::{ScanInputs, scan};
+
+    let config = r#"{"model_type":"","hidden_size":5120,"intermediate_size":256,"num_hidden_layers":2,"num_attention_heads":1,"num_key_value_heads":1,"head_dim":128,"vocab_size":128,"max_position_embeddings":16}"#;
+    let architecture = Architecture::from_json(config).expect("a synthetic config");
+    let stacks = architecture.stacks();
+    let plan = sparkflash_ops::EnginePlan::from_json(config, Target::Sm121, 1, 0).expect("a plan");
+    assert_eq!(stacks.len(), 1);
+    assert_eq!(stacks[0].blocks.len(), plan.layers().len());
+
+    let report = scan(ScanInputs {
+        config,
+        tensors: None,
+        target: Target::Sm121,
+        world: 1,
+    });
+    for (block, layer) in stacks[0].blocks.iter().zip(plan.layers()) {
+        let from_plan: Vec<Part> = layer
+            .requirements
+            .iter()
+            .map(|requirement| requirement.part)
+            .collect();
+        let from_stack: Vec<Part> = block.parts.iter().map(|instance| instance.part).collect();
+        assert_eq!(from_stack, from_plan, "block {}", block.index);
+
+        let rows: Vec<_> = report
+            .rows
+            .iter()
+            .filter(|row| row.block == Some(block.index))
+            .collect();
+        assert_eq!(rows.len(), block.parts.len(), "one row per instance");
+        for (row, instance) in rows.iter().zip(&block.parts) {
+            assert_eq!(row.part, instance.part);
+            assert_eq!(
+                row.shape, instance.shape,
+                "the scan and the description must state the same shape for {}",
+                instance.part
+            );
+        }
+    }
+}
+
+#[test]
+fn the_vision_stack_parts_match_the_plan_and_the_declared_set() {
+    use sparkflash_model::stack::StackKind;
+    use sparkflash_model::{Architecture, Part, Target};
+    use sparkflash_ops::parts::is_vision_part;
+    use sparkflash_ops::{ScanInputs, ScanStatus, scan};
+
+    for (name, config) in [
+        (
+            "deepseek",
+            include_str!(
+                "../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
+            ),
+        ),
+        (
+            "glm",
+            include_str!("../../sparkflash-model-glm5-next/config/glm53_flash.hf.json"),
+        ),
+        (
+            "inkling",
+            include_str!("../../sparkflash-model-inkling2/config/inkling2_small.hf.json"),
+        ),
+        (
+            "qwen",
+            include_str!("../../sparkflash-model-qwen4-exp/config/qwen38_flash_next_nvfp4.hf.json"),
+        ),
+    ] {
+        let architecture = Architecture::from_json(config).expect("the config parses");
+        let stack = architecture
+            .stacks()
+            .into_iter()
+            .find(|stack| stack.kind == StackKind::Vision)
+            .expect("a vision stack");
+        let mut declared: Vec<Part> = architecture
+            .parts()
+            .iter()
+            .filter(|part| is_vision_part(*part))
+            .collect();
+        let mut from_stack: Vec<Part> = stack.parts().map(|instance| instance.part).collect();
+        let plan =
+            sparkflash_ops::EnginePlan::from_json(config, Target::Sm121, 1, 0).expect("the plan");
+        let mut from_plan: Vec<Part> = plan
+            .globals()
+            .iter()
+            .filter(|requirement| is_vision_part(requirement.part))
+            .map(|requirement| requirement.part)
+            .collect();
+        declared.sort();
+        from_stack.sort();
+        from_plan.sort();
+        assert_eq!(declared, from_stack, "{name}: parts() and the stack");
+        assert_eq!(declared, from_plan, "{name}: parts() and the plan");
+
+        let report = scan(ScanInputs {
+            config,
+            tensors: None,
+            target: Target::Sm121,
+            world: 1,
+        });
+        let mut from_scan: Vec<Part> = report
+            .rows
+            .iter()
+            .filter(|row| {
+                row.stack == StackKind::Vision
+                    && !matches!(row.status, ScanStatus::UnknownKey { .. })
+            })
+            .map(|row| row.part)
+            .collect();
+        from_scan.sort();
+        assert_eq!(declared, from_scan, "{name}: parts() and the scan");
+    }
+}
+
+fn model_families() -> Vec<String> {
+    let mut families: Vec<String> = std::fs::read_dir(workspace_root().join("crates"))
+        .expect("the workspace has a crates directory")
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+        .filter_map(|name| name.strip_prefix("sparkflash-model-").map(str::to_owned))
+        .map(|name| {
+            name.split('-')
+                .next()
+                .unwrap_or("")
+                .trim_end_matches(|character: char| character.is_ascii_digit())
+                .to_lowercase()
+        })
+        .filter(|name| !name.is_empty() && name != "dense")
+        .collect();
+    families.extend(["deepseek", "qwen", "glm", "inkling", "dory"].map(str::to_owned));
+    families.sort();
+    families.dedup();
+    families
+}
+
+#[test]
+fn the_scan_agrees_with_the_plan_on_every_released_config() {
+    use sparkflash_model::Target;
+    use sparkflash_ops::{Availability, EnginePlan, KernelPhase, KernelResolver, ScanInputs, scan};
+
+    let crates = workspace_root().join("crates");
+    let mut configs = Vec::new();
+    for entry in std::fs::read_dir(&crates).expect("the crates directory") {
+        let directory = entry.expect("a crate entry").path();
+        let Some(name) = directory
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        if !name.starts_with("sparkflash-model-") {
+            continue;
+        }
+        let Ok(files) = std::fs::read_dir(directory.join("config")) else {
+            continue;
+        };
+        for file in files {
+            let path = file.expect("a config entry").path();
+            let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if file_name.ends_with(".released.json") || file_name.ends_with(".hf.json") {
+                configs.push(path);
+            }
+        }
+    }
+    configs.sort();
+    assert!(configs.len() >= 6, "{configs:?}");
+
+    for path in configs {
+        let config = std::fs::read_to_string(&path).expect("a released config");
+        let plan = EnginePlan::from_json(&config, Target::Sm121, 1, 0)
+            .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        let report = scan(ScanInputs {
+            config: &config,
+            tensors: None,
+            target: Target::Sm121,
+            world: 1,
+        });
+        assert!(
+            report.error.is_none(),
+            "{}: {:?}",
+            path.display(),
+            report.error
+        );
+        let kernel_rows: Vec<_> = report
+            .rows
+            .iter()
+            .filter(|row| {
+                !matches!(
+                    row.status,
+                    sparkflash_ops::scan::ScanStatus::UnknownKey { .. }
+                        | sparkflash_ops::scan::ScanStatus::UnclaimedTensor { .. }
+                )
+            })
+            .collect();
+        assert_eq!(kernel_rows.len(), plan.requirements().count());
+        let resolver = KernelResolver::new(Target::Sm121, Availability::Catalogue);
+        for (row, requirement) in kernel_rows.into_iter().zip(plan.requirements()) {
+            let resolved = resolver
+                .resolve_for(requirement, KernelPhase::Prefill)
+                .is_ok()
+                && resolver
+                    .resolve_for(requirement, KernelPhase::Decode)
+                    .is_ok();
+            // The scan refuses a vision component whose arithmetic the config and index left
+            // unstated, even when the catalogue's concrete default would resolve. That is the
+            // scan's stricter contract, not a disagreement about the kernel.
+            if row.stack == sparkflash_model::stack::StackKind::Vision
+                && matches!(
+                    row.status,
+                    sparkflash_ops::scan::ScanStatus::UnknownLayout { .. }
+                )
+            {
+                continue;
+            }
+            assert_eq!(
+                row.status.is_resolved(),
+                resolved,
+                "{} {:?} block {:?}: scan and the resolver disagree",
+                path.display(),
+                requirement.part,
+                row.block
+            );
+            assert_eq!(row.part, requirement.part);
+            if matches!(
+                requirement.part,
+                sparkflash_model::Part::GdnScan | sparkflash_model::Part::KdaScan
+            ) {
+                assert!(
+                    row.format.is_some(),
+                    "{} {:?} must state the attention format the plan resolves at",
+                    path.display(),
+                    requirement.part
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_tp4_scan_row_states_the_rank_local_shape_the_stack_describes_in_full() {
+    use sparkflash_model::stack::Shape;
+    use sparkflash_model::{Architecture, Part, Target};
+    use sparkflash_ops::{KernelPhase, ScanInputs, scan};
+
+    let config = r#"{"model_type":"","hidden_size":5120,"intermediate_size":256,"num_hidden_layers":1,"num_attention_heads":8,"num_key_value_heads":8,"head_dim":128,"vocab_size":128,"max_position_embeddings":16}"#;
+    let architecture = Architecture::from_json(config).expect("a synthetic config");
+    let stacks = architecture.stacks();
+    let described = stacks[0].blocks[0]
+        .parts
+        .iter()
+        .find(|instance| instance.part == Part::GqaAttention)
+        .expect("the block's attention");
+    assert_eq!(described.shape, Shape::new([8, 128]));
+
+    let report = scan(ScanInputs {
+        config,
+        tensors: None,
+        target: Target::Sm121,
+        world: 4,
+    });
+    assert!(report.error.is_none(), "{report:?}");
+    let row = report
+        .rows
+        .iter()
+        .find(|row| row.block == Some(0) && row.part == Part::GqaAttention)
+        .expect("the rank's attention row");
+    assert_eq!(
+        row.shape,
+        Shape::new([2, 128]),
+        "four ranks hold two heads each"
+    );
+    assert_eq!(row.pass, KernelPhase::Both);
+}
+
+#[test]
+fn an_inkling_row_uses_the_format_and_shape_its_claimed_tensors_state() {
+    use sparkflash_model::architecture::WeightFormat;
+    use sparkflash_model::{Architecture, Part, Target};
+    use sparkflash_ops::{ScanInputs, ScanStatus, scan};
+
+    let config = include_str!("../../sparkflash-model-inkling2/config/inkling2_small.hf.json");
+    let report = scan(ScanInputs {
+        config,
+        tensors: None,
+        target: Target::Sm121,
+        world: 4,
+    });
+    assert!(report.error.is_none(), "{report:?}");
+
+    let row = |part| {
+        report
+            .rows
+            .iter()
+            .find(|row| row.part == part && row.block == Some(0))
+            .unwrap_or_else(|| panic!("no {part} row\n{report}"))
+    };
+    let attention = row(Part::RelativeAttention);
+    assert_eq!(attention.format, Some(WeightFormat::Bf16));
+    assert!(!attention.shape.is_unknown(), "{}", report.render());
+    assert!(matches!(attention.status, ScanStatus::Resolved));
+
+    let block = row(Part::BlockAttentionResidual);
+    assert_eq!(block.format, Some(WeightFormat::F32));
+    assert!(!block.shape.is_unknown(), "{}", report.render());
+    assert!(matches!(block.status, ScanStatus::Resolved));
+
+    // The short convolution is launched with the attention but owns tensors, so it is planned
+    // as its own row rather than folded out of the report.
+    let convolution = row(Part::ShortConv);
+    assert_eq!(convolution.format, Some(WeightFormat::Bf16));
+    assert!(!convolution.shape.is_unknown(), "{}", report.render());
+    assert!(matches!(convolution.status, ScanStatus::Resolved));
+
+    let moe = |block| {
+        report
+            .rows
+            .iter()
+            .find(|row| row.part == Part::Moe && row.block == Some(block))
+            .unwrap_or_else(|| panic!("no moe row for layer {block}\n{report}"))
+    };
+    assert_eq!(moe(0).format, Some(WeightFormat::NvFp4 { group_size: 16 }));
+    assert_eq!(moe(40).format, Some(WeightFormat::MxFp8 { block: 32 }));
+
+    let mtp = report
+        .rows
+        .iter()
+        .find(|row| row.part == Part::Mtp)
+        .expect("the draft row");
+    assert_eq!(mtp.format, Some(WeightFormat::Bf16));
+    assert_eq!(mtp.shape.to_string(), "6x8");
+    assert!(matches!(mtp.status, ScanStatus::Resolved));
+
+    // The softcapped epilogue has no tensor to claim; the report says which row carries it.
+    assert!(
+        report
+            .coverage_notes
+            .iter()
+            .any(|note| note.contains("softcapped_activation") && note.contains("ffn row")),
+        "{}",
+        report.render()
+    );
+    assert!(
+        Architecture::from_json(config)
+            .expect("the config")
+            .parts()
+            .contains(Part::SoftcappedActivation)
+    );
+}
+
+#[test]
+fn the_scan_vocabulary_names_no_model_family_or_crate() {
+    let families = model_families();
+    assert!(families.contains(&"deepseek".to_owned()));
+    for (file, source) in [
+        (
+            "stack.rs",
+            include_str!("../../sparkflash-model/src/stack.rs"),
+        ),
+        ("scan_report.rs", include_str!("../src/scan_report.rs")),
+    ] {
+        let lower = source.to_lowercase();
+        for family in &families {
+            assert!(!lower.contains(family.as_str()), "{file} names {family}");
+        }
+        assert!(
+            !lower.contains("sparkflash-model-"),
+            "{file} names a model crate"
+        );
+    }
+}
+
+#[test]
 fn the_ops_crate_is_a_workspace_member() {
     let manifest = std::fs::read_to_string(workspace_root().join("Cargo.toml")).expect("manifest");
     assert!(manifest.contains("\"crates/sparkflash-ops\""));
@@ -201,4 +578,79 @@ fn the_deepseek_forward_is_out_of_the_cli() {
             .is_file(),
         "the DeepSeek device forward crate is missing"
     );
+}
+
+#[test]
+fn each_released_vision_tower_is_a_stack_of_named_components() {
+    use sparkflash_model::stack::StackKind;
+    use sparkflash_model::{Part, Target};
+    use sparkflash_ops::scan::{ScanInputs, scan};
+
+    const DEEPSEEK: &str =
+        include_str!("../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json");
+    const INKLING: &str =
+        include_str!("../../sparkflash-model-inkling2/config/inkling2_small.hf.json");
+    const GLM: &str = include_str!("../../sparkflash-model-glm5-next/config/glm53_flash.hf.json");
+    const QWEN: &str =
+        include_str!("../../sparkflash-model-qwen4-exp/config/qwen38_flash_next_nvfp4.hf.json");
+
+    for (name, config, rows, resolved) in [
+        ("deepseek", DEEPSEEK, 7, false),
+        // The config alone cannot prove whether the stored patch projection folds the temporal
+        // pair; the real-snapshot scan's index does, and there the tower is clean.
+        ("inkling", INKLING, 6, false),
+        ("glm", GLM, 7, false),
+        ("qwen", QWEN, 6, false),
+    ] {
+        let report = scan(ScanInputs {
+            config,
+            tensors: None,
+            target: Target::Sm121,
+            world: 1,
+        });
+        assert!(report.error.is_none(), "{name}: {:?}", report.error);
+        let vision: Vec<_> = report
+            .rows
+            .iter()
+            .filter(|row| {
+                row.stack == StackKind::Vision
+                    && !matches!(
+                        row.status,
+                        sparkflash_ops::scan::ScanStatus::UnknownKey { .. }
+                    )
+            })
+            .collect();
+        assert_eq!(
+            vision.len(),
+            rows,
+            "{name}: {}\n{}",
+            vision.len(),
+            report.render()
+        );
+        for row in &vision {
+            assert!(
+                row.status.is_resolved() || row.status.fix().is_some(),
+                "{name}: {} has no fix: {}",
+                row.part,
+                report.render()
+            );
+        }
+        assert_eq!(
+            report
+                .rows
+                .iter()
+                .filter(|row| row.stack == StackKind::Vision)
+                .all(|row| row.status.is_resolved()),
+            resolved,
+            "{name}:\n{}",
+            report.render()
+        );
+    }
+
+    // The old opaque part is only the stack's name; it has no catalogue entry of its own.
+    assert_eq!(
+        sparkflash_ops::parts::kernels(Part::Vision, Target::Sm121).count(),
+        0
+    );
+    assert!(sparkflash_ops::parts::kernels(Part::VisionPatchEmbed, Target::Sm121).count() > 0);
 }

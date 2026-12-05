@@ -5586,6 +5586,26 @@ fn check_serve_plan(engine: EngineChoice, checkpoint: Option<&Path>) -> Result<(
     check_checkpoint_plan(checkpoint, 1, Availability::runtime_env())
 }
 
+/// The device arm's stored-combine limitation, named with the checkpoint it read.
+pub(super) fn check_device_arm_plan(checkpoint: &Path, world: usize) -> Result<(), String> {
+    let directory = if checkpoint.is_dir() {
+        checkpoint.to_path_buf()
+    } else {
+        checkpoint.parent().unwrap_or(Path::new(".")).to_path_buf()
+    };
+    let plan = EnginePlan::from_path(
+        &directory.join(CHECKPOINT_CONFIG_NAME),
+        Target::Sm121,
+        world,
+        0,
+    )
+    .map_err(|error| format!("--checkpoint {}: {error}", directory.display()))?;
+    if let Some(reason) = sparkflash_deepseek_forward::plan::device_arm_refusal(&plan) {
+        return Err(format!("--checkpoint {}: {reason}", directory.display()));
+    }
+    Ok(())
+}
+
 /// Load the default DeepSeek arm's typed profile and apply the declared environment overrides.
 fn load_deepseek_profile() -> Result<ModelProfile, String> {
     let mut profile = ModelProfile::from_toml(pack::DEEPSEEK_PROFILE_TOML)
@@ -10744,7 +10764,14 @@ mod device_token_serve_tests {
         // The resolver's TP1 refusal remains for the kernel path.
         let error = check_checkpoint_plan(dir.path(), 1, Availability::Catalogue)
             .expect_err("a kernel launch at TP1 is still refused");
-        assert!(error.contains("does not equal 576"), "{error}");
+        // The routed rule is the set of rank-local shapes the instance list builds, so TP1's
+        // full 2,304-wide expert intermediate is refused against that set by name: the message
+        // carries the whole tuple.
+        assert!(
+            error.contains("(hidden, intermediate, experts, top-k) (5120, 2304, 384, 6)"),
+            "{error}"
+        );
+        assert!(error.contains("576"), "{error}");
     }
 
     #[test]

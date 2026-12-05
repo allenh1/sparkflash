@@ -31,10 +31,11 @@ use sparkflash_ops::error::OpError;
 use sparkflash_ops::gdn::gdn_scan_shape_for;
 use sparkflash_ops::gemm::{DenseGemmPlan, ExpertCombinePlan, GroupedMoeGemmPlan, MoeRoutingPlan};
 use sparkflash_ops::images::Image;
+use sparkflash_ops::launchers::{DEEPSEEK_INDEXER_MAX_POSITION, SparseIndexerLauncher};
 use sparkflash_ops::parity::{LayerPlan, ParityReport, Tolerance};
 use sparkflash_ops::plan::{
-    DType, GroupedFp8Body, KernelId, KernelPhase, Layout, Matrix, OpKind, OpPlan, PartGeometry,
-    Precision, StreamId,
+    DType, GroupedFp8Body, KernelId, KernelPhase, Layout, Matrix, ModelFamily, OpKind, OpPlan,
+    PartGeometry, Precision, StreamId,
 };
 use sparkflash_ops::resolver::PlanContext;
 use sparkflash_ops::scan::{ScanKind, ScanPlan};
@@ -513,7 +514,13 @@ fn a_deepseek_moe_gemm_at_tp1_is_refused_by_its_intermediate_width() {
     requirement.geometry.top_k = 6;
     let error = GroupedMoeGemmPlan::new(CTX, &requirement, 8, StreamId(0))
         .expect_err("the b12x kernel is compiled at 576");
-    assert!(error.to_string().contains("does not equal 576"), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("(hidden, intermediate, experts, top-k) (5120, 2304, 384, 6)"),
+        "{error}"
+    );
+    assert!(error.to_string().contains("576"), "{error}");
 }
 
 #[test]
@@ -531,7 +538,7 @@ fn attention_resolves_the_arm_the_requirement_describes() {
     .expect("DeepSeek MLA");
     assert_eq!(
         mla.kernel(),
-        expected(Target::Sm121, Image::Deepseek, "flash_mla_csa2_sm121")
+        expected(Target::Sm121, Image::Deepseek, "flash_mla_csa2_seq_sm121")
     );
 
     let glm = requirement(&arm(GLM, 4), Part::MlaAttention);
@@ -601,9 +608,11 @@ fn attention_resolves_the_arm_the_requirement_describes() {
         StreamId(0),
     )
     .expect("CSA2");
+    // The request tries the F32 pooling row first and falls back to the append, the Bf16 body
+    // that packs the compressed row; the pooled row is not a Bf16 operand.
     assert_eq!(
         csa2.kernel(),
-        expected(Target::Sm121, Image::Deepseek, "flash_mla_csa2_ring_sm121")
+        expected(Target::Sm121, Image::Deepseek, "compressed_append_sm121")
     );
 
     let decode = SplitKvDecodePlan::new(CTX, mla_or_deepseek(), 4).expect("split-KV decode");
@@ -660,7 +669,7 @@ fn norm_rope_activation_and_quantize_resolve_their_own_parts() {
     .expect("DeepSeek hyper-connection");
     assert_eq!(
         norm.kernel(),
-        expected(Target::Sm121, Image::Deepseek, "mega_mhc_fused_bf16_sm121")
+        expected(Target::Sm121, Image::Deepseek, "opt_mhc_seam")
     );
 
     let qwen = arm(QWEN, 1);
@@ -769,7 +778,8 @@ fn norm_rope_activation_and_quantize_resolve_their_own_parts() {
         expected(Target::Sm121, Image::Qwen4Prefill, "q4p_moe_swiglu_fp8")
     );
 
-    let glm_mlp = synthetic(Part::Activation, 4096, 3072, 1, Precision::Bf16);
+    let mut glm_mlp = synthetic(Part::Activation, 4096, 3072, 1, Precision::Bf16);
+    glm_mlp.geometry.model = Some(ModelFamily::Glm);
     let activation =
         ActivationPlan::new(CTX, &glm_mlp, ActivationKind::SwiGlu, 1, 3072, StreamId(0))
             .expect("GLM SwiGLU");
@@ -897,6 +907,7 @@ fn the_combine_is_reachable_for_every_arm_shape() {
 
     let glm = synthetic(Part::MoeCombine, 4096, 0, 8, Precision::Bf16);
     let mut glm = glm;
+    glm.geometry.model = Some(ModelFamily::Glm);
     glm.geometry.top_k = 8;
     let combine =
         ExpertCombinePlan::new(CTX, &glm, 8, DType::F32, StreamId(0)).expect("GLM combine");
@@ -1266,21 +1277,20 @@ fn glm_prefill_row_bodies_resolve_in_the_prefill_pass() {
 }
 
 /// The 16-patch kernel exists: `opt_vision_sm121.cu` exports `opt_vision_patchify_16` and
-/// `VisionShape::of_with_patch` derives its grid. The catalogue still claims only the 14-patch
-/// tower because the Qwen tower's orchestration and weight loading are its own arm's (D84),
-/// and a shared catalogue entry would claim a tower this tree does not run. The release that
-/// asks for 16 is refused, naming the patch, even when the 16 symbol is requested by name.
+/// the generated DeepSeek rule claims both compiled patch sides (D.2). Qwen's release still asks
+/// for a 1,152-wide tower, which the shared image does not compile, so it is refused by width even
+/// when the 16-patch symbol is requested by name.
 #[test]
 fn an_unimplemented_vision_patch_is_refused() {
-    let qwen = requirement(&arm(QWEN, 1), Part::Vision);
+    let qwen = requirement(&arm(QWEN, 1), Part::VisionPatchEmbed);
     assert_eq!(qwen.geometry.patch_size, 16);
     let error = CTX
         .resolve(&qwen, KernelPhase::Prefill, &["opt_vision_patchify_16"])
-        .expect_err("no orchestrated 16-patch tower is claimed");
+        .expect_err("no 16-patch tower component is claimed at this width");
     assert!(
         error
             .to_string()
-            .contains("vision patch 16 is not one of [14]"),
+            .contains("hidden 1152 does not equal 1024"),
         "{error}"
     );
 }
@@ -1409,4 +1419,27 @@ fn a_non_finite_device_value_never_passes_parity() {
     )
     .expect_err("NaN must fail");
     assert!(error.to_string().contains("at 0"));
+}
+#[test]
+fn the_deepseek_indexer_refuses_a_row_past_its_compiled_position_bound() {
+    let requirement = requirement(&arm(DEEPSEEK, 4), Part::SparseIndexer);
+    let resolved = CTX
+        .resolver()
+        .resolve(&requirement)
+        .expect("the DeepSeek indexer resolves");
+    SparseIndexerLauncher::new(
+        &requirement,
+        &resolved,
+        1,
+        DEEPSEEK_INDEXER_MAX_POSITION - 1,
+    )
+    .expect("the last compiled position is inside the bound");
+    let error =
+        SparseIndexerLauncher::new(&requirement, &resolved, 2, DEEPSEEK_INDEXER_MAX_POSITION)
+            .expect_err("a row past the compiled position bound is refused, not clamped");
+    let text = error.to_string();
+    assert!(
+        text.contains("reads at most") && text.contains("compressed"),
+        "the refusal names the symbol and its bound: {text}"
+    );
 }

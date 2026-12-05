@@ -3437,7 +3437,9 @@ mod tests {
         };
         let spec = CommandSpec {
             program: "bash".to_owned(),
-            args: vec!["-c".to_owned(), format!("sleep 5; # {scope}")],
+            // A slow host's model lookup can take longer than a few seconds; the window still
+            // has to outlast the request, which is the refusal this test holds.
+            args: vec!["-c".to_owned(), format!("sleep 30; # {scope}")],
             env: BTreeMap::new(),
             cwd: None,
             label: format!("Prepare {} on rank 0", crate::config::GLM_MODEL_ID),

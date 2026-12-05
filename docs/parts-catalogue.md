@@ -73,9 +73,15 @@ implement names its own canonical image.
 
 `sparkflash_ops::KernelResolver` maps a `PartRequirement` to one catalogue entry and one
 of its symbols as a pure function of `Part`, `Target`, `PartGeometry`,
-`Precision`, `KernelPhase` and the availability policy. It never reads `model_type`
-or any other model name. A request may name the symbols its arithmetic needs; those are a
-priority list, and the selected symbol is always one of them.
+`Precision`, `KernelPhase` and the availability policy. A request may name the symbols its
+arithmetic needs; those are a priority list, and the selected symbol is always one of them. The
+resolver reads no checkpoint string. The plan carries its declared model family on the
+requirement's geometry (`PartGeometry.model`, set from the checkpoint's `model_type`/`architectures`
+through `ModelFamily::of`, not from the layout), and that plan fact keeps two arms that share a
+width — DeepSeek's second shape and GLM at 4,096 — from answering each other's canonical bodies.
+The guard is symmetric: a DeepSeek plan resolves only `Image::Deepseek` bodies, and a Qwen or GLM
+plan never resolves a DeepSeek body. The `engine_plan` test mutates the checkpoint's
+`model_type` and requires the same kernel list, which shows that string is not the guard's input.
 
 `ShapeConstraint` is the real rule, not a hint. A rule that names a field is a proof
 obligation: if the geometry leaves that field at zero, the entry is refused. Equality is not
@@ -141,18 +147,21 @@ names every part a checkpoint needs.
 The constraints are the ones the kernels were compiled for, not the ones a checkpoint happens to
 name:
 
-* DeepSeek's b12x MXFP4 MoE body is compiled for 576 real columns, the TP4 rank-local width.
-  `Part::Moe` and `Part::GroupedMoeGemm` declare `intermediate_equals(576)`; TP1
-  and TP2 are an explicit refusal, not a resolution at 2304 or 1152.
+* DeepSeek's routed MoE bodies are compiled for the rank-local shapes in
+  `kernels/instances.toml`: `(hidden 4096, intermediate 128, 64 experts, top-4)` and
+  `(hidden 5120, intermediate 576, 384 experts, top-6)`. `CATALOGUE_DEEPSEEK_MOE` is the generated
+  tuple set, so a wider rank-local intermediate (TP1 or TP2 at 2304 or 1152) is an explicit
+  refusal, not a resolution.
 * The shared GDN scan is compiled for the `(64, 64)`, `(128, 128)` and `(128, 256)` key/value
   templates; the Qwen device selects `q4p_gdn_scan_64_64`/`q4p_gdn_scan_128_256` for the two
   that are not the released body, so the catalogue accepts exactly those pairs. KDA is
   instantiated at all three but the GLM host selects only the released `(128, 128)` body, so
   `Part::KdaScan` claims only that pair. Anything else is a refusal, not a launch.
-* The shared vision tower serves a 14x14 patch. `opt_vision_sm121.cu` also exports a 16-patch
-  `opt_vision_patchify_16`, but the Qwen tower's orchestration and weight loading are still
-  its own arm's (D84), so the catalogue does not claim a 16-patch tower and the Qwen3.8
-  document that asks for one is an explicit refusal.
+* The shared vision tower serves a 14-patch and a 16-patch tower. `opt_vision_sm121.cu` exports
+  both patchify entries, and `CATALOGUE_DEEPSEEK_VISION_PATCH_EMBED` claims `patch_sizes(&[14,16])`.
+  The Qwen tower's orchestration and weight loading are still its own arm's (D84), so a Qwen3.8
+  document that asks for a patch size its arm does not orchestrate is an arm-level refusal, not a
+  catalogue one.
 * The genuine Qwen FP8 grouped prefill bodies (`q4p_moe_gate_up_fp8`, `q4p_moe_swiglu_fp8`,
   `q4p_moe_down_fp8`) are per-symbol FP8 and prefill-only. `q4p_moe_swiglu_fp8` reads the
   gate/up tile's `float` rows, so its Activation entry also claims `F32`. `q4p_moe_gate_up`/

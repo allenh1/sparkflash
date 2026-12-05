@@ -31,9 +31,10 @@ sparkflash onboard ORG/REPO [--config FILE] [--emit DIR] [--own PART]
 
 Before any code is written it prints:
 
-- the parts `Architecture::parts()` reads from the config, and which ones the kernel catalogue
-  (`sparkflash_ops::parts::CATALOGUE`) already has;
-- the parts with no tensor-core body in a pass and no `WAIVERS` line;
+- the one `ScanReport` per target and TP: every part the stack names, whether a kernel resolves
+  for both passes, and every unread config key or unclaimed tensor with its fix;
+- which matrix-product parts have only a row body or no tensor-core body for a pass, and whether
+  a `WAIVERS` line covers the gap, so a `PartExec` or a waiver is the next edit;
 - the stored format of each weight class, read from `quantization_config` at the top level or
   under `text_config`;
 - the config switches the parser does not model yet (`Architecture::unmodelled_features`), which
@@ -47,7 +48,9 @@ replaces a part the catalogue also carries: the checkpoint's shape cannot tell t
 body from the catalogue's copy, so without the flag the family reads as catalogue-only. The
 preview lists those parts as the family's own, and `--emit` writes their bodies' stubs. A name
 the checkpoint does not run, or a step the shared walk does not host yet (an indexer, a side
-lookup, a residual mixer), is refused rather than listed and never stubbed.
+lookup, a residual mixer), is refused rather than listed and never stubbed. The tensor check
+reads safetensors headers (local, or ranged Hub reads) without weights; when no header is
+available the report says `tensors not checked` and is not clean.
 
 `--emit DIR` adds the last step:
 

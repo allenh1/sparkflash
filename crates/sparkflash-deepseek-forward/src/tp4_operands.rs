@@ -57,7 +57,6 @@ use serde_json::{Value, json};
 use sparkflash_device::resident::{
     CHAIN_LAYERS, HeaderEntry, MTP_LAYERS, OperandLayout, ResidentPlan,
 };
-use sparkflash_engine::config::ModelConfig;
 use sparkflash_engine::safetensors::{CheckpointIndex, SafeTensorsSource};
 
 /// The stage name in --run-stage.
@@ -70,7 +69,9 @@ pub const USAGE: &str = "sparkflash device-chain --run-stage attn-operands (--te
 /// The checkpoint's native dense projection kernel family (wq_a, wkv, wq_b, wo_b): E4M3
 /// activation codes with ue8m0 block-32 scales against B12x E4M3 weights, f32 accumulate, bf16
 /// output (D39 rule 1; docs/archive/build/native-kernel-arithmetic-audit.md section 2.1).
-pub const KERNEL_DENSE: &str = "b12x_mxfp8_dense_sm121";
+pub fn kernel_dense() -> &'static str {
+    crate::plan::handles().dense_fallback
+}
 /// The BF16-activation grouped wo_a kernel: the released rule's native projection for wo_a only
 /// (D39 task-29 note).
 pub const KERNEL_WO_A: &str = "b12x_bf16a_mxfp8w_wo_a_sm121";
@@ -232,6 +233,13 @@ pub fn run(args: &[&str]) -> ExitCode {
 /// Runs the gate and returns its outcome and the evidence path.
 fn run_lines(args: &[&str]) -> Result<(GateOutcome, PathBuf), String> {
     let args = GateArgs::parse(args)?;
+    if crate::plan::installed().is_none()
+        && let Some(dir) = args.checkpoint.as_deref()
+    {
+        let plan = crate::plan::plan_from_path(dir, args.world, args.rank)?;
+        crate::plan::install(plan)
+            .map_err(|error| format!("install the checkpoint description: {error}"))?;
+    }
     let (entries, source) = load_entries(&args)?;
     let plan = ResidentPlan::plan(args.rank, args.world, entries)
         .map_err(|error| format!("plan rank {}: {error}", args.rank))?;
@@ -320,7 +328,7 @@ fn attention_weight_leaf(name: &str) -> Option<&'static str> {
 fn kernel_family(leaf: &str) -> &'static str {
     match leaf {
         "wo_a" => KERNEL_WO_A,
-        _ => KERNEL_DENSE,
+        _ => kernel_dense(),
     }
 }
 
@@ -332,7 +340,22 @@ fn evaluate(
     source: &str,
     expect_plan_hash: Option<u64>,
 ) -> Result<GateOutcome, String> {
-    let config = ModelConfig::v41_flash().map_err(|error| format!("model config: {error}"))?;
+    let config = match crate::plan::installed() {
+        Some(description) => description.values().clone(),
+        None => {
+            #[cfg(any(test, feature = "test-support"))]
+            {
+                crate::plan::released_values().map_err(|error| format!("model config: {error}"))?
+            }
+            #[cfg(not(any(test, feature = "test-support")))]
+            {
+                return Err(
+                    "attn operands: no plan is installed, so the rank geometry has no model                      description; pass --checkpoint or open the checkpoint first"
+                        .to_string(),
+                );
+            }
+        }
+    };
     let geometry = crate::resident_weights::rank_attention_geometry(&config, rank, world)?;
     let planned: BTreeMap<&str, &sparkflash_device::resident::ResidentShard> = plan
         .shards()
@@ -501,7 +524,7 @@ fn evaluate(
         let layer0_b12x = layer0
             .iter()
             .filter(|leaf| {
-                plan.operand_layout(&format!("layers.0.attn.{leaf}.weight"))
+                plan.operand_layout(crate::plan::layer_claim(0, &format!("attn.{leaf}.weight")))
                     .is_some_and(|layout| layout.is_b12x())
             })
             .count();
@@ -714,29 +737,28 @@ mod tests {
                 ("wo_b", [5120, 8192], [160, 256]),
             ] {
                 entries.push(entry(
-                    &format!("layers.{layer}.attn.{name}.weight"),
+                    crate::plan::layer_claim(layer, &format!("attn.{name}.weight")),
                     "F8_E4M3",
                     &weight,
                 ));
                 entries.push(entry(
-                    &format!("layers.{layer}.attn.{name}.scale"),
+                    crate::plan::layer_claim(layer, &format!("attn.{name}.scale")),
                     "F8_E8M0",
                     &scale,
                 ));
             }
             entries.push(entry(
-                &format!("layers.{layer}.attn.q_norm.weight"),
+                crate::plan::layer_claim(layer, "attn.q_norm.weight"),
                 "BF16",
                 &[1280],
             ));
             entries.push(entry(
-                &format!("layers.{layer}.attn.kv_norm.weight"),
+                crate::plan::layer_claim(layer, "attn.kv_norm.weight"),
                 "BF16",
                 &[512],
             ));
         }
         for layer in 0..MTP_LAYERS {
-            let prefix = format!("mtp.{layer}.attn");
             for (name, weight, scale) in [
                 ("wq_a", [1280usize, 5120], [40usize, 160]),
                 ("wq_b", [32768, 1280], [1024, 40]),
@@ -745,14 +767,26 @@ mod tests {
                 ("wo_b", [5120, 8192], [160, 256]),
             ] {
                 entries.push(entry(
-                    &format!("{prefix}.{name}.weight"),
+                    crate::plan::mtp_claim(layer, &format!("attn.{name}.weight")),
                     "F8_E4M3",
                     &weight,
                 ));
-                entries.push(entry(&format!("{prefix}.{name}.scale"), "F8_E8M0", &scale));
+                entries.push(entry(
+                    crate::plan::mtp_claim(layer, &format!("attn.{name}.scale")),
+                    "F8_E8M0",
+                    &scale,
+                ));
             }
-            entries.push(entry(&format!("{prefix}.q_norm.weight"), "BF16", &[1280]));
-            entries.push(entry(&format!("{prefix}.kv_norm.weight"), "BF16", &[512]));
+            entries.push(entry(
+                crate::plan::mtp_claim(layer, "attn.q_norm.weight"),
+                "BF16",
+                &[1280],
+            ));
+            entries.push(entry(
+                crate::plan::mtp_claim(layer, "attn.kv_norm.weight"),
+                "BF16",
+                &[512],
+            ));
         }
         entries
     }

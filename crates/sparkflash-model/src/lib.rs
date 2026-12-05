@@ -35,11 +35,13 @@ pub mod backend;
 pub mod capabilities;
 pub mod compose;
 pub mod config;
+pub mod coverage;
 pub mod defaults;
 pub mod descriptor;
 pub mod dflash2;
 pub mod engine;
 pub mod gumbel;
+pub mod layout;
 pub mod ledger;
 pub mod numerics;
 pub mod numerics_coverage;
@@ -53,6 +55,7 @@ pub mod sampler;
 pub mod settings;
 pub mod spec;
 pub mod speculation;
+pub mod stack;
 pub mod telemetry;
 pub mod tp_plan;
 pub mod vision;
@@ -72,6 +75,7 @@ pub use backend::{BackendError, ModelBackend, ModelSession, Sampling, Speculatio
 pub use capabilities::Capabilities;
 pub use compose::{LayerStep, StepRole};
 pub use config::ConfigError;
+pub use coverage::{ConfigCoverage, IgnoredKey, KeyCoverageState, UnknownKey};
 pub use defaults::{DEFAULTS, DefaultValue, Defaults, check_profile};
 pub use descriptor::{
     DEFAULT_MODEL_ID, DEFAULT_WEIGHTS_ID, DORY1_0_4B_BF16_ID, DORY1_0_4B_BF16_WEIGHTS_ID,
@@ -85,6 +89,10 @@ pub use descriptor::{
     model_max_output_tokens,
 };
 pub use engine::{DEFAULT_ENGINE_KIND, ENGINE_NAMES, EngineKind, parse_engine_kind};
+pub use layout::{
+    Layout, LayoutDescription, LayoutDtype, LayoutError, LayoutSet, LayoutTensor, LayoutValue,
+    TensorSplit,
+};
 pub use ledger::{ARM_LEDGERS, ArmLedger, State, Strategy, ledger_for_arm, ledger_for_weights};
 pub use numerics::{ConfigKey, NumericsIdentity, NumericsProfile, NumericsStatus};
 pub use parts::{Part, PartSet, Target, built, is_built};
@@ -98,8 +106,11 @@ pub use prompt_ranks::{MergedAlternative, MergedPosition};
 pub use sampler::{Sampler, SamplerMark, argmax};
 pub use spec::{Pending, Queue, Speculator, kept_to_end, lookup_draft, verdict};
 pub use speculation::{DepthPolicy, StepCost};
+pub use stack::{Block, FactValue, PartInstance, Shape, Stack, StackKind, TensorClaim};
 pub use tp_plan::{Split, TpAxis, TpPlan, TpPlanError};
 pub use vision::{
     ImageGrid, ImageSpan, PreparedImage, SpanRow, VisionCodec, VisionError, VisionOptions,
 };
-pub use vision_geometry::VisionGeometry;
+pub use vision_geometry::{
+    VisionActivation, VisionDownsample, VisionGeometry, VisionNorm, VisionPosition, VisionTowerSpec,
+};
