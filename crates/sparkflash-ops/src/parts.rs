@@ -204,6 +204,18 @@ const VISION_EPSILON_BITS: u64 = 1e-6f64.to_bits();
 /// serves: Qwen3.8 (2560, 512, 10) and Qwen3.5/3.6-35B-A3B (2048, 256, 8).
 const QWEN_ROUTED_SHAPES: &[(usize, usize, usize)] = &[(2560, 512, 10), (2048, 256, 8)];
 
+/// The token experts' quantised passes (NVFP4 and FP8) serve the Qwen routed shapes they were
+/// brought up at; another family's quantised experts take their own walk.
+const TOKEN_QUANTISED_SHAPE: ShapeConstraint = ShapeConstraint::ANY
+    .routed_shapes(QWEN_ROUTED_SHAPES)
+    .intermediate_multiple(16);
+
+/// The token experts' BF16 passes read plain rows eight values a load at any routed shape
+/// (`kernels/token_experts_sm121.cu`, "the widths are multiples of eight").
+const TOKEN_BF16_SHAPE: ShapeConstraint = ShapeConstraint::ANY
+    .hidden_multiple(8)
+    .intermediate_multiple(8);
+
 /// The hidden widths of the releases whose sparse indexer runs on the Qwen token-attention image.
 const QWEN_INDEXER_HIDDEN: &[usize] = &[2560, 2048];
 
@@ -353,7 +365,11 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
         // launch width; the generated rule is exactly that set, so TP1 and TP2 are refused
         // rather than launched on padded-wrong arithmetic.
         (Part::Moe, Image::Deepseek) => CATALOGUE_DEEPSEEK_MOE.positions(0, 1 << 21),
-        (Part::Moe, Image::TokenExperts | Image::BulkPrefill) => ShapeConstraint::ANY
+        // The token experts' bounds are the router's and the passes' (TOKEN_MAX_EXPERTS 512,
+        // TOKEN_MAX_TOPK 64, `kernels/token_experts_sm121.cu`); each symbol states the widths its
+        // operand form serves (TOKEN_QUANTISED_SHAPE, TOKEN_BF16_SHAPE).
+        (Part::Moe, Image::TokenExperts) => ShapeConstraint::ANY.max_experts(512).max_top_k(64),
+        (Part::Moe, Image::BulkPrefill) => ShapeConstraint::ANY
             .routed_shapes(QWEN_ROUTED_SHAPES)
             .intermediate_multiple(16)
             .max_experts(512)
@@ -450,10 +466,11 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
         // experts top-6 and the MTP 128 top-3. The old rule admitted any count up to 512, which
         // no built body serves.
         (Part::MoeRouter, Image::Deepseek) => CATALOGUE_DEEPSEEK_ROUTER,
-        (Part::MoeRouter, Image::TokenExperts) => ShapeConstraint::ANY
-            .hidden_equals(2560)
-            .max_experts(512)
-            .max_top_k(64),
+        // token_router and token_route read the router's logits, not the hidden rows: their
+        // bounds are TOKEN_MAX_EXPERTS and TOKEN_MAX_TOPK alone (`kernels/token_experts_sm121.cu`).
+        (Part::MoeRouter, Image::TokenExperts) => {
+            ShapeConstraint::ANY.max_experts(512).max_top_k(64)
+        }
         (Part::MoeRouter, Image::Decode) => ShapeConstraint::ANY
             .hidden_multiple(128)
             .max_experts(512)
@@ -2016,18 +2033,30 @@ pub const CATALOGUE: &[PartKernel] = &[
         Image::TokenExperts,
         &[
             // These bodies decode packed E2M1 codes, so their operand class is NVFP4 alone.
-            // A BF16 or F32 document has no routed-expert body here.
-            row_dec("token_expert_gate_up", &[Precision::NvFp4]),
-            row_dec("token_expert_down", &[Precision::NvFp4]),
+            row_dec("token_expert_gate_up", &[Precision::NvFp4]).with_shape(TOKEN_QUANTISED_SHAPE),
+            row_dec("token_expert_down", &[Precision::NvFp4]).with_shape(TOKEN_QUANTISED_SHAPE),
             // The NVFP4 passes in a BF16 producer's types (doc 09 N3).
-            row_dec("token_expert_gate_up_held", &[Precision::NvFp4]),
-            row_dec("token_expert_down_held", &[Precision::NvFp4]),
+            row_dec("token_expert_gate_up_held", &[Precision::NvFp4])
+                .with_shape(TOKEN_QUANTISED_SHAPE),
+            row_dec("token_expert_down_held", &[Precision::NvFp4])
+                .with_shape(TOKEN_QUANTISED_SHAPE),
             // The token FP8 experts are the short-batch path (a decode step and a chunk below
             // GEMM_MIN_BATCH); the grouped FP8 tile in the PREFILL entry below is the chunk path.
-            row("token_expert_gate_up_fp8", &[Precision::Fp8E4M3]),
-            row("token_expert_down_fp8", &[Precision::Fp8E4M3]),
-            row("token_expert_gate_up_fp8_held", &[Precision::Fp8E4M3]),
-            row("token_expert_down_fp8_held", &[Precision::Fp8E4M3]),
+            row("token_expert_gate_up_fp8", &[Precision::Fp8E4M3])
+                .with_shape(TOKEN_QUANTISED_SHAPE),
+            row("token_expert_down_fp8", &[Precision::Fp8E4M3]).with_shape(TOKEN_QUANTISED_SHAPE),
+            row("token_expert_gate_up_fp8_held", &[Precision::Fp8E4M3])
+                .with_shape(TOKEN_QUANTISED_SHAPE),
+            row("token_expert_down_fp8_held", &[Precision::Fp8E4M3])
+                .with_shape(TOKEN_QUANTISED_SHAPE),
+            row("token_expert_gate_up_fp8_clamped", &[Precision::Fp8E4M3])
+                .with_shape(TOKEN_QUANTISED_SHAPE),
+            // A BF16 routed layer's passes, any family's (the token route, D214): every chunk
+            // and every step, since no grouped BF16 body exists to take the chunk.
+            row("token_expert_gate_up_bf16", &[Precision::Bf16]).with_shape(TOKEN_BF16_SHAPE),
+            row("token_expert_gate_up_bf16_clamped", &[Precision::Bf16])
+                .with_shape(TOKEN_BF16_SHAPE),
+            row("token_expert_down_bf16", &[Precision::Bf16]).with_shape(TOKEN_BF16_SHAPE),
         ],
         false,
     ),
@@ -2219,20 +2248,6 @@ pub const CATALOGUE: &[PartKernel] = &[
             // resolves the grouped `bulk_moe_*_fp8` symbols below.
             row("token_expert_gate_up_fp8", &[Precision::Fp8E4M3]),
             row("token_expert_down_fp8", &[Precision::Fp8E4M3]),
-        ],
-        false,
-    ),
-    // The BF16 token expert bodies a BF16 routed layer reads. They are dense
-    // GEMMs an expert run, listed apart from the grouped entries so a BF16 document does not
-    // claim a tensor-core grouped body it has none of.
-    sm121(
-        Part::DenseGemm,
-        Image::TokenExperts,
-        &[
-            row_dec("token_expert_gate_up_bf16", &[Precision::Bf16]),
-            row_dec("token_expert_gate_up_bf16_clamped", &[Precision::Bf16]),
-            row_dec("token_expert_down_bf16", &[Precision::Bf16]),
-            row_dec("token_expert_gate_up_fp8_clamped", &[Precision::Fp8E4M3]),
         ],
         false,
     ),

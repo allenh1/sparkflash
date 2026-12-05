@@ -26,6 +26,15 @@ pub(crate) use sparkflash_kernels::rows_family::is_built;
 #[cfg(feature = "cuda")]
 pub(crate) use sparkflash_kernels::rows_family::{GEMV, MISC, MMA, ROWS, STEMS, try_install};
 
+/// Whether a stack's head is the width-free head rather than the rows family's fused head: a
+/// width the family has no build at, or a head stated to return BF16 logits (N3), which the
+/// fused head does not round to. The stated walk opens the width-free head on this, and the tail
+/// keeps the fused head's screen off it.
+#[must_use]
+pub(crate) fn head_is_width_free(hidden: usize, bf16_logits: bool) -> bool {
+    !is_built(hidden) || bf16_logits
+}
+
 /// `stem` for this epoch's plan.
 #[cfg(feature = "cuda")]
 #[must_use]
