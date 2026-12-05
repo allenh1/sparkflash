@@ -824,6 +824,10 @@ pub const ENV_OVERRIDES: &[(&str, &str)] = &[
     ("SPARK_MAX_SEQ_LEN", "runtime.context_tokens"),
     ("SPARKFLASH_LANES", "runtime.concurrency"),
     ("SPARKFLASH_LANE_MEMORY_MB", "runtime.lane_memory_mb"),
+    (
+        "SPARKFLASH_MEMORY_UTILIZATION",
+        "runtime.memory_utilization",
+    ),
     ("SPARKFLASH_MEM_FLOOR_GIB", "runtime.mem_floor_gib"),
     ("SPARKFLASH_CONSTRAINED", "runtime.constrained"),
     ("SPARKFLASH_ARENA_MMAP", "runtime.arena_mmap"),
@@ -832,10 +836,6 @@ pub const ENV_OVERRIDES: &[(&str, &str)] = &[
     ("SPARKFLASH_CONVERTED_DIR", "runtime.converted_dir"),
     ("SPARKFLASH_ROWS", "runtime.rows"),
     ("SPARKFLASH_ROWS_FROM", "runtime.rows_from"),
-    (
-        "SPARKFLASH_MEMORY_UTILIZATION",
-        "runtime.memory_utilization",
-    ),
     ("SPARKFLASH_PREFILL", "prefill.enabled"),
     ("SPARKFLASH_PREFILL_CHUNK", "prefill.chunk"),
     ("SPARKFLASH_PREFILL_EXACT", "prefill.exact"),
@@ -1335,6 +1335,9 @@ const F64_FIELDS: &[(&str, F64Field)] = &[
         &mut p.speculation.batch_spec_floor
     }),
     ("prefill.decode_share", |p| &mut p.prefill.decode_share),
+    ("runtime.memory_utilization", |p| {
+        &mut p.runtime.memory_utilization
+    }),
     ("prefill.deadline_ms", |p| &mut p.prefill.deadline_ms),
 ];
 
@@ -1350,9 +1353,6 @@ const TEXT_FIELDS: &[(&str, TextField)] = &[
         &mut p.diagnostics.layer_device
     }),
     ("diagnostics.cuda_graph", |p| &mut p.diagnostics.cuda_graph),
-    ("runtime.memory_utilization", |p| {
-        &mut p.runtime.memory_utilization
-    }),
     ("diagnostics.boundary_trace", |p| {
         &mut p.diagnostics.boundary_trace
     }),
@@ -1552,6 +1552,13 @@ impl ModelProfile {
                 "runtime.concurrency is zero".to_owned(),
             ));
         }
+        if let Some(share) = self.runtime.memory_utilization
+            && !(share > 0.0 && share <= 1.0)
+        {
+            return Err(ProfileError::Invalid(format!(
+                "runtime.memory_utilization {share} is not a share of the node's memory in (0, 1]"
+            )));
+        }
         if let Some(chunk) = self.prefill.chunk
             && (chunk == 0 || !chunk.is_multiple_of(64))
         {
@@ -1567,13 +1574,6 @@ impl ModelProfile {
         }
         if let Some(scale) = self.speculation.mtp_fold_scale
             && (!scale.is_finite() || scale <= 0.0)
-        if let Some(share) = self.runtime.memory_utilization
-            && !(share > 0.0 && share <= 1.0)
-        {
-            return Err(ProfileError::Invalid(format!(
-                "runtime.memory_utilization {share} is not a share of the node's memory in (0, 1]"
-            )));
-        }
         {
             return Err(ProfileError::Invalid(format!(
                 "speculation.mtp_fold_scale {scale} is not a positive finite number"
