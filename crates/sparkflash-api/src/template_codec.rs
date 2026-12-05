@@ -444,13 +444,7 @@ impl TemplateCodec {
 /// `{id, text, ids}` or `{id, refused}`, in corpus order. Image parts are placed as the template
 /// spells them, with or without a vision front end.
 pub fn render_corpus(codec: &TemplateCodec, corpus: &Value) -> Result<Vec<Value>, String> {
-    if corpus.get("schema").and_then(Value::as_str) != Some("sparkflash-prompt-corpus/1") {
-        return Err("the corpus schema is not sparkflash-prompt-corpus/1".to_string());
-    }
-    let cases = corpus
-        .get("cases")
-        .and_then(Value::as_array)
-        .ok_or("the corpus has no cases")?;
+    let cases = crate::prompt_capture::corpus_cases(corpus)?;
     let mut lines = Vec::with_capacity(cases.len());
     for case in cases {
         let id = case.get("id").cloned().ok_or("a corpus case has no id")?;
