@@ -49,11 +49,6 @@ use sparkflash_kernels::cuda_driver::Deviceptr;
 /// The stored-layout combine kernel variant (task-6). Its loader lands in `sparkflash-kernels`.
 pub const STORED_COMBINE_KERNEL: &str = "b12x_mxfp4_moe_stored_sm121";
 
-/// The pre-padded kernel the single-node path uses; NOT launchable on the four-rank arena rows.
-pub fn pre_added_combine_kernel() -> &'static str {
-    crate::plan::handles().moe_fallback
-}
-
 /// Values per output row in the stored plan layout: the plan's expert intermediate width over
 /// the world (the checkpoint's `w2` K extent per rank).
 #[must_use]
@@ -76,35 +71,16 @@ pub fn stored_row_bytes() -> usize {
     stored_packed_bytes_per_row() + stored_scale_bytes_per_row()
 }
 
-/// Values per output row in the A8 pre-padded layout (the kernel's padded width, not a plan value).
-#[must_use]
-pub fn pre_added_elements_per_row() -> usize {
-    sparkflash_kernels::moe_routed_device::WIDTH_PADDED
-}
-/// Packed E2M1 bytes per pre-padded row.
-#[must_use]
-pub fn pre_added_packed_bytes_per_row() -> usize {
-    pre_added_elements_per_row() / 2
-}
-/// E8M0 scale bytes per pre-padded row.
-#[must_use]
-pub fn pre_added_scale_bytes_per_row() -> usize {
-    pre_added_elements_per_row() / 32
-}
-/// Total pre-padded bytes per output row.
-#[must_use]
-pub fn pre_added_row_bytes() -> usize {
-    pre_added_packed_bytes_per_row() + pre_added_scale_bytes_per_row()
-}
-/// A8 activation bytes per pre-padded row (one E4M3 code per element).
+/// A8 activation bytes per row: the chain's activations stay at the kernel's padded width (one
+/// E4M3 code per element), whatever width the weights are stored at.
 #[must_use]
 pub fn padded_activation_bytes() -> usize {
-    pre_added_elements_per_row()
+    sparkflash_kernels::moe_routed_device::WIDTH_PADDED
 }
-/// A8 activation scale bytes per pre-padded row (one per 32 elements).
+/// A8 activation scale bytes per row (one per 32 elements).
 #[must_use]
 pub fn padded_activation_scales() -> usize {
-    pre_added_elements_per_row() / 32
+    padded_activation_bytes() / 32
 }
 
 /// The stored kernel's pinned cubin size (kernel-lead's twenty-entry baseline measurement).
@@ -318,13 +294,13 @@ impl StoredCombine {
 /// sha256 differs from the measurement is refused by name, never launched.
 pub const STORED_COMBINE_ABI_READY: bool = true;
 
-/// The two row layouts the selector can name.
+/// The row layout a rank's down projection is bound in. The arena holds only the checkpoint's
+/// stored rows: the 640-wide padded rows are retired (doc 11 W3a), and a file holding them is
+/// refused at load.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CombineLayout {
     /// The rank arena's checkpoint rows: 576 values = 288 packed + 18 scale bytes.
     Stored576,
-    /// The A8 pre-padded rows the single-node loader builds: 640 values = 320 + 20 bytes.
-    PreAdded640,
 }
 
 impl CombineLayout {
@@ -333,7 +309,6 @@ impl CombineLayout {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Stored576 => "stored_576k",
-            Self::PreAdded640 => "pre_added_640k",
         }
     }
 
@@ -342,7 +317,6 @@ impl CombineLayout {
     pub fn elements_per_row(self) -> usize {
         match self {
             Self::Stored576 => stored_elements_per_row(),
-            Self::PreAdded640 => pre_added_elements_per_row(),
         }
     }
 
@@ -351,7 +325,6 @@ impl CombineLayout {
     pub fn packed_bytes_per_row(self) -> usize {
         match self {
             Self::Stored576 => stored_packed_bytes_per_row(),
-            Self::PreAdded640 => pre_added_packed_bytes_per_row(),
         }
     }
 
@@ -360,7 +333,6 @@ impl CombineLayout {
     pub fn scale_bytes_per_row(self) -> usize {
         match self {
             Self::Stored576 => stored_scale_bytes_per_row(),
-            Self::PreAdded640 => pre_added_scale_bytes_per_row(),
         }
     }
 
@@ -375,13 +347,12 @@ impl CombineLayout {
     pub fn kernel(self) -> &'static str {
         match self {
             Self::Stored576 => STORED_COMBINE_KERNEL,
-            Self::PreAdded640 => pre_added_combine_kernel(),
         }
     }
 }
 
 /// One rank's down-projection row geometry, derived from the bind's byte counts and validated
-/// against the two layouts. `rows` is the rank's output-row count (5120 for the released plan).
+/// against the stored layout. `rows` is the rank's output-row count (5120 for the released plan).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CombineGeometry {
     rows: usize,
@@ -391,12 +362,12 @@ pub struct CombineGeometry {
 impl CombineGeometry {
     /// Builds a geometry from the bind's row count and the two arena slice byte counts.
     ///
-    /// The inference is arithmetic, not a guess: exactly one layout must account for both slices,
-    /// or the caller is told which numbers disagree with which layout.
+    /// The inference is arithmetic, not a guess: the stored layout must account for both slices,
+    /// or the caller is told which numbers disagree with it.
     ///
     /// # Errors
-    /// Zero rows, a slice that does not divide by the row count, or byte counts matching neither
-    /// layout (a bug in the plan or the bind, reported with both candidates).
+    /// Zero rows, a slice that does not divide by the row count, or byte counts that are not the
+    /// stored layout's (a bug in the plan or the bind).
     pub fn from_shard_bytes(
         rows: usize,
         weight_bytes: usize,
@@ -412,21 +383,14 @@ impl CombineGeometry {
         }
         let packed = weight_bytes / rows;
         let scales = scale_bytes / rows;
-        let layout = [CombineLayout::Stored576, CombineLayout::PreAdded640]
-            .into_iter()
-            .find(|layout| {
-                layout.packed_bytes_per_row() == packed
-                    && layout.scale_bytes_per_row() == scales
-            })
-            .ok_or_else(|| {
-                format!(
-                    "combine geometry: bound slices are {packed} packed + {scales} scale bytes per row, but the stored layout is {}+{} and the pre-added layout is {}+{}; the bind and the selector disagree",
-                    stored_packed_bytes_per_row(),
-                    stored_scale_bytes_per_row(),
-                    pre_added_packed_bytes_per_row(),
-                    pre_added_scale_bytes_per_row()
-                )
-            })?;
+        let layout = CombineLayout::Stored576;
+        if (packed, scales) != (layout.packed_bytes_per_row(), layout.scale_bytes_per_row()) {
+            return Err(format!(
+                "combine geometry: bound slices are {packed} packed + {scales} scale bytes per row, but the stored layout is {}+{}; the bind and the selector disagree",
+                stored_packed_bytes_per_row(),
+                stored_scale_bytes_per_row(),
+            ));
+        }
         Ok(Self { rows, layout })
     }
 
@@ -436,15 +400,6 @@ impl CombineGeometry {
         Self {
             rows,
             layout: CombineLayout::Stored576,
-        }
-    }
-
-    /// The pre-padded 640-K geometry for a row count (only a boot repack produces this).
-    #[must_use]
-    pub fn pre_added(rows: usize) -> Self {
-        Self {
-            rows,
-            layout: CombineLayout::PreAdded640,
         }
     }
 
@@ -496,7 +451,6 @@ impl CombineGeometry {
 pub struct CombineKernelSet {
     dir: Option<PathBuf>,
     stored: Option<PathBuf>,
-    pre_added: Option<PathBuf>,
     /// Distinguishes "scanned a directory and the file was absent" from "no directory staged".
     scanned: bool,
 }
@@ -508,7 +462,7 @@ impl CombineKernelSet {
         Self::default()
     }
 
-    /// Scans a cubin directory for the two combine kernels by their conventional filenames.
+    /// Scans a cubin directory for the stored combine kernel by its conventional filename.
     ///
     /// Presence is a filename check only; the driver load happens at launch time, because a cubin
     /// cannot be validated without a driver and this selector must work on a host with none.
@@ -521,7 +475,6 @@ impl CombineKernelSet {
         Self {
             dir: Some(dir.to_path_buf()),
             stored: cubin(STORED_COMBINE_KERNEL),
-            pre_added: cubin(pre_added_combine_kernel()),
             scanned: true,
         }
     }
@@ -536,12 +489,6 @@ impl CombineKernelSet {
     #[must_use]
     pub fn stored_cubin(&self) -> Option<&Path> {
         self.stored.as_deref()
-    }
-
-    /// The pre-added-layout cubin, if present.
-    #[must_use]
-    pub fn pre_added_cubin(&self) -> Option<&Path> {
-        self.pre_added.as_deref()
     }
 
     /// Whether a directory was scanned at all.
@@ -567,16 +514,6 @@ pub enum CombineRefusal {
         /// The kernel symbol whose loader is missing.
         kernel: String,
     },
-    /// The arena rows are the stored layout, so the pre-padded kernel cannot be launched.
-    PreAddedKernelOnStoredRows {
-        /// The kernel that was present but unusable.
-        kernel: String,
-    },
-    /// The arena holds pre-padded rows, which only a boot repack produces.
-    ArenaIsNotStoredLayout {
-        /// The layout found in the arena.
-        layout: String,
-    },
 }
 
 impl CombineRefusal {
@@ -586,10 +523,6 @@ impl CombineRefusal {
         match self {
             Self::MissingStoredCubin { .. } => "stored-layout combine kernel unavailable",
             Self::MissingStoredAbi { .. } => "stored-layout combine ABI not wired",
-            Self::PreAddedKernelOnStoredRows { .. } => {
-                "pre-added combine kernel unusable on stored rows"
-            }
-            Self::ArenaIsNotStoredLayout { .. } => "arena rows are not the stored layout",
         }
     }
 }
@@ -599,24 +532,11 @@ impl fmt::Display for CombineRefusal {
         match self {
             Self::MissingStoredCubin { dir, expected } => write!(
                 f,
-                "stored-layout combine kernel unavailable: {expected} is not staged in {dir} (task-6 kernel). Refusing the four-rank combine rather than launching {} on stored rows, which would misindex every row after the first.",
-                pre_added_combine_kernel()
+                "stored-layout combine kernel unavailable: {expected} is not staged in {dir} (task-6 kernel). Refusing the four-rank combine rather than launching a padded-row kernel on stored rows, which would misindex every row after the first."
             ),
             Self::MissingStoredAbi { kernel } => write!(
                 f,
                 "stored-layout combine ABI not wired: {kernel} has no loader/params in sparkflash-kernels yet (task-6 pending). Refusing the four-rank combine rather than fabricating a launch."
-            ),
-            Self::PreAddedKernelOnStoredRows { kernel } => write!(
-                f,
-                "pre-added combine kernel unusable on stored rows: the arena holds {}+{}-byte rows, so {kernel} must not launch (its {}+{}-byte row read would misindex).",
-                stored_packed_bytes_per_row(),
-                stored_scale_bytes_per_row(),
-                pre_added_packed_bytes_per_row(),
-                pre_added_scale_bytes_per_row()
-            ),
-            Self::ArenaIsNotStoredLayout { layout } => write!(
-                f,
-                "arena rows are not the stored layout: found {layout}. The four-rank arm does not perform the boot repack that produces the pre-added layout, so the combine is refused rather than pointed at rows that do not exist."
             ),
         }
     }
@@ -702,20 +622,12 @@ impl CombineSelection {
 
 /// Chooses the combine kernel for one rank's geometry.
 ///
-/// The stored layout is the only layout this arm can produce, and the stored kernel is the only
-/// kernel that can read it. The pre-added kernel is never substituted: if the stored cubin or ABI
-/// is missing, the selection refuses.
+/// The stored layout is the only layout this arm binds, and the stored kernel is the only kernel
+/// that can read it: if the stored cubin or ABI is missing, the selection refuses, never falling
+/// back to a padded-row kernel.
 #[must_use]
 pub fn select_combine(geometry: CombineGeometry, kernels: &CombineKernelSet) -> CombineSelection {
-    if geometry.layout() != CombineLayout::Stored576 {
-        return CombineSelection::Refused(CombineRefusal::ArenaIsNotStoredLayout {
-            layout: geometry.layout().as_str().to_string(),
-        });
-    }
     let Some(cubin) = kernels.stored_cubin() else {
-        // The pre-added cubin being present changes nothing: it cannot read these rows, and
-        // offering it would be exactly the misindexing fallback this selector forbids.
-        let _ = kernels.pre_added_cubin();
         return CombineSelection::Refused(CombineRefusal::MissingStoredCubin {
             dir: kernels.dir().map_or_else(
                 || "no kernel directory staged".to_string(),
@@ -816,19 +728,17 @@ mod tests {
     }
 
     #[test]
-    fn the_pinned_row_constants_are_the_two_layouts_the_arm_can_meet() {
+    fn the_pinned_row_constants_are_the_stored_layout() {
         assert_eq!(stored_elements_per_row(), 576);
         assert_eq!(stored_packed_bytes_per_row(), 288);
         assert_eq!(stored_scale_bytes_per_row(), 18);
         assert_eq!(stored_row_bytes(), 306);
-        assert_eq!(pre_added_elements_per_row(), 640);
-        assert_eq!(pre_added_packed_bytes_per_row(), 320);
-        assert_eq!(pre_added_scale_bytes_per_row(), 20);
-        assert_eq!(pre_added_row_bytes(), 340);
+        assert_eq!(padded_activation_bytes(), 640);
+        assert_eq!(padded_activation_scales(), 20);
     }
 
     #[test]
-    fn the_arena_bytes_infer_the_stored_layout_and_reject_a_third_shape() {
+    fn the_arena_bytes_infer_the_stored_layout_and_reject_any_other() {
         let (weight, scale) = stored_bytes();
         let geometry = CombineGeometry::from_shard_bytes(ROWS, weight, scale).expect("stored");
         assert_eq!(geometry.layout(), CombineLayout::Stored576);
@@ -836,18 +746,13 @@ mod tests {
         assert_eq!(geometry.scale_bytes(), scale);
         assert_eq!(geometry.total_bytes(), ROWS * 306);
 
-        // Pre-padded bytes are recognised too (the selector then refuses them; recognition is not
-        // acceptance).
-        let pre = CombineGeometry::from_shard_bytes(
-            ROWS,
-            ROWS * pre_added_packed_bytes_per_row(),
-            ROWS * pre_added_scale_bytes_per_row(),
-        )
-        .expect("pre-added");
-        assert_eq!(pre.layout(), CombineLayout::PreAdded640);
+        // The retired 640-wide rows are refused like any other shape.
+        let error = CombineGeometry::from_shard_bytes(ROWS, ROWS * 320, ROWS * 20)
+            .expect_err("padded rows are not the stored layout");
+        assert!(error.contains("320 packed + 20 scale"), "{error}");
 
         let error = CombineGeometry::from_shard_bytes(ROWS, ROWS * 289, ROWS * 18)
-            .expect_err("289-byte rows belong to neither layout");
+            .expect_err("289-byte rows are not the stored layout");
         assert!(
             error.contains("the bind and the selector disagree"),
             "{error}"
@@ -871,46 +776,6 @@ mod tests {
         assert!(text.contains("Refusing the four-rank combine"), "{text}");
         assert!(text.contains("misindex"), "{text}");
         assert!(!refusal.is_launchable());
-    }
-
-    #[test]
-    fn a_present_pre_added_cubin_is_never_substituted_for_the_missing_stored_one() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(
-            dir.path()
-                .join(format!("{}.cubin", pre_added_combine_kernel())),
-            b"pre-added",
-        )
-        .expect("write");
-        let kernels = CombineKernelSet::scan(dir.path());
-        assert!(kernels.pre_added_cubin().is_some());
-        assert!(kernels.stored_cubin().is_none());
-
-        let selection = select_combine(CombineGeometry::stored(ROWS), &kernels);
-        assert!(!selection.is_launchable());
-        let refusal = selection.refusal().expect("refusal");
-        assert!(matches!(refusal, CombineRefusal::MissingStoredCubin { .. }));
-        let evidence = selection.evidence(CombineGeometry::stored(ROWS));
-        assert_eq!(evidence["launch_compatible"], false);
-        assert_eq!(evidence["layout"], "stored_576k");
-    }
-
-    #[test]
-    fn a_pre_added_geometry_is_refused_even_when_both_cubins_are_present() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        for kernel in [STORED_COMBINE_KERNEL, pre_added_combine_kernel()] {
-            std::fs::write(dir.path().join(format!("{kernel}.cubin")), b"x").expect("write");
-        }
-        let kernels = CombineKernelSet::scan(dir.path());
-        let selection = select_combine(CombineGeometry::pre_added(ROWS), &kernels);
-        let refusal = selection.refusal().expect("refusal");
-        match refusal {
-            CombineRefusal::ArenaIsNotStoredLayout { layout } => {
-                assert_eq!(layout, "pre_added_640k");
-            }
-            other => panic!("wrong refusal: {other}"),
-        }
-        assert!(refusal.to_string().contains("boot repack"), "{refusal}");
     }
 
     #[test]

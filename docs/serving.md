@@ -46,7 +46,7 @@ Run once per node, for that node's rank (or `--ranks 0,1,2,3` on one machine and
 
 ```bash
 sparkflash convert --checkpoint "$CKPT" --output-dir /data/sparkflash-conv \
-    --tp-world-size 4 --tp-rank "$RANK" --no-pad-moe-640 --no-verify
+    --tp-world-size 4 --tp-rank "$RANK" --no-verify
 ```
 
 The file holds that rank's weights already in the kernels' layout, so boot is one large parallel

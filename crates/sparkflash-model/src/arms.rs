@@ -138,9 +138,6 @@ pub struct Conversion {
     pub converter: Converter,
     /// The model, as a conversion error names it.
     pub name: &'static str,
-    /// Whether `--no-pad-moe-640` means something to this converter. The flag is DeepSeek's
-    /// routed-expert layout; a pack whose files have one fixed layout refuses it.
-    pub takes_no_pad: bool,
 }
 
 impl Conversion {
@@ -330,7 +327,6 @@ impl Arm for DeepSeek {
             world_size: 4,
             converter: Converter::DeepSeek,
             name: "DeepSeek-V4.1",
-            takes_no_pad: true,
         }
     }
     fn group(&self) -> GroupDefaults {
@@ -400,7 +396,6 @@ impl Arm for Qwen {
             world_size: 1,
             converter: Converter::Qwen,
             name: "Qwen4-Exp",
-            takes_no_pad: false,
         }
     }
     fn group(&self) -> GroupDefaults {
@@ -473,7 +468,6 @@ impl Arm for QwenFp8 {
             world_size: 1,
             converter: Converter::Qwen,
             name: "Qwen4-Exp",
-            takes_no_pad: false,
         }
     }
     fn group(&self) -> GroupDefaults {
@@ -532,7 +526,6 @@ impl Arm for Qwen36 {
             world_size: 1,
             converter: Converter::Walk,
             name: "dynamic",
-            takes_no_pad: true,
         }
     }
     fn group(&self) -> GroupDefaults {
@@ -604,7 +597,6 @@ impl Arm for Qwen4Moe {
             world_size: 1,
             converter: Converter::Base,
             name: "Qwen4-MoE",
-            takes_no_pad: false,
         }
     }
     fn group(&self) -> GroupDefaults {
@@ -666,7 +658,6 @@ impl Arm for Glm {
             world_size: 4,
             converter: Converter::Glm,
             name: "GLM-5.3",
-            takes_no_pad: false,
         }
     }
     fn group(&self) -> GroupDefaults {
@@ -741,7 +732,6 @@ impl Arm for Dory {
             world_size: 1,
             converter: Converter::Walk,
             name: "dynamic",
-            takes_no_pad: true,
         }
     }
     fn group(&self) -> GroupDefaults {
@@ -812,7 +802,6 @@ impl Arm for Inkling {
             world_size: 4,
             converter: Converter::Inkling,
             name: "Inkling-2-Small",
-            takes_no_pad: true,
         }
     }
     fn group(&self) -> GroupDefaults {
@@ -891,7 +880,6 @@ impl Arm for Dense {
             world_size: 1,
             converter: Converter::Walk,
             name: "dynamic",
-            takes_no_pad: true,
         }
     }
     fn group(&self) -> GroupDefaults {

@@ -17,8 +17,9 @@
 //! Converts the released safetensors checkpoint once, offline, into one contiguous file per rank
 //! (`rank-{rank}-of-{world}.bin`) already in the exact device arena layout:
 //! - Dense FP8 weights are B12x-tiled (`TensorLayout::B12x`).
-//! - Routed MoE down-projection (`w2`) weights and scales are padded to the 640-wide K layout
-//!   (`320` packed weight bytes and `20` E8M0 scale bytes per row, `TensorLayout::MoePadded640`).
+//! - Routed MoE down-projection (`w2`) weights and scales keep their stored rows; the 640-wide
+//!   padding this converter once wrote is retired, and a padded file is refused at load (doc 11
+//!   W3a). So is `--no-pad-moe-640`, which chose it: naming it is refused.
 //! - Scales are stored immediately next to their weights.
 //! - A 4096-byte-aligned header block at the start of the file holds the tensor index
 //!   (`name -> offset, length`), `header_hash`, and `file_digest`.
@@ -70,11 +71,16 @@ fn emit_progress(done: u64, total: u64, detail: &str) {
 }
 
 /// Usage string for `sparkflash convert`.
-pub const USAGE: &str = "sparkflash convert (--checkpoint DIR | --model ORG/REPO) [--output-dir DIR] [--tp-world-size W] [--tp-rank R | --ranks 0,1,2,3] [--no-pad-moe-640] [--base] [--no-verify] | sparkflash convert --inspect FILE [--verify-weights]";
+pub const USAGE: &str = "sparkflash convert (--checkpoint DIR | --model ORG/REPO) [--output-dir DIR] [--tp-world-size W] [--tp-rank R | --ranks 0,1,2,3] [--base] [--no-verify] | sparkflash convert --inspect FILE [--verify-weights]";
 
 /// The refusal `--expert-split` gets. The flag chose how Inkling-2's own rank files divided the
 /// routed experts; its family converts through the base's converter now, whose rank files split
 /// the experts by the share the checkpoint's layout states, so the flag has nothing to choose.
+/// The refusal `--no-pad-moe-640` gets. The flag turned off the 640-wide routed down-projection
+/// rows; no served body reads those rows, so the converter writes only the stored ones (doc 11 W3a)
+/// and the flag has nothing to turn off.
+const NO_PAD_RETIRED: &str = "--no-pad-moe-640 is retired: the converter always writes the routed down projections at their stored rows (the 640-wide padding is retired); drop the flag";
+
 const EXPERT_SPLIT_RETIRED: &str = "--expert-split is retired: Inkling-2 converts through the base's converter, whose rank files split the routed experts by the share the layout states";
 
 /// The model name Inkling-2's retired plan-ordered rank files recorded in their index.
@@ -107,7 +113,7 @@ pub fn run_lines(args: &[&str]) -> Result<Vec<String>, String> {
     // asked for, so its command from before the sharded converter still writes one file.
     let mut world_size: Option<usize> = None;
     let mut ranks: Vec<usize> = Vec::new();
-    let mut pad_moe_640 = true;
+    // Names the stored routed layout, the only one the base writes; a walk pack without it refuses.
     let mut verify = true;
     // Qwen, until its arm takes the base (S): convert through the base's converter (W) instead of
     // the crate's pack. The crate still serves from its own conversions.
@@ -157,7 +163,7 @@ pub fn run_lines(args: &[&str]) -> Result<Vec<String>, String> {
                     ranks.push(rank);
                 }
             }
-            "--no-pad-moe-640" => pad_moe_640 = false,
+            "--no-pad-moe-640" => return Err(NO_PAD_RETIRED.to_owned()),
             // Inkling-2's retired rank-file layout: refused by name, never accepted and dropped.
             "--expert-split" => return Err(EXPERT_SPLIT_RETIRED.to_owned()),
             "--no-verify" => verify = false,
@@ -224,9 +230,7 @@ pub fn run_lines(args: &[&str]) -> Result<Vec<String>, String> {
             name: conversion.name,
             world_size: world,
             ranks: &ranks,
-            pad_moe_640,
             verify,
-            allows_no_pad: conversion.takes_no_pad,
         };
         match conversion.converter {
             // DeepSeek, GLM and Inkling convert through the base's converter, below, with or
@@ -300,7 +304,6 @@ pub fn run_lines(args: &[&str]) -> Result<Vec<String>, String> {
         output_dir: out_dir.clone(),
         world_size,
         ranks,
-        pad_moe_640,
         verify,
         progress: Some(emit_progress),
     };
@@ -469,11 +472,7 @@ struct SlotPack<'a> {
     world_size: usize,
     /// The ranks to write; every rank when empty, and each below `world_size`.
     ranks: &'a [usize],
-    pad_moe_640: bool,
     verify: bool,
-    /// Whether the pack has no 640-padded layout, so `--no-pad-moe-640` is meaningful rather
-    /// than a DeepSeek layout this pack does not implement.
-    allows_no_pad: bool,
 }
 
 impl SlotPack<'_> {
@@ -486,12 +485,6 @@ impl SlotPack<'_> {
         dir: &Path,
         convert: impl Fn(&SafeTensorsSource, TpLayout, &str) -> Result<WrittenRank, String>,
     ) -> Result<Vec<String>, String> {
-        if !self.pad_moe_640 && !self.allows_no_pad {
-            return Err(format!(
-                "--no-pad-moe-640 is DeepSeek's routed-expert layout, and this checkpoint is {}",
-                self.name
-            ));
-        }
         let world_size = self.world_size;
         let ranks = TpLayout::selected_ranks(world_size, self.ranks)
             .map_err(|error| format!("{}: {error}", self.name))?;
@@ -849,8 +842,8 @@ mod tests {
             output.path().to_str().unwrap(),
             "--no-pad-moe-640",
         ])
-        .expect_err("Qwen4-Exp has no 640-wide padding");
-        assert!(error.contains("this checkpoint is Qwen4-Exp"), "{error}");
+        .expect_err("the retired padding flag is refused by name");
+        assert!(error.contains("--no-pad-moe-640 is retired"), "{error}");
         let file = output.path().join("rank-0-of-1.bin");
         assert!(file.is_file());
         let inspected = run_lines(&["--inspect", file.to_str().unwrap(), "--verify-weights"])
