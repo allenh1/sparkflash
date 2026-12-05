@@ -84,3 +84,114 @@ fn tool_choice_none_renders_no_tools() {
         seam.encode_chat(&without).expect("encode")
     );
 }
+
+/// A codec whose prompt reads `messages` and `reasoning_effort` only, with no thinking switch.
+struct Controlled {
+    controls: sparkflash_model::prompt::PromptControls,
+}
+
+impl PromptCodec for Controlled {
+    fn encode_chat(
+        &self,
+        _: &serde_json::Value,
+    ) -> Result<Vec<u32>, sparkflash_model::PromptError> {
+        Ok(vec![1, 2, 3])
+    }
+    fn encode_text(&self, _: &str, _: bool) -> Result<Vec<u32>, sparkflash_model::PromptError> {
+        Ok(vec![4])
+    }
+    fn decode(&self, _: &[u32]) -> Option<String> {
+        None
+    }
+    fn token_str(&self, _: u32) -> Option<String> {
+        None
+    }
+    fn close_thinking(&self, ids: &mut Vec<u32>) -> bool {
+        if !self.controls.can_close {
+            return false;
+        }
+        ids.push(9);
+        true
+    }
+    fn controls(&self) -> Option<&sparkflash_model::prompt::PromptControls> {
+        Some(&self.controls)
+    }
+}
+
+fn controlled(can_close: bool) -> Controlled {
+    Controlled {
+        controls: sparkflash_model::prompt::PromptControls {
+            variables: ["messages", "reasoning_effort"]
+                .iter()
+                .map(|name| (*name).to_string())
+                .collect(),
+            thinking_switch: None,
+            efforts: None,
+            can_close,
+        },
+    }
+}
+
+fn hello(extra: serde_json::Value) -> serde_json::Value {
+    let mut body = json!({"model": "m", "messages": [{"role": "user", "content": "Hello"}]});
+    for (key, value) in extra.as_object().expect("an object") {
+        body[key] = value.clone();
+    }
+    body
+}
+
+#[test]
+fn a_chat_template_kwarg_the_template_never_reads_is_refused_by_name() {
+    let error = chat_prompt(
+        &controlled(true),
+        &hello(json!({"chat_template_kwargs": {"enable_reasoning": true}})),
+        false,
+    )
+    .expect_err("an unread kwarg");
+    let text = format!("{error:?}");
+    assert!(
+        text.contains("chat_template_kwargs.enable_reasoning"),
+        "{text}"
+    );
+    assert!(
+        text.contains("it reads: messages, reasoning_effort"),
+        "{text}"
+    );
+    assert!(text.contains("unsupported_parameter"), "{text}");
+}
+
+#[test]
+fn enable_thinking_false_without_a_switch_closes_when_the_codec_can() {
+    for extra in [
+        json!({"enable_thinking": false}),
+        json!({"chat_template_kwargs": {"enable_thinking": false}}),
+    ] {
+        let ids = chat_prompt(&controlled(true), &hello(extra), false).expect("closes");
+        assert_eq!(ids, vec![1, 2, 3, 9]);
+    }
+}
+
+#[test]
+fn enable_thinking_false_is_refused_when_neither_switch_nor_close_exists() {
+    for (extra, param) in [
+        (json!({"enable_thinking": false}), "enable_thinking"),
+        (
+            json!({"chat_template_kwargs": {"enable_thinking": false}}),
+            "chat_template_kwargs.enable_thinking",
+        ),
+    ] {
+        let error = chat_prompt(&controlled(false), &hello(extra), false).expect_err("refused");
+        assert!(format!("{error:?}").contains(param), "{error:?}");
+    }
+}
+
+#[test]
+fn documents_are_refused_where_the_template_does_not_read_them() {
+    let error = chat_prompt(
+        &controlled(true),
+        &hello(json!({"documents": [{"title": "t", "text": "x"}]})),
+        false,
+    )
+    .expect_err("documents unread");
+    assert!(format!("{error:?}").contains("documents"), "{error:?}");
+}

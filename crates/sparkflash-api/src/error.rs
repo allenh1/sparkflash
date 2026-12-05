@@ -237,6 +237,10 @@ impl From<ReasoningError> for ApiError {
             ReasoningError::InvalidThinking { .. } => {
                 ("chat_template_kwargs.thinking", "invalid_thinking")
             }
+            ReasoningError::NotAnEffortOfThisModel { .. } => {
+                ("reasoning_effort", "invalid_reasoning_effort")
+            }
+            ReasoningError::NoEffort { .. } => ("reasoning_effort", "unsupported_parameter"),
         };
         Self::invalid_request(
             error.to_string(),

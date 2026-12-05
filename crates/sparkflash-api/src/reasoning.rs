@@ -30,6 +30,7 @@
 //! encoding surface; a test pins the two tables against each other so they cannot drift.
 
 use serde_json::Value;
+use sparkflash_model::prompt::PromptControls;
 use thiserror::Error;
 
 /// Lowest accepted reasoning effort score.
@@ -100,6 +101,22 @@ pub enum ReasoningError {
         /// Rendered offending value.
         value: String,
     },
+    /// The effort is not one this checkpoint's prompt accepts (its layout's `[prompt.effort]`).
+    #[error("reasoning_effort {value} is not an effort this model accepts; it accepts {accepted}")]
+    NotAnEffortOfThisModel {
+        /// Rendered offending value.
+        value: String,
+        /// The names and range the layout lists.
+        accepted: String,
+    },
+    /// The checkpoint's prompt reads no effort.
+    #[error(
+        "reasoning_effort {value} has no effect: this checkpoint's chat template reads no effort"
+    )]
+    NoEffort {
+        /// Rendered offending value.
+        value: String,
+    },
 }
 
 /// Maps a named effort spelling onto its numeric score.
@@ -140,6 +157,78 @@ fn alias_score(text: &str) -> Result<Option<u8>, ReasoningError> {
 pub fn resolve(body: &Value) -> Result<ReasoningSpec, ReasoningError> {
     let effort = parse_effort(body.get("reasoning_effort"))?;
     let thinking = resolve_thinking(body)?;
+    Ok(ReasoningSpec {
+        thinking,
+        effort: if thinking { effort } else { None },
+    })
+}
+
+/// Resolves a request's reasoning against what the checkpoint's prompt reads (doc 11 P5b).
+///
+/// With `controls == None` (DeepSeek's dialect, today's codecs, Dory) this is [resolve], byte for
+/// byte. Otherwise thinking follows [resolve]'s precedence, and an effort (top-level, or the
+/// template's own variable in `chat_template_kwargs`) must be a name or a number the layout
+/// lists; a name the layout marks `off` turns thinking off. The resolved score keeps its meaning
+/// for the default `max_tokens`: a name DeepSeek's table knows gives its score, anything else none.
+///
+/// # Errors
+/// As [resolve], and an effort the checkpoint does not accept, or any effort when it reads none.
+pub fn resolve_for(
+    body: &Value,
+    controls: Option<&PromptControls>,
+) -> Result<ReasoningSpec, ReasoningError> {
+    let Some(controls) = controls else {
+        return resolve(body);
+    };
+    let mut thinking = resolve_thinking(body)?;
+    let mut effort = Some(EFFORT_DEFAULT);
+    let variable = controls
+        .efforts
+        .as_ref()
+        .map_or("reasoning_effort", |efforts| efforts.variable.as_str());
+    let kwarg = body
+        .get("chat_template_kwargs")
+        .and_then(|kwargs| kwargs.get(variable));
+    for value in [body.get("reasoning_effort"), kwarg]
+        .into_iter()
+        .flatten()
+        .filter(|value| !value.is_null())
+    {
+        let Some(efforts) = &controls.efforts else {
+            return Err(ReasoningError::NoEffort {
+                value: render(value),
+            });
+        };
+        let named = value
+            .as_str()
+            .filter(|name| efforts.names.iter().any(|listed| listed == name));
+        let in_range = value
+            .as_f64()
+            .zip(efforts.range)
+            .is_some_and(|(number, [low, high])| {
+                value.is_number() && (low..=high).contains(&number)
+            });
+        if named.is_none() && !in_range {
+            let mut accepted: Vec<String> = efforts
+                .names
+                .iter()
+                .map(|name| format!("{name:?}"))
+                .collect();
+            if let Some([low, high]) = efforts.range {
+                accepted.push(format!("a number in {low}..={high}"));
+            }
+            return Err(ReasoningError::NotAnEffortOfThisModel {
+                value: render(value),
+                accepted: accepted.join(", "),
+            });
+        }
+        if let Some(name) = named {
+            if efforts.off.iter().any(|off| off == name) {
+                thinking = false;
+            }
+        }
+        effort = named.and_then(effort_for_name);
+    }
     Ok(ReasoningSpec {
         thinking,
         effort: if thinking { effort } else { None },
@@ -498,6 +587,108 @@ mod tests {
         assert_eq!(
             resolve(&json!({"chat_template_kwargs": null})).expect("null kwargs"),
             ReasoningSpec::default()
+        );
+    }
+
+    fn controls(names: &[&str], range: Option<[f64; 2]>, off: &[&str]) -> PromptControls {
+        PromptControls {
+            variables: ["messages", "reasoning_effort"]
+                .iter()
+                .map(|name| (*name).to_string())
+                .collect(),
+            thinking_switch: None,
+            efforts: Some(sparkflash_model::layout::LayoutEffort {
+                variable: "reasoning_effort".to_string(),
+                names: names.iter().map(|name| (*name).to_string()).collect(),
+                range,
+                off: off.iter().map(|name| (*name).to_string()).collect(),
+            }),
+            can_close: true,
+        }
+    }
+
+    #[test]
+    fn controls_none_keeps_the_deepseek_scale() {
+        for body in [
+            json!({}),
+            json!({"reasoning_effort": "low"}),
+            json!({"reasoning_effort": "medium"}),
+            json!({"reasoning_effort": "xhigh"}),
+            json!({"reasoning_effort": 77}),
+            json!({"reasoning_effort": "77"}),
+            json!({"reasoning_effort": 0}),
+            json!({"reasoning_effort": "none"}),
+            json!({"reasoning_effort": 0.5}),
+            json!({"enable_thinking": false}),
+            json!({"chat_template_kwargs": {"thinking": "non-thinking"}}),
+            json!({"chat_template_kwargs": {"enable_thinking": "no"}}),
+        ] {
+            assert_eq!(resolve_for(&body, None), resolve(&body), "{body}");
+        }
+    }
+
+    #[test]
+    fn defect_4_medium_is_refused_where_the_layout_lists_low_high_max() {
+        let glm = controls(&["low", "high", "max"], None, &[]);
+        let error = resolve_for(&json!({"reasoning_effort": "medium"}), Some(&glm))
+            .expect_err("medium is not GLM's");
+        assert_eq!(
+            error.to_string(),
+            "reasoning_effort \"medium\" is not an effort this model accepts; it accepts \"low\", \"high\", \"max\""
+        );
+        let spec = resolve_for(&json!({"reasoning_effort": "max"}), Some(&glm)).expect("max");
+        assert_eq!(
+            spec.effort,
+            Some(EFFORT_MAX_SCORE),
+            "max keeps the 128K default"
+        );
+        assert!(resolve_for(&json!({"reasoning_effort": 50}), Some(&glm)).is_err());
+    }
+
+    #[test]
+    fn defect_3_none_and_a_float_effort_pass_where_listed_and_none_turns_thinking_off() {
+        let inkling = controls(&["none", "low", "max"], Some([0.0, 0.99]), &["none"]);
+        let none = resolve_for(&json!({"reasoning_effort": "none"}), Some(&inkling)).expect("none");
+        assert_eq!(
+            none,
+            ReasoningSpec {
+                thinking: false,
+                effort: None
+            }
+        );
+        let float = resolve_for(&json!({"reasoning_effort": 0.5}), Some(&inkling)).expect("0.5");
+        assert_eq!(
+            float,
+            ReasoningSpec {
+                thinking: true,
+                effort: None
+            }
+        );
+        let kwarg = resolve_for(
+            &json!({"chat_template_kwargs": {"reasoning_effort": "none"}}),
+            Some(&inkling),
+        )
+        .expect("the template's own variable");
+        assert!(!kwarg.thinking);
+        let error = resolve_for(&json!({"reasoning_effort": 1.5}), Some(&inkling))
+            .expect_err("outside the range");
+        assert!(
+            error.to_string().contains("a number in 0..=0.99"),
+            "{error}"
+        );
+        assert!(resolve_for(&json!({"reasoning_effort": "0.5"}), Some(&inkling)).is_err());
+    }
+
+    #[test]
+    fn an_effort_for_a_template_with_no_effort_is_refused() {
+        let mut qwen36 = controls(&[], None, &[]);
+        qwen36.efforts = None;
+        let error = resolve_for(&json!({"reasoning_effort": "high"}), Some(&qwen36))
+            .expect_err("no effort");
+        assert!(error.to_string().contains("reads no effort"), "{error}");
+        assert_eq!(
+            resolve_for(&json!({"reasoning_effort": null}), Some(&qwen36)),
+            Ok(ReasoningSpec::default())
         );
     }
 }
