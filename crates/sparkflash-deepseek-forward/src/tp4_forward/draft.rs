@@ -1111,12 +1111,15 @@ impl DeviceLayer<'_> {
         (span.device, span.device + table_bytes as u64)
     }
 
-    /// Why the drafter cannot draft for a lane whose positions came from a state store, when it
-    /// cannot ([super::stated_draft::StatedDraftState::state_refusal]).
-    pub(super) fn draft_state_refusal(draft: &DraftState) -> Option<&'static str> {
+    /// The stated drafter, whose own lane state may travel with a lane's
+    /// ([super::stated_draft::StatedDraftState::kept]); a DSpark block keeps its rings in the
+    /// lane's memory.
+    pub(super) fn stated_draft(
+        draft: &DraftState,
+    ) -> Option<&super::stated_draft::StatedDraftState> {
         match draft {
             DraftState::DSpark(_) => None,
-            DraftState::Stated(s) => s.state_refusal(),
+            DraftState::Stated(s) => Some(s),
         }
     }
 

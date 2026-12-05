@@ -26,9 +26,16 @@
 //! The base's lanes are gated on the same fixtures: two prompts sent at once answer each its own
 //! tokens and log-probabilities to the bit, as each did alone.
 //!
+//! The KV pool is gated on them too, since every serve on the base keeps its states there: the
+//! base records the longest prompt in the pool named by [POOL_ENV], a fresh process resumes it
+//! (`--kv-pool-resume always`, under a namespace of this run's own) and answers as the first did,
+//! parting from it only at a near tie as above. [POOL_ENV]`=off` skips this leg by name;
+//! unset, the gate refuses rather than pass a checkpoint the pool was never shown.
+//!
 //! The gate needs a CUDA device and the base's cubins (`SPARKFLASH_CUBINS`), so it is ignored by
-//! default and run by a window: `SPARKFLASH_CUBINS=<dir> cargo test -p sparkflash-cli --test
-//! base_parity -- --ignored`. Without the cubins it refuses by name rather than passing.
+//! default and run by a window: `SPARKFLASH_CUBINS=<dir> SPARKFLASH_GATE_KV_POOL=<host:port>
+//! cargo test -p sparkflash-cli --test base_parity -- --ignored`. Without the cubins it refuses
+//! by name rather than passing.
 
 #[path = "support/dense_fixtures.rs"]
 mod fixtures;
@@ -53,6 +60,49 @@ const MARGIN: f64 = 0.05;
 
 /// How many of the base's candidates a step reports, to find the host's token among them.
 const CANDIDATES: usize = 5;
+
+/// The pool the gate's pool leg uses, as `host:port`, or `off`.
+const POOL_ENV: &str = "SPARKFLASH_GATE_KV_POOL";
+
+/// The file holding that pool's secret, when it asks for one.
+const POOL_SECRET_ENV: &str = "SPARKFLASH_GATE_KV_POOL_SECRET";
+
+/// How long a recorded state may take to leave the base's write queue.
+const POOL_FLUSH: Duration = Duration::from_secs(120);
+
+/// Where the pool leg's states go: the pool's address, its secret file and this run's namespace.
+struct PoolLeg {
+    addr: String,
+    secret: Option<PathBuf>,
+    run: String,
+}
+
+impl PoolLeg {
+    /// The leg [POOL_ENV] asks for: `None` for `off`.
+    ///
+    /// # Panics
+    /// When [POOL_ENV] is unset: a gate that never showed the pool a checkpoint does not pass.
+    fn from_env() -> Option<Self> {
+        let addr = std::env::var(POOL_ENV).unwrap_or_else(|_| {
+            panic!(
+                "{POOL_ENV} names the KV pool (host:port) the gate records to and resumes from, \
+                 as every serve on the base can; {POOL_ENV}=off skips the pool leg by name"
+            )
+        });
+        if addr == "off" {
+            eprintln!("conformance: base parity: the KV pool leg is off ({POOL_ENV}=off)");
+            return None;
+        }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        Some(Self {
+            addr,
+            secret: std::env::var_os(POOL_SECRET_ENV).map(PathBuf::from),
+            run: format!("base-parity-{}-{stamp}", std::process::id()),
+        })
+    }
+}
 
 /// Decode steps after each prompt's first token.
 const STEPS: usize = 3;
@@ -168,9 +218,21 @@ struct Server {
 }
 
 impl Server {
-    /// The checkpoint on the base, as a group of one on this device.
-    fn base(directory: &Path, cubins: &Path) -> Self {
+    /// The checkpoint on the base, as a group of one on this device, keeping its states in
+    /// `pool` under the namespace `family` takes in this run when one is given.
+    fn base(directory: &Path, cubins: &Path, pool: Option<(&PoolLeg, &str)>) -> Self {
         let mut command = binary();
+        if let Some((pool, family)) = pool {
+            command
+                .arg("--kv-pool")
+                .arg(&pool.addr)
+                .arg("--kv-pool-namespace")
+                .arg(format!("{}-{family}", pool.run))
+                .args(["--kv-pool-resume", "always"]);
+            if let Some(secret) = &pool.secret {
+                command.arg("--kv-pool-secret-file").arg(secret);
+            }
+        }
         command
             .arg("serve")
             .arg("--checkpoint")
@@ -329,6 +391,24 @@ impl Server {
         Answer { ids, top }
     }
 
+    /// Whether a log line containing `needle` arrives within `limit`.
+    fn awaits(&self, needle: &str, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        while Instant::now() < deadline {
+            if self
+                .log
+                .lock()
+                .expect("log")
+                .iter()
+                .any(|line| line.contains(needle))
+            {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        false
+    }
+
     fn log_text(&self) -> String {
         self.log.lock().expect("log").join("\n")
     }
@@ -422,6 +502,7 @@ fn every_derived_fixture_serves_on_the_base_as_the_host_reference_answers() {
     let cubins = PathBuf::from(std::env::var("SPARKFLASH_CUBINS").expect(
         "SPARKFLASH_CUBINS names the base's cubin directory: the gate runs where the base can",
     ));
+    let pool = PoolLeg::from_env();
     let root = tempfile::tempdir().expect("a temporary directory");
     let mut failures = Vec::new();
     for fixture in derived_fixtures() {
@@ -441,7 +522,11 @@ fn every_derived_fixture_serves_on_the_base_as_the_host_reference_answers() {
                     .map(|prompt| server.answer(prompt, false))
                     .collect()
             };
-            let server = Server::base(&directory, &cubins);
+            let server = Server::base(
+                &directory,
+                &cubins,
+                pool.as_ref().map(|pool| (pool, family.as_str())),
+            );
             let alone: Vec<Answer> = prompts
                 .iter()
                 .map(|prompt| server.answer(prompt, true))
@@ -452,11 +537,11 @@ fn every_derived_fixture_serves_on_the_base_as_the_host_reference_answers() {
                 }
             }
             // Lanes: the prompts at once answer as each did alone, to the bit.
-            let server = &server;
+            let lanes = &server;
             let together: Vec<Answer> = std::thread::scope(|scope| {
                 let handles: Vec<_> = prompts
                     .iter()
-                    .map(|prompt| scope.spawn(move || server.answer(prompt, true)))
+                    .map(|prompt| scope.spawn(move || lanes.answer(prompt, true)))
                     .collect();
                 handles
                     .into_iter()
@@ -468,6 +553,39 @@ fn every_derived_fixture_serves_on_the_base_as_the_host_reference_answers() {
                     failures.push(format!(
                     "{family}, a {length}-id prompt beside the others: {together:?}, alone {alone:?}"
                 ));
+                }
+            }
+            // The pool: the longest prompt's state, recorded by this process, is resumed by a
+            // fresh one, which answers as this one did.
+            if let Some(pool) = &pool {
+                let flushed = server.awaits("the write queue is empty", POOL_FLUSH);
+                let recorded = server.log_text();
+                drop(server);
+                if !flushed {
+                    failures.push(format!(
+                        "{family}: the base recorded no state in the pool within {}s; log:\n{recorded}",
+                        POOL_FLUSH.as_secs()
+                    ));
+                    return;
+                }
+                let (length, _) = PROMPTS[0];
+                let fresh = Server::base(&directory, &cubins, Some((pool, family.as_str())));
+                let resumed = fresh.answer(&prompts[0], true);
+                if !fresh.awaits("sparkflash pool: resumed", Duration::from_secs(5)) {
+                    failures.push(format!(
+                        "{family}, a {length}-id prompt: a fresh base did not resume it from the pool; log:\n{}",
+                        fresh.log_text()
+                    ));
+                } else if let Some(reason) = parting(
+                    &resumed,
+                    &Answer {
+                        ids: alone[0].ids.clone(),
+                        top: Vec::new(),
+                    },
+                ) {
+                    failures.push(format!(
+                        "{family}, a {length}-id prompt resumed from the pool: {reason}"
+                    ));
                 }
             }
         }));

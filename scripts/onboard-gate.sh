@@ -25,7 +25,8 @@
 # The conformance checks boot the arm's own fixture, not a served server:
 #   dense     a checkpoint no arm names: the base parity gate (sparkflash-cli tests/base_parity.rs)
 #             serves every derived fixture on the base beside the host reference and needs
-#             SPARKFLASH_CUBINS. The served checks then run against the synthetic checkpoint this
+#             SPARKFLASH_CUBINS and SPARKFLASH_GATE_KV_POOL (the pool, host:port, each fixture
+#             resumes from; "off" skips that leg by name). The served checks then run against the synthetic checkpoint this
 #             script writes with scripts/dense-synthetic-checkpoint.py from
 #             SPARKFLASH_TOKENIZER_DIR (or --fixture), served on the base by the operator.
 #   GLM       the synthetic small checkpoint the arm writes
@@ -189,6 +190,10 @@ NUMERICS=(python3 "$ROOT/scripts/numerics.py" capture --url "$URL" --out "$REFER
 if [ "$DERIVED" -eq 1 ]; then
     if [ -z "${SPARKFLASH_CUBINS:-}" ] && [ "$APPLY" -eq 1 ]; then
         echo "onboard-gate: the base parity gate serves on the device; set SPARKFLASH_CUBINS" >&2
+        exit 2
+    fi
+    if [ -z "${SPARKFLASH_GATE_KV_POOL:-}" ] && [ "$APPLY" -eq 1 ]; then
+        echo "onboard-gate: the base parity gate resumes each fixture from the KV pool; set SPARKFLASH_GATE_KV_POOL=host:port (or off)" >&2
         exit 2
     fi
     CONFORMANCE=(cargo test --release -p sparkflash-cli --test base_parity -- --ignored --nocapture --test-threads=1)

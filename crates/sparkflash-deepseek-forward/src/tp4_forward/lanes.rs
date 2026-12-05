@@ -35,6 +35,8 @@ use super::*;
 use sparkflash_kernels::checkpoint::Checkpoint;
 use sparkflash_kernels::lane_memory::{ChunkPool, LaneShape, LaneSpan, Layout};
 
+use super::stated_draft::StatedDraftState;
+
 /// The physical memory every lane's chunks may hold together (SPARKFLASH_LANE_MEMORY_MB overrides
 /// it). A fixed number, not the device's free memory: every rank runs the same scheduler, so every
 /// rank must refuse the same growth. A 250K-token sequence holds ~1.9 GB, so this keeps eight
@@ -142,6 +144,28 @@ struct Offsets {
     relative: Vec<Option<[usize; RELATIVE_REGIONS]>>,
     /// A DFlare drafter's regions ([DflareOffsets]), when the run drafts with one.
     dflare: Option<DflareOffsets>,
+    /// What a state store carries of the absorbed and relative blocks ([KeptBlocks]).
+    kept: KeptBlocks,
+}
+
+/// The absorbed MLA and relative-attention regions as a state store reads them
+/// ([Lanes::state_layout]), from the plans that laid them out.
+#[derive(Clone, Debug, Default)]
+struct KeptBlocks {
+    /// The absorbed blocks' latent caches and their block scales: a row a position, the same
+    /// bytes on every rank (one latent a position, written from the same rows).
+    absorbed_rows: Vec<usize>,
+    /// The absorbed blocks' pooled keys: `(offset, bytes a pooled row, positions a pooled row)`.
+    absorbed_pooled: Vec<(usize, usize, usize)>,
+    /// The absorbed blocks' raw indexer keys and gates: read only while a pool is open, and a
+    /// state goes and comes only where none is ([DeviceLayer::resume_step] counts the pool),
+    /// so they stay behind.
+    absorbed_open: Vec<usize>,
+    /// The relative blocks' position-addressed parts: a full layer's key and value caches and
+    /// every kv head's key tables, the rank's heads' rows.
+    relative_rows: Vec<usize>,
+    /// The relative blocks' window rings: a point carries the window's rows behind it.
+    relative_windows: Vec<usize>,
 }
 
 /// A DFlare drafter's lane regions (doc 09 Inkling D): each layer's (keys, values) ring and
@@ -211,6 +235,27 @@ pub(super) struct LaneStateLayout {
     pub(super) replicated: bool,
     /// The parts and the checkpoint's regions, spelled out.
     pub(super) signature: String,
+    /// What the drafter keeps of a lane beside it ([DraftKept]): its rows follow the lane's in
+    /// each run of positions, its point follows the lane's.
+    draft: Option<DraftKept>,
+}
+
+/// A drafter's own state of a lane that travels with the lane's ([LaneStateLayout::draft]):
+/// its parts, each `(bytes a row, positions a row)`, and the bytes of its point. Every rank
+/// holds the same bytes of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DraftKept {
+    pub(super) parts: Vec<(usize, usize)>,
+    pub(super) point_bytes: usize,
+    /// The drafter, for the layout's signature.
+    pub(super) name: &'static str,
+}
+
+impl DraftKept {
+    /// The bytes one position's rows take, over every part.
+    pub(super) fn row_bytes(&self) -> usize {
+        self.parts.iter().map(|&(row, per)| row / per).sum()
+    }
 }
 
 impl LaneStateLayout {
@@ -219,12 +264,37 @@ impl LaneStateLayout {
         self.recent_rows * self.recent.iter().map(|&(_, row)| row).sum::<usize>()
     }
 
+    /// The bytes one position's rows take in the lane's own parts, before the drafter's.
+    fn lane_row_bytes(&self) -> usize {
+        self.row_bytes - self.draft.as_ref().map_or(0, DraftKept::row_bytes)
+    }
+
+    /// The drafter's share, when it keeps one.
+    pub(super) fn draft(&self) -> Option<&DraftKept> {
+        self.draft.as_ref()
+    }
+
+    /// Adds the drafter's share ([DraftKept]): its rows to every position's, its point to the
+    /// point. Every rank holds the same bytes of it, so the layout's sharing stands.
+    fn with_draft(mut self, kept: DraftKept) -> Self {
+        self.row_bytes += kept.row_bytes();
+        self.point_bytes += kept.point_bytes;
+        self.signature.push_str(&format!(
+            "; {} rows {:?} point {}",
+            kept.name, kept.parts, kept.point_bytes
+        ));
+        self.draft = Some(kept);
+        self
+    }
+
     /// Why positions `[first, first + count)` cannot go a row at a time, if they cannot.
     fn misaligned(&self, first: usize, count: usize) -> Option<String> {
+        let drafted = self.draft.iter().flat_map(|kept| &kept.parts);
         let per = self
             .parts
             .iter()
             .map(|&(_, _, per)| per)
+            .chain(drafted.map(|&(_, per)| per))
             .fold(self.step, |step, per| step.max(per));
         (!first.is_multiple_of(per) || !count.is_multiple_of(per)).then(|| {
             format!(
@@ -233,6 +303,170 @@ impl LaneStateLayout {
             )
         })
     }
+}
+
+/// What [Lanes::state_layout] reads of the lanes: the layout's regions and where its parts
+/// start, the checkpoint's regions when the stack keeps one, and the window rows a resume reads.
+struct KeptShape<'a> {
+    regions: &'a [sparkflash_kernels::lane_memory::Region],
+    offsets: &'a Offsets,
+    checkpoint_sizes: Option<&'a [usize]>,
+    window_need: usize,
+}
+
+/// [Lanes::state_layout] over `shape`.
+fn kept_layout(
+    shape: KeptShape<'_>,
+    owner_ratios: &[usize],
+    step: usize,
+) -> Result<LaneStateLayout, String> {
+    let o = shape.offsets;
+    let mut carried: Vec<usize> = Vec::new();
+    for (keys, values) in o.grouped.iter().flatten() {
+        carried.extend([*keys, *values]);
+    }
+    carried.extend(o.grouped_index.iter().flatten());
+    if let Some(dflare) = &o.dflare {
+        for &(keys, values, whole) in &dflare.rings {
+            if whole {
+                carried.extend([keys, values]);
+            }
+        }
+    }
+    let drafted: Vec<usize> = o
+        .draft
+        .iter()
+        .flat_map(|&(codes, scales)| [codes, scales])
+        .collect();
+    let named = |offset: usize| -> &'static str {
+        if o.absorbed
+            .iter()
+            .flatten()
+            .any(|regions| regions.contains(&Some(offset)))
+        {
+            "an absorbed MLA block's latent or indexer cache"
+        } else if o
+            .relative
+            .iter()
+            .flatten()
+            .any(|regions| regions.contains(&offset))
+        {
+            "a relative-attention block's cache or key tables"
+        } else if offset < o.wkv {
+            "a layer's packed window ring"
+        } else {
+            "a part this layout does not name"
+        }
+    };
+    let stores = o.store_codes..o.index_keys;
+    let keys = o.index_keys..o.index_keys + o.index_key_span;
+    let kept = &o.kept;
+    let mut parts = Vec::new();
+    let mut recent = Vec::new();
+    let mut rings_left = false;
+    let mut sharded = false;
+    for region in shape.regions.iter().filter(|region| region.len > 0) {
+        if region.state || drafted.contains(&region.offset) {
+            continue;
+        }
+        if (region.row_bytes == 0 && (region.offset == o.wkv || region.offset == o.wgate))
+            || kept.absorbed_open.contains(&region.offset)
+        {
+            rings_left = true;
+            continue;
+        }
+        if region.slides
+            && region.row_bytes > 0
+            && (region.offset < o.wkv || kept.relative_windows.contains(&region.offset))
+        {
+            sharded |= kept.relative_windows.contains(&region.offset);
+            recent.push((region.offset, region.row_bytes));
+            continue;
+        }
+        if let Some(&(offset, row, pool)) = kept
+            .absorbed_pooled
+            .iter()
+            .find(|&&(offset, ..)| offset == region.offset)
+        {
+            if pool == 0 || row % pool != 0 {
+                return Err(format!(
+                    "an absorbed block's pooled keys at offset {offset} keep {row} bytes a \
+                     pool of {pool} positions, not a whole number of bytes a position"
+                ));
+            }
+            parts.push((offset, row, pool));
+            continue;
+        }
+        let per = if keys.contains(&region.offset) {
+            let owner = (region.offset - o.index_keys) / region.len;
+            match owner_ratios.get(owner) {
+                Some(&ratio) if ratio > 0 && region.row_bytes % ratio == 0 => ratio,
+                ratio => {
+                    return Err(format!(
+                        "index keys of owner {owner} of {} at offset {} keep {} bytes a row \
+                         at compress ratio {ratio:?}",
+                        owner_ratios.len(),
+                        region.offset,
+                        region.row_bytes
+                    ));
+                }
+            }
+        } else if stores.contains(&region.offset) || kept.absorbed_rows.contains(&region.offset) {
+            1
+        } else if carried.contains(&region.offset) || kept.relative_rows.contains(&region.offset) {
+            sharded = true;
+            1
+        } else {
+            return Err(format!(
+                "a lane keeps {} at offset {}, which a state store cannot carry a position at \
+                 a time",
+                named(region.offset),
+                region.offset
+            ));
+        };
+        if region.row_bytes == 0 || region.slides {
+            return Err(format!(
+                "the lane part at offset {} is not addressed a position a row",
+                region.offset
+            ));
+        }
+        parts.push((region.offset, region.row_bytes, per));
+    }
+    let checkpoint_bytes: usize = shape.checkpoint_sizes.map_or(0, |sizes| sizes.iter().sum());
+    let recent_rows = if recent.is_empty() {
+        0
+    } else {
+        shape.window_need
+    };
+    let step = if rings_left { step.max(1) } else { 1 };
+    let mut signature = format!(
+        "parts {:?} checkpoint {:?}",
+        parts.iter().map(|&(_, row, _)| row).collect::<Vec<_>>(),
+        shape.checkpoint_sizes.unwrap_or(&[])
+    );
+    // A stack whose parts all go a row a position, with no window ring and no ring left
+    // behind, keeps the signature it had before those could go.
+    if step > 1 || !recent.is_empty() || parts.iter().any(|&(_, _, per)| per > 1) {
+        signature.push_str(&format!(
+            "; positions a row {:?}; window rows {recent_rows} of {:?}; step {step}",
+            parts.iter().map(|&(_, _, per)| per).collect::<Vec<_>>(),
+            recent.iter().map(|&(_, row)| row).collect::<Vec<_>>()
+        ));
+    }
+    let mut layout = LaneStateLayout {
+        row_bytes: parts.iter().map(|&(_, row, per)| row / per).sum(),
+        point_bytes: 0,
+        checkpoint_bytes,
+        replicated: !sharded && checkpoint_bytes == 0 && (!parts.is_empty() || !recent.is_empty()),
+        recent,
+        recent_rows,
+        step,
+        signature,
+        parts,
+        draft: None,
+    };
+    layout.point_bytes = checkpoint_bytes + layout.recent_bytes();
+    Ok(layout)
 }
 
 /// The host counters of a lane's device state, swapped in and out with its pointers.
@@ -300,6 +534,9 @@ pub(super) struct Lanes<'a> {
     /// a saved or live point and every window ring is a relative layer's ([Self::window_floor]);
     /// None keeps [`SLIDE_KEEP`] rows behind the position.
     tight: Option<usize>,
+    /// The relative blocks' attention window (0 for a stack with none): a resume reads that many
+    /// window rows behind it ([Self::window_need]).
+    relative_window: usize,
     /// Every lane's multimodal rotary table, [ROTARY_TABLE_BYTES] a lane ([Self::rotary]).
     rotary: Deviceptr,
     /// Per lane, the table's words as the device holds them: empty for a prompt with no image.
@@ -493,7 +730,9 @@ impl Lanes<'_> {
     /// The rows a resume at `start` reads behind it: the lane's floor must sit that far below.
     pub(super) fn window_need(&self) -> usize {
         let base = 2 * sparkflash_kernels::flash_mla_csa2_seq_launch::SWA_WINDOW;
-        self.tight.map_or(base, |keep| base.max(keep / 2))
+        self.tight
+            .map_or(base, |keep| base.max(keep / 2))
+            .max(self.relative_window)
     }
 
     /// The rows a rewind may go back and still find its window behind it: what the rings keep
@@ -604,140 +843,23 @@ impl Lanes<'_> {
     /// group's open rows, and a state goes and comes only at a multiple of `step` (every
     /// compress ratio's), where no group is open. A compressed store keeps a row a position
     /// (group k's at row k times its ratio); its index keys one row a group, owner o's of
-    /// `owner_ratios[o]` positions. Any other part a position does not address on its own (an
-    /// absorbed latent cache, a relative-attention cache) is refused by name.
+    /// `owner_ratios[o]` positions. An absorbed MLA block's latent cache and its scales go a row a
+    /// position and its pooled keys a row a pool ([KeptBlocks]); its raw indexer keys and gates
+    /// stay behind with the compressor rings, read only while a pool is open. A relative block's
+    /// full-context caches and key tables go a row a position, its window rings' rows with the
+    /// point. Any other part a position does not address on its own is refused by name.
     fn state_layout(&self, owner_ratios: &[usize], step: usize) -> Result<LaneStateLayout, String> {
-        let o = &self.offsets;
-        let mut carried: Vec<usize> = Vec::new();
-        for (keys, values) in o.grouped.iter().flatten() {
-            carried.extend([*keys, *values]);
-        }
-        carried.extend(o.grouped_index.iter().flatten());
-        if let Some(dflare) = &o.dflare {
-            for &(keys, values, whole) in &dflare.rings {
-                if whole {
-                    carried.extend([keys, values]);
-                }
-            }
-        }
-        let drafted: Vec<usize> = o
-            .draft
-            .iter()
-            .flat_map(|&(codes, scales)| [codes, scales])
-            .collect();
-        let named = |offset: usize| -> &'static str {
-            if o.absorbed
-                .iter()
-                .flatten()
-                .any(|regions| regions.contains(&Some(offset)))
-            {
-                "an absorbed MLA block's latent or indexer cache"
-            } else if o
-                .relative
-                .iter()
-                .flatten()
-                .any(|regions| regions.contains(&offset))
-            {
-                "a relative-attention block's cache or key tables"
-            } else if offset < o.wkv {
-                "a layer's packed window ring"
-            } else {
-                "a part this layout does not name"
-            }
-        };
-        let stores = o.store_codes..o.index_keys;
-        let keys = o.index_keys..o.index_keys + o.index_key_span;
-        let mut parts = Vec::new();
-        let mut recent = Vec::new();
-        let mut rings_left = false;
-        let mut sharded = false;
-        for region in self.shape.regions.iter().filter(|region| region.len > 0) {
-            if region.state || drafted.contains(&region.offset) {
-                continue;
-            }
-            if region.row_bytes == 0 && (region.offset == o.wkv || region.offset == o.wgate) {
-                rings_left = true;
-                continue;
-            }
-            if region.slides && region.row_bytes > 0 && region.offset < o.wkv {
-                recent.push((region.offset, region.row_bytes));
-                continue;
-            }
-            let per = if keys.contains(&region.offset) {
-                let owner = (region.offset - o.index_keys) / region.len;
-                match owner_ratios.get(owner) {
-                    Some(&ratio) if ratio > 0 && region.row_bytes % ratio == 0 => ratio,
-                    ratio => {
-                        return Err(format!(
-                            "index keys of owner {owner} of {} at offset {} keep {} bytes a row \
-                             at compress ratio {ratio:?}",
-                            owner_ratios.len(),
-                            region.offset,
-                            region.row_bytes
-                        ));
-                    }
-                }
-            } else if stores.contains(&region.offset) {
-                1
-            } else if carried.contains(&region.offset) {
-                sharded = true;
-                1
-            } else {
-                return Err(format!(
-                    "a lane keeps {} at offset {}, which a state store cannot carry a position at \
-                     a time",
-                    named(region.offset),
-                    region.offset
-                ));
-            };
-            if region.row_bytes == 0 || region.slides {
-                return Err(format!(
-                    "the lane part at offset {} is not addressed a position a row",
-                    region.offset
-                ));
-            }
-            parts.push((region.offset, region.row_bytes, per));
-        }
-        let checkpoint_bytes = if self.checkpoints.is_empty() {
-            0
-        } else {
-            self.checkpoint_sizes.iter().sum()
-        };
-        let recent_rows = if recent.is_empty() {
-            0
-        } else {
-            self.window_need()
-        };
-        let step = if rings_left { step.max(1) } else { 1 };
-        let mut signature = format!(
-            "parts {:?} checkpoint {:?}",
-            parts.iter().map(|&(_, row, _)| row).collect::<Vec<_>>(),
-            self.checkpoint_sizes
-        );
-        // A stack whose parts all go a row a position, with no window ring and no ring left
-        // behind, keeps the signature it had before those could go.
-        if step > 1 || !recent.is_empty() || parts.iter().any(|&(_, _, per)| per > 1) {
-            signature.push_str(&format!(
-                "; positions a row {:?}; window rows {recent_rows} of {:?}; step {step}",
-                parts.iter().map(|&(_, _, per)| per).collect::<Vec<_>>(),
-                recent.iter().map(|&(_, row)| row).collect::<Vec<_>>()
-            ));
-        }
-        let mut layout = LaneStateLayout {
-            row_bytes: parts.iter().map(|&(_, row, per)| row / per).sum(),
-            point_bytes: 0,
-            checkpoint_bytes,
-            replicated: !sharded
-                && checkpoint_bytes == 0
-                && (!parts.is_empty() || !recent.is_empty()),
-            recent,
-            recent_rows,
+        kept_layout(
+            KeptShape {
+                regions: &self.shape.regions,
+                offsets: &self.offsets,
+                checkpoint_sizes: (!self.checkpoints.is_empty())
+                    .then_some(self.checkpoint_sizes.as_slice()),
+                window_need: self.window_need(),
+            },
+            owner_ratios,
             step,
-            signature,
-            parts,
-        };
-        layout.point_bytes = checkpoint_bytes + layout.recent_bytes();
-        Ok(layout)
+        )
     }
 
     /// Why positions `[first, first + count)` of lane `lane` cannot go as `bytes` row bytes, if
@@ -1074,11 +1196,20 @@ impl<'a> DeviceLayer<'a> {
         // one row per kpool positions.
         groups.push(("grouped-query caches", layout.regions()));
         let mut absorbed = vec![None; layers];
+        let mut kept = KeptBlocks::default();
         for plan in super::stated::absorbed_regions()? {
             let slot = absorbed.get_mut(plan.layer).ok_or_else(|| {
                 format!("lanes: absorbed block {} of {layers} layers", plan.layer)
             })?;
-            *slot = Some(plan_absorbed_regions(&mut layout, self.max_positions, plan));
+            let indexer = plan.indexer;
+            let regions = plan_absorbed_regions(&mut layout, self.max_positions, plan);
+            let [latent, scales, keys, gates, pooled] = regions;
+            kept.absorbed_rows.extend(latent.into_iter().chain(scales));
+            kept.absorbed_open.extend(keys.into_iter().chain(gates));
+            if let (Some(pooled), Some((key_row, pool))) = (pooled, indexer) {
+                kept.absorbed_pooled.push((pooled, key_row, pool));
+            }
+            *slot = Some(regions);
         }
         // A Gated DeltaNet block's conv history and state, each a sequence's whole, then each
         // PLE layer's convolution history, then one checkpoint arena for them all: nothing at all
@@ -1131,10 +1262,13 @@ impl<'a> DeviceLayer<'a> {
                 let mut regions = [0usize; RELATIVE_REGIONS];
                 for side in &mut regions[..2] {
                     *side = if full.contains(&layer) {
-                        layout.part(bytes, row_bytes, 0)
+                        let first = layout.part(bytes, row_bytes, 0);
+                        kept.relative_rows.push(first);
+                        first
                     } else {
                         let first = layout.reserve(bytes);
                         layout.window(first, bytes, row_bytes);
+                        kept.relative_windows.push(first);
                         first
                     };
                 }
@@ -1147,6 +1281,7 @@ impl<'a> DeviceLayer<'a> {
                         let first = layout.reserve(table_heads * head_bytes);
                         for head in 0..table_heads {
                             layout.region(first + head * head_bytes, head_bytes, 4, 0);
+                            kept.relative_rows.push(first + head * head_bytes);
                         }
                         *side = first;
                     }
@@ -1226,6 +1361,7 @@ impl<'a> DeviceLayer<'a> {
             absorbed,
             relative,
             dflare,
+            kept,
         };
 
         // The single sequence's state goes before the lanes take memory.
@@ -1295,6 +1431,7 @@ impl<'a> DeviceLayer<'a> {
             recurrent_sizes,
             checkpoint_sizes,
             tight,
+            relative_window: relative_window.unwrap_or(0),
             rotary,
             rotary_words: vec![Vec::new(); count],
         };
@@ -1764,20 +1901,46 @@ impl<'a> DeviceLayer<'a> {
         Ok(true)
     }
     /// What a lane hands a state store on this rank, or why it cannot ([Lanes::state_layout]):
-    /// each compressed store owner's ratio, and the resume step a state goes at.
+    /// each compressed store owner's ratio, and the resume step a state goes at; then what
+    /// `draft` keeps of the lane beside it ([DraftKept]).
     ///
     /// # Errors
     /// No lanes, or a lane part a store cannot carry.
-    pub(super) fn lane_state_layout(&self) -> Result<LaneStateLayout, String> {
+    pub(super) fn lane_state_layout(
+        &self,
+        draft: Option<&StatedDraftState>,
+    ) -> Result<LaneStateLayout, String> {
         let owner_ratios: Vec<usize> = self
             .kv_source_layers
             .iter()
             .map(|&layer| self.compress_ratio.get(layer).copied().unwrap_or(0))
             .collect();
-        self.lanes
+        let layout = self
+            .lanes
             .as_ref()
             .ok_or("lanes: none attached")?
-            .state_layout(&owner_ratios, self.resume_step())
+            .state_layout(&owner_ratios, self.resume_step())?;
+        Ok(
+            match draft.map(|draft| draft.kept(self)).transpose()?.flatten() {
+                Some(kept) => layout.with_draft(kept),
+                None => layout,
+            },
+        )
+    }
+
+    /// The drafter a layout keeps a share of, or why it is not the one at hand.
+    fn kept_draft<'d>(
+        layout: &LaneStateLayout,
+        draft: Option<&'d StatedDraftState>,
+    ) -> Result<Option<&'d StatedDraftState>, String> {
+        match (layout.draft(), draft) {
+            (None, _) => Ok(None),
+            (Some(_), Some(draft)) => Ok(Some(draft)),
+            (Some(kept), None) => Err(format!(
+                "lanes: the state layout keeps the {} drafter's rows, and no drafter is at hand",
+                kept.name
+            )),
+        }
     }
 
     /// Positions `[first, first + count)` of lane `lane`'s rows, part by part, after the device
@@ -1792,12 +1955,24 @@ impl<'a> DeviceLayer<'a> {
         first: usize,
         count: usize,
         out: &mut [u8],
+        draft: Option<&StatedDraftState>,
     ) -> Result<(), String> {
+        let draft = Self::kept_draft(layout, draft)?;
         self.cuda.synchronize()?;
         self.lanes
             .as_ref()
             .ok_or("lanes: none attached")?
-            .export_rows(layout, lane, first, count, out)
+            .export_rows(layout, lane, first, count, out)?;
+        match draft {
+            Some(draft) => draft.export_kept_rows(
+                self,
+                lane,
+                first,
+                count,
+                &mut out[count * layout.lane_row_bytes()..],
+            ),
+            None => Ok(()),
+        }
     }
 
     /// Lane `lane`'s point at `at` ([LaneStateLayout]): the recurrent state its checkpoint keeps
@@ -1812,7 +1987,9 @@ impl<'a> DeviceLayer<'a> {
         layout: &LaneStateLayout,
         lane: usize,
         at: usize,
+        draft: Option<&StatedDraftState>,
     ) -> Result<Vec<u8>, String> {
+        let draft = Self::kept_draft(layout, draft)?;
         if let Some(why) = layout.misaligned(at, 0) {
             return Err(why);
         }
@@ -1828,6 +2005,9 @@ impl<'a> DeviceLayer<'a> {
             self.cuda.synchronize()?;
             point.reserve(layout.recent_bytes());
             lanes.export_recent(layout, lane, at, &mut point)?;
+        }
+        if let Some(draft) = draft {
+            point.extend(draft.export_kept_point(self, lane, at)?);
         }
         Ok(point)
     }
@@ -1853,7 +2033,9 @@ impl<'a> DeviceLayer<'a> {
         pages: &[u8],
         partial: &[u8],
         point: &[u8],
+        draft: Option<&StatedDraftState>,
     ) -> Result<bool, String> {
+        let draft = Self::kept_draft(layout, draft)?;
         let whole = rows / page_rows * page_rows;
         if pages.len() != whole * layout.row_bytes
             || partial.len() != (rows - whole) * layout.row_bytes
@@ -1873,7 +2055,8 @@ impl<'a> DeviceLayer<'a> {
         if let Some(why) = layout.misaligned(rows, 0) {
             return Err(why);
         }
-        let (recurrent, recent) = point.split_at(layout.checkpoint_bytes);
+        let (recurrent, rest) = point.split_at(layout.checkpoint_bytes);
+        let (recent, drafted) = rest.split_at(layout.recent_bytes());
         if !layout.recent.is_empty() {
             // The rows below the window rows are never read: nothing backs them.
             self.cuda.synchronize()?;
@@ -1902,6 +2085,20 @@ impl<'a> DeviceLayer<'a> {
                 .write(cuda, None, rows, recurrent)
                 .map_err(|error| format!("lanes: lane {lane}: {error}"))?;
         }
+        if let Some(draft) = draft {
+            // The drafter's rows follow the lane's in each run of positions.
+            let lane_bytes = layout.lane_row_bytes();
+            let runs = pages
+                .chunks_exact(page_rows * layout.row_bytes)
+                .enumerate()
+                .map(|(page, bytes)| (page * page_rows, page_rows, bytes))
+                .chain((rows > whole).then_some((whole, rows - whole, partial)));
+            for (first, count, bytes) in runs {
+                draft.import_kept_rows(self, lane, first, count, &bytes[count * lane_bytes..])?;
+            }
+            draft.import_kept_point(self, lane, rows, drafted)?;
+        }
+        let lanes = self.lanes.as_mut().ok_or("lanes: none attached")?;
         if lanes.selected == lane {
             self.attn_window = AttentionWindow::default();
             self.positions_begun = rows;
@@ -2075,6 +2272,7 @@ mod tests {
             step: 2,
             replicated: true,
             signature: String::new(),
+            draft: None,
         };
         assert_eq!(layout.recent_bytes(), 3 * 528);
         assert!(layout.misaligned(64, 64).is_none());
@@ -2085,6 +2283,183 @@ mod tests {
         ungrouped.parts = vec![(0, 256, 1)];
         ungrouped.step = 1;
         assert!(ungrouped.misaligned(63, 1).is_none());
+    }
+
+    /// Offsets that name no lane part of the single-sequence layout: the tests below lay out
+    /// only the blocks they name.
+    fn bare_offsets(kept: KeptBlocks) -> Offsets {
+        Offsets {
+            kv_ring: 0,
+            wkv: usize::MAX,
+            wgate: usize::MAX,
+            store_codes: 0,
+            store_scales: 0,
+            index_keys: 0,
+            index_key_span: 0,
+            draft: Vec::new(),
+            grouped: Vec::new(),
+            grouped_index: Vec::new(),
+            recurrent: Vec::new(),
+            ple: Vec::new(),
+            absorbed: Vec::new(),
+            relative: Vec::new(),
+            dflare: None,
+            kept,
+        }
+    }
+
+    /// One absorbed block with E4M3 latents and a pooled indexer, as GLM-5.3-Flash lays it out.
+    fn absorbed_lane(
+        key_row: usize,
+        pool: usize,
+    ) -> (Vec<sparkflash_kernels::lane_memory::Region>, Offsets) {
+        let mut layout = Layout::default();
+        let plan = super::super::stated::AbsorbedRegionPlan {
+            layer: 0,
+            latent_row_bytes: 512,
+            scale_row_bytes: Some(16),
+            indexer: Some((key_row, pool)),
+        };
+        let [latent, scales, keys, gates, pooled] = plan_absorbed_regions(&mut layout, 4096, plan);
+        let kept = KeptBlocks {
+            absorbed_rows: latent.into_iter().chain(scales).collect(),
+            absorbed_pooled: vec![(pooled.unwrap(), key_row, pool)],
+            absorbed_open: keys.into_iter().chain(gates).collect(),
+            ..KeptBlocks::default()
+        };
+        (layout.finish(1, 1).regions, bare_offsets(kept))
+    }
+
+    #[test]
+    fn an_absorbed_block_keeps_its_latents_and_pooled_keys_and_leaves_the_open_pool() {
+        let (regions, offsets) = absorbed_lane(512, 4);
+        let shape = KeptShape {
+            regions: &regions,
+            offsets: &offsets,
+            checkpoint_sizes: None,
+            window_need: 128,
+        };
+        let layout = kept_layout(shape, &[], 4).expect("an absorbed block is carried");
+        let rows: Vec<_> = layout
+            .parts
+            .iter()
+            .map(|&(_, row, per)| (row, per))
+            .collect();
+        assert_eq!(rows, [(512, 1), (16, 1), (512, 4)]);
+        assert_eq!(layout.row_bytes, 512 + 16 + 128);
+        // The raw keys and gates stay behind, so a point is a whole number of pools.
+        assert_eq!(layout.step, 4);
+        assert!(layout.recent.is_empty());
+        assert_eq!(layout.point_bytes, 0);
+        // Every rank writes the same latent from the same rows.
+        assert!(layout.replicated);
+        assert!(layout.misaligned(8, 16).is_none());
+        assert!(layout.misaligned(2, 4).is_some());
+
+        let (regions, offsets) = absorbed_lane(510, 4);
+        let shape = KeptShape {
+            regions: &regions,
+            offsets: &offsets,
+            checkpoint_sizes: None,
+            window_need: 128,
+        };
+        assert!(kept_layout(shape, &[], 4).is_err());
+    }
+
+    #[test]
+    fn a_relative_block_keeps_its_caches_and_tables_and_carries_its_window_in_the_point() {
+        let mut layout = Layout::default();
+        let mut kept = KeptBlocks::default();
+        // A full layer's key and value caches, then a sliding layer's rings, a history (touched
+        // whole, riding the checkpoint) and two kv heads' key tables.
+        for _ in 0..2 {
+            kept.relative_rows.push(layout.part(4096 * 256, 256, 0));
+        }
+        for _ in 0..2 {
+            let first = layout.reserve(4096 * 256);
+            layout.window(first, 4096 * 256, 256);
+            kept.relative_windows.push(first);
+        }
+        layout.state(1000);
+        let first = layout.reserve(2 * 4096 * 4);
+        for head in 0..2 {
+            layout.region(first + head * 4096 * 4, 4096 * 4, 4, 0);
+            kept.relative_rows.push(first + head * 4096 * 4);
+        }
+        let regions = layout.finish(1, 1).regions;
+        let offsets = bare_offsets(kept);
+        let shape = KeptShape {
+            regions: &regions,
+            offsets: &offsets,
+            checkpoint_sizes: Some(&[1000]),
+            window_need: 1024,
+        };
+        let layout = kept_layout(shape, &[], 1).expect("a relative block is carried");
+        let rows: Vec<_> = layout
+            .parts
+            .iter()
+            .map(|&(_, row, per)| (row, per))
+            .collect();
+        assert_eq!(rows, [(256, 1), (256, 1), (4, 1), (4, 1)]);
+        assert_eq!(
+            layout
+                .recent
+                .iter()
+                .map(|&(_, row)| row)
+                .collect::<Vec<_>>(),
+            [256, 256]
+        );
+        assert_eq!(layout.recent_rows, 1024);
+        assert_eq!(layout.step, 1);
+        assert_eq!(layout.point_bytes, 1000 + 1024 * 512);
+        // A rank holds its own heads' rows.
+        assert!(!layout.replicated);
+    }
+
+    #[test]
+    fn a_part_no_block_names_is_refused() {
+        let mut layout = Layout::default();
+        layout.part(4096 * 64, 64, 0);
+        let regions = layout.finish(1, 1).regions;
+        let offsets = bare_offsets(KeptBlocks::default());
+        let shape = KeptShape {
+            regions: &regions,
+            offsets: &offsets,
+            checkpoint_sizes: None,
+            window_need: 0,
+        };
+        let error = kept_layout(shape, &[], 1).expect_err("an unnamed part is refused");
+        assert!(error.contains("cannot carry"), "{error}");
+    }
+
+    #[test]
+    fn a_drafter_share_adds_its_rows_and_point_and_its_pools_align_the_runs() {
+        let (regions, offsets) = absorbed_lane(512, 4);
+        let shape = KeptShape {
+            regions: &regions,
+            offsets: &offsets,
+            checkpoint_sizes: None,
+            window_need: 128,
+        };
+        let lane = kept_layout(shape, &[], 1).unwrap();
+        let mut unstepped = lane.clone();
+        unstepped.step = 1;
+        unstepped.parts.truncate(2);
+        unstepped.row_bytes = 528;
+        let drafted = unstepped.clone().with_draft(DraftKept {
+            parts: vec![(512, 1), (16, 1), (512, 8)],
+            point_bytes: 4 * 4096,
+            name: "MTP",
+        });
+        assert_eq!(drafted.row_bytes, 528 + 528 + 64);
+        assert_eq!(drafted.lane_row_bytes(), 528);
+        assert_eq!(drafted.point_bytes, unstepped.point_bytes + 4 * 4096);
+        assert!(drafted.signature.contains("MTP rows"));
+        assert_ne!(drafted.signature, unstepped.signature);
+        assert!(unstepped.misaligned(3, 5).is_none());
+        assert!(drafted.misaligned(4, 8).is_some());
+        assert!(drafted.misaligned(8, 16).is_none());
+        assert!(drafted.replicated);
     }
 
     #[test]
