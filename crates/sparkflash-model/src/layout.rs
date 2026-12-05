@@ -475,6 +475,49 @@ pub enum TensorSplit {
     TileRows,
 }
 
+impl TensorSplit {
+    /// Every split, in declaration order.
+    pub const ALL: [Self; 13] = [
+        Self::Whole,
+        Self::Rows,
+        Self::Columns,
+        Self::KvRows,
+        Self::Vector,
+        Self::Conv,
+        Self::ExpertRows,
+        Self::ExpertColumns,
+        Self::ExpertAxis,
+        Self::StackedRows,
+        Self::StackedColumns,
+        Self::Tiles,
+        Self::TileRows,
+    ];
+
+    /// The split a layout's `split` key spells, or `None` for a word no split has.
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|split| split.name() == name)
+    }
+
+    /// The word a layout's `split` key spells this split with.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Whole => "whole",
+            Self::Rows => "rows",
+            Self::Columns => "columns",
+            Self::KvRows => "kv_rows",
+            Self::Vector => "vector",
+            Self::Conv => "conv",
+            Self::ExpertRows => "expert_rows",
+            Self::ExpertColumns => "expert_columns",
+            Self::ExpertAxis => "expert_axis",
+            Self::StackedRows => "stacked_rows",
+            Self::StackedColumns => "stacked_columns",
+            Self::Tiles => "tiles",
+            Self::TileRows => "tile_rows",
+        }
+    }
+}
+
 /// A layout selected and applied to one checkpoint.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LayoutDescription {
@@ -860,26 +903,11 @@ impl Layout {
                     ));
                 }
             };
-            let split = match tensor.split.as_str() {
-                "whole" => TensorSplit::Whole,
-                "rows" => TensorSplit::Rows,
-                "columns" => TensorSplit::Columns,
-                "kv_rows" => TensorSplit::KvRows,
-                "vector" => TensorSplit::Vector,
-                "conv" => TensorSplit::Conv,
-                "expert_rows" => TensorSplit::ExpertRows,
-                "expert_columns" => TensorSplit::ExpertColumns,
-                "expert_axis" => TensorSplit::ExpertAxis,
-                "stacked_rows" => TensorSplit::StackedRows,
-                "stacked_columns" => TensorSplit::StackedColumns,
-                "tiles" => TensorSplit::Tiles,
-                "tile_rows" => TensorSplit::TileRows,
-                other => {
-                    return Err(LayoutError::invalid(
-                        origin,
-                        format!("tensor {:?}: unknown split {other:?}", tensor.name),
-                    ));
-                }
+            let Some(split) = TensorSplit::parse(&tensor.split) else {
+                return Err(LayoutError::invalid(
+                    origin,
+                    format!("tensor {:?}: unknown split {:?}", tensor.name, tensor.split),
+                ));
             };
             if matches!(split, TensorSplit::Tiles | TensorSplit::TileRows)
                 && tensor.tile.is_none_or(|tile| tile == 0)
@@ -2412,26 +2440,11 @@ impl Layout {
                 ));
             }
         };
-        let split = match declaration.split.as_str() {
-            "whole" => TensorSplit::Whole,
-            "rows" => TensorSplit::Rows,
-            "columns" => TensorSplit::Columns,
-            "kv_rows" => TensorSplit::KvRows,
-            "vector" => TensorSplit::Vector,
-            "conv" => TensorSplit::Conv,
-            "expert_rows" => TensorSplit::ExpertRows,
-            "expert_columns" => TensorSplit::ExpertColumns,
-            "expert_axis" => TensorSplit::ExpertAxis,
-            "stacked_rows" => TensorSplit::StackedRows,
-            "stacked_columns" => TensorSplit::StackedColumns,
-            "tiles" => TensorSplit::Tiles,
-            "tile_rows" => TensorSplit::TileRows,
-            other => {
-                return Err(LayoutError::refused(
-                    &self.id,
-                    format!("tensor {name:?}: unknown split {other:?}"),
-                ));
-            }
+        let Some(split) = TensorSplit::parse(&declaration.split) else {
+            return Err(LayoutError::refused(
+                &self.id,
+                format!("tensor {name:?}: unknown split {:?}", declaration.split),
+            ));
         };
         let sections = match &declaration.sections {
             None => Vec::new(),
@@ -2962,24 +2975,6 @@ fn insert(vars: &mut BTreeMap<String, i64>, name: &str, value: usize) {
     vars.insert(name.to_owned(), i64::try_from(value).unwrap_or(i64::MAX));
 }
 
-fn split_name(split: TensorSplit) -> &'static str {
-    match split {
-        TensorSplit::Whole => "whole",
-        TensorSplit::Rows => "rows",
-        TensorSplit::Columns => "columns",
-        TensorSplit::KvRows => "kv_rows",
-        TensorSplit::Vector => "vector",
-        TensorSplit::Conv => "conv",
-        TensorSplit::ExpertRows => "expert_rows",
-        TensorSplit::ExpertColumns => "expert_columns",
-        TensorSplit::ExpertAxis => "expert_axis",
-        TensorSplit::StackedRows => "stacked_rows",
-        TensorSplit::StackedColumns => "stacked_columns",
-        TensorSplit::Tiles => "tiles",
-        TensorSplit::TileRows => "tile_rows",
-    }
-}
-
 fn attach_tensors(block: &mut Block, tensors: &[LayoutTensor], stack: StackKind) {
     for instance in &mut block.parts {
         let claimed: Vec<&LayoutTensor> = tensors
@@ -3008,7 +3003,7 @@ fn attach_tensors(block: &mut Block, tensors: &[LayoutTensor], stack: StackKind)
                     LayoutDtype::I64 => "i64",
                 }
                 .to_owned(),
-                split: split_name(tensor.split).to_owned(),
+                split: tensor.split.name().to_owned(),
                 tile: tensor.tile,
                 slot: tensor.slot.clone(),
                 sections: tensor.sections.clone(),
@@ -3901,6 +3896,22 @@ fn cache_paths() -> Result<Vec<PathBuf>, LayoutError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_split_name_parses_back() {
+        for split in TensorSplit::ALL {
+            assert_eq!(TensorSplit::parse(split.name()), Some(split));
+        }
+        let mut names: Vec<_> = TensorSplit::ALL.iter().map(|split| split.name()).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(
+            names.len(),
+            TensorSplit::ALL.len(),
+            "two splits share a word"
+        );
+        assert_eq!(TensorSplit::parse("diagonal"), None);
+    }
 
     const SOURCE: &str = r#"
 schema = 1
