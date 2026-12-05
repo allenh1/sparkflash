@@ -37,6 +37,8 @@
 //! cargo test -p sparkflash-cli --test base_parity -- --ignored`. Without the cubins it refuses
 //! by name rather than passing.
 
+#[path = "support/chatml.rs"]
+mod chatml;
 #[path = "support/dense_fixtures.rs"]
 mod fixtures;
 
@@ -123,9 +125,8 @@ fn prompt_of(length: usize, salt: usize) -> Vec<u32> {
         .collect()
 }
 
-/// The ChatML spellings a served checkpoint's tokenizer carries, at the vocabulary's top ids in
-/// this order: the prompt codec refuses a tokenizer that names none of the known markers, and
-/// ChatML's codec asks for each of these. The prompts' ids stay below them.
+/// The ChatML spellings the fixtures' tokenizer carries, at the vocabulary's top ids in this
+/// order, for [chatml::TEMPLATE]'s turns and the end ids. The prompts' ids stay below them.
 const SPECIALS: [&str; 6] = [
     "<|vision_start|>",
     "<|vision_end|>",
@@ -170,8 +171,8 @@ fn tokenizer(vocab: usize) -> Value {
     })
 }
 
-/// `fixture` as a checkpoint under `root/<family>`, with its tokenizer and a generation config
-/// whose end ids are `<|im_end|>` and `<|endoftext|>`, the vocabulary's last two.
+/// `fixture` as a checkpoint under `root/<family>`, with its tokenizer, [chatml::TEMPLATE] and a
+/// generation config whose end ids are `<|im_end|>` and `<|endoftext|>`, the vocabulary's last two.
 fn checkpoint(fixture: &Fixture, root: &Path) -> (String, PathBuf) {
     let architecture =
         Architecture::from_json(&fixture.config.to_string()).expect("the fixture parses");
@@ -193,6 +194,7 @@ fn checkpoint(fixture: &Fixture, root: &Path) -> (String, PathBuf) {
         json!({"eos_token_id": [vocab - 2, vocab - 1]}).to_string(),
     )
     .expect("the generation config writes");
+    chatml::write(&directory);
     (architecture.family, directory)
 }
 
