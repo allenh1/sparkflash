@@ -1408,3 +1408,12 @@ role = "vision"
 dtype = "bf16"
 shape = ["vision_out", "vision_projection"]
 split = "whole"
+# The prompt (doc 11, D173): the checkpoint's own chat_template.jinja builds it. The template
+# (revision 690b705278a3a58e538fcb37c2ca8b5f9511213c, line 2) reads reasoning_effort, takes
+# 'low' and 'high' and renders every other value as 'max'; it has no thinking switch (thinking
+# closes by appending </think> after the generation prompt's <think>).
+[prompt]
+
+[prompt.effort]
+variable = "reasoning_effort"
+names = ["low", "high", "max"]

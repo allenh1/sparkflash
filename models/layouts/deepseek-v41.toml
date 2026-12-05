@@ -1840,3 +1840,19 @@ shape = ["hidden"]
 split = "whole"
 stack = "vision"
 unloaded = "the resident image path reads this delimiter directly; the language plan never loads it"
+
+# The prompt (doc 11): the official checkpoint ships no chat template, so the built-in dsml
+# format (DeepSeek's encoder port, crates/sparkflash-model-deepseek-v41/src/encoding) builds it.
+# source = "legacy" keeps today's codec until the owner rules on the effort scale (served: low
+# 25, high 50 default, xhigh 75, max 100; seam.rs TEMPLATE_EFFORT_*). The encoder's switches are
+# thinking and enable_thinking; "none" turns thinking off; a number in [1, 100] is accepted.
+[prompt]
+dialect = "dsml"
+source = "legacy"
+thinking = "thinking"
+
+[prompt.effort]
+variable = "reasoning_effort"
+names = ["none", "low", "high", "xhigh", "max"]
+range = [1.0, 100.0]
+off = ["none"]

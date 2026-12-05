@@ -1592,3 +1592,9 @@ role = "vision"
 dtype = "bf16"
 shape = ["vision_width"]
 split = "whole"
+
+# The prompt (doc 11, D173): the release ships its template only under tokenizer-compat/, which
+# the template search does not read, so the built-in chatml-segments format builds it (today's
+# Qwen4 segment renderer, crates/sparkflash-api/src/qwen4_prompt.rs).
+[prompt]
+dialect = "chatml-segments"
