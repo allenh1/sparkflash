@@ -275,7 +275,7 @@ impl fmt::Display for ConfigError {
 impl std::error::Error for ConfigError {}
 
 /// The typed contents of `sparkflash.toml`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SparkConfig {
     /// The weight checkpoint and the paths converted from it.
@@ -390,7 +390,7 @@ impl Drafting {
 /// The first two apply to every model. The rest are the lane groups' ([ModelProfile::lane_group]),
 /// and a plan that sets one for a model that would not read it is refused by
 /// [SparkConfig::validate] rather than launched without it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RuntimeConfig {
     /// The sequence window advertised and served (`SPARK_MAX_SEQ_LEN`).
@@ -406,6 +406,11 @@ pub struct RuntimeConfig {
     /// (`SPARKFLASH_LANE_MEMORY_MB`); unset is one whole context's worth.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lane_memory_mb: Option<usize>,
+    /// The share of each node's memory a lane group may leave in use once its lanes are full,
+    /// in (0, 1] (`SPARKFLASH_MEMORY_UTILIZATION`); unset is 0.95. Without `lane_memory_mb` the
+    /// lanes' budget is what it leaves after setup on the tightest node.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_utilization: Option<f64>,
     /// Whether a lane group's drafting lanes verify in one shared walk (`SPARKFLASH_JOINT_ROUNDS`);
     /// false runs their rounds one after another.
     pub joint_rounds: bool,
@@ -422,6 +427,7 @@ impl Default for RuntimeConfig {
             max_concurrency: MAX_CONCURRENCY,
             drafting: Drafting::Default,
             lane_memory_mb: None,
+            memory_utilization: None,
             joint_rounds: true,
             prefill_chunk: None,
         }
@@ -877,6 +883,10 @@ impl SparkConfig {
             let set = [
                 (!runtime.drafting.is_default(), "runtime.drafting"),
                 (runtime.lane_memory_mb.is_some(), "runtime.lane_memory_mb"),
+                (
+                    runtime.memory_utilization.is_some(),
+                    "runtime.memory_utilization",
+                ),
                 (!runtime.joint_rounds, "runtime.joint_rounds"),
                 (runtime.prefill_chunk.is_some(), "runtime.prefill_chunk"),
             ];
@@ -893,6 +903,13 @@ impl SparkConfig {
                 "runtime.lane_memory_mb must be a positive MiB count; leave it unset for one \
                  whole context's worth",
             ));
+        }
+        if let Some(share) = runtime.memory_utilization
+            && !(share > 0.0 && share <= 1.0)
+        {
+            return Err(ConfigError::new(format!(
+                "runtime.memory_utilization {share} is not a share of each node's memory in (0, 1]"
+            )));
         }
         if let Some(chunk) = runtime.prefill_chunk
             && !(1..=MAX_PREFILL_CHUNK).contains(&chunk)
@@ -1709,6 +1726,12 @@ impl SparkConfig {
         if let Some(mib) = runtime.lane_memory_mb {
             env.insert("SPARKFLASH_LANE_MEMORY_MB".to_owned(), mib.to_string());
         }
+        if let Some(share) = runtime.memory_utilization {
+            env.insert(
+                "SPARKFLASH_MEMORY_UTILIZATION".to_owned(),
+                share.to_string(),
+            );
+        }
         if !runtime.joint_rounds {
             env.insert("SPARKFLASH_JOINT_ROUNDS".to_owned(), "off".to_owned());
         }
@@ -2170,12 +2193,14 @@ mod tests {
 
         config.runtime.drafting = Drafting::Off;
         config.runtime.lane_memory_mb = Some(9000);
+        config.runtime.memory_utilization = Some(0.9);
         config.runtime.joint_rounds = false;
         config.runtime.prefill_chunk = Some(4096);
         config.validate().expect("every knob is a lane group's");
         let env = config.launch_env();
         assert_eq!(env["SPARKFLASH_DRAFT"], "off");
         assert_eq!(env["SPARKFLASH_LANE_MEMORY_MB"], "9000");
+        assert_eq!(env["SPARKFLASH_MEMORY_UTILIZATION"], "0.9");
         assert_eq!(env["SPARKFLASH_JOINT_ROUNDS"], "off");
         assert_eq!(env["SPARKFLASH_PREFILL_CHUNK"], "4096");
         assert!(!env.keys().any(|key| key.starts_with("SPARKFLASH_INKLING_")));
@@ -2187,6 +2212,9 @@ mod tests {
         assert!(config.validate().is_err());
         config.runtime.prefill_chunk = None;
         config.runtime.lane_memory_mb = Some(0);
+        assert!(config.validate().is_err());
+        config.runtime.lane_memory_mb = None;
+        config.runtime.memory_utilization = Some(1.5);
         assert!(config.validate().is_err());
     }
 

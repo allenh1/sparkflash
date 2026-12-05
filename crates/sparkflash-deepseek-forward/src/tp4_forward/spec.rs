@@ -2649,7 +2649,7 @@ fn serve_ticks(
             );
         }
     }
-    batch.refuse_unbackable_lanes(inputs.rank)?;
+    batch.size_lanes()?;
     batch.open_keep()?;
     if inputs.rank == 0 {
         let ledger = batch.ledger();

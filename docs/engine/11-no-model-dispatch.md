@@ -579,7 +579,9 @@ Serving cannot lose its model dispatch while a released model still serves from 
     No rank's digest differed, so the absorbed and MTP rows are the same bytes on every rank,
     as D221 claims. GLM and Inkling did not boot under the default 24 GiB lane budget: the lead
     has 22 and 11 GiB left after their weights, and the budget check refuses by name. They ran
-    at 16 and 8 GiB (`SPARKFLASH_LANE_MEMORY_MB`).
+    at 16 and 8 GiB (`SPARKFLASH_LANE_MEMORY_MB`). D222 retires the fixed default: the lanes
+    take what the memory utilization (`--memory-utilization`, 0.95 by default) leaves after
+    setup on the tightest node.
 * **Done when:** no released model other than Dory serves from a crate; `sparkflash-model-qwen4-exp`
   and `sparkflash-model-dense` are deleted, with both FP8 releases moved (Q1); and the served gate
   passes for each moved release.

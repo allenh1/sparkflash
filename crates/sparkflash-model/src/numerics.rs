@@ -143,6 +143,7 @@ pub const NEUTRAL_FIELDS: &[&str] = &[
     "runtime.context_tokens",
     "runtime.concurrency",
     "runtime.lane_memory_mb",
+    "runtime.memory_utilization",
     "runtime.mem_floor_gib",
     "runtime.arena_mmap",
     "runtime.arena_hostmapped",

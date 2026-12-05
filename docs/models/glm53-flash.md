@@ -49,7 +49,8 @@ The switches are the base's shared ones, one name for every family:
 | `SPARKFLASH_DRAFTER` | the DFlash 2 block drafter's directory; without it the MTP layer drafts |
 | `SPARKFLASH_DRAFT` | `off` decodes a token a step |
 | `SPARKFLASH_LATENT_CACHE` | `f32` keeps the attention window's latent in f32 instead of E4M3 (wants a smaller `--context`) |
-| `SPARKFLASH_LANE_MEMORY_MB` | the lanes' shared memory budget |
+| `SPARKFLASH_LANE_MEMORY_MB` | a fixed budget for the lanes' shared memory |
+| `SPARKFLASH_MEMORY_UTILIZATION` | the share of each node's memory in use once the lanes are full (`--memory-utilization`, 0.95 by default): without a fixed budget, the lanes take what it leaves after setup on the tightest node |
 
 `--context` sets the window (1,048,576 by default). The base refuses, by name, what it does not
 do rather than ignore it: `--fuse-batch` and `--concurrency` (the packed models' knobs; the group

@@ -333,6 +333,17 @@ impl ChunkPool {
         self.created - self.free.len()
     }
 
+    /// The chunks created so far, held by lanes or free.
+    #[must_use]
+    pub fn created(&self) -> usize {
+        self.created
+    }
+
+    /// Sets the budget to `chunks`, never below the chunks already created.
+    pub fn set_budget(&mut self, chunks: usize) {
+        self.budget = chunks.max(self.created);
+    }
+
     /// The chunks the budget can still create: what growing lanes would newly map.
     #[must_use]
     pub fn creatable(&self) -> usize {
