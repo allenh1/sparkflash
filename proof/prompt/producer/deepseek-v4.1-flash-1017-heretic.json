@@ -1,0 +1,219 @@
+{
+ "schema": "sparkflash-prompt-producer/1",
+ "release": "deepseek-v4.1-flash-1017-heretic",
+ "template": "chat_template.jinja",
+ "template_sha256": "d959d804d5101b79a49b6ff1bf3c54cd5affa9a5a78c503d925f3090040b31c3",
+ "tokenizer_config_sha256": "6ac8c8dc065ed118161d02dd532749ae3f52c243deac27872134fae2f50d8547",
+ "renderer": "scripts/producer-render.py, jinja2 3.1.6",
+ "now": 0,
+ "cases": [
+  {
+   "id": "hello",
+   "text_sha256": "07aa7538f5ad045b5cbd3576b12bf878c2f6f5ad7b6dfdda051b21980f3324e5"
+  },
+  {
+   "id": "system-hello",
+   "text_sha256": "5019f238ffbdd812eef75ffed550e0561c09a1850396bc19083865d8173dc6e9"
+  },
+  {
+   "id": "developer-role",
+   "text_sha256": "d86969c14549220f8de2d884b7508fb4c85e717c5a99d341d89047c4a9595b59"
+  },
+  {
+   "id": "multi-system",
+   "text_sha256": "7682368aaee99d7f3726c359a60f874ec452420caedd217f697aa295e70bd711"
+  },
+  {
+   "id": "two-turns",
+   "text_sha256": "88dbc77451dd1e0db77395e120f0e4abfc9bf5ead938b405a274eb1bfe4c4bc4"
+  },
+  {
+   "id": "three-turns-reasoning",
+   "text_sha256": "5da6c639a6ad9a4d0e1b5d509f010f1b0f3fbf40ad561f204677c4eaac8b8f29"
+  },
+  {
+   "id": "reasoning-alias",
+   "text_sha256": "7f255712e98cbbf7386456fee238b040820797f017ccfa6e8fd770699805c224"
+  },
+  {
+   "id": "non-ascii",
+   "text_sha256": "5f1cd4c0b98ddf5be84608b8a64ef93f117e934b1dd88742da7dd6bd7e430abc"
+  },
+  {
+   "id": "empty-content",
+   "text_sha256": "6dd1585f02e451228f54a2c34545d7065e7867072162ad4e520b423a47702b29"
+  },
+  {
+   "id": "null-content-assistant",
+   "text_sha256": "af16c0b5bffabc822cfb1cf74c4560ebe63c0ff9af32de903291b6c03c074972"
+  },
+  {
+   "id": "text-parts",
+   "text_sha256": "e9c3ca4ccaa4fa731855b1d393aa321afbe2371bacd3f1b0d0ebd171f7d9cb26"
+  },
+  {
+   "id": "whitespace",
+   "text_sha256": "b88833174a440729f23041f8f3e75e05acf3628e49a1572e5d5778cb66d2868d"
+  },
+  {
+   "id": "no-generation-prompt",
+   "text_sha256": "9fe1200835dc95fcf672dce37a17298449072e66b6638b491517778a5d888787"
+  },
+  {
+   "id": "kwargs-no-generation-prompt",
+   "text_sha256": "a8d064ba7d64d92fa53313435b361d3f4795225096508cad6e43ba5689ecc6d3"
+  },
+  {
+   "id": "continue-final",
+   "text_sha256": "09bc323b5d1e1b49b10119a864bd7258e4ab3c0973168484c27a54ca08d687c7"
+  },
+  {
+   "id": "continue-final-trailing-space",
+   "text_sha256": "a7712c5099d8427872a2bcd882a83b7128f312fa8aa54b8599600a7e610a37ee"
+  },
+  {
+   "id": "thinking-off-kwarg",
+   "text_sha256": "afa5497cfd279bf5742dd64e8883fbccfacfd1a84a5b6451b00ca7fb77d286cc"
+  },
+  {
+   "id": "thinking-on-kwarg",
+   "text_sha256": "07aa7538f5ad045b5cbd3576b12bf878c2f6f5ad7b6dfdda051b21980f3324e5"
+  },
+  {
+   "id": "thinking-off-top-level",
+   "text_sha256": "afa5497cfd279bf5742dd64e8883fbccfacfd1a84a5b6451b00ca7fb77d286cc"
+  },
+  {
+   "id": "thinking-kwarg",
+   "text_sha256": "07aa7538f5ad045b5cbd3576b12bf878c2f6f5ad7b6dfdda051b21980f3324e5"
+  },
+  {
+   "id": "thinking-mode-chat",
+   "text_sha256": "afa5497cfd279bf5742dd64e8883fbccfacfd1a84a5b6451b00ca7fb77d286cc"
+  },
+  {
+   "id": "preserve-thinking",
+   "text_sha256": "4248c5eb6601e0c5d776fe8f12f3e670f8a5843040e9869ae7ca2d27001a4d51"
+  },
+  {
+   "id": "drop-thinking-false",
+   "text_sha256": "7f9337a34d36fe5754b82c0a5e248c89658e3091d47ec408cd2dc2ea35bea1f7"
+  },
+  {
+   "id": "clear-thinking-false",
+   "text_sha256": "4248c5eb6601e0c5d776fe8f12f3e670f8a5843040e9869ae7ca2d27001a4d51"
+  },
+  {
+   "id": "effort-low",
+   "text_sha256": "26c3e4c096a05328744cbf1439707be23e3a5589aa374eecb1d8f66ba3a901d3"
+  },
+  {
+   "id": "effort-medium",
+   "text_sha256": "d43f4d497883e50c671f7672aad72195c9cd5c5e5e16c681542194cc8e6a8cdd"
+  },
+  {
+   "id": "effort-high",
+   "text_sha256": "f3faebcada844823f799b5762dfd5da97cfe84368e839767087b0befea8db51f"
+  },
+  {
+   "id": "effort-xhigh",
+   "refused": "Invalid reasoning effort: xhigh, should be int within [1,100] or one of \"low\", \"medium\", \"high\", \"max\""
+  },
+  {
+   "id": "effort-max",
+   "text_sha256": "72ec78706d03d766b51e9620b22522b2e116af7c7fade9ddc64798947c572542"
+  },
+  {
+   "id": "effort-minimal",
+   "refused": "Invalid reasoning effort: minimal, should be int within [1,100] or one of \"low\", \"medium\", \"high\", \"max\""
+  },
+  {
+   "id": "effort-none",
+   "refused": "Invalid reasoning effort: none, should be int within [1,100] or one of \"low\", \"medium\", \"high\", \"max\""
+  },
+  {
+   "id": "effort-kwarg-int",
+   "text_sha256": "2081249c96e52c05e2bcea796ab2c552528c9c97513b6479520095fdd3c6b72c"
+  },
+  {
+   "id": "effort-kwarg-float",
+   "refused": "Invalid reasoning effort: 0.5, should be int within [1,100] or one of \"low\", \"medium\", \"high\", \"max\""
+  },
+  {
+   "id": "effort-bad",
+   "refused": "Invalid reasoning effort: extreme, should be int within [1,100] or one of \"low\", \"medium\", \"high\", \"max\""
+  },
+  {
+   "id": "tools-offered",
+   "text_sha256": "35e47bbf6cbbeac4213c00501d778ee9f3c48dfdc5fc57d90dfb76397d88cd4a"
+  },
+  {
+   "id": "tools-two",
+   "text_sha256": "a137c234b181325ebc57289cec0511033d1e830f0fff08a2e9801724f6f40ba6"
+  },
+  {
+   "id": "tool-call-history",
+   "text_sha256": "6c74765387574f6171cba14f7a99ad9d1d4d63fad1734c9a19c0ab81cc67ce9f"
+  },
+  {
+   "id": "tool-call-object-arguments",
+   "text_sha256": "2b1c827d168fda7c21bb6c369cf5f2ec1f3fba2a2d4b88591deb1d273f54ae46"
+  },
+  {
+   "id": "parallel-tool-calls",
+   "text_sha256": "8936648beaa0ee4ce3d553ca3b788bee4ab35f21a068c214fbac15258b60566b"
+  },
+  {
+   "id": "tool-call-with-reasoning",
+   "text_sha256": "a27065c04669cad935bd8d60faf4d76d6222f5549f59c9e53098dd983f59c17f"
+  },
+  {
+   "id": "tool-result-then-user",
+   "text_sha256": "93bd3bc85241bfe7a9e5f02cc29cdfae8a8634e5340ff3a6ed474b5c071cd2c0"
+  },
+  {
+   "id": "tool-non-ascii-arguments",
+   "text_sha256": "981746b47a301e891ff03b2b7db1c91a5c95a6bb35f4702da91533aefed3b19d"
+  },
+  {
+   "id": "tool-choice-none",
+   "text_sha256": "7180b8564e4e71d3446e63ee8181ed6bb97b80f833fb6c0bc9f83c77e2b66e0b"
+  },
+  {
+   "id": "tool-choice-required",
+   "text_sha256": "7180b8564e4e71d3446e63ee8181ed6bb97b80f833fb6c0bc9f83c77e2b66e0b"
+  },
+  {
+   "id": "tool-choice-named",
+   "text_sha256": "7180b8564e4e71d3446e63ee8181ed6bb97b80f833fb6c0bc9f83c77e2b66e0b"
+  },
+  {
+   "id": "response-format-json-schema",
+   "text_sha256": "9863bc73fd826b000805fa65e412b4d11f9f23e2c55cd2655d6b0cbc8fcd1ab7"
+  },
+  {
+   "id": "long-system-and-tools",
+   "text_sha256": "ca0520d289e30aadb3cd7cb213bdcafd2c91648da257fae6ff092497a381ffa6"
+  },
+  {
+   "id": "image-part",
+   "text_sha256": "260b74fb5da4c60279960b1b2b765ed2eaecbbf780b5d2fa476fa97f1a180b00"
+  },
+  {
+   "id": "vision-id",
+   "text_sha256": "5819c1fd65d05924f8ab5ece5ae4bf79f25128497c40d94bb9d40c0c9d97573c"
+  },
+  {
+   "id": "assistant-first",
+   "text_sha256": "9ab656f288e368009f738ddbde7fa680bf970a6c3f046d4198f86cc7833b33a2"
+  },
+  {
+   "id": "ends-with-assistant-generation",
+   "text_sha256": "d8037d180e665467192f3d8e9e25d84a34bf76228a74f492655718c366139799"
+  },
+  {
+   "id": "special-text-in-user",
+   "text_sha256": "9319fc8b644d36ac406edba72a0e2dfa80ad71eb242a6ba63291f3bd4032a5bc"
+  }
+ ]
+}

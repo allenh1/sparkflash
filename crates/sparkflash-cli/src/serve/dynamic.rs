@@ -316,6 +316,30 @@ pub(super) fn codec(
     })
 }
 
+/// `sparkflash prompt`'s codec: the prompt serve builds for the checkpoint (Dory's own, for
+/// Dory), or today's hand-written codec with `legacy` (until P6).
+pub(crate) fn prompt_codec(
+    directory: &Path,
+    configured: Option<&Path>,
+    legacy: bool,
+) -> Result<Arc<dyn PromptCodec>, String> {
+    let architecture = Architecture::from_checkpoint_dir(directory)
+        .map_err(|error| format!("{}: {error}", directory.display()))?;
+    if architecture.family == "dory" {
+        return Ok(dory_codec(directory, &architecture, configured)?.0);
+    }
+    if !legacy {
+        return Ok(codec(directory, &architecture, configured)?.0);
+    }
+    let tokenizer = tokenizer_path(directory, &architecture, configured)?;
+    let declared = sparkflash_model::arm_for_family(&architecture.family)
+        .and_then(|arm| arm.tokenizer().dialect);
+    sparkflash_api::prompt_source::legacy_codec(&tokenizer, &architecture, declared, &|path| {
+        open_dsml(path, &architecture)
+    })
+    .map(|(codec, _)| codec)
+}
+
 /// DeepSeek's encoder port, the `dsml` prompt format.
 fn open_dsml(path: &Path, _: &Architecture) -> Result<Arc<dyn PromptCodec>, String> {
     sparkflash_model_deepseek_v41::encoding::TokenizerSeam::from_path(path)

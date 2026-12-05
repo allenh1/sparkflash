@@ -1,0 +1,219 @@
+{
+ "schema": "sparkflash-prompt-producer/1",
+ "release": "qwen3.8-flash-next",
+ "template": "chat_template.jinja",
+ "template_sha256": "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041",
+ "tokenizer_config_sha256": "b11349aafa7cdc6a320767cf7ceb29ed82f7eda5d65e8e0819e76f0ce947bf27",
+ "renderer": "scripts/producer-render.py, jinja2 3.1.6",
+ "now": 0,
+ "cases": [
+  {
+   "id": "hello",
+   "text_sha256": "66b3bad518270f743db4ad4efb0bcc03d7f0bc13d8c8ee8f287e433ddc110e30"
+  },
+  {
+   "id": "system-hello",
+   "text_sha256": "b5edd0628d840bde96a45a1eaf67e9955697889e350df7cd68a656d38164670d"
+  },
+  {
+   "id": "developer-role",
+   "text_sha256": "bf365323b6c1dca585cf3173db7e2417351b3cfa48d065ff1062c4d7fabcca69"
+  },
+  {
+   "id": "multi-system",
+   "refused": "System message must be at the beginning."
+  },
+  {
+   "id": "two-turns",
+   "text_sha256": "3f314bbfdf894da98a9a384f249fed4ddb8e978d5515a9f896cae9ca2a9cf145"
+  },
+  {
+   "id": "three-turns-reasoning",
+   "text_sha256": "2b66aef9d2606cf2ddd0067c3d1bbd5ea0004b727443f80429407b5a88f6c63c"
+  },
+  {
+   "id": "reasoning-alias",
+   "text_sha256": "33eaa107c35cae75cc6804da43fb5bf932ef51b82e08382815ac5bcc610fd81b"
+  },
+  {
+   "id": "non-ascii",
+   "text_sha256": "ee588b9b3b9ec1d360506b41e8729e39dbf25abc917a8cca37d9823b3eb0086c"
+  },
+  {
+   "id": "empty-content",
+   "text_sha256": "be1c0c1fd7297ff893e9ed19963727cf9cdb3766b2d4e784b5db25afdc3b94d5"
+  },
+  {
+   "id": "null-content-assistant",
+   "text_sha256": "d0717c4f85d81e8484cd4271160314d2b63ba07f02757e16a53e41886e5f95f3"
+  },
+  {
+   "id": "text-parts",
+   "text_sha256": "8cbcc44fa6315ad4a6c15bc15bbd33ac1af30de15b51447e7f5f92e9bf342750"
+  },
+  {
+   "id": "whitespace",
+   "text_sha256": "e0c6411d05b770cfe34534478ba29e4c716010fbd8a96ee0d33326a7142fedc3"
+  },
+  {
+   "id": "no-generation-prompt",
+   "text_sha256": "9ba656b4c436f68912b296d323e94477b2500f175c363d851ebb4744b72d582d"
+  },
+  {
+   "id": "kwargs-no-generation-prompt",
+   "text_sha256": "1c918788d3dd359cf687088f51a5fd8c75aa39929c66cd24bb15ccbc96e84476"
+  },
+  {
+   "id": "continue-final",
+   "text_sha256": "79fa0f7b268b9b1c69a9696e08ec5ea37cd6dae3633791694c7c190f8753cf82"
+  },
+  {
+   "id": "continue-final-trailing-space",
+   "text_sha256": "401b9c46fb22c2f1e4eb820cba6bb4616be1263d2a1fe87e80cf4747bbe8e0c8"
+  },
+  {
+   "id": "thinking-off-kwarg",
+   "text_sha256": "13071b0f0e23e97681f6f39247dbb715973302580660a81dbae994fe8064e7d3"
+  },
+  {
+   "id": "thinking-on-kwarg",
+   "text_sha256": "66b3bad518270f743db4ad4efb0bcc03d7f0bc13d8c8ee8f287e433ddc110e30"
+  },
+  {
+   "id": "thinking-off-top-level",
+   "text_sha256": "13071b0f0e23e97681f6f39247dbb715973302580660a81dbae994fe8064e7d3"
+  },
+  {
+   "id": "thinking-kwarg",
+   "text_sha256": "66b3bad518270f743db4ad4efb0bcc03d7f0bc13d8c8ee8f287e433ddc110e30"
+  },
+  {
+   "id": "thinking-mode-chat",
+   "text_sha256": "66b3bad518270f743db4ad4efb0bcc03d7f0bc13d8c8ee8f287e433ddc110e30"
+  },
+  {
+   "id": "preserve-thinking",
+   "text_sha256": "aa734647ff0013c830f2d9f39c17ee6a03bd985288a1cce061d78c4649de4d68"
+  },
+  {
+   "id": "drop-thinking-false",
+   "text_sha256": "aa734647ff0013c830f2d9f39c17ee6a03bd985288a1cce061d78c4649de4d68"
+  },
+  {
+   "id": "clear-thinking-false",
+   "text_sha256": "aa734647ff0013c830f2d9f39c17ee6a03bd985288a1cce061d78c4649de4d68"
+  },
+  {
+   "id": "effort-low",
+   "text_sha256": "42f480214628c91d9acf62dffbcc2baea078440f1e8296a09b55bfda51b9cb72"
+  },
+  {
+   "id": "effort-medium",
+   "text_sha256": "fb0658214e1e144f185103c13b58f6cb2dc27ce73155e4f82ec09bcf5ed35df8"
+  },
+  {
+   "id": "effort-high",
+   "refused": "Unexpected reasoning effort high. Supported types are xhigh (default), medium, and low."
+  },
+  {
+   "id": "effort-xhigh",
+   "text_sha256": "f88a62a93cd0b20468971dc4980514f291eb14ac2c8598101af2560af89344d8"
+  },
+  {
+   "id": "effort-max",
+   "refused": "Unexpected reasoning effort max. Supported types are xhigh (default), medium, and low."
+  },
+  {
+   "id": "effort-minimal",
+   "refused": "Unexpected reasoning effort minimal. Supported types are xhigh (default), medium, and low."
+  },
+  {
+   "id": "effort-none",
+   "refused": "Unexpected reasoning effort none. Supported types are xhigh (default), medium, and low."
+  },
+  {
+   "id": "effort-kwarg-int",
+   "refused": "Unexpected reasoning effort 30. Supported types are xhigh (default), medium, and low."
+  },
+  {
+   "id": "effort-kwarg-float",
+   "refused": "Unexpected reasoning effort 0.5. Supported types are xhigh (default), medium, and low."
+  },
+  {
+   "id": "effort-bad",
+   "refused": "Unexpected reasoning effort extreme. Supported types are xhigh (default), medium, and low."
+  },
+  {
+   "id": "tools-offered",
+   "text_sha256": "a8ec32ab623d720dc504ed60294cf8683d9ea0ab1690afea6419cd3ca2da24f9"
+  },
+  {
+   "id": "tools-two",
+   "text_sha256": "10c7c865dd9358e9626158fc9e14ea601ec10442d72ce7e24ecd936933b120e7"
+  },
+  {
+   "id": "tool-call-history",
+   "text_sha256": "0b7fd3e670bed3a5192efc0fa9dd6f487c9635157d60d15232b6d372d112cc95"
+  },
+  {
+   "id": "tool-call-object-arguments",
+   "text_sha256": "2db4a4da9f1e061b7ed95a6eda96b0c27d98ca6e3e42c2943e5416ca3099979b"
+  },
+  {
+   "id": "parallel-tool-calls",
+   "text_sha256": "047bfda884b94829f2e6d33c0912d5c342ba64be35853375407c12e236157408"
+  },
+  {
+   "id": "tool-call-with-reasoning",
+   "text_sha256": "c72f11ef1e413822b17537069ff571f19cd204fd0dab53b2d8ba347cd1e15c6b"
+  },
+  {
+   "id": "tool-result-then-user",
+   "text_sha256": "38af8c5128211589cfc860382dae30ea6632ae589c6983551617eb341eed2789"
+  },
+  {
+   "id": "tool-non-ascii-arguments",
+   "text_sha256": "b1896cc16058bd5cbe57df027e619acc07b174ea120be7ddce841372723a487a"
+  },
+  {
+   "id": "tool-choice-none",
+   "text_sha256": "5ac526f72e5851ab1a2803593a41841f15af9ea1cb6f82509b7ed6966121d0e1"
+  },
+  {
+   "id": "tool-choice-required",
+   "text_sha256": "5ac526f72e5851ab1a2803593a41841f15af9ea1cb6f82509b7ed6966121d0e1"
+  },
+  {
+   "id": "tool-choice-named",
+   "text_sha256": "5ac526f72e5851ab1a2803593a41841f15af9ea1cb6f82509b7ed6966121d0e1"
+  },
+  {
+   "id": "response-format-json-schema",
+   "text_sha256": "b0dc2b2719c3429b19c27990102a26cb0b48f7a794fb065c12e561c39404b13a"
+  },
+  {
+   "id": "long-system-and-tools",
+   "text_sha256": "326b7a2b07656ebd9cd66aa9d3c29fe655f9164deaf0a47389589aaa38fef89f"
+  },
+  {
+   "id": "image-part",
+   "text_sha256": "be040fd1bf8c3eb462c91230e5681cd33c4eab8ceabb7e5ecb9fcb0a6ad513fe"
+  },
+  {
+   "id": "vision-id",
+   "text_sha256": "4097cb31ccc5c728b57ed57901228123cc278cc85f351a4a6874ba8296c8dfeb"
+  },
+  {
+   "id": "assistant-first",
+   "text_sha256": "a05b52dc69e1718e4df36c264524f00918ed94a1cbc2c349d82de7db8e8dd0ae"
+  },
+  {
+   "id": "ends-with-assistant-generation",
+   "text_sha256": "2a6d5dc7fd4a2b9a346d3ceeee67c3eaf7021f63c66570bb79ba31d904e426f1"
+  },
+  {
+   "id": "special-text-in-user",
+   "text_sha256": "3a2ff42398272c68426c8f709308390aa16bd0c317b9fdc1afe601a8ea8dafb3"
+  }
+ ]
+}
