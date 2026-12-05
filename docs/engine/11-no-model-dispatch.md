@@ -697,6 +697,10 @@ Serving cannot lose its model dispatch while a released model still serves from 
     whose widest canvas passes it is refused images at boot by name.
 * **V2. Unsupported media.** Video and audio stay refused by name for every release. Audio is
   refused from the stack kind; nothing in the tree serves it.
+  * **V2, recorded 2026-12-05 (D217).** The router refuses a video or audio content part by its
+    type and JSON path for every release (chat, Responses and Anthropic shapes), before a codec
+    renders the prompt; `SPARKFLASH_IGNORE_UNAPPLIED_OPTIONS=1` removes the parts instead. No
+    layout states an audio stack, so the part type is the whole test.
 * **Done when:** no image geometry, mean or std is spelled in Rust for a model.
 
 ### D. Draft heads are found by kind, and the profile picks (M)

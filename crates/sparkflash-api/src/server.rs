@@ -454,6 +454,17 @@ fn refuse_image_carrier(carrier: Option<String>, vision: bool) -> Result<(), Api
     ))
 }
 
+/// `body` under the served media policy (doc 11 V2, D217): a video or audio part is refused by
+/// its type and path as unsupported_capability, or removed under the operator's opt-out.
+///
+/// # Errors
+/// The 400 naming the first such part when the policy refuses.
+fn admit_media(state: &AppState, body: Value) -> Result<Value, ApiError> {
+    state.media().admit(body).map_err(|message| {
+        ApiError::invalid_request(message, None, Some("unsupported_capability".to_owned()))
+    })
+}
+
 /// Prepares a request's images and expands their placeholders in `summary` (DECISIONS.md D59).
 async fn prepare_and_place_images(
     state: &AppState,
@@ -2134,7 +2145,7 @@ async fn chat_completions(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    let value = parse_json(&body)?;
+    let value = admit_media(&state, parse_json(&body)?)?;
     let controls = state.tokenizer().and_then(|codec| codec.controls());
     check_template_kwargs(&value, controls)?;
     let spec = resolve_reasoning(&value, controls)?;
@@ -6008,7 +6019,7 @@ async fn responses(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    let value = parse_json(&body)?;
+    let value = admit_media(&state, parse_json(&body)?)?;
     let controls = state.tokenizer().and_then(|codec| codec.controls());
     check_template_kwargs(&value, controls)?;
     let spec = resolve_reasoning(&value, controls)?;
@@ -6718,7 +6729,7 @@ async fn messages(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    let value = parse_json(&body)?;
+    let value = admit_media(&state, parse_json(&body)?)?;
     let image_carrier = find_image_carrier(&value);
     let request: MessagesRequest = serde_json::from_value(value.clone()).map_err(invalid_body)?;
     // A text-only engine cannot serve an image on any route, and the refusal must not depend on

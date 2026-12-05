@@ -457,6 +457,19 @@ pub(crate) fn waive_the_tools_refusal(reply: Reply) -> Reply {
     reply
 }
 
+/// The served media policy (doc 11 V2, D217): video and audio parts refused by name, or removed
+/// under SPARKFLASH_IGNORE_UNAPPLIED_OPTIONS=1, which the boot line then says.
+pub(crate) fn media_policy() -> sparkflash_api::media::MediaPolicy {
+    let policy = sparkflash_api::media::MediaPolicy::from_env();
+    if policy.ignores() {
+        eprintln!(
+            "sparkflash serve: SPARKFLASH_IGNORE_UNAPPLIED_OPTIONS=1: video and audio content \
+             parts are removed and the rest of the request is served"
+        );
+    }
+    policy
+}
+
 pub(crate) fn serve(options: &ServeOptions) -> Result<ExitCode, String> {
     // The route (the base or this host reference) was chosen as the arguments parsed, for a
     // --checkpoint and for a --model id the hub cache resolved alike.
