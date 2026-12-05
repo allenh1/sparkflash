@@ -74,6 +74,9 @@ struct Reading {
     kind: Option<(&'static str, &'static str)>,
     /// The runs a fused projection's first axis stacks.
     sections: Vec<String>,
+    /// The resident group a row its role and split place in none is held in (the shipped
+    /// layouts' `resident` key).
+    resident: Option<&'static str>,
 }
 
 impl Reading {
@@ -87,6 +90,7 @@ impl Reading {
             repeat: Repeat::Once,
             kind: None,
             sections: Vec::new(),
+            resident: None,
         }
     }
 
@@ -698,6 +702,8 @@ pub fn derive<S: WeightSource + ?Sized>(
                     )
                     .layers(kind);
                     reading.split = "whole";
+                    // Held whole beside the router, as the shipped Qwen layouts state it.
+                    reading.resident = Some("router");
                     reader.add(gate, Some(index), None, reading)?;
                 }
             }
@@ -919,6 +925,9 @@ pub fn derive<S: WeightSource + ?Sized>(
             }
             if !reading.sections.is_empty() {
                 let _ = writeln!(out, "sections = [{}]", list(&reading.sections));
+            }
+            if let Some(group) = reading.resident {
+                let _ = writeln!(out, "resident = {}", text(group));
             }
             match reading.repeat {
                 Repeat::Once => {}

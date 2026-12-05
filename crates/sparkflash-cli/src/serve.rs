@@ -641,15 +641,9 @@ pub struct ServeOptions {
     /// default of 1 is the serial path; a value above 1 is refused for the V4.1 reference engine,
     /// which has its own [Self::continuous_batching] scheduler.
     pub concurrency: usize,
-    /// Whether `--concurrency` was given, so an arm with its own lane default (the shared dense
-    /// device arm's) tells an operator's 1 from the default.
+    /// Whether `--concurrency` was given, so an arm with its own lane default (Dory's device
+    /// arm's) tells an operator's 1 from the default.
     pub concurrency_set: bool,
-    /// Step the packed model's concurrent sessions as one batch over the weights.
-    ///
-    /// Only the Qwen3.8-Flash-Next device arm implements it; a packed backend without a fused
-    /// engine ignores the flag and keeps one session a worker. A fused session does not speculate
-    /// and a prefill runs alone, so this trades draft verification for shared weight reads.
-    pub fuse_batch: bool,
     /// The remote KV pool this serve keeps its sequence states in, when `--kv-pool` (or
     /// `SPARKFLASH_POOL`) names one. See [kv_pool].
     pub kv_pool: Option<kv_pool::KvPoolOptions>,
@@ -777,34 +771,23 @@ impl ServeOptions {
                         config.display()
                     )
                 })?;
-                // A `--tp4-rank` group serves it on the base when its layout (derived from the
-                // shared naming when no file describes it) opens there (doc 09 D139): `cli.model`
-                // stays unset, as a base pack's does. Every rank parses these arguments, so each
-                // registers the same derived layout before it reads a weight.
+                // The base serves it when its layout (derived from the shared naming when no file
+                // describes it) opens there (doc 09 D139, doc 11 C3a); `cli.model` then stays
+                // unset, as a base release's does. Every rank parses these arguments, so each
+                // registers the same derived layout before it reads a weight. A checkpoint the
+                // base does not take runs on the host reference, which is one process.
                 #[cfg(feature = "tp4-serve")]
-                let on_base = match cli.tp4_rank {
-                    Some(rank) => match dynamic::base_route(
-                        &directory,
-                        &text,
-                        &architecture,
-                        cli.tp4_world_size.unwrap_or(4),
-                        rank,
-                    )? {
-                        None => true,
-                        Some(reason) => {
-                            eprintln!(
-                                "sparkflash serve: {} is not served on the base: {reason}",
-                                directory.display()
-                            );
-                            false
-                        }
-                    },
-                    None => false,
-                };
+                let group = cli
+                    .tp4_rank
+                    .map(|rank| (cli.tp4_world_size.unwrap_or(4), rank));
                 #[cfg(not(feature = "tp4-serve"))]
-                let on_base = false;
-                if !on_base {
-                    Self::novel_model(&mut cli, &directory, &config, &architecture)?;
+                let group = None;
+                match dynamic::novel_route(&directory, &text, &architecture, group)? {
+                    dynamic::NovelRoute::Base => {}
+                    dynamic::NovelRoute::Host(reason) => {
+                        dynamic::announce_host(&directory.display().to_string(), &reason);
+                        Self::novel_model(&mut cli, &directory, &config, &architecture)?;
+                    }
                 }
             }
         }
@@ -883,14 +866,10 @@ impl ServeOptions {
             }
             other => other,
         };
-        // The host driver's lanes are the dynamic path's: no release brings an arm of its own
-        // (doc 11 C2b), so --concurrency and --fuse-batch step the shared dense device arm or
-        // Dory's recurrence group, and every other path refuses them below.
-        let fuse_batch = cli.fuse_batch;
+        // --concurrency steps Dory's lanes: its recurrence group's, or one process's (where only
+        // 1 is accepted, below). Every other path refuses it: the base and the V4.1 engine batch
+        // with their own scheduler, and the host reference serves one request at a time.
         let concurrency = cli.concurrency.unwrap_or(1);
-        // A model no pack names resolves through the dynamic path, whose shared dense device arm
-        // steps lanes; the dynamic path refuses the lane knobs for every other family it serves.
-        let dynamic_model = pack.is_none() && cli.model.is_some() && !cli.synthetic;
         // No release brings a tiny fixture of its own any more (doc 11 C2b): --synthetic is the
         // V4.1 engine's tiny plan, and a named model serves its own checkpoint.
         if cli.synthetic
@@ -915,7 +894,18 @@ impl ServeOptions {
                 .unwrap_or(sparkflash_model::descriptor::DEFAULT_MODEL_ID);
             let id = dynamic::served_id_for(requested);
             match sparkflash_weights::hub::cached_model_dir(&id) {
-                Some(directory) => checkpoint = Some(directory),
+                Some(directory) => {
+                    if pack.is_none() {
+                        #[cfg(feature = "tp4-serve")]
+                        let group = cli
+                            .tp4_rank
+                            .map(|rank| (cli.tp4_world_size.unwrap_or(4), rank));
+                        #[cfg(not(feature = "tp4-serve"))]
+                        let group = None;
+                        dynamic::route_resolved(&id, &directory, group)?;
+                    }
+                    checkpoint = Some(directory);
+                }
                 None => {
                     if cli.model.is_some() && pack.is_none() {
                         let cache = sparkflash_weights::hub::default_cache_dir();
@@ -1030,17 +1020,11 @@ impl ServeOptions {
                 sparkflash_serve::host::DEFAULT_QUEUE
             ));
         }
-        if fuse_batch && !dynamic_model {
-            return Err("--fuse-batch steps the dynamic path\u{27}s shared dense device arm; the base and the V4.1 engine batch with --continuous-batching".to_owned());
-        }
-        if fuse_batch && concurrency < 2 {
-            return Err("--fuse-batch needs --concurrency of at least 2".to_owned());
-        }
         // Dory's latent-recurrence group holds one sequence lane a concurrent request on every
-        // rank; one Dory process stays serial.
-        if concurrency != 1 && cli.recurrence_rank.is_none() && !dynamic_model {
+        // rank; one process (Dory's, or the host reference) stays serial.
+        if concurrency != 1 && cli.recurrence_rank.is_none() {
             return Err(
-                "--concurrency is the dynamic path's host-driver knob; the base and the V4.1 engine use --continuous-batching/--max-batch"
+                "--concurrency steps Dory's --recurrence-rank group's lanes; the base and the V4.1 engine use --continuous-batching/--max-batch (SPARKFLASH_LANES for a group), and the host reference serves one request at a time"
                     .to_owned(),
             );
         }
@@ -1206,7 +1190,6 @@ impl ServeOptions {
                 max_batch,
                 concurrency,
                 concurrency_set: cli.concurrency.is_some(),
-                fuse_batch,
                 kv_pool,
                 element_limit,
                 engine: cli.engine,
@@ -1409,25 +1392,12 @@ struct ServeArgs {
     /// --continuous-batching).
     #[arg(long, value_name = "N")]
     max_batch: Option<usize>,
-    /// How many packed-model requests the generic host driver runs at once.
+    /// The lanes Dory's --recurrence-rank group steps, one concurrent request each.
     ///
-    /// Each worker owns one session, so this is concurrent execution, not a fused batch. The
-    /// default is 1 (one request at a time), except in a --tp4-rank group whose arm steps fused
-    /// lanes (GLM), which serves four at once unless this says otherwise (1: one at a time). The
-    /// flag is refused without --model because the V4.1 engine's concurrency knob is
-    /// --continuous-batching/--max-batch.
+    /// One process serves one request at a time (1 is the only value it takes); the base and
+    /// the V4.1 engine batch with --continuous-batching/--max-batch, so they refuse it.
     #[arg(long, value_name = "N")]
     concurrency: Option<usize>,
-    /// Step the packed model's concurrent sessions as one batch over the weights (--model only).
-    ///
-    /// Each decode step reads the model's weights once for every session; a fused batch reads
-    /// them once for all of them, which is the only way concurrent requests add throughput on a
-    /// step bound by weight traffic. Requires --concurrency above 1, which a --tp4-rank group whose
-    /// arm steps lanes (GLM) defaults to four, and that group fuses unless --concurrency is given.
-    /// A member keeps its drafter - its verify's rows join the same pass - and a prefill still
-    /// runs alone.
-    #[arg(long)]
-    fuse_batch: bool,
     /// The remote KV pool (a `kvpd`) this serve keeps its sequence states in.
     ///
     /// With it, a conversation's state is recorded to the pool when its request ends, a lane's
@@ -8784,6 +8754,15 @@ mod tests {
         }
     }
 
+    /// `--fuse-batch` fused the shared dense device arm's lanes; that arm no longer serves
+    /// (doc 11 C3a), so it is not a flag at all and naming it is refused.
+    #[test]
+    fn the_fuse_batch_flag_is_gone() {
+        let error = ServeOptions::parse(vec!["--synthetic".to_owned(), "--fuse-batch".to_owned()])
+            .expect_err("no arm fuses lanes from a flag");
+        assert!(error.contains("--fuse-batch"), "{error}");
+    }
+
     /// `--kv-budget-gib` sized a typed pack's session caches; no path applies it any more
     /// (doc 11 C2b), so it is not a flag at all and naming it is refused.
     #[test]
@@ -8798,8 +8777,10 @@ mod tests {
     }
 
     #[test]
-    fn concurrency_steps_only_the_dynamic_path() {
-        let parsed = ServeOptions::parse(vec![
+    fn concurrency_steps_only_the_recurrence_group() {
+        // A novel checkpoint serves on the base or the host reference (doc 11 C3a, D205):
+        // neither reads --concurrency, so it is refused rather than ignored.
+        let novel = ServeOptions::parse(vec![
             "--model".to_owned(),
             "example/novel-dense".to_owned(),
             "--checkpoint".to_owned(),
@@ -8807,8 +8788,8 @@ mod tests {
             "--concurrency".to_owned(),
             "4".to_owned(),
         ])
-        .expect("a dynamic model takes a concurrency");
-        assert_eq!(parsed.concurrency, 4);
+        .expect_err("only Dory's recurrence group steps lanes by --concurrency");
+        assert!(novel.contains("--recurrence-rank"), "{novel}");
 
         let without_model = ServeOptions::parse(vec![
             "--synthetic".to_owned(),

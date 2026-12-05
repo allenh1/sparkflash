@@ -303,10 +303,10 @@ fn render(input: &Input) -> String {
                 arm.tokenizer().tokenizer_id,
                 arm.tokenizer().chat_template(),
                 conversion.world_size,
-                if conversion.released() {
-                    "released"
+                if conversion.converts() {
+                    "converted"
                 } else {
-                    "dynamic"
+                    "direct"
                 },
                 arm.ledger().arm
             );

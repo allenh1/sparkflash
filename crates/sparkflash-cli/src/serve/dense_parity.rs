@@ -1636,9 +1636,9 @@ fn every_fixture_opens_on_the_base_at_worlds_one_and_two() {
         let directory = root.path().join(&architecture.family);
         let text = write_fixture(&fixture, &directory);
         for world in [1, 2] {
-            match super::dynamic::base_route(&directory, &text, &architecture, world, 0) {
-                Ok(None) => {}
-                Ok(Some(reason)) | Err(reason) => {
+            match super::dynamic::opens_on_base(&directory, &text, &architecture, world, 0) {
+                Ok(()) => {}
+                Err(reason) => {
                     refused.push(format!(
                         "{} at world {world}: {reason}",
                         architecture.family

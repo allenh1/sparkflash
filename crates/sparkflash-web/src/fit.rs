@@ -21,7 +21,7 @@
 //! 1. **An engine.** A family with a device arm must run at the width, its `config.json` must
 //!    plan there, and every served part must resolve a sm121 kernel. A family registered with
 //!    `engine = "dynamic"` is judged the same way when a device arm reads its stored formats
-//!    ([sparkflash_ops::parts::dynamic_device_arm]: the Qwen3.6 FP8 release), and by the shared
+//!    ([sparkflash_ops::parts::dynamic_device_arm]: Dory's released checkpoint), and by the shared
 //!    CPU host reference otherwise, whose summary says so; an unregistered family is missing an
 //!    engine.
 //! 2. **Sparks.** The width cannot exceed the Sparks the cluster has.

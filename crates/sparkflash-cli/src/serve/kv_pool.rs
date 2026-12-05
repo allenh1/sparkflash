@@ -282,9 +282,8 @@ pub(super) fn check_bound(options: &ServeOptions) -> Result<(), String> {
 pub(super) fn unused_refusal() -> String {
     format!(
         "--kv-pool (or {POOL_ENV}) was given and this serve would not use it. The pool keeps \
-         the tick engine's sequence states at TP=1 (the shared dense arm and the \
-         single-process Dory arm) and a base device group's (--tp4-rank with --tp4-device). Serve one of those, or drop the \
-         pool"
+         the single-process Dory arm's sequence states and a base device group's (--tp4-rank \
+         with --tp4-device, a group of one included). Serve one of those, or drop the pool"
     )
 }
 

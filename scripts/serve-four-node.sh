@@ -52,8 +52,8 @@
 #                          default, and streams the checkpoint when that holds none
 #   SPARKFLASH_MODEL       packed model selector, e.g. glm5.3-flash-fp8: adds --model
 #   SPARKFLASH_CONTEXT     packed model context window: adds --context
-#   SPARKFLASH_CONCURRENCY a packed group's fused lanes: N > 1 adds --concurrency N --fuse-batch,
-#                          1 serves one request at a time (unset: the arm's default)
+#   SPARKFLASH_CONCURRENCY retired with the packs' fused lanes: every group is the base's, whose
+#                          lanes are SPARKFLASH_LANES; naming it is refused
 #   SPARKFLASH_GROUP_FORM  tp4, the only form: every group, GLM's and Inkling's on the base
 #                          included, is a `--tp4-rank` group. `rank` formed the retired Inkling
 #                          device group and is refused by name
@@ -109,7 +109,6 @@ DEVICE_TOKEN_DERIVED_CLAIM="${SPARKFLASH_DEVICE_TOKEN_DERIVED_CLAIM:-0}"
 CUBINS="${SPARKFLASH_CUBINS:-}"
 NCCL_LIB="${SPARKFLASH_NCCL_LIB:-}"
 CONVERTED_DIR="${SPARKFLASH_CONVERTED_DIR:-}"
-CONCURRENCY="${SPARKFLASH_CONCURRENCY:-}"
 
 read -r -a NODES <<< "$NODES_RAW"
 read -r -a LOCAL_RANKS <<< "${SPARK_LOCAL_RANKS:-}"
@@ -136,10 +135,9 @@ case "${SPARKFLASH_GROUP_FORM:-tp4}" in
     rank) die "SPARKFLASH_GROUP_FORM=rank is retired: it formed the Inkling device group, and Inkling serves as a --tp4-rank group on the base; unset it" ;;
     *) die "SPARKFLASH_GROUP_FORM must be tp4, got '$SPARKFLASH_GROUP_FORM'" ;;
 esac
-if [ -n "$CONCURRENCY" ]; then
-    case "$CONCURRENCY" in ''|*[!0-9]*|0) die "SPARKFLASH_CONCURRENCY must be a positive lane count, got '$CONCURRENCY'" ;; esac
-    [ -n "$MODEL" ] || die "SPARKFLASH_CONCURRENCY sets a packed group's lanes; the V4.1 engine reads SPARKFLASH_LANES"
-fi
+# The packs' fused lanes (--concurrency N --fuse-batch) are gone (doc 11 C3a): every group is the
+# base's, which steps SPARKFLASH_LANES, so the old knob is refused rather than dropped.
+[ -z "${SPARKFLASH_CONCURRENCY:-}" ] || die "SPARKFLASH_CONCURRENCY is retired: every group serves on the base, whose lanes are SPARKFLASH_LANES; set that instead"
 # Only a start reads the weights; collect, stop and status work without them.
 if [ "$MODE" = print ] || [ "$MODE" = launch ]; then
     [ -n "$CHECKPOINT" ] || die "SPARKFLASH_CHECKPOINT is required"
@@ -293,14 +291,6 @@ rank_command() {
     printf ' --tp4-rank %s --tp4-world-size %s --tp4-peers %s' "$rank" "$WORLD" "$PEERS"
     printf ' --tp4-base-port %s --tp4-control-port %s' "$BASE_PORT" "$CONTROL_PORT"
     [ -n "$CUBINS" ] && printf ' --tp4-device %s' "$CUBINS"
-    if [ -n "$CONCURRENCY" ]; then
-        if [ "$CONCURRENCY" -gt 1 ]; then
-            printf ' --concurrency %s --fuse-batch' "$CONCURRENCY"
-        else
-            # A --tp4-rank group that opens lanes steps four of them unless told otherwise.
-            printf ' --concurrency 1'
-        fi
-    fi
     if [ "$rank" -eq 0 ]; then
         printf ' --bind %s' "$HTTP_BIND"
         if [ -n "$DEVICE_TOKEN_DIR" ]; then
