@@ -813,7 +813,7 @@ def capability_rows(server: Server, max_logprobs: int) -> list[dict[str, Any]]:
         {
             "host_limitation": True,
             "detail": "the buffered deepseek_v41 parser exists (sparkflash-api/src/"
-            "tool_parser.rs) but this host refuses chat generation before an answer exists, so "
+            "reply/dsml.rs) but this host refuses chat generation before an answer exists, so "
             "the parser cannot be exercised here; streaming tool-call deltas are not parsed "
             "(documented gap), and the reference engine reports capabilities.tools=false",
         },

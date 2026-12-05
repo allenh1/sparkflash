@@ -57,6 +57,7 @@ use crate::prompt::{
 use crate::prompt_plan;
 use crate::prompt_plan::check_template_kwargs;
 use crate::reasoning::{self, ReasoningSpec};
+use crate::reply::dsml;
 use crate::schema::{
     ChatCompletionRequest, ChatMessage, CompletionRequest, MessagesRequest, PromptSpec,
     ResponseFormat, ResponsesRequest, StopSpec,
@@ -65,7 +66,6 @@ use crate::state::{AppState, CorsConfig};
 use crate::telemetry_types::{
     DSparkStepStats, DeepSeekSparkRequestStats, OpenAiUsageWithCache, safe_ratio,
 };
-use crate::tool_parser;
 use crate::vision::{
     ChatImage, VisionImage, fetch_enabled as image_fetch_enabled, place_images, prepare_images,
     refuse_unread_image, take_chat_images,
@@ -2448,14 +2448,14 @@ async fn chat_completions(
 
 /// Lifts vLLM's `deepseek_v41` DSML tool calls out of the buffered content.
 ///
-/// The streaming path applies the incremental [`tool_parser::ToolCallStreamParser`] while the
+/// The streaming path applies the incremental [`dsml::ToolCallStreamParser`] while the
 /// content deltas arrive instead, so both shapes lift the same block; see
 /// [`chat_stream_response`].
 fn apply_deepseek_v41_tool_parser(output: &mut EngineOutput, state: &AppState) {
     if !output.tool_calls.is_empty() {
         return;
     }
-    let Some(parsed) = tool_parser::parse_completion(&output.content) else {
+    let Some(parsed) = dsml::parse_completion(&output.content) else {
         return;
     };
     if parsed.tool_calls.is_empty() {
@@ -2653,14 +2653,14 @@ fn next_tool_call_id(counter: &std::sync::atomic::AtomicU64) -> String {
 /// the drain.
 #[derive(Default)]
 struct StreamAssembler {
-    events: Vec<tool_parser::StreamToolEvent>,
+    events: Vec<dsml::StreamToolEvent>,
     logprobs: Vec<Value>,
     calls: usize,
 }
 
 impl StreamAssembler {
     /// Queues what the incremental parser produced for one content delta.
-    fn push(&mut self, events: Vec<tool_parser::StreamToolEvent>) {
+    fn push(&mut self, events: Vec<dsml::StreamToolEvent>) {
         self.events.extend(events);
     }
 
@@ -2689,15 +2689,15 @@ impl StreamAssembler {
         let mut chunks: Vec<(Value, Option<Value>)> = Vec::new();
         for event in std::mem::take(&mut self.events) {
             let delta = match event {
-                tool_parser::StreamToolEvent::Content(content) => json!({"content": content}),
-                tool_parser::StreamToolEvent::CallStart { index, name } => {
+                dsml::StreamToolEvent::Content(content) => json!({"content": content}),
+                dsml::StreamToolEvent::CallStart { index, name } => {
                     if !parallel && index > 0 {
                         continue;
                     }
                     self.calls += 1;
                     tool_call_delta(index, Some(next_id()), Some(name), String::new())
                 }
-                tool_parser::StreamToolEvent::ArgumentsDelta {
+                dsml::StreamToolEvent::ArgumentsDelta {
                     index,
                     arguments_delta,
                 } => {
@@ -2813,7 +2813,7 @@ fn chat_stream_response(
             // TokenLogprobs event arrives.
             let mut buffered = String::new();
             let mut assembler = StreamAssembler::default();
-            let mut tool_parser = parse_tool_calls.then(tool_parser::ToolCallStreamParser::new);
+            let mut tool_parser = parse_tool_calls.then(dsml::ToolCallStreamParser::new);
             // A malformed or unterminated DSML block is terminal for the stream: the deltas already
             // sent cannot be taken back, so the error frame ends the response and later events are
             // dropped instead of interleaving content with a broken call.
@@ -2977,7 +2977,7 @@ fn chat_stream_response(
                                     "message": message,
                                     "type": "server_error",
                                     "param": null,
-                                    "code": tool_parser::TOOL_STREAM_REFUSAL_CODE,
+                                    "code": dsml::TOOL_STREAM_REFUSAL_CODE,
                                 },
                             })));
                             // The error frame is terminal for the response: no finish chunk and no
@@ -5751,7 +5751,7 @@ fn responses_stream_response(
             }
         };
         let mut items = ResponsesStreamItems::new();
-        let mut parser = tools_offered.then(tool_parser::ToolCallStreamParser::new);
+        let mut parser = tools_offered.then(dsml::ToolCallStreamParser::new);
         let mut parser_refusal: Option<String> = None;
         yield Ok::<Bytes, Infallible>(responses_sse_event(
             "response.created",
@@ -5788,7 +5788,7 @@ fn responses_stream_response(
                                 Ok(events) => {
                                     for event in events {
                                         match event {
-                                            tool_parser::StreamToolEvent::Content(text) => {
+                                            dsml::StreamToolEvent::Content(text) => {
                                                 for frame in responses_content_frames(
                                                     &mut items,
                                                     &message_id,
@@ -5798,7 +5798,7 @@ fn responses_stream_response(
                                                     yield Ok(frame);
                                                 }
                                             }
-                                            tool_parser::StreamToolEvent::CallStart { index, name } => {
+                                            dsml::StreamToolEvent::CallStart { index, name } => {
                                                 for frame in responses_open_parsed_call(
                                                     &mut items,
                                                     &mut next_id,
@@ -5810,7 +5810,7 @@ fn responses_stream_response(
                                                     yield Ok(frame);
                                                 }
                                             }
-                                            tool_parser::StreamToolEvent::ArgumentsDelta { index, arguments_delta } => {
+                                            dsml::StreamToolEvent::ArgumentsDelta { index, arguments_delta } => {
                                                 if let Some(call_index) = items.parsed_calls.get(&index).copied()
                                                     && let Some(frame) = responses_arguments_frame(
                                                         &mut items,
@@ -5888,7 +5888,7 @@ fn responses_stream_response(
                 Ok(events) => {
                     for event in events {
                         match event {
-                            tool_parser::StreamToolEvent::Content(text) => {
+                            dsml::StreamToolEvent::Content(text) => {
                                 for frame in responses_content_frames(
                                     &mut items,
                                     &message_id,
@@ -5898,7 +5898,7 @@ fn responses_stream_response(
                                     yield Ok(frame);
                                 }
                             }
-                            tool_parser::StreamToolEvent::CallStart { index, name } => {
+                            dsml::StreamToolEvent::CallStart { index, name } => {
                                 for frame in responses_open_parsed_call(
                                     &mut items,
                                     &mut next_id,
@@ -5910,7 +5910,7 @@ fn responses_stream_response(
                                     yield Ok(frame);
                                 }
                             }
-                            tool_parser::StreamToolEvent::ArgumentsDelta { index, arguments_delta } => {
+                            dsml::StreamToolEvent::ArgumentsDelta { index, arguments_delta } => {
                                 if let Some(call_index) = items.parsed_calls.get(&index).copied()
                                     && let Some(frame) = responses_arguments_frame(
                                         &mut items,
@@ -5935,7 +5935,7 @@ fn responses_stream_response(
                 created,
                 &model,
                 &output,
-                tool_parser::TOOL_STREAM_REFUSAL_CODE,
+                dsml::TOOL_STREAM_REFUSAL_CODE,
                 &message,
                 &mut sequence,
             ));
@@ -6490,7 +6490,7 @@ fn messages_stream_response(
             }
         };
         let mut items = AnthropicStreamItems::new();
-        let mut parser = tools_offered.then(tool_parser::ToolCallStreamParser::new);
+        let mut parser = tools_offered.then(dsml::ToolCallStreamParser::new);
         let mut parser_refusal: Option<String> = None;
         // The engine's first event carries the cache hit, which Anthropic's message_start usage
         // must partition the same way message_delta does. Read that event before starting the
@@ -6555,12 +6555,12 @@ fn messages_stream_response(
                                 Ok(events) => {
                                     for event in events {
                                         match event {
-                                            tool_parser::StreamToolEvent::Content(text) => {
+                                            dsml::StreamToolEvent::Content(text) => {
                                                 for frame in anthropic_text_frames(&mut items, &text) {
                                                     yield Ok(frame);
                                                 }
                                             }
-                                            tool_parser::StreamToolEvent::CallStart { index, name } => {
+                                            dsml::StreamToolEvent::CallStart { index, name } => {
                                                 for frame in anthropic_open_parsed_call(
                                                     &mut items,
                                                     &mut next_id,
@@ -6571,7 +6571,7 @@ fn messages_stream_response(
                                                     yield Ok(frame);
                                                 }
                                             }
-                                            tool_parser::StreamToolEvent::ArgumentsDelta { index, arguments_delta } => {
+                                            dsml::StreamToolEvent::ArgumentsDelta { index, arguments_delta } => {
                                                 if let Some(call_index) = items.parsed_calls.get(&index).copied()
                                                     && let Some(frame) = anthropic_arguments_frame(
                                                         &mut items,
@@ -6636,12 +6636,12 @@ fn messages_stream_response(
                 Ok(events) => {
                     for event in events {
                         match event {
-                            tool_parser::StreamToolEvent::Content(text) => {
+                            dsml::StreamToolEvent::Content(text) => {
                                 for frame in anthropic_text_frames(&mut items, &text) {
                                     yield Ok(frame);
                                 }
                             }
-                            tool_parser::StreamToolEvent::CallStart { index, name } => {
+                            dsml::StreamToolEvent::CallStart { index, name } => {
                                 for frame in anthropic_open_parsed_call(
                                     &mut items,
                                     &mut next_id,
@@ -6652,7 +6652,7 @@ fn messages_stream_response(
                                     yield Ok(frame);
                                 }
                             }
-                            tool_parser::StreamToolEvent::ArgumentsDelta { index, arguments_delta } => {
+                            dsml::StreamToolEvent::ArgumentsDelta { index, arguments_delta } => {
                                 if let Some(call_index) = items.parsed_calls.get(&index).copied()
                                     && let Some(frame) = anthropic_arguments_frame(
                                         &mut items,

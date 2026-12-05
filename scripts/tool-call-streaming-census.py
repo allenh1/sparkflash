@@ -53,7 +53,7 @@ SCOPE = (
 )
 SOURCE_MANIFESTS = [
     "Cargo.lock",
-    "crates/sparkflash-api/src/tool_parser.rs",
+    "crates/sparkflash-api/src/reply/dsml.rs",
     "crates/sparkflash-api/src/server.rs",
     "crates/sparkflash-api/src/state.rs",
     "crates/sparkflash-api/tests/router.rs",

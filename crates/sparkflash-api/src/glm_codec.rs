@@ -15,7 +15,7 @@
 //! GLM-5.3-Flash's prompt codec: the released chat template over its tokenizer.
 //!
 //! This is the model's prompt and dialect layer, held by the API crate beside
-//! [crate::glm]'s response parser, because it is the surface a request arrives on and not a
+//! [crate::reply::tool_call_arg_key]'s response parser, because it is the surface a request arrives on and not a
 //! property of any execution engine. It takes the checkpoint's [Architecture] from the caller
 //! (the scan reads it from `config.json`) rather than carrying a compiled-in copy: a second
 //! description of the same checkpoint is a second thing to keep in step, and the sign of it

@@ -527,7 +527,7 @@ after a start still ran its 40-token prompt in 0.81 s, against 0.34-0.42 s for t
   `tool_calls` field the way the Qwen arm's dialect layer does. The prompt side (the catalogue and
   the XML instructions) is rendered, so a client that reads the XML can use it, but a client that
   expects structured calls cannot yet. The `<think>` block is split into
-  `reasoning_content` by [`GlmResponseEngine`](../../crates/sparkflash-api/src/glm.rs).
+  `reasoning_content` by [`ArgKeyReplyEngine`](../../crates/sparkflash-api/src/reply/tool_call_arg_key.rs).
 * One TP=1 process cannot hold the released checkpoint; the arm refuses that configuration with
   the 328.3 GB reason rather than attempting the upload.
 * The 1M default needs the E4M3 latent cache; the f32 cache needs 34.4 GiB a rank there and does

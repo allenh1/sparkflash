@@ -950,12 +950,14 @@ pub(crate) fn respond(
     match dialect {
         // Splits the model reasoning block into reasoning_content and lifts its <tool_call> XML
         // into native tool calls (sparkflash_api::glm).
-        Dialect::Glm => sparkflash_api::glm::GlmResponseEngine::layer(driver),
+        Dialect::Glm => sparkflash_api::reply::tool_call_arg_key::ArgKeyReplyEngine::layer(driver),
         Dialect::Qwen | Dialect::Qwen4 | Dialect::Dory => {
-            sparkflash_api::qwen::QwenResponseEngine::layer(driver)
+            sparkflash_api::reply::tool_call_function::FunctionReplyEngine::layer(driver)
         }
         Dialect::Deepseek => driver,
-        Dialect::Inkling => sparkflash_api::inkling::InklingResponseEngine::layer(driver),
+        Dialect::Inkling => {
+            sparkflash_api::reply::typed_messages::TypedMessagesReplyEngine::layer(driver)
+        }
     }
 }
 
@@ -973,7 +975,9 @@ pub(crate) fn respond_device(
         // The driver closes Qwen4's reasoning channel on the `</think>` id, but its
         // `<tool_call>` markers are control tokens of this release's tokenizer: a reply decoded
         // without them reached the client as bare `<function=...>` text and no call was lifted.
-        Dialect::Qwen4 => sparkflash_api::qwen::QwenResponseEngine::calls(driver),
+        Dialect::Qwen4 => {
+            sparkflash_api::reply::tool_call_function::FunctionReplyEngine::calls(driver)
+        }
         Dialect::Deepseek | Dialect::Qwen | Dialect::Glm | Dialect::Dory => driver,
     }
 }

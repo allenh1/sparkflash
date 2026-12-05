@@ -39,7 +39,7 @@ use serde_json::Value;
 use sparkflash_model::PromptError;
 
 use crate::qwen_codec::{IM_END, IM_START, IMAGE_PAD, push_python_json};
-use crate::tool_block::{CALL_CLOSE, CALL_OPEN};
+use crate::reply::tool_block::{CALL_CLOSE, CALL_OPEN};
 
 /// The reasoning block's open, a control token of the release.
 pub const THINK_OPEN: &str = "<think>";

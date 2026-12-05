@@ -18,7 +18,7 @@
 //! `<|im_start|>assistant\n<think>\n` and teaches the model to answer in
 //! `<tool_call><function=name><parameter=key>value</parameter></function></tool_call>` XML (see
 //! [crate::qwen_codec]). The raw engine stream therefore carries both channels as
-//! one content stream. [`QwenResponseEngine`] is the adapter that splits them back into the
+//! one content stream. [`FunctionReplyEngine`] is the adapter that splits them back into the
 //! engine's reasoning/content/tool-call events, so every API surface (Chat Completions, Responses,
 //! Anthropic Messages) sees the same shape it sees from the V4.1 engine.
 //!
@@ -37,8 +37,8 @@ use crate::engine::{
     Capabilities, ClusterStatsSnapshot, EngineEvent, EngineRequest, FinishReason, InferenceEngine,
     MissingCapability,
 };
+use crate::reply::tool_block::{Block, BlockSplitter, CALL_CLOSE, CALL_OPEN};
 use crate::telemetry_types::{DeepSeekSparkRequestStats, OpenAiUsageWithCache};
-use crate::tool_block::{Block, BlockSplitter, CALL_CLOSE, CALL_OPEN};
 
 const THINK_CLOSE: &str = "</think>";
 const FUNCTION_OPEN: &str = "<function=";
@@ -48,7 +48,7 @@ const PARAMETER_CLOSE: &str = "</parameter>";
 
 /// One parsed Qwen answer fragment.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum QwenEvent {
+pub enum FunctionEvent {
     /// A fragment of the reasoning channel.
     Reasoning(String),
     /// Visible answer text.
@@ -66,18 +66,18 @@ pub enum QwenEvent {
 
 /// A buffered Qwen answer split into the channels the API exposes.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParsedQwenCompletion {
+pub struct ParsedFunctionCompletion {
     /// Text before `</think>`, when the request enabled thinking.
     pub reasoning: String,
     /// Visible content outside tool-call blocks.
     pub content: String,
     /// Tool calls in emission order.
-    pub tool_calls: Vec<ParsedQwenToolCall>,
+    pub tool_calls: Vec<ParsedFunctionCall>,
 }
 
 /// One tool call lifted out of a Qwen completion.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParsedQwenToolCall {
+pub struct ParsedFunctionCall {
     /// Function name from `<function=...>`.
     pub name: String,
     /// OpenAI `arguments` JSON string.
@@ -86,24 +86,24 @@ pub struct ParsedQwenToolCall {
 
 /// Parses a complete Qwen answer.
 #[must_use]
-pub fn parse_completion(text: &str, thinking: bool) -> ParsedQwenCompletion {
-    let mut parser = QwenStreamParser::new(thinking);
+pub fn parse_completion(text: &str, thinking: bool) -> ParsedFunctionCompletion {
+    let mut parser = FunctionStreamParser::new(thinking);
     let mut events = parser.feed(text);
     events.extend(parser.finish());
-    let mut parsed = ParsedQwenCompletion {
+    let mut parsed = ParsedFunctionCompletion {
         reasoning: String::new(),
         content: String::new(),
         tool_calls: Vec::new(),
     };
     for event in events {
         match event {
-            QwenEvent::Reasoning(text) => parsed.reasoning.push_str(&text),
-            QwenEvent::Content(text) => parsed.content.push_str(&text),
-            QwenEvent::ArgumentFragment {
+            FunctionEvent::Reasoning(text) => parsed.reasoning.push_str(&text),
+            FunctionEvent::Content(text) => parsed.content.push_str(&text),
+            FunctionEvent::ArgumentFragment {
                 name, arguments, ..
             } => parsed
                 .tool_calls
-                .push(ParsedQwenToolCall { name, arguments }),
+                .push(ParsedFunctionCall { name, arguments }),
         }
     }
     parsed
@@ -111,7 +111,7 @@ pub fn parse_completion(text: &str, thinking: bool) -> ParsedQwenCompletion {
 
 /// The incremental Qwen answer parser.
 #[derive(Debug)]
-pub struct QwenStreamParser {
+pub struct FunctionStreamParser {
     thinking: bool,
     reasoning_done: bool,
     newlines_after_reasoning: usize,
@@ -121,7 +121,7 @@ pub struct QwenStreamParser {
     calls: usize,
 }
 
-impl QwenStreamParser {
+impl FunctionStreamParser {
     /// A parser for one answer. `thinking` comes from the resolved request and says whether the
     /// prompt opened a `<think>` block, so a non-thinking answer is never mistaken for reasoning.
     #[must_use]
@@ -143,7 +143,7 @@ impl QwenStreamParser {
     }
 
     /// Consumes one content delta.
-    pub fn feed(&mut self, text: &str) -> Vec<QwenEvent> {
+    pub fn feed(&mut self, text: &str) -> Vec<FunctionEvent> {
         if text.is_empty() {
             return Vec::new();
         }
@@ -175,7 +175,7 @@ impl QwenStreamParser {
     }
 
     /// Flushes the end of the answer.
-    pub fn finish(&mut self) -> Vec<QwenEvent> {
+    pub fn finish(&mut self) -> Vec<FunctionEvent> {
         let mut events = Vec::new();
         if self.thinking && !self.reasoning_done {
             let mut reasoning = std::mem::take(&mut self.buffer);
@@ -207,7 +207,7 @@ impl QwenStreamParser {
     }
 
     /// Drains the held-back content into the shared framer.
-    fn advance_content(&mut self) -> Vec<QwenEvent> {
+    fn advance_content(&mut self) -> Vec<FunctionEvent> {
         let text = std::mem::take(&mut self.buffer);
         let blocks = self.blocks.feed(&text);
         self.emit(blocks)
@@ -215,24 +215,24 @@ impl QwenStreamParser {
 
     /// Turns framed blocks into events: text stays visible, a body this arm can spell becomes a
     /// call, and one it cannot keeps its markers.
-    fn emit(&mut self, blocks: Vec<Block>) -> Vec<QwenEvent> {
+    fn emit(&mut self, blocks: Vec<Block>) -> Vec<FunctionEvent> {
         let mut events = Vec::new();
         for block in blocks {
             match block {
-                Block::Text(content) => events.push(QwenEvent::Content(content)),
+                Block::Text(content) => events.push(FunctionEvent::Content(content)),
                 Block::Call(body) => match parse_tool_block(&body) {
                     Some((name, arguments)) => {
                         let index = self.calls;
                         self.calls += 1;
-                        events.push(QwenEvent::ArgumentFragment {
+                        events.push(FunctionEvent::ArgumentFragment {
                             index,
                             name,
                             arguments,
                         });
                     }
-                    None => {
-                        events.push(QwenEvent::Content(format!("{CALL_OPEN}{body}{CALL_CLOSE}")))
-                    }
+                    None => events.push(FunctionEvent::Content(format!(
+                        "{CALL_OPEN}{body}{CALL_CLOSE}"
+                    ))),
                 },
             }
         }
@@ -240,9 +240,9 @@ impl QwenStreamParser {
     }
 }
 
-fn push_reasoning(events: &mut Vec<QwenEvent>, reasoning: String) {
+fn push_reasoning(events: &mut Vec<FunctionEvent>, reasoning: String) {
     if !reasoning.is_empty() {
-        events.push(QwenEvent::Reasoning(reasoning));
+        events.push(FunctionEvent::Reasoning(reasoning));
     }
 }
 
@@ -329,14 +329,14 @@ fn hold_back(buffer: &str, markers: &[&str]) -> usize {
 ///
 /// The wrapped engine's capabilities, telemetry and health are forwarded unchanged; only the
 /// decode-event shape is rewritten.
-pub struct QwenResponseEngine {
+pub struct FunctionReplyEngine {
     inner: Arc<dyn InferenceEngine>,
     /// Whether the wrapped engine already splits the reasoning channel, so this layer only
     /// lifts the calls out of the content ([Self::calls]).
     calls_only: bool,
 }
 
-impl QwenResponseEngine {
+impl FunctionReplyEngine {
     /// Wraps an engine serving Qwen3.8-Flash-Next.
     #[must_use]
     pub fn new(inner: Arc<dyn InferenceEngine>) -> Self {
@@ -367,7 +367,7 @@ impl QwenResponseEngine {
     }
 }
 
-impl InferenceEngine for QwenResponseEngine {
+impl InferenceEngine for FunctionReplyEngine {
     fn model_id(&self) -> &str {
         self.inner.model_id()
     }
@@ -376,7 +376,7 @@ impl InferenceEngine for QwenResponseEngine {
         let thinking = request.thinking && !self.calls_only;
         let inner = Arc::clone(&self.inner);
         Box::pin(async_stream::stream! {
-            let mut parser = QwenStreamParser::new(thinking);
+            let mut parser = FunctionStreamParser::new(thinking);
             let mut events = inner.generate(request);
             let mut finished: Option<(
                 FinishReason,
@@ -445,11 +445,11 @@ impl InferenceEngine for QwenResponseEngine {
     }
 }
 
-fn qwen_engine_event(event: QwenEvent) -> EngineEvent {
+fn qwen_engine_event(event: FunctionEvent) -> EngineEvent {
     match event {
-        QwenEvent::Reasoning(text) => EngineEvent::ReasoningDelta(text),
-        QwenEvent::Content(text) => EngineEvent::ContentDelta(text),
-        QwenEvent::ArgumentFragment {
+        FunctionEvent::Reasoning(text) => EngineEvent::ReasoningDelta(text),
+        FunctionEvent::Content(text) => EngineEvent::ContentDelta(text),
+        FunctionEvent::ArgumentFragment {
             index,
             name,
             arguments,
@@ -490,7 +490,7 @@ mod tests {
                 "</function>\n</tool_call>",
             ])
             .with_finish_reason(FinishReason::Stop);
-        let engine = QwenResponseEngine::new(Arc::new(engine));
+        let engine = FunctionReplyEngine::new(Arc::new(engine));
         let events =
             futures::executor::block_on(engine.generate(request(true)).collect::<Vec<_>>());
         let mut reasoning = String::new();
@@ -531,7 +531,7 @@ mod tests {
                 "</function>\n</tool_call>",
             ])
             .with_finish_reason(FinishReason::Stop);
-        let engine = QwenResponseEngine::calls(Arc::new(engine));
+        let engine = FunctionReplyEngine::calls(Arc::new(engine));
         let events =
             futures::executor::block_on(engine.generate(request(true)).collect::<Vec<_>>());
         let mut content = String::new();
@@ -566,7 +566,7 @@ mod tests {
         let engine = MockEngine::new("qwen")
             .content(&["The answer is 4."])
             .with_finish_reason(FinishReason::Stop);
-        let engine = QwenResponseEngine::new(Arc::new(engine));
+        let engine = FunctionReplyEngine::new(Arc::new(engine));
         let events =
             futures::executor::block_on(engine.generate(request(false)).collect::<Vec<_>>());
         let mut content = String::new();
@@ -664,26 +664,26 @@ mod tests {
         let mut boundaries: Vec<usize> = text.char_indices().map(|(index, _)| index).collect();
         boundaries.push(text.len());
         for split in boundaries {
-            let mut parser = QwenStreamParser::new(true);
+            let mut parser = FunctionStreamParser::new(true);
             let mut events = parser.feed(&text[..split]);
             events.extend(parser.feed(&text[split..]));
             events.extend(parser.finish());
-            let mut got = ParsedQwenCompletion {
+            let mut got = ParsedFunctionCompletion {
                 reasoning: String::new(),
                 content: String::new(),
                 tool_calls: Vec::new(),
             };
             for event in events {
                 match event {
-                    QwenEvent::Reasoning(text) => got.reasoning.push_str(&text),
-                    QwenEvent::Content(text) => got.content.push_str(&text),
-                    QwenEvent::ArgumentFragment {
+                    FunctionEvent::Reasoning(text) => got.reasoning.push_str(&text),
+                    FunctionEvent::Content(text) => got.content.push_str(&text),
+                    FunctionEvent::ArgumentFragment {
                         index,
                         name,
                         arguments,
                     } => {
                         assert_eq!(index, got.tool_calls.len());
-                        got.tool_calls.push(ParsedQwenToolCall { name, arguments });
+                        got.tool_calls.push(ParsedFunctionCall { name, arguments });
                     }
                 }
             }
