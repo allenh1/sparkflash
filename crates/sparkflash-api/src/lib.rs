@@ -20,6 +20,7 @@
 //! server (crate::server::router) that needs no GPU, no checkpoint and no network to test.
 
 pub mod build;
+pub mod chat_template;
 pub mod constrained;
 pub mod device_chain;
 pub mod device_token;
@@ -44,6 +45,7 @@ pub mod schema;
 pub mod server;
 pub mod state;
 pub mod telemetry_types;
+pub mod template_codec;
 pub mod tool_block;
 pub mod tool_parser;
 pub mod vision;

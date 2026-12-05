@@ -1,0 +1,9 @@
+{
+ "schema": "sparkflash-request-mapping/1",
+ "about": "How an OpenAI chat request reaches a checkpoint's chat template (milestone 6, P5; D173). Read by scripts/producer-render.py and crates/sparkflash-api/src/template_codec.rs, so the proof and the server apply one mapping. The template is rendered with messages, tools and documents as the request sends them (null when absent), add_generation_prompt (chat_template_kwargs, then the request member, then true), the tokenizer_config.json special-token strings, the request members listed below when present, and chat_template_kwargs last.",
+ "request_members_as_variables": ["reasoning_effort", "enable_thinking"],
+ "developer_role_without_template_support": "system",
+ "message_aliases": {"reasoning": "reasoning_content"},
+ "text_part_types": ["text", "input_text"],
+ "image_part_types": ["image_url", "input_image", "image"]
+}

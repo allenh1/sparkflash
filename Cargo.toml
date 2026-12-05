@@ -90,6 +90,11 @@ deepseek-recipe-core = "0.1"
 deepseek-recipe-encoding = "0.1"
 deepseek-recipe-image = { version = "0.1", default-features = false }
 tokenizers = "0.23"
+# A checkpoint's own chat template builds its prompt (D173, D178): MiniJinja renders it with the
+# producer's Jinja options; contrib's pycompat supplies the Python string and dict methods
+# templates call. Both Apache-2.0.
+minijinja = { version = "3.1", default-features = false, features = ["builtins", "macros", "multi_template", "adjacent_loop_items", "std_collections", "debug", "loop_controls", "preserve_order", "serde"] }
+minijinja-contrib = { version = "3.1", default-features = false, features = ["pycompat"] }
 
 # Hardware, CUDA, RDMA, and async NVMe I/O
 #
