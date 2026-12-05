@@ -37,12 +37,13 @@ use sparkflash_kernels::lane_memory::{ChunkPool, LaneShape, LaneSpan, Layout};
 
 use super::stated_draft::StatedDraftState;
 
-/// The physical memory every lane's chunks may hold together (SPARKFLASH_LANE_MEMORY_MB overrides
-/// it). A fixed number, not the device's free memory: every rank runs the same scheduler, so every
-/// rank must refuse the same growth. A 250K-token sequence holds ~1.9 GB, so this keeps eight
-/// agents' conversations (and the free lanes' cached prefixes) resident, and a serving rank still
-/// has ~10 GiB available.
-const DEFAULT_BUDGET_BYTES: usize = 24 << 30;
+/// The physical memory every lane's chunks may hold together until setup is done and
+/// [DeviceLayer::size_lanes] sizes the budget to the node's memory (runtime.lane_memory_mb,
+/// SPARKFLASH_LANE_MEMORY_MB, names a fixed one instead). The warm-up's sequences map well under
+/// it.
+const PROVISIONAL_BUDGET_BYTES: usize = 24 << 30;
+/// The all-gather sequence number of [DeviceLayer::size_lanes]'s exchange.
+const LANE_BUDGET_SEQ: u64 = u64::MAX - 0x21_0000;
 /// [`Lanes::ensure`] backs rows in steps of this many, so a decode step rarely maps anything.
 const ROW_QUANTUM: usize = 2048;
 /// The window ring rows a lane keeps behind its position: the window (128 rows) and the verify
@@ -1400,7 +1401,7 @@ impl<'a> DeviceLayer<'a> {
         let budget_bytes = sparkflash_model::active_profile()
             .runtime
             .lane_memory_mb
-            .map_or(DEFAULT_BUDGET_BYTES, |mb| mb << 20);
+            .map_or(PROVISIONAL_BUDGET_BYTES, |mb| mb << 20);
         let lanes = Lanes {
             cuda,
             base,
@@ -1436,7 +1437,7 @@ impl<'a> DeviceLayer<'a> {
             rotary_words: vec![Vec::new(); count],
         };
         eprintln!(
-            "lanes: {count} lanes of {} MiB virtual each, {} MiB physical budget, {} KiB chunks",
+            "lanes: {count} lanes of {} MiB virtual each, {} MiB physical budget until setup is done, {} KiB chunks",
             stride >> 20,
             budget_bytes >> 20,
             granularity >> 10
@@ -1499,42 +1500,92 @@ impl<'a> DeviceLayer<'a> {
         self.select_lane(0)
     }
 
-    /// Refuses a lane budget this rank could not back. The pool maps its chunks as sequences
-    /// grow, so a budget past the memory left after setup is not a refusal later but a node
-    /// out of memory (the device loop stalls under reclaim). Called once setup is done.
+    /// Sizes the lanes' budget once setup is done, the same on every rank of the group.
+    ///
+    /// With no runtime.lane_memory_mb, each rank works out what its lanes may hold so its node
+    /// keeps at most runtime.memory_utilization of its memory in use ([utilization_budget]), the
+    /// ranks exchange it, and every rank takes the tightest ([agreed_budget]): every rank runs
+    /// the same scheduler, so every rank must refuse the same growth. A fixed budget is checked
+    /// instead: against the memory utilization when the profile sets one, else against what the
+    /// rank has available, since a budget past it is not a refusal later but a node out of
+    /// memory (the device loop stalls under reclaim).
     ///
     /// # Errors
-    /// The budget's unmapped part exceeds MemAvailable; runtime.lane_memory_mb
-    /// (SPARKFLASH_LANE_MEMORY_MB) sets a smaller one.
-    pub(super) fn refuse_unbackable_lanes(&self, rank: usize) -> Result<(), String> {
-        let (Some(lanes), Some(available)) = (
-            self.lanes.as_ref(),
-            sparkflash_kernels::cuda_driver::mem_available_kb().map(|kb| (kb as usize) << 10),
-        ) else {
+    /// The tightest rank's lanes could not begin one sequence, a fixed budget the rank cannot
+    /// back, or the exchange failing.
+    pub(super) fn size_lanes(
+        &mut self,
+        rank: usize,
+        world: usize,
+        transport: &dyn sparkflash_comm::transport::Transport,
+    ) -> Result<(), String> {
+        let runtime = &sparkflash_model::active_profile().runtime;
+        let max_positions = self.max_positions;
+        let Some(lanes) = self.lanes.as_mut() else {
             return Ok(());
         };
         let chunk = lanes.pool.granularity();
-        let (budget, to_map) = (lanes.pool.budget() * chunk, lanes.pool.creatable() * chunk);
+        let share = runtime.memory_utilization();
+        let node = sparkflash_kernels::cuda_driver::mem_total_kb()
+            .zip(sparkflash_kernels::cuda_driver::mem_available_kb())
+            .map(|(total, available)| ((total as usize) << 10, (available as usize) << 10));
+        let held = lanes.pool.created() * chunk;
+        let own =
+            node.map(|(total, available)| utilization_budget(total, available, held, chunk, share));
+        if let Some(mb) = runtime.lane_memory_mb {
+            let Some((_, available)) = node else {
+                return Ok(());
+            };
+            if let (Some(own), Some(_)) = (own, runtime.memory_utilization)
+                && lanes.pool.budget() > own.budget
+            {
+                return Err(format!(
+                    "lanes: rank {rank}'s {mb} MiB lane budget is past the {share} memory \
+                     utilization (runtime.memory_utilization, SPARKFLASH_MEMORY_UTILIZATION): with \
+                     {} MiB of its {} MiB held outside the lanes after setup, its lanes may hold \
+                     {} MiB; set runtime.lane_memory_mb (SPARKFLASH_LANE_MEMORY_MB) to at most that \
+                     or leave it unset to take it",
+                    own.outside_mib,
+                    own.total_mib,
+                    (own.budget * chunk) >> 20
+                ));
+            }
+            return refuse_unbackable(&lanes.pool, rank, available);
+        }
+        // The node's memory unknown (no /proc/meminfo) keeps the provisional budget.
+        let own = own.unwrap_or(RankMemory {
+            budget: lanes.pool.budget(),
+            outside_mib: 0,
+            total_mib: 0,
+        });
+        let words = super::stated_draft::all_gather_u32_words(
+            transport,
+            &own.words(),
+            world,
+            LANE_BUDGET_SEQ,
+        )?;
+        let ranks: Vec<RankMemory> = words.chunks(3).map(RankMemory::from_words).collect();
+        let first_step = lanes
+            .shape
+            .chunks_for(ROW_QUANTUM.min(max_positions.max(1)), 0);
+        let ceiling = (lanes.count() * lanes.shape.stride).div_ceil(chunk);
+        let (budget, tightest) = agreed_budget(&ranks, first_step, ceiling, chunk, share)?;
+        lanes.pool.set_budget(budget);
         if rank == 0 {
+            let tight = ranks[tightest];
             eprintln!(
-                "memory: lanes may still map {} MiB of their {} MiB budget; MemAvailable {} MiB after setup",
-                to_map >> 20,
-                budget >> 20,
-                available >> 20
+                "lanes: a {} MiB budget on every rank, the {share} memory utilization of the \
+                 tightest node (rank {tightest}: {} MiB of {} MiB held outside the lanes after \
+                 setup; runtime.memory_utilization, SPARKFLASH_MEMORY_UTILIZATION, sets the share)",
+                (lanes.pool.budget() * chunk) >> 20,
+                tight.outside_mib,
+                tight.total_mib
             );
         }
-        if to_map > available {
-            return Err(format!(
-                "lanes: rank {rank}'s {} MiB lane budget leaves {} MiB to map as sequences grow and \
-                 the rank has {} MiB available after setup; set runtime.lane_memory_mb \
-                 (SPARKFLASH_LANE_MEMORY_MB) to at most {} MiB",
-                budget >> 20,
-                to_map >> 20,
-                available >> 20,
-                (budget - (to_map - available)) >> 20
-            ));
+        match node {
+            Some((_, available)) => refuse_unbackable(&lanes.pool, rank, available),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     /// Points the run's sequence state at lane `lane`: its window ring, compressor rings, stores,
@@ -2256,9 +2307,164 @@ impl<'a> DeviceLayer<'a> {
     }
 }
 
+/// One rank's memory as [DeviceLayer::size_lanes] exchanges it: the chunks its lanes may hold
+/// at the memory utilization, and what the node holds outside the lanes after setup, of its
+/// total.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RankMemory {
+    /// The chunks the rank's lanes may hold.
+    pub(super) budget: usize,
+    /// The MiB in use on the node outside the lanes' chunks.
+    pub(super) outside_mib: usize,
+    /// The node's MiB.
+    pub(super) total_mib: usize,
+}
+
+impl RankMemory {
+    fn words(self) -> [u32; 3] {
+        let word = |value: usize| u32::try_from(value).unwrap_or(u32::MAX);
+        [
+            word(self.budget),
+            word(self.outside_mib),
+            word(self.total_mib),
+        ]
+    }
+
+    fn from_words(words: &[u32]) -> Self {
+        Self {
+            budget: words[0] as usize,
+            outside_mib: words[1] as usize,
+            total_mib: words[2] as usize,
+        }
+    }
+}
+
+/// What a rank's lanes may hold, in chunks of `chunk` bytes, so that its node of `total` bytes
+/// keeps at most `share` of them in use: what is in use now (`total - available`), less the
+/// `held` bytes the lanes' chunks hold already, is the rest of the serve and the system.
+pub(super) fn utilization_budget(
+    total: usize,
+    available: usize,
+    held: usize,
+    chunk: usize,
+    share: f64,
+) -> RankMemory {
+    let outside = total.saturating_sub(available).saturating_sub(held);
+    let allowed = (share * total as f64) as usize;
+    RankMemory {
+        budget: allowed.saturating_sub(outside) / chunk.max(1),
+        outside_mib: outside >> 20,
+        total_mib: total >> 20,
+    }
+}
+
+/// The budget every rank takes, in chunks, and the rank that sets it: the tightest rank's, at
+/// most `ceiling` (every chunk the lanes could map).
+///
+/// # Errors
+/// The tightest rank's lanes could not begin one sequence (`first_step` chunks), naming the
+/// share that would let them.
+pub(super) fn agreed_budget(
+    ranks: &[RankMemory],
+    first_step: usize,
+    ceiling: usize,
+    chunk: usize,
+    share: f64,
+) -> Result<(usize, usize), String> {
+    let (tightest, tight) = ranks
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, rank)| rank.budget)
+        .ok_or("lanes: no rank's memory to size the lanes by")?;
+    if tight.budget < first_step {
+        let need = ((tight.outside_mib << 20) + first_step * chunk) as f64
+            / (tight.total_mib.max(1) << 20) as f64;
+        let raise = if need <= 1.0 {
+            format!(
+                "raise runtime.memory_utilization (SPARKFLASH_MEMORY_UTILIZATION) to at least {:.2}",
+                (need * 100.0).ceil() / 100.0
+            )
+        } else {
+            "the node cannot hold one sequence beside this serve".to_owned()
+        };
+        return Err(format!(
+            "lanes: rank {tightest}'s node holds {} MiB of its {} MiB outside the lanes after \
+             setup, so at the {share} memory utilization its lanes may hold {} MiB, less than the \
+             {} MiB one sequence begins with; {raise}",
+            tight.outside_mib,
+            tight.total_mib,
+            (tight.budget * chunk) >> 20,
+            (first_step * chunk) >> 20
+        ));
+    }
+    Ok((tight.budget.min(ceiling), tightest))
+}
+
+/// Refuses a budget `pool` could not back on a rank with `available` bytes: the chunks it may
+/// still create past them.
+fn refuse_unbackable(pool: &ChunkPool, rank: usize, available: usize) -> Result<(), String> {
+    let chunk = pool.granularity();
+    let (budget, to_map) = (pool.budget() * chunk, pool.creatable() * chunk);
+    if rank == 0 {
+        eprintln!(
+            "memory: lanes may still map {} MiB of their {} MiB budget; MemAvailable {} MiB after setup",
+            to_map >> 20,
+            budget >> 20,
+            available >> 20
+        );
+    }
+    if to_map > available {
+        return Err(format!(
+            "lanes: rank {rank}'s {} MiB lane budget leaves {} MiB to map as sequences grow and \
+             the rank has {} MiB available after setup; set runtime.lane_memory_mb \
+             (SPARKFLASH_LANE_MEMORY_MB) to at most {} MiB",
+            budget >> 20,
+            to_map >> 20,
+            available >> 20,
+            (budget - (to_map - available)) >> 20
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_lanes_take_what_the_share_leaves_and_every_rank_the_tightest() {
+        const MIB: usize = 1 << 20;
+        let chunk = 2 * MIB;
+        // 100 GiB node, 20 GiB available after setup, 1 GiB of it already lane chunks: the serve
+        // and the system hold 79 GiB, and 95% leaves the lanes 16 GiB.
+        let total = 100 << 30;
+        let own = utilization_budget(total, 20 << 30, 1 << 30, chunk, 0.95);
+        assert_eq!(own.outside_mib, 79 * 1024);
+        assert_eq!(own.total_mib, 100 * 1024);
+        assert_eq!(own.budget, (95 * total / 100 - (79 << 30)) / chunk);
+        let words = own.words();
+        assert_eq!(RankMemory::from_words(&words), own);
+        let tight = utilization_budget(total, 12 << 30, 1 << 30, chunk, 0.95);
+        let ranks = [own, tight, own, own];
+        assert_eq!(
+            agreed_budget(&ranks, 4, usize::MAX, chunk, 0.95),
+            Ok((tight.budget, 1))
+        );
+        // Every chunk the lanes could map caps it.
+        assert_eq!(agreed_budget(&ranks, 4, 100, chunk, 0.95), Ok((100, 1)));
+        // A node already past the share cannot begin a sequence: refused, naming the share.
+        let full = utilization_budget(total, 4 << 30, 0, chunk, 0.95);
+        assert_eq!(full.budget, 0);
+        let refusal = agreed_budget(&[own, full], 4, usize::MAX, chunk, 0.95).unwrap_err();
+        assert!(
+            refusal.contains("rank 1's node holds 98304 MiB"),
+            "{refusal}"
+        );
+        assert!(refusal.contains("at least 0.97"), "{refusal}");
+        let none = utilization_budget(total, 0, 0, chunk, 0.95);
+        let refusal = agreed_budget(&[none], 4, usize::MAX, chunk, 0.95).unwrap_err();
+        assert!(refusal.contains("cannot hold one sequence"), "{refusal}");
+    }
 
     #[test]
     fn a_state_goes_a_row_at_a_time_only_on_its_step_and_its_index_key_groups() {

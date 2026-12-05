@@ -1073,9 +1073,10 @@ the serial engine). Three changes make that the right default at a 1M context:
   rows grow, in 2,048-row steps plus 1,024 rows past the position (tiles read past it and the
   drafter's block writes past it). Inkling's lane memory is the full layers' keys and values,
   their key-scale tables and DSpark's whole-context rings; the sliding layers and scratch stay
-  per session. The pool is one full-context lane by default (10.1 GiB at 1M with DSpark) and the
-  same on every rank, so every rank makes the same decisions. `SPARKFLASH_LANE_MEMORY_MB`
-  (`runtime.lane_memory_mb`) sets it. When a lane needs chunks the pool lacks, the engine releases
+  per session. The pool is what the memory utilization (`--memory-utilization`,
+  `SPARKFLASH_MEMORY_UTILIZATION`, 0.95 by default) leaves after setup on the tightest node, and
+  the same on every rank, so every rank makes the same decisions (D222).
+  `SPARKFLASH_LANE_MEMORY_MB` (`runtime.lane_memory_mb`) names a fixed one instead. When a lane needs chunks the pool lacks, the engine releases
   the least recently parked slot that holds a conversation (`LaneRelease` on a group) until it
   fits; a prompt or step that still cannot fit is refused on rank 0 before anything is broadcast.
 

@@ -398,7 +398,7 @@ const TP4_CONTROL_TIMEOUT: Duration = Duration::from_secs(600);
 /// detokenize. Every rank opens the checkpoint once before the control handshake, which is why
 /// the handshake deadline is minutes rather than seconds.
 #[cfg(feature = "tp4-serve")]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Tp4ServeOptions {
     /// This process's rank, 0..world_size.
     pub rank: usize,
@@ -1054,6 +1054,7 @@ impl ServeOptions {
                 tp4.device = DeviceServeOptions::from_cli(
                     cli.tp4_device,
                     cli.max_model_len,
+                    cli.memory_utilization,
                     cli.tp4_evidence_dir,
                 )?;
             }
@@ -1511,6 +1512,17 @@ struct ServeArgs {
     #[cfg(feature = "tp4-serve")]
     #[arg(long, value_name = "N", requires = "tp4_device")]
     max_model_len: Option<usize>,
+    /// The share of each node's memory the serve may leave in use once its lanes are full, in
+    /// (0, 1]; default 0.95. The lanes' budget is what it leaves after setup on the tightest
+    /// node, the same on every rank (runtime.memory_utilization, SPARKFLASH_MEMORY_UTILIZATION).
+    #[cfg(feature = "tp4-serve")]
+    #[arg(
+        long,
+        value_name = "SHARE",
+        visible_alias = "gpu-memory-utilization",
+        requires = "tp4_device"
+    )]
+    memory_utilization: Option<f64>,
     /// Where each rank's device epoch writes its bind evidence; default the current directory.
     #[cfg(feature = "tp4-serve")]
     #[arg(long, value_name = "DIR", requires = "tp4_device")]

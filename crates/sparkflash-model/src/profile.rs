@@ -74,7 +74,7 @@ pub enum ProfileError {
 }
 
 /// The runtime section: sequence width and admission.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RuntimeProfile {
     /// The context window one sequence allocates.
@@ -87,6 +87,11 @@ pub struct RuntimeProfile {
     pub device: Option<bool>,
     /// Per-lane device memory budget in MiB.
     pub lane_memory_mb: Option<usize>,
+    /// The share of a node's memory the serve may leave in use once its lanes are full, in
+    /// (0, 1]: unset is [RuntimeProfile::MEMORY_UTILIZATION]. With no `lane_memory_mb`, the
+    /// lanes' budget is what this leaves after setup on the tightest rank; with one, a budget
+    /// past it is refused when this is set.
+    pub memory_utilization: Option<f64>,
     /// Host-memory floor in GiB before the run refuses.
     pub mem_floor_gib: Option<usize>,
     /// Serve constrained output (`false`: report the capability and leave the request to the
@@ -109,6 +114,19 @@ pub struct RuntimeProfile {
     /// Where the section's departure from a [crate::DEFAULTS] entry was measured. Required
     /// when a field below overrides one, refused by name otherwise.
     pub measured: Option<String>,
+}
+
+impl RuntimeProfile {
+    /// The share of a node's memory a serve leaves in use unless the profile says otherwise
+    /// ([Self::memory_utilization]): what is left beside it covers the system and its page cache.
+    pub const MEMORY_UTILIZATION: f64 = 0.95;
+
+    /// The share of a node's memory the serve may leave in use: the profile's, else
+    /// [Self::MEMORY_UTILIZATION].
+    #[must_use]
+    pub fn memory_utilization(&self) -> f64 {
+        self.memory_utilization.unwrap_or(Self::MEMORY_UTILIZATION)
+    }
 }
 
 /// Which projection path a bulk prefill takes.
@@ -810,6 +828,10 @@ pub const ENV_OVERRIDES: &[(&str, &str)] = &[
     ("SPARKFLASH_CONVERTED_DIR", "runtime.converted_dir"),
     ("SPARKFLASH_ROWS", "runtime.rows"),
     ("SPARKFLASH_ROWS_FROM", "runtime.rows_from"),
+    (
+        "SPARKFLASH_MEMORY_UTILIZATION",
+        "runtime.memory_utilization",
+    ),
     ("SPARKFLASH_PREFILL", "prefill.enabled"),
     ("SPARKFLASH_PREFILL_CHUNK", "prefill.chunk"),
     ("SPARKFLASH_PREFILL_EXACT", "prefill.exact"),
@@ -1321,6 +1343,9 @@ const TEXT_FIELDS: &[(&str, TextField)] = &[
         &mut p.diagnostics.layer_device
     }),
     ("diagnostics.cuda_graph", |p| &mut p.diagnostics.cuda_graph),
+    ("runtime.memory_utilization", |p| {
+        &mut p.runtime.memory_utilization
+    }),
     ("diagnostics.boundary_trace", |p| {
         &mut p.diagnostics.boundary_trace
     }),
@@ -1535,6 +1560,13 @@ impl ModelProfile {
         }
         if let Some(scale) = self.speculation.mtp_fold_scale
             && (!scale.is_finite() || scale <= 0.0)
+        if let Some(share) = self.runtime.memory_utilization
+            && !(share > 0.0 && share <= 1.0)
+        {
+            return Err(ProfileError::Invalid(format!(
+                "runtime.memory_utilization {share} is not a share of the node's memory in (0, 1]"
+            )));
+        }
         {
             return Err(ProfileError::Invalid(format!(
                 "speculation.mtp_fold_scale {scale} is not a positive finite number"

@@ -856,17 +856,11 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         )
     }
 
-    /// What this scheduler does with each run-time strategy, as every arm states it at boot
-    /// ([sparkflash_runtime::Ledger]). DeepSeek keeps its own scheduler and kernels; the line
-    /// reads the values the scheduler runs with and changes none of them.
-    ///
-    /// The scheduler's rows are the base's declaration, then what it runs; the kernel rows are the
-    /// served arm's ([declared_rows]). The line is named for the weights it serves: the arm whose
-    /// family is the installed description's, or the description's own family when no arm
-    /// declares it. A GLM serve used to print "ledger DeepSeek", then DeepSeek's kernel rows.
-    /// [DeviceLayer::refuse_unbackable_lanes] on this scheduler's device.
-    pub(super) fn refuse_unbackable_lanes(&self, rank: usize) -> Result<(), String> {
-        self.device.refuse_unbackable_lanes(rank)?;
+    /// [DeviceLayer::size_lanes] on this scheduler's device, then the longest sequence the
+    /// budget backs, for the boot log.
+    pub(super) fn size_lanes(&mut self) -> Result<(), String> {
+        let (rank, world) = (self.inputs.rank, self.inputs.world);
+        self.device.size_lanes(rank, world, self.inputs.transport)?;
         if rank == 0
             && let Some((peak, held)) = self
                 .device
@@ -893,6 +887,14 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         self.tick_rows(bulk, false) * paired + draft::draft_block() + self.k + 2
     }
 
+    /// What this scheduler does with each run-time strategy, as every arm states it at boot
+    /// ([sparkflash_runtime::Ledger]). DeepSeek keeps its own scheduler and kernels; the line
+    /// reads the values the scheduler runs with and changes none of them.
+    ///
+    /// The scheduler's rows are the base's declaration, then what it runs; the kernel rows are the
+    /// served arm's ([declared_rows]). The line is named for the weights it serves: the arm whose
+    /// family is the installed description's, or the description's own family when no arm
+    /// declares it. A GLM serve used to print "ledger DeepSeek", then DeepSeek's kernel rows.
     pub(super) fn ledger(&self) -> sparkflash_runtime::Ledger {
         use sparkflash_runtime::{Ledger, Mode, Strategy};
         let (_, budget) = self.device.lane_memory();

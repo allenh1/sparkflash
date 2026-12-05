@@ -175,13 +175,16 @@ impl DeviceHealth {
 }
 
 /// The device path's flags, parsed only with `--tp4-device`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DeviceServeOptions {
     /// The kernel cubin directory (the harness's `--cubin-dir` and `--kernel-cubin-dir`).
     pub cubins: PathBuf,
     /// The longest prompt plus completion served; the device capacity is this plus
     /// [`POSITION_HEADROOM`].
     pub max_model_len: usize,
+    /// `--memory-utilization`: the share of each node's memory the serve may leave in use, when
+    /// the flag names one (it sets SPARKFLASH_MEMORY_UTILIZATION for the epoch).
+    pub memory_utilization: Option<f64>,
     /// Where each rank's epoch writes its bind evidence.
     pub evidence_dir: PathBuf,
 }
@@ -190,10 +193,12 @@ impl DeviceServeOptions {
     /// Builds the options from the flags, or `None` without `--tp4-device`.
     ///
     /// # Errors
-    /// A `--max-model-len` of zero, or one whose capacity exceeds [`DEVICE_MAX_POSITIONS`].
+    /// A `--max-model-len` of zero, or one whose capacity exceeds [`DEVICE_MAX_POSITIONS`]; a
+    /// `--memory-utilization` outside (0, 1].
     pub(super) fn from_cli(
         cubins: Option<PathBuf>,
         max_model_len: Option<usize>,
+        memory_utilization: Option<f64>,
         evidence_dir: Option<PathBuf>,
     ) -> Result<Option<Self>, String> {
         let Some(cubins) = cubins else {
@@ -205,9 +210,18 @@ impl DeviceServeOptions {
                 "--max-model-len {max_model_len}: the device path serves 1..={DEFAULT_MAX_MODEL_LEN} tokens ({DEVICE_MAX_POSITIONS} positions, less {POSITION_HEADROOM} for the last verify block)"
             ));
         }
+        if let Some(share) = memory_utilization
+            && !(share > 0.0 && share <= 1.0)
+        {
+            return Err(format!(
+                "--memory-utilization {share}: the share of each node's memory the serve may \
+                 leave in use is in (0, 1]"
+            ));
+        }
         Ok(Some(Self {
             cubins,
             max_model_len,
+            memory_utilization,
             evidence_dir: evidence_dir.unwrap_or_else(|| PathBuf::from(".")),
         }))
     }
@@ -1604,6 +1618,9 @@ unsafe fn epoch_env(device: &DeviceServeOptions) {
             std::env::set_var("SPARKFLASH_DSPARK", "1");
         }
         std::env::set_var(MAX_SEQ_LEN_ENV, device.max_model_len.to_string());
+        if let Some(share) = device.memory_utilization {
+            std::env::set_var("SPARKFLASH_MEMORY_UTILIZATION", share.to_string());
+        }
     }
 }
 
@@ -2044,7 +2061,7 @@ mod tests {
 
     #[test]
     fn the_capacity_is_bounded_by_the_select_table() {
-        let options = DeviceServeOptions::from_cli(Some("cubins".into()), None, None)
+        let options = DeviceServeOptions::from_cli(Some("cubins".into()), None, None, None)
             .unwrap()
             .unwrap();
         assert_eq!(options.positions(), DEVICE_MAX_POSITIONS);
@@ -2052,12 +2069,27 @@ mod tests {
             DeviceServeOptions::from_cli(
                 Some("cubins".into()),
                 Some(DEFAULT_MAX_MODEL_LEN + 1),
+                None,
                 None
             )
             .is_err()
         );
-        assert!(DeviceServeOptions::from_cli(Some("cubins".into()), Some(0), None).is_err());
-        assert_eq!(DeviceServeOptions::from_cli(None, Some(5), None), Ok(None));
+        assert!(DeviceServeOptions::from_cli(Some("cubins".into()), Some(0), None, None).is_err());
+        for share in [0.0, -0.5, 1.01, f64::NAN] {
+            assert!(
+                DeviceServeOptions::from_cli(Some("cubins".into()), None, Some(share), None)
+                    .is_err(),
+                "{share}"
+            );
+        }
+        let options = DeviceServeOptions::from_cli(Some("cubins".into()), None, Some(0.9), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(options.memory_utilization, Some(0.9));
+        assert_eq!(
+            DeviceServeOptions::from_cli(None, Some(5), None, None),
+            Ok(None)
+        );
     }
 
     #[test]
@@ -2480,6 +2512,7 @@ mod tests {
         let device = DeviceServeOptions {
             cubins: PathBuf::from("/nonexistent/cubins-w1"),
             max_model_len: DEFAULT_MAX_MODEL_LEN,
+            memory_utilization: None,
             evidence_dir: dir.path().join("evidence"),
         };
         assert!(
@@ -2576,6 +2609,7 @@ mod base_conformance {
         let device = DeviceServeOptions {
             cubins: cubins.clone(),
             max_model_len: CONTEXT,
+            memory_utilization: None,
             evidence_dir: evidence,
         };
         let tp4 = Tp4ServeOptions {

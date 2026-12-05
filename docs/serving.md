@@ -279,8 +279,11 @@ accepted), and nothing in the block selection is 16-bit: selected is uint32_t at
 entry, and block_size/num_blocks are 32-bit. pico-dgx-ds4's 17-bit block list is a
 shared-memory packing of their blist, a constraint our path does not have. What bounds a
 session is the lane budget: ~1.9 GB for 250K tokens (lanes.rs), so ~7.6 GB for 1M against the
-24 GiB per-rank pool (SPARKFLASH_LANE_MEMORY_MB) - one 1M session fits, sixteen do not, and a
-sequence that cannot grow waits for memory rather than evicting another lane. D109. The bulk
+per-rank pool - one 1M session fits, sixteen do not, and a sequence that cannot grow waits for
+memory rather than evicting another lane. D109. The pool is what the memory utilization
+(`--memory-utilization`, `runtime.memory_utilization`, SPARKFLASH_MEMORY_UTILIZATION; default
+0.95) leaves after setup on the tightest node, the same on every rank (D222);
+SPARKFLASH_LANE_MEMORY_MB names a fixed one instead. The bulk
 prefill's packed-key store is part of that budget too: one scratch slot per kv-source owner
 (four owners) holds `max_positions * index_dim / 2` code bytes plus its scales, which four
 owners multiplies by four - the price of the owner-slot fix that made the append correct.

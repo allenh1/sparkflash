@@ -42,9 +42,19 @@ type CuEvent = *mut c_void;
 /// 3768676 kB GB of system memory available...", which is exactly the kind of unreadable failure
 /// text this launcher exists to avoid; the launcher admission checks read the number instead.
 pub fn mem_available_kb() -> Option<u64> {
+    meminfo_kb("MemAvailable:")
+}
+
+/// The node's MemTotal in kB, from /proc/meminfo (None off Linux).
+pub fn mem_total_kb() -> Option<u64> {
+    meminfo_kb("MemTotal:")
+}
+
+/// The /proc/meminfo line `key` names, as its number of kB.
+fn meminfo_kb(key: &str) -> Option<u64> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     text.lines()
-        .find_map(|line| line.strip_prefix("MemAvailable:"))
+        .find_map(|line| line.strip_prefix(key))
         .and_then(|value| value.split_whitespace().next())
         .and_then(|value| value.parse().ok())
 }
