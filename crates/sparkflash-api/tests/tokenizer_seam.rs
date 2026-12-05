@@ -735,3 +735,23 @@ async fn without_a_seam_the_placeholder_path_is_unchanged() {
     // Four characters per token heuristic: 13 characters -> 4 estimated tokens.
     assert_eq!(body["usage"]["prompt_tokens"], 4, "{body}");
 }
+
+/// Rule 1: `/v1/completions` now tokenizes with special tokens by default (doc 11 P2), and
+/// DeepSeek's tokenizer adds none, so its ids are the same either way.
+#[test]
+fn deepseek_reference_tokenizer_gives_the_same_ids_with_and_without_special_tokens() {
+    let seam = seam();
+    for text in [
+        "",
+        "Hello",
+        "Hello, world!",
+        "<｜begin▁of▁sentence｜>You are helpful.<｜User｜>hi<｜Assistant｜></think>",
+        "  leading spaces and a tab\t and unicode: \u{4f60}\u{597d}",
+    ] {
+        assert_eq!(
+            sparkflash_model::PromptCodec::encode_text(&seam, text, true).expect("encodes"),
+            sparkflash_model::PromptCodec::encode_text(&seam, text, false).expect("encodes"),
+            "{text:?}"
+        );
+    }
+}

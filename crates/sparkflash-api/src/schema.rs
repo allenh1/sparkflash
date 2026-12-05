@@ -311,6 +311,10 @@ pub struct CompletionRequest {
     /// Whether special tokens are hidden from the generated text. vLLM's OpenAI default is true
     /// (completion/protocol.py:82); an explicit false passes the raw decoded text through.
     pub skip_special_tokens: Option<bool>,
+    /// Whether the prompt is tokenized with the tokenizer's special tokens (its post-processor,
+    /// and `tokenizer_config.json`'s `add_bos_token`/`add_eos_token`). vLLM's completions default
+    /// is true (completion/protocol.py); doc 11 P2.
+    pub add_special_tokens: Option<bool>,
     /// Stop sequence(s).
     pub stop: Option<StopSpec>,
     /// Deterministic sampling seed.
