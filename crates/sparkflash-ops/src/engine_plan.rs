@@ -334,7 +334,7 @@ impl EnginePlan {
         }
         let model_facts = model_facts(&architecture);
         let stacks = plan_stacks(&architecture)?;
-        let tensors = plan_tensors(&architecture, &tp, &stacks);
+        let tensors = plan_tensors(&architecture, &tp, &stacks)?;
         let symbols = part_symbols(&architecture);
         Ok(Self {
             architecture,
@@ -1046,10 +1046,33 @@ fn device_bound(name: &str, part: Part) -> bool {
 
 /// Every tensor the description claims at this rank, with the layout's split and the device
 /// placement the baseline names.
-fn plan_tensors(architecture: &Architecture, tp: &TpPlan, stacks: &[Stack]) -> Vec<PlanTensor> {
+///
+/// A tensor's part is its block's claim. A quantisation auxiliary (a block scale, an input scale)
+/// inherits the claim of the weight it accompanies; the model-wide tail roles (embedding, head,
+/// norm) and the model-level mHC mixer are matched by name. A stored tensor neither rule places
+/// keeps the [Part::Collective] sentinel: an operand no part launches (a format scalar, or an arm
+/// whose layout does not attach it), placed whole. The sentinel is a placement, not a claim; a
+/// matching layout that cannot build its tensors still refuses the plan below.
+fn plan_tensors(
+    architecture: &Architecture,
+    tp: &TpPlan,
+    stacks: &[Stack],
+) -> Result<Vec<PlanTensor>, PlanError> {
     use crate::tensor_plan::ArchitectureTensorPlan;
-    let Ok(plan) = ArchitectureTensorPlan::served_and_mtp(architecture, *tp) else {
-        return Vec::new();
+    let plan = match ArchitectureTensorPlan::served_and_mtp(architecture, *tp) {
+        Ok(plan) => plan,
+        Err(error) => {
+            // A release no shipped layout describes (the BF16 documents the catalogue refuses by
+            // name) has no stored-tensor claims to carry. A layout that *does* match but cannot
+            // build its tensors is a malformed description and is refused.
+            if sparkflash_model::layout::matching(architecture)
+                .map_err(|inner| PlanError::Invalid(format!("the model layout: {inner}")))?
+                .is_none()
+            {
+                return Ok(Vec::new());
+            }
+            return Err(PlanError::Invalid(format!("the tensor plan: {error}")));
+        }
     };
     let mut claims = BTreeMap::new();
     for stack in stacks {
@@ -1068,16 +1091,42 @@ fn plan_tensors(architecture: &Architecture, tp: &TpPlan, stacks: &[Stack]) -> V
     for index in 0..plan.len() {
         let spec = plan.spec_at(index);
         let rank = plan.rank_spec_at(index);
-        let global = match spec.name.as_str() {
-            "embed.weight" => Some(Part::Embedding),
-            "head.weight" => Some(Part::LmHead),
-            "norm.weight" => Some(Part::RmsNorm),
-            _ => None,
+        // The layout's claims are the authority; a tensor no block claims can still be one of
+        // the tail's three model-wide roles. The documents name them with their own prefixes
+        // (`model.embed_tokens.weight`, `model.language_model.norm.weight`), so match the role's
+        // suffix rather than one document's spelling.
+        let global = if spec.name == "embed.weight"
+            || spec.name.ends_with("embed_tokens.weight")
+            || spec.name.ends_with("embeddings.weight")
+        {
+            Some(Part::Embedding)
+        } else if spec.name == "head.weight" || spec.name.ends_with("lm_head.weight") {
+            Some(Part::LmHead)
+        } else if spec.name == "norm.weight"
+            || spec.name.ends_with(".norm.weight")
+            || spec.name.ends_with("layernorm.weight")
+        {
+            Some(Part::RmsNorm)
+        } else if spec.name.ends_with(".norm.bias") || spec.name.ends_with("layernorm.bias") {
+            Some(Part::LayerNorm)
+        } else if spec.name.contains("hyper_connection_mixer") {
+            // The mHC mixer and its norm are model-level parameters of the manifold arm; no
+            // per-layer block claims them, but they are that part's operands.
+            Some(Part::ManifoldHyperConnection)
+        } else {
+            None
         };
-        let (part, block, split) = claims
-            .get(&spec.name)
-            .cloned()
-            .unwrap_or_else(|| (global.unwrap_or(Part::Collective), None, "whole".to_owned()));
+        let claim = claims.get(&spec.name).cloned().or_else(|| {
+            auxiliary_weight(&spec.name).and_then(|weight| claims.get(&weight).cloned())
+        });
+        let (part, block, split) = match claim {
+            Some(claim) => claim.clone(),
+            None => {
+                // A stored operand no part launches: a format scalar, or an arm whose layout
+                // does not attach it. The sentinel places it whole and claims no launch part.
+                (global.unwrap_or(Part::Collective), None, "whole".to_owned())
+            }
+        };
         let elements = rank
             .shape
             .iter()
@@ -1118,7 +1167,31 @@ fn plan_tensors(architecture: &Architecture, tp: &TpPlan, stacks: &[Stack]) -> V
             },
         });
     }
-    out
+    Ok(out)
+}
+
+/// The weight a quantisation auxiliary tensor accompanies, if `name` is one.
+///
+/// A block-scale tensor's claim is its weight's: the layout claims the weight operand and the
+/// scale is part of that operand's stored pair. Naming the weight's part here keeps a scale from
+/// being reported as an unplaced tensor while still refusing a tensor no operand carries.
+fn auxiliary_weight(name: &str) -> Option<String> {
+    for suffix in [
+        ".weight_scale_inv",
+        ".weight_scale_2",
+        ".weight_scale",
+        ".weight_global_scale",
+        ".input_scale",
+        ".output_scale",
+        ".scale_inv",
+        ".scale",
+        ".global_scale",
+    ] {
+        if let Some(stem) = name.strip_suffix(suffix) {
+            return Some(format!("{stem}.weight"));
+        }
+    }
+    None
 }
 
 /// The DeepSeek image's symbols for each part instance the plan executes, grouped by part.

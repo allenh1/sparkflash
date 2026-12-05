@@ -4895,6 +4895,8 @@ fn run_layer_ffn_seams(
 pub struct Layer0MoeRouted {
     /// This rank.
     pub rank: usize,
+    /// The compiled A8 row width the routed bodies staged (the rank intermediate, padded).
+    pub padded_inter: usize,
     /// The five cubin pins (name, bytes, sha256), for the evidence record.
     pub pins: Vec<(String, usize, String)>,
     /// Router ids in row order (slot indices into the sorted unique selection).
@@ -4967,7 +4969,7 @@ impl Layer0MoeRouted {
         let values = crate::plan::cached_values();
         let top_k = values.n_activated_experts;
         let local_inter = values.moe_inter_dim / 4;
-        let padded_inter = sparkflash_kernels::moe_routed_device::WIDTH_PADDED;
+        let padded_inter = self.padded_inter;
         serde_json::json!({
             "schema": "sparkflash-moe-stage-evidence/1",
             "stage": "layer0-moe-routed",
@@ -5114,6 +5116,22 @@ fn routed_slice_base(
     Ok((weight, scales))
 }
 
+/// The A8 row padding the routed bodies were compiled at for this plan shape.
+///
+/// The plan carries the real per-rank intermediate width; the kernels stage a padded row whose
+/// width is an instance argument in `kernels/instances.toml` (640 released, 128 in the proof
+/// build). The generated table is the authority, so a shape no instance proves is refused instead
+/// of launching the released row layout on it.
+#[cfg(feature = "cuda")]
+fn routed_padded_for_plan(local_inter: usize) -> Result<usize, String> {
+    let hidden = crate::plan::hidden();
+    sparkflash_ops::parts::routed_padded(hidden, local_inter).ok_or_else(|| {
+        format!(
+            "MoE: no routed instance was compiled at hidden {hidden} with a {local_inter}-wide rank intermediate"
+        )
+    })
+}
+
 /// Runs the layer-0 MoE routed chain on the four-rank arena: the router, the two gate/up launches,
 /// the weighted SWiGLU quantiser, the stored combine, the rank combine and the canonical all-reduce.
 ///
@@ -5159,11 +5177,15 @@ fn run_layer_moe_routed(
     let kernel_dir = request
         .kernel_cubin_dir
         .ok_or_else(|| "MoE: the loop has no kernel cubin directory".to_string())?;
+    // The baseline pins the released shape's bytes. A second-shape run stages cubins built from
+    // the same sources with another shape's macros under the released names; its integrity record
+    // is the open manifest's sha256, the same explicit escape the other cubin loads honor.
+    let unpinned_second_shape = std::env::var_os("SPARKFLASH_UNPINNED_SECOND_SHAPE").is_some();
     type CubinPin = (std::sync::Arc<[u8]>, (String, usize, String));
     let read_pin = |name: &str, want: usize| -> Result<CubinPin, String> {
         let (bytes, digest) = cached_cubin(&kernel_dir.join(name))
             .map_err(|error| format!("MoE: read {name}: {error}"))?;
-        if bytes.len() != want {
+        if !unpinned_second_shape && bytes.len() != want {
             return Err(format!(
                 "MoE: {name} is {} bytes, the pin is {want}",
                 bytes.len()
@@ -5206,7 +5228,7 @@ fn run_layer_moe_routed(
             .map_err(|error| format!("MoE: {what}: {error}"))
     };
     let local_inter = inter / world;
-    let padded_inter = sparkflash_kernels::moe_routed_device::WIDTH_PADDED;
+    let padded_inter = routed_padded_for_plan(local_inter)?;
     let x_bf16 = alloc(tokens * dim * 2, "router x bf16")?;
     let ids = alloc(routed_rows * 4, "router ids")?;
     let weights = alloc(routed_rows * 4, "router weights")?;
@@ -5480,6 +5502,7 @@ fn run_layer_moe_routed(
         };
         Ok(Layer0MoeRouted {
             rank,
+            padded_inter,
             pins,
             router_ids,
             router_weights,
@@ -8478,8 +8501,20 @@ fn run_layer_attention_projections(
     use sparkflash_kernels::mxfp8_dense_launch;
     use sparkflash_kernels::mxfp8_gemv_launch;
 
-    let wq_a_cols: usize = 1280;
-    let wkv_cols: usize = 512;
+    let wq_a_name = crate::plan::layer_claim(layer, "attn.wq_a.weight");
+    let wkv_name = crate::plan::layer_claim(layer, "attn.wkv.weight");
+    // The projections' output widths are the plan's (q_lora_rank and kv_lora_rank), not the
+    // released build's: the second shape writes 512-wide latents into the same row.
+    let (wq_a_cols, wq_a_inner) = bind.plan_index.b12x_geometry(wq_a_name)?;
+    let (wkv_cols, wkv_inner) = bind.plan_index.b12x_geometry(wkv_name)?;
+    for (name, inner) in [(wq_a_name, wq_a_inner), (wkv_name, wkv_inner)] {
+        if inner != crate::plan::hidden() {
+            return Err(format!(
+                "layer-0 projections: {name} reduces over {inner}, the plan's hidden is {}",
+                crate::plan::hidden()
+            ));
+        }
+    }
     if normed.len() != crate::plan::hidden() {
         return Err(format!(
             "layer-0 projections: the normed attention input is {} values, one row is {}",
@@ -8524,27 +8559,8 @@ fn run_layer_attention_projections(
         }
         Ok(*pair)
     };
-    let (wq_a_weight, wq_a_scales) = pair_for(crate::plan::layer_claim(layer, "attn.wq_a.weight"))?;
-    let (wkv_weight, wkv_scales) = pair_for(crate::plan::layer_claim(layer, "attn.wkv.weight"))?;
-    for (name, cols, inner) in [
-        (
-            &crate::plan::layer_claim(layer, "attn.wq_a.weight"),
-            wq_a_cols,
-            crate::plan::hidden(),
-        ),
-        (
-            &crate::plan::layer_claim(layer, "attn.wkv.weight"),
-            wkv_cols,
-            crate::plan::hidden(),
-        ),
-    ] {
-        let (planned_cols, planned_inner) = bind.plan_index.b12x_geometry(name)?;
-        if (planned_cols, planned_inner) != (cols, inner) {
-            return Err(format!(
-                "layer-0 projections: {name} is planned {planned_cols}x{planned_inner}, the launch expects {cols}x{inner}"
-            ));
-        }
-    }
+    let (wq_a_weight, wq_a_scales) = pair_for(wq_a_name)?;
+    let (wkv_weight, wkv_scales) = pair_for(wkv_name)?;
 
     let mut allocated = 0usize;
     let a_codes = cuda
@@ -8648,7 +8664,7 @@ fn run_layer_attention_projections(
         position,
         "layer0-attention-projections",
         "wq_a",
-        crate::plan::layer_claim(layer, "attn.wq_a.weight"),
+        wq_a_name,
         (wq_a_cols, crate::plan::hidden()),
         normed,
         &activation_codes,
@@ -8664,7 +8680,7 @@ fn run_layer_attention_projections(
         position,
         "layer0-attention-projections",
         "wkv",
-        crate::plan::layer_claim(layer, "attn.wkv.weight"),
+        wkv_name,
         (wkv_cols, crate::plan::hidden()),
         normed,
         &activation_codes,

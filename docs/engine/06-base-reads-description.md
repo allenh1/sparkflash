@@ -109,12 +109,17 @@ compares the greedy ids. All three prompts agree. The same plan opens at four ra
 names in `crates/sparkflash-deepseek-forward/tests/second_shape.rs`.
 
 The four-rank arm is the host arm here because the proof host has one GPU and the device arm's
-per-layer collectives are NCCL enqueues, which need four devices; the device boot resolves the
-same second shape through the catalogue and loads the second-shape cubins under the released
-names, and `scripts/second-shape.py run --device` is the form for a four-GPU host. A second-shape
-run is not baseline-pinned (the baseline pins the released bytes); it sets
-`SPARKFLASH_UNPINNED_SECOND_SHAPE=1`, and the open manifest records every cubin it loads with its
-sha256, which is that run's integrity record.
+per-layer collectives are NCCL enqueues, which need four devices. The device form is
+`scripts/second-shape.py run --device`: it stages the second-shape cubins under the released
+names, and `one-host-group.sh`'s `--cubins` selects the device arm (`--tp4-device`). The routed A8
+row padding and the layer-0 projection widths now come from the compiled instance table (640
+released, 128 here) and the plan's B12x geometry instead of 1,280/512, but the device arm still
+refuses a non-released DeepSeek routed shape at boot: the stored combine
+(`b12x_mxfp4_moe_stored_sm121.cu`) compiles and asserts the released 576/640 A8 row layout, so the
+second shape has no device combine. The refusal names the shape and points at the host arm; the
+host-arm result above is the proof. A second-shape run is not baseline-pinned (the baseline pins
+the released bytes); it sets `SPARKFLASH_UNPINNED_SECOND_SHAPE=1`, and the open manifest records
+every cubin it loads with its sha256, which is that run's integrity record.
 
 ## 4. The work
 
@@ -424,6 +429,12 @@ rather than defaulted. `b12x_hostw_gemv_m1_sm121.cu` is included by `opt_rows_sm
 include aliases the included entry macros onto the rows entry macros, so the opt_rows cubin keeps
 the included symbols and one shape.
 
+The routed A8 row is the same kind of instance argument one level up: `kernels/instances.toml`
+records `padded` beside each routed row's `intermediate` (640 released, 128 in the proof build),
+and the generator emits that table so the device MoE stage allocates and launches the compiled
+row rather than assuming the released 640. A plan shape with no compiled `(hidden, rank
+intermediate)` pair is refused by name.
+
 **The catalogue.** Five keys are generated from the instance list and the dimensions the sources
 actually fix: `deepseek-rows-norm` (RmsNorm, hidden), `deepseek-rows-mlp` (DenseMlp, hidden and
 `intermediate_multiple = 16`, the runtime bound the MMA bodies state), `deepseek-rows-gemm`
@@ -647,6 +658,7 @@ generates
 
 ```text
 CATALOGUE_DEEPSEEK_MLA = ANY.hidden_in(&[4096, 5120]).head_dim_in(&[512])
+    .hidden_heads_pairs(&[(4096, 32), (5120, 64)])
     .hidden_positions(&[(4096, 1048576), (5120, 2097152)])
 ```
 
@@ -719,7 +731,9 @@ CATALOGUE_DEEPSEEK_CSA2 = ANY.hidden_in(&[4096, 5120]).head_dim_in(&[512])
 ```
 
 and `src/parts.rs` uses it for `(Part::Csa2Compression, Image::Deepseek)`. The hand-written
-`ANY.hidden_equals(5120).min_ratio(1).positions(0, 1 << 21)` arm is gone.
+`ANY.hidden_equals(5120).min_ratio(1).positions(0, 1 << 21)` arm is gone. The part's rule widens
+the generated head-dimension set to `&[128, 512]`: the compression row's latent is 128 wide while
+the attention bodies take 512, so both are accepted.
 
 **The proof.** The three released cubins compiled to the baseline bytes under their instance
 defines on node0 (nvcc 13.0.88, CUDA 13.0, sm_121a), so neither

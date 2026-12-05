@@ -24,6 +24,27 @@ use std::path::PathBuf;
 use sparkflash_model_deepseek_v41::config::ModelConfig;
 use sparkflash_model_deepseek_v41::tensor::TensorPlan;
 
+#[test]
+fn the_device_arm_refuses_the_second_shape() {
+    let dir = fixture();
+    let plan = sparkflash_deepseek_forward::plan::plan_from_path(&dir, 4, 0).expect("the plan");
+    let reason = sparkflash_deepseek_forward::plan::device_arm_refusal(&plan)
+        .expect("the device arm's stored combine is compiled for the released shape");
+    assert!(reason.contains("stored combine"), "{reason}");
+    assert!(reason.contains("hidden 4096"), "{reason}");
+    let released = sparkflash_ops::EnginePlan::from_json(
+        include_str!("../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"),
+        sparkflash_model::Target::Sm121,
+        4,
+        0,
+    )
+    .expect("the released plan");
+    assert!(
+        sparkflash_deepseek_forward::plan::device_arm_refusal(&released).is_none(),
+        "the released routed shape is the device arm's"
+    );
+}
+
 fn fixture() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/second-shape")
 }

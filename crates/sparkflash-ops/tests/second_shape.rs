@@ -19,8 +19,9 @@
 //! Every part the released plan resolves must resolve here too: a shape left in code shows up as
 //! a part instance with no kernel, not as a device failure.
 
-use sparkflash_model::Target;
+use sparkflash_model::{Part, Target};
 use sparkflash_ops::EnginePlan;
+use sparkflash_ops::resolver::{Availability, KernelResolver};
 
 const CONFIG: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -38,4 +39,45 @@ fn the_second_shape_plans_at_four_ranks() {
             "rank {rank} resolves no catalogue symbols"
         );
     }
+}
+
+#[test]
+fn the_second_shape_resolves_every_served_part() {
+    let resolver = KernelResolver::new(Target::Sm121, Availability::Catalogue);
+    let served = sparkflash_ops::parts::serving_language(Target::Sm121);
+    for rank in 0..4 {
+        let plan = EnginePlan::from_path(CONFIG.as_ref(), Target::Sm121, 4, rank)
+            .unwrap_or_else(|error| panic!("rank {rank}: {error}"));
+        let resolved = resolver
+            .boot_check_serving(&plan, &served)
+            .unwrap_or_else(|errors| panic!("rank {rank}: {errors:?}"));
+        let served_parts = plan
+            .requirements()
+            .filter(|requirement| !is_vision(requirement.part))
+            .count();
+        assert_eq!(
+            resolved.len(),
+            2 * served_parts,
+            "rank {rank}: every served part resolved in both passes"
+        );
+        assert!(resolved.iter().all(|kernel| kernel.target == Target::Sm121));
+        assert!(
+            resolved.iter().any(|kernel| kernel.part == Part::Moe),
+            "rank {rank}: the routed experts resolved"
+        );
+    }
+}
+
+fn is_vision(part: Part) -> bool {
+    matches!(
+        part,
+        Part::Vision
+            | Part::VisionPatchEmbed
+            | Part::VisionPosition
+            | Part::VisionNorm
+            | Part::VisionAttention
+            | Part::VisionMlp
+            | Part::VisionDownsample
+            | Part::VisionMerger
+    )
 }

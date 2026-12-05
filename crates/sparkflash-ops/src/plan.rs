@@ -1112,6 +1112,10 @@ pub struct ShapeConstraint {
     /// The largest context each hidden width was built for, as `(hidden, positions)`; empty means
     /// any. A narrower build does not inherit a wider instance's context.
     pub hidden_positions: &'static [(usize, usize)],
+    /// The exact `(hidden, query heads)` pairs this implementation was built for; empty means
+    /// any. The head count is the model's global count, so the check multiplies the plan's
+    /// rank-local head count by its world.
+    pub hidden_heads_pairs: &'static [(usize, usize)],
     /// The tensor-parallel world this implementation requires, when named.
     pub world_equals: Option<usize>,
     /// The smallest tensor-parallel world this implementation addresses.
@@ -1176,6 +1180,7 @@ impl ShapeConstraint {
         hidden_streams_pairs: &[],
         routed_parts: &[],
         hidden_positions: &[],
+        hidden_heads_pairs: &[],
         world_equals: None,
         world_min: None,
     };
@@ -1457,6 +1462,13 @@ impl ShapeConstraint {
     #[must_use]
     pub const fn hidden_positions(mut self, pairs: &'static [(usize, usize)]) -> Self {
         self.hidden_positions = pairs;
+        self
+    }
+
+    /// Restrict the MLA body to these exact `(hidden, global query heads)` pairs.
+    #[must_use]
+    pub const fn hidden_heads_pairs(mut self, pairs: &'static [(usize, usize)]) -> Self {
+        self.hidden_heads_pairs = pairs;
         self
     }
 
@@ -1893,6 +1905,30 @@ impl ShapeConstraint {
                 return Err(format!(
                     "positions {} exceed the {} the {}-wide build serves",
                     geometry.positions, max, geometry.hidden
+                ));
+            }
+        }
+        if !self.hidden_heads_pairs.is_empty() {
+            if geometry.hidden == 0 || geometry.heads == 0 || geometry.world == 0 {
+                return Err(format!(
+                    "MLA heads are unknown (hidden {}, heads {}, world {}) but the kernel was built for {:?}",
+                    geometry.hidden, geometry.heads, geometry.world, self.hidden_heads_pairs
+                ));
+            }
+            let Some(global) = geometry.heads.checked_mul(geometry.world) else {
+                return Err(format!(
+                    "MLA heads {} at world {} overflow the global head count the kernel was built for {:?}",
+                    geometry.heads, geometry.world, self.hidden_heads_pairs
+                ));
+            };
+            if !self
+                .hidden_heads_pairs
+                .iter()
+                .any(|(hidden, heads)| *hidden == geometry.hidden && *heads == global)
+            {
+                return Err(format!(
+                    "MLA shape (hidden, query heads) ({}, {}) is not one of {:?}",
+                    geometry.hidden, global, self.hidden_heads_pairs
                 ));
             }
         }

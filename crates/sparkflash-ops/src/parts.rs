@@ -5865,6 +5865,16 @@ mod tests {
                 .hidden_positions
                 .contains(&(4096, 1 << 20))
         );
+        assert!(
+            CATALOGUE_DEEPSEEK_MLA
+                .hidden_heads_pairs
+                .contains(&(5120, 64))
+        );
+        assert!(
+            CATALOGUE_DEEPSEEK_MLA
+                .hidden_heads_pairs
+                .contains(&(4096, 32))
+        );
         assert!(CATALOGUE_DEEPSEEK_MLA.top_k_in.is_empty());
         assert!(CATALOGUE_DEEPSEEK_INDEXER.hidden_in.contains(&5120));
         assert_eq!(CATALOGUE_DEEPSEEK_INDEXER.head_dim_in, &[128]);
@@ -5881,6 +5891,7 @@ mod tests {
             head_dim: 512,
             kv_lora: 512,
             heads: 16,
+            world: 4,
             positions: 1 << 20,
             ..crate::PartGeometry::new()
         };
@@ -5902,6 +5913,29 @@ mod tests {
             CATALOGUE_DEEPSEEK_MLA.accepts(&wider_context).is_err(),
             "the 4096-wide build does not inherit the 5120-wide instance's context"
         );
+        for (what, mixed) in [
+            (
+                "the released width beside the proof build's head count",
+                crate::PartGeometry {
+                    hidden: 5120,
+                    heads: 8,
+                    ..mla
+                },
+            ),
+            (
+                "the proof width beside the released head count",
+                crate::PartGeometry {
+                    hidden: 4096,
+                    heads: 16,
+                    ..mla
+                },
+            ),
+        ] {
+            assert!(
+                CATALOGUE_DEEPSEEK_MLA.accepts(&mixed).is_err(),
+                "{what} is refused: {mixed:?}"
+            );
+        }
 
         let indexer = crate::PartGeometry {
             hidden: 5120,
@@ -5973,6 +6007,17 @@ mod tests {
                 "a stream count no instance pairs with that width is refused: {mixed:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_routed_row_padding_is_the_compiled_instance_value() {
+        // The A8 staging row is an instance argument, not a formula: the released build pads 576
+        // rank-local columns to 640, while the proof build's 128-wide row needs no padding. A
+        // plan shape no routed instance proves has no padding at all.
+        assert_eq!(routed_padded(5120, 576), Some(640));
+        assert_eq!(routed_padded(4096, 128), Some(128));
+        assert_eq!(routed_padded(5120, 128), None);
+        assert_eq!(routed_padded(4096, 576), None);
     }
 
     #[test]

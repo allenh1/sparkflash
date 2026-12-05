@@ -132,6 +132,15 @@ fn generate() -> String {
     let mut hidden_streams: BTreeMap<String, BTreeSet<(u64, u64)>> = BTreeMap::new();
     let mut routed_parts: BTreeMap<String, BTreeSet<(u64, u64, u64, u64)>> = BTreeMap::new();
     let mut hidden_positions: BTreeMap<String, BTreeSet<(u64, u64)>> = BTreeMap::new();
+    // An MLA body compiles the model's query-head count beside its width: the released 64 and
+    // the proof build's 32 are different bodies, so a width beside the other build's head count
+    // is a shape no instance was built for.
+    let mut hidden_heads: BTreeMap<String, BTreeSet<(u64, u64)>> = BTreeMap::new();
+    // The A8 row padding each routed instance was compiled at, keyed by the (hidden, per-rank
+    // intermediate) pair it belongs to. The plan carries the real width; the kernel's staging
+    // row is the padded one, so the stage must read the compiled value rather than assume the
+    // released 640.
+    let mut routed_padded: BTreeMap<(u64, u64), BTreeSet<u64>> = BTreeMap::new();
     // The compression ratio a CSA2 instance proves. The source takes the ratio at run time, so
     // the catalogue carries the minimum the released instances name rather than an equality.
     let mut ratio: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
@@ -222,6 +231,14 @@ fn generate() -> String {
                     .insert(positive("ratio").unwrap_or_else(|| {
                         panic!("sparkflash-ops: {key} has no positive integer ratio")
                     }));
+            }
+            if family == "mla" {
+                hidden_heads.entry(key.clone()).or_default().insert((
+                    width,
+                    positive("heads").unwrap_or_else(|| {
+                        panic!("sparkflash-ops: {key} has no positive integer heads")
+                    }),
+                ));
             }
             let bound = positive("positions").unwrap_or_else(|| {
                 panic!("sparkflash-ops: {key} has no positive integer positions")
@@ -338,6 +355,14 @@ fn generate() -> String {
                     .or_default()
                     .insert((width, intermediate, e, k));
             }
+        }
+        if let Some(intermediate) = positive("intermediate")
+            && let Some(padded) = positive("padded")
+        {
+            routed_padded
+                .entry((width, intermediate))
+                .or_default()
+                .insert(padded);
         }
         if let Some(multiple) = table.get("intermediate_multiple") {
             let multiple = multiple
@@ -477,6 +502,9 @@ fn generate() -> String {
                 let min = values.iter().min().expect("one compression ratio");
                 parts.push(format!(".min_ratio({min})"));
             }
+            if let Some(pairs) = hidden_heads.get(key) {
+                parts.push(format!(".hidden_heads_pairs({})", pair_list(pairs)));
+            }
             if let Some(bounds) = hidden_positions.get(key) {
                 parts.push(format!(".hidden_positions({})", pair_list(bounds)));
             }
@@ -577,5 +605,44 @@ fn generate() -> String {
             "pub(crate) const {name}: ShapeConstraint = {expression};"
         );
     }
+    // The routed bodies' A8 row padding is instance data, not a formula: a plan knows the real
+    // per-rank intermediate, and the stage needs the width the cubin was compiled at. Emit the
+    // compiled pairs so the device stage can refuse a width no instance proves instead of
+    // launching the released row layout on it.
+    let mut padded_rows = Vec::new();
+    for ((hidden, intermediate), values) in &routed_padded {
+        assert_eq!(
+            values.len(),
+            1,
+            "sparkflash-ops: ({hidden}, {intermediate}) names {values:?} routed paddings"
+        );
+        let padded = values.iter().next().expect("one padding");
+        padded_rows.push(format!(
+            "({hidden}usize, {intermediate}usize, {padded}usize)"
+        ));
+    }
+    let _ = writeln!(
+        generated,
+        "/// The routed A8 row padding each compiled instance names, by (hidden, rank intermediate)."
+    );
+    let _ = writeln!(
+        generated,
+        "pub const ROUTED_PADDED: &[(usize, usize, usize)] = &[{}];",
+        padded_rows.join(", ")
+    );
+    let _ = writeln!(
+        generated,
+        "/// The routed row padding a compiled instance names for this plan shape, if any."
+    );
+    let _ = writeln!(generated, "#[must_use]");
+    let _ = writeln!(
+        generated,
+        "pub fn routed_padded(hidden: usize, intermediate: usize) -> Option<usize> {{"
+    );
+    let _ = writeln!(
+        generated,
+        "    ROUTED_PADDED.iter().find_map(|(h, i, padded)| (*h == hidden && *i == intermediate).then_some(*padded))"
+    );
+    let _ = writeln!(generated, "}}");
     generated
 }

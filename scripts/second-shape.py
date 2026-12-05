@@ -244,7 +244,11 @@ def main() -> int:
     run_parser.add_argument(
         "--device",
         action="store_true",
-        help="run the device arm (needs four GPUs); default is the four-rank host arm",
+        help=(
+            "select the device arm (needs four GPUs); it refuses the second shape at boot because "
+            "its stored combine still compiles the released A8 row layout, so the default four-rank "
+            "host arm is the proof"
+        ),
     )
     run_parser.add_argument("--port", type=int, default=8126)
     run_parser.add_argument("--max-tokens", type=int, default=8)

@@ -221,6 +221,41 @@ pub fn plan_from_path(dir: &Path, world: usize, rank: usize) -> Result<EnginePla
         .map_err(|error| format!("the checkpoint plan {}: {error}", config.display()))
 }
 
+/// Why the device arm cannot run this plan's routed shape, if it cannot.
+///
+/// The device arm's stored combine (`b12x_mxfp4_moe_stored_sm121.cu`) derives its stored row and
+/// A-operand strides from the released 576/640 macros and asserts them, so a routed shape it was
+/// not built for has no device combine. The host arm serves the second shape; the serve gate turns
+/// this into a named boot refusal.
+#[must_use]
+pub fn device_arm_refusal(plan: &EnginePlan) -> Option<String> {
+    let moe = plan
+        .requirements()
+        .find(|requirement| requirement.part == Part::Moe)?;
+    let geometry = moe.geometry;
+    // The compiled geometry is the kernels crate's, not a second copy here.
+    let released = sparkflash_kernels::moe_routed_device::MoeRoutedGeometry::released();
+    let compiled = (
+        released.dim,
+        released.local_inter(),
+        released.experts,
+        released.top_k,
+    );
+    let planned = (
+        geometry.hidden,
+        geometry.intermediate,
+        geometry.experts,
+        geometry.top_k,
+    );
+    (planned != compiled).then(|| {
+        format!(
+            "the device arm's stored combine still compiles the released ({}, {}, {}, {}) A8 row layout; the plan's routed shape is (hidden {}, intermediate {}, experts {}, top-k {}). Run this checkpoint on the host arm (scripts/second-shape.py without --device)",
+            compiled.0, compiled.1, compiled.2, compiled.3,
+            planned.0, planned.1, planned.2, planned.3
+        )
+    })
+}
+
 /// The released values, built from the checkpoint plan.
 ///
 /// # Errors
@@ -573,6 +608,22 @@ pub fn symbol_at(
         })
 }
 
+/// [symbol_at], refusing a position whose symbol is not the role this forward launches.
+///
+/// The catalogue entry's order is the layout's claim order, so a new symbol inserted ahead of one
+/// the forward uses would silently repoint a handle at another valid body. Each handle states the
+/// role token it expects; a reorder then fails at open by name instead of launching the wrong
+/// kernel.
+fn handle_at(part: Part, position: usize, role: &str) -> Result<&'static str, ConfigError> {
+    let symbol = symbol_at(None, part, position)?;
+    if !symbol.contains(role) {
+        return Err(format!(
+            "the plan's {part:?} entry at position {position} is {symbol}, which is not the {role} handle this forward launches"
+        ));
+    }
+    Ok(symbol)
+}
+
 /// The kernel handles the forward opens, all read from the plan's catalogue entries.
 #[derive(Debug, Clone, Copy)]
 pub struct KernelHandles {
@@ -680,29 +731,29 @@ impl KernelHandles {
     /// A part whose catalogue entry is missing the position this forward launches.
     pub fn from_plan() -> Result<Self, ConfigError> {
         Ok(Self {
-            moe_router: symbol_at(None, Part::MoeRouter, 0)?,
-            routed_gate_up: symbol_at(None, Part::Moe, 9)?,
-            weighted_swiglu: symbol_at(None, Part::Activation, 1)?,
-            stored_combine: symbol_at(None, Part::Moe, 0)?,
-            swiglu: symbol_at(None, Part::Activation, 0)?,
-            lm_head: symbol_at(None, Part::LmHead, 0)?,
-            rmsnorm: symbol_at(None, Part::RmsNorm, 0)?,
-            wo_a_native: symbol_at(None, Part::DenseGemm, 0)?,
-            flash_mla_seq: symbol_at(None, Part::MlaAttention, 8)?,
-            engram_embed: symbol_at(None, Part::Engram, 0)?,
-            engram_gate_write: symbol_at(None, Part::Engram, 1)?,
-            engram_wkv: symbol_at(None, Part::Engram, 2)?,
-            ref_select: symbol_at(None, Part::SparseIndexer, 19)?,
-            mtp_router: symbol_at(None, Part::MoeRouter, 3)?,
-            mtp_gate_up: symbol_at(None, Part::Moe, 2)?,
-            mtp_down_combine: symbol_at(None, Part::Moe, 4)?,
-            mtp_gate_up_dedup: symbol_at(None, Part::Moe, 11)?,
-            mtp_down_dedup: symbol_at(None, Part::Moe, 8)?,
-            mtp_combine: symbol_at(None, Part::MoeCombine, 2)?,
-            mtp_plan: symbol_at(None, Part::MoePlan, 1)?,
-            router_opt: symbol_at(None, Part::MoeRouter, 2)?,
-            gemv: symbol_at(None, Part::DenseGemm, 1)?,
-            compressed_append: symbol_at(None, Part::Csa2Compression, 0)?,
+            moe_router: handle_at(Part::MoeRouter, 0, "moe_router")?,
+            routed_gate_up: handle_at(Part::Moe, 9, "routed_gate_up")?,
+            weighted_swiglu: handle_at(Part::Activation, 1, "weighted")?,
+            stored_combine: handle_at(Part::Moe, 0, "moe_stored")?,
+            swiglu: handle_at(Part::Activation, 0, "swiglu")?,
+            lm_head: handle_at(Part::LmHead, 0, "cert_lm_head")?,
+            rmsnorm: handle_at(Part::RmsNorm, 0, "rmsnorm")?,
+            wo_a_native: handle_at(Part::DenseGemm, 0, "wo_a")?,
+            flash_mla_seq: handle_at(Part::MlaAttention, 8, "flash_mla_csa2_seq")?,
+            engram_embed: handle_at(Part::Engram, 0, "engram_embed")?,
+            engram_gate_write: handle_at(Part::Engram, 1, "engram_gate_write")?,
+            engram_wkv: handle_at(Part::Engram, 2, "engram_wkv")?,
+            ref_select: handle_at(Part::SparseIndexer, 19, "ref_select")?,
+            mtp_router: handle_at(Part::MoeRouter, 3, "e128k3")?,
+            mtp_gate_up: handle_at(Part::Moe, 2, "gate_up_k3")?,
+            mtp_down_combine: handle_at(Part::Moe, 4, "down_combine_k3")?,
+            mtp_gate_up_dedup: handle_at(Part::Moe, 11, "gate_up_dedup_k3")?,
+            mtp_down_dedup: handle_at(Part::Moe, 8, "down_dedup")?,
+            mtp_combine: handle_at(Part::MoeCombine, 2, "combine_k3")?,
+            mtp_plan: handle_at(Part::MoePlan, 1, "opt_moe_plan")?,
+            router_opt: handle_at(Part::MoeRouter, 2, "opt_router")?,
+            gemv: handle_at(Part::DenseGemm, 1, "gemv_m1")?,
+            compressed_append: handle_at(Part::Csa2Compression, 0, "compressed_append")?,
             dense_fallback: artifact_stem(Part::DenseGemm, "b12x_mxfp8_dense_sm121")?,
             wo_a_fallback: artifact_stem(Part::DenseGemm, "b12x_mxfp8_wo_a_sm121")?,
             flash_mla_fallback: artifact_stem(Part::MlaAttention, "flash_mla_csa2_sm121")?,
