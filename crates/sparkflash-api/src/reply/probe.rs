@@ -88,13 +88,107 @@ fn common_prefix(left: &str, right: &str) -> usize {
         .map_or_else(|| left.len().min(right.len()), |((at, _), _)| at)
 }
 
+/// One assistant turn as the model's own prompt writes it (doc 11 T4): the generation prompt
+/// for the turns before it, and the text the written turn adds past that prompt, cut at the first
+/// stop as the engine stops there. That text is what the model was trained to reply.
+#[derive(Debug, Clone)]
+pub struct WrittenTurn {
+    /// The generation prompt's text.
+    pub generation: String,
+    /// The reply: the turn past the generation prompt, cut at the first stop.
+    pub reply: String,
+}
+
+impl WrittenTurn {
+    /// The turn from the generation prompt's text and the written conversation's text.
+    fn from_texts(generation: String, written: &str, stops: &[String]) -> Self {
+        let mut reply = &written[common_prefix(&generation, written)..];
+        if let Some(at) = stops
+            .iter()
+            .filter_map(|stop| reply.find(stop.as_str()))
+            .min()
+        {
+            reply = &reply[..at];
+        }
+        Self {
+            reply: reply.to_owned(),
+            generation,
+        }
+    }
+
+    /// Renders assistant message `turn` of `request` (an OpenAI chat body) through `codec`: the
+    /// generation prompt for the messages before it, then those messages with it written out.
+    /// `stops` are the spellings generation stops on ([super::stop_spellings]).
+    ///
+    /// # Errors
+    ///
+    /// The codec's refusal of either render, or a codec that builds no text.
+    pub fn render(
+        codec: &dyn PromptCodec,
+        request: &Value,
+        turn: usize,
+        stops: &[String],
+    ) -> Result<Self, String> {
+        let messages = request
+            .get("messages")
+            .and_then(Value::as_array)
+            .ok_or("the request has no messages")?;
+        if messages
+            .get(turn)
+            .and_then(|message| message.get("role"))
+            .and_then(Value::as_str)
+            != Some("assistant")
+        {
+            return Err(format!("message {turn} is not an assistant turn"));
+        }
+        let mut generation = request.clone();
+        generation["messages"] = Value::Array(messages[..turn].to_vec());
+        let mut written = request.clone();
+        written["messages"] = Value::Array(messages[..=turn].to_vec());
+        if !written
+            .get("chat_template_kwargs")
+            .is_some_and(Value::is_object)
+        {
+            written["chat_template_kwargs"] = json!({});
+        }
+        written["chat_template_kwargs"]["add_generation_prompt"] = Value::Bool(false);
+        let render = |request: &Value| -> Result<String, String> {
+            codec
+                .render_text(request)
+                .ok_or_else(|| "the prompt builds its ids without a text step".to_owned())?
+                .map_err(|error| error.to_string())
+        };
+        Ok(Self::from_texts(
+            render(&generation)?,
+            &render(&written)?,
+            stops,
+        ))
+    }
+
+    /// Whether `format` reads this reply from inside a reasoning block, and the text it reads.
+    ///
+    /// The reply starts inside a reasoning block when the generation prompt ends on the
+    /// format's open spelling; a prompt that leaves the open to the reply has it read there.
+    #[must_use]
+    pub fn reading(&self, format: &ReplyFormat) -> (bool, &str) {
+        let reply = self.reply.as_str();
+        if let Some((open, _)) = format.think {
+            if self.generation.trim_end().ends_with(open) {
+                return (true, reply);
+            }
+            if let Some(rest) = reply.trim_start().strip_prefix(open) {
+                return (true, rest);
+            }
+        }
+        (false, reply)
+    }
+}
+
 /// A probe's result: the reply the prompt writes for the probe turn.
 #[derive(Debug)]
 pub(super) struct Probe {
-    /// The generation prompt's text.
-    generation: String,
-    /// The reply: the probe turn past the generation prompt, cut at the first stop.
-    reply: String,
+    /// The probe turn as the prompt writes it.
+    turn: WrittenTurn,
     /// Whether the prompt kept the probe's reasoning.
     kept_reasoning: bool,
 }
@@ -128,47 +222,27 @@ impl Probe {
                     })?
             }
         };
-        let mut reply = &written[common_prefix(&generation, &written)..];
-        if let Some(at) = stops
-            .iter()
-            .filter_map(|stop| reply.find(stop.as_str()))
-            .min()
-        {
-            reply = &reply[..at];
-        }
+        let turn = WrittenTurn::from_texts(generation, &written, stops);
         Ok(Self {
-            kept_reasoning: reply.contains(REASONING),
-            reply: reply.to_owned(),
-            generation,
+            kept_reasoning: turn.reply.contains(REASONING),
+            turn,
         })
     }
 
     /// Whether the prompt writes the probe's call at all.
     pub(super) fn writes_the_call(&self) -> bool {
-        self.reply.contains(TOOL)
+        self.turn.reply.contains(TOOL)
     }
 
     /// The reply text, for a refusal.
     pub(super) fn reply(&self) -> &str {
-        &self.reply
+        &self.turn.reply
     }
 
     /// Whether `format` parses the probe's call back exactly, with its reasoning when the
-    /// prompt kept it.
-    ///
-    /// The reply starts inside a reasoning block when the generation prompt ends on the
-    /// format's open spelling; a prompt that leaves the open to the reply has it read there.
+    /// prompt kept it ([WrittenTurn::reading]).
     pub(super) fn matches(&self, format: &ReplyFormat) -> bool {
-        let mut reply = self.reply.as_str();
-        let mut thinking = false;
-        if let Some((open, _)) = format.think {
-            if self.generation.trim_end().ends_with(open) {
-                thinking = true;
-            } else if let Some(rest) = reply.trim_start().strip_prefix(open) {
-                reply = rest;
-                thinking = true;
-            }
-        }
+        let (thinking, reply) = self.turn.reading(format);
         let parsed = (format.parse)(reply, thinking);
         let call = ParsedCall {
             name: TOOL.to_owned(),

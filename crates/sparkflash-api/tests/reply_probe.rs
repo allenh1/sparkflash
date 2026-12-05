@@ -275,3 +275,194 @@ fn every_released_template_takes_one_reply_format() {
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }
+
+/// `text` in pieces of `size` characters.
+fn pieces(text: &str, size: usize) -> Vec<&str> {
+    let mut cuts: Vec<usize> = text
+        .char_indices()
+        .map(|(at, _)| at)
+        .step_by(size)
+        .collect();
+    cuts.push(text.len());
+    cuts.windows(2).map(|cut| &text[cut[0]..cut[1]]).collect()
+}
+
+/// The calls an assistant message carries, as a parsed reply holds them.
+fn message_calls(message: &Value) -> Vec<sparkflash_api::reply::ParsedCall> {
+    message
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .map(|calls| {
+            calls
+                .iter()
+                .map(|call| sparkflash_api::reply::ParsedCall {
+                    name: call["function"]["name"]
+                        .as_str()
+                        .expect("a call names its function")
+                        .to_owned(),
+                    arguments: match &call["function"]["arguments"] {
+                        Value::String(text) => serde_json::from_str(text)
+                            .unwrap_or_else(|_| Value::String(text.clone())),
+                        other => other.clone(),
+                    },
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The reply corpus gate (doc 11 T4): every corpus assistant turn that carries a tool call or a
+/// reasoning block, written by each released template, parses back through the format the probe
+/// chose for it, with the corpus's own calls and reasoning. The same text streamed in pieces of
+/// every tested size parses to the same reply, a reasoning channel split ahead of the parser
+/// (the device's split) leaves the same calls, and no call marker reaches the content.
+///
+/// The server's render of each template equals the producer's on this corpus (P4's gate,
+/// `tests/prompt_corpus.rs`), so these are the producer's own written turns.
+#[test]
+#[ignore = "needs SPARKFLASH_RELEASE_TEXTS"]
+fn every_capture_parses_the_same_streamed_and_buffered() {
+    let root = std::env::var_os("SPARKFLASH_RELEASE_TEXTS")
+        .map(PathBuf::from)
+        .expect("SPARKFLASH_RELEASE_TEXTS names the release text set");
+    let corpus_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../proof/prompt/corpus.json");
+    let corpus: Value =
+        serde_json::from_slice(&std::fs::read(&corpus_path).expect("the corpus reads"))
+            .expect("the corpus is JSON");
+    let cases = sparkflash_api::prompt_capture::corpus_cases(&corpus).expect("corpus cases");
+    let mut found = Vec::new();
+    templated(&root, &mut found);
+    let mut lines = Vec::new();
+    let mut failures = Vec::new();
+    let mut checked_formats = std::collections::BTreeSet::new();
+    for directory in &found {
+        let label = directory
+            .strip_prefix(&root)
+            .unwrap_or(directory)
+            .display()
+            .to_string();
+        let Ok(codec) = TemplateCodec::open(
+            directory,
+            &directory.join("tokenizer.json"),
+            TemplateOptions::default(),
+        ) else {
+            lines.push(format!("{label}: does not open"));
+            continue;
+        };
+        let stop_ids = stops(directory, &codec);
+        let reply = match Reply::choose(&codec, &stop_ids, None) {
+            Ok(reply) => reply,
+            Err(error) => {
+                lines.push(format!("{label}: refused ({error})"));
+                continue;
+            }
+        };
+        let Some(format) = reply.format() else {
+            lines.push(format!("{label}: plain"));
+            continue;
+        };
+        let stop_texts = sparkflash_api::reply::stop_spellings(&codec, &stop_ids);
+        let (mut checked, mut refused) = (0, Vec::new());
+        for case in cases {
+            let id = case["id"].as_str().unwrap_or("?");
+            let body = &case["body"];
+            let Some(messages) = body["messages"].as_array() else {
+                continue;
+            };
+            for (turn, message) in messages.iter().enumerate() {
+                let calls = message_calls(message);
+                let reasoning = message
+                    .get("reasoning_content")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty());
+                if message["role"] != "assistant" || (calls.is_empty() && reasoning.is_none()) {
+                    continue;
+                }
+                let at = format!("{label} [{}] {id} turn {turn}", format.name);
+                let written = match sparkflash_api::reply::WrittenTurn::render(
+                    &codec,
+                    body,
+                    turn,
+                    &stop_texts,
+                ) {
+                    Ok(written) => written,
+                    Err(error) => {
+                        refused.push(format!("{id} turn {turn}: {error}"));
+                        continue;
+                    }
+                };
+                let (thinking, text) = written.reading(format);
+                let buffered = (format.parse)(text, thinking);
+                if !calls.is_empty() && buffered.calls != calls {
+                    failures.push(format!(
+                        "{at}: calls {:?}, the corpus has {calls:?}; written {text:?}",
+                        buffered.calls
+                    ));
+                }
+                if let Some(reasoning) = reasoning
+                    && text.contains(reasoning)
+                    && buffered.reasoning.trim() != reasoning
+                {
+                    failures.push(format!(
+                        "{at}: reasoning {:?}, the corpus has {reasoning:?}",
+                        buffered.reasoning
+                    ));
+                }
+                for marker in format
+                    .markers
+                    .iter()
+                    .chain(&[sparkflash_api::reply::tool_block::CALL_OPEN, "｜DSML｜"])
+                {
+                    if buffered.content.contains(marker) {
+                        failures.push(format!("{at}: {marker:?} in the content {text:?}"));
+                    }
+                }
+                for size in [1, 2, 3, 7, 16] {
+                    match (format.stream)(&pieces(text, size), thinking) {
+                        Ok(streamed) if streamed == buffered => {}
+                        Ok(streamed) => failures.push(format!(
+                            "{at}: streamed in {size}s {streamed:?}, buffered {buffered:?}"
+                        )),
+                        Err(error) => {
+                            failures.push(format!("{at}: streamed in {size}s refused: {error}"));
+                        }
+                    }
+                }
+                // The device splits the reasoning channel ahead of the layer (Layer::CallsOnly).
+                if thinking && let Some((_, close)) = format.think {
+                    let after = text.split_once(close).map_or("", |(_, after)| after);
+                    match (format.stream)(&pieces(after, 1), false) {
+                        Ok(split) if split.calls == buffered.calls => {}
+                        Ok(split) => failures.push(format!(
+                            "{at}: calls after the split {:?}, whole {:?}",
+                            split.calls, buffered.calls
+                        )),
+                        Err(error) => failures.push(format!("{at}: after the split: {error}")),
+                    }
+                }
+                checked += 1;
+            }
+        }
+        if checked > 0 {
+            checked_formats.insert(format.name);
+        }
+        lines.push(format!(
+            "{label} [{}]: {checked} turns round-tripped, {} not rendered {refused:?}",
+            format.name,
+            refused.len()
+        ));
+    }
+    println!("{}", lines.join("\n"));
+    for format in [
+        "dsml",
+        "tool_call_arg_key",
+        "tool_call_function",
+        "typed_messages",
+    ] {
+        if !checked_formats.contains(format) {
+            failures.push(format!("no release round-tripped a {format} turn"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
