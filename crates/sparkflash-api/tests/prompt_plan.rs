@@ -33,7 +33,7 @@ fn chat_prompt_matches_the_template_for_a_plain_turn() {
 }
 
 #[test]
-fn plan_with_a_schema_closes_thinking() {
+fn plan_with_a_schema_builds_the_turn_without_thinking() {
     let seam = seam();
     let request = json!({
         "model": "m",
@@ -42,10 +42,15 @@ fn plan_with_a_schema_closes_thinking() {
         "response_format": {"type": "json_schema", "json_schema": {"name": "x", "schema": {"type": "object"}}}
     });
     let ids = chat_prompt(&seam, &request, true).expect("schema turn");
-    let mut open = seam.encode_chat(&request).expect("encode");
+    let open = seam.encode_chat(&request).expect("encode");
     assert!(seam.opens_thinking(&open), "the turn would reason");
-    assert!(seam.close_thinking(&mut open));
-    assert_eq!(ids, open, "thinking is closed in place");
+    let mut chat = request.clone();
+    chat["chat_template_kwargs"] = json!({"thinking": false, "enable_thinking": false});
+    assert_eq!(
+        ids,
+        seam.encode_chat(&chat).expect("encode"),
+        "built in chat mode, as the encoder builds it (D185)"
+    );
     let refused = chat_prompt(&seam, &request, false).expect_err("unconstrained schema");
     assert!(refused.to_string().contains("response_format"), "{refused}");
 }

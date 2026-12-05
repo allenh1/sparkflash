@@ -73,7 +73,8 @@ pub(crate) fn refuse_schema_with_forced_call(
 /// Guided decoding and forced tool calls emit directly into the visible content/tool channel
 /// without a reasoning block on this turn. The conversation's rendered prefix stays unchanged so
 /// the KV cache still matches prior turns; the trailing thinking tag is closed on the encoded
-/// prompt (`chat_prompt_ids`). Returns whether thinking was suppressed.
+/// prompt (`chat_prompt_ids`), or the turn is re-rendered without thinking where the codec builds
+/// it differently (DeepSeek's encoder, D185). Returns whether thinking was suppressed.
 pub(crate) fn suppress_thinking(
     spec: &mut ReasoningSpec,
     schema_enforced: bool,
@@ -177,13 +178,13 @@ pub(crate) fn refuse_empty_messages(request: &ChatCompletionRequest) -> Result<(
 pub fn chat_prompt_ids(seam: &dyn PromptCodec, plan: &PromptPlan) -> Result<Vec<u32>, ApiError> {
     let mut ids = seam.encode_chat(&plan.raw).map_err(prompt_codec_error)?;
     let closed = !plan.thinking && seam.close_thinking(&mut ids);
-    if plan.suppress_thinking && !closed {
-        // The rendered prompt did not end on the opening think tag, so closing it in place is not
-        // possible: re-render with the template's own thinking switch, which costs the turn's
-        // prefix cache but keeps the prompt well formed. (A turn the client asked not to reason
-        // was rendered without it already.) Both switches are set over the client's other kwargs:
-        // the template reasons when either is true, and a top-level reasoning_effort fills in
-        // enable_thinking when it is absent.
+    if !closed && (plan.suppress_thinking || (!plan.thinking && seam.opens_thinking(&ids))) {
+        // The turn does not reason but its thinking was not closed in place (the prompt did not
+        // end on the opening think tag, or the codec builds a turn without thinking differently,
+        // as DeepSeek's encoder does: D185): re-render with the template's own thinking switch,
+        // which costs the turn's prefix cache but keeps the prompt well formed. Both switches are
+        // set over the client's other kwargs: the template reasons when either is true, and a
+        // top-level reasoning_effort fills in enable_thinking when it is absent.
         if let Some(object) = plan.raw.as_object() {
             let mut restated = object.clone();
             let mut kwargs = restated

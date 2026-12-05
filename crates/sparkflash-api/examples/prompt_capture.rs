@@ -18,7 +18,7 @@
 //! `cargo run -p sparkflash-api --example prompt_capture -- DIR CORPUS --legacy KIND`
 //! builds today's hand-written codec the way the serve path's `dynamic::codec` does (KIND is
 //! glm, inkling, qwen, qwen4 or deepseek); `--new [--thinking-switch NAME] [--delimiters O,C]
-//! [--now EPOCH]` builds the checkpoint's own template codec. `--source` opens the prompt the
+//! [--now EPOCH] [--effort ...]` builds the checkpoint's own template codec. `--source` opens the prompt the
 //! way serve does (doc 11's precedence over the matching layout, its `[prompt]` values checked
 //! and carried as the codec's controls). `--tokenizer FILE` overrides DIR/tokenizer.json.
 
@@ -32,7 +32,7 @@ use sparkflash_api::template_codec::{TemplateCodec, TemplateOptions};
 use sparkflash_model::PromptCodec;
 use sparkflash_model::architecture::Architecture;
 
-const USAGE: &str = "usage: prompt_capture DIR CORPUS (--legacy KIND | --new [--thinking-switch NAME] [--delimiters OPEN,CLOSE] [--now EPOCH] | --source) [--tokenizer FILE]";
+const USAGE: &str = "usage: prompt_capture DIR CORPUS (--legacy KIND | --new [--thinking-switch NAME] [--delimiters OPEN,CLOSE] [--now EPOCH] [--effort VARIABLE=NAME,...[;MIN,MAX][;off=NAME,...]] | --source) [--tokenizer FILE]";
 
 fn open_dsml(path: &std::path::Path, _: &Architecture) -> Result<Arc<dyn PromptCodec>, String> {
     sparkflash_model_deepseek_v41::encoding::TokenizerSeam::from_path(path)
@@ -111,6 +111,41 @@ fn main() -> Result<(), String> {
                     now.parse()
                         .map_err(|error| format!("--now {now}: {error}"))?,
                 );
+            }
+            "--effort" => {
+                // VARIABLE=NAME,NAME[;MIN,MAX][;off=NAME,NAME]
+                let text = value()?;
+                let mut parts = text.split(';');
+                let (variable, names) = parts
+                    .next()
+                    .and_then(|head| head.split_once('='))
+                    .ok_or("--effort VARIABLE=NAME,...[;MIN,MAX][;off=NAME,...]")?;
+                let list = |names: &str| -> Vec<String> {
+                    names
+                        .split(',')
+                        .filter(|name| !name.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                };
+                let mut effort = sparkflash_model::layout::LayoutEffort {
+                    variable: variable.to_string(),
+                    names: list(names),
+                    range: None,
+                    off: Vec::new(),
+                };
+                for part in parts {
+                    if let Some(off) = part.strip_prefix("off=") {
+                        effort.off = list(off);
+                    } else {
+                        let (low, high) = part.split_once(',').ok_or("--effort range MIN,MAX")?;
+                        let number = |text: &str| {
+                            text.parse::<f64>()
+                                .map_err(|error| format!("--effort {text}: {error}"))
+                        };
+                        effort.range = Some([number(low)?, number(high)?]);
+                    }
+                }
+                options.efforts = Some(effort);
             }
             "--tokenizer" => tokenizer = PathBuf::from(value()?),
             other => return Err(format!("unknown argument {other:?}\n{USAGE}")),
