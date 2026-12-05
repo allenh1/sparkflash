@@ -53,13 +53,6 @@ pub const IMAGE_TAG_OPEN: &str = "<image>";
 /// Closing raw-text image tag.
 pub const IMAGE_TAG_CLOSE: &str = "</image>";
 
-/// ViT patch size in pixels.
-pub const VISION_PATCH_SIZE: u32 = 14;
-/// 3x3 pixel-unshuffle downsample ratio.
-pub const VISION_DOWNSAMPLE_RATIO: u32 = 3;
-/// Upper bound on visual tokens per image, from reference/inference_config.json.
-pub const VISION_MAX_IMAGE_TOKENS: usize = 1024;
-
 /// Full-width aliases that mean the same image placeholder as the canonical spelling.
 const CANONICAL_ALIASES: [(&str, &str); 1] = [("<｜image｜>", IMAGE_PLACEHOLDER)];
 
@@ -207,19 +200,6 @@ pub fn image_marker_in(text: &str) -> Option<&'static str> {
     }
     (count_image_placeholders(&normalize_image_placeholders(text)) > 0)
         .then_some("image placeholder")
-}
-
-/// Visual tokens a `grid_h x grid_w` ViT patch grid produces after 3x3 pixel-unshuffle.
-///
-/// This is the published tiling arithmetic - ceil(grid / 3) tiles per axis, multiplied together -
-/// for a front end that has **derived** its grid from the decoded image
-/// (reference/inference/image_processor.py is the authoritative preprocessing). It is exposed as
-/// arithmetic only: this crate never assumes a grid, so no request is charged a count from it.
-#[must_use]
-pub fn count_image_tokens(grid_h: u32, grid_w: u32) -> usize {
-    let rows = grid_h.div_ceil(VISION_DOWNSAMPLE_RATIO) as usize;
-    let cols = grid_w.div_ceil(VISION_DOWNSAMPLE_RATIO) as usize;
-    rows * cols
 }
 
 /// Parses an OpenAI `image_url` value.
@@ -403,24 +383,6 @@ mod tests {
         assert_eq!(image_marker_in("an image of a cat"), None);
         assert_eq!(image_marker_in("data:image/png;base64,aGVsbG8="), None);
         assert_eq!(image_marker_in("<|rl_image_start|>"), None);
-    }
-
-    #[test]
-    fn count_image_tokens_matches_ceil_grid_over_three() {
-        assert_eq!(count_image_tokens(0, 0), 0);
-        assert_eq!(count_image_tokens(1, 1), 1);
-        assert_eq!(count_image_tokens(3, 3), 1);
-        assert_eq!(count_image_tokens(4, 3), 2);
-        assert_eq!(count_image_tokens(3, 4), 2);
-        assert_eq!(count_image_tokens(14, 14), 25);
-        assert_eq!(count_image_tokens(14, 28), 50);
-        assert_eq!(count_image_tokens(32, 32), 121);
-        assert_eq!(
-            count_image_tokens(33, 33),
-            121,
-            "33 is exactly divisible by 3"
-        );
-        assert_eq!(count_image_tokens(34, 34), 144);
     }
 
     #[test]

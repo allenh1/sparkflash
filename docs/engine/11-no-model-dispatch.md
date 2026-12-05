@@ -314,6 +314,14 @@ before its fix lands, under rule 5.
    environment that `serve-four-node.sh` forwards (S3).
 9. **The load does not compare a converted rank's plan hash** (W5).
 10. **The converted-directory name rests on an unstable hash, and its pin test pins nothing** (W6).
+11. **GLM's image slot held a quarter of an image.** The processor budgets merge cells
+    (`max_image_tokens` 8000, one tower row each), and the device slot was 8000 / 4 rows, so a
+    1080p image (2691 rows) wrote past it. Reproduced by `a_glm_slot_holds_the_widest_image`;
+    fixed with the slot at the whole budget (D211).
+12. **GLM's, Qwen3.8's and Qwen3.6's image spans carried each delimiter twice.** The prompt wrote
+    the open and close tokens and the front end wrapped the placeholder in another pair; the
+    producers expand only the placeholder. Reproduced by `the_span_has_one_start_and_one_end`
+    and the Qwen span test; the front ends now expect the delimiters (D211).
 
 ## 2. Rules that bind
 

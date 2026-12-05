@@ -16,8 +16,8 @@
 //!
 //! A ChatML checkpoint with a vision tower (Qwen3.8-Flash-Next) does not pad: its released
 //! processor resizes an image with `smart_resize` to a multiple of the merge cell (patch side x
-//! spatial merge), and the template writes `<|vision_start|>`, one `<|image_pad|>` per merged
-//! token, and `<|vision_end|>`. This adapter is the request surface's half of that path; the tower
+//! spatial merge), and the template writes `<|vision_start|><|image_pad|><|vision_end|>`, whose
+//! placeholder the span repeats once a merged token. This adapter is the request surface's half of that path; the tower
 //! that turns the canvas into rows belongs to the engine that serves it. The device still refuses
 //! prepared images, because its prefill cannot write the merged rows yet.
 
@@ -263,38 +263,13 @@ impl VisionCodec for QwenVisionCodec {
         prompt: &[u32],
         images: &[PreparedImage],
     ) -> Result<(Vec<u32>, Vec<ImageSpan>), VisionError> {
-        let placeholders = prompt
-            .iter()
-            .filter(|id| **id == self.image_token_id())
-            .count();
-        if placeholders != images.len() {
-            return Err(VisionError::new(format!(
-                "the prompt has {placeholders} image placeholders but the request has {} images",
-                images.len()
-            )));
-        }
-        let mut ids = Vec::with_capacity(prompt.len());
-        let mut spans = Vec::with_capacity(images.len());
-        let mut next = 0usize;
-        for &token in prompt {
-            if token != self.image_token_id() {
-                ids.push(token);
-                continue;
-            }
-            let image = &images[next];
-            let grid = image.grid;
-            let start = ids.len();
-            ids.push(self.vision_start_token_id);
-            ids.extend(std::iter::repeat_n(self.image_token_id, grid.image_rows()));
-            ids.push(self.vision_end_token_id);
-            spans.push(ImageSpan {
-                start,
-                grid,
-                key: image.key,
-            });
-            next += 1;
-        }
-        Ok((ids, spans))
+        sparkflash_model::vision::expand_enclosed(
+            prompt,
+            images,
+            self.image_token_id,
+            self.vision_start_token_id,
+            self.vision_end_token_id,
+        )
     }
 }
 
@@ -358,7 +333,16 @@ mod tests {
             pixels: vec![0; 12 * 12 * 3].into(),
             key: [0; 32],
         };
-        let (ids, spans) = codec.expand(&[1, 248_056, 2], &[image]).unwrap();
+        let bare = codec.expand(&[1, 248_056, 2], std::slice::from_ref(&image));
+        assert!(
+            bare.is_err(),
+            "a placeholder outside its delimiters is refused"
+        );
+        let (ids, spans) = codec
+            .expand(&[1, 248_053, 248_056, 248_054, 2], &[image])
+            .unwrap();
+        assert_eq!(ids.iter().filter(|&&id| id == 248_053).count(), 1);
+        assert_eq!(ids.iter().filter(|&&id| id == 248_054).count(), 1);
         assert_eq!(spans[0].len(), 2 * 3 + 2);
         assert_eq!(ids.len(), 2 + 8);
         assert_eq!(ids[1], 248_053);

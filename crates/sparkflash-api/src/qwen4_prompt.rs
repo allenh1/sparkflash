@@ -38,7 +38,7 @@ use std::collections::HashMap;
 use serde_json::Value;
 use sparkflash_model::PromptError;
 
-use crate::qwen_codec::{IM_END, IM_START, IMAGE_PAD, push_python_json};
+use crate::qwen_codec::{IM_END, IM_START, IMAGE_PAD, VISION_END, VISION_START, push_python_json};
 use crate::reply::tool_block::{CALL_CLOSE, CALL_OPEN};
 
 /// The reasoning block's open, a control token of the release.
@@ -387,7 +387,13 @@ impl Segments {
                         Some("text") => {
                             self.data(part.get("text").and_then(Value::as_str).unwrap_or(""));
                         }
-                        Some("image" | "image_url" | "input_image") => self.control(IMAGE_PAD),
+                        Some("image" | "image_url" | "input_image") => {
+                            // The released template's image part: the placeholder between its
+                            // delimiters, which the vision front end checks and keeps.
+                            self.control(VISION_START);
+                            self.control(IMAGE_PAD);
+                            self.control(VISION_END);
+                        }
                         other => {
                             return Err(invalid(
                                 format!("this codec does not render a {other:?} content part"),
