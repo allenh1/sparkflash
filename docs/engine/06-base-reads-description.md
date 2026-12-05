@@ -115,9 +115,11 @@ rank-slice bytes against the checkpoint writer. The forward's device bind (loadi
 launching) is not exercised at this shape — the device arm refuses it, below.
 
 The four-rank arm is the host arm here because the proof host has one GPU and the device arm's
-per-layer collectives are NCCL enqueues, which need four devices. The device form is
-`scripts/second-shape.py run --device`: it stages the second-shape cubins under the released
-names, and `one-host-group.sh`'s `--cubins` selects the device arm (`--tp4-device`). The routed A8
+per-layer collectives are NCCL enqueues, which need four devices. The device form,
+`scripts/second-shape.py run --device`, is a boot-refusal test rather than a device run: it
+stages the second-shape cubins under the released names and `one-host-group.sh`'s `--cubins`
+selects the device arm (`--tp4-device`), which is expected to refuse the shape by name before
+any kernel is loaded. It is not the proof of this milestone. The routed A8
 row padding and the layer-0 projection widths now come from the compiled instance table (640
 released, 128 here) and the plan's B12x geometry instead of 1,280/512, but the device arm still
 refuses a non-released DeepSeek routed shape at boot: the stored combine
@@ -750,10 +752,12 @@ CATALOGUE_DEEPSEEK_CSA2 = ANY.hidden_in(&[4096, 5120]).head_dim_in(&[512])
     .min_ratio(1).hidden_positions(&[(4096, 1048576), (5120, 2097152)])
 ```
 
-and `src/parts.rs` uses it for `(Part::Csa2Compression, Image::Deepseek)`. The hand-written
-`ANY.hidden_equals(5120).min_ratio(1).positions(0, 1 << 21)` arm is gone. The part's rule widens
-the generated head-dimension set to `&[128, 512]`: the compression row's latent is 128 wide while
-the attention bodies take 512, so both are accepted.
+and `src/parts.rs` uses it for `(Part::Csa2Compression, Image::Deepseek)` with the pooling
+run's 128-wide compression row added to the generated latent set. `AttentionPlan` plans that row
+at the compressed latent (128) and passes it as the geometry's head width, while the append
+instance packs the released 512; both are compiled bodies (the pooling entries take the row width
+at run time), and the hand-written `ANY.hidden_equals(5120).min_ratio(1).positions(0, 1 << 21)`
+arm is gone.
 
 **The proof.** The three released cubins compiled to the baseline bytes under their instance
 defines on node0 (nvcc 13.0.88, CUDA 13.0, sm_121a), so neither

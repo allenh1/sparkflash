@@ -201,12 +201,17 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
             .groups_between(0, 0)
             .positions(0, 1 << 21),
         // The compression instances name the released hidden width, the latent width the append
-        // packs, the minimum ratio and the source's 2^21-position bound. The rule is generated
+        // packages, the minimum ratio and the source's 2^21-position bound. The rule is generated
         // from kernels/instances.toml, so a width or ratio no instance built is refused by name.
-        // The pooling bodies take the row width at run time. An instance records the latent
-        // width it packs (512), while the released plan's compression row is 128 wide, so both
-        // are accepted rather than pinning the latent field as the row.
+        // The plan's compression geometry takes its head_dim from the attention part (512 on the
+        // released arm and the proof build), which is the latent the append packs, so the
+        // generated set is the whole rule; no hand-written widening remains.
         (Part::Csa2Compression, Image::Deepseek) => {
+            // The append instance pins the latent it packs (512 on the released arm and on the
+            // proof build); the compression pooling run plans its row at the compressed latent
+            // (128), which AttentionPlan passes as the geometry's head width. Both are compiled
+            // bodies: the pooling entries take the row width at run time, the append packs 512.
+            // The explicit set is the generated one plus the pooling row's 128.
             CATALOGUE_DEEPSEEK_CSA2.head_dim_in(&[128, 512])
         }
         // The DeepSeek indexer's compiled geometry: the 128-wide, 32-head score bodies and the
@@ -465,11 +470,6 @@ const fn sym(name: &'static str, precisions: &[Precision]) -> KernelSymbol {
     KernelSymbol::both(name, precisions, ComputeClass::Elementwise, RowBand::ALL)
 }
 
-/// One DeepSeek image symbol in the exact catalogue entry the baseline manifest names.
-const fn deepseek_sym(name: &'static str, precisions: &[Precision]) -> KernelSymbol {
-    KernelSymbol::both(name, precisions, ComputeClass::TensorCore, RowBand::ALL)
-}
-
 /// A bulk-prefill symbol accepting exactly these precisions.
 const fn pre(name: &'static str, precisions: &[Precision]) -> KernelSymbol {
     KernelSymbol::prefill(name, precisions, ComputeClass::Elementwise, RowBand::ALL)
@@ -505,6 +505,13 @@ const TILE_FIRST: usize = crate::gemv::GEMV_MAX_BATCH + 1;
 
 /// The last row Qwen's few-row tensor tile takes (`GEMM_MIN_BATCH` = 64).
 const ROWS_TILE_LAST: usize = crate::projection::QWEN_GEMM_MIN_BATCH - 1;
+
+/// The most rows DeepSeek's multi-row step carries.
+///
+/// `rows::R_MAX` is 64 (`crates/sparkflash-deepseek-forward/src/tp4_forward/rows.rs:44`): the
+/// row bodies below are launched over one to sixty-four rows in either pass, and anything wider is
+/// the bulk chunk path.
+const DEEPSEEK_ROWS_MAX: usize = 64;
 
 /// A tensor-core body over every row count, in both passes.
 const fn tc(name: &'static str, precisions: &[Precision]) -> KernelSymbol {
@@ -617,9 +624,24 @@ pub const CATALOGUE: &[PartKernel] = &[
         Part::Embedding,
         Image::Deepseek,
         &[
-            deepseek_sym("opt_rows_embed_own", &[Precision::Bf16]),
-            deepseek_sym("opt_rows_embed_stream", &[Precision::Bf16]),
-            deepseek_sym("opt_rows_embed_table", &[Precision::Bf16]),
+            KernelSymbol::both(
+                "opt_rows_embed_own",
+                &[Precision::Bf16],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
+            ),
+            KernelSymbol::both(
+                "opt_rows_embed_stream",
+                &[Precision::Bf16],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
+            ),
+            KernelSymbol::both(
+                "opt_rows_embed_table",
+                &[Precision::Bf16],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
+            ),
         ],
         true,
     ),
@@ -633,10 +655,30 @@ pub const CATALOGUE: &[PartKernel] = &[
         Part::RmsNorm,
         Image::Deepseek,
         &[
-            deepseek_sym("rmsnorm_sm121", &[Precision::Bf16, Precision::F32]),
-            deepseek_sym("opt_rmsnorm_bf16", &[Precision::Bf16, Precision::F32]),
-            deepseek_sym("opt_k_norm_rows", &[Precision::Bf16, Precision::F32]),
-            deepseek_sym("k_norm_f32_to_bf16", &[Precision::Bf16, Precision::F32]),
+            KernelSymbol::both(
+                "rmsnorm_sm121",
+                &[Precision::Bf16, Precision::F32],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
+            ),
+            KernelSymbol::both(
+                "opt_rmsnorm_bf16",
+                &[Precision::Bf16, Precision::F32],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
+            ),
+            KernelSymbol::both(
+                "opt_k_norm_rows",
+                &[Precision::Bf16, Precision::F32],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
+            ),
+            KernelSymbol::both(
+                "k_norm_f32_to_bf16",
+                &[Precision::Bf16, Precision::F32],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
+            ),
         ],
         true,
     ),
@@ -661,26 +703,80 @@ pub const CATALOGUE: &[PartKernel] = &[
         Part::LmHead,
         Image::Deepseek,
         &[
-            deepseek_sym("cert_lm_head_sm121", &[Precision::F32, Precision::Bf16]),
-            deepseek_sym("opt_lm_head", &[Precision::Fp8E4M3, Precision::MxFp8]),
-            deepseek_sym("opt_rows_lm_head", &[Precision::NvFp4]),
-            deepseek_sym("opt_rows_argmax_fold", &[Precision::F32, Precision::Bf16]),
-            deepseek_sym(
+            KernelSymbol::both(
+                "cert_lm_head_sm121",
+                &[Precision::Bf16],
+                ComputeClass::Row,
+                ROW_BAND,
+            ),
+            KernelSymbol::both(
+                "opt_lm_head",
+                &[Precision::Bf16],
+                ComputeClass::Row,
+                ROW_BAND,
+            ),
+            KernelSymbol::both(
+                "opt_rows_lm_head",
+                &[Precision::Bf16],
+                ComputeClass::Row,
+                RowBand::at_most(DEEPSEEK_ROWS_MAX),
+            ),
+            KernelSymbol::both(
+                "opt_rows_argmax_fold",
+                &[Precision::F32],
+                ComputeClass::Elementwise,
+                RowBand::at_most(DEEPSEEK_ROWS_MAX),
+            ),
+            KernelSymbol::both(
                 "opt_rows_argmax_pick",
-                &[Precision::Fp8E4M3, Precision::MxFp8],
+                &[Precision::F32],
+                ComputeClass::Elementwise,
+                RowBand::at_most(DEEPSEEK_ROWS_MAX),
             ),
-            deepseek_sym("opt_rows_store_u32", &[Precision::NvFp4]),
-            deepseek_sym("opt_head_screen_build", &[Precision::F32, Precision::Bf16]),
-            deepseek_sym(
+            KernelSymbol::both(
+                "opt_rows_store_u32",
+                &[Precision::F32],
+                ComputeClass::Elementwise,
+                RowBand::at_most(DEEPSEEK_ROWS_MAX),
+            ),
+            KernelSymbol::both(
+                "opt_head_screen_build",
+                &[Precision::Bf16, Precision::F32],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
+            ),
+            KernelSymbol::decode(
                 "opt_head_screen_exact",
-                &[Precision::Fp8E4M3, Precision::MxFp8],
+                &[Precision::Bf16],
+                ComputeClass::Row,
+                RowBand::at_most(DEEPSEEK_ROWS_MAX),
             ),
-            deepseek_sym("opt_head_screen_mma", &[Precision::NvFp4]),
-            deepseek_sym("opt_head_screen_rows", &[Precision::F32, Precision::Bf16]),
-            deepseek_sym("opt_rows_topc", &[Precision::Fp8E4M3, Precision::MxFp8]),
+            KernelSymbol::decode(
+                "opt_head_screen_mma",
+                &[Precision::Bf16],
+                ComputeClass::TensorCore,
+                RowBand::at_most(DEEPSEEK_ROWS_MAX),
+            ),
+            KernelSymbol::both(
+                "opt_head_screen_rows",
+                &[Precision::Bf16],
+                ComputeClass::Elementwise,
+                RowBand::at_most(DEEPSEEK_ROWS_MAX),
+            ),
+            KernelSymbol::both(
+                "opt_rows_topc",
+                &[Precision::F32],
+                ComputeClass::Elementwise,
+                RowBand::at_most(DEEPSEEK_ROWS_MAX),
+            ),
             // The device reduction the forward's uncertified head path launches when the
             // certified screen is unavailable: four rank shards folded to one logit row.
-            deepseek_sym("lm_head_reduce_sm121", &[Precision::F32, Precision::Bf16]),
+            KernelSymbol::both(
+                "lm_head_reduce_sm121",
+                &[Precision::Bf16],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
+            ),
         ],
         true,
     ),
@@ -700,47 +796,67 @@ pub const CATALOGUE: &[PartKernel] = &[
         Part::MlaAttention,
         Image::Deepseek,
         &[
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_bulk_attn",
-                &[Precision::Bf16, Precision::Fp8E4M3, Precision::MxFp8],
+                &[Precision::MxFp8, Precision::Bf16],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_flash_mla_csa2_seq",
-                &[Precision::Bf16, Precision::Fp8E4M3, Precision::MxFp8],
+                &[Precision::MxFp8, Precision::Bf16],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "kv_append_bf16",
-                &[Precision::Bf16, Precision::Fp8E4M3, Precision::MxFp8],
+                &[Precision::Bf16],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_rows_kv",
-                &[Precision::Bf16, Precision::Fp8E4M3, Precision::MxFp8],
+                &[Precision::Bf16],
+                ComputeClass::Elementwise,
+                RowBand::at_most(DEEPSEEK_ROWS_MAX),
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_rows_attn",
-                &[Precision::Bf16, Precision::Fp8E4M3, Precision::MxFp8],
+                &[Precision::MxFp8, Precision::Bf16, Precision::Fp8E4M3],
+                ComputeClass::Elementwise,
+                RowBand::at_most(DEEPSEEK_ROWS_MAX),
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_rows_attn_scores",
-                &[Precision::Bf16, Precision::Fp8E4M3, Precision::MxFp8],
+                &[Precision::MxFp8, Precision::Bf16, Precision::Fp8E4M3],
+                ComputeClass::Elementwise,
+                RowBand::at_most(DEEPSEEK_ROWS_MAX),
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_rows_attn_softmax",
-                &[Precision::Bf16, Precision::Fp8E4M3, Precision::MxFp8],
+                &[Precision::MxFp8, Precision::Bf16, Precision::Fp8E4M3],
+                ComputeClass::Elementwise,
+                RowBand::at_most(DEEPSEEK_ROWS_MAX),
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_rows_attn_values",
-                &[Precision::Bf16, Precision::Fp8E4M3, Precision::MxFp8],
+                &[Precision::MxFp8, Precision::Bf16, Precision::Fp8E4M3],
+                ComputeClass::Elementwise,
+                RowBand::at_most(DEEPSEEK_ROWS_MAX),
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "flash_mla_csa2_seq_sm121",
-                &[Precision::Bf16, Precision::Fp8E4M3, Precision::MxFp8],
+                &[Precision::MxFp8, Precision::Bf16],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
             // The non-sequence CSA2 fallback: one row's union attention over the expanded
             // compressed view, the same arithmetic without the sequence entry's batching.
-            deepseek_sym(
+            KernelSymbol::both(
                 "flash_mla_csa2_sm121",
-                &[Precision::Bf16, Precision::Fp8E4M3, Precision::MxFp8],
+                &[Precision::MxFp8, Precision::Bf16],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
         ],
         true,
@@ -789,77 +905,113 @@ pub const CATALOGUE: &[PartKernel] = &[
         Part::Csa2Compression,
         Image::Deepseek,
         &[
-            deepseek_sym(
+            KernelSymbol::both(
                 "compressed_append_sm121",
-                &[Precision::Bf16, Precision::MxFp8, Precision::Fp8E4M3],
+                &[Precision::MxFp8, Precision::Bf16],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "compressed_selected_fill_sm121",
-                &[Precision::Bf16, Precision::MxFp8, Precision::Fp8E4M3],
+                &[Precision::MxFp8, Precision::Bf16],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "pool_group_f32",
-                &[Precision::Bf16, Precision::MxFp8, Precision::Fp8E4M3],
+                &[Precision::F32],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_pool_rows",
-                &[Precision::Bf16, Precision::MxFp8, Precision::Fp8E4M3],
+                &[Precision::F32],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_rows_group_pool",
-                &[Precision::Bf16, Precision::MxFp8, Precision::Fp8E4M3],
+                &[Precision::Bf16, Precision::Fp8E4M3],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_rows_group_keys",
-                &[Precision::Bf16, Precision::MxFp8, Precision::Fp8E4M3],
+                &[Precision::Bf16, Precision::NvFp4],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_rows_group_append",
-                &[Precision::Bf16, Precision::MxFp8, Precision::Fp8E4M3],
+                &[Precision::Bf16, Precision::NvFp4],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::prefill(
                 "opt_mma_hostw_bf16w",
-                &[Precision::Bf16, Precision::MxFp8, Precision::Fp8E4M3],
+                &[Precision::Bf16],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::prefill(
                 "opt_mma_hostw_bf16w_f32o",
-                &[Precision::Bf16, Precision::MxFp8, Precision::Fp8E4M3],
+                &[Precision::Bf16],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::prefill(
                 "opt_mma_hostw_f32w_f32o",
-                &[Precision::Bf16, Precision::MxFp8, Precision::Fp8E4M3],
+                &[Precision::F32],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::prefill(
                 "opt_mma_hostw_bf16a_bf16w",
-                &[Precision::Bf16, Precision::MxFp8, Precision::Fp8E4M3],
+                &[Precision::Bf16],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::prefill(
                 "opt_mma_hostw_bf16a_bf16w_f32o",
-                &[Precision::Bf16, Precision::MxFp8, Precision::Fp8E4M3],
+                &[Precision::Bf16],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::prefill(
                 "opt_mma_hostw_bf16a_f32w_f32o",
-                &[Precision::Bf16, Precision::MxFp8, Precision::Fp8E4M3],
+                &[Precision::F32],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_rows_hostw_bf16w",
-                &[Precision::Bf16, Precision::MxFp8, Precision::Fp8E4M3],
+                &[Precision::Bf16],
+                ComputeClass::Row,
+                RowBand::at_most(DEEPSEEK_ROWS_MAX),
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_rows_hostw_bf16w_f32o",
-                &[Precision::Bf16, Precision::MxFp8, Precision::Fp8E4M3],
+                &[Precision::Bf16],
+                ComputeClass::Row,
+                RowBand::at_most(DEEPSEEK_ROWS_MAX),
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_rows_hostw_f32w_f32o",
-                &[Precision::Bf16, Precision::MxFp8, Precision::Fp8E4M3],
+                &[Precision::F32],
+                ComputeClass::Row,
+                RowBand::at_most(DEEPSEEK_ROWS_MAX),
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_rows_hostw_bf16w_f32o_ring",
-                &[Precision::Bf16, Precision::MxFp8, Precision::Fp8E4M3],
+                &[Precision::Bf16],
+                ComputeClass::Row,
+                RowBand::at_most(DEEPSEEK_ROWS_MAX),
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_rows_hostw_f32w_f32o_ring",
-                &[Precision::Bf16, Precision::MxFp8, Precision::Fp8E4M3],
+                &[Precision::F32],
+                ComputeClass::Row,
+                RowBand::at_most(DEEPSEEK_ROWS_MAX),
             ),
         ],
         true,
@@ -868,185 +1020,125 @@ pub const CATALOGUE: &[PartKernel] = &[
         Part::SparseIndexer,
         Image::Deepseek,
         &[
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_ref_select_fast",
-                &[
-                    Precision::Bf16,
-                    Precision::F32,
-                    Precision::Fp8E4M3,
-                    Precision::MxFp8,
-                ],
+                &[Precision::Bf16, Precision::F32, Precision::Fp8E4M3],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_mma_index_scores",
-                &[
-                    Precision::Bf16,
-                    Precision::F32,
-                    Precision::Fp8E4M3,
-                    Precision::MxFp8,
-                ],
+                &[Precision::Bf16, Precision::Fp8E4M3],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_select_scores",
-                &[
-                    Precision::Bf16,
-                    Precision::F32,
-                    Precision::Fp8E4M3,
-                    Precision::MxFp8,
-                ],
+                &[Precision::Bf16, Precision::Fp8E4M3],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_select_scores_rows",
-                &[
-                    Precision::Bf16,
-                    Precision::F32,
-                    Precision::Fp8E4M3,
-                    Precision::MxFp8,
-                ],
+                &[Precision::Bf16, Precision::Fp8E4M3],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_select_scores_seg",
-                &[
-                    Precision::Bf16,
-                    Precision::F32,
-                    Precision::Fp8E4M3,
-                    Precision::MxFp8,
-                ],
+                &[Precision::Bf16, Precision::Fp8E4M3],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_select_scores_segs",
-                &[
-                    Precision::Bf16,
-                    Precision::F32,
-                    Precision::Fp8E4M3,
-                    Precision::MxFp8,
-                ],
+                &[Precision::Bf16, Precision::Fp8E4M3],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_select_rows",
-                &[
-                    Precision::Bf16,
-                    Precision::F32,
-                    Precision::Fp8E4M3,
-                    Precision::MxFp8,
-                ],
+                &[Precision::Bf16, Precision::Fp8E4M3],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_select_rows_bf16",
-                &[
-                    Precision::Bf16,
-                    Precision::F32,
-                    Precision::Fp8E4M3,
-                    Precision::MxFp8,
-                ],
+                &[Precision::Bf16],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_select_rows_tab",
-                &[
-                    Precision::Bf16,
-                    Precision::F32,
-                    Precision::Fp8E4M3,
-                    Precision::MxFp8,
-                ],
+                &[Precision::Bf16, Precision::Fp8E4M3],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::prefill(
                 "opt_mma_hostw_bf16w",
-                &[
-                    Precision::Bf16,
-                    Precision::F32,
-                    Precision::Fp8E4M3,
-                    Precision::MxFp8,
-                ],
+                &[Precision::Bf16],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::prefill(
                 "opt_mma_hostw_bf16w_f32o",
-                &[
-                    Precision::Bf16,
-                    Precision::F32,
-                    Precision::Fp8E4M3,
-                    Precision::MxFp8,
-                ],
+                &[Precision::Bf16],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::prefill(
                 "opt_mma_hostw_f32w_f32o",
-                &[
-                    Precision::Bf16,
-                    Precision::F32,
-                    Precision::Fp8E4M3,
-                    Precision::MxFp8,
-                ],
+                &[Precision::F32],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::prefill(
                 "opt_mma_hostw_bf16a_bf16w",
-                &[
-                    Precision::Bf16,
-                    Precision::F32,
-                    Precision::Fp8E4M3,
-                    Precision::MxFp8,
-                ],
+                &[Precision::Bf16],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::prefill(
                 "opt_mma_hostw_bf16a_bf16w_f32o",
-                &[
-                    Precision::Bf16,
-                    Precision::F32,
-                    Precision::Fp8E4M3,
-                    Precision::MxFp8,
-                ],
+                &[Precision::Bf16],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::prefill(
                 "opt_mma_hostw_bf16a_f32w_f32o",
-                &[
-                    Precision::Bf16,
-                    Precision::F32,
-                    Precision::Fp8E4M3,
-                    Precision::MxFp8,
-                ],
+                &[Precision::F32],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_rows_hostw_bf16w",
-                &[
-                    Precision::Bf16,
-                    Precision::F32,
-                    Precision::Fp8E4M3,
-                    Precision::MxFp8,
-                ],
+                &[Precision::Bf16],
+                ComputeClass::Row,
+                RowBand::at_most(DEEPSEEK_ROWS_MAX),
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_rows_hostw_bf16w_f32o",
-                &[
-                    Precision::Bf16,
-                    Precision::F32,
-                    Precision::Fp8E4M3,
-                    Precision::MxFp8,
-                ],
+                &[Precision::Bf16],
+                ComputeClass::Row,
+                RowBand::at_most(DEEPSEEK_ROWS_MAX),
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_rows_hostw_f32w_f32o",
-                &[
-                    Precision::Bf16,
-                    Precision::F32,
-                    Precision::Fp8E4M3,
-                    Precision::MxFp8,
-                ],
+                &[Precision::F32],
+                ComputeClass::Row,
+                RowBand::at_most(DEEPSEEK_ROWS_MAX),
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "scale_index_weights_bf16_to_f32",
-                &[
-                    Precision::Bf16,
-                    Precision::F32,
-                    Precision::Fp8E4M3,
-                    Precision::MxFp8,
-                ],
+                &[Precision::Bf16, Precision::F32],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "ref_select_sm121",
-                &[
-                    Precision::Bf16,
-                    Precision::F32,
-                    Precision::Fp8E4M3,
-                    Precision::MxFp8,
-                ],
+                &[Precision::MxFp8, Precision::Bf16, Precision::Fp8E4M3],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
         ],
         true,
@@ -1184,21 +1276,42 @@ pub const CATALOGUE: &[PartKernel] = &[
         Part::DenseMlp,
         Image::Deepseek,
         &[
-            deepseek_sym(
+            KernelSymbol::both(
                 "swiglu_mxfp8_quant_sm121",
-                &[Precision::F32, Precision::Bf16],
+                &[Precision::MxFp8],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_mma_bf16a_bf16o",
-                &[Precision::Fp8E4M3, Precision::MxFp8],
+                &[Precision::Bf16],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
             ),
-            deepseek_sym("opt_mma_f32a_f32o", &[Precision::NvFp4]),
-            deepseek_sym("opt_mma_fp8_bf16o", &[Precision::F32, Precision::Bf16]),
-            deepseek_sym(
+            KernelSymbol::both(
+                "opt_mma_f32a_f32o",
+                &[Precision::F32],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
+            ),
+            KernelSymbol::both(
+                "opt_mma_fp8_bf16o",
+                &[Precision::Fp8E4M3],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
+            ),
+            KernelSymbol::both(
                 "opt_mma_bf16a_f32o",
-                &[Precision::Fp8E4M3, Precision::MxFp8],
+                &[Precision::Bf16],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
             ),
-            deepseek_sym("shared_swiglu_f32", &[Precision::NvFp4]),
+            KernelSymbol::both(
+                "shared_swiglu_f32",
+                &[Precision::F32],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
+            ),
         ],
         true,
     ),
@@ -1273,117 +1386,288 @@ pub const CATALOGUE: &[PartKernel] = &[
         Part::DenseGemm,
         Image::Deepseek,
         &[
-            deepseek_sym(
+            KernelSymbol::both(
                 "b12x_bf16a_mxfp8w_wo_a_sm121",
-                &[Precision::F32, Precision::Bf16],
+                &[Precision::MxFp8],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::decode(
                 "b12x_mxfp8_gemv_m1_sm121",
-                &[Precision::Fp8E4M3, Precision::MxFp8],
+                &[Precision::MxFp8],
+                ComputeClass::Row,
+                RowBand::at_most(1),
             ),
-            deepseek_sym("b12x_hostw_gemv_m1_bf16w_sm121", &[Precision::NvFp4]),
-            deepseek_sym(
+            KernelSymbol::decode(
+                "b12x_hostw_gemv_m1_bf16w_sm121",
+                &[Precision::Bf16],
+                ComputeClass::Row,
+                RowBand::at_most(1),
+            ),
+            KernelSymbol::decode(
                 "b12x_hostw_gemv_m1_f32w_f32o_sm121",
-                &[Precision::F32, Precision::Bf16],
+                &[Precision::F32],
+                ComputeClass::Row,
+                RowBand::at_most(1),
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_mma_bf16a_bf16o",
-                &[Precision::Fp8E4M3, Precision::MxFp8],
+                &[Precision::Bf16],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
             ),
-            deepseek_sym("opt_mma_f32a_f32o", &[Precision::NvFp4]),
-            deepseek_sym("opt_mma_fp8_bf16o", &[Precision::F32, Precision::Bf16]),
-            deepseek_sym(
+            KernelSymbol::both(
+                "opt_mma_f32a_f32o",
+                &[Precision::F32],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
+            ),
+            KernelSymbol::both(
+                "opt_mma_fp8_bf16o",
+                &[Precision::Fp8E4M3],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
+            ),
+            KernelSymbol::decode(
                 "b12x_hostw_gemv_m1_bf16w_f32o_sm121",
-                &[Precision::Fp8E4M3, Precision::MxFp8],
+                &[Precision::Bf16],
+                ComputeClass::Row,
+                RowBand::at_most(1),
             ),
-            deepseek_sym("b12x_mxfp8_gemv_m1_f32a_f32o_sm121", &[Precision::NvFp4]),
-            deepseek_sym(
+            KernelSymbol::decode(
+                "b12x_mxfp8_gemv_m1_f32a_f32o_sm121",
+                &[Precision::MxFp8],
+                ComputeClass::Row,
+                RowBand::at_most(1),
+            ),
+            KernelSymbol::decode(
                 "b12x_mxfp8_gemv_m1_nf_f32a_sm121",
-                &[Precision::F32, Precision::Bf16],
+                &[Precision::MxFp8],
+                ComputeClass::Row,
+                RowBand::at_most(1),
             ),
-            deepseek_sym(
+            KernelSymbol::decode(
                 "b12x_mxfp8_gemv_m1_nf_sm121",
-                &[Precision::Fp8E4M3, Precision::MxFp8],
+                &[Precision::MxFp8],
+                ComputeClass::Row,
+                RowBand::at_most(1),
             ),
-            deepseek_sym("opt_mma_f32a_bf16o", &[Precision::NvFp4]),
-            deepseek_sym(
+            KernelSymbol::both(
+                "opt_mma_f32a_bf16o",
+                &[Precision::MxFp8],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
+            ),
+            KernelSymbol::decode(
                 "opt_gemv_bf16a_bf16o_t1",
-                &[Precision::F32, Precision::Bf16],
+                &[Precision::MxFp8],
+                ComputeClass::Row,
+                RowBand::at_most(1),
             ),
-            deepseek_sym(
+            KernelSymbol::decode(
                 "opt_gemv_bf16a_bf16o_t2",
-                &[Precision::Fp8E4M3, Precision::MxFp8],
+                &[Precision::MxFp8],
+                ComputeClass::Row,
+                ROW_BAND,
             ),
-            deepseek_sym("opt_gemv_bf16a_bf16o_t4", &[Precision::NvFp4]),
-            deepseek_sym(
+            KernelSymbol::decode(
+                "opt_gemv_bf16a_bf16o_t4",
+                &[Precision::MxFp8],
+                ComputeClass::Row,
+                ROW_BAND,
+            ),
+            KernelSymbol::decode(
                 "opt_gemv_bf16a_bf16o_t8",
-                &[Precision::F32, Precision::Bf16],
+                &[Precision::MxFp8],
+                ComputeClass::Row,
+                ROW_BAND,
             ),
-            deepseek_sym(
+            KernelSymbol::decode(
                 "opt_gemv_f32a_bf16o_t1",
-                &[Precision::Fp8E4M3, Precision::MxFp8],
+                &[Precision::MxFp8],
+                ComputeClass::Row,
+                RowBand::at_most(1),
             ),
-            deepseek_sym("opt_gemv_f32a_bf16o_t2", &[Precision::NvFp4]),
-            deepseek_sym("opt_gemv_f32a_bf16o_t4", &[Precision::F32, Precision::Bf16]),
-            deepseek_sym(
+            KernelSymbol::decode(
+                "opt_gemv_f32a_bf16o_t2",
+                &[Precision::MxFp8],
+                ComputeClass::Row,
+                ROW_BAND,
+            ),
+            KernelSymbol::decode(
+                "opt_gemv_f32a_bf16o_t4",
+                &[Precision::MxFp8],
+                ComputeClass::Row,
+                ROW_BAND,
+            ),
+            KernelSymbol::decode(
                 "opt_gemv_f32a_bf16o_t8",
-                &[Precision::Fp8E4M3, Precision::MxFp8],
+                &[Precision::MxFp8],
+                ComputeClass::Row,
+                ROW_BAND,
             ),
-            deepseek_sym("opt_gemv_f32a_f32o_t1", &[Precision::NvFp4]),
-            deepseek_sym("opt_gemv_f32a_f32o_t2", &[Precision::F32, Precision::Bf16]),
-            deepseek_sym(
+            KernelSymbol::decode(
+                "opt_gemv_f32a_f32o_t1",
+                &[Precision::MxFp8],
+                ComputeClass::Row,
+                RowBand::at_most(1),
+            ),
+            KernelSymbol::decode(
+                "opt_gemv_f32a_f32o_t2",
+                &[Precision::MxFp8],
+                ComputeClass::Row,
+                ROW_BAND,
+            ),
+            KernelSymbol::decode(
                 "opt_gemv_f32a_f32o_t4",
-                &[Precision::Fp8E4M3, Precision::MxFp8],
+                &[Precision::MxFp8],
+                ComputeClass::Row,
+                ROW_BAND,
             ),
-            deepseek_sym("opt_gemv_f32a_f32o_t8", &[Precision::NvFp4]),
-            deepseek_sym("opt_gemv_fp8a_bf16o_t1", &[Precision::F32, Precision::Bf16]),
-            deepseek_sym(
+            KernelSymbol::decode(
+                "opt_gemv_f32a_f32o_t8",
+                &[Precision::MxFp8],
+                ComputeClass::Row,
+                ROW_BAND,
+            ),
+            KernelSymbol::decode(
+                "opt_gemv_fp8a_bf16o_t1",
+                &[Precision::MxFp8],
+                ComputeClass::Row,
+                RowBand::at_most(1),
+            ),
+            KernelSymbol::decode(
                 "opt_gemv_fp8a_bf16o_t2",
-                &[Precision::Fp8E4M3, Precision::MxFp8],
+                &[Precision::MxFp8],
+                ComputeClass::Row,
+                ROW_BAND,
             ),
-            deepseek_sym("opt_gemv_fp8a_bf16o_t4", &[Precision::NvFp4]),
-            deepseek_sym("opt_gemv_fp8a_bf16o_t8", &[Precision::F32, Precision::Bf16]),
-            deepseek_sym(
+            KernelSymbol::decode(
+                "opt_gemv_fp8a_bf16o_t4",
+                &[Precision::MxFp8],
+                ComputeClass::Row,
+                ROW_BAND,
+            ),
+            KernelSymbol::decode(
+                "opt_gemv_fp8a_bf16o_t8",
+                &[Precision::MxFp8],
+                ComputeClass::Row,
+                ROW_BAND,
+            ),
+            KernelSymbol::decode(
                 "opt_gemv_mma_bf16a_bf16o_m1",
-                &[Precision::Fp8E4M3, Precision::MxFp8],
+                &[Precision::MxFp8],
+                ComputeClass::TensorCore,
+                RowBand::at_most(1),
             ),
-            deepseek_sym("opt_gemv_mma_bf16a_bf16o_m2", &[Precision::NvFp4]),
-            deepseek_sym(
+            KernelSymbol::decode(
+                "opt_gemv_mma_bf16a_bf16o_m2",
+                &[Precision::MxFp8],
+                ComputeClass::TensorCore,
+                ROW_BAND,
+            ),
+            KernelSymbol::decode(
                 "opt_gemv_mma_fp8a_bf16o_m1",
-                &[Precision::F32, Precision::Bf16],
+                &[Precision::MxFp8],
+                ComputeClass::TensorCore,
+                RowBand::at_most(1),
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_gemv_rows_bf16a_bf16o_r8c1",
-                &[Precision::Fp8E4M3, Precision::MxFp8],
+                &[Precision::MxFp8],
+                ComputeClass::Row,
+                RowBand::at_most(DEEPSEEK_ROWS_MAX),
             ),
-            deepseek_sym("opt_gemv_rows_bf16a_bf16o_r8c2", &[Precision::NvFp4]),
-            deepseek_sym(
+            KernelSymbol::both(
+                "opt_gemv_rows_bf16a_bf16o_r8c2",
+                &[Precision::MxFp8],
+                ComputeClass::Row,
+                RowBand::at_most(DEEPSEEK_ROWS_MAX),
+            ),
+            KernelSymbol::both(
                 "opt_gemv_rows_f32a_f32o_r4c1",
-                &[Precision::F32, Precision::Bf16],
+                &[Precision::MxFp8],
+                ComputeClass::Row,
+                RowBand::at_most(DEEPSEEK_ROWS_MAX),
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_gemv_rows_f32a_f32o_r4c2",
-                &[Precision::Fp8E4M3, Precision::MxFp8],
+                &[Precision::MxFp8],
+                ComputeClass::Row,
+                RowBand::at_most(DEEPSEEK_ROWS_MAX),
             ),
-            deepseek_sym("opt_gemv_rows_fp8a_bf16o_r4c1", &[Precision::NvFp4]),
-            deepseek_sym(
+            KernelSymbol::both(
+                "opt_gemv_rows_fp8a_bf16o_r4c1",
+                &[Precision::MxFp8],
+                ComputeClass::Row,
+                RowBand::at_most(DEEPSEEK_ROWS_MAX),
+            ),
+            KernelSymbol::both(
                 "opt_gemv_rows_fp8a_bf16o_r8c1",
-                &[Precision::F32, Precision::Bf16],
+                &[Precision::MxFp8],
+                ComputeClass::Row,
+                RowBand::at_most(DEEPSEEK_ROWS_MAX),
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_gemv_rows_fp8a_bf16o_r8c2",
-                &[Precision::Fp8E4M3, Precision::MxFp8],
+                &[Precision::MxFp8],
+                ComputeClass::Row,
+                RowBand::at_most(DEEPSEEK_ROWS_MAX),
             ),
             // The non-split MXFP8 dense fallback: the 64x64 tiled body the forward launches
             // when the split/tile variants are not staged, E4M3 codes over ue8m0 scales.
-            deepseek_sym(
+            KernelSymbol::both(
                 "b12x_mxfp8_dense_sm121",
-                &[Precision::Fp8E4M3, Precision::MxFp8],
+                &[Precision::MxFp8],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
             ),
             // The untiled MXFP8 wo_a fallback beside the BF16-activation native path above.
-            deepseek_sym(
+            KernelSymbol::both(
                 "b12x_mxfp8_wo_a_sm121",
-                &[Precision::Fp8E4M3, Precision::MxFp8],
+                &[Precision::MxFp8],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
+            ),
+            // The dense GEMM family the rewrite dropped: the split-K, par-K, tiled, warp and
+            // one-row bodies plus the BF16-activation form. The rows family above is the newer
+            // instance list; both sets answer the DeepSeek arm. The plain dense body is the
+            // fallback symbol above this family.
+            KernelSymbol::both(
+                "b12x_mxfp8_dense_split_k_sm121",
+                &[Precision::MxFp8],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
+            ),
+            KernelSymbol::both(
+                "b12x_mxfp8_dense_par_k_sm121",
+                &[Precision::MxFp8],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
+            ),
+            KernelSymbol::both(
+                "b12x_mxfp8_dense_tile_sm121",
+                &[Precision::MxFp8],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
+            ),
+            KernelSymbol::both(
+                "b12x_mxfp8_dense_warp_sm121",
+                &[Precision::MxFp8],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
+            ),
+            KernelSymbol::decode(
+                "b12x_mxfp8_dense_m1_sm121",
+                &[Precision::MxFp8],
+                ComputeClass::TensorCore,
+                RowBand::at_most(1),
+            ),
+            KernelSymbol::both(
+                "b12x_bf16a_mxfp8w_dense_sm121",
+                &[Precision::MxFp8],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
             ),
         ],
         true,
@@ -1515,21 +1799,29 @@ pub const CATALOGUE: &[PartKernel] = &[
         Part::Activation,
         Image::Deepseek,
         &[
-            deepseek_sym(
+            KernelSymbol::both(
                 "swiglu_mxfp8_quant_sm121",
-                &[Precision::Bf16, Precision::F32, Precision::MxFp8],
+                &[Precision::MxFp8],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "swiglu_mxfp8_quant_weighted_sm121",
-                &[Precision::Bf16, Precision::F32, Precision::MxFp8],
+                &[Precision::MxFp8],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "shared_swiglu_f32",
-                &[Precision::Bf16, Precision::F32, Precision::MxFp8],
+                &[Precision::F32],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_rows_shared_swiglu",
-                &[Precision::Bf16, Precision::F32, Precision::MxFp8],
+                &[Precision::F32],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
         ],
         true,
@@ -1584,12 +1876,42 @@ pub const CATALOGUE: &[PartKernel] = &[
         Part::Rope,
         Image::Deepseek,
         &[
-            deepseek_sym("opt_rope_heads_bf16", &[Precision::Bf16]),
-            deepseek_sym("rope_rotate_rows_bf16", &[Precision::Bf16]),
-            deepseek_sym("rope_rotate_bf16", &[Precision::Bf16]),
-            deepseek_sym("opt_rows_inv_rope", &[Precision::Bf16]),
-            deepseek_sym("kv_norm_rope_bf16", &[Precision::Bf16]),
-            deepseek_sym("opt_kv_norm_rope", &[Precision::Bf16]),
+            KernelSymbol::both(
+                "opt_rope_heads_bf16",
+                &[Precision::Bf16],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
+            ),
+            KernelSymbol::both(
+                "rope_rotate_rows_bf16",
+                &[Precision::Bf16],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
+            ),
+            KernelSymbol::both(
+                "rope_rotate_bf16",
+                &[Precision::Bf16],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
+            ),
+            KernelSymbol::both(
+                "opt_rows_inv_rope",
+                &[Precision::Bf16],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
+            ),
+            KernelSymbol::both(
+                "kv_norm_rope_bf16",
+                &[Precision::Bf16],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
+            ),
+            KernelSymbol::both(
+                "opt_kv_norm_rope",
+                &[Precision::Bf16],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
+            ),
         ],
         true,
     ),
@@ -1689,29 +2011,41 @@ pub const CATALOGUE: &[PartKernel] = &[
         Part::Quantize,
         Image::Deepseek,
         &[
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_bulk_fp4_pack",
-                &[Precision::F32, Precision::Bf16, Precision::Fp8E4M3],
+                &[Precision::F32],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "w8a8_prologue_e4m3",
-                &[Precision::F32, Precision::Bf16, Precision::Fp8E4M3],
+                &[Precision::F32],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_rows_prologue_bf16",
-                &[Precision::F32, Precision::Bf16, Precision::Fp8E4M3],
+                &[Precision::Bf16],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "window_quant_fp8_bf16",
-                &[Precision::F32, Precision::Bf16, Precision::Fp8E4M3],
+                &[Precision::Bf16],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "fp4_round_trip_bf16_to_f32",
-                &[Precision::F32, Precision::Bf16, Precision::Fp8E4M3],
+                &[Precision::Bf16, Precision::F32],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "w8a8_prologue_bf16_e4m3",
-                &[Precision::F32, Precision::Bf16, Precision::Fp8E4M3],
+                &[Precision::Bf16, Precision::Fp8E4M3],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
         ],
         true,
@@ -1744,39 +2078,86 @@ pub const CATALOGUE: &[PartKernel] = &[
         Part::Moe,
         Image::Deepseek,
         &[
-            deepseek_sym(
+            KernelSymbol::both(
                 "b12x_mxfp4_moe_stored_sm121",
-                &[Precision::F32, Precision::Bf16],
+                &[Precision::NvFp4],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_moe_gate_up_sm121",
-                &[Precision::Fp8E4M3, Precision::MxFp8],
+                &[Precision::NvFp4],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
             ),
-            deepseek_sym("opt_moe_gate_up_k3_sm121", &[Precision::NvFp4]),
-            deepseek_sym(
+            KernelSymbol::both(
+                "opt_moe_gate_up_k3_sm121",
+                &[Precision::NvFp4],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
+            ),
+            KernelSymbol::both(
                 "opt_moe_down_combine_sm121",
-                &[Precision::F32, Precision::Bf16],
+                &[Precision::NvFp4],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_moe_down_combine_k3_sm121",
-                &[Precision::Fp8E4M3, Precision::MxFp8],
+                &[Precision::NvFp4],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
             ),
-            deepseek_sym("opt_mma_moe_gate_up", &[Precision::NvFp4]),
-            deepseek_sym("opt_mma_moe_down", &[Precision::F32, Precision::Bf16]),
-            deepseek_sym(
+            KernelSymbol::both(
+                "opt_mma_moe_gate_up",
+                &[Precision::NvFp4],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
+            ),
+            KernelSymbol::both(
+                "opt_mma_moe_down",
+                &[Precision::NvFp4],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
+            ),
+            KernelSymbol::both(
                 "moe_expert_stage_sm121",
-                &[Precision::Fp8E4M3, Precision::MxFp8],
+                &[Precision::Bf16],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym("opt_moe_down_dedup_sm121", &[Precision::NvFp4]),
-            deepseek_sym("routed_gate_up_sm121", &[Precision::F32, Precision::Bf16]),
-            deepseek_sym(
+            KernelSymbol::decode(
+                "opt_moe_down_dedup_sm121",
+                &[Precision::NvFp4],
+                ComputeClass::Row,
+                RowBand::ALL,
+            ),
+            KernelSymbol::both(
+                "routed_gate_up_sm121",
+                &[Precision::NvFp4],
+                ComputeClass::Row,
+                RowBand::ALL,
+            ),
+            KernelSymbol::both(
                 "opt_moe_gate_up_dedup_sm121",
-                &[Precision::Fp8E4M3, Precision::MxFp8],
+                &[Precision::NvFp4],
+                ComputeClass::Row,
+                RowBand::ALL,
             ),
-            deepseek_sym("opt_moe_gate_up_dedup_k3_sm121", &[Precision::NvFp4]),
+            KernelSymbol::decode(
+                "opt_moe_gate_up_dedup_k3_sm121",
+                &[Precision::NvFp4],
+                ComputeClass::Row,
+                RowBand::ALL,
+            ),
             // The pre-padded A8 routed combine the forward's single-node path launches: E2M1
             // codes over the 640-K row layout, one rank's selected slots.
-            deepseek_sym("b12x_mxfp4_moe_sm121", &[Precision::NvFp4]),
+            KernelSymbol::both(
+                "b12x_mxfp4_moe_sm121",
+                &[Precision::NvFp4],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
+            ),
         ],
         true,
     ),
@@ -1905,15 +2286,42 @@ pub const CATALOGUE: &[PartKernel] = &[
         Part::MoeRouter,
         Image::Deepseek,
         &[
-            deepseek_sym("moe_router_sm121", &[Precision::Bf16, Precision::F32]),
-            deepseek_sym("moe_router_topk_sm121", &[Precision::Bf16, Precision::F32]),
-            deepseek_sym("opt_router_sm121", &[Precision::Bf16, Precision::F32]),
-            deepseek_sym(
-                "opt_router_e128k3_sm121",
+            KernelSymbol::both(
+                "moe_router_sm121",
                 &[Precision::Bf16, Precision::F32],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym("opt_mma_router_dots", &[Precision::Bf16, Precision::F32]),
-            deepseek_sym("opt_mma_router_topk", &[Precision::Bf16, Precision::F32]),
+            KernelSymbol::both(
+                "moe_router_topk_sm121",
+                &[Precision::Bf16, Precision::F32],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
+            ),
+            KernelSymbol::both(
+                "opt_router_sm121",
+                &[Precision::Bf16],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
+            ),
+            KernelSymbol::both(
+                "opt_router_e128k3_sm121",
+                &[Precision::Bf16],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
+            ),
+            KernelSymbol::both(
+                "opt_mma_router_dots",
+                &[Precision::Bf16],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
+            ),
+            KernelSymbol::both(
+                "opt_mma_router_topk",
+                &[Precision::Bf16],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
+            ),
         ],
         true,
     ),
@@ -1937,16 +2345,30 @@ pub const CATALOGUE: &[PartKernel] = &[
         Part::MoeCombine,
         Image::Deepseek,
         &[
-            deepseek_sym(
+            KernelSymbol::both(
                 "moe_routed_combine_sm121",
                 &[Precision::Bf16, Precision::F32],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym("opt_moe_combine_sm121", &[Precision::Bf16, Precision::F32]),
-            deepseek_sym(
+            KernelSymbol::both(
+                "opt_moe_combine_sm121",
+                &[Precision::Bf16, Precision::F32],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
+            ),
+            KernelSymbol::both(
                 "opt_moe_combine_k3_sm121",
                 &[Precision::Bf16, Precision::F32],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym("opt_mma_moe_combine", &[Precision::Bf16, Precision::F32]),
+            KernelSymbol::both(
+                "opt_mma_moe_combine",
+                &[Precision::NvFp4],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
+            ),
         ],
         true,
     ),
@@ -1974,17 +2396,36 @@ pub const CATALOGUE: &[PartKernel] = &[
         Part::GroupedMoeGemm,
         Image::Deepseek,
         &[
-            deepseek_sym(
+            KernelSymbol::both(
                 "b12x_mxfp4_moe_stored_sm121",
-                &[Precision::F32, Precision::Bf16],
+                &[Precision::NvFp4],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_moe_gate_up_sm121",
-                &[Precision::Fp8E4M3, Precision::MxFp8],
+                &[Precision::NvFp4],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
             ),
-            deepseek_sym("opt_moe_down_combine_sm121", &[Precision::NvFp4]),
-            deepseek_sym("opt_mma_moe_gate_up", &[Precision::F32, Precision::Bf16]),
-            deepseek_sym("opt_mma_moe_down", &[Precision::Fp8E4M3, Precision::MxFp8]),
+            KernelSymbol::both(
+                "opt_moe_down_combine_sm121",
+                &[Precision::NvFp4],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
+            ),
+            KernelSymbol::both(
+                "opt_mma_moe_gate_up",
+                &[Precision::NvFp4],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
+            ),
+            KernelSymbol::both(
+                "opt_mma_moe_down",
+                &[Precision::NvFp4],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
+            ),
         ],
         true,
     ),
@@ -2077,8 +2518,18 @@ pub const CATALOGUE: &[PartKernel] = &[
         Part::MoePlan,
         Image::Deepseek,
         &[
-            deepseek_sym("moe_plan", &[Precision::Bf16, Precision::F32]),
-            deepseek_sym("opt_moe_plan_sm121", &[Precision::Bf16, Precision::F32]),
+            KernelSymbol::both(
+                "moe_plan",
+                &[Precision::Bf16],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
+            ),
+            KernelSymbol::both(
+                "opt_moe_plan_sm121",
+                &[Precision::Bf16],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
+            ),
         ],
         true,
     ),
@@ -2095,12 +2546,29 @@ pub const CATALOGUE: &[PartKernel] = &[
         Part::Collective,
         Image::Deepseek,
         &[
-            deepseek_sym("opt_sum_ranks_bf16", &[Precision::Bf16, Precision::F32]),
-            deepseek_sym("opt_rows_prefetch_l2", &[Precision::Bf16, Precision::F32]),
-            deepseek_sym("opt_exchange_collect", &[Precision::Bf16, Precision::F32]),
-            deepseek_sym(
-                "opt_exchange_stage_bf16",
+            KernelSymbol::both(
+                "opt_sum_ranks_bf16",
+                &[Precision::Bf16],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
+            ),
+            KernelSymbol::both(
+                "opt_rows_prefetch_l2",
                 &[Precision::Bf16, Precision::F32],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
+            ),
+            KernelSymbol::both(
+                "opt_exchange_collect",
+                &[Precision::Bf16, Precision::F32],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
+            ),
+            KernelSymbol::both(
+                "opt_exchange_stage_bf16",
+                &[Precision::Bf16],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
         ],
         true,
@@ -2124,38 +2592,113 @@ pub const CATALOGUE: &[PartKernel] = &[
         Part::HyperConnection,
         Image::Deepseek,
         &[
-            deepseek_sym("opt_mhc_seam", &[Precision::F32, Precision::Bf16]),
-            deepseek_sym("opt_mhc_post", &[Precision::F32, Precision::Bf16]),
-            deepseek_sym("opt_bulk_mhc_tail", &[Precision::F32, Precision::Bf16]),
-            deepseek_sym("opt_bulk_mhc_partials", &[Precision::F32, Precision::Bf16]),
-            deepseek_sym(
+            KernelSymbol::both(
+                "opt_mhc_seam",
+                &[Precision::MxFp8, Precision::Bf16, Precision::Fp8E4M3],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
+            ),
+            KernelSymbol::both(
+                "opt_mhc_post",
+                &[Precision::MxFp8, Precision::Bf16, Precision::Fp8E4M3],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
+            ),
+            KernelSymbol::both(
+                "opt_bulk_mhc_tail",
+                &[Precision::MxFp8, Precision::Bf16, Precision::Fp8E4M3],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
+            ),
+            KernelSymbol::both(
+                "opt_bulk_mhc_partials",
+                &[Precision::MxFp8, Precision::Bf16, Precision::Fp8E4M3],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
+            ),
+            KernelSymbol::both(
                 "opt_bulk_mhc_post_partials",
-                &[Precision::F32, Precision::Bf16],
+                &[Precision::MxFp8, Precision::Bf16, Precision::Fp8E4M3],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym("mhc_entry_bf16", &[Precision::F32, Precision::Bf16]),
-            deepseek_sym("mhc_ffn_seams", &[Precision::F32, Precision::Bf16]),
-            deepseek_sym("mhc_attn_residual", &[Precision::F32, Precision::Bf16]),
-            deepseek_sym("mhc_ffn_epilogue", &[Precision::F32, Precision::Bf16]),
-            deepseek_sym("opt_bulk_seam_derive", &[Precision::F32, Precision::Bf16]),
-            deepseek_sym("opt_rows_mhc_post", &[Precision::F32, Precision::Bf16]),
-            deepseek_sym("opt_rows_mhc_seam", &[Precision::F32, Precision::Bf16]),
-            deepseek_sym("opt_rows_mhc_tail", &[Precision::F32, Precision::Bf16]),
-            deepseek_sym(
+            KernelSymbol::both(
+                "mhc_entry_bf16",
+                &[Precision::Bf16],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
+            ),
+            KernelSymbol::both(
+                "mhc_ffn_seams",
+                &[Precision::Bf16],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
+            ),
+            KernelSymbol::both(
+                "mhc_attn_residual",
+                &[Precision::Bf16],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
+            ),
+            KernelSymbol::both(
+                "mhc_ffn_epilogue",
+                &[Precision::Bf16],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
+            ),
+            KernelSymbol::both(
+                "opt_bulk_seam_derive",
+                &[Precision::Bf16, Precision::Fp8E4M3],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
+            ),
+            KernelSymbol::both(
+                "opt_rows_mhc_post",
+                &[Precision::Bf16],
+                ComputeClass::Elementwise,
+                RowBand::at_most(DEEPSEEK_ROWS_MAX),
+            ),
+            KernelSymbol::both(
+                "opt_rows_mhc_seam",
+                &[Precision::Bf16],
+                ComputeClass::Elementwise,
+                RowBand::at_most(DEEPSEEK_ROWS_MAX),
+            ),
+            KernelSymbol::both(
+                "opt_rows_mhc_tail",
+                &[Precision::Bf16],
+                ComputeClass::Elementwise,
+                RowBand::at_most(DEEPSEEK_ROWS_MAX),
+            ),
+            KernelSymbol::both(
                 "opt_rows_hc_pre_collapse",
-                &[Precision::F32, Precision::Bf16],
+                &[Precision::Bf16],
+                ComputeClass::Elementwise,
+                RowBand::at_most(DEEPSEEK_ROWS_MAX),
             ),
-            deepseek_sym("hc_pre_collapse_bf16", &[Precision::F32, Precision::Bf16]),
-            deepseek_sym(
+            KernelSymbol::both(
+                "hc_pre_collapse_bf16",
+                &[Precision::Bf16],
+                ComputeClass::Elementwise,
+                RowBand::at_most(DEEPSEEK_ROWS_MAX),
+            ),
+            KernelSymbol::both(
                 "opt_rows_mhc_partials_rb1",
-                &[Precision::F32, Precision::Bf16],
+                &[Precision::Bf16, Precision::F32],
+                ComputeClass::Elementwise,
+                RowBand::at_most(1),
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_rows_mhc_partials_rb2",
-                &[Precision::F32, Precision::Bf16],
+                &[Precision::Bf16, Precision::F32],
+                ComputeClass::Elementwise,
+                RowBand::at_most(2),
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_rows_mhc_partials_rb4",
-                &[Precision::F32, Precision::Bf16],
+                &[Precision::Bf16, Precision::F32],
+                ComputeClass::Elementwise,
+                RowBand::at_most(4),
             ),
         ],
         true,
@@ -2239,140 +2782,95 @@ pub const CATALOGUE: &[PartKernel] = &[
         Part::Engram,
         Image::Deepseek,
         &[
-            deepseek_sym(
+            KernelSymbol::both(
                 "engram_embed_sm121",
-                &[
-                    Precision::Bf16,
-                    Precision::F32,
-                    Precision::Fp8E4M3,
-                    Precision::MxFp8,
-                ],
+                &[Precision::MxFp8, Precision::Bf16, Precision::Fp8E4M3],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "engram_gate_write_sm121",
-                &[
-                    Precision::Bf16,
-                    Precision::F32,
-                    Precision::Fp8E4M3,
-                    Precision::MxFp8,
-                ],
+                &[Precision::MxFp8, Precision::Bf16, Precision::Fp8E4M3],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "engram_wkv_sm121",
-                &[
-                    Precision::Bf16,
-                    Precision::F32,
-                    Precision::Fp8E4M3,
-                    Precision::MxFp8,
-                ],
+                &[Precision::MxFp8, Precision::Bf16, Precision::Fp8E4M3],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "engram_write_bf16",
-                &[
-                    Precision::Bf16,
-                    Precision::F32,
-                    Precision::Fp8E4M3,
-                    Precision::MxFp8,
-                ],
+                &[Precision::Bf16],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "engram_narrow_bf16",
-                &[
-                    Precision::Bf16,
-                    Precision::F32,
-                    Precision::Fp8E4M3,
-                    Precision::MxFp8,
-                ],
+                &[Precision::Bf16],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "engram_widen_f32",
-                &[
-                    Precision::Bf16,
-                    Precision::F32,
-                    Precision::Fp8E4M3,
-                    Precision::MxFp8,
-                ],
+                &[Precision::F32],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_bulk_engram_embed",
-                &[
-                    Precision::Bf16,
-                    Precision::F32,
-                    Precision::Fp8E4M3,
-                    Precision::MxFp8,
-                ],
+                &[Precision::MxFp8, Precision::Bf16, Precision::Fp8E4M3],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_bulk_engram_post",
-                &[
-                    Precision::Bf16,
-                    Precision::F32,
-                    Precision::Fp8E4M3,
-                    Precision::MxFp8,
-                ],
+                &[Precision::MxFp8, Precision::Bf16, Precision::Fp8E4M3],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_engram_gate_write",
-                &[
-                    Precision::Bf16,
-                    Precision::F32,
-                    Precision::Fp8E4M3,
-                    Precision::MxFp8,
-                ],
+                &[Precision::Bf16],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_engram_wkv",
-                &[
-                    Precision::Bf16,
-                    Precision::F32,
-                    Precision::Fp8E4M3,
-                    Precision::MxFp8,
-                ],
+                &[Precision::Bf16],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_rows_engram_post",
-                &[
-                    Precision::Bf16,
-                    Precision::F32,
-                    Precision::Fp8E4M3,
-                    Precision::MxFp8,
-                ],
+                &[Precision::Bf16],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_rows_engram_wkv",
-                &[
-                    Precision::Bf16,
-                    Precision::F32,
-                    Precision::Fp8E4M3,
-                    Precision::MxFp8,
-                ],
+                &[Precision::Bf16],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_rows_engram_wkv_s",
-                &[
-                    Precision::Bf16,
-                    Precision::F32,
-                    Precision::Fp8E4M3,
-                    Precision::MxFp8,
-                ],
+                &[Precision::Bf16],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::prefill(
                 "opt_mma_fp8_rows_bf16o",
-                &[
-                    Precision::Bf16,
-                    Precision::F32,
-                    Precision::Fp8E4M3,
-                    Precision::MxFp8,
-                ],
+                &[Precision::MxFp8],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_rows_rank_permute",
-                &[
-                    Precision::Bf16,
-                    Precision::F32,
-                    Precision::Fp8E4M3,
-                    Precision::MxFp8,
-                ],
+                &[Precision::Bf16],
+                ComputeClass::Elementwise,
+                RowBand::at_most(DEEPSEEK_ROWS_MAX),
             ),
         ],
         true,
@@ -2407,149 +2905,101 @@ pub const CATALOGUE: &[PartKernel] = &[
         Part::Mtp,
         Image::Deepseek,
         &[
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_draft_fold_prob",
-                &[
-                    Precision::Bf16,
-                    Precision::Fp8E4M3,
-                    Precision::MxFp8,
-                    Precision::NvFp4,
-                ],
+                &[Precision::NvFp4],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_draft_pick_prob",
-                &[
-                    Precision::Bf16,
-                    Precision::Fp8E4M3,
-                    Precision::MxFp8,
-                    Precision::NvFp4,
-                ],
+                &[Precision::NvFp4],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_draft_embed_blocks",
-                &[
-                    Precision::Bf16,
-                    Precision::Fp8E4M3,
-                    Precision::MxFp8,
-                    Precision::NvFp4,
-                ],
+                &[Precision::NvFp4],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_draft_fold_seqs",
-                &[
-                    Precision::Bf16,
-                    Precision::Fp8E4M3,
-                    Precision::MxFp8,
-                    Precision::NvFp4,
-                ],
+                &[Precision::NvFp4],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_draft_pick_seqs",
-                &[
-                    Precision::Bf16,
-                    Precision::Fp8E4M3,
-                    Precision::MxFp8,
-                    Precision::NvFp4,
-                ],
+                &[Precision::NvFp4],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_draft_attn",
-                &[
-                    Precision::Bf16,
-                    Precision::Fp8E4M3,
-                    Precision::MxFp8,
-                    Precision::NvFp4,
-                ],
+                &[Precision::NvFp4],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_draft_logits",
-                &[
-                    Precision::Bf16,
-                    Precision::Fp8E4M3,
-                    Precision::MxFp8,
-                    Precision::NvFp4,
-                ],
+                &[Precision::NvFp4],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_draft_markov",
-                &[
-                    Precision::Bf16,
-                    Precision::Fp8E4M3,
-                    Precision::MxFp8,
-                    Precision::NvFp4,
-                ],
+                &[Precision::NvFp4],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_draft_markov_seqs_mma",
-                &[
-                    Precision::Bf16,
-                    Precision::Fp8E4M3,
-                    Precision::MxFp8,
-                    Precision::NvFp4,
-                ],
+                &[Precision::NvFp4],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_draft_head_fp8",
-                &[
-                    Precision::Bf16,
-                    Precision::Fp8E4M3,
-                    Precision::MxFp8,
-                    Precision::NvFp4,
-                ],
+                &[Precision::Fp8E4M3],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_draft_head_fp8t",
-                &[
-                    Precision::Bf16,
-                    Precision::Fp8E4M3,
-                    Precision::MxFp8,
-                    Precision::NvFp4,
-                ],
+                &[Precision::Fp8E4M3],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::both(
                 "opt_draft_logits_fp8",
-                &[
-                    Precision::Bf16,
-                    Precision::Fp8E4M3,
-                    Precision::MxFp8,
-                    Precision::NvFp4,
-                ],
+                &[Precision::Fp8E4M3],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::decode(
                 "opt_draft_taps",
-                &[
-                    Precision::Bf16,
-                    Precision::Fp8E4M3,
-                    Precision::MxFp8,
-                    Precision::NvFp4,
-                ],
+                &[Precision::F32],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::decode(
                 "opt_draft_norm_quant",
-                &[
-                    Precision::Bf16,
-                    Precision::Fp8E4M3,
-                    Precision::MxFp8,
-                    Precision::NvFp4,
-                ],
+                &[Precision::Bf16, Precision::MxFp8],
+                ComputeClass::Elementwise,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::decode(
                 "opt_mma_bf16a_fp8row_f32o",
-                &[
-                    Precision::Bf16,
-                    Precision::Fp8E4M3,
-                    Precision::MxFp8,
-                    Precision::NvFp4,
-                ],
+                &[Precision::Fp8E4M3],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
             ),
-            deepseek_sym(
+            KernelSymbol::decode(
                 "opt_mma_head_fp8t_f32o",
-                &[
-                    Precision::Bf16,
-                    Precision::Fp8E4M3,
-                    Precision::MxFp8,
-                    Precision::NvFp4,
-                ],
+                &[Precision::Fp8E4M3],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
             ),
         ],
         true,

@@ -135,7 +135,7 @@ const BUDGET: &[(&str, Counts)] = &[
             model_constants: 9,
             shape_literals: 1,
             tensor_names: 69,
-            kernel_symbols: 52,
+            kernel_symbols: 65,
         },
     ),
     (
@@ -157,7 +157,7 @@ const BUDGET: &[(&str, Counts)] = &[
             model_constants: 0,
             shape_literals: 0,
             tensor_names: 0,
-            kernel_symbols: 10,
+            kernel_symbols: 14,
         },
     ),
     (
@@ -168,7 +168,7 @@ const BUDGET: &[(&str, Counts)] = &[
             model_constants: 0,
             shape_literals: 1,
             tensor_names: 10,
-            kernel_symbols: 6,
+            kernel_symbols: 31,
         },
     ),
     (
@@ -190,7 +190,7 @@ const BUDGET: &[(&str, Counts)] = &[
             model_constants: 0,
             shape_literals: 1,
             tensor_names: 2,
-            kernel_symbols: 6,
+            kernel_symbols: 8,
         },
     ),
     (
@@ -256,7 +256,29 @@ const BUDGET: &[(&str, Counts)] = &[
             model_constants: 0,
             shape_literals: 0,
             tensor_names: 0,
-            kernel_symbols: 2,
+            kernel_symbols: 3,
+        },
+    ),
+    (
+        "src/device_link.rs",
+        Counts {
+            model_config: 0,
+            config_reads: 0,
+            model_constants: 0,
+            shape_literals: 0,
+            tensor_names: 0,
+            kernel_symbols: 1,
+        },
+    ),
+    (
+        "src/rdma_exchange.rs",
+        Counts {
+            model_config: 0,
+            config_reads: 0,
+            model_constants: 0,
+            shape_literals: 0,
+            tensor_names: 0,
+            kernel_symbols: 1,
         },
     ),
 ];
@@ -492,16 +514,20 @@ fn count_file(source: &str) -> (Counts, usize) {
         {
             counts.tensor_names += 1;
         }
-        let identifier = !text.is_empty()
-            && text
+        // A cubin filename names the artifact a kernel is loaded from, so a loader that spells
+        // "moe_router_sm121.cubin" has hard-coded the kernel location exactly like a symbol; the
+        // counter sees the stem as well as the symbol.
+        let stem = text.strip_suffix(".cubin").unwrap_or(text.as_str());
+        let identifier = !stem.is_empty()
+            && stem
                 .chars()
                 .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_');
         if identifier
-            && (text.contains("_sm121")
-                || text.contains("_bf16")
-                || text.contains("_f32")
-                || text.contains("_fp8")
-                || text.starts_with("b12x_"))
+            && (stem.contains("_sm121")
+                || stem.contains("_bf16")
+                || stem.contains("_f32")
+                || stem.contains("_fp8")
+                || stem.starts_with("b12x_"))
         {
             counts.kernel_symbols += 1;
         }

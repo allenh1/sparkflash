@@ -93,8 +93,6 @@ const ROUTED_LAUNCHES_PER_LAYER: usize = ROUTED_ROUTER_LAUNCHES
     + ROUTED_WEIGHTED_LAUNCHES
     + ROUTED_COMBINE_LAUNCHES;
 const SWIGLU_LIMIT_BITS: u64 = 10.0f32.to_bits() as u64;
-/// The routed kernels' own padded output width (kernel ABI, not a model shape).
-const PADDED: usize = sparkflash_kernels::moe_routed_device::WIDTH_PADDED;
 const QUANT_BLOCK: usize = 32;
 
 /// The shared expert's two E8M0 scale grids, as (w1/w3, w2): one block scale per 32x32 tile.
@@ -573,13 +571,26 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
             ));
         }
         let tokens = x.len() / dim;
-        if !inter.is_multiple_of(RANKS) || (inter / RANKS) > PADDED {
+        if !inter.is_multiple_of(RANKS) {
             return Err(err(
                 "device routed MoE",
-                format!("intermediate width {inter} is not four rank slices of at most {PADDED}"),
+                format!("intermediate width {inter} is not four rank slices"),
             ));
         }
         let width = inter / RANKS;
+        // The A8 staging row is the compiled instance's, not a released constant: a shape the
+        // instance table does not prove is refused here, before any allocation.
+        let padded = sparkflash_ops::parts::routed_padded(crate::plan::hidden(), width).ok_or_else(
+            || {
+                err(
+                    "device routed MoE",
+                    format!(
+                        "no routed instance was compiled at hidden {} with a {width}-wide rank intermediate",
+                        crate::plan::hidden()
+                    ),
+                )
+            },
+        )?;
         let rows = tokens * top_k;
         let staging = std::time::Instant::now();
         let mut ptrs: Vec<Deviceptr> = Vec::new();
@@ -802,7 +813,7 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
             .map_err(drv)?;
         staged_bytes += (act_codes.len() + act_scales.len() + ids_local_bytes.len()) as u64;
 
-        let out_values = rows * PADDED;
+        let out_values = rows * padded;
         let mut gate_outs = Vec::with_capacity(RANKS);
         let mut up_outs = Vec::with_capacity(RANKS);
         let mut codes = Vec::with_capacity(RANKS);
@@ -870,20 +881,20 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
 
             let codes_d = self
                 .cuda
-                .alloc(rows * PADDED, &mut allocated)
+                .alloc(rows * padded, &mut allocated)
                 .map_err(drv)?;
             let scales_d = self
                 .cuda
-                .alloc(rows * (PADDED / QUANT_BLOCK), &mut allocated)
+                .alloc(rows * (padded / QUANT_BLOCK), &mut allocated)
                 .map_err(drv)?;
             ptrs.extend([codes_d, scales_d]);
             let params = weighted_words(
-                gate_out_d, up_out_d, weights_d, codes_d, scales_d, rows, layer, rank,
+                gate_out_d, up_out_d, weights_d, codes_d, scales_d, rows, padded, layer, rank,
             );
             self.cuda
                 .launch(
                     self.kernels.weighted,
-                    (((rows * (PADDED / QUANT_BLOCK)) as u32).div_ceil(8), 1, 1),
+                    (((rows * (padded / QUANT_BLOCK)) as u32).div_ceil(8), 1, 1),
                     (256, 1, 1),
                     &params,
                 )
@@ -901,8 +912,8 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
         let mut device_operand = Vec::with_capacity(RANKS);
         if layer == 0 {
             for rank in 0..RANKS {
-                let mut rank_codes = vec![0u8; rows * PADDED];
-                let mut rank_scales = vec![0u8; rows * (PADDED / QUANT_BLOCK)];
+                let mut rank_codes = vec![0u8; rows * padded];
+                let mut rank_scales = vec![0u8; rows * (padded / QUANT_BLOCK)];
                 self.cuda
                     .copy_dtoh(&mut rank_codes, &codes[rank])
                     .map_err(drv)?;
@@ -961,7 +972,7 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
                 inter / 2,
                 rank * (width / 2),
                 width / 2,
-                PADDED / 2,
+                padded / 2,
             );
             let s2 = rank_slice_padded(
                 &experts,
@@ -970,7 +981,7 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
                 inter / QUANT_BLOCK,
                 rank * (width / QUANT_BLOCK),
                 width / QUANT_BLOCK,
-                PADDED / QUANT_BLOCK,
+                padded / QUANT_BLOCK,
             );
             let w2_d = self.cuda.alloc(w2.len(), &mut allocated).map_err(drv)?;
             let s2_d = self.cuda.alloc(s2.len(), &mut allocated).map_err(drv)?;
@@ -1160,16 +1171,16 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
                     .count();
                 println!(
                     "moe layer0 diag: gate_up rank0 device-vs-host bits mismatched={gate_mismatches} up={up_mismatches} of {} padded values",
-                    tokens * top_k * PADDED
+                    tokens * top_k * padded
                 );
                 let mut weighted_code_mismatches = 0usize;
                 let mut weighted_scale_mismatches = 0usize;
                 for row in 0..rows {
                     let gate_row: Vec<f32> = (0..width)
-                        .map(|column| router_ref::bf16_to_f32(device_gate[row * PADDED + column]))
+                        .map(|column| router_ref::bf16_to_f32(device_gate[row * padded + column]))
                         .collect();
                     let up_row: Vec<f32> = (0..width)
-                        .map(|column| router_ref::bf16_to_f32(device_up[row * PADDED + column]))
+                        .map(|column| router_ref::bf16_to_f32(device_up[row * padded + column]))
                         .collect();
                     let (host_codes, host_scales) = swiglu_ref::quantise_row_weighted(
                         &gate_row,
@@ -1177,9 +1188,9 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
                         swiglu_ref::SWIGLU_LIMIT,
                         device_weights[row],
                     );
-                    let device_codes = &device_operand[0].0[row * PADDED..row * PADDED + width];
-                    let device_scales = &device_operand[0].1[row * (PADDED / QUANT_BLOCK)
-                        ..row * (PADDED / QUANT_BLOCK) + width / QUANT_BLOCK];
+                    let device_codes = &device_operand[0].0[row * padded..row * padded + width];
+                    let device_scales = &device_operand[0].1[row * (padded / QUANT_BLOCK)
+                        ..row * (padded / QUANT_BLOCK) + width / QUANT_BLOCK];
                     weighted_code_mismatches += host_codes
                         .iter()
                         .zip(device_codes.iter())
@@ -2098,6 +2109,7 @@ fn weighted_words(
     codes: Deviceptr,
     scales: Deviceptr,
     rows: usize,
+    cols: usize,
     layer: usize,
     step: usize,
 ) -> [u64; 11] {
@@ -2108,7 +2120,7 @@ fn weighted_words(
         codes.0,
         scales.0,
         rows as u64,
-        PADDED as u64,
+        cols as u64,
         SWIGLU_LIMIT_BITS,
         0,
         layer as u64,
@@ -2275,6 +2287,7 @@ mod tests {
             Deviceptr(4),
             Deviceptr(5),
             6,
+            640,
             7,
             8,
         );

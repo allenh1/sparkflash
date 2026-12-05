@@ -242,9 +242,10 @@ def main() -> int:
         "--device",
         action="store_true",
         help=(
-            "select the device arm (needs four GPUs); it refuses the second shape at boot because "
-            "its stored combine still compiles the released A8 row layout, so the default four-rank "
-            "host arm is the proof"
+            "boot-refusal test: stage the second-shape cubins under the released names and select "
+            "the device arm, which refuses the shape at boot because its stored combine still "
+            "compiles the released A8 row layout; it launches no device kernel, and the default "
+            "four-rank host arm is the proof"
         ),
     )
     run_parser.add_argument("--port", type=int, default=8126)

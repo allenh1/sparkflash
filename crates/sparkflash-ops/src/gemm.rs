@@ -145,12 +145,16 @@ impl DenseGemmPlan {
 /// The dense GEMM symbols a precision and split need, most specific first.
 fn dense_symbols(precision: Precision, split_k: usize) -> Result<&'static [&'static str], OpError> {
     match (precision, split_k > 1) {
-        (Precision::MxFp8, true) => Ok(&["b12x_mxfp8_gemv_m1_sm121", "opt_mma_bf16a_bf16o"]),
+        (Precision::MxFp8, true) => Ok(&["b12x_mxfp8_dense_split_k_sm121"]),
         (_, true) => Err(OpError::Unsupported {
             op: "split-K dense GEMM",
             dtype: precision.name(),
         }),
-        (Precision::MxFp8, false) => Ok(&["b12x_mxfp8_gemv_m1_sm121", "opt_mma_bf16a_bf16o"]),
+        (Precision::MxFp8, false) => Ok(&[
+            "b12x_mxfp8_dense_sm121",
+            "b12x_mxfp8_dense_m1_sm121",
+            "b12x_bf16a_mxfp8w_dense_sm121",
+        ]),
         (Precision::Bf16, false) => Ok(&[
             "q4e_gemm_bf16",
             "opt_mma_bf16a_bf16o",

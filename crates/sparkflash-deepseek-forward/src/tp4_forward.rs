@@ -2908,6 +2908,8 @@ impl Layer0Projections {
     /// The evidence block for the refused run.
     #[must_use]
     pub fn to_json(&self) -> serde_json::Value {
+        // The projection widths are the description's, not the released arm's.
+        let values = crate::plan::cached_values();
         serde_json::json!({
             "stage": "layer0-attention-projections",
             "kernel": sparkflash_kernels::mxfp8_gemv_launch::KERNEL,
@@ -2916,16 +2918,16 @@ impl Layer0Projections {
             "launches": self.launches,
             "rows": 1,
             "wq_a": {
-                "cols": 1280,
+                "cols": values.q_lora_rank,
                 "inner": crate::plan::hidden(),
-                "out_bytes": 1280 * 2,
+                "out_bytes": values.q_lora_rank * 2,
                 "latent_bf16_sha256": self.wq_a_latent_sha256,
                 "latent_l2": self.wq_a_l2,
             },
             "wkv": {
-                "cols": 512,
+                "cols": values.head_dim,
                 "inner": crate::plan::hidden(),
-                "out_bytes": 512 * 2,
+                "out_bytes": values.head_dim * 2,
                 "latent_bf16_sha256": self.wkv_latent_sha256,
                 "latent_l2": self.wkv_l2,
             },
@@ -2996,6 +2998,7 @@ impl Layer0QueryPath {
     /// The evidence block for the refused run.
     #[must_use]
     pub fn to_json(&self) -> serde_json::Value {
+        let values = crate::plan::cached_values();
         serde_json::json!({
             "stage": "layer0-query-path-q-norm-wq-b-rope",
             "kernel": sparkflash_kernels::mxfp8_gemv_launch::KERNEL,
@@ -3010,7 +3013,7 @@ impl Layer0QueryPath {
             },
             "wq_b": {
                 "cols_per_rank": self.heads_per_rank * self.q_head_width,
-                "inner": 1280,
+                "inner": values.q_lora_rank,
                 "pre_rope_sha256": self.q_pre_rope_sha256,
                 "activation_quant": {
                     "rule": "the BF16 q_norm output quantised to E4M3 codes with one ue8m0 scale per 32 contiguous values (the released W8A8 rule, D39 rule 1)",
@@ -3024,8 +3027,8 @@ impl Layer0QueryPath {
             "q_geometry": {
                 "heads_per_rank": self.heads_per_rank,
                 "q_head_width": self.q_head_width,
-                "mla_latent_width": 512,
-                "note": "config.head_dim is 512, the MLA latent width the wkv/kv_norm rows use; the q head width is the whole stored wq_b output over n_heads ((8192 per-rank Column rows x world 4)/64 = 512), not a small per-rank slice",
+                "mla_latent_width": values.head_dim,
+                "note": "config.head_dim is the MLA latent width the wkv/kv_norm rows use; the q head width is the whole stored wq_b output over n_heads, not a small per-rank slice",
             },
             "rope": {
                 "position": self.position,

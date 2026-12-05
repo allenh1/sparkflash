@@ -73,9 +73,13 @@ implement names its own canonical image.
 
 `sparkflash_ops::KernelResolver` maps a `PartRequirement` to one catalogue entry and one
 of its symbols as a pure function of `Part`, `Target`, `PartGeometry`,
-`Precision`, `KernelPhase` and the availability policy. It never reads `model_type`
-or any other model name. A request may name the symbols its arithmetic needs; those are a
-priority list, and the selected symbol is always one of them.
+`Precision`, `KernelPhase` and the availability policy. A request may name the symbols its
+arithmetic needs; those are a priority list, and the selected symbol is always one of them. The
+resolver reads no checkpoint string. The plan carries its declared model family on the
+requirement's geometry (`PartGeometry.model`, set from the layout), and that plan fact keeps two
+arms that share a width — DeepSeek's second shape and GLM at 4,096 — from answering each other's
+canonical bodies. The `engine_plan` test mutates the checkpoint's `model_type` and requires the
+same kernel list, which shows that string is not the guard's input.
 
 `ShapeConstraint` is the real rule, not a hint. A rule that names a field is a proof
 obligation: if the geometry leaves that field at zero, the entry is refused. Equality is not

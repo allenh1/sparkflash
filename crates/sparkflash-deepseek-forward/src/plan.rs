@@ -227,6 +227,11 @@ pub fn plan_from_path(dir: &Path, world: usize, rank: usize) -> Result<EnginePla
 /// A-operand strides from the released 576/640 macros and asserts them, so a routed shape it was
 /// not built for has no device combine. The host arm serves the second shape; the serve gate turns
 /// this into a named boot refusal.
+///
+/// The other compiled-away shapes (the shared expert's width, the MTP routed triple, the mHC
+/// stream count and the head/vocabulary pair) are catalogue rules the plan must already pass before
+/// this gate; the stored combine is the one body whose strides the catalogue cannot express, which
+/// is why this check is the routed tuple and not every geometry.
 #[must_use]
 pub fn device_arm_refusal(plan: &EnginePlan) -> Option<String> {
     let moe = plan
@@ -285,7 +290,8 @@ pub fn released_values() -> Result<ModelConfig, ConfigError> {
 #[must_use]
 pub fn cached_values() -> &'static ModelConfig {
     if let Some(description) = installed() {
-        publish_geometry(&description.values);
+        // install published the values once; a per-call republish would write thirteen atomics
+        // on a path a decode step can reach.
         return &description.values;
     }
     #[cfg(any(test, feature = "test-support"))]
@@ -412,6 +418,11 @@ impl Description {
         }
         let mut claims: BTreeMap<(usize, Part), Vec<String>> = BTreeMap::new();
         for stack in plan.stacks() {
+            // Layer lookups are language-only. The draft and vision stacks reuse block indices,
+            // so a claim from one of them must never answer a language block's suffix.
+            if stack.kind != sparkflash_model::StackKind::Language {
+                continue;
+            }
             for block in &stack.blocks {
                 for instance in &block.parts {
                     let entry = claims.entry((block.index, instance.part)).or_default();
@@ -596,14 +607,24 @@ pub fn symbol_at(
     part: Part,
     position: usize,
 ) -> Result<&'static str, ConfigError> {
-    description()
+    symbol_in(description(), block, part, position)
+}
+
+/// [symbol_at] over an explicit description, before it is installed.
+fn symbol_in(
+    description: &Description,
+    block: Option<usize>,
+    part: Part,
+    position: usize,
+) -> Result<&'static str, ConfigError> {
+    description
         .symbols(block, part)
         .get(position)
         .copied()
         .ok_or_else(|| {
             format!(
                 "the plan's {part:?} part instance at {block:?} has no symbol {position} (it claims {:?})",
-                description().symbols(block, part)
+                description.symbols(block, part)
             )
         })
 }
@@ -613,9 +634,15 @@ pub fn symbol_at(
 /// The catalogue entry's order is the layout's claim order, so a new symbol inserted ahead of one
 /// the forward uses would silently repoint a handle at another valid body. Each handle states the
 /// role token it expects; a reorder then fails at open by name instead of launching the wrong
-/// kernel.
-fn handle_at(part: Part, position: usize, role: &str) -> Result<&'static str, ConfigError> {
-    let symbol = symbol_at(None, part, position)?;
+/// kernel. The lookup takes the description explicitly so the open can resolve every handle before
+/// the plan becomes visible.
+fn handle_in(
+    description: &Description,
+    part: Part,
+    position: usize,
+    role: &str,
+) -> Result<&'static str, ConfigError> {
+    let symbol = symbol_in(description, None, part, position)?;
     if !symbol.contains(role) {
         return Err(format!(
             "the plan's {part:?} entry at position {position} is {symbol}, which is not the {role} handle this forward launches"
@@ -697,7 +724,7 @@ pub struct KernelHandles {
 ///
 /// The catalogue names entry symbols, while the pinned loader addresses a cubin by its stem.
 /// Four staged cubins export a symbol of a different name; the table is the one place that
-/// records the difference, and [artifact_stem] still requires the plan to claim the symbol.
+/// records the difference, and the handle lookup still requires the plan to claim the symbol.
 const CUBIN_STEMS: &[(&str, &str)] = &[
     ("pool_group_f32", "pool_group_sm121"),
     ("engram_narrow_bf16", "engram_stream_convert_sm121"),
@@ -705,9 +732,14 @@ const CUBIN_STEMS: &[(&str, &str)] = &[
     ("moe_routed_combine_sm121", "moe_routed_device_sm121"),
 ];
 
-/// The cubin stem for a symbol the plan's catalogue claims under `part`.
-fn artifact_stem(part: Part, name: &'static str) -> Result<&'static str, ConfigError> {
-    let symbol = description()
+/// The cubin stem for a symbol the plan's catalogue claims under `part`, resolved against an
+/// explicit description so the open can fail before the plan is published.
+fn artifact_stem_in(
+    description: &Description,
+    part: Part,
+    name: &'static str,
+) -> Result<&'static str, ConfigError> {
+    let symbol = description
         .symbols(None, part)
         .iter()
         .copied()
@@ -715,7 +747,7 @@ fn artifact_stem(part: Part, name: &'static str) -> Result<&'static str, ConfigE
         .ok_or_else(|| {
             format!(
                 "the plan's {part:?} catalogue entry does not claim {name} (it claims {:?})",
-                description().symbols(None, part)
+                description.symbols(None, part)
             )
         })?;
     Ok(CUBIN_STEMS
@@ -730,39 +762,68 @@ impl KernelHandles {
     /// # Errors
     /// A part whose catalogue entry is missing the position this forward launches.
     pub fn from_plan() -> Result<Self, ConfigError> {
+        Self::from_description(description())
+    }
+
+    /// Read every handle from `description`, before it is installed.
+    ///
+    /// # Errors
+    /// A part whose catalogue entry is missing the position this forward launches.
+    fn from_description(description: &Description) -> Result<Self, ConfigError> {
         Ok(Self {
-            moe_router: handle_at(Part::MoeRouter, 0, "moe_router")?,
-            routed_gate_up: handle_at(Part::Moe, 9, "routed_gate_up")?,
-            weighted_swiglu: handle_at(Part::Activation, 1, "weighted")?,
-            stored_combine: handle_at(Part::Moe, 0, "moe_stored")?,
-            swiglu: handle_at(Part::Activation, 0, "swiglu")?,
-            lm_head: handle_at(Part::LmHead, 0, "cert_lm_head")?,
-            rmsnorm: handle_at(Part::RmsNorm, 0, "rmsnorm")?,
-            wo_a_native: handle_at(Part::DenseGemm, 0, "wo_a")?,
-            flash_mla_seq: handle_at(Part::MlaAttention, 8, "flash_mla_csa2_seq")?,
-            engram_embed: handle_at(Part::Engram, 0, "engram_embed")?,
-            engram_gate_write: handle_at(Part::Engram, 1, "engram_gate_write")?,
-            engram_wkv: handle_at(Part::Engram, 2, "engram_wkv")?,
-            ref_select: handle_at(Part::SparseIndexer, 19, "ref_select")?,
-            mtp_router: handle_at(Part::MoeRouter, 3, "e128k3")?,
-            mtp_gate_up: handle_at(Part::Moe, 2, "gate_up_k3")?,
-            mtp_down_combine: handle_at(Part::Moe, 4, "down_combine_k3")?,
-            mtp_gate_up_dedup: handle_at(Part::Moe, 11, "gate_up_dedup_k3")?,
-            mtp_down_dedup: handle_at(Part::Moe, 8, "down_dedup")?,
-            mtp_combine: handle_at(Part::MoeCombine, 2, "combine_k3")?,
-            mtp_plan: handle_at(Part::MoePlan, 1, "opt_moe_plan")?,
-            router_opt: handle_at(Part::MoeRouter, 2, "opt_router")?,
-            gemv: handle_at(Part::DenseGemm, 1, "gemv_m1")?,
-            compressed_append: handle_at(Part::Csa2Compression, 0, "compressed_append")?,
-            dense_fallback: artifact_stem(Part::DenseGemm, "b12x_mxfp8_dense_sm121")?,
-            wo_a_fallback: artifact_stem(Part::DenseGemm, "b12x_mxfp8_wo_a_sm121")?,
-            flash_mla_fallback: artifact_stem(Part::MlaAttention, "flash_mla_csa2_sm121")?,
-            moe_fallback: artifact_stem(Part::Moe, "b12x_mxfp4_moe_sm121")?,
-            head_reduce: artifact_stem(Part::LmHead, "lm_head_reduce_sm121")?,
-            pool_group: artifact_stem(Part::Csa2Compression, "pool_group_f32")?,
-            engram_stream_convert: artifact_stem(Part::Engram, "engram_narrow_bf16")?,
-            engram_write: artifact_stem(Part::Engram, "engram_write_bf16")?,
-            moe_routed_device: artifact_stem(Part::MoeCombine, "moe_routed_combine_sm121")?,
+            moe_router: handle_in(description, Part::MoeRouter, 0, "moe_router")?,
+            routed_gate_up: handle_in(description, Part::Moe, 9, "routed_gate_up")?,
+            weighted_swiglu: handle_in(description, Part::Activation, 1, "weighted")?,
+            stored_combine: handle_in(description, Part::Moe, 0, "moe_stored")?,
+            swiglu: handle_in(description, Part::Activation, 0, "swiglu")?,
+            lm_head: handle_in(description, Part::LmHead, 0, "cert_lm_head")?,
+            rmsnorm: handle_in(description, Part::RmsNorm, 0, "rmsnorm")?,
+            wo_a_native: handle_in(description, Part::DenseGemm, 0, "wo_a")?,
+            flash_mla_seq: handle_in(description, Part::MlaAttention, 8, "flash_mla_csa2_seq")?,
+            engram_embed: handle_in(description, Part::Engram, 0, "engram_embed")?,
+            engram_gate_write: handle_in(description, Part::Engram, 1, "engram_gate_write")?,
+            engram_wkv: handle_in(description, Part::Engram, 2, "engram_wkv")?,
+            ref_select: handle_in(description, Part::SparseIndexer, 19, "ref_select")?,
+            mtp_router: handle_in(description, Part::MoeRouter, 3, "e128k3")?,
+            mtp_gate_up: handle_in(description, Part::Moe, 2, "gate_up_k3")?,
+            mtp_down_combine: handle_in(description, Part::Moe, 4, "down_combine_k3")?,
+            mtp_gate_up_dedup: handle_in(description, Part::Moe, 11, "gate_up_dedup_k3")?,
+            mtp_down_dedup: handle_in(description, Part::Moe, 8, "down_dedup")?,
+            mtp_combine: handle_in(description, Part::MoeCombine, 2, "combine_k3")?,
+            mtp_plan: handle_in(description, Part::MoePlan, 1, "opt_moe_plan")?,
+            router_opt: handle_in(description, Part::MoeRouter, 2, "opt_router")?,
+            gemv: handle_in(description, Part::DenseGemm, 1, "gemv_m1")?,
+            compressed_append: handle_in(
+                description,
+                Part::Csa2Compression,
+                0,
+                "compressed_append",
+            )?,
+            dense_fallback: artifact_stem_in(
+                description,
+                Part::DenseGemm,
+                "b12x_mxfp8_dense_sm121",
+            )?,
+            wo_a_fallback: artifact_stem_in(description, Part::DenseGemm, "b12x_mxfp8_wo_a_sm121")?,
+            flash_mla_fallback: artifact_stem_in(
+                description,
+                Part::MlaAttention,
+                "flash_mla_csa2_sm121",
+            )?,
+            moe_fallback: artifact_stem_in(description, Part::Moe, "b12x_mxfp4_moe_sm121")?,
+            head_reduce: artifact_stem_in(description, Part::LmHead, "lm_head_reduce_sm121")?,
+            pool_group: artifact_stem_in(description, Part::Csa2Compression, "pool_group_f32")?,
+            engram_stream_convert: artifact_stem_in(
+                description,
+                Part::Engram,
+                "engram_narrow_bf16",
+            )?,
+            engram_write: artifact_stem_in(description, Part::Engram, "engram_write_bf16")?,
+            moe_routed_device: artifact_stem_in(
+                description,
+                Part::MoeCombine,
+                "moe_routed_combine_sm121",
+            )?,
         })
     }
 
@@ -1061,11 +1122,14 @@ static DESCRIPTION: Mutex<Option<&'static Description>> = Mutex::new(None);
 pub fn install(plan: EnginePlan) -> Result<&'static Description, ConfigError> {
     let description: &'static Description = Box::leak(Box::new(Description::new(plan)?));
     check_parts(description)?;
+    // Resolve every handle against the new description before anything becomes visible: a
+    // catalogue that does not answer for this plan must fail the open, not leave a half-installed
+    // process whose values are the new plan's and whose handles are the old one's.
+    let handles = KernelHandles::from_description(description)?;
     *DESCRIPTION
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(description);
     publish_geometry(&description.values);
-    let handles = KernelHandles::from_plan()?;
     *HANDLES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handles);
@@ -1702,5 +1766,23 @@ mod tests {
             return;
         };
         check_parts(description).expect("every DeepSeek part has a body");
+    }
+
+    #[test]
+    #[should_panic(expected = "claims no tensor ending .main_norm.weight")]
+    fn a_language_claim_does_not_see_a_draft_claim() {
+        let plan = EnginePlan::from_json(
+            include_str!(
+                "../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
+            ),
+            Target::Sm121,
+            4,
+            0,
+        )
+        .expect("the released configuration plans");
+        install(plan).expect("the released plan installs");
+        // mtp.0.main_norm.weight ends with the same suffix at the same block index; a language
+        // block's lookup must not answer with another stack's claim.
+        let _ = layer_claim(0, "main_norm.weight");
     }
 }

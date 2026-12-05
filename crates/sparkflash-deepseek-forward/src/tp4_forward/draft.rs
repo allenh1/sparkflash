@@ -467,8 +467,12 @@ impl DraftState {
 
         let vocab = crate::plan::vocab_per_rank();
         let chunks = crate::tp4_tail::chunks_per_rank();
-        let markov_head = ptr(crate::plan::mtp_claim(2, "markov_head.head.weight").to_owned())?
-            + (device.tp_rank * vocab * markov_rank() * 2) as u64;
+        // The head and the Markov tables are the last MTP stage's, whatever the plan's stage
+        // count: a hard-coded last stage would read another stage's tensors or none.
+        let last_stage = stage_count().saturating_sub(1);
+        let markov_head =
+            ptr(crate::plan::mtp_claim(last_stage, "markov_head.head.weight").to_owned())?
+                + (device.tp_rank * vocab * markov_rank() * 2) as u64;
         let head_fp8 = if drafter.head_fp8() {
             // Whole 128-entry tiles, for the tiled copy.
             let entries = vocab.next_multiple_of(128);
@@ -482,9 +486,11 @@ impl DraftState {
             stages,
             main_proj: (main_proj_tiled, proj_scales),
             main_norm: ptr("mtp.0.main_norm.weight".to_owned())?,
-            head_norm: ptr("mtp.2.norm.weight".to_owned())?,
+            head_norm: ptr(crate::plan::mtp_claim(last_stage, "norm.weight").to_owned())?,
             markov_head,
-            markov_embed: ptr("mtp.2.markov_head.embed.weight".to_owned())?,
+            markov_embed: ptr(
+                crate::plan::mtp_claim(last_stage, "markov_head.embed.weight").to_owned(),
+            )?,
             taps: alloc(r * draft_taps() * dim * 4)?,
             main_x: alloc(r * dim * 4)?,
             seed_slices: alloc(r * dim * 4)?,

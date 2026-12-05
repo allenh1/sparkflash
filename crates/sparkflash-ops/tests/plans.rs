@@ -126,13 +126,13 @@ fn a_dense_gemm_names_one_kernel_and_allocates_nothing_at_launch() {
     assert_eq!(plan.launch().stream, StreamId(3));
     assert_eq!(
         plan.kernel(),
-        expected(Target::Sm121, Image::Deepseek, "b12x_mxfp8_gemv_m1_sm121")
+        expected(Target::Sm121, Image::Deepseek, "b12x_mxfp8_dense_sm121")
     );
     assert_eq!(plan.kernel().target, Target::Sm121);
 }
 
 #[test]
-fn a_split_k_gemm_reserves_its_partials_and_names_the_tensor_core_body() {
+fn a_split_k_gemm_reserves_its_partials_and_names_the_split_kernel() {
     let requirement = synthetic(Part::DenseGemm, 5120, 128, 64, Precision::MxFp8);
     let plan = DenseGemmPlan::new(
         CTX,
@@ -148,7 +148,11 @@ fn a_split_k_gemm_reserves_its_partials_and_names_the_tensor_core_body() {
     assert_eq!(plan.workspace_floats(), 5 * 64 * 128);
     assert_eq!(
         plan.kernel(),
-        expected(Target::Sm121, Image::Deepseek, "b12x_mxfp8_gemv_m1_sm121")
+        expected(
+            Target::Sm121,
+            Image::Deepseek,
+            "b12x_mxfp8_dense_split_k_sm121"
+        )
     );
 }
 
@@ -175,7 +179,7 @@ fn the_generic_mxfp8_body_resolves_at_2560_and_5120() {
         let plan = dense(&requirement, 8, 2560, 1);
         assert_eq!(
             plan.kernel(),
-            expected(Target::Sm121, Image::Deepseek, "b12x_mxfp8_gemv_m1_sm121"),
+            expected(Target::Sm121, Image::Deepseek, "b12x_mxfp8_dense_sm121"),
             "hidden {hidden}"
         );
         assert_eq!(plan.geometry.hidden, hidden);
@@ -604,9 +608,11 @@ fn attention_resolves_the_arm_the_requirement_describes() {
         StreamId(0),
     )
     .expect("CSA2");
+    // The request tries the F32 pooling row first and falls back to the append, the Bf16 body
+    // that packs the compressed row; the pooled row is not a Bf16 operand.
     assert_eq!(
         csa2.kernel(),
-        expected(Target::Sm121, Image::Deepseek, "opt_pool_rows")
+        expected(Target::Sm121, Image::Deepseek, "compressed_append_sm121")
     );
 
     let decode = SplitKvDecodePlan::new(CTX, mla_or_deepseek(), 4).expect("split-KV decode");
