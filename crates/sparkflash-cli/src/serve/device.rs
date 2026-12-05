@@ -93,10 +93,6 @@ const SAMPLING_EPS: f32 = 1e-5;
 /// The fabric the device path reports: NCCL over the RoCE rail, plus the TCP control channel.
 const DEVICE_FABRIC: &str = "nccl roce tp4 device";
 
-/// The end of sequence, resolved by name from the tokenizer. The reasoning close is the reply
-/// format's ([`sparkflash_api::reply::Reply::reasoning_ids`], D189).
-const END_OF_SEQUENCE: &str = "<｜end▁of▁sentence｜>";
-
 /// Set once a worker has read rank 0's End, so its watchdog does not treat the close that
 /// follows as a lost leader.
 static LEADER_ENDED: AtomicBool = AtomicBool::new(false);
@@ -1803,7 +1799,6 @@ fn start_leader(
             tokenizer.tokenizer().get_vocab_size(true),
         ),
     ));
-    let id = |name: &str| tokenizer.tokenizer().token_to_id(name);
     // The reasoning close and the reply's markers are the format's spellings in this vocabulary
     // (D189): the same ids as the `</think>` and call tags every served model spells today.
     let reasoning = reply.reasoning_ids(|spelling| tokenizer.tokenizer().token_to_id(spelling));
@@ -1817,46 +1812,27 @@ fn start_leader(
     let markers: Arc<[u32]> = reply
         .marker_ids(|spelling| special_ids.get(spelling).copied())
         .into();
-    // The stop token is the file's, not this build's: a tokenizer from another family stops on its
-    // own token (GLM's release ends on `<|endoftext|>`, not `</s>`). The engine's own name is
-    // tried first, so a family that has it is unchanged; else the first candidate the file does
-    // carry is taken and said out loud, and only a file with none of them is refused - naming
-    // every candidate costs a reader one line instead of a four-rank window that dies before its
-    // first bind.
-    const END_OF_SEQUENCE_CANDIDATES: &[&str] = &[
-        "<|endoftext|>",
-        "</s>",
-        "<|end_of_text|>",
-        "<|eot_id|>",
-        "<|im_end|>",
-        "<|end|>",
-    ];
-    let end_of_sequence = match id(END_OF_SEQUENCE) {
-        Some(id) => id,
-        None => {
-            let chosen = END_OF_SEQUENCE_CANDIDATES.iter().find_map(|name| {
-                tokenizer
-                    .tokenizer()
-                    .token_to_id(name)
-                    .map(|id| (*name, id))
-            });
-            match chosen {
-                Some((name, id)) => {
-                    println!(
-                        "sparkflash serve: this tokenizer has no {END_OF_SEQUENCE}; it stops on {name} (id {id})"
-                    );
-                    id
-                }
-                None => {
-                    return Err(format!(
-                        "--tokenizer {}: no stop token: it has none of {END_OF_SEQUENCE} or {}",
-                        tokenizer_path.display(),
-                        END_OF_SEQUENCE_CANDIDATES.join(", ")
-                    ));
-                }
-            }
-        }
-    };
+    // The stop ids are the checkpoint's (doc 11 G1): its first eos_token_id ends a generation
+    // and a constraint, and every other id it names ends a turn too. A checkpoint that names
+    // none is refused here rather than given a spelling from this build.
+    let end_of_sequence = architecture.tokens.end_of_sequence().ok_or_else(|| {
+        format!(
+            "{}: the checkpoint names no eos_token_id in config.json or generation_config.json, so the device path has no id to stop on",
+            checkpoint.display()
+        )
+    })?;
+    let stop_ids = architecture.tokens.turn_ends(end_of_sequence);
+    println!(
+        "sparkflash serve: it stops on {}",
+        stop_ids
+            .iter()
+            .map(|id| match tokenizer.tokenizer().id_to_token(*id) {
+                Some(spelling) => format!("{spelling} (id {id})"),
+                None => format!("id {id}"),
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
     println!(
         "sparkflash serve: TP=4 device rank 0/{}: waiting for the workers on control {control}",
         tp4.world_size
@@ -1897,7 +1873,7 @@ fn start_leader(
         markers,
         codec: Arc::clone(&codec.0),
         end_of_sequence,
-        stop_ids: architecture.tokens.turn_ends(end_of_sequence),
+        stop_ids,
         cluster,
         metrics: Arc::clone(&metrics),
         seeds: RandomState::new(),
