@@ -16,7 +16,7 @@
 //!
 //! A temporary `HF_HUB_CACHE` holds a model this build has never seen:
 //! `models--acme--Custom-Flash-Test/snapshots/<rev>` with a hybrid GDN + GQA + MoE
-//! `config.json`, a ChatML `tokenizer.json` and synthetic safetensors. No descriptor or pack
+//! `config.json`, a ChatML `tokenizer.json` and chat template and synthetic safetensors. No descriptor or pack
 //! table is edited: `sparkflash convert --model` resolves it through the hub, derives its layout
 //! from its headers and writes the base's `rank-0-of-1.bin`; `sparkflash serve --model` names the
 //! base's device group that serves it (doc 11 C3a), and with `SPARKFLASH_DENSE_DEVICE=0` plans it
@@ -26,6 +26,9 @@
 //!
 //! D89: the child's `HF_HUB_CACHE` is pinned to the fixture, so the test cannot read or write
 //! the operator's cache.
+
+#[path = "support/chatml.rs"]
+mod chatml;
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -221,6 +224,7 @@ fn write_fixture_with(
         serde_json::to_vec(&tokenizer()).expect("tokenizer"),
     )
     .expect("tokenizer file");
+    chatml::write(&snapshot);
 
     write_checkpoint(&snapshot, &tensors, 1).expect("synthetic safetensors");
     snapshot
@@ -732,12 +736,13 @@ fn the_tokenizer_flag_wins_and_an_unknown_tokenizer_is_refused() {
         .arg("--bind")
         .arg("127.0.0.1:0")
         .env("HF_HUB_CACHE", cache.path())
+        .env(HOST_REFERENCE.0, HOST_REFERENCE.1)
         .output()
         .expect("serve runs");
     assert_eq!(serve.status.code(), Some(2), "a refusal exits 2");
     let stderr = String::from_utf8_lossy(&serve.stderr);
     assert!(
-        stderr.contains("tokenizer this path can name"),
+        stderr.contains(&tokenizer.display().to_string()),
         "the refusal names the tokenizer: {stderr}"
     );
 }
