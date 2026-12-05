@@ -38,6 +38,7 @@ pub mod multimodal;
 pub mod prompt;
 pub mod prompt_capture;
 pub mod prompt_plan;
+pub mod prompt_source;
 pub mod qwen;
 pub mod qwen4_prompt;
 pub mod qwen_codec;
