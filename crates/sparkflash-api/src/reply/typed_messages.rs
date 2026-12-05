@@ -284,7 +284,9 @@ impl TypedMessagesStreamParser {
         let mut events = Vec::new();
         loop {
             let Some(start) = self.buffer.find("<|") else {
-                let pending = std::mem::take(&mut self.buffer);
+                // A trailing `<` may open the next delta's marker: hold it back.
+                let keep = usize::from(self.buffer.ends_with('<'));
+                let pending: String = self.buffer.drain(..self.buffer.len() - keep).collect();
                 self.text(&pending, &mut events);
                 break;
             };
@@ -531,6 +533,20 @@ mod tests {
             "del|><|content_thi",
             "nking|>hm<|end_mes",
             "sage|><|message_model|><|content_text|>4<|end_message|>",
+        ]);
+        assert_eq!(reasoning, "hm");
+        assert_eq!(content, "4");
+    }
+
+    #[test]
+    fn a_marker_split_after_its_first_character_is_never_text() {
+        // The reply corpus gate (doc 11 T4) streamed one character at a time: a delta ending on
+        // the `<` of the next marker was let through as text.
+        let (reasoning, content, _) = parse_all(&[
+            "<",
+            "|message_model|><|content_thinking|>hm<",
+            "|end_message|><|message_model|><|content_text|>4<",
+            "|end_message|>",
         ]);
         assert_eq!(reasoning, "hm");
         assert_eq!(content, "4");

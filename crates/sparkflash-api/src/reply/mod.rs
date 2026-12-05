@@ -33,6 +33,8 @@
 pub mod dsml;
 pub mod plain;
 mod probe;
+
+pub use probe::WrittenTurn;
 pub mod tool_block;
 pub mod tool_call_arg_key;
 pub mod tool_call_function;
@@ -94,6 +96,10 @@ pub struct ReplyFormat {
     pub at_router: bool,
     /// Parses a whole reply; `thinking` says the reply starts inside an open reasoning block.
     pub parse: fn(&str, bool) -> Parsed,
+    /// Parses a reply streamed in `pieces`, through the format's stream parser, as served
+    /// (doc 11 T4); refuses where that parser refuses the stream. Concatenated, the pieces
+    /// must parse as [Self::parse] parses their whole text.
+    pub stream: fn(&[&str], bool) -> Result<Parsed, String>,
     /// The engine layer that reads this format's replies, or None where the router parses them.
     /// The flag says the wrapped engine already splits the reasoning channel ([Layer::CallsOnly]).
     pub layer: Option<fn(Arc<dyn InferenceEngine>, bool) -> Arc<dyn InferenceEngine>>,
@@ -103,6 +109,17 @@ pub struct ReplyFormat {
     /// The text that opens a call to any offered tool (`tool_choice` "required"), or None when
     /// the format names the tool before anything every call shares.
     pub open_call: Option<&'static str>,
+}
+
+/// The spellings of the ids generation stops on, as `codec` writes them: where a written turn's
+/// reply ends ([WrittenTurn]).
+#[must_use]
+pub fn stop_spellings(codec: &dyn PromptCodec, stops: &[u32]) -> Vec<String> {
+    stops
+        .iter()
+        .filter_map(|id| codec.token_str(*id))
+        .filter(|spelling| !spelling.is_empty())
+        .collect()
 }
 
 /// `text` with a forced call's opening in front of it, when there is one still to read.
@@ -165,6 +182,7 @@ pub static FORMATS: [ReplyFormat; 4] = [
         markers: &[],
         at_router: true,
         parse: parse_dsml,
+        stream: stream_dsml,
         layer: None,
         forced_call: dsml::forced_call,
         open_call: Some(dsml::OPEN_CALL),
@@ -175,6 +193,7 @@ pub static FORMATS: [ReplyFormat; 4] = [
         markers: &[CALL_OPEN, CALL_CLOSE],
         at_router: false,
         parse: parse_arg_key,
+        stream: stream_arg_key,
         layer: Some(layer_arg_key),
         forced_call: tool_call_arg_key::forced_call,
         open_call: Some(tool_call_arg_key::OPEN_CALL),
@@ -185,6 +204,7 @@ pub static FORMATS: [ReplyFormat; 4] = [
         markers: &[CALL_OPEN, CALL_CLOSE],
         at_router: false,
         parse: parse_function,
+        stream: stream_function,
         layer: Some(layer_function),
         forced_call: tool_call_function::forced_call,
         open_call: Some(tool_call_function::OPEN_CALL),
@@ -195,6 +215,7 @@ pub static FORMATS: [ReplyFormat; 4] = [
         markers: typed_messages::MARKERS,
         at_router: false,
         parse: parse_typed_messages,
+        stream: stream_typed_messages,
         layer: Some(layer_typed_messages),
         forced_call: typed_messages::forced_call,
         open_call: None,
@@ -228,10 +249,71 @@ fn parse_dsml(text: &str, thinking: bool) -> Parsed {
     parsed
 }
 
+/// DSML streamed as the router reads it: the reasoning ends at the first `</think>` (the
+/// device's split), and the rest goes piece by piece through the router's DSML stream parser.
+fn stream_dsml(pieces: &[&str], thinking: bool) -> Result<Parsed, String> {
+    use dsml::{StreamToolEvent, ToolCallStreamParser};
+    let mut parsed = Parsed::default();
+    let mut parser = ToolCallStreamParser::new();
+    let mut held = String::new();
+    let mut reasoning = thinking;
+    let mut events = Vec::new();
+    let refused = |refusal: dsml::StreamToolRefusal| refusal.message;
+    for piece in pieces {
+        let piece = if reasoning {
+            held.push_str(piece);
+            let Some(index) = held.find(THINK_CLOSE) else {
+                continue;
+            };
+            reasoning = false;
+            parsed.reasoning = held[..index].to_owned();
+            held.split_off(index + THINK_CLOSE.len())
+        } else {
+            (*piece).to_owned()
+        };
+        events.extend(parser.feed(&piece).map_err(refused)?);
+    }
+    if reasoning {
+        parsed.reasoning = held;
+    }
+    events.extend(parser.finish().map_err(refused)?);
+    let mut arguments: Vec<String> = Vec::new();
+    for event in events {
+        match event {
+            StreamToolEvent::Content(text) => parsed.content.push_str(&text),
+            StreamToolEvent::CallStart { index, name } => {
+                if index != parsed.calls.len() {
+                    return Err(format!("call {index} started out of order"));
+                }
+                parsed.calls.push(ParsedCall {
+                    name,
+                    arguments: Value::Null,
+                });
+                arguments.push(String::new());
+            }
+            StreamToolEvent::ArgumentsDelta {
+                index,
+                arguments_delta,
+            } => arguments
+                .get_mut(index)
+                .ok_or_else(|| format!("arguments for call {index} before its start"))?
+                .push_str(&arguments_delta),
+        }
+    }
+    for (call, text) in parsed.calls.iter_mut().zip(arguments) {
+        call.arguments = ParsedCall::new(String::new(), &text).arguments;
+    }
+    Ok(parsed)
+}
+
 fn parse_arg_key(text: &str, thinking: bool) -> Parsed {
+    stream_arg_key(&[text], thinking).unwrap_or_default()
+}
+
+fn stream_arg_key(pieces: &[&str], thinking: bool) -> Result<Parsed, String> {
     use tool_call_arg_key::{ArgKeyEvent, ArgKeyStreamParser};
     let mut parser = ArgKeyStreamParser::new(thinking);
-    let mut events = parser.feed(text);
+    let mut events: Vec<ArgKeyEvent> = pieces.iter().flat_map(|piece| parser.feed(piece)).collect();
     events.extend(parser.finish());
     let mut parsed = Parsed::default();
     for event in events {
@@ -243,7 +325,26 @@ fn parse_arg_key(text: &str, thinking: bool) -> Parsed {
             } => parsed.calls.push(ParsedCall::new(name, &arguments)),
         }
     }
-    parsed
+    Ok(parsed)
+}
+
+fn stream_function(pieces: &[&str], thinking: bool) -> Result<Parsed, String> {
+    use tool_call_function::{FunctionEvent, FunctionStreamParser};
+    let mut parser = FunctionStreamParser::new(thinking);
+    let mut events: Vec<FunctionEvent> =
+        pieces.iter().flat_map(|piece| parser.feed(piece)).collect();
+    events.extend(parser.finish());
+    let mut parsed = Parsed::default();
+    for event in events {
+        match event {
+            FunctionEvent::Reasoning(text) => parsed.reasoning.push_str(&text),
+            FunctionEvent::Content(text) => parsed.content.push_str(&text),
+            FunctionEvent::ArgumentFragment {
+                name, arguments, ..
+            } => parsed.calls.push(ParsedCall::new(name, &arguments)),
+        }
+    }
+    Ok(parsed)
 }
 
 fn parse_function(text: &str, thinking: bool) -> Parsed {
@@ -260,10 +361,15 @@ fn parse_function(text: &str, thinking: bool) -> Parsed {
 }
 
 /// Typed messages mark their reasoning with a message type, so `thinking` does not apply.
-fn parse_typed_messages(text: &str, _thinking: bool) -> Parsed {
+fn parse_typed_messages(text: &str, thinking: bool) -> Parsed {
+    stream_typed_messages(&[text], thinking).unwrap_or_default()
+}
+
+fn stream_typed_messages(pieces: &[&str], _thinking: bool) -> Result<Parsed, String> {
     use typed_messages::{TypedMessagesEvent, TypedMessagesStreamParser};
     let mut parser = TypedMessagesStreamParser::new();
-    let mut events = parser.feed(text);
+    let mut events: Vec<TypedMessagesEvent> =
+        pieces.iter().flat_map(|piece| parser.feed(piece)).collect();
     events.extend(parser.finish());
     let mut parsed = Parsed::default();
     for event in events {
@@ -275,7 +381,7 @@ fn parse_typed_messages(text: &str, _thinking: bool) -> Parsed {
             } => parsed.calls.push(ParsedCall::new(name, &arguments)),
         }
     }
-    parsed
+    Ok(parsed)
 }
 
 /// Why a model's reply format could not be settled. Each refuses the load by name.
@@ -428,12 +534,7 @@ impl Reply {
         stops: &[u32],
         layout_pick: Option<&str>,
     ) -> Result<Self, ReplyError> {
-        let stops: Vec<String> = stops
-            .iter()
-            .filter_map(|id| codec.token_str(*id))
-            .filter(|spelling| !spelling.is_empty())
-            .collect();
-        let probe = probe::Probe::run(codec, &stops)?;
+        let probe = probe::Probe::run(codec, &stop_spellings(codec, stops))?;
         if !probe.writes_the_call() {
             return match layout_pick {
                 Some(name) => Err(ReplyError::NamedNotMatched {
