@@ -219,8 +219,7 @@ arm exports three things through `PlanLane` (`state_shape`, `export_rows`, `impo
 
 | Arm | Rows a position | Point |
 | :--- | :--- | :--- |
-| Qwen device arm (`sparkflash-model-qwen4-exp`) | each sparse layer's and MTP slot's keys, values and indexer keys | the rewind checkpoint's regions (GDN convolution and recurrent state, PLE convolution, MTP stash, drafter rings); the n-gram hash windows are rebuilt from the ids |
-| shared dense arm (`sparkflash-model-dense`) | every positional region in walk order | the rewind checkpoint, empty for a model with no recurrent layer |
+| base device group (`--tp4-rank`, a group of one included) | each lane part a position addresses, in lane order, sharded by rank | the rewind checkpoint and each sliding window's recent rows (D170) |
 | Dory single-process arm (`sparkflash-model-dory`) | the full-attention K and V planes | for each sliding plane, the window's rows and one prompt tile more, in position order |
 
 An arm whose sequences cannot hand their state out has no shape, and an engine given a store
@@ -354,8 +353,9 @@ A pool flag is never accepted and ignored. One given without `--kv-pool`, an add
 not `host:port`, a secret file others can read, or a use that is not one is refused at the
 parse. So is `--kv-pool` with `--synthetic`, `--tp4-rank` or `--recurrence-rank`. A serve that
 was given a pool and starts no engine that binds it is refused before it listens, with the
-serves that do: at TP=1, the Qwen arm with `--fuse-batch` and `--concurrency` of at least 2,
-the shared dense arm, and the single-process Dory arm.
+serves that do: the single-process Dory arm and a base device group of any world. A device
+group does not stop a prompt at a fork: a pool given no `--kv-pool-uses` serves resume, record
+and spill, and one that names fork is refused (D208).
 
 ```text
 sparkflash serve --model <id> --kv-pool 192.0.2.20:7424 --kv-pool-secret-file ~/.config/kvpool.secret
@@ -571,8 +571,11 @@ has 4 to 6 GiB left under its weights and its timings move by seconds between ru
 pool at all, so the figure is not a clean one. The 193 MiB point is read out through one buffer (it was two
 before this run: `Checkpoint::read` now packs its regions in place).
 
-Not measured: the shared dense arm (no checkpoint for it on the model host), so the
-rows-alone resume at a fork is held by the gating tests only.
+Not measured: the retired shared dense arm (no checkpoint for it on the model host), so the
+rows-alone resume at a fork was held by the gating tests only. Its crate and the Qwen crate are
+deleted (doc 11 C-del); the releases they served take the base group's store, whose section
+name (`base device group of N`) differs from theirs, so a state recorded by those arms misses
+once.
 
 ---
 

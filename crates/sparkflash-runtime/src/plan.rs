@@ -26,8 +26,7 @@
 //!
 //! An arm whose every layer is catalogue parts therefore writes no walk: it is a host and its
 //! parts. A family with a part of its own adds one [`PartExec`] and registers it
-//! ([`crate::PartRegistry`]); `crates/sparkflash-model-dense/tests/onboard_example.rs` is the
-//! worked example.
+//! ([`crate::PartRegistry`]); Dory's walk is the worked example.
 
 use std::sync::{Arc, Mutex, MutexGuard};
 

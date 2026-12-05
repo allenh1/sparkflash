@@ -47,6 +47,18 @@ struct Exemption {
 const EXEMPTIONS: &[Exemption] = &[
     Exemption {
         crate_name: "sparkflash-deepseek-forward",
+        file: "src/tp4_forward/dfly2.rs",
+        sites: 1,
+        why: "the DFly2 drafter's cubins, loaded by name: not converted yet, phase 7 runs by arm",
+    },
+    Exemption {
+        crate_name: "sparkflash-deepseek-forward",
+        file: "src/tp4_forward/stated_dfly2.rs",
+        sites: 1,
+        why: "the DFly2 drafter's cubins, loaded by name: not converted yet, phase 7 runs by arm",
+    },
+    Exemption {
+        crate_name: "sparkflash-deepseek-forward",
         file: "src/tp4_forward.rs",
         sites: 13,
         why: "not converted yet: phase 7 runs by arm",
@@ -234,10 +246,7 @@ fn a_converted_model_crate_does_not_look_a_kernel_up_by_string() {
 #[test]
 fn a_converted_arm_holds_no_string_lookup() {
     let found = lookups();
-    for arm in [
-        "sparkflash-model-dense",
-        "sparkflash-model-dory",
-    ] {
+    for arm in ["sparkflash-model-dory"] {
         // A file under examples/ is a check tool, not a serving launch: it loads the cubin it
         // measures by name and holds no handle of its own. The ban is on launches.
         assert!(

@@ -29,10 +29,12 @@
 # docs/engine/04-onboarding.md mechanism 6 describes the refusal as planned, not built.
 #
 # The conformance checks boot the arm's own fixture, not a served server:
-#   dense     SPARKFLASH_CONFORMANCE_CHECKPOINT, or the synthetic checkpoint this script writes
-#             with scripts/dense-synthetic-checkpoint.py from SPARKFLASH_TOKENIZER_DIR. A direct
-#             cargo test writes the same checkpoint to the same path when the switch is unset; a
-#             named path that is not a directory is refused
+#   dense     a checkpoint no arm names: the base parity gate (sparkflash-cli tests/base_parity.rs)
+#             serves every derived fixture on the base beside the host reference and needs
+#             SPARKFLASH_CUBINS. The served checks then run against SPARKFLASH_CONFORMANCE_CHECKPOINT,
+#             or the synthetic checkpoint this script writes with
+#             scripts/dense-synthetic-checkpoint.py from SPARKFLASH_TOKENIZER_DIR (or --fixture),
+#             served on the base by the operator. A named path that is not a directory is refused
 #   GLM       the synthetic small checkpoint the arm writes
 #   Qwen      the synthetic tiny checkpoint the arm writes
 #   Inkling   the tiny source fixture the device tests share
@@ -164,11 +166,16 @@ fi
 
 # The arm's conformance crate, read from the registration (`sparkflash arms --crate`, which
 # matches an arm's id, its model id or its crate's name). --crate names one directly, for an arm
-# not registered yet; `runtime` is the runtime's own toy walk.
+# not registered yet; `runtime` is the runtime's own toy walk. The dense arm is a checkpoint no
+# arm names, whose layout the base derives: its conformance is the base parity gate.
 RUNTIME_WALK=0
+DERIVED=0
 lower="$(printf '%s' "$ARM" | tr '[:upper:]' '[:lower:]')"
 if [ "$lower" = "runtime" ]; then
     RUNTIME_WALK=1
+fi
+if [ "$lower" = "dense" ]; then
+    DERIVED=1
 fi
 if [ -z "$CRATE" ]; then
     if [ "$RUNTIME_WALK" -eq 1 ]; then
@@ -221,11 +228,11 @@ if [ "$EVIDENCE" != "logprobs" ] && [ "$EVIDENCE" != "text" ]; then
     exit 2
 fi
 
-# The dense arm's fixture is a checkpoint, not a type: write the one the script has always used
-# when the caller did not name a path. The tokenizer only fixes the vocabulary; the checks read
-# token ids, not words.
+# The dense arm's served fixture is a checkpoint, not a type: write the one the script has always
+# used when the caller did not name a path. The tokenizer only fixes the vocabulary; the checks
+# read token ids, not words.
 FIXTURE_DEFAULTED=0
-if [ -z "$FIXTURE" ] && [ "$CRATE" = "sparkflash-model-dense" ]; then
+if [ -z "$FIXTURE" ] && [ "$DERIVED" -eq 1 ]; then
     if [ -n "${SPARKFLASH_CONFORMANCE_CHECKPOINT:-}" ]; then
         FIXTURE="$SPARKFLASH_CONFORMANCE_CHECKPOINT"
     else
@@ -242,9 +249,17 @@ if [ -n "$STRICT" ]; then
     SERVED+=("$STRICT")
 fi
 NUMERICS=(python3 "$ROOT/scripts/numerics.py" capture --url "$URL" --out "$REFERENCE" --evidence "$EVIDENCE")
-# Every test target: the arm's lib and an emitted crate's tests/ alike (an emitted crate writes
-# its checks in tests/conformance.rs, which --lib does not build).
-CONFORMANCE=(cargo test -p "$CRATE" --tests "conformance::" -- --ignored --nocapture --test-threads=1)
+if [ "$DERIVED" -eq 1 ]; then
+    if [ -z "${SPARKFLASH_CUBINS:-}" ] && [ "$APPLY" -eq 1 ]; then
+        echo "onboard-gate: the base parity gate serves on the device; set SPARKFLASH_CUBINS" >&2
+        exit 2
+    fi
+    CONFORMANCE=(cargo test --release -p sparkflash-cli --test base_parity -- --ignored --nocapture --test-threads=1)
+else
+    # Every test target: the arm's lib and an emitted crate's tests/ alike (an emitted crate
+    # writes its checks in tests/conformance.rs, which --lib does not build).
+    CONFORMANCE=(cargo test -p "$CRATE" --tests "conformance::" -- --ignored --nocapture --test-threads=1)
+fi
 
 # The runtime's toy walk is no serving arm: it has no checkpoint, port or registry model, so its
 # conformance checks are the whole gate. Naming it used to stop at the registry lookup instead.
@@ -253,11 +268,10 @@ if [ "$RUNTIME_WALK" -eq 1 ]; then
     NUMERICS=()
 fi
 
-# The direct test invocation writes this checkpoint too (WalkFixture for DenseWalk), so a
-# partial or missing directory is rewritten here rather than left to the checks. A directory
-# that already holds both files is reused, which is what keeps repeated gate runs cheap.
+# A partial or missing served fixture is rewritten here. A directory that already holds both
+# files is reused, which is what keeps repeated gate runs cheap.
 FIXTURE_CMD=()
-if [ "$CRATE" = "sparkflash-model-dense" ] &&
+if [ "$DERIVED" -eq 1 ] &&
     { [ ! -f "$FIXTURE/config.json" ] || [ ! -f "$FIXTURE/model.safetensors" ]; }; then
     if [ "$FIXTURE_DEFAULTED" -eq 0 ] && [ ! -d "$FIXTURE" ]; then
         echo "onboard-gate: fixture $FIXTURE is not a directory; a path the caller named is never replaced with a synthetic checkpoint" >&2
@@ -284,6 +298,10 @@ printf '  '; printf '%q ' "${CONFORMANCE[@]}"; printf '\n'
 if [ "${#FIXTURE_CMD[@]}" -gt 0 ]; then
     echo "onboard-gate: writes the dense fixture first:"
     printf '  '; printf '%q ' "${FIXTURE_CMD[@]}"; printf '\n'
+fi
+if [ "$DERIVED" -eq 1 ]; then
+    echo "onboard-gate: the served checks expect $FIXTURE served on the base at $URL" \
+        "(sparkflash serve --checkpoint $FIXTURE, a group of one)"
 fi
 if [ "$RUNTIME_WALK" -eq 1 ]; then
     echo "onboard-gate: the runtime's toy walk has no served path; the conformance checks are the gate"

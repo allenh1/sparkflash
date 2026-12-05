@@ -37,8 +37,7 @@ use crate::descriptor::{
 use crate::ledger::{ArmLedger, ledger_for_arm};
 
 /// The lanes a lane group steps when its operator names none: the CLI's default for a
-/// `--tp4-rank` group whose arm opens its ranks as lanes, the dynamic dense arm's own default,
-/// and what the web console writes into a lane group's plan.
+/// `--tp4-rank` group whose arm opens its ranks as lanes, a checkpoint no arm names, and what the web console writes into a lane group's plan.
 pub const GROUP_LANES: usize = 4;
 
 /// The control-plane engine selectors the web console launches an arm by ([Deployment::engine]).
@@ -96,7 +95,7 @@ pub struct Tokenizer {
     /// The tokenizer's identity: the checkpoint id whose `tokenizer.json` the arm reads.
     pub tokenizer_id: &'static str,
     /// The dialect the arm declares, or `None` when the checkpoint's own tokenizer says (the
-    /// shared dense arm serves whatever family lands on it).
+    /// dense arm serves whatever family lands on it).
     pub dialect: Option<Dialect>,
 }
 
@@ -864,8 +863,8 @@ impl Arm for Inkling {
     }
 }
 
-/// The shared dense arm: the walk a dynamic family lands on. It serves no registry selector
-/// and carries no profile; the checkpoint's own document supplies both the window and the
+/// The dense arm: a checkpoint no other arm names, served on the base through the layout derived
+/// from its headers (doc 11 C3). It serves no registry selector and carries no profile; the checkpoint's own document supplies both the window and the
 /// tokenizer.
 pub struct Dense;
 impl Arm for Dense {
@@ -919,9 +918,9 @@ impl Arm for Dense {
     }
     fn source(&self) -> Source {
         Source {
-            // The crate still hosts onboarding's emitted parts and the parity backend until
-            // doc 11 C3b/C3c retarget them; the checkpoint itself serves on the base.
-            crate_name: "sparkflash-model-dense",
+            // A checkpoint no arm names serves on the base, with its layout derived from its
+            // headers (doc 11 C3); the host reference it is judged against is the CLI's.
+            crate_name: "sparkflash-model-deepseek-v41",
             route: Route::Base,
             switches: &["SPARKFLASH_DENSE_"],
         }

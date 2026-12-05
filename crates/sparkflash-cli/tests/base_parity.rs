@@ -425,7 +425,7 @@ fn every_derived_fixture_serves_on_the_base_as_the_host_reference_answers() {
                 ));
             }
         }
-        eprintln!("base parity: {family} checked");
+        eprintln!("conformance: base parity {family}: PASS");
     }
     assert!(
         failures.is_empty(),

@@ -88,9 +88,6 @@ fn no_model_crate_owns_cuda_or_a_kernel_build_script() {
     }
 }
 
-/// The one model crate another may depend on: the shared dense host.
-const SHARED_HOST: &str = "sparkflash-model-dense";
-
 #[test]
 fn no_model_crate_depends_on_another_model_crate() {
     let root = workspace_root();
@@ -105,9 +102,7 @@ fn no_model_crate_depends_on_another_model_crate() {
                 .file_name()
                 .and_then(|name| name.to_str())
                 .unwrap_or("");
-            // The shared dense host is the host reference a derived checkpoint's parity is
-            // judged against, not a peer arm.
-            if other_name == name || other_name == SHARED_HOST {
+            if other_name == name {
                 continue;
             }
             assert!(
@@ -307,6 +302,12 @@ fn the_scan_agrees_with_the_plan_on_every_released_config() {
 
     for path in configs {
         let config = std::fs::read_to_string(&path).expect("a released config");
+        // A drafter's release is not a servable checkpoint (the plan refuses it by name and
+        // points at its target); the target's own config is the one checked here.
+        let document: serde_json::Value = serde_json::from_str(&config).expect("JSON");
+        if sparkflash_model::dfly2::drafter_note(&document).is_some() {
+            continue;
+        }
         let plan = EnginePlan::from_json(&config, Target::Sm121, 1, 0)
             .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
         let report = scan(ScanInputs {

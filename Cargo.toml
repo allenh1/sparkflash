@@ -20,7 +20,6 @@ members = [
     "crates/sparkflash-model-deepseek-v41",
     "crates/sparkflash-deepseek-forward",
     "crates/sparkflash-model-dory",
-    "crates/sparkflash-model-dense",
     "crates/sparkflash-weights",
     "crates/sparkflash-api",
     "crates/sparkflash-serve",
@@ -53,7 +52,6 @@ sparkflash-runtime = { path = "crates/sparkflash-runtime" }
 sparkflash-model-deepseek-v41 = { path = "crates/sparkflash-model-deepseek-v41" }
 sparkflash-deepseek-forward = { path = "crates/sparkflash-deepseek-forward" }
 sparkflash-model-dory = { path = "crates/sparkflash-model-dory" }
-sparkflash-model-dense = { path = "crates/sparkflash-model-dense" }
 sparkflash-weights = { path = "crates/sparkflash-weights" }
 sparkflash-api = { path = "crates/sparkflash-api" }
 sparkflash-serve = { path = "crates/sparkflash-serve" }
