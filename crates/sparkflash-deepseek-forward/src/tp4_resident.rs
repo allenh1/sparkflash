@@ -887,6 +887,22 @@ fn plan_only_evidence(plan: &ResidentPlan) -> (Value, Vec<String>) {
     (value, lines)
 }
 
+/// A checkpoint that ties its head to its embedding stores the one matrix: the head reads the
+/// embedding's slice, never a second copy. Both are vocabulary-row shards of the embedding group,
+/// so a rank's head rows are its embedding rows.
+#[cfg(feature = "cuda")]
+fn tie_head(arena: &mut sparkflash_device::arena::ResidentArena) -> Result<(), String> {
+    if arena.slice("head.weight").is_some()
+        || !crate::plan::description()
+            .plan()
+            .architecture()
+            .embedding_tied_to_head
+    {
+        return Ok(());
+    }
+    arena.alias("head.weight", "embed.weight")
+}
+
 /// Streams the resident set: layout and allocate from the plan, then read, tile, upload, verify and
 /// drop one tensor at a time. Never holds the stored set and the arena at once.
 #[cfg(feature = "cuda")]
@@ -963,13 +979,14 @@ pub fn upload_arena_streaming<T>(
             source,
             peak_read_bytes: 0,
         };
-        let arena = ResidentArena::from_plan_streaming(
+        let mut arena = ResidentArena::from_plan_streaming(
             &mut allocator_fallback,
             plan,
             &mut reader,
             stream_mode,
             |_name| Ok(()),
         )?;
+        tie_head(&mut arena)?;
         let bound = use_arena(&arena)?;
         let evidence = arena.evidence();
         let peak_read_bytes = reader.peak_read_bytes as u64;
@@ -1045,6 +1062,8 @@ pub fn upload_arena_streaming<T>(
         ];
         return Ok((bound, value, lines));
     };
+    let mut arena = arena;
+    tie_head(&mut arena)?;
     let bound = use_arena(&arena)?;
     let evidence = arena.evidence();
     let verified = if converted_report
