@@ -45,6 +45,7 @@
 use serde::Deserialize;
 
 use crate::config::ConfigError;
+use crate::{TpAxis, TpPlan};
 
 /// The most rows a draft block may have: the verify forward takes them all, and the decode
 /// GEMV keeps one register accumulator per row up to this many.
@@ -374,6 +375,42 @@ impl Dflash2Config {
         self.num_key_value_heads * self.head_dim
     }
 
+    /// The drafter as rank `rank` of a tensor-parallel world of `world` runs it, and the first
+    /// key-value head it holds. The rank holds its `1 / world` of the query heads and of the
+    /// MLP's width. Its key-value heads split as [TpAxis::KvHeads] splits a target's: its
+    /// `1 / world` of them, or with fewer heads than ranks the one head its query heads read
+    /// (the query heads group over the key-value heads in order, so a rank's run of
+    /// `heads / world` sits inside that head's group), which `world / heads` ranks then hold
+    /// alike.
+    ///
+    /// # Errors
+    /// Query heads or an MLP width the world does not divide, key-value heads it neither divides
+    /// nor is a multiple of, or a rank outside the world.
+    pub fn rank_share(&self, rank: usize, world: usize) -> Result<(Self, usize), String> {
+        let refused = || {
+            format!(
+                "rank {rank} of {world} cannot hold a share of {} query heads, {} key-value \
+                 heads and an MLP {} wide",
+                self.num_attention_heads, self.num_key_value_heads, self.intermediate_size
+            )
+        };
+        let kv = TpPlan::new(world, rank)
+            .and_then(|tp| tp.split(self.num_key_value_heads, TpAxis::KvHeads, 1))
+            .map_err(|error| format!("{}: {error}", refused()))?;
+        if !self.num_attention_heads.is_multiple_of(world)
+            || !self.intermediate_size.is_multiple_of(world)
+        {
+            return Err(refused());
+        }
+        let share = Self {
+            num_attention_heads: self.num_attention_heads / world,
+            num_key_value_heads: kv.per_rank,
+            intermediate_size: self.intermediate_size / world,
+            ..self.clone()
+        };
+        Ok((share, kv.offset))
+    }
+
     /// Floats in one row's convolution taps: two sides, `conv_kernel_size` taps, one per group.
     #[must_use]
     pub fn conv_taps_width(&self) -> usize {
@@ -449,6 +486,44 @@ mod tests {
         "rope_parameters": {"rope_theta": 10000, "rope_type": "default"},
         "sliding_window": 2048, "vocab_size": 248320
     }"#;
+
+    #[test]
+    fn a_rank_holds_its_query_heads_and_the_key_value_heads_they_read() {
+        let whole = Dflash2Config::from_json(RELEASED).expect("the released config parses");
+        // Eight key-value heads over four ranks: two each, in order.
+        for rank in 0..4 {
+            let (share, first) = whole.rank_share(rank, 4).expect("a share");
+            assert_eq!(
+                (share.num_attention_heads, share.num_key_value_heads, first),
+                (8, 2, 2 * rank)
+            );
+            assert_eq!(share.intermediate_size, 1920);
+        }
+        // Qwen4's drafter: two key-value heads over four ranks. Each rank's four query heads sit
+        // in one head's group of eight, which two ranks hold alike.
+        let qwen4 = Dflash2Config {
+            num_attention_heads: 16,
+            num_key_value_heads: 2,
+            intermediate_size: 6144,
+            ..whole.clone()
+        };
+        let group = qwen4.num_attention_heads / qwen4.num_key_value_heads;
+        for rank in 0..4 {
+            let (share, first) = qwen4.rank_share(rank, 4).expect("a share");
+            assert_eq!(
+                (share.num_attention_heads, share.num_key_value_heads, first),
+                (4, 1, rank / 2)
+            );
+            assert_eq!(share.intermediate_size, 1536);
+            let queries = rank * share.num_attention_heads;
+            assert_eq!(queries / group, first);
+            assert_eq!((queries + share.num_attention_heads - 1) / group, first);
+        }
+        assert_eq!(qwen4.rank_share(0, 1).expect("whole"), (qwen4.clone(), 0));
+        // Three ranks neither divide two key-value heads nor are a multiple of them.
+        assert!(qwen4.rank_share(0, 3).is_err());
+        assert!(qwen4.rank_share(4, 4).is_err());
+    }
 
     #[test]
     fn the_released_drafter_parses() {

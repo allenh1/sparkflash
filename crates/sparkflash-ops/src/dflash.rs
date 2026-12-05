@@ -233,17 +233,18 @@ impl GpuDflash2 {
     /// copy and frees it after the drafter.
     ///
     /// `(rank, world)` shards the block's layers over a tensor-parallel world as the target's
-    /// are: the rank holds its `1 / world` of the query and key-value heads (its share of every
-    /// layer's ring) and of the MLP's width, with `o_proj` and `down_proj` cut along their input
-    /// columns, so each sublayer leaves a partial that [DraftDevice::reduce_add] sums over the
-    /// ranks. `(0, 1)` runs it whole. The E4M3 parts hold the whole matrices' codes and row
+    /// are: the rank holds its `1 / world` of the query heads and of the MLP's width, with
+    /// `o_proj` and `down_proj` cut along their input columns, so each sublayer leaves a partial
+    /// that [DraftDevice::reduce_add] sums over the ranks. Its key-value heads (its share of every
+    /// layer's ring) are the ones its query heads read ([Dflash2Config::rank_share]): with fewer
+    /// heads than ranks, several ranks hold the same head. `(0, 1)` runs it whole. The E4M3 parts hold the whole matrices' codes and row
     /// scales, so only the sums' order sets a sharded drafter apart from a whole one.
     ///
     /// # Errors
     /// A drafter that cannot be read, that is not a DFlash 2 checkpoint this arm runs, or that
     /// was trained for another target; a head of another width or more rows than the
-    /// vocabulary; heads or an MLP width the world does not divide; a missing kernel or a device
-    /// allocation failure.
+    /// vocabulary; query heads or an MLP width the world does not divide, or key-value heads it
+    /// neither divides nor is a multiple of; a missing kernel or a device allocation failure.
     pub fn load(
         cuda: &Cuda,
         directory: &Path,
@@ -257,25 +258,11 @@ impl GpuDflash2 {
         whole
             .check_target(target)
             .map_err(|error| error.to_string())?;
-        if rank >= world
-            || !whole.num_key_value_heads.is_multiple_of(world)
-            || !whole.intermediate_size.is_multiple_of(world)
-        {
-            return Err(format!(
-                "rank {rank} of {world} cannot hold a share of {} key-value heads and an MLP {} wide",
-                whole.num_key_value_heads, whole.intermediate_size
-            ));
-        }
-        // The heads divide by the key-value heads ([Dflash2Config::from_json]), so by the world.
-        let config = Dflash2Config {
-            num_attention_heads: whole.num_attention_heads / world,
-            num_key_value_heads: whole.num_key_value_heads / world,
-            intermediate_size: whole.intermediate_size / world,
-            ..whole.clone()
-        };
+        let (config, kv_first) = whole.rank_share(rank, world)?;
         let rows = |width: usize| Part::Rows(rank * width, width);
         let columns = |width: usize| Part::Columns(rank * width, width);
         let (q_width, kv_width) = (config.q_width(), config.kv_width());
+        let kv_rows = Part::Rows(kv_first * config.head_dim, kv_width);
         let intermediate = config.intermediate_size;
         if head.columns != config.hidden_size || !(1..=config.vocab_size).contains(&head.rows) {
             return Err(format!(
@@ -319,12 +306,12 @@ impl GpuDflash2 {
                 k_proj: uploader.mat_part(
                     &at("self_attn.k_proj.weight"),
                     (whole.kv_width(), hidden),
-                    rows(kv_width),
+                    kv_rows,
                 )?,
                 v_proj: uploader.mat_part(
                     &at("self_attn.v_proj.weight"),
                     (whole.kv_width(), hidden),
-                    rows(kv_width),
+                    kv_rows,
                 )?,
                 o_proj: uploader.mat_e4m3_part(
                     quantize,
