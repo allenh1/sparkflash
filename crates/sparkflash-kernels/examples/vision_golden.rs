@@ -48,7 +48,7 @@ use std::time::Instant;
 
 #[path = "support/golden.rs"]
 mod golden;
-use golden::{bf16s, download, read, report};
+use golden::{bf16s, download, read, report, samples};
 
 struct Args {
     checkpoint: PathBuf,
@@ -98,7 +98,7 @@ fn run() -> Result<(), String> {
         .map_err(|error| format!("checkpoint source: {error}"))?;
     let cubin = read(&args.cubin)?;
     let started = Instant::now();
-    let mut tower = VisionTower::load(&cuda, &cubin, &source)?;
+    let mut tower = VisionTower::load(&cuda, &cubin, &source, &samples(&args.checkpoint)?)?;
     println!(
         "loaded {:.0} MB of weights in {:.1} s",
         tower.device_bytes() as f64 / 1e6,

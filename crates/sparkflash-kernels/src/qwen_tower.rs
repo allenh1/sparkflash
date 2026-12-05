@@ -44,6 +44,9 @@
 use crate::cuda_driver::{Cuda, Deviceptr, Kernel, Module};
 use sparkflash_engine::quant::{bf16_to_f32, f32_to_bf16_bits};
 use sparkflash_engine::{DType, WeightSource};
+use sparkflash_vision::front_end::SampleTable;
+
+use crate::vision_tower::SAMPLES_BYTES;
 
 /// The tower width the image is compiled for.
 pub const WIDTH: usize = 1152;
@@ -325,6 +328,8 @@ pub struct QwenTower {
     merger_norm: [Deviceptr; 2],
     merger_fc1: [Deviceptr; 2],
     merger_fc2: [Deviceptr; 2],
+    /// The patch kernel's [SampleTable], in the arena.
+    samples: Deviceptr,
     /// The learned position grid, `[side * side][WIDTH]` f32, resampled per canvas.
     position: Vec<f32>,
 }
@@ -378,6 +383,7 @@ impl QwenTower {
         geometry: &QwenGeometry,
         cubin: &[u8],
         source: &dyn WeightSource,
+        samples: &SampleTable,
     ) -> Result<Self, String> {
         geometry.check()?;
         if cubin.is_empty() {
@@ -440,6 +446,8 @@ impl QwenTower {
         let merger_fc1 = layout.pair("merger.linear_fc1", (MERGED, MERGED, MERGED));
         let merger_fc2 = layout.pair("merger.linear_fc2", (geometry.out_hidden, MERGED, MERGED));
         let Layout { placed, at } = layout;
+        let samples_at = at;
+        let at = at + SAMPLES_BYTES;
 
         let read = |suffix: &str, shape: &[usize]| -> Result<Vec<u8>, String> {
             let name = format!("{prefix}{suffix}");
@@ -481,7 +489,7 @@ impl QwenTower {
                     cuda.copy_htod(&destination, &padded)?;
                 }
             }
-            Ok(())
+            cuda.copy_htod(&arena.offset(samples_at), &samples.bytes())
         };
         if let Err(error) = upload() {
             cuda.free_buffers(&[&arena]);
@@ -511,6 +519,7 @@ impl QwenTower {
             merger_norm: two(merger_norm),
             merger_fc1: two(merger_fc1),
             merger_fc2: two(merger_fc2),
+            samples: arena.offset(samples_at),
             position,
         })
     }
@@ -586,6 +595,7 @@ impl QwenTower {
                     (256, 1, 1),
                     &[
                         canvas_dev.0,
+                        self.samples.0,
                         patched.0,
                         height as u64,
                         width as u64,

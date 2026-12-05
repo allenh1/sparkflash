@@ -2559,6 +2559,7 @@ dependencies = [
  "sparkflash-comm",
  "sparkflash-engine",
  "sparkflash-kv",
+ "sparkflash-model",
  "sparkflash-trace",
  "sparkflash-vision",
  "thiserror 2.0.21",

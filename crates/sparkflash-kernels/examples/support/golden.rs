@@ -18,10 +18,21 @@
 //!
 //! Each tower's harness had its own copy; the shared one keeps their lines comparable.
 
+#![forbid(unsafe_code)]
 #![allow(dead_code)]
 
 use sparkflash_kernels::cuda_driver::{Cuda, Deviceptr};
 use std::path::Path;
+
+/// The release's sample table (doc 11 V1e), resolved from the checkpoint as the server resolves
+/// it: its layout's `[image]` section and the processor documents beside it.
+pub fn samples(checkpoint: &Path) -> Result<sparkflash_vision::front_end::SampleTable, String> {
+    let architecture = sparkflash_model::Architecture::from_checkpoint_dir(checkpoint)
+        .map_err(|error| format!("{}: {error}", checkpoint.display()))?;
+    let front = sparkflash_vision::front_end::ImageFrontEnd::served(&architecture)?
+        .ok_or_else(|| format!("{} states no image processor", checkpoint.display()))?;
+    Ok(front.samples().clone())
+}
 
 /// A golden file's bytes, the path named in the error.
 pub fn read(path: &Path) -> Result<Vec<u8>, String> {

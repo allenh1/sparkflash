@@ -41,7 +41,7 @@ use std::time::Instant;
 
 #[path = "support/golden.rs"]
 mod golden;
-use golden::{bf16s, closeness, download, f32s, read, report, widen};
+use golden::{bf16s, closeness, download, f32s, read, report, samples, widen};
 
 struct Args {
     checkpoint: PathBuf,
@@ -139,7 +139,8 @@ fn run() -> Result<(), String> {
         .map_err(|error| format!("checkpoint source: {error}"))?;
     let cubin = read(&args.cubins.join("centred_vision_sm121.cubin"))?;
     let started = Instant::now();
-    let tower = QwenTower::load(&cuda, &geometry, &cubin, &source)?;
+    let tower =
+        QwenTower::load(&cuda, &geometry, &cubin, &source, &samples(&args.checkpoint)?)?;
     println!(
         "loaded {:.0} MB of weights in {:.1} s",
         tower.device_bytes() as f64 / 1e6,

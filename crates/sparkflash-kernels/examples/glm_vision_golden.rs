@@ -53,7 +53,7 @@ use std::time::Instant;
 mod golden;
 // `report_at` answers the relative L2 error beside the cosine: a stage's own distance is what says
 // where a divergence starts, and the two numbers are not interchangeable.
-use golden::{bf16s, download, read, report as report_at, widen};
+use golden::{bf16s, download, read, report as report_at, samples, widen};
 
 struct Args {
     checkpoint: PathBuf,
@@ -127,7 +127,8 @@ fn run() -> Result<(), String> {
     let cubin = read(&args.cubins.join("temporal_vision_sm121.cubin"))?;
     let span_rows = read(&args.cubins.join("opt_vision_span_rows_4096_sm121.cubin"))?;
     let started = Instant::now();
-    let tower = GlmTower::load(&cuda, &cubin, &span_rows, &source)?;
+    let tower =
+        GlmTower::load(&cuda, &cubin, &span_rows, &source, &samples(&args.checkpoint)?)?;
     println!(
         "loaded {:.0} MB of weights in {:.1} s",
         tower.arena_bytes as f64 / 1e6,
