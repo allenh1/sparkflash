@@ -24,6 +24,7 @@ pub mod chat_template;
 pub mod constrained;
 pub mod device_chain;
 pub mod device_token;
+pub mod dialect;
 pub mod engine;
 pub mod error;
 pub mod glm;
