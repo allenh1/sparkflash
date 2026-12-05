@@ -1222,6 +1222,7 @@ impl MtpDraft {
             position: mtp_pos,
             regions: vec![lane.latent, lane.latent_scales],
             snapshots: Vec::new(),
+            rotary: None,
         }];
         let idx_seg = vec![LaneSegment {
             first: 0,
@@ -1229,6 +1230,7 @@ impl MtpDraft {
             position: mtp_pos,
             regions: vec![lane.idx_keys, lane.idx_gates, lane.idx_pooled],
             snapshots: Vec::new(),
+            rotary: None,
         }];
         device.stated_absorbed_exec(
             (stated, state),
@@ -1342,6 +1344,7 @@ impl MtpDraft {
                     position,
                     regions: vec![lane.latent, lane.latent_scales],
                     snapshots: Vec::new(),
+                    rotary: None,
                 }];
                 let idx_seg = vec![LaneSegment {
                     first: 0,
@@ -1349,6 +1352,7 @@ impl MtpDraft {
                     position,
                     regions: vec![lane.idx_keys, lane.idx_gates, lane.idx_pooled],
                     snapshots: Vec::new(),
+                    rotary: None,
                 }];
                 device.stated_absorbed_exec(
                     (stated, state),

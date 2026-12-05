@@ -1097,13 +1097,11 @@ pub mod replay {
     use sparkflash_model::vision::ImageSpan;
 
     use super::{
-        Clock, Decision, DecodePlan, DecodeShare, InjectedClock, LaneCandidate, ShareClock,
-        StepModel, TickHost, TickRows, TickTrace, TogetherHost, band, bulk_budget, bulk_from,
-        common_prefix, decode_plan, decoder_resume, first_token_tick, pick_lane, prefill_order,
-        recurrent_start,
-        reusable_shared, runs_decoder, save_cut, save_point, saves_at_start, skip_end_after,
-        tick_chunks, SAVE_AT_START_ROWS,
-        tick_prefill, tick_rows, whole_chunk_fits,
+        Clock, Decision, DecodePlan, DecodeShare, InjectedClock, LaneCandidate, SAVE_AT_START_ROWS,
+        ShareClock, StepModel, TickHost, TickRows, TickTrace, TogetherHost, band, bulk_budget,
+        bulk_from, common_prefix, decode_plan, decoder_resume, first_token_tick, pick_lane,
+        prefill_order, recurrent_start, reusable_shared, runs_decoder, save_cut, save_point,
+        saves_at_start, skip_end_after, tick_chunks, tick_prefill, tick_rows, whole_chunk_fits,
     };
     use crate::share_rows;
 
@@ -1493,11 +1491,7 @@ pub mod replay {
                     );
                 }
                 if self.cfg.save_step.is_some() {
-                    start = recurrent_start(
-                        start,
-                        self.lanes[lane].point,
-                        self.lanes[lane].live,
-                    );
+                    start = recurrent_start(start, self.lanes[lane].point, self.lanes[lane].live);
                     if start == 0 {
                         self.lanes[lane].point = None;
                     }

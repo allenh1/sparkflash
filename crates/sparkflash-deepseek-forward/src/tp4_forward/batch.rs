@@ -2000,6 +2000,14 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             if let Some(keep) = &self.keep {
                 keep.publish(lane, &self.lanes[lane].resident);
             }
+            // The lane's rows turn at the prompt's image positions (a stack with the multimodal
+            // rotary) from here on.
+            let spans: Vec<_> = self.seqs[index]
+                .images
+                .iter()
+                .map(|image| image.span)
+                .collect();
+            self.device.set_lane_rotary(lane, &spans)?;
             let seq = &mut self.seqs[index];
             seq.lane = Some(lane);
             seq.pos = start;

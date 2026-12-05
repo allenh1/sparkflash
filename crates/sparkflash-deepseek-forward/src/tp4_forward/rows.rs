@@ -503,6 +503,21 @@ impl GroupedRows {
         } else {
             body
         };
+        // A stack whose rotary interleaves image positions over its frequencies (Qwen's mRoPE)
+        // turns a sequence whose prompt holds images through the multimodal kernels; every other
+        // sequence turns through token_rope as before.
+        let sections = crate::plan::description()
+            .values()
+            .gqa
+            .filter(|geometry| geometry.mrope_interleaved)
+            .and_then(|geometry| geometry.mrope_section)
+            .map(|[_, h_pairs, w_pairs]| sparkflash_ops::calls::MropeSections { h_pairs, w_pairs });
+        let body = match sections {
+            Some(sections) => body
+                .with_mrope(token(GqaAttention::MROPE_SYMBOL).map_err(what)?, sections)
+                .map_err(what)?,
+            None => body,
+        };
         let index_geometry = mean_pool_geometry()?;
         // The index queries' norm reads them out of the wider projection row: the strided body.
         let strided = match index_geometry {
@@ -551,6 +566,12 @@ impl GroupedRows {
                 .typed(typed)
                 .tensor_cores(typed_tensor_cores(cuda, typed)?)
                 .score_cores(typed_score_cores(cuda, typed)?);
+                let indexer = match sections {
+                    Some(_) => indexer
+                        .with_mrope(attention(MeanPoolIndexer::MROPE_POOL_SYMBOL).map_err(what)?)
+                        .map_err(what)?,
+                    None => indexer,
+                };
                 let chunk = rows.clamp(1, MEAN_POOL_CHUNK);
                 let selected = sparkflash_ops::indexer::MAX_SELECTED_TOKENS;
                 Some((
@@ -1925,6 +1946,9 @@ pub(super) struct LaneSegment {
     /// Where a verify pass leaves each region's state after each of the segment's rows: none, or
     /// one slab a region ([sparkflash_ops::roles::SegmentRows::snapshots]).
     pub(super) snapshots: Vec<Deviceptr>,
+    /// The sequence's multimodal rotary table when its prompt holds images
+    /// ([sparkflash_ops::roles::SegmentRows::rotary]); grouped-query segments only.
+    pub(super) rotary: Option<sparkflash_ops::calls::MropeTable>,
 }
 
 impl<L> sparkflash_ops::roles::Launcher for RowsCx<'_, L> {
@@ -1957,6 +1981,7 @@ impl<L: RowsLinear> sparkflash_ops::roles::DeviceCx for RowsCx<'_, L> {
                 position: segment.position,
                 regions: &segment.regions,
                 snapshots: &segment.snapshots,
+                rotary: segment.rotary,
             })
     }
 
@@ -2628,6 +2653,7 @@ impl DeviceLayer<'_> {
                     position: seg.p0,
                     regions,
                     snapshots: Vec::new(),
+                    rotary: lanes.rotary(lane),
                 })
             })
             .collect()
@@ -2841,6 +2867,7 @@ impl DeviceLayer<'_> {
                     position: seg.p0,
                     regions: vec![Deviceptr(history), Deviceptr(state)],
                     snapshots,
+                    rotary: None,
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
@@ -2907,6 +2934,7 @@ impl DeviceLayer<'_> {
                     position: seg.p0,
                     regions: vec![Deviceptr(history)],
                     snapshots,
+                    rotary: None,
                 })
             })
             .collect()

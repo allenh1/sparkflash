@@ -168,6 +168,7 @@ impl PassCx<'_> {
                 position: sequence.position(),
                 regions: &sequence.lane.regions[self.slot],
                 snapshots: &[],
+                rotary: None,
             };
             first += tokens.len();
             segment

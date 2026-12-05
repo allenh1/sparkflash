@@ -1035,6 +1035,91 @@ out_hidden = 4608
 experts = 384
 top_k = 8
 
+# Qwen's vision tower (Qwen4's ViT, the released Qwen3.8 tower's geometry) as the base loads it: one
+# run-time image beside opt_vision_sm121, built and staged as axial_vision_sm121 is. 27 blocks at
+# 1,152 wide with 16 heads of 72, a 4,304-wide tanh-GELU MLP, 16-pixel two-frame patches and a
+# 2 x 2 merge into a two-layer merger. Its own stage is the patchify with the processor's centred
+# normalisation; the GEMM (with its tanh-GELU epilogue), the biased LayerNorm, the rope and the
+# attention are the shared bodies at this width. Every rank runs it (the 2,048-wide stack has no
+# exchanged gather), so no span-row copy is built. Each entry names its own catalogue key, so the
+# boot gate's Qwen rules are this image's compiled shapes; the merger's widths are claimed by hand
+# in sparkflash-ops (its projection is this GEMM, whose key the tower's MLP already holds).
+
+[[instance]]
+source = "opt_vision_sm121.cu"
+entry = "opt_vision_patchify_temporal_centred"
+cubin = "centred_vision_sm121"
+family = "vision"
+format = "bf16"
+catalogue = "centred-vision-patch-embed"
+hidden = 1152
+heads = 16
+patch = 16
+intermediate = 4304
+out_hidden = 2048
+experts = 256
+top_k = 8
+
+[[instance]]
+source = "opt_vision_sm121.cu"
+entry = "opt_vision_gemm"
+cubin = "centred_vision_sm121"
+family = "vision"
+format = "bf16"
+catalogue = "centred-vision-mlp"
+hidden = 1152
+heads = 16
+patch = 16
+intermediate = 4304
+out_hidden = 2048
+experts = 256
+top_k = 8
+
+[[instance]]
+source = "opt_vision_sm121.cu"
+entry = "opt_vision_layernorm_bias"
+cubin = "centred_vision_sm121"
+family = "vision"
+format = "bf16"
+catalogue = "centred-vision-norm"
+hidden = 1152
+heads = 16
+patch = 16
+intermediate = 4304
+out_hidden = 2048
+experts = 256
+top_k = 8
+
+[[instance]]
+source = "opt_vision_sm121.cu"
+entry = "opt_vision_rope"
+cubin = "centred_vision_sm121"
+family = "vision"
+format = "bf16"
+catalogue = "centred-vision-position"
+hidden = 1152
+heads = 16
+patch = 16
+intermediate = 4304
+out_hidden = 2048
+experts = 256
+top_k = 8
+
+[[instance]]
+source = "opt_vision_sm121.cu"
+entry = "opt_vision_attn"
+cubin = "centred_vision_sm121"
+family = "vision"
+format = "bf16"
+catalogue = "centred-vision-attention"
+hidden = 1152
+heads = 16
+patch = 16
+intermediate = 4304
+out_hidden = 2048
+experts = 256
+top_k = 8
+
 # The same norm with the epsilon as a launch argument and the producer's pre-weight bf16
 # boundary (Glm5NextRMSNorm). DeepSeek's tower keeps the single-round entry above (1e-6 in
 # the body), so DeepSeek's bits do not change.

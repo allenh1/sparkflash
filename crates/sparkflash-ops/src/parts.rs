@@ -188,6 +188,12 @@ const GLM_VISION_HEAD_DIM: usize = 64;
 const GLM_VISION_OUT_HIDDEN: usize = 4096;
 const GLM_VISION_MERGER_INTERMEDIATE: usize = 10_240;
 
+/// Qwen's merger: a 2 x 2 cell of the tower's 1,152-wide rows (4,608) through the merger's two
+/// layers into the 2,048-wide language model. The reference's `vision_config` numbers; the
+/// tower's own widths are generated from the instance list.
+const QWEN_VISION_OUT_HIDDEN: usize = 2048;
+const QWEN_VISION_MERGER_INTERMEDIATE: usize = 4608;
+
 /// The epsilon `opt_vision_rmsnorm` hardcodes.
 const VISION_EPSILON_BITS: u64 = 1e-6f64.to_bits();
 
@@ -560,6 +566,32 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
         (Part::VisionNorm, Image::RelativeStack) => ShapeConstraint::ANY
             .hidden_equals(INKLING_VISION_DIM)
             .vision_norm(VisionNorm::Layer.code()),
+        // Qwen's tower, from its own image: the widths, heads and patch side are the generated
+        // rules of `centred_vision_sm121`'s instances; the codes are its description's (two-frame
+        // patches, a biased LayerNorm with the epsilon as a launch word, a learned grid added to
+        // the patches beside the rotary, biased attention without a q/k norm, a tanh GELU MLP).
+        (Part::VisionPatchEmbed, Image::CentredVision) => CATALOGUE_CENTRED_VISION_PATCH_EMBED
+            .in_channels_equals(3)
+            .temporal_patch_equals(2),
+        (Part::VisionPosition, Image::CentredVision) => {
+            CATALOGUE_CENTRED_VISION_POSITION.vision_position(VisionPosition::RotaryAndGrid.code())
+        }
+        (Part::VisionNorm, Image::CentredVision) => {
+            CATALOGUE_CENTRED_VISION_NORM.vision_norm(VisionNorm::Layer.code())
+        }
+        (Part::VisionAttention, Image::CentredVision) => CATALOGUE_CENTRED_VISION_ATTENTION
+            .attention_bias(true)
+            .qk_norm(false)
+            .vision_position(VisionPosition::RotaryAndGrid.code()),
+        (Part::VisionMlp, Image::CentredVision) => {
+            CATALOGUE_CENTRED_VISION_MLP.vision_activation(VisionActivation::GeluTanh.code())
+        }
+        // The merger reads a merge cell (4,608) and writes the language model's width; its norm is
+        // the tower's LayerNorm body and its GELU is the erf one, the GEMM's epilogue.
+        (Part::VisionMerger, Image::CentredVision) => ShapeConstraint::ANY
+            .out_hidden_equals(QWEN_VISION_OUT_HIDDEN)
+            .merger_intermediate_equals(QWEN_VISION_MERGER_INTERMEDIATE)
+            .vision_activation(VisionActivation::GeluErf.code()),
         (Part::VisionAttention, Image::Deepseek) => CATALOGUE_DEEPSEEK_VISION_ATTENTION
             .attention_bias(true)
             .qk_norm(false)
@@ -1045,6 +1077,9 @@ pub const CATALOGUE: &[PartKernel] = &[
         Image::TokenAttention,
         &[
             sym("token_qsa_pool", &[Precision::Bf16, Precision::Fp8E4M3]),
+            // The same pool for a sequence whose prompt holds images: its keys turn at their
+            // grid's positions (Qwen's interleaved mRoPE) before they are pooled.
+            sym("token_qsa_pool_mrope", &[Precision::Bf16]),
             sym("token_qsa_scores", &[Precision::Bf16, Precision::Fp8E4M3]),
             // A typed stack's scores on tensor cores, at four index heads of 128 channels.
             sym("token_qsa_scores_mma", &[Precision::Bf16]),
@@ -1698,7 +1733,12 @@ pub const CATALOGUE: &[PartKernel] = &[
     sm121(
         Part::Rope,
         Image::Token,
-        &[sym("token_rope", &[Precision::Bf16])],
+        &[
+            sym("token_rope", &[Precision::Bf16]),
+            // A sequence whose prompt holds images turns its rows at their grid's positions,
+            // the frequencies interleaved among the axes (Qwen's mRoPE).
+            sym("token_rope_mrope", &[Precision::Bf16]),
+        ],
         false,
     ),
     // Inkling-2-Small. The relative-attention pair is one body with a one-row (decode) and a
@@ -2917,6 +2957,51 @@ pub const CATALOGUE: &[PartKernel] = &[
         ],
         false,
     ),
+    // Qwen's tower, from its own image (`centred_vision_sm121`): its centred patchify and the shared
+    // bodies at its width. Not canonical, for the reason GLM's is not.
+    sm121(
+        Part::VisionPatchEmbed,
+        Image::CentredVision,
+        &[
+            sym("opt_vision_patchify_temporal_centred", &[Precision::Bf16]),
+            sym("opt_vision_gemm", &[Precision::Bf16]),
+        ],
+        false,
+    ),
+    sm121(
+        Part::VisionPosition,
+        Image::CentredVision,
+        &[sym("opt_vision_rope", &[Precision::Bf16])],
+        false,
+    ),
+    sm121(
+        Part::VisionNorm,
+        Image::CentredVision,
+        &[sym("opt_vision_layernorm_bias", &[Precision::Bf16])],
+        false,
+    ),
+    sm121(
+        Part::VisionAttention,
+        Image::CentredVision,
+        &[sym("opt_vision_attn", &[Precision::Bf16])],
+        false,
+    ),
+    sm121(
+        Part::VisionMlp,
+        Image::CentredVision,
+        &[sym("opt_vision_gemm", &[Precision::Bf16])],
+        false,
+    ),
+    sm121(
+        Part::VisionMerger,
+        Image::CentredVision,
+        &[
+            sym("opt_vision_gemm", &[Precision::Bf16]),
+            // The merger's norm over each tower row before the cell is gathered.
+            sym("opt_vision_layernorm_bias", &[Precision::Bf16]),
+        ],
+        false,
+    ),
 ];
 
 /// One line in [WAIVERS]: a GEMM-class gap the stack may not close yet.
@@ -3488,8 +3573,9 @@ pub const CUBIN_DIR_ENV: &str = "SPARKFLASH_CUBINS";
 /// * an embedded image answers for itself;
 /// * [Image::Deepseek] is the shared PTX/cubin set loaded at run time, so it is loadable only
 ///   when the cubin directory is configured;
-/// * [Image::TemporalVision] is built as its own cubin by the same run-time directory
-///   (`temporal_vision_sm121` is staged beside `opt_vision_sm121`), so it follows the same rule;
+/// * [Image::TemporalVision] and [Image::CentredVision] are built as their own cubins by the same
+///   run-time directory (`temporal_vision_sm121` and `centred_vision_sm121` are staged beside
+///   `opt_vision_sm121`), so they follow the same rule;
 /// * [Image::AxialVision] is staged the same way (`axial_vision_sm121` beside them), so it does
 ///   too;
 /// * [Image::Rocenante] compiles its own image at run time, so it is loadable whenever the
@@ -3499,7 +3585,10 @@ pub fn image_loadable(image: Image, cubin_dir: bool) -> bool {
     image.available()
         || (matches!(
             image,
-            Image::Deepseek | Image::TemporalVision | Image::AxialVision
+            Image::Deepseek
+                | Image::TemporalVision
+                | Image::CentredVision
+                | Image::AxialVision
         ) && cubin_dir)
         || image == Image::Rocenante
 }
@@ -4633,6 +4722,7 @@ mod tests {
             Image::RelativeStack,
             Image::Rocenante,
             Image::TemporalVision,
+            Image::CentredVision,
         ]
         .map(Image::name);
         for entry in CATALOGUE {

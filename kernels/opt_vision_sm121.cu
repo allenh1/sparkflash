@@ -31,18 +31,22 @@
 //   in row-major (vh, vw) order. One thread per element.
 // opt_vision_gemm: out[m][n] = A[m][:k] . W[n][:k] (+ bias[n]), W row-major bf16 [n][k], with
 //   mma.sync m16n8k16 bf16 into f32. flags: 1 adds the result to out (the residual), 2 applies the
-//   erf GELU to the rounded result. k is a multiple of 32, n of 8, lda and ldo of 8. Grid
+//   erf GELU to the rounded result, 4 the tanh GELU (gelu_pytorch_tanh) instead. k is a multiple of 32, n of 8, lda and ldo of 8. Grid
 //   (ceil(n / 128), ceil(m / 128)), 256 threads: a block owns 128 rows x 128 columns and walks K 32
 //   at a time through a double-buffered cp.async pipeline; warp (wm, wn) computes 64 rows x 32
 //   columns.
 // opt_vision_rmsnorm: out = bf16(w * (x * rsqrt(mean(x^2) + 1e-6))) over rows of 1024, one warp
 //   per row, grid ceil(m / 8), 256 threads.
-// opt_vision_rope: the 2D rotary embedding on the q and k thirds of the qkv rows, in place. Pair
-//   (i, i + 32) of a head turns by hpos * f_i for i < 16 and wpos * f_(i - 16) for 16 <= i < 32,
-//   f_j = 1 / 10000^(2j / 32). One thread per pair, grid m * 4, 256 threads.
-// opt_vision_attn: bidirectional attention over the image's patches, scale 1/8, one head per
-//   blockIdx.y. Grid (ceil(n / 64), 16), 128 threads: a block owns 64 queries (16 per warp) and
-//   walks the keys 64 at a time with an online softmax, K and V double-buffered through cp.async.
+// opt_vision_rope: the 2D rotary embedding on the q and k thirds of the qkv rows, in place. With
+//   P = head_dim / 2 pairs, pair (i, i + P) of a head turns by hpos * f_i for i < P / 2 and
+//   wpos * f_(i - P / 2) after, f_j = 1 / 10000^(2j / P) (64: 32 pairs; Qwen's 72: 36). One
+//   thread per pair, 256 threads.
+// opt_vision_attn: bidirectional attention over the image's patches, scale 1/sqrt(head_dim), one
+//   head per blockIdx.y. Grid (ceil(n / 64), heads), 128 threads: a block owns 64 queries (16 per
+//   warp) and walks the keys 64 at a time with an online softmax, K and V double-buffered through
+//   cp.async. A head that is not a whole number of 16-wide MMA steps (Qwen's 72) is staged
+//   zero-padded to the next one (80); a head whose tiles pass the 48 KiB static limit takes them as
+//   dynamic shared memory, which the host reserves at load (OV_ATTN_SHARED_BYTES).
 // opt_vision_swiglu: out[m][j] = bf16(bf16(silu(g[m][j])) * g[m][2816 + j]), one thread per two
 //   outputs.
 // opt_vision_unfold: the aligner's 3 x 3 unfold of the ViT rows, [rows][9216] with feature
@@ -114,6 +118,7 @@
     !defined(SPARK_INSTANCE_OPT_VISION_HEAD_RMSNORM_HIDDEN) && \
     !defined(SPARK_INSTANCE_OPT_VISION_SWIGLU_CLAMPED_HIDDEN) && \
     !defined(SPARK_INSTANCE_OPT_VISION_PATCHIFY_TEMPORAL_HIDDEN) && \
+    !defined(SPARK_INSTANCE_OPT_VISION_PATCHIFY_TEMPORAL_CENTRED_HIDDEN) && \
     !defined(SPARK_INSTANCE_OPT_VISION_MERGE_2X2_HIDDEN) && \
     !defined(SPARK_INSTANCE_OPT_VISION_LAYERNORM_GELU_OUT_HIDDEN) && \
     !defined(SPARK_INSTANCE_OPT_VISION_SWIGLU_MERGER_INTERMEDIATE) && \
@@ -126,6 +131,7 @@
 
 #define OV_GEMM_RESIDUAL 1u
 #define OV_GEMM_GELU 2u
+#define OV_GEMM_GELU_TANH 4u
 
 #define OV_BM 128u
 #define OV_BN 128u
@@ -161,6 +167,14 @@ __device__ __forceinline__ uint32_t ov_pack(float lo, float hi) {
 // F.gelu (erf) on a bf16 value, in f32.
 __device__ __forceinline__ float ov_gelu(float x) {
     return x * 0.5f * (1.0f + erff(x * 0.7071067811865476f));
+}
+
+// The tanh GELU (gelu_pytorch_tanh) on a bf16 value, in f32, in the order torch's opmath body
+// writes it: 0.5 x (1 + tanh(sqrt(2 / pi) (x + 0.044715 x^3))).
+__device__ __forceinline__ float ov_gelu_tanh(float x) {
+    const float cube = x * x * x;
+    const float inner = 0.7978845608028654f * (x + 0.044715f * cube);
+    return 0.5f * x * (1.0f + tanhf(inner));
 }
 
 // F.silu on a bf16 value, in f32.
@@ -317,6 +331,9 @@ extern "C" __global__ void __launch_bounds__(256) opt_vision_gemm(
                 if ((flags & OV_GEMM_GELU) != 0u) {
                     const float2 f = __bfloat1622float2(t);
                     t = __floats2bfloat162_rn(ov_gelu(f.x), ov_gelu(f.y));
+                } else if ((flags & OV_GEMM_GELU_TANH) != 0u) {
+                    const float2 f = __bfloat1622float2(t);
+                    t = __floats2bfloat162_rn(ov_gelu_tanh(f.x), ov_gelu_tanh(f.y));
                 }
                 __nv_bfloat162 *dst = reinterpret_cast<__nv_bfloat162 *>(out + (uint64_t)row * ldo + col);
                 if ((flags & OV_GEMM_RESIDUAL) != 0u) {
@@ -433,62 +450,81 @@ extern "C" __global__ void __launch_bounds__(256) opt_vision_rmsnorm_eps(
 //     row, so a block's four tokens are not consecutive patches.
 // A sample past the right or bottom edge is zero, which is the processor's `fill=0` pad after its
 // normalisation. Both temporal slots of an image token carry the same frame.
-#if defined(SPARK_INSTANCE_OPT_VISION_PATCHIFY_TEMPORAL_HIDDEN)
-#define OV_PATCH SPARK_INSTANCE_OPT_VISION_PATCHIFY_TEMPORAL_PATCH
-#define OV_CH 3u
-#define OV_TF 2u
-#define OV_P2 (OV_PATCH * OV_PATCH)
-#define OV_FRAME (OV_CH * OV_P2)
-#define OV_KP (OV_TF * OV_FRAME)
-// The gemm that consumes a token's features walks K in whole 32-value steps and refuses a width
-// that is not one, so the patch row is written at its features rounded up to that step (1,176 to
-// 1,184 at patch 14) and the padding is zero. The released tower's patchify does the same, which is
-// why its stride is not its feature count.
-#define OV_KPAD ((OV_KP + 31u) & ~31u)
+// Qwen's processor (Qwen2VLImageProcessorFast) cuts the same two-frame, block-major tokens, and
+// normalises with mean and std 0.5, which its fused rescale makes (v - 127.5) / 127.5 in f32:
+// opt_vision_patchify_temporal_centred is that entry, the same body with the other normalisation.
+#if defined(SPARK_INSTANCE_OPT_VISION_PATCHIFY_TEMPORAL_HIDDEN) || \
+    defined(SPARK_INSTANCE_OPT_VISION_PATCHIFY_TEMPORAL_CENTRED_HIDDEN)
 __device__ __forceinline__ float ov_clip_normalise(uint32_t v, uint32_t c) {
     // OPENAI_CLIP_MEAN / OPENAI_CLIP_STD, per channel, as the processor carries them.
-    const float mean[OV_CH] = {0.48145466f, 0.4578275f, 0.40821073f};
-    const float std[OV_CH] = {0.26862954f, 0.2613026f, 0.2757771f};
+    const float mean[3] = {0.48145466f, 0.4578275f, 0.40821073f};
+    const float std[3] = {0.26862954f, 0.2613026f, 0.2757771f};
     return __fdiv_rn(__fsub_rn(__fmul_rn((float)v, 0.00392156862745098f), mean[c]), std[c]);
 }
-extern "C" __global__ void __launch_bounds__(256) opt_vision_patchify_temporal(
+template <uint32_t PATCH, bool kClip>
+__device__ __forceinline__ void ov_patchify_temporal_body(
     const uint8_t *__restrict__ canvas, __nv_bfloat16 *__restrict__ out, const uint32_t height,
     const uint32_t width, const uint32_t cells_w, const uint32_t patches) {
-    OPT_PDL_ENTRY();
-    // Threads cover the padded row, so a token's stride is OV_KPAD and the tail a launched feature
+    constexpr uint32_t kCh = 3u;
+    constexpr uint32_t kTf = 2u;
+    constexpr uint32_t kP2 = PATCH * PATCH;
+    constexpr uint32_t kKp = kTf * kCh * kP2;
+    // The gemm that consumes a token's features walks K in whole 32-value steps and refuses a
+    // width that is not one, so the patch row is written at its features rounded up to that step
+    // (1,176 to 1,184 at patch 14; 1,536 at 16 is already whole) and the padding is zero. The
+    // released tower's patchify does the same, which is why its stride is not its feature count.
+    constexpr uint32_t kKpad = (kKp + 31u) & ~31u;
+    // Threads cover the padded row, so a token's stride is kKpad and the tail a launched feature
     // count leaves is zero rather than another token's data.
     const uint64_t t = (uint64_t)blockIdx.x * 256u + threadIdx.x;
-    const uint64_t token = t / OV_KPAD;
-    const uint32_t f = (uint32_t)(t % OV_KPAD);
+    const uint64_t token = t / kKpad;
+    const uint32_t f = (uint32_t)(t % kKpad);
     if (token >= patches) return;
     float value = 0.0f;
-    if (f < OV_KP) {
-        const uint32_t px = f % OV_PATCH;
-        const uint32_t py = (f / OV_PATCH) % OV_PATCH;
+    if (f < kKp) {
+        const uint32_t px = f % PATCH;
+        const uint32_t py = (f / PATCH) % PATCH;
         // A token's features are the weight's own trailing axes `[c, temporal, py, px]` (sizes
-        // [3, 2, 14, 14]), so `c` is the outermost axis at stride `OV_TF * OV_P2 = 392`: `f / 392`
-        // (whereas `(f / 196) % 3` swaps the temporal and channel axes, and `f / 588` divides at
-        // half the feature vector). One image frame fills both temporal slots, so `t` is unused.
-        const uint32_t channel = f / (OV_TF * OV_P2);
+        // [3, 2, 14, 14] for GLM), so `c` is the outermost axis at stride `kTf * kP2` (392 at
+        // patch 14): `f / 392` (whereas `(f / 196) % 3` swaps the temporal and channel axes, and
+        // `f / 588` divides at half the feature vector). One image frame fills both temporal
+        // slots, so `t` is unused.
+        const uint32_t channel = f / (kTf * kP2);
         const uint32_t block = (uint32_t)(token / 4u);
         const uint32_t inner = (uint32_t)(token % 4u);
         const uint32_t patch_h = (block / cells_w) * 2u + (inner >> 1);
         const uint32_t patch_w = (block % cells_w) * 2u + (inner & 1u);
-        const uint32_t row = patch_h * OV_PATCH + py;
-        const uint32_t col = patch_w * OV_PATCH + px;
+        const uint32_t row = patch_h * PATCH + py;
+        const uint32_t col = patch_w * PATCH + px;
         if (row < height && col < width) {
-            value = ov_clip_normalise(
-                canvas[((uint64_t)row * width + col) * OV_CH + channel], channel);
+            const uint32_t sample = canvas[((uint64_t)row * width + col) * kCh + channel];
+            if constexpr (kClip) {
+                value = ov_clip_normalise(sample, channel);
+            } else {
+                value = __fdiv_rn(__fsub_rn((float)sample, 127.5f), 127.5f);
+            }
         }
     }
-    out[token * OV_KPAD + f] = __float2bfloat16_rn(value);
+    out[token * kKpad + f] = __float2bfloat16_rn(value);
 }
-#undef OV_PATCH
-#undef OV_CH
-#undef OV_TF
-#undef OV_P2
-#undef OV_FRAME
-#undef OV_KP
+#endif
+#if defined(SPARK_INSTANCE_OPT_VISION_PATCHIFY_TEMPORAL_HIDDEN)
+extern "C" __global__ void __launch_bounds__(256) opt_vision_patchify_temporal(
+    const uint8_t *__restrict__ canvas, __nv_bfloat16 *__restrict__ out, const uint32_t height,
+    const uint32_t width, const uint32_t cells_w, const uint32_t patches) {
+    OPT_PDL_ENTRY();
+    ov_patchify_temporal_body<SPARK_INSTANCE_OPT_VISION_PATCHIFY_TEMPORAL_PATCH, true>(
+        canvas, out, height, width, cells_w, patches);
+}
+#endif
+#if defined(SPARK_INSTANCE_OPT_VISION_PATCHIFY_TEMPORAL_CENTRED_HIDDEN)
+extern "C" __global__ void __launch_bounds__(256) opt_vision_patchify_temporal_centred(
+    const uint8_t *__restrict__ canvas, __nv_bfloat16 *__restrict__ out, const uint32_t height,
+    const uint32_t width, const uint32_t cells_w, const uint32_t patches) {
+    OPT_PDL_ENTRY();
+    ov_patchify_temporal_body<SPARK_INSTANCE_OPT_VISION_PATCHIFY_TEMPORAL_CENTRED_PATCH, false>(
+        canvas, out, height, width, cells_w, patches);
+}
 #endif
 
 // GLM's 2 x 2 spatial merge: the ViT rows to the aligner's input, [groups][4 * hidden] with a
@@ -674,13 +710,14 @@ extern "C" __global__ void __launch_bounds__(256) opt_vision_layernorm_gelu(
 #define OV_HALF (OV_HEAD_DIM / 4u)
 static_assert(OV_HEADS > 0u, "the instance names a head count");
 static_assert(OV_DIM % OV_HEADS == 0u, "the width divides into whole heads");
-static_assert(OV_HEAD_DIM == 64u, "the rope layout is 32 pairs of a 64-wide head");
+static_assert(OV_HEAD_DIM % 4u == 0u, "a head's rotary pairs split into whole row and column halves");
 extern "C" __global__ void __launch_bounds__(256) opt_vision_rope(
     __nv_bfloat16 *__restrict__ qkv, const uint32_t m, const uint32_t n_w,
     const uint32_t merge) {
     OPT_PDL_ENTRY();
-    // Thread t is pair i of head slot s of row r: t = (r * 32 + s) * 32 + i; slots 0..15 are the q
-    // heads and 16..31 the k heads, so slot s starts at column 64 s.
+    // Thread t is pair i of head slot s of row r: t = (r * 2 * heads + s) * pairs + i; slots
+    // 0..heads-1 are the q heads and the rest the k heads, so slot s starts at column head_dim * s
+    // (64 s for the released 16 heads of 64).
     const uint64_t t = (uint64_t)blockIdx.x * 256u + threadIdx.x;
     const uint64_t row = t / OV_DIM;
     if (row >= m) return;
@@ -720,15 +757,38 @@ extern "C" __global__ void __launch_bounds__(256) opt_vision_rope(
 #define OV_HEADS SPARK_INSTANCE_OPT_VISION_ATTN_HEADS
 #define OV_QKV (3u * OV_DIM)
 #define OV_HEAD_DIM (OV_DIM / OV_HEADS)
+// A head is staged in whole 16-wide MMA steps: 64 is four, Qwen's 72 is five with the last eight
+// values zero (they add nothing to a score, and the output columns past the head are not written).
+#define OV_STEPS ((OV_HEAD_DIM + 15u) / 16u)
+#define OV_PADDED (OV_STEPS * 16u)
+#define OV_CHUNKS (OV_PADDED / 8u)
+// A staged row's pitch: the padded head and 8 more (144 B at 64, as OV_ALD), so the ldmatrix
+// phases do not conflict.
+#define OV_LDA (OV_PADDED + 8u)
+// The query tile and the double-buffered key and value tiles.
+#define OV_ATTN_SHARED_BYTES ((OV_AQ + 4u * OV_AK) * OV_LDA * 2u)
 static_assert(OV_HEADS > 0u, "the instance names a head count");
 static_assert(OV_DIM % OV_HEADS == 0u, "the width divides into whole heads");
-static_assert(OV_HEAD_DIM == 64u, "the attention tiles load a 64-wide head");
+static_assert(OV_HEAD_DIM % 8u == 0u, "a head is whole 16-byte chunks");
+static_assert((OV_AQ * OV_CHUNKS) % 128u == 0u, "the 128 threads move the tile in whole rounds");
+static_assert(OV_LDA == OV_ALD || OV_HEAD_DIM != 64u, "a 64-wide head keeps the released pitch");
 extern "C" __global__ void __launch_bounds__(128) opt_vision_attn(
     const __nv_bfloat16 *__restrict__ qkv, __nv_bfloat16 *__restrict__ out, const uint32_t n) {
     OPT_PDL_ENTRY();
-    __shared__ __align__(16) __nv_bfloat16 s_q[OV_AQ * OV_ALD];
-    __shared__ __align__(16) __nv_bfloat16 s_k[2][OV_AK * OV_ALD];
-    __shared__ __align__(16) __nv_bfloat16 s_v[2][OV_AK * OV_ALD];
+#if OV_ATTN_SHARED_BYTES <= 49152
+    __shared__ __align__(16) __nv_bfloat16 s_q[OV_AQ * OV_LDA];
+    __shared__ __align__(16) __nv_bfloat16 s_k[2][OV_AK * OV_LDA];
+    __shared__ __align__(16) __nv_bfloat16 s_v[2][OV_AK * OV_LDA];
+#else
+    // Past the static limit the tiles are the launch's dynamic shared memory, which the host
+    // reserves at load (cuda_driver's load_named_shared at OV_ATTN_SHARED_BYTES).
+    extern __shared__ __align__(16) __nv_bfloat16 ov_attn_tiles[];
+    __nv_bfloat16 *s_q = ov_attn_tiles;
+    __nv_bfloat16(*s_k)[OV_AK * OV_LDA] =
+        reinterpret_cast<__nv_bfloat16(*)[OV_AK * OV_LDA]>(ov_attn_tiles + OV_AQ * OV_LDA);
+    __nv_bfloat16(*s_v)[OV_AK * OV_LDA] =
+        reinterpret_cast<__nv_bfloat16(*)[OV_AK * OV_LDA]>(ov_attn_tiles + (OV_AQ + 2u * OV_AK) * OV_LDA);
+#endif
 
     const uint32_t tid = threadIdx.x;
     const uint32_t lane = tid & 31u;
@@ -738,39 +798,45 @@ extern "C" __global__ void __launch_bounds__(128) opt_vision_attn(
     const uint32_t g = lane >> 2;
     const uint32_t q = lane & 3u;
 
-    // 64 rows x 8 chunks of 16 bytes: four per thread.
+    // 64 rows x OV_CHUNKS chunks of 16 bytes; a chunk past the head is zero-filled.
 #pragma unroll
-    for (uint32_t i = 0; i < 4u; ++i) {
+    for (uint32_t i = 0; i < OV_AQ * OV_CHUNKS / 128u; ++i) {
         const uint32_t idx = tid + i * 128u;
-        const uint32_t row = idx >> 3;
-        const uint32_t chunk = idx & 7u;
-        const bool live = q0 + row < n;
-        ov_cp16(ov_smem(&s_q[row * OV_ALD + chunk * 8u]),
+        const uint32_t row = idx / OV_CHUNKS;
+        const uint32_t chunk = idx % OV_CHUNKS;
+        const bool live = q0 + row < n && chunk * 8u < OV_HEAD_DIM;
+        ov_cp16(ov_smem(&s_q[row * OV_LDA + chunk * 8u]),
                 qkv + (live ? (uint64_t)(q0 + row) * OV_QKV + head * OV_HEAD_DIM + chunk * 8u : 0u), live);
     }
     auto load_kv = [&](uint32_t stage, uint32_t tile) {
 #pragma unroll
-        for (uint32_t i = 0; i < 4u; ++i) {
+        for (uint32_t i = 0; i < OV_AK * OV_CHUNKS / 128u; ++i) {
             const uint32_t idx = tid + i * 128u;
-            const uint32_t row = idx >> 3;
-            const uint32_t chunk = idx & 7u;
+            const uint32_t row = idx / OV_CHUNKS;
+            const uint32_t chunk = idx % OV_CHUNKS;
             const uint32_t key = tile * OV_AK + row;
-            const bool live = key < n;
+            const bool live = key < n && chunk * 8u < OV_HEAD_DIM;
             const uint64_t at = live ? (uint64_t)key * OV_QKV + head * OV_HEAD_DIM + chunk * 8u : 0u;
-            ov_cp16(ov_smem(&s_k[stage][row * OV_ALD + chunk * 8u]), qkv + (live ? at + OV_DIM : 0u), live);
-            ov_cp16(ov_smem(&s_v[stage][row * OV_ALD + chunk * 8u]), qkv + (live ? at + 2u * OV_DIM : 0u), live);
+            ov_cp16(ov_smem(&s_k[stage][row * OV_LDA + chunk * 8u]), qkv + (live ? at + OV_DIM : 0u), live);
+            ov_cp16(ov_smem(&s_v[stage][row * OV_LDA + chunk * 8u]), qkv + (live ? at + 2u * OV_DIM : 0u), live);
         }
     };
     load_kv(0u, 0u);
     ov_commit();
 
     const uint32_t tiles = (n + OV_AK - 1u) / OV_AK;
-    // softmax(s / 8) through exp2: the scores are scaled by log2(e) / 8.
+    // softmax(s / sqrt(head_dim)) through exp2: the scores are scaled by log2(e) / sqrt(head_dim).
+    // The 64-wide head keeps its exact 1/8; another takes the correctly rounded f32 reciprocal
+    // root, the f32 the reference's head_dim ** -0.5 rounds to.
+#if OV_HEAD_DIM == 64
     const float scale = 0.125f * 1.4426950408889634f;
-    uint32_t qf[4][4];
-    float o[8][4];
+#else
+    const float scale = __frsqrt_rn((float)OV_HEAD_DIM) * 1.4426950408889634f;
+#endif
+    uint32_t qf[OV_STEPS][4];
+    float o[2u * OV_STEPS][4];
 #pragma unroll
-    for (int i = 0; i < 8; ++i)
+    for (int i = 0; i < (int)(2u * OV_STEPS); ++i)
 #pragma unroll
         for (int e = 0; e < 4; ++e) o[i][e] = 0.0f;
     // Rows g and g + 8 of the warp's 16: running max (scaled) and this thread's share of the sum.
@@ -789,9 +855,9 @@ extern "C" __global__ void __launch_bounds__(128) opt_vision_attn(
         __syncthreads();
         if (tile == 0u) {
 #pragma unroll
-            for (uint32_t ks = 0; ks < 4u; ++ks) {
+            for (uint32_t ks = 0; ks < OV_STEPS; ++ks) {
                 const uint32_t row = warp * 16u + (lane & 15u);
-                ov_ldsm4(ov_smem(&s_q[row * OV_ALD + ks * 16u + 8u * (lane >> 4)]), qf[ks][0], qf[ks][1], qf[ks][2],
+                ov_ldsm4(ov_smem(&s_q[row * OV_LDA + ks * 16u + 8u * (lane >> 4)]), qf[ks][0], qf[ks][1], qf[ks][2],
                          qf[ks][3]);
             }
         }
@@ -803,13 +869,13 @@ extern "C" __global__ void __launch_bounds__(128) opt_vision_attn(
 #pragma unroll
             for (int e = 0; e < 4; ++e) s[i][e] = 0.0f;
 #pragma unroll
-        for (uint32_t ks = 0; ks < 4u; ++ks) {
+        for (uint32_t ks = 0; ks < OV_STEPS; ++ks) {
 #pragma unroll
             for (uint32_t p = 0; p < 4u; ++p) {
                 const uint32_t key = p * 16u + (lane & 7u) + 8u * (lane >> 4);
                 const uint32_t dim = ks * 16u + 8u * ((lane >> 3) & 1u);
                 uint32_t b0, b1, b2, b3;
-                ov_ldsm4(ov_smem(&sk[key * OV_ALD + dim]), b0, b1, b2, b3);
+                ov_ldsm4(ov_smem(&sk[key * OV_LDA + dim]), b0, b1, b2, b3);
                 ov_mma(s[2u * p], qf[ks], b0, b1);
                 ov_mma(s[2u * p + 1u], qf[ks], b2, b3);
             }
@@ -837,6 +903,9 @@ extern "C" __global__ void __launch_bounds__(128) opt_vision_attn(
                 s[nt][2u * r] = exp2f(s[nt][2u * r] * scale - next);
                 s[nt][2u * r + 1u] = exp2f(s[nt][2u * r + 1u] * scale - next);
                 sum += s[nt][2u * r] + s[nt][2u * r + 1u];
+            }
+#pragma unroll
+            for (uint32_t nt = 0; nt < 2u * OV_STEPS; ++nt) {
                 o[nt][2u * r] *= alpha;
                 o[nt][2u * r + 1u] *= alpha;
             }
@@ -848,11 +917,11 @@ extern "C" __global__ void __launch_bounds__(128) opt_vision_attn(
                                     ov_pack(s[2u * kk + 1u][0], s[2u * kk + 1u][1]),
                                     ov_pack(s[2u * kk + 1u][2], s[2u * kk + 1u][3])};
 #pragma unroll
-            for (uint32_t dp = 0; dp < 4u; ++dp) {
+            for (uint32_t dp = 0; dp < OV_STEPS; ++dp) {
                 const uint32_t key = kk * 16u + (lane & 7u) + 8u * ((lane >> 3) & 1u);
                 const uint32_t dim = dp * 16u + 8u * (lane >> 4);
                 uint32_t b0, b1, b2, b3;
-                ov_ldsm4_t(ov_smem(&sv[key * OV_ALD + dim]), b0, b1, b2, b3);
+                ov_ldsm4_t(ov_smem(&sv[key * OV_LDA + dim]), b0, b1, b2, b3);
                 ov_mma(o[2u * dp], pa, b0, b1);
                 ov_mma(o[2u * dp + 1u], pa, b2, b3);
             }
@@ -869,13 +938,19 @@ extern "C" __global__ void __launch_bounds__(128) opt_vision_attn(
         const uint32_t row = q0 + warp * 16u + g + 8u * r;
         if (row >= n) continue;
         __nv_bfloat16 *dst = out + (uint64_t)row * OV_DIM + head * OV_HEAD_DIM + 2u * q;
+        // The head's own columns: a padded step's last tile is the zero padding and is not written.
 #pragma unroll
-        for (uint32_t nt = 0; nt < 8u; ++nt)
+        for (uint32_t nt = 0; nt < OV_HEAD_DIM / 8u; ++nt)
             *reinterpret_cast<__nv_bfloat162 *>(dst + nt * 8u) =
                 __floats2bfloat162_rn(o[nt][2u * r] * inv, o[nt][2u * r + 1u] * inv);
     }
 }
 
+#undef OV_ATTN_SHARED_BYTES
+#undef OV_LDA
+#undef OV_CHUNKS
+#undef OV_PADDED
+#undef OV_STEPS
 #undef OV_HEAD_DIM
 #undef OV_QKV
 #undef OV_HEADS
@@ -1069,7 +1144,11 @@ extern "C" __global__ void __launch_bounds__(256) opt_vision_patchify_padded(
 
 #if defined(SPARK_INSTANCE_OPT_VISION_LAYERNORM_BIAS_HIDDEN)
 #define OV_DIM SPARK_INSTANCE_OPT_VISION_LAYERNORM_BIAS_HIDDEN
-static_assert(OV_DIM % 256u == 0u, "a lane's share of the row is whole uint4 words");
+// A lane reads 8-value words lane, lane + 32, ...: a row of 1,024 is four words a lane, and one of
+// 1,152 (Qwen's tower) is 144 words, so lanes 0..15 take a fifth.
+#define OV_WORDS (OV_DIM / 8u)
+#define OV_ROUNDS ((OV_WORDS + 31u) / 32u)
+static_assert(OV_DIM % 8u == 0u, "a row is whole 8-value words");
 extern "C" __global__ void __launch_bounds__(256) opt_vision_layernorm_bias(
     const __nv_bfloat16 *x, const __nv_bfloat16 *__restrict__ weight,
     const __nv_bfloat16 *__restrict__ bias, __nv_bfloat16 *out, const uint32_t m, const float eps) {
@@ -1078,10 +1157,11 @@ extern "C" __global__ void __launch_bounds__(256) opt_vision_layernorm_bias(
     const uint32_t lane = threadIdx.x & 31u;
     if (row >= m) return;
     const uint4 *src = reinterpret_cast<const uint4 *>(x + (uint64_t)row * OV_DIM);
-    float v[OV_DIM / 32u];
+    float v[8u * OV_ROUNDS];
     float sum = 0.0f;
 #pragma unroll
-    for (uint32_t i = 0; i < OV_DIM / 256u; ++i) {
+    for (uint32_t i = 0; i < OV_ROUNDS; ++i) {
+        if (lane + 32u * i >= OV_WORDS) break;
         const uint4 u = src[lane + 32u * i];
         const uint32_t words[4] = {u.x, u.y, u.z, u.w};
 #pragma unroll
@@ -1097,9 +1177,13 @@ extern "C" __global__ void __launch_bounds__(256) opt_vision_layernorm_bias(
     const float mean = sum / (float)OV_DIM;
     float squares = 0.0f;
 #pragma unroll
-    for (uint32_t i = 0; i < OV_DIM / 32u; ++i) {
-        const float d = v[i] - mean;
-        squares += d * d;
+    for (uint32_t i = 0; i < OV_ROUNDS; ++i) {
+        if (lane + 32u * i >= OV_WORDS) break;
+#pragma unroll
+        for (uint32_t j = 0; j < 8u; ++j) {
+            const float d = v[8u * i + j] - mean;
+            squares += d * d;
+        }
     }
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) squares += __shfl_xor_sync(0xffffffffu, squares, offset);
@@ -1108,7 +1192,8 @@ extern "C" __global__ void __launch_bounds__(256) opt_vision_layernorm_bias(
     const uint4 *bsrc = reinterpret_cast<const uint4 *>(bias);
     uint4 *dst = reinterpret_cast<uint4 *>(out + (uint64_t)row * OV_DIM);
 #pragma unroll
-    for (uint32_t i = 0; i < OV_DIM / 256u; ++i) {
+    for (uint32_t i = 0; i < OV_ROUNDS; ++i) {
+        if (lane + 32u * i >= OV_WORDS) break;
         const uint4 wu = wsrc[lane + 32u * i];
         const uint4 bu = bsrc[lane + 32u * i];
         const uint32_t wwords[4] = {wu.x, wu.y, wu.z, wu.w};
@@ -1124,6 +1209,8 @@ extern "C" __global__ void __launch_bounds__(256) opt_vision_layernorm_bias(
         dst[lane + 32u * i] = make_uint4(packed[0], packed[1], packed[2], packed[3]);
     }
 }
+#undef OV_ROUNDS
+#undef OV_WORDS
 #undef OV_DIM
 #endif
 

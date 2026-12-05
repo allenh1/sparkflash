@@ -716,7 +716,9 @@ fn every_released_document_boot_checks_or_is_an_explicit_refusal() {
 }
 
 /// The serving gate and the catalogue answer different questions. The catalogue judges the
-/// whole checkpoint plan, so it still refuses Qwen's 16-patch tower; a serve executes the
+/// whole checkpoint plan: Qwen's tower resolves to its own image (`centred_vision_sm121`), whose
+/// merger is checked against the producer at Qwen4's 2,048-wide language model only, so these
+/// released documents' wider mergers are still refused; a serve without the tower executes the
 /// language parts only (D84), so the serving check must resolve them at every released width.
 #[test]
 fn the_serving_boot_check_skips_the_unloaded_vision_tower() {
@@ -726,22 +728,35 @@ fn the_serving_boot_check_skips_the_unloaded_vision_tower() {
         for &world in document.worlds {
             let plan = plan_for(&document, world);
             if skip_vision(document.name) {
-                let errors = resolver
-                    .boot_check(&plan)
-                    .expect_err("the catalogue still refuses the 16-patch tower");
-                assert!(
-                    errors.iter().all(|error| is_vision(error.part)),
-                    "{} TP{world}: the language parts resolve: {errors:?}",
-                    document.name
-                );
-                assert!(
-                    errors
-                        .iter()
-                        .any(|error| error.part == Part::VisionPatchEmbed
-                            && error.to_string().contains("1152")),
-                    "{} TP{world}: the refusal names the tower width: {errors:?}",
-                    document.name
-                );
+                let merger = plan
+                    .requirements()
+                    .find(|requirement| requirement.part == Part::VisionMerger)
+                    .map(|requirement| requirement.geometry.out_hidden);
+                if merger == Some(2048) {
+                    // Qwen4's merger width: the tower resolves on its own image.
+                    resolver.boot_check(&plan).unwrap_or_else(|errors| {
+                        panic!(
+                            "{} TP{world}: the whole plan resolves: {errors:?}",
+                            document.name
+                        )
+                    });
+                } else {
+                    let errors = resolver.boot_check(&plan).expect_err(
+                        "the catalogue refuses a merger width the tower was not checked at",
+                    );
+                    assert!(
+                        errors.iter().all(|error| error.part == Part::VisionMerger),
+                        "{} TP{world}: every other part resolves: {errors:?}",
+                        document.name
+                    );
+                    assert!(
+                        errors.iter().all(|error| error
+                            .to_string()
+                            .contains("does not equal the kernel's 2048")),
+                        "{} TP{world}: the refusal names the merger width: {errors:?}",
+                        document.name
+                    );
+                }
             }
             let language = plan
                 .requirements()

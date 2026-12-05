@@ -43,8 +43,12 @@ use sparkflash_kernels::vision_tower::{
     DIM, Delimiter, PATCH, PATCH_FEATURES, PATCH_STRIDE, Probe, ROW, VisionShape, VisionTower,
 };
 use sparkflash_vision::{ImageFormat, PrepOptions, prepare};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Instant;
+
+#[path = "support/golden.rs"]
+mod golden;
+use golden::{bf16s, download, read, report};
 
 struct Args {
     checkpoint: PathBuf,
@@ -223,56 +227,4 @@ fn probe(tower: &VisionTower, which: Probe) -> Result<Deviceptr, String> {
     tower
         .probe(which)
         .ok_or_else(|| format!("no {which:?} after the run"))
-}
-
-fn read(path: &Path) -> Result<Vec<u8>, String> {
-    std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))
-}
-
-fn bf16s(bytes: &[u8]) -> Vec<u16> {
-    bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|b| u16::from_le_bytes(*b))
-        .collect()
-}
-
-fn download(cuda: &Cuda, src: Deviceptr, values: usize) -> Result<Vec<u16>, String> {
-    let mut bytes = vec![0u8; values * 2];
-    cuda.copy_dtoh(&mut bytes, &src)?;
-    Ok(bf16s(&bytes))
-}
-
-fn widen(v: u16) -> f64 {
-    f64::from(f32::from_bits(u32::from(v) << 16))
-}
-
-/// One line comparing a device tensor with the reference's.
-fn report(stage: &str, got: &[u16], want: &[u16]) {
-    if got.len() != want.len() {
-        println!("  {stage}: {} values, reference {}", got.len(), want.len());
-        return;
-    }
-    let (mut equal, mut max_abs, mut sum_abs) = (0usize, 0f64, 0f64);
-    let (mut dot, mut got_sq, mut want_sq, mut diff_sq) = (0f64, 0f64, 0f64, 0f64);
-    for (&a, &b) in got.iter().zip(want) {
-        equal += usize::from(a == b);
-        let (x, y) = (widen(a), widen(b));
-        let d = (x - y).abs();
-        max_abs = max_abs.max(d);
-        sum_abs += d;
-        dot += x * y;
-        got_sq += x * x;
-        want_sq += y * y;
-        diff_sq += d * d;
-    }
-    let count = got.len() as f64;
-    println!(
-        "  {stage}: equal {:.4}  max abs {max_abs:.4}  mean abs {:.6}  rel L2 {:.6}  cos {:.8}",
-        equal as f64 / count,
-        sum_abs / count,
-        (diff_sq / want_sq).sqrt(),
-        dot / (got_sq.sqrt() * want_sq.sqrt())
-    );
 }

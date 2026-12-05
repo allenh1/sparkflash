@@ -333,6 +333,9 @@ pub struct Rope {
     pub scaling: Option<RopeScaling>,
     /// The mRoPE section split, when the release declares one.
     pub mrope_section: Option<[usize; 3]>,
+    /// Whether the sections interleave over the frequencies (`mrope_interleaved`: frequency
+    /// `3k + 1` the height's, `3k + 2` the width's) rather than take contiguous runs.
+    pub mrope_interleaved: bool,
 }
 
 /// A rotary scaling rule.
@@ -3040,11 +3043,16 @@ fn rope(
     let mrope_section = parameters
         .and_then(|value| usize_list(read_key(value, "mrope_section")).ok())
         .and_then(|sections| <[usize; 3]>::try_from(sections.as_slice()).ok());
+    let mrope_interleaved = parameters
+        .and_then(|value| read_key(value, "mrope_interleaved"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     Ok(Rope {
         theta,
         rotated_dims,
         scaling,
         mrope_section,
+        mrope_interleaved,
     })
 }
 
@@ -5447,21 +5455,26 @@ mod tests {
         // Inkling's and Qwen3.8 NVFP4's moved (2026-11-28) with the NVFP4 convention's rename
         // (`NvFp4Wide::Qwen` -> `Folded`): with `wide: Folded` spelled `wide: Qwen` again their
         // {:#?} texts hash to 0x58a5_5123_bdf0_554c and 0xb762_2ecd_8b42_6c89.
+        // Every digest moved again (2026-12-04) by the rotary's new `mrope_interleaved` field
+        // alone (true on Qwen's interleaved mRoPE layers, false elsewhere): with its lines
+        // removed each {:#?} text hashes to its earlier pin (0xff0c_d1e8_c473_a2ac,
+        // 0x7946_daf1_9c6c_9d3a, 0xb288_89c1_f3b4_1a15, 0x7f08_826e_be05_a253,
+        // 0x40e3_f930_9220_43c5, 0x8744_3656_abc5_bfd3, 0x5974_5f3b_6d0f_7cbd).
         let pinned = [
             // DeepSeek's layout resolves the Engram, compressor, indexer, target, scale-grid,
             // draft-noise and vision-token arrays into layout_vars, so its parse carries those
             // entries; the joint declaration adds the per-block expert formats, which is the one
             // field that moved this digest from 0x4632_a934_d263_eaa1 (measured 2026-11-24, and
             // the only difference in the {:#?} text).
-            0xff0c_d1e8_c473_a2ac,
+            0x9353_b82e_3aeb_f81c,
             // Dory's layout supplies layout_vars (the attention and MLP widths), so its
             // parse carries those four facts and does not hash at the field's default. Its
             // digest moved with the DeepSeek one, by the same joint expert-format field.
-            0x7946_daf1_9c6c_9d3a,
+            0x4e26_1468_0ed7_edaa,
             // GLM's layout states its vision tower's wiring (RMSNorm at rms_norm_eps, q/k norm,
             // attention bias, SwiGLU MLP and merger, conv downsample; d9029a63), moving its digest
             // from 0x25a3_8b8d_51cf_6d38.
-            0xb288_89c1_f3b4_1a15,
+            0x7499_1586_bde7_64ef,
             // Inkling's layout learns the tower's rotary-plus-grid position, LayerNorm and
             // erf-GELU wiring, its relative-attention switches, and its [vars] resolve the MTP
             // and convolution shape facts. It moved (2026-11-28, doc 09 Inkling V) from
@@ -5482,7 +5495,7 @@ mod tests {
             // It moved again (2026-11-30, doc 09 D128) by the two stated type facts alone
             // (`block_attention_residual.stream_update`, `rms_norm.weight_multiply`): with them
             // removed from the layout the {:#?} text hashes to 0x8a10_b9bc_0abc_9f1d.
-            0x7f08_826e_be05_a253,
+            0xe5b8_404c_ad91_4a7f,
             // Qwen3.6's and both Qwen3.8 parses moved (2026-11-28) with their layouts' stated
             // facts (milestone 5 V1): with the new rms_norm, hyper_connection, gqa_attention,
             // sparse_indexer, gdn_scan, moe and quantize entries removed from layout_facts, each
@@ -5497,9 +5510,9 @@ mod tests {
             // Both moved again (2026-11-30, doc 09 N3) by the two stated facts
             // `hyper_connection.stream_update` and `lm_head.logits` (the model dtype) and nothing
             // else (from 0x1f70_c893_5745_e096, 0xc6ec_82da_2e53_7df4).
-            0x40e3_f930_9220_43c5,
-            0x8744_3656_abc5_bfd3,
-            0x5974_5f3b_6d0f_7cbd,
+            0x66af_e0ca_c67a_85ff,
+            0xc5ea_c2dd_3ed7_2e21,
+            0xf65a_7305_f7a7_d90b,
         ];
         let mut moved = Vec::new();
         for ((name, text), pin) in RELEASED.iter().zip(pinned) {

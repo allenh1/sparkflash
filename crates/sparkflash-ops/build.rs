@@ -59,6 +59,13 @@ const VISION_FIELDS: &[(&str, &[&str])] = &[
     ("deepseek-vision-mlp", &["hidden", "intermediate"]),
     ("deepseek-vision-downsample", &["hidden"]),
     ("deepseek-vision-merger", &["hidden", "out_hidden"]),
+    // Qwen's tower (`centred_vision_sm121`): its centred two-frame patchify, the rope and attention at
+    // 16 heads of 72, the biased LayerNorm and the GEMM at the 4,304-wide MLP.
+    ("centred-vision-patch-embed", &["hidden", "patch"]),
+    ("centred-vision-position", &["hidden", "heads"]),
+    ("centred-vision-norm", &["hidden"]),
+    ("centred-vision-attention", &["hidden", "heads"]),
+    ("centred-vision-mlp", &["hidden", "intermediate"]),
 ];
 
 /// Whether `cubin` is a width twin: a released stem rebuilt at another width, named

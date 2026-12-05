@@ -88,11 +88,6 @@ path = "text_config.mtp.rope_theta"
 ignore = "equal to text_config.rope_parameters.rope_theta (10000000) in the released document; the stage takes the reference layer's rotary base"
 
 [[keys]]
-# config.json text_config.rope_parameters.mrope_interleaved: the arm's rotary layout.
-path = "text_config.rope_parameters.mrope_interleaved"
-ignore = "the arm's rotary step reads the mRoPE interleaving itself; the shared tensor plan's names and shapes do not depend on the order"
-
-[[keys]]
 # config.json text_config.rope_parameters.rope_type: 'default' in the release.
 path = "text_config.rope_parameters.rope_type"
 ignore = "the released document names the unscaled default rotary; the parser already reads the theta and partial factor"

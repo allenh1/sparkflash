@@ -2387,6 +2387,33 @@ extern "C" __global__ void token_rope(float* rows, int head_dim, int rotary, int
     }
 }
 
+// token_rope for a lane whose prompt holds images: each frequency turns at its axis's position of
+// the row's slot (token_mrope_position, token_mrope_axis) through the same pair bodies. A lane
+// with no image runs token_rope itself.
+extern "C" __global__ void token_rope_mrope(float* rows, int head_dim, int rotary, int position,
+                                            float theta, int token_stride, int tokens, int typed,
+                                            const unsigned* spans, int images, int h_pairs,
+                                            int w_pairs) {
+    OPT_PDL_ENTRY();
+    int head = blockIdx.x;
+    int token = blockIdx.y;
+    if (token >= tokens) {
+        return;
+    }
+    float* base = rows + (unsigned long long)token * token_stride + head * head_dim;
+    int t, h, w;
+    token_mrope_position(position + token, spans, images, t, h, w);
+    const int half = (rotary < head_dim ? rotary : head_dim) / 2;
+    for (int index = threadIdx.x; index < half; index += blockDim.x) {
+        const float turn = (float)token_mrope_axis(index, t, h, w, h_pairs, w_pairs);
+        if (typed) {
+            token_rope_pair_rounded(base, base, index, half, rotary, turn, theta);
+        } else {
+            token_rope_pair(base, base, index, half, rotary, turn, theta);
+        }
+    }
+}
+
 // The PLE gate and its post-gate norm (blockIdx.y = batch token). `typed` runs a BF16
 // producer's types (sparkflash_weights::ple::ple_branch_rounded): each key-query product
 // rounded and summed in f32, the sum, quotient, floor, root and (accurate) sigmoid each rounded,

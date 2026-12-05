@@ -651,6 +651,7 @@ pub fn from_facts(
                     }
                     None => None,
                 },
+                mrope_interleaved: boolean(facts, "gqa_mrope_interleaved", false),
                 qk_norm: match facts
                     .get("language.gqa_attention.qk_norm")
                     .and_then(FactValue::as_text)

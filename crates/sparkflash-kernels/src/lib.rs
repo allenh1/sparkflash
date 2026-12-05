@@ -96,6 +96,7 @@ pub mod mxfp8_ref;
 pub mod mxfp8_wo_a_launch;
 pub mod open_manifest;
 pub mod pool_group_launch;
+pub mod qwen_tower;
 pub mod ref_select_launch;
 pub mod ref_select_ref;
 pub mod rmsnorm_launch;
