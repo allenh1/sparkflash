@@ -56,10 +56,6 @@ include!(concat!(env!("OUT_DIR"), "/layouts.rs"));
 /// The directory this node's own layouts are read from.
 pub const CACHE_DIR: &str = "~/.cache/sparkflash/layouts";
 
-/// The name prefixes a tower tensor is planned under (its slot, else its name): the language
-/// model's resident plan holds none of them, so it skips every name that starts with one.
-pub const TOWER_PREFIXES: [&str; 2] = ["vision.", "aligner."];
-
 /// The resident groups a layout row's `resident` and `one_rank` keys name: the rank-file plan's
 /// groups, in the plan's own spelling (sparkflash-device's `ResidentGroup::as_str`, which a test
 /// there holds equal to this list).
@@ -4603,33 +4599,5 @@ split = "whole"
         let architecture = Architecture::from_json(&root.to_string())
             .expect("a tower-free GLM checkpoint opens without vision_config keys");
         assert!(architecture.vision.is_none());
-    }
-
-    /// The resident plan skips a tower by the name it plans the tensor by ([TOWER_PREFIXES]), so
-    /// every shipped layout's tower tensor is planned under one: a tower tensor planned by another
-    /// checkpoint spelling would be refused by the plan as an unknown name at convert.
-    #[test]
-    fn every_shipped_tower_tensor_is_planned_under_a_tower_name() {
-        let mut bare = Vec::new();
-        for (name, text) in SHIPPED {
-            let layout = Layout::parse(name, text).expect("a shipped layout");
-            for tensor in layout
-                .tensors
-                .iter()
-                .filter(|tensor| tensor.role == "vision")
-            {
-                let planned = tensor.slot.as_deref().unwrap_or(&tensor.name);
-                if !TOWER_PREFIXES
-                    .iter()
-                    .any(|prefix| planned.starts_with(prefix))
-                {
-                    bare.push(format!("{name}: {}", tensor.name));
-                }
-            }
-        }
-        assert!(
-            bare.is_empty(),
-            "tower tensors planned under no tower name: {bare:?}"
-        );
     }
 }

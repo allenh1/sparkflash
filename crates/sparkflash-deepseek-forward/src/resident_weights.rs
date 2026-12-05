@@ -775,7 +775,8 @@ mod rank_plan_shape_tests {
                     .with_format(test_format(&dtype))
             })
             .collect();
-        ResidentPlan::plan(0, 4, entries).expect("world=4 rank 0 plan")
+        ResidentPlan::plan(0, 4, crate::plan::released_entries(entries))
+            .expect("world=4 rank 0 plan")
     }
 
     #[test]
@@ -1946,7 +1947,8 @@ mod bind_coverage_tests {
                     .with_format(test_format(&dtype))
             })
             .collect();
-        ResidentPlan::plan(0, 4, entries).expect("world=4 rank 0 plan")
+        ResidentPlan::plan(0, 4, crate::plan::released_entries(entries))
+            .expect("world=4 rank 0 plan")
     }
 
     #[test]
@@ -2330,7 +2332,8 @@ mod mhc_seam_class_tests {
                     .with_format(test_format(&dtype))
             })
             .collect();
-        ResidentPlan::plan(0, 4, entries).expect("world=4 rank 0 plan")
+        ResidentPlan::plan(0, 4, crate::plan::released_entries(entries))
+            .expect("world=4 rank 0 plan")
     }
 
     #[test]
@@ -2451,7 +2454,11 @@ mod mhc_seam_class_tests {
             kind: ShareKind::Padded,
         });
         let name = "layers.0.ffn.experts.0.w1.weight";
-        let entries = |tile| vec![HeaderEntry::new(name, "U8", vec![640, 1280]).with_tile(tile)];
+        let entries = |tile| {
+            crate::plan::released_entries([
+                HeaderEntry::new(name, "U8", vec![640, 1280]).with_tile(tile)
+            ])
+        };
         let tp = sparkflash_model::TpPlan::new(4, 1).expect("a rank");
         let padded = ResidentPlan::plan_with_tp(tp, entries(tile)).expect("the padded plan");
         let shard = padded.shards().iter().find(|s| s.name == name).expect("w1");

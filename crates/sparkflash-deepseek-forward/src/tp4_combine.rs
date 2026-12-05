@@ -966,7 +966,7 @@ mod tests {
         let plan = sparkflash_device::resident::ResidentPlan::plan(
             0,
             4,
-            vec![
+            crate::plan::released_entries(vec![
                 sparkflash_device::resident::HeaderEntry::new(
                     "layers.0.ffn.experts.0.w2.weight".to_string(),
                     "I8".to_string(),
@@ -977,7 +977,7 @@ mod tests {
                     "F8_E8M0".to_string(),
                     vec![5120, 72],
                 ),
-            ],
+            ]),
         )
         .expect("released w2 plan");
         let (rows, bytes) = geometry_from_plan(&plan);
@@ -995,11 +995,11 @@ mod tests {
         let plan = sparkflash_device::resident::ResidentPlan::plan(
             0,
             4,
-            vec![sparkflash_device::resident::HeaderEntry::new(
+            crate::plan::released_entries(vec![sparkflash_device::resident::HeaderEntry::new(
                 "norm.weight".to_string(),
                 "BF16".to_string(),
                 vec![5120],
-            )],
+            )]),
         )
         .expect("minimal plan");
         let (rows, bytes) = geometry_from_plan(&plan);

@@ -29,8 +29,16 @@ fn a_bound_tensor_records_its_stored_shape_format_and_rank_slice() {
         std::env::set_var(sparkflash_kernels::open_manifest::ENV, &path);
     }
     let name = "layers.0.attn.wq_b.weight";
-    let plan = ResidentPlan::plan(1, 4, [HeaderEntry::new(name, "F8_E4M3", vec![32768, 1280])])
-        .expect("a four-rank plan");
+    let architecture = sparkflash_model::Architecture::from_json(include_str!(
+        "../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
+    ))
+    .expect("the released configuration");
+    let entries = sparkflash_device::converted::with_described_classes(
+        &architecture,
+        [HeaderEntry::new(name, "F8_E4M3", vec![32768, 1280])],
+    )
+    .expect("the released layout's classes");
+    let plan = ResidentPlan::plan(1, 4, entries).expect("a four-rank plan");
     let bound: BTreeSet<String> = [name.to_string()].into_iter().collect();
     record_tensors(&plan, &bound, 1, 4);
     let text = std::fs::read_to_string(&path).expect("the manifest file");

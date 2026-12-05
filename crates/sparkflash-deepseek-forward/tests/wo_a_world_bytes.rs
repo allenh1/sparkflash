@@ -63,6 +63,9 @@ fn resident(path: &Path, world: usize, written: &TensorPlan, names: &[&str]) -> 
                 sparkflash_deepseek_forward::tp4_resident::tensor_format(&plan, &spec.name, dtype);
             HeaderEntry::new(spec.name.clone(), dtype, spec.shape.clone()).with_format(format)
         });
+    let entries =
+        sparkflash_device::converted::with_described_classes(plan.architecture(), entries)
+            .unwrap_or_else(|error| panic!("world {world}: the layout's classes: {error}"));
     ResidentPlan::plan(0, world, entries)
         .unwrap_or_else(|error| panic!("world {world}: the resident plan: {error}"))
 }

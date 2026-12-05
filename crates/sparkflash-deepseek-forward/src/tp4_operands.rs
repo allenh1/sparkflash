@@ -290,6 +290,8 @@ fn load_entries(
         .map_err(|error| format!("open the checkpoint {}: {error}", dir.display()))?;
     // The source's index, not the file's: it answers to the layout's slots.
     let index = source.index();
+    // Each tensor is planned by the class its layout row states (doc 11 W2).
+    let classes = sparkflash_device::converted::described_shares(dir)?.classes;
     let mut entries = Vec::with_capacity(index.weight_map.len());
     // A stacked expert tensor is planned by its views' per-expert names.
     for name in source.planned_names() {
@@ -302,7 +304,8 @@ fn load_entries(
         let format = tensor_format(name, tensor.dtype.as_str(), config);
         entries.push(
             HeaderEntry::new(name.to_string(), tensor.dtype.clone(), tensor.shape.clone())
-                .with_format(format),
+                .with_format(format)
+                .with_class(classes.get(name).copied().unwrap_or_default()),
         );
     }
     let seen = entries.len();
@@ -769,7 +772,8 @@ mod tests {
     use super::*;
 
     fn entry(name: &str, dtype: &str, shape: &[usize]) -> HeaderEntry {
-        HeaderEntry::new(name.to_string(), dtype.to_string(), shape.to_vec())
+        let entry = HeaderEntry::new(name.to_string(), dtype.to_string(), shape.to_vec());
+        crate::plan::released_entries([entry]).remove(0)
     }
 
     fn released_attention_entries() -> Vec<HeaderEntry> {

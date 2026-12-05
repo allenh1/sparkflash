@@ -21820,7 +21820,7 @@ mod tests {
                 ));
             }
         }
-        let plan = ResidentPlan::plan(0, 4, entries).expect("plan");
+        let plan = ResidentPlan::plan(0, 4, crate::plan::released_entries(entries)).expect("plan");
         let census = attention_operand_census(&plan);
         assert_eq!(
             census["plan_hash"],
@@ -22432,7 +22432,8 @@ mod tests {
         ]
         .into_iter()
         .map(|(name, shape)| HeaderEntry::new(name, "F8_E4M3", shape));
-        let plan = ResidentPlan::plan(0, 4, entries).expect("the five layer-0 weights plan");
+        let plan = ResidentPlan::plan(0, 4, crate::plan::released_entries(entries))
+            .expect("the five layer-0 weights plan");
         let planned = attention_plan_from_plan(&plan);
         assert_eq!(planned.len(), 5);
         assert!(
@@ -23058,7 +23059,7 @@ mod tests {
                 vec![config.dim],
             ));
         }
-        ResidentPlan::plan(0, 4, entries).expect("seam plan")
+        ResidentPlan::plan(0, 4, crate::plan::released_entries(entries)).expect("seam plan")
     }
 
     fn cache_production_seam_vectors() -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {

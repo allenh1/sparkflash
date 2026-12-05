@@ -664,6 +664,11 @@ Serving cannot lose its model dispatch while a released model still serves from 
   retirement leaves every deployed file loadable. One older Inkling-2 home is in the retired
   plan-ordered format; `--inspect` names it as retired, and it is reconverted before it serves
   again. So W5's refusal touches no file that serves today.
+* **W2 and W3b, recorded 2026-12-05.** The plan reads each tensor's class from its layout row
+  and refuses a tensor no row states (D196, D197); a weight's stored scale companions take its
+  row. W3b's B12x choice already follows a row statement once the group is the row's: the group
+  is what tells an MTP stage's tiled projections from its stored heads, which share a part
+  (D198).
 
 ### S. One server construction (L; last)
 
