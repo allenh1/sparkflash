@@ -51,8 +51,8 @@ activation = "bf16"
 tensor_cores = false
 
 [speculation]
-# The checkpoint's DSpark drafter stage drafts: on the base a drafted turn's tokens equal the
-# plain turn's, and it decodes faster.
+# The checkpoint's own DFlare drafter (its `mtp.safetensors`) drafts: on the base a drafted
+# turn's tokens equal the plain turn's, and it decodes faster.
 enabled = true
 # The drafter's full-attention layer reads the last 65536 positions: a ring of that many rows a
 # lane instead of 2 KiB a position a rank (~2 GiB at 1M). Drafted ids still equal plain.

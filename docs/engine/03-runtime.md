@@ -608,7 +608,7 @@ rather than reads as support. The line is printed once when the engine starts:
 
 ```text
 sparkflash serve: ledger Inkling: lanes native (4 slots); prompt parts native (chunks of up to
-4096 tokens); drafting native (DSpark, up to 7 drafts); joint rounds native; multi-token runs
+4096 tokens); drafting native (dspark, up to 7 drafts); joint rounds native; multi-token runs
 native; prefix reuse native; group native (inkling: rank 0 decides and broadcasts, the workers
 replay)
 ```

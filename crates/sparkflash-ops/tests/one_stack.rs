@@ -301,7 +301,7 @@ fn the_scan_agrees_with_the_plan_on_every_released_config() {
         // A drafter's release is not a servable checkpoint (the plan refuses it by name and
         // points at its target); the target's own config is the one checked here.
         let document: serde_json::Value = serde_json::from_str(&config).expect("JSON");
-        if sparkflash_model::dfly2::drafter_note(&document).is_some() {
+        if sparkflash_model::drafters::note(&document).is_some() {
             continue;
         }
         let plan = EnginePlan::from_json(&config, Target::Sm121, 1, 0)

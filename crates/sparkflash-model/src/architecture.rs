@@ -1075,7 +1075,7 @@ impl Architecture {
         // text_config, so every read below would describe 40 backbone layers of a 3-layer
         // drafter and then fail on the first fact the drafter does not state (its Markov rank).
         // Name what the document is instead.
-        if let Some(note) = crate::dfly2::drafter_note(root) {
+        if let Some(note) = crate::drafters::note(root) {
             return Err(ConfigError::Invalid(format!(
                 "{note}; a drafter is not a servable checkpoint: serve its target and name this \
                  directory in SPARKFLASH_DRAFTER to draft with it"
@@ -4033,9 +4033,10 @@ mod tests {
         )
         .expect_err("a drafter is not a model");
         let text = error.to_string();
-        assert!(text.contains("DFly2 drafter"), "{text}");
-        assert!(text.contains("3 draft layers"), "{text}");
-        assert!(text.contains("blocks of 6"), "{text}");
+        assert!(
+            text.contains("a dfly2 drafter for a released stack"),
+            "{text}"
+        );
         assert!(text.contains("docs/models/ds41-dfly2-b6.md"), "{text}");
         assert!(text.contains("SPARKFLASH_DRAFTER"), "{text}");
     }

@@ -319,7 +319,11 @@ pub struct SpeculationProfile {
     /// else that is not a number is refused; the measured A/B found the decision unchanged, so
     /// this is an instrument, not a default.
     pub row_ms: Option<String>,
-    /// The drafter directory or repository id.
+    /// The drafter ([crate::drafters::pick]): a kind (`dspark`, `dflare`, `mtp`, `dflash2`,
+    /// `dfly2`), a directory, or a hub id held in the local cache. A kind word wins over a
+    /// directory of that name (write `./mtp` for the directory). Unset, the checkpoint's own stack
+    /// drafts. A drafter that is missing, does not fit or is ambiguous is refused by name, as is
+    /// one named while drafting is off.
     pub drafter: Option<String>,
     /// The positions a DFlare drafter's full-attention layers read before the block (unset: the
     /// whole context). A window ring holds that many rows a lane instead of one a position, so a

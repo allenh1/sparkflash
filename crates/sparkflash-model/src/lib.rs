@@ -41,6 +41,7 @@ pub mod defaults;
 pub mod descriptor;
 pub mod dflash2;
 pub mod dfly2;
+pub mod drafters;
 pub mod engine;
 pub mod facts;
 pub mod format;

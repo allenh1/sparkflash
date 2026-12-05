@@ -1,0 +1,10 @@
+# A DFlash 2 block drafter: one parallel pass drafts a block from taps of the target's layers.
+# It runs beside any stated stack whose widths and layers it fits.
+schema = 1
+id = "dflash2"
+kind = "dflash2"
+stack = "stated"
+doc = "docs/engine/08-glm-on-the-base.md"
+
+[match]
+architectures = ["DFlash2DraftModel"]

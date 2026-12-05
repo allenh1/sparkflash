@@ -157,6 +157,11 @@ pub const REDUCE_AGREEMENT_SEQ: u64 = u64::MAX - 0x9_0000;
 /// the reference transport, so all four ranks begin the endpoint exchange together.
 pub const REDUCE_BARRIER_SEQ: u64 = u64::MAX - 0xA_0000;
 
+/// The drafter agreement at boot: every rank's pick, gathered once before any drafter loads.
+/// Its own range, past every per-position sequence (the generated-embedding gather's runs
+/// 1M positions below 0xB_0000).
+pub const DRAFTER_AGREEMENT_SEQ: u64 = u64::MAX - 0x20_0000;
+
 #[cfg(feature = "cuda")]
 /// The RoCE reduce handle in a build that has the ibverbs backend compiled in.
 #[cfg(feature = "rdma")]
@@ -18914,6 +18919,26 @@ fn run_forward_loop(
         // every decode step is plain, and a profile that asks for a draft depth is refused.
         let chunk = prefill_chunk();
         let stated_k = sparkflash_model::active_profile().speculation.dspark_k;
+        let named = sparkflash_model::active_profile()
+            .speculation
+            .drafter
+            .clone()
+            .filter(|value| !value.trim().is_empty());
+        // A drafter named where nothing drafts would be accepted and ignored: refuse it.
+        if let Some(value) = named.as_deref() {
+            if !dspark {
+                return Err(format!(
+                    "speculation.drafter = {value}: drafting is off (speculation.enabled = \
+                     false); unset the drafter or turn drafting on"
+                ));
+            }
+            if crate::plan::stated_stack() && stated_k == Some(0) {
+                return Err(format!(
+                    "speculation.drafter = {value}: speculation.dspark_k = 0 turns this stack's \
+                     drafting off; unset one of them"
+                ));
+            }
+        }
         // A stated stack's checkpoint may hold a DFlare drafter (doc 09 Inkling D): its
         // `mtp.safetensors` beside the config's `mtp_config`.
         let dflare = match request.checkpoint_dir {
@@ -18922,44 +18947,77 @@ fn run_forward_loop(
             }
             _ => None,
         };
-        let stated_drafter = dspark
-            && crate::plan::stated_stack()
-            && stated_k != Some(0)
-            && (sparkflash_model::active_profile()
-                .speculation
-                .drafter
-                .is_some()
-                || dflare.is_some()
-                || (crate::plan::has_stated_mtp()
-                    && arena
-                        .slice(sparkflash_engine::tensor::MTP_ENTRY_NORM)
-                        .is_some()));
-        let dspark_drafter = dspark && crate::plan::dspark_block_size() > 0;
-        // A drafter directory on a release that drafts with its own DSpark block is a DFly2
-        // release (docs/models/ds41-dfly2-b6.md), which then drafts in DSpark's place. Any other
-        // directory is refused by name: the run would otherwise draft with DSpark while the caller
-        // believed it drafted with what they named.
-        let dfly2 = match sparkflash_model::active_profile()
-            .speculation
-            .drafter
-            .as_deref()
-        {
-            Some(dir) if dspark_drafter => {
-                let document =
-                    std::fs::read_to_string(std::path::Path::new(dir).join("config.json"))
-                        .map_err(|error| format!("speculation.drafter {dir}: {error}"))?;
-                match sparkflash_model::dfly2::Dfly2Config::from_json(&document) {
-                    Ok(config) => Some((std::path::PathBuf::from(dir), config)),
-                    Err(error) => {
-                        return Err(format!(
-                            "speculation.drafter names {dir}, but this release's plan drafts with its own DSpark block (block {}) and the directory is not a DFly2 drafter ({error}), the one other drafter this release runs. Unset SPARKFLASH_DRAFTER to draft with DSpark.",
-                            crate::plan::dspark_block_size()
-                        ));
-                    }
-                }
-            }
-            _ => None,
+        // The drafter (doc 11 line D): the checkpoint's own stack in order, or the one the
+        // profile names by kind, directory or hub id, refused by name when it is missing, does
+        // not fit or is ambiguous.
+        let stated = crate::plan::stated_stack() && stated_k != Some(0);
+        let own = sparkflash_model::drafters::OwnDrafters {
+            dspark: crate::plan::dspark_block_size() > 0,
+            dflare: stated && dflare.is_some(),
+            mtp: stated
+                && crate::plan::has_stated_mtp()
+                && arena
+                    .slice(sparkflash_engine::tensor::MTP_ENTRY_NORM)
+                    .is_some(),
+            stated,
         };
+        let target_values = crate::plan::description().values();
+        let fits = |class: &sparkflash_model::drafters::DrafterClass,
+                    _: &std::path::Path,
+                    text: &str|
+         -> Result<(), String> {
+            use sparkflash_model::drafters::{DraftKind, DraftStack};
+            match (class.kind, class.stack) {
+                (DraftKind::Dflash2, _) => {
+                    let config = sparkflash_model::dflash2::Dflash2Config::from_json(text)
+                        .map_err(|error| error.to_string())?;
+                    config
+                        .check_target(sparkflash_model::dflash2::DraftTarget {
+                            hidden_size: target_values.dim,
+                            num_hidden_layers: target_values.n_layers,
+                            vocab_size: target_values.vocab_size,
+                        })
+                        .map_err(|error| error.to_string())?;
+                    config.rank_share(request.rank, request.world).map(drop)
+                }
+                (DraftKind::Dfly2, DraftStack::Released) => {
+                    sparkflash_model::dfly2::Dfly2Config::from_json(text)
+                        .map(drop)
+                        .map_err(|error| error.to_string())
+                }
+                (DraftKind::Dfly2, DraftStack::Stated) => {
+                    sparkflash_model::dfly2::StatedDfly2Config::from_json(text)
+                        .map(drop)
+                        .map_err(|error| error.to_string())
+                }
+                _ => Ok(()),
+            }
+        };
+        let picked = if dspark {
+            sparkflash_model::drafters::pick(
+                named.as_deref(),
+                own,
+                sparkflash_weights::hub::default_cache_dir().as_deref(),
+                &fits,
+            )
+        } else {
+            Ok(None)
+        };
+        // Each rank reads its own cache: they agree on the pick before any drafter loads, or a
+        // drafter one rank loaded alone would hang the group at its first draft.
+        let words = stated_draft::all_gather_u32_words(
+            transport,
+            &sparkflash_model::drafters::fingerprint(&picked),
+            request.world,
+            DRAFTER_AGREEMENT_SEQ,
+        )?;
+        sparkflash_model::drafters::agree(&words, request.rank)?;
+        let pick = picked?;
+        if request.rank == 0
+            && let Some(pick) = pick.as_ref()
+        {
+            eprintln!("sparkflash serve: {pick}");
+        }
         let staged: Vec<Option<SeamStagedWeights>> = (0..n_layers)
             .map(|layer| seam_wq_b.as_ref().and_then(|seam| seam.staged_for(layer)))
             .collect();
@@ -18979,41 +19037,58 @@ fn run_forward_loop(
             bulk_more: &[],
         };
         let counter = Cell::new(0u64);
-        let drafter = if let Some((release, dfly2)) = dfly2.as_ref() {
-            crate::plan::set_stated_draft_block(dfly2.drafts());
-            device.replicate_embedding(bind.tail.embed.0)?;
-            let tail = inputs.tail;
-            let norm = tail
-                .norm_weight
-                .ok_or("dfly2: the target has no final norm for the drafter's context rows")?;
-            let target_config = request
-                .checkpoint_dir
-                .map(|checkpoint| checkpoint.join("config.json"))
-                .filter(|path| path.is_file());
-            Some(draft::DraftState::open_dfly2(
-                device,
-                dir,
-                release,
-                target_config.as_deref(),
-                (norm.0, tail.eps),
-            )?)
-        } else if dspark_drafter {
-            let noise =
-                spec::gather_rows(&cuda, &inputs, &counter, &[config.dspark_noise_token_id])?;
-            Some(draft::DraftState::open(device, arena, dir, noise)?)
-        } else if stated_drafter {
-            device.replicate_embedding(bind.tail.embed.0)?;
-            Some(draft::DraftState::open_stated(
-                device,
-                (arena, &*rows),
-                dflare
-                    .as_ref()
-                    .map(|(checkpoint, config)| (*checkpoint, config)),
-                chunk.max(rows::R_MAX),
-                dir,
-            )?)
-        } else {
-            None
+        let drafter = match pick.as_ref() {
+            Some(pick)
+                if pick.class.is_some_and(|class| {
+                    class.kind == sparkflash_model::drafters::DraftKind::Dfly2
+                        && class.stack == sparkflash_model::drafters::DraftStack::Released
+                }) =>
+            {
+                let release = pick
+                    .directory
+                    .as_deref()
+                    .ok_or_else(|| format!("{pick}: a side-loaded drafter names no directory"))?;
+                let document = std::fs::read_to_string(release.join("config.json"))
+                    .map_err(|error| format!("{pick}: {error}"))?;
+                let dfly2 = sparkflash_model::dfly2::Dfly2Config::from_json(&document)
+                    .map_err(|error| format!("{pick}: {error}"))?;
+                crate::plan::set_stated_draft_block(dfly2.drafts());
+                device.replicate_embedding(bind.tail.embed.0)?;
+                let tail = inputs.tail;
+                let norm = tail
+                    .norm_weight
+                    .ok_or("dfly2: the target has no final norm for the drafter's context rows")?;
+                let target_config = request
+                    .checkpoint_dir
+                    .map(|checkpoint| checkpoint.join("config.json"))
+                    .filter(|path| path.is_file());
+                Some(draft::DraftState::open_dfly2(
+                    device,
+                    dir,
+                    release,
+                    target_config.as_deref(),
+                    (norm.0, tail.eps),
+                )?)
+            }
+            Some(pick) if pick.kind == sparkflash_model::drafters::DraftKind::Dspark => {
+                let noise =
+                    spec::gather_rows(&cuda, &inputs, &counter, &[config.dspark_noise_token_id])?;
+                Some(draft::DraftState::open(device, arena, dir, noise)?)
+            }
+            Some(pick) => {
+                device.replicate_embedding(bind.tail.embed.0)?;
+                Some(draft::DraftState::open_stated(
+                    device,
+                    (arena, &*rows),
+                    pick,
+                    dflare
+                        .as_ref()
+                        .map(|(checkpoint, config)| (*checkpoint, config)),
+                    chunk.max(rows::R_MAX),
+                    dir,
+                )?)
+            }
+            None => None,
         };
         let k = match (drafter.is_some(), stated_k) {
             (true, _) => crate::plan::draft_depth(stated_k)?,
