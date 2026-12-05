@@ -759,6 +759,27 @@ impl ResidentArena {
         self.slices.get(name)
     }
 
+    /// Names `target`'s slice a second time as `alias`: one stored matrix two names read, such as
+    /// a head tied to its embedding. The slice keeps its own name, so a check against the plan
+    /// still finds the tensor that was stored.
+    ///
+    /// # Errors
+    /// An `alias` the arena already holds, or a `target` it does not.
+    pub fn alias(&mut self, alias: &str, target: &str) -> Result<(), String> {
+        if self.slices.contains_key(alias) {
+            return Err(format!(
+                "{alias}: the arena already holds it, so it cannot name {target}"
+            ));
+        }
+        let slice = self
+            .slices
+            .get(target)
+            .cloned()
+            .ok_or_else(|| format!("{alias}: the arena holds no {target} for it to name"))?;
+        self.slices.insert(alias.to_owned(), slice);
+        Ok(())
+    }
+
     /// One tensor's device pointer.
     #[must_use]
     pub fn device_ptr(&self, name: &str) -> Option<Deviceptr> {

@@ -476,8 +476,10 @@ pub(super) struct StatedDevice {
 /// stride, and on a stated walk only the LM head and the embedding gather are such bodies (every
 /// block, mixer and the head's fold already run on the runtime-dimension images). The head is the
 /// stack's own tiled projection over the head weight and the shared logit scores; the embedding is
-/// the shared token body over the replicated table. At a built width (the release's, GLM's) the
-/// rows bodies stay: nothing changes there.
+/// the shared token body over the replicated table. A head stated in BF16 (`lm_head.logits`, N3)
+/// takes these bodies at a built width too: the rows family's fused head-and-maxima body returns
+/// f32 logits, and only the tiled projection holds the linear's BF16 output. At a built width with
+/// f32 logits (the release's, GLM's) the rows bodies stay: nothing changes there.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct WidthFree {
     /// `epilogue_widen_f32`: the BF16 rows the head reads, widened exactly to the projection's f32.
@@ -489,12 +491,17 @@ pub(super) struct WidthFree {
 }
 
 impl WidthFree {
-    /// The bodies, or `None` at a width the rows family is built at.
+    /// The bodies, or `None` at a width the rows family is built at whose head returns f32
+    /// logits (`bf16_logits` false).
     ///
     /// # Errors
     /// An image this build does not embed, or a symbol it does not export.
-    pub(super) fn open(cuda: &Cuda, hidden: usize) -> Result<Option<Self>, String> {
-        if crate::rows_family::is_built(hidden) {
+    pub(super) fn open(
+        cuda: &Cuda,
+        hidden: usize,
+        bf16_logits: bool,
+    ) -> Result<Option<Self>, String> {
+        if crate::rows_family::is_built(hidden) && !bf16_logits {
             return Ok(None);
         }
         let [widen, scores] = KernelTable {
@@ -2403,17 +2410,9 @@ impl DeviceLayer<'_> {
         };
         let scaled = super::stated_block::open_scaled(cuda, layers.iter().map(|layer| &layer.ffn))?;
         let head_cap = super::stated_block::open_head_cap(cuda)?;
-        let width_free = WidthFree::open(cuda, self.dim)?;
-        // A head stated in BF16 (`lm_head.logits`, N3) holds its linear's output: the width-free
-        // head's tiled projection does; the rows family's fused head-and-maxima body does not.
-        if width_free.is_none() && values.stated().bf16_logits {
-            return Err(format!(
-                "stated: the head returns BF16 logits (lm_head.logits), which the width-free \
-                 head holds; this stack's hidden width {} takes the rows family's fused head, \
-                 which returns f32 ones",
-                self.dim
-            ));
-        }
+        // A head stated in BF16 (`lm_head.logits`, N3) holds its linear's output, which the
+        // width-free head's tiled projection does at every width ([WidthFree]).
+        let width_free = WidthFree::open(cuda, self.dim, values.stated().bf16_logits)?;
         // The width-free head is the stack's largest dense matrix: its copy is made here, and
         // the head finds it by the rows' address ([DenseCopies::copy_of]).
         if width_free.is_some()

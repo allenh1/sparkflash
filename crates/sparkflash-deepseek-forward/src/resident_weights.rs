@@ -1867,12 +1867,13 @@ pub fn bind_rank_tail(
         .map(|shard| (shard.name.as_str(), shard))
         .collect();
     let point = |name: &str| -> Result<Deviceptr, String> {
-        let shard = by_name
-            .get(name)
-            .ok_or_else(|| format!("{name}: the plan does not carry the tail tensor"))?;
         let slice = arena
             .slice(name)
             .ok_or_else(|| format!("{name}: no arena slice for the tail tensor"))?;
+        // A tied head names the embedding's slice, which keeps the stored tensor's name.
+        let shard = by_name
+            .get(slice.name.as_str())
+            .ok_or_else(|| format!("{name}: the plan does not carry the tail tensor"))?;
         if slice.bytes != shard.shard_bytes as usize {
             return Err(format!(
                 "{name}: arena slice is {} bytes but this rank's planned payload is {}",
