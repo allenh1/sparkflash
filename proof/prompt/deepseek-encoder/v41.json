@@ -1,0 +1,730 @@
+{
+ "encoder_sha256": "f64a67e5680a5621b9320585a9684967cd5c75a9b82e19d914cbc02845d72cab",
+ "cases": [
+  {
+   "name": "default effort",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Hello"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 50 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>Hello<｜Assistant｜><think>"
+  },
+  {
+   "name": "system prompt and effort low",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "Be brief."
+     },
+     {
+      "role": "user",
+      "content": "Hello"
+     }
+    ],
+    "reasoning_effort": "low"
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 25 (range 1-100, the higher the value, the more thorough the reasoning)\n\nBe brief.<｜User｜>Hello<｜Assistant｜><think>"
+  },
+  {
+   "name": "effort high",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Hi"
+     }
+    ],
+    "reasoning_effort": "high"
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 50 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>Hi<｜Assistant｜><think>"
+  },
+  {
+   "name": "effort max",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Hi"
+     }
+    ],
+    "reasoning_effort": "max"
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 100 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>Hi<｜Assistant｜><think>"
+  },
+  {
+   "name": "effort xhigh",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Hi"
+     }
+    ],
+    "reasoning_effort": "xhigh"
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>Hi<｜Assistant｜><think>"
+  },
+  {
+   "name": "effort medium",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Hi"
+     }
+    ],
+    "reasoning_effort": "medium"
+   },
+   "refused": "AssertionError: Invalid reasoning effort for deepseek_v41: medium, should be int within [1,100] or ['low', 'high', 'xhigh', 'max']"
+  },
+  {
+   "name": "effort 33",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Hi"
+     }
+    ],
+    "reasoning_effort": 33
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 33 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>Hi<｜Assistant｜><think>"
+  },
+  {
+   "name": "effort in kwargs",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Hi"
+     }
+    ],
+    "chat_template_kwargs": {
+     "reasoning_effort": "low"
+    }
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 25 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>Hi<｜Assistant｜><think>"
+  },
+  {
+   "name": "effort none",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Hi"
+     }
+    ],
+    "reasoning_effort": "none"
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜User｜>Hi<｜Assistant｜></think>"
+  },
+  {
+   "name": "chat mode multi-turn",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "One"
+     },
+     {
+      "role": "assistant",
+      "content": "Two",
+      "reasoning_content": "count"
+     },
+     {
+      "role": "user",
+      "content": "Three"
+     }
+    ],
+    "chat_template_kwargs": {
+     "thinking": false
+    }
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜User｜>One<｜Assistant｜></think>Two<｜end▁of▁sentence｜><｜User｜>Three<｜Assistant｜></think>"
+  },
+  {
+   "name": "thinking multi-turn drops earlier reasoning",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "One"
+     },
+     {
+      "role": "assistant",
+      "content": "Two",
+      "reasoning_content": "count"
+     },
+     {
+      "role": "user",
+      "content": "Three"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 50 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>One<｜Assistant｜></think>Two<｜end▁of▁sentence｜><｜User｜>Three<｜Assistant｜><think>"
+  },
+  {
+   "name": "agent loop without tools offered",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "What should I wear in Paris and Oslo today?"
+     },
+     {
+      "role": "assistant",
+      "reasoning_content": "I need the weather in both cities.",
+      "content": "",
+      "tool_calls": [
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": "{\"city\": \"Paris\"}"
+        }
+       },
+       {
+        "id": "c2",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": "{\"city\": \"Oslo\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c2",
+      "content": "Oslo: 2C, snow"
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "Paris: 14C, cloudy"
+     },
+     {
+      "role": "assistant",
+      "reasoning_content": "Paris is mild, Oslo is cold.",
+      "content": "A light coat for Paris and a heavy one for Oslo."
+     },
+     {
+      "role": "user",
+      "content": "And tomorrow?"
+     },
+     {
+      "role": "assistant",
+      "reasoning_content": "Check tomorrow for Paris first.",
+      "content": "",
+      "tool_calls": [
+       {
+        "id": "c3",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": "{\"city\": \"Paris\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c3",
+      "content": "Paris tomorrow: 9C, rain"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 50 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>What should I wear in Paris and Oslo today?<｜Assistant｜></think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Oslo</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>Paris: 14C, cloudy</tool_result>\n\n<tool_result>Oslo: 2C, snow</tool_result><｜Assistant｜></think>A light coat for Paris and a heavy one for Oslo.<｜end▁of▁sentence｜><｜User｜>And tomorrow?<｜Assistant｜></think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>Paris tomorrow: 9C, rain</tool_result><｜Assistant｜><think>"
+  },
+  {
+   "name": "agent loop with tools offered",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "What should I wear in Paris and Oslo today?"
+     },
+     {
+      "role": "assistant",
+      "reasoning_content": "I need the weather in both cities.",
+      "content": "",
+      "tool_calls": [
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": "{\"city\": \"Paris\"}"
+        }
+       },
+       {
+        "id": "c2",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": "{\"city\": \"Oslo\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c2",
+      "content": "Oslo: 2C, snow"
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "Paris: 14C, cloudy"
+     },
+     {
+      "role": "assistant",
+      "reasoning_content": "Paris is mild, Oslo is cold.",
+      "content": "A light coat for Paris and a heavy one for Oslo."
+     },
+     {
+      "role": "user",
+      "content": "And tomorrow?"
+     },
+     {
+      "role": "assistant",
+      "reasoning_content": "Check tomorrow for Paris first.",
+      "content": "",
+      "tool_calls": [
+       {
+        "id": "c3",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": "{\"city\": \"Paris\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c3",
+      "content": "Paris tomorrow: 9C, rain"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 50 (range 1-100, the higher the value, the more thorough the reasoning)\n\n\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>What should I wear in Paris and Oslo today?<｜Assistant｜><think>I need the weather in both cities.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Oslo</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>Paris: 14C, cloudy</tool_result>\n\n<tool_result>Oslo: 2C, snow</tool_result><｜Assistant｜><think>Paris is mild, Oslo is cold.</think>A light coat for Paris and a heavy one for Oslo.<｜end▁of▁sentence｜><｜User｜>And tomorrow?<｜Assistant｜><think>Check tomorrow for Paris first.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>Paris tomorrow: 9C, rain</tool_result><｜Assistant｜><think>"
+  },
+  {
+   "name": "agent loop keeping thinking",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "What should I wear in Paris and Oslo today?"
+     },
+     {
+      "role": "assistant",
+      "reasoning_content": "I need the weather in both cities.",
+      "content": "",
+      "tool_calls": [
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": "{\"city\": \"Paris\"}"
+        }
+       },
+       {
+        "id": "c2",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": "{\"city\": \"Oslo\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c2",
+      "content": "Oslo: 2C, snow"
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "Paris: 14C, cloudy"
+     },
+     {
+      "role": "assistant",
+      "reasoning_content": "Paris is mild, Oslo is cold.",
+      "content": "A light coat for Paris and a heavy one for Oslo."
+     },
+     {
+      "role": "user",
+      "content": "And tomorrow?"
+     },
+     {
+      "role": "assistant",
+      "reasoning_content": "Check tomorrow for Paris first.",
+      "content": "",
+      "tool_calls": [
+       {
+        "id": "c3",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": "{\"city\": \"Paris\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c3",
+      "content": "Paris tomorrow: 9C, rain"
+     }
+    ],
+    "chat_template_kwargs": {
+     "drop_thinking": false
+    }
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 50 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>What should I wear in Paris and Oslo today?<｜Assistant｜><think>I need the weather in both cities.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Oslo</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>Paris: 14C, cloudy</tool_result>\n\n<tool_result>Oslo: 2C, snow</tool_result><｜Assistant｜><think>Paris is mild, Oslo is cold.</think>A light coat for Paris and a heavy one for Oslo.<｜end▁of▁sentence｜><｜User｜>And tomorrow?<｜Assistant｜><think>Check tomorrow for Paris first.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>Paris tomorrow: 9C, rain</tool_result><｜Assistant｜><think>"
+  },
+  {
+   "name": "agent loop then a mid-conversation system message",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "What should I wear in Paris and Oslo today?"
+     },
+     {
+      "role": "assistant",
+      "reasoning_content": "I need the weather in both cities.",
+      "content": "",
+      "tool_calls": [
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": "{\"city\": \"Paris\"}"
+        }
+       },
+       {
+        "id": "c2",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": "{\"city\": \"Oslo\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c2",
+      "content": "Oslo: 2C, snow"
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "Paris: 14C, cloudy"
+     },
+     {
+      "role": "assistant",
+      "reasoning_content": "Paris is mild, Oslo is cold.",
+      "content": "A light coat for Paris and a heavy one for Oslo."
+     },
+     {
+      "role": "user",
+      "content": "And tomorrow?"
+     },
+     {
+      "role": "assistant",
+      "reasoning_content": "Check tomorrow for Paris first.",
+      "content": "",
+      "tool_calls": [
+       {
+        "id": "c3",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": "{\"city\": \"Paris\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c3",
+      "content": "Paris tomorrow: 9C, rain"
+     },
+     {
+      "role": "system",
+      "content": "Answer in French."
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 50 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>What should I wear in Paris and Oslo today?<｜Assistant｜></think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Oslo</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>Paris: 14C, cloudy</tool_result>\n\n<tool_result>Oslo: 2C, snow</tool_result><｜Assistant｜></think>A light coat for Paris and a heavy one for Oslo.<｜end▁of▁sentence｜><｜User｜>And tomorrow?<｜Assistant｜></think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>Paris tomorrow: 9C, rain</tool_result><｜System｜>Answer in French.<｜Assistant｜><think>"
+  },
+  {
+   "name": "namespaced tool",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Read notes.txt"
+     },
+     {
+      "role": "assistant",
+      "reasoning_content": "Read it.",
+      "content": "",
+      "tool_calls": [
+       {
+        "id": "r1",
+        "type": "function",
+        "function": {
+         "name": "fs::read",
+         "arguments": "{\"path\": \"notes.txt\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "r1",
+      "content": "buy milk"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "namespace": {
+       "name": "fs",
+       "description": "Files on the user's machine."
+      },
+      "function": {
+       "name": "read",
+       "description": "Read a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "path"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 50 (range 1-100, the higher the value, the more thorough the reasoning)\n\n\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"read\", \"description\": \"Read a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}}, \"required\": [\"path\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>Read notes.txt<｜Assistant｜><think>Read it.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"fs::read\">\n<｜DSML｜ parameter name=\"path\" string=\"true\">notes.txt</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>buy milk</tool_result><｜Assistant｜><think>"
+  },
+  {
+   "name": "namespace on the call",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Read notes.txt"
+     },
+     {
+      "role": "assistant",
+      "reasoning_content": "Read it.",
+      "content": "",
+      "tool_calls": [
+       {
+        "id": "r1",
+        "type": "function",
+        "function": {
+         "name": "read",
+         "arguments": "{\"path\": \"notes.txt\"}"
+        },
+        "namespace": "fs"
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "r1",
+      "content": "buy milk"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "namespace": {
+       "name": "fs",
+       "description": "Files on the user's machine."
+      },
+      "function": {
+       "name": "read",
+       "description": "Read a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "path"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 50 (range 1-100, the higher the value, the more thorough the reasoning)\n\n\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"read\", \"description\": \"Read a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}}, \"required\": [\"path\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>Read notes.txt<｜Assistant｜><think>Read it.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"read\">\n<｜DSML｜ parameter name=\"path\" string=\"true\">notes.txt</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>buy milk</tool_result><｜Assistant｜><think>"
+  },
+  {
+   "name": "string namespace on a tool",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Weather?"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      },
+      "namespace": "wx"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 50 (range 1-100, the higher the value, the more thorough the reasoning)\n\n\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>Weather?<｜Assistant｜><think>"
+  },
+  {
+   "name": "tool name with two separators",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Weather?"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "a::b::get_weather",
+       "description": "Weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 50 (range 1-100, the higher the value, the more thorough the reasoning)\n\n\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"a::b::get_weather\", \"description\": \"Weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>Weather?<｜Assistant｜><think>"
+  },
+  {
+   "name": "conflicting namespaces on a call",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Read notes.txt"
+     },
+     {
+      "role": "assistant",
+      "reasoning_content": "Read it.",
+      "content": "",
+      "tool_calls": [
+       {
+        "id": "r1",
+        "type": "function",
+        "function": {
+         "name": "fs::read",
+         "arguments": "{\"path\": \"notes.txt\"}"
+        },
+        "namespace": "web"
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "r1",
+      "content": "buy milk"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "namespace": {
+       "name": "fs",
+       "description": "Files on the user's machine."
+      },
+      "function": {
+       "name": "read",
+       "description": "Read a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "path"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 50 (range 1-100, the higher the value, the more thorough the reasoning)\n\n\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"read\", \"description\": \"Read a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}}, \"required\": [\"path\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>Read notes.txt<｜Assistant｜><think>Read it.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"fs::read\">\n<｜DSML｜ parameter name=\"path\" string=\"true\">notes.txt</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>buy milk</tool_result><｜Assistant｜><think>"
+  }
+ ]
+}

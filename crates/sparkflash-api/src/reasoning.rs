@@ -26,8 +26,11 @@
 //! 4. the default: thinking on.
 //!
 //! The numeric table is the protocol-level default (low/minimal 25, medium/high 50,
-//! xhigh 75, max 100, absent 50). A model pack may expose the same aliases through its
-//! encoding surface; a test pins the two tables against each other so they cannot drift.
+//! xhigh 75, max 100, absent 50): the first V4.1 encoder's, with OpenAI's names folded
+//! in. It is informational: no engine reads it. A DeepSeek prompt takes its effort from
+//! the encoder its checkpoint ships (`Release` in sparkflash-model-deepseek-v41; the
+//! 1017 release maps low/high/max to 50/75/100 and refuses xhigh), and a templated model
+//! takes it from its template. A test pins this table to the first release's.
 
 use serde_json::Value;
 use sparkflash_model::prompt::PromptControls;

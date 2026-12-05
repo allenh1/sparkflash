@@ -26,8 +26,11 @@
 //! effort line with `retarget_reasoning_effort`.
 
 mod case;
+mod release;
 mod render;
 mod seam;
+
+pub use release::{Release, V41_1017_ENCODER_SHA256, V41_ENCODER_SHA256};
 
 pub use case::{
     CaseError, EncodingCase, EncodingMessage, IMAGE_PLACEHOLDER, MessageContent,
@@ -267,32 +270,31 @@ pub fn resolve_thinking_from_request(request: &Value, default: bool) -> bool {
 fn python_effort_score(
     value: Option<&Value>,
     thinking: ThinkingMode,
+    release: Release,
 ) -> Result<Option<u8>, CaseError> {
     if thinking != ThinkingMode::Thinking {
         return Ok(None);
     }
     let Some(value) = value else {
-        return Ok(Some(DEFAULT_EFFORT_SCORE));
+        return Ok(Some(release.default_effort()));
     };
+    let invalid = |value: String| CaseError::InvalidReasoningEffort(value, release.effort_list());
     match value {
         Value::Number(number) => {
             let Some(integer) = number.as_i64() else {
-                return Err(CaseError::InvalidReasoningEffort(number.to_string()));
+                return Err(invalid(number.to_string()));
             };
             if (1..=100).contains(&integer) {
                 Ok(Some(integer as u8))
             } else {
-                Err(CaseError::InvalidReasoningEffort(integer.to_string()))
+                Err(invalid(integer.to_string()))
             }
         }
-        Value::String(alias) => match alias.as_str() {
-            "low" => Ok(Some(25)),
-            "high" => Ok(Some(50)),
-            "xhigh" => Ok(Some(75)),
-            "max" => Ok(Some(100)),
-            other => Err(CaseError::InvalidReasoningEffort(other.to_owned())),
+        Value::String(alias) => match release.effort_score(alias) {
+            Some(score) => Ok(Some(score)),
+            None => Err(invalid(alias.clone())),
         },
-        other => Err(CaseError::InvalidReasoningEffort(other.to_string())),
+        other => Err(invalid(other.to_string())),
     }
 }
 
@@ -315,7 +317,9 @@ fn tool_call_to_open_ai(call: &ToolCall) -> OpenAiToolCall {
             name: call.name.clone(),
             id: None,
             arguments: Value::String(call.arguments.clone()),
+            namespace: None,
         },
+        namespace: None,
     }
 }
 
@@ -328,6 +332,7 @@ fn tool_definition_to_open_ai(tool: &ToolDefinition) -> OpenAiTool {
     function.insert("parameters".to_owned(), tool.parameters.clone());
     OpenAiTool {
         function: Value::Object(function),
+        namespace: None,
     }
 }
 
@@ -449,12 +454,23 @@ fn conversation_image_sources(conversation: &Conversation) -> Vec<ImageSource> {
 /// DeepSeek-V4.1 prompt renderer and token encoder.
 pub struct SparkV41Encoding {
     tokenizer: Option<Box<dyn TokenizerEncoder>>,
+    release: Release,
 }
 
 impl SparkV41Encoding {
-    /// Create an encoding without an attached tokenizer.
+    /// Create an encoding without an attached tokenizer, following the first V4.1 release.
     pub fn new() -> Self {
-        Self { tokenizer: None }
+        Self {
+            tokenizer: None,
+            release: Release::V41,
+        }
+    }
+
+    /// Follow another release's encoder (see [Release]).
+    #[must_use]
+    pub fn with_release(mut self, release: Release) -> Self {
+        self.release = release;
+        self
     }
 
     /// Attach the tokenizer used by `SparkV41Encoding::encode`.
@@ -532,7 +548,7 @@ impl SparkV41Encoding {
         effort: Option<u8>,
     ) -> Result<RenderedPrompt, CaseError> {
         let thinking = case.thinking_mode()?;
-        let base = python_effort_score(case.reasoning_effort.as_ref(), thinking)?;
+        let base = python_effort_score(case.reasoning_effort.as_ref(), thinking, self.release)?;
         let mut rendered = self.render_case_internal(case, thinking, base, true)?;
         if let Some(score) = effort {
             rendered.prompt = retarget_reasoning_effort(rendered.prompt, score);
@@ -553,6 +569,15 @@ impl SparkV41Encoding {
                 return Err(CaseError::ToolsWithoutMessages);
             }
             messages[0].tools = Some(tools.clone());
+        }
+        if self.release == Release::V41_1017 {
+            return self.render_case_1017(
+                case,
+                messages,
+                thinking,
+                effort_score,
+                validate_placeholders,
+            );
         }
         let (messages, images) = if validate_placeholders {
             process_image_messages(&messages)?
@@ -580,6 +605,51 @@ impl SparkV41Encoding {
             true,
             true,
             effort_score,
+            self.release,
+        )?;
+        Ok(RenderedPrompt {
+            prompt,
+            image_sources: images,
+        })
+    }
+
+    /// The 1017 encoder's order: refuse a placeholder in any text first, merge the tool results
+    /// and put them in call order, and only then collect the images, so an image inside a tool
+    /// result takes its place in the prompt's order.
+    fn render_case_1017(
+        &self,
+        case: &EncodingCase,
+        messages: Vec<EncodingMessage>,
+        thinking: ThinkingMode,
+        effort_score: Option<u8>,
+        validate_placeholders: bool,
+    ) -> Result<RenderedPrompt, CaseError> {
+        let context = case.context.clone().unwrap_or_default();
+        if validate_placeholders {
+            for message in context.iter().chain(&messages) {
+                case::validate_no_image_placeholder(message)?;
+            }
+        }
+        let context = render::merge_tool_messages(&context, self.release);
+        let messages = render::merge_tool_messages(&messages, self.release);
+        let mut combined = context.clone();
+        combined.extend(messages);
+        render::sort_tool_results_by_call_order(&mut combined);
+        let messages = combined.split_off(context.len());
+        let context = if context.is_empty() {
+            None
+        } else {
+            Some(process_image_messages_lenient(&context)?.0)
+        };
+        let (messages, images) = process_image_messages_lenient(&messages)?;
+        let prompt = render::encode_messages_text(
+            &messages,
+            thinking,
+            context.as_deref(),
+            true,
+            true,
+            effort_score,
+            self.release,
         )?;
         Ok(RenderedPrompt {
             prompt,
