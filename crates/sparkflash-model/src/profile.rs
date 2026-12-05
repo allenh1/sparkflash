@@ -455,6 +455,9 @@ pub struct DiagnosticsProfile {
     pub head_screen: Option<bool>,
     /// Run every screened head through the full head as well and refuse a step that differs.
     pub head_screen_check: Option<bool>,
+    /// Bypass the released cubin byte and sha256 pins for the second-shape bodies; the open
+    /// manifest records the staged hashes.
+    pub unpinned_second_shape: Option<bool>,
     /// Replicate the embedding table on every rank.
     pub embed_replica: Option<bool>,
     /// Prefetch the wq_b weights.
@@ -717,6 +720,10 @@ pub const ENV_OVERRIDES: &[(&str, &str)] = &[
         "SPARKFLASH_HEAD_SCREEN_CHECK",
         "diagnostics.head_screen_check",
     ),
+    (
+        "SPARKFLASH_UNPINNED_SECOND_SHAPE",
+        "diagnostics.unpinned_second_shape",
+    ),
     ("SPARKFLASH_EMBED_REPLICA", "diagnostics.embed_replica"),
     ("SPARKFLASH_PREFETCH_WQB", "diagnostics.prefetch_wqb"),
     ("SPARKFLASH_ROWS_SELECT", "diagnostics.rows_select"),
@@ -922,6 +929,9 @@ const BOOL_FIELDS: &[(&str, BoolField)] = &[
     }),
     ("diagnostics.head_screen_check", |p| {
         &mut p.diagnostics.head_screen_check
+    }),
+    ("diagnostics.unpinned_second_shape", |p| {
+        &mut p.diagnostics.unpinned_second_shape
     }),
     ("diagnostics.embed_replica", |p| {
         &mut p.diagnostics.embed_replica

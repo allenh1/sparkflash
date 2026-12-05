@@ -25,15 +25,13 @@
 //! instance's tensor claims are the only source of a tensor name, and a part's catalogue symbols
 //! are the only source of a kernel handle.
 
-use std::collections::BTreeMap;
-use std::path::Path;
-#[cfg(any(test, feature = "test-support"))]
-use std::path::PathBuf;
-use std::sync::Mutex;
-
 pub use sparkflash_engine::ModelConfig;
 use sparkflash_model::{FactValue, Part, Target};
 use sparkflash_ops::engine_plan::EnginePlan;
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+#[cfg(any(test, feature = "test-support"))]
+use std::path::PathBuf;
 
 /// A plan-construction failure, as the forward's callers spell it.
 pub type ConfigError = String;
@@ -871,19 +869,14 @@ impl KernelHandles {
     }
 }
 
-static HANDLES: Mutex<Option<KernelHandles>> = Mutex::new(None);
-
 /// The installed plan's kernel handles.
 ///
 /// # Panics
 /// No plan is installed, or a catalogue entry this forward launches is missing.
 #[must_use]
 pub fn handles() -> KernelHandles {
-    let installed = *HANDLES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(handles) = installed {
-        return handles;
+    if let Some(environment) = environment() {
+        return environment.handles;
     }
     // A unit test that exercises a refusal or a diagnostic does not open a checkpoint. The
     // released description is still the one whose symbols and catalogue positions it names, so
@@ -899,11 +892,8 @@ pub fn handles() -> KernelHandles {
             0,
         ) {
             let _ = install(plan);
-            if let Some(handles) = *HANDLES
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-            {
-                return handles;
+            if let Some(environment) = environment() {
+                return environment.handles;
             }
         }
     }
@@ -1112,7 +1102,155 @@ fn ensure_geometry() {
     }
 }
 
-static DESCRIPTION: Mutex<Option<&'static Description>> = Mutex::new(None);
+/// One open description and the indexes built from it once, at install.
+///
+/// Publication is one atomic pointer store, so a reader never pairs a new description with the
+/// previous plan's handles or names. Every value is a leaked box: an install in a test replaces
+/// the pointer and leaves the previous environment alive for references already handed out.
+struct Environment {
+    description: &'static Description,
+    names: Names,
+    handles: KernelHandles,
+}
+
+/// The by-name indexes the per-token stage reads.
+///
+/// They are built once from the leaked description. A claim, a prefix or a part lookup is then a
+/// hash probe instead of a mutex and a linear scan of every claim in the plan; no lookup on the
+/// token path allocates or synchronises.
+struct Names {
+    layers: HashMap<usize, LayerNames>,
+    mtp_claims: HashMap<usize, ClaimMap>,
+    mtp_prefixes: HashMap<usize, PrefixMap>,
+    mtp_names: Vec<(usize, &'static str)>,
+}
+
+/// A claim's tail to the plan's own name for it.
+type ClaimMap = HashMap<&'static str, &'static str>;
+
+/// A path prefix to the plan's own prefix string.
+type PrefixMap = HashMap<&'static str, &'static str>;
+
+struct LayerNames {
+    block: &'static sparkflash_model::Block,
+    claims: ClaimMap,
+    prefixes: PrefixMap,
+    facts: HashMap<&'static str, &'static FactValue>,
+    names: Vec<&'static str>,
+}
+
+static ENVIRONMENT: std::sync::atomic::AtomicPtr<Environment> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+fn environment() -> Option<&'static Environment> {
+    // SAFETY: every pointer stored here names a leaked Box; install only ever replaces the
+    // pointer, and the previous environment stays alive for references already handed out.
+    let pointer = ENVIRONMENT.load(std::sync::atomic::Ordering::Acquire);
+    if pointer.is_null() {
+        None
+    } else {
+        Some(unsafe { &*pointer })
+    }
+}
+
+impl Names {
+    fn new(description: &'static Description) -> Self {
+        let mut layers = HashMap::new();
+        let mut mtp_claims: HashMap<usize, ClaimMap> = HashMap::new();
+        let mut mtp_prefixes: HashMap<usize, PrefixMap> = HashMap::new();
+        let mut mtp_names = Vec::new();
+        for stack in description.plan().stacks() {
+            match stack.kind {
+                sparkflash_model::StackKind::Language => {
+                    for block in &stack.blocks {
+                        let root = format!("layers.{}.", block.index);
+                        let mut claims = HashMap::new();
+                        let mut prefixes = HashMap::new();
+                        let mut facts = HashMap::new();
+                        let mut names = Vec::new();
+                        for part in &block.parts {
+                            for (name, value) in &part.facts {
+                                facts.entry(name.as_str()).or_insert(value);
+                            }
+                            for claim in &part.claims {
+                                let name = claim.name.as_str();
+                                names.push(name);
+                                if let Some(tail) = name.strip_prefix(&root) {
+                                    claims.insert(tail, name);
+                                    add_prefixes(&mut prefixes, tail, name);
+                                }
+                            }
+                        }
+                        layers.insert(
+                            block.index,
+                            LayerNames {
+                                block,
+                                claims,
+                                prefixes,
+                                facts,
+                                names,
+                            },
+                        );
+                    }
+                }
+                sparkflash_model::StackKind::Draft => {
+                    for block in &stack.blocks {
+                        for part in &block.parts {
+                            for claim in &part.claims {
+                                let name = claim.name.as_str();
+                                let Some(rest) = name.strip_prefix("mtp") else {
+                                    continue;
+                                };
+                                let Some(rest) = rest.strip_prefix('.') else {
+                                    continue;
+                                };
+                                let Some((stage, tail)) = rest.split_once('.') else {
+                                    continue;
+                                };
+                                let Ok(stage) = stage.parse::<usize>() else {
+                                    continue;
+                                };
+                                mtp_names.push((stage, name));
+                                mtp_claims.entry(stage).or_default().insert(tail, name);
+                                add_prefixes(mtp_prefixes.entry(stage).or_default(), tail, name);
+                            }
+                        }
+                    }
+                }
+                sparkflash_model::StackKind::Vision | sparkflash_model::StackKind::Audio => {}
+            }
+        }
+        Self {
+            layers,
+            mtp_claims,
+            mtp_prefixes,
+            mtp_names,
+        }
+    }
+}
+
+/// Index every dot-prefix of `tail` to the prefix of `name` that ends there.
+///
+/// Only prefixes anchored at the claim root are indexed: every `layer_prefix`/`mtp_prefix` caller
+/// asks for a path prefix, and a mid-path segment falls back to the scan in those functions.
+fn add_prefixes(prefixes: &mut PrefixMap, tail: &'static str, name: &'static str) {
+    let root = name.len() - tail.len();
+    for (at, _) in tail.match_indices('.') {
+        prefixes.entry(&tail[..at]).or_insert(&name[..root + at]);
+    }
+}
+
+/// The installed indexes, installing the released description first for a test that did not open
+/// a plan.
+fn names() -> &'static Names {
+    if let Some(environment) = environment() {
+        return &environment.names;
+    }
+    let _ = description();
+    &environment()
+        .expect("forward open: no plan installed")
+        .names
+}
 
 /// Install the process's open description.
 ///
@@ -1121,6 +1259,8 @@ static DESCRIPTION: Mutex<Option<&'static Description>> = Mutex::new(None);
 /// # Errors
 /// A plan whose facts do not fill the value object.
 pub fn install(plan: EnginePlan) -> Result<&'static Description, ConfigError> {
+    // The description and its environment are leaked by design: their references outlive every
+    // install, and a test that installs several ranks keeps the earlier ones alive.
     let description: &'static Description = Box::leak(Box::new(Description::new(plan)?));
     check_parts(description)?;
     // The catalogue's shape rules are the gate for every part whose compiled body the forward
@@ -1129,38 +1269,70 @@ pub fn install(plan: EnginePlan) -> Result<&'static Description, ConfigError> {
     // tap count, Markov rank or MLA latent no cubin was built for fails the open rather than
     // sizing a buffer from one build and launching another's kernel.
     let served = sparkflash_ops::parts::serving(Target::Sm121);
-    let failures =
+    let resolved =
         sparkflash_ops::KernelResolver::new(Target::Sm121, sparkflash_ops::Availability::Catalogue)
             .boot_check_serving(description.plan(), &served)
-            .err()
-            .unwrap_or_default();
-    if !failures.is_empty() {
-        let reasons: Vec<String> = failures.iter().map(ToString::to_string).collect();
-        return Err(format!(
-            "forward open: the catalogue refuses this plan: {}",
-            reasons.join("; ")
-        ));
-    }
+            .map_err(|failures| {
+                let reasons: Vec<String> = failures.iter().map(ToString::to_string).collect();
+                format!(
+                    "forward open: the catalogue refuses this plan: {}",
+                    reasons.join("; ")
+                )
+            })?;
+    check_resolved(description, &resolved)?;
     // Resolve every handle against the new description before anything becomes visible: a
     // catalogue that does not answer for this plan must fail the open, not leave a half-installed
     // process whose values are the new plan's and whose handles are the old one's.
     let handles = KernelHandles::from_description(description)?;
-    *DESCRIPTION
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(description);
+    let names = Names::new(description);
+    // Publish the values and the whole environment before a reader can see the description.
     publish_geometry(&description.values);
-    *HANDLES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handles);
+    let environment = Box::into_raw(Box::new(Environment {
+        description,
+        names,
+        handles,
+    }));
+    ENVIRONMENT.store(environment, std::sync::atomic::Ordering::Release);
     Ok(description)
+}
+
+/// Prove the scan resolved a symbol the plan itself names.
+///
+/// The handle table is built from the plan's DeepSeek catalogue entries; the scan resolves each
+/// served part independently. A part the scan answered from another arm's shared image would
+/// pass a shape check while the forward launched this plan's body, so every resolved symbol must
+/// be one of the plan's own. Parts the handle table does not list (the vision tower) have no
+/// symbol list here; the resolver's arm guard keeps them out of another arm's image.
+fn check_resolved(
+    description: &Description,
+    resolved: &[sparkflash_ops::resolver::ResolvedKernel],
+) -> Result<(), ConfigError> {
+    let symbols = description.plan().symbols();
+    for kernel in resolved {
+        let declared: Vec<&'static str> = symbols
+            .iter()
+            .filter(|entry| entry.part == kernel.part)
+            .flat_map(|entry| entry.symbols.iter().copied())
+            .collect();
+        if declared.is_empty() {
+            continue;
+        }
+        if !declared.contains(&kernel.symbol.name) {
+            return Err(format!(
+                "forward open: the scan resolved {:?} to {} from {}, which is not a symbol this plan names (it names {declared:?}); a resolved kernel must be the one this forward launches",
+                kernel.part,
+                kernel.symbol.name,
+                kernel.image.name()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The installed description, when one was installed.
 #[must_use]
 pub fn installed() -> Option<&'static Description> {
-    *DESCRIPTION
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    environment().map(|environment| environment.description)
 }
 
 /// The installed description.
@@ -1169,8 +1341,8 @@ pub fn installed() -> Option<&'static Description> {
 /// Nothing was installed. The open path installs before any stage reads a name.
 #[must_use]
 pub fn description() -> &'static Description {
-    if let Some(description) = installed() {
-        return description;
+    if let Some(environment) = environment() {
+        return environment.description;
     }
     #[cfg(any(test, feature = "test-support"))]
     {
@@ -1189,8 +1361,31 @@ pub fn description() -> &'static Description {
     }
     #[cfg(not(any(test, feature = "test-support")))]
     panic!(
-        "forward open: no plan installed, so no description names the tensors or kernels this          stage reads"
+        "forward open: no plan installed, so no description names the tensors or kernels this stage reads"
     )
+}
+
+/// Whether this process serves the unpinned second shape.
+///
+/// The operator sets `SPARKFLASH_UNPINNED_SECOND_SHAPE`; it is parsed once by the profile into the
+/// typed `diagnostics.unpinned_second_shape` field, never read ad hoc at a launch site. The first
+/// read says in the log that the released cubin byte and sha256 pins are bypassed and that the
+/// open manifest is the run's integrity record.
+#[must_use]
+pub fn unpinned_second_shape() -> bool {
+    static ANNOUNCED: std::sync::Once = std::sync::Once::new();
+    let unpinned = sparkflash_model::active_profile()
+        .diagnostics
+        .unpinned_second_shape
+        == Some(true);
+    if unpinned {
+        ANNOUNCED.call_once(|| {
+            eprintln!(
+                "sparkflash: SPARKFLASH_UNPINNED_SECOND_SHAPE is set: the released cubin byte and sha256 pins are bypassed for the second-shape bodies; the open manifest records the staged hashes"
+            );
+        });
+    }
+    unpinned
 }
 
 /// The layer `block` claims a tensor whose name ends with `tail`.
@@ -1199,25 +1394,50 @@ pub fn description() -> &'static Description {
 /// guessed `format!`.
 ///
 /// # Panics
-/// The block claims no such tensor. The open path validates the names it will ask for before the
-/// loop starts.
+/// The block claims no such tensor. The install path indexes every claim the plan carries and
+/// `every_name_the_open_uses_is_a_claim` checks the released plan's names when the checkpoint is
+/// present; a plan that does not claim a tail panics at this call site rather than guessing one.
 #[must_use]
 pub fn layer_claim(block: usize, tail: &str) -> &'static str {
-    layer_claim_any(block, tail)
-}
-
-fn layer_claim_any(block: usize, tail: &str) -> &'static str {
-    let description = description();
-    let suffix = format!(".{tail}");
-    for ((candidate, _), names) in &description.claims {
-        if *candidate != block {
-            continue;
-        }
-        if let Some(name) = names.iter().find(|name| name.ends_with(&suffix)) {
-            return name.as_str();
-        }
+    let names = names();
+    let Some(layer) = names.layers.get(&block) else {
+        panic!("forward open: block {block} claims no tensor ending .{tail}");
+    };
+    if let Some(name) = layer.claims.get(tail).copied() {
+        return name;
+    }
+    if let Some(name) = layer
+        .names
+        .iter()
+        .find(|name| ends_with_tail(name, tail))
+        .copied()
+    {
+        return name;
     }
     panic!("forward open: block {block} claims no tensor ending .{tail}");
+}
+
+/// Whether `name` ends with `tail` at a dot boundary.
+fn ends_with_tail(name: &str, tail: &str) -> bool {
+    name.len() > tail.len()
+        && name.ends_with(tail)
+        && name.as_bytes()[name.len() - tail.len() - 1] == b'.'
+}
+
+/// The start of `segment` in `name` where a dot precedes and follows it.
+fn dot_segment(name: &str, segment: &str) -> Option<usize> {
+    let mut from = 0;
+    while let Some(at) = name[from..].find(segment) {
+        let at = from + at;
+        if at > 0
+            && name.as_bytes()[at - 1] == b'.'
+            && name.as_bytes().get(at + segment.len()) == Some(&b'.')
+        {
+            return Some(at);
+        }
+        from = at + 1;
+    }
+    None
 }
 
 /// The layer prefix a claim under `segment` lives at, e.g. `layers.7.attn`.
@@ -1228,16 +1448,19 @@ fn layer_claim_any(block: usize, tail: &str) -> &'static str {
 /// The block claims no tensor under that segment.
 #[must_use]
 pub fn layer_prefix(block: usize, segment: &str) -> &'static str {
-    let description = description();
-    let needle = format!(".{segment}.");
-    for ((candidate, _), names) in &description.claims {
-        if *candidate != block {
-            continue;
-        }
-        if let Some(name) = names.iter().find(|name| name.contains(&needle)) {
-            let at = name.find(&needle).unwrap_or(0);
-            return &name[..at + 1 + segment.len()];
-        }
+    let names = names();
+    let Some(layer) = names.layers.get(&block) else {
+        panic!("forward open: block {block} claims no tensor under .{segment}.");
+    };
+    if let Some(prefix) = layer.prefixes.get(segment).copied() {
+        return prefix;
+    }
+    if let Some(start) = layer
+        .names
+        .iter()
+        .find_map(|name| dot_segment(name, segment).map(|start| (name, start)))
+    {
+        return &start.0[..start.1 + segment.len()];
     }
     panic!("forward open: block {block} claims no tensor under .{segment}.");
 }
@@ -1250,7 +1473,7 @@ pub fn layer_prefix(block: usize, segment: &str) -> &'static str {
 /// The block claims no tensor.
 #[must_use]
 pub fn layer_root(block: usize) -> &'static str {
-    let name = layer_claim_any(block, "attn_norm.weight");
+    let name = layer_claim(block, "attn_norm.weight");
     let at = name
         .match_indices('.')
         .nth(1)
@@ -1274,21 +1497,18 @@ pub fn named(name: &str) -> &'static str {
 /// first draft block while its name says stage two), so the lookup is by name, not by block
 /// index. The name is the identifier the checkpoint and the plan share.
 fn mtp_name(stage: usize, tail: &str) -> &'static str {
-    let description = description();
-    let prefix = format!("mtp.{stage}.");
-    let suffix = format!(".{tail}");
-    for stack in description.plan.stacks() {
-        if stack.kind != sparkflash_model::StackKind::Draft {
-            continue;
-        }
-        for block in &stack.blocks {
-            for part in &block.parts {
-                for claim in &part.claims {
-                    if claim.name.starts_with(&prefix) && claim.name.ends_with(&suffix) {
-                        return claim.name.as_str();
-                    }
-                }
-            }
+    let names = names();
+    if let Some(name) = names
+        .mtp_claims
+        .get(&stage)
+        .and_then(|map| map.get(tail))
+        .copied()
+    {
+        return name;
+    }
+    for (candidate, name) in &names.mtp_names {
+        if *candidate == stage && ends_with_tail(name, tail) {
+            return name;
         }
     }
     panic!("forward open: no MTP stage {stage} claims a tensor ending .{tail}");
@@ -1300,25 +1520,21 @@ fn mtp_name(stage: usize, tail: &str) -> &'static str {
 /// them from this prefix rather than asking the plan for a name that does not exist.
 #[must_use]
 pub fn mtp_prefix(stage: usize, segment: &str) -> &'static str {
-    let description = description();
-    let prefix = format!("mtp.{stage}.");
-    let needle = format!(".{segment}.");
-    for stack in description.plan.stacks() {
-        if stack.kind != sparkflash_model::StackKind::Draft {
+    let names = names();
+    if let Some(prefix) = names
+        .mtp_prefixes
+        .get(&stage)
+        .and_then(|map| map.get(segment))
+        .copied()
+    {
+        return prefix;
+    }
+    for (candidate, name) in &names.mtp_names {
+        if *candidate != stage {
             continue;
         }
-        for block in &stack.blocks {
-            for part in &block.parts {
-                for claim in &part.claims {
-                    let name = claim.name.as_str();
-                    if !name.starts_with(&prefix) {
-                        continue;
-                    }
-                    if let Some(at) = name.find(&needle) {
-                        return &name[..at + 1 + segment.len()];
-                    }
-                }
-            }
+        if let Some(start) = dot_segment(name, segment) {
+            return &name[..start + segment.len()];
         }
     }
     panic!("forward open: MTP stage {stage} claims no tensor under .{segment}.");
@@ -1342,15 +1558,7 @@ pub fn install_released(world: usize, rank: usize) -> Result<&'static Descriptio
 /// The description's language block for one layer.
 #[must_use]
 pub fn language_block(layer: usize) -> Option<&'static sparkflash_model::Block> {
-    let description = description();
-    description
-        .plan
-        .stacks()
-        .iter()
-        .find(|stack| stack.kind == sparkflash_model::StackKind::Language)?
-        .blocks
-        .iter()
-        .find(|block| block.index == layer)
+    names().layers.get(&layer).map(|layer| layer.block)
 }
 
 /// Whether a language block carries a part instance.
@@ -1362,10 +1570,7 @@ pub fn block_has_part(layer: usize, part: Part) -> bool {
 /// One fact a language block's part instances carry.
 #[must_use]
 pub fn layer_fact(layer: usize, name: &str) -> Option<&'static FactValue> {
-    language_block(layer)?
-        .parts
-        .iter()
-        .find_map(|part| part.facts.get(name))
+    names().layers.get(&layer)?.facts.get(name).copied()
 }
 
 /// One boolean fact a language block's part instances carry.
@@ -1803,5 +2008,82 @@ mod tests {
         // mtp.0.main_norm.weight ends with the same suffix at the same block index; a language
         // block's lookup must not answer with another stack's claim.
         let _ = layer_claim(0, "main_norm.weight");
+    }
+
+    #[test]
+    fn the_installed_index_answers_every_claim_the_plan_carries() {
+        let plan = EnginePlan::from_json(
+            include_str!(
+                "../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
+            ),
+            Target::Sm121,
+            4,
+            0,
+        )
+        .expect("the released configuration plans");
+        let description = install(plan).expect("the released plan installs");
+        let mut claims = 0;
+        let mut prefixes = 0;
+        for ((block, _), names) in &description.claims {
+            let root = format!("layers.{block}.");
+            for name in names {
+                let tail = name
+                    .strip_prefix(&root)
+                    .unwrap_or_else(|| panic!("a language claim outside {root}: {name}"));
+                assert_eq!(
+                    layer_claim(*block, tail),
+                    name.as_str(),
+                    "block {block} tail {tail}"
+                );
+                if let Some((segment, _)) = tail.split_once('.') {
+                    assert_eq!(
+                        layer_prefix(*block, segment),
+                        &name[..root.len() + segment.len()],
+                        "block {block} segment {segment}"
+                    );
+                    prefixes += 1;
+                }
+                claims += 1;
+            }
+        }
+        assert!(claims > 1_000, "the released plan carries {claims} claims");
+        assert!(prefixes > 0, "no claim exercised the prefix index");
+        let mut mtp_claims = 0;
+        for stack in description
+            .plan()
+            .stacks()
+            .iter()
+            .filter(|stack| stack.kind == sparkflash_model::StackKind::Draft)
+        {
+            for block in &stack.blocks {
+                for part in &block.parts {
+                    for claim in &part.claims {
+                        let name = claim.name.as_str();
+                        let Some(rest) = name.strip_prefix("mtp") else {
+                            continue;
+                        };
+                        let Some(rest) = rest.strip_prefix('.') else {
+                            continue;
+                        };
+                        let Some((stage, tail)) = rest.split_once('.') else {
+                            continue;
+                        };
+                        let Ok(stage) = stage.parse::<usize>() else {
+                            continue;
+                        };
+                        assert_eq!(mtp_claim(stage, tail), name);
+                        if let Some((segment, _)) = tail.split_once('.') {
+                            assert_eq!(
+                                mtp_prefix(stage, segment),
+                                &name[..name.len() - tail.len() + segment.len()],
+                                "stage {stage} segment {segment}"
+                            );
+                        }
+                        mtp_claims += 1;
+                    }
+                }
+            }
+        }
+        assert!(mtp_claims > 0, "the released plan carries no MTP claim");
     }
 }

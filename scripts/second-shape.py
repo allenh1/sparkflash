@@ -172,8 +172,10 @@ def run_test(args: argparse.Namespace) -> int:
         # refuse a host whose page cache is holding the released model.
         "ONE_HOST_SKIP_MEMORY": "1",
         # The second shape's cubins are built from the instance list, not pinned in the
-        # released baseline; the open manifest records their hashes.
+        # released baseline; enable the open manifest (one file per rank) so a run that loads
+        # one records its sha256 rather than leaving the run's only integrity record unset.
         "SPARKFLASH_UNPINNED_SECOND_SHAPE": "1",
+        "SPARKFLASH_OPEN_MANIFEST": str(out / "manifest-r{rank}.jsonl"),
     }
     if args.device:
         if not args.released_cubins:

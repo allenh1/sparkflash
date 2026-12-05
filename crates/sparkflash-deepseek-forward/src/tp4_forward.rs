@@ -5188,7 +5188,7 @@ fn run_layer_moe_routed(
     // The baseline pins the released shape's bytes. A second-shape run stages cubins built from
     // the same sources with another shape's macros under the released names; its integrity record
     // is the open manifest's sha256, the same explicit escape the other cubin loads honor.
-    let unpinned_second_shape = std::env::var_os("SPARKFLASH_UNPINNED_SECOND_SHAPE").is_some();
+    let unpinned_second_shape = crate::plan::unpinned_second_shape();
     type CubinPin = (std::sync::Arc<[u8]>, (String, usize, String));
     let read_pin = |name: &str, want: usize| -> Result<CubinPin, String> {
         let (bytes, digest) = cached_cubin(&kernel_dir.join(name))
@@ -8474,7 +8474,7 @@ fn load_pinned_addition(
     // The baseline pins the released shape's bytes. A second-shape run compiles the same entry
     // for another shape and stages it under the released name; the open manifest records its
     // sha256, which is the integrity record for that run. The escape is explicit, never implied.
-    if std::env::var_os("SPARKFLASH_UNPINNED_SECOND_SHAPE").is_some() {
+    if crate::plan::unpinned_second_shape() {
         return Ok((cubin, cubin_sha256));
     }
     let pinned = sparkflash_kernels::baseline::pin(kernel)

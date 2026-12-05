@@ -124,6 +124,7 @@ pub const ARITHMETIC_FIELDS: &[&str] = &[
     "diagnostics.layer_device",
     "diagnostics.prefix_cache",
     "diagnostics.prefix_reuse_min_rows",
+    "diagnostics.unpinned_second_shape",
 ];
 
 /// The profile fields that cannot change the bits a request gets, each because an invariance gate

@@ -18,7 +18,7 @@
 //! from that checkpoint's `config.json` and the layout, at the same world and rank, and requires
 //! the plan to reproduce every model value, every device-bound tensor (name, shape, format, rank
 //! slice and bytes) and the exact kernel symbol set. The fixture is the gzipped rank-0 manifest
-//! from the baseline run; see `docs/engine/m2a-baseline-20261122.md`.
+//! from that baseline run (`tests/data/deepseek-v41-manifest-r0.jsonl.gz`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;

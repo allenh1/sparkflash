@@ -55,7 +55,11 @@ each block, its part instances in order; for each part its geometry and facts, t
 claims (name, shape, stored format, rank split), and the kernel entry the catalogue resolved for
 it. `EnginePlan` (`sparkflash-ops/src/engine_plan.rs`) is most of this already. The scan prints
 it; the forward opens from it. A row the scan shows resolved is a kernel the forward will launch,
-by construction.
+by construction. The forward's `install` does not trust the scan's exit status alone: it resolves
+every served part, refuses a resolved symbol the plan's own catalogue list does not name, and the
+resolver's arm guard is symmetric, so a DeepSeek plan cannot boot-check through another arm's
+shared image. The description, name index and handles are published together by one atomic
+pointer store after all three exist.
 
 Consequences:
 
@@ -104,11 +108,11 @@ formats) and its kernels by the second-shape rows in `kernels/instances.toml` (t
 symbols in a separate cubin, so the forward's handles keep their names). `scripts/second-shape.py
 run` writes the checkpoint, runs the f32 host reference on three token-id prompts at temperature
 0, starts the four ranks through `scripts/one-host-group.sh deepseek 4 ... --check ...` and
-compares the greedy ids. All three prompts agree. Those four ranks are the host arm
-(`--tp4-rank`), which this branch changes to open the checkpoint's own `config.json`
-(`sparkflash-cli/src/tp4_host.rs`), so the run exercises a description-built engine rather than
-the released constant. The plan opens at four ranks in
-`crates/sparkflash-ops/tests/second_shape.rs`; the forward opens it too:
+compares the greedy ids. All three prompts agree. Those four ranks are the host reference arm
+(`--tp4-rank`): it reads the checkpoint's own `config.json` (`sparkflash-cli/src/tp4_host.rs`) and
+runs `sparkflash_engine`'s host forward, so the run proves the config-driven host path, not the
+plan-driven forward. The plan itself opens at four ranks in
+`crates/sparkflash-ops/tests/second_shape.rs`; the forward's open installs it too:
 `crates/sparkflash-deepseek-forward/tests/second_shape.rs` installs each rank's plan, resolves
 every kernel handle from the catalogue, and checks every bound tensor's stored shape, format and
 rank-slice bytes against the checkpoint writer. The forward's device bind (loading the cubins and
@@ -125,13 +129,18 @@ released, 128 here) and the plan's B12x geometry instead of 1,280/512, but the d
 refuses a non-released DeepSeek routed shape at boot: the stored combine
 (`b12x_mxfp4_moe_stored_sm121.cu`) compiles and asserts the released 576/640 A8 row layout, so the
 second shape has no device combine. The refusal names the shape and points at the host arm; the
-host-arm result above is the four-rank proof, and the forward's own proof at this shape is its open
-path in `crates/sparkflash-deepseek-forward/tests/second_shape.rs`. No run loads the forward's
-second-shape cubins. The device stages install the checkpoint's plan before opening a backend, so
+host-arm result above is the four-rank reference/config proof, and the forward's own proof at this
+shape is its open path in `crates/sparkflash-deepseek-forward/tests/second_shape.rs`. No run
+installs a plan in the forward and launches the second-shape bodies, so no plan-derived layer-0
+width, MLA grid, seam width or padded row is exercised on a device. The device stages install the
+checkpoint's plan before opening a backend, so
 `device-chain`'s stage runs and `tp4-chain`'s loop refuse the shape by name instead of booting a
 backend with no description. A second-shape run is not baseline-pinned (the baseline pins
-the released bytes); it sets `SPARKFLASH_UNPINNED_SECOND_SHAPE=1`, and the open manifest records
-every cubin it loads with its sha256, which is that run's integrity record.
+the released bytes); it sets `SPARKFLASH_UNPINNED_SECOND_SHAPE=1`, which the profile parses once
+into `diagnostics.unpinned_second_shape` and whose first read logs the bypass, and the harness
+enables the open manifest (`SPARKFLASH_OPEN_MANIFEST`, one file per rank), so a run that does load
+one records its sha256 as the integrity record; the device-arm harness run refuses at boot before
+any cubin is launched.
 
 ## 4. The work
 
@@ -178,7 +187,8 @@ finished: the pinned lists from A are installed at their starting counts and may
 counts in `crates/sparkflash-deepseek-forward/tests/source_inventory.rs` are the record of what
 remains (the largest are `tp4_forward.rs`'s tensor names and kernel symbols,
 `resident_weights.rs`'s tensor names, and the bulk and drafter symbol loads). The rule above is the
-milestone's target; the inventory is how a reader sees the distance to it.
+milestone's target; the inventory is how a reader sees the distance to it. Because those lists are
+not empty, this branch is one slice of milestone 2 C and does not claim its done criterion.
 
 ### D. Shapes become instance arguments (`kernels/`, the cubin build, the catalogue)
 
@@ -432,8 +442,9 @@ rank 128 are named but not read by the tap body). It builds alone into
 of the fifteen entries into `opt_draft_sm121_s2.cubin` with hidden 4096, hc 2, taps 2, latent
 512, window 128 and Markov rank 256. `scripts/build-cubins.sh` builds it,
 `scripts/second-shape.py` stages it under the released names, and the catalogue's second tuple
-is exactly that shape. The host arm opens the plan and the install gate accepts the tuple; the
-host reference does not run the MTP stage, and the device arm refuses the backbone's routed
+is exactly that shape. The forward's open test installs the plan and the install gate accepts the
+tuple; the host reference does not open a plan and does not run the MTP stage, and the device arm
+refuses the backbone's routed
 shape at boot, so the drafter's second shape is an open/compile proof rather than an executed
 stage on either arm.
 

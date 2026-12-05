@@ -505,6 +505,18 @@ impl KernelResolver {
                 entry.image.name()
             ));
         }
+        // The guard is symmetric: a DeepSeek plan answers only from the DeepSeek image. The shared
+        // parts also have looser Qwen and GLM entries (the head and embedding accept any shape), so
+        // without this a DeepSeek checkpoint outside its own rule could boot-check through another
+        // arm's body while the forward still launched the DeepSeek symbol it names.
+        if requirement.geometry.model == Some(ModelFamily::Deepseek)
+            && entry.image != Image::Deepseek
+        {
+            return Err(format!(
+                "{} is not the DeepSeek arm's body",
+                entry.image.name()
+            ));
+        }
         if let Err(reason) = entry.shape.accepts(&requirement.geometry) {
             return Err(format!("{}: {reason}", entry.image.name()));
         }
@@ -707,6 +719,49 @@ mod tests {
         let unknown = PartGeometry::new();
         assert!(constraint.accepts(&unknown).is_err());
         assert!(ShapeConstraint::ANY.accepts(&unknown).is_ok());
+    }
+
+    #[test]
+    fn a_deepseek_plan_does_not_resolve_another_arms_body() {
+        let resolver = KernelResolver::new(Target::Sm121, Availability::Catalogue);
+        // The Qwen head accepts any (hidden, vocabulary) pair; without the symmetric guard it
+        // would answer a DeepSeek plan whose head is outside the DeepSeek rule, while the forward
+        // launches the DeepSeek handle it names.
+        let error = resolver
+            .resolve(&requirement(
+                Part::LmHead,
+                PartGeometry {
+                    hidden: 5120,
+                    vocab: 32_768,
+                    model: Some(ModelFamily::Deepseek),
+                    world: 4,
+                    rank: 0,
+                    ..PartGeometry::new()
+                },
+                Precision::Bf16,
+            ))
+            .expect_err("a DeepSeek plan answers only from the DeepSeek image");
+        assert!(
+            error
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("not the DeepSeek arm's body")),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_deepseek_plan_still_resolves_its_own_body() {
+        let resolver = KernelResolver::new(Target::Sm121, Availability::Catalogue);
+        let mut requirement = deepseek_moe();
+        requirement.geometry.model = Some(ModelFamily::Deepseek);
+        assert_eq!(
+            resolver
+                .resolve(&requirement)
+                .expect("the DeepSeek body")
+                .image,
+            Image::Deepseek
+        );
     }
 
     #[test]
