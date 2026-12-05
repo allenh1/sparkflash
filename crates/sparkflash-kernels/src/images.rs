@@ -14,9 +14,9 @@
 
 //! The shared kernel images: every cubin the arms launch, behind one accessor each.
 //!
-//! Before the one-stack move, the Qwen3.8 and GLM-5.3 sources were compiled by
-//! sparkflash-model-qwen4-exp's build script and every other arm reached them through that model
-//! crate. The build script here compiles all ten images from kernels/ and exports the paths, so
+//! Before the one-stack move, the Qwen3.8 and GLM-5.3 sources were compiled by the Qwen3.8
+//! model crate's build script (the crate is gone, doc 11 C-del) and every other arm reached them
+//! through it. The build script here compiles all ten images from kernels/ and exports the paths, so
 //! a model crate carries no CUDA and no kernel build script and no model crate depends on another
 //! for a kernel.
 

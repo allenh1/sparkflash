@@ -24,11 +24,9 @@
 //! - A 4096-byte-aligned header block at the start of the file holds the tensor index
 //!   (`name -> offset, length`), `header_hash`, and `file_digest`.
 //!
-//! A checkpoint whose `config.json` names Qwen4-Exp's model type is converted by its pack
-//! instead ([sparkflash_model_qwen4_exp::convert]), or through the base's converter with `--base`
-//! (W1, until its arm takes the base); GLM-5.3's and Inkling-2's convert through the base's
-//! converter, the same walk over the description's stated splits. A novel architecture converts
-//! into the same container as the Qwen pack, one walk-ordered file a rank of the
+//! Qwen3.8's, GLM-5.3's and Inkling-2's checkpoints convert through the base's converter, the
+//! same walk over the description's stated splits. A novel architecture converts into the
+//! slot container, one walk-ordered file a rank of the
 //! `--tp-world-size` world holding that rank's share
 //! ([sparkflash_weights::rank_file::SlotIndex]); one path converts and inspects both. `--inspect`
 //! tells the three apart by the model a file's index names.
@@ -54,7 +52,6 @@ use sparkflash_device::converted::{
 use sparkflash_engine::parallel_tp::TpLayout;
 use sparkflash_engine::safetensors::SafeTensorsSource;
 use sparkflash_model::{Architecture, Arm as _, Converter, Target};
-use sparkflash_model_qwen4_exp::convert::Nvfp4Scalars;
 use sparkflash_ops::engine_plan::EnginePlan;
 use sparkflash_weights::rank_file::{
     SlotFileWriter, SlotIndex, SlotPlan, SlotRecords, WrittenRank,
@@ -84,6 +81,9 @@ const EXPERT_SPLIT_RETIRED: &str = "--expert-split is retired: Inkling-2 convert
 
 /// The model name Inkling-2's retired plan-ordered rank files recorded in their index.
 const RETIRED_INKLING_MODEL: &str = "inkling2";
+
+/// The model name the Qwen3.8 crate's retired walk-ordered rank files recorded in their index.
+const RETIRED_QWEN_MODEL: &str = "qwen4-exp";
 
 /// Entry point called by `main.rs`.
 pub fn run(args: impl Iterator<Item = String>) -> ExitCode {
@@ -418,13 +418,7 @@ trait ShownRecords: SlotRecords {
     fn shown(&self) -> String;
 }
 
-impl ShownRecords for Nvfp4Scalars {
-    fn shown(&self) -> String {
-        format!(", {} NVFP4 scale pairs", self.nvfp4_scalars.len())
-    }
-}
-
-/// A conversion that writes walk-ordered rank files (the Qwen4-Exp pack and the shared walk).
+/// A conversion that writes walk-ordered rank files (the shared walk).
 struct SlotPack<'a> {
     /// The model, as an error names it.
     name: &'static str,
@@ -517,11 +511,13 @@ fn inspect_slot_file<X: ShownRecords>(
 fn inspect_file(path: &Path, verify_weights: bool) -> Result<Vec<String>, String> {
     let (preamble, index): (_, Value) = read_index(path)?;
     let model = index.get("model").and_then(Value::as_str);
-    // The crystal's walk format (`WalkSpecs`) has no writer in this build: GLM converts on the
-    // base now, so a file from that format is refused by name rather than read with its
-    // selftest type from a crate that is on its way out.
-    if model == Some(Nvfp4Scalars::MODEL) {
-        return inspect_slot_file::<Nvfp4Scalars>(path, preamble, verify_weights);
+    // The Qwen3.8 crate's walk-ordered format went with its crate (doc 11 C-del): both releases
+    // convert on the base, so a file from that format is refused by name.
+    if model == Some(RETIRED_QWEN_MODEL) {
+        return Err(format!(
+            "{} is a Qwen3.8 rank file in the retired crate's walk-ordered format; reconvert the checkpoint (sparkflash convert), which writes the base's ranks",
+            path.display()
+        ));
     }
     if model == Some(DynamicRecords::MODEL) {
         return inspect_slot_file::<DynamicRecords>(path, preamble, verify_weights);
@@ -560,6 +556,34 @@ fn inspect_file(path: &Path, verify_weights: bool) -> Result<Vec<String>, String
 mod tests {
     use super::*;
     use std::fs;
+
+    /// The tiny Qwen3.8 documents, NVFP4 and FP8 (the deleted crate's fixtures, carried as
+    /// configurations: the base writes their tensors from the layout).
+    const QWEN_TINY: &str =
+        include_str!("../../sparkflash-model-deepseek-v41/tests/fixtures/qwen38-tiny/config.json");
+    const QWEN_TINY_FP8: &str = include_str!(
+        "../../sparkflash-model-deepseek-v41/tests/fixtures/qwen38-tiny-fp8/config.json"
+    );
+
+    /// Write a tiny Qwen3.8 checkpoint into `directory`: `document` with its `text_config`
+    /// fields overridden, every tensor its layout plans (`write_described_checkpoint`).
+    fn qwen_tiny(directory: &std::path::Path, document: &str, overrides: &[(&str, u64)]) {
+        let mut config: serde_json::Value =
+            serde_json::from_str(document).expect("the tiny parses");
+        for (field, value) in overrides {
+            config["text_config"][*field] = (*value).into();
+        }
+        fs::write(directory.join("config.json"), config.to_string()).expect("the config writes");
+        let architecture = sparkflash_model::Architecture::from_checkpoint_dir(directory)
+            .expect("the tiny Qwen parses");
+        sparkflash_model_deepseek_v41::checkpoint::write_described_checkpoint(
+            directory,
+            &architecture,
+            7,
+            1,
+        )
+        .expect("the tiny writes");
+    }
 
     fn write_tiny_safetensors(dir: &Path) {
         let tensors: Vec<(&str, &str, Vec<usize>, Vec<u8>)> = vec![
@@ -660,16 +684,17 @@ mod tests {
     #[test]
     fn base_converts_a_qwen_checkpoint_through_the_base_converter() {
         let directory = tempfile::tempdir().expect("a temporary directory");
-        let config = sparkflash_model_qwen4_exp::Qwen4ExpConfig {
-            num_key_value_heads: 4,
-            linear_num_key_heads: 4,
-            linear_num_value_heads: 4,
-            // The MTP stage's FP8 experts split in 128-row tiles (doc 09 D1): two ranks need two.
-            moe_intermediate_size: 256,
-            ..sparkflash_model_qwen4_exp::Qwen4ExpConfig::tiny()
-        };
-        sparkflash_model_qwen4_exp::write_synthetic_checkpoint(directory.path(), &config, 7)
-            .expect("the fixture writes");
+        // The MTP stage's FP8 experts split in 128-row tiles (doc 09 D1): two ranks need two.
+        qwen_tiny(
+            directory.path(),
+            QWEN_TINY,
+            &[
+                ("num_key_value_heads", 4),
+                ("linear_num_key_heads", 4),
+                ("linear_num_value_heads", 4),
+                ("moe_intermediate_size", 256),
+            ],
+        );
         let output = tempfile::tempdir().expect("an output directory");
         let lines = run_lines(&[
             "--checkpoint",
@@ -783,14 +808,15 @@ mod tests {
     #[test]
     fn the_qwen_nvfp4_release_converts_on_the_base() {
         let directory = tempfile::tempdir().expect("a temporary directory");
-        let config = sparkflash_model_qwen4_exp::Qwen4ExpConfig {
-            num_key_value_heads: 4,
-            linear_num_key_heads: 4,
-            linear_num_value_heads: 4,
-            ..sparkflash_model_qwen4_exp::Qwen4ExpConfig::tiny()
-        };
-        sparkflash_model_qwen4_exp::write_synthetic_checkpoint(directory.path(), &config, 7)
-            .expect("the fixture writes");
+        qwen_tiny(
+            directory.path(),
+            QWEN_TINY,
+            &[
+                ("num_key_value_heads", 4),
+                ("linear_num_key_heads", 4),
+                ("linear_num_value_heads", 4),
+            ],
+        );
         let output = tempfile::tempdir().expect("an output directory");
         let lines = run_lines(&[
             "--checkpoint",
@@ -820,15 +846,16 @@ mod tests {
         let directory = tempfile::tempdir().expect("a temporary directory");
         // Four heads, four key-value heads and a 256-wide expert split over 1 and 2 ranks of
         // whole 128-column FP8 tiles.
-        let config = sparkflash_model_qwen4_exp::Qwen4ExpConfig {
-            num_key_value_heads: 4,
-            linear_num_key_heads: 4,
-            linear_num_value_heads: 4,
-            moe_intermediate_size: 256,
-            ..sparkflash_model_qwen4_exp::Qwen4ExpConfig::tiny_fp8()
-        };
-        sparkflash_model_qwen4_exp::write_synthetic_checkpoint(directory.path(), &config, 7)
-            .expect("the fixture writes");
+        qwen_tiny(
+            directory.path(),
+            QWEN_TINY_FP8,
+            &[
+                ("num_key_value_heads", 4),
+                ("linear_num_key_heads", 4),
+                ("linear_num_value_heads", 4),
+                ("moe_intermediate_size", 256),
+            ],
+        );
         let output = tempfile::tempdir().expect("an output directory");
         let lines = run_lines(&[
             "--checkpoint",

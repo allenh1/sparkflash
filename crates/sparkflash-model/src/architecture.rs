@@ -1459,9 +1459,8 @@ impl Architecture {
     /// producer still writes one global `quant_method: "fp8"`. Reading that flag as the dense
     /// format made [crate::Part] requirements dense/attention FP8 when the pack stores BF16.
     ///
-    /// This is the Qwen4-Exp arm's producer correction and only that arm's bridge calls it
-    /// (`sparkflash-model-qwen4-exp`'s `architecture_from_json` and
-    /// `Qwen4ExpConfig::from_json_with_architecture`); it is not a general rule about FP8
+    /// This is the Qwen3.8 FP8 release's producer correction, called where a plan is read from
+    /// that release's document (the console's fit); it is not a general rule about FP8
     /// documents. The guard is narrow but not a proof of the producer: the parsed dense and expert
     /// formats must both be the same [WeightFormat::Fp8Tile], which a genuinely all-FP8 release
     /// such as GLM-5.3-Flash also satisfies, and applying it there would silently move that

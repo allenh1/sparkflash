@@ -82,12 +82,6 @@ const EXEMPTIONS: &[Exemption] = &[
         why: "the NVFP4 wrappers are new bodies the catalogue does not name yet; each loads its own cubin symbol",
     },
     Exemption {
-        crate_name: "sparkflash-model-qwen4-exp",
-        file: "examples/nvfp4_expert_qwen.rs",
-        sites: 4,
-        why: "a single-operation check loads the cubin it measures by symbol, not through a serving arm",
-    },
-    Exemption {
         crate_name: "sparkflash-deepseek-forward",
         file: "src/tp4_forward/vision.rs",
         sites: 1,
@@ -242,7 +236,6 @@ fn a_converted_arm_holds_no_string_lookup() {
     let found = lookups();
     for arm in [
         "sparkflash-model-dense",
-        "sparkflash-model-qwen4-exp",
         "sparkflash-model-dory",
     ] {
         // A file under examples/ is a check tool, not a serving launch: it loads the cubin it
