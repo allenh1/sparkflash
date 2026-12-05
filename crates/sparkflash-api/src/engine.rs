@@ -353,6 +353,11 @@ pub struct EngineRequest {
     /// Whether the request offered tools. A reply layer lifts the model's calls only then; with
     /// none offered (or `tool_choice: "none"`) a call's text stays content (D183).
     pub tools_offered: bool,
+    /// The text a forced tool call opens with, already at the end of the prompt, for a reply
+    /// layer to read the call from (doc 11 T2): the layer's parser starts with it, so the
+    /// engine's continuation is read as that call. None where the router parses the reply (DSML)
+    /// or no call is forced.
+    pub reply_prefix: Option<String>,
 }
 
 /// One element of the normalized decode stream.
@@ -1239,6 +1244,7 @@ pub fn plan_for(
 pub fn test_request(model: &str, thinking: bool) -> EngineRequest {
     EngineRequest {
         tools_offered: true,
+        reply_prefix: None,
         request_id: format!("req-{model}"),
         model: model.to_owned(),
         prompt_tokens: vec![1, 2, 3],
@@ -1272,6 +1278,7 @@ mod tests {
     fn request() -> EngineRequest {
         EngineRequest {
             tools_offered: false,
+            reply_prefix: None,
             request_id: "req-1".to_owned(),
             model: MODEL_ID.to_owned(),
             prompt_tokens: vec![1, 2, 3],

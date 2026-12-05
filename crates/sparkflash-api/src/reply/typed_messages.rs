@@ -58,6 +58,21 @@ const CONTENT_INVOKE_JSON: &str = "<|content_invoke_tool_json|>";
 const END_MESSAGE: &str = "<|end_message|>";
 const END_SAMPLING: &str = "<|content_model_end_sampling|>";
 
+/// The text that opens a forced call to `function` (an OpenAI function object), or None when its
+/// name cannot be written. The name heads the message and is repeated, JSON-escaped, in the call
+/// object, so a name that could spell a marker (an angle bracket, a bar) or a line break is
+/// refused. There is no opening common to every tool: the message names its tool first.
+pub fn forced_call(function: &Value) -> Option<String> {
+    let name = function
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty() && !name.contains(['<', '>', '|', '\n', '\r']))?;
+    let quoted = serde_json::to_string(name).ok()?;
+    Some(format!(
+        "{MESSAGE_MODEL}{name}{CONTENT_INVOKE_JSON}{{\"name\":{quoted},\"args\":{{"
+    ))
+}
+
 /// The content markers that open a body this layer shows as visible text.
 const OTHER_CONTENT: &[&str] = &[
     "<|content_invoke_tool_text|>",
@@ -355,7 +370,15 @@ impl InferenceEngine for TypedMessagesReplyEngine {
         let raw = !request.skip_special_tokens;
         let inner = Arc::clone(&self.inner);
         if raw {
-            return inner.generate(request);
+            // The client reads the raw reply: a forced call's opening leads its first text.
+            let mut prefix = request.reply_prefix.clone();
+            let events = inner.generate(request);
+            return Box::pin(events.map(move |event| match event {
+                EngineEvent::ContentDelta(text) => {
+                    EngineEvent::ContentDelta(super::prefixed(prefix.take(), text))
+                }
+                other => other,
+            }));
         }
         // Every marker is a special token, and the device arm decodes by the request's flag: the
         // inner engine keeps them whatever the client asked, or a thinking message, the answer
@@ -365,6 +388,8 @@ impl InferenceEngine for TypedMessagesReplyEngine {
         let lift = request.tools_offered;
         Box::pin(async_stream::stream! {
             let mut parser = TypedMessagesStreamParser::new().lifting(lift);
+            // A forced call's opening ends the prompt: the parser reads it ahead of the reply.
+            let mut prefix = request.reply_prefix.clone();
             let mut events = inner.generate(request);
             let mut finished: Option<(
                 FinishReason,
@@ -374,6 +399,7 @@ impl InferenceEngine for TypedMessagesReplyEngine {
             while let Some(event) = events.next().await {
                 match event {
                     EngineEvent::ContentDelta(text) => {
+                        let text = super::prefixed(prefix.take(), text);
                         for parsed in parser.feed(&text) {
                             yield inkling_engine_event(parsed);
                         }
@@ -388,6 +414,11 @@ impl InferenceEngine for TypedMessagesReplyEngine {
                         return;
                     }
                     other => yield other,
+                }
+            }
+            if let Some(prefix) = prefix.take() {
+                for parsed in parser.feed(&prefix) {
+                    yield inkling_engine_event(parsed);
                 }
             }
             for parsed in parser.finish() {

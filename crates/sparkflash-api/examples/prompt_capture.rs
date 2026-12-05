@@ -216,7 +216,10 @@ fn main() -> Result<(), String> {
             .map_err(|error| format!("{}: {error}", corpus_path.display()))?,
     )
     .map_err(|error| format!("{}: {error}", corpus_path.display()))?;
-    let capture = capture_codec(codec.as_ref(), &corpus, about)?;
+    let architecture = Architecture::from_checkpoint_dir(&dir)
+        .map_err(|error| format!("{}: {error}", dir.display()))?;
+    let reply = sparkflash_api::reply::Reply::for_checkpoint(codec.as_ref(), &architecture)?;
+    let capture = capture_codec(codec.as_ref(), &corpus, about, &reply)?;
     println!(
         "{}",
         serde_json::to_string_pretty(&capture).map_err(|error| error.to_string())?

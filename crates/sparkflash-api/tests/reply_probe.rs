@@ -17,7 +17,7 @@
 //! DeepSeek's encoder port runs on the reference tokenizer here. The released templates are
 //! outside the tree: with SPARKFLASH_RELEASE_TEXTS naming the release text set, every release
 //! that ships a template is probed and must take the format its template's tool calls are
-//! written in.
+//! written in, and open its own call the way that format's forced prefix does (doc 11 T2).
 
 use std::path::{Path, PathBuf};
 
@@ -211,7 +211,22 @@ fn every_released_template_takes_one_reply_format() {
             }
         };
         let said = match Reply::choose(&codec, &stops(directory, &codec), None) {
-            Ok(reply) => reply.name().to_owned(),
+            Ok(reply) => {
+                // Doc 11 T2: the format's forced opening is the template's own.
+                let tool = serde_json::json!({"name": "lookup", "parameters": {"type": "object"}});
+                if let Err(error) =
+                    reply
+                        .forced_call(&tool)
+                        .map(drop)
+                        .or_else(|error| match error {
+                            sparkflash_api::reply::ForceError::Plain => Ok(()),
+                            other => Err(other),
+                        })
+                {
+                    failures.push(format!("{label}: a forced call: {error}"));
+                }
+                reply.name().to_owned()
+            }
             Err(error) => format!("refused: {error}"),
         };
         lines.push(format!("{label} {hash}: {said}"));

@@ -612,55 +612,13 @@ pub(crate) struct ToolPolicy {
     pub(crate) forced_prefix: Option<String>,
 }
 
-/// Whether `name` can be written as a DSML attribute value: the prefix is spelled into the prompt
-/// unescaped, so a quote, an angle bracket or a line break would end the attribute or the tag early
-/// and leave the model continuing a malformed block.
-fn dsml_attribute_safe(name: &str) -> bool {
-    !name.is_empty() && !name.contains(['"', '<', '>', '\n', '\r'])
-}
-
-fn forced_dsml_prefix_for_tool(function: &Value) -> Option<String> {
-    let name = function
-        .get("name")
-        .and_then(Value::as_str)
-        .filter(|name| dsml_attribute_safe(name))?;
-    let params = function.get("parameters");
-    let required = params
-        .and_then(|p| p.get("required"))
-        .and_then(Value::as_array);
-    if let Some(req) = required {
-        if req.len() == 1
-            && let Some(req_param) = req[0].as_str()
-            && dsml_attribute_safe(req_param)
-        {
-            let is_string = params
-                .and_then(|p| p.get("properties"))
-                .and_then(|props| props.get(req_param))
-                .and_then(|schema| schema.get("type"))
-                .and_then(Value::as_str)
-                == Some("string");
-            let flag = if is_string { "true" } else { "false" };
-            return Some(format!(
-                "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"{name}\">\n<｜DSML｜ parameter name=\"{req_param}\" string=\"{flag}\">"
-            ));
-        }
-        if !req.is_empty() {
-            return Some(format!(
-                "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"{name}\">\n<｜DSML｜ parameter name=\""
-            ));
-        }
-    }
-    Some(format!(
-        "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"{name}\">\n"
-    ))
-}
-
 /// Validates OpenAI's `tool_choice`/`parallel_tool_calls` pair.
 pub(crate) fn resolve_tool_policy(
     tools: Option<&Value>,
     tool_choice: Option<&Value>,
     parallel_tool_calls: Option<bool>,
     constrained: bool,
+    reply: &crate::reply::Reply,
 ) -> Result<ToolPolicy, ApiError> {
     let offered = tools.is_some_and(|tools| !tools.is_null());
     let parallel = parallel_tool_calls.unwrap_or(true);
@@ -682,6 +640,26 @@ pub(crate) fn resolve_tool_policy(
             Some("invalid_tool_choice".to_owned()),
         )
     };
+    // A call is forced in the model's own reply format (doc 11 T2); a choice its format cannot
+    // force is refused by name.
+    let unforceable = |what: &str, error: crate::reply::ForceError| {
+        let code = if matches!(error, crate::reply::ForceError::Unwritable { .. }) {
+            "invalid_tool_choice"
+        } else {
+            "unsupported_parameter"
+        };
+        ApiError::invalid_request(
+            format!("tool_choice {what} cannot be forced: {error}"),
+            Some("tool_choice".to_owned()),
+            Some(code.to_owned()),
+        )
+    };
+    let open_call = || {
+        reply
+            .open_call()
+            .map(str::to_owned)
+            .map_err(|error| unforceable("\"required\"", error))
+    };
     let mut forced_prefix = None;
     let mode = match tool_choice {
         None | Some(Value::Null) => "auto",
@@ -702,14 +680,19 @@ pub(crate) fn resolve_tool_policy(
                             Some("invalid_tool_choice".to_owned()),
                         )
                     })?;
-                forced_prefix = if list.len() == 1 {
-                    list[0]
+                // With one tool its call is opened by name; a name the format cannot write, or
+                // several tools, leave the name to the model after the opening every call shares.
+                let named = match list.as_slice() {
+                    [tool] => tool
                         .get("function")
-                        .and_then(forced_dsml_prefix_for_tool)
-                        .or_else(|| Some("<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"".to_owned()))
-                } else {
-                    Some("<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"".to_owned())
+                        .map(|function| reply.forced_call(function)),
+                    _ => None,
                 };
+                forced_prefix = Some(match named {
+                    Some(Ok(prefix)) => prefix,
+                    None | Some(Err(crate::reply::ForceError::Unwritable { .. })) => open_call()?,
+                    Some(Err(error)) => return Err(unforceable("\"required\"", error)),
+                });
                 "required"
             }
             _ => return Err(malformed()),
@@ -749,16 +732,11 @@ pub(crate) fn resolve_tool_policy(
                         Some("invalid_tool_choice".to_owned()),
                     )
                 })?;
-            forced_prefix = Some(forced_dsml_prefix_for_tool(matched).ok_or_else(|| {
-                ApiError::invalid_request(
-                    format!(
-                        "tool_choice function \"{target}\" cannot be written into a forced tool \
-                         call: its name contains a quote, an angle bracket or a line break"
-                    ),
-                    Some("tool_choice".to_owned()),
-                    Some("invalid_tool_choice".to_owned()),
-                )
-            })?);
+            forced_prefix = Some(
+                reply
+                    .forced_call(matched)
+                    .map_err(|error| unforceable(&format!("function \"{target}\""), error))?,
+            );
             "function"
         }
         Some(_) => return Err(malformed()),
@@ -1418,6 +1396,7 @@ impl RequestBuilder {
             constraint: self.constraint,
             forced_tokens: Vec::new(),
             tools_offered: self.tools_offered,
+            reply_prefix: None,
         })
     }
 }
@@ -2184,6 +2163,7 @@ async fn chat_completions(
         request.tool_choice.as_ref(),
         request.parallel_tool_calls,
         constrained && seam.is_some(),
+        &state.reply(),
     )?;
     let tools_offered = tool_policy.tools_offered;
     prompt_plan::strip_unoffered_tools(raw_for_seam.as_mut(), tools_offered);
@@ -2367,6 +2347,12 @@ async fn chat_completions(
         tools_offered,
     }
     .build()?;
+    // A forced call's opening is at the end of the prompt. The router reads a DSML reply with it
+    // in front; a layer around the engine is handed it to start its parser with.
+    let mut engine_request = engine_request;
+    if !state.reply().at_router() {
+        engine_request.reply_prefix = tool_policy.forced_prefix.clone();
+    }
     // One engine request per choice. The reference engine serves one sequence per request, so n
     // choices are n sequential generate calls on the same prompt, each with vLLM's per-choice seed
     // derivation. n == 1 keeps the original request id, so single-choice responses are unchanged.
@@ -2425,7 +2411,9 @@ async fn chat_completions(
             outputs.push(drive_engine(state.engine.as_ref(), engine_request).await?);
         }
         for output in &mut outputs {
-            if let Some(prefix) = tool_policy.forced_prefix.as_deref() {
+            if let Some(prefix) = tool_policy.forced_prefix.as_deref()
+                && state.reply().at_router()
+            {
                 output.content = format!("{prefix}{}", output.content);
             }
             if tools_offered && state.reply().at_router() {
@@ -4626,7 +4614,11 @@ fn reasoning_effort_alias(effort: &Value) -> Value {
     }
 }
 
-fn responses_bridge(value: &Value, request: &ResponsesRequest) -> Result<ChatBridge, ApiError> {
+fn responses_bridge(
+    value: &Value,
+    request: &ResponsesRequest,
+    reply: &crate::reply::Reply,
+) -> Result<ChatBridge, ApiError> {
     if request.previous_response_id.is_some() {
         return Err(ApiError::invalid_request(
             "previous_response_id needs a response store, and this server keeps none; send the \
@@ -4650,6 +4642,7 @@ fn responses_bridge(value: &Value, request: &ResponsesRequest) -> Result<ChatBri
         request.tool_choice.as_ref(),
         request.parallel_tool_calls,
         false,
+        reply,
     )?;
     let tools = responses_tools_to_chat(request.tools.as_ref())?;
     let mut messages = Vec::new();
@@ -5020,13 +5013,17 @@ fn anthropic_tool_choice_to_chat(
     Ok((Some(converted), parallel))
 }
 
-fn anthropic_bridge(request: &MessagesRequest) -> Result<ChatBridge, ApiError> {
+fn anthropic_bridge(
+    request: &MessagesRequest,
+    reply: &crate::reply::Reply,
+) -> Result<ChatBridge, ApiError> {
     let (tool_choice, parallel) = anthropic_tool_choice_to_chat(request.tool_choice.as_ref())?;
     let policy = resolve_tool_policy(
         request.tools.as_ref(),
         tool_choice.as_ref(),
         Some(parallel),
         false,
+        reply,
     )?;
     let tools = anthropic_tools_to_chat(request.tools.as_ref())?;
     // The Messages API has no "system" role inside `messages`, but clients send one (Claude Code
@@ -6020,7 +6017,7 @@ async fn responses(
         refuse_image_carrier(image_carrier.clone(), false)?;
     }
     refuse_unbridged_image(&value, &["input"])?;
-    let bridge = responses_bridge(&value, &request)?;
+    let bridge = responses_bridge(&value, &request, &state.reply())?;
     if bridge.messages.is_empty() {
         return Err(ApiError::invalid_request(
             "\"input\" must contain at least one message or item",
@@ -6740,7 +6737,7 @@ async fn messages(
         ));
     }
     refuse_unbridged_image(&value, &["messages", "system"])?;
-    let bridge = anthropic_bridge(&request)?;
+    let bridge = anthropic_bridge(&request, &state.reply())?;
     if bridge.messages.is_empty() {
         return Err(ApiError::invalid_request(
             "\"messages\" must carry at least one non-empty user or assistant turn",
@@ -7092,6 +7089,7 @@ async fn tokenize(State(state): State<AppState>, body: Bytes) -> Result<Response
             seam.as_ref(),
             &value,
             state.engine.capabilities().constrained,
+            &state.reply(),
         )?
     } else if let Some(prompt) = value.get("prompt").filter(|prompt| !prompt.is_null()) {
         let text = prompt.as_str().ok_or_else(|| {
@@ -7306,7 +7304,7 @@ mod tests {
     }
 
     #[test]
-    fn a_forced_tool_prefix_only_spells_names_dsml_can_hold() {
+    fn a_forced_call_the_format_cannot_name_is_refused_or_left_open() {
         let tool = |name: &str, param: &str| {
             json!({
                 "name": name,
@@ -7317,30 +7315,17 @@ mod tests {
                 },
             })
         };
-        assert_eq!(
-            forced_dsml_prefix_for_tool(&tool("get", "city")).as_deref(),
-            Some(
-                "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get\">\n\
-                 <｜DSML｜ parameter name=\"city\" string=\"true\">"
-            )
-        );
-        // A parameter name the attribute cannot hold is left for the model to write.
-        let prefix = forced_dsml_prefix_for_tool(&tool("get", "a\"b")).expect("the name is fine");
-        assert!(prefix.ends_with("parameter name=\""), "{prefix}");
-        assert_eq!(forced_dsml_prefix_for_tool(&tool("g\"et", "city")), None);
-        assert_eq!(forced_dsml_prefix_for_tool(&tool("get>", "city")), None);
-        assert_eq!(forced_dsml_prefix_for_tool(&tool("get\n", "city")), None);
-
+        let dsml = crate::reply::Reply::router_default();
         // A named tool_choice whose name cannot be spelled is refused rather than left unforced.
         let tools = json!([{"type": "function", "function": tool("g\"et", "city")}]);
         let choice = json!({"type": "function", "function": {"name": "g\"et"}});
-        let error = resolve_tool_policy(Some(&tools), Some(&choice), None, true)
+        let error = resolve_tool_policy(Some(&tools), Some(&choice), None, true, &dsml)
             .err()
             .expect("the name cannot be forced");
         assert!(error.to_string().contains("cannot be written"), "{error}");
         // "required" with that one tool still forces a call, the name left to the model.
         let required = json!("required");
-        let policy = resolve_tool_policy(Some(&tools), Some(&required), None, true)
+        let policy = resolve_tool_policy(Some(&tools), Some(&required), None, true, &dsml)
             .expect("a call is still forced");
         assert!(
             policy
@@ -7349,6 +7334,27 @@ mod tests {
                 .is_some_and(|prefix| prefix.ends_with("invoke name=\"")),
             "{:?}",
             policy.forced_prefix
+        );
+    }
+
+    /// Inkling's typed messages name the tool before anything every call shares: "required"
+    /// with several tools is refused by name, with one tool its call is opened by name.
+    #[test]
+    fn typed_messages_required_with_several_tools_refuses() {
+        let typed = crate::reply::Reply::named("typed_messages").expect("format");
+        let tool = |name: &str| json!({"type": "function", "function": {"name": name}});
+        let required = json!("required");
+        let several = json!([tool("a"), tool("b")]);
+        let error = resolve_tool_policy(Some(&several), Some(&required), None, true, &typed)
+            .err()
+            .expect("several tools cannot be forced");
+        assert!(error.to_string().contains("name one function"), "{error}");
+        let one = json!([tool("a")]);
+        let policy = resolve_tool_policy(Some(&one), Some(&required), None, true, &typed)
+            .expect("one tool is forced by name");
+        assert_eq!(
+            policy.forced_prefix.as_deref(),
+            Some("<|message_model|>a<|content_invoke_tool_json|>{\"name\":\"a\",\"args\":{")
         );
     }
 

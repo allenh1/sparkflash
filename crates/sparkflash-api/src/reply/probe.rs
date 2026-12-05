@@ -39,6 +39,11 @@ fn tools() -> Value {
     }])
 }
 
+/// The probe's tool, as an OpenAI function object.
+pub(super) fn function() -> Value {
+    tools()[0]["function"].clone()
+}
+
 fn arguments() -> Value {
     json!({"probe_key": "probe value"})
 }
@@ -347,6 +352,48 @@ mod tests {
             Reply::choose(&codec, &[7], Some("dsml")),
             Err(ReplyError::NamedNotMatched { .. })
         ));
+    }
+
+    /// A call is forced only where the model's own prompt opens its call as the format's
+    /// forced opening does: a template that writes the call in a spelling the parser reads but
+    /// the forced opening does not start (here a blank line after the function tag) keeps its
+    /// format, and a forced tool_choice is refused by name.
+    #[test]
+    fn a_call_is_forced_only_where_the_template_opens_it_that_way() {
+        let function = json!({
+            "name": "f",
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        });
+        let reply = Reply::choose(&function_turn(), &[7], None).expect("a format");
+        assert_eq!(
+            reply.forced_call(&function).as_deref(),
+            Ok("<tool_call>\n<function=f>\n")
+        );
+        assert_eq!(reply.open_call(), Ok("<tool_call>\n<function="));
+
+        let loose = FUNCTION_CALL.replace("sparkflash_probe>\n", "sparkflash_probe>\n\n");
+        let codec = Canned::new(
+            "<user>probe question<assistant>",
+            &format!("<user>probe question<assistant>probe content\n{loose}<eos>"),
+        );
+        let reply = Reply::choose(&codec, &[7], None).expect("the parser still reads it");
+        assert_eq!(reply.name(), "tool_call_function");
+        assert!(
+            matches!(
+                reply.forced_call(&function),
+                Err(super::super::ForceError::Unverified { .. })
+            ),
+            "{:?}",
+            reply.forced_call(&function)
+        );
+        assert!(matches!(
+            reply.open_call(),
+            Err(super::super::ForceError::Unverified { .. })
+        ));
+        assert_eq!(
+            Reply::plain().forced_call(&function),
+            Err(super::super::ForceError::Plain)
+        );
     }
 
     #[test]

@@ -399,6 +399,7 @@ impl ModelSession for PrefixSession {
 fn request(id: &str, prompt: Vec<u32>, max_tokens: usize) -> EngineRequest {
     EngineRequest {
         tools_offered: false,
+        reply_prefix: None,
         request_id: id.to_owned(),
         model: MODEL.to_owned(),
         prompt_tokens: prompt,

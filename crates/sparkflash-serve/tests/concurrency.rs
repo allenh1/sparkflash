@@ -116,6 +116,7 @@ impl ModelSession for BlockingSession {
 fn request(id: &str) -> EngineRequest {
     EngineRequest {
         tools_offered: false,
+        reply_prefix: None,
         request_id: id.to_owned(),
         model: MODEL.to_owned(),
         prompt_tokens: vec![1],

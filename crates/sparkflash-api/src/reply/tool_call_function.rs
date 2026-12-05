@@ -46,6 +46,31 @@ const FUNCTION_CLOSE: &str = "</function>";
 const PARAMETER_OPEN: &str = "<parameter=";
 const PARAMETER_CLOSE: &str = "</parameter>";
 
+/// Whether `name` can be written in a `<function=…>` or `<parameter=…>` tag: an angle bracket, an
+/// equals sign or a line break would end the tag or the name early.
+fn writable(name: &str) -> bool {
+    !name.is_empty() && !name.contains(['<', '>', '=', '\n', '\r'])
+}
+
+/// The text that opens a forced call to `function` (an OpenAI function object), or None when its
+/// name cannot be written. The one required parameter, when there is one, is opened too.
+pub fn forced_call(function: &Value) -> Option<String> {
+    let name = function
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| writable(name))?;
+    let mut text = format!("{CALL_OPEN}\n{FUNCTION_OPEN}{name}>\n");
+    if let [parameter] = super::required_parameters(function).as_slice()
+        && writable(parameter)
+    {
+        text.push_str(&format!("{PARAMETER_OPEN}{parameter}>\n"));
+    }
+    Some(text)
+}
+
+/// The text that opens a call to any of the offered tools: `tool_choice` "required".
+pub const OPEN_CALL: &str = "<tool_call>\n<function=";
+
 /// One parsed Qwen answer fragment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FunctionEvent {
@@ -389,6 +414,8 @@ impl InferenceEngine for FunctionReplyEngine {
         let inner = Arc::clone(&self.inner);
         Box::pin(async_stream::stream! {
             let mut parser = FunctionStreamParser::new(thinking).lifting(lift);
+            // A forced call's opening ends the prompt: the parser reads it ahead of the reply.
+            let mut prefix = request.reply_prefix.clone();
             let mut events = inner.generate(request);
             let mut finished: Option<(
                 FinishReason,
@@ -398,6 +425,7 @@ impl InferenceEngine for FunctionReplyEngine {
             while let Some(event) = events.next().await {
                 match event {
                     EngineEvent::ContentDelta(text) => {
+                        let text = super::prefixed(prefix.take(), text);
                         for parsed in parser.feed(&text) {
                             yield qwen_engine_event(parsed);
                         }
@@ -412,6 +440,11 @@ impl InferenceEngine for FunctionReplyEngine {
                         return;
                     }
                     other => yield other,
+                }
+            }
+            if let Some(prefix) = prefix.take() {
+                for parsed in parser.feed(&prefix) {
+                    yield qwen_engine_event(parsed);
                 }
             }
             for parsed in parser.finish() {
