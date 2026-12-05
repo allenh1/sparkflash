@@ -43,7 +43,7 @@ use sparkflash_model::{Part, Target};
 use crate::engine_plan::{EnginePlan, PartRequirement, precision_of_stored};
 use crate::error::OpError;
 use crate::parts::{self, CATALOGUE};
-use crate::plan::{KernelId, KernelPhase, KernelSymbol, ModelFamily, PartGeometry, Precision};
+use crate::plan::{KernelId, KernelPhase, KernelSymbol, PartGeometry, Precision};
 
 /// Which implementations a resolver treats as loadable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -428,7 +428,9 @@ impl KernelResolver {
             .filter(|entry| entry.part == requirement.part && entry.target == self.target)
             .collect();
         // Score the canonical entry ahead of the others; the stable sort keeps catalogue order
-        // within each group. This is what makes the canonical flag more than documentation.
+        // within each group. This is what makes the canonical flag more than documentation. No
+        // plan names its release here (D209): where two bodies accept one shape, the catalogue
+        // lists the one compiled at that width first.
         candidates.sort_by_key(|entry| !entry.canonical);
         if candidates.is_empty() {
             return Err(ResolveError {
@@ -500,54 +502,6 @@ impl KernelResolver {
                 "{} is not loadable under {} availability",
                 entry.image.name(),
                 self.availability.name()
-            ));
-        }
-        // The canonical DeepSeek body is the DeepSeek arm's. Two arms can share a width (the
-        // second shape and GLM are both 4,096 wide), and the shape alone cannot tell them apart;
-        // a plan names its family so its own bodies answer for it.
-        if requirement
-            .geometry
-            .model
-            .is_some_and(|model| model != ModelFamily::Deepseek && model != ModelFamily::Other)
-            && entry.image == Image::Deepseek
-        {
-            return Err(format!(
-                "{} is the DeepSeek arm's body, not this plan's",
-                entry.image.name()
-            ));
-        }
-        // The GLM images' bodies take their widths at run time, so their shape rules state the
-        // kernels' bounds rather than one release's widths. Like the canonical DeepSeek body,
-        // they answer only for the family that names them: a plan of another family is not
-        // handed a body because its widths happen to fit. A synthetic requirement names no
-        // family and is answered by shape alone.
-        if matches!(
-            entry.image,
-            Image::SparseMla
-                | Image::TemporalVision
-                | Image::Decode
-                | Image::BlockPrefill
-                | Image::BlockRoutedExperts
-        ) && requirement
-            .geometry
-            .model
-            .is_some_and(|model| model != ModelFamily::Glm && model != ModelFamily::Other)
-        {
-            return Err(format!(
-                "{} is the GLM arm's body, not this plan's",
-                entry.image.name()
-            ));
-        }
-        // Qwen's tower image answers only for Qwen plans, by the same rule.
-        if entry.image == Image::CentredVision
-            && requirement
-                .geometry
-                .model
-                .is_some_and(|model| model != ModelFamily::Qwen && model != ModelFamily::Other)
-        {
-            return Err(format!(
-                "{} is the Qwen arm's body, not this plan's",
-                entry.image.name()
             ));
         }
         if let Err(reason) = entry.shape.accepts(&requirement.geometry) {
@@ -805,38 +759,36 @@ mod tests {
     #[test]
     fn the_phase_is_a_property_of_the_symbol() {
         let resolver = KernelResolver::new(Target::Sm121, Availability::Catalogue);
-        let glm = requirement(
+        let dense = requirement(
             Part::DenseMlp,
             PartGeometry {
-                hidden: 4096,
+                // A width no compiled instance names: the run-time bodies answer, one a pass.
+                hidden: 3072,
                 rows: 16,
                 intermediate: 3072,
                 positions: 4096,
                 world: 1,
                 rank: 0,
-                // GLM's plan names its family: at 4,096 the second shape's dense format route
-                // fits the widths too, and a family-less requirement is answered by shape.
-                model: Some(crate::plan::ModelFamily::Glm),
                 ..PartGeometry::new()
             },
             Precision::Fp8E4M3,
         );
         assert_eq!(
             resolver
-                .resolve_for(&glm, KernelPhase::Prefill)
+                .resolve_for(&dense, KernelPhase::Prefill)
                 .expect("prefill")
                 .image,
             Image::BlockPrefill
         );
         assert_eq!(
             resolver
-                .resolve_for(&glm, KernelPhase::Decode)
+                .resolve_for(&dense, KernelPhase::Decode)
                 .expect("decode")
                 .image,
             Image::Decode
         );
         assert_eq!(
-            resolver.resolve(&glm).expect("either").image,
+            resolver.resolve(&dense).expect("either").image,
             Image::BlockPrefill
         );
     }

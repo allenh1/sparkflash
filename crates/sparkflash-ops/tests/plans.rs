@@ -34,8 +34,8 @@ use sparkflash_ops::images::Image;
 use sparkflash_ops::launchers::{DEEPSEEK_INDEXER_MAX_POSITION, SparseIndexerLauncher};
 use sparkflash_ops::parity::{LayerPlan, ParityReport, Tolerance};
 use sparkflash_ops::plan::{
-    DType, GroupedFp8Body, KernelId, KernelPhase, Layout, Matrix, ModelFamily, OpKind, OpPlan,
-    PartGeometry, Precision, StreamId,
+    DType, GroupedFp8Body, KernelId, KernelPhase, Layout, Matrix, OpKind, OpPlan, PartGeometry,
+    Precision, StreamId,
 };
 use sparkflash_ops::resolver::PlanContext;
 use sparkflash_ops::scan::{ScanKind, ScanPlan};
@@ -766,14 +766,15 @@ fn norm_rope_activation_and_quantize_resolve_their_own_parts() {
         expected(Target::Sm121, Image::BulkPrefill, "bulk_moe_swiglu_fp8")
     );
 
-    let mut glm_mlp = synthetic(Part::Activation, 4096, 3072, 1, Precision::Bf16);
-    glm_mlp.geometry.model = Some(ModelFamily::Glm);
+    // At 4,096 wide the canonical body compiled at that width answers before the run-time
+    // bodies whose rule only bounds it: no requirement names its release (D209).
+    let wide_mlp = synthetic(Part::Activation, 4096, 3072, 1, Precision::Bf16);
     let activation =
-        ActivationPlan::new(CTX, &glm_mlp, ActivationKind::SwiGlu, 1, 3072, StreamId(0))
-            .expect("GLM SwiGLU");
+        ActivationPlan::new(CTX, &wide_mlp, ActivationKind::SwiGlu, 1, 3072, StreamId(0))
+            .expect("4,096-wide SwiGLU");
     assert_eq!(
         activation.kernel(),
-        expected(Target::Sm121, Image::Decode, "token_swiglu_limited")
+        expected(Target::Sm121, Image::Deepseek, "swiglu_mxfp8_quant_sm121")
     );
 
     let quantize = synthetic(Part::Quantize, 0, 0, 1, Precision::Bf16);
@@ -895,13 +896,14 @@ fn the_combine_is_reachable_for_every_arm_shape() {
 
     let glm = synthetic(Part::MoeCombine, 4096, 0, 8, Precision::Bf16);
     let mut glm = glm;
-    glm.geometry.model = Some(ModelFamily::Glm);
     glm.geometry.top_k = 8;
+    // The canonical combine takes its width and top-k at run time and answers GLM's shape too;
+    // no requirement names its release (D209).
     let combine =
         ExpertCombinePlan::new(CTX, &glm, 8, DType::F32, StreamId(0)).expect("GLM combine");
     assert_eq!(
         combine.kernel(),
-        expected(Target::Sm121, Image::TokenExperts, "token_moe_combine")
+        expected(Target::Sm121, Image::Deepseek, "moe_routed_combine_sm121")
     );
 
     let qwen = synthetic(Part::MoeCombine, 2560, 0, 8, Precision::Bf16);
@@ -1291,30 +1293,35 @@ fn the_glm_plan_sizes_the_head_from_the_checkpoint_s_vocabulary() {
     );
 }
 
-/// The GLM tower's parts resolve to bodies of GLM's own image, not to DeepSeek's: the family
-/// rule keeps a plan from being handed a body because its widths happen to fit, and GLM's
-/// description states constants the shared rows refuse (two temporal frames, a q/k norm the
-/// caller applies, the clamped SwiGLU, and a 2 x 2 merge).
+/// The GLM tower's parts resolve to bodies of GLM's own image where its description states
+/// constants the shared rows refuse (two temporal frames, a q/k norm the caller applies, the
+/// clamped SwiGLU, and a 2 x 2 merge). Its plain 2D rotary is the canonical image's
+/// `opt_vision_rope`, compiled at the tower's widths: the shape, not the release, answers (D209).
 #[test]
 fn the_glm_tower_resolves_to_glm_bodies() {
     let glm = arm(GLM, 4);
+    let tower = Image::TemporalVision;
     let expected = [
-        (Part::VisionPatchEmbed, "opt_vision_patchify_temporal"),
-        (Part::VisionPosition, "opt_vision_rope"),
-        (Part::VisionNorm, "opt_vision_rmsnorm_eps"),
-        (Part::VisionAttention, "opt_vision_attn"),
+        (
+            Part::VisionPatchEmbed,
+            tower,
+            "opt_vision_patchify_temporal",
+        ),
+        (Part::VisionPosition, Image::Deepseek, "opt_vision_rope"),
+        (Part::VisionNorm, tower, "opt_vision_rmsnorm_eps"),
+        (Part::VisionAttention, tower, "opt_vision_attn"),
         // The MLP is two launches: the GEMM resolves first and the clamped SwiGLU follows it on
         // the same rows. The entry must carry both.
-        (Part::VisionMlp, "opt_vision_gemm"),
-        (Part::VisionDownsample, "opt_vision_merge_2x2"),
-        (Part::VisionMerger, "opt_vision_gemm"),
+        (Part::VisionMlp, tower, "opt_vision_gemm"),
+        (Part::VisionDownsample, tower, "opt_vision_merge_2x2"),
+        (Part::VisionMerger, tower, "opt_vision_gemm"),
     ];
-    for (part, symbol) in expected {
+    for (part, image, symbol) in expected {
         let resolved = CTX
             .resolver()
             .resolve_for(&requirement(&glm, part), KernelPhase::Prefill)
             .unwrap_or_else(|error| panic!("{part:?}: {error}"));
-        assert_eq!(resolved.image, Image::TemporalVision, "{part:?}");
+        assert_eq!(resolved.image, image, "{part:?}");
         assert_eq!(resolved.symbol.name, symbol, "{part:?}");
     }
     let mlp: Vec<&str> = sparkflash_ops::parts::kernels(Part::VisionMlp, Target::Sm121)

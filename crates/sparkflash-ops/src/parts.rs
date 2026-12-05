@@ -153,9 +153,8 @@ const GLM_MAX_HIDDEN: usize = 16 * 256;
 /// The hidden width GLM-5.3-Flash's text stack is released at.
 ///
 /// GLM's LayerNorm and fused-activation bodies take their row width as a launch word, so this is
-/// not a bound the kernels state; it is the width the release's plans are built at. A
-/// family-free request has no family for the resolver's GLM guard to refuse, so the shape rule
-/// itself has to name this width: a 2,560-wide Qwen activation once resolved GLM's
+/// not a bound the kernels state; it is the width the release's plans are built at. No plan names
+/// its release to the resolver (D209), so the shape rule itself has to name this width: a 2,560-wide Qwen activation once resolved GLM's
 /// `block_experts_swiglu_q8` on a rule that admitted any 128-multiple.
 const GLM_HIDDEN: usize = 4096;
 
@@ -323,8 +322,8 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
             .window_between(2, 9),
         (Part::DenseMlp, Image::Deepseek) => CATALOGUE_DEEPSEEK_ROWS_MLP,
         // GLM's bulk-prefill GEMMs take rows, columns and outputs at run time
-        // (`kernels/block_prefill_sm121.cu`) in whole 128-value FP8 tiles; the plan's family, not
-        // a pinned width, keeps them from answering another arm.
+        // (`kernels/block_prefill_sm121.cu`) in whole 128-value FP8 tiles. A body compiled at the
+        // plan's exact widths is tried before this bounds rule (D209).
         (Part::DenseMlp, Image::BlockPrefill) => ShapeConstraint::ANY
             .hidden_multiple(128)
             .intermediate_multiple(16),
@@ -384,7 +383,7 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
         // The b12x MXFP8 GEMV is generic over a runtime hidden width in whole 128-value
         // vectors (the dense-GEMM plan passes the width, not a compiled constant); the
         // 2,560-wide Qwen bulk body is the same arithmetic at a width its instances do not
-        // name. The plan's family keeps this canonical body from answering another arm.
+        // name.
         (Part::DenseGemm, Image::Deepseek) => ShapeConstraint::ANY.hidden_multiple(128),
         (Part::DenseGemm, Image::BulkPrefill) => ShapeConstraint::ANY.hidden_equals(2560),
         (Part::DenseGemm, Image::BlockPrefill) => ShapeConstraint::ANY.hidden_multiple(128),
@@ -404,7 +403,7 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
         (Part::Activation, Image::BulkPrefill) => ShapeConstraint::ANY.hidden_equals(2560),
         // GLM's fused-activation bodies take their width at run time, but the only release that
         // names them is GLM's 4,096-hidden stack. The rule states that width, as Qwen's rows do,
-        // so a family-free 2,560-wide request falls through to Qwen's own body instead of
+        // so a 2,560-wide request falls through to Qwen's own body instead of
         // resolving `block_experts_swiglu_q8`: the request belongs to Qwen's MoE pipeline, not
         // GLM's.
         (Part::Activation, Image::BlockRoutedExperts | Image::Decode) => {
@@ -1265,6 +1264,20 @@ pub const CATALOGUE: &[PartKernel] = &[
         ],
         true,
     ),
+    // The bulk-prefill MLP body precedes the block-prefill bodies, whose rule only bounds the
+    // widths it is compiled at (2,560), and the token image's few-row GEMM: a 2,560-wide prefill
+    // request picks bulk_dense_mma, while a decode request still falls through to the token entry
+    // because every bulk symbol is prefill-only (D209).
+    sm121(
+        Part::DenseMlp,
+        Image::BulkPrefill,
+        &[
+            tc_chunk("bulk_dense_mma", &[Precision::Bf16, Precision::Fp8E4M3]),
+            tc_chunk("bulk_dense_fp8", &[Precision::Fp8E4M3]),
+            pre("bulk_epilogue", &[Precision::Bf16]),
+        ],
+        false,
+    ),
     sm121(
         Part::DenseMlp,
         Image::BlockPrefill,
@@ -1289,19 +1302,6 @@ pub const CATALOGUE: &[PartKernel] = &[
             tc_tile("block_prefill_q8_mma", &[Precision::Fp8E4M3]),
             tc_tile("block_prefill_q8_mma_held", &[Precision::Fp8E4M3]),
             pre("block_quantise_rows", &[Precision::F32]),
-        ],
-        false,
-    ),
-    // The bulk-prefill MLP body precedes the token image's few-row GEMM: a prefill request
-    // should pick bulk_dense_mma, while a decode request still falls through to the token entry
-    // because every bulk symbol is prefill-only.
-    sm121(
-        Part::DenseMlp,
-        Image::BulkPrefill,
-        &[
-            tc_chunk("bulk_dense_mma", &[Precision::Bf16, Precision::Fp8E4M3]),
-            tc_chunk("bulk_dense_fp8", &[Precision::Fp8E4M3]),
-            pre("bulk_epilogue", &[Precision::Bf16]),
         ],
         false,
     ),

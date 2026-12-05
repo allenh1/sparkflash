@@ -808,59 +808,6 @@ pub enum GroupedFp8Body {
     SplitActivation,
 }
 
-/// The released model family a plan describes.
-///
-/// This is the plan's own fact, read from `model_type`; it is not inferred from a width. The
-/// catalogue uses it only to keep the canonical DeepSeek body from answering another arm's
-/// geometry at a width both arms happen to share.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ModelFamily {
-    /// DeepSeek V4.1 (including the second-shape proof configuration).
-    Deepseek,
-    /// The Qwen3.8 arms.
-    Qwen,
-    /// The GLM-5.3 arms.
-    Glm,
-    /// Inkling-2.
-    Inkling,
-    /// Dory1.0.
-    Dory,
-    /// A family whose bodies share the catalogue by shape.
-    Other,
-}
-
-impl ModelFamily {
-    /// The family a configuration names, from its `model_type` or its `architectures` list.
-    ///
-    /// A document may carry an unregistered `model_type` while its architecture class still
-    /// names the family; the class list is the fallback so an unknown string does not turn a
-    /// released plan into another arm's body.
-    #[must_use]
-    pub fn of(family: &str, architectures: &[String]) -> Self {
-        std::iter::once(family)
-            .chain(architectures.iter().map(String::as_str))
-            .find_map(Self::from_name)
-            .unwrap_or(Self::Other)
-    }
-
-    fn from_name(name: &str) -> Option<Self> {
-        let name = name.to_ascii_lowercase();
-        if name.starts_with("deepseek") {
-            Some(Self::Deepseek)
-        } else if name.starts_with("qwen") {
-            Some(Self::Qwen)
-        } else if name.starts_with("glm") {
-            Some(Self::Glm)
-        } else if name.starts_with("inkling") {
-            Some(Self::Inkling)
-        } else if name.starts_with("dory") {
-            Some(Self::Dory)
-        } else {
-            None
-        }
-    }
-}
-
 /// The geometry one part runs at on this rank, after the tensor-parallel split.
 ///
 /// Zero means "not applicable to this part". The fields are deliberately a flat bag: a
@@ -869,12 +816,6 @@ impl ModelFamily {
 /// released architecture and the [TpPlan](sparkflash_model::TpPlan); the resolver consumes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub struct PartGeometry {
-    /// The model arm the geometry belongs to, when the plan names one.
-    ///
-    /// A synthetic requirement leaves this [None] and the catalogue answers by shape alone.
-    /// A plan sets it from its architecture, so two arms that share a width (DeepSeek's second
-    /// shape and GLM at 4,096) cannot select each other's bodies.
-    pub model: Option<ModelFamily>,
     /// Residual width.
     pub hidden: usize,
     /// Rows the plan describes (1 for decode; a fixture may use more).
@@ -982,7 +923,6 @@ impl PartGeometry {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            model: None,
             hidden: 0,
             rows: 0,
             intermediate: 0,
