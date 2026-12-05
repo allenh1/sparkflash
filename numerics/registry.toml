@@ -123,7 +123,7 @@ note = "The base engine (doc 11 C1c): the crate's walk is retired at every world
 # Qwen3.8-Flash-Next FP8 serves on the base as a four-rank group too (doc 11 C2a, D203). Its first
 # version is the base's: the crate never registered it, so its anchor is the crate's own world-4
 # capture, taken before the flip, and this entry is drifted against that anchor at the 98% top-1
-# bar. It is registered before its capture, as the NVFP4 entry above was.
+# bar: 98.40% top-1 and 1.64e-02 mean absolute NLL, inside both bars.
 [[config]]
 model = "Qwen/Qwen3.8-Flash-Next-FP8"
 world = 4
@@ -132,6 +132,8 @@ plan = "tp"
 arch = "sm_121a"
 version = 1
 evidence = "logprobs"
+reference = "references/qwen38-fp8-tp4-sm121a.json"
+fingerprint = "4a0e118c77ca3ca736d81e44236999ced4d368cc34b94f6cc7103b3e3e671c1e"
 captured = "2026-12-05"
 report = "docs/numerics/qwen38/fp8-w4-v1-base.md"
 note = "The base engine (doc 11 C2a): FP8 E4M3 experts and PLE table on Qwen4's tile route; captured at temperature 0 on the base's cold prefill."
@@ -367,6 +369,22 @@ reference = "references/qwen38-anchor.json"
 fingerprint = "8c4ccd634bae03a0c4062e56b385e725f8ca3ab7cba697f982c80b887effd327"
 captured = "2026-11-03"
 note = "The world-1 configuration above with top-20 logprobs: the smallest world, today's arithmetic."
+
+[[anchor]]
+model = "Qwen/Qwen3.8-Flash-Next-FP8"
+world = 4
+profile = "reference"
+plan = "tp"
+arch = "sm_121a"
+evidence = "logprobs"
+reference = "references/qwen38-fp8-anchor.json"
+fingerprint = "1ba8dfc104e64b28c68dbf67e0194d29a9da922ae3cc586e0057559241c5c46a"
+captured = "2026-12-05"
+note = """\
+The crate's own world-4 capture of the FP8 release (build 48cfe196, top-20 logprobs, drafting, \
+warm-up and the prefix cache off), taken in the C1c window before the release moved to the base \
+(doc 11 C2a). The crate never registered the release, so this is the arithmetic it served; the \
+base's version 1 is teacher-forced on it in numerics/captures/qwen38/fp8-w4-v1-anchor-forced.json."""
 
 [[anchor]]
 model = "zai-org/GLM-5.3-Flash"

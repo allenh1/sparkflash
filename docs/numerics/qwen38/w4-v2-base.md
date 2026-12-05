@@ -61,7 +61,14 @@ Window C1c (build `48cfe196`, binary `9d720f6c`), four ranks, port 8011:
 * Prefill, 23,956 uncached tokens: plain 2,356 and 2,393 tok/s, MTP 2,376, DFlash 2 2,268
   (m5qs34 at 22,131 tokens: 1,983-2,006).
 * Decode: the window's bench was given the server's root rather than its chat endpoint, so its
-  decode legs answered 404. They are measured again in the C2a window.
+  decode legs answered 404. Measured again in the C2a window (the same arithmetic, build
+  `92791461`), 256 tokens a stream:
+
+  | mode | c1 tok/s | c4 tok/s | acceptance c1 / c4 |
+  | :-- | --: | --: | :-- |
+  | plain | 33.19 | 91.90 | |
+  | MTP | 42.49 | 100.46 | 0.38 / 0.53 |
+  | DFlash 2 | 65.42 | 129.40 | 0.80 / 0.85 |
 
 ## Capture
 
