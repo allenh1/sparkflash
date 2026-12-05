@@ -350,6 +350,9 @@ pub struct EngineRequest {
     /// router has already checked that the request is greedy, asks for logprobs, carries no
     /// penalty, stop string or constraint, and that [`Self::max_tokens`] is its length.
     pub forced_tokens: Vec<u32>,
+    /// Whether the request offered tools. A reply layer lifts the model's calls only then; with
+    /// none offered (or `tool_choice: "none"`) a call's text stays content (D183).
+    pub tools_offered: bool,
 }
 
 /// One element of the normalized decode stream.
@@ -604,7 +607,7 @@ pub use sparkflash_model::Capabilities;
 ///
 /// This is the vocabulary of the *missing* capability. [`Capabilities`] says what an engine has;
 /// a request that needs a channel the engine lacks is refused with [`MissingCapability`] before any
-/// generation. Vision is the only such channel today.
+/// generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Capability {
     /// An engine that can turn image parts into visual tokens: the vision tower, the aligner and the
@@ -612,6 +615,8 @@ pub enum Capability {
     Vision,
     /// An engine whose generation loop feeds caller-supplied tokens instead of its own choice.
     ForcedDecoding,
+    /// An engine whose model writes tool calls the server can lift out of its reply.
+    Tools,
 }
 
 impl Capability {
@@ -621,6 +626,7 @@ impl Capability {
         match self {
             Self::Vision => "vision",
             Self::ForcedDecoding => "forced_decoding",
+            Self::Tools => "tools",
         }
     }
 }
@@ -635,8 +641,8 @@ impl std::fmt::Display for Capability {
 ///
 /// Returned by [`InferenceEngine::validate_request`] before any generation, so the HTTP layer can
 /// answer with a client error that names the missing channel instead of streaming an answer computed
-/// from the request's text tokens alone. The channels are [`Capability::Vision`] and
-/// [`Capability::ForcedDecoding`].
+/// from the request's text tokens alone. The channels are [`Capability::Vision`],
+/// [`Capability::ForcedDecoding`] and [`Capability::Tools`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("this engine does not implement the {capability} capability: {detail}")]
 pub struct MissingCapability {
@@ -682,6 +688,20 @@ impl MissingCapability {
             detail: "this engine's generation loop feeds only its own choice, so forced_tokens \
                      cannot be honoured; the request is refused rather than answered with \
                      logprobs of tokens it did not ask about",
+        }
+    }
+
+    /// The missing tools capability: the model's own prompt never writes a tool call, so no
+    /// reply format lifts one out of its text (doc 11 T1c). Offered tools would come back as
+    /// prose at best, with finish_reason stop.
+    #[must_use]
+    pub fn tools() -> Self {
+        Self {
+            capability: Capability::Tools,
+            detail: "this model's chat template never writes a tool call, so no reply format \
+                     can lift one out of its text; the request is refused rather than answered \
+                     with calls left as text (SPARKFLASH_IGNORE_UNAPPLIED_OPTIONS=1 serves it \
+                     with any call text kept as content)",
         }
     }
 }
@@ -1211,12 +1231,14 @@ pub fn plan_for(
     KvCacheTelemetry::default().plan_request(prompt_tokens, uma_matched, nvme_matched, swa_tail_hit)
 }
 
-/// A request a response-layer test can drive: a short prompt, a model name and nothing set.
+/// A request a response-layer test can drive: a short prompt, a model name, tools offered (so a
+/// layer lifts calls) and nothing else set.
 ///
 /// The GLM and Qwen response layers both need one, and the two copies had already drifted.
 #[cfg(test)]
 pub fn test_request(model: &str, thinking: bool) -> EngineRequest {
     EngineRequest {
+        tools_offered: true,
         request_id: format!("req-{model}"),
         model: model.to_owned(),
         prompt_tokens: vec![1, 2, 3],
@@ -1249,6 +1271,7 @@ mod tests {
 
     fn request() -> EngineRequest {
         EngineRequest {
+            tools_offered: false,
             request_id: "req-1".to_owned(),
             model: MODEL_ID.to_owned(),
             prompt_tokens: vec![1, 2, 3],

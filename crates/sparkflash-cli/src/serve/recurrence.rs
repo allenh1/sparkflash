@@ -182,7 +182,7 @@ mod group {
 
     use super::{NCCL_NET_ENV, RecurrenceServeOptions};
     use crate::serve::ServeOptions;
-    use crate::serve::dynamic::{Dialect, DynamicCheckpoint};
+    use crate::serve::dynamic::DynamicCheckpoint;
 
     /// How long a rank waits for its peers' rendezvous listeners: a worker may be started well
     /// before rank 0 finishes loading.
@@ -324,7 +324,7 @@ mod group {
         checkpoint: DynamicCheckpoint,
         descriptor: ModelDescriptor,
         seam: Arc<dyn PromptCodec>,
-        dialect: Dialect,
+        reply: sparkflash_api::reply::Reply,
         context: usize,
         options: &ServeOptions,
         group: &RecurrenceServeOptions,
@@ -413,7 +413,7 @@ mod group {
             Box::new(backend),
             descriptor,
             seam,
-            dialect,
+            reply,
             options,
             &banner,
         )

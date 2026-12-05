@@ -1785,6 +1785,7 @@ fn start_leader(
     let architecture = sparkflash_model::Architecture::from_checkpoint_dir(checkpoint)
         .map_err(|error| format!("{}: {error}", checkpoint.display()))?;
     let codec = crate::serve::dynamic::codec(checkpoint, &architecture, Some(&tokenizer_path))?;
+    let reply = crate::serve::dynamic::checkpoint_reply(codec.0.as_ref(), &architecture)?;
     // Rank 0 holds the group's state store; its scheduler binds it to the lanes (every rank's
     // share gathered through rank 0) or refuses to serve.
     super::kv_pool::install_group(options, tp4.world_size, checkpoint)?;
@@ -1890,33 +1891,33 @@ fn start_leader(
         ),
         health,
     };
-    let state = AppState::new(crate::serve::dynamic::respond_device(
-        codec.1,
-        Arc::new(driver),
-    ))
-    .with_metrics(metrics)
-    // The card's id is the served weights', not the released default. Without this the device
-    // path answered `deepseek-ai/DeepSeek-V4.1-Flash` while serving GLM's checkpoint, and a
-    // coverage sweep refuses to record a dump whose model disagrees with the card — which is
-    // what three windows measured before this line existed.
-    .with_model_descriptor(descriptor)
-    .with_max_logprobs(options.max_logprobs)
-    // The checkpoint's own codec: its template, its vision front end and its tokenizer.
-    .with_tokenizer(codec.0)
-    .with_api_key(options.api_key.clone())
-    .with_cors(options.cors.clone())
-    .with_model_aliases(crate::serve::model_aliases())
-    // This is the path a `--tp4-device` launch takes, so it is the one the model card is
-    // actually served from: without these two the card reports the released id for a served
-    // finetune and no build identifier (DECISIONS.md D38, D61).
-    .with_served_checkpoint(
-        options
-            .checkpoint
-            .as_ref()
-            .map(|path| path.display().to_string()),
-    )
-    .with_build_id(std::env::var("SPARKFLASH_BUILD_ID").ok())
-    .with_numerics(numerics);
+    // The driver splits the `</think>` channel itself, so a format's layer lifts only the calls
+    // (D184); DSML is parsed at the router.
+    let state = AppState::new(Arc::new(driver))
+        .with_reply(reply, sparkflash_api::reply::Layer::CallsOnly)
+        .with_metrics(metrics)
+        // The card's id is the served weights', not the released default. Without this the device
+        // path answered `deepseek-ai/DeepSeek-V4.1-Flash` while serving GLM's checkpoint, and a
+        // coverage sweep refuses to record a dump whose model disagrees with the card — which is
+        // what three windows measured before this line existed.
+        .with_model_descriptor(descriptor)
+        .with_max_logprobs(options.max_logprobs)
+        // The checkpoint's own codec: its template, its vision front end and its tokenizer.
+        .with_tokenizer(codec.0)
+        .with_api_key(options.api_key.clone())
+        .with_cors(options.cors.clone())
+        .with_model_aliases(crate::serve::model_aliases())
+        // This is the path a `--tp4-device` launch takes, so it is the one the model card is
+        // actually served from: without these two the card reports the released id for a served
+        // finetune and no build identifier (DECISIONS.md D38, D61).
+        .with_served_checkpoint(
+            options
+                .checkpoint
+                .as_ref()
+                .map(|path| path.display().to_string()),
+        )
+        .with_build_id(std::env::var("SPARKFLASH_BUILD_ID").ok())
+        .with_numerics(numerics);
     let bind = options.bind;
     let boot = Instant::now();
     std::thread::Builder::new()

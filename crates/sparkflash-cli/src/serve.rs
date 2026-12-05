@@ -5633,6 +5633,8 @@ fn serve_with_engine(
         options,
         descriptor,
         numerics,
+        // DeepSeek's reference engine and the debug-build scripted path: DSML at the router.
+        sparkflash_api::reply::Reply::router_default(),
     )
 }
 
@@ -5661,6 +5663,7 @@ fn serve_with_seam(
     options: &ServeOptions,
     mut descriptor: sparkflash_model::ModelDescriptor,
     numerics: ConfigKey,
+    reply: sparkflash_api::reply::Reply,
 ) -> ExitCode {
     let numerics = match announce_numerics(numerics) {
         Ok(identity) => identity,
@@ -5681,6 +5684,7 @@ fn serve_with_seam(
         descriptor.context_tokens,
     );
     let state = AppState::new(engine)
+        .with_reply(reply, sparkflash_api::reply::Layer::Full)
         .with_metrics(metrics)
         .with_model_descriptor(Arc::new(descriptor))
         .with_max_logprobs(options.max_logprobs)
@@ -8033,6 +8037,7 @@ mod tests {
     /// A request whose only interesting fields are the ones a test sets.
     fn request(prompt: &[u32], max_tokens: usize, temperature: f32, seed: u64) -> EngineRequest {
         EngineRequest {
+            tools_offered: false,
             request_id: "test-request".to_owned(),
             model: MODEL_ID.to_owned(),
             prompt_tokens: prompt.to_vec(),

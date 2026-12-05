@@ -152,6 +152,8 @@ pub struct TypedMessagesStreamParser {
     /// The current invocation's body.
     invoke: String,
     calls: usize,
+    /// Whether an invocation becomes a call; false keeps its text as content (D183).
+    lift: bool,
 }
 
 impl Default for TypedMessagesStreamParser {
@@ -170,7 +172,16 @@ impl TypedMessagesStreamParser {
             header: String::new(),
             invoke: String::new(),
             calls: 0,
+            lift: true,
         }
+    }
+
+    /// A parser that lifts calls only when `lift` (the request offered tools); otherwise an
+    /// invocation stays content, as a decode without special tokens spells it (D183).
+    #[must_use]
+    pub fn lifting(mut self, lift: bool) -> Self {
+        self.lift = lift;
+        self
     }
 
     /// How many complete tool calls the answer has emitted.
@@ -223,6 +234,16 @@ impl TypedMessagesStreamParser {
             return;
         }
         let body = std::mem::take(&mut self.invoke);
+        if !self.lift {
+            // No tools offered: the invocation is text, as a decode without special tokens
+            // spells it (the header's name, then the body).
+            push(
+                events,
+                TypedMessagesEvent::Content(format!("{}{body}", self.header)),
+            );
+            self.section = Section::Outside;
+            return;
+        }
         match parse_invocation(&self.header, &body) {
             Some((name, arguments)) => {
                 events.push(TypedMessagesEvent::ToolCall {
@@ -341,8 +362,9 @@ impl InferenceEngine for TypedMessagesReplyEngine {
         // and a call's JSON arrive here as one string and no reasoning or call is ever seen.
         let mut request = request;
         request.skip_special_tokens = false;
+        let lift = request.tools_offered;
         Box::pin(async_stream::stream! {
-            let mut parser = TypedMessagesStreamParser::new();
+            let mut parser = TypedMessagesStreamParser::new().lifting(lift);
             let mut events = inner.generate(request);
             let mut finished: Option<(
                 FinishReason,

@@ -123,6 +123,8 @@ pub struct ArgKeyStreamParser {
     blocks: BlockSplitter,
     /// How many complete calls the answer has emitted.
     calls: usize,
+    /// Whether a call block becomes a call; false keeps its text as content (D183).
+    lift: bool,
 }
 
 impl ArgKeyStreamParser {
@@ -134,7 +136,16 @@ impl ArgKeyStreamParser {
             buffer: String::new(),
             blocks: BlockSplitter::new(),
             calls: 0,
+            lift: true,
         }
+    }
+
+    /// A parser that lifts calls only when `lift` (the request offered tools); otherwise a call
+    /// block stays content, markers and all (D183).
+    #[must_use]
+    pub fn lifting(mut self, lift: bool) -> Self {
+        self.lift = lift;
+        self
     }
 
     /// How many complete tool calls the answer has emitted.
@@ -149,7 +160,7 @@ impl ArgKeyStreamParser {
         for block in self.blocks.feed(text) {
             match block {
                 Block::Text(text) => events.push(ArgKeyEvent::Content(text)),
-                Block::Call(body) => match parse_tool_call(&body) {
+                Block::Call(body) => match parse_tool_call(&body).filter(|_| self.lift) {
                     Some((name, arguments)) => {
                         events.push(ArgKeyEvent::ToolCall {
                             index: self.calls,
@@ -239,13 +250,29 @@ fn longest_marker_suffix(text: &str, marker: &str) -> usize {
 /// stream.
 pub struct ArgKeyReplyEngine {
     inner: Arc<dyn InferenceEngine>,
+    /// Whether the wrapped engine already splits the reasoning channel, so this layer only
+    /// lifts the calls out of the content ([Self::calls]).
+    calls_only: bool,
 }
 
 impl ArgKeyReplyEngine {
     /// Wraps an engine serving GLM-5.3-Flash.
     #[must_use]
     pub fn new(inner: Arc<dyn InferenceEngine>) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            calls_only: false,
+        }
+    }
+
+    /// Wraps an engine that splits the reasoning channel itself (the device driver, which closes
+    /// it on the `</think>` id): only the calls are lifted out of the content (D184).
+    #[must_use]
+    pub fn calls(inner: Arc<dyn InferenceEngine>) -> Arc<dyn InferenceEngine> {
+        Arc::new(Self {
+            inner,
+            calls_only: true,
+        })
     }
 
     /// Wraps an engine as a shared trait object.
@@ -261,10 +288,11 @@ impl InferenceEngine for ArgKeyReplyEngine {
     }
 
     fn generate(&self, request: EngineRequest) -> BoxStream<'static, EngineEvent> {
-        let thinking = request.thinking;
+        let thinking = request.thinking && !self.calls_only;
+        let lift = request.tools_offered;
         let inner = Arc::clone(&self.inner);
         Box::pin(async_stream::stream! {
-            let mut parser = ArgKeyStreamParser::new(thinking);
+            let mut parser = ArgKeyStreamParser::new(thinking).lifting(lift);
             let mut events = inner.generate(request);
             let mut finished: Option<(
                 FinishReason,

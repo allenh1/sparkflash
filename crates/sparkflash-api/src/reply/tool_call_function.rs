@@ -119,6 +119,8 @@ pub struct FunctionStreamParser {
     /// The content stream, split into text and tool-call bodies by the shared framer.
     blocks: BlockSplitter,
     calls: usize,
+    /// Whether a call block becomes a call; false keeps its text as content (D183).
+    lift: bool,
 }
 
 impl FunctionStreamParser {
@@ -133,7 +135,16 @@ impl FunctionStreamParser {
             buffer: String::new(),
             blocks: BlockSplitter::new(),
             calls: 0,
+            lift: true,
         }
+    }
+
+    /// A parser that lifts calls only when `lift` (the request offered tools); otherwise a call
+    /// block stays content, markers and all (D183).
+    #[must_use]
+    pub fn lifting(mut self, lift: bool) -> Self {
+        self.lift = lift;
+        self
     }
 
     /// How many complete tool calls the parser has emitted.
@@ -220,7 +231,7 @@ impl FunctionStreamParser {
         for block in blocks {
             match block {
                 Block::Text(content) => events.push(FunctionEvent::Content(content)),
-                Block::Call(body) => match parse_tool_block(&body) {
+                Block::Call(body) => match parse_tool_block(&body).filter(|_| self.lift) {
                     Some((name, arguments)) => {
                         let index = self.calls;
                         self.calls += 1;
@@ -374,9 +385,10 @@ impl InferenceEngine for FunctionReplyEngine {
 
     fn generate(&self, request: EngineRequest) -> BoxStream<'static, EngineEvent> {
         let thinking = request.thinking && !self.calls_only;
+        let lift = request.tools_offered;
         let inner = Arc::clone(&self.inner);
         Box::pin(async_stream::stream! {
-            let mut parser = FunctionStreamParser::new(thinking);
+            let mut parser = FunctionStreamParser::new(thinking).lifting(lift);
             let mut events = inner.generate(request);
             let mut finished: Option<(
                 FinishReason,
