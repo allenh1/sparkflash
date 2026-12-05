@@ -33,7 +33,9 @@ use sparkflash_api::engine::InferenceEngine as ApiInferenceEngine;
 use sparkflash_api::reply::Reply;
 use sparkflash_kernels::images::CUDA_ARCH;
 use sparkflash_model::numerics::ConfigKey;
-use sparkflash_model::{Dialect, ModelBackend, ModelDescriptor, ModelProfile, PromptCodec, Target};
+use sparkflash_model::{
+    Dialect, ModelBackend, ModelDescriptor, ModelProfile, PromptCodec, SamplingPolicy, Target,
+};
 use sparkflash_model_qwen4_exp::Qwen4ExpConfig;
 use sparkflash_ops::EngineBuilder;
 use sparkflash_ops::engine_plan::EnginePlan;
@@ -999,6 +1001,7 @@ fn serve_host<R: Release>(options: &ServeOptions) -> Result<ExitCode, String> {
         options.output_ceiling(R::max_output_tokens()),
         1,
         reply,
+        super::sampling::served(Some(Path::new(&directory)), &profile.sampling)?,
         &banner,
         options.concurrency,
     )
@@ -1021,6 +1024,7 @@ pub(super) fn serve_backend(
     max_tokens: usize,
     world: usize,
     reply: Reply,
+    sampling: Arc<SamplingPolicy>,
     banner: &str,
     concurrency: usize,
 ) -> Result<ExitCode, String> {
@@ -1040,7 +1044,7 @@ pub(super) fn serve_backend(
     let driver: Arc<dyn ApiInferenceEngine> = Arc::new(driver);
     let numerics = ConfigKey::tp(descriptor.id.clone(), world, options.numerics, CUDA_ARCH);
     Ok(serve_with_seam(
-        driver, metrics, seam, None, options, descriptor, numerics, reply,
+        driver, metrics, seam, None, options, descriptor, numerics, reply, sampling,
     ))
 }
 
@@ -1126,6 +1130,7 @@ pub(super) fn serve_arm_identity<R: Release>(
         options.output_ceiling(R::max_output_tokens()),
         1,
         reply,
+        super::sampling::served(Some(Path::new(&directory)), &profile.sampling)?,
         &banner,
         options.concurrency,
     )
@@ -1256,6 +1261,7 @@ fn serve_group<R: Release>(
         descriptor,
         numerics,
         reply,
+        super::sampling::served(Some(Path::new(&directory)), &profile.sampling)?,
     ))
 }
 
@@ -1304,6 +1310,7 @@ fn serve_group_lanes<R: Release>(
         options.output_ceiling(R::max_output_tokens()),
         tp4.world_size,
         reply,
+        super::sampling::served(Some(Path::new(&directory)), &R::profile()?.sampling)?,
         &banner,
         lanes,
     )

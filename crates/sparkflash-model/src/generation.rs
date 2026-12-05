@@ -26,6 +26,7 @@ use serde_json::Value;
 
 use crate::config::{ConfigError, OneOrMany};
 use crate::coverage::{ConfigCoverage, read_key, with_recording};
+use crate::profile::{SamplingProfile, ThinkingGreedy};
 
 /// The file's name beside `config.json`.
 pub const FILE: &str = "generation_config.json";
@@ -228,6 +229,126 @@ impl GenerationConfig {
     }
 }
 
+/// A model card's thinking recipe: what a thinking request samples with, whatever it names.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ThinkingRecipe {
+    /// The temperature every thinking request samples at.
+    pub temperature: f32,
+    /// The least top_p a thinking request samples with.
+    pub top_p_floor: f32,
+    /// A thinking request naming a greedy temperature stays greedy.
+    pub honour_greedy: bool,
+}
+
+impl ThinkingRecipe {
+    /// The recipe a profile states; `None` when it states none.
+    #[must_use]
+    pub fn from_profile(profile: &SamplingProfile) -> Option<Self> {
+        Some(Self {
+            temperature: profile.thinking_temperature?,
+            top_p_floor: profile.thinking_top_p_floor?,
+            honour_greedy: profile.thinking_greedy != Some(ThinkingGreedy::Recipe),
+        })
+    }
+}
+
+/// The sampling members a request named; `None` where it named none.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct RequestSampling {
+    /// `temperature`.
+    pub temperature: Option<f32>,
+    /// `top_p`.
+    pub top_p: Option<f32>,
+    /// `top_k`.
+    pub top_k: Option<i32>,
+    /// `min_p`.
+    pub min_p: Option<f32>,
+    /// `repetition_penalty`.
+    pub repetition_penalty: Option<f32>,
+}
+
+/// The sampling a request is served with.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResolvedSampling {
+    /// Temperature; at or below 0 the request is greedy.
+    pub temperature: f32,
+    /// Nucleus mass.
+    pub top_p: f32,
+    /// Top-k cut; 0 and -1 keep every token.
+    pub top_k: i32,
+    /// Min-p ratio; 0 keeps every token.
+    pub min_p: f32,
+    /// Repetition penalty; 1 changes nothing.
+    pub repetition_penalty: f32,
+}
+
+/// How a served model fills a request's sampling (D174): what the request names, else what the
+/// checkpoint's `generation_config.json` states, else the defaults every model shares
+/// (temperature 1, top_p 1, top_k 0, min_p 0, repetition_penalty 1). A model whose card states a
+/// thinking recipe then applies it to thinking requests.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SamplingPolicy {
+    /// The checkpoint's stated defaults.
+    pub stated: StatedSampling,
+    /// The model card's thinking recipe, when its profile states one.
+    pub thinking: Option<ThinkingRecipe>,
+}
+
+impl SamplingPolicy {
+    /// The sampling `request` is served with.
+    #[must_use]
+    pub fn resolve(&self, request: RequestSampling, thinking: bool) -> ResolvedSampling {
+        let stated = self.stated;
+        let mut resolved = ResolvedSampling {
+            temperature: request.temperature.or(stated.temperature).unwrap_or(1.0),
+            top_p: request.top_p.or(stated.top_p).unwrap_or(1.0),
+            top_k: request.top_k.or(stated.top_k).unwrap_or(0),
+            min_p: request.min_p.or(stated.min_p).unwrap_or(0.0),
+            repetition_penalty: request
+                .repetition_penalty
+                .or(stated.repetition_penalty)
+                .unwrap_or(1.0),
+        };
+        if thinking && let Some(recipe) = self.thinking {
+            // An explicit greedy request is a client decision (the reference servers honour
+            // it), and greedy is the only sample the decoder verifies at full speculative depth.
+            if recipe.honour_greedy && request.temperature.is_some_and(|t| t <= 0.0) {
+                resolved.temperature = 0.0;
+                resolved.top_p = 1.0;
+            } else {
+                resolved.temperature = recipe.temperature;
+                resolved.top_p = resolved.top_p.max(recipe.top_p_floor);
+            }
+        }
+        resolved
+    }
+
+    /// One line naming the defaults a request that names nothing gets, and the recipe.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        let plain = self.resolve(RequestSampling::default(), false);
+        let recipe = self.thinking.map_or_else(
+            || "no thinking recipe".to_owned(),
+            |recipe| {
+                format!(
+                    "thinking recipe temperature {} top_p >= {}{}",
+                    recipe.temperature,
+                    recipe.top_p_floor,
+                    if recipe.honour_greedy {
+                        ", greedy honoured"
+                    } else {
+                        ""
+                    }
+                )
+            },
+        );
+        format!(
+            "temperature {} top_p {} top_k {} min_p {} repetition_penalty {}; {recipe}",
+            plain.temperature, plain.top_p, plain.top_k, plain.min_p, plain.repetition_penalty
+        )
+    }
+}
+
 fn invalid(key: &str, why: &str) -> ConfigError {
     ConfigError::Invalid(format!("generation_config.json {key}: {why}"))
 }
@@ -405,5 +526,191 @@ mod tests {
             config.sampling.departures(),
             ["min_p", "repetition_penalty"]
         );
+    }
+    /// The body `server.rs` resolved thinking sampling with before the recipe became profile
+    /// data, kept here as the oracle the policy must reproduce for DeepSeek.
+    fn old_resolve_sampling(
+        temperature: Option<f32>,
+        top_p: Option<f32>,
+        thinking: bool,
+        honour_greedy: bool,
+    ) -> (f32, f32) {
+        if thinking {
+            if honour_greedy && temperature.is_some_and(|t| t <= 0.0) {
+                (0.0, 1.0)
+            } else {
+                (1.0, top_p.unwrap_or(1.0).max(0.95))
+            }
+        } else {
+            (temperature.unwrap_or(1.0), top_p.unwrap_or(1.0))
+        }
+    }
+
+    fn deepseek(greedy: ThinkingGreedy) -> SamplingPolicy {
+        SamplingPolicy {
+            stated: StatedSampling::default(),
+            thinking: ThinkingRecipe::from_profile(&SamplingProfile {
+                thinking_temperature: Some(1.0),
+                thinking_top_p_floor: Some(0.95),
+                thinking_greedy: Some(greedy),
+                ignore_generation_keys: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn the_deepseek_recipe_reproduces_the_old_resolve_sampling() {
+        let official = StatedSampling {
+            temperature: Some(1.0),
+            top_p: Some(1.0),
+            ..StatedSampling::default()
+        };
+        for greedy in [ThinkingGreedy::Honour, ThinkingGreedy::Recipe] {
+            for stated in [StatedSampling::default(), official] {
+                let policy = SamplingPolicy {
+                    stated,
+                    ..deepseek(greedy)
+                };
+                for temperature in [None, Some(-1.0), Some(0.0), Some(0.6), Some(1.0), Some(1.5)] {
+                    for top_p in [None, Some(0.0), Some(0.5), Some(0.95), Some(1.0)] {
+                        for thinking in [false, true] {
+                            let request = RequestSampling {
+                                temperature,
+                                top_p,
+                                ..RequestSampling::default()
+                            };
+                            let resolved = policy.resolve(request, thinking);
+                            let (t, p) = old_resolve_sampling(
+                                temperature,
+                                top_p,
+                                thinking,
+                                greedy == ThinkingGreedy::Honour,
+                            );
+                            assert_eq!(
+                                (resolved.temperature.to_bits(), resolved.top_p.to_bits()),
+                                (t.to_bits(), p.to_bits()),
+                                "{greedy:?} {stated:?} {temperature:?} {top_p:?} {thinking}"
+                            );
+                            assert_eq!(
+                                (resolved.top_k, resolved.min_p, resolved.repetition_penalty),
+                                (0, 0.0, 1.0)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_old_unit_assertions_hold() {
+        let policy = deepseek(ThinkingGreedy::Honour);
+        let at = |temperature, top_p, thinking| {
+            let resolved = policy.resolve(
+                RequestSampling {
+                    temperature,
+                    top_p,
+                    ..RequestSampling::default()
+                },
+                thinking,
+            );
+            (resolved.temperature, resolved.top_p)
+        };
+        assert_eq!(at(Some(0.6), Some(0.7), true), (1.0, 0.95));
+        assert_eq!(at(None, None, true), (1.0, 1.0));
+        assert_eq!(at(Some(0.0), Some(0.7), true), (0.0, 1.0));
+        assert_eq!(at(Some(1.0), Some(0.7), true), (1.0, 0.95));
+        assert_eq!(at(Some(0.6), Some(0.7), false), (0.6, 0.7));
+    }
+
+    #[test]
+    fn request_beats_stated_beats_fallback() {
+        let policy = SamplingPolicy {
+            stated: StatedSampling {
+                temperature: Some(0.7),
+                top_p: Some(0.95),
+                top_k: Some(20),
+                min_p: Some(0.05),
+                repetition_penalty: Some(1.1),
+            },
+            thinking: None,
+        };
+        let stated = policy.resolve(RequestSampling::default(), false);
+        assert_eq!(
+            stated,
+            ResolvedSampling {
+                temperature: 0.7,
+                top_p: 0.95,
+                top_k: 20,
+                min_p: 0.05,
+                repetition_penalty: 1.1
+            }
+        );
+        let named = policy.resolve(
+            RequestSampling {
+                temperature: Some(0.2),
+                top_p: Some(0.5),
+                top_k: Some(5),
+                min_p: Some(0.1),
+                repetition_penalty: Some(1.0),
+            },
+            false,
+        );
+        assert_eq!(
+            named,
+            ResolvedSampling {
+                temperature: 0.2,
+                top_p: 0.5,
+                top_k: 5,
+                min_p: 0.1,
+                repetition_penalty: 1.0
+            }
+        );
+        let fallback = SamplingPolicy::default().resolve(RequestSampling::default(), true);
+        assert_eq!(
+            fallback,
+            ResolvedSampling {
+                temperature: 1.0,
+                top_p: 1.0,
+                top_k: 0,
+                min_p: 0.0,
+                repetition_penalty: 1.0
+            }
+        );
+    }
+
+    #[test]
+    fn without_a_recipe_a_thinking_request_is_served_as_named() {
+        let policy = SamplingPolicy {
+            stated: StatedSampling {
+                top_p: Some(0.95),
+                top_k: Some(20),
+                ..StatedSampling::default()
+            },
+            thinking: None,
+        };
+        for thinking in [false, true] {
+            let resolved = policy.resolve(RequestSampling::default(), thinking);
+            assert_eq!(
+                (resolved.temperature, resolved.top_p, resolved.top_k),
+                (1.0, 0.95, 20)
+            );
+            let named = policy.resolve(
+                RequestSampling {
+                    temperature: Some(0.6),
+                    ..RequestSampling::default()
+                },
+                thinking,
+            );
+            assert_eq!((named.temperature, named.top_p), (0.6, 0.95));
+            let greedy = policy.resolve(
+                RequestSampling {
+                    temperature: Some(0.0),
+                    ..RequestSampling::default()
+                },
+                thinking,
+            );
+            assert_eq!(greedy.temperature, 0.0);
+        }
     }
 }

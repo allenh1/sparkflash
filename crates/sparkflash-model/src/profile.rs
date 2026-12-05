@@ -658,6 +658,63 @@ pub struct DiagnosticsProfile {
     pub crate_arithmetic: Option<bool>,
 }
 
+/// How a thinking request samples, and which `generation_config.json` keys the model serves
+/// without (doc 11 G3). Only a model whose card states a thinking recipe has one: DeepSeek V4.1's
+/// fixes temperature 1.0 and raises top_p to at least 0.95 (deepseek-recipe 0.2, task-63).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SamplingProfile {
+    /// The temperature a thinking request samples at; set together with
+    /// [Self::thinking_top_p_floor].
+    pub thinking_temperature: Option<f32>,
+    /// The least top_p a thinking request samples with.
+    pub thinking_top_p_floor: Option<f32>,
+    /// Whether a thinking request that names a greedy temperature stays greedy (`honour`, the
+    /// default) or takes the recipe too (`recipe`).
+    pub thinking_greedy: Option<ThinkingGreedy>,
+    /// `generation_config.json` keys this model serves without, each a measured or ruled
+    /// departure; any other key no reader applies refuses the boot.
+    pub ignore_generation_keys: Option<Vec<String>>,
+}
+
+impl SamplingProfile {
+    fn validate(&self) -> Result<(), ProfileError> {
+        match (self.thinking_temperature, self.thinking_top_p_floor) {
+            (None, None) => {}
+            (Some(temperature), Some(floor)) => {
+                if !(temperature.is_finite() && temperature > 0.0) {
+                    return Err(ProfileError::Invalid(format!(
+                        "sampling.thinking_temperature {temperature} is not above 0"
+                    )));
+                }
+                if !(floor > 0.0 && floor <= 1.0) {
+                    return Err(ProfileError::Invalid(format!(
+                        "sampling.thinking_top_p_floor {floor} is not in (0, 1]"
+                    )));
+                }
+            }
+            _ => {
+                return Err(ProfileError::Invalid(
+                    "sampling.thinking_temperature and sampling.thinking_top_p_floor state one \
+                     recipe and are set together or not at all"
+                        .to_owned(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What a thinking recipe does with a request that names a greedy temperature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThinkingGreedy {
+    /// The request stays greedy: a client decision the reference servers honour.
+    Honour,
+    /// The recipe applies to every thinking request.
+    Recipe,
+}
+
 /// One model's typed runtime profile.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -690,6 +747,8 @@ pub struct ModelProfile {
     pub plan: PlanProfile,
     /// Diagnostics.
     pub diagnostics: DiagnosticsProfile,
+    /// Thinking sampling and generation_config keys served without.
+    pub sampling: SamplingProfile,
     /// Where the document's departure from a [crate::DEFAULTS] entry was measured, when the
     /// citation is stated once at the root instead of beside the key's section.
     pub measured: Option<String>,
@@ -775,6 +834,7 @@ pub const ENV_OVERRIDES: &[(&str, &str)] = &[
     ("SPARKFLASH_QWEN4_PREFILL_MMA", "prefill.tensor_cores"),
     ("SPARKFLASH_PREFILL_DRAFTING", "prefill.drafting_prompt"),
     ("SPARKFLASH_PREFILL_ACTIVATION", "prefill.activation"),
+    ("SPARKFLASH_THINKING_SAMPLING", "sampling.thinking_greedy"),
     ("SPARKFLASH_DECODE_MMA", "decode.tensor_cores"),
     ("SPARKFLASH_LATENT_CACHE", "attention.latent_cache"),
     ("SPARKFLASH_ACTIVATIONS", "numerics.activations"),
@@ -1408,6 +1468,7 @@ pub fn refuse_stated_unreached_images(model: &str, profile: &ModelProfile) -> Re
 #[cfg(test)]
 const ENUM_FIELDS: &[&str] = &[
     "prefill.activation",
+    "sampling.thinking_greedy",
     "prefill.expert_slot_rows",
     "attention.latent_cache",
     "numerics.activations",
@@ -1464,6 +1525,7 @@ impl ModelProfile {
                 "prefill.chunk {chunk} is not a positive multiple of 64"
             )));
         }
+        self.sampling.validate()?;
         if self.speculation.depth == Some(0) {
             return Err(ProfileError::Invalid(
                 "speculation.depth is zero".to_owned(),
@@ -1606,6 +1668,13 @@ impl ModelProfile {
             return Ok(());
         }
         match field {
+            "sampling.thinking_greedy" => {
+                self.sampling.thinking_greedy = Some(match value {
+                    "honour" => ThinkingGreedy::Honour,
+                    "recipe" => ThinkingGreedy::Recipe,
+                    other => return Err(env_error(name, other, field, "honour or recipe")),
+                });
+            }
             "prefill.activation" => {
                 self.prefill.activation = Some(match value {
                     "fp8" => ActivationMode::Fp8,
@@ -1704,6 +1773,19 @@ impl ModelProfile {
         row!("prefill.chunk", self.prefill.chunk);
         row!("prefill.tensor_cores", self.prefill.tensor_cores);
         row!("prefill.activation", self.prefill.activation);
+        row!(
+            "sampling.thinking_temperature",
+            self.sampling.thinking_temperature
+        );
+        row!(
+            "sampling.thinking_top_p_floor",
+            self.sampling.thinking_top_p_floor
+        );
+        row!("sampling.thinking_greedy", self.sampling.thinking_greedy);
+        row!(
+            "sampling.ignore_generation_keys",
+            &self.sampling.ignore_generation_keys
+        );
         row!("prefill.expert_slot_rows", self.prefill.expert_slot_rows);
         row!("prefill.exact", self.prefill.exact);
         row!("prefill.drafting_prompt", self.prefill.drafting_prompt);
@@ -1987,6 +2069,49 @@ probe = "hash"
         assert!(matches!(error, ProfileError::Invalid(_)));
     }
 
+    #[test]
+    fn the_deepseek_profile_states_the_recipe() {
+        let profile = ModelProfile::from_toml(include_str!(
+            "../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.toml"
+        ))
+        .expect("DeepSeek's profile");
+        assert_eq!(profile.sampling.thinking_temperature, Some(1.0));
+        assert_eq!(profile.sampling.thinking_top_p_floor, Some(0.95));
+        assert_eq!(profile.sampling.thinking_greedy, None);
+    }
+
+    #[test]
+    fn a_lone_thinking_value_is_refused() {
+        let error = ModelProfile::from_toml("[sampling]\nthinking_temperature = 1.0\n")
+            .expect_err("a lone thinking value");
+        assert!(matches!(error, ProfileError::Invalid(_)), "{error}");
+        let error = ModelProfile::from_toml(
+            "[sampling]\nthinking_temperature = 1.0\nthinking_top_p_floor = 1.5\n",
+        )
+        .expect_err("a floor above 1");
+        assert!(
+            error.to_string().contains("thinking_top_p_floor"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_thinking_greedy_value_is_refused() {
+        let mut profile = ModelProfile::default();
+        let error = profile
+            .apply_env(|name| (name == "SPARKFLASH_THINKING_SAMPLING").then(|| "1".to_owned()))
+            .expect_err("an unknown value");
+        let message = error.to_string();
+        assert!(message.contains("honour or recipe"), "{message}");
+        profile
+            .apply_env(|name| (name == "SPARKFLASH_THINKING_SAMPLING").then(|| "recipe".to_owned()))
+            .expect("recipe");
+        assert_eq!(
+            profile.sampling.thinking_greedy,
+            Some(ThinkingGreedy::Recipe)
+        );
+    }
+
     /// A value every field of the given kind accepts.
     fn accepted_value(field: &str) -> &'static str {
         if BOOL_FIELDS.iter().any(|(candidate, _)| *candidate == field) {
@@ -2010,6 +2135,7 @@ probe = "hash"
             match field {
                 "prefill.activation" | "attention.latent_cache" | "drafter.logits" => "fp8",
                 "prefill.expert_slot_rows" => "bf16",
+                "sampling.thinking_greedy" => "recipe",
                 "diagnostics.probe" => "hash",
                 "numerics.activations" => "wide",
                 "speculation.depth_policy" => "fixed",

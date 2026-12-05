@@ -34,3 +34,10 @@ overlap = true
 profile = false
 trace = false
 spec_trace = false
+
+[sampling]
+# The V4.1 model card's thinking recipe (deepseek-recipe 0.2, task-63): a thinking request samples
+# at temperature 1.0 with top_p raised to at least 0.95. A request naming a greedy temperature
+# stays greedy unless SPARKFLASH_THINKING_SAMPLING=recipe.
+thinking_temperature = 1.0
+thinking_top_p_floor = 0.95
