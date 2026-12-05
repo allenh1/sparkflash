@@ -224,17 +224,6 @@ impl Server {
     /// `pool` under the namespace `family` takes in this run when one is given.
     fn base(directory: &Path, cubins: &Path, pool: Option<(&PoolLeg, &str)>) -> Self {
         let mut command = binary();
-        if let Some((pool, family)) = pool {
-            command
-                .arg("--kv-pool")
-                .arg(&pool.addr)
-                .arg("--kv-pool-namespace")
-                .arg(format!("{}-{family}", pool.run))
-                .args(["--kv-pool-resume", "always"]);
-            if let Some(secret) = &pool.secret {
-                command.arg("--kv-pool-secret-file").arg(secret);
-            }
-        }
         command
             .arg("serve")
             .arg("--checkpoint")
@@ -259,6 +248,17 @@ impl Server {
             .env("SPARKFLASH_DENSE_DEVICE", "1")
             .env("SPARKFLASH_DRAFT", "0")
             .env("SPARKFLASH_PREFIX_CACHE", "0");
+        if let Some((pool, family)) = pool {
+            command
+                .arg("--kv-pool")
+                .arg(&pool.addr)
+                .arg("--kv-pool-namespace")
+                .arg(format!("{}-{family}", pool.run))
+                .args(["--kv-pool-resume", "always"]);
+            if let Some(secret) = &pool.secret {
+                command.arg("--kv-pool-secret-file").arg(secret);
+            }
+        }
         Self::spawn(command, "the base")
     }
 
