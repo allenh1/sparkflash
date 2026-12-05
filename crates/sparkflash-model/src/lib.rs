@@ -33,6 +33,7 @@ pub mod arm;
 pub mod arms;
 pub mod backend;
 pub mod capabilities;
+pub mod chat_files;
 pub mod compose;
 pub mod config;
 pub mod coverage;
