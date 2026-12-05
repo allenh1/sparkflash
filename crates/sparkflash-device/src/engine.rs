@@ -284,7 +284,7 @@ impl<S: DeviceSession> DeviceEngine<S> {
     /// # Errors
     /// [`DeviceRefusal::Vision`] or [`DeviceRefusal::NonGreedy`].
     pub fn check_request(&self, request: &EngineRequest) -> Result<(), DeviceRefusal> {
-        if !request.images.is_empty() {
+        if !request.vision.is_empty() {
             return Err(DeviceRefusal::Vision(MissingCapability::vision()));
         }
         if !is_greedy(request) {
@@ -324,7 +324,7 @@ impl<S: DeviceSession + 'static> InferenceEngine for DeviceEngine<S> {
     }
 
     fn validate_request(&self, request: &EngineRequest) -> Result<(), MissingCapability> {
-        if !request.images.is_empty() || !request.vision.is_empty() {
+        if !request.vision.is_empty() {
             return Err(MissingCapability::vision());
         }
         Ok(())

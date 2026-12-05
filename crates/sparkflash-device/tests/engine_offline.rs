@@ -23,11 +23,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures::stream::{BoxStream, StreamExt};
+use sparkflash_api::MODEL_ID;
 use sparkflash_api::engine::{
     Capabilities, ClusterStatsSnapshot, EngineEvent, EngineRequest, FinishReason, InferenceEngine,
     MissingCapability, MockEngine, MockResponse,
 };
-use sparkflash_api::{ImagePart, MODEL_ID};
 use sparkflash_device::{
     DeviceEngine, DeviceRefusal, DeviceSession, ExecutionEvidence, FakeSession, NON_GREEDY_CODE,
     SessionError,
@@ -85,7 +85,6 @@ fn request(temperature: f32) -> EngineRequest {
         model: MODEL_ID.to_owned(),
         prompt_tokens: vec![1, 2, 3],
         logprobs: sparkflash_api::LogprobsRequest::default(),
-        images: Vec::new(),
         vision: Vec::new(),
         max_tokens: 4,
         temperature,
@@ -131,13 +130,30 @@ fn the_capability_report_says_vision_false_and_fake_session() {
     assert_eq!(engine.capabilities(), Capabilities::default());
 }
 
+/// A prepared image, for a request the device engine must refuse.
+fn an_image() -> sparkflash_model::vision::VisionImage {
+    let grid = sparkflash_model::vision::ImageGrid {
+        n_llm_h: 1,
+        n_llm_w: 1,
+        best_height: 42,
+        best_width: 42,
+        line_stride: 2,
+    };
+    sparkflash_model::vision::VisionImage {
+        span: sparkflash_model::vision::ImageSpan {
+            start: 1,
+            grid,
+            key: [0; 32],
+        },
+        pixels: vec![0; 42 * 42 * 3].into(),
+    }
+}
+
 #[test]
 fn an_image_request_is_refused_through_the_typed_missing_capability_path() {
     let (engine, calls) = engine();
     let mut image_request = request(0.0);
-    image_request.images = vec![ImagePart::Url {
-        url: "https://example.invalid/x.png".to_owned(),
-    }];
+    image_request.vision = vec![an_image()];
 
     let missing = engine
         .validate_request(&image_request)

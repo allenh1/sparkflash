@@ -244,7 +244,7 @@ pub enum ContentPart {
     /// types (`image_url`, `input_image` and Anthropic `image`) are explicit variants above;
     /// everything else deserialises here. The tag match is case-sensitive, so a spelling such as
     /// `Image` lands here too - which is why the enum is not the guarantee. The guarantee is
-    /// `crate::prompt::find_image_carrier`, which scans the raw request body in every handler and
+    /// `crate::image_carrier::find_image_carrier`, which scans the raw request body in every handler and
     /// refuses an image-family `type` value or carrier key at any depth, in any case, before
     /// generation (D27); a part that deserialised to `Other` produces no
     /// [`crate::multimodal::ImagePart`], so without that scan the capability check would pass and

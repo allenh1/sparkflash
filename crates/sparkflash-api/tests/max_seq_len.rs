@@ -25,6 +25,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt as _;
 use serde_json::{Value, json};
+use sparkflash_api::MockCodec;
 use sparkflash_api::engine::{MODEL_CONTEXT_TOKENS, MockEngine, max_seq_len, parse_max_seq_len};
 use sparkflash_api::server::router;
 use sparkflash_api::state::AppState;
@@ -34,7 +35,10 @@ const MODEL: &str = "deepseek-ai/DeepSeek-V4.1-Flash";
 const ENV: &str = "SPARK_MAX_SEQ_LEN";
 
 fn app() -> Router {
-    router(AppState::new(Arc::new(MockEngine::new(MODEL))).with_fixed_time(1_700_000_000))
+    router(
+        AppState::new(Arc::new(MockEngine::new(MODEL)), Arc::new(MockCodec))
+            .with_fixed_time(1_700_000_000),
+    )
 }
 
 /// GET a route on a router built now, so the value is read fresh on every request.

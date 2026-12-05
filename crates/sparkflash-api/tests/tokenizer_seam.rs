@@ -412,11 +412,7 @@ fn app_with_seam() -> Router {
         .with_cluster_stats(ClusterStatsSnapshot::default())
         .with_capabilities(Capabilities::ALL)
         .content(&["Hello", " world"]);
-    router(
-        AppState::new(Arc::new(engine))
-            .with_fixed_time(FIXED_TIME)
-            .with_tokenizer(Arc::new(seam())),
-    )
+    router(AppState::new(Arc::new(engine), Arc::new(seam())).with_fixed_time(FIXED_TIME))
 }
 
 async fn post(app: Router, path: &str, body: Value) -> (StatusCode, Value) {
@@ -658,24 +654,6 @@ async fn tokenize_needs_a_prompt_or_messages() {
 }
 
 #[tokio::test]
-async fn tokenize_without_a_checkpoint_tokenizer_is_a_typed_503() {
-    let (status, body) = post(
-        app_without_seam(),
-        "/tokenize",
-        json!({"model": MODEL, "prompt": "hi"}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    let (status, body) = post(
-        app_without_seam(),
-        "/detokenize",
-        json!({"model": MODEL, "tokens": [1, 2]}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-}
-
-#[tokio::test]
 async fn detokenize_round_trips_a_generated_prompt() {
     let seam = seam();
     let text = "Hello world";
@@ -711,29 +689,6 @@ async fn detokenize_renders_an_unmappable_id_as_the_empty_string() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["error"]["param"], "tokens");
-}
-
-fn app_without_seam() -> Router {
-    let engine = MockEngine::new(MODEL)
-        .with_cluster_stats(ClusterStatsSnapshot::default())
-        .with_capabilities(Capabilities::ALL)
-        .content(&["Hello", " world"]);
-    router(AppState::new(Arc::new(engine)).with_fixed_time(FIXED_TIME))
-}
-
-#[tokio::test]
-async fn without_a_seam_the_placeholder_path_is_unchanged() {
-    // Weight-free router tests (and anything that builds AppState without a checkpoint
-    // tokenizer) keep the Milestone 1 heuristic; this test pins that the seam is opt-in.
-    let (status, body) = post(
-        app_without_seam(),
-        "/v1/completions",
-        json!({"model": MODEL, "prompt": "Hello, world!", "max_tokens": 1}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    // Four characters per token heuristic: 13 characters -> 4 estimated tokens.
-    assert_eq!(body["usage"]["prompt_tokens"], 4, "{body}");
 }
 
 /// Rule 1: `/v1/completions` now tokenizes with special tokens by default (doc 11 P2), and

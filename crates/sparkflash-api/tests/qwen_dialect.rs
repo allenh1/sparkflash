@@ -22,6 +22,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt as _;
 use serde_json::{Value, json};
+use sparkflash_api::MockCodec;
 use sparkflash_api::engine::{Capabilities, FinishReason, MockEngine};
 use sparkflash_api::reply::tool_call_function::FunctionReplyEngine;
 use sparkflash_api::server::router;
@@ -42,7 +43,11 @@ fn app() -> Router {
         ])
         .with_finish_reason(FinishReason::Stop);
     router(
-        AppState::new(FunctionReplyEngine::layer(Arc::new(engine))).with_fixed_time(1_700_000_000),
+        AppState::new(
+            FunctionReplyEngine::layer(Arc::new(engine)),
+            Arc::new(MockCodec),
+        )
+        .with_fixed_time(1_700_000_000),
     )
 }
 

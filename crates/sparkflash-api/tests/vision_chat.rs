@@ -57,7 +57,7 @@ fn mock(vision: bool) -> MockEngine {
 }
 
 fn app(vision: bool) -> Router {
-    router(AppState::new(Arc::new(mock(vision))).with_tokenizer(seam()))
+    router(AppState::new(Arc::new(mock(vision)), seam()))
 }
 
 /// A scripted engine that keeps the normalized request it served, so a test can assert where an
@@ -91,13 +91,13 @@ impl InferenceEngine for Recorder {
 
 fn recording(script: MockEngine) -> (Router, Arc<Mutex<Vec<EngineRequest>>>) {
     let served = Arc::new(Mutex::new(Vec::new()));
-    let app = router(
-        AppState::new(Arc::new(Recorder {
+    let app = router(AppState::new(
+        Arc::new(Recorder {
             served: Arc::clone(&served),
             inner: script,
-        }))
-        .with_tokenizer(seam()),
-    );
+        }),
+        seam(),
+    ));
     (app, served)
 }
 
@@ -382,7 +382,7 @@ async fn a_text_engine_still_refuses_images() {
     let (status, response) = send(app(false), "POST", "/v1/chat/completions", Some(body)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
     let message = response["error"]["message"].as_str().unwrap();
-    assert!(message.contains("D18"), "{message}");
+    assert!(message.contains("no vision tower"), "{message}");
 }
 
 /// The DOT canvas's span, as the chat route already pins it.
@@ -531,10 +531,7 @@ async fn a_text_engine_refuses_images_on_both_bridges() {
         let (status, response) = send(app(false), "POST", uri, Some(body)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {response}");
         let message = response["error"]["message"].as_str().unwrap();
-        assert!(
-            message.contains("D18") && message.contains("263"),
-            "{uri}: {message}"
-        );
+        assert!(message.contains("no vision tower"), "{uri}: {message}");
     }
 }
 
@@ -722,10 +719,6 @@ async fn many_images_on_both_bridges_take_one_span_each() {
             request.vision[1].pixels.len(),
             photo_pixels,
             "{uri}: the photo's canvas"
-        );
-        assert!(
-            request.images.is_empty(),
-            "{uri}: every image part was prepared"
         );
     }
 }
@@ -961,13 +954,13 @@ async fn a_streamed_image_answer_can_still_call_a_tool() {
 
 #[tokio::test]
 async fn the_completions_route_takes_a_prompt_so_it_refuses_an_image_marker() {
-    // A prompt, not messages: there is no image part to pair a marker with, so the marker is
-    // refused by name with or without the vision tower instead of reaching the model untouched.
+    // A prompt, not messages: there is no image part to pair the image token with, so a prompt
+    // the tokenizer reads to the image token is refused by name with or without the vision tower
+    // instead of reaching the model untouched. A raw `<image>` tag is the chat encoder's spelling,
+    // not the tokenizer's: in a prompt it is text, and the model reads it as text.
     let placeholder = "look <｜deepseek_image｜> here";
-    for (prompt, marker) in [
-        ("look <image>AAAA</image>", "<image>...</image> tag"),
-        (placeholder, "image placeholder"),
-    ] {
+    let (prompt, marker) = (placeholder, "image token");
+    {
         for vision in [false, true] {
             let (app, served) = recording(mock(vision));
             let body = json!({"model": MODEL_ID, "prompt": prompt, "max_tokens": 4});
@@ -1003,7 +996,7 @@ async fn the_completions_route_takes_a_prompt_so_it_refuses_an_image_marker() {
         response["error"]["message"]
             .as_str()
             .expect("a message")
-            .contains("image token id"),
+            .contains("the image token in prompt 1"),
         "{response}"
     );
     assert!(served_none(&served), "refused before generation");

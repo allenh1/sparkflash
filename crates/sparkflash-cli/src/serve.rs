@@ -2181,11 +2181,10 @@ impl ApiInferenceEngine for ReferenceDriver {
     }
 
     fn generate(&self, request: EngineRequest) -> BoxStream<'static, EngineEvent> {
-        // The reference pass is text-only, and the image path is 263 vision/aligner tensors plus the
-        // three delimiters that the tensor plan does not load (DECISIONS.md D18). Answering from the
-        // text tokens alone would present an answer as if the image had been seen, so the request is
-        // refused with the same typed missing-capability fact the seam reports (D27).
-        if !request.images.is_empty() {
+        // The reference pass is text-only. Answering from the text tokens alone would present an
+        // answer as if the image had been seen, so the request is refused with the same typed
+        // missing-capability fact the seam reports (D27).
+        if !request.vision.is_empty() {
             let missing = MissingCapability::vision();
             return refused(&missing.to_string(), missing.code());
         }
@@ -4043,7 +4042,7 @@ impl ApiInferenceEngine for Tp4Driver {
     }
 
     fn generate(&self, request: EngineRequest) -> BoxStream<'static, EngineEvent> {
-        if !request.images.is_empty() {
+        if !request.vision.is_empty() {
             let missing = MissingCapability::vision();
             return refused(&missing.to_string(), missing.code());
         }
@@ -5087,12 +5086,11 @@ fn run_tp4(options: &ServeOptions, tp4: Tp4ServeOptions) -> ExitCode {
         return ExitCode::from(EXIT_REFUSED);
     }
     let metrics = driver.metrics();
-    let state = AppState::new(Arc::new(driver))
+    let state = AppState::new(Arc::new(driver), seam)
         .with_sampling(sampling)
         .with_metrics(metrics)
         .with_model_descriptor(Arc::new(descriptor))
         .with_max_logprobs(options.max_logprobs)
-        .with_tokenizer(seam)
         .with_api_key(options.api_key.clone())
         .with_cors(options.cors.clone())
         .with_model_aliases(model_aliases())
@@ -5612,14 +5610,13 @@ fn serve_with_seam(
         eprintln!("sparkflash serve: {message}");
         return ExitCode::from(EXIT_REFUSED);
     }
-    let state = AppState::new(engine)
+    let state = AppState::new(engine, seam)
         .with_reply(reply, sparkflash_api::reply::Layer::Full)
         .with_sampling(sampling)
         .with_media(dynamic::media_policy())
         .with_metrics(metrics)
         .with_model_descriptor(Arc::new(descriptor))
         .with_max_logprobs(options.max_logprobs)
-        .with_tokenizer(seam)
         .with_api_key(options.api_key.clone())
         .with_cors(options.cors.clone())
         .with_model_aliases(model_aliases())
@@ -7985,7 +7982,6 @@ mod tests {
             model: MODEL_ID.to_owned(),
             prompt_tokens: prompt.to_vec(),
             logprobs: LogprobsRequest::default(),
-            images: Vec::new(),
             vision: Vec::new(),
             max_tokens,
             temperature,
@@ -8571,11 +8567,30 @@ mod tests {
 
     // ---- refusals that never reach the engine --------------------------------------------
 
+    /// A prepared image, for a request the text-only reference pass must refuse.
+    fn an_image() -> sparkflash_model::vision::VisionImage {
+        let grid = sparkflash_model::vision::ImageGrid {
+            n_llm_h: 1,
+            n_llm_w: 1,
+            best_height: 42,
+            best_width: 42,
+            line_stride: 2,
+        };
+        sparkflash_model::vision::VisionImage {
+            span: sparkflash_model::vision::ImageSpan {
+                start: 1,
+                grid,
+                key: [0; 32],
+            },
+            pixels: vec![0; 42 * 42 * 3].into(),
+        }
+    }
+
     #[tokio::test]
     async fn an_image_request_is_refused_with_the_typed_missing_capability() {
         let driver = synthetic_driver(4);
         let mut with_image = request(&[1, 2, 3], 4, 0.0, 0);
-        with_image.images = vec![sparkflash_api::ImagePart::Placeholder];
+        with_image.vision = vec![an_image()];
         let stream = events(&driver, with_image).await;
         assert_eq!(stream.len(), 1, "a refusal is one event: {stream:?}");
         match stream.first() {
@@ -8597,7 +8612,7 @@ mod tests {
         // And the capability check refuses an image part rather than letting `generate` answer from
         // the text tokens alone.
         let mut with_image = request(&[1, 2, 3], 4, 0.0, 0);
-        with_image.images = vec![sparkflash_api::ImagePart::Placeholder];
+        with_image.vision = vec![an_image()];
         assert_eq!(
             synthetic_driver(1).validate_request(&with_image),
             Err(MissingCapability::vision())

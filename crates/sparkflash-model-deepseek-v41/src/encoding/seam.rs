@@ -16,7 +16,7 @@
 //! the HTTP path.
 //!
 //! Until this seam existed the router sized prompts with the Milestone 1
-//! heuristic (prompt.rs) and handed placeholder ids to the engine, so a
+//! heuristic (the api's estimator, since removed) and handed placeholder ids to the engine, so a
 //! request that talked to the model over HTTP did not carry the checkpoint's
 //! tokenization. This module closes that gap for the raw-completion route and
 //! for /v1/chat/completions.

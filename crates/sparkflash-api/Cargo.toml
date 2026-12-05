@@ -28,17 +28,17 @@ device-token-fixtures = []
 [dependencies]
 sparkflash-trace = { workspace = true }
 sparkflash-model = { workspace = true }
-# The image front end a checkpoint with a vision tower serves (src/glm_vision.rs): the plan, the
+# The image front end a checkpoint with a vision tower serves (src/vision.rs): the plan, the
 # resampler and the canvas are this crate's, as they are for the family crates' own front ends.
 sparkflash-vision = { workspace = true }
 # Fetches http(s) image URLs (the recipe client: rustls, five redirects); already in the lock via
 # tokenizers -> hf-hub.
 ureq = { version = "2.12", default-features = false, features = ["tls"] }
 
-# The prompt codec (src/glm_codec.rs) loads a checkpoint's tokenizer.json; the same version the
+# The prompt codec (src/template_codec.rs) loads a checkpoint's tokenizer.json; the same version the
 # model crates and the CLI already carry.
 tokenizers = "0.23"
-# The image front end's content key (src/glm_vision.rs), as the family crates' own keys are.
+# The image front end's content key (src/vision.rs), as the family crates' own keys are.
 sha2 = { workspace = true }
 axum = { workspace = true }
 tower-http = { workspace = true }

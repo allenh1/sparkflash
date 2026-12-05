@@ -636,6 +636,15 @@ Serving cannot lose its model dispatch while a released model still serves from 
     `chatml_segments.rs`. DeepSeek states `ignore_template` (its template differs from
     `encoding.py` on 9 of 52 cases, Q3). `one_stack`'s `no_codec_spells_a_models_turn_markers`
     holds the tree to it. Left: the api's heuristic estimator (`prompt.rs`, P6b).
+  * **P6b, recorded 2026-12-05 (D220).** The router has no prompt path of its own:
+    `AppState::new(engine, codec)` takes the served `PromptCodec`, and every route sizes,
+    renders and tokenizes through it. The estimator, `PromptSummary`, the placeholder
+    normalisers and `EngineRequest.images` (unprepared parts, which only the estimator filled)
+    are gone; `prompt.rs` is `image_carrier.rs`, the structural carrier scan alone.
+    `MockCodec` (one id a byte) serves weight-free tests. `/v1/completions` finds an image by
+    the vision codec's image token in the prompt as the tokenizer reads it, so a raw `<image>`
+    tag is text, as the tokenizer makes it; the refusals name a missing vision tower rather
+    than DeepSeek's tensor count.
 * **P7. Unknown request members.**
   * Every member the schema does not read is refused by name, with one exception: the census
     table may mark a member as ignored, with a reason recorded per member. For example, `user` has

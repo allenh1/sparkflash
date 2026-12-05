@@ -26,6 +26,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt as _;
 use serde_json::{Value, json};
+use sparkflash_api::MockCodec;
 use sparkflash_api::engine::{Capabilities, FinishReason, MockEngine};
 use sparkflash_api::reply::{Layer, Reply};
 use sparkflash_api::server::router;
@@ -51,7 +52,7 @@ fn engine(content: &[&str]) -> MockEngine {
 }
 
 fn app(engine: MockEngine, reply: Option<(Reply, Layer)>) -> Router {
-    let state = AppState::new(Arc::new(engine));
+    let state = AppState::new(Arc::new(engine), Arc::new(MockCodec));
     let state = match reply {
         Some((reply, layer)) => state.with_reply(reply, layer),
         None => state,
@@ -283,9 +284,8 @@ async fn forced(format: &str, continuation: &str, stream: bool) -> (Value, Vec<S
         .content(&[continuation])
         .with_finish_reason(FinishReason::Stop);
     let app = router(
-        AppState::new(Arc::new(engine))
+        AppState::new(Arc::new(engine), Arc::new(codec))
             .with_reply(Reply::named(format).expect("format"), Layer::Full)
-            .with_tokenizer(Arc::new(codec))
             .with_fixed_time(1_700_000_000),
     );
     let mut body = chat(true);

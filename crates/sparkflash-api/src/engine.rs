@@ -31,7 +31,6 @@ use sparkflash_model::telemetry::{
 };
 
 use crate::loop_abort::{LoopAbort, LoopAbortConfig, LoopAbortDetector};
-use crate::multimodal::ImagePart;
 use crate::telemetry_types::{
     CompletionTokensDetails, DSparkStepStats, DeepSeekSparkRequestStats, OpenAiUsageWithCache,
     PromptTokensDetails, RequestTimingStats, RoceTransportStats, finite_or_zero,
@@ -296,14 +295,6 @@ pub struct EngineRequest {
     /// The logprobs this request asks for. The default asks for none: no log-softmax, no top-k and
     /// no extra event, so a request that did not ask for logprobs pays nothing for the feature.
     pub logprobs: LogprobsRequest,
-    /// Image content parts the router did not prepare, in request order.
-    ///
-    /// These are the parts of a request served without the vision path (the placeholder prompt
-    /// path, or an engine without [`Capabilities::vision`]): there is no canvas and no span for
-    /// them, and [`InferenceEngine::validate_request`] refuses any request that has one with
-    /// [`MissingCapability::vision`] before generation, rather than answer from the text alone or
-    /// charge a visual-token count from an assumed grid.
-    pub images: Vec<ImagePart>,
     /// The prepared images, in prompt order: each span's place in [`Self::prompt_tokens`] and its
     /// canvas (DECISIONS.md D59). Filled only for an engine that declares [`Capabilities::vision`].
     pub vision: Vec<VisionImage>,
@@ -674,17 +665,15 @@ impl MissingCapability {
 
     /// The missing vision capability, with the reason the image path cannot be served.
     ///
-    /// The reason is the one [`Capabilities::vision`] stands for: the image path is 263
-    /// `vision.*`/`aligner.*` tensors plus the three image delimiters, and this engine has not
-    /// loaded them (DECISIONS.md D18, D59).
+    /// The reason is the one [`Capabilities::vision`] stands for: the served model has no vision
+    /// tower, because the checkpoint states none or the catalogue builds no kernel for it.
     #[must_use]
     pub fn vision() -> Self {
         Self {
             capability: Capability::Vision,
-            detail: "the 263 vision/aligner tensors and the three image delimiters are not loaded by \
-                     this engine (DECISIONS.md D18, D59), so an image part cannot be turned into \
-                     visual tokens; the request is refused rather than answered from its text tokens \
-                     alone",
+            detail: "the served model has no vision tower (its startup line names why), so an \
+                     image cannot be turned into visual tokens; the request is refused rather than \
+                     answered from its text tokens alone",
         }
     }
 
@@ -767,15 +756,14 @@ pub trait InferenceEngine: Send + Sync {
 
     /// Checks that this engine can serve `request` before any generation.
     ///
-    /// The default implementation refuses, with [`MissingCapability::vision`], a request that
-    /// carries an unprepared image part, or prepared images when [`Self::capabilities`] does not
-    /// declare vision: the refusal and the advertisement are the same fact.
+    /// The default implementation refuses, with [`MissingCapability::vision`], prepared images
+    /// when [`Self::capabilities`] does not declare vision: the refusal and the advertisement are
+    /// the same fact.
     ///
     /// # Errors
     /// [`MissingCapability`] naming the first channel the request needs and the engine lacks.
     fn validate_request(&self, request: &EngineRequest) -> Result<(), MissingCapability> {
-        if !request.images.is_empty() || (!request.vision.is_empty() && !self.capabilities().vision)
-        {
+        if !request.vision.is_empty() && !self.capabilities().vision {
             return Err(MissingCapability::vision());
         }
         if !request.forced_tokens.is_empty() && !self.capabilities().forced_decoding {
@@ -1253,7 +1241,6 @@ pub fn test_request(model: &str, thinking: bool) -> EngineRequest {
         model: model.to_owned(),
         prompt_tokens: vec![1, 2, 3],
         logprobs: LogprobsRequest::default(),
-        images: Vec::new(),
         vision: Vec::new(),
         max_tokens: 64,
         temperature: 1.0,
@@ -1288,7 +1275,6 @@ mod tests {
             model: MODEL_ID.to_owned(),
             prompt_tokens: vec![1, 2, 3],
             logprobs: LogprobsRequest::default(),
-            images: Vec::new(),
             vision: Vec::new(),
             max_tokens: 64,
             temperature: 1.0,
@@ -1394,16 +1380,13 @@ mod tests {
             ..Capabilities::ALL
         });
         assert_eq!(vision.validate_request(&request), Ok(()));
-        // An unprepared part has no canvas and no span, whatever the engine declares.
-        request.images = vec![ImagePart::Placeholder];
-        assert!(vision.validate_request(&request).is_err());
     }
 
     #[test]
-    fn a_request_with_an_image_part_is_refused_with_the_missing_capability() {
+    fn a_request_with_an_image_is_refused_with_the_missing_capability() {
         let engine = MockEngine::new(MODEL_ID);
         let mut request = request();
-        request.images = vec![ImagePart::Placeholder];
+        request.vision = vec![prepared_image()];
         let error = engine
             .validate_request(&request)
             .expect_err("no engine in this workspace implements the vision path");
@@ -1412,8 +1395,8 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("vision"), "names the channel: {message}");
         assert!(
-            message.contains("263"),
-            "names the unwired tensors: {message}"
+            message.contains("no vision tower"),
+            "names the missing tower: {message}"
         );
     }
 
@@ -1421,27 +1404,6 @@ mod tests {
     fn a_text_request_passes_the_capability_check() {
         let engine = MockEngine::new(MODEL_ID);
         assert_eq!(engine.validate_request(&request()), Ok(()));
-    }
-
-    #[test]
-    fn a_scripted_request_with_an_image_part_charges_no_fabricated_visual_tokens() {
-        // The mock is handed a request that bypassed the router's refusal. It still charges only the
-        // prompt it was given: there is no 32x32 grid to fall back on (D27).
-        let engine = MockEngine::new(MODEL_ID).content(&["ok"]);
-        let mut request = request();
-        request.images = vec![ImagePart::Placeholder];
-        let events = collect(&engine, request);
-        match events.first() {
-            Some(EngineEvent::Started { prompt_tokens, .. }) => assert_eq!(*prompt_tokens, 3),
-            other => panic!("expected Started, got {other:?}"),
-        }
-        match events.last() {
-            Some(EngineEvent::Finished { usage, .. }) => {
-                assert_eq!(usage.prompt_tokens, 3);
-                assert_eq!(usage.prompt_tokens_details.image_tokens, 0);
-            }
-            other => panic!("expected Finished, got {other:?}"),
-        }
     }
 
     #[test]
