@@ -1417,15 +1417,11 @@ pub fn tensor_splits(
     plan: &sparkflash_ops::engine_plan::EnginePlan,
 ) -> BTreeMap<String, (sparkflash_device::shard::ShardRule, Vec<usize>)> {
     use sparkflash_device::shard::ShardRule;
+    use sparkflash_model::layout::TensorSplit;
     plan.tensors()
         .iter()
         .filter_map(|tensor| {
-            let rule = match tensor.split.as_str() {
-                "whole" => ShardRule::Replicated,
-                "rows" | "conv" | "vector" => ShardRule::Column,
-                "columns" => ShardRule::Row,
-                _ => return None,
-            };
+            let rule = TensorSplit::parse(&tensor.split).and_then(ShardRule::stated)?;
             Some((
                 tensor.base_name().to_owned(),
                 (rule, tensor.sections.clone()),

@@ -51,6 +51,25 @@ pub enum ShardRule {
 }
 
 impl ShardRule {
+    /// The rule a layout's split states for a whole tensor, or `None` for a split no single rule
+    /// states (a key/value, expert, stacked or tiled run, which the plan cuts by its part).
+    pub fn stated(split: sparkflash_model::layout::TensorSplit) -> Option<Self> {
+        use sparkflash_model::layout::TensorSplit;
+        match split {
+            TensorSplit::Whole => Some(Self::Replicated),
+            TensorSplit::Rows | TensorSplit::Conv | TensorSplit::Vector => Some(Self::Column),
+            TensorSplit::Columns => Some(Self::Row),
+            TensorSplit::KvRows
+            | TensorSplit::ExpertRows
+            | TensorSplit::ExpertColumns
+            | TensorSplit::ExpertAxis
+            | TensorSplit::StackedRows
+            | TensorSplit::StackedColumns
+            | TensorSplit::Tiles
+            | TensorSplit::TileRows => None,
+        }
+    }
+
     /// A one-word name for evidence files.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -814,6 +833,20 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+
+    #[test]
+    fn the_stated_rule_of_each_split() {
+        use sparkflash_model::layout::TensorSplit;
+        for split in TensorSplit::ALL {
+            let expected = match split.name() {
+                "whole" => Some(ShardRule::Replicated),
+                "rows" | "conv" | "vector" => Some(ShardRule::Column),
+                "columns" => Some(ShardRule::Row),
+                _ => None,
+            };
+            assert_eq!(ShardRule::stated(split), expected, "{}", split.name());
+        }
+    }
 
     /// Writes a one-shard safetensors container plus its index, and opens the source.
     fn source(dir: &Path, tensors: &[(&str, &str, Vec<usize>, Vec<u8>)]) -> SafeTensorsSource {

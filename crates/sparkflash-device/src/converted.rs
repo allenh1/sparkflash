@@ -425,13 +425,8 @@ fn described_header_metadata(checkpoint_dir: &Path) -> Result<DescribedHeader, S
                 };
                 described.tiles.insert(base_name.to_owned(), tile);
             }
-            let rule = match tensor.split {
-                TensorSplit::Whole => crate::shard::ShardRule::Replicated,
-                TensorSplit::Rows | TensorSplit::Conv | TensorSplit::Vector => {
-                    crate::shard::ShardRule::Column
-                }
-                TensorSplit::Columns => crate::shard::ShardRule::Row,
-                _ => continue,
+            let Some(rule) = crate::shard::ShardRule::stated(tensor.split) else {
+                continue;
             };
             described
                 .splits
