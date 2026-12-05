@@ -1447,7 +1447,7 @@ names = ["low", "high", "max"]
 # budget counted in merged tokens (the constructor's min_image_tokens 16 and max_image_tokens
 # 8000, which the released processor_config.json restates and replaces when present), the
 # content box resized into the top-left of a zero-filled canvas (tvF.pad(..., fill=0) on the
-# right and bottom), Pillow's convert("RGB") (alpha dropped), and the rescale multiplied
+# right and bottom), transparency onto white (convert_to_rgb), and the rescale multiplied
 # (v * rescale_factor - mean) / std with the CLIP mean and std. The template writes the span's
 # begin and end of image around the placeholder (D211).
 [image]
@@ -1459,7 +1459,8 @@ mean = [0.48145466, 0.4578275, 0.40821073]
 std = [0.26862954, 0.26130258, 0.27577711]
 fill = 0
 placement = "top_left"
-alpha = "drop"
+alpha = "blend"
+alpha_background = [255, 255, 255]
 span = "enclosed"
 open = { token = "vision_start_token_id" }
 close = { token = "vision_end_token_id" }
