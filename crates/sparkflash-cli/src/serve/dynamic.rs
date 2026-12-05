@@ -282,66 +282,31 @@ pub(super) fn codec(
             ),
         });
     }
-    let text = std::fs::read_to_string(&tokenizer)
-        .map_err(|error| format!("cannot read {}: {error}", tokenizer.display()))?;
     let declared = sparkflash_model::arm_for_family(&architecture.family)
         .and_then(|arm| arm.tokenizer().dialect);
-    if text.contains(sparkflash_api::glm_codec::GMASK)
-        && text.contains(sparkflash_api::glm_codec::SOP)
-    {
-        let codec = sparkflash_api::glm_codec::GlmCodec::from_path_with_architecture(
-            &tokenizer,
-            architecture,
-        )?;
-        return Ok((Arc::new(codec), Dialect::Glm));
-    }
-    if declared == Some(Dialect::Inkling) {
-        // The tower's geometry plans the image spans; a checkpoint without one serves text.
-        let codec = sparkflash_api::inkling_codec::InklingCodec::from_path_with_architecture(
-            &tokenizer,
-            architecture,
-        )
-        .map_err(|error| format!("{}: {error}", tokenizer.display()))?;
-        return Ok((Arc::new(codec), Dialect::Inkling));
-    }
-    if text.contains(sparkflash_api::qwen_codec::IM_START)
-        && text.contains(sparkflash_api::qwen_codec::IM_END)
-    {
-        // Dory's ChatML tokenizer has no Qwen <|endoftext|> or image delimiters, and its
-        // released template is not Qwen's: it opens an empty system turn and never injects a
-        // reasoning-effort instruction.
-        if declared == Some(Dialect::Dory) {
+    if declared == Some(Dialect::Dory) {
+        let text = std::fs::read_to_string(&tokenizer)
+            .map_err(|error| format!("cannot read {}: {error}", tokenizer.display()))?;
+        let glm = text.contains(sparkflash_api::glm_codec::GMASK)
+            && text.contains(sparkflash_api::glm_codec::SOP);
+        let chatml = text.contains(sparkflash_api::qwen_codec::IM_START)
+            && text.contains(sparkflash_api::qwen_codec::IM_END);
+        if chatml && !glm {
+            // Dory's ChatML tokenizer has no Qwen <|endoftext|> or image delimiters, and its
+            // released template is not Qwen's: it opens an empty system turn and never injects a
+            // reasoning-effort instruction.
             let inner = sparkflash_api::qwen_codec::QwenCodec::chatml_from_path_with_architecture(
                 &tokenizer,
                 architecture,
             )?;
             return Ok((Arc::new(DoryCodec { inner }), Dialect::Dory));
         }
-        // Qwen4's release renders its turns in segments, not through Qwen3.8's template: the
-        // family's registration says which protocol the checkpoint was trained on.
-        if declared == Some(Dialect::Qwen4) {
-            let codec = sparkflash_api::qwen_codec::QwenCodec::qwen4_from_path_with_architecture(
-                &tokenizer,
-                architecture,
-            )?;
-            return Ok((Arc::new(codec), Dialect::Qwen4));
-        }
-        let codec = sparkflash_api::qwen_codec::QwenCodec::from_path_with_architecture(
-            &tokenizer,
-            architecture,
-        )?;
-        return Ok((Arc::new(codec), Dialect::Qwen));
     }
-    if declared == Some(Dialect::Deepseek) {
-        let seam = sparkflash_model_deepseek_v41::encoding::TokenizerSeam::from_path(&tokenizer)
-            .map_err(|error| format!("{}: {error}", tokenizer.display()))?;
-        return Ok((Arc::new(seam), Dialect::Deepseek));
-    }
-    Err(format!(
-        "{} is not a tokenizer this path can name: it carries neither GLM's [gMASK]/<sop> nor ChatML's <|im_start|>/<|im_end|> markers, and the checkpoint family is {:?}. Pass --tokenizer FILE naming a supported tokenizer.json; the raw byte codec is no longer a silent fallback",
-        tokenizer.display(),
-        architecture.family
-    ))
+    sparkflash_api::prompt_source::legacy_codec(&tokenizer, architecture, declared, &|path| {
+        sparkflash_model_deepseek_v41::encoding::TokenizerSeam::from_path(path)
+            .map(|seam| Arc::new(seam) as Arc<dyn PromptCodec>)
+            .map_err(|error| format!("{}: {error}", path.display()))
+    })
 }
 
 /// The families the shared dense arm serves with parts of their own, by `config.json`'s
