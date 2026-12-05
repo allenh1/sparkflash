@@ -70,8 +70,8 @@ pub const DEFAULT_MODEL_ID: &str = sparkflash_model::DEFAULT_MODEL_ID;
 /// The control-plane weight selector for Qwen3.8-Flash-Next (NVFP4).
 pub const QWEN_WEIGHTS_ID: &str = sparkflash_model::descriptor::QWEN38_FLASH_NEXT_WEIGHTS_ID;
 
-/// The control-plane weight selector for the official Qwen3.8-Flash-Next FP8 release: the
-/// one-rank pack (the NVFP4 release serves on the base as a four-rank group, doc 11 C1).
+/// The control-plane weight selector for the official Qwen3.8-Flash-Next FP8 release, a
+/// four-rank group on the base as the NVFP4 release is (doc 11 C1 and C2a).
 pub const QWEN_FP8_WEIGHTS_ID: &str =
     sparkflash_model::descriptor::QWEN38_FLASH_NEXT_FP8_WEIGHTS_ID;
 
@@ -724,7 +724,9 @@ impl SparkConfig {
             )));
         }
         self.validate_lane_knobs()?;
-        let solo = self.is_solo_pack() || self.is_dynamic();
+        // Every one-rank release runs on the dynamic engine (doc 11 C2a retired the one-rank
+        // converted pack).
+        let solo = self.is_dynamic();
         let expected_nodes = if solo { SOLO_WORLD_SIZE } else { WORLD_SIZE };
         if self.cluster.nodes.len() != expected_nodes {
             let topology = if solo {
@@ -900,7 +902,7 @@ impl SparkConfig {
     }
 
     fn validate_model_family(&self) -> Result<(), ConfigError> {
-        if self.is_dynamic() {
+        if self.is_host_reference() {
             return self.validate_dynamic_family();
         }
         let model_type = if !self.model.checkpoint.trim().is_empty() {
@@ -1240,20 +1242,19 @@ impl SparkConfig {
         config.resolved()
     }
 
-    /// Whether this plan runs the dynamic host reference under a checkpoint's own id.
+    /// Whether this plan launches on the dynamic engine, straight from the checkpoint.
     #[must_use]
     pub fn is_dynamic(&self) -> bool {
         self.engine.kind == DYNAMIC_ENGINE_ID
     }
 
-    /// Whether the selected weights serve on a one-rank crate pack: its arm's registration
-    /// states world 1 and a route other than the base ([ModelProfile::base]). The registration
-    /// answers, so a release that moves onto the base leaves this set without an edit here.
+    /// Whether this is a hand-written dynamic plan under a checkpoint's own id: a selector the
+    /// registry does not name, judged against what the host reference executes and the window
+    /// the checkpoint declares. A released family the dynamic engine launches on its own device
+    /// arm (Qwen3.6, Dory) is not one: it is checked by its profile, as every release is.
     #[must_use]
-    pub fn is_solo_pack(&self) -> bool {
-        !self.is_dynamic()
-            && profile_for_weights(&self.model.weights)
-                .is_some_and(|profile| !profile.base && profile.world_size == SOLO_WORLD_SIZE)
+    pub fn is_host_reference(&self) -> bool {
+        self.is_dynamic() && profile_for_weights(&self.model.weights).is_none()
     }
 
     /// Whether the selected weights are the TP=4 GLM-5.3-Flash pack.
@@ -1302,7 +1303,7 @@ impl SparkConfig {
 
     /// The context ceiling of the selected weights.
     ///
-    /// A registry profile carries its family's ceiling. A dynamic checkpoint has no profile;
+    /// A registry profile carries its family's ceiling. A host-reference plan has no profile;
     /// its ceiling is the document's own `max_position_embeddings`, read in that precedence:
     /// an explicit `model.checkpoint` first, then the cached `model.id`, then the value a
     /// selection stored in [`ModelConfig::context_tokens`]. Falling back to the V4.1 default
@@ -1310,7 +1311,7 @@ impl SparkConfig {
     /// not have.
     #[must_use]
     pub fn max_context_tokens(&self) -> usize {
-        if self.is_dynamic() {
+        if self.is_host_reference() {
             // An explicit checkpoint is authoritative: it is the directory launch and validation
             // read, so a stored selection's ceiling or a cached id must not outvote it.
             if let Some(context) = self.explicit_checkpoint_context() {
@@ -1352,7 +1353,7 @@ impl SparkConfig {
     /// selection and must not be used as the ceiling. The next [Self::max_context_tokens] reads
     /// the authoritative document instead.
     pub fn discard_stale_context_tokens(&mut self) {
-        if !self.is_dynamic() {
+        if !self.is_host_reference() {
             return;
         }
         let authoritative = if self.model.checkpoint.trim().is_empty() {
@@ -1399,13 +1400,12 @@ impl SparkConfig {
 
     /// Whether the node check should require a conversion manifest beside this rank's file.
     ///
-    /// A one-rank pack's converter writes one rank file and no manifest; that file is the
-    /// completion marker. The base's converter (V4.1's, and every family that serves on the
+    /// The base's converter (V4.1's, and every family that serves on the
     /// base, Inkling and Qwen3.8 NVFP4 among them) writes a manifest after each rank file. GLM keeps the rank-file marker it had when its own
     /// converter wrote no manifest.
     #[must_use]
     pub fn requires_conversion_manifest(&self) -> bool {
-        !(self.is_glm() || self.is_solo_pack() || self.is_dynamic())
+        !(self.is_glm() || self.is_dynamic())
     }
 
     /// The single-node launcher script, next to the four-node one.
@@ -1740,14 +1740,6 @@ impl SparkConfig {
             "SPARKFLASH_LOG_ROOT".to_owned(),
             self.node_path(&self.paths.log_root).display().to_string(),
         );
-        // A one-rank pack's converted rank file is one slab read instead of its per-tensor
-        // uploads. The checkpoint stays the configuration, tokenizer and host-paged PLE source.
-        if self.is_solo_pack() {
-            env.insert(
-                "SPARKFLASH_QWEN_CONVERTED_DIR".to_owned(),
-                self.converted_path().display().to_string(),
-            );
-        }
         for (key, value) in &self.network.env {
             env.insert(key.clone(), value.clone());
         }
@@ -1990,36 +1982,31 @@ mod tests {
     }
 
     #[test]
-    fn a_solo_qwen_plan_validates_and_uses_the_local_launcher() {
+    fn a_solo_qwen36_plan_validates_and_uses_the_local_launcher() {
         let mut config = SparkConfig::default();
-        config.model.weights = QWEN_FP8_WEIGHTS_ID.to_owned();
-        config.model.id = QWEN_FP8_MODEL_ID.to_owned();
-        config.model.checkpoint = "/data/Qwen3.8-Flash-Next-FP8".to_owned();
+        config.model.weights = QWEN36_WEIGHTS_ID.to_owned();
+        config.model.id = QWEN36_MODEL_ID.to_owned();
+        config.model.checkpoint = "/data/Qwen3.6-35B-A3B-FP8".to_owned();
         config.model.cubins.clear();
-        config.engine.kind = QWEN_ENGINE_ID.to_owned();
-        config.runtime.max_context_tokens = QWEN_CONTEXT_TOKENS;
+        config.engine.kind = DYNAMIC_ENGINE_ID.to_owned();
+        config.runtime.max_context_tokens = sparkflash_model::descriptor::QWEN36_CONTEXT_TOKENS;
         config.cluster.nodes = vec![NodeConfig::new("this-spark.local", "", true)];
-        config.validate().expect("solo Qwen validates");
-        assert!(config.is_solo_pack());
+        config.validate().expect("solo Qwen3.6 validates");
         assert!(config.is_solo());
         assert_eq!(config.world_size(), 1);
-        assert!(config.requires_conversion());
+        assert!(!config.requires_conversion());
         assert!(!config.requires_conversion_manifest());
         assert!(!config.requires_cubins());
-        assert_eq!(config.max_context_tokens(), QWEN_CONTEXT_TOKENS);
         let env = config.local_launch_env();
-        assert_eq!(env["SPARKFLASH_MODEL"], QWEN_FP8_WEIGHTS_ID);
-        assert_eq!(
-            env["SPARKFLASH_QWEN_CONVERTED_DIR"],
-            config.converted_path().display().to_string()
-        );
-        assert_eq!(env["SPARKFLASH_CHECKPOINT"], "/data/Qwen3.8-Flash-Next-FP8");
-        assert_eq!(env["SPARKFLASH_CONTEXT"], QWEN_CONTEXT_TOKENS.to_string());
+        assert_eq!(env["SPARKFLASH_MODEL"], QWEN36_WEIGHTS_ID);
+        // No one-rank slab: the dynamic engine reads the checkpoint's own tensors.
+        assert!(!env.contains_key("SPARKFLASH_QWEN_CONVERTED_DIR"));
+        assert_eq!(env["SPARKFLASH_CHECKPOINT"], "/data/Qwen3.6-35B-A3B-FP8");
         assert!(!env.contains_key("SPARK_NODES"));
 
         // The tensor-parallel sizes are not interchangeable.
         config.cluster.nodes = SparkConfig::default().cluster.nodes;
-        let error = config.validate().expect_err("Qwen on four nodes");
+        let error = config.validate().expect_err("Qwen3.6 on four nodes");
         assert!(error.message.contains("exactly 1"), "{error}");
 
         let mut four = SparkConfig::default();
@@ -2043,7 +2030,6 @@ mod tests {
             .expect("the Qwen3.8 NVFP4 four-Spark plan validates");
         assert!(config.is_base());
         assert!(config.is_lane_group());
-        assert!(!config.is_solo_pack());
         assert_eq!(config.world_size(), WORLD_SIZE);
         assert!(config.requires_conversion());
         assert!(config.requires_conversion_manifest());
@@ -2077,7 +2063,6 @@ mod tests {
         assert!(config.is_glm());
         assert!(config.is_base());
         assert!(config.is_lane_group());
-        assert!(!config.is_solo_pack());
         assert!(!config.is_solo());
         assert_eq!(config.world_size(), WORLD_SIZE);
         assert!(config.requires_conversion());

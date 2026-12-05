@@ -15,9 +15,8 @@
 
 # Single-node TP=1 serving launcher for model packs that bring their own arm.
 #
-# Qwen3.8-Flash-Next FP8 boots from its one rank file when SPARKFLASH_QWEN_CONVERTED_DIR names the
-# directory it was converted into, and from the Hugging Face checkpoint otherwise: no NCCL and no
-# SSH either way. This is the local counterpart of serve-four-node.sh.
+# A one-rank release (Qwen3.6 and Dory, on the dynamic engine) boots from its Hugging Face
+# checkpoint: no NCCL and no SSH. This is the local counterpart of serve-four-node.sh.
 #
 # Usage:
 #   scripts/serve-single-node.sh print     print the command (default; no network access)
@@ -26,8 +25,8 @@
 #   scripts/serve-single-node.sh status    report whether the server process is running
 #
 # Environment:
-#   SPARKFLASH_MODEL        pack id, e.g. qwen3.8-flash-next-fp8 (required; the NVFP4 release
-#                           serves on the base as a group: serve-four-node.sh)
+#   SPARKFLASH_MODEL        model id, e.g. Qwen/Qwen3.6-35B-A3B-FP8 (required; both Qwen3.8
+#                           releases serve on the base as a group: serve-four-node.sh)
 #   SPARKFLASH_CHECKPOINT   checkpoint directory (required to launch)
 #   SPARKFLASH_TOKENIZER    tokenizer.json path (required to launch)
 #   SPARKFLASH_CONTEXT      context window in tokens (default: the pack's default)
@@ -36,7 +35,8 @@
 #   SPARKFLASH_LOG_ROOT     log and pid directory (default <repo>/target/serve-single)
 #   SPARKFLASH_QWEN_CONVERTED_DIR
 #                           directory holding rank-0-of-1.bin (optional; the checkpoint is read
-#                           per tensor without it). The launched server inherits it.
+#                           per tensor without it). No one-rank release is converted since doc 11
+#                           C2a; the launched server inherits it.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"

@@ -114,8 +114,6 @@ impl Tokenizer {
 pub enum Converter {
     /// DeepSeek's resident converter and its manifest.
     DeepSeek,
-    /// The Qwen pack's walk-ordered rank files, with their NVFP4 scale pairs.
-    Qwen,
     /// GLM's ranks in the base's converted format (its walk-ordered files went with its crate).
     Glm,
     /// Inkling-2's ranks in the base's converted format (its plan-ordered files went with its
@@ -423,8 +421,7 @@ impl Arm for Qwen {
     }
     fn source(&self) -> Source {
         Source {
-            // The base carries the family (doc 09 S1-S5, doc 11 C1); the crate still serves the
-            // FP8 releases until they move (C2).
+            // The base carries the family (doc 09 S1-S5, doc 11 C1 and C2a).
             crate_name: "sparkflash-model-deepseek-v41",
             route: Route::Base,
             // The family's SPARKFLASH_QWEN4_ names map onto the shared switches through
@@ -471,9 +468,9 @@ impl Arm for QwenFp8 {
     }
     fn conversion(&self) -> Conversion {
         Conversion {
-            world_size: 1,
-            converter: Converter::Qwen,
-            name: "Qwen4-Exp",
+            world_size: 4,
+            converter: Converter::Base,
+            name: "Qwen3.8-FP8",
         }
     }
     fn group(&self) -> GroupDefaults {
@@ -491,20 +488,21 @@ impl Arm for QwenFp8 {
         Some(Deployment {
             engine: engine::QWEN,
             search: "Qwen3.8-Flash",
-            world_size: 1,
-            // The pack's single-node arm and its TP=2/TP=4 group (!205, !207), until the release
-            // moves to the base (doc 11 C2).
+            world_size: 4,
+            // Served by the base's four-rank group, as the NVFP4 release is (doc 11 C2a): its
+            // experts take the FP8 tile route Qwen4's do (D162), everything else the NVFP4
+            // release's base walk.
             org: "Qwen",
             requires_conversion: true,
-            requires_cubins: false,
-            lane_group: false,
+            requires_cubins: true,
+            lane_group: true,
         })
     }
     fn source(&self) -> Source {
         Source {
-            crate_name: "sparkflash-model-qwen4-exp",
-            route: Route::Pack,
-            switches: &["SPARKFLASH_QWEN4_"],
+            crate_name: "sparkflash-model-deepseek-v41",
+            route: Route::Base,
+            switches: &[],
         }
     }
 }

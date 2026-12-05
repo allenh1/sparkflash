@@ -120,6 +120,22 @@ captured = "2026-12-05"
 report = "docs/numerics/qwen38/w4-v2-base.md"
 note = "The base engine (doc 11 C1c): the crate's walk is retired at every world; the reference is captured at temperature 0 on the base's cold prefill."
 
+# Qwen3.8-Flash-Next FP8 serves on the base as a four-rank group too (doc 11 C2a, D203). Its first
+# version is the base's: the crate never registered it, so its anchor is the crate's own world-4
+# capture, taken before the flip, and this entry is drifted against that anchor at the 98% top-1
+# bar. It is registered before its capture, as the NVFP4 entry above was.
+[[config]]
+model = "Qwen/Qwen3.8-Flash-Next-FP8"
+world = 4
+profile = "reference"
+plan = "tp"
+arch = "sm_121a"
+version = 1
+evidence = "logprobs"
+captured = "2026-12-05"
+report = "docs/numerics/qwen38/fp8-w4-v1-base.md"
+note = "The base engine (doc 11 C2a): FP8 E4M3 experts and PLE table on Qwen4's tile route; captured at temperature 0 on the base's cold prefill."
+
 # DeepSeek-V4.1-Flash's TP=4 device path serves greedy text only, so its evidence is text and it
 # has no anchor. Its greedy text depends on the server's history: a request resumed from the
 # prefix a reused lane holds can differ from the same request prefilled whole (docs/NUMERICS.md

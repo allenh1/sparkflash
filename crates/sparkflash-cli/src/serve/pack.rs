@@ -366,22 +366,6 @@ impl PackArm for QwenArm {
     }
 }
 
-/// Qwen3.8-Flash-Next, the official FP8 checkpoint: the crate's arm and the NVFP4 release's
-/// profile with the FP8 release's served id, so --model qwen3.8-flash-next-fp8 resolves the FP8
-/// snapshot rather than the NVFP4 one. The checkpoint's own quantization_config selects the
-/// expert format. (The NVFP4 release serves on the base, doc 11 C1; this one moves in C2.)
-impl Release for sparkflash_model::QwenFp8 {
-    type Arm = QwenArm;
-    const ARM: &'static dyn sparkflash_model::Arm = &Self;
-    const NAME: &'static str = "Qwen3.8-Flash-Next (FP8)";
-    const FIXTURE: &'static str = "qwen4";
-
-    /// The tiny fixture states the FP8 quantizer, the field its layout names it by (D199).
-    fn tiny() -> Qwen4ExpConfig {
-        Qwen4ExpConfig::tiny_fp8()
-    }
-}
-
 /// Qwen3.6-35B-A3B, the official FP8 checkpoint: the Qwen arm's device backend over the
 /// Qwen3.5-MoE family (plain residual, full gated attention, E4M3 128x128-tile dense and expert
 /// weights). The family and stored formats select the kernels; [identity_for] refuses a release
@@ -451,10 +435,7 @@ impl TypedPack {
 /// boot, its [PackArm] and [Release] impls and one row here; a second release of a family this
 /// build already serves is the `ARMS` entry, a `Release` impl and a row. Both the preset route
 /// ([Pack::serve]) and the dynamic route ([typed_for_checkpoint]) read this table.
-static TYPED_PACKS: &[TypedPack] = &[
-    TypedPack::of::<sparkflash_model::QwenFp8>(),
-    TypedPack::of::<sparkflash_model::Qwen36>(),
-];
+static TYPED_PACKS: &[TypedPack] = &[TypedPack::of::<sparkflash_model::Qwen36>()];
 
 /// The typed pack a weights selector names, if this build carries its [Release].
 fn typed_pack(weights: &str) -> Option<&'static TypedPack> {
@@ -1352,6 +1333,11 @@ mod tests {
         R::ARM.profile_toml().expect("a release carries a profile")
     }
 
+    /// Qwen3.8-Flash-Next's profile, which both of its releases serve on the base.
+    fn qwen_toml() -> &'static str {
+        sparkflash_model::Arm::profile_toml(&sparkflash_model::Qwen).expect("the Qwen profile")
+    }
+
     /// Writes a release's tiny fixture into `directory`.
     fn fixture<R: Release>(directory: &Path) -> ConfigOf<R> {
         let config = R::tiny();
@@ -1381,9 +1367,8 @@ mod tests {
                 "{weights} has no profile"
             );
         }
-        use sparkflash_model::descriptor::{QWEN36_MAX_OUTPUT_TOKENS, QWEN38_MAX_OUTPUT_TOKENS};
+        use sparkflash_model::descriptor::QWEN36_MAX_OUTPUT_TOKENS;
         assert_eq!(Qwen36::max_output_tokens(), QWEN36_MAX_OUTPUT_TOKENS);
-        assert_eq!(QwenFp8::max_output_tokens(), QWEN38_MAX_OUTPUT_TOKENS);
     }
 
     /// The route an arm states and the typed-pack table agree both ways: a release whose arm says
@@ -1425,7 +1410,7 @@ mod tests {
             profile_of(include_str!(
                 "../../../../models/configs/qwen38_flash_next_fp8.hf.json"
             )),
-            Some(toml::<QwenFp8>())
+            sparkflash_model::Arm::profile_toml(&QwenFp8)
         );
         assert_eq!(profile_of(DEEPSEEK_CONFIG), Some(DEEPSEEK_PROFILE_TOML));
         assert_eq!(
@@ -1452,7 +1437,7 @@ mod tests {
     fn every_carried_profile_parses_and_keeps_its_registry_identity() {
         for (name, toml) in [
             ("DeepSeek-V4.1-Flash", DEEPSEEK_PROFILE_TOML),
-            ("Qwen3.8-Flash-Next", toml::<QwenFp8>()),
+            ("Qwen3.8-Flash-Next", qwen_toml()),
             ("GLM-5.3-Flash", GLM_PROFILE_TOML),
             ("Dory1.0-4B", DORY_PROFILE_TOML),
         ] {
@@ -1485,17 +1470,19 @@ mod tests {
 
     #[test]
     fn a_profile_environment_override_wins_over_the_carried_toml() {
-        let carried = ModelProfile::from_toml(toml::<QwenFp8>()).expect("the carried profile");
+        let carried = ModelProfile::from_toml(qwen_toml()).expect("the carried profile");
         assert_eq!(carried.prefill.chunk, Some(8192));
         // The block drafter's whole width: seven drafts, with the adaptive policy choosing how
         // many of them a step verifies (the measured table is beside the setting).
         assert_eq!(carried.speculation.depth, Some(7));
-        let overridden = QwenFp8::profile_from(|name| match name {
-            "SPARKFLASH_QWEN4_PREFILL_CHUNK" => Some("2048".to_owned()),
-            "SPARKFLASH_DRAFT_DEPTH" => Some("5".to_owned()),
-            _ => None,
-        })
-        .expect("an environment override is valid");
+        let mut overridden = carried.clone();
+        overridden
+            .apply_env(|name| match name {
+                "SPARKFLASH_QWEN4_PREFILL_CHUNK" => Some("2048".to_owned()),
+                "SPARKFLASH_DRAFT_DEPTH" => Some("5".to_owned()),
+                _ => None,
+            })
+            .expect("an environment override is valid");
         assert_eq!(overridden.prefill.chunk, Some(2048));
         assert_eq!(overridden.speculation.depth, Some(5));
     }
@@ -1724,29 +1711,6 @@ mod tests {
         let cache = tempfile::tempdir().expect("an empty hub cache");
         unsafe { std::env::set_var("HF_HUB_CACHE", cache.path()) };
         let directory = tempfile::tempdir().expect("a temporary checkpoint");
-        let config = fixture::<QwenFp8>(directory.path());
-        let context = <QwenArm as PackArm>::window(&config).min(4_096);
-        let profile = QwenFp8::profile_from(|_| None).expect("the profile");
-        let backend =
-            <QwenArm as PackArm>::open_host(directory.path(), config, context, &profile, None)
-                .expect("the Qwen fixture opens");
-        let qwen = backend.lane_limit().expect("the Qwen lane width");
-        assert!(qwen > 0, "Qwen states no lane width");
-
-        let directory = tempfile::tempdir().expect("a temporary checkpoint");
-        let config = fixture::<QwenFp8>(directory.path());
-        let context = <QwenArm as PackArm>::window(&config).min(4_096);
-        let profile = QwenFp8::profile_from(|_| None).expect("the profile");
-        let backend =
-            <QwenArm as PackArm>::open_host(directory.path(), config, context, &profile, None)
-                .expect("the FP8 fixture opens");
-        assert_eq!(
-            backend.lane_limit().expect("the FP8 lane width"),
-            qwen,
-            "the FP8 release is the same arm"
-        );
-
-        let directory = tempfile::tempdir().expect("a temporary checkpoint");
         let config = fixture::<Qwen36>(directory.path());
         let context = <QwenArm as PackArm>::window(&config).min(4_096);
         let profile = Qwen36::profile_from(|_| None).expect("the profile");
@@ -1788,68 +1752,6 @@ mod tests {
         }
     }
 
-    /// The CLI's real Qwen FP8 boot path: the serving constructor parses the released FP8
-    /// document, the plan is built from its corrected architecture, and the serving boot check
-    /// resolves every language part at TP1 and TP4. The catalogue's whole-plan check still
-    /// refuses the 16-patch tower, so this does not weaken the patch rule.
-    #[test]
-    fn the_released_qwen_fp8_pack_boots_at_tp1_and_tp4() {
-        const QWEN_FP8: &str =
-            include_str!("../../../../models/configs/qwen38_flash_next_fp8.hf.json");
-        let directory = tempfile::tempdir().expect("a temporary checkpoint");
-        std::fs::write(directory.path().join(CHECKPOINT_CONFIG_NAME), QWEN_FP8)
-            .expect("the carried config is written");
-        std::fs::write(
-            directory.path().join("generation_config.json"),
-            r#"{"eos_token_id": [248044]}"#,
-        )
-        .expect("the carried generation config is written");
-        let config = QwenArm::read_config(directory.path()).expect("the FP8 serving configuration");
-        for world in [1, 4] {
-            let plan = check_plan_with::<QwenFp8>(
-                directory.path(),
-                &config,
-                world,
-                Availability::Catalogue,
-            )
-            .unwrap_or_else(|error| panic!("Qwen FP8 TP{world}: {error}"));
-            assert!(
-                plan.requirements()
-                    .any(|requirement| sparkflash_ops::parts::is_vision_part(requirement.part)),
-                "the released document still plans the tower"
-            );
-            assert_eq!(
-                plan.precision().experts,
-                sparkflash_ops::plan::Precision::Fp8E4M3,
-                "TP{world}"
-            );
-            if world == 4 {
-                let moe = plan
-                    .requirements()
-                    .find(|requirement| requirement.part == sparkflash_model::Part::Moe)
-                    .expect("a Qwen FP8 MoE requirement");
-                assert_eq!(moe.geometry.intermediate, 256, "rank 0's whole-tile share");
-            }
-            // The catalogue's own boot check (the whole plan) still refuses the tower.
-            let resolver = KernelResolver::new(Target::Sm121, Availability::Catalogue);
-            let errors = resolver
-                .boot_check(&plan)
-                .expect_err("the 16-patch tower is still refused");
-            assert!(
-                errors
-                    .iter()
-                    .all(|error| sparkflash_ops::parts::is_vision_part(error.part)),
-                "TP{world}: language parts must boot: {errors:?}"
-            );
-            assert!(
-                errors
-                    .iter()
-                    .any(|error| error.to_string().contains("1152")),
-                "TP{world}: {errors:?}"
-            );
-        }
-    }
-
     /// The CLI's real Qwen3.6 boot path: the released FP8 document parses as the Qwen pack's
     /// configuration, and the serving boot check resolves every language part at TP1, the routed
     /// experts on the Qwen images at the second published routed shape.
@@ -1885,7 +1787,7 @@ mod tests {
     #[test]
     fn the_single_rank_serve_open_uses_the_engine_builder() {
         let qwen_directory = tempfile::tempdir().expect("a temporary Qwen checkpoint");
-        let qwen_config = fixture::<QwenFp8>(qwen_directory.path());
+        let qwen_config = fixture::<Qwen36>(qwen_directory.path());
         // The tiny fixture's heads do not tile over two ranks, so the plan itself is what
         // refuses, by name: the tensor plan states the split it cannot make, rather than handing
         // the builder a plan built on class arithmetic. The builder's own TP1 gate is held by
@@ -1912,24 +1814,24 @@ mod tests {
             return;
         }
         let directory = tempfile::tempdir().expect("a temporary Qwen checkpoint");
-        let config = fixture::<QwenFp8>(directory.path());
+        let config = fixture::<Qwen36>(directory.path());
         let window = <QwenArm as PackArm>::window(&config);
         let context = window / 2;
         assert!(context < window);
         let options = ServeOptions::parse(vec![
             "--model".to_owned(),
-            QwenFp8::model_id().to_owned(),
+            sparkflash_model::Arm::model_id(&Qwen36).to_owned(),
             "--checkpoint".to_owned(),
             directory.path().to_string_lossy().into_owned(),
             "--context".to_owned(),
             context.to_string(),
         ])
         .expect("the Qwen serve options parse");
-        let admitted = pack_context::<QwenFp8>(&options, &config).expect("the context is admitted");
+        let admitted = pack_context::<Qwen36>(&options, &config).expect("the context is admitted");
         assert_eq!(admitted, context);
         let plan = EnginePlan::for_architecture(config.architecture.clone(), Target::Sm121, 1, 0)
             .expect("the tiny Qwen architecture plans");
-        let profile = QwenFp8::profile_from(|_| None).expect("the Qwen profile");
+        let profile = Qwen36::profile_from(|_| None).expect("the Qwen profile");
         let backend = <QwenArm as PackArm>::open_host(
             directory.path(),
             config,
