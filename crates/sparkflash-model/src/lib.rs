@@ -44,6 +44,7 @@ pub mod dfly2;
 pub mod engine;
 pub mod facts;
 pub mod format;
+pub mod generation;
 pub mod gumbel;
 pub mod layout;
 pub mod ledger;
@@ -98,6 +99,7 @@ pub use descriptor::{
 };
 pub use engine::{DEFAULT_ENGINE_KIND, ENGINE_NAMES, EngineKind, parse_engine_kind};
 pub use format::{FormatLayout, FormatValues, ScaleKind, StoredFormat};
+pub use generation::{GenerationConfig, StatedSampling};
 pub use layout::{
     Layout, LayoutDescription, LayoutDtype, LayoutError, LayoutSet, LayoutTensor, LayoutValue,
     TensorSplit,

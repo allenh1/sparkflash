@@ -175,6 +175,15 @@ pub struct Tokens {
 }
 
 impl Tokens {
+    /// The id a generation ends on: the first `eos_token_id` the checkpoint names (config.json's
+    /// before generation_config.json's). A constraint ends on it, a worker reads it as
+    /// `stop_ids[0]`, and the PLE segment rule resets on it. `None` when the checkpoint names
+    /// none, which a serving path refuses by name rather than spelling one in.
+    #[must_use]
+    pub fn end_of_sequence(&self) -> Option<u32> {
+        self.eos_token_ids.first().copied()
+    }
+
     /// The ids a served turn stops on: `first` (the serving path's end-of-sequence id, which a
     /// constraint ends on and a worker reads as `stop_ids[0]`), then every `eos_token_id` the
     /// checkpoint names that is not already there. A release whose list is that one id stops
@@ -1508,25 +1517,20 @@ impl Architecture {
     pub fn from_checkpoint_dir(dir: &std::path::Path) -> Result<Self, ConfigError> {
         let mut architecture = Self::from_path(&dir.join("config.json"))?;
         architecture.apply_sibling_documents(dir)?;
-        let generation = dir.join("generation_config.json");
-        if generation.is_file() {
-            let text = std::fs::read_to_string(&generation)
-                .map_err(|error| ConfigError::Json(format!("{}: {error}", generation.display())))?;
-            let value: Value = serde_json::from_str(&text)
-                .map_err(|error| ConfigError::Json(error.to_string()))?;
+        if let Some(generation) = crate::generation::GenerationConfig::read(dir)? {
             // A generation config can add stop ids the model config does not name, but it
             // cannot remove the model's own: the config's order is the served order, and the
             // first id is the one the PLE segment rule resets on. Union generation-only ids
             // after the config's, then dedup.
-            if read_key(&value, "eos_token_id").is_some_and(|field| !field.is_null()) {
-                let mut ids = architecture.tokens.eos_token_ids.clone();
-                ids.extend(eos_ids(&value)?);
-                architecture.tokens.eos_token_ids = dedup(ids);
+            if let Some(ids) = generation.eos_token_ids {
+                let mut union = architecture.tokens.eos_token_ids.clone();
+                union.extend(ids);
+                architecture.tokens.eos_token_ids = dedup(union);
             }
-            if let Some(id) = optional_u32(&value, "bos_token_id")? {
+            if let Some(id) = generation.bos_token_id {
                 architecture.tokens.bos_token_id.get_or_insert(id);
             }
-            if let Some(id) = optional_u32(&value, "pad_token_id")? {
+            if let Some(id) = generation.pad_token_id {
                 architecture.tokens.pad_token_id.get_or_insert(id);
             }
         }
@@ -4206,7 +4210,14 @@ mod tests {
             [2, 3, 9],
             "the config's ids keep their order; generation_config only adds new ones"
         );
+        assert_eq!(architecture.tokens.end_of_sequence(), Some(2));
+        assert_eq!(architecture.tokens.turn_ends(2), [2, 3, 9]);
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn no_eos_anywhere_is_no_end_of_sequence() {
+        assert_eq!(Tokens::default().end_of_sequence(), None);
     }
 
     #[test]
