@@ -29,9 +29,7 @@ use sparkflash_model::prompt::message_role;
 use sparkflash_model::{PromptCodec, PromptError};
 use tokenizers::Tokenizer;
 
-use sparkflash_vision::plan::inkling::Cells;
-
-use crate::inkling_vision::InklingVisionCodec;
+use sparkflash_vision::front_end::{FrontEndLimits, ImageFrontEnd};
 
 const MESSAGE_USER: &str = "<|message_user|>";
 const MESSAGE_MODEL: &str = "<|message_model|>";
@@ -53,7 +51,7 @@ pub struct InklingCodec {
     /// Every id that ends a generation.
     pub eos: Vec<u32>,
     /// The image front end, when the checkpoint has a tower ([Self::with_vision]).
-    vision: Option<InklingVisionCodec>,
+    vision: Option<Arc<ImageFrontEnd>>,
 }
 
 impl std::fmt::Debug for InklingCodec {
@@ -102,33 +100,28 @@ impl InklingCodec {
     ) -> Result<Self, String> {
         let tokens = &architecture.tokens;
         let codec = Self::from_path(path, tokens.bos_token_id, tokens.eos_token_ids.clone())?;
-        match architecture.vision_geometry() {
-            Some(geometry) => codec.with_vision(
-                Cells {
-                    patch: geometry.patch_size,
-                    merge: geometry.spatial_merge_size,
-                },
-                tokens.image_token_id,
-            ),
+        match &architecture.image_processor {
+            Some(processor) => codec.with_vision(processor.clone()),
             None => Ok(codec),
         }
     }
 
-    /// The codec with the image front end for a tower of `cells`: the template's
-    /// `<|content_image|>`, placeholder and `<|end_message|>` ids come from this tokenizer.
+    /// The codec with the image front end the checkpoint's processor describes: the template
+    /// spells the placeholder, which this tokenizer resolves, and the processor's delimiters
+    /// (`<|content_image|>`, `<|end_message|>`) resolve through it too.
     ///
     /// # Errors
-    /// A tokenizer without one of the three, or whose placeholder is not the image token the
-    /// checkpoint names (`image_token`, when it names one).
-    pub fn with_vision(mut self, cells: Cells, image_token: Option<u32>) -> Result<Self, String> {
-        let id = |token: &str| {
-            self.tokenizer
-                .token_to_id(token)
-                .ok_or_else(|| format!("the tokenizer has no {token}, which images need"))
-        };
-        let (open, placeholder, close) =
-            (id(CONTENT_IMAGE)?, id(IMAGE_PLACEHOLDER)?, id(END_MESSAGE)?);
-        if let Some(named) = image_token
+    /// A tokenizer without the placeholder or a delimiter, a placeholder that is not the image
+    /// token the checkpoint names, or a processor the front end refuses.
+    pub fn with_vision(
+        mut self,
+        mut processor: sparkflash_model::image_processor::ImageProcessor,
+    ) -> Result<Self, String> {
+        let placeholder = self
+            .tokenizer
+            .token_to_id(IMAGE_PLACEHOLDER)
+            .ok_or_else(|| format!("the tokenizer has no {IMAGE_PLACEHOLDER}, which images need"))?;
+        if let Some(named) = processor.image_token
             && named != placeholder
         {
             return Err(format!(
@@ -136,7 +129,10 @@ impl InklingCodec {
                  names image token {named}"
             ));
         }
-        self.vision = Some(InklingVisionCodec::new(cells, placeholder, open, close));
+        processor.image_token = Some(placeholder);
+        let resolve = |spelling: &str| self.tokenizer.token_to_id(spelling);
+        let front = ImageFrontEnd::new(&processor, &resolve, FrontEndLimits::default())?;
+        self.vision = Some(Arc::new(front));
         Ok(self)
     }
 
@@ -348,7 +344,7 @@ impl PromptCodec for InklingCodec {
     fn vision_codec(&self) -> Option<Arc<dyn sparkflash_model::vision::VisionCodec>> {
         self.vision
             .clone()
-            .map(|vision| Arc::new(vision) as Arc<dyn sparkflash_model::vision::VisionCodec>)
+            .map(|vision| vision as Arc<dyn sparkflash_model::vision::VisionCodec>)
     }
 }
 

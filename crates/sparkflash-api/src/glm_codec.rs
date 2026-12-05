@@ -35,7 +35,7 @@
 //!
 //! An image part renders as the template's own span opener
 //! (`<|begin_of_image|><|image|><|end_of_image|>`), so the prompt carries one placeholder per
-//! part and [crate::glm_vision] expands it to the tower's rows. A video or audio part is refused
+//! part and [sparkflash_vision::front_end] expands it to the tower's rows. A video or audio part is refused
 //! by name: the front end has no video processor (frame extraction at the checkpoint's rate) or
 //! audio tower, and a span with no canvas behind it would answer the request from its text alone.
 //!
@@ -85,7 +85,7 @@ pub struct GlmCodec {
     observation: u32,
     endoftext: u32,
     /// The image front end, when the checkpoint carries a tower.
-    vision: Option<crate::glm_vision::GlmVisionCodec>,
+    vision: Option<std::sync::Arc<sparkflash_vision::front_end::ImageFrontEnd>>,
 }
 
 impl std::fmt::Debug for GlmCodec {
@@ -159,13 +159,18 @@ impl GlmCodec {
         // A checkpoint that carries a tower names its three image ids; the tokenizer must spell
         // them at those ids, or a rendered span would decode to a position the model does not read
         // as an image. A checkpoint with no tower renders no span and needs none of them.
-        let vision = crate::glm_vision::GlmVisionCodec::from_architecture(architecture)?;
-        if let Some(vision) = vision {
-            let tokens = vision.tokens();
+        let vision = sparkflash_vision::front_end::ImageFrontEnd::from_architecture(
+            architecture,
+            sparkflash_vision::front_end::FrontEndLimits::default(),
+        )?;
+        if let Some(vision) = vision.as_ref() {
+            let (start, end) = vision
+                .delimiters()
+                .ok_or("the checkpoint's image span states no delimiters")?;
             for (spelling, declared) in [
-                (IMAGE_START, tokens.start),
-                (IMAGE, tokens.image),
-                (IMAGE_END, tokens.end),
+                (IMAGE_START, start),
+                (IMAGE, sparkflash_model::vision::VisionCodec::image_token_id(vision)),
+                (IMAGE_END, end),
             ] {
                 let spelled = special(spelling)?;
                 if spelled != declared {
@@ -175,6 +180,7 @@ impl GlmCodec {
                 }
             }
         }
+        let vision = vision.map(std::sync::Arc::new);
         Ok(Self {
             gmask: special(GMASK)?,
             sop: special(SOP)?,
@@ -377,7 +383,7 @@ impl GlmCodec {
                         }
                         Some("image" | "image_url") => {
                             // The template's `emit_image`: one placeholder, which
-                            // [crate::glm_vision] expands to the tower's span. A checkpoint with
+                            // [sparkflash_vision::front_end] expands to the tower's span. A checkpoint with
                             // no tower refuses the part rather than dropping it.
                             if self.vision.is_none() {
                                 return Err(PromptError::invalid(
@@ -555,9 +561,9 @@ impl PromptCodec for GlmCodec {
     /// The image front end the checkpoint's own description names: the processor's plan and canvas
     /// and the model's span, or None for a checkpoint with no tower.
     fn vision_codec(&self) -> Option<std::sync::Arc<dyn sparkflash_model::vision::VisionCodec>> {
-        self.vision.map(|vision| {
-            std::sync::Arc::new(vision) as std::sync::Arc<dyn sparkflash_model::vision::VisionCodec>
-        })
+        self.vision
+            .clone()
+            .map(|vision| vision as std::sync::Arc<dyn sparkflash_model::vision::VisionCodec>)
     }
 
     /// The template writes a turn without reasoning as `<think></think>`, so a turn that must

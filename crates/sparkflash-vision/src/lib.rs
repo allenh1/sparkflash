@@ -38,6 +38,7 @@
 //! [`span`] lays out the image token span the language model sees and the type of each position.
 
 pub mod decode;
+pub mod front_end;
 pub mod plan;
 pub mod prep;
 pub mod resample;

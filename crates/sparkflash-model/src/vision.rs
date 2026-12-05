@@ -311,3 +311,41 @@ pub fn expand_enclosed(
     }
     Ok((ids, spans))
 }
+
+/// Replaces each image placeholder with its image's span when the tower learns the span's rows:
+/// the placeholder repeated once a position of the span, its start, its rows with their newline
+/// positions, and its end (DeepSeek's `num_image_tokens`).
+///
+/// # Errors
+/// A refusal when the placeholders and the images differ in number.
+pub fn expand_rows(
+    prompt: &[u32],
+    images: &[PreparedImage],
+    placeholder: u32,
+) -> Result<(Vec<u32>, Vec<ImageSpan>), VisionError> {
+    let placeholders = prompt.iter().filter(|id| **id == placeholder).count();
+    if placeholders != images.len() {
+        return Err(VisionError::new(format!(
+            "the prompt has {placeholders} image placeholders but the request has {} images",
+            images.len()
+        )));
+    }
+    let extra: usize = images.iter().map(|image| image.grid.tokens() - 1).sum();
+    let mut ids = Vec::with_capacity(prompt.len() + extra);
+    let mut spans = Vec::with_capacity(images.len());
+    for &token in prompt {
+        if token != placeholder {
+            ids.push(token);
+            continue;
+        }
+        let image = &images[spans.len()];
+        let span = ImageSpan {
+            start: ids.len(),
+            grid: image.grid,
+            key: image.key,
+        };
+        ids.extend(std::iter::repeat_n(placeholder, span.len()));
+        spans.push(span);
+    }
+    Ok((ids, spans))
+}

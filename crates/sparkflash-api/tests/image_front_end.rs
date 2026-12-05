@@ -23,12 +23,9 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
-use sparkflash_api::glm_vision::GlmVisionCodec;
-use sparkflash_api::inkling_vision::InklingVisionCodec;
-use sparkflash_api::qwen_vision::QwenVisionCodec;
 use sparkflash_model::Architecture;
 use sparkflash_model::vision::{VisionCodec, VisionOptions};
-use sparkflash_vision::plan::inkling::Cells;
+use sparkflash_vision::front_end::{FrontEndLimits, ImageFrontEnd};
 
 const GOLDEN: &str = "tests/fixtures/image_front_end.golden.txt";
 
@@ -36,66 +33,82 @@ fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-fn architecture(config: &str) -> Architecture {
-    let path = root().join("models/configs").join(config);
-    let text = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{config}: {error}"));
-    Architecture::from_json(&text).unwrap_or_else(|error| panic!("{config}: {error}"))
+fn architecture(path: &str) -> Architecture {
+    let path = root().join(path);
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    Architecture::from_json(&text).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
 }
 
-/// Every release's front end, with the delimiters its template writes around one placeholder.
-fn front_ends() -> Vec<(&'static str, Box<dyn VisionCodec>, Vec<u32>)> {
-    let mut ends: Vec<(&'static str, Box<dyn VisionCodec>, Vec<u32>)> = Vec::new();
-    let deepseek = sparkflash_model_deepseek_v41::vision::codec();
-    ends.push((
-        "deepseek-v41",
-        Box::new(*deepseek),
-        vec![deepseek.image_token_id()],
-    ));
-    let glm = GlmVisionCodec::from_architecture(&architecture("glm53_flash.hf.json"))
-        .expect("GLM's ids")
-        .expect("GLM has a tower");
-    let ids = glm.tokens();
-    ends.push((
-        "glm53-flash",
-        Box::new(glm),
-        vec![ids.start, ids.image, ids.end],
-    ));
-    for (name, config) in [
-        ("qwen38-nvfp4", "qwen38_flash_next_nvfp4.hf.json"),
-        ("qwen38-fp8", "qwen38_flash_next_fp8.hf.json"),
-        ("qwen36-fp8", "qwen36_35b_a3b_fp8.hf.json"),
-        ("qwen4-fp8", "qwen4_35b_a3b_fp8.hf.json"),
+/// Every release's front end, from its description alone, with the delimiters its template writes
+/// around one placeholder.
+fn front_ends() -> Vec<(&'static str, ImageFrontEnd, Vec<u32>)> {
+    // The host reference tower's grid limit, which the Qwen releases are served under.
+    let qwen = FrontEndLimits {
+        max_merged_tokens: Some(sparkflash_api::qwen_codec::MAX_MERGED_TOKENS),
+    };
+    let mut ends = Vec::new();
+    for (name, config, limits) in [
+        (
+            "deepseek-v41",
+            "crates/sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json",
+            FrontEndLimits::default(),
+        ),
+        (
+            "glm53-flash",
+            "models/configs/glm53_flash.hf.json",
+            FrontEndLimits::default(),
+        ),
+        (
+            "qwen38-nvfp4",
+            "models/configs/qwen38_flash_next_nvfp4.hf.json",
+            qwen,
+        ),
+        (
+            "qwen38-fp8",
+            "models/configs/qwen38_flash_next_fp8.hf.json",
+            qwen,
+        ),
+        (
+            "qwen36-fp8",
+            "models/configs/qwen36_35b_a3b_fp8.hf.json",
+            qwen,
+        ),
+        (
+            "qwen4-fp8",
+            "models/configs/qwen4_35b_a3b_fp8.hf.json",
+            qwen,
+        ),
     ] {
-        let architecture = architecture(config);
-        let codec = QwenVisionCodec::from_architecture(&architecture)
+        let front = ImageFrontEnd::from_architecture(&architecture(config), limits)
             .unwrap_or_else(|error| panic!("{name}: {error}"))
             .unwrap_or_else(|| panic!("{name} has a tower"));
-        let tokens = &architecture.tokens;
-        let around = vec![
-            tokens.vision_start_token_id.expect("start"),
-            codec.image_token_id(),
-            tokens.vision_end_token_id.expect("end"),
-        ];
-        ends.push((name, Box::new(codec), around));
+        ends.push((name, front));
     }
-    let inkling = architecture("inkling2_small.hf.json");
-    let geometry = inkling.vision_geometry().expect("Inkling has a tower");
-    // The template's open, placeholder and close spellings are the tokenizer's; fixed ids here.
-    let codec = InklingVisionCodec::new(
-        Cells {
-            patch: geometry.patch_size,
-            merge: geometry.spatial_merge_size,
-        },
-        200_054,
-        200_010,
-        200_011,
-    );
-    ends.push((
-        "inkling2-small",
-        Box::new(codec),
-        vec![200_010, 200_054, 200_011],
-    ));
-    ends
+    // Inkling spells its delimiters and placeholder; the tokenizer's ids, fixed here.
+    let inkling = architecture("models/configs/inkling2_small.hf.json");
+    let mut processor = inkling
+        .image_processor
+        .clone()
+        .expect("Inkling has a tower");
+    processor.image_token.get_or_insert(200_054);
+    let resolve = |spelling: &str| match spelling {
+        "<|content_image|>" => Some(200_010),
+        "<|end_message|>" => Some(200_011),
+        _ => None,
+    };
+    let front = ImageFrontEnd::new(&processor, &resolve, FrontEndLimits::default())
+        .expect("Inkling's front end");
+    ends.push(("inkling2-small", front));
+    ends.into_iter()
+        .map(|(name, front)| {
+            let around = match front.delimiters() {
+                Some((open, close)) => vec![open, front.image_token_id(), close],
+                None => vec![front.image_token_id()],
+            };
+            (name, front, around)
+        })
+        .collect()
 }
 
 fn png(width: u32, height: u32, color: png::ColorType, data: &[u8]) -> Vec<u8> {
@@ -332,4 +345,108 @@ fn deepseek_dot_keeps_its_known_shape() {
         .find(|line| line.starts_with("deepseek-v41 dot-1x1 auto:"))
         .expect("the dot");
     assert!(line.contains("canvas 546x546"), "{line}");
+}
+
+/// Every release's dot through its own template's span.
+fn dot(front: &ImageFrontEnd) -> sparkflash_model::vision::PreparedImage {
+    let options = VisionOptions {
+        max_bytes: 32 << 20,
+        max_dimension: 8192,
+        max_long_side: None,
+    };
+    front
+        .prepare(&png(1, 1, png::ColorType::Rgb, &[255, 255, 255]), &options)
+        .expect("the dot plans")
+}
+
+/// The span starts and ends with its delimiter rows around the merger's rows in reading order,
+/// with a newline row only where the grid's stride is wider than a token row (DeepSeek's). Where
+/// the template writes the delimiters, they are the prompt's own, never repeated; where it does
+/// not (DeepSeek's rows span), the placeholder's expansion holds them.
+#[test]
+fn every_span_keeps_its_delimiters_and_counts_its_rows() {
+    use sparkflash_model::vision::SpanRow;
+    for (release, front, around) in front_ends() {
+        let image = dot(&front);
+        let mut prompt = vec![7];
+        prompt.extend(&around);
+        prompt.push(9);
+        let (ids, spans) = front
+            .expand(&prompt, std::slice::from_ref(&image))
+            .unwrap_or_else(|error| panic!("{release}: {error}"));
+        assert_eq!(spans.len(), 1, "{release}");
+        let span = spans[0];
+        assert_eq!((ids[0], ids[ids.len() - 1]), (7, 9), "{release}");
+        assert_eq!((span.start, span.end()), (1, ids.len() - 1), "{release}");
+        assert_eq!(span.len(), image.grid.tokens(), "{release}");
+        if let Some((open, close)) = front.delimiters() {
+            assert_eq!(ids.iter().filter(|&&id| id == open).count(), 1, "{release}");
+            assert_eq!(
+                ids.iter().filter(|&&id| id == close).count(),
+                1,
+                "{release}"
+            );
+        }
+        let rows: Vec<_> = (span.start..span.end()).map(|at| span.row(at)).collect();
+        assert_eq!(rows.first(), Some(&SpanRow::Start), "{release}");
+        assert_eq!(rows.last(), Some(&SpanRow::End), "{release}");
+        let images: Vec<_> = rows
+            .iter()
+            .filter_map(|row| match row {
+                SpanRow::Image(n) => Some(*n),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            images,
+            (0..image.grid.image_rows()).collect::<Vec<_>>(),
+            "{release}"
+        );
+        let newlines = rows.iter().filter(|row| **row == SpanRow::NewLine).count();
+        assert_eq!(
+            newlines,
+            (image.grid.line_stride - image.grid.n_llm_w) * image.grid.n_llm_h,
+            "{release}"
+        );
+    }
+}
+
+/// A placeholder outside the delimiters its template writes, a placeholder count that is not the
+/// image count, and an image with no placeholder are refused by every release; a prompt with
+/// neither expands as is.
+#[test]
+fn every_release_refuses_a_misplaced_placeholder() {
+    for (release, front, around) in front_ends() {
+        let image = dot(&front);
+        let token = front.image_token_id();
+        let bare = front.expand(&[1, token, 2], std::slice::from_ref(&image));
+        if front.delimiters().is_some() {
+            let bare = bare.expect_err("a placeholder outside its delimiters");
+            assert!(bare.message().contains("delimiters"), "{release}: {bare}");
+        } else {
+            assert!(
+                bare.is_ok(),
+                "{release}: a rows span is the bare placeholder's"
+            );
+        }
+        let twice = front
+            .expand(
+                &[around.clone(), around].concat(),
+                std::slice::from_ref(&image),
+            )
+            .expect_err("two placeholders, one image");
+        assert!(
+            twice.message().contains("2 image placeholders"),
+            "{release}: {twice}"
+        );
+        assert!(
+            front.expand(&[1, 2], std::slice::from_ref(&image)).is_err(),
+            "{release}"
+        );
+        assert_eq!(
+            front.expand(&[1, 2], &[]).expect("no image").0,
+            vec![1, 2],
+            "{release}"
+        );
+    }
 }

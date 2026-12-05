@@ -12,103 +12,39 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The V4.1 image front end behind the model contract.
-//!
-//! The arithmetic stays in sparkflash-vision; this adapter maps the contract's options and
-//! prepared images to the V4.1 geometry and types.
+//! The V4.1 image front end behind the model contract: the one processor-driven front end
+//! (sparkflash-vision's `front_end`, doc 11 V1c) over the carried release's description.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
-use sparkflash_model::vision::{
-    ImageGrid, ImageSpan, PreparedImage, VisionCodec, VisionError, VisionOptions,
-};
-use sparkflash_vision::prep::PreparedImage as V41PreparedImage;
-use sparkflash_vision::{DecodeLimits, IMAGE_TOKEN_ID, ImageFormat, PrepOptions};
+use sparkflash_vision::front_end::{FrontEndLimits, ImageFrontEnd};
 
-/// The V4.1 vision front end.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct V41Vision;
+/// The carried release's front end, built once: the description is compiled in, so a failure
+/// here is an edited document, which the test below catches before any serve.
+static V41_VISION: LazyLock<Arc<ImageFrontEnd>> = LazyLock::new(|| {
+    let architecture = crate::architecture::architecture_from_carried()
+        .unwrap_or_else(|error| panic!("the carried DeepSeek-V4.1 description: {error}"));
+    let front = ImageFrontEnd::from_architecture(&architecture, FrontEndLimits::default())
+        .unwrap_or_else(|error| panic!("the carried DeepSeek-V4.1 image processor: {error}"))
+        .unwrap_or_else(|| panic!("the carried DeepSeek-V4.1 description states no tower"));
+    Arc::new(front)
+});
 
-/// The process-wide instance used by the tokenizer seam.
-static V41_VISION: V41Vision = V41Vision;
-
-/// Returns the shared V4.1 vision codec.
+/// Returns the shared V4.1 image front end.
 #[must_use]
-pub fn codec() -> &'static V41Vision {
-    &V41_VISION
+pub fn codec() -> Arc<ImageFrontEnd> {
+    Arc::clone(&V41_VISION)
 }
 
-fn grid(grid: sparkflash_vision::Grid) -> ImageGrid {
-    ImageGrid {
-        n_llm_h: grid.n_llm_h,
-        n_llm_w: grid.n_llm_w,
-        best_height: grid.best_height,
-        best_width: grid.best_width,
-        line_stride: grid.n_llm_w + 1,
-    }
-}
+#[cfg(test)]
+mod tests {
+    use sparkflash_model::vision::VisionCodec as _;
 
-fn prepared(image: V41PreparedImage) -> PreparedImage {
-    PreparedImage {
-        grid: grid(image.grid),
-        pixels: image.pixels,
-        key: image.key,
-    }
-}
-
-fn v41_prepared(image: &PreparedImage) -> V41PreparedImage {
-    V41PreparedImage {
-        grid: sparkflash_vision::Grid {
-            n_llm_h: image.grid.n_llm_h,
-            n_llm_w: image.grid.n_llm_w,
-            best_height: image.grid.best_height,
-            best_width: image.grid.best_width,
-        },
-        pixels: Arc::clone(&image.pixels),
-        key: image.key,
-        format: ImageFormat::Png,
-        source: (0, 0),
-    }
-}
-
-fn span(span: sparkflash_vision::ImageSpan) -> ImageSpan {
-    ImageSpan {
-        start: span.start,
-        grid: grid(span.grid),
-        key: span.key,
-    }
-}
-
-fn error(error: sparkflash_vision::VisionError) -> VisionError {
-    VisionError::new(error.to_string())
-}
-
-impl VisionCodec for V41Vision {
-    fn image_token_id(&self) -> u32 {
-        IMAGE_TOKEN_ID
-    }
-
-    fn prepare(&self, bytes: &[u8], options: &VisionOptions) -> Result<PreparedImage, VisionError> {
-        let options = PrepOptions {
-            limits: DecodeLimits {
-                max_bytes: options.max_bytes,
-                max_dimension: options.max_dimension,
-            },
-            max_long_side: options.max_long_side,
-            ..PrepOptions::default()
-        };
-        sparkflash_vision::prepare(bytes, &options)
-            .map(prepared)
-            .map_err(error)
-    }
-
-    fn expand(
-        &self,
-        prompt: &[u32],
-        images: &[PreparedImage],
-    ) -> Result<(Vec<u32>, Vec<ImageSpan>), VisionError> {
-        let images: Vec<V41PreparedImage> = images.iter().map(v41_prepared).collect();
-        let (ids, spans) = sparkflash_vision::span::expand(prompt, &images).map_err(error)?;
-        Ok((ids, spans.into_iter().map(span).collect()))
+    #[test]
+    fn the_carried_release_builds_its_front_end() {
+        let front = super::codec();
+        assert_eq!(front.image_token_id(), sparkflash_vision::IMAGE_TOKEN_ID);
+        // The rows span: the placeholder's expansion writes the start, newline and end rows.
+        assert!(front.delimiters().is_none());
     }
 }

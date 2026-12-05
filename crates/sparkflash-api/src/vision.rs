@@ -309,13 +309,13 @@ pub fn place_images(
 mod tests {
     use super::*;
     use sparkflash_model::vision::ImageGrid;
-    use sparkflash_model_deepseek_v41::vision::V41Vision;
+    use sparkflash_vision::front_end::ImageFrontEnd;
 
     /// A 1x1 PNG, base64.
     const DOT: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
 
-    fn vision() -> V41Vision {
-        V41Vision
+    fn vision() -> Arc<ImageFrontEnd> {
+        sparkflash_model_deepseek_v41::vision::codec()
     }
 
     #[test]
@@ -370,17 +370,17 @@ mod tests {
             {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{DOT}")}},
         ]}]});
         let (images, _) = take_chat_images(&body).unwrap();
-        let prepared = prepare_images(images, false, Arc::new(vision()))
+        let prepared = prepare_images(images, false, vision())
             .await
             .unwrap();
         assert_eq!(prepared[0].grid.tokens(), 184);
         let id = vision().image_token_id();
-        let (ids, placed) = place_images(&[1, id, 2], prepared, &vision()).unwrap();
+        let (ids, placed) = place_images(&[1, id, 2], prepared, &*vision()).unwrap();
         assert_eq!(ids.len(), 186);
         assert_eq!(placed[0].span.start, 1);
         assert_eq!(image_tokens(&placed), 184);
         assert_eq!(placed[0].pixels.len(), 546 * 546 * 3);
-        assert!(place_images(&[1, 2], Vec::new(), &vision()).is_ok());
+        assert!(place_images(&[1, 2], Vec::new(), &*vision()).is_ok());
         assert_eq!(
             ImageGrid {
                 n_llm_h: 1,
@@ -402,7 +402,7 @@ mod tests {
             },
             low_detail: false,
         }];
-        let error = prepare_images(url, false, Arc::new(vision()))
+        let error = prepare_images(url, false, vision())
             .await
             .unwrap_err();
         assert!(
@@ -414,11 +414,11 @@ mod tests {
             low_detail: false,
         }];
         assert!(
-            prepare_images(placeholder, true, Arc::new(vision()))
+            prepare_images(placeholder, true, vision())
                 .await
                 .is_err()
         );
         let id = vision().image_token_id();
-        assert!(place_images(&[id, id], Vec::new(), &vision()).is_err());
+        assert!(place_images(&[id, id], Vec::new(), &*vision()).is_err());
     }
 }
