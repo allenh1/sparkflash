@@ -1926,3 +1926,22 @@ variable = "reasoning_effort"
 names = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 range = [0.0, 0.99]
 off = ["none"]
+
+# The image processor (doc 11 V1a, D212), from image_processing_inkling2.py: no resize (the
+# image's own pixels on the patch x merge cell grid, which the processor's size restates),
+# convert_to_rgb composites alpha onto an 8-pixel checkerboard of 204 and 153 (the top-left
+# square light), the kernel pads the cells' right and bottom edges with the sample -1.0, and the
+# rescale and normalisation fuse into (v - 127.5) / 127.5. The template writes
+# <|content_image|> and <|end_message|> around the placeholder (D211).
+[image]
+plan = "cells"
+form = "fused"
+mean = [0.5, 0.5, 0.5]
+std = [0.5, 0.5, 0.5]
+fill = -1.0
+placement = "none"
+alpha = "checkerboard"
+checker = { light = 204, dark = 153, square = 8 }
+span = "enclosed"
+open = "<|content_image|>"
+close = "<|end_message|>"

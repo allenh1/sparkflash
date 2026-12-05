@@ -47,6 +47,7 @@ pub mod facts;
 pub mod format;
 pub mod generation;
 pub mod gumbel;
+pub mod image_processor;
 pub mod layout;
 pub mod ledger;
 pub mod numerics;

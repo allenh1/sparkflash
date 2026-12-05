@@ -149,6 +149,7 @@ pub fn plan_grid(width: usize, height: usize, geometry: &Geometry) -> Grid {
 }
 
 pub mod inkling;
+pub mod smart_resize;
 
 /// GLM-5.3-Flash's plan constants (`Glm5NextImageProcessor`, `image_processing_glm5_next.py`).
 ///
