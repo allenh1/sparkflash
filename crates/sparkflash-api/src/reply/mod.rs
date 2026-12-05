@@ -31,15 +31,20 @@
 //! reasoning and tool call back; a layout's `[reply] format` only settles a tie (doc 11 T1).
 
 pub mod dsml;
+pub mod plain;
 mod probe;
 pub mod tool_block;
 pub mod tool_call_arg_key;
 pub mod tool_call_function;
 pub mod typed_messages;
 
+use std::sync::Arc;
+
 use serde_json::Value;
 use sparkflash_model::prompt::PromptCodec;
 use thiserror::Error;
+
+use crate::engine::InferenceEngine;
 
 use self::tool_block::{CALL_CLOSE, CALL_OPEN};
 
@@ -89,6 +94,43 @@ pub struct ReplyFormat {
     pub at_router: bool,
     /// Parses a whole reply; `thinking` says the reply starts inside an open reasoning block.
     pub parse: fn(&str, bool) -> Parsed,
+    /// The engine layer that reads this format's replies, or None where the router parses them.
+    /// The flag says the wrapped engine already splits the reasoning channel ([Layer::CallsOnly]).
+    pub layer: Option<fn(Arc<dyn InferenceEngine>, bool) -> Arc<dyn InferenceEngine>>,
+}
+
+/// What the engine a reply layer wraps already does with the reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Layer {
+    /// The engine streams the raw reply: the layer splits reasoning, content and calls.
+    Full,
+    /// The engine splits the reasoning channel itself (the device driver closes it on the
+    /// `</think>` id): the layer lifts only the calls out of the content. A format whose
+    /// reasoning is not a `</think>` channel (typed messages) still takes its full layer.
+    CallsOnly,
+}
+
+fn layer_arg_key(engine: Arc<dyn InferenceEngine>, calls_only: bool) -> Arc<dyn InferenceEngine> {
+    if calls_only {
+        tool_call_arg_key::ArgKeyReplyEngine::calls(engine)
+    } else {
+        tool_call_arg_key::ArgKeyReplyEngine::layer(engine)
+    }
+}
+
+fn layer_function(engine: Arc<dyn InferenceEngine>, calls_only: bool) -> Arc<dyn InferenceEngine> {
+    if calls_only {
+        tool_call_function::FunctionReplyEngine::calls(engine)
+    } else {
+        tool_call_function::FunctionReplyEngine::layer(engine)
+    }
+}
+
+fn layer_typed_messages(
+    engine: Arc<dyn InferenceEngine>,
+    _calls_only: bool,
+) -> Arc<dyn InferenceEngine> {
+    typed_messages::TypedMessagesReplyEngine::layer(engine)
 }
 
 /// Every reply format the server parses.
@@ -99,6 +141,7 @@ pub static FORMATS: [ReplyFormat; 4] = [
         markers: &[],
         at_router: true,
         parse: parse_dsml,
+        layer: None,
     },
     ReplyFormat {
         name: "tool_call_arg_key",
@@ -106,6 +149,7 @@ pub static FORMATS: [ReplyFormat; 4] = [
         markers: &[CALL_OPEN, CALL_CLOSE],
         at_router: false,
         parse: parse_arg_key,
+        layer: Some(layer_arg_key),
     },
     ReplyFormat {
         name: "tool_call_function",
@@ -113,6 +157,7 @@ pub static FORMATS: [ReplyFormat; 4] = [
         markers: &[CALL_OPEN, CALL_CLOSE],
         at_router: false,
         parse: parse_function,
+        layer: Some(layer_function),
     },
     ReplyFormat {
         name: "typed_messages",
@@ -120,6 +165,7 @@ pub static FORMATS: [ReplyFormat; 4] = [
         markers: typed_messages::MARKERS,
         at_router: false,
         parse: parse_typed_messages,
+        layer: Some(layer_typed_messages),
     },
 ];
 
@@ -259,6 +305,9 @@ fn known_formats() -> String {
 #[derive(Debug, Clone, Copy)]
 pub struct Reply {
     format: Option<&'static ReplyFormat>,
+    /// Whether a plain reply refuses a request that offers tools (the default; the waiver is
+    /// SPARKFLASH_IGNORE_UNAPPLIED_OPTIONS).
+    refuse_tools: bool,
 }
 
 impl Reply {
@@ -273,6 +322,7 @@ impl Reply {
             .find(|format| format.name == name)
             .map(|format| Self {
                 format: Some(format),
+                refuse_tools: true,
             })
             .ok_or_else(|| ReplyError::Unknown(name.to_owned()))
     }
@@ -280,7 +330,10 @@ impl Reply {
     /// Plain text: no format lifts tool calls.
     #[must_use]
     pub const fn plain() -> Self {
-        Self { format: None }
+        Self {
+            format: None,
+            refuse_tools: true,
+        }
     }
 
     /// The format a model writes, learned from its own prompt.
@@ -338,6 +391,7 @@ impl Reply {
                 .find(|format| format.name == name)
                 .map(|format| Self {
                     format: Some(format),
+                    refuse_tools: true,
                 })
                 .ok_or_else(|| ReplyError::NamedNotMatched {
                     name: name.to_owned(),
@@ -351,11 +405,35 @@ impl Reply {
             }),
             [format] => Ok(Self {
                 format: Some(format),
+                refuse_tools: true,
             }),
             _ => Err(ReplyError::Ambiguous {
                 matched: names(&matched),
             }),
         }
+    }
+
+    /// The format a checkpoint's replies are read in: [Self::choose] over `codec`, stopping where
+    /// the checkpoint's generation stops (its `eos_token_id`s, `generation_config.json`'s
+    /// included), with the layout that describes the checkpoint settling a tie.
+    ///
+    /// # Errors
+    ///
+    /// The checkpoint's configuration or layouts do not read, or no single format matches.
+    pub fn for_checkpoint(
+        codec: &dyn PromptCodec,
+        architecture: &sparkflash_model::Architecture,
+    ) -> Result<Self, String> {
+        let layout = sparkflash_model::layout::matching(architecture)
+            .map_err(|error| format!("the reply format: {error}"))?;
+        Self::choose(
+            codec,
+            &architecture.tokens.eos_token_ids,
+            layout
+                .as_ref()
+                .and_then(|layout| layout.reply_format.as_deref()),
+        )
+        .map_err(|error| format!("the reply format: {error}"))
     }
 
     /// The format's name, or "plain".
@@ -374,6 +452,41 @@ impl Reply {
     #[must_use]
     pub fn at_router(&self) -> bool {
         self.format.is_some_and(|format| format.at_router)
+    }
+
+    /// `engine` read through this format's layer; the engine itself where the router parses the
+    /// reply (DSML). A plain reply claims no tools and refuses a request that offers them
+    /// ([plain::PlainReplyEngine]) unless [Self::waiving_the_tools_refusal] waived that.
+    #[must_use]
+    pub fn layer(
+        &self,
+        engine: Arc<dyn InferenceEngine>,
+        layer: Layer,
+    ) -> Arc<dyn InferenceEngine> {
+        match self.format {
+            None => plain::PlainReplyEngine::layer(engine, self.refuse_tools),
+            Some(format) => match format.layer {
+                Some(wrap) => wrap(engine, layer == Layer::CallsOnly),
+                None => engine,
+            },
+        }
+    }
+
+    /// This reply with a plain reply's tools refusal waived: offered tools are served and any
+    /// call text stays in the content (the SPARKFLASH_IGNORE_UNAPPLIED_OPTIONS opt-out).
+    #[must_use]
+    pub const fn waiving_the_tools_refusal(mut self) -> Self {
+        self.refuse_tools = false;
+        self
+    }
+
+    /// DeepSeek's DSML, parsed at the router: the reply of a server that names no other.
+    #[must_use]
+    pub fn router_default() -> Self {
+        Self {
+            format: FORMATS.iter().find(|format| format.at_router),
+            refuse_tools: true,
+        }
     }
 
     /// The spellings a decoded reply must keep for the format's parser.

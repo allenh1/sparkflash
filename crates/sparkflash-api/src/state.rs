@@ -186,6 +186,9 @@ pub struct AppState {
     numerics: Option<Arc<NumericsIdentity>>,
     /// The advertised knobs with the values this process resolved, for the card's `settings`.
     settings: Arc<[sparkflash_model::settings::Resolved]>,
+    /// The format the served model writes its replies in (doc 11 T1). The router parses DSML
+    /// itself and only for a DSML reply; every other format is a layer around [Self::engine].
+    reply: crate::reply::Reply,
 }
 
 impl AppState {
@@ -213,7 +216,26 @@ impl AppState {
             build_id: Some(crate::build::id().into()),
             numerics: None,
             settings: Arc::from(Vec::new()),
+            reply: crate::reply::Reply::router_default(),
         }
+    }
+
+    /// Serves `reply`: the engine is read through its format's layer, and the router parses
+    /// DSML only when `reply` is DSML. `layer` says what the engine already splits itself.
+    ///
+    /// Every serve path names its reply here; a state that names none parses DSML at the router,
+    /// as DeepSeek's serving always has.
+    #[must_use]
+    pub fn with_reply(mut self, reply: crate::reply::Reply, layer: crate::reply::Layer) -> Self {
+        self.engine = reply.layer(self.engine, layer);
+        self.reply = reply;
+        self
+    }
+
+    /// The format the served model's replies are read in.
+    #[must_use]
+    pub fn reply(&self) -> crate::reply::Reply {
+        self.reply
     }
 
     /// Records the checkpoint path this process loaded, for the model card.

@@ -37,7 +37,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use sparkflash_api::engine::InferenceEngine as ApiInferenceEngine;
+use sparkflash_api::reply::Reply;
 use sparkflash_model::prompt::PromptError;
 use sparkflash_model::{
     Architecture, Arm as _, Capabilities, ModelBackend, ModelDescriptor, ModelProfile, PromptCodec,
@@ -450,6 +450,32 @@ fn profile_with(
 /// # Errors
 /// The resolution or plan failed, the plan has unresolved parts (the exact list is returned),
 /// the tokenizer cannot be named, or the backend cannot open.
+/// The format a checkpoint's replies are read in, probed from its own prompt codec (doc 11 T1),
+/// announced on the boot line.
+pub(crate) fn checkpoint_reply(
+    seam: &dyn PromptCodec,
+    architecture: &Architecture,
+) -> Result<Reply, String> {
+    let reply = Reply::for_checkpoint(seam, architecture)?;
+    eprintln!("sparkflash serve: reply format {}", reply.name());
+    Ok(waive_the_tools_refusal(reply))
+}
+
+/// `reply` with a plain reply's tools refusal waived when SPARKFLASH_IGNORE_UNAPPLIED_OPTIONS=1:
+/// a request that offers tools to a model that never writes a call is then served, with any call
+/// text left in the content, and the boot line says so.
+pub(crate) fn waive_the_tools_refusal(reply: Reply) -> Reply {
+    let waived = std::env::var("SPARKFLASH_IGNORE_UNAPPLIED_OPTIONS").as_deref() == Ok("1");
+    if reply.format().is_none() && waived {
+        eprintln!(
+            "sparkflash serve: SPARKFLASH_IGNORE_UNAPPLIED_OPTIONS=1: requests that offer tools \
+             are served with any call text left as content"
+        );
+        return reply.waiving_the_tools_refusal();
+    }
+    reply
+}
+
 pub(crate) fn serve(options: &ServeOptions) -> Result<ExitCode, String> {
     let checkpoint = resolve(options)?;
     let on_device = device_family(&checkpoint.architecture.family, &checkpoint.directory);
@@ -509,18 +535,23 @@ pub(crate) fn serve(options: &ServeOptions) -> Result<ExitCode, String> {
     }
     // Dory builds its own codec in its own branch (D172); every other family goes through the
     // shared codec choice.
-    let (seam, dialect) = if checkpoint.plan.family() == "dory" {
-        dory_codec(
+    let (seam, reply) = if checkpoint.plan.family() == "dory" {
+        let (seam, _) = dory_codec(
             &checkpoint.directory,
             &checkpoint.architecture,
             options.tokenizer.as_deref(),
-        )?
+        )?;
+        // Dory's reply is named, not probed: its codec stays in its crate (D172).
+        let reply = Reply::named("tool_call_function").map_err(|error| error.to_string())?;
+        (seam, reply)
     } else {
-        codec(
+        let (seam, _) = codec(
             &checkpoint.directory,
             &checkpoint.architecture,
             options.tokenizer.as_deref(),
-        )?
+        )?;
+        let reply = checkpoint_reply(seam.as_ref(), &checkpoint.architecture)?;
+        (seam, reply)
     };
     // A canonical family's served descriptor takes its capabilities from the registry, so the
     // dynamic route does not re-advertise a control the arm's template does not consume.
@@ -574,16 +605,16 @@ pub(crate) fn serve(options: &ServeOptions) -> Result<ExitCode, String> {
         "dory" => match options.recurrence.as_ref() {
             #[cfg(feature = "cuda")]
             Some(group) => super::recurrence::serve(
-                checkpoint, descriptor, seam, dialect, context, options, group,
+                checkpoint, descriptor, seam, reply, context, options, group,
             ),
             #[cfg(not(feature = "cuda"))]
             Some(_) => Err(
                 "--recurrence-rank runs the Dory device arm over NCCL, and this build has no cuda feature"
                     .to_owned(),
             ),
-            None => serve_dory_host(checkpoint, descriptor, seam, dialect, context, options),
+            None => serve_dory_host(checkpoint, descriptor, seam, reply, context, options),
         },
-        _ => serve_novel(checkpoint, descriptor, seam, dialect, context, options),
+        _ => serve_novel(checkpoint, descriptor, seam, reply, context, options),
     }
 }
 
@@ -664,7 +695,7 @@ fn serve_novel(
     checkpoint: DynamicCheckpoint,
     descriptor: ModelDescriptor,
     seam: Arc<dyn PromptCodec>,
-    dialect: Dialect,
+    reply: Reply,
     context: usize,
     options: &ServeOptions,
 ) -> Result<ExitCode, String> {
@@ -675,7 +706,7 @@ fn serve_novel(
             &checkpoint,
             descriptor,
             seam,
-            dialect,
+            reply,
             context,
             options,
             tp4,
@@ -738,7 +769,7 @@ fn serve_novel(
                     Box::new(backend),
                     descriptor,
                     seam,
-                    dialect,
+                    reply,
                     &options,
                     &banner,
                 );
@@ -766,7 +797,7 @@ fn serve_novel(
          {reason}",
         checkpoint.model_id
     );
-    serve_host(checkpoint, descriptor, seam, dialect, context, options)
+    serve_host(checkpoint, descriptor, seam, reply, context, options)
 }
 
 /// Serves one rank of a `--tp4-rank` group on the shared dense device arm: each rank opens its
@@ -781,7 +812,7 @@ fn serve_dense_group(
     checkpoint: &DynamicCheckpoint,
     descriptor: ModelDescriptor,
     seam: Arc<dyn PromptCodec>,
-    dialect: Dialect,
+    reply: Reply,
     context: usize,
     options: &ServeOptions,
     tp4: &super::Tp4ServeOptions,
@@ -883,7 +914,7 @@ fn serve_dense_group(
         Box::new(backend),
         descriptor,
         seam,
-        dialect,
+        reply,
         &options,
         &banner,
         tp4.world_size,
@@ -912,7 +943,7 @@ fn serve_host(
     checkpoint: DynamicCheckpoint,
     descriptor: ModelDescriptor,
     seam: Arc<dyn PromptCodec>,
-    dialect: Dialect,
+    reply: Reply,
     context: usize,
     options: &ServeOptions,
 ) -> Result<ExitCode, String> {
@@ -931,68 +962,20 @@ fn serve_host(
         descriptor.weights_id,
         checkpoint.directory.display()
     );
-    serve_backend(
-        Box::new(backend),
-        descriptor,
-        seam,
-        dialect,
-        options,
-        &banner,
-    )
+    serve_backend(Box::new(backend), descriptor, seam, reply, options, &banner)
 }
 
-/// The response engine `dialect` reads replies with, over the raw driver: the one place a
-/// dialect meets its family's reasoning and tool channels.
-pub(crate) fn respond(
-    dialect: Dialect,
-    driver: Arc<dyn ApiInferenceEngine>,
-) -> Arc<dyn ApiInferenceEngine> {
-    match dialect {
-        // Splits the model reasoning block into reasoning_content and lifts its <tool_call> XML
-        // into native tool calls (sparkflash_api::glm).
-        Dialect::Glm => sparkflash_api::reply::tool_call_arg_key::ArgKeyReplyEngine::layer(driver),
-        Dialect::Qwen | Dialect::Qwen4 | Dialect::Dory => {
-            sparkflash_api::reply::tool_call_function::FunctionReplyEngine::layer(driver)
-        }
-        Dialect::Deepseek => driver,
-        Dialect::Inkling => {
-            sparkflash_api::reply::typed_messages::TypedMessagesReplyEngine::layer(driver)
-        }
-    }
-}
-
-/// The response engine the four-rank device driver answers through in `dialect`. The device
-/// driver splits a `</think>` reasoning channel and DeepSeek's calls itself, so the dialects it
-/// already served keep its raw replies. Inkling's channels are marker tokens no driver reads:
-/// without its layer a thinking message, the answer and a call's JSON reached the client as one
-/// content string, and no call was ever lifted.
-pub(crate) fn respond_device(
-    dialect: Dialect,
-    driver: Arc<dyn ApiInferenceEngine>,
-) -> Arc<dyn ApiInferenceEngine> {
-    match dialect {
-        Dialect::Inkling => respond(dialect, driver),
-        // The driver closes Qwen4's reasoning channel on the `</think>` id, but its
-        // `<tool_call>` markers are control tokens of this release's tokenizer: a reply decoded
-        // without them reached the client as bare `<function=...>` text and no call was lifted.
-        Dialect::Qwen4 => {
-            sparkflash_api::reply::tool_call_function::FunctionReplyEngine::calls(driver)
-        }
-        Dialect::Deepseek | Dialect::Qwen | Dialect::Glm | Dialect::Dory => driver,
-    }
-}
-
-/// Serves `backend` behind HTTP through the generic host driver, in `dialect`, under the TP=1
+/// Serves `backend` behind HTTP through the generic host driver, read as `reply`, under the TP=1
 /// numerics key; `banner` is the boot line's description of what answers.
 pub(crate) fn serve_backend(
     backend: Box<dyn ModelBackend>,
     descriptor: ModelDescriptor,
     seam: Arc<dyn PromptCodec>,
-    dialect: Dialect,
+    reply: Reply,
     options: &ServeOptions,
     banner: &str,
 ) -> Result<ExitCode, String> {
-    serve_backend_world(backend, descriptor, seam, dialect, options, banner, 1)
+    serve_backend_world(backend, descriptor, seam, reply, options, banner, 1)
 }
 
 /// Serves `backend` behind HTTP in a group of `world` ranks, under that group's numerics key.
@@ -1005,7 +988,7 @@ pub(crate) fn serve_backend_world(
     backend: Box<dyn ModelBackend>,
     descriptor: ModelDescriptor,
     seam: Arc<dyn PromptCodec>,
-    dialect: Dialect,
+    reply: Reply,
     options: &ServeOptions,
     banner: &str,
     world: usize,
@@ -1018,7 +1001,7 @@ pub(crate) fn serve_backend_world(
         seam,
         ceiling,
         world,
-        Some(dialect),
+        reply,
         &format!("sparkflash serve: {banner}"),
         options.concurrency,
     )
@@ -1030,7 +1013,7 @@ fn serve_dory_host(
     checkpoint: DynamicCheckpoint,
     descriptor: ModelDescriptor,
     seam: Arc<dyn PromptCodec>,
-    dialect: Dialect,
+    reply: Reply,
     context: usize,
     options: &ServeOptions,
 ) -> Result<ExitCode, String> {
@@ -1087,7 +1070,7 @@ fn serve_dory_host(
         descriptor.weights_id,
         checkpoint.directory.display(),
     );
-    serve_backend(backend, descriptor, seam, dialect, &options, &banner)
+    serve_backend(backend, descriptor, seam, reply, &options, &banner)
 }
 
 /// Whether a non-registry `--model` names a DeepSeek checkpoint, which the existing reference

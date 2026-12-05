@@ -1354,6 +1354,8 @@ struct RequestBuilder {
     vision: Vec<VisionImage>,
     /// The schema a structured-output request must satisfy, when the engine enforces one.
     constraint: Option<serde_json::Value>,
+    /// Whether the request offered tools (D183).
+    tools_offered: bool,
 }
 
 /// V4.1 thinking-mode sampling policy, adopted from deepseek-recipe 0.2.
@@ -1415,6 +1417,7 @@ impl RequestBuilder {
             trace_steps: self.trace.map_or(0, |directive| directive.steps),
             constraint: self.constraint,
             forced_tokens: Vec::new(),
+            tools_offered: self.tools_offered,
         })
     }
 }
@@ -2361,6 +2364,7 @@ async fn chat_completions(
         trace,
         vision,
         constraint: constraint_schema(request.response_format.as_ref()),
+        tools_offered,
     }
     .build()?;
     // One engine request per choice. The reference engine serves one sequence per request, so n
@@ -2424,7 +2428,7 @@ async fn chat_completions(
             if let Some(prefix) = tool_policy.forced_prefix.as_deref() {
                 output.content = format!("{prefix}{}", output.content);
             }
-            if tools_offered {
+            if tools_offered && state.reply().at_router() {
                 apply_deepseek_v41_tool_parser(output, &state);
             }
             if !tool_policy.parallel && output.tool_calls.len() > 1 {
@@ -2756,8 +2760,9 @@ fn chat_stream_response(
     // The parser runs whenever the client offered tools. It used to be switched off for
     // streaming-logprob requests, which left the raw DSML block in the content; vLLM parses that
     // combination too and puts the logprob entries on the same chunks as the tool-call deltas, so
-    // the assembler above carries both.
-    let parse_tool_calls = tools_offered;
+    // the assembler above carries both. Only a DSML reply is parsed here: every other format is
+    // lifted by its layer around the engine (doc 11 T1).
+    let parse_tool_calls = tools_offered && state.reply().at_router();
     let logprob_mode = logprob_info.wants_sample();
     let choice_count = requests.len();
     let prompt_tokens = requests
@@ -3451,6 +3456,7 @@ async fn completions(
                 trace,
                 vision: Vec::new(),
                 constraint: None,
+                tools_offered: false,
             }
             .build()?;
             engine_request.forced_tokens = forced_tokens.clone();
@@ -5725,6 +5731,7 @@ fn responses_stream_response(
     context: ResponsesStreamContext,
     trace: Option<TraceDirective>,
 ) -> Response {
+    let at_router = state.reply().at_router();
     let engine = Arc::clone(&state.engine);
     let metrics = Arc::clone(&state.metrics);
     let counter = state.id_counter();
@@ -5751,7 +5758,8 @@ fn responses_stream_response(
             }
         };
         let mut items = ResponsesStreamItems::new();
-        let mut parser = tools_offered.then(dsml::ToolCallStreamParser::new);
+        let mut parser =
+            (tools_offered && at_router).then(dsml::ToolCallStreamParser::new);
         let mut parser_refusal: Option<String> = None;
         yield Ok::<Bytes, Infallible>(responses_sse_event(
             "response.created",
@@ -6072,6 +6080,7 @@ async fn responses(
         trace,
         vision,
         constraint: None,
+        tools_offered: bridge.tools_offered,
     }
     .build()?;
     state
@@ -6097,7 +6106,7 @@ async fn responses(
     }
     let _binding = RequestTraceBinding::new(trace_id);
     let mut output = drive_engine(state.engine.as_ref(), engine_request).await?;
-    if bridge.tools_offered {
+    if bridge.tools_offered && state.reply().at_router() {
         apply_deepseek_v41_tool_parser(&mut output, &state);
     }
     if !bridge.parallel_tool_calls && output.tool_calls.len() > 1 {
@@ -6467,6 +6476,7 @@ fn messages_stream_response(
     context: AnthropicStreamContext,
     trace: Option<TraceDirective>,
 ) -> Response {
+    let at_router = state.reply().at_router();
     let engine = Arc::clone(&state.engine);
     let metrics = Arc::clone(&state.metrics);
     let counter = state.id_counter();
@@ -6490,7 +6500,8 @@ fn messages_stream_response(
             }
         };
         let mut items = AnthropicStreamItems::new();
-        let mut parser = tools_offered.then(dsml::ToolCallStreamParser::new);
+        let mut parser =
+            (tools_offered && at_router).then(dsml::ToolCallStreamParser::new);
         let mut parser_refusal: Option<String> = None;
         // The engine's first event carries the cache hit, which Anthropic's message_start usage
         // must partition the same way message_delta does. Read that event before starting the
@@ -6790,6 +6801,7 @@ async fn messages(
         trace,
         vision,
         constraint: None,
+        tools_offered: bridge.tools_offered,
     }
     .build()?;
     state
@@ -6813,7 +6825,7 @@ async fn messages(
     }
     let _binding = RequestTraceBinding::new(trace_id);
     let mut output = drive_engine(state.engine.as_ref(), engine_request).await?;
-    if bridge.tools_offered {
+    if bridge.tools_offered && state.reply().at_router() {
         apply_deepseek_v41_tool_parser(&mut output, &state);
     }
     if !bridge.parallel_tool_calls && output.tool_calls.len() > 1 {

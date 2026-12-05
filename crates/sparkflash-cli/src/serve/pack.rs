@@ -30,6 +30,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use sparkflash_api::engine::InferenceEngine as ApiInferenceEngine;
+use sparkflash_api::reply::Reply;
 use sparkflash_kernels::images::CUDA_ARCH;
 use sparkflash_model::numerics::ConfigKey;
 use sparkflash_model::{Dialect, ModelBackend, ModelDescriptor, ModelProfile, PromptCodec, Target};
@@ -146,6 +147,13 @@ pub(super) trait PackArm {
 
 /// The dialect a release's replies are read in: the one its registration declares
 /// ([sparkflash_model::Tokenizer::dialect]).
+/// The format a pack's checkpoint replies in, probed from its codec (doc 11 T1).
+fn pack_reply(seam: &dyn PromptCodec, directory: &Path) -> Result<Reply, String> {
+    let architecture = sparkflash_model::Architecture::from_checkpoint_dir(directory)
+        .map_err(|error| format!("{}: {error}", directory.display()))?;
+    super::dynamic::checkpoint_reply(seam, &architecture)
+}
+
 fn dialect<R: Release>() -> Dialect {
     R::ARM
         .tokenizer()
@@ -977,8 +985,12 @@ fn serve_host<R: Release>(options: &ServeOptions) -> Result<ExitCode, String> {
         directory.display()
     );
     // The byte codec's output is arbitrary text, not the released template's channels, so the
-    // fixture stays on the raw driver.
-    let dialect = (!options.synthetic).then(dialect::<R>);
+    // fixture takes the router's default reply.
+    let reply = if options.synthetic {
+        Reply::router_default()
+    } else {
+        pack_reply(seam.as_ref(), &directory)?
+    };
     serve_backend(
         options,
         Box::new(backend),
@@ -986,15 +998,15 @@ fn serve_host<R: Release>(options: &ServeOptions) -> Result<ExitCode, String> {
         seam,
         options.output_ceiling(R::max_output_tokens()),
         1,
-        dialect,
+        reply,
         &banner,
         options.concurrency,
     )
 }
 
 /// Serves `backend` behind the generic host driver ([`sparkflash_serve::HostDriver`]): one
-/// session a concurrent request, `dialect`'s response engine over it when given
-/// ([super::dynamic::respond]), and the numerics key of a group of `world` ranks. Every route
+/// session a concurrent request, read as `reply` (its format's layer over the driver, or the
+/// router's DSML parser), and the numerics key of a group of `world` ranks. Every route
 /// that serves a [`ModelBackend`] serves it here, typed or dynamic, on one node or as rank 0 of a
 /// group's fused lanes; `banner` announces what is served and `descriptor` is what `/v1/models`
 /// names.
@@ -1008,7 +1020,7 @@ pub(super) fn serve_backend(
     seam: Arc<dyn PromptCodec>,
     max_tokens: usize,
     world: usize,
-    dialect: Option<Dialect>,
+    reply: Reply,
     banner: &str,
     concurrency: usize,
 ) -> Result<ExitCode, String> {
@@ -1026,13 +1038,9 @@ pub(super) fn serve_backend(
     let metrics = driver.metrics();
     println!("{banner}");
     let driver: Arc<dyn ApiInferenceEngine> = Arc::new(driver);
-    let engine = match dialect {
-        Some(dialect) => super::dynamic::respond(dialect, driver),
-        None => driver,
-    };
     let numerics = ConfigKey::tp(descriptor.id.clone(), world, options.numerics, CUDA_ARCH);
     Ok(serve_with_seam(
-        engine, metrics, seam, None, options, descriptor, numerics,
+        driver, metrics, seam, None, options, descriptor, numerics, reply,
     ))
 }
 
@@ -1109,6 +1117,7 @@ pub(super) fn serve_arm_identity<R: Release>(
         inner: backend,
         descriptor: descriptor.clone(),
     };
+    let reply = pack_reply(seam.as_ref(), &directory)?;
     serve_backend(
         options,
         Box::new(backend),
@@ -1116,7 +1125,7 @@ pub(super) fn serve_arm_identity<R: Release>(
         seam,
         options.output_ceiling(R::max_output_tokens()),
         1,
-        Some(dialect::<R>()),
+        reply,
         &banner,
         options.concurrency,
     )
@@ -1207,6 +1216,7 @@ fn serve_group<R: Release>(
     // The prompt seam and the detokenizer are the same file; load it before the rank upload so a
     // missing tokenizer costs a startup message, not a load.
     let (tokenizer, seam) = pack_seam::<R>(options, &directory, &config)?;
+    let reply = pack_reply(seam.as_ref(), &directory)?;
     let descriptor = R::Arm::descriptor(&config, context)?;
     let mut rank_config = tp4_rank_config(options, tp4, TP4_CONTROL_TIMEOUT)?;
     rank_config.context = context;
@@ -1231,7 +1241,6 @@ fn serve_group<R: Release>(
         tp4.control_port
     );
     let metrics = driver.metrics();
-    let engine = super::dynamic::respond(dialect::<R>(), Arc::new(driver));
     let numerics = ConfigKey::tp(
         descriptor.id.clone(),
         tp4.world_size,
@@ -1239,7 +1248,14 @@ fn serve_group<R: Release>(
         CUDA_ARCH,
     );
     Ok(serve_with_seam(
-        engine, metrics, seam, None, options, descriptor, numerics,
+        Arc::new(driver),
+        metrics,
+        seam,
+        None,
+        options,
+        descriptor,
+        numerics,
+        reply,
     ))
 }
 
@@ -1279,6 +1295,7 @@ fn serve_group_lanes<R: Release>(
         lanes
     );
     let descriptor = backend.descriptor().clone();
+    let reply = pack_reply(seam.as_ref(), directory)?;
     serve_backend(
         options,
         backend,
@@ -1286,7 +1303,7 @@ fn serve_group_lanes<R: Release>(
         seam,
         options.output_ceiling(R::max_output_tokens()),
         tp4.world_size,
-        Some(dialect::<R>()),
+        reply,
         &banner,
         lanes,
     )
