@@ -754,6 +754,19 @@ extern "C" __global__ __launch_bounds__(256, 4) void token_expert_gate_up_fp8_he
         table, nullptr, indices, perm, run_bounds, x, activated, slots, hidden, intermediate);
 }
 
+// The held FP8 pass under a release's swiglu_limit: token_expert_gate_up_fp8_held's arguments
+// and a positive `limit`, applied after the projections are rounded (the host's order).
+extern "C" __global__ __launch_bounds__(256, 4) void token_expert_gate_up_fp8_held_clamped(
+    const unsigned long long* __restrict__ table, const int* __restrict__ indices,
+    const int* __restrict__ perm, const int* __restrict__ run_bounds,
+    const float* __restrict__ x, float* __restrict__ activated, int slots, int hidden,
+    int intermediate, float limit) {
+    OPT_PDL_ENTRY();
+    token_expert_gate_up_body<TOKEN_QUANT_FP8, true, true>(table, nullptr, indices, perm,
+                                                           run_bounds, x, activated, slots,
+                                                           hidden, intermediate, limit);
+}
+
 // The FP8 pass under a release's swiglu_limit: the same arguments and a positive `limit`.
 extern "C" __global__ __launch_bounds__(256, 4) void token_expert_gate_up_fp8_clamped(
     const unsigned long long* __restrict__ table, const int* __restrict__ indices,
@@ -981,6 +994,42 @@ extern "C" __global__ __launch_bounds__(256, 4) void token_expert_down_bf16(
     token_expert_down_body<TOKEN_QUANT_BF16>(table, nullptr, indices, perm, run_bounds, weights,
                                          activated, partials, slots, hidden, intermediate,
                                          weight_stride);
+}
+
+// The BF16 passes in a BF16 producer's types (HELD): the BF16 passes' arguments, each slot's down
+// row written BF16 and unweighted for token_combine_held (or its _wide form) to weigh.
+extern "C" __global__ __launch_bounds__(256, 4) void token_expert_gate_up_bf16_held(
+    const unsigned long long* __restrict__ table, const int* __restrict__ indices,
+    const int* __restrict__ perm, const int* __restrict__ run_bounds,
+    const float* __restrict__ x, float* __restrict__ activated, int slots, int hidden,
+    int intermediate) {
+    OPT_PDL_ENTRY();
+    token_expert_gate_up_body<TOKEN_QUANT_BF16, false, true>(
+        table, nullptr, indices, perm, run_bounds, x, activated, slots, hidden, intermediate);
+}
+
+// The held BF16 pass under a release's swiglu_limit: the projections rounded, then clamped (the
+// host's order), and a positive `limit`.
+extern "C" __global__ __launch_bounds__(256, 4) void token_expert_gate_up_bf16_held_clamped(
+    const unsigned long long* __restrict__ table, const int* __restrict__ indices,
+    const int* __restrict__ perm, const int* __restrict__ run_bounds,
+    const float* __restrict__ x, float* __restrict__ activated, int slots, int hidden,
+    int intermediate, float limit) {
+    OPT_PDL_ENTRY();
+    token_expert_gate_up_body<TOKEN_QUANT_BF16, true, true>(table, nullptr, indices, perm,
+                                                            run_bounds, x, activated, slots,
+                                                            hidden, intermediate, limit);
+}
+
+extern "C" __global__ __launch_bounds__(256, 4) void token_expert_down_bf16_held(
+    const unsigned long long* __restrict__ table, const int* __restrict__ indices,
+    const int* __restrict__ perm, const int* __restrict__ run_bounds,
+    const float* __restrict__ weights, const float* __restrict__ activated,
+    float* __restrict__ partials, int slots, int hidden, int intermediate, int weight_stride) {
+    OPT_PDL_ENTRY();
+    token_expert_down_body<TOKEN_QUANT_BF16, true>(table, nullptr, indices, perm, run_bounds,
+                                                   weights, activated, partials, slots, hidden,
+                                                   intermediate, weight_stride);
 }
 
 // Any family's router, from its declared rule: `score` is TOKEN_ROUTER_SOFTMAX, _SIGMOID or

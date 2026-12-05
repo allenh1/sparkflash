@@ -8076,8 +8076,8 @@ impl RoutedGeometry {
     /// top-k, no intermediate width), every per-expert buffer is empty and no layer binds a slice.
     ///
     /// # Errors
-    /// A zero world, an intermediate width that does not split over the world, a dim/inter/local
-    /// width that is not a whole number of 32-value blocks, a top-k that does not fit the routed
+    /// A zero world, an intermediate width that does not split over the world, a release's
+    /// dim/inter/local width that is not a whole number of 32-value blocks, a top-k that does not fit the routed
     /// expert count, or no routed experts beside a routed width or top-k.
     fn new(config: &crate::plan::ModelConfig, world: usize) -> Result<Self, String> {
         let dim = config.dim;
@@ -8109,8 +8109,11 @@ impl RoutedGeometry {
             ));
         }
         let local_inter = inter / world;
+        // The release's routed bodies read 32-value MXFP4 blocks; a stated stack's routes read
+        // the widths their own passes take, and each refuses its own by name.
+        let block = if crate::plan::stated_stack() { 1 } else { 32 };
         for (name, values) in [("dim", dim), ("inter", inter), ("local_inter", local_inter)] {
-            if values == 0 || !values.is_multiple_of(32) {
+            if values == 0 || !values.is_multiple_of(block) {
                 return Err(format!(
                     "layer device routed MoE: {name} {values} is not a whole number of 32-value blocks"
                 ));

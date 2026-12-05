@@ -1196,7 +1196,7 @@ impl TokenExperts {
     /// The formats: gate/up, its clamped form under a `swiglu_limit`, down, whether the bodies
     /// read the NVFP4 scale table, and whether they are held (a BF16 producer's types: the down
     /// rows unweighted, which `token_combine_held` weighs).
-    pub const FORMS: [(&'static str, Option<&'static str>, &'static str, bool, bool); 5] = [
+    pub const FORMS: [(&'static str, Option<&'static str>, &'static str, bool, bool); 6] = [
         (
             "token_expert_gate_up",
             None,
@@ -1227,8 +1227,15 @@ impl TokenExperts {
         ),
         (
             "token_expert_gate_up_fp8_held",
-            None,
+            Some("token_expert_gate_up_fp8_held_clamped"),
             "token_expert_down_fp8_held",
+            false,
+            true,
+        ),
+        (
+            "token_expert_gate_up_bf16_held",
+            Some("token_expert_gate_up_bf16_held_clamped"),
+            "token_expert_down_bf16_held",
             false,
             true,
         ),
