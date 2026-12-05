@@ -149,6 +149,16 @@ pub trait PromptCodec: Send + Sync {
     /// fails.
     fn encode_chat(&self, request: &Value) -> Result<Vec<u32>, PromptError>;
 
+    /// The text [PromptCodec::encode_chat] tokenizes for a request, where the codec builds one.
+    ///
+    /// The reply registry renders a probe conversation through it at load to learn which reply
+    /// format the model writes (doc 11 T1). None (the default) is a codec that builds its ids
+    /// without a text step of its own.
+    fn render_text(&self, request: &Value) -> Option<Result<String, PromptError>> {
+        let _ = request;
+        None
+    }
+
     /// Tokenize text with the caller's add_special_tokens choice.
     ///
     /// # Errors

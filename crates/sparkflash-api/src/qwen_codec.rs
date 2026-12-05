@@ -763,6 +763,12 @@ impl PromptCodec for QwenCodec {
         self.encode_text(&text, false)
     }
 
+    /// Qwen4's segments joined, as [QwenCodec::render] gives them; its ids still come from
+    /// each segment on its own.
+    fn render_text(&self, request: &Value) -> Option<Result<String, PromptError>> {
+        Some(self.render(request))
+    }
+
     fn encode_text(&self, text: &str, add_special_tokens: bool) -> Result<Vec<u32>, PromptError> {
         self.tokenizer
             .encode(text, add_special_tokens)

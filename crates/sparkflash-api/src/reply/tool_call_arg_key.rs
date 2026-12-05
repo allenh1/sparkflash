@@ -40,8 +40,7 @@ use crate::engine::{
 use crate::reply::tool_block::{Block, BlockSplitter, CALL_CLOSE, CALL_OPEN};
 use crate::telemetry_types::{DeepSeekSparkRequestStats, OpenAiUsageWithCache};
 
-/// The marker that ends the GLM reasoning block.
-const THINK_CLOSE: &str = "</think>";
+use super::THINK_CLOSE;
 
 /// The marker that opens one argument's key.
 const ARG_KEY_OPEN: &str = "<arg_key>";

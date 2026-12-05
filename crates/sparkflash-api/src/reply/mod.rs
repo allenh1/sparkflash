@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Reply parsers, named by the format a model writes its reply in.
+//! Reply parsers, named by the format a model writes its reply in, and the registry that picks
+//! a model's format at load.
 //!
 //! A model's raw output carries its reasoning, its answer and its tool calls in one text stream;
 //! each format here splits that stream back into the engine's reasoning, content and tool-call
@@ -24,9 +25,424 @@
 //! * [typed_messages]: typed model messages with a JSON invocation body.
 //!
 //! [tool_block] is the `<tool_call>` block framing the two `tool_call_*` formats share.
+//!
+//! No model names its format in Rust. [Reply::choose] renders one probe conversation through the
+//! model's own prompt (its template, or its dialect) and keeps the format that parses the probe's
+//! reasoning and tool call back; a layout's `[reply] format` only settles a tie (doc 11 T1).
 
 pub mod dsml;
+mod probe;
 pub mod tool_block;
 pub mod tool_call_arg_key;
 pub mod tool_call_function;
 pub mod typed_messages;
+
+use serde_json::Value;
+use sparkflash_model::prompt::PromptCodec;
+use thiserror::Error;
+
+use self::tool_block::{CALL_CLOSE, CALL_OPEN};
+
+/// The spelling that opens a reasoning block, in the formats that have one.
+pub const THINK_OPEN: &str = "<think>";
+/// The spelling that closes a reasoning block, in the formats that have one.
+pub const THINK_CLOSE: &str = "</think>";
+
+/// A whole reply split into the channels the API exposes.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Parsed {
+    /// The reasoning channel.
+    pub reasoning: String,
+    /// Visible answer text.
+    pub content: String,
+    /// Tool calls, in the order the reply wrote them.
+    pub calls: Vec<ParsedCall>,
+}
+
+/// One tool call of a [Parsed] reply.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedCall {
+    /// The function's name.
+    pub name: String,
+    /// The arguments, as JSON (a string when the format's text was not JSON).
+    pub arguments: Value,
+}
+
+impl ParsedCall {
+    fn new(name: String, arguments: &str) -> Self {
+        let arguments =
+            serde_json::from_str(arguments).unwrap_or_else(|_| Value::String(arguments.to_owned()));
+        Self { name, arguments }
+    }
+}
+
+/// One reply format: its grammar's spellings and its whole-reply parse.
+#[derive(Debug)]
+pub struct ReplyFormat {
+    /// The name a layout's `[reply] format` and the boot line use.
+    pub name: &'static str,
+    /// The reasoning block's open and close spellings, when the format has one.
+    pub think: Option<(&'static str, &'static str)>,
+    /// The spellings the format's parser acts on, which a decoded reply must keep.
+    pub markers: &'static [&'static str],
+    /// Whether the router parses this format (DSML) rather than a layer around the engine.
+    pub at_router: bool,
+    /// Parses a whole reply; `thinking` says the reply starts inside an open reasoning block.
+    pub parse: fn(&str, bool) -> Parsed,
+}
+
+/// Every reply format the server parses.
+pub static FORMATS: [ReplyFormat; 4] = [
+    ReplyFormat {
+        name: "dsml",
+        think: Some((THINK_OPEN, THINK_CLOSE)),
+        markers: &[],
+        at_router: true,
+        parse: parse_dsml,
+    },
+    ReplyFormat {
+        name: "tool_call_arg_key",
+        think: Some((THINK_OPEN, THINK_CLOSE)),
+        markers: &[CALL_OPEN, CALL_CLOSE],
+        at_router: false,
+        parse: parse_arg_key,
+    },
+    ReplyFormat {
+        name: "tool_call_function",
+        think: Some((THINK_OPEN, THINK_CLOSE)),
+        markers: &[CALL_OPEN, CALL_CLOSE],
+        at_router: false,
+        parse: parse_function,
+    },
+    ReplyFormat {
+        name: "typed_messages",
+        think: None,
+        markers: typed_messages::MARKERS,
+        at_router: false,
+        parse: parse_typed_messages,
+    },
+];
+
+/// DSML has no reasoning grammar of its own: the reasoning block is closed by `</think>` ahead
+/// of the answer, as the device splits it.
+fn parse_dsml(text: &str, thinking: bool) -> Parsed {
+    let (reasoning, rest) = if thinking {
+        match text.find(THINK_CLOSE) {
+            Some(index) => (&text[..index], &text[index + THINK_CLOSE.len()..]),
+            None => (text, ""),
+        }
+    } else {
+        ("", text)
+    };
+    let mut parsed = Parsed {
+        reasoning: reasoning.to_owned(),
+        content: rest.to_owned(),
+        calls: Vec::new(),
+    };
+    if let Some(completion) = dsml::parse_completion(rest) {
+        parsed.content = completion.content;
+        parsed.calls = completion
+            .tool_calls
+            .into_iter()
+            .map(|call| ParsedCall::new(call.name, &call.arguments))
+            .collect();
+    }
+    parsed
+}
+
+fn parse_arg_key(text: &str, thinking: bool) -> Parsed {
+    use tool_call_arg_key::{ArgKeyEvent, ArgKeyStreamParser};
+    let mut parser = ArgKeyStreamParser::new(thinking);
+    let mut events = parser.feed(text);
+    events.extend(parser.finish());
+    let mut parsed = Parsed::default();
+    for event in events {
+        match event {
+            ArgKeyEvent::Reasoning(text) => parsed.reasoning.push_str(&text),
+            ArgKeyEvent::Content(text) => parsed.content.push_str(&text),
+            ArgKeyEvent::ToolCall {
+                name, arguments, ..
+            } => parsed.calls.push(ParsedCall::new(name, &arguments)),
+        }
+    }
+    parsed
+}
+
+fn parse_function(text: &str, thinking: bool) -> Parsed {
+    let completion = tool_call_function::parse_completion(text, thinking);
+    Parsed {
+        reasoning: completion.reasoning,
+        content: completion.content,
+        calls: completion
+            .tool_calls
+            .into_iter()
+            .map(|call| ParsedCall::new(call.name, &call.arguments))
+            .collect(),
+    }
+}
+
+/// Typed messages mark their reasoning with a message type, so `thinking` does not apply.
+fn parse_typed_messages(text: &str, _thinking: bool) -> Parsed {
+    use typed_messages::{TypedMessagesEvent, TypedMessagesStreamParser};
+    let mut parser = TypedMessagesStreamParser::new();
+    let mut events = parser.feed(text);
+    events.extend(parser.finish());
+    let mut parsed = Parsed::default();
+    for event in events {
+        match event {
+            TypedMessagesEvent::Reasoning(text) => parsed.reasoning.push_str(&text),
+            TypedMessagesEvent::Content(text) => parsed.content.push_str(&text),
+            TypedMessagesEvent::ToolCall {
+                name, arguments, ..
+            } => parsed.calls.push(ParsedCall::new(name, &arguments)),
+        }
+    }
+    parsed
+}
+
+/// Why a model's reply format could not be settled. Each refuses the load by name.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ReplyError {
+    /// The model's prompt builds no text the probe can read.
+    #[error(
+        "the model's prompt builds its ids without a text step, so its reply format cannot be \
+         probed; the serve path must name the format"
+    )]
+    NoTextRender,
+    /// The probe conversation could not be rendered, with or without reasoning.
+    #[error("the model's prompt refused the reply probe: {0}")]
+    RenderFailed(String),
+    /// The model writes its probe call in no format the server parses.
+    #[error(
+        "no reply format parses the model's probe tool call back (tried {tried}); its reply \
+         renders as {reply:?}"
+    )]
+    NoFormatMatched {
+        /// Every format tried.
+        tried: String,
+        /// The probe's reply text.
+        reply: String,
+    },
+    /// More than one format parses the probe, and the layout names none.
+    #[error(
+        "the model's probe reply parses as {matched}; the layout's [reply] format must name one"
+    )]
+    Ambiguous {
+        /// The formats that parsed the probe.
+        matched: String,
+    },
+    /// The layout names a format the probe did not match.
+    #[error(
+        "the layout's [reply] format = {name:?} does not parse the model's probe reply (it \
+         parses as {matched})"
+    )]
+    NamedNotMatched {
+        /// The format the layout names.
+        name: String,
+        /// The formats that parsed the probe, or "none".
+        matched: String,
+    },
+    /// A name that is no reply format.
+    #[error("{0:?} is not a reply format (known: {known})", known = known_formats())]
+    Unknown(String),
+}
+
+fn known_formats() -> String {
+    FORMATS
+        .iter()
+        .map(|format| format.name)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// A model's reply format, or plain text for a model whose prompt never writes a tool call.
+#[derive(Debug, Clone, Copy)]
+pub struct Reply {
+    format: Option<&'static ReplyFormat>,
+}
+
+impl Reply {
+    /// The format named `name`.
+    ///
+    /// # Errors
+    ///
+    /// [ReplyError::Unknown] for a name no format has.
+    pub fn named(name: &str) -> Result<Self, ReplyError> {
+        FORMATS
+            .iter()
+            .find(|format| format.name == name)
+            .map(|format| Self {
+                format: Some(format),
+            })
+            .ok_or_else(|| ReplyError::Unknown(name.to_owned()))
+    }
+
+    /// Plain text: no format lifts tool calls.
+    #[must_use]
+    pub const fn plain() -> Self {
+        Self { format: None }
+    }
+
+    /// The format a model writes, learned from its own prompt.
+    ///
+    /// The codec renders a probe conversation (a user turn, then an assistant turn with
+    /// reasoning, an answer and one tool call) and the generation prompt for the same user turn;
+    /// the text the first adds past the second, cut at the first `stops` id's spelling as the
+    /// engine stops there, is the reply. Every format parses it, and the ones that give back
+    /// exactly the probe's call (and its reasoning, when the prompt kept it) match. One match
+    /// is the model's format; several need `layout_pick` to name one; none refuses. A prompt
+    /// that never writes the probe call is plain text.
+    ///
+    /// # Errors
+    ///
+    /// A [ReplyError] naming why no single format could be taken.
+    pub fn choose(
+        codec: &dyn PromptCodec,
+        stops: &[u32],
+        layout_pick: Option<&str>,
+    ) -> Result<Self, ReplyError> {
+        let stops: Vec<String> = stops
+            .iter()
+            .filter_map(|id| codec.token_str(*id))
+            .filter(|spelling| !spelling.is_empty())
+            .collect();
+        let probe = probe::Probe::run(codec, &stops)?;
+        if !probe.writes_the_call() {
+            return match layout_pick {
+                Some(name) => Err(ReplyError::NamedNotMatched {
+                    name: name.to_owned(),
+                    matched: "none: the prompt never writes a tool call".to_owned(),
+                }),
+                None => Ok(Self::plain()),
+            };
+        }
+        let matched: Vec<&'static ReplyFormat> = FORMATS
+            .iter()
+            .filter(|format| probe.matches(format))
+            .collect();
+        let names = |formats: &[&ReplyFormat]| {
+            if formats.is_empty() {
+                "none".to_owned()
+            } else {
+                formats
+                    .iter()
+                    .map(|format| format.name)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        };
+        if let Some(name) = layout_pick {
+            Self::named(name)?;
+            return matched
+                .iter()
+                .find(|format| format.name == name)
+                .map(|format| Self {
+                    format: Some(format),
+                })
+                .ok_or_else(|| ReplyError::NamedNotMatched {
+                    name: name.to_owned(),
+                    matched: names(&matched),
+                });
+        }
+        match matched.as_slice() {
+            [] => Err(ReplyError::NoFormatMatched {
+                tried: known_formats(),
+                reply: probe.reply().to_owned(),
+            }),
+            [format] => Ok(Self {
+                format: Some(format),
+            }),
+            _ => Err(ReplyError::Ambiguous {
+                matched: names(&matched),
+            }),
+        }
+    }
+
+    /// The format's name, or "plain".
+    #[must_use]
+    pub fn name(&self) -> &'static str {
+        self.format.map_or("plain", |format| format.name)
+    }
+
+    /// The format, or None for plain text.
+    #[must_use]
+    pub fn format(&self) -> Option<&'static ReplyFormat> {
+        self.format
+    }
+
+    /// Whether the router parses this reply (DSML).
+    #[must_use]
+    pub fn at_router(&self) -> bool {
+        self.format.is_some_and(|format| format.at_router)
+    }
+
+    /// The spellings a decoded reply must keep for the format's parser.
+    #[must_use]
+    pub fn markers(&self) -> &'static [&'static str] {
+        self.format.map_or(&[], |format| format.markers)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call() -> ParsedCall {
+        ParsedCall {
+            name: "f".to_owned(),
+            arguments: serde_json::json!({"k": "v"}),
+        }
+    }
+
+    #[test]
+    fn every_format_parses_its_own_call() {
+        let replies = [
+            (
+                "dsml",
+                "r</think>c\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n<｜DSML｜ parameter name=\"k\" string=\"true\">v</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+            ),
+            (
+                "tool_call_arg_key",
+                "r</think>c<tool_call>f<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>",
+            ),
+            (
+                "tool_call_function",
+                "r\n</think>\n\nc\n<tool_call>\n<function=f>\n<parameter=k>\nv\n</parameter>\n</function>\n</tool_call>",
+            ),
+            (
+                "typed_messages",
+                "<|message_model|><|content_thinking|>r<|end_message|><|message_model|><|content_text|>c<|end_message|><|message_model|>f<|content_invoke_tool_json|>{\"name\":\"f\",\"args\":{\"k\":\"v\"}}<|end_message|>",
+            ),
+        ];
+        for (name, text) in replies {
+            let format = Reply::named(name)
+                .expect("a format")
+                .format()
+                .expect("not plain");
+            let parsed = (format.parse)(text, true);
+            assert_eq!(parsed.calls, [call()], "{name}: {parsed:?}");
+            assert_eq!(parsed.reasoning.trim(), "r", "{name}: {parsed:?}");
+            for other in FORMATS.iter().filter(|other| other.name != name) {
+                assert_ne!(
+                    (other.parse)(text, true).calls,
+                    [call()],
+                    "{} parsed {name}'s call",
+                    other.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_unknown_name_is_refused_with_the_known_formats() {
+        let refused = Reply::named("hermes").expect_err("no such format");
+        assert_eq!(
+            refused.to_string(),
+            "\"hermes\" is not a reply format (known: dsml, tool_call_arg_key, tool_call_function, typed_messages)"
+        );
+        assert_eq!(Reply::plain().name(), "plain");
+        assert!(!Reply::plain().at_router());
+        assert!(Reply::named("dsml").expect("dsml").at_router());
+        assert!(Reply::named("dsml").expect("dsml").markers().is_empty());
+    }
+}

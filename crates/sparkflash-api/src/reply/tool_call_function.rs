@@ -40,7 +40,7 @@ use crate::engine::{
 use crate::reply::tool_block::{Block, BlockSplitter, CALL_CLOSE, CALL_OPEN};
 use crate::telemetry_types::{DeepSeekSparkRequestStats, OpenAiUsageWithCache};
 
-const THINK_CLOSE: &str = "</think>";
+use super::THINK_CLOSE;
 const FUNCTION_OPEN: &str = "<function=";
 const FUNCTION_CLOSE: &str = "</function>";
 const PARAMETER_OPEN: &str = "<parameter=";
@@ -160,7 +160,7 @@ impl FunctionStreamParser {
                 return events;
             };
             let mut reasoning = self.buffer[..index].to_owned();
-            if let Some(rest) = reasoning.strip_prefix("<think>") {
+            if let Some(rest) = reasoning.strip_prefix(super::THINK_OPEN) {
                 reasoning = rest.strip_prefix('\n').unwrap_or(rest).to_owned();
             }
             self.buffer.drain(..index + THINK_CLOSE.len());
@@ -179,7 +179,7 @@ impl FunctionStreamParser {
         let mut events = Vec::new();
         if self.thinking && !self.reasoning_done {
             let mut reasoning = std::mem::take(&mut self.buffer);
-            if let Some(rest) = reasoning.strip_prefix("<think>") {
+            if let Some(rest) = reasoning.strip_prefix(super::THINK_OPEN) {
                 reasoning = rest.strip_prefix('\n').unwrap_or(rest).to_owned();
             }
             push_reasoning(&mut events, reasoning);

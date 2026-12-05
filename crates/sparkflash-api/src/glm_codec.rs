@@ -533,6 +533,10 @@ impl PromptCodec for GlmCodec {
         self.encode_text(&text, false)
     }
 
+    fn render_text(&self, request: &Value) -> Option<Result<String, PromptError>> {
+        Some(self.render(request))
+    }
+
     fn encode_text(&self, text: &str, add_special_tokens: bool) -> Result<Vec<u32>, PromptError> {
         self.tokenizer
             .encode(text, add_special_tokens)

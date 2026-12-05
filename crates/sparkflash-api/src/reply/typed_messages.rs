@@ -67,7 +67,7 @@ const OTHER_CONTENT: &[&str] = &[
 ];
 
 /// Every marker the parser acts on, for the held-back tail.
-const MARKERS: &[&str] = &[
+pub(crate) const MARKERS: &[&str] = &[
     MESSAGE_MODEL,
     MESSAGE_USER,
     MESSAGE_SYSTEM,

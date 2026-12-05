@@ -323,6 +323,10 @@ impl PromptCodec for InklingCodec {
         self.encode_ids(&text, false)
     }
 
+    fn render_text(&self, request: &Value) -> Option<Result<String, PromptError>> {
+        Some(Self::render_chat(request))
+    }
+
     fn encode_text(&self, text: &str, add_special_tokens: bool) -> Result<Vec<u32>, PromptError> {
         self.encode_ids(text, add_special_tokens)
     }
