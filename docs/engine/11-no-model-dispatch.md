@@ -457,6 +457,14 @@ Serving cannot lose its model dispatch while a released model still serves from 
     at world 4 and a four-rank lane group (D203). `Converter::Qwen` and its branch are deleted. The
     crate keeps Qwen3.6 alone until C2b. The web console's one-rank converted pack is retired: the
     one-node offer is Qwen3.6 on the dynamic engine.
+  * **C2b and C2c, recorded 2026-12-05.** Qwen3.6 FP8 states `Route::Base` at world 1 with a
+    one-rank lane group (D204), so no release serves from the Qwen crate. `Route::Pack`, the typed
+    pack's serve and the dynamic route's qwen3_5_moe device branch are deleted; the dynamic path
+    serves Dory and novel checkpoints only. Flags only the pack read are removed or refused by
+    name (`--kv-budget-gib`, `--concurrency` and `--fuse-batch` off the dynamic path, `--synthetic`
+    with another model, `SPARKFLASH_QWEN_CONVERTED_DIR`). The web console plans a release's world
+    from its registration and launches every base plan through the group launcher with
+    `SPARK_WORLD`, so its one-Spark Qwen3.6 offer is a base group of one.
 * **C3. Dense takes `Route::Base`.** This is doc 09 section 6.1, steps 3 to 6:
   * the route (D139) at TP 1 and 4;
   * the parity suite on the device (D140);

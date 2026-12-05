@@ -21,8 +21,8 @@
 //! it back instead of forwarding its beginning again.
 //!
 //! The pool is the engine's, so it serves the arms whose lanes the tick engine owns and whose
-//! sequences hand their state out: at TP=1, the Qwen arm with `--fuse-batch`, the shared dense
-//! arm and the single-process Dory arm. A serve that was given a pool and opens no such engine
+//! sequences hand their state out: at TP=1, the shared dense arm and the single-process Dory
+//! arm, and a base device group of any world. A serve that was given a pool and opens no such engine
 //! is refused (`check_bound`) rather than served without it.
 //!
 //! A model's states are kept apart by its section ([section]): the arm, the checkpoint's
@@ -282,9 +282,8 @@ pub(super) fn check_bound(options: &ServeOptions) -> Result<(), String> {
 pub(super) fn unused_refusal() -> String {
     format!(
         "--kv-pool (or {POOL_ENV}) was given and this serve would not use it. The pool keeps \
-         the tick engine's sequence states at TP=1 (the Qwen arm with --fuse-batch and \
-         --concurrency of at least 2, the shared dense arm and the single-process Dory arm) and \
-         a base device group's (--tp4-rank with --tp4-device). Serve one of those, or drop the \
+         the tick engine's sequence states at TP=1 (the shared dense arm and the \
+         single-process Dory arm) and a base device group's (--tp4-rank with --tp4-device). Serve one of those, or drop the \
          pool"
     )
 }

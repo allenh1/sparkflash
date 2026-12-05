@@ -724,19 +724,22 @@ impl SparkConfig {
             )));
         }
         self.validate_lane_knobs()?;
-        // Every one-rank release runs on the dynamic engine (doc 11 C2a retired the one-rank
-        // converted pack).
-        let solo = self.is_dynamic();
-        let expected_nodes = if solo { SOLO_WORLD_SIZE } else { WORLD_SIZE };
+        // A release launches at the world its deployment states: the base's group of one
+        // (Qwen3.6, doc 11 C2b) or of four, and the dynamic engine's one process.
+        let expected_nodes = self.planned_world();
+        let solo = expected_nodes == SOLO_WORLD_SIZE;
         if self.cluster.nodes.len() != expected_nodes {
-            let topology = if solo {
-                "one node at TP=1".to_owned()
+            let topology = if self.is_dynamic() {
+                "one node on the dynamic engine".to_owned()
             } else {
-                format!("{WORLD_SIZE} nodes at TP={WORLD_SIZE}")
+                format!(
+                    "{expected_nodes} node{} at TP={expected_nodes}",
+                    if solo { "" } else { "s" }
+                )
             };
             return Err(ConfigError::new(format!(
                 "cluster.nodes must list exactly {expected_nodes} node{} for {:?} ({topology}), got {}",
-                if expected_nodes == 1 { "" } else { "s" },
+                if solo { "" } else { "s" },
                 self.model.weights,
                 self.cluster.nodes.len()
             )));
@@ -792,7 +795,7 @@ impl SparkConfig {
         }
         if solo && !self.cluster.nodes[0].local {
             return Err(ConfigError::new(
-                "cluster.nodes[0].local must be true: the TP=1 node runs on this Spark",
+                "cluster.nodes[0].local must be true: a one-node plan runs on this Spark",
             ));
         }
         parse_socket_addr("cluster.http_bind", &self.cluster.http_bind)?;
@@ -1289,10 +1292,22 @@ impl SparkConfig {
         (profile.weights != DEFAULT_WEIGHTS_ID).then_some(profile.weights)
     }
 
-    /// Whether this configuration runs on one node instead of the four-node cluster.
+    /// Whether this configuration is one dynamic-engine process the local launcher starts
+    /// (`scripts/serve-single-node.sh`). A base family runs as a group from the group launcher
+    /// at any world, one included (doc 11 C2b), so a one-node base plan is not solo.
     #[must_use]
     pub fn is_solo(&self) -> bool {
-        self.cluster.nodes.len() == SOLO_WORLD_SIZE
+        self.is_dynamic()
+    }
+
+    /// The rank count the selected release launches at: one for the dynamic engine, otherwise
+    /// its deployment's world (the V4.1 four when the weights name no profile).
+    #[must_use]
+    pub fn planned_world(&self) -> usize {
+        if self.is_dynamic() {
+            return SOLO_WORLD_SIZE;
+        }
+        profile_for_weights(&self.model.weights).map_or(WORLD_SIZE, |profile| profile.world_size)
     }
 
     /// The number of ranks this configuration names.
@@ -1613,6 +1628,9 @@ impl SparkConfig {
             "SPARK_MAX_SEQ_LEN".to_owned(),
             self.runtime.max_context_tokens.to_string(),
         );
+        // The group's rank count: the launcher starts one process on each of the first `world`
+        // nodes, so a group of one runs on this Spark alone.
+        env.insert("SPARK_WORLD".to_owned(), self.world_size().to_string());
         // A pack's lane group steps its fused lanes from --concurrency; SPARKFLASH_LANES is the
         // V4.1 scheduler's, which a family on the base reads too (its group is that engine's).
         if self.is_lane_group() && !self.is_base() {
@@ -1887,13 +1905,15 @@ mod tests {
     const RUNNING_SHA256: &str = "c071cf5f5ed6f884cc70155b6f05f755fd46a302d05e4261b7e92ce878bbfed8";
 
     #[test]
-    fn qwen36_launches_on_the_dynamic_engine_at_one_rank() {
+    fn qwen36_launches_on_the_base_as_a_group_of_one() {
+        // Doc 11 C2b: Qwen3.6 serves on the base from its one converted rank file.
         let profile = profile_for_weights(QWEN36_WEIGHTS_ID).expect("the Qwen3.6 profile");
         assert_eq!(profile.model_type, "qwen3_5_moe");
-        assert_eq!(profile.engine, DYNAMIC_ENGINE_ID);
+        assert_eq!(profile.engine, QWEN_ENGINE_ID);
         assert_eq!(profile.world_size, 1);
-        assert!(!profile.requires_conversion);
-        assert!(!profile.requires_cubins);
+        assert!(profile.base);
+        assert!(profile.requires_conversion);
+        assert!(profile.requires_cubins);
         // The text-only spelling the checkpoint's text_config carries resolves to the same entry.
         assert_eq!(
             profile_for_model_type("qwen3_5_moe_text").map(|profile| profile.weights),
@@ -1982,27 +2002,28 @@ mod tests {
     }
 
     #[test]
-    fn a_solo_qwen36_plan_validates_and_uses_the_local_launcher() {
+    fn a_one_spark_qwen36_plan_is_a_base_group_of_one() {
         let mut config = SparkConfig::default();
         config.model.weights = QWEN36_WEIGHTS_ID.to_owned();
         config.model.id = QWEN36_MODEL_ID.to_owned();
         config.model.checkpoint = "/data/Qwen3.6-35B-A3B-FP8".to_owned();
-        config.model.cubins.clear();
-        config.engine.kind = DYNAMIC_ENGINE_ID.to_owned();
+        config.engine.kind = QWEN_ENGINE_ID.to_owned();
         config.runtime.max_context_tokens = sparkflash_model::descriptor::QWEN36_CONTEXT_TOKENS;
         config.cluster.nodes = vec![NodeConfig::new("this-spark.local", "", true)];
-        config.validate().expect("solo Qwen3.6 validates");
-        assert!(config.is_solo());
+        config.validate().expect("one-Spark Qwen3.6 validates");
+        // The group launcher starts it, not the dynamic engine's local launcher.
+        assert!(!config.is_solo());
+        assert!(config.is_base());
         assert_eq!(config.world_size(), 1);
-        assert!(!config.requires_conversion());
-        assert!(!config.requires_conversion_manifest());
-        assert!(!config.requires_cubins());
-        let env = config.local_launch_env();
+        assert!(config.requires_conversion());
+        assert!(config.requires_conversion_manifest());
+        assert!(config.requires_cubins());
+        let env = config.launch_env();
+        assert_eq!(env["SPARK_WORLD"], "1");
+        assert_eq!(env["SPARK_NODES"], "this-spark.local");
+        assert_eq!(env["SPARK_LOCAL_RANKS"], "0");
         assert_eq!(env["SPARKFLASH_MODEL"], QWEN36_WEIGHTS_ID);
-        // No one-rank slab: the dynamic engine reads the checkpoint's own tensors.
         assert!(!env.contains_key("SPARKFLASH_QWEN_CONVERTED_DIR"));
-        assert_eq!(env["SPARKFLASH_CHECKPOINT"], "/data/Qwen3.6-35B-A3B-FP8");
-        assert!(!env.contains_key("SPARK_NODES"));
 
         // The tensor-parallel sizes are not interchangeable.
         config.cluster.nodes = SparkConfig::default().cluster.nodes;
@@ -2013,6 +2034,29 @@ mod tests {
         four.cluster.nodes = vec![NodeConfig::new("this-spark.local", "", true)];
         let error = four.validate().expect_err("V4.1 on one node");
         assert!(error.message.contains("exactly 4"), "{error}");
+    }
+
+    #[test]
+    fn a_dory_plan_is_one_dynamic_process_on_the_local_launcher() {
+        let mut config = SparkConfig::default();
+        config.model.weights = DORY_WEIGHTS_ID.to_owned();
+        config.model.id = sparkflash_model::descriptor::DORY1_0_4B_BF16_ID.to_owned();
+        config.model.checkpoint = "/data/Dory1.0-4B".to_owned();
+        config.model.cubins.clear();
+        config.engine.kind = DYNAMIC_ENGINE_ID.to_owned();
+        config.runtime.max_context_tokens = profile_for_weights(DORY_WEIGHTS_ID)
+            .expect("the Dory profile")
+            .context_tokens;
+        config.cluster.nodes = vec![NodeConfig::new("this-spark.local", "", true)];
+        config.validate().expect("one-Spark Dory validates");
+        assert!(config.is_solo());
+        assert_eq!(config.world_size(), 1);
+        assert!(!config.requires_conversion());
+        assert!(!config.requires_cubins());
+        let env = config.local_launch_env();
+        assert_eq!(env["SPARKFLASH_MODEL"], DORY_WEIGHTS_ID);
+        assert_eq!(env["SPARKFLASH_CHECKPOINT"], "/data/Dory1.0-4B");
+        assert!(!env.contains_key("SPARK_NODES"));
     }
 
     #[test]

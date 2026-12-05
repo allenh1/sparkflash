@@ -650,11 +650,6 @@ pub struct ServeOptions {
     /// engine ignores the flag and keeps one session a worker. A fused session does not speculate
     /// and a prefill runs alone, so this trades draft verification for shared weight reads.
     pub fuse_batch: bool,
-    /// The KV memory the packed model's session caches may claim, in GiB.
-    ///
-    /// Unset takes the arm's laptop slice; a node with more room under the weights raises it
-    /// rather than shortening the context.
-    pub kv_budget_gib: Option<usize>,
     /// The remote KV pool this serve keeps its sequence states in, when `--kv-pool` (or
     /// `SPARKFLASH_POOL`) names one. See [kv_pool].
     pub kv_pool: Option<kv_pool::KvPoolOptions>,
@@ -888,24 +883,25 @@ impl ServeOptions {
             }
             other => other,
         };
-        // A `--tp4-rank` group whose arm opens its ranks as lanes steps the lanes its registration
-        // states ([sparkflash_model::GroupDefaults::lanes]) unless the operator gives
-        // --concurrency (1 serves one request at a time). A pack group's real width is its arm's
-        // [sparkflash_runtime::Limits], read when the rank opens; this is what the options hold
-        // so flag validation has a number before any device is opened.
-        #[cfg(feature = "tp4-serve")]
-        let group_lanes = cli.tp4_rank.is_some() && pack.is_some_and(pack::Pack::opens_group_lanes);
-        #[cfg(not(feature = "tp4-serve"))]
-        let group_lanes = false;
-        let fuse_batch = cli.fuse_batch || (group_lanes && cli.concurrency.is_none());
-        let concurrency = cli.concurrency.unwrap_or(match pack {
-            Some(pack) if group_lanes && fuse_batch => pack.arm().group().lanes,
-            _ => 1,
-        });
-        let packed = pack.is_some_and(pack::Pack::has_pack_arm);
+        // The host driver's lanes are the dynamic path's: no release brings an arm of its own
+        // (doc 11 C2b), so --concurrency and --fuse-batch step the shared dense device arm or
+        // Dory's recurrence group, and every other path refuses them below.
+        let fuse_batch = cli.fuse_batch;
+        let concurrency = cli.concurrency.unwrap_or(1);
         // A model no pack names resolves through the dynamic path, whose shared dense device arm
         // steps lanes; the dynamic path refuses the lane knobs for every other family it serves.
         let dynamic_model = pack.is_none() && cli.model.is_some() && !cli.synthetic;
+        // No release brings a tiny fixture of its own any more (doc 11 C2b): --synthetic is the
+        // V4.1 engine's tiny plan, and a named model serves its own checkpoint.
+        if cli.synthetic
+            && let Some(model) = cli.model.as_deref()
+            && !pack.is_some_and(pack::Pack::is_reference)
+        {
+            return Err(format!(
+                "--synthetic serves the V4.1 engine's tiny plan; --model {model} serves its own \
+                 checkpoint (pass --checkpoint DIR, or download it into the Hugging Face cache)"
+            ));
+        }
         let tokenizer = cli.tokenizer;
         let mut checkpoint = cli.checkpoint;
         // A model id names its snapshot through the hub cache. Resolve it before the
@@ -1021,8 +1017,8 @@ impl ServeOptions {
             Some(value) => value,
             None => DEFAULT_MAX_BATCH,
         };
-        // The generic host driver's concurrency is a packed-model knob: each worker opens its own
-        // session, which the V4.1 reference engine does not do (it has the continuous batching
+        // The generic host driver's concurrency is the dynamic path's knob: each worker opens its
+        // own session, which the V4.1 reference engine does not do (it has the continuous batching
         // scheduler above). Refusing the combination is better than silently running serial.
         if concurrency == 0 {
             return Err("--concurrency must be at least 1".to_owned());
@@ -1034,26 +1030,17 @@ impl ServeOptions {
                 sparkflash_serve::host::DEFAULT_QUEUE
             ));
         }
-        if fuse_batch && !packed && !dynamic_model {
-            return Err("--fuse-batch is the packed model\u{27}s knob; the V4.1 engine batches with --continuous-batching".to_owned());
+        if fuse_batch && !dynamic_model {
+            return Err("--fuse-batch steps the dynamic path\u{27}s shared dense device arm; the base and the V4.1 engine batch with --continuous-batching".to_owned());
         }
         if fuse_batch && concurrency < 2 {
             return Err("--fuse-batch needs --concurrency of at least 2".to_owned());
         }
-        if cli.kv_budget_gib.is_some() && !packed {
-            return Err(
-                "--kv-budget-gib is the packed model's knob; the V4.1 engine sizes its own caches"
-                    .to_owned(),
-            );
-        }
-        if cli.kv_budget_gib == Some(0) {
-            return Err("--kv-budget-gib must be at least 1".to_owned());
-        }
         // Dory's latent-recurrence group holds one sequence lane a concurrent request on every
         // rank; one Dory process stays serial.
-        if !packed && concurrency != 1 && cli.recurrence_rank.is_none() && !dynamic_model {
+        if concurrency != 1 && cli.recurrence_rank.is_none() && !dynamic_model {
             return Err(
-                "--concurrency is the packed-model host driver's knob; the V4.1 engine uses --continuous-batching/--max-batch"
+                "--concurrency is the dynamic path's host-driver knob; the base and the V4.1 engine use --continuous-batching/--max-batch"
                     .to_owned(),
             );
         }
@@ -1166,40 +1153,11 @@ impl ServeOptions {
             if cli.device_token_live {
                 unsupported.push("--device-token-live");
             }
-            // Every pack with a serving arm brings a tensor-parallel arm too. Any other id is a
-            // dynamically resolved checkpoint, whose route serves a --tp4-rank group on the
-            // shared dense device arm and refuses it by name for every other family.
-            let pack = pack::Pack::named(model);
-            #[cfg(feature = "tp4-serve")]
-            let in_group = cli.tp4_rank.is_some();
-            #[cfg(not(feature = "tp4-serve"))]
-            let in_group = false;
             if !unsupported.is_empty() {
                 return Err(format!(
-                    "--model {model} serves its own pack: {} cannot be combined with it",
+                    "--model {model} is served on the dynamic path: {} cannot be combined with it",
                     unsupported.join(", ")
                 ));
-            }
-            // The pack-model knobs its arm would not apply on this path are refused too.
-            if let Some(pack) = pack {
-                let unapplied = pack.unapplied(
-                    in_group,
-                    concurrency,
-                    fuse_batch,
-                    cli.kv_budget_gib.is_some(),
-                );
-                if !unapplied.is_empty() {
-                    return Err(format!(
-                        "--model {model} {} does not apply {}; it is refused rather than ignored",
-                        if in_group {
-                            "in a tensor-parallel group, which serves one request at a time \
-                             unless its arm steps --fuse-batch lanes,"
-                        } else {
-                            "at TP=1"
-                        },
-                        unapplied.join(", ")
-                    ));
-                }
             }
         }
         let kv_pool = kv_pool::KvPoolOptions::from_flags(
@@ -1249,7 +1207,6 @@ impl ServeOptions {
                 concurrency,
                 concurrency_set: cli.concurrency.is_some(),
                 fuse_batch,
-                kv_budget_gib: cli.kv_budget_gib,
                 kv_pool,
                 element_limit,
                 engine: cli.engine,
@@ -1303,7 +1260,7 @@ impl ServeOptions {
 /// A server with no weights would answer with text that is not model output, so this is a refusal
 /// rather than a default: the operator says which weights to serve.
 fn no_weights_message() -> String {
-    "no weights to serve: pass --synthetic for the tiny synthetic plan, or --checkpoint DIR for a real checkpoint (with --model ID, --synthetic serves that pack's own tiny fixture)".to_owned()
+    "no weights to serve: pass --synthetic for the tiny synthetic plan, or --checkpoint DIR for a real checkpoint".to_owned()
 }
 
 /// The element cap a run gets when the operator does not name one.
@@ -1342,13 +1299,12 @@ struct ServeArgs {
     /// cache, so `--model nvidia/Qwen3.8-Flash-Next-NVFP4` works after `hf download`.
     #[arg(long, value_name = "DIR")]
     checkpoint: Option<PathBuf>,
-    /// Serve a model pack by id instead of the V4.1 engine.
+    /// Serve a model by id instead of the V4.1 engine's default.
     ///
-    /// The pack wired today is Qwen/Qwen3.6-35B-A3B-FP8, device-only and TP=1: it needs a GPU
-    /// whose driver can load the embedded cubin plus a checkpoint. A family the base serves
-    /// (DeepSeek, GLM, Inkling, both Qwen3.8 releases, Qwen4) is named by its checkpoint. With --synthetic a pack serves its own tiny fixture instead, which is a
-    /// runnable demo of the same code path rather than the V4.1 tiny plan. When --model is absent
-    /// and --checkpoint is given, the checkpoint's own config.json names the pack.
+    /// A family the base serves (DeepSeek, GLM, Inkling, both Qwen3.8 releases, Qwen3.6, Qwen4)
+    /// is named by its checkpoint; Dory and any other id take the dynamic path from the
+    /// checkpoint's own configuration. When --model is absent and --checkpoint is given, the
+    /// checkpoint's own config.json names the model.
     #[arg(long, value_name = "ID")]
     model: Option<String>,
     /// The context window a packed model allocates, in tokens.
@@ -1472,13 +1428,6 @@ struct ServeArgs {
     /// runs alone.
     #[arg(long)]
     fuse_batch: bool,
-    /// How much KV memory the packed model's session caches may claim, in GiB.
-    ///
-    /// The arm's default is a laptop slice - one full 262,144-token window - so a second session
-    /// needs a shorter --context. Raise this on a node where the weights leave more room, and the
-    /// worker count or window may then grow without the caches alone exhausting memory.
-    #[arg(long, value_name = "GIB")]
-    kv_budget_gib: Option<usize>,
     /// The remote KV pool (a `kvpd`) this serve keeps its sequence states in.
     ///
     /// With it, a conversation's state is recorded to the pool when its request ends, a lane's
@@ -4019,45 +3968,6 @@ fn with_group_doorbell(
     }
 }
 
-/// Opens one Qwen3.8-Flash-Next rank of a serve-owned tensor-parallel group of 2 or 4: its share
-/// of the checkpoint's weights and the collective [open_pack_collective] opens.
-///
-/// With `SPARKFLASH_QWEN_CONVERTED_DIR` set, the share is read from that directory's
-/// `rank-R-of-W.bin` - one parallel direct-I/O read - instead of the checkpoint's tensors. The
-/// file must have been written for this rank's world
-/// (`sparkflash convert --tp-world-size W`); the checkpoint directory stays the configuration,
-/// tokenizer and host-paged PLE source. The construction is the arm's
-/// ([sparkflash_model_qwen4_exp::rank::open_serve_rank]), which loads the rank and holds the step
-/// adapter that maps it onto the serve seam. The CLI supplies the collective's opener
-/// ([open_pack_collective]); the arithmetic and the step shape stay with the arm.
-#[cfg(feature = "tp4-serve")]
-fn open_qwen_tp4_rank(config: &Tp4RankConfig) -> Result<Box<dyn Tp4RankApi>, String> {
-    let open =
-        |cuda: &sparkflash_kernels::cuda_driver::Cuda, model: &str, hidden: usize, run: &str| {
-            open_pack_collective(config, cuda, model, hidden, run)
-        };
-    sparkflash_model_qwen4_exp::rank::open_serve_rank(config, open)
-}
-
-/// One Qwen3.8-Flash-Next rank of a group stepping `lanes` fused lanes ([PackArm::open_lanes]):
-/// rank 0 answers its backend, whose sessions are handles on the group's lanes
-/// ([Qwen4ExpDeviceBackend::enable_group_fusion]); a worker replays rank 0's lanes until the group
-/// ends ([Qwen4ExpDeviceBackend::mirror_group]). Drafting is the profile's, as it is alone.
-///
-/// [PackArm::open_lanes]: pack::PackArm::open_lanes
-/// [Qwen4ExpDeviceBackend::enable_group_fusion]: sparkflash_model_qwen4_exp::device::Qwen4ExpDeviceBackend::enable_group_fusion
-/// [Qwen4ExpDeviceBackend::mirror_group]: sparkflash_model_qwen4_exp::device::Qwen4ExpDeviceBackend::mirror_group
-#[cfg(feature = "tp4-serve")]
-fn open_qwen_lanes(
-    config: &Tp4RankConfig,
-    lanes: Option<usize>,
-) -> Result<(Option<Box<dyn sparkflash_model::ModelBackend>>, usize), String> {
-    let open =
-        |cuda: &sparkflash_kernels::cuda_driver::Cuda, model: &str, hidden: usize, run: &str| {
-            open_pack_collective(config, cuda, model, hidden, run)
-        };
-    sparkflash_model_qwen4_exp::rank::open_lanes(config, lanes, open)
-}
 /// What the TP=4 driver serves and how it opens its rank.
 ///
 /// The control channel, the request loop and the HTTP side are the same for every pack; this is the
@@ -4842,23 +4752,6 @@ fn tp4_worker(options: &ServeOptions, tp4: &Tp4ServeOptions) -> Result<(), Strin
     tp4_worker_loop(rank.as_mut(), &mut control, rank_config.rank)
 }
 
-/// Runs one worker rank of a model pack's group until its control channel ends: `open` opens the
-/// pack's rank over a window of `context` tokens, the window rank 0 serves.
-#[cfg(feature = "tp4-serve")]
-fn pack_tp4_worker(
-    options: &ServeOptions,
-    tp4: &Tp4ServeOptions,
-    context: usize,
-    open: fn(&Tp4RankConfig) -> Result<Box<dyn Tp4RankApi>, String>,
-) -> Result<(), String> {
-    let mut rank_config = tp4_rank_config(options, tp4, TP4_CONTROL_TIMEOUT)?;
-    rank_config.context = context;
-    let mut rank = open(&rank_config)?;
-    log_tp4_metrics(rank_config.rank, "open", &rank.metrics());
-    let mut control = tp4_control_worker(&rank_config)?;
-    tp4_worker_loop(rank.as_mut(), &mut control, rank_config.rank)
-}
-
 /// The worker's frame loop: prefill a request, run the tokens rank 0 sampled, repeat.
 #[cfg(feature = "tp4-serve")]
 fn tp4_worker_loop(
@@ -5375,7 +5268,7 @@ pub fn run(args: impl IntoIterator<Item = String>) -> ExitCode {
             // A cached fine-tune of the released DeepSeek family is still the reference
             // engine's arithmetic: its checkpoint was already resolved into `options`.
             if !dynamic::names_deepseek(&options) {
-                return serve_pack(&model, &options);
+                return serve_dynamic(&options);
             }
         }
     }
@@ -5537,18 +5430,11 @@ pub fn run(args: impl IntoIterator<Item = String>) -> ExitCode {
     serve_with_engine(engine, metrics, &tokenizer, &options)
 }
 
-/// Serves a model pack that brings its own arm.
-///
-/// sparkflash-model's catalogue is what `sparkflash models` prints, so an id that names a
-/// catalogue entry but has no arm here is a build that cannot serve what it advertises - the
-/// refusal says which ids this binary does know rather than failing at the first request.
-fn serve_pack(model: &str, options: &ServeOptions) -> ExitCode {
-    if let Some(pack) = pack::Pack::named(model) {
-        return pack.serve(options);
-    }
-    // Not a preset: resolve the checkpoint through the hub, plan it and serve it from its own
-    // configuration. This is the zero-code path; `MODELS` stays the canonical preset list, not a
-    // gate a cached model has to pass.
+/// Serves a `--model` the reference path does not: Dory's release or a checkpoint resolved
+/// through the hub, planned and served from its own configuration. This is the zero-code path;
+/// `MODELS` stays the canonical preset list, not a gate a cached model has to pass. A family the
+/// base serves never reaches here: [ServeOptions::parse] settles it to the base's path.
+fn serve_dynamic(options: &ServeOptions) -> ExitCode {
     match dynamic::serve(options) {
         Ok(code) => code,
         Err(message) => {
@@ -8754,23 +8640,23 @@ mod tests {
         assert_eq!(driver.model_id(), MODEL_ID);
     }
 
+    /// No release carries a tiny fixture any more (doc 11 C2b): `--synthetic` is the V4.1
+    /// engine's tiny plan, and naming another model with it is refused rather than served as the
+    /// wrong model.
     #[test]
-    fn a_pack_model_parses_and_carries_its_window() {
-        let options = ServeOptions::parse(vec![
+    fn a_named_model_with_the_synthetic_plan_is_refused() {
+        let error = ServeOptions::parse(vec![
             "--model".to_owned(),
-            "Qwen/Qwen3.6-35B-A3B-FP8".to_owned(),
+            sparkflash_model::descriptor::DORY1_0_4B_BF16_ID.to_owned(),
             "--synthetic".to_owned(),
-            "--context".to_owned(),
-            "4096".to_owned(),
         ])
-        .expect("a pack model parses");
-        assert_eq!(options.model.as_deref(), Some("Qwen/Qwen3.6-35B-A3B-FP8"));
-        assert_eq!(options.context, Some(4096));
-        assert!(options.synthetic, "the fixture is the synthetic source");
+        .expect_err("Dory has no synthetic plan of its own");
+        assert!(error.contains("--synthetic"), "{error}");
+        assert!(error.contains("--checkpoint"), "{error}");
     }
 
     #[test]
-    fn the_v41_only_flags_are_refused_alongside_a_pack_model() {
+    fn the_v41_only_flags_are_refused_alongside_a_dynamic_model() {
         for flag in [
             vec!["--engine", "device"],
             vec!["--engram-dir", "/tmp/engram"],
@@ -8780,12 +8666,13 @@ mod tests {
         ] {
             let mut args = vec![
                 "--model".to_owned(),
-                "Qwen/Qwen3.6-35B-A3B-FP8".to_owned(),
-                "--synthetic".to_owned(),
+                sparkflash_model::descriptor::DORY1_0_4B_BF16_ID.to_owned(),
+                "--checkpoint".to_owned(),
+                "/tmp/dory-checkpoint".to_owned(),
             ];
             args.extend(flag.iter().map(|value| (*value).to_owned()));
             let error = ServeOptions::parse(args)
-                .expect_err("a V4.1 flag cannot be combined with a pack model");
+                .expect_err("a V4.1 flag cannot be combined with a dynamic model");
             assert!(
                 error.contains(flag[0]),
                 "the refusal must name {}: {error}",
@@ -8795,56 +8682,47 @@ mod tests {
     }
 
     #[test]
-    fn a_pack_knob_its_arm_does_not_apply_is_refused_not_ignored() {
+    fn a_base_family_name_resolves_and_needs_its_checkpoint() {
         let parse = |model: &str, extra: &[&str]| {
             let mut args = vec!["--model", model, "--synthetic"];
             args.extend_from_slice(extra);
             ServeOptions::parse(args.into_iter().map(str::to_owned))
         };
-        // The Qwen3.6 FP8 host arm fuses its sessions and sizes them against the budget.
-        let qwen = parse(
-            sparkflash_model::descriptor::QWEN36_FLASH_35B_A3B_FP8_ID,
-            &[
-                "--concurrency",
-                "2",
-                "--fuse-batch",
-                "--kv-budget-gib",
-                "24",
-            ],
-        )
-        .expect("the Qwen host arm applies both knobs");
-        assert!(qwen.fuse_batch);
-        assert_eq!(qwen.kv_budget_gib, Some(24));
         // A family that serves on the base is named by its checkpoint, not by a pack: its model
         // name still resolves to its registry entry, and naming it without a checkpoint is
         // refused rather than served as the wrong family.
         let arm_id = |pack: pack::Pack| pack.arm().id();
-        assert_eq!(
-            pack::Pack::named(&sparkflash_model::descriptor::GLM53_FLASH_ID.to_ascii_lowercase())
-                .map(arm_id),
-            Some("GLM")
-        );
-        let error = parse(sparkflash_model::descriptor::GLM53_FLASH_ID, &[])
-            .expect_err("a base-served family has no pack to serve");
-        assert!(error.contains("serves on the base"), "{error}");
-        // Qwen3.8 NVFP4 serves on the base too (doc 11 C1): its name resolves to its own
-        // registration and is refused without a checkpoint.
-        assert_eq!(
-            pack::Pack::named(sparkflash_model_qwen4_exp::WEIGHTS_ID).map(arm_id),
-            Some("Qwen")
-        );
-        let error = parse(sparkflash_model_qwen4_exp::MODEL_ID, &[])
-            .expect_err("a base-served release has no pack to serve");
-        assert!(error.contains("serves on the base"), "{error}");
-        // So does the official FP8 release (doc 11 C2a), under its own registration.
-        assert_eq!(
-            pack::Pack::named(sparkflash_model::descriptor::QWEN38_FLASH_NEXT_FP8_WEIGHTS_ID)
-                .map(arm_id),
-            Some("Qwen (FP8)")
-        );
-        let error = parse(sparkflash_model::descriptor::QWEN38_FLASH_NEXT_FP8_ID, &[])
-            .expect_err("a base-served release has no pack to serve");
-        assert!(error.contains("serves on the base"), "{error}");
+        for (weights, id, arm) in [
+            (
+                sparkflash_model::descriptor::GLM53_FLASH_ID,
+                sparkflash_model::descriptor::GLM53_FLASH_ID,
+                "GLM",
+            ),
+            // Qwen3.8 NVFP4 (doc 11 C1), its official FP8 release (C2a) and Qwen3.6 FP8 (C2b)
+            // serve on the base too, each under its own registration.
+            (
+                sparkflash_model::descriptor::QWEN38_FLASH_NEXT_WEIGHTS_ID,
+                sparkflash_model::descriptor::QWEN38_FLASH_NEXT_ID,
+                "Qwen",
+            ),
+            (
+                sparkflash_model::descriptor::QWEN38_FLASH_NEXT_FP8_WEIGHTS_ID,
+                sparkflash_model::descriptor::QWEN38_FLASH_NEXT_FP8_ID,
+                "Qwen (FP8)",
+            ),
+            (
+                sparkflash_model::descriptor::QWEN36_FLASH_35B_A3B_FP8_WEIGHTS_ID,
+                sparkflash_model::descriptor::QWEN36_FLASH_35B_A3B_FP8_ID,
+                "Qwen3.6 (FP8)",
+            ),
+        ] {
+            assert_eq!(
+                pack::Pack::named(&weights.to_ascii_lowercase()).map(arm_id),
+                Some(arm)
+            );
+            let error = parse(id, &[]).expect_err("a base-served release has no pack to serve");
+            assert!(error.contains("serves on the base"), "{id}: {error}");
+        }
         assert_eq!(pack::Pack::named("example/no-arm"), None);
     }
 
@@ -8865,6 +8743,16 @@ mod tests {
                     let error = parsed.expect_err("a base-served family has no pack");
                     assert!(
                         error.contains("serves on the base"),
+                        "--model {id}: {error}"
+                    );
+                    continue;
+                }
+                // Every other release serves its own checkpoint, so only the reference takes
+                // the V4.1 engine's tiny plan (doc 11 C2b).
+                if !pack::Pack::named(id).is_some_and(pack::Pack::is_reference) {
+                    let error = parsed.expect_err("only the reference has a synthetic plan");
+                    assert!(
+                        error.contains("--synthetic serves the V4.1 engine's tiny plan"),
                         "--model {id}: {error}"
                     );
                     continue;
@@ -8897,51 +8785,30 @@ mod tests {
         }
     }
 
+    /// `--kv-budget-gib` sized a typed pack's session caches; no path applies it any more
+    /// (doc 11 C2b), so it is not a flag at all and naming it is refused.
     #[test]
-    fn the_kv_budget_is_a_packed_model_flag_and_counts_gib() {
-        let parsed = ServeOptions::parse(vec![
-            "--model".to_owned(),
-            "Qwen/Qwen3.6-35B-A3B-FP8".to_owned(),
-            "--synthetic".to_owned(),
-            "--kv-budget-gib".to_owned(),
-            "24".to_owned(),
-        ])
-        .expect("a packed model takes a kv budget");
-        assert_eq!(parsed.kv_budget_gib, Some(24));
-        assert_eq!(
-            sparkflash_model_qwen4_exp::kv_budget_bytes(24),
-            24 * (1u64 << 30)
-        );
-
-        let without_model = ServeOptions::parse(vec![
+    fn the_kv_budget_flag_is_gone() {
+        let error = ServeOptions::parse(vec![
             "--synthetic".to_owned(),
             "--kv-budget-gib".to_owned(),
             "8".to_owned(),
         ])
-        .expect_err("the V4.1 engine sizes its own caches");
-        assert!(without_model.contains("--kv-budget-gib"), "{without_model}");
-
-        let zero = ServeOptions::parse(vec![
-            "--model".to_owned(),
-            "Qwen/Qwen3.6-35B-A3B-FP8".to_owned(),
-            "--synthetic".to_owned(),
-            "--kv-budget-gib".to_owned(),
-            "0".to_owned(),
-        ])
-        .expect_err("a zero budget admits no session");
-        assert!(zero.contains("at least 1"), "{zero}");
+        .expect_err("no path sizes its caches from a flag");
+        assert!(error.contains("--kv-budget-gib"), "{error}");
     }
 
     #[test]
-    fn concurrency_is_a_packed_model_flag() {
+    fn concurrency_steps_only_the_dynamic_path() {
         let parsed = ServeOptions::parse(vec![
             "--model".to_owned(),
-            "Qwen/Qwen3.6-35B-A3B-FP8".to_owned(),
-            "--synthetic".to_owned(),
+            "example/novel-dense".to_owned(),
+            "--checkpoint".to_owned(),
+            "/tmp/novel-dense".to_owned(),
             "--concurrency".to_owned(),
             "4".to_owned(),
         ])
-        .expect("a packed model takes a concurrency");
+        .expect("a dynamic model takes a concurrency");
         assert_eq!(parsed.concurrency, 4);
 
         let without_model = ServeOptions::parse(vec![
@@ -8953,8 +8820,6 @@ mod tests {
         assert!(without_model.contains("--concurrency"), "{without_model}");
 
         let zero = ServeOptions::parse(vec![
-            "--model".to_owned(),
-            "Qwen/Qwen3.6-35B-A3B-FP8".to_owned(),
             "--synthetic".to_owned(),
             "--concurrency".to_owned(),
             "0".to_owned(),

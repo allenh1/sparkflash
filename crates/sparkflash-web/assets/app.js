@@ -247,13 +247,17 @@ function soloDefaults() {
   return S.state?.supported?.solo || null;
 }
 
+// One Spark: a dynamic-engine process, or a base release's group of one (doc 11 C2b).
 function isSolo(state = S.state) {
   return (state?.config?.cluster?.nodes?.length || 0) === 1;
 }
 
+// Whether the selected release launches from per-rank converted files: its deployment says so.
+// A selector the registry does not name (a dynamic-engine checkpoint) reads its own tensors.
 function wantsConversion(state = S.state) {
-  const solo = state?.supported?.solo || soloDefaults();
-  return !!solo && state?.config?.model?.weights !== solo.weights;
+  const weights = state?.config?.model?.weights;
+  const model = (state?.supported?.models || []).find((entry) => entry.weights === weights);
+  return !!model && !!model.requires_conversion;
 }
 
 function setButtonLabel(id, label) {
@@ -1387,7 +1391,9 @@ function guideModel(state) {
   const online = !!(state.latest && state.latest.online);
   const saved = !!state.config_exists && !state.config_error;
   const solo = isSolo(state);
-  const active = solo ? ["find", "download", "launch"] : GUIDE.slice();
+  // One Spark needs no fast network, no deploy and no copy; a release that launches from
+  // converted files still prepares its one rank.
+  const active = solo ? ["find", "download", "convert", "launch"] : GUIDE.slice();
   const configured = (state.discovery?.nodes || []).filter((node) => node.configured);
   const sshOk = configured.length === config.cluster.nodes.length && configured.every((node) => node.ssh_ok === true);
   const all = (field) => !!setup && nodes.every((node) => node[field] === "ready");
@@ -1574,7 +1580,7 @@ async function useSolo() {
     const ok = await confirmAction({
       title: "Run on this Spark only?",
       body: "This replaces the four-Spark cluster in the saved configuration with one local " +
-        solo.id + " server. Converted weights are left in place but unused.",
+        solo.id + " server. The cluster's converted weights are left in place but unused.",
       ok: "Use this Spark only",
     });
     if (!ok) return;
@@ -1920,7 +1926,7 @@ function convertBody(state, model) {
     parts.push(progressBar(barJob, label));
     return parts.join("");
   }
-  for (const rank of [0, 1, 2, 3]) {
+  for (const rank of setup.nodes.map((_, index) => index)) {
     parts.push(failureNote(latestJob(ofKind("convert-r" + rank)), "Preparing " + (setup.nodes[rank]?.hostname || "rank " + rank)));
   }
   if (model.steps.convert.done) {
@@ -2157,7 +2163,7 @@ async function convertAll() {
   const model = guideModel(S.state);
   const nodes = model.setup?.nodes || [];
   const pending = nodes.filter((node) => node.converted !== "ready").map((node) => node.rank);
-  const ranks = pending.length ? pending : [0, 1, 2, 3];
+  const ranks = pending.length ? pending : (S.state?.config?.cluster?.nodes || []).map((_, rank) => rank);
   if (!pending.length) {
     const ok = await confirmAction({
       title: "Prepare the weights again?",

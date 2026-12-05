@@ -1127,27 +1127,36 @@ mod tests {
     }
 
     #[test]
-    fn qwen_runs_on_one_spark() {
-        let fit = judge(
+    fn qwen38_launches_only_as_a_four_rank_group() {
+        // Both Qwen3.8 releases serve on the base as four-rank groups (doc 11 C1c, C2a): one
+        // Spark offers no launch, and four do.
+        let alone = judge(
             &Evidence {
                 config: Some(QWEN),
                 ..Evidence::default()
             },
             &Cluster::nominal(1),
         );
-        let tp1 = of(&fit, 1);
-        assert_eq!(tp1.verdict, Verdict::Runs, "{tp1:#?}");
-        assert!(tp1.launch);
-        let tp4 = of(&fit, 4);
+        assert!(!of(&alone, 1).launch, "{alone:#?}");
+        let tp4 = of(&alone, 4);
         assert_eq!(tp4.verdict, Verdict::Missing);
         assert!(
             tp4.reasons.iter().any(|reason| reason.contains("4 Sparks")),
             "{tp4:#?}"
         );
+        let cluster = judge(
+            &Evidence {
+                config: Some(QWEN),
+                ..Evidence::default()
+            },
+            &Cluster::nominal(4),
+        );
+        assert!(of(&cluster, 4).launch, "{cluster:#?}");
+        assert!(!of(&cluster, 1).launch);
     }
 
     #[test]
-    fn qwen36_fp8_runs_on_its_device_arm_at_one_spark() {
+    fn qwen36_fp8_runs_on_the_base_at_one_spark() {
         let fit = judge(
             &Evidence {
                 config: Some(QWEN36),
@@ -1159,33 +1168,26 @@ mod tests {
             },
             &Cluster::nominal(1),
         );
-        // The FP8 release's experts and dense projections are the 128x128 E4M3 tiles the
-        // Qwen3.5-MoE device arm reads, so it is judged by the kernel catalogue and runs on the
-        // GPU; the dynamic engine still launches it, straight from the checkpoint.
+        // Doc 11 C2b: the FP8 release serves on the base as a group of one, judged by the
+        // kernel catalogue at the planned rank share like every other base family.
         assert_eq!(fit.verdict, Verdict::Runs, "{fit:#?}");
         assert_eq!(fit.family.as_deref(), Some("Qwen"));
-        assert_eq!(
-            fit.engine.as_deref(),
-            Some(crate::config::DYNAMIC_ENGINE_ID)
-        );
+        assert_eq!(fit.engine.as_deref(), Some(crate::config::QWEN_ENGINE_ID));
         assert!(!fit.host_reference);
         assert!(fit.missing.is_empty(), "{:?}", fit.missing);
         let tp1 = of(&fit, 1);
         assert!(tp1.launch);
-        assert!(
-            tp1.notes.iter().any(|note| note.contains("device arm")),
-            "{tp1:#?}"
-        );
+        assert!(tp1.rank_weights_planned);
         assert!(!fit.summary.contains("host reference"), "{}", fit.summary);
-        // The family's device arm runs at one rank only.
+        // One Spark has no second rank to share with.
         assert_eq!(of(&fit, 2).verdict, Verdict::Missing);
     }
 
     #[test]
-    fn a_bf16_qwen36_runs_on_the_host_reference_at_one_spark() {
-        // The same family with no quantization block stores BF16 routed experts, which no
-        // device kernel reads yet: the profile's dynamic engine runs it on the host reference,
-        // and the browser says so.
+    fn a_bf16_qwen36_names_the_expert_kernel_it_is_missing() {
+        // The same family with no quantization block stores BF16 routed experts. No release is
+        // that layout and no expert kernel reads it, so the browser names the missing kernel
+        // rather than offering the CPU host reference for a released family.
         let mut document: Value = serde_json::from_str(QWEN36).expect("the carried document");
         document
             .as_object_mut()
@@ -1203,19 +1205,14 @@ mod tests {
             },
             &Cluster::nominal(1),
         );
-        assert_eq!(fit.verdict, Verdict::Runs, "{fit:#?}");
-        assert!(fit.host_reference);
+        assert_eq!(fit.verdict, Verdict::Missing, "{fit:#?}");
+        assert!(!fit.host_reference);
         let tp1 = of(&fit, 1);
         assert!(
-            tp1.notes
+            tp1.reasons
                 .iter()
-                .any(|note| note.contains("CPU host reference")),
+                .any(|reason| reason.starts_with("moe ") && reason.contains("BF16")),
             "{tp1:#?}"
-        );
-        assert!(
-            fit.summary.contains("CPU host reference"),
-            "{}",
-            fit.summary
         );
     }
 

@@ -25,18 +25,15 @@
 #   scripts/serve-single-node.sh status    report whether the server process is running
 #
 # Environment:
-#   SPARKFLASH_MODEL        model id, e.g. Qwen/Qwen3.6-35B-A3B-FP8 (required; both Qwen3.8
-#                           releases serve on the base as a group: serve-four-node.sh)
+#   SPARKFLASH_MODEL        model id on the dynamic engine, e.g. a Dory release (required; every
+#                           base release, Qwen3.6 included, serves as a group: serve-four-node.sh
+#                           with SPARK_WORLD)
 #   SPARKFLASH_CHECKPOINT   checkpoint directory (required to launch)
 #   SPARKFLASH_TOKENIZER    tokenizer.json path (required to launch)
-#   SPARKFLASH_CONTEXT      context window in tokens (default: the pack's default)
+#   SPARKFLASH_CONTEXT      context window in tokens (default: the model's default)
 #   SPARKFLASH_HTTP_BIND    listen address (default 127.0.0.1:8000)
 #   SPARKFLASH_BIN          binary (default <repo>/target/release/sparkflash)
 #   SPARKFLASH_LOG_ROOT     log and pid directory (default <repo>/target/serve-single)
-#   SPARKFLASH_QWEN_CONVERTED_DIR
-#                           directory holding rank-0-of-1.bin (optional; the checkpoint is read
-#                           per tensor without it). No one-rank release is converted since doc 11
-#                           C2a; the launched server inherits it.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"

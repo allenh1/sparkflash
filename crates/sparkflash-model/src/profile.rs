@@ -1084,7 +1084,9 @@ pub const REFUSED_ENV: &[(&str, &str)] = &[
     (
         "SPARKFLASH_ON_BASE",
         "nothing (unset it): a family the base serves is served there by its registration",
-    ),
+    ), // The Qwen typed pack's rank-file directory: every Qwen release serves on the base (doc 11
+    // C1, C2a, C2b), which reads its rank files from the shared name.
+    ("SPARKFLASH_QWEN_CONVERTED_DIR", "SPARKFLASH_CONVERTED_DIR"),
 ];
 
 /// Reads and writes one `Option<bool>` field of a [ModelProfile].
