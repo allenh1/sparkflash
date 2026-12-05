@@ -53,6 +53,13 @@ The file holds that rank's weights already in the kernels' layout, so boot is on
 read. Without converted files the server reads and re-lays-out the checkpoint shards at every
 boot, which is much slower.
 
+Without `--output-dir`, `convert` writes to the checkpoint's own home,
+`~/.cache/sparkflash/converted/<models--org--repo>--<hash>`, and a server given no
+`SPARKFLASH_CONVERTED_DIR` looks there, so neither needs the setting. A directory the setting names
+must hold each rank's file, or the boot is refused by name; `SPARKFLASH_CONVERTED_DIR=""` serves
+from the checkpoint. A file converted for another plan, or with the retired 640-wide expert rows,
+is refused at boot with "reconvert".
+
 ## Launching
 
 ```bash

@@ -923,21 +923,18 @@ pub fn upload_arena_streaming<T>(
     // one chunk, not as each tensor is read in).
     let mut allocator = CudaArenaAllocator::with_mode(&cuda, mode);
 
-    let converted_file = profile
-        .runtime
-        .converted_dir
-        .as_deref()
-        .map(PathBuf::from)
-        .and_then(|dir| {
-            sparkflash_device::converted::find_converted_rank_file(&dir, plan.rank(), plan.world())
-        })
-        .or_else(|| {
-            sparkflash_device::converted::find_converted_rank_file(
-                source.dir(),
-                plan.rank(),
-                plan.world(),
-            )
-        });
+    // The one converted home (doc 11 W6c): a named one must hold this rank's file, the default
+    // one is used when it does, and "" serves from the checkpoint.
+    let home = sparkflash_weights::home::ConvertedHome::resolve(
+        profile.runtime.converted_dir.as_deref(),
+        source.dir(),
+    );
+    let converted_file = sparkflash_weights::rank_file::served_rank_file(
+        &home,
+        source.dir(),
+        plan.rank(),
+        plan.world(),
+    )?;
 
     let (arena, peak_read_bytes, converted_report) = if let Some(conv_path) = converted_file {
         let load_opts = sparkflash_device::converted::ConvertedLoadOptions {

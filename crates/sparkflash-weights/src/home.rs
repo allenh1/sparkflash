@@ -86,6 +86,69 @@ pub fn converted_dir(name: &str, checkpoint: &Path) -> PathBuf {
     expand_home(CONVERTED_DIR).join(converted_scope(name, &checkpoint))
 }
 
+/// The converted directory a checkpoint gets when nothing names another: [converted_dir] of the
+/// hub folder (`models--org--repo`) for a hub snapshot, else of the checkpoint directory's own
+/// name. `sparkflash convert` writes here when no `--output-dir` names another, and a serve that
+/// names no converted directory looks here ([ConvertedHome::resolve]), so the two meet without
+/// a setting. A hub cache is never written into: the home is under [CONVERTED_DIR].
+#[must_use]
+pub fn default_converted_dir(checkpoint: &Path) -> PathBuf {
+    let own_name = checkpoint.file_name().map_or_else(
+        || "checkpoint".to_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let parent = checkpoint.parent();
+    let name = match parent
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+    {
+        // A hub snapshot: name the home after models--org--repo, not the revision hash.
+        Some("snapshots") => parent
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            .map_or(own_name, |name| name.to_string_lossy().into_owned()),
+        _ => own_name,
+    };
+    converted_dir(&name, checkpoint)
+}
+
+/// Where a served checkpoint's converted rank files are looked for (doc 11 W6c): the one answer
+/// the rank load and the paged tables both take, from `runtime.converted_dir`
+/// (`SPARKFLASH_CONVERTED_DIR`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConvertedHome {
+    /// A directory the profile names (`~` expanded). Its rank file must be there: a named home
+    /// without one is refused, never quietly streamed past.
+    Named(PathBuf),
+    /// Nothing named one: the checkpoint's [default_converted_dir], used when it holds the file.
+    Default(PathBuf),
+    /// Named as the empty string: serve from the checkpoint, reading no rank file and no local
+    /// table copy.
+    Checkpoint,
+}
+
+impl ConvertedHome {
+    /// The home `named` (the profile's `runtime.converted_dir`) gives `checkpoint`: `Some("")`
+    /// serves from the checkpoint, `Some(dir)` names `dir`, and `None` is the default home.
+    #[must_use]
+    pub fn resolve(named: Option<&str>, checkpoint: &Path) -> Self {
+        match named {
+            Some("") => Self::Checkpoint,
+            Some(dir) => Self::Named(expand_home(dir)),
+            None => Self::Default(default_converted_dir(checkpoint)),
+        }
+    }
+
+    /// The directory looked in, unless the checkpoint is served as it is.
+    #[must_use]
+    pub fn dir(&self) -> Option<&Path> {
+        match self {
+            Self::Named(dir) | Self::Default(dir) => Some(dir),
+            Self::Checkpoint => None,
+        }
+    }
+}
+
 /// `value` kept to `[A-Za-z0-9._-]`, every other run of characters one `-`, with no leading or
 /// trailing `-` or `.`.
 #[must_use]
@@ -219,8 +282,53 @@ mod tests {
             "f05ad6944b328100",
         ];
         for (length, marker) in markers.into_iter().enumerate() {
-            assert_eq!(short_hash(&"0123456789abcdefg"[..length]), marker, "{length}");
+            assert_eq!(
+                short_hash(&"0123456789abcdefg"[..length]),
+                marker,
+                "{length}"
+            );
         }
+    }
+
+    #[test]
+    fn the_converted_home_resolves_named_default_and_opt_out() {
+        let snapshot =
+            Path::new("/home/user/.cache/huggingface/hub/models--org--repo/snapshots/abc");
+        assert_eq!(
+            ConvertedHome::resolve(Some(""), snapshot),
+            ConvertedHome::Checkpoint
+        );
+        assert_eq!(ConvertedHome::Checkpoint.dir(), None);
+        let home = expand_home("~");
+        assert_eq!(
+            ConvertedHome::resolve(Some("~/x"), snapshot),
+            ConvertedHome::Named(home.join("x"))
+        );
+        assert_eq!(
+            ConvertedHome::resolve(Some("/data/conv"), snapshot),
+            ConvertedHome::Named(PathBuf::from("/data/conv"))
+        );
+        let default = default_converted_dir(snapshot);
+        assert_eq!(default, converted_dir("models--org--repo", snapshot));
+        assert_eq!(
+            default.file_name().and_then(|name| name.to_str()),
+            Some("models--org--repo--a3f6a048c45671bf")
+        );
+        assert_eq!(
+            ConvertedHome::resolve(None, snapshot),
+            ConvertedHome::Default(default)
+        );
+        // A checkpoint outside a hub cache is named after its own directory.
+        let local = Path::new("/data/My Model");
+        assert_eq!(
+            default_converted_dir(local),
+            converted_dir("My Model", local)
+        );
+        assert!(
+            default_converted_dir(local)
+                .to_string_lossy()
+                .contains("/My-Model--")
+        );
     }
 
     #[test]

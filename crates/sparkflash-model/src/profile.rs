@@ -101,7 +101,9 @@ pub struct RuntimeProfile {
     /// Serve a checkpoint whose family has a typed pack on the base forward from its description
     /// instead (docs/engine/08-glm-on-the-base.md, S1).
     pub on_base: Option<bool>,
-    /// Directory holding converted rank files.
+    /// Directory holding converted rank files, which must hold this rank's file. Unset, the
+    /// checkpoint's own home under `~/.cache/sparkflash/converted` is used when it holds one; `""`
+    /// serves from the checkpoint ([sparkflash_weights::home::ConvertedHome]).
     pub converted_dir: Option<String>,
     /// Harness multi-row verify width.
     pub rows: Option<usize>,
