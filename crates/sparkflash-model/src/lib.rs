@@ -40,12 +40,14 @@ pub mod defaults;
 pub mod descriptor;
 pub mod dflash2;
 pub mod engine;
+pub mod format;
 pub mod gumbel;
 pub mod layout;
 pub mod ledger;
 pub mod numerics;
 pub mod numerics_coverage;
 pub mod numerics_monitors;
+pub mod packed_bf16;
 pub mod parts;
 pub mod prof;
 pub mod profile;
@@ -89,6 +91,7 @@ pub use descriptor::{
     model_max_output_tokens,
 };
 pub use engine::{DEFAULT_ENGINE_KIND, ENGINE_NAMES, EngineKind, parse_engine_kind};
+pub use format::{FormatLayout, FormatValues, ScaleKind, StoredFormat};
 pub use layout::{
     Layout, LayoutDescription, LayoutDtype, LayoutError, LayoutSet, LayoutTensor, LayoutValue,
     TensorSplit,

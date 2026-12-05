@@ -53,6 +53,7 @@
 use sparkflash_kernels::images::Image;
 use sparkflash_model::Architecture;
 use sparkflash_model::architecture::WeightFormat;
+use sparkflash_model::format::StoredFormat;
 use sparkflash_model::vision_geometry::{
     VisionActivation, VisionDownsample, VisionNorm, VisionPosition,
 };
@@ -69,8 +70,45 @@ use sparkflash_model::parts::PartSet;
 // width or expert count the cubins do not carry.
 include!(concat!(env!("OUT_DIR"), "/kernel_instances.rs"));
 
+impl PartKernel {
+    /// Whether some symbol of this implementation decodes `format`.
+    #[must_use]
+    pub fn decodes(&self, format: StoredFormat) -> bool {
+        self.symbols.iter().any(|symbol| symbol.decodes(format))
+    }
+
+    /// The stored formats at least one symbol of this implementation decodes.
+    pub fn formats(&self) -> impl Iterator<Item = StoredFormat> + '_ {
+        let mut seen: Vec<StoredFormat> = Vec::new();
+        self.symbols.iter().filter_map(move |symbol| {
+            let format = symbol.format?;
+            if seen.contains(&format) {
+                None
+            } else {
+                seen.push(format);
+                Some(format)
+            }
+        })
+    }
+}
+
+/// The stored format the instance that builds `symbol` states, if an instance builds it.
+///
+/// The build's record of what the source reads, generated from `kernels/instances.toml`: a
+/// catalogue symbol that an instance builds cannot claim another format, and a format the build
+/// did not state is refused at both ends.
+#[must_use]
+pub fn built_format(symbol: &str) -> Option<StoredFormat> {
+    entry_format(symbol)
+}
+
 /// One implementation of a [Part]: the target it runs on, the image that carries it and the
 /// kernel symbols the image exports.
+///
+/// The catalogue is keyed by the part, the image and the stored format a symbol decodes. A
+/// symbol's [KernelSymbol::format] is the format the build recorded for it
+/// ([built_format]), so two bodies in one image that read different arithmetic are told apart
+/// by this key rather than by their names or their position in a list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PartKernel {
     /// The model-side part this entry implements.
@@ -2080,43 +2118,43 @@ pub const CATALOGUE: &[PartKernel] = &[
         &[
             KernelSymbol::both(
                 "b12x_mxfp4_moe_stored_sm121",
-                &[Precision::NvFp4],
+                &[Precision::NvFp4, Precision::MxFp4],
                 ComputeClass::TensorCore,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_moe_gate_up_sm121",
-                &[Precision::NvFp4],
+                &[Precision::NvFp4, Precision::MxFp4],
                 ComputeClass::TensorCore,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_moe_gate_up_k3_sm121",
-                &[Precision::NvFp4],
+                &[Precision::NvFp4, Precision::MxFp4],
                 ComputeClass::TensorCore,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_moe_down_combine_sm121",
-                &[Precision::NvFp4],
+                &[Precision::NvFp4, Precision::MxFp4],
                 ComputeClass::TensorCore,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_moe_down_combine_k3_sm121",
-                &[Precision::NvFp4],
+                &[Precision::NvFp4, Precision::MxFp4],
                 ComputeClass::TensorCore,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_mma_moe_gate_up",
-                &[Precision::NvFp4],
+                &[Precision::NvFp4, Precision::MxFp4],
                 ComputeClass::TensorCore,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_mma_moe_down",
-                &[Precision::NvFp4],
+                &[Precision::NvFp4, Precision::MxFp4],
                 ComputeClass::TensorCore,
                 RowBand::ALL,
             ),
@@ -2128,25 +2166,25 @@ pub const CATALOGUE: &[PartKernel] = &[
             ),
             KernelSymbol::decode(
                 "opt_moe_down_dedup_sm121",
-                &[Precision::NvFp4],
+                &[Precision::NvFp4, Precision::MxFp4],
                 ComputeClass::Row,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "routed_gate_up_sm121",
-                &[Precision::NvFp4],
+                &[Precision::NvFp4, Precision::MxFp4],
                 ComputeClass::Row,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_moe_gate_up_dedup_sm121",
-                &[Precision::NvFp4],
+                &[Precision::NvFp4, Precision::MxFp4],
                 ComputeClass::Row,
                 RowBand::ALL,
             ),
             KernelSymbol::decode(
                 "opt_moe_gate_up_dedup_k3_sm121",
-                &[Precision::NvFp4],
+                &[Precision::NvFp4, Precision::MxFp4],
                 ComputeClass::Row,
                 RowBand::ALL,
             ),
@@ -2154,7 +2192,7 @@ pub const CATALOGUE: &[PartKernel] = &[
             // codes over the 640-K row layout, one rank's selected slots.
             KernelSymbol::both(
                 "b12x_mxfp4_moe_sm121",
-                &[Precision::NvFp4],
+                &[Precision::NvFp4, Precision::MxFp4],
                 ComputeClass::TensorCore,
                 RowBand::ALL,
             ),
@@ -2398,31 +2436,31 @@ pub const CATALOGUE: &[PartKernel] = &[
         &[
             KernelSymbol::both(
                 "b12x_mxfp4_moe_stored_sm121",
-                &[Precision::NvFp4],
+                &[Precision::NvFp4, Precision::MxFp4],
                 ComputeClass::TensorCore,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_moe_gate_up_sm121",
-                &[Precision::NvFp4],
+                &[Precision::NvFp4, Precision::MxFp4],
                 ComputeClass::TensorCore,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_moe_down_combine_sm121",
-                &[Precision::NvFp4],
+                &[Precision::NvFp4, Precision::MxFp4],
                 ComputeClass::TensorCore,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_mma_moe_gate_up",
-                &[Precision::NvFp4],
+                &[Precision::NvFp4, Precision::MxFp4],
                 ComputeClass::TensorCore,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_mma_moe_down",
-                &[Precision::NvFp4],
+                &[Precision::NvFp4, Precision::MxFp4],
                 ComputeClass::TensorCore,
                 RowBand::ALL,
             ),
@@ -2907,55 +2945,55 @@ pub const CATALOGUE: &[PartKernel] = &[
         &[
             KernelSymbol::both(
                 "opt_draft_fold_prob",
-                &[Precision::NvFp4],
+                &[Precision::NvFp4, Precision::MxFp4],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_draft_pick_prob",
-                &[Precision::NvFp4],
+                &[Precision::NvFp4, Precision::MxFp4],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_draft_embed_blocks",
-                &[Precision::NvFp4],
+                &[Precision::NvFp4, Precision::MxFp4],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_draft_fold_seqs",
-                &[Precision::NvFp4],
+                &[Precision::NvFp4, Precision::MxFp4],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_draft_pick_seqs",
-                &[Precision::NvFp4],
+                &[Precision::NvFp4, Precision::MxFp4],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_draft_attn",
-                &[Precision::NvFp4],
+                &[Precision::NvFp4, Precision::MxFp4],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_draft_logits",
-                &[Precision::NvFp4],
+                &[Precision::NvFp4, Precision::MxFp4],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_draft_markov",
-                &[Precision::NvFp4],
+                &[Precision::NvFp4, Precision::MxFp4],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_draft_markov_seqs_mma",
-                &[Precision::NvFp4],
+                &[Precision::NvFp4, Precision::MxFp4],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
@@ -2999,6 +3037,27 @@ pub const CATALOGUE: &[PartKernel] = &[
                 "opt_mma_head_fp8t_f32o",
                 &[Precision::Fp8E4M3],
                 ComputeClass::TensorCore,
+                RowBand::ALL,
+            ),
+            // The MTP stage's routed experts are the backbone's MXFP4 arithmetic in the k3
+            // forms the draft walk launches, so the stage's principal stored tensors have a
+            // body here.
+            KernelSymbol::both(
+                "opt_moe_gate_up_dedup_k3_sm121",
+                &[Precision::MxFp4],
+                ComputeClass::Row,
+                RowBand::ALL,
+            ),
+            KernelSymbol::both(
+                "opt_moe_down_dedup_sm121",
+                &[Precision::MxFp4],
+                ComputeClass::Row,
+                RowBand::ALL,
+            ),
+            KernelSymbol::both(
+                "opt_moe_combine_k3_sm121",
+                &[Precision::Bf16, Precision::F32],
+                ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
         ],
@@ -3653,8 +3712,8 @@ pub fn tensor_core_gaps(architecture: &Architecture, target: Target) -> TensorCo
         Ok(plan) => {
             for requirement in plan.requirements() {
                 let precisions = per_part.entry(requirement.part).or_default();
-                if !precisions.contains(&requirement.precision) {
-                    precisions.push(requirement.precision);
+                if !precisions.contains(&requirement.precision()) {
+                    precisions.push(requirement.precision());
                 }
             }
         }

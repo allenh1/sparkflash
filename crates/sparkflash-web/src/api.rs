@@ -3435,6 +3435,9 @@ mod tests {
                 .display()
                 .to_string()
         };
+        // A handler on a loaded host can take longer than five seconds to reach the swap, and
+        // the job has to still be running when it does; the test asserts the refusal, not a
+        // sleep's length.
         let spec = CommandSpec {
             program: "bash".to_owned(),
             // A slow host's model lookup can take longer than a few seconds; the window still

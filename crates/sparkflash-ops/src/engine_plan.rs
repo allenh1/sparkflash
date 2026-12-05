@@ -37,6 +37,7 @@ use std::collections::BTreeMap;
 use sparkflash_model::architecture::{
     AttentionKind, Ffn, Quantization, Residual, ScaleDType, Side, WeightFormat,
 };
+use sparkflash_model::format::StoredFormat;
 use sparkflash_model::layout::LayoutDtype;
 use sparkflash_model::stack::StackKind;
 use sparkflash_model::{
@@ -53,9 +54,23 @@ use crate::resolver::PlanContext;
 /// One part instance's position: the part kind and its layout block, or `None` for a global.
 type PartKey = (Part, Option<usize>);
 /// The formats and claimed element counts of one part's layout tensors.
-type FormatTotals = BTreeMap<PartKey, Vec<(WeightFormat, usize)>>;
+type FormatTotals = BTreeMap<PartKey, Vec<(StoredFormat, usize)>>;
 /// The stored format of each part instance.
-type PartFormats = BTreeMap<PartKey, WeightFormat>;
+type PartFormats = BTreeMap<PartKey, StoredFormat>;
+/// The format a part reads where a block claims no tensor of its own.
+///
+/// A tensor can be shared. CSA2's compressor is owned by the kv-source layer and read by the
+/// layers that source serves, so those layers schedule a [Part::Csa2Compression] but claim no
+/// tensor of their own. The format there is still the compressor's, stated by the layout at the
+/// owning block; it is not the dense class and must not be invented as one.
+type SharedFormats = BTreeMap<Part, StoredFormat>;
+/// The stored format of one block's shared expert, as the layout declares its own tensors.
+///
+/// A shared expert is claimed by [Part::Moe] (it is `ffn.shared_experts.w1/w3/w2` on the MoE
+/// layer), but its arithmetic is the dense class, not the routed experts' class. The routed
+/// aggregate would let the experts' format speak for it, so the tensors whose layout role is
+/// `shared_expert` are tallied on their own, per block.
+type SharedExpertFormats = BTreeMap<usize, StoredFormat>;
 
 /// The operand precision this run uses for each class of weight.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,29 +112,76 @@ impl PrecisionPolicy {
 
 /// The operand precision one stored weight format uses.
 ///
-/// The two 4-bit formats share [Precision::NvFp4]: the ops library has one 4-bit operand
-/// class (its kernel is named for MXFP4's block but serves both), and the release's format
-/// still selects the loader. Every other format is distinct.
+/// Every format is its own arithmetic. MXFP4 and NVFP4 are not one class: MXFP4 applies one
+/// power-of-two code a 32-value block exactly, NVFP4 a per-16 E4M3 group and a tensor-wide
+/// factor, so folding them let an MXFP4 release resolve an NVFP4 body.
 #[must_use]
 pub const fn precision_of(format: WeightFormat) -> Precision {
-    match format {
-        WeightFormat::Bf16 => Precision::Bf16,
-        WeightFormat::F32 => Precision::F32,
-        WeightFormat::Fp8Tile { .. } => Precision::Fp8E4M3,
-        WeightFormat::MxFp8 { .. } => Precision::MxFp8,
-        WeightFormat::NvFp4 { .. } | WeightFormat::MxFp4 { .. } => Precision::NvFp4,
+    precision_of_stored(format.stored_format())
+}
+
+/// The operand precision one format carries, scale kinds and block included.
+#[must_use]
+pub const fn precision_of_stored(format: StoredFormat) -> Precision {
+    match format.values() {
+        sparkflash_model::format::FormatValues::Bf16 => Precision::Bf16,
+        sparkflash_model::format::FormatValues::F32 => Precision::F32,
+        sparkflash_model::format::FormatValues::Fp8E4M3 => {
+            // A tile-scaled E4M3 is FP8; one power-of-two code a block (or a row) is MXFP8.
+            if format.has_scale(sparkflash_model::format::ScaleKind::Tile) {
+                Precision::Fp8E4M3
+            } else {
+                Precision::MxFp8
+            }
+        }
+        sparkflash_model::format::FormatValues::Fp4E2M1 => {
+            if format.has_scale(sparkflash_model::format::ScaleKind::TensorWide) {
+                Precision::NvFp4
+            } else {
+                Precision::MxFp4
+            }
+        }
     }
 }
 
-/// One part, at this rank's geometry, with the precision the run will use.
+/// The canonical stored format for an arithmetic class.
+///
+/// A part whose layout claims no tensor (an elementwise body, a synthetic test) has no stored
+/// dtype to read. Its arithmetic still names a format, and the resolver needs one to key the
+/// catalogue; this is that format. It is never substituted for a format the layout claimed.
+#[must_use]
+pub const fn format_of_precision(precision: Precision) -> StoredFormat {
+    match precision {
+        Precision::F32 => StoredFormat::F32,
+        Precision::Bf16 => StoredFormat::BF16,
+        Precision::Fp8E4M3 => StoredFormat::FP8_E4M3_TILE_128,
+        Precision::MxFp8 => StoredFormat::MXFP8_32,
+        Precision::NvFp4 => StoredFormat::NVFP4_16,
+        Precision::MxFp4 => StoredFormat::MXFP4_ROW_32,
+    }
+}
+
+/// One part, at this rank's geometry, with the stored format the run will read.
+///
+/// The format is the checkpoint fact the plan resolved, not a second summary of it: its values,
+/// block and scale kinds travel to the catalogue key and to the bind, and the arithmetic the
+/// resolver matches is derived from it ([PartRequirement::precision]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PartRequirement {
     /// The model-side part.
     pub part: Part,
     /// The rank-local shape.
     pub geometry: PartGeometry,
-    /// The operand precision.
-    pub precision: Precision,
+    /// The stored format this part reads.
+    pub format: StoredFormat,
+}
+
+impl PartRequirement {
+    /// The arithmetic class the format runs at.
+    #[must_use]
+    pub const fn precision(&self) -> Precision {
+        precision_of_stored(self.format)
+    }
 }
 
 /// One decoder layer as the execution plan sees it.
@@ -194,6 +256,8 @@ pub struct EnginePlan {
     tp: TpPlan,
     precision: PrecisionPolicy,
     formats: PartFormats,
+    shared_formats: SharedFormats,
+    shared_expert_formats: SharedExpertFormats,
     globals: Vec<PartRequirement>,
     layers: Vec<LayerExecution>,
     model_facts: BTreeMap<String, FactValue>,
@@ -272,9 +336,10 @@ impl EnginePlan {
         // The layout states each part's stored dtype. That dtype, not the part's kind, decides
         // the operand precision: a block mixer stored in f32 and an attention stored in bf16 are
         // both exact even beside NVFP4 experts.
-        let formats = stored_formats(&architecture)?;
+        let (formats, shared_formats, shared_expert_formats) = stored_formats(&architecture)?;
         let model = ModelFamily::of(&architecture.family, &architecture.architectures);
-        let mut globals = global_requirements(&architecture, &tp, precision, &formats)?;
+        let mut globals =
+            global_requirements(&architecture, &tp, precision, &formats, &shared_formats)?;
         for requirement in &mut globals {
             requirement.geometry.model = Some(model);
         }
@@ -291,11 +356,17 @@ impl EnginePlan {
             let mut roles = step.roles();
             let mut requirements = Vec::new();
             for (_, part) in &roles {
-                let format = format_for(&architecture, &formats, *part, Some(layer.index));
+                let format = format_for(
+                    &architecture,
+                    &formats,
+                    &shared_formats,
+                    *part,
+                    Some(layer.index),
+                );
                 requirements.push(PartRequirement {
                     part: *part,
                     geometry: geometry_for(*part, layer, &architecture, &tp)?,
-                    precision: format.map_or(precision.dense, precision_of),
+                    format: format.unwrap_or_else(|| format_of_precision(precision.dense)),
                 });
             }
             // A layout may claim layer tensors for a part the forward walk folds into another
@@ -315,12 +386,18 @@ impl EnginePlan {
                 } else {
                     StepRole::Ffn
                 };
-                let format = format_for(&architecture, &formats, *part, Some(layer.index));
+                let format = format_for(
+                    &architecture,
+                    &formats,
+                    &shared_formats,
+                    *part,
+                    Some(layer.index),
+                );
                 roles.push((role, *part));
                 requirements.push(PartRequirement {
                     part: *part,
                     geometry,
-                    precision: format.map_or(precision.dense, precision_of),
+                    format: format.unwrap_or_else(|| format_of_precision(precision.dense)),
                 });
             }
             for requirement in &mut requirements {
@@ -342,6 +419,8 @@ impl EnginePlan {
             tp,
             precision,
             formats,
+            shared_formats,
+            shared_expert_formats,
             globals,
             layers,
             model_facts,
@@ -444,9 +523,41 @@ impl EnginePlan {
     /// `block` is the layout block the part belongs to, or `None` for a global part (including
     /// the draft stage and the vision tower, whose tensors are not decoder blocks). The value is
     /// the format the layout's stored dtypes agree on; it is never inferred from the part kind.
+    /// A block that claims no tensor of its own takes the format the layout states for the same
+    /// part elsewhere (a tensor shared from another block), then the architecture's class.
     #[must_use]
-    pub fn stored_format(&self, part: Part, block: Option<usize>) -> Option<WeightFormat> {
-        self.formats.get(&(part, block)).copied()
+    pub fn stored_format(&self, part: Part, block: Option<usize>) -> Option<StoredFormat> {
+        self.formats
+            .get(&(part, block))
+            .copied()
+            .or_else(|| self.shared_formats.get(&part).copied())
+            .or_else(|| {
+                self.architecture
+                    .stored_format(part)
+                    .map(WeightFormat::stored_format)
+            })
+    }
+
+    /// The stored format of one layer's shared expert, when the plan has one and states it.
+    ///
+    /// A shared expert is stored on the MoE part's `ffn.shared_experts.*` tensors, but it is a
+    /// dense-class MLP: the routed experts' format beside it says nothing about it, and a layer
+    /// with no dense body has no [Part::DenseMlp] instance to borrow one from. The value here is
+    /// the format the layout declares for the tensors whose role is `shared_expert`, and only
+    /// when the block's MoE geometry actually splits a shared width. A dense FFN, a MoE layer
+    /// with no shared expert, or a layout that states no format for the shared-expert tensors is
+    /// `None`; the caller refuses rather than assuming either class.
+    #[must_use]
+    pub fn shared_expert_format(&self, block: usize) -> Option<StoredFormat> {
+        let layer = self.layers.iter().find(|layer| layer.index == block)?;
+        let moe = layer
+            .requirements
+            .iter()
+            .find(|requirement| requirement.part == Part::Moe)?;
+        if moe.geometry.shared_experts == 0 || moe.geometry.shared == 0 {
+            return None;
+        }
+        self.shared_expert_formats.get(&block).copied()
     }
 
     /// The model-wide facts the plan carries, named as the open manifest names them.
@@ -570,16 +681,32 @@ pub trait EngineBuilder {
 /// # Errors
 /// A layout that matches but cannot be read: the plan refuses rather than reporting every part
 /// as format-less, which would hide a broken layout behind a plausible precision policy.
-fn stored_formats(architecture: &Architecture) -> Result<PartFormats, PlanError> {
+///
+/// The third map is the shared expert's format by block. The shared expert is claimed by
+/// [Part::Moe], so the part aggregate answers for the routed experts, never for it.
+fn stored_formats(
+    architecture: &Architecture,
+) -> Result<(PartFormats, SharedFormats, SharedExpertFormats), PlanError> {
     let mut totals = FormatTotals::new();
+    let mut shared_totals: BTreeMap<Part, Vec<(StoredFormat, usize)>> = BTreeMap::new();
+    let mut shared_expert_totals: BTreeMap<usize, Vec<(StoredFormat, usize)>> = BTreeMap::new();
     let Some(layout) = sparkflash_model::layout::matching(architecture)
         .map_err(|error| PlanError::Invalid(format!("the model layout: {error}")))?
     else {
-        return Ok(BTreeMap::new());
+        return Ok((BTreeMap::new(), BTreeMap::new(), BTreeMap::new()));
     };
     let tensors = layout
         .tensors(architecture)
         .map_err(|error| PlanError::Invalid(format!("the model layout's tensors: {error}")))?;
+    // A row-scaled weight's sibling scale is one entry a row, every 32 columns; a block grid's
+    // is one a 32 x 32 block. The layout's own shape is the evidence for which arrangement the
+    // release stores, since both are E4M3 bytes with a u8 scale stream.
+    let mut scale_shapes: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for tensor in &tensors {
+        if let Some(scale_name) = layout_scale_name(&tensor.name) {
+            scale_shapes.insert(scale_name, tensor.shape.clone());
+        }
+    }
     for tensor in tensors {
         let block = match tensor.stack {
             StackKind::Draft | StackKind::Vision | StackKind::Audio => None,
@@ -589,46 +716,132 @@ fn stored_formats(architecture: &Architecture) -> Result<PartFormats, PlanError>
         // stores NVFP4 as U8 bytes with E4M3 block scales, and MXFP8 as E4M3 bytes with U8
         // `ue8m0` scales; the wider weight tensor names which one the layer uses, while the
         // smaller scale stream is the other dtype and loses the aggregate below.
+        // A joint declaration states the expert format per block range; that statement is the
+        // plan's authority for a routed expert, above the layout's dtype container.
+        let declared = block.and_then(|block| {
+            architecture
+                .quantization
+                .expert_formats
+                .iter()
+                .find(|range| range.covers(block))
+                .copied()
+        });
         let format = if tensor.part == Part::Moe {
-            match tensor.dtype {
-                LayoutDtype::Expert | LayoutDtype::U8 | LayoutDtype::F4E2M1 => {
-                    Some(architecture.quantization.expert_format)
+            if let Some(range) = declared {
+                Some(range.format)
+            } else {
+                match tensor.dtype {
+                    LayoutDtype::Expert | LayoutDtype::U8 | LayoutDtype::F4E2M1 => {
+                        Some(architecture.quantization.expert_format.stored_format())
+                    }
+                    LayoutDtype::F8E4M3 => {
+                        let row_scaled = layout_scale_name(&tensor.name)
+                            .and_then(|scale| scale_shapes.get(&scale))
+                            .is_some_and(|scale| is_row_scale(&tensor.shape, scale));
+                        Some(if row_scaled {
+                            StoredFormat::MXFP8_ROW_32
+                        } else {
+                            match architecture.quantization.expert_format {
+                                format @ WeightFormat::Fp8Tile { .. } => format.stored_format(),
+                                _ => StoredFormat::MXFP8_32,
+                            }
+                        })
+                    }
+                    _ => layout_format(tensor.dtype, architecture).map(WeightFormat::stored_format),
                 }
-                LayoutDtype::F8E4M3 => Some(match architecture.quantization.expert_format {
-                    format @ WeightFormat::Fp8Tile { .. } => format,
-                    _ => WeightFormat::MxFp8 { block: 32 },
-                }),
-                _ => layout_format(tensor.dtype, architecture),
             }
         } else {
-            layout_format(tensor.dtype, architecture)
-        };
-        let Some(format) = format else {
-            continue;
+            layout_format(tensor.dtype, architecture).map(WeightFormat::stored_format)
         };
         let elements = tensor
             .shape
             .iter()
             .fold(1usize, |product, dim| product.saturating_mul(*dim));
-        let total = totals.entry((tensor.part, block)).or_default();
-        if let Some((_, weight)) = total.iter_mut().find(|(held, _)| *held == format) {
-            *weight = weight.saturating_add(elements);
-        } else {
-            total.push((format, elements));
+        // The shared expert is a dense-class MLP stored on the MoE part: its tensors are
+        // `ffn.shared_experts.*` and the layout claims them under [Part::Moe], but their
+        // arithmetic is the class their own dtype declares, not the routed experts' packed class
+        // beside them. Tally those tensors by block so the forward can state the shared expert's
+        // format without borrowing a dense-MLP part the layer does not carry.
+        if tensor.role == "shared_expert"
+            && let Some(block) = tensor.block
+            && let Some(format) =
+                layout_format(tensor.dtype, architecture).map(WeightFormat::stored_format)
+        {
+            add_format(
+                shared_expert_totals.entry(block).or_default(),
+                format,
+                elements,
+            );
         }
+        let Some(format) = format else {
+            continue;
+        };
+        add_format(
+            totals.entry((tensor.part, block)).or_default(),
+            format,
+            elements,
+        );
+        // The same tensor counted without its block: a part that reads it from another block
+        // (CSA2's shared compressor) takes this format rather than the dense class.
+        add_format(
+            shared_totals.entry(tensor.part).or_default(),
+            format,
+            elements,
+        );
     }
     // A part's format is the one its claimed bytes mostly use: a router's bf16 row beside 256
     // NVFP4 experts does not make the block bf16. An exact tie keeps the later declaration, so a
     // part that states two same-sized classes is reported by the last one the layout names.
-    Ok(totals
+    //
+    // The packed word form is the one arrangement the release's format word cannot express: the
+    // configuration says `packed-bf16`, and every BF16 format the layout resolved is that same
+    // arithmetic in the packed layout. The device loader must arrange it before a body reads it.
+    let packed = architecture
+        .quantization
+        .method
+        .as_deref()
+        .is_some_and(|method| method.eq_ignore_ascii_case("packed-bf16"));
+    let arranged = |stored: StoredFormat| {
+        if packed && stored.values() == sparkflash_model::format::FormatValues::Bf16 {
+            stored.with_layout(sparkflash_model::format::FormatLayout::Packed)
+        } else {
+            stored
+        }
+    };
+    let formats = totals
         .into_iter()
-        .filter_map(|(key, formats)| {
-            formats
-                .into_iter()
-                .max_by_key(|(_, weight)| *weight)
-                .map(|(format, _)| (key, format))
+        .filter_map(|(key, entries)| winning_format(entries).map(|format| (key, arranged(format))))
+        .collect();
+    let shared = shared_totals
+        .into_iter()
+        .filter_map(|(part, entries)| {
+            winning_format(entries).map(|format| (part, arranged(format)))
         })
-        .collect())
+        .collect();
+    let shared_expert = shared_expert_totals
+        .into_iter()
+        .filter_map(|(block, entries)| {
+            winning_format(entries).map(|format| (block, arranged(format)))
+        })
+        .collect();
+    Ok((formats, shared, shared_expert))
+}
+
+/// Add one tensor's format to a (format, claimed elements) tally.
+fn add_format(entries: &mut Vec<(StoredFormat, usize)>, format: StoredFormat, elements: usize) {
+    if let Some((_, weight)) = entries.iter_mut().find(|(held, _)| *held == format) {
+        *weight = weight.saturating_add(elements);
+    } else {
+        entries.push((format, elements));
+    }
+}
+
+/// The format the most claimed bytes use.
+fn winning_format(entries: Vec<(StoredFormat, usize)>) -> Option<StoredFormat> {
+    entries
+        .into_iter()
+        .max_by_key(|(_, weight)| *weight)
+        .map(|(format, _)| format)
 }
 
 /// The model-wide facts the open manifest names, read from the typed architecture and the
@@ -1223,6 +1436,29 @@ fn part_symbols(architecture: &Architecture) -> Vec<PartSymbols> {
         })
         .collect()
 }
+/// The scale tensor a weight tensor's name implies, for the two layout spellings.
+fn layout_scale_name(name: &str) -> Option<String> {
+    if let Some(stem) = name.strip_suffix(".weight") {
+        Some(format!("{stem}.scale"))
+    } else {
+        name.strip_suffix("_weight")
+            .map(|stem| format!("{stem}_weight_scale"))
+    }
+}
+
+/// Whether `scale` is one entry a row of `weight`, every 32 columns, rather than a square grid.
+fn is_row_scale(weight: &[usize], scale: &[usize]) -> bool {
+    let (Some(&rows), Some(&cols), Some(&scale_rows), Some(&scale_cols)) = (
+        weight.get(weight.len().saturating_sub(2)),
+        weight.last(),
+        scale.get(scale.len().saturating_sub(2)),
+        scale.last(),
+    ) else {
+        return false;
+    };
+    rows == scale_rows && cols == scale_cols.saturating_mul(32)
+}
+
 fn layout_format(dtype: LayoutDtype, architecture: &Architecture) -> Option<WeightFormat> {
     let quantization = &architecture.quantization;
     match dtype {
@@ -1240,7 +1476,9 @@ fn layout_format(dtype: LayoutDtype, architecture: &Architecture) -> Option<Weig
             ] {
                 if matches!(
                     format,
-                    WeightFormat::Fp8Tile { .. } | WeightFormat::MxFp8 { .. }
+                    WeightFormat::Fp8Tile { .. }
+                        | WeightFormat::MxFp8 { .. }
+                        | WeightFormat::MxFp8Row { .. }
                 ) {
                     return Some(format);
                 }
@@ -1264,16 +1502,24 @@ fn layout_format(dtype: LayoutDtype, architecture: &Architecture) -> Option<Weig
     }
 }
 
+/// The format a part instance reads: the block's own tensors, else the format the layout claims
+/// for the same part elsewhere (a tensor the block shares), else the architecture's class.
 fn format_for(
     architecture: &Architecture,
     formats: &PartFormats,
+    shared: &SharedFormats,
     part: Part,
     block: Option<usize>,
-) -> Option<WeightFormat> {
+) -> Option<StoredFormat> {
     formats
         .get(&(part, block))
         .copied()
-        .or_else(|| architecture.stored_format(part))
+        .or_else(|| shared.get(&part).copied())
+        .or_else(|| {
+            architecture
+                .stored_format(part)
+                .map(WeightFormat::stored_format)
+        })
 }
 
 fn global_requirements(
@@ -1281,6 +1527,7 @@ fn global_requirements(
     tp: &TpPlan,
     precision: PrecisionPolicy,
     formats: &PartFormats,
+    shared: &SharedFormats,
 ) -> Result<Vec<PartRequirement>, PlanError> {
     let hidden = architecture.hidden_size;
     let vocab = architecture.vocab_size;
@@ -1295,8 +1542,8 @@ fn global_requirements(
                 rank: tp.rank(),
                 ..PartGeometry::new()
             },
-            precision: format_for(architecture, formats, Part::Embedding, None)
-                .map_or(precision.dense, precision_of),
+            format: format_for(architecture, formats, shared, Part::Embedding, None)
+                .unwrap_or_else(|| format_of_precision(precision.dense)),
         },
         PartRequirement {
             part: Part::RmsNorm,
@@ -1307,8 +1554,8 @@ fn global_requirements(
                 rank: tp.rank(),
                 ..PartGeometry::new()
             },
-            precision: format_for(architecture, formats, Part::RmsNorm, None)
-                .map_or(precision.dense, precision_of),
+            format: format_for(architecture, formats, shared, Part::RmsNorm, None)
+                .unwrap_or_else(|| format_of_precision(precision.dense)),
         },
         PartRequirement {
             part: Part::LmHead,
@@ -1320,8 +1567,8 @@ fn global_requirements(
                 rank: tp.rank(),
                 ..PartGeometry::new()
             },
-            precision: format_for(architecture, formats, Part::LmHead, None)
-                .map_or(precision.dense, precision_of),
+            format: format_for(architecture, formats, shared, Part::LmHead, None)
+                .unwrap_or_else(|| format_of_precision(precision.dense)),
         },
     ];
     // A non-replicated stage is not loaded by a multi-rank serve: the shared tensor plan's
@@ -1376,8 +1623,8 @@ fn global_requirements(
                 rank: tp.rank(),
                 ..PartGeometry::new()
             },
-            precision: format_for(architecture, formats, Part::Mtp, None)
-                .map_or(precision.mtp, precision_of),
+            format: format_for(architecture, formats, shared, Part::Mtp, None)
+                .unwrap_or_else(|| format_of_precision(precision.mtp)),
         });
     }
     if let Some(vision) = architecture.vision_spec() {
@@ -1416,8 +1663,8 @@ fn global_requirements(
                 geometry,
                 // A vision part with no tensor of its own (a rotary-only position scheme) has
                 // no stored dtype to read; the tower's arithmetic is bf16.
-                precision: format_for(architecture, formats, part, None)
-                    .map_or(Precision::Bf16, precision_of),
+                format: format_for(architecture, formats, shared, part, None)
+                    .unwrap_or(StoredFormat::BF16),
             });
         };
         push(Part::VisionPatchEmbed, base);

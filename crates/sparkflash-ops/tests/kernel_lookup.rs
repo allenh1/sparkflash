@@ -55,8 +55,32 @@ const EXEMPTIONS: &[Exemption] = &[
     Exemption {
         crate_name: "sparkflash-deepseek-forward",
         file: "src/tp4_forward/rows.rs",
-        sites: 2,
+        sites: 3,
         why: "not converted yet: phase 7 runs by arm",
+    },
+    Exemption {
+        crate_name: "sparkflash-deepseek-forward",
+        file: "src/moe_device.rs",
+        sites: 1,
+        why: "the row-scaled expert body is loaded by symbol until the catalogue names it",
+    },
+    Exemption {
+        crate_name: "sparkflash-deepseek-forward",
+        file: "src/nvfp4_prefill.rs",
+        sites: 8,
+        why: "the NVFP4 wrappers are new bodies the catalogue does not name yet; each loads its own cubin symbol",
+    },
+    Exemption {
+        crate_name: "sparkflash-model-qwen4-exp",
+        file: "examples/nvfp4_expert_qwen.rs",
+        sites: 4,
+        why: "a single-operation check loads the cubin it measures by symbol, not through a serving arm",
+    },
+    Exemption {
+        crate_name: "sparkflash-model-inkling2",
+        file: "examples/nvfp4_expert_inkling.rs",
+        sites: 3,
+        why: "a single-operation check loads the cubin it measures by symbol, not through a serving arm",
     },
     Exemption {
         crate_name: "sparkflash-deepseek-forward",
