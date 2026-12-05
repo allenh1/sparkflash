@@ -640,6 +640,11 @@ Serving cannot lose its model dispatch while a released model still serves from 
   * The gate compares the three captures of section 3. Where new = producer, and legacy = producer
     or the owner has ruled on every difference (Q4), the model switches to the new path.
   * DeepSeek's ids may not change on any conversation (rule 1).
+  * **P4, recorded 2026-12-05.** The gate is `crates/sparkflash-api/tests/prompt_corpus.rs`: each
+    release's template, as the server renders it, equals the producer's rendering on every corpus
+    case (`SPARKFLASH_RELEASE_TEXTS`), and it passes on every release in the text set at d8cfd671.
+    The planned three-way script (PT7) is not written: P6 removed the legacy capture, so new
+    against producer is the whole gate, and DeepSeek's ids stay its encoder's (D179).
 * **P5. Request options become template variables, and are refused by name when the template does
   not read them.**
   * `reasoning::resolve` stops enforcing DeepSeek's scale for every model. The values a release
