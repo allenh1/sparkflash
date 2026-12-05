@@ -18,8 +18,9 @@
 //! `cargo run -p sparkflash-api --example prompt_capture -- DIR CORPUS --legacy KIND`
 //! builds today's hand-written codec the way the serve path's `dynamic::codec` does (KIND is
 //! glm, inkling, qwen, qwen4 or deepseek); `--new [--thinking-switch NAME] [--delimiters O,C]
-//! [--now EPOCH]` builds the checkpoint's own template codec. `--tokenizer FILE` overrides
-//! DIR/tokenizer.json.
+//! [--now EPOCH]` builds the checkpoint's own template codec. `--source` opens the prompt the
+//! way serve does (doc 11's precedence over the matching layout, its `[prompt]` values checked
+//! and carried as the codec's controls). `--tokenizer FILE` overrides DIR/tokenizer.json.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -31,7 +32,57 @@ use sparkflash_api::template_codec::{TemplateCodec, TemplateOptions};
 use sparkflash_model::PromptCodec;
 use sparkflash_model::architecture::Architecture;
 
-const USAGE: &str = "usage: prompt_capture DIR CORPUS (--legacy KIND | --new [--thinking-switch NAME] [--delimiters OPEN,CLOSE] [--now EPOCH]) [--tokenizer FILE]";
+const USAGE: &str = "usage: prompt_capture DIR CORPUS (--legacy KIND | --new [--thinking-switch NAME] [--delimiters OPEN,CLOSE] [--now EPOCH] | --source) [--tokenizer FILE]";
+
+fn open_dsml(path: &std::path::Path, _: &Architecture) -> Result<Arc<dyn PromptCodec>, String> {
+    sparkflash_model_deepseek_v41::encoding::TokenizerSeam::from_path(path)
+        .map(|seam| Arc::new(seam) as Arc<dyn PromptCodec>)
+        .map_err(|error| format!("{}: {error}", path.display()))
+}
+
+/// The serve path's prompt: doc 11's precedence over the matching layout.
+fn source(
+    dir: &std::path::Path,
+    tokenizer: &std::path::Path,
+) -> Result<(Arc<dyn PromptCodec>, serde_json::Value), String> {
+    use sparkflash_api::dialect::{API_DIALECTS, DialectEntry};
+    use sparkflash_api::prompt_source::{SourceInputs, legacy_codec, open};
+    let architecture = Architecture::from_checkpoint_dir(dir)
+        .map_err(|error| format!("{}: {error}", dir.display()))?;
+    let layout =
+        sparkflash_model::layout::matching(&architecture).map_err(|error| error.to_string())?;
+    let mut dialects = API_DIALECTS.to_vec();
+    dialects.push(DialectEntry {
+        name: "dsml",
+        variables: &[
+            "thinking",
+            "enable_thinking",
+            "reasoning_effort",
+            "drop_thinking",
+        ],
+        open: open_dsml,
+    });
+    let inputs = SourceInputs {
+        directory: dir,
+        tokenizer,
+        architecture: &architecture,
+        layout: layout.as_ref(),
+        dialects: &dialects,
+    };
+    let declared = sparkflash_model::arm_for_family(&architecture.family)
+        .and_then(|arm| arm.tokenizer().dialect);
+    let source = open(&inputs, || {
+        legacy_codec(tokenizer, &architecture, declared, &|path| {
+            open_dsml(path, &architecture)
+        })
+    })?;
+    let about = json!({
+        "kind": "source",
+        "origin": source.origin.boot_line(),
+        "checkpoint": dir.display().to_string(),
+    });
+    Ok((source.codec, about))
+}
 
 fn main() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
@@ -39,6 +90,7 @@ fn main() -> Result<(), String> {
     let corpus_path = PathBuf::from(args.next().ok_or(USAGE)?);
     let mut legacy = None;
     let mut new = false;
+    let mut from_source = false;
     let mut options = TemplateOptions::default();
     let mut tokenizer = dir.join("tokenizer.json");
     while let Some(arg) = args.next() {
@@ -46,6 +98,7 @@ fn main() -> Result<(), String> {
         match arg.as_str() {
             "--legacy" => legacy = Some(value()?),
             "--new" => new = true,
+            "--source" => from_source = true,
             "--thinking-switch" => options.thinking_switch = Some(value()?),
             "--delimiters" => {
                 let text = value()?;
@@ -64,7 +117,8 @@ fn main() -> Result<(), String> {
         }
     }
     let (codec, about): (Arc<dyn PromptCodec>, _) = match (legacy.as_deref(), new) {
-        (Some(kind), false) => {
+        (None, false) if from_source => source(&dir, &tokenizer)?,
+        (Some(kind), false) if !from_source => {
             let architecture = Architecture::from_checkpoint_dir(&dir)
                 .map_err(|error| format!("{}: {error}", dir.display()))?;
             let codec: Arc<dyn PromptCodec> = match kind {
@@ -108,7 +162,7 @@ fn main() -> Result<(), String> {
                 json!({"kind": "legacy", "codec": kind, "checkpoint": dir.display().to_string()}),
             )
         }
-        (None, true) => {
+        (None, true) if !from_source => {
             let about = json!({
                 "kind": "new",
                 "thinking_switch": options.thinking_switch,

@@ -19,6 +19,7 @@
 
 use serde_json::Value;
 use sparkflash_model::PromptCodec;
+use sparkflash_model::prompt::PromptControls;
 
 use crate::error::ApiError;
 use crate::reasoning::ReasoningSpec;
@@ -85,6 +86,80 @@ pub(crate) fn suppress_thinking(
     suppress
 }
 
+/// The request's thinking switches the server itself acts on (it closes the turn's thinking when
+/// one is false), so a template that does not read them still honours them where it can close.
+const SERVER_THINKING_KEYS: [&str; 2] = ["enable_thinking", "thinking"];
+
+/// Refuses a request option the checkpoint's template would ignore (doc 11 P5b): a
+/// `chat_template_kwargs` key it never reads, a thinking switch where the template has none and
+/// a turn's thinking cannot be closed, and `documents` where the template does not read them.
+/// Without controls (DeepSeek's dialect and today's codecs) nothing changes.
+pub(crate) fn check_template_kwargs(
+    body: &Value,
+    controls: Option<&PromptControls>,
+) -> Result<(), ApiError> {
+    let Some(controls) = controls else {
+        return Ok(());
+    };
+    let reads = || {
+        controls
+            .variables
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let switchable = controls.thinking_switch.is_some() || controls.can_close;
+    let refuse = |param: String, message: String| {
+        Err(ApiError::invalid_request(
+            message,
+            Some(param),
+            Some("unsupported_parameter".to_owned()),
+        ))
+    };
+    if let Some(kwargs) = body.get("chat_template_kwargs").and_then(Value::as_object) {
+        for key in kwargs.keys() {
+            if controls.variables.contains(key)
+                || (switchable && SERVER_THINKING_KEYS.contains(&key.as_str()))
+            {
+                continue;
+            }
+            return refuse(
+                format!("chat_template_kwargs.{key}"),
+                format!(
+                    "chat_template_kwargs.{key} has no effect: this checkpoint's chat template does not read `{key}` (it reads: {})",
+                    reads()
+                ),
+            );
+        }
+    }
+    if !switchable
+        && body
+            .get("enable_thinking")
+            .is_some_and(|value| !value.is_null())
+    {
+        return refuse(
+            "enable_thinking".to_owned(),
+            format!(
+                "enable_thinking has no effect: this checkpoint's chat template has no thinking switch and its prompt does not end on a reasoning block that could be closed (it reads: {})",
+                reads()
+            ),
+        );
+    }
+    if !controls.variables.contains("documents")
+        && body.get("documents").is_some_and(|value| !value.is_null())
+    {
+        return refuse(
+            "documents".to_owned(),
+            format!(
+                "documents has no effect: this checkpoint's chat template does not read `documents` (it reads: {})",
+                reads()
+            ),
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn refuse_empty_messages(request: &ChatCompletionRequest) -> Result<(), ApiError> {
     if request.messages.is_empty() {
         return Err(ApiError::invalid_request(
@@ -141,7 +216,9 @@ pub fn chat_prompt(
     body: &Value,
     constrained: bool,
 ) -> Result<Vec<u32>, ApiError> {
-    let mut spec = resolve_reasoning(body)?;
+    let controls = seam.controls();
+    check_template_kwargs(body, controls)?;
+    let mut spec = resolve_reasoning(body, controls)?;
     let mut raw = body.clone();
     let request: ChatCompletionRequest =
         serde_json::from_value(body.clone()).map_err(invalid_body)?;
