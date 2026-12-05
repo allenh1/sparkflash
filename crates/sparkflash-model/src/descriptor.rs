@@ -78,8 +78,11 @@ pub const QWEN4_35B_A3B_FP8_WEIGHTS_ID: &str = "qwen4-35b-a3b-fp8";
 /// The context window of Qwen4-35B-A3B (its `max_position_embeddings`).
 pub const QWEN4_35B_CONTEXT_TOKENS: usize = 1_048_576;
 
-/// The output ceiling this build serves for Qwen4-35B-A3B.
-pub const QWEN4_35B_MAX_OUTPUT_TOKENS: usize = 32_768;
+/// The output ceiling this build serves for Qwen4-35B-A3B: the model card's recommended
+/// reasoning length (262,144 tokens) plus its final-response length (131,072). A request's one
+/// `max_tokens` budget covers both, so the ceiling is their sum; the router still lowers it to
+/// the context left after the prompt.
+pub const QWEN4_35B_MAX_OUTPUT_TOKENS: usize = 262_144 + 131_072;
 
 /// The vocabulary of Qwen4-35B-A3B (padded).
 pub const QWEN4_35B_VOCAB_SIZE: usize = 248_320;
@@ -684,5 +687,14 @@ mod tests {
         assert_eq!(model.id, "test-model");
         assert_eq!(model.context_tokens, V41_CONTEXT_TOKENS);
         assert_eq!(model.vocab_size, V41_VOCAB_SIZE);
+    }
+
+    #[test]
+    fn qwen4_serves_the_model_cards_reasoning_and_answer_lengths() {
+        // The card recommends 262,144 tokens of reasoning and 131,072 of final response; one
+        // request budget carries both, inside the 1M window.
+        let model = find_model(QWEN4_35B_A3B_FP8_ID).expect("Qwen4 is registered");
+        assert_eq!(model.max_output_tokens, 393_216);
+        assert!(model.max_output_tokens <= model.context_tokens);
     }
 }
