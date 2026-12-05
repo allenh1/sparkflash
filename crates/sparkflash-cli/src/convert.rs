@@ -54,8 +54,7 @@ use sparkflash_device::converted::{
 use sparkflash_engine::parallel_tp::TpLayout;
 use sparkflash_engine::safetensors::SafeTensorsSource;
 use sparkflash_model::{Architecture, Arm as _, Converter, Target};
-use sparkflash_model_qwen4_exp::Qwen4ExpConfig;
-use sparkflash_model_qwen4_exp::convert::{Nvfp4Scalars, convert_rank as qwen_convert_rank};
+use sparkflash_model_qwen4_exp::convert::Nvfp4Scalars;
 use sparkflash_ops::engine_plan::EnginePlan;
 use sparkflash_weights::rank_file::{
     SlotFileWriter, SlotIndex, SlotPlan, SlotRecords, WrittenRank,
@@ -202,7 +201,7 @@ pub fn run_lines(args: &[&str]) -> Result<Vec<String>, String> {
     };
     let out_dir = output_dir
         .unwrap_or_else(|| sparkflash_weights::home::default_converted_dir(&checkpoint_dir));
-    if let Some(text) = checkpoint_config(&checkpoint_dir)? {
+    if checkpoint_config(&checkpoint_dir)?.is_some() {
         described = true;
         let unparsed =
             |error: String| format!("{}: {error}", checkpoint_dir.join("config.json").display());
@@ -242,19 +241,6 @@ pub fn run_lines(args: &[&str]) -> Result<Vec<String>, String> {
             // A family with no converter but the base's: its registration's world (or the
             // flag's), with or without --base.
             Converter::Base => base_world = Some(world),
-            // W1: Qwen's ranks in the base's converted format, planned from the layout's stated
-            // splits; the PLE table shards stay on disk (the Engram table's placement).
-            Converter::Qwen if base => base_world = Some(world),
-            Converter::Qwen => {
-                let config = Qwen4ExpConfig::from_json(&text)
-                    .map_err(|error| unparsed(error.to_string()))?;
-                return slot_pack.convert::<Nvfp4Scalars>(
-                    &checkpoint_dir,
-                    |source, layout, label| {
-                        qwen_convert_rank(source, &config, layout, &checkpoint_dir, &out_dir, label)
-                    },
-                );
-            }
             Converter::Walk if base => {
                 return Err(format!(
                     "--base converts a Qwen checkpoint through the base's converter; {:?} has no base conversion yet",
@@ -826,11 +812,11 @@ mod tests {
         assert!(inspected[0].contains("plan_hash="), "{}", inspected[0]);
     }
 
-    /// A checkpoint whose `config.json` names the Qwen3.8 FP8 release is the crate pack's to
-    /// convert: TP=1 by default, and one file a rank of the world `--tp-world-size` names.
-    /// `--inspect` reads a rank file by the model and layout its own index names.
+    /// The Qwen3.8 FP8 release converts through the base's converter too (doc 11 C2a): the rank
+    /// files are the base's at the world `--tp-world-size` names, the retired padding flag and a
+    /// world of no ranks are refused by name, and a rank outside the world is refused.
     #[test]
-    fn a_qwen_checkpoint_and_rank_file_go_to_the_qwen_pack() {
+    fn the_qwen_fp8_release_converts_on_the_base() {
         let directory = tempfile::tempdir().expect("a temporary directory");
         // Four heads, four key-value heads and a 256-wide expert split over 1 and 2 ranks of
         // whole 128-column FP8 tiles.
@@ -849,9 +835,24 @@ mod tests {
             directory.path().to_str().unwrap(),
             "--output-dir",
             output.path().to_str().unwrap(),
+            "--tp-world-size",
+            "1",
         ])
-        .expect("the Qwen fixture converts");
-        assert!(lines[0].contains("qwen4-exp rank 0/1"), "{}", lines[0]);
+        .expect("the FP8 fixture converts on the base");
+        assert!(
+            lines[0].starts_with("sparkflash convert: rank 0/1: wrote"),
+            "{}",
+            lines[0]
+        );
+        let file = output.path().join("rank-0-of-1.bin");
+        let inspected = run_lines(&["--inspect", file.to_str().unwrap(), "--verify-weights"])
+            .expect("the base rank file inspects");
+        assert!(inspected[0].contains("plan_hash="), "{}", inspected[0]);
+        assert!(
+            inspected[0].contains("weights_verified=true"),
+            "{}",
+            inspected[0]
+        );
         let error = run_lines(&[
             "--checkpoint",
             directory.path().to_str().unwrap(),
@@ -861,16 +862,6 @@ mod tests {
         ])
         .expect_err("the retired padding flag is refused by name");
         assert!(error.contains("--no-pad-moe-640 is retired"), "{error}");
-        let file = output.path().join("rank-0-of-1.bin");
-        assert!(file.is_file());
-        let inspected = run_lines(&["--inspect", file.to_str().unwrap(), "--verify-weights"])
-            .expect("the rank file inspects");
-        assert!(inspected[0].contains("qwen4-exp"), "{}", inspected[0]);
-        assert!(
-            inspected[0].contains("weights_verified=true"),
-            "{}",
-            inspected[0]
-        );
 
         let sharded = tempfile::tempdir().expect("a sharded output directory");
         let lines = run_lines(&[
@@ -884,7 +875,8 @@ mod tests {
             "1",
         ])
         .expect("rank 1 of 2 converts");
-        assert!(lines[0].contains("qwen4-exp rank 1/2"), "{}", lines[0]);
+        assert!(lines[0].contains("rank 1/2"), "{}", lines[0]);
+        assert!(sharded.path().join("rank-1-of-2.bin").is_file());
         let error = run_lines(&[
             "--checkpoint",
             directory.path().to_str().unwrap(),
@@ -907,19 +899,6 @@ mod tests {
             "1,2",
         ])
         .expect_err("rank 2 of a world of 2");
-        assert!(
-            error.contains("Qwen4-Exp: rank 2 is outside world_size 2"),
-            "{error}"
-        );
-        let rank = sharded.path().join("rank-1-of-2.bin");
-        assert!(rank.is_file());
-        let inspected = run_lines(&["--inspect", rank.to_str().unwrap(), "--verify-weights"])
-            .expect("the sharded rank file inspects");
-        assert!(inspected[0].contains("rank 1/2"), "{}", inspected[0]);
-        assert!(
-            inspected[0].contains("weights_verified=true"),
-            "{}",
-            inspected[0]
-        );
+        assert!(error.contains("rank 2"), "{error}");
     }
 }

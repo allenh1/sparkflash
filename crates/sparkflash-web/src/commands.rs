@@ -730,14 +730,14 @@ mod tests {
     }
 
     #[test]
-    fn a_solo_qwen_launch_uses_the_local_script_and_no_ssh() {
+    fn a_solo_qwen36_launch_uses_the_local_script_and_no_ssh() {
         let mut config = SparkConfig::default();
-        config.model.weights = crate::config::QWEN_FP8_WEIGHTS_ID.to_owned();
-        config.model.id = crate::config::QWEN_FP8_MODEL_ID.to_owned();
-        config.model.checkpoint = "/data/Qwen3.8-Flash-Next-FP8".to_owned();
+        config.model.weights = crate::config::QWEN36_WEIGHTS_ID.to_owned();
+        config.model.id = crate::config::QWEN36_MODEL_ID.to_owned();
+        config.model.checkpoint = "/data/Qwen3.6-35B-A3B-FP8".to_owned();
         config.model.cubins.clear();
-        config.engine.kind = crate::config::QWEN_ENGINE_ID.to_owned();
-        config.runtime.max_context_tokens = crate::config::QWEN_CONTEXT_TOKENS;
+        config.engine.kind = crate::config::DYNAMIC_ENGINE_ID.to_owned();
+        config.runtime.max_context_tokens = sparkflash_model::descriptor::QWEN36_CONTEXT_TOKENS;
         config.cluster.nodes = vec![crate::config::NodeConfig::new("this-spark.local", "", true)];
         let command = serve_action_command(&config, ServeAction::Launch);
         assert_eq!(command.program, "bash");
@@ -745,39 +745,15 @@ mod tests {
         assert_eq!(command.args[1], "launch");
         assert_eq!(
             command.env["SPARKFLASH_MODEL"],
-            crate::config::QWEN_FP8_WEIGHTS_ID
+            crate::config::QWEN36_WEIGHTS_ID
         );
         assert_eq!(
             command.env["SPARKFLASH_CONTEXT"],
-            crate::config::QWEN_CONTEXT_TOKENS.to_string()
+            sparkflash_model::descriptor::QWEN36_CONTEXT_TOKENS.to_string()
         );
-        // The one rank file the pack boots from, in the directory its conversion writes.
-        assert_eq!(
-            command.env["SPARKFLASH_QWEN_CONVERTED_DIR"],
-            config.converted_path().display().to_string()
-        );
+        assert!(!command.env.contains_key("SPARKFLASH_QWEN_CONVERTED_DIR"));
         assert!(!command.args.iter().any(|arg| arg == "ssh"));
         assert_eq!(command.label, "Start server");
-    }
-
-    #[test]
-    fn a_solo_qwen_conversion_writes_one_rank_file() {
-        let mut config = SparkConfig::default();
-        config.model.weights = crate::config::QWEN_FP8_WEIGHTS_ID.to_owned();
-        config.model.id = crate::config::QWEN_FP8_MODEL_ID.to_owned();
-        config.model.checkpoint = "/data/Qwen3.8-Flash-Next-FP8".to_owned();
-        config.model.cubins.clear();
-        config.engine.kind = crate::config::QWEN_ENGINE_ID.to_owned();
-        config.runtime.max_context_tokens = crate::config::QWEN_CONTEXT_TOKENS;
-        config.cluster.nodes = vec![crate::config::NodeConfig::new("this-spark.local", "", true)];
-        let command = convert_command(&config, 0);
-        assert_eq!(command.kind, "convert-r0");
-        let world = command
-            .args
-            .windows(2)
-            .find(|pair| pair[0] == "--tp-world-size")
-            .map(|pair| pair[1].as_str());
-        assert_eq!(world, Some("1"));
     }
 
     #[test]

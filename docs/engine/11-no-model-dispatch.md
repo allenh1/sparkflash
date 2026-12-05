@@ -450,6 +450,13 @@ Serving cannot lose its model dispatch while a released model still serves from 
   * Qwen3.6 is a config branch of the same crate: plain residual, full attention, no PLE and no
     QSA. Its hyper part is the degenerate one-stream case, not a branch (D130).
   * Each takes its own numerics version and drift bar, as doc 09 section 5 did.
+  * **C0, recorded 2026-12-05.** Both FP8 skeletons open on the base's plan at worlds 1, 2 and 4
+    with no refusal (`release_open_gate`, lead skeletons `qwen38-fp8` and `qwen36-fp8`). The crate
+    captured both releases at world 4 in the C1c window, before either flip, as their anchors.
+  * **C2a, recorded 2026-12-05.** The Qwen3.8 FP8 arm states `Route::Base`, the base's converter
+    at world 4 and a four-rank lane group (D203). `Converter::Qwen` and its branch are deleted. The
+    crate keeps Qwen3.6 alone until C2b. The web console's one-rank converted pack is retired: the
+    one-node offer is Qwen3.6 on the dynamic engine.
 * **C3. Dense takes `Route::Base`.** This is doc 09 section 6.1, steps 3 to 6:
   * the route (D139) at TP 1 and 4;
   * the parity suite on the device (D140);

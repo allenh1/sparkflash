@@ -31,8 +31,8 @@ use crate::commands::{
     sync_command,
 };
 use crate::config::{
-    MAX_CONCURRENCY, MODEL_PROFILES, QWEN_CONTEXT_TOKENS, QWEN_ENGINE_ID, QWEN_FP8_MODEL_ID,
-    QWEN_FP8_WEIGHTS_ID, SUPPORTED_ENGINES, SUPPORTED_WEIGHTS, SparkConfig,
+    DYNAMIC_ENGINE_ID, MAX_CONCURRENCY, MODEL_PROFILES, QWEN36_MODEL_ID, QWEN36_WEIGHTS_ID,
+    SUPPORTED_ENGINES, SUPPORTED_WEIGHTS, SparkConfig,
 };
 use crate::discovery::{DiscoveryReport, NodeDiscovery, SshProbe, report_nodes};
 use crate::fit::Cluster;
@@ -800,11 +800,13 @@ async fn state_snapshot(State(web): State<WebState>) -> Json<StateView> {
                     prefill_chunk: profile.lane_group,
                 })
                 .collect(),
+            // The one-Spark offer: Qwen3.6 on the dynamic engine, the one-rank release (doc 11
+            // C2a moved Qwen3.8 FP8 onto the base's four-rank group).
             solo: SoloDefaults {
-                weights: QWEN_FP8_WEIGHTS_ID,
-                engine: QWEN_ENGINE_ID,
-                id: QWEN_FP8_MODEL_ID,
-                context_tokens: QWEN_CONTEXT_TOKENS,
+                weights: QWEN36_WEIGHTS_ID,
+                engine: DYNAMIC_ENGINE_ID,
+                id: QWEN36_MODEL_ID,
+                context_tokens: sparkflash_model::descriptor::QWEN36_CONTEXT_TOKENS,
             },
         },
     })
@@ -2253,16 +2255,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_solo_qwen_config_is_saved_and_reported_as_one_world() {
+    async fn a_solo_qwen36_config_is_saved_and_reported_as_one_world() {
         let dir = tempfile::tempdir().expect("tempdir");
         let app = test_router(test_state(dir.path()));
         let mut config = SparkConfig::default();
-        config.model.weights = crate::config::QWEN_FP8_WEIGHTS_ID.to_owned();
-        config.model.id = crate::config::QWEN_FP8_MODEL_ID.to_owned();
-        config.model.checkpoint = "/data/Qwen3.8-Flash-Next-FP8".to_owned();
+        config.model.weights = crate::config::QWEN36_WEIGHTS_ID.to_owned();
+        config.model.id = crate::config::QWEN36_MODEL_ID.to_owned();
+        config.model.checkpoint = "/data/Qwen3.6-35B-A3B-FP8".to_owned();
         config.model.cubins.clear();
-        config.engine.kind = crate::config::QWEN_ENGINE_ID.to_owned();
-        config.runtime.max_context_tokens = crate::config::QWEN_CONTEXT_TOKENS;
+        config.engine.kind = crate::config::DYNAMIC_ENGINE_ID.to_owned();
+        config.runtime.max_context_tokens = sparkflash_model::descriptor::QWEN36_CONTEXT_TOKENS;
         config.cluster.nodes = vec![crate::config::NodeConfig::new("this-spark.local", "", true)];
         let response = app
             .clone()
@@ -2299,31 +2301,11 @@ mod tests {
         assert_eq!(state["limits"]["world_size"], 1);
         assert_eq!(
             state["limits"]["max_context_tokens"],
-            crate::config::QWEN_CONTEXT_TOKENS
+            sparkflash_model::descriptor::QWEN36_CONTEXT_TOKENS
         );
         assert_eq!(
             state["supported"]["solo"]["weights"],
-            crate::config::QWEN_FP8_WEIGHTS_ID
-        );
-
-        // The solo pack converts too: one rank file, which its launch reads.
-        let convert = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .header(ACTION_HEADER, "1")
-                    .uri("/api/actions/convert")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from("{}"))
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
-        assert_eq!(convert.status(), StatusCode::ACCEPTED);
-        let body = body_json(convert).await;
-        assert_eq!(
-            body["jobs"][0]["kind"].as_str().unwrap_or_default(),
-            "convert-r0"
+            crate::config::QWEN36_WEIGHTS_ID
         );
     }
 
@@ -2755,9 +2737,9 @@ mod tests {
         );
         crate::hf::tests::cache_model(
             &dir.path().join("hub"),
-            crate::config::QWEN_FP8_MODEL_ID,
+            crate::config::QWEN36_MODEL_ID,
             "abc123",
-            "qwen4_exp",
+            "qwen3_5_moe",
         );
         let app = test_router(test_state_with(dir.path(), true, None));
         let models = body_json(
@@ -2783,7 +2765,7 @@ mod tests {
         assert_eq!(active["prepared_ranks"], serde_json::json!([0, 1, 2, 3]));
         let qwen = shelf
             .iter()
-            .find(|model| model["id"] == crate::config::QWEN_FP8_MODEL_ID)
+            .find(|model| model["id"] == crate::config::QWEN36_MODEL_ID)
             .expect("the cached Qwen model");
         assert_eq!(qwen["compatible"], false);
         assert!(
@@ -2799,7 +2781,7 @@ mod tests {
         let response = app
             .oneshot(post_json(
                 "/api/actions/swap",
-                &serde_json::json!({"id": crate::config::QWEN_FP8_MODEL_ID}).to_string(),
+                &serde_json::json!({"id": crate::config::QWEN36_MODEL_ID}).to_string(),
             ))
             .await
             .expect("response");

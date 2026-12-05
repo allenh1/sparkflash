@@ -1344,11 +1344,9 @@ struct ServeArgs {
     checkpoint: Option<PathBuf>,
     /// Serve a model pack by id instead of the V4.1 engine.
     ///
-    /// The packs wired today are nvidia/Qwen3.8-Flash-Next-NVFP4 (alias
-    /// qwen3.8-flash-next-nvfp4), its official FP8 release Qwen/Qwen3.8-Flash-Next-FP8 (alias
-    /// qwen3.8-flash-next-fp8, the same arm with E4M3 experts) and zai-org/GLM-5.3-Flash (alias
-    /// glm5.3-flash-fp8), each device-only and TP=1: they need a GPU whose driver can load the
-    /// embedded cubin plus a checkpoint. With --synthetic a pack serves its own tiny fixture instead, which is a
+    /// The pack wired today is Qwen/Qwen3.6-35B-A3B-FP8, device-only and TP=1: it needs a GPU
+    /// whose driver can load the embedded cubin plus a checkpoint. A family the base serves
+    /// (DeepSeek, GLM, Inkling, both Qwen3.8 releases, Qwen4) is named by its checkpoint. With --synthetic a pack serves its own tiny fixture instead, which is a
     /// runnable demo of the same code path rather than the V4.1 tiny plan. When --model is absent
     /// and --checkpoint is given, the checkpoint's own config.json names the pack.
     #[arg(long, value_name = "ID")]
@@ -8759,13 +8757,13 @@ mod tests {
     fn a_pack_model_parses_and_carries_its_window() {
         let options = ServeOptions::parse(vec![
             "--model".to_owned(),
-            "qwen3.8-flash-next-fp8".to_owned(),
+            "Qwen/Qwen3.6-35B-A3B-FP8".to_owned(),
             "--synthetic".to_owned(),
             "--context".to_owned(),
             "4096".to_owned(),
         ])
         .expect("a pack model parses");
-        assert_eq!(options.model.as_deref(), Some("qwen3.8-flash-next-fp8"));
+        assert_eq!(options.model.as_deref(), Some("Qwen/Qwen3.6-35B-A3B-FP8"));
         assert_eq!(options.context, Some(4096));
         assert!(options.synthetic, "the fixture is the synthetic source");
     }
@@ -8781,7 +8779,7 @@ mod tests {
         ] {
             let mut args = vec![
                 "--model".to_owned(),
-                "qwen3.8-flash-next-fp8".to_owned(),
+                "Qwen/Qwen3.6-35B-A3B-FP8".to_owned(),
                 "--synthetic".to_owned(),
             ];
             args.extend(flag.iter().map(|value| (*value).to_owned()));
@@ -8802,10 +8800,9 @@ mod tests {
             args.extend_from_slice(extra);
             ServeOptions::parse(args.into_iter().map(str::to_owned))
         };
-        // The Qwen3.8-Flash-Next FP8 host arm fuses its sessions and sizes them against the
-        // budget.
+        // The Qwen3.6 FP8 host arm fuses its sessions and sizes them against the budget.
         let qwen = parse(
-            sparkflash_model::descriptor::QWEN38_FLASH_NEXT_FP8_ID,
+            sparkflash_model::descriptor::QWEN36_FLASH_35B_A3B_FP8_ID,
             &[
                 "--concurrency",
                 "2",
@@ -8838,17 +8835,15 @@ mod tests {
         let error = parse(sparkflash_model_qwen4_exp::MODEL_ID, &[])
             .expect_err("a base-served release has no pack to serve");
         assert!(error.contains("serves on the base"), "{error}");
-        // The official FP8 release has its own registration on the crate's arm: the
-        // checkpoint's own quantisation field selects the expert format.
+        // So does the official FP8 release (doc 11 C2a), under its own registration.
         assert_eq!(
             pack::Pack::named(sparkflash_model::descriptor::QWEN38_FLASH_NEXT_FP8_WEIGHTS_ID)
                 .map(arm_id),
             Some("Qwen (FP8)")
         );
-        assert_eq!(
-            pack::Pack::named(sparkflash_model::descriptor::QWEN38_FLASH_NEXT_FP8_ID).map(arm_id),
-            Some("Qwen (FP8)")
-        );
+        let error = parse(sparkflash_model::descriptor::QWEN38_FLASH_NEXT_FP8_ID, &[])
+            .expect_err("a base-served release has no pack to serve");
+        assert!(error.contains("serves on the base"), "{error}");
         assert_eq!(pack::Pack::named("example/no-arm"), None);
     }
 
@@ -8905,7 +8900,7 @@ mod tests {
     fn the_kv_budget_is_a_packed_model_flag_and_counts_gib() {
         let parsed = ServeOptions::parse(vec![
             "--model".to_owned(),
-            "qwen3.8-flash-next-fp8".to_owned(),
+            "Qwen/Qwen3.6-35B-A3B-FP8".to_owned(),
             "--synthetic".to_owned(),
             "--kv-budget-gib".to_owned(),
             "24".to_owned(),
@@ -8927,7 +8922,7 @@ mod tests {
 
         let zero = ServeOptions::parse(vec![
             "--model".to_owned(),
-            "qwen3.8-flash-next-fp8".to_owned(),
+            "Qwen/Qwen3.6-35B-A3B-FP8".to_owned(),
             "--synthetic".to_owned(),
             "--kv-budget-gib".to_owned(),
             "0".to_owned(),
@@ -8940,7 +8935,7 @@ mod tests {
     fn concurrency_is_a_packed_model_flag() {
         let parsed = ServeOptions::parse(vec![
             "--model".to_owned(),
-            "qwen3.8-flash-next-fp8".to_owned(),
+            "Qwen/Qwen3.6-35B-A3B-FP8".to_owned(),
             "--synthetic".to_owned(),
             "--concurrency".to_owned(),
             "4".to_owned(),
@@ -8958,7 +8953,7 @@ mod tests {
 
         let zero = ServeOptions::parse(vec![
             "--model".to_owned(),
-            "qwen3.8-flash-next-fp8".to_owned(),
+            "Qwen/Qwen3.6-35B-A3B-FP8".to_owned(),
             "--synthetic".to_owned(),
             "--concurrency".to_owned(),
             "0".to_owned(),
