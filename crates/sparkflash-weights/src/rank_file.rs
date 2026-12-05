@@ -174,6 +174,40 @@ pub fn find_converted_rank_file(dir: &Path, rank: usize, world: usize) -> Option
     candidate.is_file().then_some(candidate)
 }
 
+/// The converted rank file a serve of `checkpoint` loads for rank `rank` of `world` from `home`
+/// ([crate::home::ConvertedHome::resolve]), or `None` to stream the checkpoint's tensors.
+///
+/// A named home must hold the file. The default home is used when it holds one, then a file in
+/// the checkpoint directory itself (where a conversion once wrote). The empty-string opt-out
+/// reads none.
+///
+/// # Errors
+/// A named home that holds no file for this rank and world.
+pub fn served_rank_file(
+    home: &crate::home::ConvertedHome,
+    checkpoint: &Path,
+    rank: usize,
+    world: usize,
+) -> Result<Option<PathBuf>, String> {
+    use crate::home::ConvertedHome;
+    match home {
+        ConvertedHome::Named(dir) => find_converted_rank_file(dir, rank, world)
+            .map(Some)
+            .ok_or_else(|| {
+                format!(
+                    "runtime.converted_dir (SPARKFLASH_CONVERTED_DIR) names {}, which holds no {} \
+                     for rank {rank} of {world}; convert into it (sparkflash convert --output-dir), \
+                     or set it to \"\" to serve from the checkpoint",
+                    dir.display(),
+                    rank_file_name(rank, world)
+                )
+            }),
+        ConvertedHome::Default(dir) => Ok(find_converted_rank_file(dir, rank, world)
+            .or_else(|| find_converted_rank_file(checkpoint, rank, world))),
+        ConvertedHome::Checkpoint => Ok(None),
+    }
+}
+
 /// The converted rank file for rank `rank` of `world` in the directory `var` names.
 ///
 /// `None` when `var` is unset or empty. A configured directory that does not hold this rank's file
@@ -925,6 +959,59 @@ impl<'a> SlotCursor<'a> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_served_rank_file_follows_the_home() {
+        use crate::home::ConvertedHome;
+        let named = tempfile::tempdir().expect("a named home");
+        let default = tempfile::tempdir().expect("a default home");
+        let checkpoint = tempfile::tempdir().expect("a checkpoint");
+        let file = |dir: &Path| {
+            let path = dir.join(rank_file_name(1, 4));
+            fs::write(&path, b"rank").expect("a rank file");
+            path
+        };
+        // A named home without the file is refused, by name, with the opt-out.
+        let refused = served_rank_file(
+            &ConvertedHome::Named(named.path().to_path_buf()),
+            checkpoint.path(),
+            1,
+            4,
+        )
+        .expect_err("a named home must hold the file");
+        assert!(refused.contains("rank-1-of-4.bin"), "{refused}");
+        assert!(refused.contains("set it to \"\""), "{refused}");
+        // The default home without one streams, then takes the checkpoint's own file, then its own.
+        let home = ConvertedHome::Default(default.path().to_path_buf());
+        assert_eq!(served_rank_file(&home, checkpoint.path(), 1, 4), Ok(None));
+        let beside = file(checkpoint.path());
+        assert_eq!(
+            served_rank_file(&home, checkpoint.path(), 1, 4),
+            Ok(Some(beside.clone()))
+        );
+        let at_home = file(default.path());
+        assert_eq!(
+            served_rank_file(&home, checkpoint.path(), 1, 4),
+            Ok(Some(at_home))
+        );
+        let in_named = file(named.path());
+        assert_eq!(
+            served_rank_file(
+                &ConvertedHome::Named(named.path().to_path_buf()),
+                checkpoint.path(),
+                1,
+                4
+            ),
+            Ok(Some(in_named))
+        );
+        // The opt-out reads no rank file, even one beside the checkpoint.
+        assert_eq!(
+            served_rank_file(&ConvertedHome::Checkpoint, checkpoint.path(), 1, 4),
+            Ok(None)
+        );
+        assert!(beside.is_file());
+    }
+
     use super::*;
 
     #[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]

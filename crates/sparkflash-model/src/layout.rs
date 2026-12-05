@@ -3752,10 +3752,11 @@ fn checkpoint_reads(architecture: &Architecture) -> Result<CheckpointReads, Layo
 /// [sparkflash_weights::safetensors::SafeTensorsSource::open]: a directory without a config, or
 /// whose layout gives no slot, opens exactly as that does. A directory holding a lone
 /// `model.safetensors` and no index, the layout Hugging Face writes for a small release, opens
-/// from that file's header ([sparkflash_weights::safetensors::open_checkpoint]). When the profile
-/// names a converted directory (`runtime.converted_dir`), the shards its
-/// [TABLES_DIR](sparkflash_weights::rank_file::TABLES_DIR) holds (the tables a rank pages at serve
-/// time, placed there by `sparkflash convert`) are read from there, not from the checkpoint.
+/// from that file's header ([sparkflash_weights::safetensors::open_checkpoint]). The shards the
+/// checkpoint's converted home ([sparkflash_weights::home::ConvertedHome], from
+/// `runtime.converted_dir`) holds in its [TABLES_DIR](sparkflash_weights::rank_file::TABLES_DIR)
+/// (the tables a rank pages at serve time, placed there by `sparkflash convert`) are read from
+/// there, not from the checkpoint. The converter opens with [open_checkpoint_stored] instead.
 ///
 /// # Errors
 /// As the plain open; [WeightError::Malformed] when the config does not parse, the layout does
@@ -3765,15 +3766,40 @@ pub fn open_checkpoint(
     directory: impl Into<PathBuf>,
     index_path: &Path,
 ) -> Result<sparkflash_weights::safetensors::SafeTensorsSource, sparkflash_weights::WeightError> {
+    open_described(directory.into(), index_path, true)
+}
+
+/// As [open_checkpoint], with every shard read from the checkpoint itself and none from a
+/// converted home: the converter's open, which writes the home rather than reading it, so a copy
+/// already there (perhaps stale) cannot stop or feed the conversion that replaces it.
+///
+/// # Errors
+/// As [open_checkpoint].
+pub fn open_checkpoint_stored(
+    directory: impl Into<PathBuf>,
+    index_path: &Path,
+) -> Result<sparkflash_weights::safetensors::SafeTensorsSource, sparkflash_weights::WeightError> {
+    open_described(directory.into(), index_path, false)
+}
+
+fn open_described(
+    directory: PathBuf,
+    index_path: &Path,
+    local_tables: bool,
+) -> Result<sparkflash_weights::safetensors::SafeTensorsSource, sparkflash_weights::WeightError> {
     use sparkflash_weights::safetensors::{INDEX_NAME, SafeTensorsSource};
-    let directory = directory.into();
     let config = directory.join("config.json");
     let source = if !index_path.is_file() && index_path == directory.join(INDEX_NAME) {
         sparkflash_weights::safetensors::open_checkpoint(&directory)?
     } else {
         SafeTensorsSource::open(directory, index_path)?
     };
-    let source = match local_tables_dir() {
+    let tables = if local_tables {
+        local_tables_dir(source.dir())
+    } else {
+        None
+    };
+    let source = match tables {
         Some(tables) => source.with_local_shards(&tables)?,
         None => source,
     };
@@ -3802,19 +3828,15 @@ pub fn open_checkpoint(
     source.with_names(names)
 }
 
-/// The converted directory's local table shards, when the profile names a converted directory.
-/// Read with [crate::peek_profile]: opening a checkpoint must not freeze the process's profile
-/// ahead of the boot that installs its own.
-fn local_tables_dir() -> Option<PathBuf> {
-    crate::peek_profile()
-        .runtime
-        .converted_dir
-        .as_deref()
-        .filter(|dir| !dir.is_empty())
-        .map(|dir| {
-            sparkflash_weights::home::expand_home(dir)
-                .join(sparkflash_weights::rank_file::TABLES_DIR)
-        })
+/// The local table shards of `checkpoint`'s converted home, the one the rank load resolves
+/// ([sparkflash_weights::home::ConvertedHome]); none when the checkpoint is served as it is. Read
+/// with [crate::peek_profile]: opening a checkpoint must not freeze the process's profile ahead of
+/// the boot that installs its own.
+fn local_tables_dir(checkpoint: &Path) -> Option<PathBuf> {
+    let named = crate::peek_profile().runtime.converted_dir;
+    sparkflash_weights::home::ConvertedHome::resolve(named.as_deref(), checkpoint)
+        .dir()
+        .map(|dir| dir.join(sparkflash_weights::rank_file::TABLES_DIR))
 }
 
 /// The cache directory, expanded against this node's home.

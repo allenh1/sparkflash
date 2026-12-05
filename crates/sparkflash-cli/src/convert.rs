@@ -200,7 +200,8 @@ pub fn run_lines(args: &[&str]) -> Result<Vec<String>, String> {
             ));
         }
     };
-    let out_dir = output_dir.unwrap_or_else(|| default_output_dir(&checkpoint_dir));
+    let out_dir = output_dir
+        .unwrap_or_else(|| sparkflash_weights::home::default_converted_dir(&checkpoint_dir));
     if let Some(text) = checkpoint_config(&checkpoint_dir)? {
         described = true;
         let unparsed =
@@ -340,35 +341,6 @@ pub fn run_lines(args: &[&str]) -> Result<Vec<String>, String> {
             .display()
     ));
     Ok(lines)
-}
-
-/// The output directory a conversion gets when the operator names none.
-///
-/// Writing beside the checkpoint used to put rank files inside the Hugging Face cache (and, for a
-/// snapshot, inside the read-only revision directory). The default is the directory the console
-/// names for the same checkpoint under the node's shared converted root
-/// ([sparkflash_weights::home::converted_dir]), so a cache is never modified by a conversion.
-fn default_output_dir(checkpoint: &Path) -> PathBuf {
-    let checkpoint_name = checkpoint.file_name().map_or_else(
-        || "checkpoint".to_owned(),
-        |name| name.to_string_lossy().into_owned(),
-    );
-    let scope = match checkpoint
-        .parent()
-        .and_then(Path::file_name)
-        .and_then(std::ffi::OsStr::to_str)
-    {
-        // A hub snapshot: name the output after models--org--repo, not the revision hash.
-        Some("snapshots") => checkpoint
-            .parent()
-            .and_then(Path::parent)
-            .and_then(Path::file_name)
-            .map_or(checkpoint_name.clone(), |name| {
-                name.to_string_lossy().into_owned()
-            }),
-        _ => checkpoint_name,
-    };
-    sparkflash_weights::home::converted_dir(&scope, checkpoint)
 }
 
 /// The checkpoint a `--model ORG/REPO` selects, through the one hub resolver.

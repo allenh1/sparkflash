@@ -492,7 +492,7 @@ pub fn load_checkpoint_headers_once(
 ) -> Result<(SafeTensorsSource, Vec<HeaderEntry>), String> {
     let index_path = checkpoint_dir.join("model.safetensors.index.json");
     // The source answers to the layout's slots, so its own index is the one to walk.
-    let source = sparkflash_model::layout::open_checkpoint(checkpoint_dir, &index_path)
+    let source = sparkflash_model::layout::open_checkpoint_stored(checkpoint_dir, &index_path)
         .map_err(|error| format!("open checkpoint {}: {error}", checkpoint_dir.display()))?;
     source
         .preload_headers()
@@ -1031,7 +1031,7 @@ pub fn load_converted_rank_arena(
         return Err(format!(
             "{}: converted for plan {:#018x}, and this build plans {expected_plan_hash:#018x} for \
              rank {expected_rank}/{expected_world}; reconvert (sparkflash convert), or serve from \
-             the checkpoint (unset SPARKFLASH_CONVERTED_DIR / runtime.converted_dir)",
+             the checkpoint (runtime.converted_dir = \"\", SPARKFLASH_CONVERTED_DIR=\"\")",
             path.display(),
             header.plan_hash
         ));
