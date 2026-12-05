@@ -629,6 +629,15 @@ mod tests {
         }
         let index_text = format!("{{\"metadata\":{{}},\"weight_map\":{{{weight_map}}}}}");
         fs::write(dir.join("model.safetensors.index.json"), index_text).expect("write index");
+        // The released configuration, so each tensor is planned by the class its layout row
+        // states (doc 11 W2b): a checkpoint with no description has no rows.
+        fs::write(
+            dir.join("config.json"),
+            include_str!(
+                "../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
+            ),
+        )
+        .expect("write config.json");
     }
 
     #[test]

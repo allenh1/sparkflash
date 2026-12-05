@@ -38,7 +38,7 @@ use std::time::Duration;
 
 use sparkflash_model::{
     ARMS, Architecture, DEFAULTS, MEMORY_FLOOR_BYTES, NODE_MEMORY_BUDGET_BYTES, Part, Target,
-    canonical_model_type, find_model_by_type, gib,
+    canonical_model_type, find_model_for, gib,
 };
 use sparkflash_ops::{EnginePlan, stored_bytes_floor};
 
@@ -276,8 +276,15 @@ fn render(input: &Input) -> String {
     }
 
     let canonical = canonical_model_type(&architecture.family);
-    let arm = ARMS.iter().find(|arm| arm.families().contains(&canonical));
-    let model = find_model_by_type(&architecture.family);
+    // A family with two releases is told apart by the checkpoint's layout (D199).
+    let model = find_model_for(&architecture).unwrap_or(None);
+    let arm = model
+        .and_then(|model| sparkflash_model::arm_for_weights(&model.weights_id))
+        .or_else(|| {
+            ARMS.iter()
+                .find(|arm| arm.families().contains(&canonical))
+                .copied()
+        });
     match arm {
         Some(arm) => {
             let conversion = arm.conversion();

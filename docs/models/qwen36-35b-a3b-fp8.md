@@ -35,7 +35,7 @@ The dynamic route reads the checkpoint's `config.json`. When its formats are the
 device arm reads, it opens the device arm straight from the safetensors, with no rank-file
 conversion. The rule is `sparkflash_ops::parts::dynamic_device_arm`, which the arm's load
 (`identity_for`), the CLI route and the web browser share. The runtime profile is
-`crates/sparkflash-model-qwen4-exp/config/qwen36_35b_a3b_fp8.toml`.
+`models/profiles/qwen36_35b_a3b_fp8.toml`.
 
 ## What the device arm refuses, and why
 

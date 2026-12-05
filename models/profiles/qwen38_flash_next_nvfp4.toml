@@ -13,10 +13,11 @@ context_tokens = 262144
 concurrency = 1
 
 [prefill]
-enabled = true
-chunk = 4096
-tensor_cores = true
-exact = false
+# The base serves Qwen3.8's prompt in 8192-row chunks (D152, m5qs34: about 2.0k tok/s on a
+# 22,131-token prompt at TP=4). Only the chunk departs from DeepSeek's prefill defaults, which
+# is what m5qs34 ran on; the crate arm clamps its own chunk to 4096 and reads nothing else here.
+chunk = 8192
+measured = "docs/engine/09-qwen-inkling-dense-on-the-base.md"
 
 [decode]
 # Version 2 served the token kernels for the 2.45% speed win the rule measured at one lane, but

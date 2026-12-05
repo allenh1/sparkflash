@@ -376,7 +376,7 @@ impl Arm for Qwen {
     }
     fn profile_toml(&self) -> Option<&'static str> {
         Some(include_str!(
-            "../../sparkflash-model-qwen4-exp/config/qwen38_flash_next_nvfp4.toml"
+            "../../../models/profiles/qwen38_flash_next_nvfp4.toml"
         ))
     }
     fn default_context(&self) -> usize {
@@ -506,7 +506,7 @@ impl Arm for Qwen36 {
     }
     fn profile_toml(&self) -> Option<&'static str> {
         Some(include_str!(
-            "../../sparkflash-model-qwen4-exp/config/qwen36_35b_a3b_fp8.toml"
+            "../../../models/profiles/qwen36_35b_a3b_fp8.toml"
         ))
     }
     fn default_context(&self) -> usize {

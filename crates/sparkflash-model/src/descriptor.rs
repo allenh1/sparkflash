@@ -506,6 +506,65 @@ pub fn find_model_by_type(model_type: &str) -> Option<&'static ModelDescriptor> 
         .find(|model| canonical.eq_ignore_ascii_case(&model.model_type))
 }
 
+/// The descriptor a checkpoint serves as, from its own `config.json` (D199).
+///
+/// A family with one release is that release. A family with more than one (Qwen3.8's NVFP4 and
+/// FP8 releases share an architecture and a `model_type`) is told apart by the layout the
+/// checkpoint matches, which names the release it describes (`served_id`); the first descriptor
+/// of the family is never a guess for another release's weights.
+///
+/// # Errors
+/// A family with more than one release whose checkpoint matches no layout, a layout that names
+/// no release of the family, or a layout set that does not load; each names the candidates.
+pub fn find_model_for(
+    architecture: &crate::Architecture,
+) -> Result<Option<&'static ModelDescriptor>, String> {
+    let canonical = canonical_model_type(&architecture.family);
+    let candidates: Vec<&'static ModelDescriptor> = MODELS
+        .iter()
+        .filter(|model| canonical.eq_ignore_ascii_case(&model.model_type))
+        .collect();
+    if candidates.len() < 2 {
+        return Ok(candidates.first().copied());
+    }
+    let ids = || {
+        candidates
+            .iter()
+            .map(|model| model.id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let layout = crate::layout::matching(architecture)
+        .map_err(|error| format!("{canonical}: {error}"))?
+        .ok_or_else(|| {
+            format!(
+                "{canonical} has more than one release ({}) and this checkpoint matches no \
+                 layout that names which it is",
+                ids()
+            )
+        })?;
+    let served = layout.served_id.as_deref().ok_or_else(|| {
+        format!(
+            "{canonical} has more than one release ({}) and layout {} names none of them \
+             (served_id)",
+            ids(),
+            layout.id
+        )
+    })?;
+    candidates
+        .iter()
+        .find(|model| model.id == served)
+        .copied()
+        .map(Some)
+        .ok_or_else(|| {
+            format!(
+                "layout {} names served_id {served}, which is not a release of {canonical} ({})",
+                layout.id,
+                ids()
+            )
+        })
+}
+
 /// Look up a descriptor by the control plane's weight selector.
 #[must_use]
 pub fn find_model_by_weights(weights: &str) -> Option<&'static ModelDescriptor> {
@@ -529,6 +588,80 @@ pub fn model_max_output_tokens(weights: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_family_with_two_releases_is_told_apart_by_its_layout() {
+        for (config, id) in [
+            (
+                include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json"),
+                QWEN38_FLASH_NEXT_ID,
+            ),
+            (
+                include_str!("../../../models/configs/qwen38_flash_next_fp8.hf.json"),
+                QWEN38_FLASH_NEXT_FP8_ID,
+            ),
+            (
+                include_str!("../../../models/configs/glm53_flash.hf.json"),
+                GLM53_FLASH_ID,
+            ),
+        ] {
+            let architecture = crate::Architecture::from_json(config).expect("a carried config");
+            let found = find_model_for(&architecture)
+                .expect("a release this build knows")
+                .expect("a descriptor");
+            assert_eq!(found.id, id);
+        }
+    }
+
+    /// A text-only release writes its language configuration at the root and names its family
+    /// `qwen4_exp_text`; its layout still matches, and its quantizer still names the release.
+    #[test]
+    fn a_flat_text_only_release_is_told_apart_as_the_nested_one_is() {
+        for (config, id) in [
+            (
+                include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json"),
+                QWEN38_FLASH_NEXT_ID,
+            ),
+            (
+                include_str!("../../../models/configs/qwen38_flash_next_fp8.hf.json"),
+                QWEN38_FLASH_NEXT_FP8_ID,
+            ),
+        ] {
+            let nested: serde_json::Value = serde_json::from_str(config).expect("a carried config");
+            let mut flat = nested["text_config"].clone();
+            flat["model_type"] = serde_json::json!("qwen4_exp_text");
+            flat["architectures"] = serde_json::json!(["Qwen4ExpTextForCausalLM"]);
+            flat["tie_word_embeddings"] = nested["tie_word_embeddings"].clone();
+            flat["quantization_config"] = nested["quantization_config"].clone();
+            let architecture =
+                crate::Architecture::from_json(&flat.to_string()).expect("the flat form parses");
+            let found = find_model_for(&architecture)
+                .expect("a release this build knows")
+                .expect("a descriptor");
+            assert_eq!(found.id, id);
+        }
+    }
+
+    #[test]
+    fn every_release_of_a_family_with_two_is_named_by_one_shipped_layout() {
+        let set = crate::layout::LayoutSet::load().expect("the shipped layouts");
+        for model in MODELS.iter() {
+            let siblings = MODELS
+                .iter()
+                .filter(|other| other.model_type.eq_ignore_ascii_case(&model.model_type))
+                .count();
+            if siblings < 2 {
+                continue;
+            }
+            let naming: Vec<&str> = set
+                .layouts()
+                .iter()
+                .filter(|layout| layout.served_id.as_deref() == Some(model.id.as_str()))
+                .map(|layout| layout.id.as_str())
+                .collect();
+            assert_eq!(naming.len(), 1, "{} is named by {naming:?}", model.id);
+        }
+    }
 
     #[test]
     fn registry_has_the_released_model_and_unique_selectors() {

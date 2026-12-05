@@ -741,7 +741,11 @@ impl ServeOptions {
             && let Some(path) = cli.checkpoint.as_deref()
         {
             let directory = pack::checkpoint_directory(path);
-            if let Some(pack) = pack::Pack::detect(&directory) {
+            // A checkpoint whose family has two releases and whose layout names neither is
+            // refused here, before anything serves it under the wrong one (D199).
+            if let Some(pack) = pack::Pack::detect_checked(&directory)
+                .map_err(|error| format!("--checkpoint {}: {error}", directory.display()))?
+            {
                 // The default DeepSeek arm is the V4.1 path, not a PackArm. Its reference
                 // server launches no kernel, so the loadable-image check belongs to the boot
                 // plan check (`check_checkpoint_plan`) and not to detection: a DeepSeek
@@ -5252,17 +5256,6 @@ fn checkpoint_plan(checkpoint: &Path, world: usize) -> Result<(EnginePlan, PathB
     Ok((plan, directory))
 }
 
-/// The model values of the checkpoint's plan at TP`world`, for a front that reads one before an
-/// epoch installs the plan.
-pub(super) fn checkpoint_values(
-    checkpoint: &Path,
-    world: usize,
-) -> Result<sparkflash_engine::config::ModelConfig, String> {
-    let (plan, directory) = checkpoint_plan(checkpoint, world)?;
-    sparkflash_deepseek_forward::plan::values_from_plan(&plan)
-        .map_err(|error| format!("--checkpoint {}: {error}", directory.display()))
-}
-
 pub(super) fn check_checkpoint_plan(
     checkpoint: &Path,
     world: usize,
@@ -5275,9 +5268,7 @@ pub(super) fn check_checkpoint_plan(
     // [serving_language] instead.) The catalogue's own boot_check still judges the whole plan.
     // A tower the base cannot open (`tower_refusal`) is never bound: that serve refuses images
     // by name, so its set is the language parts alone.
-    let towerless = sparkflash_deepseek_forward::plan::values_from_plan(&plan)
-        .ok()
-        .and_then(|values| crate::device_link::tower_refusal(&values));
+    let towerless = crate::device_link::tower_refusal(&plan);
     let parts = match &towerless {
         Some(refusal) => {
             eprintln!("sparkflash serve: text only, images are refused: {refusal}");
@@ -5600,7 +5591,10 @@ fn served_descriptor(
 fn family_of_checkpoint(directory: &std::path::Path) -> Option<String> {
     let text = std::fs::read_to_string(directory.join(CHECKPOINT_CONFIG_NAME)).ok()?;
     let architecture = sparkflash_model::Architecture::from_json(&text).ok()?;
-    sparkflash_model::find_model_by_type(&architecture.family).map(|family| family.id.clone())
+    sparkflash_model::find_model_for(&architecture)
+        .ok()
+        .flatten()
+        .map(|family| family.id.clone())
 }
 
 /// Loads the tokenizer seam, builds the app state and serves the router until stopped.
@@ -10378,9 +10372,10 @@ mod device_token_serve_tests {
             .expect("the released DeepSeek config plans and resolves at TP4");
     }
 
-    /// The base cannot open Qwen3.8's tower (its multimodal rotary), so the device boot check
-    /// judges the language parts alone and the serve refuses images by name; DeepSeek's tower is
-    /// still judged.
+    /// Qwen3.8 is Qwen4's family, but the catalogue's Qwen tower merges into Qwen4's 2,048 rows,
+    /// not Qwen3.8's 2,560: the base opens no tower for it, so the device boot check judges the
+    /// language parts alone and the serve refuses images by name; DeepSeek's tower is still
+    /// judged.
     #[test]
     fn the_qwen_nvfp4_checkpoint_boots_text_only_on_the_device_arm() {
         let dir = tempfile::TempDir::new().expect("a temporary directory");
@@ -10391,9 +10386,11 @@ mod device_token_serve_tests {
         .expect("the carried configuration");
         let config = dir.path().join(CHECKPOINT_CONFIG_NAME);
         let plan = EnginePlan::from_path(&config, Target::Sm121, 4, 0).expect("Qwen plans");
-        let values = sparkflash_deepseek_forward::plan::values_from_plan(&plan).expect("values");
-        let refusal = crate::device_link::tower_refusal(&values).expect("the tower is refused");
-        assert!(refusal.contains("multimodal rotary"), "{refusal}");
+        let refusal = crate::device_link::tower_refusal(&plan).expect("the tower is refused");
+        assert!(
+            refusal.contains("vision_merger") && refusal.contains("2560"),
+            "{refusal}"
+        );
         check_checkpoint_plan(dir.path(), 4, Availability::Catalogue)
             .expect("Qwen3.8 NVFP4's language parts resolve at TP4");
         let released = EnginePlan::from_json(
@@ -10405,9 +10402,7 @@ mod device_token_serve_tests {
             0,
         )
         .expect("DeepSeek plans");
-        let values =
-            sparkflash_deepseek_forward::plan::values_from_plan(&released).expect("values");
-        assert_eq!(crate::device_link::tower_refusal(&values), None);
+        assert_eq!(crate::device_link::tower_refusal(&released), None);
     }
 
     /// Qwen4's tower runs on the base (the 72-wide-head image beside the language parts), so the
@@ -10422,8 +10417,7 @@ mod device_token_serve_tests {
         .expect("the carried configuration");
         let config = dir.path().join(CHECKPOINT_CONFIG_NAME);
         let plan = EnginePlan::from_path(&config, Target::Sm121, 4, 0).expect("Qwen4 plans");
-        let values = sparkflash_deepseek_forward::plan::values_from_plan(&plan).expect("values");
-        assert_eq!(crate::device_link::tower_refusal(&values), None);
+        assert_eq!(crate::device_link::tower_refusal(&plan), None);
         check_checkpoint_plan(dir.path(), 4, Availability::Catalogue)
             .expect("Qwen4's language and vision parts resolve at TP4");
     }

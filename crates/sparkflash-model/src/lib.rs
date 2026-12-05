@@ -95,7 +95,7 @@ pub use descriptor::{
     QWEN36_FLASH_35B_A3B_FP8_ID, QWEN36_FLASH_35B_A3B_FP8_WEIGHTS_ID, QWEN36_MAX_OUTPUT_TOKENS,
     QWEN36_VOCAB_SIZE, V41_CONTEXT_TOKENS, V41_MAX_OUTPUT_TOKENS, V41_VOCAB_SIZE, WEIGHT_IDS,
     canonical_model_type, default_model, find_model, find_model_by_type, find_model_by_weights,
-    model_context_tokens, model_max_output_tokens,
+    find_model_for, model_context_tokens, model_max_output_tokens,
 };
 pub use engine::{DEFAULT_ENGINE_KIND, ENGINE_NAMES, EngineKind, parse_engine_kind};
 pub use format::{FormatLayout, FormatValues, ScaleKind, StoredFormat};

@@ -548,15 +548,33 @@ impl Pack {
     /// substring scan over model names: the three carried released configs are recognized by
     /// the family their own architecture reports.
     pub(super) fn detect(directory: &Path) -> Option<Self> {
+        Self::detect_checked(directory).ok().flatten()
+    }
+
+    /// [Self::detect], refusing a checkpoint whose family has more than one release when its
+    /// layout does not name which one it is ([sparkflash_model::find_model_for], D199). The serve
+    /// gate asks this; every later reader asks [Self::detect] of a checkpoint that passed it.
+    ///
+    /// # Errors
+    /// As [sparkflash_model::find_model_for].
+    pub(super) fn detect_checked(directory: &Path) -> Result<Option<Self>, String> {
         let path = directory.join(CHECKPOINT_CONFIG_NAME);
-        let text = std::fs::read_to_string(path).ok()?;
-        let architecture = sparkflash_model::Architecture::from_json(&text).ok()?;
-        let descriptor = sparkflash_model::find_model_by_type(&architecture.family)?;
-        let pack = Self::from_descriptor(descriptor)?;
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return Ok(None);
+        };
+        let Ok(architecture) = sparkflash_model::Architecture::from_json(&text) else {
+            return Ok(None);
+        };
+        let Some(descriptor) = sparkflash_model::find_model_for(&architecture)? else {
+            return Ok(None);
+        };
+        let Some(pack) = Self::from_descriptor(descriptor) else {
+            return Ok(None);
+        };
         if typed_pack(&descriptor.weights_id).is_some_and(|typed| !(typed.takes)(directory)) {
-            return None;
+            return Ok(None);
         }
-        Some(pack)
+        Ok(Some(pack))
     }
 
     /// Whether this pack serves the registry selector `weights`.
@@ -1465,7 +1483,7 @@ mod tests {
     #[test]
     fn a_profile_environment_override_wins_over_the_carried_toml() {
         let carried = ModelProfile::from_toml(toml::<Qwen>()).expect("the carried profile");
-        assert_eq!(carried.prefill.chunk, Some(4096));
+        assert_eq!(carried.prefill.chunk, Some(8192));
         // The block drafter's whole width: seven drafts, with the adaptive policy choosing how
         // many of them a step verifies (the measured table is beside the setting).
         assert_eq!(carried.speculation.depth, Some(7));
@@ -1549,6 +1567,9 @@ mod tests {
         flat["image_token_id"] = nested["image_token_id"].clone();
         flat["vision_start_token_id"] = nested["vision_start_token_id"].clone();
         flat["vision_end_token_id"] = nested["vision_end_token_id"].clone();
+        // The quantizer is what tells Qwen3.8's two releases apart (D199): a text-only checkpoint
+        // carries it at the root as the nested one does.
+        flat["quantization_config"] = nested["quantization_config"].clone();
         let directory = tempfile::tempdir().expect("a temporary checkpoint");
         std::fs::write(
             directory.path().join(CHECKPOINT_CONFIG_NAME),
@@ -1556,7 +1577,9 @@ mod tests {
         )
         .expect("the text-only config is written");
         assert_eq!(
-            Pack::detect(directory.path()).map(Pack::model_id),
+            Pack::detect_checked(directory.path())
+                .expect("the text-only config names one release")
+                .map(Pack::model_id),
             Some(sparkflash_model::descriptor::QWEN38_FLASH_NEXT_ID)
         );
         assert_eq!(

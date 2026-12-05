@@ -429,6 +429,13 @@ Serving cannot lose its model dispatch while a released model still serves from 
     lanes, fusion and rewind, the served gate, identity and registration, and the crate's 43
     outside references.
   * `SPARKFLASH_ON_BASE` is refused by name once it selects nothing (defect 7).
+  * **C1a/C1b, recorded 2026-12-05.** Both Qwen profiles moved to `models/profiles/`, and
+    Qwen3.8 NVFP4's carried chunk is the base's measured 8,192. The two Qwen3.8 releases are now
+    told apart by the layout each matches, which names its release (`served_id`, D199), where the
+    family lookup used to take whichever came first. A flat text-only checkpoint matches the same
+    layouts. Found on the way: since D200 the base no longer refused Qwen3.8's tower, though no
+    2,560-wide merger is built, so a staged vision cubin stopped the boot. The tower refusal now
+    asks the catalogue (D201).
 * **C2. The FP8 releases move to the base** (Q1: the owner's answer of 2026-12-04 replaces D150).
   * Qwen3.6 FP8 is on the laptop already. Qwen3.8 FP8 needs a download, which Q1 approves.
   * Their move reuses Qwen4's FP8 tile route (`StatedRoute::SoftmaxTiled`, D162).

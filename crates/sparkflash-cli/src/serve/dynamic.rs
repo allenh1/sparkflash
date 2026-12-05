@@ -555,7 +555,7 @@ pub(crate) fn serve(options: &ServeOptions) -> Result<ExitCode, String> {
     };
     // A canonical family's served descriptor takes its capabilities from the registry, so the
     // dynamic route does not re-advertise a control the arm's template does not consume.
-    let capabilities = sparkflash_model::find_model_by_type(&checkpoint.architecture.family)
+    let capabilities = sparkflash_model::find_model_for(&checkpoint.architecture)?
         .map_or(Capabilities::ALL, |model| model.capabilities);
     let descriptor = ModelDescriptor::from_architecture(
         checkpoint.model_id.clone(),

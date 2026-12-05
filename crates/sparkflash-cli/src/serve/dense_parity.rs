@@ -1559,9 +1559,7 @@ fn a_derived_checkpoint_without_a_tower_serves_text_only() {
             0,
         )
         .unwrap_or_else(|error| panic!("{family}: the plan: {error}"));
-        let values = sparkflash_deepseek_forward::plan::values_from_plan(&plan)
-            .unwrap_or_else(|error| panic!("{family}: the values: {error}"));
-        let refusal = crate::device_link::tower_refusal(&values)
+        let refusal = crate::device_link::tower_refusal(&plan)
             .unwrap_or_else(|| panic!("{family}: a towerless checkpoint opens a tower"));
         assert!(refusal.contains("no vision tower"), "{family}: {refusal}");
         checked += 1;
