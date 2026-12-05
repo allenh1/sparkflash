@@ -503,6 +503,16 @@ Serving cannot lose its model dispatch while a released model still serves from 
     for both), and asking for one there is refused at boot. The parity gate passed `acme_dense`
     and `acme_dense_gated` and stopped at `acme_moe`, a BF16 routed layer no route served: the
     token route (D214) serves it.
+    **Window C2k (2026-12-05):** five fixtures passed (`acme_dense`, `acme_dense_gated`,
+    `acme_moe_noaux_fp8`, `acme_dense_fp8`, `acme_hybrid`). Every other routed fixture failed at
+    open in the release's own staging, not in a stated route: the release's FP8 shared-expert
+    gather ran over a stated stack whose walk runs its own shared expert (it read a BF16 shared
+    expert as FP8, or refused a 136-wide one as not whole 32-value blocks), and the routed bind
+    claimed a scale plane for BF16 experts. The gather now runs for the release alone, and an
+    unscaled expert format claims no scale. C3a booted past the head with its 369 projections
+    packed beside the BF16 rows and was refused by the lane memory check (8 GiB left after setup
+    on one rank against a 24 GiB lane budget); the refusal names its remedy, and the next window
+    gives the 27B BF16 stack an 8 GiB lane budget at TP 1.
   * **C3c, recorded 2026-12-05.** `sparkflash onboard <id> --emit` derives the layout from the
     checkpoint's safetensors headers alone (a local snapshot, `--config` beside its shards, or the
     Hub's headers; the tensor index answers names and specs and refuses bytes) and writes it as
@@ -672,6 +682,11 @@ Serving cannot lose its model dispatch while a released model still serves from 
     canvas, id list and span equal to the old front ends'; only the non-DeepSeek image keys move
     to the shared content key (D213), a one-time cache miss. The span and refusal behaviour tests
     run once over every release.
+  * **V1d, recorded 2026-12-05.** The device towers read the served front end
+    (`ImageFrontEnd::served`, D215) for their slot rows, the released tower's widest warm-up
+    canvas and the canvas bound; the compiled kernel cell must equal the processor's, and GLM's
+    SwiGLU clamp is the description's `swiglu_limit`. The canvas frame is 64 MiB, and a group
+    whose widest canvas passes it is refused images at boot by name.
 * **V2. Unsupported media.** Video and audio stay refused by name for every release. Audio is
   refused from the stack kind; nothing in the tree serves it.
 * **Done when:** no image geometry, mean or std is spelled in Rust for a model.

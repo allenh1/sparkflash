@@ -15,6 +15,15 @@
 //! Qwen2-VL's `smart_resize`: an image resized to a multiple of the merge cell inside a pixel
 //! budget, with no padding (the plan a `smart_resize` layout names, doc 11 V1b).
 
+/// The most merged image tokens the host reference tower takes from one image under the
+/// smart-resize plan, the serving engine's limit apart from the release's processor (D212).
+///
+/// 576 merged tokens is the released learned-position grid (48 x 48 patches, 2 x 2 merge), or
+/// 768 x 768 pixels at a 32-pixel cell. The host reference tower materialises a
+/// `patches x patches` score matrix and refuses a larger grid, so a larger image is planned
+/// smaller instead; the released processor's 16 Mi-pixel ceiling is not a viable host path.
+pub const ENGINE_MAX_MERGED_TOKENS: usize = 576;
+
 /// "smart_resize" from the released Qwen2-VL image processor.
 ///
 /// # Errors

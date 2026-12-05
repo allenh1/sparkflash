@@ -120,7 +120,9 @@ impl InklingCodec {
         let placeholder = self
             .tokenizer
             .token_to_id(IMAGE_PLACEHOLDER)
-            .ok_or_else(|| format!("the tokenizer has no {IMAGE_PLACEHOLDER}, which images need"))?;
+            .ok_or_else(|| {
+                format!("the tokenizer has no {IMAGE_PLACEHOLDER}, which images need")
+            })?;
         if let Some(named) = processor.image_token
             && named != placeholder
         {
@@ -131,7 +133,8 @@ impl InklingCodec {
         }
         processor.image_token = Some(placeholder);
         let resolve = |spelling: &str| self.tokenizer.token_to_id(spelling);
-        let front = ImageFrontEnd::new(&processor, &resolve, FrontEndLimits::default())?;
+        let front =
+            ImageFrontEnd::new(&processor, &resolve, FrontEndLimits::engine(processor.plan))?;
         self.vision = Some(Arc::new(front));
         Ok(self)
     }

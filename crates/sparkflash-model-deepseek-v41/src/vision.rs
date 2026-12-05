@@ -17,14 +17,14 @@
 
 use std::sync::{Arc, LazyLock};
 
-use sparkflash_vision::front_end::{FrontEndLimits, ImageFrontEnd};
+use sparkflash_vision::front_end::ImageFrontEnd;
 
 /// The carried release's front end, built once: the description is compiled in, so a failure
 /// here is an edited document, which the test below catches before any serve.
 static V41_VISION: LazyLock<Arc<ImageFrontEnd>> = LazyLock::new(|| {
     let architecture = crate::architecture::architecture_from_carried()
         .unwrap_or_else(|error| panic!("the carried DeepSeek-V4.1 description: {error}"));
-    let front = ImageFrontEnd::from_architecture(&architecture, FrontEndLimits::default())
+    let front = ImageFrontEnd::served(&architecture)
         .unwrap_or_else(|error| panic!("the carried DeepSeek-V4.1 image processor: {error}"))
         .unwrap_or_else(|| panic!("the carried DeepSeek-V4.1 description states no tower"));
     Arc::new(front)

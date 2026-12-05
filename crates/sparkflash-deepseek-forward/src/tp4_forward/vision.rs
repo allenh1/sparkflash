@@ -60,11 +60,7 @@ pub(super) enum Tower {
     Axial(InklingTower),
     /// Qwen's ViT: pre-LayerNorm blocks with a (row, column) rotary over 72-wide heads and a tanh
     /// GELU MLP, a resampled learned position grid, and a 2 x 2 merge into a two-layer merger.
-    Qwen {
-        tower: QwenTower,
-        /// The most merged rows one image makes ([qwen_slot_rows]).
-        slot_rows: usize,
-    },
+    Qwen(QwenTower),
 }
 
 /// Which tower a checkpoint stores.
@@ -158,23 +154,6 @@ fn qwen_geometry() -> Result<QwenGeometry, String> {
     Ok(geometry)
 }
 
-/// The most rows one GLM image makes: its processor's whole `max_image_tokens`, which counts
-/// merge cells and the tower writes one row a merge cell.
-const GLM_SLOT_ROWS: usize = sparkflash_vision::plan::glm::MAX_TOKENS;
-
-/// The most merged rows one Qwen image makes: the front end's budget, the release's own pixel
-/// budget under the host reference tower's grid limit, the same budget the front plans a canvas by.
-fn qwen_slot_rows() -> Result<usize, String> {
-    let architecture = crate::plan::description().plan().architecture();
-    let limits = sparkflash_vision::front_end::FrontEndLimits {
-        max_merged_tokens: Some(sparkflash_api::qwen_codec::MAX_MERGED_TOKENS),
-    };
-    let front = sparkflash_vision::front_end::ImageFrontEnd::from_architecture(architecture, limits)
-        .map_err(|error| format!("vision: {error}"))?
-        .ok_or("vision: the checkpoint stores Qwen's tower and its description states none")?;
-    Ok(front.max_merged_tokens())
-}
-
 impl Tower {
     /// Encodes one canvas into `out`, answering the LLM grid it made `(rows, columns)`.
     fn encode(
@@ -202,7 +181,7 @@ impl Tower {
                 tower.encode(cuda, pixels, height, width, out)?;
                 Ok(cells)
             }
-            Self::Qwen { tower, .. } => tower.encode(cuda, pixels, height, width, out),
+            Self::Qwen(tower) => tower.encode(cuda, pixels, height, width, out),
         }
     }
 
@@ -213,7 +192,7 @@ impl Tower {
     fn delimiter(&self, which: Delimiter) -> Result<Deviceptr, String> {
         match self {
             Self::Deepseek(tower) => Ok(tower.delimiter(which)),
-            Self::Glm(_) | Self::Axial(_) | Self::Qwen { .. } => Err(
+            Self::Glm(_) | Self::Axial(_) | Self::Qwen(_) => Err(
                 "vision: this tower's image delimiters are the language model's own rows, so \
                  nothing is spliced at one"
                     .to_owned(),
@@ -239,7 +218,7 @@ impl Tower {
             Self::Axial(tower) => tower.copy_rows(cuda, table, slot, count),
             // Qwen's 2,048-wide stack has no exchanged gather to splice into: every rank widens
             // the tower's rows itself (DeviceLayer::vision_image_runs), so no copy is asked for.
-            Self::Qwen { .. } => Err(
+            Self::Qwen(_) => Err(
                 "vision: Qwen's tower runs on every rank and widens its rows after the embedding; \
                  it splices no gather slot"
                     .to_owned(),
@@ -254,24 +233,7 @@ impl Tower {
             Self::Deepseek(_) => ROW,
             Self::Glm(_) => sparkflash_kernels::glm_tower::OUT_HIDDEN,
             Self::Axial(tower) => tower.geometry().out_hidden,
-            Self::Qwen { tower, .. } => tower.geometry().out_hidden,
-        }
-    }
-
-    /// The rows one encoded image occupies at most: the widest span this tower's plan admits.
-    ///
-    /// The released tower owns a row for every position of a span, so its maximum is the
-    /// description's `vision_max_n_token`. GLM's processor budgets an image in merge cells
-    /// (`max_image_tokens`, one `cell x cell` square each) and the tower writes one row a merge
-    /// cell, so its slot is the whole budget: a 1920x1080 image plans 2691 rows.
-    fn slot_rows(&self) -> usize {
-        match self {
-            Self::Deepseek(_) => Geometry::V41.max_tokens,
-            Self::Glm(_) => GLM_SLOT_ROWS,
-            // The axial tower's rows are its merge cells, at most the processor's limit an image.
-            Self::Axial(_) => sparkflash_vision::plan::inkling::MAX_MERGED_TOKENS,
-            // Qwen's rows are its merge cells, at most the codec's pixel budget an image.
-            Self::Qwen { slot_rows, .. } => *slot_rows,
+            Self::Qwen(tower) => tower.geometry().out_hidden,
         }
     }
 
@@ -281,12 +243,13 @@ impl Tower {
             Self::Deepseek(tower) => tower.device_bytes(),
             Self::Glm(tower) => tower.arena_bytes,
             Self::Axial(tower) => tower.device_bytes(),
-            Self::Qwen { tower, .. } => tower.device_bytes(),
+            Self::Qwen(tower) => tower.device_bytes(),
         }
     }
 }
 use sparkflash_model::vision::SpanRow;
 use sparkflash_vision::Geometry;
+use sparkflash_vision::front_end::ImageFrontEnd;
 use std::collections::HashMap;
 
 /// The vision path's device state.
@@ -295,13 +258,18 @@ pub(super) struct VisionState {
     route: Kernel,
     /// The tower, on the tower rank only.
     tower: Option<Tower>,
+    /// The rows one encoded image occupies at most: the served front end's most merged tokens
+    /// ([ImageFrontEnd::max_merged_tokens]), the one budget the front plans a canvas by.
+    slot_rows: usize,
+    /// The tower MLP's gate and up clamp, the description's `swiglu_limit` (GLM's tower only).
+    clamp: f32,
     /// The chunk's span rows (u32 offsets in the chunk) for the routing kernel.
     rows: Deviceptr,
     /// The tower rank's span-row table for the chunk: (offset in the chunk, source row address).
     table: Deviceptr,
     /// Rows a chunk may have.
     cap: usize,
-    /// Encoded images' rows (bf16 [SLOT_ROWS][ROW] each), by (sequence, image).
+    /// Encoded images' rows (bf16 [slot_rows][row width] each), by (sequence, image).
     encoded: HashMap<(u64, usize), Deviceptr>,
     /// Slots no image holds, kept for the next one: freeing would wait for the device.
     free: Vec<Deviceptr>,
@@ -350,15 +318,6 @@ fn push_image_row(
     Ok(())
 }
 
-impl VisionState {
-    /// Rows for the tower rank's warm-up canvas: the widest span (one token row) has the most
-    /// patches, so the tower's scratch reaches its largest size at boot and never grows in service.
-    fn widest() -> (usize, usize) {
-        let cell = Geometry::V41.cell();
-        (cell, (Geometry::V41.max_tokens - 3) * cell)
-    }
-}
-
 impl DeviceLayer<'_> {
     /// Opens the vision path: the routing kernel on every rank, and on the tower rank the tower
     /// (its weights from `source`) with its scratch sized by one encode of the largest canvas.
@@ -378,6 +337,17 @@ impl DeviceLayer<'_> {
         {
             return Err(refusal);
         }
+        // Every tower's limits are the served front end's: the rows a slot holds, the canvas
+        // cell, and the widest canvas, so the device never sizes by a constant of its own.
+        let architecture = crate::plan::description().plan().architecture();
+        let front = ImageFrontEnd::served(architecture)
+            .map_err(|error| format!("vision: {error}"))?
+            .ok_or("vision: the checkpoint stores a tower and its description states no image processor")?;
+        let slot_rows = front.max_merged_tokens();
+        let stated_clamp = architecture
+            .vision
+            .as_ref()
+            .and_then(|vision| vision.activation_clamp);
         // Which tower this epoch binds is the checkpoint's to say, not the plan's: the released
         // tower stores its patch kernel as a matrix ([width, 3 * patch * patch]) and GLM's as a 3-D
         // convolution ([width, 3, 2, 14, 14]), and a plan flattens the convolution to two
@@ -423,35 +393,53 @@ impl DeviceLayer<'_> {
             TowerKind::Deepseek => crate::device_link::VISION_CUBIN,
         });
         let (cubin, _) = cached_cubin(&path).map_err(|error| format!("vision: {error}"))?;
+        // The kernel's cell is compiled in; the release's is the processor's, and they must agree.
+        let kernel_cell = match kind {
+            TowerKind::Axial => {
+                sparkflash_kernels::inkling_tower::PATCH * sparkflash_kernels::inkling_tower::MERGE
+            }
+            TowerKind::Qwen => sparkflash_kernels::qwen_tower::CELL,
+            TowerKind::Glm => {
+                sparkflash_kernels::glm_tower::PATCH * sparkflash_kernels::glm_tower::MERGE
+            }
+            TowerKind::Deepseek => Geometry::V41.cell(),
+        };
+        let cell = front.plan().cell();
+        if runs_tower(self.tp_rank) && cell != kernel_cell {
+            return Err(format!(
+                "vision: the release's processor plans {cell}-pixel cells and this tower's kernels \
+                 are built for {kernel_cell}"
+            ));
+        }
+        // GLM's tower clamps its SwiGLU gate and up: the description's `swiglu_limit` is the only
+        // source of the value, refused by name when absent rather than defaulted.
+        let clamp = match (kind, stated_clamp) {
+            (TowerKind::Glm, None) => {
+                return Err(
+                    "vision: GLM's tower clamps its SwiGLU and the description states no \
+                     `swiglu_limit` for it"
+                        .to_owned(),
+                );
+            }
+            (_, clamp) => clamp.unwrap_or(f64::INFINITY) as f32,
+        };
         let tower = if runs_tower(self.tp_rank) {
             let source = source.ok_or("vision: the tower rank has no checkpoint source")?;
             let started = std::time::Instant::now();
             let (mut tower, height, width) = if kind == TowerKind::Axial {
                 // One merge cell's canvas: the scratch grows to a canvas when one comes, so the
                 // warm-up only has to fail a launch at open.
-                let cell = sparkflash_kernels::inkling_tower::PATCH
-                    * sparkflash_kernels::inkling_tower::MERGE;
                 let mut tower = InklingTower::load(cuda, &axial_geometry()?, &cubin, source)?;
                 tower.bind_span_rows(cuda, &cubin)?;
                 (Tower::Axial(tower), cell, cell)
             } else if kind == TowerKind::Qwen {
                 // Qwen allocates its scratch a canvas too: the warm-up is one 2 x 2-cell canvas
                 // that fails a launch at open, not a sizing pass.
-                let cell = sparkflash_kernels::qwen_tower::CELL;
                 let tower = QwenTower::load(cuda, &qwen_geometry()?, &cubin, source)?;
-                (
-                    Tower::Qwen {
-                        tower,
-                        slot_rows: qwen_slot_rows()?,
-                    },
-                    2 * cell,
-                    2 * cell,
-                )
+                (Tower::Qwen(tower), 2 * cell, 2 * cell)
             } else if kind == TowerKind::Glm {
                 // GLM allocates its scratch a canvas, so its warm-up is one small canvas rather
                 // than the widest one: the point is to fail a launch at open, not to size anything.
-                let cell =
-                    sparkflash_kernels::glm_tower::PATCH * sparkflash_kernels::glm_tower::MERGE;
                 (
                     Tower::Glm(GlmTower::load(
                         cuda,
@@ -467,17 +455,23 @@ impl DeviceLayer<'_> {
                     2 * cell,
                 )
             } else {
-                let (height, width) = VisionState::widest();
+                // The widest span (one token row) has the most patches, so the released tower's
+                // scratch reaches its largest size at boot and never grows in service.
+                let (height, width) = front.widest_row_canvas().ok_or(
+                    "vision: the released tower sizes its scratch by the widest row canvas, and \
+                     the release's plan states none",
+                )?;
                 (
                     Tower::Deepseek(VisionTower::load(cuda, &cubin, source)?),
                     height,
                     width,
                 )
             };
-            let canvas = vec![sparkflash_vision::prep::PAD; height * width * 3];
+            // The warm-up's values are never read: it proves the launches, so any canvas does.
+            let canvas = vec![0u8; height * width * 3];
             let mut total = 0usize;
-            let out = cuda.alloc(tower.slot_rows() * tower.row_width() * 2, &mut total)?;
-            let warmed = tower.encode(cuda, &canvas, height, width, 10.0, out);
+            let out = cuda.alloc(slot_rows * tower.row_width() * 2, &mut total)?;
+            let warmed = tower.encode(cuda, &canvas, height, width, clamp, out);
             cuda.synchronize()?;
             cuda.free_buffers(&[&out]);
             warmed?;
@@ -498,6 +492,8 @@ impl DeviceLayer<'_> {
             _module: module,
             route,
             tower,
+            slot_rows,
+            clamp,
             rows,
             table,
             cap,
@@ -581,7 +577,7 @@ impl DeviceLayer<'_> {
                                 None => {
                                     let mut total = 0usize;
                                     let slot = cuda.alloc(
-                                        tower.slot_rows() * tower.row_width() * 2,
+                                        vision.slot_rows * tower.row_width() * 2,
                                         &mut total,
                                     )?;
                                     vision.slots.push(slot);
@@ -594,7 +590,7 @@ impl DeviceLayer<'_> {
                                 &image.pixels,
                                 grid.best_height,
                                 grid.best_width,
-                                10.0,
+                                vision.clamp,
                                 slot,
                             )?;
                             if (rows, columns) != (grid.n_llm_h, grid.n_llm_w) {
@@ -806,7 +802,7 @@ impl DeviceLayer<'_> {
                     // The tower's modules unload with it; its arena is the only buffer it holds.
                     Tower::Glm(tower) => tower.free(cuda),
                     Tower::Axial(mut tower) => tower.free(cuda),
-                    Tower::Qwen { mut tower, .. } => tower.free(cuda),
+                    Tower::Qwen(mut tower) => tower.free(cuda),
                 }
             }
         }
@@ -817,11 +813,21 @@ impl DeviceLayer<'_> {
 mod tests {
     use super::*;
 
-    /// A GLM image's rows are its merge cells, budgeted up to `max_image_tokens`; a 1080p image
-    /// makes more of them than a quarter of the budget, the slot it once had.
+    /// A GLM image's rows are its merge cells, budgeted up to `max_image_tokens`; the served
+    /// front end's slot holds the widest image, and a 1080p image makes more rows than a quarter
+    /// of the budget, the slot it once had.
     #[test]
     fn a_glm_slot_holds_the_widest_image() {
         use sparkflash_vision::plan::glm;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../models/configs/glm53_flash.hf.json");
+        let text = std::fs::read_to_string(&path).expect("the GLM description");
+        let architecture =
+            sparkflash_model::Architecture::from_json(&text).expect("a GLM architecture");
+        let slot_rows = ImageFrontEnd::served(&architecture)
+            .expect("GLM's front end")
+            .expect("GLM has a tower")
+            .max_merged_tokens();
         let rows = |height, width| {
             let (h, w) = glm::smart_resize(
                 2,
@@ -837,7 +843,7 @@ mod tests {
         };
         assert_eq!(rows(1080, 1920), 2691);
         for (height, width) in [(1080, 1920), (8192, 8192), (6000, 4000), (16384, 2048)] {
-            assert!(rows(height, width) <= GLM_SLOT_ROWS, "{height}x{width}");
+            assert!(rows(height, width) <= slot_rows, "{height}x{width}");
         }
     }
 

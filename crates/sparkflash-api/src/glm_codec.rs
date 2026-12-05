@@ -159,17 +159,17 @@ impl GlmCodec {
         // A checkpoint that carries a tower names its three image ids; the tokenizer must spell
         // them at those ids, or a rendered span would decode to a position the model does not read
         // as an image. A checkpoint with no tower renders no span and needs none of them.
-        let vision = sparkflash_vision::front_end::ImageFrontEnd::from_architecture(
-            architecture,
-            sparkflash_vision::front_end::FrontEndLimits::default(),
-        )?;
+        let vision = sparkflash_vision::front_end::ImageFrontEnd::served(architecture)?;
         if let Some(vision) = vision.as_ref() {
             let (start, end) = vision
                 .delimiters()
                 .ok_or("the checkpoint's image span states no delimiters")?;
             for (spelling, declared) in [
                 (IMAGE_START, start),
-                (IMAGE, sparkflash_model::vision::VisionCodec::image_token_id(vision)),
+                (
+                    IMAGE,
+                    sparkflash_model::vision::VisionCodec::image_token_id(vision),
+                ),
                 (IMAGE_END, end),
             ] {
                 let spelled = special(spelling)?;

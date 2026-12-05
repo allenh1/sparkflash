@@ -31,7 +31,7 @@ use serde_json::Value;
 use sparkflash_model::prompt::message_role;
 use sparkflash_model::{PromptCodec, PromptError};
 
-use sparkflash_vision::front_end::{FrontEndLimits, ImageFrontEnd};
+use sparkflash_vision::front_end::ImageFrontEnd;
 
 /// The system turn the template inserts when a request has none.
 pub const DEFAULT_SYSTEM: &str = "You are a helpful assistant.";
@@ -47,15 +47,6 @@ pub const VISION_START: &str = "<|vision_start|>";
 /// The delimiter the template writes after an image's placeholder.
 pub const VISION_END: &str = "<|vision_end|>";
 /// One image part as the released template writes it: the placeholder between its delimiters.
-/// The most merged image tokens the host reference tower takes from one image, the serving
-/// engine's limit apart from the release's processor (D212).
-///
-/// 576 merged tokens is the released learned-position grid (48 x 48 patches, 2 x 2 merge), or
-/// 768 x 768 pixels at a 32-pixel cell. The host reference tower materialises a
-/// `patches x patches` score matrix and refuses a larger grid, so a larger image is planned
-/// smaller here instead; the released processor's 16 Mi-pixel ceiling is not a viable host path.
-pub const MAX_MERGED_TOKENS: usize = 576;
-
 /// The vision front end repeats the placeholder and checks the delimiters are there.
 const IMAGE_PART: &str = "<|vision_start|><|image_pad|><|vision_end|>";
 
@@ -177,13 +168,7 @@ impl QwenCodec {
                 ));
             }
         }
-        let vision = ImageFrontEnd::from_architecture(
-            architecture,
-            FrontEndLimits {
-                max_merged_tokens: Some(MAX_MERGED_TOKENS),
-            },
-        )?
-        .map(Arc::new);
+        let vision = ImageFrontEnd::served(architecture)?.map(Arc::new);
         Ok(Self {
             tokenizer,
             im_start,
