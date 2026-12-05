@@ -153,6 +153,8 @@ struct Reader<'a, S: WeightSource + ?Sized> {
     architecture: &'a Architecture,
     root: &'static str,
     rows: Rows,
+    /// Every stored name a row reads, so the names beside the decoder are the rest.
+    claimed: BTreeSet<String>,
 }
 
 impl<S: WeightSource + ?Sized> Reader<'_, S> {
@@ -244,6 +246,7 @@ impl<S: WeightSource + ?Sized> Reader<'_, S> {
         class: &'static str,
         tile: Option<usize>,
     ) -> Result<(), String> {
+        self.claimed.insert(name.to_owned());
         let template = self.template(name, layer, expert);
         let index = match self.rows.at.get(&template) {
             Some(index) => *index,
@@ -426,6 +429,7 @@ pub fn derive<S: WeightSource + ?Sized>(
         architecture,
         root: dialect.layer_root(),
         rows: Rows::default(),
+        claimed: BTreeSet::new(),
     };
     reader.add(
         &names.embed,
@@ -841,6 +845,8 @@ pub fn derive<S: WeightSource + ?Sized>(
         _ => {}
     }
 
+    let beside = beside_the_decoder(&reader)?;
+
     let mut out = String::new();
     let quantization = architecture.quantization.method.as_deref();
     let id = match quantization {
@@ -955,7 +961,87 @@ pub fn derive<S: WeightSource + ?Sized>(
             }
         }
     }
+    for (name, part, class, shape) in &beside {
+        let _ = writeln!(out, "\n[[tensor]]\nname = {}", text(name));
+        let stack = if *part == "vision" { "vision" } else { "draft" };
+        let _ = writeln!(
+            out,
+            "part = {}\nrole = {}\nstack = {}",
+            text(part),
+            text(part),
+            text(stack)
+        );
+        let shape = shape
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(
+            out,
+            "dtype = {}\nshape = [{shape}]\nsplit = \"whole\"",
+            text(class)
+        );
+        let _ = writeln!(
+            out,
+            "unloaded = {}",
+            text(&format!(
+                "the {} the derived decoder does not read; the plan places nothing for it",
+                if *part == "vision" {
+                    "vision tower"
+                } else {
+                    "draft stage"
+                }
+            ))
+        );
+    }
     Ok(out)
+}
+
+/// The stored names no decoder row reads, each with the stack it sits in
+/// ([crate::naming::beside_the_decoder]), its stored class and its shape. A derived layout states
+/// them stored but unloaded: its template reads the decoder alone, and a tower or draft stage
+/// with no row would stop the plan at the first of their names.
+///
+/// # Errors
+/// A stored name that is neither the decoder's nor beside it in the shared spelling, or one
+/// stored in a class no layout row names.
+fn beside_the_decoder<S: WeightSource + ?Sized>(
+    reader: &Reader<'_, S>,
+) -> Result<Vec<(String, &'static str, &'static str, Vec<usize>)>, String> {
+    let mut beside = Vec::new();
+    for name in reader.source.names() {
+        if reader.claimed.contains(&name) {
+            continue;
+        }
+        let part = crate::naming::beside_the_decoder(&name).ok_or_else(|| {
+            format!(
+                "the checkpoint stores {name}, which is neither a decoder tensor nor a vision \
+                 tower's or draft stage's in the shared spelling; this family needs a layout of \
+                 its own"
+            )
+        })?;
+        let spec = reader
+            .source
+            .spec(&name)
+            .map_err(|error| format!("the checkpoint's {name} cannot be read: {error}"))?;
+        let class = match spec.dtype {
+            DType::BF16 => "bf16",
+            DType::F32 => "f32",
+            DType::F8E4M3 => "f8e4m3",
+            DType::F8E8M0 => "f8e8m0",
+            DType::U8 => "u8",
+            DType::I64 => "i64",
+            other => {
+                return Err(format!(
+                    "{name} is stored {other:?}, which no layout row names; this family needs a \
+                     layout of its own"
+                ));
+            }
+        };
+        beside.push((name, part, class, spec.shape.clone()));
+    }
+    beside.sort();
+    Ok(beside)
 }
 
 /// Derive `source`'s layout ([derive]) and register it for this process

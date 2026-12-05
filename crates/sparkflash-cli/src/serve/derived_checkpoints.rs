@@ -194,6 +194,39 @@ fn a_derived_checkpoint_without_a_tower_serves_text_only() {
     assert!(checked > 0, "a derived fixture states no tower");
 }
 
+/// A checkpoint that stores a vision tower and a draft stage beside the decoder (AEON's
+/// Qwen3.6-27B, window c2g) derives a row for each, stored but unloaded, which the shard plan
+/// leaves outside ([sparkflash_device::resident::layout_class]); a name in neither is refused by
+/// name rather than met at the plan's first read.
+#[test]
+fn a_derived_layout_states_the_tensors_beside_the_decoder_unloaded() {
+    let fixture = plain();
+    let hidden = fixture.value("hidden_size");
+    let mut source = fixture.source();
+    source.push("model.visual.blocks.0.attn.proj.bias", &[8], 0.0, 1.0);
+    source.push("mtp.fc.weight", &[hidden, 2 * hidden], 0.0, 1.0);
+    let architecture =
+        Architecture::from_json(&fixture.config.to_string()).expect("the fixture parses");
+    let text = sparkflash_ops::derived_layout::derive(&architecture, &fixture.config, &source)
+        .expect("the derivation");
+    sparkflash_model::layout::Layout::parse("derived", &text).expect("it parses");
+    for (name, stack) in [
+        ("model.visual.blocks.0.attn.proj.bias", "vision"),
+        ("mtp.fc.weight", "draft"),
+    ] {
+        let row = text
+            .split("\n[[tensor]]\n")
+            .find(|row| row.starts_with(&format!("name = \"{name}\"\n")))
+            .unwrap_or_else(|| panic!("no row for {name}:\n{text}"));
+        assert!(row.contains("\nunloaded = "), "{name} is loaded:\n{row}");
+        assert!(row.contains(&format!("\nstack = \"{stack}\"")), "{row}");
+    }
+    source.push("model.unheard.weight", &[4], 0.0, 1.0);
+    let refusal = sparkflash_ops::derived_layout::derive(&architecture, &fixture.config, &source)
+        .expect_err("an unknown name is refused");
+    assert!(refusal.contains("model.unheard.weight"), "{refusal}");
+}
+
 /// Two 64-row key/value heads share one 128-row FP8 scale block: the derived plane states its
 /// block, and the layout carries the heads' rows, so a rank reads the block its heads fall in
 /// (doc 09 D142).

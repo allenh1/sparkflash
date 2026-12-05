@@ -263,6 +263,33 @@ const HEADS: [&str; 4] = [
     "model.head.weight",
 ];
 
+/// The roots the shared spelling stores a vision tower under.
+const TOWER_ROOTS: [&str; 6] = [
+    "model.visual.",
+    "visual.",
+    "model.vision_tower.",
+    "vision_tower.",
+    "model.vision_model.",
+    "vision_model.",
+];
+
+/// The roots the shared spelling stores a multi-token-prediction stage under.
+const MTP_ROOTS: [&str; 3] = ["mtp.", "model.mtp.", "model.language_model.mtp."];
+
+/// The stack a stored name sits in beside the decoder, when the shared spelling names one: the
+/// vision tower's (`vision`) or the draft stage's (`mtp`). A derived layout states such a tensor
+/// stored but not read, so the plan places nothing for it and the scan finds it claimed.
+#[must_use]
+pub fn beside_the_decoder(name: &str) -> Option<&'static str> {
+    if TOWER_ROOTS.iter().any(|root| name.starts_with(root)) {
+        Some("vision")
+    } else if MTP_ROOTS.iter().any(|root| name.starts_with(root)) {
+        Some("mtp")
+    } else {
+        None
+    }
+}
+
 /// The choices one checkpoint makes inside the canonical spelling.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NamingDialect {
