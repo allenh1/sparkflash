@@ -5180,6 +5180,99 @@ impl StreamEntry {
     }
 }
 
+/// The entry of a draft stage over a plain residual (Qwen3.6's MTP stage, `Qwen3_5MoeMTP`
+/// in transformers): the next token's embedding and the hidden row the stage reads, each normed
+/// under its own gains (zero-centred where the stack's norms are), laid side by side as
+/// `[embedding, hidden]` and projected once through the stage's `[hidden][2 * hidden]`
+/// projection (`fc`, the layout's `eh_proj`) into the stage's one-stream residual. The norms
+/// are `token_rmsnorm_rows` into the two halves of each joined row and the embedding is
+/// `token_embed`, f32 throughout. An entry is replicated: every rank enters the same rows.
+#[derive(Debug, Clone, Copy)]
+pub struct JoinedEntry {
+    hidden: usize,
+    norm_eps: f32,
+    zero_centred: bool,
+    kernels: [Bound; 2],
+}
+
+/// A joined entry's rows, f32: the token's embedding (`[rows][hidden]`) and the joined rows the
+/// projection reads (`[rows][2 * hidden]`).
+#[derive(Debug, Clone, Copy)]
+pub struct JoinedEntryRows {
+    /// The token's embedding.
+    pub embed: Deviceptr,
+    /// The normed embedding and hidden row, side by side.
+    pub joined: Deviceptr,
+}
+
+impl JoinedEntry {
+    /// The entry's kernels: `token_rmsnorm_rows` and `token_embed`.
+    pub const TABLE: KernelTable<2> = KernelTable {
+        image: Image::Token,
+        symbols: [
+            ("token_rmsnorm_rows", Precision::Bf16),
+            ("token_embed", Precision::Bf16),
+        ],
+    };
+
+    /// Opens the entry over rows of `hidden`, its norms under `norm_eps` and, where
+    /// `zero_centred`, gains read as `1 + w`.
+    ///
+    /// # Errors
+    /// As [KernelTable::load].
+    pub fn open(
+        cuda: &Cuda,
+        hidden: usize,
+        norm_eps: f32,
+        zero_centred: bool,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            hidden,
+            norm_eps,
+            zero_centred,
+            kernels: Self::TABLE.load(cuda)?,
+        })
+    }
+
+    /// Enters the pass's rows: `hidden_rows` (f32 `[rows][hidden]`) and the ids at `tokens`
+    /// (`[rows]` u32 on the device) into `out`, f32 `[rows][hidden]`, through `weights`'
+    /// projection, its `embedding` the joined `[hidden][2 * hidden]` one (`hidden` unread).
+    ///
+    /// # Errors
+    /// A projection the arm does not run, or the driver's refusal.
+    pub fn enter<C: DeviceCx>(
+        &self,
+        cx: &C,
+        weights: &StreamEntryWeights<'_, C::Linear>,
+        rows: JoinedEntryRows,
+        (hidden_rows, tokens, out): (Deviceptr, Deviceptr, Deviceptr),
+    ) -> Result<(), BackendError> {
+        let (n, hidden) = (cx.rows(), self.hidden);
+        cx.call(
+            self.kernels[1],
+            calls::embed_rows(weights.table.0, rows.embed.0, tokens.0, (hidden, hidden), n),
+        )?;
+        for (input, gains, half) in [
+            (rows.embed, weights.embed_norm, 0),
+            (hidden_rows, weights.hidden_norm, 1),
+        ] {
+            cx.call(
+                self.kernels[0],
+                calls::RmsNorm::new(
+                    input.0,
+                    gains.0,
+                    rows.joined.offset(half * hidden * 4).0,
+                    hidden,
+                    self.norm_eps,
+                )
+                .zero_centred(self.zero_centred)
+                .rows_call(n, hidden, 2 * hidden),
+            )?;
+        }
+        cx.project(weights.embedding, rows.joined, out, n)
+    }
+}
+
 /// The refusal of a body whose passes have not moved in from its arm.
 fn not_moved(body: &str, from: &str) -> BackendError {
     BackendError::new(
@@ -7602,6 +7695,7 @@ mod tests {
         LayerNorm::TABLE.check().expect("the keys' norm");
         LowRankMixer::TABLE.check().expect("the low-rank mix");
         StreamEntry::TABLE.check().expect("the stream entry");
+        JoinedEntry::TABLE.check().expect("the joined entry");
         BlockResidualMixer::TABLE
             .check()
             .expect("the block residual");
