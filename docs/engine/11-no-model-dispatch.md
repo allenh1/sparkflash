@@ -521,6 +521,13 @@ Serving cannot lose its model dispatch while a released model still serves from 
     D216 gives the token route held passes and the producer's weight rule on a BF16 stream,
     binds the block rule to the release's bodies, and sizes the shared expert from the
     architecture.
+    The AEON Qwen3.6-27B BF16 checkpoint booted on the base at world 1 (503 s, 369 projections
+    packed, 4.8 tok/s at c1) and answered a near-uniform distribution (top logprob -8.8 over
+    248,320 ids): its `model_type` is the dense `qwen3_5`, which the zero-centred norm rule did
+    not list, so every gain multiplied the stream by about zero. It also answered as
+    `deepseek-ai/DeepSeek-V4.1-Flash` under DeepSeek's 1M window and numerics key. D218 adds the
+    dense spelling to the rule and serves a checkpoint no family names under its own id and
+    position window.
   * **C3c, recorded 2026-12-05.** `sparkflash onboard <id> --emit` derives the layout from the
     checkpoint's safetensors headers alone (a local snapshot, `--config` beside its shards, or the
     Hub's headers; the tensor index answers names and specs and refuses bytes) and writes it as
