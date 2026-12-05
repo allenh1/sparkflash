@@ -111,6 +111,8 @@ pub struct Layout {
     /// `[reply] format`: the reply format to take when the load-time probe finds the model's
     /// reply parses under more than one (doc 11 T1). Nothing else picks a format.
     pub reply_format: Option<String>,
+    /// `[image]`: the image processor facts only the producer's code states (doc 11 V1a, D212).
+    pub image: Option<crate::image_processor::LayoutImage>,
 }
 
 /// A layout's `[prompt]` section: where the prompt comes from and the request controls the
@@ -682,6 +684,152 @@ struct RawLayout {
     prompt: Option<RawPrompt>,
     #[serde(default)]
     reply: Option<RawReply>,
+    #[serde(default)]
+    image: Option<RawImage>,
+}
+
+/// `[image]`, as the file spells it.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawImage {
+    plan: String,
+    #[serde(default)]
+    min_tokens: Option<RawNumber>,
+    #[serde(default)]
+    max_tokens: Option<RawNumber>,
+    #[serde(default)]
+    min_pixels: Option<RawNumber>,
+    #[serde(default)]
+    max_pixels: Option<RawNumber>,
+    form: String,
+    mean: [f64; 3],
+    std: [f64; 3],
+    fill: toml::Value,
+    placement: String,
+    alpha: String,
+    #[serde(default)]
+    alpha_background: Option<[u8; 3]>,
+    #[serde(default)]
+    checker: Option<RawChecker>,
+    span: String,
+    #[serde(default)]
+    open: Option<RawDelimiter>,
+    #[serde(default)]
+    close: Option<RawDelimiter>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawNumber {
+    Literal(u64),
+    Key { key: String },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawDelimiter {
+    Spelling(String),
+    Token { token: String },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawChecker {
+    light: u8,
+    dark: u8,
+    square: usize,
+}
+
+/// Check a raw `[image]` section into its typed form; every refusal names the key.
+fn read_image(
+    origin: &str,
+    raw: RawImage,
+) -> Result<crate::image_processor::LayoutImage, LayoutError> {
+    use crate::image_processor::{
+        Alpha, BUDGET_NAMES, LayoutDelimiter, LayoutImage, LayoutNumber, PLAN_NAMES, Pad, PadFill,
+        Placement,
+    };
+    let invalid = |detail: String| LayoutError::invalid(origin, format!("[image] {detail}"));
+    if !PLAN_NAMES.contains(&raw.plan.as_str()) {
+        return Err(invalid(format!(
+            "plan {:?} is not one of {PLAN_NAMES:?}",
+            raw.plan
+        )));
+    }
+    let mut budget = BTreeMap::new();
+    for (name, number) in BUDGET_NAMES.iter().zip([
+        raw.min_tokens,
+        raw.max_tokens,
+        raw.min_pixels,
+        raw.max_pixels,
+    ]) {
+        if let Some(number) = number {
+            budget.insert(
+                (*name).to_owned(),
+                match number {
+                    RawNumber::Literal(value) => LayoutNumber::Literal(value),
+                    RawNumber::Key { key } => LayoutNumber::Key(key),
+                },
+            );
+        }
+    }
+    let form = crate::image_processor::parse_form(&raw.form).map_err(invalid)?;
+    let fill = match &raw.fill {
+        toml::Value::Integer(byte) => PadFill::Byte(
+            u8::try_from(*byte).map_err(|_| invalid(format!("fill {byte} is not a byte")))?,
+        ),
+        toml::Value::Float(sample) => PadFill::Sample(*sample as f32),
+        other => return Err(invalid(format!("fill {other} is not a byte or a sample"))),
+    };
+    let placement = match raw.placement.as_str() {
+        "centre" => Placement::Centre,
+        "top_left" => Placement::TopLeft,
+        "none" => Placement::None,
+        other => {
+            return Err(invalid(format!(
+                "placement {other:?} is not centre, top_left or none"
+            )));
+        }
+    };
+    let alpha = match (raw.alpha.as_str(), raw.alpha_background, raw.checker) {
+        ("blend", Some(background), None) => Alpha::Blend(background),
+        ("drop", None, None) => Alpha::Drop,
+        ("checkerboard", None, Some(checker)) => Alpha::Checkerboard {
+            light: checker.light,
+            dark: checker.dark,
+            square: checker.square,
+        },
+        (alpha, background, checker) => {
+            return Err(invalid(format!(
+                "alpha {alpha:?} with alpha_background {} and checker {}: blend takes a                  background, checkerboard a checker, drop neither",
+                if background.is_some() { "set" } else { "unset" },
+                if checker.is_some() { "set" } else { "unset" }
+            )));
+        }
+    };
+    let delimiter = |raw: RawDelimiter| match raw {
+        RawDelimiter::Spelling(spelling) => LayoutDelimiter::Spelling(spelling),
+        RawDelimiter::Token { token } => LayoutDelimiter::Token(token),
+    };
+    let enclosed = match (raw.span.as_str(), raw.open, raw.close) {
+        ("rows", None, None) => None,
+        ("enclosed", Some(open), Some(close)) => Some((delimiter(open), delimiter(close))),
+        (span, _, _) => {
+            return Err(invalid(format!(
+                "span {span:?}: rows takes no delimiters, enclosed takes open and close"
+            )));
+        }
+    };
+    Ok(LayoutImage {
+        plan: raw.plan,
+        budget,
+        form,
+        mean: raw.mean,
+        std: raw.std,
+        pad: Pad { fill, placement },
+        alpha,
+        enclosed,
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -1286,6 +1434,10 @@ impl Layout {
                 .map(|prompt| LayoutPrompt::read(origin, prompt))
                 .transpose()?,
             reply_format: raw.reply.map(|reply| reply.format),
+            image: raw
+                .image
+                .map(|image| read_image(origin, image))
+                .transpose()?,
         })
     }
 
@@ -1491,7 +1643,45 @@ impl Layout {
                 .insert(name.clone(), facts[name].clone());
         }
         coverage.carry_facts(carried);
+        self.resolve_image(architecture, root, coverage)?;
         Ok(facts)
+    }
+
+    /// Resolve `[image]` onto the architecture: its budget keys read (and claimed), then the
+    /// processor the section and the tower describe. A tower with no `[image]` has no processor;
+    /// a section without a tower is inert, like the vision stack's facts.
+    fn resolve_image(
+        &self,
+        architecture: &mut Architecture,
+        root: &Value,
+        coverage: &mut ConfigCoverage,
+    ) -> Result<(), LayoutError> {
+        architecture.image_processor = None;
+        let (Some(image), Some(vision)) = (&self.image, &architecture.vision) else {
+            return Ok(());
+        };
+        let mut budget = BTreeMap::new();
+        for (name, number) in &image.budget {
+            let value = match number {
+                crate::image_processor::LayoutNumber::Literal(value) => Some(*value),
+                crate::image_processor::LayoutNumber::Key(key) => {
+                    coverage.claim_path(key);
+                    read_path(root, key, self)?.and_then(Value::as_u64)
+                }
+            };
+            if let Some(value) = value.and_then(|value| usize::try_from(value).ok()) {
+                budget.insert(name.clone(), value);
+            }
+        }
+        let processor = crate::image_processor::ImageProcessor::from_layout(
+            image,
+            &budget,
+            vision,
+            &architecture.tokens,
+        )
+        .map_err(|detail| LayoutError::refused(&self.id, format!("[image] {detail}")))?;
+        architecture.image_processor = Some(processor);
+        Ok(())
     }
 
     fn part_fact(
@@ -4109,6 +4299,40 @@ model_types = ["synthetic"]
         )
         .expect_err("an unknown reply key");
         assert!(refused.to_string().contains("parser"), "{refused}");
+    }
+
+    /// An `[image]` section that cannot be read is refused at parse, naming what is wrong.
+    #[test]
+    fn image_sections_that_cannot_be_read_are_refused() {
+        const IMAGE: &str = "[image]\nplan = \"cells\"\nform = \"fused\"\nmean = [0.5, 0.5, 0.5]\n\
+                             std = [0.5, 0.5, 0.5]\nfill = -1.0\nplacement = \"none\"\n\
+                             alpha = \"drop\"\nspan = \"rows\"\n";
+        let layout = Layout::parse("one.toml", &format!("{SOURCE}{IMAGE}")).expect("a section");
+        assert_eq!(layout.image.expect("an image section").plan, "cells");
+        for (change, says) in [
+            ("crop = 1\n", "unknown field"),
+            ("[image] plan = \"cells\"", "plan \"tiles\""),
+            ("form = \"fused\"", "form \"halved\""),
+            ("alpha = \"drop\"", "alpha \"blend\""),
+            ("span = \"rows\"", "span \"enclosed\""),
+            ("placement = \"none\"", "placement \"middle\""),
+        ] {
+            let section = match change {
+                "crop = 1\n" => format!("{IMAGE}crop = 1\n"),
+                "[image] plan = \"cells\"" => IMAGE.replace("plan = \"cells\"", "plan = \"tiles\""),
+                "form = \"fused\"" => IMAGE.replace(change, "form = \"halved\""),
+                "alpha = \"drop\"" => IMAGE.replace(change, "alpha = \"blend\""),
+                "span = \"rows\"" => IMAGE.replace(change, "span = \"enclosed\""),
+                _ => IMAGE.replace(change, "placement = \"middle\""),
+            };
+            let error = Layout::parse("one.toml", &format!("{SOURCE}{section}"))
+                .expect_err(&section)
+                .to_string();
+            assert!(
+                error.contains(says) || error.contains(&says.replace('\\', "")),
+                "{section}: {error}"
+            );
+        }
     }
 
     #[test]

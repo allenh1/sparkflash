@@ -183,6 +183,35 @@ format = "tool_call_function"     # one of the formats the probe matched
 
 A name the probe did not match is refused, so the section cannot override the template.
 
+## The image section
+
+`[image]` states the image processor facts only the producer's code gives (doc 11 V1a, D212):
+how the canvas is planned, the normalisation's arithmetic, the fill, the alpha rule and the
+span's shape. The tower's patch, merge and frames are `vision_config`'s, never repeated here.
+
+```toml
+[image]
+plan = "smart_resize"            # pad_to_grid | token_budget | smart_resize | cells
+min_pixels = 65536               # budget defaults: min_tokens, max_tokens, min_pixels,
+                                 # max_pixels, each a literal or { key = "vision_config.x" }
+form = "fused"                   # divide (v/255) | multiply (v*rescale_factor) | fused ((v-127.5)/127.5)
+mean = [0.5, 0.5, 0.5]           # the producer's defaults
+std = [0.5, 0.5, 0.5]
+fill = 0                         # a byte, or a float sample the kernel writes past the image
+placement = "none"               # centre | top_left | none
+alpha = "drop"                   # blend (with alpha_background) | drop | checkerboard (with checker)
+span = "enclosed"                # rows | enclosed (with open and close)
+open = { token = "vision_start_token_id" }   # a config id, or a tokenizer spelling
+close = { token = "vision_end_token_id" }
+```
+
+The processor documents beside a checkpoint (`preprocessor_config.json`, and
+`processor_config.json`'s `image_processor`) replace the section's budget, mean and std, as the
+producer's processor class takes its saved document over its constructor defaults. Every key in
+them is applied, ignored with a reason (the writer's names, the placeholder's spelling, video)
+or refused by name; two documents that disagree, or a document that disagrees with
+`vision_config`, are refused naming both. A tower with no `[image]` serves no images.
+
 ## Sourcing rule
 
 Each wiring fact and key carries a comment naming where it came from: the producer's

@@ -40,15 +40,27 @@ pub const BACKGROUND: u8 = 0xfd;
 /// How an alpha channel is treated when an image is reduced to RGB.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AlphaPolicy {
-    /// Alpha-composite onto [`BACKGROUND`]. This is the serving recipe's rule.
-    Blend,
+    /// Alpha-composite onto a flat colour, one sample a channel. The serving recipe's rule is
+    /// [`Self::RECIPE`], onto [`BACKGROUND`].
+    Blend([u8; 3]),
     /// Ignore alpha and keep the colour samples, as Pillow's `convert("RGB")` does.
     Drop,
-    /// Alpha-composite onto an 8-pixel checkerboard of 204 and 153, the square at the image's
-    /// top-left corner light. This is Inkling-2's released processor (`convert_to_rgb` in
-    /// `image_processing_inkling2.py`), which shows the model a transparent region as the
-    /// checkerboard an image editor draws rather than as a flat colour.
-    Checkerboard,
+    /// Alpha-composite onto a checkerboard of `light` and `dark` squares `square` pixels a side,
+    /// the square at the image's top-left corner light: the checkerboard an image editor draws
+    /// under a transparent region (Inkling-2's `convert_to_rgb`: 204, 153 and 8).
+    Checkerboard {
+        /// The light squares' sample.
+        light: u8,
+        /// The dark squares' sample.
+        dark: u8,
+        /// A square's side in pixels.
+        square: usize,
+    },
+}
+
+impl AlphaPolicy {
+    /// The serving recipe's rule: blend onto [`BACKGROUND`].
+    pub const RECIPE: Self = Self::Blend([BACKGROUND; 3]);
 }
 
 /// Size limits checked before decoding.
@@ -134,7 +146,7 @@ impl fmt::Display for ImageFormat {
 /// [`VisionError::Empty`], [`VisionError::TooManyBytes`], [`VisionError::UnsupportedFormat`],
 /// [`VisionError::TooLarge`], [`VisionError::ZeroSize`] or [`VisionError::Decode`].
 pub fn decode(bytes: &[u8], limits: &DecodeLimits) -> Result<RgbImage, VisionError> {
-    decode_with_alpha(bytes, limits, AlphaPolicy::Blend)
+    decode_with_alpha(bytes, limits, AlphaPolicy::RECIPE)
 }
 
 /// Decodes an image file to RGB under an explicit alpha policy.
@@ -188,6 +200,7 @@ fn from16(v: u16) -> u8 {
     ((u32::from(v) + 128) / 257) as u8
 }
 
+#[cfg(test)]
 fn blend(c: u8, a: u8) -> u8 {
     blend_onto(c, a, BACKGROUND)
 }
@@ -199,11 +212,12 @@ fn blend_onto(c: u8, a: u8, background: u8) -> u8 {
 }
 
 /// The [`AlphaPolicy::Checkerboard`] sample under pixel (`x`, `y`).
-fn checkerboard(x: usize, y: usize) -> u8 {
-    if (y / 8 + x / 8).is_multiple_of(2) {
-        204
+fn checkerboard(x: usize, y: usize, light: u8, dark: u8, square: usize) -> u8 {
+    let square = square.max(1);
+    if (y / square + x / square).is_multiple_of(2) {
+        light
     } else {
-        153
+        dark
     }
 }
 
@@ -221,22 +235,38 @@ fn to_rgb(
         .take(width * height)
         .enumerate()
     {
-        let under = || checkerboard(index % width.max(1), index / width.max(1));
+        let (x, y) = (index % width.max(1), index / width.max(1));
         match channels {
             1 => data.extend_from_slice(&[px[0]; 3]),
             2 => match alpha {
-                AlphaPolicy::Blend => data.extend_from_slice(&[blend(px[0], px[1]); 3]),
+                AlphaPolicy::Blend(background) => {
+                    data.extend(background.iter().map(|&b| blend_onto(px[0], px[1], b)));
+                }
                 AlphaPolicy::Drop => data.extend_from_slice(&[px[0]; 3]),
-                AlphaPolicy::Checkerboard => {
-                    data.extend_from_slice(&[blend_onto(px[0], px[1], under()); 3]);
+                AlphaPolicy::Checkerboard {
+                    light,
+                    dark,
+                    square,
+                } => {
+                    let under = checkerboard(x, y, light, dark, square);
+                    data.extend_from_slice(&[blend_onto(px[0], px[1], under); 3]);
                 }
             },
             3 => data.extend_from_slice(px),
             _ => match alpha {
-                AlphaPolicy::Blend => data.extend(px[..3].iter().map(|&c| blend(c, px[3]))),
+                AlphaPolicy::Blend(background) => data.extend(
+                    px[..3]
+                        .iter()
+                        .zip(background)
+                        .map(|(&c, b)| blend_onto(c, px[3], b)),
+                ),
                 AlphaPolicy::Drop => data.extend_from_slice(&px[..3]),
-                AlphaPolicy::Checkerboard => {
-                    let background = under();
+                AlphaPolicy::Checkerboard {
+                    light,
+                    dark,
+                    square,
+                } => {
+                    let background = checkerboard(x, y, light, dark, square);
                     data.extend(px[..3].iter().map(|&c| blend_onto(c, px[3], background)));
                 }
             },
@@ -417,7 +447,17 @@ mod tests {
             samples.extend_from_slice(&[10, 20, 30, 0]);
         }
         samples[(8 * width + 8) * 4 + 3] = 128;
-        let rgb = to_rgb(width, height, 4, &samples, AlphaPolicy::Checkerboard);
+        let rgb = to_rgb(
+            width,
+            height,
+            4,
+            &samples,
+            AlphaPolicy::Checkerboard {
+                light: 204,
+                dark: 153,
+                square: 8,
+            },
+        );
         let at = |x: usize, y: usize| rgb.data[(y * width + x) * 3];
         assert_eq!(at(0, 0), 204);
         assert_eq!(at(7, 7), 204);
@@ -426,7 +466,17 @@ mod tests {
         // (10 * 128 + 204 * 127 + 127) / 255
         assert_eq!(at(8, 8), ((10 * 128 + 204 * 127 + 127) / 255) as u8);
         // Opaque pixels are unchanged whatever is under them.
-        let opaque = to_rgb(1, 1, 4, &[7, 8, 9, 255], AlphaPolicy::Checkerboard);
+        let opaque = to_rgb(
+            1,
+            1,
+            4,
+            &[7, 8, 9, 255],
+            AlphaPolicy::Checkerboard {
+                light: 204,
+                dark: 153,
+                square: 8,
+            },
+        );
         assert_eq!(opaque.data, vec![7, 8, 9]);
     }
 

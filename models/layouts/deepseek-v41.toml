@@ -103,12 +103,6 @@ path = "text_config.dspark_noise_token_id"
 ignore = "the arm typed DSpark parser owns this token id; the shared checkpoint plan does not run DSpark sampling"
 
 [[keys]]
-# config.json vision_config.max_image_tokens: the image processor's token budget. vision.py has
-# no tensor shaped by it; the processor reads it, not the tensor plan.
-path = "vision_config.max_image_tokens"
-ignore = "the image processor token budget; no tensor or tensor-plan dimension derives from it"
-
-[[keys]]
 # config.json vision_config.max_wh_ratio: the processor's aspect cap. The released document
 # stores null and no tensor shape derives from it.
 path = "vision_config.max_wh_ratio"
@@ -1902,3 +1896,21 @@ variable = "reasoning_effort"
 names = ["none", "low", "high", "xhigh", "max"]
 range = [1.0, 100.0]
 off = ["none"]
+
+# The image processor (doc 11 V1a, D212), from the reference's vision.py: plan_image_grid pads
+# the image to the patch grid and solves the largest aspect-preserving size whose span (a
+# newline a row and two delimiters) fits max_image_tokens; images under vision_config's
+# min_pixels are planned scaled up. load_image composites alpha onto 253 grey, pads the canvas
+# centred with 127, and normalises (v / 255 - 0.5) / 0.5. The span's start, newline and end
+# rows are the aligner's own (span = "rows").
+[image]
+plan = "pad_to_grid"
+max_tokens = { key = "vision_config.max_image_tokens" }
+form = "divide"
+mean = [0.5, 0.5, 0.5]
+std = [0.5, 0.5, 0.5]
+fill = 127
+placement = "centre"
+alpha = "blend"
+alpha_background = [253, 253, 253]
+span = "rows"

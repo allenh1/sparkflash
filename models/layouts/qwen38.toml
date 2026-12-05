@@ -1719,3 +1719,23 @@ thinking = "enable_thinking"
 [prompt.effort]
 variable = "reasoning_effort"
 names = ["xhigh", "medium", "low"]
+
+# The image processor (doc 11 V1a, D212), from Qwen2VLImageProcessor: smart_resize to a
+# multiple of the merge cell inside the pixel budget, Pillow's convert("RGB") (alpha dropped), no
+# padding, and the fast processor's fused rescale and normalisation (v - 127.5) / 127.5 (a mean
+# and std of 0.5). The floor is the released document's size.shortest_edge; its longest_edge
+# replaces the ceiling when the document is beside the checkpoint, and the engine's own cap
+# bounds it either way. The template writes vision_start and vision_end around the placeholder
+# (D211).
+[image]
+plan = "smart_resize"
+min_pixels = 65536
+form = "fused"
+mean = [0.5, 0.5, 0.5]
+std = [0.5, 0.5, 0.5]
+fill = 0
+placement = "none"
+alpha = "drop"
+span = "enclosed"
+open = { token = "vision_start_token_id" }
+close = { token = "vision_end_token_id" }

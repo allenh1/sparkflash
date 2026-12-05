@@ -88,9 +88,16 @@ impl VisionCodec for InklingVisionCodec {
             max_bytes: options.max_bytes,
             max_dimension: options.max_dimension,
         };
-        let mut image =
-            sparkflash_vision::decode_with_alpha(bytes, &limits, AlphaPolicy::Checkerboard)
-                .map_err(|error| VisionError::new(error.to_string()))?;
+        let mut image = sparkflash_vision::decode_with_alpha(
+            bytes,
+            &limits,
+            AlphaPolicy::Checkerboard {
+                light: 204,
+                dark: 153,
+                square: 8,
+            },
+        )
+        .map_err(|error| VisionError::new(error.to_string()))?;
         // Low detail is this server's option, not the processor's: the processor never resizes,
         // so a full-detail image is its own pixels and a low-detail one is shrunk first.
         if let Some(long_side) = options.max_long_side {

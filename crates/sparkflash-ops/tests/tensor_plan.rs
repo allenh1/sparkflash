@@ -175,6 +175,7 @@ fn hybrid() -> Architecture {
         tokens: sparkflash_model::architecture::Tokens::default(),
         layout_vars: std::collections::BTreeMap::new(),
         layout_facts: std::collections::BTreeMap::new(),
+        image_processor: None,
     }
 }
 
@@ -475,7 +476,10 @@ fn a_sparse_indexer_launcher_records_pool_score_and_pick() {
     assert_eq!((pool.grid, pool.block), ((1025, 1, 1), (128, 1, 1)));
     assert_eq!((pool_mrope.grid, pool_mrope.block), (pool.grid, pool.block));
     assert_eq!((scores.grid, scores.block), ((17, 4, 1), (256, 1, 1)));
-    assert_eq!((scores_mma.grid, scores_mma.block), ((9, 1, 1), (128, 1, 1)));
+    assert_eq!(
+        (scores_mma.grid, scores_mma.block),
+        ((9, 1, 1), (128, 1, 1))
+    );
     assert_eq!((pick.grid, pick.block), ((4, 1, 1), (256, 1, 1)));
     assert_ne!(pool.grid, scores.grid);
     assert_ne!(scores.grid, pick.grid);

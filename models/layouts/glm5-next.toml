@@ -1442,3 +1442,24 @@ split = "whole"
 [prompt.effort]
 variable = "reasoning_effort"
 names = ["low", "high", "max"]
+
+# The image processor (doc 11 V1a, D212), from Glm5NextImageProcessor: smart_resize into a
+# budget counted in merged tokens (the constructor's min_image_tokens 16 and max_image_tokens
+# 8000, which the released processor_config.json restates and replaces when present), the
+# content box resized into the top-left of a zero-filled canvas (tvF.pad(..., fill=0) on the
+# right and bottom), Pillow's convert("RGB") (alpha dropped), and the rescale multiplied
+# (v * rescale_factor - mean) / std with the CLIP mean and std. The template writes the span's
+# begin and end of image around the placeholder (D211).
+[image]
+plan = "token_budget"
+min_tokens = 16
+max_tokens = 8000
+form = "multiply"
+mean = [0.48145466, 0.4578275, 0.40821073]
+std = [0.26862954, 0.26130258, 0.27577711]
+fill = 0
+placement = "top_left"
+alpha = "drop"
+span = "enclosed"
+open = { token = "vision_start_token_id" }
+close = { token = "vision_end_token_id" }

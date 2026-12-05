@@ -41,53 +41,7 @@ pub const MAX_MERGED_TOKENS: usize = 576;
 /// processor's floor).
 pub const MIN_PIXELS: usize = 65_536;
 
-/// "smart_resize" from the released Qwen2-VL image processor.
-///
-/// # Errors
-/// When the image has a zero side or an aspect ratio over 200.
-pub fn smart_resize(
-    height: usize,
-    width: usize,
-    factor: usize,
-    min_pixels: usize,
-    max_pixels: usize,
-) -> Result<(usize, usize), String> {
-    if height == 0 || width == 0 {
-        return Err("the image has a zero width or height".to_owned());
-    }
-    let ratio = height.max(width) as f64 / height.min(width) as f64;
-    if ratio > 200.0 {
-        return Err(format!(
-            "absolute aspect ratio must be smaller than 200, got {ratio}"
-        ));
-    }
-    let mut h_bar = round_half_even(height as f64 / factor as f64) as usize * factor;
-    let mut w_bar = round_half_even(width as f64 / factor as f64) as usize * factor;
-    if h_bar * w_bar > max_pixels {
-        let beta = ((height * width) as f64 / max_pixels as f64).sqrt();
-        h_bar = factor.max((height as f64 / beta / factor as f64).floor() as usize * factor);
-        w_bar = factor.max((width as f64 / beta / factor as f64).floor() as usize * factor);
-    } else if h_bar * w_bar < min_pixels {
-        let beta = (min_pixels as f64 / (height * width) as f64).sqrt();
-        h_bar = (height as f64 * beta / factor as f64).ceil() as usize * factor;
-        w_bar = (width as f64 * beta / factor as f64).ceil() as usize * factor;
-    }
-    Ok((h_bar, w_bar))
-}
-
-fn round_half_even(value: f64) -> f64 {
-    let floor = value.floor();
-    let fraction = value - floor;
-    if (fraction - 0.5).abs() < f64::EPSILON {
-        if (floor as i64) % 2 == 0 {
-            floor
-        } else {
-            floor + 1.0
-        }
-    } else {
-        value.round()
-    }
-}
+use sparkflash_vision::plan::smart_resize::smart_resize;
 
 /// The prompt span and image preparation for a ChatML vision tower.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -276,19 +230,6 @@ impl VisionCodec for QwenVisionCodec {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn smart_resize_matches_the_released_processor() {
-        assert_eq!(
-            smart_resize(100, 100, 32, 65_536, 16_777_216).unwrap(),
-            (256, 256)
-        );
-        assert_eq!(
-            smart_resize(1000, 500, 32, 65_536, 16_777_216).unwrap(),
-            (992, 512)
-        );
-        assert!(smart_resize(1, 1000, 32, 65_536, 16_777_216).is_err());
-    }
 
     #[test]
     fn the_image_key_separates_geometry_and_family() {

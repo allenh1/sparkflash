@@ -74,6 +74,10 @@ pub struct Architecture {
     /// The plan publishes each one under that path, so a backend reads it from the part that
     /// needs it and a stack whose layout does not state it carries no such fact.
     pub layout_facts: BTreeMap<String, crate::layout::LayoutValue>,
+    /// The image processor the layout's `[image]`, the tower and the processor documents beside
+    /// the checkpoint describe (doc 11 V1a, D212); None for a release with no tower or no
+    /// `[image]`.
+    pub image_processor: Option<crate::image_processor::ImageProcessor>,
 }
 
 /// The Inkling-2 text stack geometry that has no equivalent in the other releases.
@@ -1138,6 +1142,7 @@ impl Architecture {
             inkling,
             layout_vars: BTreeMap::new(),
             layout_facts: BTreeMap::new(),
+            image_processor: None,
         })
     }
 
@@ -1537,8 +1542,9 @@ impl Architecture {
     }
 
     /// Apply the documents beside a checkpoint's `config.json` that state its facts too: the
-    /// quantization groups ([Self::apply_sibling_quant_config]) and the processor's image
-    /// placeholder ([Self::apply_sibling_image_token]). Every reader of a checkpoint directory
+    /// quantization groups ([Self::apply_sibling_quant_config]), the processor's image
+    /// placeholder ([Self::apply_sibling_image_token]) and its image facts
+    /// ([Self::apply_sibling_processor]). Every reader of a checkpoint directory
     /// (the serve's plan walk and the API's codec among them) takes them through here, so the
     /// readers cannot disagree on a fact one of them read.
     ///
@@ -1546,7 +1552,36 @@ impl Architecture {
     /// As either application.
     pub fn apply_sibling_documents(&mut self, dir: &std::path::Path) -> Result<(), ConfigError> {
         self.apply_sibling_quant_config(dir)?;
-        self.apply_sibling_image_token(dir)
+        self.apply_sibling_image_token(dir)?;
+        self.apply_sibling_processor(dir)
+    }
+
+    /// Apply the processor documents beside the checkpoint to its [Self::image_processor]:
+    /// `preprocessor_config.json` (flat) and `processor_config.json` (its `image_processor`
+    /// object), whose values replace the layout's defaults. Two documents that disagree, or a
+    /// document that disagrees with `vision_config`, are refused naming both; a key the engine
+    /// neither applies nor ignores with a reason is refused by name (D212).
+    ///
+    /// # Errors
+    /// As [crate::image_processor::ImageProcessor::apply_documents], or a malformed document.
+    pub fn apply_sibling_processor(&mut self, dir: &std::path::Path) -> Result<(), ConfigError> {
+        let (Some(processor), Some(vision)) = (&mut self.image_processor, &self.vision) else {
+            return Ok(());
+        };
+        processor.image_token = processor.image_token.or(self.tokens.image_token_id);
+        let mut documents = Vec::new();
+        for name in ["preprocessor_config.json", "processor_config.json"] {
+            if let Some(document) = read_sibling(dir, name)? {
+                documents.push((name, document));
+            }
+        }
+        let documents: Vec<(&str, &Value)> = documents
+            .iter()
+            .map(|(name, document)| (*name, document))
+            .collect();
+        processor
+            .apply_documents(&documents, vision)
+            .map_err(invalid)
     }
 
     /// Name the image placeholder from the processor beside the checkpoint, when `config.json`
@@ -1565,17 +1600,7 @@ impl Architecture {
         if self.tokens.image_token_id.is_some() || self.vision.is_none() {
             return Ok(());
         }
-        let read = |name: &str| -> Result<Option<Value>, ConfigError> {
-            let path = dir.join(name);
-            if !path.is_file() {
-                return Ok(None);
-            }
-            let text = std::fs::read_to_string(&path)
-                .map_err(|error| ConfigError::Json(format!("{}: {error}", path.display())))?;
-            serde_json::from_str(&text)
-                .map(Some)
-                .map_err(|error| ConfigError::Json(format!("{}: {error}", path.display())))
-        };
+        let read = |name: &str| read_sibling(dir, name);
         let Some(processor) = read("processor_config.json")? else {
             return Ok(());
         };
@@ -4013,6 +4038,19 @@ fn usize_list(value: Option<&Value>) -> Result<Vec<usize>, ConfigError> {
     Ok(one.into_vec())
 }
 
+/// A JSON document beside a checkpoint's `config.json`, or None when the file is absent.
+fn read_sibling(dir: &std::path::Path, name: &str) -> Result<Option<Value>, ConfigError> {
+    let path = dir.join(name);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(&path)
+        .map_err(|error| ConfigError::Json(format!("{}: {error}", path.display())))?;
+    serde_json::from_str(&text)
+        .map(Some)
+        .map_err(|error| ConfigError::Json(format!("{}: {error}", path.display())))
+}
+
 fn invalid(message: impl Into<String>) -> ConfigError {
     ConfigError::Invalid(message.into())
 }
@@ -5299,6 +5337,185 @@ mod tests {
     /// Inkling's config names no image token; its processor does (`image_token`), and the
     /// tokenizer beside it gives the id. A processor naming a token the tokenizer lacks is
     /// refused by name, and a checkpoint with no processor keeps the config's silence.
+    /// Every released tower resolves one image processor from its layout's `[image]` and its
+    /// vision_config (doc 11 V1a); a text-only release has none.
+    #[test]
+    fn every_vision_release_resolves_an_image_processor() {
+        use crate::image_processor::{Delimiter, ImagePlan, SpanShape};
+        for (config, plan, patch, merge, enclosed) in [
+            (
+                include_str!(
+                    "../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
+                ),
+                "pad_to_grid",
+                14,
+                3,
+                false,
+            ),
+            (
+                include_str!("../../../models/configs/glm53_flash.hf.json"),
+                "token_budget",
+                14,
+                2,
+                true,
+            ),
+            (
+                include_str!("../../../models/configs/inkling2_small.hf.json"),
+                "cells",
+                20,
+                2,
+                true,
+            ),
+            (
+                include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json"),
+                "smart_resize",
+                16,
+                2,
+                true,
+            ),
+            (
+                include_str!("../../../models/configs/qwen38_flash_next_fp8.hf.json"),
+                "smart_resize",
+                16,
+                2,
+                true,
+            ),
+            (
+                include_str!("../../../models/configs/qwen36_35b_a3b_fp8.hf.json"),
+                "smart_resize",
+                16,
+                2,
+                true,
+            ),
+            (
+                include_str!("../../../models/configs/qwen4_35b_a3b_fp8.hf.json"),
+                "smart_resize",
+                16,
+                2,
+                true,
+            ),
+        ] {
+            let architecture = Architecture::from_json(config).expect("a released config");
+            let processor = architecture
+                .image_processor
+                .unwrap_or_else(|| panic!("{} resolves no processor", architecture.family));
+            assert_eq!(processor.plan.name(), plan, "{}", architecture.family);
+            assert_eq!(
+                (processor.plan.patch(), processor.plan.merge()),
+                (patch, merge),
+                "{}",
+                architecture.family
+            );
+            assert_eq!(
+                matches!(processor.span, SpanShape::Enclosed { .. }),
+                enclosed,
+                "{}",
+                architecture.family
+            );
+            if let SpanShape::Enclosed { open, close } = &processor.span
+                && plan != "cells"
+            {
+                assert_eq!(
+                    (open, close),
+                    (
+                        &Delimiter::Id(architecture.tokens.vision_start_token_id.unwrap()),
+                        &Delimiter::Id(architecture.tokens.vision_end_token_id.unwrap())
+                    )
+                );
+            }
+            if plan == "token_budget" {
+                assert!(matches!(
+                    processor.plan,
+                    ImagePlan::TokenBudget {
+                        temporal: 2,
+                        min_tokens: 16,
+                        max_tokens: 8000,
+                        ..
+                    }
+                ));
+            }
+        }
+    }
+
+    /// DeepSeek's processor is today's Geometry::V41 and load_image: patch 14, downsample 3, a
+    /// 1024-position span, 295,936 pixels the floor, a 127 centred fill, alpha onto 253.
+    #[test]
+    fn deepseek_image_processor_matches_geometry_v41() {
+        use crate::image_processor::{Alpha, ImagePlan, Pad, PadFill, Placement, SpanShape};
+        let architecture = Architecture::from_json(include_str!(
+            "../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
+        ))
+        .expect("the DeepSeek config");
+        let processor = architecture.image_processor.expect("a processor");
+        assert_eq!(
+            processor.plan,
+            ImagePlan::PadToGrid {
+                patch: 14,
+                downsample: 3,
+                max_tokens: 1024,
+                min_pixels: 295_936
+            }
+        );
+        assert_eq!(
+            processor.pad,
+            Pad {
+                fill: PadFill::Byte(127),
+                placement: Placement::Centre
+            }
+        );
+        assert_eq!(processor.alpha, Alpha::Blend([253; 3]));
+        assert_eq!(processor.span, SpanShape::Rows);
+        assert_eq!(processor.image_token, Some(129_264));
+    }
+
+    /// A release with no tower has no image processor.
+    #[test]
+    fn a_text_only_release_has_no_image_processor() {
+        let mut config: Value = serde_json::from_str(include_str!(
+            "../../../models/configs/qwen36_35b_a3b_fp8.hf.json"
+        ))
+        .expect("JSON");
+        config.as_object_mut().unwrap().remove("vision_config");
+        let architecture = Architecture::from_value(&config).expect("the text-only Qwen3.6 config");
+        assert!(architecture.vision.is_none());
+        assert_eq!(architecture.image_processor, None);
+    }
+
+    /// The processor documents beside a checkpoint replace the layout's defaults: GLM's
+    /// released processor_config.json restates its budget, and a different budget wins.
+    #[test]
+    fn a_sibling_processor_replaces_the_layouts_defaults() {
+        use crate::image_processor::ImagePlan;
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        std::fs::write(
+            directory.path().join("config.json"),
+            include_str!("../../../models/configs/glm53_flash.hf.json"),
+        )
+        .expect("config");
+        std::fs::write(
+            directory.path().join("processor_config.json"),
+            r#"{"image_processor": {"do_rescale": true, "patch_expand_factor": 1,
+                "merge_size": 2, "temporal_patch_size": 2, "patch_size": 14,
+                "image_mean": [0.48145466, 0.4578275, 0.40821073],
+                "image_std": [0.26862954, 0.26130258, 0.27577711],
+                "min_image_tokens": 16, "max_image_tokens": 4000,
+                "image_processor_type": "Glm5NextImageProcessor"},
+                "video_processor": {"fps": 2}, "processor_class": "Glm5NextProcessor"}"#,
+        )
+        .expect("processor");
+        let architecture =
+            Architecture::from_checkpoint_dir(directory.path()).expect("the checkpoint");
+        let processor = architecture.image_processor.expect("a processor");
+        assert!(matches!(
+            processor.plan,
+            ImagePlan::TokenBudget {
+                max_tokens: 4000,
+                ..
+            }
+        ));
+        assert_eq!(processor.sources, ["processor_config.json"]);
+    }
+
     #[test]
     fn the_processor_names_inklings_image_placeholder() {
         let config = include_str!("../../../models/configs/inkling2_small.hf.json");
@@ -5472,20 +5689,25 @@ mod tests {
         // 0x7946_daf1_9c6c_9d3a, 0xb288_89c1_f3b4_1a15, 0x7f08_826e_be05_a253,
         // 0x40e3_f930_9220_43c5, 0x8744_3656_abc5_bfd3, 0x5974_5f3b_6d0f_7cbd).
         let pinned = [
+            // Every pin moved (2026-12-05, doc 11 V1a, D212) by the new `image_processor` field
+            // alone: with that field cut from the {:#?} text, each release hashes to its earlier
+            // pin (0x9353_b82e_3aeb_f81c, 0x4e26_1468_0ed7_edaa, 0x7499_1586_bde7_64ef,
+            // 0xe5b8_404c_ad91_4a7f, 0x66af_e0ca_c67a_85ff, 0xc5ea_c2dd_3ed7_2e21,
+            // 0xf65a_7305_f7a7_d90b, in this list's order).
             // DeepSeek's layout resolves the Engram, compressor, indexer, target, scale-grid,
             // draft-noise and vision-token arrays into layout_vars, so its parse carries those
             // entries; the joint declaration adds the per-block expert formats, which is the one
             // field that moved this digest from 0x4632_a934_d263_eaa1 (measured 2026-11-24, and
             // the only difference in the {:#?} text).
-            0x9353_b82e_3aeb_f81c,
+            0xbc06_4714_6882_6ee1,
             // Dory's layout supplies layout_vars (the attention and MLP widths), so its
             // parse carries those four facts and does not hash at the field's default. Its
             // digest moved with the DeepSeek one, by the same joint expert-format field.
-            0x4e26_1468_0ed7_edaa,
+            0xb454_ed3d_93ad_9c10,
             // GLM's layout states its vision tower's wiring (RMSNorm at rms_norm_eps, q/k norm,
             // attention bias, SwiGLU MLP and merger, conv downsample; d9029a63), moving its digest
             // from 0x25a3_8b8d_51cf_6d38.
-            0x7499_1586_bde7_64ef,
+            0x8715_0865_a2d3_5b58,
             // Inkling's layout learns the tower's rotary-plus-grid position, LayerNorm and
             // erf-GELU wiring, its relative-attention switches, and its [vars] resolve the MTP
             // and convolution shape facts. It moved (2026-11-28, doc 09 Inkling V) from
@@ -5506,7 +5728,7 @@ mod tests {
             // It moved again (2026-11-30, doc 09 D128) by the two stated type facts alone
             // (`block_attention_residual.stream_update`, `rms_norm.weight_multiply`): with them
             // removed from the layout the {:#?} text hashes to 0x8a10_b9bc_0abc_9f1d.
-            0xe5b8_404c_ad91_4a7f,
+            0x5074_39cd_fa5c_f588,
             // Qwen3.6's and both Qwen3.8 parses moved (2026-11-28) with their layouts' stated
             // facts (milestone 5 V1): with the new rms_norm, hyper_connection, gqa_attention,
             // sparse_indexer, gdn_scan, moe and quantize entries removed from layout_facts, each
@@ -5521,9 +5743,9 @@ mod tests {
             // Both moved again (2026-11-30, doc 09 N3) by the two stated facts
             // `hyper_connection.stream_update` and `lm_head.logits` (the model dtype) and nothing
             // else (from 0x1f70_c893_5745_e096, 0xc6ec_82da_2e53_7df4).
-            0x66af_e0ca_c67a_85ff,
-            0xc5ea_c2dd_3ed7_2e21,
-            0xf65a_7305_f7a7_d90b,
+            0x626b_ea1d_4d4a_60b9,
+            0x6e7c_b8cf_cc0f_95af,
+            0x2302_ae4b_0a61_26fd,
         ];
         let mut moved = Vec::new();
         for ((name, text), pin) in RELEASED.iter().zip(pinned) {

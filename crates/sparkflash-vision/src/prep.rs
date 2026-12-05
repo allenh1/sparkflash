@@ -118,6 +118,30 @@ pub fn shrink_long_side(image: &RgbImage, limit: usize) -> RgbImage {
 /// centring.
 #[must_use]
 pub fn pad(image: &RgbImage, width: usize, height: usize) -> RgbImage {
+    pad_with(image, width, height, [PAD; 3])
+}
+
+/// `content` in the top-left corner of a `width` x `height` canvas of `fill`, the rest of the
+/// frame padding on the right and the bottom (`tvF.pad(images, [0, 0, right, bottom], fill)`).
+///
+/// # Panics
+/// When the content is larger than the canvas.
+#[must_use]
+pub fn top_left(content: &RgbImage, width: usize, height: usize, fill: [u8; 3]) -> RgbImage {
+    assert!(
+        content.width <= width && content.height <= height,
+        "the content box {}x{} is larger than the {width}x{height} canvas",
+        content.width,
+        content.height
+    );
+    let mut canvas = RgbImage::filled(width, height, fill);
+    canvas.paste(content, 0, 0);
+    canvas
+}
+
+/// `ImageOps.pad(image, (width, height), color=fill)` with its default BICUBIC and centring.
+#[must_use]
+pub fn pad_with(image: &RgbImage, width: usize, height: usize, fill: [u8; 3]) -> RgbImage {
     // ImageOps.contain
     let im_ratio = image.width as f64 / image.height as f64;
     let dest_ratio = width as f64 / height as f64;
@@ -134,7 +158,7 @@ pub fn pad(image: &RgbImage, width: usize, height: usize) -> RgbImage {
     if (w, h) == (width, height) {
         return resize_bicubic(image, w, h);
     }
-    let mut out = RgbImage::filled(width, height, [PAD; 3]);
+    let mut out = RgbImage::filled(width, height, fill);
     if w == 0 || h == 0 {
         // contain() returns an empty image, and pasting it changes nothing.
         return out;
