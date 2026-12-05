@@ -460,8 +460,12 @@ fn refuse_image_carrier(carrier: Option<String>, vision: bool) -> Result<(), Api
 /// # Errors
 /// The 400 naming the first such part when the policy refuses.
 fn admit_media(state: &AppState, body: Value) -> Result<Value, ApiError> {
-    state.media().admit(body).map_err(|message| {
-        ApiError::invalid_request(message, None, Some("unsupported_capability".to_owned()))
+    state.media().admit(body).map_err(|refusal| {
+        ApiError::invalid_request(
+            refusal.message,
+            Some(refusal.param.to_owned()),
+            Some("unsupported_capability".to_owned()),
+        )
     })
 }
 

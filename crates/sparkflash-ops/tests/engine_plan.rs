@@ -707,15 +707,22 @@ fn the_serving_boot_check_skips_the_unloaded_vision_tower() {
                     let errors = resolver.boot_check(&plan).expect_err(
                         "the catalogue refuses a merger width the tower was not checked at",
                     );
+                    // Only the tower is refused: a tower whose norm is not the centred image's
+                    // (Qwen3.5's BF16 release, a LayerNorm tower) is refused on its norm too.
                     assert!(
-                        errors.iter().all(|error| error.part == Part::VisionMerger),
+                        errors.iter().all(|error| is_vision(error.part)),
                         "{} TP{world}: every other part resolves: {errors:?}",
                         document.name
                     );
+                    let mergers: Vec<_> = errors
+                        .iter()
+                        .filter(|error| error.part == Part::VisionMerger)
+                        .collect();
                     assert!(
-                        errors.iter().all(|error| error
-                            .to_string()
-                            .contains("does not equal the kernel's 2048")),
+                        !mergers.is_empty()
+                            && mergers.iter().all(|error| error
+                                .to_string()
+                                .contains("does not equal the kernel's 2048")),
                         "{} TP{world}: the refusal names the merger width: {errors:?}",
                         document.name
                     );

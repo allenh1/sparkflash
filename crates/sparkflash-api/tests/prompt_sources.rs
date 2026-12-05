@@ -22,11 +22,12 @@ use std::sync::Arc;
 
 use sparkflash_api::dialect::{API_DIALECTS, DialectEntry};
 use sparkflash_api::prompt_source::{Origin, SourceInputs, open};
-use sparkflash_model::{Architecture, Dialect, PromptCodec, PromptError};
+use sparkflash_model::{Architecture, PromptCodec, PromptError};
 
-struct Legacy;
+/// DeepSeek's encoder lives in its own crate; this test checks only that a layout naming it opens.
+struct Dsml;
 
-impl PromptCodec for Legacy {
+impl PromptCodec for Dsml {
     fn encode_chat(&self, _: &serde_json::Value) -> Result<Vec<u32>, PromptError> {
         Ok(vec![])
     }
@@ -42,7 +43,7 @@ impl PromptCodec for Legacy {
 }
 
 fn open_dsml(_: &Path, _: &Architecture) -> Result<Arc<dyn PromptCodec>, String> {
-    Ok(Arc::new(Legacy))
+    Ok(Arc::new(Dsml))
 }
 
 const DSML: DialectEntry = DialectEntry {
@@ -88,6 +89,7 @@ fn every_release_in_the_text_set_opens_its_prompt() {
     let mut dialects = API_DIALECTS.to_vec();
     dialects.push(DSML);
     let mut failures = Vec::new();
+    let mut refused = 0;
     for directory in &found {
         let name = directory.strip_prefix(&root).unwrap_or(directory).display();
         let architecture = match Architecture::from_checkpoint_dir(directory) {
@@ -110,9 +112,7 @@ fn every_release_in_the_text_set_opens_its_prompt() {
             layout: layout.as_ref(),
             dialects: &dialects,
         };
-        match open(&inputs, || {
-            Ok((Arc::new(Legacy) as Arc<dyn PromptCodec>, Dialect::Qwen))
-        }) {
+        match open(&inputs) {
             Ok(source) => {
                 println!("{name}: {}", source.origin.boot_line());
                 if let Origin::Template { .. } = source.origin {
@@ -125,6 +125,13 @@ fn every_release_in_the_text_set_opens_its_prompt() {
                     );
                 }
             }
+            // A checkpoint that ships no template and that no layout describes has no stated
+            // prompt, and is refused by rule (doc 11 P6, D219): the text set carries DeepSeek V4
+            // revisions no family serves.
+            Err(error) if layout.is_none() && error.contains("ships no chat template") => {
+                println!("{name}: refused by rule: {error}");
+                refused += 1;
+            }
             Err(error) => {
                 println!("{name}: REFUSED {error}");
                 failures.push(format!("{name}: {error}"));
@@ -132,4 +139,8 @@ fn every_release_in_the_text_set_opens_its_prompt() {
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");
+    assert!(
+        refused < found.len(),
+        "every release was refused: the set describes none"
+    );
 }

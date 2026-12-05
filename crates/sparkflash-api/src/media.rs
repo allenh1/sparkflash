@@ -79,8 +79,8 @@ impl MediaPolicy {
     /// with every such part removed under the opt-out.
     ///
     /// # Errors
-    /// The refusal message, naming the first part's type and path, when the policy refuses.
-    pub fn admit(self, mut body: Value) -> Result<Value, String> {
+    /// The refusal, naming the first part's type and path, when the policy refuses.
+    pub fn admit(self, mut body: Value) -> Result<Value, Refusal> {
         if self.ignore {
             if let Value::Object(map) = &mut body {
                 for root in CONTENT_ROOTS {
@@ -93,9 +93,25 @@ impl MediaPolicy {
         }
         match find_unserved_part(&body) {
             None => Ok(body),
-            Some((part, path)) => Err(refusal(&part, &path)),
+            Some((part, path)) => Err(Refusal {
+                message: refusal(&part, &path),
+                param: CONTENT_ROOTS
+                    .into_iter()
+                    .find(|root| path.starts_with(&format!("$.{root}")))
+                    .unwrap_or(CONTENT_ROOTS[0]),
+            }),
         }
     }
+}
+
+/// A refused video or audio part: the message, and the request member it sits under
+/// (`messages` or `input`), the error's `param`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    /// The refusal, naming the part's type and path.
+    pub message: String,
+    /// The request member whose content carries the part.
+    pub param: &'static str,
 }
 
 /// Whether `part_type` names a video or audio part.
@@ -188,8 +204,12 @@ mod tests {
             let error = MediaPolicy::REFUSE
                 .admit(body)
                 .expect_err("a media part is refused");
-            assert!(error.contains(part), "{error}");
-            assert!(error.contains("$.messages[0].content[1]"), "{error}");
+            assert!(error.message.contains(part), "{error:?}");
+            assert!(
+                error.message.contains("$.messages[0].content[1]"),
+                "{error:?}"
+            );
+            assert_eq!(error.param, "messages");
         }
     }
 
@@ -199,6 +219,12 @@ mod tests {
         assert_eq!(
             find_unserved_part(&responses),
             Some(("input_audio".to_owned(), "$.input[0]".to_owned()))
+        );
+        assert_eq!(
+            MediaPolicy::REFUSE
+                .admit(responses)
+                .map_err(|error| error.param),
+            Err("input")
         );
         let anthropic = json!({"messages": [{"role": "user", "content": [{"type": "video"}]}]});
         assert!(MediaPolicy::REFUSE.admit(anthropic).is_err());
@@ -243,7 +269,9 @@ mod tests {
                 {"type": "video_url", "video_url": {"url": "https://example.com/v"}},
             ]}]
         });
-        let admitted = MediaPolicy::ignoring().admit(body).expect("the opt-out serves");
+        let admitted = MediaPolicy::ignoring()
+            .admit(body)
+            .expect("the opt-out serves");
         assert_eq!(
             admitted,
             json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "hello"}]}]})

@@ -233,7 +233,7 @@ Attribution:
 - The released configuration carried as
   models/configs/qwen36_35b_a3b_fp8.hf.json is the config.json of
   Qwen/Qwen3.6-35B-A3B-FP8 (Alibaba Cloud Qwen Team, Apache-2.0).
-- The Qwen4 chat protocol in crates/sparkflash-api/src/qwen4_prompt.rs (the
+- The Qwen4 chat protocol in crates/sparkflash-api/src/chatml_segments.rs (the
   reasoning-effort system turn, the tool catalogue's prose, the tight think
   block, tool turns ordered by the calls they answer, and scaffolding and data
   tokenized as separate segments) follows encoding_qwen4.py and

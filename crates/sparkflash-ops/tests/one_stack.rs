@@ -541,6 +541,43 @@ fn the_ops_crate_is_a_workspace_member() {
     assert!(manifest.contains("\"crates/sparkflash-ops\""));
 }
 
+/// Doc 11 P6: no prompt codec spells a model's turn markers. A checkpoint's prompt is its own chat
+/// template or a built-in format its layout names; the only built-in ChatML format is the
+/// segment protocol (`chatml_segments.rs`, over `qwen_codec.rs`'s tokenizer). The reply formats
+/// (`reply/`) are named formats that read a reply's markers, DeepSeek's DSML lives in its own
+/// crate, and Dory renders its own template (D172). Test modules may spell any marker.
+#[test]
+fn no_codec_spells_a_models_turn_markers() {
+    const MARKERS: [&str; 3] = ["<|im_start|>", "[gMASK]", "<|message_"];
+    const FORMATS: [&str; 2] = ["chatml_segments.rs", "qwen_codec.rs"];
+    let api = workspace_root().join("crates/sparkflash-api/src");
+    let mut found = Vec::new();
+    let mut stack = vec![api.clone()];
+    while let Some(directory) = stack.pop() {
+        for entry in std::fs::read_dir(&directory)
+            .expect("api source tree")
+            .filter_map(Result::ok)
+        {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if path.is_dir() {
+                if name != "reply" {
+                    stack.push(path);
+                }
+            } else if name.ends_with(".rs") && !FORMATS.contains(&name.as_str()) {
+                let source = std::fs::read_to_string(&path).expect("source");
+                let served = source.split("#[cfg(test)]").next().unwrap_or_default();
+                for marker in MARKERS {
+                    if served.contains(marker) {
+                        found.push(format!("{} spells {marker}", path.display()));
+                    }
+                }
+            }
+        }
+    }
+    assert!(found.is_empty(), "{found:#?}");
+}
+
 /// The CLI source-line ratchet.
 ///
 /// Phase 4 moved DeepSeek's device forward out of the CLI and set the gate at 30k. Phase 5's

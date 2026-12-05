@@ -77,7 +77,7 @@ pub use arm::{
     PackIdentity, gib, kv_budget_bytes,
 };
 pub use arms::{
-    ARMS, Arm, Conversion, Converter, DeepSeek, Dense, Deployment, Dialect, Dory, GROUP_LANES, Glm,
+    ARMS, Arm, Conversion, Converter, DeepSeek, Dense, Deployment, Dory, GROUP_LANES, Glm,
     GroupDefaults, Inkling, Qwen, Qwen4Moe, Qwen36, QwenFp8, Route, Source, Tokenizer, arm_for,
     arm_for_family, arm_for_weights, crate_for, numerics_status, weights_numerics_status,
 };

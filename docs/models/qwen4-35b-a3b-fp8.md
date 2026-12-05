@@ -33,7 +33,7 @@ is no conversion step.
 | Arm (`Qwen4Moe`, `Route::Base`) | `crates/sparkflash-model/src/arms.rs` |
 | Routed experts under run-time activation tiles | `StatedRoute::SoftmaxTiled`, `crates/sparkflash-deepseek-forward/src/tp4_forward/stated.rs` |
 | Draft stage entry | `StreamFold::Each`, `crates/sparkflash-ops/src/roles.rs` |
-| Chat protocol | `crates/sparkflash-api/src/qwen4_prompt.rs`, `Dialect::Qwen4` |
+| Chat protocol | `crates/sparkflash-api/src/chatml_segments.rs`, the layout's `chatml-segments` prompt format |
 
 The experts run GLM's block-scaled bodies, the dense projections the tiled BF16 row GEMV, the
 Gated DeltaNet and attention layers the bodies Qwen3.8 runs on the base. At one rank the

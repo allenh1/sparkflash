@@ -12,15 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! `sparkflash prompt --checkpoint DIR --corpus FILE [--legacy] [--tokenizer FILE]`: a prompt
-//! corpus's ids through the prompt serve builds for the checkpoint (doc 11 P4), one capture JSON
-//! on stdout. `--legacy` builds today's hand-written codec instead; it goes with the codecs (P6).
+//! `sparkflash prompt --checkpoint DIR --corpus FILE [--tokenizer FILE]`: a prompt corpus's ids
+//! through the prompt serve builds for the checkpoint (doc 11 P4), one capture JSON on stdout.
+//! `--legacy` was milestone 6's comparison against the hand-written codecs; they are gone (P6),
+//! and the flag is refused by name.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const USAGE: &str =
-    "usage: sparkflash prompt --checkpoint DIR --corpus FILE [--legacy] [--tokenizer FILE]";
+const USAGE: &str = "usage: sparkflash prompt --checkpoint DIR --corpus FILE [--tokenizer FILE]";
 
 pub fn run(args: impl Iterator<Item = String>) -> ExitCode {
     match capture(args) {
@@ -36,24 +36,30 @@ pub fn run(args: impl Iterator<Item = String>) -> ExitCode {
 }
 
 fn capture(mut args: impl Iterator<Item = String>) -> Result<String, String> {
-    let (mut checkpoint, mut corpus, mut tokenizer, mut legacy) = (None, None, None, false);
+    let (mut checkpoint, mut corpus, mut tokenizer) = (None, None, None);
     while let Some(arg) = args.next() {
         let mut value = || args.next().map(PathBuf::from).ok_or(USAGE);
         match arg.as_str() {
             "--checkpoint" => checkpoint = Some(value()?),
             "--corpus" => corpus = Some(value()?),
             "--tokenizer" => tokenizer = Some(value()?),
-            "--legacy" => legacy = true,
+            "--legacy" => {
+                return Err(
+                    "--legacy built milestone 6's hand-written codecs, which are gone (doc 11 P6): \
+                     every checkpoint's prompt is its own template or its layout's format"
+                        .to_owned(),
+                );
+            }
             other => return Err(format!("unknown argument {other:?}\n{USAGE}")),
         }
     }
     let (checkpoint, corpus) = checkpoint.zip(corpus).ok_or(USAGE)?;
-    let codec = crate::serve::dynamic::prompt_codec(&checkpoint, tokenizer.as_deref(), legacy)?;
+    let codec = crate::serve::dynamic::prompt_codec(&checkpoint, tokenizer.as_deref())?;
     let text = std::fs::read(&corpus).map_err(|error| format!("{}: {error}", corpus.display()))?;
     let corpus: serde_json::Value =
         serde_json::from_slice(&text).map_err(|error| format!("{}: {error}", corpus.display()))?;
     let about = serde_json::json!({
-        "kind": if legacy { "legacy" } else { "source" },
+        "kind": "source",
         "checkpoint": checkpoint.display().to_string(),
     });
     let architecture = sparkflash_model::Architecture::from_checkpoint_dir(&checkpoint)
