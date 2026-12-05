@@ -495,6 +495,14 @@ Serving cannot lose its model dispatch while a released model still serves from 
     `SPARKFLASH_DENSE_DEVICE=1` requires the base and `=0` keeps the host reference. The dense
     walk's device group, its `dynamic` rank-file format and `--fuse-batch` are deleted.
     `Converter::Direct` names Dory, which reads safetensors.
+    **Window C2j (2026-12-05):** the tied head (`tie_head`, the arena's `alias`) and a head stated
+    to return BF16 logits taking the width-free head at 5120 got the AEON Qwen3.6-27B BF16 dense
+    checkpoint to boot at TP 1 (369 projections packed, ready in 370 s), and its first step was
+    refused because the tail had opened the fused head's screen over the width-free head. The tail
+    now opens no screen over a width-free head (`rows_family::head_is_width_free`, one predicate
+    for both), and asking for one there is refused at boot. The parity gate passed `acme_dense`
+    and `acme_dense_gated` and stopped at `acme_moe`, a BF16 routed layer no route served: the
+    token route (D214) serves it.
   * **C3c, recorded 2026-12-05.** `sparkflash onboard <id> --emit` derives the layout from the
     checkpoint's safetensors headers alone (a local snapshot, `--config` beside its shards, or the
     Hub's headers; the tensor index answers names and specs and refuses bytes) and writes it as
@@ -657,6 +665,13 @@ Serving cannot lose its model dispatch while a released model still serves from 
     Each image placeholder's spelling comes from the template's render of an image part.
   * **Proof:** the image corpus (section 3), equal to today's front end for each release, with any
     difference from the producer's processor listed.
+  * **V1c, recorded 2026-12-05.** `sparkflash_vision::front_end::ImageFrontEnd` is the one front
+    end, built from the resolved processor (D212) and the template's delimiters (D211); the three
+    per-family front ends are deleted and DeepSeek's codec is the same front end over its carried
+    release. The corpus (`crates/sparkflash-api/tests/image_front_end.rs`) holds every plan,
+    canvas, id list and span equal to the old front ends'; only the non-DeepSeek image keys move
+    to the shared content key (D213), a one-time cache miss. The span and refusal behaviour tests
+    run once over every release.
 * **V2. Unsupported media.** Video and audio stay refused by name for every release. Audio is
   refused from the stack kind; nothing in the tree serves it.
 * **Done when:** no image geometry, mean or std is spelled in Rust for a model.
