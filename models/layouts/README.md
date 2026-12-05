@@ -137,7 +137,10 @@ A row that this does not place states one of three keys:
   take `one_rank = "attention-replicated"` without stating it.
 
 A tower's rows and a drafter's file are not in the rank file. A split states the cut the rank
-file holds, so a scale plane takes its weight's split.
+file holds, so a scale plane takes its weight's split. A block-scaled weight's stored companions
+that no row names (an FP8 `weight_scale_inv`, NVFP4's `weight_scale_2` and `input_scale`) are
+filed by their weight's row: the block scale cut as the weight, a tensor-wide factor whole in the
+weight's group. The plan refuses, by name, a checkpoint tensor that no row states (doc 11 W2b).
 
 ## The prompt section
 

@@ -103,6 +103,32 @@ pub fn released_values() -> Result<ModelConfig, ConfigError> {
     values_from_plan(&plan)
 }
 
+/// `entries`, each with the class the vendored released layout states for its name (doc 11 W2):
+/// a unit test's fixture tensors are planned as the release's rows state them.
+#[cfg(test)]
+pub(crate) fn released_entries(
+    entries: impl IntoIterator<Item = sparkflash_device::resident::HeaderEntry>,
+) -> Vec<sparkflash_device::resident::HeaderEntry> {
+    use sparkflash_device::resident::RowClass;
+    static CLASSES: std::sync::OnceLock<std::collections::BTreeMap<String, RowClass>> =
+        std::sync::OnceLock::new();
+    let classes = CLASSES.get_or_init(|| {
+        let architecture = sparkflash_model::Architecture::from_json(include_str!(
+            "../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
+        ))
+        .expect("the vendored released configuration");
+        sparkflash_device::converted::described_classes(&architecture)
+            .expect("the released layout's classes")
+    });
+    entries
+        .into_iter()
+        .map(|entry| {
+            let class = classes.get(&entry.name).copied().unwrap_or_default();
+            entry.with_class(class)
+        })
+        .collect()
+}
+
 /// The installed values.
 ///
 /// A read with no installed plan refuses by name. Only a unit test falls back to the released

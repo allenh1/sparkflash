@@ -1475,11 +1475,10 @@ fn load_entries(args: &ResidentArgs) -> Result<(Vec<HeaderEntry>, String, usize)
             // The source's index, not the file's: it answers to the layout's slots.
             let index = source.index();
             let splits = tensor_splits(&plan);
-            // The shares the converter wrote: a tensor the plan claims no split for takes the
-            // layout's stated one (the converter's), not its name's rule, and a padded expert
-            // share or a tile run is its own geometry. Without them a stage the plan does not
-            // run yet (Qwen's MTP, stated whole) split by name, and the NVFP4 experts planned
-            // the even share the conversion did not write.
+            // The shares and classes the converter wrote: a tensor the plan claims no split for
+            // takes the layout's stated one (the converter's), each tensor its row's class, and a
+            // padded expert share or a tile run is its own geometry. Without them the NVFP4
+            // experts planned the even share the conversion did not write.
             let described = sparkflash_device::converted::described_shares(path)?;
             let mut entries = Vec::with_capacity(index.weight_map.len());
             // A stacked expert tensor is planned by its views' per-expert names.
@@ -1503,7 +1502,7 @@ fn load_entries(args: &ResidentArgs) -> Result<(Vec<HeaderEntry>, String, usize)
                         .with_split(split)
                         .with_sections(sections)
                         .with_tile(described.tiles.get(name).copied())
-                        .with_class(described.classes.get(name).copied())
+                        .with_class(described.classes.get(name).copied().unwrap_or_default())
                         .with_stacked(
                             source
                                 .stacked_run(name)
@@ -1529,6 +1528,10 @@ struct IndexedTensor {
 /// This is the form produced from a checkpoint's safetensors headers (\`name: {dtype, shape}\`). An
 /// Hugging Face \`model.safetensors.index.json\` is not a header dump - it has no shapes - so it is
 /// refused with a message naming the checkpoint mode instead of being half-read.
+///
+/// # Errors
+/// The file does not read or parse as a header dump, or no description is installed to state
+/// the dump's rows.
 pub fn entries_from_tensor_index(path: &Path) -> Result<Vec<HeaderEntry>, String> {
     let text =
         fs::read_to_string(path).map_err(|error| format!("read {}: {error}", path.display()))?;
@@ -1546,27 +1549,28 @@ pub fn entries_from_tensor_index(path: &Path) -> Result<Vec<HeaderEntry>, String
             path.display()
         )
     })?;
-    let installed = crate::plan::installed();
-    let splits = installed
-        .map(|description| tensor_splits(description.plan()))
-        .unwrap_or_default();
-    let classes = installed
-        .map(|description| {
-            sparkflash_device::converted::described_classes(description.plan().architecture())
-        })
-        .transpose()?
-        .unwrap_or_default();
+    // A header dump carries no config.json, so the layout that states each row comes from the
+    // description the open installed; with none, no row states any name and the run refuses.
+    let description = crate::plan::installed().ok_or_else(|| {
+        format!(
+            "{}: a header dump carries no configuration, so no layout states its rows: open a \
+             plan first, or pass --checkpoint",
+            path.display()
+        )
+    })?;
+    let splits = tensor_splits(description.plan());
+    let classes =
+        sparkflash_device::converted::described_classes(description.plan().architecture())?;
     Ok(map
         .into_iter()
         .map(|(name, tensor)| {
-            let format = installed
-                .and_then(|description| tensor_format(description.plan(), &name, &tensor.dtype));
+            let format = tensor_format(description.plan(), &name, &tensor.dtype);
             let (split, sections) = splits
                 .get(&name)
                 .map_or((None, Vec::new()), |(rule, sections)| {
                     (Some(*rule), sections.clone())
                 });
-            let class = classes.get(&name).copied();
+            let class = classes.get(&name).copied().unwrap_or_default();
             HeaderEntry::new(name, tensor.dtype, tensor.shape)
                 .with_format(format)
                 .with_split(split)
@@ -1934,7 +1938,7 @@ mod tests {
         add("layers.1.engram.wkv.weight", "F8_E4M3", &[4, 8]);
         add("mtp.0.attn.wq_b.weight", "F8_E4M3", &[16, 4]);
         add("mtp.0.ffn.experts.0.w1.weight", "I8", &[8, 8]);
-        add("mtp.2.main_proj.weight", "BF16", &[8, 8]);
+        add("mtp.0.main_proj.weight", "BF16", &[8, 8]);
         add("mtp.2.markov_head.embed.weight", "BF16", &[32, 8]);
         add("mtp.2.confidence_head.proj.weight", "BF16", &[1, 8]);
         add("vision.patch_embed.proj.weight", "BF16", &[4, 4]);
@@ -1943,6 +1947,8 @@ mod tests {
     }
 
     fn write_header_dump(dir: &Path) -> PathBuf {
+        // The released description states the dump's rows, as an open would have installed it.
+        let _ = crate::plan::description();
         let path = dir.join("tensors.json");
         let text = serde_json::to_string_pretty(&header_dump()).expect("serialise");
         fs::write(&path, text).expect("write the header dump");
@@ -2112,7 +2118,10 @@ mod tests {
             evidence_dir.to_str().expect("utf-8"),
         ])
         .expect_err("an unknown tensor name");
-        assert!(error.contains("resident plan knows"), "{error}");
+        assert!(
+            error.contains("layers.0.attn.wq_z.weight: the layout states no row for it"),
+            "{error}"
+        );
     }
 
     // The layer path no longer scans the plan's shard vector for a name: it asks the index the bind
@@ -2126,7 +2135,7 @@ mod tests {
             ResidentPlan::plan(
                 0,
                 4,
-                vec![
+                crate::plan::released_entries(vec![
                     HeaderEntry::new(
                         "layers.0.attn.wq_a.weight".to_string(),
                         "F8_E4M3",
@@ -2142,7 +2151,7 @@ mod tests {
                         "BF16",
                         vec![512, 5120],
                     ),
-                ],
+                ]),
             )
             .expect("plan")
         };

@@ -322,7 +322,7 @@ struct DescribedHeader {
     splits: BTreeMap<String, (crate::shard::ShardRule, Vec<usize>)>,
     /// The class each tensor's layout row states, by the name the plan reads it by
     /// ([described_classes]).
-    classes: BTreeMap<String, crate::resident::Classification>,
+    classes: BTreeMap<String, crate::resident::RowClass>,
     /// The stored formats for the projections that state one (the attention path and the FFN),
     /// dense then expert.
     formats: Option<(
@@ -371,9 +371,9 @@ fn described_header_metadata(checkpoint_dir: &Path) -> Result<DescribedHeader, S
     if let Some(tensors) = sparkflash_model::layout::described_tensors(&architecture)
         .map_err(|error| format!("layout {}: {error}", checkpoint_dir.display()))?
     {
+        described.classes = classes_of(&tensors)
+            .map_err(|error| format!("layout {}: {error}", checkpoint_dir.display()))?;
         for tensor in tensors {
-            insert_class(&mut described.classes, &tensor)
-                .map_err(|error| format!("layout {}: {error}", checkpoint_dir.display()))?;
             let base_name = tensor.slot.as_deref().unwrap_or(&tensor.name);
             use crate::resident::ShareKind;
             let axis = match tensor.split {
@@ -440,44 +440,118 @@ fn described_header_metadata(checkpoint_dir: &Path) -> Result<DescribedHeader, S
     Ok(described)
 }
 
-/// The class each tensor of `architecture`'s description states ([crate::resident::layout_class]),
+/// The class each tensor of `architecture`'s description states ([crate::resident::RowClass]),
 /// by the name the rank-file plan reads it by: its slot, else its name, and a stacked tensor's
-/// per-expert slot once per expert. A tensor the plan does not hold (a tower's, a drafter file's)
-/// has none. Empty for an architecture no layout describes.
+/// per-expert slot once per expert. A tower's tensor is [crate::resident::RowClass::Outside]; a
+/// tensor in a file of its own (a drafter's) is no name of the checkpoint and has no entry. Empty for an architecture no layout describes, so its
+/// every tensor is refused by name.
 ///
 /// # Errors
-/// The description does not expand, or a row states no class ([crate::resident::layout_class]).
+/// The description does not expand, a row states no class ([crate::resident::layout_class]), or
+/// two rows state one name as two classes.
 pub fn described_classes(
     architecture: &sparkflash_model::Architecture,
-) -> Result<BTreeMap<String, crate::resident::Classification>, String> {
-    let mut classes = BTreeMap::new();
-    for tensor in sparkflash_model::layout::described_tensors(architecture)
+) -> Result<BTreeMap<String, crate::resident::RowClass>, String> {
+    let tensors = sparkflash_model::layout::described_tensors(architecture)
         .map_err(|error| error.to_string())?
-        .unwrap_or_default()
-    {
-        insert_class(&mut classes, &tensor)?;
+        .unwrap_or_default();
+    classes_of(&tensors)
+}
+
+/// [described_classes] over a description's expanded tensors.
+fn classes_of(
+    tensors: &[sparkflash_model::layout::LayoutTensor],
+) -> Result<BTreeMap<String, crate::resident::RowClass>, String> {
+    let mut classes = BTreeMap::new();
+    for tensor in tensors {
+        insert_class(&mut classes, tensor)?;
+    }
+    // A block-scaled weight's stored companions ([sparkflash_model::layout::SCALE_COMPANIONS])
+    // are planned beside it by its row: the block scale cut as its weight, a tensor-wide factor
+    // whole in its weight's group. A companion the layout states a row for keeps that row.
+    for tensor in tensors {
+        use sparkflash_model::layout::LayoutDtype;
+        if tensor.file.is_some()
+            || !matches!(tensor.dtype, LayoutDtype::Dense | LayoutDtype::Expert)
+        {
+            continue;
+        }
+        for name in planned_names(tensor) {
+            let Some(base) = name.strip_suffix(".weight") else {
+                continue;
+            };
+            let Some(crate::resident::RowClass::Filed(class)) = classes.get(&name).copied() else {
+                continue;
+            };
+            for (_, read) in sparkflash_model::layout::SCALE_COMPANIONS {
+                let companion = match class.rule {
+                    Some(_) if read != "scale" && !class.stated => {
+                        crate::resident::Classification {
+                            rule: Some(crate::shard::ShardRule::Replicated),
+                            ..class
+                        }
+                    }
+                    _ => class,
+                };
+                classes
+                    .entry(format!("{base}.{read}"))
+                    .or_insert(crate::resident::RowClass::Filed(companion));
+            }
+        }
     }
     Ok(classes)
 }
 
-fn insert_class(
-    classes: &mut BTreeMap<String, crate::resident::Classification>,
-    tensor: &sparkflash_model::layout::LayoutTensor,
-) -> Result<(), String> {
+/// The names the rank-file plan reads `tensor` by: its slot, else its name, once per expert for
+/// a per-expert slot.
+fn planned_names(tensor: &sparkflash_model::layout::LayoutTensor) -> Vec<String> {
     use sparkflash_model::layout::SlotExperts;
-    let Some(class) = crate::resident::layout_class(tensor).map_err(|error| error.to_string())?
-    else {
-        return Ok(());
-    };
     let base_name = tensor.slot.as_deref().unwrap_or(&tensor.name);
     match tensor.slot_experts {
-        Some(SlotExperts::Stacked { experts } | SlotExperts::Shared { experts }) => {
-            for expert in 0..experts {
-                classes.insert(base_name.replace("{expert}", &expert.to_string()), class);
-            }
-        }
-        None => {
-            classes.insert(base_name.to_owned(), class);
+        Some(SlotExperts::Stacked { experts } | SlotExperts::Shared { experts }) => (0..experts)
+            .map(|expert| base_name.replace("{expert}", &expert.to_string()))
+            .collect(),
+        None => vec![base_name.to_owned()],
+    }
+}
+
+/// `entries`, each with the class `architecture`'s description states for it
+/// ([described_classes]); a name no row states stays [crate::resident::RowClass::NoRow], which
+/// the plan refuses by name.
+///
+/// # Errors
+/// As [described_classes].
+pub fn with_described_classes(
+    architecture: &sparkflash_model::Architecture,
+    entries: impl IntoIterator<Item = HeaderEntry>,
+) -> Result<Vec<HeaderEntry>, String> {
+    let classes = described_classes(architecture)?;
+    Ok(entries
+        .into_iter()
+        .map(|entry| {
+            let class = classes.get(&entry.name).copied().unwrap_or_default();
+            entry.with_class(class)
+        })
+        .collect())
+}
+
+fn insert_class(
+    classes: &mut BTreeMap<String, crate::resident::RowClass>,
+    tensor: &sparkflash_model::layout::LayoutTensor,
+) -> Result<(), String> {
+    // A tensor in a file of its own (a drafter's) is no name of the checkpoint the plan reads: its
+    // `norm.weight` is not the model's.
+    if tensor.file.is_some() {
+        return Ok(());
+    }
+    let class = crate::resident::RowClass::of(tensor).map_err(|error| error.to_string())?;
+    for name in planned_names(tensor) {
+        if let Some(other) = classes.insert(name.clone(), class)
+            && other != class
+        {
+            return Err(format!(
+                "{name}: two layout rows state it, as {other:?} and {class:?}"
+            ));
         }
     }
     Ok(())
@@ -507,7 +581,7 @@ pub struct DescribedShares {
     pub tiles: BTreeMap<String, crate::resident::SplitTile>,
     /// The class each tensor's layout row states, by the name the plan reads it by
     /// ([described_classes]).
-    pub classes: BTreeMap<String, crate::resident::Classification>,
+    pub classes: BTreeMap<String, crate::resident::RowClass>,
 }
 
 /// The stored format a checkpoint tensor binds as, from its safetensors dtype word: `routed` is
@@ -586,7 +660,7 @@ pub fn load_checkpoint_headers_once(
                         .unwrap_or_default(),
                 )
                 .with_tile(tiles.get(name).copied())
-                .with_class(classes.get(name).copied())
+                .with_class(classes.get(name).copied().unwrap_or_default())
                 .with_stacked(
                     source
                         .stacked_run(name)
@@ -1286,6 +1360,19 @@ mod tests {
         ];
 
         write_checkpoint_shards(dir, &[("model-00001-of-00001.safetensors", tensors)]);
+        write_released_deepseek_config(dir);
+    }
+
+    /// The released DeepSeek configuration, so a synthetic checkpoint under its names is described
+    /// as the release is: each tensor planned by the class its layout row states (doc 11 W2).
+    fn write_released_deepseek_config(dir: &Path) {
+        fs::write(
+            dir.join("config.json"),
+            include_str!(
+                "../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
+            ),
+        )
+        .expect("write config.json");
     }
 
     /// One tensor of a synthetic shard: name, dtype word, shape, stored bytes.
@@ -1401,6 +1488,7 @@ mod tests {
                 ("model-00002-of-00002.safetensors", tables),
             ],
         );
+        write_released_deepseek_config(dir);
         table
     }
 

@@ -462,6 +462,16 @@ fn check_wo_a(
                 tp4_resident::tensor_format(plan, &spec.name, spec.dtype.name()),
             )
         });
+    let entries =
+        match sparkflash_device::converted::with_described_classes(plan.architecture(), entries) {
+            Ok(entries) => entries,
+            Err(error) => {
+                gate.require("wo_a per-rank stored bytes", false, || {
+                    format!("{dir:?}: the layout's classes: {error}")
+                });
+                return;
+            }
+        };
     let resident = match ResidentPlan::plan(0, world, entries) {
         Ok(resident) => resident,
         Err(error) => {
