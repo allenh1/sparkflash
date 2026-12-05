@@ -626,6 +626,17 @@ struct MtpLane {
     /// The position an adoption carried this lane's latents to (D145): a seed starting there
     /// enters as at position 0, its first row's latent (the position before) already in place.
     adopted: Option<usize>,
+    /// While a state store keeps the lanes ([MtpDraft::keep_points]): `[ring rows][dim]` f32,
+    /// the backbone hidden of each of the last positions seeded, position `p` at row `p` modulo
+    /// the ring's rows, valid for `ring_lo..ring_hi`; 0 until then.
+    ring: Deviceptr,
+    ring_lo: usize,
+    ring_hi: usize,
+    /// `[dim]` f32: the hidden at `pin`, the position before the point the scheduler keeps the
+    /// lane's prompt at, once a seed wrote it (`pin_held`).
+    pinned: Deviceptr,
+    pin: Option<usize>,
+    pin_held: bool,
 }
 
 /// The bytes a position takes in each of an [MtpLane]'s caches.
@@ -670,6 +681,9 @@ pub(super) struct MtpDraft {
     lanes: RefCell<BTreeMap<usize, MtpLane>>,
     /// Per lane, the end of its last seed: its latents hold every position before `end - 1`.
     ends: RefCell<BTreeMap<usize, usize>>,
+    /// The rows of each lane's hidden ring ([MtpLane::ring]): 0 until a state store keeps the
+    /// lanes ([Self::keep_points]).
+    ring_rows: Cell<usize>,
     lane_allocs: RefCell<Vec<Deviceptr>>,
     gather_seq: Cell<u64>,
     allocations: Vec<Deviceptr>,
@@ -954,6 +968,7 @@ impl MtpDraft {
             counters,
             lanes: RefCell::new(BTreeMap::new()),
             ends: RefCell::new(BTreeMap::new()),
+            ring_rows: Cell::new(0),
             lane_allocs: RefCell::new(Vec::new()),
             gather_seq: Cell::new(0x6000_0000),
             allocations,
@@ -1065,6 +1080,12 @@ impl MtpDraft {
             idx_gates,
             idx_pooled,
             adopted: None,
+            ring: Deviceptr(0),
+            ring_lo: 0,
+            ring_hi: 0,
+            pinned: Deviceptr(0),
+            pin: None,
+            pin_held: false,
         };
         lanes.insert(lane, entry);
         Ok(entry)
@@ -1115,8 +1136,308 @@ impl MtpDraft {
         )?;
         if let Some(entry) = self.lanes.borrow_mut().get_mut(&own) {
             entry.adopted = Some(start);
+            // The hiddens before `start` are `src`'s: this lane's ring starts empty there.
+            (entry.ring_lo, entry.ring_hi) = (start, start);
         }
         self.ends.borrow_mut().insert(own, start);
+        Ok(())
+    }
+
+    /// A state store keeps the lanes from here on: each seed keeps the hiddens a point needs
+    /// ([MtpLane::ring], [MtpLane::pinned]), over the positions a resume boundary rounds a lane
+    /// down by (`resume_step`) and a pass's rows.
+    fn keep_points(&self, resume_step: usize) {
+        self.ring_rows.set(resume_step.max(1) + super::rows::R_MAX);
+    }
+
+    /// The point the scheduler keeps lane `lane`'s prompt at, when it keeps one: the seed that
+    /// writes the position before it keeps that position's hidden.
+    fn pin_point(
+        &self,
+        device: &DeviceLayer<'_>,
+        lane: usize,
+        point: Option<usize>,
+    ) -> Result<(), String> {
+        let mut entry = self.ensure_lane(device, lane)?;
+        entry.pin = point.and_then(|at| at.checked_sub(1));
+        entry.pin_held = false;
+        self.lanes.borrow_mut().insert(lane, entry);
+        Ok(())
+    }
+
+    /// Keeps the hiddens of a seed's rows `row0..row0 + n` (positions `p0..p0 + n` of `lane`) a
+    /// point reads ([Self::keep_points]): the ring's last rows and the pinned position's.
+    /// Nothing while no store keeps the lanes.
+    fn keep_hiddens(
+        &self,
+        device: &DeviceLayer<'_>,
+        lane: usize,
+        head: Deviceptr,
+        row0: usize,
+        p0: usize,
+        n: usize,
+    ) -> Result<(), String> {
+        let rows = self.ring_rows.get();
+        if rows == 0 || n == 0 {
+            return Ok(());
+        }
+        let cuda = device.cuda;
+        let row = device.dim * 4;
+        let mut entry = self.ensure_lane(device, lane)?;
+        self.ensure_ring(device, &mut entry)?;
+        let keep = n.min(rows);
+        let mut pos = p0 + n - keep;
+        while pos < p0 + n {
+            let slot = pos % rows;
+            let run = (p0 + n - pos).min(rows - slot);
+            cuda.copy_dtod_async(
+                &entry.ring.offset(slot * row),
+                &head.offset((row0 + pos - p0) * row),
+                run * row,
+            )?;
+            pos += run;
+        }
+        let lo = if (entry.ring_lo..=entry.ring_hi).contains(&p0) && entry.ring_hi > 0 {
+            entry.ring_lo
+        } else {
+            p0
+        };
+        entry.ring_hi = p0 + n;
+        entry.ring_lo = lo.max(entry.ring_hi.saturating_sub(rows));
+        if let Some(pin) = entry.pin.filter(|pin| (p0..p0 + n).contains(pin)) {
+            cuda.copy_dtod_async(&entry.pinned, &head.offset((row0 + pin - p0) * row), row)?;
+            entry.pin_held = true;
+        }
+        self.lanes.borrow_mut().insert(lane, entry);
+        Ok(())
+    }
+
+    /// The caches a state store carries a lane's rows of, each `(buffer, bytes a row, positions
+    /// a row)`: the latents, their scales and the indexer's keys, gates and pooled keys, those a
+    /// mode keeps (`buffers` in that order, the lane's or none).
+    fn kept_buffers(buffers: [Deviceptr; 5], sizes: MtpRows) -> Vec<(Deviceptr, usize, usize)> {
+        let shapes = [
+            (sizes.latent, 1),
+            (sizes.scale, 1),
+            (sizes.key, 1),
+            (sizes.key, 1),
+            (sizes.key, sizes.pool),
+        ];
+        buffers
+            .into_iter()
+            .zip(shapes)
+            .filter(|&(_, (row, _))| row > 0)
+            .map(|(buffer, (row, per))| (buffer, row, per))
+            .collect()
+    }
+
+    /// Lane `entry`'s buffers in [Self::kept_buffers]'s order.
+    fn lane_buffers(entry: &MtpLane) -> [Deviceptr; 5] {
+        [
+            entry.latent,
+            entry.latent_scales,
+            entry.idx_keys,
+            entry.idx_gates,
+            entry.idx_pooled,
+        ]
+    }
+
+    /// Gives `entry` its hidden ring and pinned row ([MtpLane::ring]) if it has none yet.
+    fn ensure_ring(&self, device: &DeviceLayer<'_>, entry: &mut MtpLane) -> Result<(), String> {
+        if entry.ring.0 != 0 {
+            return Ok(());
+        }
+        let row = device.dim * 4;
+        let mut extra = self.lane_allocs.borrow_mut();
+        entry.ring = device.cuda.alloc(self.ring_rows.get() * row, &mut 0)?;
+        extra.push(entry.ring);
+        entry.pinned = device.cuda.alloc(row, &mut 0)?;
+        extra.push(entry.pinned);
+        (entry.ring_lo, entry.ring_hi) = (0, 0);
+        Ok(())
+    }
+
+    /// What the layer keeps of a lane beside the lane's rows ([super::lanes::DraftKept]): its
+    /// caches a row a position (the pooled keys a row a pool), and the hidden before the point,
+    /// from which the next seed writes the latent the point's own row reads.
+    ///
+    /// # Errors
+    /// Pooled keys that are not a whole number of bytes a position.
+    fn kept(&self, device: &DeviceLayer<'_>) -> Result<super::lanes::DraftKept, String> {
+        let sizes = self.lane_rows(device)?;
+        if sizes.key > 0 && sizes.key % sizes.pool != 0 {
+            return Err(format!(
+                "stated mtp: the indexer's pooled keys keep {} bytes a pool of {} positions, not \
+                 a whole number of bytes a position",
+                sizes.key, sizes.pool
+            ));
+        }
+        Ok(super::lanes::DraftKept {
+            parts: Self::kept_buffers([Deviceptr(0); 5], sizes)
+                .into_iter()
+                .map(|(_, row, per)| (row, per))
+                .collect(),
+            point_bytes: device.dim * 4,
+            name: "MTP",
+        })
+    }
+
+    /// The lane's record, and the end of its last seed.
+    fn kept_lane(&self, lane: usize) -> Result<(MtpLane, usize), String> {
+        let entry = self.lanes.borrow().get(&lane).copied();
+        let end = self.ends.borrow().get(&lane).copied();
+        entry.zip(end).ok_or_else(|| {
+            format!("stated mtp: lane {lane} holds no rows of the MTP layer's to keep")
+        })
+    }
+
+    /// Positions `[first, first + count)` of lane `lane`'s caches into `out`, cache by cache
+    /// ([Self::kept]). The latent before the point is written again by the seed that resumes
+    /// there, so the rows a point covers are the ones the lane seeded.
+    fn export_kept_rows(
+        &self,
+        device: &DeviceLayer<'_>,
+        lane: usize,
+        first: usize,
+        count: usize,
+        out: &mut [u8],
+    ) -> Result<(), String> {
+        let (entry, end) = self.kept_lane(lane)?;
+        if first + count > end {
+            return Err(format!(
+                "stated mtp: lane {lane} seeded {end} positions, not {}",
+                first + count
+            ));
+        }
+        let sizes = self.lane_rows(device)?;
+        device.cuda.synchronize()?;
+        let mut at = 0;
+        for (buffer, row, per) in Self::kept_buffers(Self::lane_buffers(&entry), sizes) {
+            let bytes = count / per * row;
+            device
+                .cuda
+                .copy_dtoh(&mut out[at..at + bytes], &buffer.offset(first / per * row))?;
+            at += bytes;
+        }
+        Ok(())
+    }
+
+    /// The hidden at position `at - 1` of lane `lane` ([Self::kept]'s point).
+    ///
+    /// # Errors
+    /// A lane that did not seed that far, or whose kept hiddens no longer hold that position.
+    fn export_kept_point(
+        &self,
+        device: &DeviceLayer<'_>,
+        lane: usize,
+        at: usize,
+    ) -> Result<Vec<u8>, String> {
+        let (entry, end) = self.kept_lane(lane)?;
+        let row = device.dim * 4;
+        let pos = at
+            .checked_sub(1)
+            .filter(|_| end >= at)
+            .ok_or_else(|| format!("stated mtp: lane {lane} seeded {end} positions, not {at}"))?;
+        let rows = self.ring_rows.get();
+        let source = if entry.pin == Some(pos) && entry.pin_held {
+            entry.pinned
+        } else if rows > 0 && entry.ring.0 != 0 && (entry.ring_lo..entry.ring_hi).contains(&pos) {
+            entry.ring.offset(pos % rows * row)
+        } else {
+            return Err(format!(
+                "stated mtp: lane {lane} no longer holds the hidden at position {pos} (it keeps \
+                 positions {}..{} and its prompt's point)",
+                entry.ring_lo, entry.ring_hi
+            ));
+        };
+        device.cuda.synchronize()?;
+        let mut out = vec![0u8; row];
+        device.cuda.copy_dtoh(&mut out, &source)?;
+        Ok(out)
+    }
+
+    /// Writes `bytes` ([Self::export_kept_rows]'s) as positions `[first, first + count)` of
+    /// lane `lane`'s caches.
+    fn import_kept_rows(
+        &self,
+        device: &DeviceLayer<'_>,
+        lane: usize,
+        first: usize,
+        count: usize,
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        let entry = self.ensure_lane(device, lane)?;
+        let sizes = self.lane_rows(device)?;
+        let mut at = 0;
+        for (buffer, row, per) in Self::kept_buffers(Self::lane_buffers(&entry), sizes) {
+            let len = count / per * row;
+            let span = bytes.get(at..at + len).ok_or_else(|| {
+                format!(
+                    "stated mtp: lane {lane}'s kept rows are {} bytes short",
+                    at + len - bytes.len()
+                )
+            })?;
+            device
+                .cuda
+                .copy_htod(&buffer.offset(first / per * row), span)?;
+            at += len;
+        }
+        Ok(())
+    }
+
+    /// Makes lane `lane` the one that seeded `at` positions whose hidden before the point is
+    /// `bytes` ([Self::export_kept_point]'s): its next seed enters at `at` and writes the latent
+    /// before it from that hidden, as the lane that kept the state would have.
+    fn import_kept_point(
+        &self,
+        device: &DeviceLayer<'_>,
+        lane: usize,
+        at: usize,
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        let row = device.dim * 4;
+        if bytes.len() != row || at == 0 {
+            return Err(format!(
+                "stated mtp: a point of {} bytes at {at} is not a hidden of {row} bytes after a \
+                 position",
+                bytes.len()
+            ));
+        }
+        let mut entry = self.ensure_lane(device, lane)?;
+        device.cuda.copy_htod(&entry.last_hidden, bytes)?;
+        entry.adopted = None;
+        entry.recent_n = 0;
+        entry.pin = None;
+        entry.pin_held = false;
+        (entry.ring_lo, entry.ring_hi) = (at, at);
+        self.lanes.borrow_mut().insert(lane, entry);
+        // The ring takes the hidden too, so the lane hands the same point on.
+        self.keep_hiddens_from_host(device, lane, at - 1, bytes)?;
+        self.ends.borrow_mut().insert(lane, at);
+        Ok(())
+    }
+
+    /// Puts the hidden `bytes` of position `pos` in lane `lane`'s ring, when a store keeps the
+    /// lanes, the ring then holding that position alone.
+    fn keep_hiddens_from_host(
+        &self,
+        device: &DeviceLayer<'_>,
+        lane: usize,
+        pos: usize,
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        let rows = self.ring_rows.get();
+        if rows == 0 {
+            return Ok(());
+        }
+        let mut entry = self.ensure_lane(device, lane)?;
+        let row = device.dim * 4;
+        self.ensure_ring(device, &mut entry)?;
+        device
+            .cuda
+            .copy_htod(&entry.ring.offset(pos % rows * row), bytes)?;
+        (entry.ring_lo, entry.ring_hi) = (pos, pos + 1);
+        self.lanes.borrow_mut().insert(lane, entry);
         Ok(())
     }
 
@@ -1379,6 +1700,7 @@ impl MtpDraft {
                 entry.recent_n = keep;
                 entry.adopted = None;
             }
+            self.keep_hiddens(device, lane_id, state.head, seg.row0, seg.p0, seg.n)?;
             self.ends.borrow_mut().insert(lane_id, seg.p0 + seg.n);
         }
         Ok(())
@@ -2345,14 +2667,115 @@ impl StatedDraftState {
         }
     }
 
-    /// Why a lane whose positions came from a state store cannot draft from them, when it
-    /// cannot. The MTP layer reads its own kept rows from the sequence's first position, which a
-    /// store does not hold; every other drafter seeds what it needs from the rows that follow.
-    pub(super) fn state_refusal(&self) -> Option<&'static str> {
-        matches!(self.kind, StatedDraftKind::Mtp(_)).then_some(
-            "the MTP drafter reads its own rows from a sequence's first position, and a state \
-             store holds the target's rows only",
-        )
+    /// What the drafter keeps of a lane beside the lane's rows, for a state store
+    /// ([super::lanes::DraftKept]). The MTP layer reads its own cached rows from a sequence's
+    /// first position, so they travel with the target's; every other drafter seeds what it needs
+    /// from the rows that follow a resume, or keeps its rings in the lane's memory.
+    ///
+    /// # Errors
+    /// Rows the store cannot carry a position at a time.
+    pub(super) fn kept(
+        &self,
+        device: &DeviceLayer<'_>,
+    ) -> Result<Option<super::lanes::DraftKept>, String> {
+        match &self.kind {
+            StatedDraftKind::Mtp(m) => m.kept(device).map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    /// A state store keeps the lanes from here on ([MtpDraft::keep_points]).
+    pub(super) fn keep_points(&self, resume_step: usize) {
+        if let StatedDraftKind::Mtp(m) = &self.kind {
+            m.keep_points(resume_step);
+        }
+    }
+
+    /// The point the scheduler keeps lane `lane`'s prompt at ([MtpDraft::pin_point]).
+    ///
+    /// # Errors
+    /// A driver failure.
+    pub(super) fn pin_point(
+        &self,
+        device: &DeviceLayer<'_>,
+        lane: usize,
+        point: Option<usize>,
+    ) -> Result<(), String> {
+        match &self.kind {
+            StatedDraftKind::Mtp(m) => m.pin_point(device, lane, point),
+            _ => Ok(()),
+        }
+    }
+
+    /// Positions `[first, first + count)` of what the drafter keeps of lane `lane`
+    /// ([Self::kept]).
+    ///
+    /// # Errors
+    /// A drafter that keeps nothing, rows the lane did not seed, or a driver failure.
+    pub(super) fn export_kept_rows(
+        &self,
+        device: &DeviceLayer<'_>,
+        lane: usize,
+        first: usize,
+        count: usize,
+        out: &mut [u8],
+    ) -> Result<(), String> {
+        match &self.kind {
+            StatedDraftKind::Mtp(m) => m.export_kept_rows(device, lane, first, count, out),
+            _ => Err("stated draft: this drafter keeps no rows of a lane".to_owned()),
+        }
+    }
+
+    /// The drafter's point of lane `lane` at `at` ([Self::kept]).
+    ///
+    /// # Errors
+    /// A drafter that keeps nothing, a point the lane no longer holds, or a driver failure.
+    pub(super) fn export_kept_point(
+        &self,
+        device: &DeviceLayer<'_>,
+        lane: usize,
+        at: usize,
+    ) -> Result<Vec<u8>, String> {
+        match &self.kind {
+            StatedDraftKind::Mtp(m) => m.export_kept_point(device, lane, at),
+            _ => Err("stated draft: this drafter keeps no point of a lane".to_owned()),
+        }
+    }
+
+    /// Writes [Self::export_kept_rows]'s bytes as positions `[first, first + count)` of lane
+    /// `lane`.
+    ///
+    /// # Errors
+    /// A drafter that keeps nothing, bytes short of the rows, or a driver failure.
+    pub(super) fn import_kept_rows(
+        &self,
+        device: &DeviceLayer<'_>,
+        lane: usize,
+        first: usize,
+        count: usize,
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        match &self.kind {
+            StatedDraftKind::Mtp(m) => m.import_kept_rows(device, lane, first, count, bytes),
+            _ => Err("stated draft: this drafter keeps no rows of a lane".to_owned()),
+        }
+    }
+
+    /// Lane `lane` resumes at `at` from [Self::export_kept_point]'s bytes.
+    ///
+    /// # Errors
+    /// A drafter that keeps nothing, bytes that are not a point, or a driver failure.
+    pub(super) fn import_kept_point(
+        &self,
+        device: &DeviceLayer<'_>,
+        lane: usize,
+        at: usize,
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        match &self.kind {
+            StatedDraftKind::Mtp(m) => m.import_kept_point(device, lane, at, bytes),
+            _ => Err("stated draft: this drafter keeps no point of a lane".to_owned()),
+        }
     }
 
     /// Lane `lane` took its positions from a state store: what the drafter kept for the lane

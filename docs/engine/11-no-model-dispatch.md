@@ -556,6 +556,13 @@ Serving cannot lose its model dispatch while a released model still serves from 
 * **C5. The pool before the deletions.** #103 gave the dense and Qwen crates' arms state export for
   the KV pool. Their deletion must not take pool support from a served model, so C1's and C3's
   deletions wait for the shared `Keep` on the base, the owner's pick of 2026-12-04.
+  * **C5b. The pool is global, recorded 2026-12-05 (D221).** The owner asked on 2026-12-05 that
+    every serve use the pool. The base's `Keep` now carries an absorbed MLA block's latents,
+    scales and pooled keys (GLM-5.3-Flash), a relative-attention block's caches, key tables and
+    window rows (Inkling), and the MTP drafter's rows and its hidden at the point; nothing a
+    served stack holds is refused any more but fork. The parity gate's pool leg asks each fixture
+    twice and requires the resumed answer to equal the cold one, and `onboard-gate.sh` refuses
+    to apply without it. Each release's resume is proved in a cluster window.
 * **Done when:** no released model other than Dory serves from a crate; `sparkflash-model-qwen4-exp`
   and `sparkflash-model-dense` are deleted, with both FP8 releases moved (Q1); and the served gate
   passes for each moved release.

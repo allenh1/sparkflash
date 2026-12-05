@@ -1494,12 +1494,14 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
     /// # Errors
     /// The refusal, or the transport failed.
     pub(super) fn open_keep(&mut self) -> Result<(), String> {
-        let (attached, draft) = (self.attached, self.draft);
+        let attached = self.attached;
+        let stated = self.draft.and_then(DeviceLayer::stated_draft);
         let keep = GroupKeep::open(
             self.inputs.transport,
             self.device,
             self.lanes.len(),
             self.decoder_skip,
+            stated,
             |store| {
                 let uses = store.uses();
                 if !attached {
@@ -1515,17 +1517,14 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                             .to_owned(),
                     );
                 }
-                if uses.resume
-                    && let Some(why) = draft.and_then(DeviceLayer::draft_state_refusal)
-                {
-                    return Some(format!(
-                        "{why}: name --kv-pool-uses record,spill to keep states without taking \
-                         them up, or serve another drafter"
-                    ));
-                }
                 None
             },
         )?;
+        if keep.is_some()
+            && let Some(stated) = stated
+        {
+            stated.keep_points(self.device.resume_step());
+        }
         if let Some(store) = keep
             .as_ref()
             .and_then(GroupKeep::keep)
@@ -1556,8 +1555,9 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             return Ok(());
         };
         let device: &DeviceLayer<'_> = self.device;
+        let stated = self.draft.and_then(DeviceLayer::stated_draft);
         let lanes = &self.lanes;
-        group.call(self.inputs.transport, device, call, |lane| {
+        group.call(self.inputs.transport, (device, stated), call, |lane| {
             let held = &lanes[lane];
             (
                 held.resident.as_slice(),
@@ -1586,9 +1586,10 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             return Ok(false);
         };
         let decoder_skip = self.decoder_skip;
+        let stated = self.draft.and_then(DeviceLayer::stated_draft);
         let word = group.import(
             self.inputs.transport,
-            self.device,
+            (&mut *self.device, stated),
             lane,
             at,
             image.as_deref(),
@@ -1993,6 +1994,14 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             self.seqs[index].saved = saved;
             let id = self.seqs[index].id;
             let prompt_point = self.prompt_point(target);
+            // A state store keeps the lane at its prompt's point (a recurrent stack's at its
+            // prefill's save): the drafter keeps what that point needs from the prefill.
+            if self.keep.is_some()
+                && let Some(stated) = self.draft.and_then(DeviceLayer::stated_draft)
+            {
+                let point = prompt_point.or_else(|| self.save_point(index, target));
+                stated.pin_point(self.device, lane, point)?;
+            }
             let lane_state = &mut self.lanes[lane];
             lane_state.live = None;
             lane_state.prompt_point = prompt_point;

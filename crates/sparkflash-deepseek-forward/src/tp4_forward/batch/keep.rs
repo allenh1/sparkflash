@@ -41,6 +41,7 @@ use sparkflash_runtime::{Keep, KeptSource};
 
 use super::super::DeviceLayer;
 use super::super::lanes::LaneStateLayout;
+use super::super::stated_draft::StatedDraftState;
 
 /// The transport sequence range the keep's gathers use.
 const KEEP_SEQ: u64 = u64::MAX - 0xF_0000;
@@ -257,7 +258,7 @@ impl Wire {
     fn export(
         &mut self,
         transport: &dyn Transport,
-        device: &DeviceLayer<'_>,
+        (device, draft): (&DeviceLayer<'_>, Option<&StatedDraftState>),
         layout: &LaneStateLayout,
         header: [u64; HEADER_WORDS],
     ) -> Result<(Vec<Vec<u8>>, Vec<bool>, Option<String>), String> {
@@ -275,11 +276,11 @@ impl Wire {
             OP_ROWS => {
                 let mut out = vec![0u8; own];
                 device
-                    .export_lane_rows(layout, lane, a, b, &mut out)
+                    .export_lane_rows(layout, lane, a, b, &mut out, draft)
                     .map(|()| out)
             }
             OP_POINT => device
-                .export_lane_point(layout, lane, a)
+                .export_lane_point(layout, lane, a, draft)
                 .and_then(|mut point| {
                     if self.word {
                         point.extend_from_slice(&header[4].to_le_bytes());
@@ -307,7 +308,8 @@ impl Wire {
                 && let Some(rank) = digests.iter().position(|other| other[..] != mine[..])
             {
                 error = Some(format!(
-                    "rank {rank}'s copy of lane {lane} is not rank {}'s: the ranks do not hold                      the same lane state, so the group cannot keep one copy of it",
+                    "rank {rank}'s copy of lane {lane} is not rank {}'s: the ranks do not hold \
+                     the same lane state, so the group cannot keep one copy of it",
                     self.rank
                 ));
             }
@@ -345,6 +347,7 @@ struct GroupSource<'s, 'a> {
     wire: &'s mut Wire,
     transport: &'s dyn Transport,
     device: &'s DeviceLayer<'a>,
+    draft: Option<&'s StatedDraftState>,
     layout: &'s LaneStateLayout,
     lane: usize,
     history: &'s [u32],
@@ -367,7 +370,12 @@ impl GroupSource<'_, '_> {
         self.wire.headers(self.transport, header).map_err(failed)?;
         let (got, oks, error) = self
             .wire
-            .export(self.transport, self.device, self.layout, header)
+            .export(
+                self.transport,
+                (self.device, self.draft),
+                self.layout,
+                header,
+            )
             .map_err(failed)?;
         if let Some(error) = error {
             return Err(failed(error));
@@ -434,7 +442,8 @@ impl GroupKeep {
     /// The group's keep when rank 0 has a state store, the same answer on every rank. Every rank
     /// calls it at the same point; rank 0's `refusal` (what its scheduler cannot hand a store)
     /// and any rank's lane part a store cannot carry refuse the pool on every rank. `lane_word`
-    /// ends each point with the lane's word ([LANE_WORD]).
+    /// ends each point with the lane's word ([LANE_WORD]); `draft`'s own lane state travels with
+    /// the lane's ([LaneStateLayout::draft]).
     ///
     /// # Errors
     /// A refusal, or the transport failed.
@@ -443,6 +452,7 @@ impl GroupKeep {
         device: &DeviceLayer<'_>,
         lanes: usize,
         lane_word: bool,
+        draft: Option<&StatedDraftState>,
         refusal: impl FnOnce(&dyn StateStore) -> Option<String>,
     ) -> Result<Option<Self>, String> {
         let (rank, world) = (transport.rank(), transport.world_size());
@@ -451,7 +461,7 @@ impl GroupKeep {
         } else {
             None
         };
-        let layout = device.lane_state_layout();
+        let layout = device.lane_state_layout(draft);
         let refused = store.as_deref().and_then(refusal);
         let own_error = match (&layout, &refused) {
             (Err(error), _) => Some(error.clone()),
@@ -586,7 +596,7 @@ impl GroupKeep {
     pub(super) fn call<'h>(
         &mut self,
         transport: &dyn Transport,
-        device: &DeviceLayer<'_>,
+        (device, draft): (&DeviceLayer<'_>, Option<&StatedDraftState>),
         call: KeepCall,
         lane_of: impl Fn(usize) -> (&'h [u32], Option<usize>, usize),
     ) -> Result<(), String> {
@@ -594,7 +604,7 @@ impl GroupKeep {
             keep, wire, layout, ..
         } = self;
         let Some(keep) = keep.as_mut() else {
-            return Self::follow(wire, transport, device, layout);
+            return Self::follow(wire, transport, (device, draft), layout);
         };
         let lane = match call {
             KeepCall::Parked(lane) | KeepCall::Overwriting(lane, _) => Some(lane),
@@ -606,6 +616,7 @@ impl GroupKeep {
                 wire: &mut *wire,
                 transport,
                 device,
+                draft,
                 layout,
                 lane,
                 history,
@@ -629,7 +640,7 @@ impl GroupKeep {
     fn follow(
         wire: &mut Wire,
         transport: &dyn Transport,
-        device: &DeviceLayer<'_>,
+        device: (&DeviceLayer<'_>, Option<&StatedDraftState>),
         layout: &LaneStateLayout,
     ) -> Result<(), String> {
         loop {
@@ -667,7 +678,7 @@ impl GroupKeep {
     pub(super) fn import(
         &mut self,
         transport: &dyn Transport,
-        device: &mut DeviceLayer<'_>,
+        (device, draft): (&mut DeviceLayer<'_>, Option<&StatedDraftState>),
         lane: usize,
         at: usize,
         image: Option<&StateImage>,
@@ -783,6 +794,7 @@ impl GroupKeep {
             pages,
             partial,
             point,
+            draft,
         ) {
             Ok(taken) => taken,
             Err(error) => {
