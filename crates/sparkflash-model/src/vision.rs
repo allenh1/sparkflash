@@ -257,3 +257,57 @@ pub trait VisionCodec: Send + Sync {
         images: &[PreparedImage],
     ) -> Result<(Vec<u32>, Vec<ImageSpan>), VisionError>;
 }
+
+/// Expands every image placeholder the template wrote between its delimiters, `open` placeholder
+/// `close`, into the image's span: the placeholder repeated once a merged row, with the rendered
+/// delimiters kept as the span's first and last positions.
+///
+/// This is how the producers' processors expand an enclosed image: the template writes the
+/// delimiters once and the processor repeats only the placeholder (D211).
+///
+/// # Errors
+/// A refusal when the placeholders and the images differ in number, or a placeholder is not
+/// between the two delimiters.
+pub fn expand_enclosed(
+    prompt: &[u32],
+    images: &[PreparedImage],
+    placeholder: u32,
+    open: u32,
+    close: u32,
+) -> Result<(Vec<u32>, Vec<ImageSpan>), VisionError> {
+    let placeholders = prompt.iter().filter(|id| **id == placeholder).count();
+    if placeholders != images.len() {
+        return Err(VisionError::new(format!(
+            "the prompt has {placeholders} image placeholders but the request has {} images",
+            images.len()
+        )));
+    }
+    let extra: usize = images
+        .iter()
+        .map(|image| image.grid.image_rows().saturating_sub(1))
+        .sum();
+    let mut ids = Vec::with_capacity(prompt.len() + extra);
+    let mut spans = Vec::with_capacity(images.len());
+    for (at, &token) in prompt.iter().enumerate() {
+        if token != placeholder {
+            ids.push(token);
+            continue;
+        }
+        if ids.last() != Some(&open) || prompt.get(at + 1) != Some(&close) {
+            return Err(VisionError::new(format!(
+                "image {} is not written as the template writes it, its placeholder {placeholder} \
+                 between the delimiters {open} and {close}",
+                spans.len() + 1
+            )));
+        }
+        let image = &images[spans.len()];
+        let start = ids.len() - 1;
+        ids.extend(std::iter::repeat_n(placeholder, image.grid.image_rows()));
+        spans.push(ImageSpan {
+            start,
+            grid: image.grid,
+            key: image.key,
+        });
+    }
+    Ok((ids, spans))
+}

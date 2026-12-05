@@ -119,40 +119,13 @@ impl VisionCodec for InklingVisionCodec {
         prompt: &[u32],
         images: &[PreparedImage],
     ) -> Result<(Vec<u32>, Vec<ImageSpan>), VisionError> {
-        let placeholders = prompt.iter().filter(|id| **id == self.image_token).count();
-        if placeholders != images.len() {
-            return Err(VisionError::new(format!(
-                "the prompt has {placeholders} image placeholders but the request has {} images",
-                images.len()
-            )));
-        }
-        let mut ids = Vec::with_capacity(prompt.len());
-        let mut spans = Vec::with_capacity(images.len());
-        for (index, &token) in prompt.iter().enumerate() {
-            if token != self.image_token {
-                ids.push(token);
-                continue;
-            }
-            let image = &images[spans.len()];
-            if ids.last() != Some(&self.open) || prompt.get(index + 1) != Some(&self.close) {
-                return Err(VisionError::new(format!(
-                    "image {} is not written as the template writes it, an image placeholder \
-                     between <|content_image|> and <|end_message|>",
-                    spans.len() + 1
-                )));
-            }
-            let start = ids.len() - 1;
-            ids.extend(std::iter::repeat_n(
-                self.image_token,
-                image.grid.image_rows(),
-            ));
-            spans.push(ImageSpan {
-                start,
-                grid: image.grid,
-                key: image.key,
-            });
-        }
-        Ok((ids, spans))
+        sparkflash_model::vision::expand_enclosed(
+            prompt,
+            images,
+            self.image_token,
+            self.open,
+            self.close,
+        )
     }
 }
 

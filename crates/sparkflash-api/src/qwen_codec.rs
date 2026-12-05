@@ -42,10 +42,13 @@ pub const IM_START: &str = "<|im_start|>";
 pub const IM_END: &str = "<|im_end|>";
 /// The image placeholder the released template writes for one image part.
 pub const IMAGE_PAD: &str = "<|image_pad|>";
-/// The delimiter the vision codec writes before an image's merged rows.
+/// The delimiter the template writes before an image's placeholder.
 pub const VISION_START: &str = "<|vision_start|>";
-/// The delimiter the vision codec writes after an image's merged rows.
+/// The delimiter the template writes after an image's placeholder.
 pub const VISION_END: &str = "<|vision_end|>";
+/// One image part as the released template writes it: the placeholder between its delimiters.
+/// The vision front end repeats the placeholder and checks the delimiters are there.
+const IMAGE_PART: &str = "<|vision_start|><|image_pad|><|vision_end|>";
 
 /// Which release's chat protocol a codec renders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -353,7 +356,7 @@ impl QwenCodec {
             text.push_str("\n</tools>");
             text.push_str(TOOL_CALL_INSTRUCTIONS);
             if first_is_system {
-                let content = content_text(&messages[0], Some(IMAGE_PAD))?;
+                let content = content_text(&messages[0], Some(IMAGE_PART))?;
                 let content = content.trim();
                 if !content.is_empty() {
                     text.push_str("\n\n");
@@ -364,7 +367,7 @@ impl QwenCodec {
             text.push_str(IM_END);
             text.push('\n');
         } else if first_is_system {
-            let content = content_text(&messages[0], Some(IMAGE_PAD))?;
+            let content = content_text(&messages[0], Some(IMAGE_PART))?;
             let content = content.trim();
             if !content.is_empty() || !reasoning_instructions.is_empty() {
                 text.push_str(IM_START);
@@ -409,12 +412,12 @@ impl QwenCodec {
                 "user" => {
                     text.push_str(IM_START);
                     text.push_str("user\n");
-                    text.push_str(content_text(message, Some(IMAGE_PAD))?.trim());
+                    text.push_str(content_text(message, Some(IMAGE_PART))?.trim());
                     text.push_str(IM_END);
                     text.push('\n');
                 }
                 "assistant" => {
-                    let content = content_text(message, Some(IMAGE_PAD))?;
+                    let content = content_text(message, Some(IMAGE_PART))?;
                     let content = content.trim();
                     let reasoning = message
                         .get("reasoning_content")
@@ -483,7 +486,7 @@ impl QwenCodec {
                         text.push_str("user");
                     }
                     text.push_str("\n<tool_response>\n");
-                    text.push_str(content_text(message, Some(IMAGE_PAD))?.trim());
+                    text.push_str(content_text(message, Some(IMAGE_PART))?.trim());
                     text.push_str("\n</tool_response>");
                     if !merged_after {
                         text.push_str(IM_END);
@@ -581,7 +584,7 @@ fn last_query_index(messages: &[Value]) -> Result<usize, PromptError> {
         if !multi_step_tool || message_role(message) != Some("user") {
             continue;
         }
-        let content = content_text(message, Some(IMAGE_PAD))?;
+        let content = content_text(message, Some(IMAGE_PART))?;
         let content = content.trim();
         if !(content.starts_with("<tool_response>") && content.ends_with("</tool_response>")) {
             multi_step_tool = false;

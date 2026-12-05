@@ -158,6 +158,10 @@ fn qwen_geometry() -> Result<QwenGeometry, String> {
     Ok(geometry)
 }
 
+/// The most rows one GLM image makes: its processor's whole `max_image_tokens`, which counts
+/// merge cells and the tower writes one row a merge cell.
+const GLM_SLOT_ROWS: usize = sparkflash_vision::plan::glm::MAX_TOKENS;
+
 /// The most merged rows one Qwen image makes: the codec's pixel budget over a cell's area, the
 /// same budget the front plans a canvas by.
 fn qwen_slot_rows() -> Result<usize, String> {
@@ -255,16 +259,13 @@ impl Tower {
     /// The rows one encoded image occupies at most: the widest span this tower's plan admits.
     ///
     /// The released tower owns a row for every position of a span, so its maximum is the
-    /// description's `vision_max_n_token`. A GLM span's positions are its patch rows plus two
-    /// delimiters the language model owns, so its slot is `max_image_tokens` patch rows - four a
-    /// merge cell - and not the span's length.
+    /// description's `vision_max_n_token`. GLM's processor budgets an image in merge cells
+    /// (`max_image_tokens`, one `cell x cell` square each) and the tower writes one row a merge
+    /// cell, so its slot is the whole budget: a 1920x1080 image plans 2691 rows.
     fn slot_rows(&self) -> usize {
         match self {
             Self::Deepseek(_) => Geometry::V41.max_tokens,
-            Self::Glm(_) => {
-                sparkflash_vision::plan::glm::MAX_TOKENS
-                    / (sparkflash_kernels::glm_tower::MERGE * sparkflash_kernels::glm_tower::MERGE)
-            }
+            Self::Glm(_) => GLM_SLOT_ROWS,
             // The axial tower's rows are its merge cells, at most the processor's limit an image.
             Self::Axial(_) => sparkflash_vision::plan::inkling::MAX_MERGED_TOKENS,
             // Qwen's rows are its merge cells, at most the codec's pixel budget an image.
@@ -813,6 +814,30 @@ impl DeviceLayer<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A GLM image's rows are its merge cells, budgeted up to `max_image_tokens`; a 1080p image
+    /// makes more of them than a quarter of the budget, the slot it once had.
+    #[test]
+    fn a_glm_slot_holds_the_widest_image() {
+        use sparkflash_vision::plan::glm;
+        let rows = |height, width| {
+            let (h, w) = glm::smart_resize(
+                2,
+                height,
+                width,
+                2,
+                glm::CELL,
+                glm::MIN_TOKENS,
+                glm::MAX_TOKENS,
+            )
+            .expect("a plannable image");
+            (h / glm::CELL) * (w / glm::CELL)
+        };
+        assert_eq!(rows(1080, 1920), 2691);
+        for (height, width) in [(1080, 1920), (8192, 8192), (6000, 4000), (16384, 2048)] {
+            assert!(rows(height, width) <= GLM_SLOT_ROWS, "{height}x{width}");
+        }
+    }
 
     #[test]
     fn image_rows_group_into_runs_of_one_image() {

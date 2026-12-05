@@ -60,7 +60,7 @@ pub use engine::{
 pub use error::ApiError;
 pub use loop_abort::{LoopAbort, LoopAbortConfig, LoopAbortDetector};
 pub use metrics::Metrics;
-pub use multimodal::{ImagePart, MultimodalError, count_image_tokens};
+pub use multimodal::{ImagePart, MultimodalError};
 pub use prompt::{PromptSummary, estimate_text_tokens};
 pub use reasoning::{ReasoningError, ReasoningSpec};
 pub use server::{GPU_TRACE_RING_CAPACITY, TraceDirective, arm_traces, disarm_traces, router};

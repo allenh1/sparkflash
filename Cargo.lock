@@ -2390,6 +2390,7 @@ dependencies = [
  "minijinja",
  "minijinja-contrib",
  "parking_lot",
+ "png",
  "prometheus",
  "serde",
  "serde_json",

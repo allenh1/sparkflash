@@ -208,39 +208,13 @@ impl VisionCodec for GlmVisionCodec {
         prompt: &[u32],
         images: &[PreparedImage],
     ) -> Result<(Vec<u32>, Vec<ImageSpan>), VisionError> {
-        let placeholders = prompt.iter().filter(|id| **id == self.tokens.image).count();
-        if placeholders != images.len() {
-            return Err(VisionError::new(format!(
-                "the prompt has {placeholders} image placeholders but the request has {} images",
-                images.len()
-            )));
-        }
-        let extra: usize = images
-            .iter()
-            .map(|image| image.grid.tokens().saturating_sub(1))
-            .sum();
-        let mut ids = Vec::with_capacity(prompt.len() + extra);
-        let mut spans = Vec::with_capacity(images.len());
-        let mut next = 0usize;
-        for &token in prompt {
-            if token != self.tokens.image {
-                ids.push(token);
-                continue;
-            }
-            let image = &images[next];
-            let grid = image.grid;
-            let start = ids.len();
-            ids.push(self.tokens.start);
-            ids.extend(std::iter::repeat_n(self.tokens.image, grid.image_rows()));
-            ids.push(self.tokens.end);
-            spans.push(ImageSpan {
-                start,
-                grid,
-                key: image.key,
-            });
-            next += 1;
-        }
-        Ok((ids, spans))
+        sparkflash_model::vision::expand_enclosed(
+            prompt,
+            images,
+            self.tokens.image,
+            self.tokens.start,
+            self.tokens.end,
+        )
     }
 }
 
@@ -315,7 +289,10 @@ mod tests {
     fn the_span_is_the_models_own_delimiters() {
         let image = prepared();
         let (ids, spans) = codec()
-            .expand(&[1, GLM53_IMAGE, 2], std::slice::from_ref(&image))
+            .expand(
+                &[1, GLM53_START, GLM53_IMAGE, GLM53_END, 2],
+                std::slice::from_ref(&image),
+            )
             .expect("one placeholder, one image");
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].start, 1);
@@ -333,6 +310,26 @@ mod tests {
             sparkflash_model::vision::SpanRow::Image(15)
         );
         assert_eq!(spans[0].row(18), sparkflash_model::vision::SpanRow::End);
+    }
+
+    /// The template renders one start and one end around the placeholder; the span keeps them
+    /// single (the producer's processor repeats only `<|image|>`), and a bare placeholder is
+    /// refused rather than given delimiters of its own.
+    #[test]
+    fn the_span_has_one_start_and_one_end() {
+        let image = prepared();
+        let (ids, _) = codec()
+            .expand(
+                &[GLM53_START, GLM53_IMAGE, GLM53_END],
+                std::slice::from_ref(&image),
+            )
+            .expect("a rendered span");
+        assert_eq!(ids.iter().filter(|&&id| id == GLM53_START).count(), 1);
+        assert_eq!(ids.iter().filter(|&&id| id == GLM53_END).count(), 1);
+        let error = codec()
+            .expand(&[1, GLM53_IMAGE, 2], std::slice::from_ref(&image))
+            .expect_err("a placeholder outside its delimiters");
+        assert!(error.message().contains("delimiters"), "{error}");
     }
 
     #[test]

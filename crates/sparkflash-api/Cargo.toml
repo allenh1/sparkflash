@@ -71,6 +71,8 @@ tower = { workspace = true }
 http-body-util = { workspace = true }
 tempfile = { workspace = true }
 sha2 = { workspace = true }
+# Encodes the image corpus's procedural cases (the vision crate decodes with the same crate).
+png = "0.18"
 
 [[example]]
 name = "write_device_window"
