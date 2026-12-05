@@ -71,7 +71,7 @@ use crate::vision::{
     refuse_unread_image, take_chat_images,
 };
 use sparkflash_model::prompt::PromptControls;
-use sparkflash_model::{PromptCodec, PromptError};
+use sparkflash_model::{PromptCodec, PromptError, RequestSampling, SamplingPolicy};
 
 /// Decode-side trace request header.
 pub const TRACE_HEADER: &str = "x-sparkflash-trace";
@@ -1336,28 +1336,6 @@ struct RequestBuilder {
     tools_offered: bool,
 }
 
-/// V4.1 thinking-mode sampling policy, adopted from deepseek-recipe 0.2.
-///
-/// This is a deliberately labelled API-surface/sampling change (task-63), not a
-/// prompt change: thinking mode fixes `temperature` at 1.0 and raises `top_p` to at
-/// least 0.95; outside thinking mode the caller's values are passed through.
-fn resolve_sampling(temperature: Option<f32>, top_p: Option<f32>, thinking: bool) -> (f32, f32) {
-    if thinking {
-        // An explicit greedy request is a client decision (the reference servers honour it),
-        // and greedy is also the only sample the decoder can verify at full speculative depth.
-        // SPARKFLASH_THINKING_SAMPLING=recipe restores the unconditional recipe policy.
-        let honour_greedy =
-            std::env::var("SPARKFLASH_THINKING_SAMPLING").as_deref() != Ok("recipe");
-        if honour_greedy && temperature.is_some_and(|t| t <= 0.0) {
-            (0.0, 1.0)
-        } else {
-            (1.0, top_p.unwrap_or(1.0).max(0.95))
-        }
-    } else {
-        (temperature.unwrap_or(1.0), top_p.unwrap_or(1.0))
-    }
-}
-
 impl RequestBuilder {
     /// Builds the seam request. Unprepared image parts are passed through - never turned into a
     /// fabricated visual-token count - so the engine's `validate_request` can refuse them (see
@@ -1366,10 +1344,19 @@ impl RequestBuilder {
     ///
     /// The sampling parameters are validated here, once, for every endpoint that can carry them;
     /// the messages are vLLM's own (with one documented extension: `top_p` 0.0 is accepted as
-    /// "keep the single most likely token" where vLLM's range refuses it).
-    fn build(self) -> Result<EngineRequest, ApiError> {
-        let (temperature, top_p) =
-            resolve_sampling(self.temperature, self.top_p, self.spec.thinking);
+    /// "keep the single most likely token" where vLLM's range refuses it). A member the request
+    /// leaves out takes the served model's default from `policy` (D174).
+    fn build(self, policy: &SamplingPolicy) -> Result<EngineRequest, ApiError> {
+        let sampling = policy.resolve(
+            RequestSampling {
+                temperature: self.temperature,
+                top_p: self.top_p,
+                top_k: self.top_k,
+                min_p: None,
+                repetition_penalty: self.repetition_penalty,
+            },
+            self.spec.thinking,
+        );
         Ok(EngineRequest {
             request_id: self.id,
             model: self.model,
@@ -1377,12 +1364,10 @@ impl RequestBuilder {
             images: self.summary.images,
             vision: self.vision,
             max_tokens: self.max_tokens,
-            temperature,
-            top_p: validate_top_p(top_p)?,
-            top_k: validate_top_k(self.top_k.unwrap_or(0))?,
-            repetition_penalty: validate_repetition_penalty(
-                self.repetition_penalty.unwrap_or(1.0),
-            )?,
+            temperature: sampling.temperature,
+            top_p: validate_top_p(sampling.top_p)?,
+            top_k: validate_top_k(sampling.top_k)?,
+            repetition_penalty: validate_repetition_penalty(sampling.repetition_penalty)?,
             presence_penalty: validate_penalty(self.presence_penalty, "presence_penalty")?,
             frequency_penalty: validate_penalty(self.frequency_penalty, "frequency_penalty")?,
             skip_special_tokens: self.skip_special_tokens.unwrap_or(true),
@@ -2346,7 +2331,7 @@ async fn chat_completions(
         constraint: constraint_schema(request.response_format.as_ref()),
         tools_offered,
     }
-    .build()?;
+    .build(state.sampling())?;
     // A forced call's opening is at the end of the prompt. The router reads a DSML reply with it
     // in front; a layer around the engine is handed it to start its parser with.
     let mut engine_request = engine_request;
@@ -3446,7 +3431,7 @@ async fn completions(
                 constraint: None,
                 tools_offered: false,
             }
-            .build()?;
+            .build(state.sampling())?;
             engine_request.forced_tokens = forced_tokens.clone();
             engine_requests.push(engine_request);
             request_plan.push((prompt_index, choice));
@@ -6079,7 +6064,7 @@ async fn responses(
         constraint: None,
         tools_offered: bridge.tools_offered,
     }
-    .build()?;
+    .build(state.sampling())?;
     state
         .engine
         .validate_request(&engine_request)
@@ -6800,7 +6785,7 @@ async fn messages(
         constraint: None,
         tools_offered: bridge.tools_offered,
     }
-    .build()?;
+    .build(state.sampling())?;
     state
         .engine
         .validate_request(&engine_request)
@@ -7533,14 +7518,5 @@ mod tests {
             .unwrap(),
             199_000
         );
-    }
-
-    #[test]
-    fn thinking_sampling_follows_the_labelled_v41_policy() {
-        assert_eq!(resolve_sampling(Some(0.6), Some(0.7), true), (1.0, 0.95));
-        assert_eq!(resolve_sampling(None, None, true), (1.0, 1.0));
-        assert_eq!(resolve_sampling(Some(0.0), Some(0.7), true), (0.0, 1.0));
-        assert_eq!(resolve_sampling(Some(1.0), Some(0.7), true), (1.0, 0.95));
-        assert_eq!(resolve_sampling(Some(0.6), Some(0.7), false), (0.6, 0.7));
     }
 }

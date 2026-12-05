@@ -1887,7 +1887,13 @@ fn start_leader(
     };
     // The driver splits the `</think>` channel itself, so a format's layer lifts only the calls
     // (D184); DSML is parsed at the router.
+    // The checkpoint's stated defaults and its family profile's thinking recipe (D174, D192).
+    let sampling = super::sampling::served(
+        Some(checkpoint),
+        &super::sampling::family_section(&architecture.family)?,
+    )?;
     let state = AppState::new(Arc::new(driver))
+        .with_sampling(sampling)
         .with_reply(reply, sparkflash_api::reply::Layer::CallsOnly)
         .with_metrics(metrics)
         // The card's id is the served weights', not the released default. Without this the device

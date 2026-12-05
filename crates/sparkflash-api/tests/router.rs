@@ -2610,6 +2610,121 @@ async fn sampling_parameters_reach_the_engine_request() {
     );
 }
 
+/// A thinking request takes the served card's recipe only when the installed policy states one
+/// (doc 11 G3): DeepSeek's raises (0.6, 0.7) to (1.0, 0.95); a model without one is served as
+/// named.
+#[tokio::test]
+async fn the_recipe_comes_from_the_installed_policy() {
+    let recipe = sparkflash_model::SamplingPolicy {
+        stated: sparkflash_model::StatedSampling::default(),
+        thinking: Some(sparkflash_model::ThinkingRecipe {
+            temperature: 1.0,
+            top_p_floor: 0.95,
+            honour_greedy: true,
+        }),
+    };
+    for (policy, expected) in [
+        (recipe, (1.0, 0.95)),
+        (sparkflash_model::SamplingPolicy::default(), (0.6, 0.7)),
+    ] {
+        let engine = RecordingRequestEngine::new();
+        let requests = engine.requests.clone();
+        let app = router(
+            AppState::new(Arc::new(engine))
+                .with_fixed_time(FIXED_TIME)
+                .with_sampling(Arc::new(policy)),
+        );
+        let body = json!({
+            "model": MODEL,
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 4,
+            "temperature": 0.6,
+            "top_p": 0.7,
+            "enable_thinking": true
+        });
+        let (status, _, bytes) = send(app, json_request("/v1/chat/completions", &body)).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
+        let recorded = requests.lock().expect("the recorder is not poisoned");
+        assert!(recorded[0].thinking, "the request asked for thinking");
+        assert_eq!((recorded[0].temperature, recorded[0].top_p), expected);
+    }
+}
+
+/// A checkpoint's stated defaults fill the members a request leaves out, on every endpoint that
+/// samples (D174), and a named member still wins.
+#[tokio::test]
+async fn stated_defaults_fill_unnamed_members_on_every_endpoint() {
+    let policy = Arc::new(sparkflash_model::SamplingPolicy {
+        stated: sparkflash_model::StatedSampling {
+            top_p: Some(0.95),
+            top_k: Some(20),
+            ..sparkflash_model::StatedSampling::default()
+        },
+        thinking: None,
+    });
+    let chat =
+        json!({"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 4});
+    let completions = json!({"model": MODEL, "prompt": "hi", "max_tokens": 4});
+    let responses = json!({"model": MODEL, "input": "hi", "max_output_tokens": 4});
+    let messages =
+        json!({"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 4});
+    for (path, body) in [
+        ("/v1/chat/completions", chat.clone()),
+        ("/v1/completions", completions),
+        ("/v1/responses", responses),
+        ("/v1/messages", messages),
+    ] {
+        let engine = RecordingRequestEngine::new();
+        let requests = engine.requests.clone();
+        let app = router(
+            AppState::new(Arc::new(engine))
+                .with_fixed_time(FIXED_TIME)
+                .with_sampling(Arc::clone(&policy)),
+        );
+        let (status, _, bytes) = send(app, json_request(path, &body)).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{path}: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        let recorded = requests.lock().expect("the recorder is not poisoned");
+        assert_eq!(
+            (
+                recorded[0].temperature,
+                recorded[0].top_p,
+                recorded[0].top_k
+            ),
+            (1.0, 0.95, 20),
+            "{path}"
+        );
+    }
+    let engine = RecordingRequestEngine::new();
+    let requests = engine.requests.clone();
+    let app = router(
+        AppState::new(Arc::new(engine))
+            .with_fixed_time(FIXED_TIME)
+            .with_sampling(policy),
+    );
+    let mut named = chat;
+    named["top_p"] = json!(0.5);
+    let (status, _, _) = send(app, json_request("/v1/chat/completions", &named)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        requests
+            .lock()
+            .expect("the recorder")
+            .first()
+            .map(|r| r.top_p),
+        Some(0.5)
+    );
+}
+
 /// The completions endpoint maps and validates the same five sampling parameters.
 #[tokio::test]
 async fn completions_sampling_parameters_reach_the_engine_request() {

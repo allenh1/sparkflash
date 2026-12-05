@@ -189,6 +189,8 @@ pub struct AppState {
     /// The format the served model writes its replies in (doc 11 T1). The router parses DSML
     /// itself and only for a DSML reply; every other format is a layer around [Self::engine].
     reply: crate::reply::Reply,
+    /// How a request's unnamed sampling members are filled (D174).
+    sampling: Arc<sparkflash_model::SamplingPolicy>,
 }
 
 impl AppState {
@@ -217,7 +219,26 @@ impl AppState {
             numerics: None,
             settings: Arc::from(Vec::new()),
             reply: crate::reply::Reply::router_default(),
+            sampling: Arc::default(),
         }
+    }
+
+    /// Fills a request's unnamed sampling members from `policy`: the served checkpoint's stated
+    /// defaults and its card's thinking recipe (doc 11 G2/G3, D174).
+    ///
+    /// Every serve path installs the served model's policy here. A state that installs none
+    /// serves the defaults every model shares (temperature 1, top_p 1, top_k 0) with no recipe,
+    /// which is vLLM's reading of a request with no checkpoint defaults.
+    #[must_use]
+    pub fn with_sampling(mut self, policy: Arc<sparkflash_model::SamplingPolicy>) -> Self {
+        self.sampling = policy;
+        self
+    }
+
+    /// The sampling policy requests are resolved with.
+    #[must_use]
+    pub fn sampling(&self) -> &sparkflash_model::SamplingPolicy {
+        &self.sampling
     }
 
     /// Serves `reply`: the engine is read through its format's layer, and the router parses

@@ -41,7 +41,7 @@ use sparkflash_api::reply::Reply;
 use sparkflash_model::prompt::PromptError;
 use sparkflash_model::{
     Architecture, Arm as _, Capabilities, ModelBackend, ModelDescriptor, ModelProfile, PromptCodec,
-    Target,
+    SamplingPolicy, Target,
 };
 use sparkflash_model_dense::{Dense, DenseFamily, DenseParts};
 use sparkflash_ops::engine_plan::EnginePlan;
@@ -770,6 +770,10 @@ fn serve_novel(
                     descriptor,
                     seam,
                     reply,
+                    super::sampling::served(
+                        Some(&checkpoint.directory),
+                        &sparkflash_model::active_profile().sampling,
+                    )?,
                     &options,
                     &banner,
                 );
@@ -915,6 +919,10 @@ fn serve_dense_group(
         descriptor,
         seam,
         reply,
+        super::sampling::served(
+            Some(&checkpoint.directory),
+            &sparkflash_model::active_profile().sampling,
+        )?,
         &options,
         &banner,
         tp4.world_size,
@@ -962,7 +970,19 @@ fn serve_host(
         descriptor.weights_id,
         checkpoint.directory.display()
     );
-    serve_backend(Box::new(backend), descriptor, seam, reply, options, &banner)
+    let sampling = super::sampling::served(
+        Some(&checkpoint.directory),
+        &sparkflash_model::active_profile().sampling,
+    )?;
+    serve_backend(
+        Box::new(backend),
+        descriptor,
+        seam,
+        reply,
+        sampling,
+        options,
+        &banner,
+    )
 }
 
 /// Serves `backend` behind HTTP through the generic host driver, read as `reply`, under the TP=1
@@ -972,10 +992,13 @@ pub(crate) fn serve_backend(
     descriptor: ModelDescriptor,
     seam: Arc<dyn PromptCodec>,
     reply: Reply,
+    sampling: Arc<SamplingPolicy>,
     options: &ServeOptions,
     banner: &str,
 ) -> Result<ExitCode, String> {
-    serve_backend_world(backend, descriptor, seam, reply, options, banner, 1)
+    serve_backend_world(
+        backend, descriptor, seam, reply, sampling, options, banner, 1,
+    )
 }
 
 /// Serves `backend` behind HTTP in a group of `world` ranks, under that group's numerics key.
@@ -984,11 +1007,13 @@ pub(crate) fn serve_backend(
 /// own world so the boot line's numerics identity is the configuration that actually answered.
 /// The driver is the typed route's ([pack::serve_backend]), with the operator's own output cap
 /// and concurrency.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn serve_backend_world(
     backend: Box<dyn ModelBackend>,
     descriptor: ModelDescriptor,
     seam: Arc<dyn PromptCodec>,
     reply: Reply,
+    sampling: Arc<SamplingPolicy>,
     options: &ServeOptions,
     banner: &str,
     world: usize,
@@ -1002,6 +1027,7 @@ pub(crate) fn serve_backend_world(
         ceiling,
         world,
         reply,
+        sampling,
         &format!("sparkflash serve: {banner}"),
         options.concurrency,
     )
@@ -1070,7 +1096,16 @@ fn serve_dory_host(
         descriptor.weights_id,
         checkpoint.directory.display(),
     );
-    serve_backend(backend, descriptor, seam, reply, &options, &banner)
+    // Dory keeps today's sampling (D172).
+    serve_backend(
+        backend,
+        descriptor,
+        seam,
+        reply,
+        super::sampling::todays()?,
+        &options,
+        &banner,
+    )
 }
 
 /// Whether a non-registry `--model` names a DeepSeek checkpoint, which the existing reference

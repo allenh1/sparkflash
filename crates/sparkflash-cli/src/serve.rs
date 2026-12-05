@@ -193,6 +193,7 @@ mod dynamic_host;
 pub mod kv_pool;
 mod pack;
 mod recurrence;
+mod sampling;
 pub use recurrence::{RECURRENCE_DEFAULT_PORT, RecurrenceNet, RecurrenceServeOptions};
 
 /// The index file a sharded safetensors checkpoint is described by.
@@ -5184,8 +5185,16 @@ fn run_tp4(options: &ServeOptions, tp4: Tp4ServeOptions) -> ExitCode {
             return ExitCode::from(EXIT_REFUSED);
         }
     };
+    let sampling = match sampling::reference(options.checkpoint.as_deref()) {
+        Ok(sampling) => sampling,
+        Err(message) => {
+            eprintln!("sparkflash serve: {message}");
+            return ExitCode::from(EXIT_REFUSED);
+        }
+    };
     let metrics = driver.metrics();
     let state = AppState::new(Arc::new(driver))
+        .with_sampling(sampling)
         .with_metrics(metrics)
         .with_model_descriptor(Arc::new(descriptor))
         .with_max_logprobs(options.max_logprobs)
@@ -5625,6 +5634,13 @@ fn serve_with_engine(
         _ => ARCH_HOST,
     };
     let numerics = ConfigKey::tp(descriptor.id.clone(), 1, options.numerics, arch);
+    let sampling = match sampling::reference(options.checkpoint.as_deref()) {
+        Ok(sampling) => sampling,
+        Err(message) => {
+            eprintln!("sparkflash serve: {message}");
+            return ExitCode::from(EXIT_REFUSED);
+        }
+    };
     serve_with_seam(
         engine,
         metrics,
@@ -5635,6 +5651,7 @@ fn serve_with_engine(
         numerics,
         // DeepSeek's reference engine and the debug-build scripted path: DSML at the router.
         sparkflash_api::reply::Reply::router_default(),
+        sampling,
     )
 }
 
@@ -5664,6 +5681,7 @@ fn serve_with_seam(
     mut descriptor: sparkflash_model::ModelDescriptor,
     numerics: ConfigKey,
     reply: sparkflash_api::reply::Reply,
+    sampling: Arc<sparkflash_model::SamplingPolicy>,
 ) -> ExitCode {
     let numerics = match announce_numerics(numerics) {
         Ok(identity) => identity,
@@ -5685,6 +5703,7 @@ fn serve_with_seam(
     );
     let state = AppState::new(engine)
         .with_reply(reply, sparkflash_api::reply::Layer::Full)
+        .with_sampling(sampling)
         .with_metrics(metrics)
         .with_model_descriptor(Arc::new(descriptor))
         .with_max_logprobs(options.max_logprobs)
