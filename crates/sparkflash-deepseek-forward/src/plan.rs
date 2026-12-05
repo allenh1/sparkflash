@@ -765,6 +765,48 @@ impl KernelHandles {
             moe_routed_device: artifact_stem(Part::MoeCombine, "moe_routed_combine_sm121")?,
         })
     }
+
+    /// Every handle this forward opens, in one list.
+    ///
+    /// The open manifest and the second-shape test check the whole set, so a handle added beside
+    /// the others is checked by them too.
+    #[must_use]
+    pub fn all(&self) -> [&'static str; 32] {
+        [
+            self.moe_router,
+            self.routed_gate_up,
+            self.weighted_swiglu,
+            self.stored_combine,
+            self.swiglu,
+            self.lm_head,
+            self.rmsnorm,
+            self.wo_a_native,
+            self.flash_mla_seq,
+            self.engram_embed,
+            self.engram_gate_write,
+            self.engram_wkv,
+            self.ref_select,
+            self.mtp_router,
+            self.mtp_gate_up,
+            self.mtp_down_combine,
+            self.mtp_gate_up_dedup,
+            self.mtp_down_dedup,
+            self.mtp_combine,
+            self.mtp_plan,
+            self.router_opt,
+            self.gemv,
+            self.compressed_append,
+            self.dense_fallback,
+            self.wo_a_fallback,
+            self.flash_mla_fallback,
+            self.moe_fallback,
+            self.head_reduce,
+            self.pool_group,
+            self.engram_stream_convert,
+            self.engram_write,
+            self.moe_routed_device,
+        ]
+    }
 }
 
 static HANDLES: Mutex<Option<KernelHandles>> = Mutex::new(None);

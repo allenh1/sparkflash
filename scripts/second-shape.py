@@ -161,10 +161,7 @@ def run_test(args: argparse.Namespace) -> int:
     if result.returncode != 0:
         fail("the synthetic checkpoint did not write")
     if args.build_cubins:
-        result = run(
-            [str(ROOT / "scripts/build-cubins.sh")],
-            env={**os.environ, "SPARKFLASH_CUBINS": str(out / "built")},
-        )
+        result = run([str(ROOT / "scripts/build-cubins.sh"), str(out / "built")])
         if result.returncode != 0:
             fail("the cubins did not build")
     if args.device:

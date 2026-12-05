@@ -16,12 +16,15 @@
 //!
 //! The fixture is a DeepSeek-shaped configuration whose width, heads, experts, top-k, layer
 //! count, compression ratios, Engram layers and drafter taps all differ from the released model.
-//! This test checks the two halves the four-rank run needs: the forward's plan resolves every
-//! part, and every tensor the plan binds is one the checkpoint writer names.
+//! This test opens every rank's plan through the forward's own install path, checks that each
+//! bound tensor has the writer's stored shape and format with the rank slice's byte count, and
+//! pins the device arm's refusal.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use sparkflash_model_deepseek_v41::config::ModelConfig;
+use sparkflash_model_deepseek_v41::dtype::DType;
 use sparkflash_model_deepseek_v41::tensor::TensorPlan;
 
 #[test]
@@ -30,8 +33,10 @@ fn the_device_arm_refuses_the_second_shape() {
     let plan = sparkflash_deepseek_forward::plan::plan_from_path(&dir, 4, 0).expect("the plan");
     let reason = sparkflash_deepseek_forward::plan::device_arm_refusal(&plan)
         .expect("the device arm's stored combine is compiled for the released shape");
-    assert!(reason.contains("stored combine"), "{reason}");
-    assert!(reason.contains("hidden 4096"), "{reason}");
+    assert_eq!(
+        reason,
+        "the device arm's stored combine still compiles the released (5120, 576, 384, 6) A8 row layout; the plan's routed shape is (hidden 4096, intermediate 128, experts 64, top-k 4). Run this checkpoint on the host arm (scripts/second-shape.py without --device)"
+    );
     let released = sparkflash_ops::EnginePlan::from_json(
         include_str!("../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"),
         sparkflash_model::Target::Sm121,
@@ -45,12 +50,59 @@ fn the_device_arm_refuses_the_second_shape() {
     );
 }
 
-fn fixture() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/second-shape")
+#[test]
+fn the_second_shape_installs_and_resolves_every_handle() {
+    let dir = fixture();
+    for rank in 0..4 {
+        let plan = sparkflash_deepseek_forward::plan::plan_from_path(&dir, 4, rank)
+            .unwrap_or_else(|error| panic!("rank {rank}: {error}"));
+        let description = sparkflash_deepseek_forward::plan::install(plan)
+            .unwrap_or_else(|error| panic!("rank {rank} did not open: {error}"));
+        let symbols: BTreeSet<&str> = description
+            .plan()
+            .symbols()
+            .iter()
+            .flat_map(|part| part.symbols.iter().copied())
+            .collect();
+        let handles = sparkflash_deepseek_forward::plan::handles();
+        for handle in handles.all() {
+            assert!(!handle.is_empty(), "rank {rank}: an empty handle");
+        }
+        // The handles this forward launches are the plan's catalogue symbols at this shape, not
+        // the released spelling kept beside them.
+        for handle in [
+            handles.moe_router,
+            handles.routed_gate_up,
+            handles.weighted_swiglu,
+            handles.stored_combine,
+            handles.swiglu,
+            handles.lm_head,
+            handles.rmsnorm,
+            handles.wo_a_native,
+            handles.flash_mla_seq,
+            handles.engram_embed,
+            handles.engram_gate_write,
+            handles.engram_wkv,
+            handles.ref_select,
+            handles.mtp_router,
+            handles.mtp_gate_up,
+            handles.mtp_down_combine,
+            handles.mtp_combine,
+            handles.mtp_plan,
+            handles.router_opt,
+            handles.gemv,
+            handles.compressed_append,
+        ] {
+            assert!(
+                symbols.contains(handle),
+                "rank {rank}: {handle} is not a plan symbol"
+            );
+        }
+    }
 }
 
 #[test]
-fn every_tensor_the_second_shape_binds_is_one_the_writer_names() {
+fn every_tensor_the_second_shape_binds_matches_the_writers_stored_form() {
     let dir = fixture();
     let text = std::fs::read_to_string(dir.join("config.json")).expect("the fixture config");
     let config = ModelConfig::from_json(&text).expect("the fixture parses");
@@ -58,10 +110,56 @@ fn every_tensor_the_second_shape_binds_is_one_the_writer_names() {
     for rank in 0..4 {
         let plan = sparkflash_deepseek_forward::plan::plan_from_path(&dir, 4, rank)
             .unwrap_or_else(|error| panic!("rank {rank}: {error}"));
+        let mut seen = BTreeSet::new();
         for tensor in plan.tensors() {
             assert!(
-                written.contains(&tensor.name),
-                "rank {rank} binds {} which the writer does not name",
+                seen.insert(tensor.name.clone()),
+                "rank {rank} claims {} twice",
+                tensor.name
+            );
+            let spec = written.get(&tensor.name).unwrap_or_else(|| {
+                panic!(
+                    "rank {rank} binds {} which the writer does not name",
+                    tensor.name
+                )
+            });
+            // The checkpoint stores an FP4 expert two codes per byte: the plan carries the I8
+            // stored shape with its last axis halved, and the writer the logical E2M1 shape.
+            let (format, shape) = match spec.dtype {
+                DType::F4E2M1 => {
+                    let mut stored = spec.shape.clone();
+                    *stored.last_mut().expect("a stored axis") /= 2;
+                    ("I8".to_owned(), stored)
+                }
+                dtype => (dtype.name().to_owned(), spec.shape.clone()),
+            };
+            assert_eq!(tensor.format, format, "rank {rank}: {}", tensor.name);
+            assert_eq!(tensor.shape, shape, "rank {rank}: {}", tensor.name);
+            assert_eq!(
+                tensor.rank_shape.len(),
+                tensor.shape.len(),
+                "rank {rank}: {} has a rank slice of another rank",
+                tensor.name
+            );
+            for (local, stored) in tensor.rank_shape.iter().zip(tensor.shape.iter()) {
+                assert!(
+                    local <= stored,
+                    "rank {rank}: {}'s rank slice is wider than its stored shape",
+                    tensor.name
+                );
+            }
+            // An FP4 tensor's stored slice is half its logical elements; the plan's byte count
+            // is the writer's dtype applied to the logical slice.
+            let stored: usize = tensor.rank_shape.iter().product();
+            let logical = if spec.dtype == DType::F4E2M1 {
+                stored * 2
+            } else {
+                stored
+            };
+            assert_eq!(
+                tensor.shard_bytes,
+                spec.dtype.storage_bytes(logical),
+                "rank {rank}: {}'s byte count is not its rank slice",
                 tensor.name
             );
         }
@@ -92,4 +190,8 @@ fn the_second_shape_values_reach_the_forward() {
         config.dspark_target_layer_ids
     );
     assert_ne!(values.dim, 5120, "the fixture is a second shape");
+}
+
+fn fixture() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/second-shape")
 }

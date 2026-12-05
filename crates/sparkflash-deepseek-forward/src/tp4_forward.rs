@@ -858,12 +858,17 @@ pub fn native_wo_a_kernel() -> &'static str {
 /// launch today because it has no per-layer repack staging.
 pub fn layer0_attention_operands() -> [(&'static str, &'static str, bool); 5] {
     let dense = native_dense_kernel();
+    // The names are the plan's claims for block 0, not a second copy of the released spelling.
     [
-        ("layers.0.attn.wq_a.weight", dense, true),
-        ("layers.0.attn.wkv.weight", dense, true),
-        ("layers.0.attn.wq_b.weight", dense, true),
-        ("layers.0.attn.wo_a.weight", native_wo_a_kernel(), true),
-        ("layers.0.attn.wo_b.weight", dense, true),
+        (crate::plan::layer_claim(0, "attn.wq_a.weight"), dense, true),
+        (crate::plan::layer_claim(0, "attn.wkv.weight"), dense, true),
+        (crate::plan::layer_claim(0, "attn.wq_b.weight"), dense, true),
+        (
+            crate::plan::layer_claim(0, "attn.wo_a.weight"),
+            native_wo_a_kernel(),
+            true,
+        ),
+        (crate::plan::layer_claim(0, "attn.wo_b.weight"), dense, true),
     ]
 }
 

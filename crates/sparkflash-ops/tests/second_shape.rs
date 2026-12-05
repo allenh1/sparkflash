@@ -19,8 +19,12 @@
 //! Every part the released plan resolves must resolve here too: a shape left in code shows up as
 //! a part instance with no kernel, not as a device failure.
 
-use sparkflash_model::{Part, Target};
+use std::collections::BTreeSet;
+
+use sparkflash_model::Target;
 use sparkflash_ops::EnginePlan;
+use sparkflash_ops::engine_plan::PartRequirement;
+use sparkflash_ops::plan::KernelPhase;
 use sparkflash_ops::resolver::{Availability, KernelResolver};
 
 const CONFIG: &str = concat!(
@@ -48,36 +52,54 @@ fn the_second_shape_resolves_every_served_part() {
     for rank in 0..4 {
         let plan = EnginePlan::from_path(CONFIG.as_ref(), Target::Sm121, 4, rank)
             .unwrap_or_else(|error| panic!("rank {rank}: {error}"));
+        let expected: Vec<&PartRequirement> = plan
+            .requirements()
+            .filter(|requirement| served.contains(requirement.part))
+            .collect();
         let resolved = resolver
             .boot_check_serving(&plan, &served)
             .unwrap_or_else(|errors| panic!("rank {rank}: {errors:?}"));
-        let served_parts = plan
-            .requirements()
-            .filter(|requirement| !is_vision(requirement.part))
-            .count();
         assert_eq!(
             resolved.len(),
-            2 * served_parts,
-            "rank {rank}: every served part resolved in both passes"
+            2 * expected.len(),
+            "rank {rank}: one kernel per served part in each pass"
         );
-        assert!(resolved.iter().all(|kernel| kernel.target == Target::Sm121));
-        assert!(
-            resolved.iter().any(|kernel| kernel.part == Part::Moe),
-            "rank {rank}: the routed experts resolved"
-        );
+        let declared: BTreeSet<&str> = plan
+            .symbols()
+            .iter()
+            .filter(|part| served.contains(part.part))
+            .flat_map(|part| part.symbols.iter().copied())
+            .collect();
+        for (pass, phase) in [(0, KernelPhase::Prefill), (1, KernelPhase::Decode)] {
+            for (index, requirement) in expected.iter().enumerate() {
+                let kernel = &resolved[pass * expected.len() + index];
+                assert_eq!(
+                    kernel.part, requirement.part,
+                    "rank {rank}: the resolver reordered the served parts"
+                );
+                assert_eq!(
+                    kernel.geometry, requirement.geometry,
+                    "rank {rank}: {:?} resolved at another geometry",
+                    kernel.part
+                );
+                assert!(
+                    kernel.phase() == phase || kernel.phase() == KernelPhase::Both,
+                    "rank {rank}: {:?} resolved for the other pass",
+                    kernel.part
+                );
+                assert_eq!(kernel.target, Target::Sm121);
+                assert!(
+                    !kernel.symbol.name.is_empty(),
+                    "rank {rank}: {:?} resolved an empty symbol",
+                    kernel.part
+                );
+                assert!(
+                    declared.contains(kernel.symbol.name),
+                    "rank {rank}: {} is not a symbol the plan declares for {:?}",
+                    kernel.symbol.name,
+                    kernel.part
+                );
+            }
+        }
     }
-}
-
-fn is_vision(part: Part) -> bool {
-    matches!(
-        part,
-        Part::Vision
-            | Part::VisionPatchEmbed
-            | Part::VisionPosition
-            | Part::VisionNorm
-            | Part::VisionAttention
-            | Part::VisionMlp
-            | Part::VisionDownsample
-            | Part::VisionMerger
-    )
 }

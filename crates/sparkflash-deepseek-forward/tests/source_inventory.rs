@@ -134,7 +134,7 @@ const BUDGET: &[(&str, Counts)] = &[
             config_reads: 180,
             model_constants: 9,
             shape_literals: 1,
-            tensor_names: 73,
+            tensor_names: 69,
             kernel_symbols: 52,
         },
     ),

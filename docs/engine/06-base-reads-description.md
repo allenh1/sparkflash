@@ -104,9 +104,15 @@ formats) and its kernels by the second-shape rows in `kernels/instances.toml` (t
 symbols in a separate cubin, so the forward's handles keep their names). `scripts/second-shape.py
 run` writes the checkpoint, runs the f32 host reference on three token-id prompts at temperature
 0, starts the four ranks through `scripts/one-host-group.sh deepseek 4 ... --check ...` and
-compares the greedy ids. All three prompts agree. The same plan opens at four ranks in
-`crates/sparkflash-ops/tests/second_shape.rs` and the forward binds only tensors the writer
-names in `crates/sparkflash-deepseek-forward/tests/second_shape.rs`.
+compares the greedy ids. All three prompts agree. Those four ranks are the host arm
+(`--tp4-rank`), which this branch changes to open the checkpoint's own `config.json`
+(`sparkflash-cli/src/tp4_host.rs`), so the run exercises a description-built engine rather than
+the released constant. The plan opens at four ranks in
+`crates/sparkflash-ops/tests/second_shape.rs`; the forward opens it too:
+`crates/sparkflash-deepseek-forward/tests/second_shape.rs` installs each rank's plan, resolves
+every kernel handle from the catalogue, and checks every bound tensor's stored shape, format and
+rank-slice bytes against the checkpoint writer. The forward's device bind (loading the cubins and
+launching) is not exercised at this shape — the device arm refuses it, below.
 
 The four-rank arm is the host arm here because the proof host has one GPU and the device arm's
 per-layer collectives are NCCL enqueues, which need four devices. The device form is
@@ -117,7 +123,9 @@ released, 128 here) and the plan's B12x geometry instead of 1,280/512, but the d
 refuses a non-released DeepSeek routed shape at boot: the stored combine
 (`b12x_mxfp4_moe_stored_sm121.cu`) compiles and asserts the released 576/640 A8 row layout, so the
 second shape has no device combine. The refusal names the shape and points at the host arm; the
-host-arm result above is the proof. A second-shape run is not baseline-pinned (the baseline pins
+host-arm result above is the four-rank proof, and the forward's own proof at this shape is its open
+path in `crates/sparkflash-deepseek-forward/tests/second_shape.rs`. No run loads the forward's
+second-shape cubins. A second-shape run is not baseline-pinned (the baseline pins
 the released bytes); it sets `SPARKFLASH_UNPINNED_SECOND_SHAPE=1`, and the open manifest records
 every cubin it loads with its sha256, which is that run's integrity record.
 
@@ -158,6 +166,15 @@ Four changes, in this order, each leaving manifest and traces equal:
 
 Done when the crate no longer depends on the DeepSeek model crate and the pinned lists from A
 are empty apart from the four-rank list.
+
+**Status at this slice.** The description carries the values, the parts and their claims, and
+`KernelHandles` reads every handle it launches from the plan's catalogue entries; the second-shape
+test installs all four ranks and resolves them. The conversion of the remaining literals is not
+finished: the pinned lists from A are installed at their starting counts and may only fall, and the
+counts in `crates/sparkflash-deepseek-forward/tests/source_inventory.rs` are the record of what
+remains (the largest are `tp4_forward.rs`'s tensor names and kernel symbols,
+`resident_weights.rs`'s tensor names, and the bulk and drafter symbol loads). The rule above is the
+milestone's target; the inventory is how a reader sees the distance to it.
 
 ### D. Shapes become instance arguments (`kernels/`, the cubin build, the catalogue)
 
