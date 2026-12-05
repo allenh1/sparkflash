@@ -103,8 +103,8 @@ expert_bar = 0.5
 # driver (world 1) and TP driver (worlds 2 and 4) are retired below with their references. Version
 # 2 at world 4 is the base's arithmetic: drift against the crate's version 1 was accepted at
 # 97.43% top-1 (D149, the owner's), and D169 has moved the base's bits since, so the capture is
-# taken fresh on the base and reported. It is registered before that capture, the registry's
-# uncaptured state (docs/NUMERICS.md section 5), as Inkling's and Dory's first entries were.
+# taken fresh on the base and reported (97.53% top-1 against version 1; the 98% bar is recorded
+# as missed on D149's precedent).
 [[config]]
 model = "nvidia/Qwen3.8-Flash-Next-NVFP4"
 world = 4
@@ -113,6 +113,8 @@ plan = "tp"
 arch = "sm_121a"
 version = 2
 evidence = "logprobs"
+reference = "references/qwen38-tp4-sm121a-v2.json"
+fingerprint = "ec346a07b21b79eb3acdda45431f1486fbbb39a9b8a98dd7ae13d1af609f9c17"
 captured = "2026-12-05"
 report = "docs/numerics/qwen38/w4-v2-base.md"
 note = "The base engine (doc 11 C1c): the crate's walk is retired at every world; the reference is captured at temperature 0 on the base's cold prefill."
