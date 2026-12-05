@@ -482,7 +482,12 @@ pub fn layout_class(
     use ResidentGroup as Group;
     use sparkflash_model::Part;
 
-    if tensor.role == "vision" || tensor.file.is_some() {
+    // A tensor stored but never loaded that no resident group holds (a derived layout's tower or
+    // draft stage) is outside the plan, as a tower's is.
+    if tensor.role == "vision"
+        || tensor.file.is_some()
+        || (tensor.unloaded.is_some() && tensor.resident.is_none())
+    {
         return Ok(None);
     }
     let refuse = |why: String| ShardError::Plan(format!("{}: {why}", tensor.name));

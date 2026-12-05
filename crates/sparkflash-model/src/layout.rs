@@ -762,6 +762,13 @@ struct RawFact {
     value: toml::Value,
 }
 
+/// The part a tensor row names. A row stored but never loaded may name the tower as a whole
+/// (`vision`, [Part::Vision], no part instance): a derived layout states a tower it does not read
+/// that way rather than guess which component each tensor is.
+fn row_part(name: &str, unloaded: bool) -> Option<Part> {
+    Part::parse(name).or_else(|| (unloaded && name == Part::Vision.name()).then_some(Part::Vision))
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawTensor {
@@ -922,7 +929,7 @@ impl Layout {
         }
         let mut tensors = Vec::new();
         for tensor in raw.tensors {
-            if Part::parse(&tensor.part).is_none() {
+            if row_part(&tensor.part, tensor.unloaded.is_some()).is_none() {
                 return Err(LayoutError::invalid(
                     origin,
                     format!(
@@ -2013,15 +2020,16 @@ impl Layout {
     pub fn tensors(&self, architecture: &Architecture) -> Result<Vec<LayoutTensor>, LayoutError> {
         let mut tensors = Vec::new();
         for declaration in &self.tensors {
-            let part = Part::parse(&declaration.part).ok_or_else(|| {
-                LayoutError::refused(
-                    &self.id,
-                    format!(
-                        "tensor {:?} names unknown part {:?}",
-                        declaration.name, declaration.part
-                    ),
-                )
-            })?;
+            let part =
+                row_part(&declaration.part, declaration.unloaded.is_some()).ok_or_else(|| {
+                    LayoutError::refused(
+                        &self.id,
+                        format!(
+                            "tensor {:?} names unknown part {:?}",
+                            declaration.name, declaration.part
+                        ),
+                    )
+                })?;
             let stack = match &declaration.stack {
                 Some(name) => stack_kind(name).ok_or_else(|| {
                     LayoutError::refused(

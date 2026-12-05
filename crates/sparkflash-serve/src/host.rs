@@ -395,11 +395,20 @@ impl InferenceEngine for HostDriver {
                 answers,
                 prompt_tokens,
                 done: false,
+                finishing: None,
                 fabric,
             },
             move |mut state| async move {
                 if state.done {
                     return None;
+                }
+                if let Some(summary) = state.finishing.take() {
+                    state.done = true;
+                    let fabric = state.fabric.clone();
+                    return Some((
+                        finished_event(state.prompt_tokens, *summary, &fabric),
+                        state,
+                    ));
                 }
                 match state.answers.recv().await {
                     Some(Reply::Started { cached_tokens }) => Some((
@@ -413,13 +422,12 @@ impl InferenceEngine for HostDriver {
                     Some(Reply::TokenLogprobs(logprob)) => {
                         Some((EngineEvent::TokenLogprobs(logprob), state))
                     }
-                    Some(Reply::Done(summary)) => {
-                        state.done = true;
-                        let fabric = state.fabric.clone();
-                        Some((
-                            finished_event(state.prompt_tokens, *summary, &fabric),
-                            state,
-                        ))
+                    // The generated ids go first, as the device driver sends them, so
+                    // `return_token_ids` is served by either.
+                    Some(Reply::Done(mut summary)) => {
+                        let ids = std::mem::take(&mut summary.token_ids);
+                        state.finishing = Some(summary);
+                        Some((EngineEvent::TokenIds(ids), state))
                     }
                     Some(Reply::Failed(message)) => {
                         state.done = true;
@@ -466,6 +474,8 @@ struct AnswerState {
     answers: mpsc::Receiver<Reply>,
     prompt_tokens: usize,
     done: bool,
+    /// The finish, held one event while the generated ids go first.
+    finishing: Option<Box<HostSummary>>,
     /// The fabric this driver's backend declared, carried to the finish event's transport block.
     fabric: String,
 }
@@ -505,6 +515,8 @@ struct HostSummary {
     speculation: Speculation,
     /// Prompt tokens the session already held, from [ModelSession::cached_tokens].
     cached_tokens: usize,
+    /// The ids the request generated, reported as [EngineEvent::TokenIds] before the finish.
+    token_ids: Vec<u32>,
 }
 
 /// The wall-clock numbers one request measured.
@@ -1285,6 +1297,7 @@ fn serve_request(
         timing,
         speculation,
         cached_tokens: cached,
+        token_ids: generated,
     });
     (Ok(summary), Some(step))
 }
