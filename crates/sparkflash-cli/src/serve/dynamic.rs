@@ -404,14 +404,12 @@ fn dense_parts(architecture: &Architecture) -> DenseParts {
 }
 
 /// Whether a checkpoint family is served by a released device arm (rather than the host
-/// reference), and therefore judged by the kernel catalogue: a typed pack that takes the
-/// checkpoint ([pack::typed_for_checkpoint]; a Qwen3.5-MoE checkpoint is one when the device arm
-/// has its formats), or Dory with its images.
-fn device_family(family: &str, directory: &Path) -> bool {
+/// reference), and therefore judged by the kernel catalogue: Dory with its images. Every other
+/// released family serves on the base (doc 11 C2b), whose own boot check judges its parts.
+fn device_family(family: &str) -> bool {
     // A Dory checkpoint is judged by the kernel catalogue only when this build carries the
-    // Dory/Qwen cubins; otherwise the CPU host reference is its executor.
-    pack::typed_for_checkpoint(family, directory).is_some()
-        || (family == "dory" && sparkflash_model_dory::DoryDeviceBackend::available())
+    // Dory cubins; otherwise the CPU host reference is its executor.
+    family == "dory" && sparkflash_model_dory::DoryDeviceBackend::available()
 }
 
 /// The typed profile a family serves: its carried preset when one exists, else the default with
@@ -479,7 +477,7 @@ pub(crate) fn waive_the_tools_refusal(reply: Reply) -> Reply {
 
 pub(crate) fn serve(options: &ServeOptions) -> Result<ExitCode, String> {
     let checkpoint = resolve(options)?;
-    let on_device = device_family(&checkpoint.architecture.family, &checkpoint.directory);
+    let on_device = device_family(&checkpoint.architecture.family);
     let unresolved = if on_device {
         // The catalogue resolver sorts canonical entries first, so a Dory plan can resolve
         // through a Qwen image. Check the Dory image's own symbol list before advertising it.
@@ -580,27 +578,23 @@ pub(crate) fn serve(options: &ServeOptions) -> Result<ExitCode, String> {
     // Only a family the match below sends to serve_novel steps lanes on this path (the shared
     // dense device arm); every other family keeps one request at a time here, as before.
     let family = checkpoint.plan.family();
-    let typed = pack::typed_for_checkpoint(family, &checkpoint.directory);
-    let novel = typed.is_none() && family != "dory";
+    let novel = family != "dory";
     #[cfg(feature = "tp4-serve")]
     if options.tp4.is_some() && !novel {
         return Err(format!(
-            "--model {} is a {family} checkpoint: a dynamically resolved model serves a --tp4-rank \
-             group only on the shared dense device arm. Name the released preset with --model to \
-             use its own group, or drop the --tp4-rank flags",
+            "--model {} is a {family} checkpoint: its group is --recurrence-rank, and this path \
+             serves a --tp4-rank group only on the shared dense device arm; drop the --tp4-rank \
+             flags",
             checkpoint.model_id
         ));
     }
     if !novel && (options.concurrency != 1 || options.fuse_batch) && options.recurrence.is_none() {
         return Err(format!(
-            "--model {} is a {family} checkpoint, which this path serves one request at a time: \
-             --concurrency and --fuse-batch step the shared dense device arm's lanes; name the \
-             released preset for its own lanes",
+            "--model {} is a {family} checkpoint, which one process serves one request at a time: \
+             --concurrency steps its --recurrence-rank group's lanes, and --fuse-batch the shared \
+             dense device arm's",
             checkpoint.model_id
         ));
-    }
-    if let Some(typed) = typed {
-        return (typed.serve_identity)(options, checkpoint.directory, descriptor, seam, context);
     }
     match checkpoint.plan.family() {
         "dory" => match options.recurrence.as_ref() {
@@ -1163,17 +1157,23 @@ mod tests {
     }
 
     #[test]
-    fn the_qwen_text_alias_dispatches_to_the_qwen_arm() {
-        let nowhere = std::path::Path::new("/nonexistent/checkpoint");
-        assert!(device_family("qwen4_exp", nowhere));
-        assert!(device_family("qwen4_exp_text", nowhere));
-        // GLM and Inkling are the base path's, not the dynamic device arm's: both are
-        // Route::Base families.
-        assert!(!device_family("glm5_next", nowhere));
-        assert!(!device_family("inkling2", nowhere));
-        assert!(!device_family("acme_custom_flash", nowhere));
-        // A Qwen3.5-MoE checkpoint is the device arm's only when its formats are.
-        assert!(!device_family("qwen3_5_moe", nowhere));
+    fn only_dory_is_judged_as_a_released_device_family_here() {
+        // Every other released family serves on the base (doc 11 C2b), whose boot check judges
+        // its parts; a novel family is the shared dense arm's or the host reference's.
+        for family in [
+            "qwen4_exp",
+            "qwen4_exp_text",
+            "qwen3_5_moe",
+            "glm5_next",
+            "inkling2",
+            "acme_custom_flash",
+        ] {
+            assert!(!device_family(family), "{family}");
+        }
+        assert_eq!(
+            device_family("dory"),
+            sparkflash_model_dory::DoryDeviceBackend::available()
+        );
     }
 
     #[test]
@@ -1227,21 +1227,5 @@ mod tests {
                 .map(str::len),
             Some(include_str!("../../../sparkflash-model-dory/config/dory1_0_4b_bf16.toml").len())
         );
-    }
-
-    #[test]
-    fn a_qwen35_checkpoint_goes_to_the_device_by_its_formats() {
-        use sparkflash_model_qwen4_exp::config::{DenseQuant, Qwen4ExpConfig};
-        for (format, on_device) in [(DenseQuant::Fp8Block, true), (DenseQuant::Bf16, false)] {
-            let directory = tempfile::tempdir().expect("a temporary checkpoint");
-            let config = Qwen4ExpConfig::tiny_qwen35_moe(format);
-            std::fs::write(directory.path().join("config.json"), config.to_json())
-                .expect("the configuration is written");
-            assert_eq!(
-                device_family("qwen3_5_moe", directory.path()),
-                on_device,
-                "{format:?}"
-            );
-        }
     }
 }

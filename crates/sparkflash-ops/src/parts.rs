@@ -3668,12 +3668,10 @@ const DORY_QWEN_SYMBOLS: &[&str] = &["token_embed", "token_gemv4_bf16", "token_g
 
 /// The device arm that serves a checkpoint of a family registered on the dynamic engine.
 ///
-/// Some families' device arms read only some of their releases, and the rest stay on the host
-/// reference: the Qwen3.5/3.6-MoE (`qwen3_5_moe`) arm reads the FP8 release, whose routed experts
-/// and wide dense projections are E4M3 on 128x128 tiles, but not the BF16 release's fused
-/// `mlp.experts.gate_up_proj`, which no device kernel reads yet. This is the one rule the CLI's
-/// dynamic route, the arm's own load and the web browser agree on. A family no pack transcribes
-/// is the shared dense arm's ([DENSE_DEVICE_ARM]) when [dense_device_refusal] takes it and this
+/// Dory's device arm reads its released BF16 checkpoint when this build carries its images; every
+/// other released family serves on the base (doc 11 C2b) and is not asked here. This is the one
+/// rule the CLI's dynamic route and the web browser agree on. A family no release names is the
+/// shared dense arm's ([DENSE_DEVICE_ARM]) when [dense_device_refusal] takes it and this
 /// build carries its kernels ([dense_device_images]).
 ///
 /// # Errors
@@ -3725,44 +3723,15 @@ pub fn dynamic_device_arm_hosting(
         }
         return Ok("the Dory device arm");
     }
-    if family != "qwen3_5_moe" {
-        // A family no pack transcribes is the shared dense arm's when it is the dense
-        // grouped-query decoder that arm executes and this build carries its kernels.
-        if let Some(refusal) = dense_device_refusal_hosting(architecture, own) {
-            return Err(format!(
-                "this build has no device arm for the {family} family: {refusal}"
-            ));
-        }
-        dense_device_images()?;
-        return Ok(DENSE_DEVICE_ARM);
-    }
-    let tile = |format: WeightFormat| {
-        matches!(
-            format,
-            WeightFormat::Fp8Tile {
-                block_m: 128,
-                block_n: 128,
-                ..
-            }
-        )
-    };
-    let quantization = &architecture.quantization;
-    if quantization.expert_format == WeightFormat::Bf16 {
-        return Err(
-            "BF16 routed experts (mlp.experts.gate_up_proj) have no device kernel yet; \
-                    serve the FP8 release, or this checkpoint on the host reference"
-                .to_owned(),
-        );
-    }
-    if !tile(quantization.expert_format) || !tile(quantization.dense_format) {
+    // A family no release names is the shared dense arm's when it is the dense grouped-query
+    // decoder that arm executes and this build carries its kernels.
+    if let Some(refusal) = dense_device_refusal_hosting(architecture, own) {
         return Err(format!(
-            "the Qwen3.5-MoE device arm reads 128x128-tile E4M3 experts and dense projections, \
-             not {} experts with {} dense projections",
-            quantization.expert_format.name(),
-            quantization.dense_format.name()
+            "this build has no device arm for the {family} family: {refusal}"
         ));
     }
-    Ok("the Qwen3.5-MoE device arm")
+    dense_device_images()?;
+    Ok(DENSE_DEVICE_ARM)
 }
 
 /// The columns the shared dense arm's BF16 expert passes read at a time: an expert's width, and
@@ -5158,8 +5127,7 @@ mod tests {
         );
     }
 
-    /// The Qwen3.6 FP8 release is the Qwen3.5-MoE device arm's; the same document with no
-    /// quantization block (BF16 fused experts) and every other family are not.
+    /// Dory's released BF16 checkpoint is its device arm's when this build carries both images.
     #[test]
     fn dory_has_a_dynamic_device_arm_only_with_both_cubins() {
         const DORY: &str = include_str!(
@@ -5173,30 +5141,6 @@ mod tests {
             let error = arm.expect_err("a build without both images stays on the host");
             assert!(error.contains("no Dory/Qwen cubin"), "{error}");
         }
-    }
-
-    #[test]
-    fn only_the_tile_quantized_qwen35_release_has_a_dynamic_device_arm() {
-        const QWEN36: &str =
-            include_str!("../../sparkflash-model/config/qwen36_flash_35b_a3b_fp8.hf.json");
-        let fp8 = Architecture::from_json(QWEN36).expect("the Qwen3.6 document parses");
-        assert!(
-            dynamic_device_arm(&fp8).is_ok(),
-            "{:?}",
-            dynamic_device_arm(&fp8)
-        );
-        let mut document: serde_json::Value =
-            serde_json::from_str(QWEN36).expect("the Qwen3.6 document");
-        document
-            .as_object_mut()
-            .expect("an object")
-            .remove("quantization_config");
-        let bf16 = Architecture::from_json(&document.to_string()).expect("the BF16 twin parses");
-        let refusal = dynamic_device_arm(&bf16).expect_err("BF16 experts stay on the host");
-        assert!(refusal.contains("BF16 routed experts"), "{refusal}");
-        let mut other = fp8.clone();
-        other.family = "novel_family".to_owned();
-        assert!(dynamic_device_arm(&other).is_err());
     }
 
     /// A dense grouped-query family no pack names is the shared dense arm's, and what that arm

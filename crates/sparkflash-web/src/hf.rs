@@ -880,6 +880,12 @@ pub(crate) mod tests {
             "qwen4_exp" => {
                 include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json").to_owned()
             }
+            // Qwen3.6 serves on the base (doc 11 C2b): its launch check plans the release's own
+            // document, as every base family's does.
+            "qwen3_5_moe" => {
+                include_str!("../../sparkflash-model/config/qwen36_flash_35b_a3b_fp8.hf.json")
+                    .to_owned()
+            }
             other => format!("{{\"model_type\": \"{other}\"}}"),
         }
     }

@@ -7,14 +7,14 @@ use futures::StreamExt;
 use super::*;
 
 #[test]
-fn the_qwen_pack_may_take_the_group_flags() {
-    // GLM used to be in this loop. It serves on the base now, so its name resolves to the base's
-    // path: with a checkpoint it takes the group flags with no model set (serve.rs's parse test
-    // holds that), and without one it is refused by name.
+fn a_base_family_takes_the_group_flags_by_its_checkpoint() {
+    // Qwen3.6 FP8 serves on the base (doc 11 C2b), as GLM and both Qwen3.8 releases do: its
+    // name resolves to the base's path, so with a checkpoint the group flags are taken with no
+    // model set, and the checkpoint's own description names what is served.
     let model = sparkflash_model::descriptor::QWEN36_FLASH_35B_A3B_FP8_ID;
     let options =
-        ServeOptions::parse(tp4_args(&["--model", model])).expect("the pack takes the group flags");
-    assert_eq!(options.model.as_deref(), Some(model));
+        ServeOptions::parse(tp4_args(&["--model", model])).expect("the base takes the group flags");
+    assert_eq!(options.model, None);
     assert!(options.tp4.is_some());
 }
 
@@ -84,105 +84,29 @@ fn a_model_without_a_pack_takes_the_group_flags_to_the_dynamic_route() {
 }
 
 #[test]
-fn a_group_refuses_the_host_drivers_knobs() {
-    for model in [sparkflash_model::descriptor::QWEN36_FLASH_35B_A3B_FP8_ID] {
-        for (extra, flags) in [
-            (&["--concurrency", "2"][..], &["--concurrency"][..]),
-            (
-                &["--concurrency", "2", "--fuse-batch"][..],
-                &["--concurrency", "--fuse-batch"][..],
-            ),
-            (&["--kv-budget-gib", "24"][..], &["--kv-budget-gib"][..]),
-        ] {
-            let mut args = vec!["--model", model];
-            args.extend_from_slice(extra);
-            // Both groups step --fuse-batch lanes (PackArm::open_lanes).
-            if extra.contains(&"--fuse-batch") {
-                let options =
-                    ServeOptions::parse(tp4_args(&args)).expect("the group steps fused lanes");
-                assert!(options.fuse_batch && options.concurrency == 2);
-                continue;
-            }
-            let error = ServeOptions::parse(tp4_args(&args))
-                .expect_err("a group serves one request at a time");
-            for flag in flags {
-                assert!(error.contains(flag), "{model}: {error}");
-            }
-            assert!(error.contains("tensor-parallel group"), "{error}");
-        }
-    }
-}
-
-#[test]
-fn a_group_steps_fused_lanes_unless_told_one_at_a_time() {
+fn a_base_group_refuses_the_host_drivers_knobs() {
+    // The base batches with its own scheduler; --concurrency and --fuse-batch step the dynamic
+    // path's host driver, so a base group refuses both by name rather than ignoring them.
     let model = sparkflash_model::descriptor::QWEN36_FLASH_35B_A3B_FP8_ID;
-    {
-        // No flags: the group's arm opens lanes, so it steps four of them.
-        let options = ServeOptions::parse(tp4_args(&["--model", model])).expect("parses");
-        assert!(options.fuse_batch, "{model}: the group fuses by default");
-        assert_eq!(options.concurrency, sparkflash_model::GROUP_LANES);
-        // --fuse-batch alone takes the same default lane count.
-        let options =
-            ServeOptions::parse(tp4_args(&["--model", model, "--fuse-batch"])).expect("parses");
-        assert!(options.fuse_batch && options.concurrency == sparkflash_model::GROUP_LANES);
-        // --concurrency 1 is the opt-out: one request at a time through the group driver.
-        let options = ServeOptions::parse(tp4_args(&["--model", model, "--concurrency", "1"]))
-            .expect("parses");
-        assert!(!options.fuse_batch && options.concurrency == 1);
-        // One node keeps the host driver's default. It still names its weights: a run with none
-        // is refused at parse, so the tiny synthetic plan stands in for a checkpoint here.
-        let options = ServeOptions::parse([
-            "--model".to_owned(),
-            model.to_owned(),
-            "--synthetic".to_owned(),
-        ])
-        .expect("parses");
-        assert!(!options.fuse_batch && options.concurrency == 1);
+    for (extra, flag) in [
+        (&["--concurrency", "2"][..], "--concurrency"),
+        (&["--concurrency", "2", "--fuse-batch"][..], "--fuse-batch"),
+    ] {
+        let mut args = vec!["--model", model];
+        args.extend_from_slice(extra);
+        let error =
+            ServeOptions::parse(tp4_args(&args)).expect_err("the base has no host-driver lanes");
+        assert!(error.contains(flag), "{error}");
     }
 }
 
 #[test]
-fn every_rank_of_a_group_derives_the_same_window() {
-    use pack::{PackArm, QwenArm, Release};
-    use sparkflash_model::Qwen36;
+fn a_file_in_the_checkpoint_names_its_directory() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let config = Qwen36::tiny();
-    QwenArm::write_fixture(dir.path(), &config).expect("fixture");
-    // A file in the checkpoint names its directory.
     let file = dir.path().join(CHECKPOINT_CONFIG_NAME);
+    std::fs::write(&file, "{}").expect("write");
     assert_eq!(pack::checkpoint_directory(&file), dir.path());
-    let read = pack::read_config::<Qwen36>(dir.path()).expect("config");
-    assert_eq!(read.max_position_embeddings, config.max_position_embeddings);
-    assert!(config.max_position_embeddings < Qwen36::default_context());
-    // Without --context the pack's default is capped by the checkpoint's window, the same
-    // figure on every rank.
-    for rank in 0..2 {
-        let mut options =
-            ServeOptions::parse(tp4_args(&["--model", Qwen36::model_id()])).expect("parses");
-        options.tp4.as_mut().expect("group").rank = rank;
-        assert_eq!(
-            pack::pack_context::<Qwen36>(&options, &read),
-            Ok(config.max_position_embeddings)
-        );
-    }
-    let wide = ServeOptions::parse(tp4_args(&[
-        "--model",
-        Qwen36::model_id(),
-        "--context",
-        "1000000",
-    ]))
-    .expect("parses");
-    let error = pack::pack_context::<Qwen36>(&wide, &read).expect_err("past the window");
-    assert!(error.contains("outside 1..="), "{error}");
-    // A checkpoint without a config.json is refused rather than served from a carried release.
-    // (GLM's single-node arm had the same refusal; it serves on the base now, where the plan's
-    // own config check answers.)
-    let empty = tempfile::tempdir().expect("tempdir");
-    let error = pack::read_config::<Qwen36>(empty.path()).expect_err("no config");
-    assert!(
-        error.contains(&format!("cannot read the {} configuration", Qwen36::NAME)),
-        "{error}"
-    );
+    assert_eq!(pack::checkpoint_directory(dir.path()), dir.path());
 }
 
 #[test]
@@ -190,6 +114,8 @@ fn a_checkpoint_names_its_pack_from_its_own_config() {
     const GLM: &str = include_str!("../../../../models/configs/glm53_flash.hf.json");
     const QWEN: &str = include_str!("../../../../models/configs/qwen38_flash_next_nvfp4.hf.json");
     const QWEN_FP8: &str = include_str!("../../../../models/configs/qwen38_flash_next_fp8.hf.json");
+    const QWEN36_FP8: &str =
+        include_str!("../../../sparkflash-model/config/qwen36_flash_35b_a3b_fp8.hf.json");
     const DEEPSEEK: &str = include_str!(
         "../../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
     );
@@ -205,7 +131,7 @@ fn a_checkpoint_names_its_pack_from_its_own_config() {
     std::fs::write(qwen.path().join(CHECKPOINT_CONFIG_NAME), QWEN).expect("write");
     assert_eq!(
         pack::Pack::detect(qwen.path()).map(pack::Pack::model_id),
-        Some(sparkflash_model_qwen4_exp::MODEL_ID)
+        Some(sparkflash_model::descriptor::QWEN38_FLASH_NEXT_ID)
     );
 
     // The V4.1 document is the default arm's model; detection names it, and the serve path
@@ -229,19 +155,21 @@ fn a_checkpoint_names_its_pack_from_its_own_config() {
         "{error}"
     );
 
-    // The FP8 release serves on the base too (doc 11 C2a): no pack is detected for it, and its
+    // The Qwen3.8 FP8 release (doc 11 C2a) and Qwen3.6 FP8 (C2b) serve on the base too: each
     // checkpoint alone is refused by name in the same words.
-    let fp8 = tempfile::tempdir().expect("tempdir");
-    std::fs::write(fp8.path().join(CHECKPOINT_CONFIG_NAME), QWEN_FP8).expect("write");
-    let error = ServeOptions::parse(vec![
-        "--checkpoint".to_owned(),
-        fp8.path().display().to_string(),
-    ])
-    .expect_err("a base release needs a rank");
-    assert!(
-        error.contains("serves on the base as a device group"),
-        "{error}"
-    );
+    for config in [QWEN_FP8, QWEN36_FP8] {
+        let fp8 = tempfile::tempdir().expect("tempdir");
+        std::fs::write(fp8.path().join(CHECKPOINT_CONFIG_NAME), config).expect("write");
+        let error = ServeOptions::parse(vec![
+            "--checkpoint".to_owned(),
+            fp8.path().display().to_string(),
+        ])
+        .expect_err("a base release needs a rank");
+        assert!(
+            error.contains("serves on the base as a device group"),
+            "{error}"
+        );
+    }
 }
 
 #[test]
@@ -252,15 +180,6 @@ fn only_a_read_timeout_counts_as_an_idle_control_wait() {
     assert!(control_read_is_idle(&timed_out));
     let reset = Tp4ControlError::Io(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
     assert!(!control_read_is_idle(&reset));
-}
-
-#[test]
-fn the_glm_cluster_snapshot_names_the_model_the_fabric_and_the_served_context() {
-    let snapshot = pack::pack_cluster_snapshot(sparkflash_model::descriptor::GLM53_FLASH_ID, 4_096);
-    assert_eq!(snapshot.model, sparkflash_model::descriptor::GLM53_FLASH_ID);
-    assert_eq!(snapshot.fabric_mode, "tp4-tcp");
-    assert_eq!(snapshot.max_seq_len, 4_096);
-    assert!(snapshot.nodes.is_empty());
 }
 
 fn engine_request(prompt: &[u32], max_tokens: usize) -> EngineRequest {
@@ -1205,48 +1124,25 @@ fn tp4_stats_keep_the_reference_shape_and_name_the_fabric() {
 
 #[test]
 fn the_checkpoint_gate_serves_language_parts_and_deepseek_vision() {
-    // Qwen stages no vision tower; DeepSeek's device arm runs the 14-patch one.
-    let cubins = std::env::var_os(sparkflash_ops::parts::CUBIN_DIR_ENV);
-    for (name, text) in [
-        (
-            "Qwen3.6",
-            include_str!("../../../sparkflash-model/config/qwen36_flash_35b_a3b_fp8.hf.json"),
-        ),
-        // GLM is not a pack any more: its checkpoint takes the base's path, whose gate is the
-        // plan check (`check_checkpoint_plan`), not the pack catalogue.
-    ] {
-        let dir = tempfile::tempdir().expect("a temporary checkpoint");
-        std::fs::write(dir.path().join(CHECKPOINT_CONFIG_NAME), text).expect("the config");
-        // SAFETY: the value is restored before the next document.
-        unsafe { std::env::remove_var(sparkflash_ops::parts::CUBIN_DIR_ENV) };
-        let parsed = ServeOptions::parse(vec![
-            "--checkpoint".to_owned(),
-            dir.path().to_string_lossy().to_string(),
-        ]);
-        if let Some(value) = cubins.as_ref() {
-            unsafe { std::env::set_var(sparkflash_ops::parts::CUBIN_DIR_ENV, value) };
-        }
-        // A CPU-only build embeds no pack image, so the language parts themselves are missing
-        // and the gate names them. What must never be missing is the unserved vision tower.
-        let missing: Vec<sparkflash_model::Part> = sparkflash_ops::parts::missing_loadable(
-            &sparkflash_model::Architecture::from_json(text).expect("the released config"),
-            sparkflash_model::Target::Sm121,
-        )
-        .into_iter()
-        .filter(|part| !sparkflash_ops::parts::is_vision_part(*part))
-        .collect();
-        if missing.is_empty() {
-            let options =
-                parsed.unwrap_or_else(|error| panic!("{name}: the checkpoint must parse: {error}"));
-            assert!(options.model.is_some(), "{name}: detection selects the arm");
-        } else {
-            let error = parsed.expect_err("an unembedded pack image still refuses");
-            assert!(!error.contains("vision"), "{name}: {error}");
-            for part in missing {
-                assert!(error.contains(&part.to_string()), "{name}: {error}");
-            }
-        }
-    }
+    // No release is a pack any more (doc 11 C2b): Qwen3.6's checkpoint is the base's, so without
+    // a --tp4-rank it is refused as a device group rather than gated as a pack. DeepSeek's device
+    // arm runs the 14-patch tower.
+    let dir = tempfile::tempdir().expect("a temporary checkpoint");
+    std::fs::write(
+        dir.path().join(CHECKPOINT_CONFIG_NAME),
+        include_str!("../../../sparkflash-model/config/qwen36_flash_35b_a3b_fp8.hf.json"),
+    )
+    .expect("the config");
+    let error = ServeOptions::parse(vec![
+        "--checkpoint".to_owned(),
+        dir.path().to_string_lossy().to_string(),
+    ])
+    .expect_err("Qwen3.6 serves on the base as a device group");
+    assert!(
+        error.contains("serves on the base as a device group"),
+        "{error}"
+    );
+    assert!(!error.contains("vision"), "{error}");
     let released = include_str!(
         "../../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
     );

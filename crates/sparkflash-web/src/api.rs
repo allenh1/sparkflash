@@ -295,7 +295,10 @@ impl WebState {
             return Ok(());
         }
         let config = self.usable_config()?;
-        if config.is_solo() || !config.binary_path().is_file() {
+        // A plan whose every rank is this Spark has nothing to copy: the binary, kernels and
+        // NCCL it launches are this process's own.
+        let all_local = config.cluster.nodes.iter().all(|node| node.local);
+        if config.is_solo() || all_local || !config.binary_path().is_file() {
             return Ok(());
         }
         let jobs = self.jobs.list();
@@ -800,11 +803,12 @@ async fn state_snapshot(State(web): State<WebState>) -> Json<StateView> {
                     prefill_chunk: profile.lane_group,
                 })
                 .collect(),
-            // The one-Spark offer: Qwen3.6 on the dynamic engine, the one-rank release (doc 11
-            // C2a moved Qwen3.8 FP8 onto the base's four-rank group).
+            // The one-Spark offer: Qwen3.6, the one-rank release, which serves on the base as a
+            // group of one (doc 11 C2b) at its deployment's engine.
             solo: SoloDefaults {
                 weights: QWEN36_WEIGHTS_ID,
-                engine: DYNAMIC_ENGINE_ID,
+                engine: crate::config::profile_for_weights(QWEN36_WEIGHTS_ID)
+                    .map_or(DYNAMIC_ENGINE_ID, |profile| profile.engine),
                 id: QWEN36_MODEL_ID,
                 context_tokens: sparkflash_model::descriptor::QWEN36_CONTEXT_TOKENS,
             },
@@ -2255,15 +2259,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_solo_qwen36_config_is_saved_and_reported_as_one_world() {
+    async fn a_one_spark_qwen36_config_is_saved_and_reported_as_one_world() {
         let dir = tempfile::tempdir().expect("tempdir");
         let app = test_router(test_state(dir.path()));
         let mut config = SparkConfig::default();
         config.model.weights = crate::config::QWEN36_WEIGHTS_ID.to_owned();
         config.model.id = crate::config::QWEN36_MODEL_ID.to_owned();
         config.model.checkpoint = "/data/Qwen3.6-35B-A3B-FP8".to_owned();
-        config.model.cubins.clear();
-        config.engine.kind = crate::config::DYNAMIC_ENGINE_ID.to_owned();
+        config.engine.kind = crate::config::QWEN_ENGINE_ID.to_owned();
         config.runtime.max_context_tokens = sparkflash_model::descriptor::QWEN36_CONTEXT_TOKENS;
         config.cluster.nodes = vec![crate::config::NodeConfig::new("this-spark.local", "", true)];
         let response = app
@@ -2283,7 +2286,9 @@ mod tests {
             .expect("response");
         assert_eq!(response.status(), StatusCode::OK);
         let saved = SparkConfig::load(&dir.path().join("sparkflash.toml")).expect("saved");
-        assert!(saved.is_solo());
+        // A base group of one (doc 11 C2b): one node, launched by the group launcher.
+        assert_eq!(saved.world_size(), 1);
+        assert!(!saved.is_solo());
         assert_eq!(saved.cluster.nodes[0].peer, "");
 
         let state = body_json(
@@ -2306,6 +2311,10 @@ mod tests {
         assert_eq!(
             state["supported"]["solo"]["weights"],
             crate::config::QWEN36_WEIGHTS_ID
+        );
+        assert_eq!(
+            state["supported"]["solo"]["engine"],
+            crate::config::QWEN_ENGINE_ID
         );
     }
 

@@ -178,15 +178,13 @@ pub struct Deployment {
 
 /// Which serving code boots an arm's checkpoint.
 ///
-/// The arm states it, so the serving table cannot disagree with it: an arm that says [Self::Pack]
-/// and has no row in the CLI's typed-pack table fails a test there instead of falling through to
-/// the dynamic route at boot.
+/// The arm states it, so the serving table cannot disagree with it. No release brings a typed
+/// pack of its own any more (doc 11 C2b): a release is the reference, a family on the base, or
+/// Dory's dynamic path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
     /// The V4.1 reference/TP4 engine.
     Reference,
-    /// A typed pack arm behind the generic host driver: a `Release` impl and one typed-pack row.
-    Pack,
     /// The dynamic path: the checkpoint's own arm, opened from its configuration.
     Dynamic,
     /// The base's engine, serving the checkpoint from its own description: the V4.1 path,
@@ -535,8 +533,8 @@ impl Arm for Qwen36 {
     fn conversion(&self) -> Conversion {
         Conversion {
             world_size: 1,
-            converter: Converter::Walk,
-            name: "dynamic",
+            converter: Converter::Base,
+            name: "Qwen3.6-FP8",
         }
     }
     fn group(&self) -> GroupDefaults {
@@ -550,23 +548,22 @@ impl Arm for Qwen36 {
     }
     fn deployment(&self) -> Option<Deployment> {
         Some(Deployment {
-            // The dynamic engine launches Qwen3.5-MoE from the checkpoint: the FP8 release on
-            // the Qwen pack's device arm, a BF16 one on the shared CPU host reference, both at
-            // one rank (sparkflash_ops::parts::dynamic_device_arm decides which).
-            engine: engine::DYNAMIC,
+            // A 35 GB release: one Spark holds it, so its group is one rank, converted and
+            // launched as every base group is (doc 11 C2b, D204).
+            engine: engine::QWEN,
             search: "Qwen3.6",
             world_size: 1,
             org: "Qwen",
-            requires_conversion: false,
-            requires_cubins: false,
-            lane_group: false,
+            requires_conversion: true,
+            requires_cubins: true,
+            lane_group: true,
         })
     }
     fn source(&self) -> Source {
         Source {
-            crate_name: "sparkflash-model-qwen4-exp",
-            route: Route::Pack,
-            switches: &["SPARKFLASH_QWEN4_"],
+            crate_name: "sparkflash-model-deepseek-v41",
+            route: Route::Base,
+            switches: &[],
         }
     }
 }

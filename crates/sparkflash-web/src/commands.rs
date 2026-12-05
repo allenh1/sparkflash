@@ -730,14 +730,37 @@ mod tests {
     }
 
     #[test]
-    fn a_solo_qwen36_launch_uses_the_local_script_and_no_ssh() {
+    fn a_one_spark_qwen36_launch_is_the_group_launcher_at_world_one() {
+        // Doc 11 C2b: Qwen3.6 serves on the base, so one Spark is a group of one that the group
+        // launcher starts on this Spark (rank 0 is local, so no ssh).
         let mut config = SparkConfig::default();
         config.model.weights = crate::config::QWEN36_WEIGHTS_ID.to_owned();
         config.model.id = crate::config::QWEN36_MODEL_ID.to_owned();
         config.model.checkpoint = "/data/Qwen3.6-35B-A3B-FP8".to_owned();
+        config.engine.kind = crate::config::QWEN_ENGINE_ID.to_owned();
+        config.runtime.max_context_tokens = sparkflash_model::descriptor::QWEN36_CONTEXT_TOKENS;
+        config.cluster.nodes = vec![crate::config::NodeConfig::new("this-spark.local", "", true)];
+        let command = serve_action_command(&config, ServeAction::Launch);
+        assert_eq!(command.program, "bash");
+        assert!(command.args[0].ends_with("scripts/serve-four-node.sh"));
+        assert_eq!(command.env["SPARK_WORLD"], "1");
+        assert_eq!(command.env["SPARK_LOCAL_RANKS"], "0");
+        assert_eq!(
+            command.env["SPARKFLASH_MODEL"],
+            crate::config::QWEN36_WEIGHTS_ID
+        );
+        assert!(!command.env.contains_key("SPARKFLASH_QWEN_CONVERTED_DIR"));
+    }
+
+    #[test]
+    fn a_dynamic_launch_uses_the_local_script_and_no_ssh() {
+        let mut config = SparkConfig::default();
+        config.model.weights = crate::config::DORY_WEIGHTS_ID.to_owned();
+        config.model.id = sparkflash_model::descriptor::DORY1_0_4B_BF16_ID.to_owned();
+        config.model.checkpoint = "/data/Dory1.0-4B".to_owned();
         config.model.cubins.clear();
         config.engine.kind = crate::config::DYNAMIC_ENGINE_ID.to_owned();
-        config.runtime.max_context_tokens = sparkflash_model::descriptor::QWEN36_CONTEXT_TOKENS;
+        config.runtime.max_context_tokens = 4_096;
         config.cluster.nodes = vec![crate::config::NodeConfig::new("this-spark.local", "", true)];
         let command = serve_action_command(&config, ServeAction::Launch);
         assert_eq!(command.program, "bash");
@@ -745,13 +768,9 @@ mod tests {
         assert_eq!(command.args[1], "launch");
         assert_eq!(
             command.env["SPARKFLASH_MODEL"],
-            crate::config::QWEN36_WEIGHTS_ID
+            crate::config::DORY_WEIGHTS_ID
         );
-        assert_eq!(
-            command.env["SPARKFLASH_CONTEXT"],
-            sparkflash_model::descriptor::QWEN36_CONTEXT_TOKENS.to_string()
-        );
-        assert!(!command.env.contains_key("SPARKFLASH_QWEN_CONVERTED_DIR"));
+        assert_eq!(command.env["SPARKFLASH_CONTEXT"], "4096");
         assert!(!command.args.iter().any(|arg| arg == "ssh"));
         assert_eq!(command.label, "Start server");
     }
