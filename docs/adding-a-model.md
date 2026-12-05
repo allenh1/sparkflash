@@ -245,6 +245,6 @@ conformance suite all run. GLM is the first model moving onto the base
 
 Not built yet: the producer-capture script (step 6), converting and serving straight from the
 description, and the chat-template engine (step 7). Until those land, the released models still
-serve through their own crates. `sparkflash onboard --emit DIR` can still write a crate
-skeleton, and [arm-reference.md](arm-reference.md) describes those internals, but that route
-is being retired. Ask the owner before adding a crate.
+serve through their own crates. `sparkflash onboard <id> --emit` writes the layout the base
+derives from the checkpoint's headers into the layout cache (`--into DIR` puts it elsewhere),
+where convert and serve read it; it writes no crate. Ask the owner before adding a crate.

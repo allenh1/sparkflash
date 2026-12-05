@@ -487,6 +487,13 @@ Serving cannot lose its model dispatch while a released model still serves from 
     `SPARKFLASH_DENSE_DEVICE=1` requires the base and `=0` keeps the host reference. The dense
     walk's device group, its `dynamic` rank-file format and `--fuse-batch` are deleted.
     `Converter::Direct` names Dory, which reads safetensors.
+  * **C3c, recorded 2026-12-05.** `sparkflash onboard <id> --emit` derives the layout from the
+    checkpoint's safetensors headers alone (a local snapshot, `--config` beside its shards, or the
+    Hub's headers; the tensor index answers names and specs and refuses bytes) and writes it as
+    `<id>.toml` in the layout cache, or under `--into DIR`. The text is what serve derives from the
+    opened shards, for every derived fixture. A file there is never overwritten; a checkpoint a
+    shipped or cached layout describes needs none; no headers, or a part the derivation lacks, is
+    refused by name. The dense crate's crate writer is no longer called.
 * **C4. Inkling's open bar: not in this milestone.** The block-residual gate's entry accuracy is
   1.032e-5 against a 1e-5 bar (doc 09 section 9). The owner will revisit it later (Q8). Milestone 6
   neither fixes nor accepts it, and Inkling serves as it does today. Inkling's prefill ceiling is

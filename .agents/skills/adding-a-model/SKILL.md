@@ -597,6 +597,6 @@ The stages above describe the end of plan 05. Today:
 | 9 template engine and parser registry | not yet (milestone 6) |
 
 Until milestone 6 lands, a released model still serves through its crate, and a new model that
-must serve before then is the owner's decision. `sparkflash onboard --emit DIR` still writes a
-crate skeleton and [docs/arm-reference.md](../../../docs/arm-reference.md) describes those
-internals; do not add a crate without that decision.
+must serve before then is the owner's decision. `sparkflash onboard <id> --emit` writes the
+layout the base derives from the checkpoint's headers into the layout cache (`--into DIR` puts it
+elsewhere); it writes no crate, and none is added without that decision.

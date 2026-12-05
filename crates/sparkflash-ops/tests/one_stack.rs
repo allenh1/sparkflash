@@ -105,8 +105,8 @@ fn no_model_crate_depends_on_another_model_crate() {
                 .file_name()
                 .and_then(|name| name.to_str())
                 .unwrap_or("");
-            // The shared dense host is the base a family's own parts plug into
-            // (`sparkflash onboard --emit` writes a crate on it), not a peer arm.
+            // The shared dense host is the host reference a derived checkpoint's parity is
+            // judged against, not a peer arm.
             if other_name == name || other_name == SHARED_HOST {
                 continue;
             }

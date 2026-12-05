@@ -119,6 +119,39 @@ impl TensorIndex {
     }
 }
 
+/// The index as a source of names and specs alone: a layout derived from a checkpoint's headers
+/// ([crate::weights::WeightSource::names], [crate::weights::WeightSource::spec]) reads no weight,
+/// so `sparkflash onboard` can derive one from a Hub checkpoint's headers. Asking it for bytes is
+/// refused by name: an index holds headers, not tensors.
+impl crate::weights::WeightSource for TensorIndex {
+    fn names(&self) -> Vec<String> {
+        self.tensors
+            .iter()
+            .map(|tensor| tensor.name.clone())
+            .collect()
+    }
+
+    fn spec(&self, name: &str) -> Result<TensorSpec, WeightError> {
+        let tensor = self.get(name).ok_or_else(|| WeightError::Missing {
+            name: name.to_owned(),
+        })?;
+        tensor.logical_spec().map_err(|error| WeightError::Refused {
+            name: name.to_owned(),
+            detail: error.to_string(),
+        })
+    }
+
+    fn read(&self, name: &str) -> Result<Vec<u8>, WeightError> {
+        Err(WeightError::Refused {
+            name: name.to_owned(),
+            detail: format!(
+                "the tensor index of {} holds safetensors headers, not weights",
+                self.source
+            ),
+        })
+    }
+}
+
 /// Why a tensor index could not be read.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum IndexError {
@@ -637,6 +670,31 @@ mod tests {
             .collect();
         write_checkpoint(dir, &tensors, shards).expect("the fixture writes");
         specs
+    }
+
+    #[test]
+    fn an_index_answers_names_and_logical_specs_and_refuses_bytes() {
+        use crate::weights::WeightSource;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let specs = checkpoint(dir.path(), 2);
+        let index = read_local(dir.path()).expect("the headers read");
+        let mut names: Vec<String> = specs.iter().map(|spec| spec.name.clone()).collect();
+        names.sort();
+        assert_eq!(WeightSource::names(&index), names);
+        for spec in &specs {
+            assert_eq!(&index.spec(&spec.name).expect("a described tensor"), spec);
+        }
+        assert!(matches!(
+            index.spec("model.absent.weight"),
+            Err(WeightError::Missing { .. })
+        ));
+        let refused = index
+            .read(&specs[0].name)
+            .expect_err("an index holds no bytes");
+        assert!(
+            refused.to_string().contains("headers, not weights"),
+            "{refused}"
+        );
     }
 
     #[test]
