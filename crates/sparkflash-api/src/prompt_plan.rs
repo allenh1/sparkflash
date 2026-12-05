@@ -211,11 +211,12 @@ pub fn chat_prompt_ids(seam: &dyn PromptCodec, plan: &PromptPlan) -> Result<Vec<
 
 /// A chat body's prompt ids by the chat route's own checks, in its order, less the ones that do
 /// not touch the prompt (choice count, logprobs, model name). `constrained`: the engine enforces
-/// schemas and forced calls.
+/// schemas and forced calls; `reply`: the model's reply format, which opens a forced call.
 pub fn chat_prompt(
     seam: &dyn PromptCodec,
     body: &Value,
     constrained: bool,
+    reply: &crate::reply::Reply,
 ) -> Result<Vec<u32>, ApiError> {
     let controls = seam.controls();
     check_template_kwargs(body, controls)?;
@@ -228,6 +229,7 @@ pub fn chat_prompt(
         request.tool_choice.as_ref(),
         request.parallel_tool_calls,
         constrained,
+        reply,
     )?;
     strip_unoffered_tools(Some(&mut raw), policy.tools_offered);
     refuse_empty_messages(&request)?;

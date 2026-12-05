@@ -51,6 +51,33 @@ const ARG_VALUE_OPEN: &str = "<arg_value>";
 /// The marker that closes one argument's value.
 const ARG_VALUE_CLOSE: &str = "</arg_value>";
 
+/// Whether `name` can be written between the call's markers: an angle bracket or a line break
+/// would start a marker or end the name early.
+fn writable(name: &str) -> bool {
+    !name.is_empty() && !name.contains(['<', '>', '\n', '\r'])
+}
+
+/// The text that opens a forced call to `function` (an OpenAI function object), or None when its
+/// name cannot be written. The one required parameter, when there is one, is opened too.
+pub fn forced_call(function: &Value) -> Option<String> {
+    let name = function
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| writable(name))?;
+    let mut text = format!("{CALL_OPEN}{name}");
+    if let [parameter] = super::required_parameters(function).as_slice()
+        && writable(parameter)
+    {
+        text.push_str(&format!(
+            "{ARG_KEY_OPEN}{parameter}{ARG_KEY_CLOSE}{ARG_VALUE_OPEN}"
+        ));
+    }
+    Some(text)
+}
+
+/// The text that opens a call to any of the offered tools: `tool_choice` "required".
+pub const OPEN_CALL: &str = CALL_OPEN;
+
 /// One parsed GLM answer fragment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArgKeyEvent {
@@ -293,6 +320,8 @@ impl InferenceEngine for ArgKeyReplyEngine {
         let inner = Arc::clone(&self.inner);
         Box::pin(async_stream::stream! {
             let mut parser = ArgKeyStreamParser::new(thinking).lifting(lift);
+            // A forced call's opening ends the prompt: the parser reads it ahead of the reply.
+            let mut prefix = request.reply_prefix.clone();
             let mut events = inner.generate(request);
             let mut finished: Option<(
                 FinishReason,
@@ -302,6 +331,7 @@ impl InferenceEngine for ArgKeyReplyEngine {
             while let Some(event) = events.next().await {
                 match event {
                     EngineEvent::ContentDelta(text) => {
+                        let text = super::prefixed(prefix.take(), text);
                         for parsed in parser.feed(&text) {
                             yield glm_engine_event(parsed);
                         }
@@ -316,6 +346,11 @@ impl InferenceEngine for ArgKeyReplyEngine {
                         return;
                     }
                     other => yield other,
+                }
+            }
+            if let Some(prefix) = prefix.take() {
+                for parsed in parser.feed(&prefix) {
+                    yield glm_engine_event(parsed);
                 }
             }
             for parsed in parser.finish() {

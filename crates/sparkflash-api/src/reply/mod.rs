@@ -97,6 +97,30 @@ pub struct ReplyFormat {
     /// The engine layer that reads this format's replies, or None where the router parses them.
     /// The flag says the wrapped engine already splits the reasoning channel ([Layer::CallsOnly]).
     pub layer: Option<fn(Arc<dyn InferenceEngine>, bool) -> Arc<dyn InferenceEngine>>,
+    /// The text that opens a forced call to one function (an OpenAI function object), or None
+    /// when the function's name cannot be written in this format (doc 11 T2).
+    pub forced_call: fn(&Value) -> Option<String>,
+    /// The text that opens a call to any offered tool (`tool_choice` "required"), or None when
+    /// the format names the tool before anything every call shares.
+    pub open_call: Option<&'static str>,
+}
+
+/// `text` with a forced call's opening in front of it, when there is one still to read.
+pub(crate) fn prefixed(prefix: Option<String>, text: String) -> String {
+    match prefix {
+        Some(prefix) => prefix + &text,
+        None => text,
+    }
+}
+
+/// The names of `function`'s required parameters, in the schema's order.
+pub(crate) fn required_parameters(function: &Value) -> Vec<&str> {
+    function
+        .get("parameters")
+        .and_then(|parameters| parameters.get("required"))
+        .and_then(Value::as_array)
+        .map(|required| required.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default()
 }
 
 /// What the engine a reply layer wraps already does with the reply.
@@ -142,6 +166,8 @@ pub static FORMATS: [ReplyFormat; 4] = [
         at_router: true,
         parse: parse_dsml,
         layer: None,
+        forced_call: dsml::forced_call,
+        open_call: Some(dsml::OPEN_CALL),
     },
     ReplyFormat {
         name: "tool_call_arg_key",
@@ -150,6 +176,8 @@ pub static FORMATS: [ReplyFormat; 4] = [
         at_router: false,
         parse: parse_arg_key,
         layer: Some(layer_arg_key),
+        forced_call: tool_call_arg_key::forced_call,
+        open_call: Some(tool_call_arg_key::OPEN_CALL),
     },
     ReplyFormat {
         name: "tool_call_function",
@@ -158,6 +186,8 @@ pub static FORMATS: [ReplyFormat; 4] = [
         at_router: false,
         parse: parse_function,
         layer: Some(layer_function),
+        forced_call: tool_call_function::forced_call,
+        open_call: Some(tool_call_function::OPEN_CALL),
     },
     ReplyFormat {
         name: "typed_messages",
@@ -166,6 +196,8 @@ pub static FORMATS: [ReplyFormat; 4] = [
         at_router: false,
         parse: parse_typed_messages,
         layer: Some(layer_typed_messages),
+        forced_call: typed_messages::forced_call,
+        open_call: None,
     },
 ];
 
@@ -308,6 +340,46 @@ pub struct Reply {
     /// Whether a plain reply refuses a request that offers tools (the default; the waiver is
     /// SPARKFLASH_IGNORE_UNAPPLIED_OPTIONS).
     refuse_tools: bool,
+    /// Why a call cannot be forced in this reply, when the model's own prompt does not open its
+    /// call the way the format's forced prefix does (checked by the probe at load).
+    unforced: Option<&'static str>,
+}
+
+/// Why `tool_choice` cannot force a call in a model's reply format.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ForceError {
+    /// The model's prompt never writes a call.
+    #[error("this model's chat template never writes a tool call, so none can be forced")]
+    Plain,
+    /// The model's own prompt does not open its call as the format's forced prefix does.
+    #[error(
+        "this model's chat template does not open its tool call the way a forced {format} call \
+         would ({why}), so the call is not forced"
+    )]
+    Unverified {
+        /// The format's name.
+        format: &'static str,
+        /// What the probe found.
+        why: &'static str,
+    },
+    /// The function's name cannot be written in the format.
+    #[error(
+        "its name holds a character the {format} call syntax reserves, so it cannot be written \
+         into a forced tool call"
+    )]
+    Unwritable {
+        /// The format's name.
+        format: &'static str,
+    },
+    /// The format names the tool before anything every call shares.
+    #[error(
+        "a {format} call names its tool before anything every tool's call shares, so \
+         \"required\" with several tools cannot be forced; name one function in tool_choice"
+    )]
+    NoOpenCall {
+        /// The format's name.
+        format: &'static str,
+    },
 }
 
 impl Reply {
@@ -323,6 +395,7 @@ impl Reply {
             .map(|format| Self {
                 format: Some(format),
                 refuse_tools: true,
+                unforced: None,
             })
             .ok_or_else(|| ReplyError::Unknown(name.to_owned()))
     }
@@ -333,6 +406,7 @@ impl Reply {
         Self {
             format: None,
             refuse_tools: true,
+            unforced: None,
         }
     }
 
@@ -389,10 +463,7 @@ impl Reply {
             return matched
                 .iter()
                 .find(|format| format.name == name)
-                .map(|format| Self {
-                    format: Some(format),
-                    refuse_tools: true,
-                })
+                .map(|format| Self::probed(format, &probe))
                 .ok_or_else(|| ReplyError::NamedNotMatched {
                     name: name.to_owned(),
                     matched: names(&matched),
@@ -403,14 +474,69 @@ impl Reply {
                 tried: known_formats(),
                 reply: probe.reply().to_owned(),
             }),
-            [format] => Ok(Self {
-                format: Some(format),
-                refuse_tools: true,
-            }),
+            [format] => Ok(Self::probed(format, &probe)),
             _ => Err(ReplyError::Ambiguous {
                 matched: names(&matched),
             }),
         }
+    }
+
+    /// `format`, with whether the model's own prompt opens its call the way the format's forced
+    /// prefixes do: the probe's call is written by the model's template, so a forced opening
+    /// that it does not contain would start a call the model was never trained to write.
+    fn probed(format: &'static ReplyFormat, probe: &probe::Probe) -> Self {
+        let reply = probe.reply();
+        let unforced = match (format.forced_call)(&probe::function()) {
+            None => Some("the probe tool's name cannot be written"),
+            Some(prefix) if !reply.contains(&prefix) => {
+                Some("its probe call does not contain the forced opening of the probe tool")
+            }
+            Some(_) if format.open_call.is_some_and(|open| !reply.contains(open)) => {
+                Some("its probe call does not contain the forced opening of any tool")
+            }
+            Some(_) => None,
+        };
+        Self {
+            format: Some(format),
+            refuse_tools: true,
+            unforced,
+        }
+    }
+
+    fn forcing(&self) -> Result<&'static ReplyFormat, ForceError> {
+        let format = self.format.ok_or(ForceError::Plain)?;
+        match self.unforced {
+            Some(why) => Err(ForceError::Unverified {
+                format: format.name,
+                why,
+            }),
+            None => Ok(format),
+        }
+    }
+
+    /// The text that opens a forced call to `function` (an OpenAI function object), in this
+    /// model's format.
+    ///
+    /// # Errors
+    ///
+    /// [ForceError] when this model's calls cannot be forced or the name cannot be written.
+    pub fn forced_call(&self, function: &Value) -> Result<String, ForceError> {
+        let format = self.forcing()?;
+        (format.forced_call)(function).ok_or(ForceError::Unwritable {
+            format: format.name,
+        })
+    }
+
+    /// The text that opens a call to any offered tool (`tool_choice` "required").
+    ///
+    /// # Errors
+    ///
+    /// [ForceError] when this model's calls cannot be forced or the format has no such opening.
+    pub fn open_call(&self) -> Result<&'static str, ForceError> {
+        let format = self.forcing()?;
+        format.open_call.ok_or(ForceError::NoOpenCall {
+            format: format.name,
+        })
     }
 
     /// The format a checkpoint's replies are read in: [Self::choose] over `codec`, stopping where
@@ -486,6 +612,7 @@ impl Reply {
         Self {
             format: FORMATS.iter().find(|format| format.at_router),
             refuse_tools: true,
+            unforced: None,
         }
     }
 
@@ -499,6 +626,86 @@ impl Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn function(name: &str, required: &[&str]) -> Value {
+        let properties: serde_json::Map<String, Value> = required
+            .iter()
+            .map(|key| ((*key).to_owned(), serde_json::json!({"type": "string"})))
+            .collect();
+        serde_json::json!({
+            "name": name,
+            "parameters": {"type": "object", "properties": properties, "required": required},
+        })
+    }
+
+    /// Each format opens a forced call in its own call syntax, the one required parameter
+    /// included; several leave the first to the model.
+    #[test]
+    fn each_format_opens_a_forced_call_in_its_own_syntax() {
+        let one = function("read_file", &["path"]);
+        let two = function("read_file", &["path", "mode"]);
+        assert_eq!(
+            tool_call_arg_key::forced_call(&one).as_deref(),
+            Some("<tool_call>read_file<arg_key>path</arg_key><arg_value>")
+        );
+        assert_eq!(
+            tool_call_arg_key::forced_call(&two).as_deref(),
+            Some("<tool_call>read_file")
+        );
+        assert_eq!(
+            tool_call_function::forced_call(&one).as_deref(),
+            Some("<tool_call>\n<function=read_file>\n<parameter=path>\n")
+        );
+        assert_eq!(
+            tool_call_function::forced_call(&two).as_deref(),
+            Some("<tool_call>\n<function=read_file>\n")
+        );
+        assert_eq!(
+            typed_messages::forced_call(&one).as_deref(),
+            Some(
+                "<|message_model|>read_file<|content_invoke_tool_json|>\
+                 {\"name\":\"read_file\",\"args\":{"
+            )
+        );
+    }
+
+    /// A name the format's call syntax reserves a character of is not written: a named
+    /// tool_choice is refused, and a parameter name is left to the model.
+    #[test]
+    fn unwritable_names_are_refused_by_each_format() {
+        for name in ["a<b", "a>b", "a\nb", ""] {
+            let tool = function(name, &[]);
+            assert_eq!(tool_call_arg_key::forced_call(&tool), None, "{name:?}");
+            assert_eq!(tool_call_function::forced_call(&tool), None, "{name:?}");
+            assert_eq!(typed_messages::forced_call(&tool), None, "{name:?}");
+        }
+        assert_eq!(tool_call_function::forced_call(&function("a=b", &[])), None);
+        assert_eq!(typed_messages::forced_call(&function("a|b", &[])), None);
+        assert_eq!(
+            tool_call_function::forced_call(&function("f", &["a=b"])).as_deref(),
+            Some("<tool_call>\n<function=f>\n")
+        );
+        let reply = Reply::named("tool_call_function").expect("format");
+        assert_eq!(
+            reply.forced_call(&function("a=b", &[])),
+            Err(ForceError::Unwritable {
+                format: "tool_call_function"
+            })
+        );
+    }
+
+    /// Typed messages name the tool first, so "required" over several tools has no opening.
+    #[test]
+    fn typed_messages_have_no_opening_shared_by_every_tool() {
+        let reply = Reply::named("typed_messages").expect("format");
+        assert_eq!(
+            reply.open_call(),
+            Err(ForceError::NoOpenCall {
+                format: "typed_messages"
+            })
+        );
+        assert!(reply.forced_call(&function("lookup", &[])).is_ok());
+    }
 
     fn call() -> ParsedCall {
         ParsedCall {

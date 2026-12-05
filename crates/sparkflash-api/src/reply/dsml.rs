@@ -173,6 +173,55 @@ fn arguments_json(parameters: &[(String, bool, String)]) -> Option<String> {
     Some(format!("{{{}}}", pairs.join(", ")))
 }
 
+/// Whether `name` can be written as a DSML attribute value: the prefix is spelled into the prompt
+/// unescaped, so a quote, an angle bracket or a line break would end the attribute or the tag early
+/// and leave the model continuing a malformed block.
+fn dsml_attribute_safe(name: &str) -> bool {
+    !name.is_empty() && !name.contains(['"', '<', '>', '\n', '\r'])
+}
+
+/// The text that opens a forced call to `function` (an OpenAI function object), or None when its
+/// name cannot be written as an attribute value. The one required parameter, when there is one,
+/// is opened too; several leave the model to name the first.
+pub fn forced_call(function: &Value) -> Option<String> {
+    let name = function
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| dsml_attribute_safe(name))?;
+    let params = function.get("parameters");
+    let required = params
+        .and_then(|p| p.get("required"))
+        .and_then(Value::as_array);
+    if let Some(req) = required {
+        if req.len() == 1
+            && let Some(req_param) = req[0].as_str()
+            && dsml_attribute_safe(req_param)
+        {
+            let is_string = params
+                .and_then(|p| p.get("properties"))
+                .and_then(|props| props.get(req_param))
+                .and_then(|schema| schema.get("type"))
+                .and_then(Value::as_str)
+                == Some("string");
+            let flag = if is_string { "true" } else { "false" };
+            return Some(format!(
+                "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"{name}\">\n<｜DSML｜ parameter name=\"{req_param}\" string=\"{flag}\">"
+            ));
+        }
+        if !req.is_empty() {
+            return Some(format!(
+                "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"{name}\">\n<｜DSML｜ parameter name=\""
+            ));
+        }
+    }
+    Some(format!(
+        "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"{name}\">\n"
+    ))
+}
+
+/// The text that opens a call to any of the offered tools: `tool_choice` "required".
+pub const OPEN_CALL: &str = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"";
+
 /// The OpenAI error code carried by a streaming DSML refusal.
 pub const TOOL_STREAM_REFUSAL_CODE: &str = "tool_call_parse_error";
 
@@ -655,10 +704,39 @@ impl ToolCallStreamParser {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     fn block(inner: &str) -> String {
         format!("\n\n<{DSML} calls>\n{inner}\n</{DSML} calls>")
+    }
+
+    #[test]
+    fn a_forced_tool_prefix_only_spells_names_dsml_can_hold() {
+        let tool = |name: &str, param: &str| {
+            json!({
+                "name": name,
+                "parameters": {
+                    "type": "object",
+                    "properties": {param: {"type": "string"}},
+                    "required": [param],
+                },
+            })
+        };
+        assert_eq!(
+            forced_call(&tool("get", "city")).as_deref(),
+            Some(
+                "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get\">\n\
+                 <｜DSML｜ parameter name=\"city\" string=\"true\">"
+            )
+        );
+        // A parameter name the attribute cannot hold is left for the model to write.
+        let prefix = forced_call(&tool("get", "a\"b")).expect("the name is fine");
+        assert!(prefix.ends_with("parameter name=\""), "{prefix}");
+        assert_eq!(forced_call(&tool("g\"et", "city")), None);
+        assert_eq!(forced_call(&tool("get>", "city")), None);
+        assert_eq!(forced_call(&tool("get\n", "city")), None);
     }
 
     fn invoke(name: &str, inner: &str) -> String {

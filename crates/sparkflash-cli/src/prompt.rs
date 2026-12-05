@@ -56,6 +56,10 @@ fn capture(mut args: impl Iterator<Item = String>) -> Result<String, String> {
         "kind": if legacy { "legacy" } else { "source" },
         "checkpoint": checkpoint.display().to_string(),
     });
-    let capture = sparkflash_api::prompt_capture::capture_codec(codec.as_ref(), &corpus, about)?;
+    let architecture = sparkflash_model::Architecture::from_checkpoint_dir(&checkpoint)
+        .map_err(|error| format!("{}: {error}", checkpoint.display()))?;
+    let reply = sparkflash_api::reply::Reply::for_checkpoint(codec.as_ref(), &architecture)?;
+    let capture =
+        sparkflash_api::prompt_capture::capture_codec(codec.as_ref(), &corpus, about, &reply)?;
     serde_json::to_string_pretty(&capture).map_err(|error| error.to_string())
 }

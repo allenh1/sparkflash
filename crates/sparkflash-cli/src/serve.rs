@@ -8039,6 +8039,7 @@ mod tests {
     fn request(prompt: &[u32], max_tokens: usize, temperature: f32, seed: u64) -> EngineRequest {
         EngineRequest {
             tools_offered: false,
+            reply_prefix: None,
             request_id: "test-request".to_owned(),
             model: MODEL_ID.to_owned(),
             prompt_tokens: prompt.to_vec(),

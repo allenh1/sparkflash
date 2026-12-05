@@ -276,6 +276,7 @@ fn the_glm_cluster_snapshot_names_the_model_the_fabric_and_the_served_context() 
 fn engine_request(prompt: &[u32], max_tokens: usize) -> EngineRequest {
     EngineRequest {
         tools_offered: false,
+        reply_prefix: None,
         request_id: "tp4-test".to_owned(),
         model: MODEL_ID.to_owned(),
         prompt_tokens: prompt.to_vec(),

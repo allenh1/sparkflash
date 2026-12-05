@@ -61,11 +61,13 @@ pub fn case_record(id: &Value, result: Result<Vec<u32>, String>) -> Value {
 
 /// Captures a corpus through `codec` by the chat route's steps. A case marked `constrained` runs
 /// as on an engine that enforces schemas and forced calls. `about` describes the codec and the
-/// release (free text, recorded as given).
+/// release (free text, recorded as given). `reply` is the model's reply format, which opens a
+/// forced call.
 pub fn capture_codec(
     codec: &dyn PromptCodec,
     corpus: &Value,
     about: Value,
+    reply: &crate::reply::Reply,
 ) -> Result<Value, String> {
     let mut cases = Vec::new();
     for case in corpus_cases(corpus)? {
@@ -75,7 +77,8 @@ pub fn capture_codec(
             .get("constrained")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let result = chat_prompt(codec, body, constrained).map_err(|error| error.to_string());
+        let result =
+            chat_prompt(codec, body, constrained, reply).map_err(|error| error.to_string());
         cases.push(case_record(id, result));
     }
     Ok(json!({"schema": CAPTURE_SCHEMA, "about": about, "cases": cases}))

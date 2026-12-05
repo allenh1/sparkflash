@@ -19,7 +19,7 @@
 //! lifts calls and leaves reasoning to the driver (D184); a model that never writes a call claims
 //! no tools and refuses a request that offers them.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::body::Body;
@@ -30,6 +30,7 @@ use sparkflash_api::engine::{Capabilities, FinishReason, MockEngine};
 use sparkflash_api::reply::{Layer, Reply};
 use sparkflash_api::server::router;
 use sparkflash_api::state::AppState;
+use sparkflash_model::prompt::{PromptCodec, PromptError};
 use tower::ServiceExt as _;
 
 const MODEL: &str = "test/reply-layer";
@@ -237,4 +238,156 @@ async fn the_waiver_serves_offered_tools_with_call_text_as_content() {
         choice["message"]["content"],
         format!("I'll look. {FUNCTION_CALL}")
     );
+}
+
+/// A codec whose ids are the text's bytes, recording each text it encodes.
+#[derive(Default)]
+struct Bytes {
+    texts: Arc<Mutex<Vec<String>>>,
+}
+
+impl PromptCodec for Bytes {
+    fn encode_chat(&self, _request: &Value) -> Result<Vec<u32>, PromptError> {
+        Ok(b"prompt".iter().map(|byte| u32::from(*byte)).collect())
+    }
+
+    fn encode_text(&self, text: &str, _add_special_tokens: bool) -> Result<Vec<u32>, PromptError> {
+        self.texts.lock().expect("texts").push(text.to_owned());
+        Ok(text.bytes().map(u32::from).collect())
+    }
+
+    fn decode(&self, ids: &[u32]) -> Option<String> {
+        String::from_utf8(
+            ids.iter()
+                .map(|id| u8::try_from(*id).ok())
+                .collect::<Option<_>>()?,
+        )
+        .ok()
+    }
+
+    fn token_str(&self, id: u32) -> Option<String> {
+        self.decode(&[id])
+    }
+}
+
+/// A forced call on a constrained engine: the prompt ends on the format's own opening of the
+/// call, and the layer reads the engine's continuation as that call (defect 2 of doc 11).
+async fn forced(format: &str, continuation: &str, stream: bool) -> (Value, Vec<String>) {
+    let codec = Bytes::default();
+    let texts = Arc::clone(&codec.texts);
+    let engine = MockEngine::new(MODEL)
+        .with_capabilities(Capabilities {
+            constrained: true,
+            ..Capabilities::ALL
+        })
+        .content(&[continuation])
+        .with_finish_reason(FinishReason::Stop);
+    let app = router(
+        AppState::new(Arc::new(engine))
+            .with_reply(Reply::named(format).expect("format"), Layer::Full)
+            .with_tokenizer(Arc::new(codec))
+            .with_fixed_time(1_700_000_000),
+    );
+    let mut body = chat(true);
+    body["tool_choice"] = json!({"type": "function", "function": {"name": "read_file"}});
+    body["stream"] = Value::Bool(stream);
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::to_vec(&body).expect("json body")))
+        .expect("request");
+    let response = app.oneshot(request).await.expect("router answer");
+    let status = response.status();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    let text = String::from_utf8(bytes.to_vec()).expect("utf-8");
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let texts = texts.lock().expect("texts").clone();
+    if !stream {
+        return (serde_json::from_str(&text).expect("JSON body"), texts);
+    }
+    // Fold the stream's tool-call deltas into one message.
+    let mut name = String::new();
+    let mut arguments = String::new();
+    let mut content = String::new();
+    let mut finish = Value::Null;
+    for line in text.lines() {
+        let Some(data) = line.strip_prefix("data: ") else {
+            continue;
+        };
+        if data == "[DONE]" {
+            break;
+        }
+        let chunk: Value = serde_json::from_str(data).expect("chunk");
+        let choice = &chunk["choices"][0];
+        if let Some(text) = choice["delta"]["content"].as_str() {
+            content.push_str(text);
+        }
+        if let Some(call) = choice["delta"]["tool_calls"].get(0) {
+            if let Some(part) = call["function"]["name"].as_str() {
+                name.push_str(part);
+            }
+            if let Some(part) = call["function"]["arguments"].as_str() {
+                arguments.push_str(part);
+            }
+        }
+        if !choice["finish_reason"].is_null() {
+            finish = choice["finish_reason"].clone();
+        }
+    }
+    let message = json!({
+        "content": content,
+        "tool_calls": [{"function": {"name": name, "arguments": arguments}}],
+    });
+    (
+        json!({"choices": [{"message": message, "finish_reason": finish}]}),
+        texts,
+    )
+}
+
+#[tokio::test]
+async fn a_forced_call_opens_in_the_models_own_format_and_is_lifted() {
+    for (format, prefix, continuation) in [
+        (
+            "tool_call_function",
+            "<tool_call>\n<function=read_file>\n<parameter=path>\n",
+            "src/lib.rs\n</parameter>\n</function>\n</tool_call>",
+        ),
+        (
+            "tool_call_arg_key",
+            "<tool_call>read_file<arg_key>path</arg_key><arg_value>",
+            "src/lib.rs</arg_value></tool_call>",
+        ),
+    ] {
+        for stream in [false, true] {
+            let (body, texts) = forced(format, continuation, stream).await;
+            assert_eq!(
+                texts.last().map(String::as_str),
+                Some(prefix),
+                "{format}: the prompt ends on the format's own opening"
+            );
+            let choice = &body["choices"][0];
+            assert_eq!(
+                choice["finish_reason"], "tool_calls",
+                "{format} {stream}: {body}"
+            );
+            let call = &choice["message"]["tool_calls"][0]["function"];
+            assert_eq!(call["name"], "read_file", "{format} {stream}");
+            let arguments: Value =
+                serde_json::from_str(call["arguments"].as_str().expect("arguments"))
+                    .expect("arguments JSON");
+            assert_eq!(
+                arguments,
+                json!({"path": "src/lib.rs"}),
+                "{format} {stream}"
+            );
+            let content = choice["message"]["content"].as_str().unwrap_or_default();
+            assert!(!content.contains("DSML"), "{format} {stream}: {content:?}");
+        }
+    }
 }

@@ -80,6 +80,7 @@ impl InferenceEngine for CountingReference {
 fn request(temperature: f32) -> EngineRequest {
     EngineRequest {
         tools_offered: false,
+        reply_prefix: None,
         request_id: "m1".to_owned(),
         model: MODEL_ID.to_owned(),
         prompt_tokens: vec![1, 2, 3],

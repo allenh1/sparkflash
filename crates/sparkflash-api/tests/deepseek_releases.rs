@@ -203,8 +203,13 @@ fn a_turn_without_thinking_is_the_encoders_chat_prompt() {
                 true,
             ),
         ] {
-            let ids = sparkflash_api::prompt_plan::chat_prompt(&seam, &body, constrained)
-                .unwrap_or_else(|error| panic!("{label}: {error:?}"));
+            let ids = sparkflash_api::prompt_plan::chat_prompt(
+                &seam,
+                &body,
+                constrained,
+                &sparkflash_api::reply::Reply::router_default(),
+            )
+            .unwrap_or_else(|error| panic!("{label}: {error:?}"));
             assert_eq!(
                 seam.decode(&ids).expect("decode"),
                 chat,
