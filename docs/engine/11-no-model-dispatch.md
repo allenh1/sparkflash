@@ -562,7 +562,24 @@ Serving cannot lose its model dispatch while a released model still serves from 
     window rows (Inkling), and the MTP drafter's rows and its hidden at the point; nothing a
     served stack holds is refused any more but fork. The parity gate's pool leg asks each fixture
     twice and requires the resumed answer to equal the cold one, and `onboard-gate.sh` refuses
-    to apply without it. Each release's resume is proved in a cluster window.
+    to apply without it.
+  * **C5b's proof, recorded 2026-12-05 (windows c2n-c2p at e8f6b518 and 17a6e819).** Every
+    derived fixture passes the parity gate with its pool leg. Each release served with its own
+    drafter and the pool attached: a prompt asked cold, nine others asked to push its lane out,
+    then asked again. Every second answer came from a lane resumed from the pool, with the same
+    text:
+
+    | Release (drafter) | Prompt ids | Cold TTFT | Pool TTFT |
+    |---|---|---|---|
+    | Qwen3.6 FP8, one rank (MTP) | 5,459 / 16,048 | 4.45 / 25.21 s | 0.39 / 0.69 s |
+    | GLM-5.3-Flash, four ranks (MTP) | 5,117 / 15,192 | 3.11 / 9.01 s | 0.75 / 1.36 s |
+    | Inkling-2-Small, four ranks (DFlare) | 5,628 / 16,730 | 2.97 / 9.17 s | 1.22 / 1.92 s |
+    | Qwen3.8 NVFP4, four ranks (MTP) | 5,502 | 2.39 s | 0.93 s |
+
+    No rank's digest differed, so the absorbed and MTP rows are the same bytes on every rank,
+    as D221 claims. GLM and Inkling did not boot under the default 24 GiB lane budget: the lead
+    has 22 and 11 GiB left after their weights, and the budget check refuses by name. They ran
+    at 16 and 8 GiB (`SPARKFLASH_LANE_MEMORY_MB`).
 * **Done when:** no released model other than Dory serves from a crate; `sparkflash-model-qwen4-exp`
   and `sparkflash-model-dense` are deleted, with both FP8 releases moved (Q1); and the served gate
   passes for each moved release.
