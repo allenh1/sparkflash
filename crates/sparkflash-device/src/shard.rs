@@ -70,6 +70,24 @@ impl ShardRule {
         }
     }
 
+    /// The rule a rank's share of a tensor is cut by under a layout's split: [Self::stated]'s
+    /// rule, and for a key/value, expert, stacked or tiled run the axis its runs cut (the first
+    /// axis's runs by output rows, the second's by input columns). `None` for `expert_axis`,
+    /// whose runs are experts, not a share of one tensor's rows or columns.
+    pub fn cut(split: sparkflash_model::layout::TensorSplit) -> Option<Self> {
+        use sparkflash_model::layout::TensorSplit;
+        Self::stated(split).or(match split {
+            TensorSplit::KvRows
+            | TensorSplit::ExpertRows
+            | TensorSplit::StackedRows
+            | TensorSplit::TileRows => Some(Self::Column),
+            TensorSplit::ExpertColumns | TensorSplit::StackedColumns | TensorSplit::Tiles => {
+                Some(Self::Row)
+            }
+            _ => None,
+        })
+    }
+
     /// A one-word name for evidence files.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -845,6 +863,22 @@ mod tests {
                 _ => None,
             };
             assert_eq!(ShardRule::stated(split), expected, "{}", split.name());
+        }
+    }
+
+    #[test]
+    fn the_cut_rule_of_each_split() {
+        use sparkflash_model::layout::TensorSplit;
+        for split in TensorSplit::ALL {
+            let expected = match split.name() {
+                "whole" => Some(ShardRule::Replicated),
+                "rows" | "conv" | "vector" | "kv_rows" | "expert_rows" | "stacked_rows"
+                | "tile_rows" => Some(ShardRule::Column),
+                "columns" | "expert_columns" | "stacked_columns" | "tiles" => Some(ShardRule::Row),
+                "expert_axis" => None,
+                other => panic!("{other}: a split this test does not name"),
+            };
+            assert_eq!(ShardRule::cut(split), expected, "{}", split.name());
         }
     }
 

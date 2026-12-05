@@ -372,6 +372,7 @@ role = "norm"
 dtype = "bf16"
 shape = ["hidden"]
 split = "whole"
+resident = "special-tokens"
 
 [[tensor]]
 name = "model.llm.norm.weight"
@@ -381,6 +382,7 @@ role = "norm"
 dtype = "bf16"
 shape = ["hidden"]
 split = "whole"
+resident = "special-tokens"
 
 [[tensor]]
 name = "model.llm.unembed.weight"
@@ -403,6 +405,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+resident = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.0"
@@ -412,6 +415,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.1"
@@ -421,6 +425,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.2"
@@ -430,6 +435,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.3"
@@ -439,6 +445,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.4"
@@ -448,6 +455,7 @@ role = "attention"
 dtype = "f32"
 shape = ["3", "hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.5"
@@ -457,6 +465,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.6"
@@ -466,6 +475,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.7"
@@ -475,6 +485,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.8"
@@ -484,6 +495,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.9"
@@ -493,6 +505,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.10"
@@ -502,6 +515,7 @@ role = "attention"
 dtype = "f32"
 shape = ["3", "hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.11"
@@ -511,6 +525,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.12"
@@ -520,6 +535,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.13"
@@ -529,6 +545,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.14"
@@ -538,6 +555,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.15"
@@ -547,6 +565,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.16"
@@ -556,6 +575,7 @@ role = "attention"
 dtype = "f32"
 shape = ["3", "hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.17"
@@ -565,6 +585,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.18"
@@ -574,6 +595,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.19"
@@ -583,6 +605,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.20"
@@ -592,6 +615,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.21"
@@ -601,6 +625,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.22"
@@ -610,6 +635,7 @@ role = "attention"
 dtype = "f32"
 shape = ["3", "hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.23"
@@ -619,6 +645,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.24"
@@ -628,6 +655,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.25"
@@ -637,6 +665,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.26"
@@ -646,6 +675,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.27"
@@ -655,6 +685,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.28"
@@ -664,6 +695,7 @@ role = "attention"
 dtype = "f32"
 shape = ["3", "hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.29"
@@ -673,6 +705,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.30"
@@ -682,6 +715,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.31"
@@ -691,6 +725,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.32"
@@ -700,6 +735,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.33"
@@ -709,6 +745,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.34"
@@ -718,6 +755,7 @@ role = "attention"
 dtype = "f32"
 shape = ["3", "hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.35"
@@ -727,6 +765,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.36"
@@ -736,6 +775,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.37"
@@ -745,6 +785,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.38"
@@ -754,6 +795,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.39"
@@ -763,6 +805,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.40"
@@ -772,6 +815,7 @@ role = "attention"
 dtype = "f32"
 shape = ["3", "hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.41"
@@ -781,6 +825,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.42"
@@ -790,6 +835,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.43"
@@ -799,6 +845,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.44"
@@ -808,6 +855,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.45"
@@ -817,6 +865,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.46"
@@ -826,6 +875,7 @@ role = "attention"
 dtype = "f32"
 shape = ["3", "hidden"]
 split = "whole"
+one_rank = "mhc"
 
 # src/tensor.rs:256-263: one MLP query per layer.
 
@@ -837,6 +887,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 repeat = "layers"
 
 [[tensor]]
@@ -859,6 +910,7 @@ role = "attention"
 dtype = "bf16"
 shape = ["hidden", "1", "sconv_kernel"]
 split = "whole"
+one_rank = "mhc"
 repeat = "layers"
 
 [[tensor]]
@@ -869,6 +921,7 @@ role = "attention"
 dtype = "bf16"
 shape = ["hidden", "1", "sconv_kernel"]
 split = "whole"
+one_rank = "mhc"
 repeat = "layers"
 
 # src/tensor.rs:303-362: fused query/dual, key/value, output, relative, gate and sink projections and the two L2 clip scales.
@@ -927,6 +980,7 @@ role = "attention"
 dtype = "bf16"
 shape = ["heads * d_rel", "hidden"]
 split = "rows"
+one_rank = "attention-replicated"
 repeat = "layers"
 
 [[tensor]]
@@ -937,6 +991,7 @@ role = "attention"
 dtype = "bf16"
 shape = ["heads * head_dim", "hidden"]
 split = "rows"
+one_rank = "attention-replicated"
 repeat = "layers"
 
 [[tensor]]
@@ -947,6 +1002,7 @@ role = "attention"
 dtype = "bf16"
 shape = ["heads", "hidden"]
 split = "rows"
+one_rank = "attention-replicated"
 repeat = "layers"
 
 # src/tensor.rs:345-350: d_rel x rel_extent.
@@ -959,6 +1015,7 @@ role = "attention"
 dtype = "bf16"
 shape = ["d_rel", "rel_extent"]
 split = "whole"
+one_rank = "attention-replicated"
 repeat = "layers"
 
 [[tensor]]
@@ -969,6 +1026,7 @@ role = "attention"
 dtype = "bf16"
 shape = ["heads", "head_dim"]
 split = "rows"
+one_rank = "attention-replicated"
 repeat = "layers"
 
 [[tensor]]
@@ -979,6 +1037,7 @@ role = "attention"
 dtype = "bf16"
 shape = ["heads", "d_rel"]
 split = "rows"
+one_rank = "attention-replicated"
 repeat = "layers"
 
 # src/tensor.rs:390-401: the router and its f32 correction bias are replicated.
@@ -1037,6 +1096,7 @@ role = "norm"
 dtype = "bf16"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 repeat = "layers"
 when = { layers = [5, 11, 17, 23, 29, 35, 41, 47] }
 
@@ -1048,6 +1108,7 @@ role = "norm"
 dtype = "bf16"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 repeat = "layers"
 when = { layers = [5, 11, 17, 23, 29, 35, 41, 47] }
 
@@ -1168,6 +1229,7 @@ role = "experts"
 dtype = "f32"
 shape = ["routed"]
 split = "whole"
+resident = "experts-column"
 repeat = "layers"
 when = { ffn = "moe", expert_format = "nvfp4-outer" }
 
@@ -1179,6 +1241,7 @@ role = "experts"
 dtype = "f32"
 shape = ["1"]
 split = "whole"
+resident = "experts-column"
 repeat = "layers"
 when = { ffn = "moe", expert_format = "nvfp4-outer" }
 
@@ -1214,6 +1277,7 @@ role = "experts"
 dtype = "f32"
 shape = ["routed"]
 split = "whole"
+resident = "experts-row"
 repeat = "layers"
 when = { ffn = "moe", expert_format = "nvfp4-outer" }
 
@@ -1225,6 +1289,7 @@ role = "experts"
 dtype = "f32"
 shape = ["1"]
 split = "whole"
+resident = "experts-row"
 repeat = "layers"
 when = { ffn = "moe", expert_format = "nvfp4-outer" }
 

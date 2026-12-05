@@ -60,6 +60,29 @@ pub const CACHE_DIR: &str = "~/.cache/sparkflash/layouts";
 /// model's resident plan holds none of them, so it skips every name that starts with one.
 pub const TOWER_PREFIXES: [&str; 2] = ["vision.", "aligner."];
 
+/// The resident groups a layout row's `resident` and `one_rank` keys name: the rank-file plan's
+/// groups, in the plan's own spelling (sparkflash-device's `ResidentGroup::as_str`, which a test
+/// there holds equal to this list).
+pub const RESIDENT_GROUPS: [&str; 17] = [
+    "attention-replicated",
+    "attention-column",
+    "attention-row",
+    "attention-sink",
+    "attention-aux",
+    "norms",
+    "mhc",
+    "router",
+    "experts-column",
+    "experts-row",
+    "shared-column",
+    "shared-row",
+    "embedding",
+    "engram-table",
+    "engram-other",
+    "mtp-heads",
+    "special-tokens",
+];
+
 /// A layout file, parsed and checked.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Layout {
@@ -291,6 +314,15 @@ pub struct TensorDecl {
     /// stacks several (a fused projection's query, key and value rows): each run splits evenly
     /// over the ranks, and a rank holds its share of each, in order.
     pub sections: Option<Vec<String>>,
+    /// Whether the tensor stays on disk and is paged in at serve time (an n-gram table).
+    pub paged: bool,
+    /// The resident group the tensor is filed under at every rank count, by a name of
+    /// [RESIDENT_GROUPS], when its role and split do not place it.
+    pub resident: Option<String>,
+    /// The resident group one rank files the tensor under, whole, by a name of
+    /// [RESIDENT_GROUPS], when ranks past one file it as attention by its split instead (a
+    /// recurrent or relative block's own tensors).
+    pub one_rank: Option<String>,
 }
 
 /// Where one expanded tensor sits in the description.
@@ -399,6 +431,12 @@ pub struct LayoutTensor {
     /// (the projection rows one of its rows covers): the heads' rows may share a block, so a
     /// rank's share is the blocks its heads' rows fall in (doc 09 D142). `None` otherwise.
     pub kv_head_rows: Option<usize>,
+    /// Whether the tensor stays on disk and is paged in at serve time ([TensorDecl::paged]).
+    pub paged: bool,
+    /// The resident group the tensor is filed under at every rank count ([TensorDecl::resident]).
+    pub resident: Option<String>,
+    /// The resident group one rank files the tensor under, whole ([TensorDecl::one_rank]).
+    pub one_rank: Option<String>,
 }
 
 /// How a tensor that stacks a layer's routed experts answers to its per-expert slot.
@@ -751,6 +789,12 @@ struct RawTensor {
     reads_as: Option<String>,
     #[serde(default)]
     sections: Option<Vec<RawDim>>,
+    #[serde(default)]
+    paged: bool,
+    #[serde(default)]
+    resident: Option<String>,
+    #[serde(default)]
+    one_rank: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1151,6 +1195,44 @@ impl Layout {
                     ),
                 ));
             }
+            for (key, group) in [
+                ("resident", &tensor.resident),
+                ("one_rank", &tensor.one_rank),
+            ] {
+                if let Some(group) = group
+                    && !RESIDENT_GROUPS.contains(&group.as_str())
+                {
+                    return Err(LayoutError::invalid(
+                        origin,
+                        format!(
+                            "tensor {:?}: {key} {group:?} is not a resident group (one of {})",
+                            tensor.name,
+                            RESIDENT_GROUPS.join(", ")
+                        ),
+                    ));
+                }
+            }
+            let placed = [
+                tensor.paged.then_some("paged"),
+                tensor.resident.as_ref().map(|_| "resident"),
+                tensor.one_rank.as_ref().map(|_| "one_rank"),
+            ];
+            if placed.iter().flatten().count() > 1 {
+                return Err(LayoutError::invalid(
+                    origin,
+                    format!(
+                        "tensor {:?}: states {}, and a tensor takes one of paged, resident and \
+                         one_rank",
+                        tensor.name,
+                        placed
+                            .iter()
+                            .flatten()
+                            .copied()
+                            .collect::<Vec<_>>()
+                            .join(" and ")
+                    ),
+                ));
+            }
             tensors.push(TensorDecl {
                 name: tensor.name,
                 part: tensor.part,
@@ -1168,6 +1250,9 @@ impl Layout {
                 slot: tensor.slot,
                 reads_as: tensor.reads_as,
                 sections,
+                paged: tensor.paged,
+                resident: tensor.resident,
+                one_rank: tensor.one_rank,
             });
         }
         let vars = raw
@@ -2570,6 +2655,9 @@ impl Layout {
             sections,
             kv_heads,
             kv_head_rows,
+            paged: declaration.paged,
+            resident: declaration.resident.clone(),
+            one_rank: declaration.one_rank.clone(),
         });
         Ok(())
     }
@@ -4152,6 +4240,76 @@ tile = 8
         .expect("an expert-axis layout");
         let tensors = expert.tensors(&architecture).expect("a description");
         assert_eq!(tensors[0].split, TensorSplit::ExpertAxis);
+    }
+
+    /// Doc 11 W2a: a row states its resident placement by `paged`, `resident` or `one_rank`;
+    /// a group name no group has, and two of the keys on one row, are refused by name.
+    #[test]
+    fn paged_and_resident_keys_parse_and_refuse_unknown_groups() {
+        let source = |keys: &str| {
+            format!(
+                r#"
+schema = 1
+id = "placed"
+[match]
+model_types = ["synthetic"]
+
+[[tensor]]
+name = "model.embed.weight"
+part = "embedding"
+role = "embedding"
+dtype = "bf16"
+shape = ["vocab", "hidden"]
+split = "whole"
+{keys}
+"#
+            )
+        };
+        let architecture = Architecture::from_json(
+            r#"{"model_type":"synthetic","hidden_size":8,"vocab_size":8,"num_hidden_layers":0,"num_attention_heads":1,"num_key_value_heads":1,"head_dim":8}"#,
+        )
+        .expect("a config");
+        let tensor = |keys: &str| {
+            Layout::parse("placed.toml", &source(keys))
+                .expect("a layout")
+                .tensors(&architecture)
+                .expect("a description")
+                .remove(0)
+        };
+        let plain = tensor("");
+        assert!(!plain.paged);
+        assert_eq!((plain.resident, plain.one_rank), (None, None));
+        assert!(tensor("paged = true").paged);
+        assert_eq!(
+            tensor("resident = \"special-tokens\"").resident.as_deref(),
+            Some("special-tokens")
+        );
+        assert_eq!(
+            tensor("one_rank = \"mhc\"").one_rank.as_deref(),
+            Some("mhc")
+        );
+        for group in RESIDENT_GROUPS {
+            assert!(
+                Layout::parse("placed.toml", &source(&format!("resident = {group:?}"))).is_ok()
+            );
+        }
+        let refused = |keys: &str| {
+            Layout::parse("placed.toml", &source(keys))
+                .expect_err("refused")
+                .to_string()
+        };
+        let unknown = refused("resident = \"attention\"");
+        assert!(
+            unknown.contains("model.embed.weight") && unknown.contains("\"attention\""),
+            "{unknown}"
+        );
+        let unknown = refused("one_rank = \"heads\"");
+        assert!(
+            unknown.contains("one_rank") && unknown.contains("\"heads\""),
+            "{unknown}"
+        );
+        let both = refused("paged = true\nresident = \"embedding\"");
+        assert!(both.contains("paged and resident"), "{both}");
     }
 
     #[test]

@@ -800,6 +800,7 @@ role = "shared_expert"
 dtype = "bf16"
 shape = [1, "hidden"]
 split = "whole"
+resident = "router"
 repeat = "layers"
 when = { ffn = "moe" }
 
@@ -1002,6 +1003,7 @@ role = "ple_table"
 dtype = "f8e4m3"
 shape = ["ple_shard_rows", "ple_head_dim"]
 split = "whole"
+paged = true
 repeat = "ple_shards"
 when = { side = "ple" }
 
@@ -1036,6 +1038,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["hyper_width"]
 split = "whole"
+resident = "mhc"
 repeat = "mtp"
 
 [[tensor]]
@@ -1046,6 +1049,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["hc_lowrank", "hyper_width"]
 split = "whole"
+resident = "mhc"
 repeat = "mtp"
 
 [[tensor]]
@@ -1056,6 +1060,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["hyper_width", "hc_lowrank"]
 split = "whole"
+resident = "mhc"
 repeat = "mtp"
 
 [[tensor]]
@@ -1086,6 +1091,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["hyper_width"]
 split = "whole"
+resident = "mhc"
 repeat = "mtp"
 
 [[tensor]]
@@ -1096,6 +1102,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["hc_lowrank", "hyper_width"]
 split = "whole"
+resident = "mhc"
 repeat = "mtp"
 
 [[tensor]]
@@ -1106,6 +1113,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["hyper_width", "hc_lowrank"]
 split = "whole"
+resident = "mhc"
 repeat = "mtp"
 
 [[tensor]]
@@ -1116,6 +1124,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["streams", "hyper_width"]
 split = "whole"
+resident = "mhc"
 repeat = "mtp"
 
 [[tensor]]
@@ -1126,6 +1135,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["hyper_width"]
 split = "whole"
+resident = "mhc"
 repeat = "mtp"
 
 [[tensor]]
@@ -1136,6 +1146,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["hc_lowrank", "hyper_width"]
 split = "whole"
+resident = "mhc"
 repeat = "mtp"
 
 [[tensor]]
@@ -1146,6 +1157,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["hyper_width", "hc_lowrank"]
 split = "whole"
+resident = "mhc"
 repeat = "mtp"
 
 [[tensor]]
@@ -1156,6 +1168,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["streams", "hyper_width"]
 split = "whole"
+resident = "mhc"
 repeat = "mtp"
 
 [[tensor]]
@@ -1166,6 +1179,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["2 * heads * head_dim", "hidden"]
 split = "rows"
+resident = "attention-column"
 repeat = "mtp"
 when = { attention = "gqa" }
 
@@ -1177,6 +1191,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["kv_heads * head_dim", "hidden"]
 split = "kv_rows"
+resident = "attention-column"
 repeat = "mtp"
 when = { attention = "gqa" }
 
@@ -1188,6 +1203,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["kv_heads * head_dim", "hidden"]
 split = "kv_rows"
+resident = "attention-column"
 repeat = "mtp"
 when = { attention = "gqa" }
 
@@ -1199,6 +1215,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["hidden", "heads * head_dim"]
 split = "columns"
+resident = "attention-row"
 repeat = "mtp"
 when = { attention = "gqa" }
 
@@ -1210,6 +1227,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["head_dim"]
 split = "whole"
+resident = "attention-replicated"
 repeat = "mtp"
 when = { attention = "gqa" }
 
@@ -1221,6 +1239,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["head_dim"]
 split = "whole"
+resident = "attention-replicated"
 repeat = "mtp"
 when = { attention = "gqa" }
 
@@ -1232,6 +1251,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["(index_heads + indexer_kv_heads) * index_dim", "hidden"]
 split = "whole"
+resident = "attention-aux"
 repeat = "mtp"
 when = { attention = "gqa" }
 
@@ -1243,6 +1263,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["index_dim"]
 split = "whole"
+resident = "attention-aux"
 repeat = "mtp"
 when = { attention = "gqa" }
 
@@ -1254,6 +1275,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["index_dim"]
 split = "whole"
+resident = "attention-aux"
 repeat = "mtp"
 when = { attention = "gqa" }
 
@@ -1265,6 +1287,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["routed", "hidden"]
 split = "whole"
+resident = "router"
 repeat = "mtp"
 when = { ffn = "moe" }
 
@@ -1276,6 +1299,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["shared_width", "hidden"]
 split = "rows"
+resident = "shared-column"
 repeat = "mtp"
 when = { ffn = "moe" }
 
@@ -1287,6 +1311,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["shared_width", "hidden"]
 split = "rows"
+resident = "shared-column"
 repeat = "mtp"
 when = { ffn = "moe" }
 
@@ -1298,6 +1323,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["hidden", "shared_width"]
 split = "columns"
+resident = "shared-row"
 repeat = "mtp"
 when = { ffn = "moe" }
 
@@ -1309,6 +1335,7 @@ role = "mtp"
 dtype = "bf16"
 shape = [1, "hidden"]
 split = "whole"
+resident = "router"
 repeat = "mtp"
 when = { ffn = "moe" }
 
@@ -1325,6 +1352,7 @@ role = "mtp"
 dtype = "f8e4m3"
 shape = ["moe_intermediate", "hidden"]
 split = "tile_rows"
+resident = "experts-column"
 tile = 128
 repeat = "mtp_stage_experts"
 when = { ffn = "moe" }
@@ -1337,6 +1365,7 @@ role = "mtp"
 dtype = "f32"
 shape = ["(moe_intermediate + 127) / 128", "(hidden + 127) / 128"]
 split = "tile_rows"
+resident = "experts-column"
 tile = 1
 repeat = "mtp_stage_experts"
 when = { ffn = "moe" }
@@ -1349,6 +1378,7 @@ role = "mtp"
 dtype = "f8e4m3"
 shape = ["moe_intermediate", "hidden"]
 split = "tile_rows"
+resident = "experts-column"
 tile = 128
 repeat = "mtp_stage_experts"
 when = { ffn = "moe" }
@@ -1361,6 +1391,7 @@ role = "mtp"
 dtype = "f32"
 shape = ["(moe_intermediate + 127) / 128", "(hidden + 127) / 128"]
 split = "tile_rows"
+resident = "experts-column"
 tile = 1
 repeat = "mtp_stage_experts"
 when = { ffn = "moe" }
@@ -1373,6 +1404,7 @@ role = "mtp"
 dtype = "f8e4m3"
 shape = ["hidden", "moe_intermediate"]
 split = "tiles"
+resident = "experts-row"
 tile = 128
 repeat = "mtp_stage_experts"
 when = { ffn = "moe" }
@@ -1385,6 +1417,7 @@ role = "mtp"
 dtype = "f32"
 shape = ["(hidden + 127) / 128", "(moe_intermediate + 127) / 128"]
 split = "tiles"
+resident = "experts-row"
 tile = 1
 repeat = "mtp_stage_experts"
 when = { ffn = "moe" }
