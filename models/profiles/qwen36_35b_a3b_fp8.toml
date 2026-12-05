@@ -22,10 +22,10 @@ exact = false
 tensor_cores = true
 
 [speculation]
-# The release's MTP stage (`mtp.fc` over a plain residual) is planned but not served on the
-# device yet, and no draft head is published for this model, so there is nothing to draft with.
-# The arm refuses `enabled = true` rather than running without a drafter.
-enabled = false
+# The release's own MTP stage (`mtp.fc` over a plain residual) drafts on the base, at the
+# stage's default depth. Measured at TP=1 on sm_121a (docs/numerics/qwen36/fp8-w1-v1-base.md):
+# one stream 41.0 -> 58.6 tok/s (acceptance 0.64), four streams 105.1 -> 135.8.
+enabled = true
 
 [sequence]
 parallel = true

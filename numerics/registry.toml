@@ -137,6 +137,23 @@ captured = "2026-12-05"
 report = "docs/numerics/qwen38/fp8-w4-v1-base.md"
 note = "The base engine (doc 11 C2a): FP8 E4M3 experts and PLE table on Qwen4's tile route; captured at temperature 0 on the base's cold prefill."
 
+# Qwen3.6-35B-A3B FP8 serves on the base at one rank (doc 11 C2b). Like Qwen3.8 FP8, its crate never
+# registered it, so its first version is the base's, teacher-forced on the crate's own world-4
+# capture (the anchor below) at the 98% top-1 bar: 99.80% top-1 and 5.25e-03 mean absolute NLL.
+[[config]]
+model = "Qwen/Qwen3.6-35B-A3B-FP8"
+world = 1
+profile = "reference"
+plan = "tp"
+arch = "sm_121a"
+version = 1
+evidence = "logprobs"
+reference = "references/qwen36-fp8-tp1-sm121a.json"
+fingerprint = "df2933edf53a3611a0f10a07983a81f3721b35c5a65d9bf4f98595a4f5fa6141"
+captured = "2026-12-05"
+report = "docs/numerics/qwen36/fp8-w1-v1-base.md"
+note = "The base engine (doc 11 C2b), build f30c9832, binary b1e3b3fc: weight-only E4M3 tiles, the grouped FP8 expert tile for prompt chunks; captured at temperature 0 with SPARKFLASH_PREFIX_CACHE=0 (a neutral field), two free captures bit-identical."
+
 # DeepSeek-V4.1-Flash's TP=4 device path serves greedy text only, so its evidence is text and it
 # has no anchor. Its greedy text depends on the server's history: a request resumed from the
 # prefix a reused lane holds can differ from the same request prefilled whole (docs/NUMERICS.md
@@ -384,6 +401,22 @@ The crate's own world-4 capture of the FP8 release (build 48cfe196, top-20 logpr
 warm-up and the prefix cache off), taken in the C1c window before the release moved to the base \
 (doc 11 C2a). The crate never registered the release, so this is the arithmetic it served; the \
 base's version 1 is teacher-forced on it in numerics/captures/qwen38/fp8-w4-v1-anchor-forced.json."""
+
+[[anchor]]
+model = "Qwen/Qwen3.6-35B-A3B-FP8"
+world = 4
+profile = "reference"
+plan = "tp"
+arch = "sm_121a"
+evidence = "logprobs"
+reference = "references/qwen36-fp8-anchor.json"
+fingerprint = "036341f735519682c9a906883e6ad07e2e050216561ba2aa76457e1e976a2124"
+captured = "2026-12-05"
+note = """\
+The crate's own world-4 capture of the release (top-20 logprobs, drafting, warm-up and the prefix \
+cache off), taken in the C1c window before the release moved to the base (doc 11 C2b). The crate \
+never registered the release, so this is the arithmetic it served; the base's version 1 is \
+teacher-forced on it in numerics/captures/qwen36/fp8-w1-v1-anchor-forced.json."""
 
 [[anchor]]
 model = "zai-org/GLM-5.3-Flash"

@@ -45,9 +45,9 @@ Every gap is a refusal at load, never a silent fallback:
   `mlp.experts.gate_up_proj` and `mlp.experts.down_proj`. No device kernel reads that layout
   yet. Such a checkpoint is served by the shared CPU host reference, and the browser labels it
   that way.
-- **Speculation.** The MTP stage (`mtp.fc` over a plain residual) is planned but not served,
-  and no draft head is published for this model. The profile ships `speculation.enabled =
-  false`, and the arm refuses `true`. A cached Qwen3.8 DFlash 2 snapshot is never picked up for
+- **Speculation.** The release's MTP stage (`mtp.fc` over a plain residual) drafts on the
+  base, and the profile ships `speculation.enabled = true`. No separate draft head is
+  published for this model. A cached Qwen3.8 DFlash 2 snapshot is never picked up for
   this family; a drafter named in the profile or `SPARKFLASH_QWEN4_DFLASH2` is still loaded, and
   its width is checked against the target's.
 - **TP > 1.** The family's profile runs at one rank. The Qwen3.8 TP=2/TP=4 group is not wired
@@ -77,5 +77,9 @@ The released checkpoint (revision `c653bba`) serves at TP=1 on an RTX Spark N1X 
 118 GB unified memory) at the full 262,144-token context. The KV cache is 5.6 GiB, and the
 server answers `/health` about 50 s after launch. Greedy answers are coherent. A 5,068-token
 retrieval prompt answers correctly, prefilling at about 1.2k tok/s, and a short prompt decodes
-at about 57 tok/s. The numerics status is `unregistered`: no reference capture is registered
-for this model yet.
+at about 57 tok/s.
+
+The base registers this model's numerics at TP=1 (version 1, `numerics/registry.toml`): its
+capture agrees with the TP=4 anchor on 99.8% of top-1 positions, and the release's MTP stage
+drafts on it (58.6 tok/s one stream). The report is
+[fp8-w1-v1-base.md](../numerics/qwen36/fp8-w1-v1-base.md).

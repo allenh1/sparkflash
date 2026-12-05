@@ -61,21 +61,53 @@ fn binary() -> Command {
     Command::new(env!("CARGO_BIN_EXE_sparkflash"))
 }
 
+/// A prompt of ordinary words: its ids stay below the fixtures' [SPECIALS] (every fixture's
+/// vocabulary is 256).
 fn prompt_of(length: usize, salt: usize) -> Vec<u32> {
     (0..length)
-        .map(|index| ((index * 31 + salt * 7 + 3) % 251) as u32)
+        .map(|index| ((index * 31 + salt * 7 + 3) % 241) as u32)
         .collect()
 }
 
-/// A word-level tokenizer over the fixture's whole vocabulary: id `n` is the word `wn`.
+/// The ChatML spellings a served checkpoint's tokenizer carries, at the vocabulary's top ids in
+/// this order: the prompt codec refuses a tokenizer that names none of the known markers, and
+/// ChatML's codec asks for each of these. The prompts' ids stay below them.
+const SPECIALS: [&str; 6] = [
+    "<|vision_start|>",
+    "<|vision_end|>",
+    "<|image_pad|>",
+    "<|im_start|>",
+    "<|im_end|>",
+    "<|endoftext|>",
+];
+
+/// A word-level tokenizer over the fixture's whole vocabulary: id `n` is the word `wn`, except
+/// the top ids, which are [SPECIALS].
 fn tokenizer(vocab: usize) -> Value {
-    let words: BTreeMap<String, Value> =
-        (0..vocab).map(|id| (format!("w{id}"), json!(id))).collect();
+    let first_special = vocab - SPECIALS.len();
+    let spelling = |id: usize| match id.checked_sub(first_special) {
+        Some(index) => SPECIALS[index].to_owned(),
+        None => format!("w{id}"),
+    };
+    let words: BTreeMap<String, Value> = (0..vocab).map(|id| (spelling(id), json!(id))).collect();
+    let added: Vec<Value> = (first_special..vocab)
+        .map(|id| {
+            json!({
+                "id": id,
+                "content": spelling(id),
+                "single_word": false,
+                "lstrip": false,
+                "rstrip": false,
+                "normalized": false,
+                "special": true,
+            })
+        })
+        .collect();
     json!({
         "version": "1.0",
         "truncation": null,
         "padding": null,
-        "added_tokens": [],
+        "added_tokens": added,
         "normalizer": null,
         "pre_tokenizer": {"type": "Whitespace"},
         "post_processor": null,
@@ -85,13 +117,18 @@ fn tokenizer(vocab: usize) -> Value {
 }
 
 /// `fixture` as a checkpoint under `root/<family>`, with its tokenizer and a generation config
-/// whose end id is the vocabulary's last.
+/// whose end ids are `<|im_end|>` and `<|endoftext|>`, the vocabulary's last two.
 fn checkpoint(fixture: &Fixture, root: &Path) -> (String, PathBuf) {
     let architecture =
         Architecture::from_json(&fixture.config.to_string()).expect("the fixture parses");
     let directory = root.join(&architecture.family);
     write_fixture(fixture, &directory);
     let vocab = fixture.value("vocab_size");
+    assert!(
+        vocab >= 241 + SPECIALS.len(),
+        "{}: the prompts' words and the specials need a vocabulary of 247",
+        architecture.family
+    );
     std::fs::write(
         directory.join("tokenizer.json"),
         tokenizer(vocab).to_string(),
@@ -99,7 +136,7 @@ fn checkpoint(fixture: &Fixture, root: &Path) -> (String, PathBuf) {
     .expect("the tokenizer writes");
     std::fs::write(
         directory.join("generation_config.json"),
-        json!({"eos_token_id": vocab - 1}).to_string(),
+        json!({"eos_token_id": [vocab - 2, vocab - 1]}).to_string(),
     )
     .expect("the generation config writes");
     (architecture.family, directory)

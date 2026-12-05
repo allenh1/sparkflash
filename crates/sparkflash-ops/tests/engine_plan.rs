@@ -20,7 +20,7 @@ use sparkflash_ops::OpPlan;
 use sparkflash_ops::engine_plan::{EnginePlan, PartRequirement, PrecisionPolicy};
 use sparkflash_ops::gemm::GroupedMoeGemmPlan;
 use sparkflash_ops::plan::{
-    GroupedFp8Body, KernelId, KernelPhase, ModelFamily, PartGeometry, Precision, StreamId,
+    GroupedFp8Body, KernelId, KernelPhase, PartGeometry, Precision, StreamId,
 };
 use sparkflash_ops::resolver::{Availability, KernelResolver, PlanContext, ResolvedKernel};
 use sparkflash_ops::tensor_plan::{ArchitectureTensorPlan, Role};
@@ -321,14 +321,13 @@ fn the_qwen_moe_prefill_and_decode_bodies_differ() {
 }
 
 /// The image a released arm's part must resolve to, or None when the arm has no such part.
-fn expected_image(name: &str, part: Part, phase: KernelPhase) -> Option<Image> {
+fn expected_image(name: &str, part: Part) -> Option<Image> {
     match (name, part) {
         ("DeepSeek", Part::LmHead | Part::DenseMlp) => Some(Image::Deepseek),
         (_, Part::LmHead) => Some(Image::Token),
-        ("GLM FP8" | "GLM BF16", Part::DenseMlp) => Some(match phase {
-            KernelPhase::Decode => Image::Decode,
-            KernelPhase::Prefill | KernelPhase::Both => Image::BlockPrefill,
-        }),
+        // GLM's dense layers sit at the second shape's compiled widths, so the body compiled at
+        // them answers ahead of the run-time GLM bodies: the plan names no release (D209).
+        ("GLM FP8" | "GLM BF16", Part::DenseMlp) => Some(Image::Deepseek),
         _ => None,
     }
 }
@@ -356,7 +355,7 @@ fn the_shared_head_and_dense_mlp_resolve_their_arm_specific_images() {
                     resolved.symbol_name(),
                     resolved.phase().name()
                 );
-                let expected = expected_image(document.name, part, phase)
+                let expected = expected_image(document.name, part)
                     .unwrap_or_else(|| panic!("{} {part}: no pinned image", document.name));
                 assert_eq!(
                     resolved.image,
@@ -388,9 +387,6 @@ fn both_qwen_arms_resolve_their_own_dense_prefill_body() {
                 positions: plan.architecture().max_position_embeddings,
                 world: 1,
                 rank: 0,
-                // The arm's requirement names its family: a GLM body that fits the widths is
-                // not Qwen's.
-                model: Some(ModelFamily::Qwen),
                 ..PartGeometry::new()
             },
             format: sparkflash_ops::engine_plan::format_of_precision(plan.precision().dense),
@@ -480,7 +476,6 @@ fn the_qwen_fp8_arm_boot_checks_both_passes_at_tp4() {
                 positions: plan.architecture().max_position_embeddings,
                 world,
                 rank: 0,
-                model: Some(ModelFamily::Qwen),
                 ..PartGeometry::new()
             },
             format: sparkflash_ops::engine_plan::format_of_precision(plan.precision().dense),
@@ -996,15 +991,21 @@ fn the_catalogue_picks_the_image_by_shape_precision_and_pass() {
         KernelId::new(Target::Sm121, Image::BulkPrefill, "bulk_moe_gate_up_fp8"),
         "a Qwen3.6 chunk is the grouped FP8 tile"
     );
-    // A routed shape neither release has is refused by the Qwen images, not claimed.
+    // A routed shape neither Qwen release publishes is not claimed by the Qwen images; by shape
+    // alone (D209) it falls to the block-scaled E4M3 body that states no routed shape.
     let mut novel = *moe;
     novel.geometry.top_k = 6;
-    let error = resolver
+    let fallback = resolver
         .resolve_for(&novel, KernelPhase::Decode)
-        .expect_err("an unpublished routed shape");
-    assert!(
-        error.to_string().contains("routed shape"),
-        "the refusal names the published shapes: {error}"
+        .expect("a shape-free body serves an unpublished routed shape");
+    assert_ne!(
+        fallback.image,
+        Image::TokenExperts,
+        "the Qwen images publish their shapes"
+    );
+    assert_eq!(
+        (fallback.image, fallback.symbol.name),
+        (Image::Decode, "token_expert_gemv_e4m3_block")
     );
 
     let deepseek = EnginePlan::from_json(DEEPSEEK, Target::Sm121, 4, 0).expect("DeepSeek");

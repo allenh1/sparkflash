@@ -48,7 +48,7 @@ use sparkflash_weights::weights::WeightSource;
 use thiserror::Error;
 
 use crate::gemv::GEMV_MAX_BATCH;
-use crate::plan::{GroupedFp8Body, ModelFamily, PartGeometry, Precision};
+use crate::plan::{GroupedFp8Body, PartGeometry, Precision};
 use crate::resolver::PlanContext;
 
 /// One part instance's position: the part kind and its layout block, or `None` for a global.
@@ -394,12 +394,8 @@ impl EnginePlan {
         // the operand precision: a block mixer stored in f32 and an attention stored in bf16 are
         // both exact even beside NVFP4 experts.
         let (formats, shared_formats, shared_expert_formats) = stored_formats(&architecture);
-        let model = ModelFamily::of(&architecture.family, &architecture.architectures);
-        let mut globals =
+        let globals =
             global_requirements(&architecture, &tp, precision, &formats, &shared_formats)?;
-        for requirement in &mut globals {
-            requirement.geometry.model = Some(model);
-        }
         let stacks = plan_stacks(&architecture);
         let whole = whole_recurrent_blocks(&architecture, &stacks);
         let steps = architecture.steps();
@@ -458,9 +454,6 @@ impl EnginePlan {
                     geometry,
                     format: format.unwrap_or_else(|| format_of_precision(precision.dense)),
                 });
-            }
-            for requirement in &mut requirements {
-                requirement.geometry.model = Some(model);
             }
             layers.push(LayerExecution {
                 index: step.index,
