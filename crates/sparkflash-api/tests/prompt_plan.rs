@@ -1,0 +1,86 @@
+// Copyright (c) 2026 Hunter L. Allen
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The chat route's prompt steps (milestone 6, PT1) against the DeepSeek reference tokenizer.
+
+use serde_json::json;
+use sparkflash_api::prompt_plan::chat_prompt;
+use sparkflash_model::PromptCodec;
+use sparkflash_model_deepseek_v41::encoding::{TokenizerSeam, reference_tokenizer_path};
+
+fn seam() -> TokenizerSeam {
+    TokenizerSeam::from_path(&reference_tokenizer_path()).expect("load seam tokenizer")
+}
+
+#[test]
+fn chat_prompt_matches_the_template_for_a_plain_turn() {
+    let seam = seam();
+    let request = json!({"model": "m", "messages": [{"role": "user", "content": "Hello"}]});
+    let ids = chat_prompt(&seam, &request, false).expect("plain turn");
+    assert_eq!(ids, seam.encode_chat(&request).expect("encode"));
+    assert_eq!(ids.len(), 31, "the pinned user:Hello vector");
+}
+
+#[test]
+fn plan_with_a_schema_closes_thinking() {
+    let seam = seam();
+    let request = json!({
+        "model": "m",
+        "messages": [{"role": "user", "content": "Hello"}],
+        "reasoning_effort": "high",
+        "response_format": {"type": "json_schema", "json_schema": {"name": "x", "schema": {"type": "object"}}}
+    });
+    let ids = chat_prompt(&seam, &request, true).expect("schema turn");
+    let mut open = seam.encode_chat(&request).expect("encode");
+    assert!(seam.opens_thinking(&open), "the turn would reason");
+    assert!(seam.close_thinking(&mut open));
+    assert_eq!(ids, open, "thinking is closed in place");
+    let refused = chat_prompt(&seam, &request, false).expect_err("unconstrained schema");
+    assert!(refused.to_string().contains("response_format"), "{refused}");
+}
+
+#[test]
+fn a_forced_call_ends_on_its_prefix() {
+    let seam = seam();
+    let request = json!({
+        "model": "m",
+        "messages": [{"role": "user", "content": "Weather?"}],
+        "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}],
+        "tool_choice": {"type": "function", "function": {"name": "get_weather"}}
+    });
+    let ids = chat_prompt(&seam, &request, true).expect("forced call");
+    let prefix = PromptCodec::encode_text(
+        &seam,
+        "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n",
+        false,
+    )
+    .expect("prefix");
+    assert!(ids.ends_with(&prefix), "the forced prefix is seeded");
+}
+
+#[test]
+fn tool_choice_none_renders_no_tools() {
+    let seam = seam();
+    let with = json!({
+        "model": "m",
+        "messages": [{"role": "user", "content": "Weather?"}],
+        "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}],
+        "tool_choice": "none"
+    });
+    let without = json!({"model": "m", "messages": [{"role": "user", "content": "Weather?"}]});
+    assert_eq!(
+        chat_prompt(&seam, &with, false).expect("none"),
+        seam.encode_chat(&without).expect("encode")
+    );
+}

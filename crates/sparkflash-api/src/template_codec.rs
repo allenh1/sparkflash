@@ -57,7 +57,10 @@ const MAPPING_TEXT: &str = include_str!("../../../proof/prompt/request-mapping.j
 pub static MAPPING: LazyLock<RequestMapping> = LazyLock::new(|| {
     let mapping: RequestMapping =
         serde_json::from_str(MAPPING_TEXT).expect("proof/prompt/request-mapping.json parses");
-    assert_eq!(mapping.schema, "sparkflash-request-mapping/1", "request-mapping.json schema");
+    assert_eq!(
+        mapping.schema, "sparkflash-request-mapping/1",
+        "request-mapping.json schema"
+    );
     mapping
 });
 
@@ -126,7 +129,9 @@ pub struct TemplateCodec {
 
 impl std::fmt::Debug for TemplateCodec {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TemplateCodec").field("file", &self.file).finish_non_exhaustive()
+        f.debug_struct("TemplateCodec")
+            .field("file", &self.file)
+            .finish_non_exhaustive()
     }
 }
 
@@ -137,7 +142,11 @@ fn invalid(message: impl Into<String>) -> PromptError {
 impl TemplateCodec {
     /// Opens the template a checkpoint ships in `dir` with the tokenizer at `tokenizer_path`.
     /// Refuses a checkpoint that ships no template.
-    pub fn open(dir: &Path, tokenizer_path: &Path, options: TemplateOptions) -> Result<Self, String> {
+    pub fn open(
+        dir: &Path,
+        tokenizer_path: &Path,
+        options: TemplateOptions,
+    ) -> Result<Self, String> {
         let templates = ChatTemplates::from_checkpoint_dir(dir)
             .map_err(|error| error.to_string())?
             .ok_or_else(|| {
@@ -147,7 +156,8 @@ impl TemplateCodec {
                     sparkflash_model::chat_files::TEMPLATE_FILES.join(", ")
                 )
             })?;
-        let config = TokenizerConfig::from_checkpoint_dir(dir).map_err(|error| error.to_string())?;
+        let config =
+            TokenizerConfig::from_checkpoint_dir(dir).map_err(|error| error.to_string())?;
         let tokenizer = Tokenizer::from_file(tokenizer_path)
             .map_err(|error| format!("{}: {error}", tokenizer_path.display()))?;
         Self::from_parts(templates, config, tokenizer, options)
@@ -178,14 +188,23 @@ impl TemplateCodec {
             .default
             .iter()
             .map(|source| ("default".to_string(), source))
-            .chain(templates.named.iter().map(|(name, source)| (name.clone(), source)));
+            .chain(
+                templates
+                    .named
+                    .iter()
+                    .map(|(name, source)| (name.clone(), source)),
+            );
         for (name, source) in sources {
             let template = ChatTemplate::compile(source, options.clock)
                 .map_err(|error| format!("{} ({name}): {error}", templates.file.display()))?;
             let format = probe_format(&template, &special);
             compiled.insert(
                 name,
-                Compiled { template, format, names_developer: source.contains("developer") },
+                Compiled {
+                    template,
+                    format,
+                    names_developer: source.contains("developer"),
+                },
             );
         }
         let delimiter_ids = match &options.delimiters {
@@ -217,7 +236,11 @@ impl TemplateCodec {
             probe: Probe::default(),
         };
         codec.probe = codec.compute_probe().map_err(|error| {
-            format!("{}: the generation probe failed: {}", codec.file.display(), error.message())
+            format!(
+                "{}: the generation probe failed: {}",
+                codec.file.display(),
+                error.message()
+            )
         })?;
         Ok(codec)
     }
@@ -250,7 +273,11 @@ impl TemplateCodec {
         let on = probe(true, None)?;
         if !on.starts_with(&base) {
             // The generation prompt rewrites the conversation: nothing can be closed in place.
-            return Ok(Probe { suffix_on: Vec::new(), suffix_off: None, off_changes_prefix: true });
+            return Ok(Probe {
+                suffix_on: Vec::new(),
+                suffix_off: None,
+                off_changes_prefix: true,
+            });
         }
         let suffix_on = on[base.len()..].to_vec();
         let (suffix_off, off_changes_prefix) = match &self.options.thinking_switch {
@@ -265,7 +292,11 @@ impl TemplateCodec {
                 }
             }
         };
-        Ok(Probe { suffix_on, suffix_off, off_changes_prefix })
+        Ok(Probe {
+            suffix_on,
+            suffix_off,
+            off_changes_prefix,
+        })
     }
 
     /// The template's inputs for a request, by the shared mapping.
@@ -291,7 +322,11 @@ impl TemplateCodec {
         let requested = match kwargs.remove("chat_template") {
             None | Some(Value::Null) => None,
             Some(Value::String(name)) => Some(name),
-            Some(_) => return Err(invalid("chat_template_kwargs.chat_template must be a string")),
+            Some(_) => {
+                return Err(invalid(
+                    "chat_template_kwargs.chat_template must be a string",
+                ));
+            }
         };
         self.templates
             .select(requested.as_deref(), has_tools)
@@ -301,8 +336,14 @@ impl TemplateCodec {
             None if has_tools && self.compiled.contains_key("tool_use") => "tool_use".to_string(),
             None => "default".to_string(),
         };
-        let compiled = self.compiled.get(&name).ok_or_else(|| invalid(format!("no chat template {name:?}")))?;
-        let flag = |kwargs: &mut Map<String, Value>, key: &str, default: bool| -> Result<bool, PromptError> {
+        let compiled = self
+            .compiled
+            .get(&name)
+            .ok_or_else(|| invalid(format!("no chat template {name:?}")))?;
+        let flag = |kwargs: &mut Map<String, Value>,
+                    key: &str,
+                    default: bool|
+         -> Result<bool, PromptError> {
             let value = kwargs.remove(key).or_else(|| request.get(key).cloned());
             match value {
                 None | Some(Value::Null) => Ok(default),
@@ -335,11 +376,18 @@ impl TemplateCodec {
             .get("messages")
             .and_then(Value::as_array)
             .ok_or_else(|| invalid("messages must be a list"))?;
-        let messages = normalise_messages(messages, compiled.format, compiled.names_developer, images)?;
+        let messages =
+            normalise_messages(messages, compiled.format, compiled.names_developer, images)?;
         context.insert("messages".to_string(), Value::Array(messages));
         context.insert("tools".to_string(), tools);
-        context.insert("documents".to_string(), request.get("documents").cloned().unwrap_or(Value::Null));
-        context.insert("add_generation_prompt".to_string(), Value::Bool(add_generation_prompt));
+        context.insert(
+            "documents".to_string(),
+            request.get("documents").cloned().unwrap_or(Value::Null),
+        );
+        context.insert(
+            "add_generation_prompt".to_string(),
+            Value::Bool(add_generation_prompt),
+        );
         Ok((name, context, continue_final))
     }
 
@@ -357,7 +405,9 @@ impl TemplateCodec {
         if !continue_final {
             return Ok(text);
         }
-        let messages = context["messages"].as_array().expect("inputs sets messages");
+        let messages = context["messages"]
+            .as_array()
+            .expect("inputs sets messages");
         let final_text = match messages.last().and_then(|message| message.get("content")) {
             Some(Value::String(text)) => text.clone(),
             Some(Value::Array(parts)) => parts
@@ -397,7 +447,10 @@ pub fn render_corpus(codec: &TemplateCodec, corpus: &Value) -> Result<Vec<Value>
     if corpus.get("schema").and_then(Value::as_str) != Some("sparkflash-prompt-corpus/1") {
         return Err("the corpus schema is not sparkflash-prompt-corpus/1".to_string());
     }
-    let cases = corpus.get("cases").and_then(Value::as_array).ok_or("the corpus has no cases")?;
+    let cases = corpus
+        .get("cases")
+        .and_then(Value::as_array)
+        .ok_or("the corpus has no cases")?;
     let mut lines = Vec::with_capacity(cases.len());
     for case in cases {
         let id = case.get("id").cloned().ok_or("a corpus case has no id")?;
@@ -465,7 +518,10 @@ fn normalise_messages(
         }
         if let Some(Value::Array(calls)) = message.get_mut("tool_calls") {
             for call in calls {
-                if let Some(arguments) = call.get_mut("function").and_then(|f| f.get_mut("arguments")) {
+                if let Some(arguments) = call
+                    .get_mut("function")
+                    .and_then(|f| f.get_mut("arguments"))
+                {
                     if let Value::String(text) = arguments {
                         if let Ok(parsed) = serde_json::from_str::<Value>(text) {
                             *arguments = parsed;
@@ -485,14 +541,20 @@ fn normalise_messages(
                     kept.push(serde_json::json!({"type": "text", "text": text}));
                 } else if mapping.image_part_types.iter().any(|t| t == kind) {
                     if format == ContentFormat::Text {
-                        return Err(invalid("image content needs a template that reads content parts"));
+                        return Err(invalid(
+                            "image content needs a template that reads content parts",
+                        ));
                     }
                     if !vision {
-                        return Err(invalid("this model has no vision front end to place an image"));
+                        return Err(invalid(
+                            "this model has no vision front end to place an image",
+                        ));
                     }
                     kept.push(serde_json::json!({"type": "image"}));
                 } else {
-                    return Err(invalid(format!("content part type {kind:?} is not supported")));
+                    return Err(invalid(format!(
+                        "content part type {kind:?} is not supported"
+                    )));
                 }
             }
             let content = match format {
@@ -523,7 +585,12 @@ impl PromptCodec for TemplateCodec {
             .map_err(|error| PromptError::internal(format!("tokenizer: {error}")))?;
         if add_special_tokens {
             if let Some(config) = &self.config {
-                let id = |key: &str| config.special_tokens.get(key).and_then(|text| self.single_id(text));
+                let id = |key: &str| {
+                    config
+                        .special_tokens
+                        .get(key)
+                        .and_then(|text| self.single_id(text))
+                };
                 match (config.add_bos_token, id("bos_token")) {
                     (Some(true), Some(bos)) if ids.first() != Some(&bos) => ids.insert(0, bos),
                     (Some(false), Some(bos)) if ids.first() == Some(&bos) => {
@@ -553,7 +620,10 @@ impl PromptCodec for TemplateCodec {
 
     fn close_thinking(&self, ids: &mut Vec<u32>) -> bool {
         let probe = &self.probe;
-        if probe.off_changes_prefix || probe.suffix_on.is_empty() || !ids.ends_with(&probe.suffix_on) {
+        if probe.off_changes_prefix
+            || probe.suffix_on.is_empty()
+            || !ids.ends_with(&probe.suffix_on)
+        {
             return false;
         }
         if let Some(off) = &probe.suffix_off {
@@ -566,7 +636,9 @@ impl PromptCodec for TemplateCodec {
         }
         // No switch: a generation prompt that ends on the open marker is closed after it.
         match self.delimiter_ids {
-            Some((open, close)) if ids.last() == Some(&open) && self.options.thinking_switch.is_none() => {
+            Some((open, close))
+                if ids.last() == Some(&open) && self.options.thinking_switch.is_none() =>
+            {
                 ids.push(close);
                 true
             }
@@ -595,20 +667,34 @@ impl PromptCodec for TemplateCodec {
 mod tests {
     use super::*;
     use serde_json::json;
+    use tokenizers::AddedToken;
     use tokenizers::models::wordlevel::WordLevel;
     use tokenizers::pre_tokenizers::whitespace::WhitespaceSplit;
-    use tokenizers::AddedToken;
 
     /// A toy word-level tokenizer: whitespace-split words, with the markers as added tokens.
     fn tokenizer(words: &[&str], special: &[&str]) -> Tokenizer {
         let mut vocab = std::collections::HashMap::new();
-        for (index, word) in special.iter().chain(words.iter()).chain(["[UNK]"].iter()).enumerate() {
+        for (index, word) in special
+            .iter()
+            .chain(words.iter())
+            .chain(["[UNK]"].iter())
+            .enumerate()
+        {
             vocab.insert((*word).to_string(), index as u32);
         }
-        let model = WordLevel::builder().vocab(vocab.into_iter().collect()).unk_token("[UNK]".into()).build().unwrap();
+        let model = WordLevel::builder()
+            .vocab(vocab.into_iter().collect())
+            .unk_token("[UNK]".into())
+            .build()
+            .unwrap();
         let mut tokenizer = Tokenizer::new(model);
         tokenizer.with_pre_tokenizer(Some(WhitespaceSplit));
-        let _ = tokenizer.add_special_tokens(special.iter().map(|s| AddedToken::from(*s, true)).collect::<Vec<_>>());
+        let _ = tokenizer.add_special_tokens(
+            special
+                .iter()
+                .map(|s| AddedToken::from(*s, true))
+                .collect::<Vec<_>>(),
+        );
         tokenizer
     }
 
@@ -617,17 +703,35 @@ mod tests {
             origin: sparkflash_model::chat_files::TemplateOrigin::Jinja,
             file: PathBuf::from("chat_template.jinja"),
             default: Some(default.to_string()),
-            named: named.iter().map(|(n, t)| ((*n).to_string(), (*t).to_string())).collect(),
+            named: named
+                .iter()
+                .map(|(n, t)| ((*n).to_string(), (*t).to_string()))
+                .collect(),
             skipped: Vec::new(),
         }
     }
 
     const CHAT: &str = "{% for m in messages %}<{{ m.role }}> {{ m.content }} </{{ m.role }}> {% endfor %}{% if add_generation_prompt %}<assistant> {% if enable_thinking is defined and not enable_thinking %}</think> {% else %}<think> {% endif %}{% endif %}";
-    const MARKERS: [&str; 8] = ["<user>", "</user>", "<assistant>", "</assistant>", "<system>", "</system>", "<think>", "</think>"];
+    const MARKERS: [&str; 8] = [
+        "<user>",
+        "</user>",
+        "<assistant>",
+        "</assistant>",
+        "<system>",
+        "</system>",
+        "<think>",
+        "</think>",
+    ];
     const WORDS: [&str; 6] = ["hi", "yo", "PROBE", "rule", "a", "b"];
 
     fn codec(source: &str, options: TemplateOptions) -> TemplateCodec {
-        TemplateCodec::from_parts(templates(source, &[]), None, tokenizer(&WORDS, &MARKERS), options).unwrap()
+        TemplateCodec::from_parts(
+            templates(source, &[]),
+            None,
+            tokenizer(&WORDS, &MARKERS),
+            options,
+        )
+        .unwrap()
     }
 
     fn ids(codec: &TemplateCodec, text: &str) -> Vec<u32> {
@@ -638,18 +742,30 @@ mod tests {
     fn renders_and_tokenizes_without_special_tokens() {
         let codec = codec(CHAT, TemplateOptions::default());
         let request = json!({"messages": [{"role": "user", "content": "hi"}]});
-        assert_eq!(codec.render_text(&request).unwrap(), "<user> hi </user> <assistant> <think> ");
-        assert_eq!(codec.encode_chat(&request).unwrap(), ids(&codec, "<user> hi </user> <assistant> <think>"));
+        assert_eq!(
+            codec.render_text(&request).unwrap(),
+            "<user> hi </user> <assistant> <think> "
+        );
+        assert_eq!(
+            codec.encode_chat(&request).unwrap(),
+            ids(&codec, "<user> hi </user> <assistant> <think>")
+        );
     }
 
     #[test]
     fn developer_folds_to_system_only_when_the_template_does_not_name_developer() {
         let codec = codec(CHAT, TemplateOptions::default());
         let request = json!({"messages": [{"role": "developer", "content": "rule"}], "add_generation_prompt": false});
-        assert_eq!(codec.render_text(&request).unwrap(), "<system> rule </system> ");
+        assert_eq!(
+            codec.render_text(&request).unwrap(),
+            "<system> rule </system> "
+        );
         let naming = format!("{{# developer #}}{CHAT}");
         let codec = super::tests::codec(&naming, TemplateOptions::default());
-        assert_eq!(codec.render_text(&request).unwrap(), "<developer> rule </developer> ");
+        assert_eq!(
+            codec.render_text(&request).unwrap(),
+            "<developer> rule </developer> "
+        );
     }
 
     #[test]
@@ -666,10 +782,18 @@ mod tests {
         let codec = codec(parts, TemplateOptions::default());
         let image = json!({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}, {"type": "text", "text": "a"}]}]});
         let error = codec.render_text(&image).unwrap_err();
-        assert!(error.message().contains("no vision front end"), "{}", error.message());
+        assert!(
+            error.message().contains("no vision front end"),
+            "{}",
+            error.message()
+        );
         let text_codec = codec_text();
         let error = text_codec.render_text(&image).unwrap_err();
-        assert!(error.message().contains("reads content parts"), "{}", error.message());
+        assert!(
+            error.message().contains("reads content parts"),
+            "{}",
+            error.message()
+        );
     }
 
     fn codec_text() -> TemplateCodec {
@@ -688,7 +812,11 @@ mod tests {
         let codec = codec_text();
         let request = json!({"messages": [{"role": "user", "content": [{"type": "video_url", "video_url": {"url": "x"}}]}]});
         let error = codec.render_text(&request).unwrap_err();
-        assert!(error.message().contains("\"video_url\""), "{}", error.message());
+        assert!(
+            error.message().contains("\"video_url\""),
+            "{}",
+            error.message()
+        );
     }
 
     #[test]
@@ -696,8 +824,14 @@ mod tests {
         let codec = codec_text();
         let request = |content: &str| json!({"messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": content}], "continue_final_message": true, "add_generation_prompt": false});
         // The template keeps the content's spacing: the cut keeps the trailing space.
-        assert_eq!(codec.render_text(&request("yo ")).unwrap(), "<user> hi </user> <assistant> yo ");
-        assert_eq!(codec.render_text(&request("yo")).unwrap(), "<user> hi </user> <assistant> yo");
+        assert_eq!(
+            codec.render_text(&request("yo ")).unwrap(),
+            "<user> hi </user> <assistant> yo "
+        );
+        assert_eq!(
+            codec.render_text(&request("yo")).unwrap(),
+            "<user> hi </user> <assistant> yo"
+        );
         let trimming = "{% for m in messages %}[{{ m.content | trim }}]{% endfor %}";
         let codec = super::tests::codec(trimming, TemplateOptions::default());
         let request = json!({"messages": [{"role": "assistant", "content": " yo  "}], "continue_final_message": true, "add_generation_prompt": false});
@@ -709,13 +843,20 @@ mod tests {
         let codec = codec_text();
         let request = json!({"messages": [{"role": "assistant", "content": "yo"}], "continue_final_message": true});
         let error = codec.render_text(&request).unwrap_err();
-        assert!(error.message().contains("not compatible"), "{}", error.message());
+        assert!(
+            error.message().contains("not compatible"),
+            "{}",
+            error.message()
+        );
     }
 
     #[test]
     fn named_tool_use_template_is_chosen_when_tools_are_sent() {
         let codec = TemplateCodec::from_parts(
-            templates("D{{ messages | length }}", &[("tool_use", "U{{ tools | length }}")]),
+            templates(
+                "D{{ messages | length }}",
+                &[("tool_use", "U{{ tools | length }}")],
+            ),
             None,
             tokenizer(&WORDS, &MARKERS),
             TemplateOptions::default(),
@@ -727,7 +868,11 @@ mod tests {
         assert_eq!(codec.render_text(&tools).unwrap(), "U1");
         let named = json!({"messages": [], "chat_template_kwargs": {"chat_template": "absent"}});
         let error = codec.render_text(&named).unwrap_err();
-        assert!(error.message().contains("default, tool_use"), "{}", error.message());
+        assert!(
+            error.message().contains("default, tool_use"),
+            "{}",
+            error.message()
+        );
     }
 
     #[test]
@@ -750,20 +895,33 @@ mod tests {
     #[test]
     fn close_thinking_declines_when_the_switch_changes_earlier_text() {
         let source = "{% if enable_thinking is defined and not enable_thinking %}<system> a </system> {% endif %}{% for m in messages %}<user> {{ m.content }} </user> {% endfor %}{% if add_generation_prompt %}<assistant> <think> {% endif %}";
-        let options = TemplateOptions { thinking_switch: Some("enable_thinking".into()), ..TemplateOptions::default() };
+        let options = TemplateOptions {
+            thinking_switch: Some("enable_thinking".into()),
+            ..TemplateOptions::default()
+        };
         let codec = codec(source, options);
-        let mut prompt = codec.encode_chat(&json!({"messages": [{"role": "user", "content": "hi"}]})).unwrap();
+        let mut prompt = codec
+            .encode_chat(&json!({"messages": [{"role": "user", "content": "hi"}]}))
+            .unwrap();
         assert!(!codec.close_thinking(&mut prompt));
     }
 
     #[test]
     fn close_thinking_appends_the_close_when_the_template_has_no_switch() {
         let source = "{% for m in messages %}<user> {{ m.content }} </user> {% endfor %}{% if add_generation_prompt %}<assistant> <think>{% endif %}";
-        let options = TemplateOptions { delimiters: Some(("<think>".into(), "</think>".into())), ..TemplateOptions::default() };
+        let options = TemplateOptions {
+            delimiters: Some(("<think>".into(), "</think>".into())),
+            ..TemplateOptions::default()
+        };
         let codec = codec(source, options);
-        let mut prompt = codec.encode_chat(&json!({"messages": [{"role": "user", "content": "hi"}]})).unwrap();
+        let mut prompt = codec
+            .encode_chat(&json!({"messages": [{"role": "user", "content": "hi"}]}))
+            .unwrap();
         assert!(codec.close_thinking(&mut prompt));
-        assert_eq!(prompt, ids(&codec, "<user> hi </user> <assistant> <think> </think>"));
+        assert_eq!(
+            prompt,
+            ids(&codec, "<user> hi </user> <assistant> <think> </think>")
+        );
     }
 
     #[test]
@@ -771,7 +929,13 @@ mod tests {
         let plain = codec_text();
         let prompt = ids(&plain, "<think> hi");
         assert_eq!(plain.decode(&prompt).unwrap(), "hi");
-        let keeping = codec(CHAT, TemplateOptions { keep_specials: true, ..TemplateOptions::default() });
+        let keeping = codec(
+            CHAT,
+            TemplateOptions {
+                keep_specials: true,
+                ..TemplateOptions::default()
+            },
+        );
         assert_eq!(keeping.decode(&prompt).unwrap(), "<think> hi");
     }
 
@@ -802,18 +966,39 @@ mod tests {
                 special_tokens: [("bos_token".to_string(), "<system>".to_string())].into(),
                 ..TokenizerConfig::default()
             };
-            TemplateCodec::from_parts(templates(CHAT, &[]), Some(config), tokenizer(&WORDS, &MARKERS), TemplateOptions::default()).unwrap()
+            TemplateCodec::from_parts(
+                templates(CHAT, &[]),
+                Some(config),
+                tokenizer(&WORDS, &MARKERS),
+                TemplateOptions::default(),
+            )
+            .unwrap()
         };
         let bos = with(None).single_id("<system>").unwrap();
         assert_eq!(with(Some(true)).encode_text("hi", true).unwrap()[0], bos);
-        assert_eq!(with(Some(true)).encode_text("<system> hi", true).unwrap().iter().filter(|id| **id == bos).count(), 1);
+        assert_eq!(
+            with(Some(true))
+                .encode_text("<system> hi", true)
+                .unwrap()
+                .iter()
+                .filter(|id| **id == bos)
+                .count(),
+            1
+        );
         assert_ne!(with(None).encode_text("hi", true).unwrap()[0], bos);
-        assert_ne!(with(Some(false)).encode_text("<system> hi", true).unwrap()[0], bos);
+        assert_ne!(
+            with(Some(false)).encode_text("<system> hi", true).unwrap()[0],
+            bos
+        );
         assert_eq!(with(Some(true)).encode_text("hi", false).unwrap().len(), 1);
     }
 
     #[test]
     fn the_shared_mapping_parses() {
-        assert!(MAPPING.request_members_as_variables.contains(&"reasoning_effort".to_string()));
+        assert!(
+            MAPPING
+                .request_members_as_variables
+                .contains(&"reasoning_effort".to_string())
+        );
     }
 }
