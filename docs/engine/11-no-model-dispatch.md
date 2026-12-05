@@ -669,6 +669,9 @@ Serving cannot lose its model dispatch while a released model still serves from 
   row. W3b's B12x choice already follows a row statement once the group is the row's: the group
   is what tells an MTP stage's tiled projections from its stored heads, which share a part
   (D198).
+* **W4a, recorded 2026-12-05.** The `#[cfg(test)]` family planners (about 1,550 lines of
+  `tensor_plan.rs`) and their two equivalence tests are gone; the layouts are the plan. The Qwen
+  walk goes with its crate (C).
 
 ### S. One server construction (L; last)
 
