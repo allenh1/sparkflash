@@ -31,7 +31,7 @@
 use std::process::ExitCode;
 
 use clap::Parser;
-use sparkflash_cli::{arms, convert, device_chain, doctor, models, onboard, serve};
+use sparkflash_cli::{arms, convert, device_chain, doctor, models, onboard, prompt, serve};
 use sparkflash_engram::packer::{CliArgs, run_cli};
 
 /// `pack-engram` options, shared verbatim with the standalone binary.
@@ -62,6 +62,7 @@ fn main() -> ExitCode {
         Some("models") => models::run(),
         Some("onboard") => onboard::run(args),
         Some("arms") => arms::run(args),
+        Some("prompt") => prompt::run(args),
         Some("serve") => serve::run(args),
         Some("device-chain") => device_chain::run(args),
         // The Inkling device seam's command went with its crate: Inkling serves on the base. The
@@ -77,7 +78,7 @@ fn main() -> ExitCode {
         Some("--web") | Some("web") => sparkflash_web::run(args),
         _ => {
             println!(
-                "sparkflash: usage: sparkflash <models|onboard|arms|--web|doctor|trace|pack-engram|convert|serve|device-chain>"
+                "sparkflash: usage: sparkflash <models|onboard|arms|prompt|--web|doctor|trace|pack-engram|convert|serve|device-chain>"
             );
             ExitCode::SUCCESS
         }

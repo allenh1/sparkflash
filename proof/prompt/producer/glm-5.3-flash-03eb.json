@@ -1,0 +1,219 @@
+{
+ "schema": "sparkflash-prompt-producer/1",
+ "release": "glm-5.3-flash-03eb",
+ "template": "chat_template.jinja",
+ "template_sha256": "34d5ee66b12fa6446cdae131c352b8f68cd85369e0e6fda115583805fada3891",
+ "tokenizer_config_sha256": "98b1271574f41abf89427ae2dda030d94dc9478f0edc5a8bd240db213c6fd5fc",
+ "renderer": "scripts/producer-render.py, jinja2 3.1.6",
+ "now": 0,
+ "cases": [
+  {
+   "id": "hello",
+   "text_sha256": "9133f6aef56934eaf376a9b56cd89b65d1a25544abbff7ad95a03086b8330d0d"
+  },
+  {
+   "id": "system-hello",
+   "text_sha256": "a4e6b8333ba563067296ec5b6d632f3b5ec15ef1da72906e2e992f84e667781f"
+  },
+  {
+   "id": "developer-role",
+   "text_sha256": "c79711cf208131d2929714871daae4edf804b65a35939aa3abb2544f5b17dda9"
+  },
+  {
+   "id": "multi-system",
+   "text_sha256": "b00f3adb07fa33d45ba791ed78621026e9e3033304ae96f18b3dc23963c4f2e1"
+  },
+  {
+   "id": "two-turns",
+   "text_sha256": "dde1b4c3acf9501b0d4a564fecc2828ec7fbe32c5b1cba41d40029dbb452ce10"
+  },
+  {
+   "id": "three-turns-reasoning",
+   "text_sha256": "457aee50549ccda9c109424fd5ad39a3d78eeac2942d897e5039498e80ae261f"
+  },
+  {
+   "id": "reasoning-alias",
+   "text_sha256": "6bee2d7260bb34bed80533c1d9ed637a2dd68b5fe0bdf1c19049a7ef1fd161d6"
+  },
+  {
+   "id": "non-ascii",
+   "text_sha256": "404fe1dfdb43c50c2e3f891b80343253975c35f829645a537a5edd70472cf732"
+  },
+  {
+   "id": "empty-content",
+   "text_sha256": "e69c157c0ca86608e0090d6ff3263d1ca330eb16c54753f302086daffea6d03c"
+  },
+  {
+   "id": "null-content-assistant",
+   "text_sha256": "acaea90f43a20b9b8267cdb33270213451f159ff3e0b7b93aaa5b344906a4dec"
+  },
+  {
+   "id": "text-parts",
+   "text_sha256": "7b1e2598cde348431180a926aa428132e95395118ea0910b598d40aa32b8a709"
+  },
+  {
+   "id": "whitespace",
+   "text_sha256": "3ff1147c271ee2fe75e95a55a2ff5f646681065a1a47ad59ba9dcf333ab50ac9"
+  },
+  {
+   "id": "no-generation-prompt",
+   "text_sha256": "1b6774ba14e7ee08c7b57ff5614644adf79d15c7648805902fab9b4529fbbef9"
+  },
+  {
+   "id": "kwargs-no-generation-prompt",
+   "text_sha256": "ec512319daa10872b514ff4f60757931a8425eb13527307e659c243e97768850"
+  },
+  {
+   "id": "continue-final",
+   "text_sha256": "542bffb29d495d278fe05c47f2710afaecbcafe23b628d78defe885e830a074b"
+  },
+  {
+   "id": "continue-final-trailing-space",
+   "text_sha256": "dec880bd4801d510c8a640815a5103513216d708b804d2958f700df998d280f7"
+  },
+  {
+   "id": "thinking-off-kwarg",
+   "text_sha256": "9133f6aef56934eaf376a9b56cd89b65d1a25544abbff7ad95a03086b8330d0d"
+  },
+  {
+   "id": "thinking-on-kwarg",
+   "text_sha256": "9133f6aef56934eaf376a9b56cd89b65d1a25544abbff7ad95a03086b8330d0d"
+  },
+  {
+   "id": "thinking-off-top-level",
+   "text_sha256": "9133f6aef56934eaf376a9b56cd89b65d1a25544abbff7ad95a03086b8330d0d"
+  },
+  {
+   "id": "thinking-kwarg",
+   "text_sha256": "9133f6aef56934eaf376a9b56cd89b65d1a25544abbff7ad95a03086b8330d0d"
+  },
+  {
+   "id": "thinking-mode-chat",
+   "text_sha256": "9133f6aef56934eaf376a9b56cd89b65d1a25544abbff7ad95a03086b8330d0d"
+  },
+  {
+   "id": "preserve-thinking",
+   "text_sha256": "84616610b0e33093aad3bd680e0c71b7a5b7e43a2fd17dc76f2ed6c8ab84bf01"
+  },
+  {
+   "id": "drop-thinking-false",
+   "text_sha256": "84616610b0e33093aad3bd680e0c71b7a5b7e43a2fd17dc76f2ed6c8ab84bf01"
+  },
+  {
+   "id": "clear-thinking-false",
+   "text_sha256": "84616610b0e33093aad3bd680e0c71b7a5b7e43a2fd17dc76f2ed6c8ab84bf01"
+  },
+  {
+   "id": "effort-low",
+   "text_sha256": "b08243a3f03a05944d137ede1054521a4de5627a777c0c6d5d6a96b63eaa7f99"
+  },
+  {
+   "id": "effort-medium",
+   "text_sha256": "9d243d3f6bb1a751d7c586127bd20d152e5a9003e90926e327c63413fb6b8ce1"
+  },
+  {
+   "id": "effort-high",
+   "text_sha256": "c64f86dfa01795689f26913a53465f43f9e16063b64622363c2db827e8b19567"
+  },
+  {
+   "id": "effort-xhigh",
+   "text_sha256": "9d243d3f6bb1a751d7c586127bd20d152e5a9003e90926e327c63413fb6b8ce1"
+  },
+  {
+   "id": "effort-max",
+   "text_sha256": "9d243d3f6bb1a751d7c586127bd20d152e5a9003e90926e327c63413fb6b8ce1"
+  },
+  {
+   "id": "effort-minimal",
+   "text_sha256": "9d243d3f6bb1a751d7c586127bd20d152e5a9003e90926e327c63413fb6b8ce1"
+  },
+  {
+   "id": "effort-none",
+   "text_sha256": "9d243d3f6bb1a751d7c586127bd20d152e5a9003e90926e327c63413fb6b8ce1"
+  },
+  {
+   "id": "effort-kwarg-int",
+   "text_sha256": "9d243d3f6bb1a751d7c586127bd20d152e5a9003e90926e327c63413fb6b8ce1"
+  },
+  {
+   "id": "effort-kwarg-float",
+   "text_sha256": "9d243d3f6bb1a751d7c586127bd20d152e5a9003e90926e327c63413fb6b8ce1"
+  },
+  {
+   "id": "effort-bad",
+   "text_sha256": "9d243d3f6bb1a751d7c586127bd20d152e5a9003e90926e327c63413fb6b8ce1"
+  },
+  {
+   "id": "tools-offered",
+   "text_sha256": "70ed1f430358f17d54e1cb96240fa3ed1cc5b4c3f40acd2fba313ef0bf0e7193"
+  },
+  {
+   "id": "tools-two",
+   "text_sha256": "d06bfe570879700fa7cc3ce9fcad69504b9165e00fe3a30e7d558418f721f1e4"
+  },
+  {
+   "id": "tool-call-history",
+   "text_sha256": "27850e3de73e02618cf6770678211f501f6f17fd6008ddf6bfa6a86538a504a1"
+  },
+  {
+   "id": "tool-call-object-arguments",
+   "text_sha256": "ef090e55795af864f4be19bc2a4ac7b1bd0499e67aaa5355072d5cc8bdf26b8e"
+  },
+  {
+   "id": "parallel-tool-calls",
+   "text_sha256": "7f15b97aae46cb0514227f7779f960bbf94cec7779d7cb4b4618952bd8b060cd"
+  },
+  {
+   "id": "tool-call-with-reasoning",
+   "text_sha256": "fac7889397dec24f94d842e7e0e1fa30937fc6b37fedd52e6063e91d34089e6b"
+  },
+  {
+   "id": "tool-result-then-user",
+   "text_sha256": "1b48fceeece31284f7ec0e6fc18a6d71d2a3e76b64adb20b6997d687ecae927e"
+  },
+  {
+   "id": "tool-non-ascii-arguments",
+   "text_sha256": "2246738a66df52568f98dc268e20987da21b2e01b94bb70c5cbf23f13af22fa5"
+  },
+  {
+   "id": "tool-choice-none",
+   "text_sha256": "538ea88f34a22a07929b6ea6f1bdc8f45f728ad7ae2798d3d8fc0b1f68f38023"
+  },
+  {
+   "id": "tool-choice-required",
+   "text_sha256": "538ea88f34a22a07929b6ea6f1bdc8f45f728ad7ae2798d3d8fc0b1f68f38023"
+  },
+  {
+   "id": "tool-choice-named",
+   "text_sha256": "538ea88f34a22a07929b6ea6f1bdc8f45f728ad7ae2798d3d8fc0b1f68f38023"
+  },
+  {
+   "id": "response-format-json-schema",
+   "text_sha256": "869ed3f94982d0419d6549891c28d2a52efa9146e5532688ccf50a3e891d8a58"
+  },
+  {
+   "id": "long-system-and-tools",
+   "text_sha256": "116a13f3ce4e92212177426b301b562e6bfdac7a664c67d5c1d0f323c0cc1c46"
+  },
+  {
+   "id": "image-part",
+   "text_sha256": "bae43f3683fe4a8bddc90f80b15e89b0e296df7da26a27ea6a2dbddb5bf16ad9"
+  },
+  {
+   "id": "vision-id",
+   "text_sha256": "0734adeb0021ae4ac695b6e4377d9d4e07bc68109d58bbff3d55707e81107491"
+  },
+  {
+   "id": "assistant-first",
+   "text_sha256": "42dec0d27437f13f099919c152dd280c2d844d9247146d55597c046013723693"
+  },
+  {
+   "id": "ends-with-assistant-generation",
+   "text_sha256": "e19093266a9dee8ed9b8950f04a23c8b9b022202e6fa2f99ba1232146d6eb534"
+  },
+  {
+   "id": "special-text-in-user",
+   "text_sha256": "8ebc4304d5d7198140829f83936ee9cb7d15c26a89a54a54f7602bbb3ba8ca14"
+  }
+ ]
+}

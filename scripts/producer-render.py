@@ -30,7 +30,13 @@ both sides share one tokenizer.
 
   scripts/producer-render.py render --checkpoint DIR --corpus proof/prompt/corpus.json \
       [--now EPOCH_SECONDS] [--out FILE]
+  scripts/producer-render.py fixture --checkpoint DIR --corpus proof/prompt/corpus.json \
+      --release NAME [--now EPOCH_SECONDS] --out proof/prompt/producer/NAME.json
   scripts/producer-render.py selftest
+
+`fixture` writes the committed form the gate (crates/sparkflash-api/tests/prompt_corpus.rs)
+holds the server to: each case's text as a SHA-256, or its refusal, with the template's and
+tokenizer_config.json's hashes naming which release files it was rendered from.
 
 The request-to-template mapping (which request members reach the template, and how messages are
 normalised) is the server's contract, stated once in proof/prompt/request-mapping.json and read
@@ -42,6 +48,7 @@ Needs jinja2 (3.1.x). It refuses without it rather than fall back.
 import argparse
 import copy
 import datetime
+import hashlib
 import json
 import os
 import sys
@@ -294,6 +301,43 @@ def cmd_render(args):
         out.close()
 
 
+def sha256_file(path):
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+def cmd_fixture(args):
+    mapping = load_mapping()
+    with open(args.corpus, encoding="utf-8") as f:
+        corpus = json.load(f)
+    if corpus.get("schema") != "sparkflash-prompt-corpus/1":
+        sys.exit(f"{args.corpus}: unknown schema {corpus.get('schema')!r}")
+    _, _, source = read_templates(args.checkpoint)
+    if source is None:
+        sys.exit(f"{args.checkpoint} ships no chat template (searched {', '.join(TEMPLATE_FILES)})")
+    config = os.path.join(args.checkpoint, "tokenizer_config.json")
+    cases = []
+    for case in corpus["cases"]:
+        try:
+            text = render_case(args.checkpoint, case["body"], args.now, mapping)
+            cases.append({"id": case["id"], "text_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()})
+        except Refused as refusal:
+            cases.append({"id": case["id"], "refused": str(refusal)})
+    fixture = {
+        "schema": "sparkflash-prompt-producer/1",
+        "release": args.release,
+        "template": os.path.basename(source),
+        "template_sha256": sha256_file(source),
+        "tokenizer_config_sha256": sha256_file(config) if os.path.isfile(config) else None,
+        "renderer": f"scripts/producer-render.py, jinja2 {jinja2.__version__}",
+        "now": args.now,
+        "cases": cases,
+    }
+    with open(args.out, "w", encoding="utf-8") as f:
+        json.dump(fixture, f, ensure_ascii=False, indent=1)
+        f.write("\n")
+
+
 def cmd_selftest(_args):
     import tempfile
 
@@ -341,6 +385,13 @@ def main():
     render.add_argument("--now", type=int, default=0, help="the instant strftime_now reads, seconds since the epoch (UTC)")
     render.add_argument("--out")
     render.set_defaults(run=cmd_render)
+    fixture = sub.add_parser("fixture")
+    fixture.add_argument("--checkpoint", required=True)
+    fixture.add_argument("--corpus", required=True)
+    fixture.add_argument("--release", required=True)
+    fixture.add_argument("--now", type=int, default=0, help="the instant strftime_now reads, seconds since the epoch (UTC)")
+    fixture.add_argument("--out", required=True)
+    fixture.set_defaults(run=cmd_fixture)
     selftest = sub.add_parser("selftest")
     selftest.set_defaults(run=cmd_selftest)
     args = parser.parse_args()

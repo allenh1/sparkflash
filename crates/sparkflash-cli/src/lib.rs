@@ -36,6 +36,7 @@ pub use sparkflash_deepseek_forward::layer_device;
 pub use sparkflash_deepseek_forward::logits_dump;
 pub mod models;
 pub mod onboard;
+pub mod prompt;
 #[cfg(feature = "cuda")]
 pub use sparkflash_deepseek_forward::moe_device;
 pub use sparkflash_deepseek_forward::{plan, resident_weights, run_header};
