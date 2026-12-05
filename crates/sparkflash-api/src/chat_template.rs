@@ -798,10 +798,16 @@ mod tests {
             ("defined", "01111111"),
         ];
         for (test, row) in expected {
-            let source: String =
-                values.iter().map(|v| format!("{{{{ 1 if ({v} is {test}) else 0 }}}}")).collect();
+            let source: String = values
+                .iter()
+                .map(|v| format!("{{{{ 1 if ({v} is {test}) else 0 }}}}"))
+                .collect();
             let template = ChatTemplate::compile(&source, Clock::Fixed(0)).unwrap();
-            assert_eq!(template.render(&serde_json::Map::new()).unwrap(), row, "{test}");
+            assert_eq!(
+                template.render(&serde_json::Map::new()).unwrap(),
+                row,
+                "{test}"
+            );
         }
     }
     use super::*;

@@ -25,19 +25,31 @@ use sparkflash_api::template_codec::{TemplateCodec, TemplateOptions, render_corp
 
 fn main() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
-    let dir = PathBuf::from(args.next().ok_or("usage: prompt_corpus DIR CORPUS [--now EPOCH]")?);
-    let corpus = PathBuf::from(args.next().ok_or("usage: prompt_corpus DIR CORPUS [--now EPOCH]")?);
+    let dir = PathBuf::from(
+        args.next()
+            .ok_or("usage: prompt_corpus DIR CORPUS [--now EPOCH]")?,
+    );
+    let corpus = PathBuf::from(
+        args.next()
+            .ok_or("usage: prompt_corpus DIR CORPUS [--now EPOCH]")?,
+    );
     let mut clock = Clock::System;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--now" => {
                 let now = args.next().ok_or("--now needs seconds")?;
-                clock = Clock::Fixed(now.parse().map_err(|error| format!("--now {now}: {error}"))?);
+                clock = Clock::Fixed(
+                    now.parse()
+                        .map_err(|error| format!("--now {now}: {error}"))?,
+                );
             }
             other => return Err(format!("unknown argument {other:?}")),
         }
     }
-    let options = TemplateOptions { clock, ..TemplateOptions::default() };
+    let options = TemplateOptions {
+        clock,
+        ..TemplateOptions::default()
+    };
     let codec = TemplateCodec::open(&dir, &dir.join("tokenizer.json"), options)?;
     let corpus: serde_json::Value = serde_json::from_slice(
         &std::fs::read(&corpus).map_err(|error| format!("{}: {error}", corpus.display()))?,

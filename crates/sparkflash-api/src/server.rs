@@ -54,6 +54,7 @@ use crate::error::ApiError;
 use crate::prompt::{
     PromptSummary, find_image_carrier, summarize_chat_messages, summarize_prompt_text,
 };
+use crate::prompt_plan;
 use crate::reasoning::{self, ReasoningSpec};
 use crate::schema::{
     ChatCompletionRequest, ChatMessage, CompletionRequest, MessagesRequest, PromptSpec,
@@ -403,7 +404,7 @@ fn parse_json(body: &Bytes) -> Result<Value, ApiError> {
     serde_json::from_slice(body).map_err(ApiError::malformed_json)
 }
 
-fn invalid_body(error: serde_json::Error) -> ApiError {
+pub(crate) fn invalid_body(error: serde_json::Error) -> ApiError {
     ApiError::invalid_request(
         format!("invalid request body: {error}"),
         None,
@@ -598,15 +599,15 @@ fn resolve_choice_count(n: Option<usize>, engine: &dyn InferenceEngine) -> Resul
 }
 
 /// The tool policy a chat request asked for, resolved before generation.
-struct ToolPolicy {
+pub(crate) struct ToolPolicy {
     /// Whether the tools are rendered into the prompt and a DSML block in the answer is lifted into
     /// `tool_calls`. False when the client sent `tool_choice: "none"`.
-    tools_offered: bool,
+    pub(crate) tools_offered: bool,
     /// Whether one response may carry more than one parsed call (`parallel_tool_calls`, default
     /// true).
-    parallel: bool,
+    pub(crate) parallel: bool,
     /// Forced DSML tool-call prefix when `tool_choice` forces a call on a constrained engine.
-    forced_prefix: Option<String>,
+    pub(crate) forced_prefix: Option<String>,
 }
 
 /// Whether `name` can be written as a DSML attribute value: the prefix is spelled into the prompt
@@ -653,7 +654,7 @@ fn forced_dsml_prefix_for_tool(function: &Value) -> Option<String> {
 }
 
 /// Validates OpenAI's `tool_choice`/`parallel_tool_calls` pair.
-fn resolve_tool_policy(
+pub(crate) fn resolve_tool_policy(
     tools: Option<&Value>,
     tool_choice: Option<&Value>,
     parallel_tool_calls: Option<bool>,
@@ -856,7 +857,7 @@ fn check_sampling_extensions(
 /// instruction, but an instruction is not a guarantee, so `json_object` and `json_schema` are
 /// refused before generation instead of returning text that may not be valid JSON or match the
 /// schema. `{"type":"text"}` is the OpenAI default and is accepted as a no-op.
-fn refuse_unenforceable_response_format(
+pub(crate) fn refuse_unenforceable_response_format(
     format: Option<&ResponseFormat>,
     constrained: bool,
 ) -> Result<(), ApiError> {
@@ -890,7 +891,7 @@ fn refuse_unenforceable_response_format(
 ///
 /// `json_object` is the permissive object schema (vLLM compiles it the same way); `json_schema`
 /// is the caller's own. `text` and an absent field ask for nothing.
-fn constraint_schema(format: Option<&ResponseFormat>) -> Option<serde_json::Value> {
+pub(crate) fn constraint_schema(format: Option<&ResponseFormat>) -> Option<serde_json::Value> {
     match format {
         Some(ResponseFormat::JsonObject) => Some(serde_json::json!({ "type": "object" })),
         Some(ResponseFormat::JsonSchema { json_schema }) => Some(json_schema.schema.clone()),
@@ -1086,7 +1087,7 @@ fn device_token_response(
     response
 }
 
-fn resolve_reasoning(value: &Value) -> Result<ReasoningSpec, ApiError> {
+pub(crate) fn resolve_reasoning(value: &Value) -> Result<ReasoningSpec, ApiError> {
     // The Responses API nests the effort in `reasoning.effort`; everything else uses the
     // top-level `reasoning_effort` that crate::reasoning understands.
     if value.get("reasoning_effort").is_none()
@@ -2129,7 +2130,7 @@ fn chat_logprobs_value(output: &EngineOutput, info: LogprobInfo) -> Value {
 ///
 /// The message and the optional parameter/code come from the codec, so the V4.1 pack keeps the
 /// exactly matching refusal strings while the router stays model-agnostic.
-fn prompt_codec_error(error: PromptError) -> ApiError {
+pub(crate) fn prompt_codec_error(error: PromptError) -> ApiError {
     if error.is_internal() {
         return ApiError::internal(error.to_string());
     }
@@ -2175,50 +2176,17 @@ async fn chat_completions(
         constrained && seam.is_some(),
     )?;
     let tools_offered = tool_policy.tools_offered;
-    if !tools_offered
-        && let Some(raw) = raw_for_seam.as_mut()
-        && let Some(map) = raw.as_object_mut()
-    {
-        // `tool_choice: "none"` removes the tools from the rendered template instead of merely
-        // ignoring the parsed call: vLLM's chat utils do not add a tool list the model is told not
-        // to use, and a prompt carrying tools changes what the model writes even when the caller
-        // forbade calls.
-        map.remove("tools");
-        map.remove("tool_choice");
-    }
-    if request.messages.is_empty() {
-        return Err(ApiError::invalid_request(
-            "\"messages\" must be a non-empty array",
-            Some("messages".to_owned()),
-            Some("invalid_messages".to_owned()),
-        ));
-    }
+    prompt_plan::strip_unoffered_tools(raw_for_seam.as_mut(), tools_offered);
+    prompt_plan::refuse_empty_messages(&request)?;
     let n = resolve_choice_count(request.n, state.engine.as_ref())?;
     // A guided-decoding engine enforces the schema; one without a logits processor must refuse
     // rather than render the schema into the prompt and hope.
     refuse_unenforceable_response_format(request.response_format.as_ref(), constrained)?;
     let schema_enforced =
         constrained && constraint_schema(request.response_format.as_ref()).is_some();
-    if schema_enforced && tool_policy.forced_prefix.is_some() {
-        // The forced call's arguments are written as DSML after the seeded prefix, while the
-        // schema requires the continuation to be the response_format document: the document would
-        // close the sequence inside an unterminated tool-call block, which parses as neither.
-        return Err(ApiError::invalid_request(
-            "response_format json_object/json_schema cannot be combined with a tool_choice that \
-             forces a call: the call's arguments are not the response_format document",
-            Some("response_format".to_owned()),
-            Some("unsupported_parameter".to_owned()),
-        ));
-    }
-    // Guided decoding and forced tool calls emit directly into the visible content/tool channel
-    // without a reasoning block on this turn. Keep the conversation's rendered prefix unchanged so
-    // the KV cache still matches prior turns, and close the trailing thinking tag on the encoded
-    // prompt below.
+    prompt_plan::refuse_schema_with_forced_call(schema_enforced, &tool_policy)?;
     let suppress_thinking =
-        spec.thinking && (schema_enforced || tool_policy.forced_prefix.is_some());
-    if suppress_thinking {
-        spec.thinking = false;
-    }
+        prompt_plan::suppress_thinking(&mut spec, schema_enforced, &tool_policy);
     // Logprobs are resolved and validated before generation, exactly where vLLM validates them:
     // an impossible request (too many alternatives, out-of-vocabulary ids, streaming prompt
     // logprobs) is a 400, never a truncated answer.
@@ -2308,37 +2276,13 @@ async fn chat_completions(
     // weight-free router tests), the Milestone 1 heuristic keeps the placeholder path.
     let (mut summary, prompt_token_ids) = match (seam.as_ref(), raw_for_seam.as_ref()) {
         (Some(seam), Some(raw)) => {
-            let mut ids = seam.encode_chat(raw).map_err(prompt_codec_error)?;
-            let closed = !spec.thinking && seam.close_thinking(&mut ids);
-            if suppress_thinking && !closed {
-                // The rendered prompt did not end on the opening think tag, so closing it in
-                // place is not possible: re-render with the template's own thinking switch,
-                // which costs the turn's prefix cache but keeps the prompt well formed. (A turn
-                // the client asked not to reason was rendered without it already.) Both switches
-                // are set over the client's other kwargs: the template reasons when either is
-                // true, and a top-level reasoning_effort fills in enable_thinking when it is
-                // absent.
-                if let Some(object) = raw_for_seam.as_ref().and_then(Value::as_object) {
-                    let mut restated = object.clone();
-                    let mut kwargs = restated
-                        .get("chat_template_kwargs")
-                        .and_then(Value::as_object)
-                        .cloned()
-                        .unwrap_or_default();
-                    kwargs.insert("thinking".to_owned(), Value::Bool(false));
-                    kwargs.insert("enable_thinking".to_owned(), Value::Bool(false));
-                    restated.insert("chat_template_kwargs".to_owned(), Value::Object(kwargs));
-                    ids = seam
-                        .encode_chat(&Value::Object(restated))
-                        .map_err(prompt_codec_error)?;
-                }
-            }
-            if let Some(prefix) = tool_policy.forced_prefix.as_deref() {
-                let prefix_ids = seam
-                    .encode_text(prefix, false)
-                    .map_err(prompt_codec_error)?;
-                ids.extend(prefix_ids);
-            }
+            let plan = prompt_plan::PromptPlan {
+                raw: raw.clone(),
+                thinking: spec.thinking,
+                suppress_thinking,
+                forced_prefix: tool_policy.forced_prefix.clone(),
+            };
+            let ids = prompt_plan::chat_prompt_ids(seam.as_ref(), &plan)?;
             (tokenizer_prompt_summary(ids.clone(), 0), Some(ids))
         }
         _ => (summarize_chat_messages(&request.messages)?, None),
@@ -7117,9 +7061,13 @@ async fn tokenize(State(state): State<AppState>, body: Bytes) -> Result<Response
         .get("messages")
         .is_some_and(|messages| !messages.is_null())
     {
-        // The chat form tokenizes the rendered V4.1 template, so the ids are what
+        // The chat form goes through the chat route's own prompt steps, so the ids are what
         // /v1/chat/completions would prefill.
-        seam.encode_chat(&value).map_err(prompt_codec_error)?
+        prompt_plan::chat_prompt(
+            seam.as_ref(),
+            &value,
+            state.engine.capabilities().constrained,
+        )?
     } else if let Some(prompt) = value.get("prompt").filter(|prompt| !prompt.is_null()) {
         let text = prompt.as_str().ok_or_else(|| {
             ApiError::invalid_request(
