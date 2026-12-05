@@ -296,6 +296,60 @@ fn today_front_ends_match_the_golden_corpus() {
     );
 }
 
+/// The corpus as `scripts/image-producer-diff.py` reads it, written only when
+/// `SPARKFLASH_DUMP_CANVASES` names a folder: for each release its sample table as the kernels
+/// read it (`RELEASE.samples.bf16`), and for each image the front end plans at full detail
+/// its source bytes (`NAME.src`, shared), the canvas (`RELEASE-NAME.canvas`, RGB rows) and
+/// `RELEASE-NAME.json` with the grid; `index.json` lists them. The producer's own processor then
+/// runs on each source in its environment, and the script lists every difference (doc 11 V1).
+#[test]
+fn the_corpus_dumps_for_the_producer_diff() {
+    let Some(folder) = std::env::var_os("SPARKFLASH_DUMP_CANVASES") else {
+        return;
+    };
+    let folder = PathBuf::from(folder);
+    std::fs::create_dir_all(&folder).expect("the dump folder");
+    let options = VisionOptions {
+        max_bytes: 32 << 20,
+        max_dimension: 8192,
+        max_long_side: None,
+    };
+    let corpus = corpus();
+    for (name, bytes) in &corpus {
+        std::fs::write(folder.join(format!("{name}.src")), bytes).expect("a source");
+    }
+    let mut index = Vec::new();
+    for (release, codec, _) in front_ends() {
+        std::fs::write(
+            folder.join(format!("{release}.samples.bf16")),
+            codec.tower().samples().bytes(),
+        )
+        .expect("the sample table");
+        for (name, bytes) in &corpus {
+            let Ok(image) = codec.prepare(bytes, &options) else {
+                continue;
+            };
+            let grid = image.grid;
+            std::fs::write(
+                folder.join(format!("{release}-{name}.canvas")),
+                &*image.pixels,
+            )
+            .expect("a canvas");
+            std::fs::write(
+                folder.join(format!("{release}-{name}.json")),
+                format!(
+                    r#"{{"release": "{release}", "image": "{name}", "n_llm_h": {}, "n_llm_w": {}, "height": {}, "width": {}}}"#,
+                    grid.n_llm_h, grid.n_llm_w, grid.best_height, grid.best_width
+                ),
+            )
+            .expect("a grid");
+            index.push(format!(r#"["{release}", "{name}"]"#));
+        }
+    }
+    std::fs::write(folder.join("index.json"), format!("[{}]", index.join(", ")))
+        .expect("the index");
+}
+
 /// The corpus reaches every plan kind and both span shapes, a low-detail plan and a refusal.
 #[test]
 fn the_corpus_covers_every_plan_kind() {

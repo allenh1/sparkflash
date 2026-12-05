@@ -582,6 +582,11 @@ Serving cannot lose its model dispatch while a released model still serves from 
     at 16 and 8 GiB (`SPARKFLASH_LANE_MEMORY_MB`). D222 retires the fixed default: the lanes
     take what the memory utilization (`--memory-utilization`, 0.95 by default) leaves after
     setup on the tightest node.
+  * **D222's proof, recorded 2026-12-05 (windows c2q and c2r at dac08bd7).** Every derived
+    fixture passes the parity gate with its pool leg, each sizing its own lanes. GLM-5.3-Flash and
+    Inkling-2-Small booted on four ranks with no budget named: the tightest node gave GLM's lanes
+    15,042 MiB and Inkling's 7,986 MiB at the 0.95 default. Each passed the pool proof above, with
+    the resumed answer equal to the cold one.
 * **Done when:** no released model other than Dory serves from a crate; `sparkflash-model-qwen4-exp`
   and `sparkflash-model-dense` are deleted, with both FP8 releases moved (Q1); and the served gate
   passes for each moved release.
@@ -756,12 +761,41 @@ Serving cannot lose its model dispatch while a released model still serves from 
     template's own render of an image part (`TemplateCodec::image_part_ids`): the placeholder and
     delimiters are the ids it writes, and a processor that states other ones is refused at boot
     by name.
+  * **V1e, recorded 2026-12-05 (D223).** Each tower's patch kernel reads a 771-entry bf16 sample
+    table the front end builds from the release's description, so no kernel spells a mean, std,
+    rescale or pad. No bit moves: every patchify entry old against new on the device, 31
+    launches, every word equal (window c2s); GLM-5.3-Flash four images equal old against new, and
+    Qwen4 four images equal to production (window c2t).
+  * **c2s's defects, fixed in a6bed640 (D224).** The tower read the front end through a path that
+    needs the tokenizer, so Inkling's tower served text only; `TowerSide` is the tokenizer-free
+    part the tower reads. Qwen4's processor document names its remote-code class in `auto_map`,
+    which the resolver refused; it is read as the writer's name.
+  * **V1 done, 2026-12-05.** No image geometry, mean, std, fill or placeholder is spelled in Rust
+    for a model: the token-budget plan takes every number from its caller, GLM's reference
+    constants live with the tests, and `one_stack` holds it (the rules below).
+  * **V1's proof: the producer listing (D225).** `scripts/image-producer-diff.py` runs each
+    producer's own processor on the corpus the dump test writes and compares the patch input,
+    bf16 bit for bit. Inkling: identical on every image but a 16-bit PNG and two JPEGs. GLM and
+    Qwen4: every transparent image differed, because the layouts dropped alpha where
+    transformers composites onto white; the layouts now blend onto white, and every such image
+    is identical. Listed and kept: Pillow 13 clips 16-bit samples where the engine rounds
+    `v / 257`; JPEG decoding parts by at most 0.06; Qwen4 plans at most 576 merged tokens an image
+    (the engine's limit) where its producer allows more.
+  * **Inkling's image answers, 2026-12-05.** On the four c2t images Inkling answers wrongly
+    ("red, white, red" for two halves). It is not m6's: production's pre-m6 build answers all
+    four byte-equal (window c2w), and the front end matches the producer. What is left is the
+    tower, its projector or the model itself, outside V.
 * **V2. Unsupported media.** Video and audio stay refused by name for every release. Audio is
   refused from the stack kind; nothing in the tree serves it.
   * **V2, recorded 2026-12-05 (D217).** The router refuses a video or audio content part by its
     type and JSON path for every release (chat, Responses and Anthropic shapes), before a codec
     renders the prompt; `SPARKFLASH_IGNORE_UNAPPLIED_OPTIONS=1` removes the parts instead. No
     layout states an audio stack, so the part type is the whole test.
+* **The image rules as tests, recorded 2026-12-05 (D224).** `one_stack` refuses a model's image
+  geometry, normalisation or placeholder in the served part of the image path
+  (`no_image_geometry_or_normalisation_in_rust`), a vision module named for a family
+  (`no_family_named_vision_modules`), and a layout with a vision stack but no `[image]` section
+  (`every_vision_layout_has_an_image_section`).
 * **Done when:** no image geometry, mean or std is spelled in Rust for a model.
 
 ### D. Draft heads are found by kind, and the profile picks (M)

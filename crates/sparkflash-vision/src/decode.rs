@@ -18,7 +18,7 @@
 //! * the format comes from the file header, not the declared media type;
 //! * a side over [`DecodeLimits::max_dimension`] is refused from the header, before any pixels are
 //!   decoded;
-//! * 16-bit samples become `round(v / 257)` (Pillow keeps the high byte);
+//! * 16-bit samples become `round(v / 257)` (Pillow 13 clips them at 255);
 //! * an alpha channel, a PNG `tRNS` entry or a transparent GIF index is blended onto `#FDFDFD` as
 //!   `(c * a + 253 * (255 - a) + 127) / 255` (Pillow drops alpha);
 //! * grey is copied to the three channels;
