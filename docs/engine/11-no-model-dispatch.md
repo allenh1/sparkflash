@@ -513,6 +513,14 @@ Serving cannot lose its model dispatch while a released model still serves from 
     packed beside the BF16 rows and was refused by the lane memory check (8 GiB left after setup
     on one rank against a 24 GiB lane budget); the refusal names its remedy, and the next window
     gives the 27B BF16 stack an 8 GiB lane budget at TP 1.
+    **Window C2l (2026-12-05):** the release's staging no longer ran; six routed fixtures then
+    failed in the stated walk. `acme_moe`, `_noaux` and `_softplus` state a BF16 stream, which
+    the token route refused (it ran the f32 walk only); `acme_moe_sigmoid`'s 136-wide experts met
+    the release's 32-value block rule; and `acme_moe_fp8` and `acme_hybrid_moe_fp8` sized their
+    shared expert at a routed expert's width, not the stated `shared_expert_intermediate_size`.
+    D216 gives the token route held passes and the producer's weight rule on a BF16 stream,
+    binds the block rule to the release's bodies, and sizes the shared expert from the
+    architecture.
   * **C3c, recorded 2026-12-05.** `sparkflash onboard <id> --emit` derives the layout from the
     checkpoint's safetensors headers alone (a local snapshot, `--config` beside its shards, or the
     Hub's headers; the tensor index answers names and specs and refuses bytes) and writes it as

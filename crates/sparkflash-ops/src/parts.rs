@@ -1689,6 +1689,7 @@ pub const CATALOGUE: &[PartKernel] = &[
             sym("token_swiglu_held", &[Precision::Bf16]),
             sym("token_combine_held", &[Precision::Bf16]),
             sym("token_combine_held_bf16y", &[Precision::Bf16]),
+            sym("token_combine_held_wide", &[Precision::Bf16]),
         ],
         false,
     ),
@@ -2043,12 +2044,22 @@ pub const CATALOGUE: &[PartKernel] = &[
                 .with_shape(TOKEN_QUANTISED_SHAPE),
             row("token_expert_gate_up_fp8_clamped", &[Precision::Fp8E4M3])
                 .with_shape(TOKEN_QUANTISED_SHAPE),
+            row(
+                "token_expert_gate_up_fp8_held_clamped",
+                &[Precision::Fp8E4M3],
+            )
+            .with_shape(TOKEN_QUANTISED_SHAPE),
             // A BF16 routed layer's passes, any family's (the token route, D214): every chunk
             // and every step, since no grouped BF16 body exists to take the chunk.
             row("token_expert_gate_up_bf16", &[Precision::Bf16]).with_shape(TOKEN_BF16_SHAPE),
             row("token_expert_gate_up_bf16_clamped", &[Precision::Bf16])
                 .with_shape(TOKEN_BF16_SHAPE),
             row("token_expert_down_bf16", &[Precision::Bf16]).with_shape(TOKEN_BF16_SHAPE),
+            // The same passes in a BF16 producer's types (a BF16 stream's token route).
+            row("token_expert_gate_up_bf16_held", &[Precision::Bf16]).with_shape(TOKEN_BF16_SHAPE),
+            row("token_expert_gate_up_bf16_held_clamped", &[Precision::Bf16])
+                .with_shape(TOKEN_BF16_SHAPE),
+            row("token_expert_down_bf16_held", &[Precision::Bf16]).with_shape(TOKEN_BF16_SHAPE),
         ],
         false,
     ),

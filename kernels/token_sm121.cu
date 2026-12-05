@@ -2608,7 +2608,10 @@ __device__ __forceinline__ float token_combine_choice(__nv_bfloat16 value) {
 // y is [rows][topk][dim], weights [rows][weight_stride] (the first topk read), shared
 // [rows][dim]; out [rows][dim] BF16 words. The host twin is forward/moe.rs stated_ffn_forward.
 // grid (ceil(dim / 256), rows), 256 threads.
-template <typename Y>
+// WIDE takes the weight as the plain BF16 grouped-mm body does (`moe.py` 523-535): each held
+// choice times its f32 weight in f32, unrounded, before the same f32 sum (the host's rule when
+// the release neither quantises the experts' inputs nor types its router's weights).
+template <typename Y, bool WIDE = false>
 __device__ __forceinline__ void token_combine_held_body(const Y* __restrict__ y,
                                                       const float* __restrict__ weights,
                                                       const float* __restrict__ shared,
@@ -2640,9 +2643,13 @@ __device__ __forceinline__ void token_combine_held_body(const Y* __restrict__ y,
             slot = (int)(best & 0xFFFFFFFFll);
         }
         const unsigned long long pair = (unsigned long long)row * topk + slot;
-        const float weight = token_held(weights[(unsigned long long)row * weight_stride + slot]);
-        sum = __fadd_rn(sum,
-                        token_held(__fmul_rn(token_combine_choice(y[pair * dim + column]), weight)));
+        const float weight = weights[(unsigned long long)row * weight_stride + slot];
+        const float choice = token_combine_choice(y[pair * dim + column]);
+        if constexpr (WIDE) {
+            sum = __fadd_rn(sum, __fmul_rn(choice, weight));
+        } else {
+            sum = __fadd_rn(sum, token_held(__fmul_rn(choice, token_held(weight))));
+        }
     }
     const unsigned long long at = (unsigned long long)row * dim + column;
     float added = shared[at];
@@ -2664,6 +2671,19 @@ extern "C" __global__ void token_combine_held(const float* __restrict__ y,
     OPT_PDL_ENTRY();
     token_combine_held_body(y, weights, shared, shared_gate, indices, out, dim, topk,
                             weight_stride);
+}
+
+// token_combine_held with each choice weighed in f32 (WIDE): the same arguments.
+extern "C" __global__ void token_combine_held_wide(const float* __restrict__ y,
+                                                 const float* __restrict__ weights,
+                                                 const float* __restrict__ shared,
+                                                 const float* __restrict__ shared_gate,
+                                                 const int* __restrict__ indices,
+                                                 __nv_bfloat16* __restrict__ out, int dim,
+                                                 int topk, int weight_stride) {
+    OPT_PDL_ENTRY();
+    token_combine_held_body<float, true>(y, weights, shared, shared_gate, indices, out, dim,
+                                         topk, weight_stride);
 }
 
 // token_combine_held over choices stored as BF16 words (block_experts_q8_mma_bf16o's rows): the

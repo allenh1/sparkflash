@@ -329,11 +329,15 @@ pub(super) struct TokenRule {
 }
 
 /// The token route's bodies ([StatedRoute::Token]): the shared router and the token passes of
-/// each form a token-routed layer stores.
+/// each form a token-routed layer stores; on a BF16 stream the held passes and the held combine
+/// that weighs their rows as the producer does.
 pub(super) struct TokenRouteBodies {
     router: Router,
     bf16: Option<TokenExperts>,
     fp8: Option<TokenExperts>,
+    /// The held combine (`token_combine_held`, or `token_combine_held_wide` where the release
+    /// weighs each choice in f32), opened on a BF16 stream.
+    held_combine: Option<Bound>,
 }
 
 impl TokenRouteBodies {
@@ -1315,10 +1319,20 @@ impl DeviceLayer<'_> {
         use sparkflash_model::architecture::Activation;
         use sparkflash_model::format::StoredFormat;
         let moe = layer_moe(layer)?;
-        if crate::plan::description().values().stated().bf16_stream {
+        let values = crate::plan::description().values();
+        // The passes read the experts' inputs wide: a release that quantises them (at run time
+        // on stated tiles, or by a calibrated rule of the layer's) runs on the routes made for it.
+        if values.stated().activation_tile != 0 {
+            return Err(format!(
+                "the token route's passes read their inputs wide, and this release quantises \
+                 them at run time on {}-value tiles",
+                values.stated().activation_tile
+            ));
+        }
+        if values.expert_activation_at(layer).is_some() {
             return Err(
-                "the token route runs the f32 walk (its passes weigh each slot's f32 row and the \
-                 f32 combine sums them), and this stack states a BF16 stream (bf16_stream)"
+                "the token route's passes read their inputs wide, and this layer states an \
+                 activation rule for its experts"
                     .to_owned(),
             );
         }
@@ -1347,6 +1361,19 @@ impl DeviceLayer<'_> {
                 format.describe()
             ));
         };
+        // The passes read whole loads of each form (`kernels/token_experts_sm121.cu`): a width
+        // they would skip is refused here, not launched to a row of zeros.
+        let (columns, rows) = match form {
+            ExpertForm::Bf16 => (8, 8),
+            _ => (16, 128),
+        };
+        if !self.dim.is_multiple_of(columns) || inter == 0 || !inter.is_multiple_of(rows) {
+            return Err(format!(
+                "the token route's {form:?} passes read a hidden width in multiples of {columns} \
+                 and an expert width in multiples of {rows}, and this layer is {} by {inter}",
+                self.dim
+            ));
+        }
         let shared_gate = if moe.shared_gated {
             if shared_inter == 0 {
                 return Err(
@@ -1918,9 +1945,16 @@ impl DeviceLayer<'_> {
         }
         .load(cuda)?;
         let geometry = self.routed_geometry;
+        // The shared experts' rows at the width the release states for them
+        // (`shared_expert_intermediate_size`, which a Qwen-style release sets apart from a routed
+        // expert's; otherwise a routed expert's).
         let shared_inter = split(
             "shared-expert rows",
-            values.moe_inter_dim * values.n_shared_experts,
+            crate::plan::description()
+                .plan()
+                .architecture()
+                .first_moe()
+                .map_or(0, |moe| moe.shared_intermediate * moe.shared_experts),
         )?;
         let dense_inter = split("dense-MLP rows", values.dense_inter_dim)?;
         let kda = super::rows::recurrent_geometry()?;
@@ -2501,7 +2535,7 @@ impl DeviceLayer<'_> {
             };
             // The forms' bodies are the token experts' own table (NVFP4's, then FP8's); a typed
             // walk's are the held forms (doc 09 N3), the draft stage's FP8 experts included.
-            let [nvfp4_plain, fp8_plain, _, nvfp4_held, fp8_held] = TokenExperts::FORMS;
+            let [nvfp4_plain, fp8_plain, _, nvfp4_held, fp8_held, _] = TokenExperts::FORMS;
             let (nvfp4_form, fp8_form) = if values.stated().bf16_stream {
                 (nvfp4_held, fp8_held)
             } else {
@@ -2609,7 +2643,32 @@ impl DeviceLayer<'_> {
                             staged(down, precision)?,
                         )?))
                     };
-                    let [_, fp8_token, bf16_token, _, _] = TokenExperts::FORMS;
+                    // A BF16 stream's passes are the held forms (each slot's down row BF16 and
+                    // unweighted), weighed by the held combine: in BF16 where the release types
+                    // its router's weights, in f32 as the plain BF16 grouped-mm body weighs them
+                    // otherwise (the host's stated_expert_body rule).
+                    let [_, fp8_plain, bf16_plain, _, fp8_held, bf16_held] = TokenExperts::FORMS;
+                    let wiring = values.stated();
+                    let (fp8_token, bf16_token) = if wiring.bf16_stream {
+                        (fp8_held, bf16_held)
+                    } else {
+                        (fp8_plain, bf16_plain)
+                    };
+                    let held_combine = if wiring.bf16_stream {
+                        let symbol = if wiring.typed_router {
+                            "token_combine_held"
+                        } else {
+                            "token_combine_held_wide"
+                        };
+                        let [combine] = KernelTable {
+                            image: Image::Token,
+                            symbols: [(symbol, Precision::Bf16)],
+                        }
+                        .load(cuda)?;
+                        Some(combine)
+                    } else {
+                        None
+                    };
                     let [route] = KernelTable {
                         image: Image::TokenExperts,
                         symbols: [("token_route", Precision::Bf16)],
@@ -2619,6 +2678,7 @@ impl DeviceLayer<'_> {
                         router: Router::new(route)?,
                         bf16: open(bf16_token, Precision::Bf16, token_forms(true))?,
                         fp8: open(fp8_token, Precision::Fp8E4M3, token_forms(false))?,
+                        held_combine,
                     })
                 } else {
                     None
@@ -4433,8 +4493,12 @@ impl DeviceLayer<'_> {
                 let cx = RowsCx::new(self.cuda, n, share);
                 // A softmax route on the typed walk takes its router's logits as the producer's
                 // BF16 linear returns them (doc 09 N3, `typed_router`).
-                let typed_route =
-                    matches!(route, StatedRoute::Softmax { .. }) && values.stated().bf16_stream;
+                // A token route's router types its logits where the release types its weights.
+                let typed_route = match route {
+                    StatedRoute::Softmax { .. } => values.stated().bf16_stream,
+                    StatedRoute::Token { .. } => values.stated().typed_router,
+                    _ => false,
+                };
                 {
                     use sparkflash_ops::roles::DeviceCx;
                     // The router keeps the row GEMV's bits in a chunk: it chooses the experts.
@@ -4555,7 +4619,10 @@ impl DeviceLayer<'_> {
                         // The layer's own rule on the shared router, the token passes of its
                         // form (each slot's down row weighted), the shared expert (zero where the
                         // layer has none) and its gate's logit, the f32 combine, then the one
-                        // narrow onto the BF16 wire (D214).
+                        // narrow onto the BF16 wire (D214). On a BF16 stream the held passes
+                        // leave each slot's row BF16 and unweighted, and the held combine weighs
+                        // them, sums them in ascending expert order, adds the shared row in BF16
+                        // and writes the wire itself.
                         let bodies = stated.experts.as_ref().ok_or_else(|| {
                             format!("rows layer {layer}: a token route opened no expert bodies")
                         })?;
@@ -4647,6 +4714,33 @@ impl DeviceLayer<'_> {
                                 }
                                 None => None,
                             };
+                            if passes.held() {
+                                let combine = token.held_combine.ok_or_else(|| {
+                                    format!(
+                                        "rows layer {layer}: held token passes opened no held \
+                                         combine"
+                                    )
+                                })?;
+                                cx.call(
+                                    combine,
+                                    calls::combine_held_gated(
+                                        (
+                                            state.expert_out.0,
+                                            state.router.weights.offset(first * top_k * 4).0,
+                                            state.shared.0,
+                                        ),
+                                        (
+                                            gate.map_or(0, |gate| gate.0),
+                                            state.router.indices.offset(first * top_k * 4).0,
+                                            top_k,
+                                        ),
+                                        b.attn_out + (first * dim * 2) as u64,
+                                        (count, top_k, dim),
+                                    ),
+                                )
+                                .map_err(what)?;
+                                continue;
+                            }
                             bodies
                                 .combine
                                 .run(
@@ -4658,6 +4752,9 @@ impl DeviceLayer<'_> {
                                     count,
                                 )
                                 .map_err(what)?;
+                        }
+                        if passes.held() {
+                            return Ok(());
                         }
                         return RowsCx::<TiledLinear<'_>>::new(self.cuda, n, share)
                             .call(narrow, calls::narrow(b.attn_out, state.branch.0, n * dim))
