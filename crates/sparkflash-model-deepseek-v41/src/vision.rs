@@ -43,7 +43,8 @@ mod tests {
     #[test]
     fn the_carried_release_builds_its_front_end() {
         let front = super::codec();
-        assert_eq!(front.image_token_id(), sparkflash_vision::IMAGE_TOKEN_ID);
+        // V4.1's `image_token_id`.
+        assert_eq!(front.image_token_id(), 129_264);
         // The rows span: the placeholder's expansion writes the start, newline and end rows.
         assert!(front.delimiters().is_none());
     }

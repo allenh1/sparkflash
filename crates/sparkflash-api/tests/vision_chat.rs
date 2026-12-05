@@ -31,13 +31,41 @@ use sparkflash_api::engine::{
 };
 use sparkflash_api::server::router;
 use sparkflash_api::state::AppState;
+use sparkflash_model::vision::{PreparedImage, VisionCodec as _, VisionOptions};
 use sparkflash_model_deepseek_v41::encoding::{TokenizerSeam, reference_tokenizer_path};
-use sparkflash_vision::{IMAGE_TOKEN_ID, PrepOptions};
+use sparkflash_vision::DecodeLimits;
 use tower::ServiceExt as _;
 
 /// A 1x1 PNG, base64: planned up to the minimum pixel count, a 13x13 grid of 184 positions.
 const DOT: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+
+/// The carried release's image placeholder (V4.1's `image_token_id`); every position of an
+/// image span carries it. [the_placeholder_is_the_carried_releases] pins it to the front end.
+const IMAGE_TOKEN_ID: u32 = 129_264;
+
+/// An image prepared by the carried release's front end, as the chat route prepares it: the
+/// decode limits are the recipe's, and `max_long_side` is the low-detail shrink.
+fn prepare(bytes: &[u8], max_long_side: Option<u32>) -> PreparedImage {
+    sparkflash_model_deepseek_v41::vision::codec()
+        .prepare(
+            bytes,
+            &VisionOptions {
+                max_bytes: DecodeLimits::RECIPE.max_bytes,
+                max_dimension: DecodeLimits::RECIPE.max_dimension,
+                max_long_side,
+            },
+        )
+        .expect("the image prepares")
+}
+
+#[test]
+fn the_placeholder_is_the_carried_releases() {
+    assert_eq!(
+        sparkflash_model_deepseek_v41::vision::codec().image_token_id(),
+        IMAGE_TOKEN_ID
+    );
+}
 
 fn seam() -> Arc<TokenizerSeam> {
     Arc::new(
@@ -259,14 +287,7 @@ fn template_ids(body: &Value) -> Vec<u32> {
 async fn image_parts_become_spans_and_are_counted_in_usage() {
     let jpeg = jpeg_fixture();
     // Sent at `detail: "low"`: the recipe's 512-pixel long side.
-    let low = PrepOptions {
-        max_long_side: Some(512),
-        ..PrepOptions::default()
-    };
-    let jpeg_tokens = sparkflash_vision::prepare(&jpeg, &low)
-        .expect("the fixture prepares")
-        .grid
-        .tokens();
+    let jpeg_tokens = prepare(&jpeg, Some(512)).grid.tokens();
     let body = chat(json!([
         {"type": "text", "text": "What are these?"},
         {"type": "image_url", "image_url": {"url": data_url("image/png", DOT)}},
@@ -631,10 +652,9 @@ async fn many_images_on_both_bridges_take_one_span_each() {
     // Two images in one turn: each placeholder gets its own image's span, in part order, so the
     // second span starts (span_len - 1) tokens later than its placeholder did.
     let jpeg = jpeg_fixture();
-    let photo =
-        sparkflash_vision::prepare(&jpeg, &PrepOptions::default()).expect("the fixture prepares");
+    let photo = prepare(&jpeg, None);
     let photo_tokens = photo.grid.tokens();
-    let photo_pixels = photo.grid.best_height as usize * photo.grid.best_width as usize * 3;
+    let photo_pixels = photo.grid.best_height * photo.grid.best_width * 3;
     let dot_url = data_url("image/png", DOT);
     let photo_url = data_url("image/jpeg", &base64(&jpeg));
     let cases = [
@@ -728,18 +748,8 @@ async fn the_responses_bridge_keeps_detail_low() {
     // The Responses schema puts `detail` beside `image_url`; it has to reach the chat image part,
     // or a "low" image is prepared at full size while the chat route prepares it at 512 pixels.
     let pixels = solid_png(1024, 768);
-    let low = PrepOptions {
-        max_long_side: Some(512),
-        ..PrepOptions::default()
-    };
-    let low_tokens = sparkflash_vision::prepare(&pixels, &low)
-        .expect("the image prepares")
-        .grid
-        .tokens();
-    let full_tokens = sparkflash_vision::prepare(&pixels, &PrepOptions::default())
-        .expect("the image prepares")
-        .grid
-        .tokens();
+    let low_tokens = prepare(&pixels, Some(512)).grid.tokens();
+    let full_tokens = prepare(&pixels, None).grid.tokens();
     assert!(
         low_tokens < full_tokens,
         "the image is larger than the 512-pixel side"

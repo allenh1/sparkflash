@@ -248,8 +248,7 @@ impl Tower {
     }
 }
 use sparkflash_model::vision::SpanRow;
-use sparkflash_vision::Geometry;
-use sparkflash_vision::front_end::ImageFrontEnd;
+use sparkflash_vision::front_end::TowerSide;
 use std::collections::HashMap;
 
 /// The vision path's device state.
@@ -259,7 +258,7 @@ pub(super) struct VisionState {
     /// The tower, on the tower rank only.
     tower: Option<Tower>,
     /// The rows one encoded image occupies at most: the served front end's most merged tokens
-    /// ([ImageFrontEnd::max_merged_tokens]), the one budget the front plans a canvas by.
+    /// ([TowerSide::max_merged_tokens]), the one budget the front plans a canvas by.
     slot_rows: usize,
     /// The tower MLP's gate and up clamp, the description's `swiglu_limit` (GLM's tower only).
     clamp: f32,
@@ -340,7 +339,7 @@ impl DeviceLayer<'_> {
         // Every tower's limits are the served front end's: the rows a slot holds, the canvas
         // cell, and the widest canvas, so the device never sizes by a constant of its own.
         let architecture = crate::plan::description().plan().architecture();
-        let front = ImageFrontEnd::served(architecture)
+        let front = TowerSide::served(architecture)
             .map_err(|error| format!("vision: {error}"))?
             .ok_or("vision: the checkpoint stores a tower and its description states no image processor")?;
         let slot_rows = front.max_merged_tokens();
@@ -402,7 +401,10 @@ impl DeviceLayer<'_> {
             TowerKind::Glm => {
                 sparkflash_kernels::glm_tower::PATCH * sparkflash_kernels::glm_tower::MERGE
             }
-            TowerKind::Deepseek => Geometry::V41.cell(),
+            TowerKind::Deepseek => {
+                sparkflash_kernels::vision_tower::PATCH
+                    * sparkflash_kernels::vision_tower::DOWNSAMPLE
+            }
         };
         let cell = front.plan().cell();
         if runs_tower(self.tp_rank) && cell != kernel_cell {
@@ -821,28 +823,34 @@ mod tests {
     /// of the budget, the slot it once had.
     #[test]
     fn a_glm_slot_holds_the_widest_image() {
-        use sparkflash_vision::plan::glm;
+        use sparkflash_model::image_processor::ImagePlan;
+        use sparkflash_vision::plan::token_budget;
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../models/configs/glm53_flash.hf.json");
         let text = std::fs::read_to_string(&path).expect("the GLM description");
         let architecture =
             sparkflash_model::Architecture::from_json(&text).expect("a GLM architecture");
-        let slot_rows = ImageFrontEnd::served(&architecture)
+        let tower = TowerSide::served(&architecture)
             .expect("GLM's front end")
-            .expect("GLM has a tower")
-            .max_merged_tokens();
+            .expect("GLM has a tower");
+        let slot_rows = tower.max_merged_tokens();
+        let ImagePlan::TokenBudget {
+            patch,
+            merge,
+            temporal,
+            min_tokens,
+            max_tokens,
+        } = tower.plan()
+        else {
+            panic!("GLM plans a token budget");
+        };
+        let cell = patch * merge;
         let rows = |height, width| {
-            let (h, w) = glm::smart_resize(
-                2,
-                height,
-                width,
-                2,
-                glm::CELL,
-                glm::MIN_TOKENS,
-                glm::MAX_TOKENS,
+            let (h, w) = token_budget::smart_resize(
+                temporal, height, width, temporal, cell, min_tokens, max_tokens,
             )
             .expect("a plannable image");
-            (h / glm::CELL) * (w / glm::CELL)
+            (h / cell) * (w / cell)
         };
         assert_eq!(rows(1080, 1920), 2691);
         for (height, width) in [(1080, 1920), (8192, 8192), (6000, 4000), (16384, 2048)] {

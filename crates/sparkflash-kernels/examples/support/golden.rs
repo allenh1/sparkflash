@@ -24,14 +24,26 @@
 use sparkflash_kernels::cuda_driver::{Cuda, Deviceptr};
 use std::path::Path;
 
-/// The release's sample table (doc 11 V1e), resolved from the checkpoint as the server resolves
-/// it: its layout's `[image]` section and the processor documents beside it.
+/// The release's image front end, resolved from the checkpoint as the server resolves it: its
+/// layout's `[image]` section and the processor documents beside it.
+pub fn front(checkpoint: &Path) -> Result<sparkflash_vision::front_end::ImageFrontEnd, String> {
+    let architecture = sparkflash_model::Architecture::from_checkpoint_dir(checkpoint)
+        .map_err(|error| format!("{}: {error}", checkpoint.display()))?;
+    sparkflash_vision::front_end::ImageFrontEnd::served(&architecture)?
+        .ok_or_else(|| format!("{} states no image processor", checkpoint.display()))
+}
+
+/// The release's sample table (doc 11 V1e), from its tower's side of the front end, which needs
+/// no tokenizer.
 pub fn samples(checkpoint: &Path) -> Result<sparkflash_vision::front_end::SampleTable, String> {
     let architecture = sparkflash_model::Architecture::from_checkpoint_dir(checkpoint)
         .map_err(|error| format!("{}: {error}", checkpoint.display()))?;
-    let front = sparkflash_vision::front_end::ImageFrontEnd::served(&architecture)?
-        .ok_or_else(|| format!("{} states no image processor", checkpoint.display()))?;
-    Ok(front.samples().clone())
+    Ok(
+        sparkflash_vision::front_end::TowerSide::served(&architecture)?
+            .ok_or_else(|| format!("{} states no image processor", checkpoint.display()))?
+            .samples()
+            .clone(),
+    )
 }
 
 /// A golden file's bytes, the path named in the error.

@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 use sparkflash_model::Architecture;
 use sparkflash_model::vision::{VisionCodec, VisionOptions};
-use sparkflash_vision::front_end::{FrontEndLimits, ImageFrontEnd};
+use sparkflash_vision::front_end::{FrontEndLimits, ImageFrontEnd, TowerSide};
 
 const GOLDEN: &str = "tests/fixtures/image_front_end.golden.txt";
 
@@ -40,31 +40,37 @@ fn architecture(path: &str) -> Architecture {
     Architecture::from_json(&text).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
 }
 
+/// The releases whose span the description resolves alone: their names and descriptions.
+const DESCRIBED: [(&str, &str); 6] = [
+    (
+        "deepseek-v41",
+        "crates/sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json",
+    ),
+    ("glm53-flash", "models/configs/glm53_flash.hf.json"),
+    (
+        "qwen38-nvfp4",
+        "models/configs/qwen38_flash_next_nvfp4.hf.json",
+    ),
+    ("qwen38-fp8", "models/configs/qwen38_flash_next_fp8.hf.json"),
+    ("qwen36-fp8", "models/configs/qwen36_35b_a3b_fp8.hf.json"),
+    ("qwen4-fp8", "models/configs/qwen4_35b_a3b_fp8.hf.json"),
+];
+
+/// Inkling's description, which spells its delimiters and placeholder.
+const INKLING: &str = "models/configs/inkling2_small.hf.json";
+
 /// Every release's front end, from its description alone, with the delimiters its template writes
 /// around one placeholder.
 fn front_ends() -> Vec<(&'static str, ImageFrontEnd, Vec<u32>)> {
     let mut ends = Vec::new();
-    for (name, config) in [
-        (
-            "deepseek-v41",
-            "crates/sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json",
-        ),
-        ("glm53-flash", "models/configs/glm53_flash.hf.json"),
-        (
-            "qwen38-nvfp4",
-            "models/configs/qwen38_flash_next_nvfp4.hf.json",
-        ),
-        ("qwen38-fp8", "models/configs/qwen38_flash_next_fp8.hf.json"),
-        ("qwen36-fp8", "models/configs/qwen36_35b_a3b_fp8.hf.json"),
-        ("qwen4-fp8", "models/configs/qwen4_35b_a3b_fp8.hf.json"),
-    ] {
+    for (name, config) in DESCRIBED {
         let front = ImageFrontEnd::served(&architecture(config))
             .unwrap_or_else(|error| panic!("{name}: {error}"))
             .unwrap_or_else(|| panic!("{name} has a tower"));
         ends.push((name, front));
     }
     // Inkling spells its delimiters and placeholder; the tokenizer's ids, fixed here.
-    let inkling = architecture("models/configs/inkling2_small.hf.json");
+    let inkling = architecture(INKLING);
     let mut processor = inkling
         .image_processor
         .clone()
@@ -426,5 +432,27 @@ fn every_release_refuses_a_misplaced_placeholder() {
             vec![1, 2],
             "{release}"
         );
+    }
+}
+
+/// The tower sizes and loads from the description alone, a release that spells its delimiters
+/// and placeholder (Inkling) included: the span is the prompt's, and the device side has no
+/// tokenizer to resolve it. Each tower side is the one its front end holds.
+#[test]
+fn every_tower_side_comes_from_the_description_alone() {
+    assert!(
+        ImageFrontEnd::served(&architecture(INKLING)).is_err(),
+        "Inkling's span needs its tokenizer"
+    );
+    for (name, front, _) in front_ends() {
+        let config = DESCRIBED
+            .iter()
+            .find(|(described, _)| *described == name)
+            .map_or(INKLING, |(_, config)| config);
+        let tower = TowerSide::served(&architecture(config))
+            .unwrap_or_else(|error| panic!("{name}: {error}"))
+            .unwrap_or_else(|| panic!("{name} has a tower"));
+        assert_eq!(&tower, front.tower(), "{name}");
+        assert!(tower.max_canvas_bytes() > 0, "{name}");
     }
 }

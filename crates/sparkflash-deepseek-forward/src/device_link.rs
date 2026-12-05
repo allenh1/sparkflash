@@ -99,7 +99,7 @@ pub fn tower_refusal(plan: &sparkflash_ops::EnginePlan) -> Option<String> {
     // each: a plan whose widest canvas passes the frame would fail the tick that sends it and take
     // the group down, so it is refused here, by name, with the remedy. One process sends none.
     if plan.tp().world() > 1 {
-        match sparkflash_vision::front_end::ImageFrontEnd::served(plan.architecture()) {
+        match sparkflash_vision::front_end::TowerSide::served(plan.architecture()) {
             Err(error) => return Some(format!("vision: {error}")),
             Ok(Some(front))
                 if front.max_canvas_bytes() > sparkflash_comm::control::TP4_CONTROL_MAX_PIXELS =>
