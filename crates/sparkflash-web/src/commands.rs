@@ -84,11 +84,6 @@ pub fn convert_command(config: &SparkConfig, rank: usize) -> CommandSpec {
         "--tp-rank".to_owned(),
         rank_text,
     ];
-    // 640-wide routed-expert padding is DeepSeek's layout; the GLM and Qwen converters refuse
-    // nothing of it but have no padded layout to write.
-    if !(config.is_glm() || config.is_qwen()) {
-        convert_args.push("--no-pad-moe-640".to_owned());
-    }
     convert_args.push("--no-verify".to_owned());
     let label = format!("Convert rank {rank} ({})", node.ssh);
     if node.local {
@@ -597,7 +592,6 @@ mod tests {
             "4",
             "--tp-rank",
             "0",
-            "--no-pad-moe-640",
             "--no-verify",
         ] {
             assert!(
@@ -609,7 +603,7 @@ mod tests {
     }
 
     #[test]
-    fn a_glm_convert_omits_the_deepseek_padding_flag_and_launch_reads_the_cubins() {
+    fn a_glm_convert_is_planned_at_its_world_and_launch_reads_the_cubins() {
         let mut config = SparkConfig::default();
         config.model.weights = crate::config::GLM_WEIGHTS_ID.to_owned();
         config.model.id = crate::config::GLM_MODEL_ID.to_owned();
@@ -617,7 +611,6 @@ mod tests {
         config.engine.kind = crate::config::GLM_ENGINE_ID.to_owned();
         let convert = convert_command(&config, 0);
         assert_eq!(convert.program, config.binary_path().display().to_string());
-        assert!(!convert.args.iter().any(|arg| arg == "--no-pad-moe-640"));
         assert!(convert.args.iter().any(|arg| arg == "--tp-world-size"));
         assert!(convert.args.iter().any(|arg| arg == "4"));
 
@@ -707,7 +700,6 @@ mod tests {
                 "4",
                 "--tp-rank",
                 "1",
-                "--no-pad-moe-640",
                 "--no-verify",
             ] {
                 expected.push(' ');
@@ -786,8 +778,6 @@ mod tests {
             .find(|pair| pair[0] == "--tp-world-size")
             .map(|pair| pair[1].as_str());
         assert_eq!(world, Some("1"));
-        // 640-wide routed-expert padding is DeepSeek's layout; the Qwen converter writes none.
-        assert!(!command.args.iter().any(|arg| arg == "--no-pad-moe-640"));
     }
 
     #[test]

@@ -238,7 +238,7 @@ cargo build --release -p sparkflash-cli --features cuda,tp4-serve   # Rust from 
 scripts/build-cubins.sh target/cubins                               # nvcc is in /usr/local/cuda/bin
 scripts/fetch-nccl.sh                                               # NCCL into target/deps/nccl
 target/release/sparkflash convert --checkpoint /data/DeepSeek-V4.1-Flash \
-    --output-dir /data/sparkflash-conv --tp-world-size 4 --tp-rank 0 --no-pad-moe-640 --no-verify
+    --output-dir /data/sparkflash-conv --tp-world-size 4 --tp-rank 0 --no-verify
 ```
 
 Use `--tp-rank 0` on the first node, 1 on the second, and so on. Then, from the first node, with

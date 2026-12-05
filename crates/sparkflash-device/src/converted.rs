@@ -27,10 +27,11 @@
 //! in the exact device arena layout:
 //!
 //! - Dense FP8 weights are already B12x-tiled (`TensorLayout::B12x`).
-//! - Routed MoE down-projection (`w2`) weights and scales are already padded to the 640-wide K
-//!   layout (`320` packed FP4 bytes and `20` E8M0 scale bytes per output row,
-//!   `TensorLayout::MoePadded640`), eliminating the "+25.2 GiB/rank boot repack" noted in
-//!   `resident_weights.rs`.
+//! - Routed MoE down-projection (`w2`) weights and scales are held at their stored width (`288`
+//!   packed FP4 bytes and `18` E8M0 scale bytes per output row), which the stored-row combine
+//!   kernel reads directly. The 640-wide padding the converter once wrote
+//!   (`TensorLayout::MoePadded640`) is retired (doc 11 W3a): a file that holds it is refused at
+//!   load, by name, and is reconverted.
 //! - Scales are stored immediately next to their weights (`foo.weight` followed by `foo.scale`).
 //! - A small index (`name -> offset, length, layout, digest`) and `header_hash` + `file_digest`
 //!   sit in a 4096-byte-aligned header block at the start of the file.
@@ -63,7 +64,7 @@ use sparkflash_weights::tp::TpLayout;
 use crate::arena::{
     AllocationMode, ArenaAllocator, ArenaEvidence, ArenaSlice, DIRECT_CHUNK_BYTES,
     DIRECT_CONCURRENCY, GroupArena, ResidentArena, TensorLayout, align_up, b12x_layout, elapsed_ms,
-    moe_padded_640_layout, order_scales_next_to_weights, pad_moe_rows_640, tile_b12x,
+    order_scales_next_to_weights, tile_b12x,
 };
 use crate::resident::{HeaderEntry, Placement, ResidentGroup, ResidentPlan};
 
@@ -134,7 +135,8 @@ pub struct ConvertedRankHeader {
     pub data_offset: u64,
     /// Count of B12x-tiled tensors.
     pub tiled_tensors: usize,
-    /// Count of 640-wide padded MoE `w2` tensors (`w2.weight` + `w2.scale`).
+    /// Count of 640-wide padded MoE `w2` tensors. Always 0 from this converter (the padding is
+    /// retired, doc 11 W3a); a file with any is refused at load.
     pub padded_moe_tensors: usize,
     /// FNV-1a 64 digest of all tensor digests in slab order.
     pub file_digest: u64,
@@ -189,7 +191,7 @@ pub struct ConvertedRankSummary {
     pub tensors: usize,
     /// B12x-tiled tensor count.
     pub tiled_tensors: usize,
-    /// 640-wide padded MoE `w2` tensor count.
+    /// 640-wide padded MoE `w2` tensor count: always 0 (the padding is retired, doc 11 W3a).
     pub padded_moe_tensors: usize,
     /// FNV-1a 64 hash of the serialized index header.
     pub header_hash: String,
@@ -208,7 +210,8 @@ pub struct ConvertedManifest {
     pub version: u32,
     /// TP world size.
     pub world_size: usize,
-    /// Whether routed MoE `w2` experts were padded to 640-wide K.
+    /// Always `false`: a routed `w2` is held at its stored width, and the 640-wide padding the
+    /// converter once wrote is retired (doc 11 W3a). Kept so a manifest keeps its shape.
     pub pad_moe_640: bool,
     /// Converted rank summaries.
     pub ranks: Vec<ConvertedRankSummary>,
@@ -241,9 +244,6 @@ pub struct ConvertOptions {
     pub world_size: usize,
     /// Specific ranks to convert (empty means all `0..world_size`).
     pub ranks: Vec<usize>,
-    /// Pad routed MoE `w2.weight` and `w2.scale` rows from 576-wide (`288`/`18` bytes) to
-    /// 640-wide (`320`/`20` bytes) during conversion (default `true`).
-    pub pad_moe_640: bool,
     /// Verify the written file digest after writing (default `true`).
     pub verify: bool,
     /// Optional `(done, total, detail)` sink for a longer conversion. The CLI prints these as
@@ -260,7 +260,6 @@ impl ConvertOptions {
             output_dir: output_dir.into(),
             world_size: 4,
             ranks: Vec::new(),
-            pad_moe_640: true,
             verify: true,
             progress: None,
         }
@@ -560,7 +559,6 @@ pub fn convert_checkpoint(options: &ConvertOptions) -> Result<ConvertedManifest,
             rank,
             options.world_size,
             &options.output_dir,
-            options.pad_moe_640,
             options.verify,
             options.progress,
         )?;
@@ -570,7 +568,7 @@ pub fn convert_checkpoint(options: &ConvertOptions) -> Result<ConvertedManifest,
         format: "sparkflash-converted-checkpoint".to_string(),
         version: CONVERTED_VERSION,
         world_size: options.world_size,
-        pad_moe_640: options.pad_moe_640,
+        pad_moe_640: false,
         ranks: summaries,
         tables: place_table_shards(&source, &table_shards, &options.output_dir)?,
     };
@@ -643,7 +641,6 @@ pub(crate) struct PlannedSlot {
     stored_bytes: u64,
     layout: TensorLayout,
     b12x: Option<(usize, usize)>,
-    moe_pad: Option<(usize, usize, usize)>,
     fill: Option<crate::resident::ShareFill>,
     payload_bytes: usize,
     dtype: String,
@@ -662,65 +659,26 @@ pub struct PlannedRankFile {
     pub header: ConvertedRankHeader,
 }
 
-/// Plans rank `rank` of `world`'s converted file from `plan`, 640-padding the MoE down
-/// projections when `pad_moe_640`.
+/// Plans rank `rank` of `world`'s converted file from `plan`: each resident tensor at its stored
+/// width, B12x-tiled where the plan tiles it, a padded share at its padded extent.
 ///
 /// # Errors
-/// A shard the plan both holds as a padded share and tiles or pads, or one whose bytes do not fit
-/// `usize`.
-#[allow(clippy::too_many_lines)]
+/// A shard the plan both holds as a padded share and tiles, or one whose bytes do not fit `usize`.
 pub fn plan_rank_file(
     plan: &ResidentPlan,
     rank: usize,
     world: usize,
-    pad_moe_640: bool,
 ) -> Result<PlannedRankFile, String> {
     let planned_shards = plan.shards();
-    // The 640-wide MXFP4 kernel reads a down projection's codes and its ue8m0 plane together, so
-    // the pair pads together or not at all. The scale row alone (18 ue8m0 bytes) is also an MXFP8
-    // expert's at 2304 columns over four ranks, whose E4M3 codes that kernel never reads; the code
-    // row alone (288 bytes) is also an NVFP4 expert's at 2304 columns over four ranks, whose E4M3
-    // plane (36 bytes a row) it never reads either.
-    let resident_pads = |planned: &crate::resident::ResidentShard| {
-        pad_moe_640
-            && planned.placement == Placement::Resident
-            && moe_padded_640_layout(planned).is_some()
-    };
-    let padded_scales: std::collections::BTreeSet<&str> = planned_shards
-        .iter()
-        .filter(|planned| resident_pads(planned))
-        .filter_map(|planned| planned.name.strip_suffix(".scale"))
-        .collect();
-    let padded_weights: std::collections::BTreeSet<&str> = planned_shards
-        .iter()
-        .filter(|planned| {
-            resident_pads(planned)
-                && planned
-                    .name
-                    .strip_suffix(".weight")
-                    .is_some_and(|stem| padded_scales.contains(stem))
-        })
-        .map(|planned| planned.name.as_str())
-        .collect();
     let mut raw_slots: Vec<PlannedSlot> = Vec::new();
     for planned in planned_shards {
         if planned.placement != Placement::Resident {
             continue;
         }
         let b12x = b12x_layout(planned).map(|(cols, inner, _block)| (cols, inner));
-        let pads =
-            |planned: &crate::resident::ResidentShard| match planned.name.strip_suffix(".scale") {
-                Some(stem) => padded_weights.contains(format!("{stem}.weight").as_str()),
-                None => padded_weights.contains(planned.name.as_str()),
-            };
-        let moe_pad = if pad_moe_640 && pads(planned) {
-            moe_padded_640_layout(planned)
-        } else {
-            None
-        };
-        if planned.fill.is_some() && (b12x.is_some() || moe_pad.is_some()) {
+        if planned.fill.is_some() && b12x.is_some() {
             return Err(format!(
-                "{}: a padded share is held in its stored order, and the plan also tiles or pads it",
+                "{}: a padded share is held in its stored order, and the plan also tiles it",
                 planned.name
             ));
         }
@@ -736,12 +694,6 @@ pub fn plan_rank_file(
                 b12x_buffer_bytes(cols, inner),
                 planned.shard_shape.clone(),
             )
-        } else if let Some((rows, _unpadded, padded_row)) = moe_pad {
-            (
-                TensorLayout::MoePadded640,
-                rows * padded_row,
-                vec![rows, padded_row],
-            )
         } else {
             let len = usize::try_from(planned.shard_bytes)
                 .map_err(|_| format!("{}: shard bytes do not fit usize", planned.name))?;
@@ -753,7 +705,6 @@ pub fn plan_rank_file(
             stored_bytes: planned.shard_bytes,
             layout,
             b12x,
-            moe_pad,
             fill: planned.fill,
             payload_bytes,
             dtype: planned.dtype.clone(),
@@ -782,7 +733,6 @@ pub fn plan_rank_file(
     let mut total_stored_bytes = 0u64;
     let mut total_payload_bytes = 0u64;
     let mut tiled_tensors = 0usize;
-    let mut padded_moe_tensors = 0usize;
 
     for (group, indices) in &by_group {
         let group_slab_offset = slab_cursor;
@@ -793,8 +743,6 @@ pub fn plan_rank_file(
             if slot.layout == TensorLayout::B12x {
                 group_tiled += 1;
                 tiled_tensors += 1;
-            } else if slot.layout == TensorLayout::MoePadded640 {
-                padded_moe_tensors += 1;
             }
             total_stored_bytes = total_stored_bytes.saturating_add(slot.stored_bytes);
             total_payload_bytes = total_payload_bytes.saturating_add(slot.payload_bytes as u64);
@@ -837,7 +785,7 @@ pub fn plan_rank_file(
         padded_data_bytes,
         data_offset: DATA_ALIGN_BYTES as u64,
         tiled_tensors,
-        padded_moe_tensors,
+        padded_moe_tensors: 0,
         file_digest: u64::MAX,
         groups: group_entries,
         tensors: tensor_entries,
@@ -857,7 +805,6 @@ pub fn convert_rank_with_source(
     rank: usize,
     world: usize,
     output_dir: &Path,
-    pad_moe_640: bool,
     verify: bool,
     progress: Option<fn(u64, u64, &str)>,
 ) -> Result<ConvertedRankSummary, String> {
@@ -872,7 +819,7 @@ pub fn convert_rank_with_source(
         slots: raw_slots,
         by_group,
         header: placeholder_header,
-    } = plan_rank_file(&plan, rank, world, pad_moe_640)?;
+    } = plan_rank_file(&plan, rank, world)?;
     let mut group_entries = placeholder_header.groups.clone();
     let mut tensor_entries = placeholder_header.tensors.clone();
     let ConvertedRankHeader {
@@ -928,11 +875,6 @@ pub fn convert_rank_with_source(
                 Some(
                     tile_b12x(raw, cols, inner)
                         .map_err(|error| format!("convert tile {}: {error}", slot.name))?,
-                )
-            } else if let Some((rows, unpadded_row, padded_row)) = slot.moe_pad {
-                Some(
-                    pad_moe_rows_640(raw, rows, unpadded_row, padded_row)
-                        .map_err(|error| format!("convert pad {}: {error}", slot.name))?,
                 )
             } else if let Some(fill) = slot.fill {
                 Some(
@@ -1092,6 +1034,20 @@ pub fn load_converted_rank_arena(
              the checkpoint (unset SPARKFLASH_CONVERTED_DIR / runtime.converted_dir)",
             path.display(),
             header.plan_hash
+        ));
+    }
+    // The 640-wide down-projection rows are retired (doc 11 W3a): no kernel reads them now.
+    let padded = header
+        .tensors
+        .iter()
+        .filter(|entry| entry.layout == TensorLayout::MoePadded640)
+        .count()
+        .max(header.padded_moe_tensors);
+    if padded > 0 {
+        return Err(format!(
+            "{}: holds routed down projections padded to the retired 640-wide rows \
+             (padded_moe_tensors {padded}); reconvert",
+            path.display()
         ));
     }
     let padded_len = usize::try_from(header.padded_data_bytes)
@@ -1525,8 +1481,6 @@ mod tests {
         );
     }
 
-    /// The planned header's layout digest is the written file's, and it sees the 640 padding
-    /// the plan hash cannot (doc 11 W0a).
     /// The plan hash this build plans `ckpt` with at `rank`/`world`: what the serve passes the load.
     fn planned_hash(ckpt: &Path, rank: usize, world: usize) -> u64 {
         let (_source, entries) = load_checkpoint_headers_once(ckpt).expect("the headers");
@@ -1542,7 +1496,6 @@ mod tests {
         write_synthetic_checkpoint(ckpt_dir.path());
         let mut options = ConvertOptions::new(ckpt_dir.path(), out_dir.path());
         options.ranks = vec![0];
-        options.pad_moe_640 = false;
         convert_checkpoint(&options).expect("convert_checkpoint");
         let path = out_dir.path().join("rank-0-of-4.bin");
         let hash = planned_hash(ckpt_dir.path(), 0, 4);
@@ -1575,33 +1528,85 @@ mod tests {
         .expect("this plan's file loads");
     }
 
+    /// A rank file written with the retired 640-wide down-projection rows is refused at load, by
+    /// name, even under this build's plan hash (which cannot see the padding).
+    #[test]
+    fn a_padded_rank_file_is_refused_by_name() {
+        let ckpt_dir = tempfile::tempdir().expect("ckpt_dir");
+        let out_dir = tempfile::tempdir().expect("out_dir");
+        write_synthetic_checkpoint(ckpt_dir.path());
+        let mut options = ConvertOptions::new(ckpt_dir.path(), out_dir.path());
+        options.ranks = vec![0];
+        convert_checkpoint(&options).expect("convert_checkpoint");
+        let path = out_dir.path().join("rank-0-of-4.bin");
+        // Forge what the retired converter wrote: the down projection marked 640-padded.
+        let (preamble, mut header) = inspect_converted_rank(&path).expect("inspect");
+        let w2 = header
+            .tensors
+            .iter_mut()
+            .find(|entry| entry.name == "layers.0.ffn.experts.0.w2.weight")
+            .expect("the down projection");
+        w2.layout = TensorLayout::MoePadded640;
+        let index = serde_json::to_vec(&header).expect("the index");
+        let mut bytes = fs::read(&path).expect("read");
+        assert!(PREAMBLE_BYTES + index.len() <= DATA_ALIGN_BYTES);
+        let forged = ConvertedPreamble {
+            index_len: index.len() as u64,
+            header_hash: crate::arena::fnv1a(&index),
+            ..preamble
+        };
+        bytes[..PREAMBLE_BYTES].copy_from_slice(&forged.encode());
+        bytes[PREAMBLE_BYTES..PREAMBLE_BYTES + index.len()].copy_from_slice(&index);
+        fs::write(&path, &bytes).expect("write the forged file");
+        let error = load_converted_rank_arena(
+            &mut TestAllocator::new(),
+            &path,
+            0,
+            4,
+            planned_hash(ckpt_dir.path(), 0, 4),
+            ConvertedLoadOptions::default(),
+        )
+        .map(|_| ())
+        .expect_err("a padded file is refused");
+        assert!(error.contains("retired 640-wide rows"), "{error}");
+        assert!(error.contains("reconvert"), "{error}");
+    }
+
+    /// The planned header's layout digest is the written file's, and it sees the B12x choices the
+    /// plan hash cannot (doc 11 W0a).
     #[test]
     fn the_layout_digest_of_the_planned_header_equals_the_written_file() {
         let ckpt_dir = tempfile::tempdir().expect("ckpt_dir");
         write_synthetic_checkpoint(ckpt_dir.path());
         let (_source, entries) =
             load_checkpoint_headers_once(ckpt_dir.path()).expect("the synthetic headers");
-        let mut seen = Vec::new();
-        for pad in [true, false] {
-            let out_dir = tempfile::tempdir().expect("out_dir");
-            let mut options = ConvertOptions::new(ckpt_dir.path(), out_dir.path());
-            options.ranks = vec![0];
-            options.pad_moe_640 = pad;
-            convert_checkpoint(&options).expect("convert_checkpoint");
-            let (_preamble, written) =
-                inspect_converted_rank(&out_dir.path().join("rank-0-of-4.bin")).expect("inspect");
-            let plan = ResidentPlan::plan(0, 4, entries.clone()).expect("the plan");
-            let planned = plan_rank_file(&plan, 0, 4, pad).expect("the planned file");
-            assert_eq!(written.layout_digest(), planned.header.layout_digest());
-            assert_eq!(written.plan_hash, plan.plan_hash());
-            seen.push((written.plan_hash, written.layout_digest()));
-        }
-        assert_eq!(seen[0].0, seen[1].0, "the plan hash cannot see the padding");
-        assert_ne!(seen[0].1, seen[1].1, "the layout digest sees it");
+        let out_dir = tempfile::tempdir().expect("out_dir");
+        let mut options = ConvertOptions::new(ckpt_dir.path(), out_dir.path());
+        options.ranks = vec![0];
+        convert_checkpoint(&options).expect("convert_checkpoint");
+        let (_preamble, written) =
+            inspect_converted_rank(&out_dir.path().join("rank-0-of-4.bin")).expect("inspect");
+        let plan = ResidentPlan::plan(0, 4, entries).expect("the plan");
+        let planned = plan_rank_file(&plan, 0, 4).expect("the planned file");
+        assert_eq!(written.layout_digest(), planned.header.layout_digest());
+        assert_eq!(written.plan_hash, plan.plan_hash());
+        let mut untiled = planned.header.clone();
+        let tiled = untiled
+            .tensors
+            .iter_mut()
+            .find(|entry| entry.layout == TensorLayout::B12x)
+            .expect("a tiled tensor");
+        tiled.layout = TensorLayout::Stored;
+        assert_eq!(untiled.plan_hash, written.plan_hash);
+        assert_ne!(
+            untiled.layout_digest(),
+            written.layout_digest(),
+            "the layout digest sees the tiling"
+        );
     }
 
     #[test]
-    fn convert_writes_b12x_and_640_padded_moe_with_scales_adjacent_and_loads_via_parallel_pread() {
+    fn convert_writes_b12x_and_stored_moe_rows_with_scales_adjacent_and_loads_via_parallel_pread() {
         let ckpt_dir = tempfile::tempdir().expect("ckpt_dir");
         let out_dir = tempfile::tempdir().expect("out_dir");
         write_synthetic_checkpoint(ckpt_dir.path());
@@ -1611,13 +1616,16 @@ mod tests {
         let manifest = convert_checkpoint(&options).expect("convert_checkpoint");
         assert_eq!(manifest.ranks.len(), 2);
         assert_eq!(manifest.ranks[0].tiled_tensors, 1);
-        assert_eq!(manifest.ranks[0].padded_moe_tensors, 2);
+        assert_eq!(manifest.ranks[0].padded_moe_tensors, 0);
+        assert!(!manifest.pad_moe_640);
 
         // The fixture's files are pinned byte for byte: the writer is shared with other packs, and
         // a change to what it writes would leave the rank files already on the nodes unreadable.
+        // These are the bytes the converter wrote with `--no-pad-moe-640` before the padding was
+        // retired (doc 11 W3a).
         for (name, digest) in [
-            ("rank-0-of-4.bin", 0x6b9e_df21_bb59_5859),
-            ("rank-1-of-4.bin", 0xe9fd_f80e_895d_e563),
+            ("rank-0-of-4.bin", 0x3fb8_48c0_a743_6f70),
+            ("rank-1-of-4.bin", 0x392f_7ffb_a31e_e199),
         ] {
             let bytes = fs::read(out_dir.path().join(name)).expect("read the rank file");
             assert_eq!(
@@ -1650,13 +1658,13 @@ mod tests {
             .collect();
         assert_eq!(moe_entries.len(), 2);
         assert_eq!(moe_entries[0].name, "layers.0.ffn.experts.0.w2.weight");
-        assert_eq!(moe_entries[0].layout, TensorLayout::MoePadded640);
-        assert_eq!(moe_entries[0].shard_shape, vec![4, 320]);
-        assert_eq!(moe_entries[0].bytes, 4 * 320);
+        assert_eq!(moe_entries[0].layout, TensorLayout::Stored);
+        assert_eq!(moe_entries[0].shard_shape, vec![4, 288]);
+        assert_eq!(moe_entries[0].bytes, 4 * 288);
         assert_eq!(moe_entries[1].name, "layers.0.ffn.experts.0.w2.scale");
-        assert_eq!(moe_entries[1].layout, TensorLayout::MoePadded640);
-        assert_eq!(moe_entries[1].shard_shape, vec![4, 20]);
-        assert_eq!(moe_entries[1].bytes, 4 * 20);
+        assert_eq!(moe_entries[1].layout, TensorLayout::Stored);
+        assert_eq!(moe_entries[1].shard_shape, vec![4, 18]);
+        assert_eq!(moe_entries[1].bytes, 4 * 18);
 
         // Load into ResidentArena via parallel direct I/O.
         let mut allocator = TestAllocator::new();
@@ -1681,14 +1689,14 @@ mod tests {
                 .slice("layers.0.ffn.experts.0.w2.weight")
                 .expect("w2 weight")
                 .bytes,
-            4 * 320
+            4 * 288
         );
         assert_eq!(
             arena
                 .slice("layers.0.ffn.experts.0.w2.scale")
                 .expect("w2 scale")
                 .bytes,
-            4 * 20
+            4 * 18
         );
     }
 

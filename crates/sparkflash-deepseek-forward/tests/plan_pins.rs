@@ -16,8 +16,8 @@
 //!
 //! The weights line (W) moves how a checkpoint's tensors are split, grouped, tiled and padded. A
 //! step there must not move any released model's rank file, and the plan hash alone cannot see
-//! that: it covers each shard's name, rule, sections and padded-share fill, not its group, B12x
-//! tiling or 640 padding. So each release's plan is pinned by two values at every rank of worlds
+//! that: it covers each shard's name, rule, sections and padded-share fill, not its group or B12x
+//! tiling. So each release's plan is pinned by two values at every rank of worlds
 //! 1, 2 and 4: the plan hash, and the converted file's layout digest
 //! (`ConvertedRankHeader::layout_digest`), which hashes the whole index but the weight digests.
 //!
@@ -40,38 +40,33 @@ use sparkflash_device::resident::ResidentPlan;
 
 const WORLDS: [usize; 3] = [1, 2, 4];
 
-/// Each pinned release, with the 640 padding it is converted with (the console's choice,
-/// `commands.rs`) and the sha256 of the `config.json` the pins were taken from, so a tag pointed
-/// at another checkpoint is noticed.
-const TAGS: &[(&str, bool, &str)] = &[
+/// Each pinned release, with the sha256 of the `config.json` the pins were taken from, so a tag
+/// pointed at another checkpoint is noticed. The pins were taken with GLM and Qwen3.8 converted
+/// with the 640 padding on (the console's choice then) and the others with it off; none of their
+/// tensors was padded, so retiring the padding (W3a) moved no pin.
+const TAGS: &[(&str, &str)] = &[
     (
         "deepseek-v41-official",
-        false,
         "8be45ce0476004a3f529fd896115a4a2e800a129ad2d3ec05b16050f52e21879",
     ),
     (
         "deepseek-v41-finetune",
-        false,
         "8be45ce0476004a3f529fd896115a4a2e800a129ad2d3ec05b16050f52e21879",
     ),
     (
         "glm53-flash",
-        true,
         "bb8f01c42cb92a52ca72e65afb4d5bd8d11aef083cd210e8de25dfb904f23e9f",
     ),
     (
         "inkling2-small",
-        false,
         "95bd7a6ad4f63011c068fcdc2243d7e2323b2e22329d34707687deccdf6f5a00",
     ),
     (
         "qwen38-nvfp4",
-        true,
         "deef67a61f3311faf051b23dc4192f442c7fee4f9cd2f38cbcbe4da55c763a80",
     ),
     (
         "qwen4-35b-fp8",
-        false,
         "fd8c8182b75563f52bec557fabaa54b451dbb2a34ae80e2d641cf1c3ea51e70f",
     ),
 ];
@@ -164,7 +159,7 @@ fn every_release_keeps_its_pinned_plans() {
     let print = std::env::var("SPARKFLASH_PIN_PRINT").is_ok_and(|value| value == "1");
     let mut failures = Vec::new();
     let mut printed = Vec::new();
-    for &(tag, pad, config_sha) in TAGS {
+    for &(tag, config_sha) in TAGS {
         if only.as_deref().is_some_and(|only| only != tag) {
             continue;
         }
@@ -200,8 +195,7 @@ fn every_release_keeps_its_pinned_plans() {
                     }
                 };
                 let layout_of = |plan: &ResidentPlan| {
-                    plan_rank_file(plan, rank, world, pad)
-                        .map(|planned| planned.header.layout_digest())
+                    plan_rank_file(plan, rank, world).map(|planned| planned.header.layout_digest())
                 };
                 let layout = match layout_of(&converter) {
                     Ok(layout) => layout,

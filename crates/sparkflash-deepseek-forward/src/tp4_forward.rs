@@ -21148,7 +21148,7 @@ pub fn expected_argv_fragment() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tp4_combine::{CombineKernelSet, STORED_COMBINE_KERNEL, pre_added_combine_kernel};
+    use crate::tp4_combine::{CombineKernelSet, STORED_COMBINE_KERNEL};
 
     /// WS4's dump switch names exactly one layer, and anything that is not a layer number dumps
     /// nothing: the point of the instrument is one step's routing, not a log a decode tick.
@@ -22587,14 +22587,14 @@ mod tests {
     }
 
     #[test]
-    fn a_present_pre_added_cubin_does_not_rescue_a_stored_geometry() {
+    fn a_present_padded_row_cubin_does_not_rescue_a_stored_geometry() {
         let dir = tempfile::tempdir().expect("tempdir");
         let kernels = tempfile::tempdir().expect("kernels");
         std::fs::write(
             kernels
                 .path()
-                .join(format!("{}.cubin", pre_added_combine_kernel())),
-            b"pre-added",
+                .join(format!("{}.cubin", crate::plan::handles().moe_fallback)),
+            b"padded rows",
         )
         .expect("write");
         let req = request(dir.path(), Some(kernels.path()));

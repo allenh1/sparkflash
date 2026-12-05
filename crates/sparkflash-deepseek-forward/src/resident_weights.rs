@@ -1464,8 +1464,7 @@ pub fn resident_plan_census(
 
 /// Binds one plan weight shard (and its scale grid when the plan carries one) to the arena.
 ///
-/// The bytes a planned shard's arena slice holds in `layout`: the 640-wide K rows of a padded MoE
-/// down projection, the share held to its tile ([sparkflash_device::resident::ShareFill], an NVFP4
+/// The bytes a planned shard's arena slice holds in `layout`: the share held to its tile ([sparkflash_device::resident::ShareFill], an NVFP4
 /// expert's 160 columns as 192 at TP 4, the rest zero), the tiled payload of a B12x-served FP8
 /// weight, else the rank shard's bytes. A padded-share slice whose plan holds no fill is refused
 /// by name: the file and the plan disagree on what the rank holds.
@@ -1473,12 +1472,6 @@ fn planned_slice_bytes(
     shard: &sparkflash_device::resident::ResidentShard,
     layout: TensorLayout,
 ) -> Result<usize, String> {
-    if layout == TensorLayout::MoePadded640
-        && let Some((rows, _unpadded, padded_row)) =
-            sparkflash_device::arena::moe_padded_640_layout(shard)
-    {
-        return Ok(rows * padded_row);
-    }
     if layout == TensorLayout::PaddedShare {
         return shard.fill.map(|fill| fill.bytes()).ok_or_else(|| {
             format!(
@@ -1804,42 +1797,18 @@ pub fn bind_rank_moe(
         ),
     ];
     let local_inter = config.moe_inter_dim / crate::plan::world();
-    let padded_inter = sparkflash_kernels::moe_routed_device::WIDTH_PADDED;
     let hidden = config.dim;
     let experts = config.n_routed_experts;
-    let down_is_padded_640 = expected_down.iter().any(|name| {
-        arena
-            .slice(name)
-            .is_some_and(|slice| slice.layout == TensorLayout::MoePadded640)
+    let down_compat = serde_json::json!({
+        "class": "routed_experts_down",
+        "launch_compatible": true,
+        "note": format!(
+            "{} reads the checkpoint's stored {}-byte rows and {}-byte grid as bound; nothing pads them",
+            crate::tp4_combine::STORED_COMBINE_KERNEL,
+            local_inter / 2,
+            local_inter / 32,
+        ),
     });
-    let down_compat = if down_is_padded_640 {
-        serde_json::json!({
-            "class": "routed_experts_down",
-            "launch_compatible": true,
-            "note": format!(
-                "sparkflash convert pre-padded w2 to the {padded_inter}-K row layout ({} packed bytes and {} scale bytes per output row) offline; zero boot repack",
-                padded_inter / 2,
-                padded_inter / 32,
-            ),
-        })
-    } else {
-        serde_json::json!({
-            "class": "routed_experts_down",
-            "launch_compatible": false,
-            "reason": format!(
-                "{} reads the A8 pre-padded {padded_inter}-K row layout ({} packed bytes and {} scale bytes per output row); this rank's unconverted plan stores the checkpoint's {}-byte rows and {}-byte grid",
-                crate::plan::handles().moe_fallback,
-                padded_inter / 2,
-                padded_inter / 32,
-                local_inter / 2,
-                local_inter / 32,
-            ),
-            "remaining": format!(
-                "either launch the stored-layout kernel variant ({}) or run `sparkflash convert` once offline to pre-pad w2 to the {padded_inter}-wide layout with no boot repack",
-                crate::tp4_combine::STORED_COMBINE_KERNEL
-            ),
-        })
-    };
     let compat = vec![
         serde_json::json!({
             "class": "routed_experts_gate_up",
