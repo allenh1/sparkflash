@@ -3957,6 +3957,25 @@ fn first_layer_difference(
     }
     vec!["first differing layer (best effort): no residual_out difference found above zero; the token difference is later in the tail".to_string()]
 }
+/// Installs the checkpoint's plan before a device stage opens a backend that reads it.
+///
+/// The device chain runs rank 0 of the four-rank layout, the slice the released cubins and the
+/// checkpoint's per-rank tensors describe. The stage's backends read their widths and kernel
+/// handles from that plan, so a build that never installed one would panic on the first model
+/// value; a shape the device arm's stored combine was not compiled for is refused here rather
+/// than launched with the released combine.
+#[cfg(feature = "cuda")]
+fn install_stage_plan(checkpoint: &std::path::Path) -> Result<(), String> {
+    let plan = sparkflash_deepseek_forward::plan::plan_from_path(checkpoint, 4, 0)
+        .map_err(|error| format!("device-chain: the checkpoint plan: {error}"))?;
+    if let Some(reason) = sparkflash_deepseek_forward::plan::device_arm_refusal(&plan) {
+        return Err(format!("device-chain: {reason}"));
+    }
+    sparkflash_deepseek_forward::plan::install(plan)
+        .map(|_| ())
+        .map_err(|error| format!("device-chain: the forward open: {error}"))
+}
+
 /// Runs the cuda-only single-stage arm and returns the lines to print.
 #[cfg(feature = "cuda")]
 fn run_stage_lines(args: &[&str]) -> Result<Vec<String>, String> {
@@ -3967,6 +3986,7 @@ fn run_stage_lines(args: &[&str]) -> Result<Vec<String>, String> {
     use sparkflash_engine::safetensors::SafeTensorsSource;
 
     let (stage, args) = stage_args(args)?;
+    install_stage_plan(&args.checkpoint)?;
     if stage == "hybrid_token" || stage == "hybrid_sequence" {
         return run_hybrid_lines(&args);
     }

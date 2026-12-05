@@ -163,6 +163,23 @@ fn every_tensor_the_second_shape_binds_matches_the_writers_stored_form() {
                 tensor.name
             );
         }
+        // The fixture is language-only, so the plan claims exactly the writer's tensor set: a
+        // missing claim is a weight the run never reads, and an extra one is a name the writer
+        // would have to invent on disk.
+        assert_eq!(
+            plan.tensors().len(),
+            written.len(),
+            "rank {rank}: the plan claims {} tensors, the writer names {}",
+            plan.tensors().len(),
+            written.len()
+        );
+        for spec in written.specs() {
+            assert!(
+                seen.contains(&spec.name),
+                "rank {rank} leaves {} unclaimed",
+                spec.name
+            );
+        }
     }
 }
 
@@ -194,4 +211,57 @@ fn the_second_shape_values_reach_the_forward() {
 
 fn fixture() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/second-shape")
+}
+
+/// The symbols the released catalogue resolves, in `KernelHandles::all` order.
+const RELEASED_HANDLES: [&str; 32] = [
+    "moe_router_sm121",
+    "routed_gate_up_sm121",
+    "swiglu_mxfp8_quant_weighted_sm121",
+    "b12x_mxfp4_moe_stored_sm121",
+    "swiglu_mxfp8_quant_sm121",
+    "cert_lm_head_sm121",
+    "rmsnorm_sm121",
+    "b12x_bf16a_mxfp8w_wo_a_sm121",
+    "flash_mla_csa2_seq_sm121",
+    "engram_embed_sm121",
+    "engram_gate_write_sm121",
+    "engram_wkv_sm121",
+    "ref_select_sm121",
+    "opt_router_e128k3_sm121",
+    "opt_moe_gate_up_k3_sm121",
+    "opt_moe_down_combine_k3_sm121",
+    "opt_moe_gate_up_dedup_k3_sm121",
+    "opt_moe_down_dedup_sm121",
+    "opt_moe_combine_k3_sm121",
+    "opt_moe_plan_sm121",
+    "opt_router_sm121",
+    "b12x_mxfp8_gemv_m1_sm121",
+    "compressed_append_sm121",
+    "b12x_mxfp8_dense_sm121",
+    "b12x_mxfp8_wo_a_sm121",
+    "flash_mla_csa2_sm121",
+    "b12x_mxfp4_moe_sm121",
+    "lm_head_reduce_sm121",
+    "pool_group_sm121",
+    "engram_stream_convert_sm121",
+    "engram_write_sm121",
+    "moe_routed_device_sm121",
+];
+
+#[test]
+fn the_released_handles_are_the_catalogues_exact_symbols() {
+    let released = sparkflash_ops::EnginePlan::from_json(
+        include_str!("../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"),
+        sparkflash_model::Target::Sm121,
+        4,
+        0,
+    )
+    .expect("the released plan");
+    sparkflash_deepseek_forward::plan::install(released).expect("the released plan installs");
+    assert_eq!(
+        sparkflash_deepseek_forward::plan::handles().all(),
+        RELEASED_HANDLES,
+        "a catalogue position resolved to a symbol the released plan does not name"
+    );
 }

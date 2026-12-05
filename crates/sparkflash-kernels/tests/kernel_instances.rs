@@ -426,7 +426,6 @@ fn the_rows_family_has_its_released_shapes_and_a_second_shape() {
     for key in [
         "deepseek-rows-norm",
         "deepseek-rows-mlp",
-        "deepseek-rows-gemm",
         "deepseek-rows-activation",
         "deepseek-rows-combine",
     ] {

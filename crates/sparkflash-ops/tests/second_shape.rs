@@ -21,7 +21,7 @@
 
 use std::collections::BTreeSet;
 
-use sparkflash_model::Target;
+use sparkflash_model::{Part, Target};
 use sparkflash_ops::EnginePlan;
 use sparkflash_ops::engine_plan::PartRequirement;
 use sparkflash_ops::plan::KernelPhase;
@@ -48,7 +48,9 @@ fn the_second_shape_plans_at_four_ranks() {
 #[test]
 fn the_second_shape_resolves_every_served_part() {
     let resolver = KernelResolver::new(Target::Sm121, Availability::Catalogue);
-    let served = sparkflash_ops::parts::serving_language(Target::Sm121);
+    // The serve gate checks every part the target can load, vision included; the language only
+    // subset would not catch a shape the vision catalogue refuses.
+    let served = sparkflash_ops::parts::serving(Target::Sm121);
     for rank in 0..4 {
         let plan = EnginePlan::from_path(CONFIG.as_ref(), Target::Sm121, 4, rank)
             .unwrap_or_else(|error| panic!("rank {rank}: {error}"));
@@ -64,12 +66,6 @@ fn the_second_shape_resolves_every_served_part() {
             2 * expected.len(),
             "rank {rank}: one kernel per served part in each pass"
         );
-        let declared: BTreeSet<&str> = plan
-            .symbols()
-            .iter()
-            .filter(|part| served.contains(part.part))
-            .flat_map(|part| part.symbols.iter().copied())
-            .collect();
         for (pass, phase) in [(0, KernelPhase::Prefill), (1, KernelPhase::Decode)] {
             for (index, requirement) in expected.iter().enumerate() {
                 let kernel = &resolved[pass * expected.len() + index];
@@ -93,13 +89,43 @@ fn the_second_shape_resolves_every_served_part() {
                     "rank {rank}: {:?} resolved an empty symbol",
                     kernel.part
                 );
-                assert!(
-                    declared.contains(kernel.symbol.name),
-                    "rank {rank}: {} is not a symbol the plan declares for {:?}",
-                    kernel.symbol.name,
-                    kernel.part
-                );
+                let declared: BTreeSet<&str> = plan
+                    .symbols()
+                    .iter()
+                    .filter(|part| part.part == kernel.part)
+                    .flat_map(|part| part.symbols.iter().copied())
+                    .collect();
+                if declared.is_empty() {
+                    // The fixture's writer plans language tensors only, so the plan carries no
+                    // vision symbols; the resolver still proves the catalogue entry exists.
+                    assert!(
+                        is_vision(kernel.part),
+                        "rank {rank}: {:?} declares no symbols",
+                        kernel.part
+                    );
+                } else {
+                    assert!(
+                        declared.contains(kernel.symbol.name),
+                        "rank {rank}: {} is not a symbol the plan declares for {:?}",
+                        kernel.symbol.name,
+                        kernel.part
+                    );
+                }
             }
         }
     }
+}
+
+fn is_vision(part: Part) -> bool {
+    matches!(
+        part,
+        Part::Vision
+            | Part::VisionPatchEmbed
+            | Part::VisionPosition
+            | Part::VisionNorm
+            | Part::VisionAttention
+            | Part::VisionMlp
+            | Part::VisionDownsample
+            | Part::VisionMerger
+    )
 }

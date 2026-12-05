@@ -125,7 +125,9 @@ refuses a non-released DeepSeek routed shape at boot: the stored combine
 second shape has no device combine. The refusal names the shape and points at the host arm; the
 host-arm result above is the four-rank proof, and the forward's own proof at this shape is its open
 path in `crates/sparkflash-deepseek-forward/tests/second_shape.rs`. No run loads the forward's
-second-shape cubins. A second-shape run is not baseline-pinned (the baseline pins
+second-shape cubins. The device stages install the checkpoint's plan before opening a backend, so
+`device-chain`'s stage runs and `tp4-chain`'s loop refuse the shape by name instead of booting a
+backend with no description. A second-shape run is not baseline-pinned (the baseline pins
 the released bytes); it sets `SPARKFLASH_UNPINNED_SECOND_SHAPE=1`, and the open manifest records
 every cubin it loads with its sha256, which is that run's integrity record.
 
@@ -452,14 +454,15 @@ and the generator emits that table so the device MoE stage allocates and launche
 row rather than assuming the released 640. A plan shape with no compiled `(hidden, rank
 intermediate)` pair is refused by name.
 
-**The catalogue.** Five keys are generated from the instance list and the dimensions the sources
+**The catalogue.** Four keys are generated from the instance list and the dimensions the sources
 actually fix: `deepseek-rows-norm` (RmsNorm, hidden), `deepseek-rows-mlp` (DenseMlp, hidden and
-`intermediate_multiple = 16`, the runtime bound the MMA bodies state), `deepseek-rows-gemm`
-(DenseGemm, hidden), `deepseek-rows-activation` (Activation, hidden) and
-`deepseek-rows-combine` (MoeCombine, hidden, with `max_top_k = 64` — the combine's top-k is a
-runtime argument). The generated constants are `CATALOGUE_DEEPSEEK_ROWS_*`; the hand-written
-`hidden_equals(5120)`, `intermediate_multiple(16)` and `max_top_k(64)` rules for these parts are
-gone. MoePlan keeps `ShapeConstraint::ANY`: its released symbols come from `moe_plan_sm121.cu`
+`intermediate_multiple = 16`, the runtime bound the MMA bodies state), `deepseek-rows-activation`
+(Activation, hidden) and `deepseek-rows-combine` (MoeCombine, hidden, with `max_top_k = 64` — the
+combine's top-k is a runtime argument). The generated constants are `CATALOGUE_DEEPSEEK_ROWS_*`;
+the hand-written `hidden_equals(5120)`, `intermediate_multiple(16)` and `max_top_k(64)` rules for
+these parts are gone. DenseGemm keeps the hand-written `hidden_multiple(128)`: `opt_gemv_sm121.cu`
+and `b12x_mxfp8_dense_sm121.cu` take the inner width at run time, so their instances name the
+released width for the compile and prove no catalogue shape. MoePlan keeps `ShapeConstraint::ANY`: its released symbols come from `moe_plan_sm121.cu`
 and `opt_moe_sm121.cu`, which are not rows-family sources. The attention bodies inside
 `opt_rows_sm121.cu` and `opt_mma_sm121.cu` keep their own `OR_A_*`/`OBA_*` geometry; those
 constants are the attention family's, not this family's hidden/intermediate/expert arguments.
