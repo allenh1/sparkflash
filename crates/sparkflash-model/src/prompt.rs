@@ -19,6 +19,7 @@
 //! token. This trait keeps the concrete tokenizer and the V4.1 rendering rules in the pack while
 //! letting the HTTP surface stay model-agnostic.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 
@@ -121,6 +122,21 @@ pub fn message_role(message: &Value) -> Option<&str> {
         .map(template_role)
 }
 
+/// What a checkpoint's prompt reads from a request (doc 11, P3b): checked against the layout at
+/// load, and used to refuse an option the prompt would ignore (P5b).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PromptControls {
+    /// Every variable the prompt reads, keyword switches included.
+    pub variables: BTreeSet<String>,
+    /// The variable that switches thinking off when false.
+    pub thinking_switch: Option<String>,
+    /// The reasoning efforts the prompt accepts, from the layout.
+    pub efforts: Option<crate::layout::LayoutEffort>,
+    /// A turn's thinking can be closed without a switch (the generation prompt ends on the
+    /// reasoning block's opener).
+    pub can_close: bool,
+}
+
 /// What the HTTP surface needs from a model's prompt handling.
 pub trait PromptCodec: Send + Sync {
     /// Render a chat-completion request body and tokenize it.
@@ -199,6 +215,12 @@ pub trait PromptCodec: Send + Sync {
     /// This lives on the prompt codec because both are model-owned front ends selected together
     /// at startup; a model without vision returns None.
     fn vision_codec(&self) -> Option<Arc<dyn crate::vision::VisionCodec>> {
+        None
+    }
+
+    /// What the prompt reads from a request. None keeps today's request handling (DeepSeek's
+    /// scale), as hand-written codecs and dialects do.
+    fn controls(&self) -> Option<&PromptControls> {
         None
     }
 }
