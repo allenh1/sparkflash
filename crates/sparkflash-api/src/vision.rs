@@ -370,9 +370,7 @@ mod tests {
             {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{DOT}")}},
         ]}]});
         let (images, _) = take_chat_images(&body).unwrap();
-        let prepared = prepare_images(images, false, vision())
-            .await
-            .unwrap();
+        let prepared = prepare_images(images, false, vision()).await.unwrap();
         assert_eq!(prepared[0].grid.tokens(), 184);
         let id = vision().image_token_id();
         let (ids, placed) = place_images(&[1, id, 2], prepared, &*vision()).unwrap();
@@ -402,9 +400,7 @@ mod tests {
             },
             low_detail: false,
         }];
-        let error = prepare_images(url, false, vision())
-            .await
-            .unwrap_err();
+        let error = prepare_images(url, false, vision()).await.unwrap_err();
         assert!(
             error.to_string().contains("SPARKFLASH_IMAGE_FETCH"),
             "{error}"
@@ -413,11 +409,7 @@ mod tests {
             part: ImagePart::Placeholder,
             low_detail: false,
         }];
-        assert!(
-            prepare_images(placeholder, true, vision())
-                .await
-                .is_err()
-        );
+        assert!(prepare_images(placeholder, true, vision()).await.is_err());
         let id = vision().image_token_id();
         assert!(place_images(&[id, id], Vec::new(), &*vision()).is_err());
     }

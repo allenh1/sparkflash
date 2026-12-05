@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
 use serde::Deserialize;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use sparkflash_model::PromptError;
 use sparkflash_model::chat_files::{ChatTemplates, TokenizerConfig};
 use sparkflash_model::layout::{LayoutEffort, LayoutPrompt};
@@ -496,6 +496,68 @@ impl TemplateCodec {
 
     fn single_id(&self, text: &str) -> Option<u32> {
         self.tokenizer.token_to_id(text)
+    }
+
+    /// The codec with `vision` placing its images.
+    #[must_use]
+    pub fn with_vision(mut self, vision: Option<Arc<dyn VisionCodec>>) -> Self {
+        self.options.vision = vision;
+        self
+    }
+
+    /// The codec decoding with special tokens kept: for a reply format whose parser reads them.
+    #[must_use]
+    pub fn keeping_specials(mut self) -> Self {
+        self.options.keep_specials = true;
+        self
+    }
+
+    /// The added tokens the template writes for one image part (doc 11 V1f): what a user turn of
+    /// an image part and a text part renders beyond the same turn with the text part alone, in
+    /// order. The image front end finds its placeholder among these and takes the delimiters
+    /// written beside it, so no spelling of them lives in Rust; the rest is the template's
+    /// framing of the part (Inkling writes each part as a message of its own).
+    ///
+    /// # Errors
+    /// The template does not place an image part, or the two renders do not tokenize.
+    pub fn image_part_ids(&self) -> Result<Vec<u32>, String> {
+        let turn = |parts: Value| json!({"messages": [{"role": "user", "content": parts}]});
+        let text = json!({"type": "text", "text": "Describe"});
+        let image = json!({"type": "image_url", "image_url": {"url": "probe"}});
+        let ids = |request: &Value| -> Result<Vec<u32>, String> {
+            let text = self
+                .render(request, true)
+                .map_err(|error| format!("the image probe: {}", error.message()))?;
+            self.tokenizer
+                .encode(text.as_str(), false)
+                .map(|encoding| encoding.get_ids().to_vec())
+                .map_err(|error| format!("the image probe: {error}"))
+        };
+        let without = ids(&turn(json!([text.clone()])))?;
+        let with = ids(&turn(json!([image, text])))?;
+        let prefix = with
+            .iter()
+            .zip(&without)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let suffix = with[prefix..]
+            .iter()
+            .rev()
+            .zip(without[prefix..].iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        // Added tokens, special or not: GLM's placeholder `<|image|>` is an added token the
+        // tokenizer does not mark special.
+        let added: std::collections::HashSet<u32> = self
+            .tokenizer
+            .get_added_tokens_decoder()
+            .into_keys()
+            .collect();
+        Ok(with[prefix..with.len() - suffix]
+            .iter()
+            .copied()
+            .filter(|id| added.contains(id))
+            .collect())
     }
 }
 

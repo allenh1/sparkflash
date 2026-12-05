@@ -59,10 +59,6 @@ pub(crate) struct DynamicCheckpoint {
     pub plan: EnginePlan,
 }
 
-/// The prompt dialect a checkpoint serves in: its family's registration when that declares one,
-/// else what the tokenizer's own markers say ([codec]).
-pub(crate) use sparkflash_model::Dialect;
-
 /// Resolves `options` into a checkpoint and its plan.
 ///
 /// # Errors
@@ -282,58 +278,45 @@ fn dory_codec(
     directory: &Path,
     architecture: &Architecture,
     configured: Option<&Path>,
-) -> Result<(Arc<dyn PromptCodec>, Dialect), String> {
+) -> Result<Arc<dyn PromptCodec>, String> {
     let tokenizer = tokenizer_path(directory, architecture, configured)?;
     let inner = sparkflash_api::qwen_codec::QwenCodec::chatml_from_path_with_architecture(
         &tokenizer,
         architecture,
     )?;
-    Ok((Arc::new(DoryCodec { inner }), Dialect::Dory))
+    Ok(Arc::new(DoryCodec { inner }))
 }
 
-/// The prompt codec and dialect of a checkpoint.
-///
-/// The family's registration ([sparkflash_model::Arm::tokenizer]) declares the dialect of an arm
-/// whose tokenizer carries no marker of its own (Inkling, DeepSeek); GLM's and ChatML's markers
-/// name themselves, which is also how a family with no registration is read. Dory never comes
-/// here ([dory_codec]).
+/// The prompt codec of a checkpoint (D173, doc 11 P6): its own chat template, or the format its
+/// layout names, or a refusal ([sparkflash_api::prompt_source::open]). Dory never comes here
+/// ([dory_codec]).
 pub(super) fn codec(
     directory: &Path,
     architecture: &Architecture,
     configured: Option<&Path>,
-) -> Result<(Arc<dyn PromptCodec>, Dialect), String> {
+) -> Result<Arc<dyn PromptCodec>, String> {
+    if architecture.family == "dory" {
+        return Err(format!(
+            "{}: Dory builds its own codec (D172); the shared prompt source does not serve it",
+            directory.display()
+        ));
+    }
     let tokenizer = tokenizer_path(directory, architecture, configured)?;
-    let declared = sparkflash_model::arm_for_family(&architecture.family)
-        .and_then(|arm| arm.tokenizer().dialect);
-    prompt_source(directory, &tokenizer, architecture, || {
-        sparkflash_api::prompt_source::legacy_codec(&tokenizer, architecture, declared, &|path| {
-            open_dsml(path, architecture)
-        })
-    })
+    prompt_source(directory, &tokenizer, architecture)
 }
 
 /// `sparkflash prompt`'s codec: the prompt serve builds for the checkpoint (Dory's own, for
-/// Dory), or today's hand-written codec with `legacy` (until P6).
+/// Dory).
 pub(crate) fn prompt_codec(
     directory: &Path,
     configured: Option<&Path>,
-    legacy: bool,
 ) -> Result<Arc<dyn PromptCodec>, String> {
     let architecture = Architecture::from_checkpoint_dir(directory)
         .map_err(|error| format!("{}: {error}", directory.display()))?;
     if architecture.family == "dory" {
-        return Ok(dory_codec(directory, &architecture, configured)?.0);
+        return dory_codec(directory, &architecture, configured);
     }
-    if !legacy {
-        return Ok(codec(directory, &architecture, configured)?.0);
-    }
-    let tokenizer = tokenizer_path(directory, &architecture, configured)?;
-    let declared = sparkflash_model::arm_for_family(&architecture.family)
-        .and_then(|arm| arm.tokenizer().dialect);
-    sparkflash_api::prompt_source::legacy_codec(&tokenizer, &architecture, declared, &|path| {
-        open_dsml(path, &architecture)
-    })
-    .map(|(codec, _)| codec)
+    codec(directory, &architecture, configured)
 }
 
 /// DeepSeek's encoder port, the `dsml` prompt format, following the encoder release the
@@ -362,13 +345,11 @@ const DSML: sparkflash_api::dialect::DialectEntry = sparkflash_api::dialect::Dia
 };
 
 /// A checkpoint's prompt by doc 11's precedence (D173), its source named on the boot line.
-/// `legacy` builds today's codec.
 pub(super) fn prompt_source(
     directory: &Path,
     tokenizer: &Path,
     architecture: &Architecture,
-    legacy: impl FnOnce() -> Result<(Arc<dyn PromptCodec>, Dialect), String>,
-) -> Result<(Arc<dyn PromptCodec>, Dialect), String> {
+) -> Result<Arc<dyn PromptCodec>, String> {
     let layout =
         sparkflash_model::layout::matching(architecture).map_err(|error| error.to_string())?;
     let mut dialects = sparkflash_api::dialect::API_DIALECTS.to_vec();
@@ -380,9 +361,9 @@ pub(super) fn prompt_source(
         layout: layout.as_ref(),
         dialects: &dialects,
     };
-    let source = sparkflash_api::prompt_source::open(&inputs, legacy)?;
+    let source = sparkflash_api::prompt_source::open(&inputs)?;
     eprintln!("sparkflash serve: {}", source.origin.boot_line());
-    Ok((source.codec, source.dialect))
+    Ok(source.codec)
 }
 
 /// Whether a checkpoint family is served by a released device arm (rather than the host
@@ -530,7 +511,7 @@ pub(crate) fn serve(options: &ServeOptions) -> Result<ExitCode, String> {
     // Dory builds its own codec in its own branch (D172); every other family goes through the
     // shared codec choice.
     let (seam, reply) = if checkpoint.plan.family() == "dory" {
-        let (seam, _) = dory_codec(
+        let seam = dory_codec(
             &checkpoint.directory,
             &checkpoint.architecture,
             options.tokenizer.as_deref(),
@@ -539,7 +520,7 @@ pub(crate) fn serve(options: &ServeOptions) -> Result<ExitCode, String> {
         let reply = Reply::named("tool_call_function").map_err(|error| error.to_string())?;
         (seam, reply)
     } else {
-        let (seam, _) = codec(
+        let seam = codec(
             &checkpoint.directory,
             &checkpoint.architecture,
             options.tokenizer.as_deref(),

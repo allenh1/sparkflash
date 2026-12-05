@@ -121,8 +121,6 @@ pub struct Layout {
 pub struct LayoutPrompt {
     /// The built-in prompt format used when the checkpoint ships no template.
     pub dialect: Option<String>,
-    /// Today's hand-written codec stays (transitional: retired with the codecs).
-    pub legacy: bool,
     /// Why a shipped template is not used (only beside a dialect).
     pub ignore_template: Option<String>,
     /// The template variable that switches thinking off when false.
@@ -146,18 +144,13 @@ pub struct LayoutEffort {
 
 impl LayoutPrompt {
     fn read(origin: &str, raw: RawPrompt) -> Result<Self, LayoutError> {
-        let legacy = match raw.source.as_deref() {
-            None => false,
-            Some("legacy") => true,
-            Some(other) => {
-                return Err(LayoutError::invalid(
-                    origin,
-                    format!(
-                        "[prompt] source = {other:?}: the only source a layout can state is \"legacy\""
-                    ),
-                ));
-            }
-        };
+        if raw.source.is_some() {
+            return Err(LayoutError::invalid(
+                origin,
+                "[prompt] source was milestone 6's switch to the hand-written codecs, which are \
+                 gone (doc 11 P6); remove it",
+            ));
+        }
         if raw.ignore_template.is_some() && raw.dialect.is_none() {
             return Err(LayoutError::invalid(
                 origin,
@@ -197,7 +190,6 @@ impl LayoutPrompt {
         };
         Ok(Self {
             dialect: raw.dialect,
-            legacy,
             ignore_template: raw.ignore_template,
             thinking: raw.thinking,
             effort,
@@ -4261,12 +4253,11 @@ model_types = ["synthetic"]
     #[test]
     fn prompt_section_parses_every_key() {
         let text = format!(
-            "{SOURCE}[prompt]\ndialect = \"dsml\"\nsource = \"legacy\"\nignore_template = \"why\"\nthinking = \"enable_thinking\"\n[prompt.effort]\nvariable = \"reasoning_effort\"\nnames = [\"none\", \"low\"]\nrange = [1.0, 100.0]\noff = [\"none\"]\n"
+            "{SOURCE}[prompt]\ndialect = \"dsml\"\nignore_template = \"why\"\nthinking = \"enable_thinking\"\n[prompt.effort]\nvariable = \"reasoning_effort\"\nnames = [\"none\", \"low\"]\nrange = [1.0, 100.0]\noff = [\"none\"]\n"
         );
         let layout = Layout::parse("one.toml", &text).expect("a layout");
         let prompt = layout.prompt.expect("a prompt section");
         assert_eq!(prompt.dialect.as_deref(), Some("dsml"));
-        assert!(prompt.legacy);
         assert_eq!(prompt.ignore_template.as_deref(), Some("why"));
         assert_eq!(prompt.thinking.as_deref(), Some("enable_thinking"));
         let effort = prompt.effort.expect("an effort");
@@ -4340,7 +4331,10 @@ model_types = ["synthetic"]
         for (section, says) in [
             ("[prompt]\ntemplate = \"x\"\n", "unknown field"),
             ("[prompt]\nignore_template = \"why\"\n", "needs a dialect"),
-            ("[prompt]\nsource = \"template\"\n", "only source"),
+            (
+                "[prompt]\nsource = \"legacy\"\n",
+                "source was milestone 6's switch",
+            ),
             (
                 "[prompt.effort]\nvariable = \"e\"\n",
                 "neither names nor a range",

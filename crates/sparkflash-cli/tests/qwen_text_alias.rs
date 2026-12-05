@@ -24,7 +24,6 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use serde_json::{Value, json};
-use sparkflash_api::qwen_codec::QwenCodec;
 use sparkflash_model_deepseek_v41::checkpoint::write_described_checkpoint;
 
 /// The tiny Qwen3.8 documents, NVFP4 and FP8 (the deleted crate's fixtures, carried as
@@ -201,13 +200,4 @@ fn a_text_only_qwen_fp8_checkpoint_is_the_base_release() {
         stderr.contains("Qwen/Qwen3.8-Flash-Next-FP8 serves on the base as a device group"),
         "{stderr}"
     );
-}
-
-#[test]
-fn the_flat_text_fixture_tokenizer_agrees_with_its_configuration() {
-    let (_directory, checkpoint) = text_only_checkpoint();
-    let architecture = sparkflash_model::Architecture::from_checkpoint_dir(&checkpoint)
-        .expect("the flattened text-only document parses");
-    QwenCodec::from_path_with_architecture(&checkpoint.join("tokenizer.json"), &architecture)
-        .expect("the fixture tokenizer carries the configuration's eos, image and vision ids");
 }

@@ -16,7 +16,7 @@
 //! and the crate an arm's code lives in.
 //!
 //! `--list` reads `sparkflash_model::ARMS`, the one model table: the console id, the registry
-//! weight selectors, the default context, the tokenizer and chat template, the conversion
+//! weight selectors, the default context, the tokenizer, the prompt its layout states, the conversion
 //! defaults and the ledger pointer. `--ledger` reads `sparkflash_model::ARM_LEDGERS`, the same
 //! declaration an arm's ledger returns at boot, so the gap table is a preview of the
 //! boot line and not a second hand-kept list. No device is opened: an arm with no checkpoint and
@@ -24,13 +24,43 @@
 
 use std::process::ExitCode;
 
-use sparkflash_model::{ARM_LEDGERS, ARMS, ArmLedger, Strategy};
+use sparkflash_model::{ARM_LEDGERS, ARMS, Arm, ArmLedger, Strategy};
+
+/// The prompt an arm's checkpoints read, as its layout states it (D173, doc 11 P6): the
+/// checkpoint's own chat template, or the built-in format the layout names (in place of the
+/// template, or when the checkpoint ships none). Dory renders its released template itself
+/// (D172).
+#[must_use]
+pub fn prompt_of(arm: &dyn Arm) -> String {
+    if arm.families().contains(&"dory") {
+        return "Dory's own (D172)".to_owned();
+    }
+    let layouts = match sparkflash_model::layout::LayoutSet::load() {
+        Ok(layouts) => layouts,
+        Err(error) => return format!("layouts do not load: {error}"),
+    };
+    let prompt = layouts
+        .layouts()
+        .iter()
+        .find(|layout| {
+            layout
+                .model_types
+                .iter()
+                .any(|family| arm.families().contains(&family.as_str()))
+        })
+        .and_then(|layout| layout.prompt.as_ref());
+    match prompt.and_then(|prompt| prompt.dialect.as_deref().map(|name| (prompt, name))) {
+        Some((prompt, name)) if prompt.ignore_template.is_some() => format!("the {name} format"),
+        Some((_, name)) => format!("the checkpoint's template, else the {name} format"),
+        None => "the checkpoint's template".to_owned(),
+    }
+}
 
 /// Render the arm table as Markdown: one row an entry in `sparkflash_model::ARMS`.
 #[must_use]
 pub fn render_arms() -> String {
     let mut out = String::from(
-        "| arm | model id | weights | context | tokenizer | chat template | conversion | ledger |\n",
+        "| arm | model id | weights | context | tokenizer | prompt | conversion | ledger |\n",
     );
     out.push_str("| :-- | :-- | :-- | :-- | :-- | :-- | :-- | :-- |\n");
     for arm in ARMS {
@@ -56,7 +86,7 @@ pub fn render_arms() -> String {
                 arm.default_context().to_string()
             },
             arm.tokenizer().tokenizer_id,
-            arm.tokenizer().chat_template(),
+            prompt_of(*arm),
             conversion.world_size,
             converts,
             arm.ledger().arm,
@@ -157,8 +187,8 @@ mod tests {
             assert!(text.contains(arm.id()), "missing {}", arm.id());
             assert!(text.contains(arm.model_id()), "missing {}", arm.model_id());
             assert!(
-                text.contains(arm.tokenizer().chat_template()),
-                "missing {}'s chat template",
+                text.contains(&prompt_of(*arm)),
+                "missing {}'s prompt",
                 arm.id()
             );
             for weights in arm.weights() {

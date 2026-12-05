@@ -51,7 +51,7 @@ fn open_chatml_segments(
     ))
 }
 
-/// ChatML turns under the segment protocol (crate::qwen4_prompt): a reasoning-effort system
+/// ChatML turns under the segment protocol (crate::chatml_segments): a reasoning-effort system
 /// turn, `tool` turns, and data tokenized apart from the control tokens.
 pub const CHATML_SEGMENTS: DialectEntry = DialectEntry {
     name: "chatml-segments",

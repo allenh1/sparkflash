@@ -1486,7 +1486,7 @@ fn epoch_args(
 }
 
 /// The tokenizer a device serve reads: `--tokenizer` when given; else, for a checkpoint whose
-/// family is not DeepSeek's, the file the checkpoint ships (`tokenizer.json`, or the
+/// layout does not name DeepSeek's `dsml` prompt format, the file the checkpoint ships (`tokenizer.json`, or the
 /// `tokenizer-compat/tokenizer.json` a release whose own tokenizer is not a HuggingFace file
 /// puts beside it); else the staged reference tokenizer ([`default_tokenizer`]).
 ///
@@ -1503,9 +1503,15 @@ fn serve_tokenizer(
     }
     let own = checkpoint.and_then(|checkpoint| {
         let architecture = sparkflash_model::Architecture::from_checkpoint_dir(checkpoint).ok()?;
-        let dialect = sparkflash_model::arm_for_family(&architecture.family)
-            .and_then(|arm| arm.tokenizer().dialect);
-        if dialect == Some(sparkflash_model::Dialect::Deepseek) {
+        let layout = sparkflash_model::layout::matching(&architecture)
+            .ok()
+            .flatten();
+        let staged_first = layout
+            .as_ref()
+            .and_then(|layout| layout.prompt.as_ref())
+            .and_then(|prompt| prompt.dialect.as_deref())
+            == Some("dsml");
+        if staged_first {
             return None;
         }
         ["tokenizer.json", "tokenizer-compat/tokenizer.json"]
@@ -1804,7 +1810,7 @@ fn start_leader(
     let architecture = sparkflash_model::Architecture::from_checkpoint_dir(checkpoint)
         .map_err(|error| format!("{}: {error}", checkpoint.display()))?;
     let codec = crate::serve::dynamic::codec(checkpoint, &architecture, Some(&tokenizer_path))?;
-    let reply = crate::serve::dynamic::checkpoint_reply(codec.0.as_ref(), &architecture)?;
+    let reply = crate::serve::dynamic::checkpoint_reply(codec.as_ref(), &architecture)?;
     // Rank 0 holds the group's state store; its scheduler binds it to the lanes (every rank's
     // share gathered through rank 0) or refuses to serve.
     super::kv_pool::install_group(options, tp4.world_size, checkpoint)?;
@@ -1812,7 +1818,7 @@ fn start_leader(
     // same tokenizer every rank loads, so every rank admits the same ids.
     crate::device_link::install_vocabulary(Arc::new(
         sparkflash_api::vocab::TokenBytes::from_codec(
-            codec.0.as_ref(),
+            codec.as_ref(),
             tokenizer.tokenizer().get_vocab_size(true),
         ),
     ));
@@ -1888,7 +1894,7 @@ fn start_leader(
         // The checkpoint's own rows: a forced id is bounded by the model served, not DeepSeek's.
         vocab_size: architecture.vocab_size,
         markers,
-        codec: Arc::clone(&codec.0),
+        codec: Arc::clone(&codec),
         end_of_sequence,
         stop_ids,
         cluster,
@@ -1922,7 +1928,7 @@ fn start_leader(
         .with_model_descriptor(descriptor)
         .with_max_logprobs(options.max_logprobs)
         // The checkpoint's own codec: its template, its vision front end and its tokenizer.
-        .with_tokenizer(codec.0)
+        .with_tokenizer(codec)
         .with_api_key(options.api_key.clone())
         .with_cors(options.cors.clone())
         .with_model_aliases(crate::serve::model_aliases())

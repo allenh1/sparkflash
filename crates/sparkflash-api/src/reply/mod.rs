@@ -92,6 +92,9 @@ pub struct ReplyFormat {
     pub think: Option<(&'static str, &'static str)>,
     /// The spellings the format's parser acts on, which a decoded reply must keep.
     pub markers: &'static [&'static str],
+    /// Whether the parser reads every special token of the reply (its markers are the turn's
+    /// structure), so the host decode keeps special tokens rather than skipping them.
+    pub keeps_special_tokens: bool,
     /// Whether the router parses this format (DSML) rather than a layer around the engine.
     pub at_router: bool,
     /// Parses a whole reply; `thinking` says the reply starts inside an open reasoning block.
@@ -180,6 +183,7 @@ pub static FORMATS: [ReplyFormat; 4] = [
         name: "dsml",
         think: Some((THINK_OPEN, THINK_CLOSE)),
         markers: &[],
+        keeps_special_tokens: false,
         at_router: true,
         parse: parse_dsml,
         stream: stream_dsml,
@@ -191,6 +195,7 @@ pub static FORMATS: [ReplyFormat; 4] = [
         name: "tool_call_arg_key",
         think: Some((THINK_OPEN, THINK_CLOSE)),
         markers: &[CALL_OPEN, CALL_CLOSE],
+        keeps_special_tokens: false,
         at_router: false,
         parse: parse_arg_key,
         stream: stream_arg_key,
@@ -202,6 +207,7 @@ pub static FORMATS: [ReplyFormat; 4] = [
         name: "tool_call_function",
         think: Some((THINK_OPEN, THINK_CLOSE)),
         markers: &[CALL_OPEN, CALL_CLOSE],
+        keeps_special_tokens: false,
         at_router: false,
         parse: parse_function,
         stream: stream_function,
@@ -213,6 +219,7 @@ pub static FORMATS: [ReplyFormat; 4] = [
         name: "typed_messages",
         think: None,
         markers: typed_messages::MARKERS,
+        keeps_special_tokens: true,
         at_router: false,
         parse: parse_typed_messages,
         stream: stream_typed_messages,

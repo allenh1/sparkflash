@@ -21,14 +21,13 @@
 
 pub mod build;
 pub mod chat_template;
+pub mod chatml_segments;
 pub mod constrained;
 pub mod device_chain;
 pub mod device_token;
 pub mod dialect;
 pub mod engine;
 pub mod error;
-pub mod glm_codec;
-pub mod inkling_codec;
 pub mod loop_abort;
 pub mod media;
 pub mod metrics;
@@ -37,7 +36,6 @@ pub mod prompt;
 pub mod prompt_capture;
 pub mod prompt_plan;
 pub mod prompt_source;
-pub mod qwen4_prompt;
 pub mod qwen_codec;
 pub mod reasoning;
 pub mod reply;

@@ -358,7 +358,7 @@ fn render(input: &Input) -> String {
             let conversion = arm.conversion();
             let _ = writeln!(
                 out,
-                "registered arm: {} (model {}, weights {}, context {}, tokenizer {}, template {}, \
+                "registered arm: {} (model {}, weights {}, context {}, tokenizer {}, prompt {}, \
                  conversion TP{} {}, ledger {})",
                 arm.id(),
                 arm.model_id(),
@@ -369,7 +369,7 @@ fn render(input: &Input) -> String {
                 },
                 arm.default_context(),
                 arm.tokenizer().tokenizer_id,
-                arm.tokenizer().chat_template(),
+                crate::arms::prompt_of(arm),
                 conversion.world_size,
                 if conversion.converts() {
                     "converted"

@@ -528,6 +528,13 @@ Serving cannot lose its model dispatch while a released model still serves from 
     `deepseek-ai/DeepSeek-V4.1-Flash` under DeepSeek's 1M window and numerics key. D218 adds the
     dense spelling to the rule and serves a checkpoint no family names under its own id and
     position window.
+    **Window C2m (2026-12-05):** ten of eleven fixtures passed. The AEON checkpoint served under
+    its own id and answered every known prompt (Paris, Au, 4), its lanes bit-equal together and
+    alone, at 4.8 tok/s at c1 and 17.6 at c4. `acme_moe_fp8` parted at its first decode step
+    with the host's token outside the base's top two (-3.569 and -3.584 nats, a flat step of a
+    256-id vocabulary): the gate looked for a near tie between two candidates only. It now reads
+    the base's top five and passes a parting only where the host's token is among them within
+    the same margin of the base's choice.
   * **C3c, recorded 2026-12-05.** `sparkflash onboard <id> --emit` derives the layout from the
     checkpoint's safetensors headers alone (a local snapshot, `--config` beside its shards, or the
     Hub's headers; the tensor index answers names and specs and refuses bytes) and writes it as
@@ -621,6 +628,14 @@ Serving cannot lose its model dispatch while a released model still serves from 
   `PromptCodec` stays as the interface the template engine and the dialects implement. Its
   token-level hooks (`close_thinking`, `opens_thinking`, `reply_markers`) take their ids from
   T1's reasoning delimiters.
+  * **P6, recorded 2026-12-05 (D219).** `prompt_source::open` is the one way to a prompt: the
+    shipped template, unless the layout states `ignore_template` with its reason; else the
+    layout's dialect; else a refusal naming the files searched. `GlmCodec`, `InklingCodec`,
+    `QwenCodec`'s chat render, the `[prompt] source` switch, `prompt --legacy`, the release
+    table's `Dialect` and the marker sniffing in `dynamic::codec` are gone; `qwen4_prompt.rs` is
+    `chatml_segments.rs`. DeepSeek states `ignore_template` (its template differs from
+    `encoding.py` on 9 of 52 cases, Q3). `one_stack`'s `no_codec_spells_a_models_turn_markers`
+    holds the tree to it. Left: the api's heuristic estimator (`prompt.rs`, P6b).
 * **P7. Unknown request members.**
   * Every member the schema does not read is refused by name, with one exception: the census
     table may mark a member as ignored, with a reason recorded per member. For example, `user` has
@@ -702,6 +717,10 @@ Serving cannot lose its model dispatch while a released model still serves from 
     canvas and the canvas bound; the compiled kernel cell must equal the processor's, and GLM's
     SwiGLU clamp is the description's `swiglu_limit`. The canvas frame is 64 MiB, and a group
     whose widest canvas passes it is refused images at boot by name.
+  * **V1f, recorded 2026-12-05 (D219).** The template path builds its front end from the
+    template's own render of an image part (`TemplateCodec::image_part_ids`): the placeholder and
+    delimiters are the ids it writes, and a processor that states other ones is refused at boot
+    by name.
 * **V2. Unsupported media.** Video and audio stay refused by name for every release. Audio is
   refused from the stack kind; nothing in the tree serves it.
   * **V2, recorded 2026-12-05 (D217).** The router refuses a video or audio content part by its

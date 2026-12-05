@@ -16,7 +16,7 @@
 //!
 //! [ARMS] is the model table, not the serving paths. Each entry names the arm the console prints,
 //! the registry weight selectors it serves, the profile TOML it carries, its default context,
-//! its ledger declaration ([crate::ARM_LEDGERS]), the tokenizer and prompt dialect it reads, the
+//! its ledger declaration ([crate::ARM_LEDGERS]), the tokenizer it reads, the
 //! converter its checkpoint goes through, the defaults its group serves by, the row the web
 //! console launches it from and the crate and switches the scripts know it by. [crate::MODELS]
 //! remains the registry: an arm's weights are selectors into it, and a test holds every one to a
@@ -54,57 +54,12 @@ pub mod engine {
     pub const DYNAMIC: &str = "dynamic";
 }
 
-/// A prompt dialect: the codec that renders and tokenizes a chat, and the response engine that
-/// reads the reply back into messages. The family's crate holds both; the serving path maps a
-/// dialect to them in one place.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Dialect {
-    /// DeepSeek's own renderer, which its reference path normally serves.
-    Deepseek,
-    /// ChatML's `<|im_start|>`/`<|im_end|>` turns with Qwen's template.
-    Qwen,
-    /// ChatML's turns under Qwen4's segment protocol: a reasoning-effort system turn, `tool`
-    /// turns, and data tokenized apart from the control tokens. Replies read as Qwen's.
-    Qwen4,
-    /// GLM's `[gMASK]<sop>` and `<|user|>` turns.
-    Glm,
-    /// ChatML's turn tokens under Dory's released template; replies read as Qwen's.
-    Dory,
-    /// Inkling-2's typed messages: `<|message_model|><|content_thinking|>...<|end_message|>`.
-    Inkling,
-}
-
-impl Dialect {
-    /// The chat template's name, as the console prints it.
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Deepseek => "deepseek",
-            Self::Qwen => "qwen",
-            Self::Qwen4 => "qwen4",
-            Self::Glm => "glm",
-            Self::Dory => "dory",
-            Self::Inkling => "inkling2",
-        }
-    }
-}
-
-/// The tokenizer and prompt dialect an arm reads.
+/// The tokenizer an arm reads. Its prompt is the checkpoint's own template or the format its
+/// layout names (D173, doc 11 P6), never the arm's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Tokenizer {
     /// The tokenizer's identity: the checkpoint id whose `tokenizer.json` the arm reads.
     pub tokenizer_id: &'static str,
-    /// The dialect the arm declares, or `None` when the checkpoint's own tokenizer says (the
-    /// dense arm serves whatever family lands on it).
-    pub dialect: Option<Dialect>,
-}
-
-impl Tokenizer {
-    /// The chat template the arm renders with, as the console prints it.
-    #[must_use]
-    pub fn chat_template(&self) -> &'static str {
-        self.dialect.map_or("dynamic", Dialect::name)
-    }
 }
 
 /// The converter a family's checkpoint goes through. The converters are the families' own code;
@@ -316,7 +271,6 @@ impl Arm for DeepSeek {
     fn tokenizer(&self) -> Tokenizer {
         Tokenizer {
             tokenizer_id: crate::descriptor::DEFAULT_MODEL_ID,
-            dialect: Some(Dialect::Deepseek),
         }
     }
     fn conversion(&self) -> Conversion {
@@ -385,7 +339,6 @@ impl Arm for Qwen {
     fn tokenizer(&self) -> Tokenizer {
         Tokenizer {
             tokenizer_id: crate::descriptor::QWEN38_FLASH_NEXT_ID,
-            dialect: Some(Dialect::Qwen),
         }
     }
     fn conversion(&self) -> Conversion {
@@ -457,7 +410,6 @@ impl Arm for QwenFp8 {
     fn tokenizer(&self) -> Tokenizer {
         Tokenizer {
             tokenizer_id: crate::descriptor::QWEN38_FLASH_NEXT_FP8_ID,
-            dialect: Some(Dialect::Qwen),
         }
     }
     fn conversion(&self) -> Conversion {
@@ -528,7 +480,6 @@ impl Arm for Qwen36 {
     fn tokenizer(&self) -> Tokenizer {
         Tokenizer {
             tokenizer_id: crate::descriptor::QWEN36_FLASH_35B_A3B_FP8_ID,
-            dialect: Some(Dialect::Qwen),
         }
     }
     fn conversion(&self) -> Conversion {
@@ -602,7 +553,6 @@ impl Arm for Qwen4Moe {
     fn tokenizer(&self) -> Tokenizer {
         Tokenizer {
             tokenizer_id: crate::descriptor::QWEN4_35B_A3B_FP8_ID,
-            dialect: Some(Dialect::Qwen4),
         }
     }
     fn conversion(&self) -> Conversion {
@@ -663,7 +613,6 @@ impl Arm for Glm {
     fn tokenizer(&self) -> Tokenizer {
         Tokenizer {
             tokenizer_id: crate::descriptor::GLM53_FLASH_ID,
-            dialect: Some(Dialect::Glm),
         }
     }
     fn conversion(&self) -> Conversion {
@@ -737,7 +686,6 @@ impl Arm for Dory {
     fn tokenizer(&self) -> Tokenizer {
         Tokenizer {
             tokenizer_id: crate::descriptor::DORY1_0_4B_BF16_ID,
-            dialect: Some(Dialect::Dory),
         }
     }
     fn conversion(&self) -> Conversion {
@@ -807,7 +755,6 @@ impl Arm for Inkling {
     fn tokenizer(&self) -> Tokenizer {
         Tokenizer {
             tokenizer_id: crate::descriptor::INKLING2_SMALL_ID,
-            dialect: Some(Dialect::Inkling),
         }
     }
     fn conversion(&self) -> Conversion {
@@ -885,7 +832,6 @@ impl Arm for Dense {
     fn tokenizer(&self) -> Tokenizer {
         Tokenizer {
             tokenizer_id: "the checkpoint's tokenizer.json",
-            dialect: None,
         }
     }
     fn conversion(&self) -> Conversion {
@@ -1012,7 +958,6 @@ mod tests {
             assert!(!ids.contains(&arm.id()), "{} is listed twice", arm.id());
             ids.push(arm.id());
             assert!(!arm.tokenizer().tokenizer_id.is_empty());
-            assert!(!arm.tokenizer().chat_template().is_empty());
             assert!(arm.conversion().world_size >= 1);
             assert!(!arm.conversion().name.is_empty());
             assert!(arm.group().lanes >= 1, "{} steps no lane", arm.id());
