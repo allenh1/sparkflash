@@ -226,7 +226,7 @@ impl LaneStateLayout {
             .iter()
             .map(|&(_, _, per)| per)
             .fold(self.step, |step, per| step.max(per));
-        (first % per != 0 || count % per != 0).then(|| {
+        (!first.is_multiple_of(per) || !count.is_multiple_of(per)).then(|| {
             format!(
                 "lanes: positions {first}..{} do not start and end on a multiple of {per}",
                 first + count
@@ -254,6 +254,14 @@ pub(super) struct Seg {
 
 /// The lane of the implicit segment of a single-sequence step: no lane is selected for it.
 pub(super) const NO_LANE: usize = usize::MAX;
+
+/// The most images a lane's multimodal rotary table holds: the API's limit on a request's
+/// images (`sparkflash_api::vision::MAX_IMAGES`).
+pub(super) const ROTARY_IMAGES: usize = 600;
+
+/// A lane's multimodal rotary table's bytes: [ROTARY_IMAGES] entries of
+/// [sparkflash_ops::calls::MROPE_WORDS] `u32`.
+const ROTARY_TABLE_BYTES: usize = ROTARY_IMAGES * sparkflash_ops::calls::MROPE_WORDS * 4;
 
 /// The geometry [`DeviceLayer::attach_lanes`] lays a lane out from.
 pub(super) struct LaneGeometry {
@@ -292,11 +300,56 @@ pub(super) struct Lanes<'a> {
     /// a saved or live point and every window ring is a relative layer's ([Self::window_floor]);
     /// None keeps [`SLIDE_KEEP`] rows behind the position.
     tight: Option<usize>,
+    /// Every lane's multimodal rotary table, [ROTARY_TABLE_BYTES] a lane ([Self::rotary]).
+    rotary: Deviceptr,
+    /// Per lane, the table's words as the device holds them: empty for a prompt with no image.
+    rotary_words: Vec<Vec<u32>>,
 }
 
 impl Lanes<'_> {
     pub(super) fn count(&self) -> usize {
         self.spans.len()
+    }
+
+    /// Lane `lane`'s multimodal rotary table, when its sequence's prompt holds images and the
+    /// stack turns them ([DeviceLayer::set_lane_rotary]).
+    pub(super) fn rotary(&self, lane: usize) -> Option<sparkflash_ops::calls::MropeTable> {
+        let words = self.rotary_words.get(lane)?;
+        (!words.is_empty()).then(|| sparkflash_ops::calls::MropeTable {
+            spans: self.rotary.0 + (lane * ROTARY_TABLE_BYTES) as u64,
+            images: words.len() / sparkflash_ops::calls::MROPE_WORDS,
+        })
+    }
+
+    /// Writes lane `lane`'s multimodal rotary table: nothing when the device already holds
+    /// `words`, else after the device is idle (a launch still queued may read the old table).
+    ///
+    /// # Errors
+    /// More images than a table holds, by name, or a driver failure.
+    fn set_rotary(&mut self, lane: usize, words: Vec<u32>) -> Result<(), String> {
+        let held = self
+            .rotary_words
+            .get(lane)
+            .ok_or_else(|| format!("lanes: no lane {lane} for a rotary table"))?;
+        if *held == words {
+            return Ok(());
+        }
+        if words.len() * 4 > ROTARY_TABLE_BYTES {
+            return Err(format!(
+                "lanes: a prompt of {} images; a lane's rotary table holds {ROTARY_IMAGES}",
+                words.len() / sparkflash_ops::calls::MROPE_WORDS
+            ));
+        }
+        self.cuda.synchronize()?;
+        if !words.is_empty() {
+            let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+            self.cuda.copy_htod(
+                &Deviceptr(self.rotary.0 + (lane * ROTARY_TABLE_BYTES) as u64),
+                &bytes,
+            )?;
+        }
+        self.rotary_words[lane] = words;
+        Ok(())
     }
 
     /// Lane `lane`'s pointers.
@@ -535,6 +588,10 @@ impl Lanes<'_> {
         if let Some(host) = self.host.get_mut(lane) {
             host.positions_begun = 0;
             host.appended_rows.iter_mut().for_each(|count| *count = 0);
+        }
+        // The device is idle: nothing reads the table, which no launch reads while it is empty.
+        if let Some(words) = self.rotary_words.get_mut(lane) {
+            words.clear();
         }
         Ok(())
     }
@@ -859,6 +916,7 @@ impl Drop for Lanes<'_> {
         self.pool.drain(self.cuda);
         self.cuda
             .vmm_free(Deviceptr(self.base), self.shape.stride * self.spans.len());
+        self.cuda.free_buffers(&[&self.rotary]);
     }
 }
 
@@ -1202,6 +1260,7 @@ impl<'a> DeviceLayer<'a> {
             engram.by_row = true;
         }
         let base = cuda.vmm_reserve(stride * count)?.0;
+        let rotary = cuda.alloc(count * ROTARY_TABLE_BYTES, &mut 0)?;
         let budget_bytes = sparkflash_model::active_profile()
             .runtime
             .lane_memory_mb
@@ -1236,6 +1295,8 @@ impl<'a> DeviceLayer<'a> {
             recurrent_sizes,
             checkpoint_sizes,
             tight,
+            rotary,
+            rotary_words: vec![Vec::new(); count],
         };
         eprintln!(
             "lanes: {count} lanes of {} MiB virtual each, {} MiB physical budget, {} KiB chunks",
@@ -1480,6 +1541,54 @@ impl<'a> DeviceLayer<'a> {
             self.positions_begun = seg.p0 + seg.n;
         }
         Ok(n)
+    }
+
+    /// Sets lane `lane`'s multimodal rotary table for a sequence whose prompt holds `images`
+    /// (their spans, in prompt order): on a stack whose rotary interleaves image positions (Qwen's
+    /// mRoPE), each span's placeholders between its start and end delimiters, raster order over
+    /// its merged grid ([sparkflash_ops::calls::mrope_words]); empty with no image or on any other
+    /// stack, whose rows turn at their slots.
+    ///
+    /// # Errors
+    /// No lanes, a span with rows between its placeholders (a separator the multimodal rotary
+    /// has no position for), or the table's refusal, by name.
+    pub(super) fn set_lane_rotary(
+        &mut self,
+        lane: usize,
+        images: &[sparkflash_model::vision::ImageSpan],
+    ) -> Result<(), String> {
+        let turns = crate::plan::description()
+            .values()
+            .gqa
+            .is_some_and(|geometry| geometry.mrope_interleaved && geometry.mrope_section.is_some());
+        let words = if turns && !images.is_empty() {
+            let placed = images
+                .iter()
+                .map(|span| {
+                    let (rows, columns) = (span.grid.n_llm_h, span.grid.n_llm_w);
+                    if span.len() != rows * columns + 2 {
+                        return Err(format!(
+                            "lanes: an image span of {} positions over a {rows}x{columns} grid \
+                             holds rows the multimodal rotary has no position for",
+                            span.len()
+                        ));
+                    }
+                    Ok(sparkflash_ops::calls::MropeImage {
+                        first: span.start + 1,
+                        rows,
+                        columns,
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            sparkflash_ops::calls::mrope_words(&placed)
+                .map_err(|error| format!("lanes: {error}"))?
+        } else {
+            Vec::new()
+        };
+        self.lanes
+            .as_mut()
+            .ok_or("lanes: none attached")?
+            .set_rotary(lane, words)
     }
 
     /// Gives up lane `lane`'s memory (its state is gone: the lane starts again at position 0).

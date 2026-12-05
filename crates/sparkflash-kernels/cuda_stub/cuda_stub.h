@@ -528,6 +528,12 @@ __device__ __forceinline__ float __fsqrt_rn(float value) {
     return value;
 }
 
+// The vision attention's correctly-rounded reciprocal root for a head width other than 64.
+__device__ __forceinline__ float __frsqrt_rn(float value) {
+    (void)value;
+    return value;
+}
+
 __device__ __forceinline__ float __fdiv_rn(float a, float b) {
     return a / b;
 }

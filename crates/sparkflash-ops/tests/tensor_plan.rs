@@ -56,6 +56,7 @@ fn rope() -> Rope {
         rotated_dims: 0,
         scaling: None,
         mrope_section: None,
+        mrope_interleaved: false,
     }
 }
 
@@ -442,28 +443,42 @@ fn a_sparse_indexer_launcher_records_pool_score_and_pick() {
         .iter()
         .map(|symbol| symbol.symbol)
         .collect();
+    // Pool, score and pick, each beside its variant: the pool for a prompt holding images (its
+    // keys turned by the multimodal rotary) and the typed scores on tensor cores.
     assert_eq!(
         names,
-        vec!["token_qsa_pool", "token_qsa_scores", "token_qsa_pick"],
-        "the three bodies are recorded in launch order"
+        vec![
+            "token_qsa_pool",
+            "token_qsa_pool_mrope",
+            "token_qsa_scores",
+            "token_qsa_scores_mma",
+            "token_qsa_pick"
+        ],
+        "the bodies are recorded in catalogue order"
     );
     // The last row (position 4096, 4 rows, pool 4) sees 1025 pools. The three bodies have
     // three different geometries: a pooled block a position at 128 threads, a (64-pool tile,
-    // row) score grid at 256 threads, and one row a block for the pick.
-    assert_eq!(launcher.symbols[0].launch.grid, (1025, 1, 1));
-    assert_eq!(launcher.symbols[0].launch.block, (128, 1, 1));
-    assert_eq!(launcher.symbols[1].launch.grid, (17, 4, 1));
-    assert_eq!(launcher.symbols[1].launch.block, (256, 1, 1));
-    assert_eq!(launcher.symbols[2].launch.grid, (4, 1, 1));
-    assert_eq!(launcher.symbols[2].launch.block, (256, 1, 1));
-    assert_ne!(
-        launcher.symbols[0].launch.grid,
-        launcher.symbols[1].launch.grid
-    );
-    assert_ne!(
-        launcher.symbols[1].launch.grid,
-        launcher.symbols[2].launch.grid
-    );
+    // row) score grid at 256 threads, and one row a block for the pick. Each variant launches
+    // at its own body's geometry: the multimodal pool at the pool's, the tensor-core scores a
+    // block a 128 pools by 32 rows at 128 threads.
+    let launch = |name: &str| {
+        launcher
+            .symbols
+            .iter()
+            .find(|symbol| symbol.symbol == name)
+            .unwrap_or_else(|| panic!("{name} is recorded"))
+            .launch
+    };
+    let (pool, pool_mrope) = (launch("token_qsa_pool"), launch("token_qsa_pool_mrope"));
+    let (scores, scores_mma) = (launch("token_qsa_scores"), launch("token_qsa_scores_mma"));
+    let pick = launch("token_qsa_pick");
+    assert_eq!((pool.grid, pool.block), ((1025, 1, 1), (128, 1, 1)));
+    assert_eq!((pool_mrope.grid, pool_mrope.block), (pool.grid, pool.block));
+    assert_eq!((scores.grid, scores.block), ((17, 4, 1), (256, 1, 1)));
+    assert_eq!((scores_mma.grid, scores_mma.block), ((9, 1, 1), (128, 1, 1)));
+    assert_eq!((pick.grid, pick.block), ((4, 1, 1), (256, 1, 1)));
+    assert_ne!(pool.grid, scores.grid);
+    assert_ne!(scores.grid, pick.grid);
     // The primary descriptor is the resolved symbol's own geometry, not the pool's.
     let primary = launcher
         .symbols
@@ -471,10 +486,8 @@ fn a_sparse_indexer_launcher_records_pool_score_and_pick() {
         .find(|symbol| symbol.symbol == launcher.kernel.symbol)
         .expect("the resolved symbol is in the sequence");
     assert_eq!(primary.launch, launcher.launch);
-    assert_ne!(
-        launcher.symbols[0].launch.kernel,
-        launcher.symbols[2].launch.kernel
-    );
+    assert_ne!(pool.kernel, pick.kernel);
+    assert_ne!(pool.kernel, pool_mrope.kernel);
 
     // GLM's indexer is the same three-body pass with its own block and score tile. Its pool
     // body runs a block a query row (256 threads), and its scores tile the same 64 pools.

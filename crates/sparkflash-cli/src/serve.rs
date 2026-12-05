@@ -10366,6 +10366,24 @@ mod device_token_serve_tests {
         assert_eq!(crate::device_link::tower_refusal(&values), None);
     }
 
+    /// Qwen4's tower runs on the base (the 72-wide-head image beside the language parts), so the
+    /// device boot check judges the whole serving set, vision included.
+    #[test]
+    fn the_qwen4_fp8_checkpoint_boots_with_its_tower_on_the_device_arm() {
+        let dir = tempfile::TempDir::new().expect("a temporary directory");
+        std::fs::write(
+            dir.path().join(CHECKPOINT_CONFIG_NAME),
+            include_str!("../../../models/configs/qwen4_35b_a3b_fp8.hf.json"),
+        )
+        .expect("the carried configuration");
+        let config = dir.path().join(CHECKPOINT_CONFIG_NAME);
+        let plan = EnginePlan::from_path(&config, Target::Sm121, 4, 0).expect("Qwen4 plans");
+        let values = sparkflash_deepseek_forward::plan::values_from_plan(&plan).expect("values");
+        assert_eq!(crate::device_link::tower_refusal(&values), None);
+        check_checkpoint_plan(dir.path(), 4, Availability::Catalogue)
+            .expect("Qwen4's language and vision parts resolve at TP4");
+    }
+
     /// Rewrite every model_type in the document, including the nested text and vision configs.
     fn unregister_model_type(text: &str) -> String {
         fn rewrite(value: &mut serde_json::Value) {

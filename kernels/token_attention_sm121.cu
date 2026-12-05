@@ -110,6 +110,25 @@ extern "C" __global__ void token_qsa_pool(const __nv_bfloat16* index_keys,
         block * ratio, typed != 0);
 }
 
+// token_qsa_pool for a lane whose prompt holds images: each block's key turns at its axes'
+// positions of the block's first slot (token_mrope_position). A lane with no image runs
+// token_qsa_pool itself.
+extern "C" __global__ void token_qsa_pool_mrope(const __nv_bfloat16* index_keys,
+                                              const __nv_bfloat16* k_weight, float* pooled_keys,
+                                              int index_dim, int ratio, int rotary, float theta,
+                                              float eps, int typed, const unsigned* spans,
+                                              int images, int h_pairs, int w_pairs) {
+    OPT_PDL_ENTRY();
+    const int block = blockIdx.x;
+    if (index_dim > 128 || blockDim.x < 128) {
+        return;
+    }
+    token_indexer_pool_body<__nv_bfloat16, false, true>(
+        index_keys + (unsigned long long)block * ratio * index_dim, nullptr, nullptr, k_weight,
+        pooled_keys + (unsigned long long)block * index_dim, index_dim, ratio, rotary, theta, eps,
+        block * ratio, typed != 0, spans, images, h_pairs, w_pairs);
+}
+
 
 #define TOKEN_QSA_TILE 64
 #define TOKEN_QSA_MAX_HEADS 8

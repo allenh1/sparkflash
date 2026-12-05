@@ -46,6 +46,7 @@ const DEEPSEEK: &str =
     include_str!("../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json");
 const GLM: &str = include_str!("../../../models/configs/glm53_flash.hf.json");
 const QWEN: &str = include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json");
+const QWEN4: &str = include_str!("../../../models/configs/qwen4_35b_a3b_fp8.hf.json");
 
 fn arm(text: &str, world: usize) -> EnginePlan {
     EnginePlan::from_json(text, Target::Sm121, world, 0).expect("a released plan")
@@ -1329,6 +1330,62 @@ fn the_glm_tower_resolves_to_glm_bodies() {
         mlp.contains(&"opt_vision_swiglu_clamped"),
         "the MLP's clamped body is missing: {mlp:?}"
     );
+}
+
+/// A sequence whose prompt holds images turns its attention rows and its index pool through the
+/// multimodal rotary, which the rows arm binds through the catalogue when the stack interleaves
+/// image positions (Qwen's mRoPE). A served image prompt died at the bind when neither was
+/// carried, after every boot check had passed.
+#[test]
+fn the_multimodal_rotary_kernels_are_carried() {
+    use sparkflash_ops::roles::{Bound, GqaAttention, MeanPoolIndexer};
+    Bound::carried(Image::Token, GqaAttention::MROPE_SYMBOL, Precision::Bf16)
+        .expect("the rows' multimodal rotary");
+    Bound::carried(
+        Image::TokenAttention,
+        MeanPoolIndexer::MROPE_POOL_SYMBOL,
+        Precision::Bf16,
+    )
+    .expect("the index pool's multimodal rotary");
+}
+
+/// Qwen4's tower resolves to bodies of Qwen's own image (72-wide heads, a biased LayerNorm, the
+/// tanh GELU, the centred two-frame patchify), and the whole serving set, vision included, boots
+/// at TP4: the base runs this tower, so no part of it may fall back to text only.
+#[test]
+fn the_qwen4_tower_resolves_to_qwen_bodies() {
+    let qwen = arm(QWEN4, 4);
+    for requirement in qwen
+        .requirements()
+        .filter(|r| sparkflash_ops::parts::is_vision_part(r.part))
+    {
+        println!("{} {:?}", requirement.part, requirement.geometry);
+    }
+    let expected = [
+        (
+            Part::VisionPatchEmbed,
+            "opt_vision_patchify_temporal_centred",
+        ),
+        (Part::VisionPosition, "opt_vision_rope"),
+        (Part::VisionNorm, "opt_vision_layernorm_bias"),
+        (Part::VisionAttention, "opt_vision_attn"),
+        (Part::VisionMlp, "opt_vision_gemm"),
+        (Part::VisionMerger, "opt_vision_gemm"),
+    ];
+    for (part, symbol) in expected {
+        let resolved = CTX
+            .resolver()
+            .resolve_for(&requirement(&qwen, part), KernelPhase::Prefill)
+            .unwrap_or_else(|error| panic!("{part:?}: {error}"));
+        assert_eq!(resolved.image, Image::CentredVision, "{part:?}");
+        assert_eq!(resolved.symbol.name, symbol, "{part:?}");
+    }
+    let failures = CTX
+        .resolver()
+        .boot_check_serving(&qwen, &sparkflash_ops::parts::serving(Target::Sm121))
+        .err()
+        .unwrap_or_default();
+    assert!(failures.is_empty(), "{failures:?}");
 }
 
 /// A run-time cubin directory makes the GLM tower's image loadable, the same way it does

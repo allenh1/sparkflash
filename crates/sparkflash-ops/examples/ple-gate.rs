@@ -105,6 +105,7 @@ impl DeviceCx for GateCx<'_> {
             position: self.position,
             regions: self.regions,
             snapshots: self.snapshots,
+            rotary: None,
         })
     }
 

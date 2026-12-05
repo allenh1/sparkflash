@@ -1354,6 +1354,42 @@ impl DeviceLayer<'_> {
         }
         let heads = first.hash.layout.heads.len();
         let embed = heads * first.head_dim;
+        // The producer hashes the raw ids (modeling_qwen4_exp.py ple_input_ids = input_ids), an
+        // image's placeholders included, where the history holds the Engram mask: the window the
+        // rows read is copied with the placeholder's id put back. The copy starts a hash window
+        // before p0, so every row sees the ids and the segment start it saw in the history (an
+        // end-of-sequence before the copy lies a whole window back).
+        let lookback = reader
+            .ple
+            .iter()
+            .map(|table| table.hash.ngram_size.saturating_sub(1))
+            .max()
+            .unwrap_or(0);
+        let low = p0.saturating_sub(lookback);
+        let placed: Option<Vec<u32>> = match crate::device_link::image_token_id() {
+            Some(image_token)
+                if history[low..p0 + n]
+                    .contains(&sparkflash_engine::forward::engram::HASH_SENTINEL) =>
+            {
+                Some(
+                    history[low..p0 + n]
+                        .iter()
+                        .map(|&id| {
+                            if id == sparkflash_engine::forward::engram::HASH_SENTINEL {
+                                image_token
+                            } else {
+                                id
+                            }
+                        })
+                        .collect(),
+                )
+            }
+            _ => None,
+        };
+        let (hashed, start) = match &placed {
+            Some(ids) => (ids.as_slice(), p0 - low),
+            None => (&history[..p0 + n], p0),
+        };
         let mut per_slot: Vec<Vec<ReadJob<'_>>> = Vec::with_capacity(reader.ple.len());
         for (slot, table) in reader.ple.iter().enumerate() {
             if table.hash.layout.heads.len() * table.head_dim != embed {
@@ -1365,7 +1401,7 @@ impl DeviceLayer<'_> {
                 ));
             }
             let mut jobs = Vec::with_capacity(n * heads);
-            for (row, ids) in table.hash.rows(&history[..p0 + n], p0).iter().enumerate() {
+            for (row, ids) in table.hash.rows(hashed, start).iter().enumerate() {
                 let base = (slot * cap + row0 + row) * embed;
                 for (head, &id) in ids.iter().enumerate() {
                     let shard = usize::try_from(id / table.shard_rows).unwrap_or(usize::MAX);

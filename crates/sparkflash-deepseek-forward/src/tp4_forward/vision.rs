@@ -41,9 +41,11 @@ use sparkflash_api::VisionImage;
 use sparkflash_kernels::cuda_driver::{Kernel, Module};
 use sparkflash_kernels::glm_tower::GlmTower;
 use sparkflash_kernels::inkling_tower::{InklingTower, TowerGeometry};
+use sparkflash_kernels::qwen_tower::{QwenGeometry, QwenTower};
 use sparkflash_kernels::vision_tower::{Delimiter, ROW, VisionTower};
 
-/// The tower this epoch binds: the released ten-tensor one, GLM's stack, or the axial-rope ViT.
+/// The tower this epoch binds: the released ten-tensor one, GLM's stack, the axial-rope ViT, or
+/// Qwen's.
 ///
 /// Which one is the checkpoint's to say, not the plan's: the released tower stores its patch
 /// kernel as a matrix, GLM's as a 3-D convolution (which a plan flattens to two dimensions), and
@@ -56,6 +58,13 @@ pub(super) enum Tower {
     /// Inkling-2's ViT: pre-LayerNorm blocks with layer scale and an axial rotary, a resampled
     /// learned position grid, a 2 x 2 merge and a two-layer adapter.
     Axial(InklingTower),
+    /// Qwen's ViT: pre-LayerNorm blocks with a (row, column) rotary over 72-wide heads and a tanh
+    /// GELU MLP, a resampled learned position grid, and a 2 x 2 merge into a two-layer merger.
+    Qwen {
+        tower: QwenTower,
+        /// The most merged rows one image makes ([qwen_slot_rows]).
+        slot_rows: usize,
+    },
 }
 
 /// Which tower a checkpoint stores.
@@ -64,6 +73,7 @@ enum TowerKind {
     Deepseek,
     Glm,
     Axial,
+    Qwen,
 }
 
 /// The axial tower's geometry from the description's vision summary, every value the checkpoint's
@@ -99,6 +109,66 @@ fn axial_geometry() -> Result<TowerGeometry, String> {
     })
 }
 
+/// Qwen's tower's geometry from the description's vision summary. The block and merger
+/// LayerNorms' epsilon and the merger's erf GELU are fixed by the producer's modelling code rather
+/// than its config (`nn.LayerNorm(eps=1e-6)`, `nn.GELU()`), so a description that states none
+/// takes those; one that states another is refused by name.
+fn qwen_geometry() -> Result<QwenGeometry, String> {
+    use sparkflash_model::vision_geometry::VisionActivation;
+    let vision = crate::plan::description()
+        .plan()
+        .architecture()
+        .vision
+        .as_ref()
+        .ok_or("vision: the checkpoint stores Qwen's tower and its description states none")?;
+    if let Some(activation) = vision.activation
+        && activation != VisionActivation::GeluTanh
+    {
+        return Err(format!(
+            "vision: Qwen's device tower runs a tanh-GELU MLP, and this checkpoint states {}",
+            activation.name()
+        ));
+    }
+    if let Some(activation) = vision.merger_activation
+        && activation != VisionActivation::GeluErf
+    {
+        return Err(format!(
+            "vision: Qwen's device tower runs an erf-GELU merger, and this checkpoint states {}",
+            activation.name()
+        ));
+    }
+    // The kernel reads the epsilon as an f32, the producer's own type for it.
+    let eps = vision.norm_epsilon.unwrap_or(1e-6) as f32;
+    let geometry = QwenGeometry {
+        depth: vision.depth,
+        hidden: vision.hidden_size,
+        heads: vision.heads,
+        intermediate: vision.intermediate,
+        patch: vision.patch_size,
+        temporal: vision.temporal_patch_size,
+        merge: vision.spatial_merge,
+        positions: vision.num_position_embeddings,
+        eps,
+        rope_theta: vision.rope_theta,
+        out_hidden: vision.out_hidden_size,
+    };
+    geometry
+        .check()
+        .map_err(|error| format!("vision: {error}"))?;
+    Ok(geometry)
+}
+
+/// The most merged rows one Qwen image makes: the codec's pixel budget over a cell's area, the
+/// same budget the front plans a canvas by.
+fn qwen_slot_rows() -> Result<usize, String> {
+    let architecture = crate::plan::description().plan().architecture();
+    let codec = sparkflash_api::qwen_vision::QwenVisionCodec::from_architecture(architecture)
+        .map_err(|error| format!("vision: {error}"))?
+        .ok_or("vision: the checkpoint stores Qwen's tower and its description states none")?;
+    let cell = codec.cell();
+    Ok(codec.pixel_budget().1 / (cell * cell))
+}
+
 impl Tower {
     /// Encodes one canvas into `out`, answering the LLM grid it made `(rows, columns)`.
     fn encode(
@@ -126,6 +196,7 @@ impl Tower {
                 tower.encode(cuda, pixels, height, width, out)?;
                 Ok(cells)
             }
+            Self::Qwen { tower, .. } => tower.encode(cuda, pixels, height, width, out),
         }
     }
 
@@ -136,7 +207,7 @@ impl Tower {
     fn delimiter(&self, which: Delimiter) -> Result<Deviceptr, String> {
         match self {
             Self::Deepseek(tower) => Ok(tower.delimiter(which)),
-            Self::Glm(_) | Self::Axial(_) => Err(
+            Self::Glm(_) | Self::Axial(_) | Self::Qwen { .. } => Err(
                 "vision: this tower's image delimiters are the language model's own rows, so \
                  nothing is spliced at one"
                     .to_owned(),
@@ -160,6 +231,13 @@ impl Tower {
             Self::Deepseek(tower) => tower.copy_rows(cuda, table, slot, count),
             Self::Glm(tower) => tower.copy_rows(cuda, table, slot, count),
             Self::Axial(tower) => tower.copy_rows(cuda, table, slot, count),
+            // Qwen's 2,048-wide stack has no exchanged gather to splice into: every rank widens
+            // the tower's rows itself (DeviceLayer::vision_image_runs), so no copy is asked for.
+            Self::Qwen { .. } => Err(
+                "vision: Qwen's tower runs on every rank and widens its rows after the embedding; \
+                 it splices no gather slot"
+                    .to_owned(),
+            ),
         }
     }
 
@@ -170,6 +248,7 @@ impl Tower {
             Self::Deepseek(_) => ROW,
             Self::Glm(_) => sparkflash_kernels::glm_tower::OUT_HIDDEN,
             Self::Axial(tower) => tower.geometry().out_hidden,
+            Self::Qwen { tower, .. } => tower.geometry().out_hidden,
         }
     }
 
@@ -188,6 +267,8 @@ impl Tower {
             }
             // The axial tower's rows are its merge cells, at most the processor's limit an image.
             Self::Axial(_) => sparkflash_vision::plan::inkling::MAX_MERGED_TOKENS,
+            // Qwen's rows are its merge cells, at most the codec's pixel budget an image.
+            Self::Qwen { slot_rows, .. } => *slot_rows,
         }
     }
 
@@ -197,6 +278,7 @@ impl Tower {
             Self::Deepseek(tower) => tower.device_bytes(),
             Self::Glm(tower) => tower.arena_bytes,
             Self::Axial(tower) => tower.device_bytes(),
+            Self::Qwen { tower, .. } => tower.device_bytes(),
         }
     }
 }
@@ -308,6 +390,10 @@ impl DeviceLayer<'_> {
             TowerKind::Deepseek
         } else if source.is_some_and(|source| InklingTower::stored_in(source)) {
             TowerKind::Axial
+        } else if source.is_some_and(|source| QwenTower::stored_in(source)) {
+            // Before GLM's test: Qwen's patch projection is a 3-D convolution too, and only its
+            // learned position grid and two-layer merger tell the two apart.
+            TowerKind::Qwen
         } else if source
             .and_then(|source| {
                 sparkflash_kernels::vision_tower::stored_prefix(source, "patch_embed.proj.weight")
@@ -331,6 +417,7 @@ impl DeviceLayer<'_> {
         let path = dir.join(match kind {
             TowerKind::Glm => crate::device_link::TEMPORAL_VISION_CUBIN,
             TowerKind::Axial => crate::device_link::AXIAL_VISION_CUBIN,
+            TowerKind::Qwen => crate::device_link::CENTRED_VISION_CUBIN,
             TowerKind::Deepseek => crate::device_link::VISION_CUBIN,
         });
         let (cubin, _) = cached_cubin(&path).map_err(|error| format!("vision: {error}"))?;
@@ -345,6 +432,19 @@ impl DeviceLayer<'_> {
                 let mut tower = InklingTower::load(cuda, &axial_geometry()?, &cubin, source)?;
                 tower.bind_span_rows(cuda, &cubin)?;
                 (Tower::Axial(tower), cell, cell)
+            } else if kind == TowerKind::Qwen {
+                // Qwen allocates its scratch a canvas too: the warm-up is one 2 x 2-cell canvas
+                // that fails a launch at open, not a sizing pass.
+                let cell = sparkflash_kernels::qwen_tower::CELL;
+                let tower = QwenTower::load(cuda, &qwen_geometry()?, &cubin, source)?;
+                (
+                    Tower::Qwen {
+                        tower,
+                        slot_rows: qwen_slot_rows()?,
+                    },
+                    2 * cell,
+                    2 * cell,
+                )
             } else if kind == TowerKind::Glm {
                 // GLM allocates its scratch a canvas, so its warm-up is one small canvas rather
                 // than the widest one: the point is to fail a launch at open, not to size anything.
@@ -704,6 +804,7 @@ impl DeviceLayer<'_> {
                     // The tower's modules unload with it; its arena is the only buffer it holds.
                     Tower::Glm(tower) => tower.free(cuda),
                     Tower::Axial(mut tower) => tower.free(cuda),
+                    Tower::Qwen { mut tower, .. } => tower.free(cuda),
                 }
             }
         }

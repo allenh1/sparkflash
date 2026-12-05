@@ -59,6 +59,12 @@ pub enum Image {
     /// beside `opt_vision_sm121` and loaded from the run-time cubin directory, as
     /// [`Image::TemporalVision`] is.
     AxialVision,
+    /// Qwen's vision tower (Qwen4's and Qwen3.8's ViT): the two-frame patchify with its
+    /// processor's centred normalisation, with the shared gemm (its tanh-GELU epilogue), biased
+    /// LayerNorm, rope and attention at the tower's 1,152 width and 72-wide heads. Built beside
+    /// `opt_vision_sm121` and loaded from the run-time cubin directory, as
+    /// [`Image::AxialVision`] is.
+    CentredVision,
     /// The routed-expert plan every arm shares.
     MoePlan,
     /// The relative-attention stack (first served by Inkling-2): relative attention, short
@@ -269,6 +275,7 @@ impl Image {
                 "token_rmsnorm_bf16o",
                 "token_rmsnorm_rows",
                 "token_rope",
+                "token_rope_mrope",
                 "token_shared_gate_up",
                 "token_sum_slots",
                 "token_swiglu",
@@ -295,6 +302,7 @@ impl Image {
                 "token_cache_rows_bf16",
                 "token_qsa_pick",
                 "token_qsa_pool",
+                "token_qsa_pool_mrope",
                 "token_qsa_scores",
                 "token_qsa_scores_mma",
             ],
@@ -459,6 +467,13 @@ impl Image {
                 "opt_vision_patchify_padded",
                 "opt_vision_rope_axial",
                 "opt_vision_span_rows",
+            ],
+            Self::CentredVision => &[
+                "opt_vision_attn",
+                "opt_vision_gemm",
+                "opt_vision_layernorm_bias",
+                "opt_vision_patchify_temporal_centred",
+                "opt_vision_rope",
             ],
             Self::Decode => &[
                 "decode_fp8b128_rows",
@@ -899,11 +914,15 @@ impl Image {
             Self::MoePlan => moe_plan_cubin(),
             Self::RelativeStack => relative_stack_cubin(),
             Self::Dory => dory_cubin(),
-            // DeepSeek loads its kernels through the shared driver from the PTX set; the GLM
-            // and axial vision towers' images are built beside it by scripts/build-cubins.sh and
-            // loaded from the same run-time directory; the RoCEnante path compiles its own image
-            // at run time.
-            Self::Deepseek | Self::TemporalVision | Self::AxialVision | Self::Rocenante => &[],
+            // DeepSeek loads its kernels through the shared driver from the PTX set; the GLM,
+            // axial and Qwen vision towers' images are built beside it by scripts/build-cubins.sh
+            // and loaded from the same run-time directory; the RoCEnante path compiles its own
+            // image at run time.
+            Self::Deepseek
+            | Self::TemporalVision
+            | Self::AxialVision
+            | Self::CentredVision
+            | Self::Rocenante => &[],
         }
     }
 
@@ -929,6 +948,7 @@ impl Image {
             Self::Decode => "decode_sm121",
             Self::TemporalVision => "temporal_vision_sm121",
             Self::AxialVision => "axial_vision_sm121",
+            Self::CentredVision => "centred_vision_sm121",
             Self::MoePlan => "moe_plan_sm121",
             Self::RelativeStack => "relative_stack_sm121",
             Self::Dory => "dory_sm121",
@@ -961,6 +981,7 @@ mod tests {
             Image::Rocenante,
             Image::TemporalVision,
             Image::AxialVision,
+            Image::CentredVision,
         ] {
             assert!(!image.name().is_empty());
             assert_eq!(image.available(), !image.bytes().is_empty());

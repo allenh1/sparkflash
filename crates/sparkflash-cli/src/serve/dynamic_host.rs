@@ -1392,6 +1392,7 @@ mod tests {
                 rotated_dims: head_dim,
                 scaling: None,
                 mrope_section: None,
+                mrope_interleaved: false,
             },
             compression: None,
             indexer: None,

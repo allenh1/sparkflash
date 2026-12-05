@@ -267,6 +267,9 @@ fn model_facts(architecture: &Architecture) -> BTreeMap<String, FactValue> {
                 "gqa_mrope_section",
                 FactValue::Integers(section.iter().map(|width| *width as i64).collect()),
             );
+            if gqa.attention.rope.mrope_interleaved {
+                put("gqa_mrope_interleaved", FactValue::Bool(true));
+            }
         }
     }
     let gdn_layers: Vec<&crate::architecture::Layer> = architecture

@@ -51,6 +51,10 @@ pub const TEMPORAL_VISION_CUBIN: &str = "temporal_vision_sm121.cubin";
 /// copy at its language model's width.
 pub const AXIAL_VISION_CUBIN: &str = "axial_vision_sm121.cubin";
 
+/// Qwen's tower's image: the centred two-frame patchify, biased LayerNorm, rotary and attention
+/// at 72-wide heads, and the shared GEMM with its tanh-GELU epilogue, at the tower's 1,152 width.
+pub const CENTRED_VISION_CUBIN: &str = "centred_vision_sm121.cubin";
+
 /// Whether the device path serves images with the cubins in `cubins`: every rank asks the same
 /// question of the same staged directory, so every rank gives the same answer.
 ///

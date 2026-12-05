@@ -68,6 +68,54 @@ __device__ __forceinline__ void token_rope_pair(const float* src, float* dst, in
     dst[index + half] = a * sine + b * cosine;
 }
 
+// The multimodal rotary (Qwen's interleaved mRoPE: modeling_qwen4_exp.py get_rope_index and the
+// text rotary's recomposition_frequencies). A lane whose prompt holds images carries a table of
+// TOKEN_MROPE_WORDS words an image, in prompt order: the slot of its first placeholder, its
+// placeholders, its merged grid's width, the position its first placeholder turns at (`base`) and
+// the position the slot after its last placeholder turns at (`next`). A text slot turns at one
+// position on every axis; placeholder i of an image at (base, base + i / width, base + i % width).
+// Slots before the first image turn at the slot itself, as with no table.
+#define TOKEN_MROPE_WORDS 5
+__device__ __forceinline__ void token_mrope_position(int slot, const unsigned* __restrict__ spans,
+                                                     int images, int& t, int& h, int& w) {
+    int position = slot;
+    for (int image = 0; image < images; ++image) {
+        const unsigned* entry = spans + image * TOKEN_MROPE_WORDS;
+        const int first = (int)entry[0];
+        if (slot < first) {
+            break;
+        }
+        const int tokens = (int)entry[1];
+        const int inside = slot - first;
+        if (inside < tokens) {
+            const int width = (int)entry[2];
+            const int base = (int)entry[3];
+            t = base;
+            h = base + inside / width;
+            w = base + inside % width;
+            return;
+        }
+        position = (int)entry[4] + (inside - tokens);
+    }
+    t = position;
+    h = position;
+    w = position;
+}
+
+// The axis frequency `index` turns on, interleaved: index 3k + 1 below 3 * h_pairs is the
+// height's, 3k + 2 below 3 * w_pairs the width's, and every other the time axis's.
+__device__ __forceinline__ int token_mrope_axis(int index, int t, int h, int w, int h_pairs,
+                                                int w_pairs) {
+    const int lane = index % 3;
+    if (lane == 1 && index < 3 * h_pairs) {
+        return h;
+    }
+    if (lane == 2 && index < 3 * w_pairs) {
+        return w;
+    }
+    return t;
+}
+
 // One row per warp, one lane per 32 columns: the packed weights are read coalesced.
 __device__ __forceinline__ float token_warp_sum(float value) {
 #pragma unroll

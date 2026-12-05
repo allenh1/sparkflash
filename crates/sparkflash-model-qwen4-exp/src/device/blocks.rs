@@ -176,6 +176,7 @@ impl DeviceSequence {
             (keys, values),
             position,
             (0, batch),
+            None,
         )?;
         if config.full_attention() {
             self.probe_finite(slot, "sparse_query", self.query, batch * attn_width)?;

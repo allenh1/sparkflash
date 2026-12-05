@@ -443,6 +443,138 @@ impl Rope {
     }
 }
 
+/// The words a lane's multimodal rotary table holds an image (`TOKEN_MROPE_WORDS`): its first
+/// placeholder's slot, its placeholders, its merged grid's width, the position its first
+/// placeholder turns at and the position the slot after its last placeholder turns at.
+pub const MROPE_WORDS: usize = 5;
+
+/// A lane's multimodal rotary table on the device: `images` entries of [MROPE_WORDS] `u32`
+/// ([mrope_words]), in prompt order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MropeTable {
+    /// The table.
+    pub spans: u64,
+    /// Its images (at least one: a lane with none turns through `token_rope`).
+    pub images: usize,
+}
+
+/// Which interleaved frequencies the height and width axes take (Qwen's `mrope_section[1..]`):
+/// frequency `3k + 1` below `3 h_pairs` turns at the height, `3k + 2` below `3 w_pairs` at the
+/// width, every other at the time axis (`token_mrope_axis`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MropeSections {
+    /// The height's frequencies.
+    pub h_pairs: usize,
+    /// The width's frequencies.
+    pub w_pairs: usize,
+}
+
+/// One image's placeholders in a prompt, for [mrope_words]: the slot of its first placeholder
+/// and its merged grid (`rows x columns` placeholders in raster order).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MropeImage {
+    /// The first placeholder's slot.
+    pub first: usize,
+    /// The merged grid's rows.
+    pub rows: usize,
+    /// The merged grid's columns.
+    pub columns: usize,
+}
+
+/// The table `token_mrope_position` reads for a prompt's images in prompt order (Qwen's
+/// `get_rope_index`): text turns at one position on every axis, counting on from the last;
+/// placeholder `i` of an image whose first placeholder would turn at `base` turns at `(base,
+/// base + i / columns, base + i % columns)`; the text after it resumes at `base + max(rows,
+/// columns)`.
+///
+/// # Errors
+/// Images out of order or overlapping, an empty grid, or a position past `u32`, by name.
+pub fn mrope_words(images: &[MropeImage]) -> Result<Vec<u32>, String> {
+    let mut words = Vec::with_capacity(images.len() * MROPE_WORDS);
+    // The position a slot turns at is the slot plus this shift, between images.
+    let mut shift: i64 = 0;
+    let mut end = 0usize;
+    for (index, image) in images.iter().enumerate() {
+        let tokens = image.rows * image.columns;
+        if tokens == 0 {
+            return Err(format!("the rotary's image {index} has an empty grid"));
+        }
+        if image.first < end {
+            return Err(format!(
+                "the rotary's image {index} starts at slot {} inside the one before (to {end})",
+                image.first
+            ));
+        }
+        let base = image.first as i64 + shift;
+        let next = base + image.rows.max(image.columns) as i64;
+        end = image.first + tokens;
+        shift = next - end as i64;
+        let word = |value: i64| {
+            u32::try_from(value)
+                .map_err(|_| format!("the rotary's image {index} turns at {value}, past u32"))
+        };
+        words.extend([
+            word(image.first as i64)?,
+            word(tokens as i64)?,
+            word(image.columns as i64)?,
+            word(base)?,
+            word(next)?,
+        ]);
+    }
+    Ok(words)
+}
+
+/// The host twin of `token_mrope_position`: the (time, height, width) positions `slot` turns at
+/// under `words` ([mrope_words]).
+#[must_use]
+pub fn mrope_position(slot: usize, words: &[u32]) -> (usize, usize, usize) {
+    let mut position = slot;
+    for entry in words.as_chunks::<MROPE_WORDS>().0 {
+        let [first, tokens, width, base, next] = entry.map(|word| word as usize);
+        if slot < first {
+            break;
+        }
+        let inside = slot - first;
+        if inside < tokens {
+            return (base, base + inside / width, base + inside % width);
+        }
+        position = next + (inside - tokens);
+    }
+    (position, position, position)
+}
+
+impl Rope {
+    /// [Self::typed_call] for a lane whose prompt holds images (`token_rope_mrope`): each
+    /// frequency turns at its axis's position of the row's slot under `table`.
+    #[must_use]
+    pub const fn mrope_call(
+        &self,
+        typed: bool,
+        table: MropeTable,
+        sections: MropeSections,
+    ) -> Call<12> {
+        let plain = self.typed_call(typed);
+        Call {
+            grid: plain.grid,
+            block: plain.block,
+            args: [
+                plain.args[0],
+                plain.args[1],
+                plain.args[2],
+                plain.args[3],
+                plain.args[4],
+                plain.args[5],
+                plain.args[6],
+                plain.args[7],
+                table.spans,
+                table.images as u64,
+                sections.h_pairs as u64,
+                sections.w_pairs as u64,
+            ],
+        }
+    }
+}
+
 /// The warps of a row GEMV block (`token_gemv_bf16`): [BLOCK] threads.
 pub const GEMV_WARPS: usize = BLOCK as usize / 32;
 
@@ -1037,6 +1169,102 @@ pub const fn relative_gate_rows(attended: u64, gate: u64, out: u64, count: usize
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Qwen's `get_rope_index` for one prompt, written as the reference reads: text runs count
+    /// on from the last position, an image's placeholders sit at (st, st + row, st + column) and
+    /// the text after resumes at st + max(rows, columns).
+    fn rope_index(slots: usize, images: &[MropeImage]) -> Vec<(usize, usize, usize)> {
+        let mut out = Vec::new();
+        let mut next = 0usize;
+        let mut slot = 0usize;
+        for image in images {
+            while slot < image.first {
+                out.push((next, next, next));
+                next += 1;
+                slot += 1;
+            }
+            let st = next;
+            for index in 0..image.rows * image.columns {
+                out.push((st, st + index / image.columns, st + index % image.columns));
+            }
+            slot += image.rows * image.columns;
+            next = st + image.rows.max(image.columns);
+        }
+        while slot < slots {
+            out.push((next, next, next));
+            next += 1;
+            slot += 1;
+        }
+        out
+    }
+
+    #[test]
+    fn the_rotary_table_turns_every_slot_where_get_rope_index_does() {
+        let cases: [&[MropeImage]; 4] = [
+            &[],
+            &[MropeImage {
+                first: 5,
+                rows: 3,
+                columns: 7,
+            }],
+            &[
+                MropeImage {
+                    first: 1,
+                    rows: 8,
+                    columns: 2,
+                },
+                MropeImage {
+                    first: 19,
+                    rows: 4,
+                    columns: 4,
+                },
+            ],
+            &[
+                MropeImage {
+                    first: 3,
+                    rows: 2,
+                    columns: 2,
+                },
+                MropeImage {
+                    first: 7,
+                    rows: 1,
+                    columns: 5,
+                },
+                MropeImage {
+                    first: 40,
+                    rows: 6,
+                    columns: 3,
+                },
+            ],
+        ];
+        for images in cases {
+            let words = mrope_words(images).unwrap();
+            for (slot, want) in rope_index(80, images).into_iter().enumerate() {
+                assert_eq!(
+                    mrope_position(slot, &words),
+                    want,
+                    "slot {slot} of {images:?}"
+                );
+            }
+        }
+        let overlap = [
+            MropeImage {
+                first: 3,
+                rows: 2,
+                columns: 2,
+            },
+            MropeImage {
+                first: 5,
+                rows: 1,
+                columns: 1,
+            },
+        ];
+        assert!(
+            mrope_words(&overlap)
+                .unwrap_err()
+                .contains("inside the one before")
+        );
+    }
 
     #[test]
     fn the_attention_and_projection_calls_are_the_arms_old_lists() {

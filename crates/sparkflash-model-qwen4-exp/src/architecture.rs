@@ -103,6 +103,8 @@ pub(crate) fn tiny_architecture() -> Architecture {
         rotated_dims: 4,
         scaling: None,
         mrope_section: Some([1, 1, 0]),
+        // The rendered tiny document names no `mrope_interleaved`, so its parse is contiguous.
+        mrope_interleaved: false,
     };
     let ffn = || {
         Ffn::Moe(Moe {

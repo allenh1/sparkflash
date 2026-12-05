@@ -2721,6 +2721,7 @@ fn chunk_segments(segments: &[LaneSegment], first: usize, rows: usize) -> Vec<La
                 position: segment.position + (start - segment.first),
                 regions: segment.regions.clone(),
                 snapshots: Vec::new(),
+                rotary: segment.rotary,
             })
         })
         .collect()
@@ -2792,6 +2793,7 @@ impl DeviceLayer<'_> {
                 position: seg.p0,
                 regions: regions.to_vec(),
                 snapshots: Vec::new(),
+                rotary: None,
             };
             attention.push(piece(&regions[..2]));
             indexer.push(piece(&regions[2..]));

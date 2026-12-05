@@ -232,6 +232,10 @@ pub struct GqaGeometry {
     /// The multimodal rotary's sections over the rotated half-width (`mrope_section`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mrope_section: Option<[usize; 3]>,
+    /// Whether the sections interleave over the frequencies (`mrope_interleaved`), the one form
+    /// the base turns image positions in.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mrope_interleaved: bool,
     /// Whether the query and key heads each take an RMSNorm over `head_dim` before the rotary
     /// (the layout's `gqa_attention.qk_norm`); `None` where the layout states nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -241,9 +245,10 @@ pub struct GqaGeometry {
 impl GqaGeometry {
     /// Refuse, by name, a stated form the base's grouped body cannot run faithfully: a gated
     /// attention whose layout states no q/k norm (the producer's gated attention normalises both,
-    /// and running without would drop it silently), and the multimodal rotary over positions that
-    /// are not a text token's. A text token's three positions are equal, so its sections turn as
-    /// the plain rotary does; `text_only` says the caller feeds text positions alone.
+    /// and running without would drop it silently), and a multimodal rotary over image positions
+    /// in a form other than the interleaved one `token_rope_mrope` turns. A text token's three
+    /// positions are equal, so its sections turn as the plain rotary does; `text_only` says the
+    /// caller feeds text positions alone.
     ///
     /// # Errors
     /// The unrunnable forms, joined into one refusal that names `site`.
@@ -254,8 +259,19 @@ impl GqaGeometry {
                 "an output-gated attention whose layout states no q/k norm (gqa_attention.qk_norm)",
             );
         }
-        if self.mrope_section.is_some() && !text_only {
-            unbuilt.push("the multimodal rotary over image positions (gqa_mrope_section)");
+        if let (Some(section), false) = (self.mrope_section, text_only) {
+            if !self.mrope_interleaved {
+                unbuilt.push(
+                    "the multimodal rotary in contiguous sections over image positions \
+                     (gqa_mrope_section without gqa_mrope_interleaved)",
+                );
+            }
+            if 2 * section.iter().sum::<usize>() != self.rotary {
+                unbuilt.push(
+                    "a multimodal rotary whose sections do not cover the rotated half-width \
+                     (gqa_mrope_section)",
+                );
+            }
         }
         if unbuilt.is_empty() {
             Ok(())
@@ -1860,6 +1876,7 @@ mod released {
                 gated: false,
                 zero_centred: false,
                 mrope_section: None,
+                mrope_interleaved: false,
                 qk_norm: None,
             }),
             (None, false) => {

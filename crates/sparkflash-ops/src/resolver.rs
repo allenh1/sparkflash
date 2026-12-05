@@ -538,6 +538,18 @@ impl KernelResolver {
                 entry.image.name()
             ));
         }
+        // Qwen's tower image answers only for Qwen plans, by the same rule.
+        if entry.image == Image::CentredVision
+            && requirement
+                .geometry
+                .model
+                .is_some_and(|model| model != ModelFamily::Qwen && model != ModelFamily::Other)
+        {
+            return Err(format!(
+                "{} is the Qwen arm's body, not this plan's",
+                entry.image.name()
+            ));
+        }
         if let Err(reason) = entry.shape.accepts(&requirement.geometry) {
             return Err(format!("{}: {reason}", entry.image.name()));
         }

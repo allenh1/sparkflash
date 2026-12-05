@@ -224,6 +224,10 @@ pub struct SegmentRows<'a> {
     /// order: slab r holds `rows` copies of its region a region's bytes apart, copy t the region
     /// as it stood after the segment's row t. Empty when the pass keeps none.
     pub snapshots: &'a [Deviceptr],
+    /// The sequence's multimodal rotary table when its prompt holds images (Qwen's mRoPE): a
+    /// grouped-query body turns its rows through [GqaAttention::with_mrope]'s kernel, and one
+    /// opened without it refuses the segment. `None`: every axis at the row's slot.
+    pub rotary: Option<calls::MropeTable>,
 }
 
 /// The launch half of a body's host: every launch on the host's stream, in the order the body
@@ -3098,6 +3102,8 @@ pub struct GqaAttention {
     /// Whether the head norms' gains multiply the BF16-rounded normalised row
     /// ([Self::norm_typed_input]).
     norm_typed_input: bool,
+    /// The multimodal rotary's kernel and sections ([Self::with_mrope]).
+    mrope: Option<(Bound, calls::MropeSections)>,
 }
 
 impl GqaAttention {
@@ -3139,7 +3145,61 @@ impl GqaAttention {
             typed: false,
             typed_full: None,
             norm_typed_input: false,
+            mrope: None,
         })
+    }
+
+    /// The multimodal rotary's kernel ([Self::MROPE_SYMBOL]).
+    pub const MROPE_SYMBOL: &'static str = "token_rope_mrope";
+
+    /// The same body turning a segment that carries a rotary table
+    /// ([SegmentRows::rotary]) through the loaded [Self::MROPE_SYMBOL], its frequencies split
+    /// among the axes by `sections` (Qwen's interleaved mRoPE).
+    ///
+    /// # Errors
+    /// Another kernel in its place, by name.
+    pub fn with_mrope(self, kernel: Bound, sections: calls::MropeSections) -> Result<Self, String> {
+        runs(kernel, Self::MROPE_SYMBOL, "the multimodal rotary")
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            mrope: Some((kernel, sections)),
+            ..self
+        })
+    }
+
+    /// The multimodal rotary's kernel and sections, which an arm's indexer also turns through.
+    #[must_use]
+    pub const fn mrope(&self) -> Option<(Bound, calls::MropeSections)> {
+        self.mrope
+    }
+
+    /// The rotary's launch for `rope` under the segment's `rotary` table: `token_rope` without
+    /// one, the multimodal kernel with one.
+    ///
+    /// # Errors
+    /// A table on a body opened without the multimodal kernel, by name, or the driver's refusal.
+    pub fn turn<L: Launcher + ?Sized>(
+        &self,
+        cx: &L,
+        rope: &calls::Rope,
+        rotary: Option<calls::MropeTable>,
+    ) -> Result<(), BackendError> {
+        match (rotary, self.mrope) {
+            (None, _) => cx.call(self.rope, rope.typed_call(self.typed)),
+            (Some(table), Some((kernel, sections))) => {
+                cx.call(kernel, rope.mrope_call(self.typed, table, sections))
+            }
+            (Some(table), None) => Err(BackendError::new(
+                ROLE,
+                format!(
+                    "a sequence's prompt holds {} images, whose rows turn at their grid's \
+                     positions (the multimodal rotary), and this grouped-query body was not \
+                     opened with its kernel ({})",
+                    table.images,
+                    Self::MROPE_SYMBOL
+                ),
+            )),
+        }
     }
 
     /// The same body with its q/k head norms' gains multiplying the BF16-rounded normalised row
@@ -3240,11 +3300,13 @@ impl GqaAttention {
     }
 
     /// One sequence's `count` rows from row `first`, at `position` on: the queries' and keys'
-    /// rotary (when two floats or more rotate), then the keys and values narrowed to BF16 into
+    /// rotary (when two floats or more rotate; under the sequence's `rotary` table when its
+    /// prompt holds images, [Self::turn]), then the keys and values narrowed to BF16 into
     /// `keys` and `values` (`[capacity][kv_width]`) at `position`.
     ///
     /// # Errors
-    /// The driver's refusal.
+    /// A table this body cannot turn, or the driver's refusal.
+    #[allow(clippy::too_many_arguments)]
     pub fn append<L: Launcher + ?Sized>(
         &self,
         cx: &L,
@@ -3253,6 +3315,7 @@ impl GqaAttention {
         (keys, values): (Deviceptr, Deviceptr),
         position: usize,
         (first, count): (usize, usize),
+        rotary: Option<calls::MropeTable>,
     ) -> Result<(), BackendError> {
         let (query_width, kv_width) = (shape.query_width(), shape.kv_width());
         let row = |base: Deviceptr, width: usize| base.0 + (first * width * 4) as u64;
@@ -3271,7 +3334,7 @@ impl GqaAttention {
                     row_stride: width,
                     tokens: count,
                 };
-                cx.call(self.rope, rope.typed_call(self.typed))?;
+                self.turn(cx, &rope, rotary)?;
             }
         }
         let at = (position * kv_width * 2) as u64;
@@ -3459,7 +3522,15 @@ impl<L: ?Sized> GqaLayer<'_, L> {
                 }
             };
             let span = (segment.first, segment.rows);
-            attention.append(cx, shape, rows, (keys, values), segment.position, span)?;
+            attention.append(
+                cx,
+                shape,
+                rows,
+                (keys, values),
+                segment.position,
+                span,
+                segment.rotary,
+            )?;
             if let (Some(index), Some(index_keys)) = (&self.index, index_keys) {
                 index.indexer.attend(
                     cx,
@@ -3470,6 +3541,7 @@ impl<L: ?Sized> GqaLayer<'_, L> {
                     segment.position,
                     span,
                     (eps, zero_centred),
+                    segment.rotary,
                 )?;
                 continue;
             }
@@ -5362,6 +5434,9 @@ pub struct MeanPoolIndexer {
     /// The typed scores on tensor cores ([crate::indexer::QSA_MMA_KERNEL]), when loaded.
     score_cores: Option<Bound>,
     typed: bool,
+    /// The pool turning each block's key at its first slot's axes' positions
+    /// ([Self::with_mrope]).
+    mrope_pool: Option<Bound>,
 }
 
 /// The shape of a [MeanPoolIndexer].
@@ -5502,6 +5577,26 @@ impl MeanPoolIndexer {
             tensor_cores: None,
             score_cores: None,
             typed: false,
+            mrope_pool: None,
+        })
+    }
+
+    /// The pool a sequence whose prompt holds images takes ([Self::with_mrope]).
+    pub const MROPE_POOL_SYMBOL: &'static str = "token_qsa_pool_mrope";
+
+    /// The same indexer pooling a segment that carries a rotary table ([SegmentRows::rotary])
+    /// through the loaded [Self::MROPE_POOL_SYMBOL]: each pool's key turns at its first slot's
+    /// axes' positions, under the grouped-query body's sections ([GqaAttention::with_mrope]),
+    /// which also turns the index queries.
+    ///
+    /// # Errors
+    /// Another kernel in its place, by name.
+    pub fn with_mrope(self, pool: Bound) -> Result<Self, String> {
+        runs(pool, Self::MROPE_POOL_SYMBOL, "the multimodal mean pool")
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            mrope_pool: Some(pool),
+            ..self
         })
     }
 
@@ -5560,6 +5655,7 @@ impl MeanPoolIndexer {
         position: usize,
         (first, count): (usize, usize),
         (eps, zero_centred): (f32, bool),
+        rotary_table: Option<calls::MropeTable>,
     ) -> Result<(), BackendError> {
         let MeanPoolGeometry {
             heads,
@@ -5615,7 +5711,7 @@ impl MeanPoolIndexer {
                 row_stride: query_width,
                 tokens: count,
             };
-            cx.call(attention.rope(), rope.typed_call(self.typed))?;
+            attention.turn(cx, &rope, rotary_table)?;
         }
         cx.call(
             cache,
@@ -5627,21 +5723,43 @@ impl MeanPoolIndexer {
             ),
         )?;
         if let Some(launch) = crate::indexer::IndexerPass::new(position, count, pool).qsa_pool() {
-            cx.launch(
-                pool_body,
-                launch,
-                &[
-                    index_keys.0,
-                    k_gains.0,
-                    scratch.pooled.0,
-                    head_dim as u64,
-                    pool as u64,
-                    rotary as u64,
-                    float(theta),
-                    float(eps),
-                    u64::from(self.typed),
-                ],
-            )?;
+            let args = [
+                index_keys.0,
+                k_gains.0,
+                scratch.pooled.0,
+                head_dim as u64,
+                pool as u64,
+                rotary as u64,
+                float(theta),
+                float(eps),
+                u64::from(self.typed),
+            ];
+            match (rotary_table, self.mrope_pool, attention.mrope()) {
+                (None, _, _) => cx.launch(pool_body, launch, &args)?,
+                (Some(table), Some(kernel), Some((_, sections))) => {
+                    let mut mrope = [0u64; 13];
+                    mrope[..9].copy_from_slice(&args);
+                    mrope[9..].copy_from_slice(&[
+                        table.spans,
+                        table.images as u64,
+                        sections.h_pairs as u64,
+                        sections.w_pairs as u64,
+                    ]);
+                    cx.launch(kernel, launch, &mrope)?;
+                }
+                (Some(table), _, _) => {
+                    return Err(BackendError::new(
+                        ROLE,
+                        format!(
+                            "a sequence's prompt holds {} images, whose pooled index keys turn at \
+                             their grid's positions, and this mean-pooled indexer was not opened \
+                             with the multimodal pool ({}) and its body's sections",
+                            table.images,
+                            Self::MROPE_POOL_SYMBOL
+                        ),
+                    ));
+                }
+            }
         }
         let score_stride = self.geometry.score_stride(scratch.positions);
         let groups = shape.heads / shape.kv_heads.max(1);

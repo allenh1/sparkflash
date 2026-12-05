@@ -523,6 +523,7 @@ mod tests {
                 gated: false,
                 zero_centred: false,
                 mrope_section: None,
+                mrope_interleaved: false,
                 qk_norm: None,
             }),
             // The tiny stack's MLA layer keeps its indexer; the grouped block runs none.

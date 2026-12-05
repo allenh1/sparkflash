@@ -46,8 +46,14 @@
 use sparkflash_engine::safetensors::SafeTensorsSource;
 use sparkflash_kernels::cuda_driver::Cuda;
 use sparkflash_kernels::glm_tower::{GlmTower, LAYERS, OUT_HIDDEN};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Instant;
+
+#[path = "support/golden.rs"]
+mod golden;
+// `report_at` answers the relative L2 error beside the cosine: a stage's own distance is what says
+// where a divergence starts, and the two numbers are not interchangeable.
+use golden::{bf16s, download, read, report as report_at, widen};
 
 struct Args {
     checkpoint: PathBuf,
@@ -322,29 +328,6 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
-fn read(path: &Path) -> Result<Vec<u8>, String> {
-    std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))
-}
-
-fn bf16s(bytes: &[u8]) -> Vec<u16> {
-    bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|b| u16::from_le_bytes(*b))
-        .collect()
-}
-
-fn download(
-    cuda: &Cuda,
-    src: sparkflash_kernels::cuda_driver::Deviceptr,
-    values: usize,
-) -> Result<Vec<u16>, String> {
-    let mut bytes = vec![0u8; values * 2];
-    cuda.copy_dtoh(&mut bytes, &src)?;
-    Ok(bf16s(&bytes))
-}
-
 /// The device stage's own distribution: a stage that should have been normalized but was not
 /// shows it here, before any comparison with the golden.
 fn stats(stage: &str, got: &[u16]) {
@@ -365,38 +348,7 @@ fn stats(stage: &str, got: &[u16]) {
     );
 }
 
-fn widen(v: u16) -> f64 {
-    f64::from(f32::from_bits(u32::from(v) << 16))
-}
-
 /// One line comparing the device's rows with the reference's, answering the cosine similarity.
 fn report(stage: &str, got: &[u16], want: &[u16]) -> f64 {
     report_at(stage, got, want).1
-}
-
-/// The same line, returning the relative L2 error beside the cosine: a stage's own distance is
-/// what says where a divergence starts, and the two numbers are not interchangeable.
-fn report_at(stage: &str, got: &[u16], want: &[u16]) -> (f64, f64) {
-    let (mut equal, mut max_abs, mut sum_abs) = (0usize, 0f64, 0f64);
-    let (mut dot, mut got_sq, mut want_sq, mut diff_sq) = (0f64, 0f64, 0f64, 0f64);
-    for (&a, &b) in got.iter().zip(want) {
-        equal += usize::from(a == b);
-        let (x, y) = (widen(a), widen(b));
-        let d = (x - y).abs();
-        max_abs = max_abs.max(d);
-        sum_abs += d;
-        dot += x * y;
-        got_sq += x * x;
-        want_sq += y * y;
-        diff_sq += d * d;
-    }
-    let count = got.len() as f64;
-    let cos = dot / (got_sq.sqrt() * want_sq.sqrt());
-    let rel_l2 = (diff_sq / want_sq).sqrt();
-    println!(
-        "  {stage}: equal {:.4}  max abs {max_abs:.4}  mean abs {:.6}  rel L2 {rel_l2:.6}  cos {cos:.8}",
-        equal as f64 / count,
-        sum_abs / count,
-    );
-    (rel_l2, cos)
 }
