@@ -1912,6 +1912,7 @@ fn start_leader(
     super::sampling::engine(&sampling, &driver)?;
     let state = AppState::new(Arc::new(driver))
         .with_sampling(sampling)
+        .with_media(super::dynamic::media_policy())
         .with_reply(reply, sparkflash_api::reply::Layer::CallsOnly)
         .with_metrics(metrics)
         // The card's id is the served weights', not the released default. Without this the device

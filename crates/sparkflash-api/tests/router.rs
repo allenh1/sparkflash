@@ -744,9 +744,48 @@ async fn a_text_only_body_that_mentions_images_is_still_served() {
 }
 
 #[tokio::test]
-async fn a_non_image_unknown_chat_part_is_still_accepted_and_ignored() {
-    // The ContentPart::Other catch-all stays fail-open for genuinely non-image parts (D27): an
-    // audio part must not be mistaken for an image, so this request is served rather than refused.
+async fn an_audio_or_video_part_is_refused_by_name_on_every_route() {
+    // The engine serves text and images: a video or audio part is refused by its type and path
+    // (doc 11 V2, D217) rather than answered from the text beside it.
+    let audio = json!({"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}});
+    for (path, body) in [
+        (
+            "/v1/chat/completions",
+            json!({"model": MODEL, "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "hi"}, audio.clone(),
+            ]}]}),
+        ),
+        (
+            "/v1/responses",
+            json!({"model": MODEL, "input": [{"role": "user", "content": [
+                {"type": "input_text", "text": "hi"}, {"type": "input_video"},
+            ]}]}),
+        ),
+        (
+            "/v1/messages",
+            json!({"model": MODEL, "max_tokens": 8, "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "hi"}, {"type": "audio"},
+            ]}]}),
+        ),
+    ] {
+        let (status, _, bytes) = send(app(), json_request(path, &body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+        let error = body_json(&bytes);
+        let message = error["error"]["message"].as_str().unwrap_or_default().to_owned();
+        assert!(
+            ["input_audio", "input_video", "\"audio\""]
+                .iter()
+                .any(|part| message.contains(part)),
+            "{path}: {message}"
+        );
+        assert!(message.contains("content[1]"), "{path}: {message}");
+    }
+}
+
+#[tokio::test]
+async fn the_media_opt_out_serves_the_rest_of_the_request() {
+    // SPARKFLASH_IGNORE_UNAPPLIED_OPTIONS=1 installs the ignoring policy: the part is removed
+    // and the text is served.
     let body = json!({
         "model": MODEL,
         "messages": [{"role": "user", "content": [
@@ -754,8 +793,32 @@ async fn a_non_image_unknown_chat_part_is_still_accepted_and_ignored() {
             {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}},
         ]}],
     });
+    let app = router(
+        AppState::new(Arc::new(engine_with(&["Hello", " world"])))
+            .with_fixed_time(FIXED_TIME)
+            .with_media(sparkflash_api::media::MediaPolicy::ignoring()),
+    );
+    let (status, _, bytes) = send(app, json_request("/v1/chat/completions", &body)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body_json(&bytes)["choices"][0]["message"]["content"],
+        "Hello world"
+    );
+}
+
+#[tokio::test]
+async fn a_non_media_unknown_chat_part_is_still_accepted_and_ignored() {
+    // The ContentPart::Other catch-all stays fail-open for a part that is neither an image nor
+    // a medium the router refuses (D27).
+    let body = json!({
+        "model": MODEL,
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "hi"},
+            {"type": "x_annotation", "x_annotation": {"note": "client metadata"}},
+        ]}],
+    });
     let (status, _, bytes) = send(app(), json_request("/v1/chat/completions", &body)).await;
-    assert_eq!(status, StatusCode::OK, "a non-image part is not refused");
+    assert_eq!(status, StatusCode::OK, "a non-media part is not refused");
     assert_eq!(
         body_json(&bytes)["choices"][0]["message"]["content"],
         "Hello world"

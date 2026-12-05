@@ -191,6 +191,9 @@ pub struct AppState {
     reply: crate::reply::Reply,
     /// How a request's unnamed sampling members are filled (D174).
     sampling: Arc<sparkflash_model::SamplingPolicy>,
+    /// How a video or audio content part is treated (doc 11 V2, D217): refused by name unless
+    /// the operator opts out.
+    media: crate::media::MediaPolicy,
 }
 
 impl AppState {
@@ -220,7 +223,22 @@ impl AppState {
             settings: Arc::from(Vec::new()),
             reply: crate::reply::Reply::router_default(),
             sampling: Arc::default(),
+            media: crate::media::MediaPolicy::REFUSE,
         }
+    }
+
+    /// Treats video and audio content parts under `policy` (doc 11 V2): every serve path
+    /// installs [crate::media::MediaPolicy::from_env]; the default refuses them.
+    #[must_use]
+    pub const fn with_media(mut self, policy: crate::media::MediaPolicy) -> Self {
+        self.media = policy;
+        self
+    }
+
+    /// How video and audio content parts are treated.
+    #[must_use]
+    pub const fn media(&self) -> crate::media::MediaPolicy {
+        self.media
     }
 
     /// Fills a request's unnamed sampling members from `policy`: the served checkpoint's stated

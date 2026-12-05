@@ -667,10 +667,11 @@ mod tests {
     #[test]
     fn a_genuinely_non_image_unknown_part_is_still_accepted_and_ignored() {
         // The `ContentPart::Other` catch-all stays fail-open for non-image content, so adding the
-        // image variant did not turn the chat route into a whitelist (D27).
+        // image variant did not turn the chat route into a whitelist (D27). Video and audio parts
+        // never reach the summary: the router refuses them first (doc 11 V2, D217).
         let summary = summarize_chat_messages(&[message(
             "user",
-            json!([{"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}}]),
+            json!([{"type": "x_annotation", "x_annotation": {"note": "client metadata"}}]),
         )])
         .expect("sized");
         assert!(summary.images.is_empty());

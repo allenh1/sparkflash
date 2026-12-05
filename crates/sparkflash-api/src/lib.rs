@@ -30,6 +30,7 @@ pub mod error;
 pub mod glm_codec;
 pub mod inkling_codec;
 pub mod loop_abort;
+pub mod media;
 pub mod metrics;
 pub mod multimodal;
 pub mod prompt;

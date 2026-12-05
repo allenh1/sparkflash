@@ -5584,6 +5584,7 @@ fn serve_with_seam(
     let state = AppState::new(engine)
         .with_reply(reply, sparkflash_api::reply::Layer::Full)
         .with_sampling(sampling)
+        .with_media(dynamic::media_policy())
         .with_metrics(metrics)
         .with_model_descriptor(Arc::new(descriptor))
         .with_max_logprobs(options.max_logprobs)
