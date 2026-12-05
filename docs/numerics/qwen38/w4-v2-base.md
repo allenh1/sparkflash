@@ -15,7 +15,8 @@ limitations under the License.
 -->
 # Qwen3.8-Flash-Next NVFP4, world 4, numerics version 2: the base engine
 
-**Registry state: registered, uncaptured** (2026-12-05). Version 1 at world 4 (the crate's TP
+**Registry state: version 2** (`numerics/references/qwen38-tp4-sm121a-v2.json`, `ec346a07…`,
+captured 2026-12-05 on build `48cfe196`, binary `9d720f6c`). Version 1 at world 4 (the crate's TP
 driver, `references/qwen38-tp4-sm121a.json`, `007e7046…`) is retired with "the crate's TP driver is
 retired; version 2 serves the release on the base engine". The crate's world-1 host driver
 (version 3) and world-2 TP driver (version 1) are retired with their references kept: the release
@@ -30,8 +31,41 @@ serves only as the base's four-rank group now (doc 11 C1c).
 * After D149 was measured, D169 moved the base's bits again, so this version is captured fresh on
   the base rather than carried from the milestone 5 measurement.
 
+## The verdict
+
+| check | bar | measured | verdict |
+| :-- | :-- | :-- | :-- |
+| reproducible | two free captures bit-identical | `ec346a07…` twice; the card checks against a third boot | pass |
+| known answers and own NLL (the floor) | NUMERICS.md section 5 | 3 of 3; 0.2122 nat a token | pass |
+| teacher-forced against version 1 | top-1 >= 98%, mean abs NLL <= 0.02 nat | 97.531% (972 positions), 3.074e-02, mean KL 5.912e-03 | **missed**, as D149's 97.43% was |
+| teacher-forced against the anchor | no further than milestone 5's base | 97.267% (988), 3.093e-02, mean KL 6.318e-03 (m5qs34: 97.77%, 6.293e-03) | top-1 0.5 points lower, KL level |
+
+Against version 1 the base sits exactly where milestone 5 left it (m5qs34: 97.53%), with a lower
+mean KL (5.912e-03 against 6.222e-03). Against the anchor five more of 988 positions pick another
+top-1 token than in m5qs34, at the same mean KL. These are near-ties re-drawn by D169's reorders,
+which move no type and add no part the model was not trained with (D124).
+
+**Decision (2026-12-05, overnight, recorded for the owner).** Version 2 is registered with the 98%
+bar recorded as missed, on D149's precedent ("close enough" at 97.43%). The bar is not loosened.
+
+## The served model
+
+Window C1c (build `48cfe196`, binary `9d720f6c`), four ranks, port 8011:
+
+* Rank files: every rank equals its world-4 pin (plan `0xaf174fd42044d0b7`).
+* MTP (the profile's defaults): lanes pass greedy (44.2 tok/s alone, 82.9 and 82.5 four at once)
+  and sampled (43.4; 80.8 and 84.7); interleave passes (a 60k-character prompt pauses the
+  decoders 1.12 s); turns fail, as they do gate-wide (doc 09, m5qs27).
+* DFlash 2: lanes pass (66.9 tok/s alone, 101.2 and 103.3 four at once; m5qs34: 67.9, 100.6 and
+  112.6).
+* Prefill, 23,956 uncached tokens: plain 2,356 and 2,393 tok/s, MTP 2,376, DFlash 2 2,268
+  (m5qs34 at 22,131 tokens: 1,983-2,006).
+* Decode: the window's bench was given the server's root rather than its chat endpoint, so its
+  decode legs answered 404. They are measured again in the C2a window.
+
 ## Capture
 
 Captured at temperature 0 on a freshly booted group, cold prefill (`SPARKFLASH_PREFIX_CACHE=0`, a
-neutral field), at the shipped profile. The capture, its check and the teacher-forced comparison
-against version 1's world-4 reference are recorded below when the cluster window runs.
+neutral field), with drafting and warm-up off, at the shipped profile. The teacher-forced runs
+(`numerics/captures/qwen38/w4-v2-v1-forced.json`, `w4-v2-anchor-forced.json`) take top-20
+logprobs on the old reference's and the anchor's tokens.
