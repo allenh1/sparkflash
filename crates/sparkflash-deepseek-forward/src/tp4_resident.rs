@@ -950,6 +950,7 @@ pub fn upload_arena_streaming<T>(
             &conv_path,
             plan.rank(),
             plan.world(),
+            plan.plan_hash(),
             load_opts,
         )?;
         (arena, 0u64, Some(report))

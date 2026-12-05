@@ -1071,6 +1071,7 @@ pub fn load_converted_rank_arena(
     path: &Path,
     expected_rank: usize,
     expected_world: usize,
+    expected_plan_hash: u64,
     options: ConvertedLoadOptions,
 ) -> Result<(ResidentArena, ConvertedLoadReport), String> {
     let (preamble, header) = inspect_converted_rank(path)?;
@@ -1080,6 +1081,17 @@ pub fn load_converted_rank_arena(
             path.display(),
             header.rank,
             header.world
+        ));
+    }
+    // A file converted for another plan places other tensors at its offsets: refuse it rather
+    // than bind its bytes under this build's names.
+    if header.plan_hash != expected_plan_hash {
+        return Err(format!(
+            "{}: converted for plan {:#018x}, and this build plans {expected_plan_hash:#018x} for \
+             rank {expected_rank}/{expected_world}; reconvert (sparkflash convert), or serve from \
+             the checkpoint (unset SPARKFLASH_CONVERTED_DIR / runtime.converted_dir)",
+            path.display(),
+            header.plan_hash
         ));
     }
     let padded_len = usize::try_from(header.padded_data_bytes)
@@ -1515,6 +1527,54 @@ mod tests {
 
     /// The planned header's layout digest is the written file's, and it sees the 640 padding
     /// the plan hash cannot (doc 11 W0a).
+    /// The plan hash this build plans `ckpt` with at `rank`/`world`: what the serve passes the load.
+    fn planned_hash(ckpt: &Path, rank: usize, world: usize) -> u64 {
+        let (_source, entries) = load_checkpoint_headers_once(ckpt).expect("the headers");
+        ResidentPlan::plan(rank, world, entries)
+            .expect("the plan")
+            .plan_hash()
+    }
+
+    #[test]
+    fn a_rank_file_from_another_plan_is_refused_by_name() {
+        let ckpt_dir = tempfile::tempdir().expect("ckpt_dir");
+        let out_dir = tempfile::tempdir().expect("out_dir");
+        write_synthetic_checkpoint(ckpt_dir.path());
+        let mut options = ConvertOptions::new(ckpt_dir.path(), out_dir.path());
+        options.ranks = vec![0];
+        options.pad_moe_640 = false;
+        convert_checkpoint(&options).expect("convert_checkpoint");
+        let path = out_dir.path().join("rank-0-of-4.bin");
+        let hash = planned_hash(ckpt_dir.path(), 0, 4);
+        let error = load_converted_rank_arena(
+            &mut TestAllocator::new(),
+            &path,
+            0,
+            4,
+            hash ^ 1,
+            ConvertedLoadOptions::default(),
+        )
+        .map(|_| ())
+        .expect_err("another plan's file is refused");
+        for needle in [
+            format!("{hash:#018x}"),
+            format!("{:#018x}", hash ^ 1),
+            "reconvert".to_owned(),
+            "serve from the checkpoint".to_owned(),
+        ] {
+            assert!(error.contains(&needle), "{needle}: {error}");
+        }
+        load_converted_rank_arena(
+            &mut TestAllocator::new(),
+            &path,
+            0,
+            4,
+            hash,
+            ConvertedLoadOptions::default(),
+        )
+        .expect("this plan's file loads");
+    }
+
     #[test]
     fn the_layout_digest_of_the_planned_header_equals_the_written_file() {
         let ckpt_dir = tempfile::tempdir().expect("ckpt_dir");
@@ -1605,6 +1665,7 @@ mod tests {
             &rank0_path,
             0,
             4,
+            planned_hash(ckpt_dir.path(), 0, 4),
             ConvertedLoadOptions {
                 chunk_bytes: 4096,
                 concurrency: 4,
@@ -1826,6 +1887,7 @@ mod tests {
             &rank0_path,
             0,
             4,
+            planned_hash(ckpt_dir.path(), 0, 4),
             ConvertedLoadOptions {
                 chunk_bytes: 4096,
                 concurrency: 2,
