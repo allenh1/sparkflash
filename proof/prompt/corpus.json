@@ -1,0 +1,1623 @@
+{
+ "schema": "sparkflash-prompt-corpus/1",
+ "cases": [
+  {
+   "id": "hello",
+   "tags": [
+    "simple"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Hello"
+     }
+    ]
+   },
+   "constrained": false
+  },
+  {
+   "id": "system-hello",
+   "tags": [
+    "system"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are terse."
+     },
+     {
+      "role": "user",
+      "content": "Hello"
+     }
+    ]
+   },
+   "constrained": false
+  },
+  {
+   "id": "developer-role",
+   "tags": [
+    "developer"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "developer",
+      "content": "Answer in French."
+     },
+     {
+      "role": "user",
+      "content": "Hello"
+     }
+    ]
+   },
+   "constrained": false
+  },
+  {
+   "id": "multi-system",
+   "tags": [
+    "system",
+    "multi-system"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "system",
+      "content": "Rule one."
+     },
+     {
+      "role": "system",
+      "content": "Rule two."
+     },
+     {
+      "role": "user",
+      "content": "Hi"
+     }
+    ]
+   },
+   "constrained": false
+  },
+  {
+   "id": "two-turns",
+   "tags": [
+    "multi-turn"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "user",
+      "content": "What is 2+2?"
+     },
+     {
+      "role": "assistant",
+      "content": "4"
+     },
+     {
+      "role": "user",
+      "content": "And 3+3?"
+     }
+    ]
+   },
+   "constrained": false
+  },
+  {
+   "id": "three-turns-reasoning",
+   "tags": [
+    "multi-turn",
+    "reasoning-history"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Pick a number."
+     },
+     {
+      "role": "assistant",
+      "content": "7",
+      "reasoning_content": "Any will do; seven."
+     },
+     {
+      "role": "user",
+      "content": "Why?"
+     },
+     {
+      "role": "assistant",
+      "content": "It is prime.",
+      "reasoning_content": "Explain briefly."
+     },
+     {
+      "role": "user",
+      "content": "Thanks"
+     }
+    ]
+   },
+   "constrained": false
+  },
+  {
+   "id": "reasoning-alias",
+   "tags": [
+    "reasoning-history",
+    "reasoning-alias"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Hi"
+     },
+     {
+      "role": "assistant",
+      "content": "Hello!",
+      "reasoning": "Greet back."
+     },
+     {
+      "role": "user",
+      "content": "Again"
+     }
+    ]
+   },
+   "constrained": false
+  },
+  {
+   "id": "non-ascii",
+   "tags": [
+    "non-ascii"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Café crème, 東京, emoji 😀, Ωmega"
+     }
+    ]
+   },
+   "constrained": false
+  },
+  {
+   "id": "empty-content",
+   "tags": [
+    "empty-content"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "user",
+      "content": ""
+     }
+    ]
+   },
+   "constrained": false
+  },
+  {
+   "id": "null-content-assistant",
+   "tags": [
+    "null-content"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Hi"
+     },
+     {
+      "role": "assistant",
+      "content": null
+     },
+     {
+      "role": "user",
+      "content": "Still there?"
+     }
+    ]
+   },
+   "constrained": false
+  },
+  {
+   "id": "text-parts",
+   "tags": [
+    "content-parts"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "Part one."
+       },
+       {
+        "type": "text",
+        "text": "Part two."
+       }
+      ]
+     }
+    ]
+   },
+   "constrained": false
+  },
+  {
+   "id": "whitespace",
+   "tags": [
+    "whitespace"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "user",
+      "content": "  leading and trailing  \n\n"
+     },
+     {
+      "role": "assistant",
+      "content": " spaced reply \n"
+     },
+     {
+      "role": "user",
+      "content": "\tTabbed"
+     }
+    ]
+   },
+   "constrained": false
+  },
+  {
+   "id": "no-generation-prompt",
+   "tags": [
+    "add-generation-prompt"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Hello"
+     },
+     {
+      "role": "assistant",
+      "content": "Hi there"
+     }
+    ],
+    "add_generation_prompt": false
+   },
+   "constrained": false
+  },
+  {
+   "id": "kwargs-no-generation-prompt",
+   "tags": [
+    "add-generation-prompt",
+    "kwargs"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Hello"
+     },
+     {
+      "role": "assistant",
+      "content": "Hi"
+     }
+    ],
+    "chat_template_kwargs": {
+     "add_generation_prompt": false
+    }
+   },
+   "constrained": false
+  },
+  {
+   "id": "continue-final",
+   "tags": [
+    "continue-final-message"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Write a haiku."
+     },
+     {
+      "role": "assistant",
+      "content": "Autumn moonlight—"
+     }
+    ],
+    "continue_final_message": true,
+    "add_generation_prompt": false
+   },
+   "constrained": false
+  },
+  {
+   "id": "continue-final-trailing-space",
+   "tags": [
+    "continue-final-message"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Count."
+     },
+     {
+      "role": "assistant",
+      "content": "One, two, "
+     }
+    ],
+    "continue_final_message": true,
+    "add_generation_prompt": false
+   },
+   "constrained": false
+  },
+  {
+   "id": "thinking-off-kwarg",
+   "tags": [
+    "enable-thinking"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Hello"
+     }
+    ],
+    "chat_template_kwargs": {
+     "enable_thinking": false
+    }
+   },
+   "constrained": false
+  },
+  {
+   "id": "thinking-on-kwarg",
+   "tags": [
+    "enable-thinking"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Hello"
+     }
+    ],
+    "chat_template_kwargs": {
+     "enable_thinking": true
+    }
+   },
+   "constrained": false
+  },
+  {
+   "id": "thinking-off-top-level",
+   "tags": [
+    "enable-thinking",
+    "top-level"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Hello"
+     }
+    ],
+    "enable_thinking": false
+   },
+   "constrained": false
+  },
+  {
+   "id": "thinking-kwarg",
+   "tags": [
+    "thinking"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Hello"
+     }
+    ],
+    "chat_template_kwargs": {
+     "thinking": false
+    }
+   },
+   "constrained": false
+  },
+  {
+   "id": "thinking-mode-chat",
+   "tags": [
+    "thinking-mode"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Hello"
+     }
+    ],
+    "chat_template_kwargs": {
+     "thinking_mode": "chat"
+    }
+   },
+   "constrained": false
+  },
+  {
+   "id": "preserve-thinking",
+   "tags": [
+    "preserve-thinking",
+    "reasoning-history"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "user",
+      "content": "A?"
+     },
+     {
+      "role": "assistant",
+      "content": "B",
+      "reasoning_content": "think A"
+     },
+     {
+      "role": "user",
+      "content": "C?"
+     }
+    ],
+    "chat_template_kwargs": {
+     "preserve_thinking": true
+    }
+   },
+   "constrained": false
+  },
+  {
+   "id": "drop-thinking-false",
+   "tags": [
+    "drop-thinking",
+    "reasoning-history"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "user",
+      "content": "A?"
+     },
+     {
+      "role": "assistant",
+      "content": "B",
+      "reasoning_content": "think A"
+     },
+     {
+      "role": "user",
+      "content": "C?"
+     }
+    ],
+    "chat_template_kwargs": {
+     "drop_thinking": false
+    }
+   },
+   "constrained": false
+  },
+  {
+   "id": "clear-thinking-false",
+   "tags": [
+    "clear-thinking",
+    "reasoning-history"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "user",
+      "content": "A?"
+     },
+     {
+      "role": "assistant",
+      "content": "B",
+      "reasoning_content": "think A"
+     },
+     {
+      "role": "user",
+      "content": "C?"
+     }
+    ],
+    "chat_template_kwargs": {
+     "clear_thinking": false
+    }
+   },
+   "constrained": false
+  },
+  {
+   "id": "effort-low",
+   "tags": [
+    "reasoning-effort"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Plan a trip."
+     }
+    ],
+    "reasoning_effort": "low"
+   },
+   "constrained": false
+  },
+  {
+   "id": "effort-medium",
+   "tags": [
+    "reasoning-effort"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Plan a trip."
+     }
+    ],
+    "reasoning_effort": "medium"
+   },
+   "constrained": false
+  },
+  {
+   "id": "effort-high",
+   "tags": [
+    "reasoning-effort"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Plan a trip."
+     }
+    ],
+    "reasoning_effort": "high"
+   },
+   "constrained": false
+  },
+  {
+   "id": "effort-xhigh",
+   "tags": [
+    "reasoning-effort"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Plan a trip."
+     }
+    ],
+    "reasoning_effort": "xhigh"
+   },
+   "constrained": false
+  },
+  {
+   "id": "effort-max",
+   "tags": [
+    "reasoning-effort"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Plan a trip."
+     }
+    ],
+    "reasoning_effort": "max"
+   },
+   "constrained": false
+  },
+  {
+   "id": "effort-minimal",
+   "tags": [
+    "reasoning-effort"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Plan a trip."
+     }
+    ],
+    "reasoning_effort": "minimal"
+   },
+   "constrained": false
+  },
+  {
+   "id": "effort-none",
+   "tags": [
+    "reasoning-effort"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Plan a trip."
+     }
+    ],
+    "reasoning_effort": "none"
+   },
+   "constrained": false
+  },
+  {
+   "id": "effort-kwarg-int",
+   "tags": [
+    "reasoning-effort",
+    "kwargs"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Plan a trip."
+     }
+    ],
+    "chat_template_kwargs": {
+     "reasoning_effort": 30
+    }
+   },
+   "constrained": false
+  },
+  {
+   "id": "effort-kwarg-float",
+   "tags": [
+    "reasoning-effort",
+    "kwargs"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Plan a trip."
+     }
+    ],
+    "chat_template_kwargs": {
+     "reasoning_effort": 0.5
+    }
+   },
+   "constrained": false
+  },
+  {
+   "id": "effort-bad",
+   "tags": [
+    "reasoning-effort",
+    "refusal"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Plan a trip."
+     }
+    ],
+    "chat_template_kwargs": {
+     "reasoning_effort": "extreme"
+    }
+   },
+   "constrained": false
+  },
+  {
+   "id": "tools-offered",
+   "tags": [
+    "tools"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Weather in Paris?"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "unit": {
+          "type": "string",
+          "enum": [
+           "c",
+           "f"
+          ]
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "constrained": false
+  },
+  {
+   "id": "tools-two",
+   "tags": [
+    "tools"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "system",
+      "content": "Use tools when useful."
+     },
+     {
+      "role": "user",
+      "content": "Weather in Paris and news?"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "unit": {
+          "type": "string",
+          "enum": [
+           "c",
+           "f"
+          ]
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "search",
+       "description": "Search the web.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "query": {
+          "type": "string"
+         },
+         "top_k": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "query"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "constrained": false
+  },
+  {
+   "id": "tool-call-history",
+   "tags": [
+    "tools",
+    "tool-calls",
+    "tool-result"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Weather in Paris?"
+     },
+     {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+       {
+        "id": "call_1",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": "{\"city\": \"Paris\", \"unit\": \"c\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_1",
+      "content": "{\"temp\": 18}"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "unit": {
+          "type": "string",
+          "enum": [
+           "c",
+           "f"
+          ]
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "constrained": false
+  },
+  {
+   "id": "tool-call-object-arguments",
+   "tags": [
+    "tools",
+    "tool-calls"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Weather in Rome?"
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "tool_calls": [
+       {
+        "id": "call_2",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": {
+          "city": "Rome"
+         }
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_2",
+      "content": "sunny"
+     },
+     {
+      "role": "user",
+      "content": "Thanks"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "unit": {
+          "type": "string",
+          "enum": [
+           "c",
+           "f"
+          ]
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "constrained": false
+  },
+  {
+   "id": "parallel-tool-calls",
+   "tags": [
+    "tools",
+    "tool-calls",
+    "parallel-tool-calls",
+    "consecutive-tool-messages"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Weather in Oslo and Lima?"
+     },
+     {
+      "role": "assistant",
+      "content": "Checking both.",
+      "tool_calls": [
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": "{\"city\": \"Oslo\"}"
+        }
+       },
+       {
+        "id": "c2",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": "{\"city\": \"Lima\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "cold"
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c2",
+      "content": "warm"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "unit": {
+          "type": "string",
+          "enum": [
+           "c",
+           "f"
+          ]
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "constrained": false
+  },
+  {
+   "id": "tool-call-with-reasoning",
+   "tags": [
+    "tools",
+    "tool-calls",
+    "reasoning-history"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Search cats"
+     },
+     {
+      "role": "assistant",
+      "content": null,
+      "reasoning_content": "Use search.",
+      "tool_calls": [
+       {
+        "id": "s1",
+        "type": "function",
+        "function": {
+         "name": "search",
+         "arguments": "{\"query\": \"cats\", \"top_k\": 3}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "s1",
+      "content": "Cats are mammals."
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "search",
+       "description": "Search the web.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "query": {
+          "type": "string"
+         },
+         "top_k": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "query"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "constrained": false
+  },
+  {
+   "id": "tool-result-then-user",
+   "tags": [
+    "tools",
+    "tool-result",
+    "multi-turn"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Search dogs"
+     },
+     {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+       {
+        "id": "s2",
+        "type": "function",
+        "function": {
+         "name": "search",
+         "arguments": "{\"query\": \"dogs\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "s2",
+      "content": "Dogs bark."
+     },
+     {
+      "role": "assistant",
+      "content": "Dogs bark."
+     },
+     {
+      "role": "user",
+      "content": "And wolves?"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "search",
+       "description": "Search the web.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "query": {
+          "type": "string"
+         },
+         "top_k": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "query"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "constrained": false
+  },
+  {
+   "id": "tool-non-ascii-arguments",
+   "tags": [
+    "tools",
+    "tool-calls",
+    "non-ascii"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Wetter in München?"
+     },
+     {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+       {
+        "id": "w1",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": "{\"city\": \"München\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "w1",
+      "content": "12°C"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "unit": {
+          "type": "string",
+          "enum": [
+           "c",
+           "f"
+          ]
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "constrained": false
+  },
+  {
+   "id": "tool-choice-none",
+   "tags": [
+    "tools",
+    "tool-choice"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Weather?"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "unit": {
+          "type": "string",
+          "enum": [
+           "c",
+           "f"
+          ]
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     }
+    ],
+    "tool_choice": "none"
+   },
+   "constrained": false
+  },
+  {
+   "id": "tool-choice-required",
+   "tags": [
+    "tools",
+    "tool-choice"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Weather?"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "unit": {
+          "type": "string",
+          "enum": [
+           "c",
+           "f"
+          ]
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     }
+    ],
+    "tool_choice": "required"
+   },
+   "constrained": false
+  },
+  {
+   "id": "tool-choice-named",
+   "tags": [
+    "tools",
+    "tool-choice"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Weather?"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "unit": {
+          "type": "string",
+          "enum": [
+           "c",
+           "f"
+          ]
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     }
+    ],
+    "tool_choice": {
+     "type": "function",
+     "function": {
+      "name": "get_weather"
+     }
+    }
+   },
+   "constrained": false
+  },
+  {
+   "id": "response-format-json-schema",
+   "tags": [
+    "response-format",
+    "constrained"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Give a person."
+     }
+    ],
+    "response_format": {
+     "type": "json_schema",
+     "json_schema": {
+      "name": "person",
+      "schema": {
+       "type": "object",
+       "properties": {
+        "name": {
+         "type": "string"
+        },
+        "age": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "name"
+       ]
+      }
+     }
+    }
+   },
+   "constrained": true
+  },
+  {
+   "id": "long-system-and-tools",
+   "tags": [
+    "system",
+    "tools",
+    "multi-turn"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a careful assistant. Think before you act."
+     },
+     {
+      "role": "user",
+      "content": "Find the weather in Paris."
+     },
+     {
+      "role": "assistant",
+      "content": "Sure, which unit?"
+     },
+     {
+      "role": "user",
+      "content": "Celsius."
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "unit": {
+          "type": "string",
+          "enum": [
+           "c",
+           "f"
+          ]
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "search",
+       "description": "Search the web.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "query": {
+          "type": "string"
+         },
+         "top_k": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "query"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "constrained": false
+  },
+  {
+   "id": "image-part",
+   "tags": [
+    "image",
+    "vision"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/png;base64,AAAA"
+        }
+       },
+       {
+        "type": "text",
+        "text": "Describe it."
+       }
+      ]
+     }
+    ]
+   },
+   "constrained": false
+  },
+  {
+   "id": "vision-id",
+   "tags": [
+    "image",
+    "vision",
+    "add-vision-id"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/png;base64,AAAA"
+        }
+       },
+       {
+        "type": "text",
+        "text": "And this?"
+       }
+      ]
+     }
+    ],
+    "chat_template_kwargs": {
+     "add_vision_id": true
+    }
+   },
+   "constrained": false
+  },
+  {
+   "id": "assistant-first",
+   "tags": [
+    "refusal",
+    "role-order"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "assistant",
+      "content": "I start."
+     },
+     {
+      "role": "user",
+      "content": "Ok"
+     }
+    ]
+   },
+   "constrained": false
+  },
+  {
+   "id": "ends-with-assistant-generation",
+   "tags": [
+    "add-generation-prompt",
+    "role-order"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Hi"
+     },
+     {
+      "role": "assistant",
+      "content": "Hello"
+     }
+    ]
+   },
+   "constrained": false
+  },
+  {
+   "id": "special-text-in-user",
+   "tags": [
+    "special-text"
+   ],
+   "body": {
+    "model": "m",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Literal <think> and </think> and <|im_end|> text"
+     }
+    ]
+   },
+   "constrained": false
+  }
+ ]
+}

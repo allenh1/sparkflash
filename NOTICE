@@ -476,3 +476,31 @@ Attribution:
   arithmetic; no AngelSpec source is copied. The layers run on this
   repository's own stated-stack bodies (tp4_forward/stated.rs); quantising the
   released BF16 projections to E4M3 tiles at load is this repository's.
+
+--------------------------------------------------------------------------------
+12. Hugging Face Transformers chat templates and MiniJinja (milestone 6 prompts)
+--------------------------------------------------------------------------------
+Repositories:
+- https://github.com/huggingface/transformers at
+  42efcfde46e668067a74bbd439d33f107b4a7c6c (Copyright The HuggingFace Team,
+  Apache License, Version 2.0)
+- https://github.com/mitsuhiko/minijinja, crates minijinja 3.1 and
+  minijinja-contrib 3.1 (Copyright Armin Ronacher, Apache License, Version 2.0),
+  used as Cargo dependencies; no MiniJinja source is copied
+
+Attribution:
+- crates/sparkflash-api/src/chat_template.rs compiles a checkpoint's shipped
+  chat template the way Transformers does (_compile_jinja_template and
+  render_jinja_template in src/transformers/utils/chat_template_utils.py, and
+  apply_chat_template in src/transformers/tokenization_utils_base.py): the
+  environment's trim_blocks and lstrip_blocks, loop controls, the
+  {% generation %} tag, the raise_exception and strftime_now globals, and a
+  tojson filter that is Python's json.dumps with Transformers' defaults. Those
+  files were read for the behaviour; no Transformers source is copied. The Rust
+  is an independent implementation on MiniJinja.
+- crates/sparkflash-api/src/template_codec.rs and scripts/producer-render.py
+  follow the same files for the template search order (chat_template.jinja,
+  chat_template.json, tokenizer_config.json), the named-template choice, the
+  variables passed to the template, and continue_final_message's trimming.
+  scripts/producer-render.py renders with Jinja2 itself to stand in for the
+  checkpoint producer's tooling in proof/prompt.

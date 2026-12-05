@@ -44,7 +44,12 @@ axum = { workspace = true }
 tower-http = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+# The served binary already keeps a request's key order (the Dory crate turns this on, and the
+# workspace unifies features); stating it here makes this crate's own tests see the same order.
+serde_json = { workspace = true, features = ["preserve_order"] }
+# The checkpoint's chat template (src/chat_template.rs, D173/D178).
+minijinja = { workspace = true }
+minijinja-contrib = { workspace = true }
 bytes = { workspace = true }
 futures = { workspace = true }
 async-stream = { workspace = true }
