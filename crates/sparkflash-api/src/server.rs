@@ -3361,7 +3361,7 @@ async fn completions(
             None => match state.tokenizer() {
                 Some(seam) => {
                     let ids = seam
-                        .encode_text(&prompt.text, false)
+                        .encode_text(&prompt.text, request.add_special_tokens.unwrap_or(true))
                         .map_err(prompt_codec_error)?;
                     tokenizer_prompt_summary(ids, prompt.text.len())
                 }

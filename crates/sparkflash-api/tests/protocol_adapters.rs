@@ -82,6 +82,8 @@ fn sse_events(bytes: &[u8]) -> Vec<(String, Value)> {
 #[derive(Clone, Default)]
 struct RecordingCodec {
     requests: Arc<Mutex<Vec<Value>>>,
+    /// `add_special_tokens` of each `encode_text` call.
+    text_flags: Arc<Mutex<Vec<bool>>>,
 }
 
 impl PromptCodec for RecordingCodec {
@@ -93,7 +95,11 @@ impl PromptCodec for RecordingCodec {
         Ok(vec![11, 12, 13])
     }
 
-    fn encode_text(&self, _text: &str, _add_special_tokens: bool) -> Result<Vec<u32>, PromptError> {
+    fn encode_text(&self, _text: &str, add_special_tokens: bool) -> Result<Vec<u32>, PromptError> {
+        self.text_flags
+            .lock()
+            .expect("codec log")
+            .push(add_special_tokens);
         Ok(vec![11])
     }
 
@@ -1120,5 +1126,46 @@ async fn anthropic_parses_dsml_tool_calls_buffered_and_streamed() {
             .iter()
             .any(|(_, data)| { data["delta"]["type"] == "input_json_delta" }),
         "{events:?}"
+    );
+}
+
+/// The `add_special_tokens` flags `/v1/completions` hands the codec for `extra` (doc 11 P2).
+async fn completion_text_flags(extra: Value) -> Vec<bool> {
+    let codec = RecordingCodec::default();
+    let flags = Arc::clone(&codec.text_flags);
+    let app = router(
+        AppState::new(Arc::new(
+            MockEngine::new(MODEL)
+                .with_capabilities(Capabilities::ALL)
+                .content(&["ok"]),
+        ))
+        .with_fixed_time(FIXED_TIME)
+        .with_tokenizer(Arc::new(codec)),
+    );
+    let mut body = json!({"model": MODEL, "prompt": "Hello", "max_tokens": 2});
+    for (key, value) in extra.as_object().expect("an object") {
+        body[key] = value.clone();
+    }
+    let (status, bytes) = send(app, "/v1/completions", &body).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let flags = flags.lock().expect("codec log").clone();
+    flags
+}
+
+#[tokio::test]
+async fn completions_default_add_special_tokens_true_reaches_the_codec() {
+    assert_eq!(completion_text_flags(json!({})).await, vec![true]);
+}
+
+#[tokio::test]
+async fn completions_add_special_tokens_false_is_honoured() {
+    assert_eq!(
+        completion_text_flags(json!({"add_special_tokens": false})).await,
+        vec![false]
     );
 }
