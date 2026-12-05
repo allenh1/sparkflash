@@ -210,16 +210,6 @@ pub trait PromptCodec: Send + Sync {
         }
     }
 
-    /// The control tokens a reply's text keeps when a request skips special tokens.
-    ///
-    /// A dialect whose response layer frames a tool call with markers that are control tokens of
-    /// its tokenizer (Qwen4's `<tool_call>` and `</tool_call>`) names them here: a reply decoded
-    /// without them leaves the layer a bare call body it cannot find, and the call reaches the
-    /// client as text. Every other control token is still skipped. Empty by default.
-    fn reply_markers(&self) -> Vec<u32> {
-        Vec::new()
-    }
-
     /// The model's image front end, when it has vision.
     ///
     /// This lives on the prompt codec because both are model-owned front ends selected together

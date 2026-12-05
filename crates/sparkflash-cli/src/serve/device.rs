@@ -53,6 +53,7 @@ use sparkflash_api::engine::{
     Capabilities, ClusterStatsSnapshot, EngineEvent, EngineRequest, FinishReason, MAX_SEQ_LEN_ENV,
     MODEL_ID, MissingCapability,
 };
+use sparkflash_api::reply::ReasoningIds;
 use sparkflash_api::telemetry_types::DSparkStepStats;
 use sparkflash_api::{AppState, Metrics};
 use sparkflash_model::numerics::ConfigKey;
@@ -92,9 +93,8 @@ const SAMPLING_EPS: f32 = 1e-5;
 /// The fabric the device path reports: NCCL over the RoCE rail, plus the TCP control channel.
 const DEVICE_FABRIC: &str = "nccl roce tp4 device";
 
-/// The template's reasoning close and the end of sequence, resolved by name from the tokenizer
-/// (the open is the codec's: [`sparkflash_model::prompt::PromptCodec::opens_thinking`]).
-const THINK_END: &str = "</think>";
+/// The end of sequence, resolved by name from the tokenizer. The reasoning close is the reply
+/// format's ([`sparkflash_api::reply::Reply::reasoning_ids`], D189).
 const END_OF_SEQUENCE: &str = "<｜end▁of▁sentence｜>";
 
 /// Set once a worker has read rank 0's End, so its watchdog does not treat the close that
@@ -255,8 +255,8 @@ struct Pending {
     /// Whether the template opened a reasoning block: the output starts in the reasoning channel.
     reasoning: bool,
     skip_special_tokens: bool,
-    /// The control tokens the text keeps when special tokens are skipped: the codec's
-    /// [`sparkflash_model::prompt::PromptCodec::reply_markers`].
+    /// The control tokens the text keeps when special tokens are skipped: the reply format's
+    /// markers ([`sparkflash_api::reply::Reply::marker_ids`]).
     markers: Arc<[u32]>,
     stop: Vec<String>,
     enqueued_at: Instant,
@@ -271,7 +271,7 @@ pub struct DeviceDriver {
     vocab_size: usize,
     /// The checkpoint's prompt codec: whether a prompt left its thinking block open.
     codec: Arc<dyn sparkflash_model::prompt::PromptCodec>,
-    /// The codec's reply markers: control tokens every stream's text keeps.
+    /// The reply format's markers: control tokens every stream's text keeps.
     markers: Arc<[u32]>,
     end_of_sequence: u32,
     /// The end-of-sequence id, then the checkpoint's other turn ends (`Tokens::turn_ends`).
@@ -699,10 +699,10 @@ impl Live {
         &mut self,
         tokens: &[u32],
         tokenizer: &HfTokenizerEncoder,
-        think_end: Option<u32>,
+        reasoning: Option<ReasoningIds>,
         metrics: &Metrics,
     ) -> bool {
-        self.emit_scored(tokens, &[], tokenizer, think_end, metrics)
+        self.emit_scored(tokens, &[], tokenizer, reasoning, metrics)
     }
 
     /// [`Self::emit`] with each token's scored row (`scores`, one a token, or none for a request
@@ -714,7 +714,7 @@ impl Live {
         tokens: &[u32],
         scores: &[Vec<f32>],
         tokenizer: &HfTokenizerEncoder,
-        think_end: Option<u32>,
+        reasoning: Option<ReasoningIds>,
         metrics: &Metrics,
     ) -> bool {
         let wanted = self.pending.logprobs.wants_sample();
@@ -749,7 +749,7 @@ impl Live {
                 },
                 None => None,
             };
-            if !self.emit_token(token, tokenizer, think_end, metrics) {
+            if !self.emit_token(token, tokenizer, reasoning, metrics) {
                 return false;
             }
             if let Some(entry) = entry {
@@ -802,7 +802,7 @@ impl Live {
         &mut self,
         token: u32,
         tokenizer: &HfTokenizerEncoder,
-        think_end: Option<u32>,
+        reasoning: Option<ReasoningIds>,
         metrics: &Metrics,
     ) -> bool {
         self.completion_tokens += 1;
@@ -812,13 +812,16 @@ impl Live {
             metrics.observe_time_to_first_token(self.pending.enqueued_at.elapsed().as_secs_f64());
             self.ttft = Some(self.started.elapsed());
         }
-        if self.reasoning && Some(token) == think_end {
+        let close = reasoning.filter(|ids| ids.close == token);
+        if self.reasoning
+            && let Some(close) = close
+        {
             self.reasoning_tokens += 1;
             if self.pending_end {
                 // Two delimiters with no token between them: the first was quoted, so it is
                 // reasoning text, not the channel boundary.
-                self.send(EngineEvent::ReasoningDelta(THINK_END.to_owned()));
-                self.reasoning_tail = Some('>');
+                self.send(EngineEvent::ReasoningDelta(close.close_text.to_owned()));
+                self.reasoning_tail = close.close_text.chars().next_back();
             }
             self.pending_end = true;
             return true;
@@ -837,8 +840,10 @@ impl Live {
             let quoted = self.reasoning_tail == Some('`')
                 && piece.as_deref().is_some_and(|text| text.starts_with('`'));
             if quoted {
-                self.send(EngineEvent::ReasoningDelta(THINK_END.to_owned()));
-                self.reasoning_tail = Some('>');
+                // A delimiter is pending only where the format's close was resolved.
+                let close_text = reasoning.map_or("", |ids| ids.close_text);
+                self.send(EngineEvent::ReasoningDelta(close_text.to_owned()));
+                self.reasoning_tail = close_text.chars().next_back();
             } else {
                 // The content channel starts after the delimiter, with its own decoder.
                 self.reasoning = false;
@@ -1167,7 +1172,8 @@ struct HubLink {
     /// Fired at the first tick: the epoch is open and HTTP may bind.
     ready: Option<mpsc::Sender<()>>,
     tokenizer: HfTokenizerEncoder,
-    think_end: Option<u32>,
+    /// The reply format's reasoning ids: the close splits the reasoning channel.
+    reasoning: Option<ReasoningIds>,
     metrics: Arc<Metrics>,
     /// The requests on the device, by sequence id.
     live: std::collections::BTreeMap<u64, Live>,
@@ -1304,7 +1310,7 @@ impl DeviceLink for HubLink {
             tokens,
             scores,
             &self.tokenizer,
-            self.think_end,
+            self.reasoning,
             &self.metrics,
         ) && !last
             && !self.ending.contains(&seq)
@@ -1798,7 +1804,19 @@ fn start_leader(
         ),
     ));
     let id = |name: &str| tokenizer.tokenizer().token_to_id(name);
-    let think_end = id(THINK_END);
+    // The reasoning close and the reply's markers are the format's spellings in this vocabulary
+    // (D189): the same ids as the `</think>` and call tags every served model spells today.
+    let reasoning = reply.reasoning_ids(|spelling| tokenizer.tokenizer().token_to_id(spelling));
+    let special_ids: std::collections::HashMap<String, u32> = tokenizer
+        .tokenizer()
+        .get_added_tokens_decoder()
+        .into_iter()
+        .filter(|(_, token)| token.special)
+        .map(|(id, token)| (token.content, id))
+        .collect();
+    let markers: Arc<[u32]> = reply
+        .marker_ids(|spelling| special_ids.get(spelling).copied())
+        .into();
     // The stop token is the file's, not this build's: a tokenizer from another family stops on its
     // own token (GLM's release ends on `<|endoftext|>`, not `</s>`). The engine's own name is
     // tried first, so a family that has it is unchanged; else the first candidate the file does
@@ -1857,7 +1875,7 @@ fn start_leader(
         jobs: queued,
         ready: Some(ready),
         tokenizer,
-        think_end,
+        reasoning,
         metrics: Arc::clone(&metrics),
         live: std::collections::BTreeMap::new(),
         ending: Vec::new(),
@@ -1876,7 +1894,7 @@ fn start_leader(
         max_model_len: device.max_model_len,
         // The checkpoint's own rows: a forced id is bounded by the model served, not DeepSeek's.
         vocab_size: architecture.vocab_size,
-        markers: codec.0.reply_markers().into(),
+        markers,
         codec: Arc::clone(&codec.0),
         end_of_sequence,
         stop_ids: architecture.tokens.turn_ends(end_of_sequence),
@@ -2303,26 +2321,39 @@ mod tests {
         (reasoning, content)
     }
 
+    /// DSML's reasoning ids in the reference vocabulary: the format's close is the `</think>`
+    /// id the device split on before the format named it (D189).
+    fn deepseek_reasoning(tokenizer: &HfTokenizerEncoder) -> ReasoningIds {
+        let reasoning = sparkflash_api::reply::Reply::router_default()
+            .reasoning_ids(|spelling| tokenizer.tokenizer().token_to_id(spelling))
+            .expect("DSML's reasoning close is one token of the reference vocabulary");
+        assert_eq!(
+            Some(reasoning.close),
+            tokenizer.tokenizer().token_to_id("</think>"),
+            "the reference tokenizer spells the delimiter"
+        );
+        assert_eq!(reasoning.close_text, "</think>");
+        reasoning
+    }
+
     #[test]
     fn a_real_delimiter_splits_the_reasoning_from_the_content() {
         let tokenizer = tokenizer();
-        let think_end = tokenizer
-            .tokenizer()
-            .token_to_id("</think>")
-            .expect("the reference tokenizer spells the delimiter");
+        let reasoning = deepseek_reasoning(&tokenizer);
+        let think_end = reasoning.close;
         let (mut live, mut answers) = live();
         let metrics = Metrics::new();
         assert!(live.emit(
             &ids(&tokenizer, "Weigh the options."),
             &tokenizer,
-            Some(think_end),
+            Some(reasoning),
             &metrics
         ));
-        assert!(live.emit(&[think_end], &tokenizer, Some(think_end), &metrics));
+        assert!(live.emit(&[think_end], &tokenizer, Some(reasoning), &metrics));
         assert!(live.emit(
             &ids(&tokenizer, "Use the second one."),
             &tokenizer,
-            Some(think_end),
+            Some(reasoning),
             &metrics
         ));
         let (reasoning, content) = drain(&mut answers);
@@ -2333,31 +2364,29 @@ mod tests {
     #[test]
     fn a_delimiter_quoted_in_inline_code_does_not_close_the_reasoning() {
         let tokenizer = tokenizer();
-        let think_end = tokenizer
-            .tokenizer()
-            .token_to_id("</think>")
-            .expect("the reference tokenizer spells the delimiter");
+        let reasoning = deepseek_reasoning(&tokenizer);
+        let think_end = reasoning.close;
         let (mut live, mut answers) = live();
         let metrics = Metrics::new();
         assert!(live.emit(
             &ids(&tokenizer, "The model can write `"),
             &tokenizer,
-            Some(think_end),
+            Some(reasoning),
             &metrics
         ));
-        assert!(live.emit(&[think_end], &tokenizer, Some(think_end), &metrics));
+        assert!(live.emit(&[think_end], &tokenizer, Some(reasoning), &metrics));
         assert!(live.emit(
             &ids(&tokenizer, "` inside its reasoning. "),
             &tokenizer,
-            Some(think_end),
+            Some(reasoning),
             &metrics
         ));
         // The real delimiter: the reasoning tail is a space, not a backtick.
-        assert!(live.emit(&[think_end], &tokenizer, Some(think_end), &metrics));
+        assert!(live.emit(&[think_end], &tokenizer, Some(reasoning), &metrics));
         assert!(live.emit(
             &ids(&tokenizer, "Done."),
             &tokenizer,
-            Some(think_end),
+            Some(reasoning),
             &metrics
         ));
         let (reasoning, content) = drain(&mut answers);
@@ -2371,23 +2400,21 @@ mod tests {
     #[test]
     fn content_that_starts_with_a_backtick_is_still_content() {
         let tokenizer = tokenizer();
-        let think_end = tokenizer
-            .tokenizer()
-            .token_to_id("</think>")
-            .expect("the reference tokenizer spells the delimiter");
+        let reasoning = deepseek_reasoning(&tokenizer);
+        let think_end = reasoning.close;
         let (mut live, mut answers) = live();
         let metrics = Metrics::new();
         assert!(live.emit(
             &ids(&tokenizer, "Use "),
             &tokenizer,
-            Some(think_end),
+            Some(reasoning),
             &metrics
         ));
-        assert!(live.emit(&[think_end], &tokenizer, Some(think_end), &metrics));
+        assert!(live.emit(&[think_end], &tokenizer, Some(reasoning), &metrics));
         assert!(live.emit(
             &ids(&tokenizer, "`cargo test`"),
             &tokenizer,
-            Some(think_end),
+            Some(reasoning),
             &metrics
         ));
         let (reasoning, content) = drain(&mut answers);
@@ -2429,24 +2456,22 @@ mod tests {
     #[test]
     fn two_delimiters_side_by_side_keep_the_first_as_reasoning() {
         let tokenizer = tokenizer();
-        let think_end = tokenizer
-            .tokenizer()
-            .token_to_id("</think>")
-            .expect("the reference tokenizer spells the delimiter");
+        let reasoning = deepseek_reasoning(&tokenizer);
+        let think_end = reasoning.close;
         let (mut live, mut answers) = live();
         let metrics = Metrics::new();
         assert!(live.emit(
             &ids(&tokenizer, "Tail "),
             &tokenizer,
-            Some(think_end),
+            Some(reasoning),
             &metrics
         ));
-        assert!(live.emit(&[think_end], &tokenizer, Some(think_end), &metrics));
-        assert!(live.emit(&[think_end], &tokenizer, Some(think_end), &metrics));
+        assert!(live.emit(&[think_end], &tokenizer, Some(reasoning), &metrics));
+        assert!(live.emit(&[think_end], &tokenizer, Some(reasoning), &metrics));
         assert!(live.emit(
             &ids(&tokenizer, "Body"),
             &tokenizer,
-            Some(think_end),
+            Some(reasoning),
             &metrics
         ));
         let (reasoning, content) = drain(&mut answers);

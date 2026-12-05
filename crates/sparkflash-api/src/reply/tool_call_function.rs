@@ -386,8 +386,8 @@ impl FunctionReplyEngine {
     /// it on the `</think>` id): only the calls are lifted out of the content.
     ///
     /// Where the `<tool_call>` markers are control tokens of the tokenizer (Qwen4's), the wrapped
-    /// engine keeps them in its text because the codec names them
-    /// ([sparkflash_model::PromptCodec::reply_markers]).
+    /// engine keeps them in its text because the format names them
+    /// ([crate::reply::Reply::marker_ids]).
     #[must_use]
     pub fn calls(inner: Arc<dyn InferenceEngine>) -> Arc<dyn InferenceEngine> {
         Arc::new(Self {
