@@ -251,19 +251,13 @@ impl PromptCodec for DoryCodec {
     }
 }
 
-/// The prompt codec and dialect of a checkpoint.
-///
-/// The family's registration ([sparkflash_model::Arm::tokenizer]) declares the dialect of an arm
-/// whose tokenizer carries no marker of its own (Inkling, DeepSeek) and Dory's template over
-/// ChatML's turns; GLM's and ChatML's markers name themselves, which is also how a family with
-/// no registration is read.
-pub(super) fn codec(
+/// The tokenizer a run reads: an explicit --tokenizer wins over the one beside the weights; a
+/// run without it reads the checkpoint's own tokenizer.json.
+fn tokenizer_path(
     directory: &Path,
     architecture: &Architecture,
     configured: Option<&Path>,
-) -> Result<(Arc<dyn PromptCodec>, Dialect), String> {
-    // An explicit --tokenizer wins over the one beside the weights; a run without it reads the
-    // checkpoint's own tokenizer.json.
+) -> Result<PathBuf, String> {
     let tokenizer = configured.map_or_else(
         || directory.join("tokenizer.json"),
         std::path::Path::to_path_buf,
@@ -282,26 +276,39 @@ pub(super) fn codec(
             ),
         });
     }
+    Ok(tokenizer)
+}
+
+/// Dory's codec (D172): its released template over ChatML's turns. Dory's ChatML tokenizer has
+/// no Qwen <|endoftext|> or image delimiters, and its template is not Qwen's: it opens an empty
+/// system turn and never injects a reasoning-effort instruction.
+fn dory_codec(
+    directory: &Path,
+    architecture: &Architecture,
+    configured: Option<&Path>,
+) -> Result<(Arc<dyn PromptCodec>, Dialect), String> {
+    let tokenizer = tokenizer_path(directory, architecture, configured)?;
+    let inner = sparkflash_api::qwen_codec::QwenCodec::chatml_from_path_with_architecture(
+        &tokenizer,
+        architecture,
+    )?;
+    Ok((Arc::new(DoryCodec { inner }), Dialect::Dory))
+}
+
+/// The prompt codec and dialect of a checkpoint.
+///
+/// The family's registration ([sparkflash_model::Arm::tokenizer]) declares the dialect of an arm
+/// whose tokenizer carries no marker of its own (Inkling, DeepSeek); GLM's and ChatML's markers
+/// name themselves, which is also how a family with no registration is read. Dory never comes
+/// here ([dory_codec]).
+pub(super) fn codec(
+    directory: &Path,
+    architecture: &Architecture,
+    configured: Option<&Path>,
+) -> Result<(Arc<dyn PromptCodec>, Dialect), String> {
+    let tokenizer = tokenizer_path(directory, architecture, configured)?;
     let declared = sparkflash_model::arm_for_family(&architecture.family)
         .and_then(|arm| arm.tokenizer().dialect);
-    if declared == Some(Dialect::Dory) {
-        let text = std::fs::read_to_string(&tokenizer)
-            .map_err(|error| format!("cannot read {}: {error}", tokenizer.display()))?;
-        let glm = text.contains(sparkflash_api::glm_codec::GMASK)
-            && text.contains(sparkflash_api::glm_codec::SOP);
-        let chatml = text.contains(sparkflash_api::qwen_codec::IM_START)
-            && text.contains(sparkflash_api::qwen_codec::IM_END);
-        if chatml && !glm {
-            // Dory's ChatML tokenizer has no Qwen <|endoftext|> or image delimiters, and its
-            // released template is not Qwen's: it opens an empty system turn and never injects a
-            // reasoning-effort instruction.
-            let inner = sparkflash_api::qwen_codec::QwenCodec::chatml_from_path_with_architecture(
-                &tokenizer,
-                architecture,
-            )?;
-            return Ok((Arc::new(DoryCodec { inner }), Dialect::Dory));
-        }
-    }
     sparkflash_api::prompt_source::legacy_codec(&tokenizer, architecture, declared, &|path| {
         sparkflash_model_deepseek_v41::encoding::TokenizerSeam::from_path(path)
             .map(|seam| Arc::new(seam) as Arc<dyn PromptCodec>)
@@ -427,11 +434,21 @@ pub(crate) fn serve(options: &ServeOptions) -> Result<ExitCode, String> {
             checkpoint.model_id
         ));
     }
-    let (seam, dialect) = codec(
-        &checkpoint.directory,
-        &checkpoint.architecture,
-        options.tokenizer.as_deref(),
-    )?;
+    // Dory builds its own codec in its own branch (D172); every other family goes through the
+    // shared codec choice.
+    let (seam, dialect) = if checkpoint.plan.family() == "dory" {
+        dory_codec(
+            &checkpoint.directory,
+            &checkpoint.architecture,
+            options.tokenizer.as_deref(),
+        )?
+    } else {
+        codec(
+            &checkpoint.directory,
+            &checkpoint.architecture,
+            options.tokenizer.as_deref(),
+        )?
+    };
     // A canonical family's served descriptor takes its capabilities from the registry, so the
     // dynamic route does not re-advertise a control the arm's template does not consume.
     let capabilities = sparkflash_model::find_model_by_type(&checkpoint.architecture.family)
@@ -1061,6 +1078,41 @@ mod tests {
         assert!(!device_family("acme_custom_flash", nowhere));
         // A Qwen3.5-MoE checkpoint is the device arm's only when its formats are.
         assert!(!device_family("qwen3_5_moe", nowhere));
+    }
+
+    #[test]
+    fn a_dory_checkpoint_never_reaches_the_shared_codec_selection() {
+        // D172: Dory builds its codec in its own branch (dory_codec); the shared choice refuses it
+        // even when its tokenizer carries ChatML's markers.
+        let config = include_str!(
+            "../../../sparkflash-model-dory/config/nvidia_nemotron_labs_dory1_0_4b_bf16.hf.json"
+        );
+        let architecture =
+            sparkflash_model::Architecture::from_json(config).expect("the Dory config parses");
+        let directory = tempfile::tempdir().expect("a temporary checkpoint");
+        let tokenizer = directory.path().join("tokenizer.json");
+        let added: Vec<_> = [
+            sparkflash_api::qwen_codec::IM_START,
+            sparkflash_api::qwen_codec::IM_END,
+        ]
+        .iter()
+        .enumerate()
+        .map(|(id, content)| {
+            serde_json::json!({"id": id, "content": content, "special": true,
+                "single_word": false, "lstrip": false, "rstrip": false, "normalized": false})
+        })
+        .collect();
+        std::fs::write(
+            &tokenizer,
+            serde_json::json!({"added_tokens": added, "model": {"type": "WordLevel",
+                "vocab": {"a": 9}, "unk_token": "a"}})
+            .to_string(),
+        )
+        .expect("the tokenizer is written");
+        let refused = super::codec(directory.path(), &architecture, Some(&tokenizer))
+            .err()
+            .expect("the shared choice refuses Dory");
+        assert!(refused.contains("D172"), "{refused}");
     }
 
     #[test]
