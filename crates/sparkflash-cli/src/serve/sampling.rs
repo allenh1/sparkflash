@@ -23,11 +23,13 @@ use sparkflash_model::{
     GenerationConfig, ModelProfile, SamplingPolicy, SamplingProfile, StatedSampling, ThinkingRecipe,
 };
 
-/// The `[sampling]` section of a family's carried profile with the environment applied; the
-/// default section (no recipe) for a family that carries none.
-pub(super) fn family_section(family: &str) -> Result<SamplingProfile, String> {
-    let toml = super::pack::profile_toml_for_family(family);
-    section_of(toml, family)
+/// The `[sampling]` section of the carried profile of the release `architecture` describes, with
+/// the environment applied; the default section (no recipe) for a release that carries none.
+pub(super) fn release_section(
+    architecture: &sparkflash_model::Architecture,
+) -> Result<SamplingProfile, String> {
+    let toml = super::pack::profile_toml_for(architecture)?;
+    section_of(toml, &architecture.family)
 }
 
 fn section_of(toml: Option<&str>, name: &str) -> Result<SamplingProfile, String> {

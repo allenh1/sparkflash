@@ -70,8 +70,8 @@ pub const DEFAULT_MODEL_ID: &str = sparkflash_model::DEFAULT_MODEL_ID;
 /// The control-plane weight selector for Qwen3.8-Flash-Next (NVFP4).
 pub const QWEN_WEIGHTS_ID: &str = sparkflash_model::descriptor::QWEN38_FLASH_NEXT_WEIGHTS_ID;
 
-/// The control-plane weight selector for the official Qwen3.8-Flash-Next FP8 release: the same
-/// pack engine and world, with its own weights id.
+/// The control-plane weight selector for the official Qwen3.8-Flash-Next FP8 release: the
+/// one-rank pack (the NVFP4 release serves on the base as a four-rank group, doc 11 C1).
 pub const QWEN_FP8_WEIGHTS_ID: &str =
     sparkflash_model::descriptor::QWEN38_FLASH_NEXT_FP8_WEIGHTS_ID;
 
@@ -96,6 +96,9 @@ pub const QWEN_ENGINE_ID: &str = sparkflash_model::arms::engine::QWEN;
 
 /// The canonical Hugging Face id of the Qwen3.8-Flash-Next checkpoint.
 pub const QWEN_MODEL_ID: &str = sparkflash_model::descriptor::QWEN38_FLASH_NEXT_ID;
+
+/// The canonical Hugging Face id of the official Qwen3.8-Flash-Next FP8 checkpoint.
+pub const QWEN_FP8_MODEL_ID: &str = sparkflash_model::descriptor::QWEN38_FLASH_NEXT_FP8_ID;
 
 /// The control-plane weight selector for the GLM-5.3-Flash FP8 checkpoint.
 pub const GLM_WEIGHTS_ID: &str = sparkflash_model::descriptor::GLM53_FLASH_WEIGHTS_ID;
@@ -180,24 +183,27 @@ pub struct ModelProfile {
 }
 
 /// The deployment fields for the weights selector: the row its arm's registration states
-/// ([sparkflash_model::Arm::deployment]), or a panic naming the unregistered family.
-fn deployment_for(weights: &str) -> sparkflash_model::Deployment {
+/// ([sparkflash_model::Arm::deployment]), or `None` for a release the console does not launch
+/// (its arm states no row, as Qwen4's does while it is served by hand). A registry model with no
+/// arm at all is a panic naming it: the registry and `ARMS` are one table.
+fn deployment_for(weights: &str) -> Option<sparkflash_model::Deployment> {
     sparkflash_model::arm_for_weights(weights)
-        .and_then(|arm| arm.deployment())
-        .unwrap_or_else(|| panic!("no web deployment profile for the registry weights {weights}"))
+        .unwrap_or_else(|| panic!("no ARMS entry for the registry weights {weights}"))
+        .deployment()
 }
 
 /// Every model family the web control plane can configure.
 ///
 /// The identity fields (model_type, label, id, weights, context) are the model registry's and the
 /// deployment fields are its arm's registration, so a new registry model is configurable here
-/// once its `sparkflash_model::ARMS` entry states a deployment row.
+/// once its `sparkflash_model::ARMS` entry states a deployment row; one that states none is not
+/// listed.
 pub static MODEL_PROFILES: LazyLock<Vec<ModelProfile>> = LazyLock::new(|| {
     sparkflash_model::MODELS
         .iter()
-        .map(|model| {
-            let deployment = deployment_for(&model.weights_id);
-            ModelProfile {
+        .filter_map(|model| {
+            let deployment = deployment_for(&model.weights_id)?;
+            Some(ModelProfile {
                 model_type: &model.model_type,
                 label: &model.label,
                 search: deployment.search,
@@ -212,7 +218,7 @@ pub static MODEL_PROFILES: LazyLock<Vec<ModelProfile>> = LazyLock::new(|| {
                 lane_group: deployment.lane_group,
                 base: sparkflash_model::arm_for_weights(&model.weights_id)
                     .is_some_and(|arm| arm.source().route == sparkflash_model::Route::Base),
-            }
+            })
         })
         .collect()
 });
@@ -718,7 +724,7 @@ impl SparkConfig {
             )));
         }
         self.validate_lane_knobs()?;
-        let solo = self.is_qwen() || self.is_dynamic();
+        let solo = self.is_solo_pack() || self.is_dynamic();
         let expected_nodes = if solo { SOLO_WORLD_SIZE } else { WORLD_SIZE };
         if self.cluster.nodes.len() != expected_nodes {
             let topology = if solo {
@@ -1240,13 +1246,14 @@ impl SparkConfig {
         self.engine.kind == DYNAMIC_ENGINE_ID
     }
 
-    /// Whether the selected weights are the TP=1 Qwen pack.
+    /// Whether the selected weights serve on a one-rank crate pack: its arm's registration
+    /// states world 1 and a route other than the base ([ModelProfile::base]). The registration
+    /// answers, so a release that moves onto the base leaves this set without an edit here.
     #[must_use]
-    pub fn is_qwen(&self) -> bool {
-        matches!(
-            self.model.weights.as_str(),
-            QWEN_WEIGHTS_ID | QWEN_FP8_WEIGHTS_ID
-        )
+    pub fn is_solo_pack(&self) -> bool {
+        !self.is_dynamic()
+            && profile_for_weights(&self.model.weights)
+                .is_some_and(|profile| !profile.base && profile.world_size == SOLO_WORLD_SIZE)
     }
 
     /// Whether the selected weights are the TP=4 GLM-5.3-Flash pack.
@@ -1392,13 +1399,13 @@ impl SparkConfig {
 
     /// Whether the node check should require a conversion manifest beside this rank's file.
     ///
-    /// The Qwen pack's converter writes one rank file and no manifest; that file is the
-    /// completion marker. The base's converter (V4.1's, and Inkling's since it serves on the base)
-    /// writes a manifest after each rank file. GLM keeps the rank-file marker it had when its own
+    /// A one-rank pack's converter writes one rank file and no manifest; that file is the
+    /// completion marker. The base's converter (V4.1's, and every family that serves on the
+    /// base, Inkling and Qwen3.8 NVFP4 among them) writes a manifest after each rank file. GLM keeps the rank-file marker it had when its own
     /// converter wrote no manifest.
     #[must_use]
     pub fn requires_conversion_manifest(&self) -> bool {
-        !(self.is_glm() || self.is_qwen() || self.is_dynamic())
+        !(self.is_glm() || self.is_solo_pack() || self.is_dynamic())
     }
 
     /// The single-node launcher script, next to the four-node one.
@@ -1733,9 +1740,9 @@ impl SparkConfig {
             "SPARKFLASH_LOG_ROOT".to_owned(),
             self.node_path(&self.paths.log_root).display().to_string(),
         );
-        // A converted Qwen rank file is one slab read instead of 77.8 GiB of per-tensor uploads.
-        // The checkpoint stays the configuration, tokenizer and host-paged PLE source.
-        if self.is_qwen() {
+        // A one-rank pack's converted rank file is one slab read instead of its per-tensor
+        // uploads. The checkpoint stays the configuration, tokenizer and host-paged PLE source.
+        if self.is_solo_pack() {
             env.insert(
                 "SPARKFLASH_QWEN_CONVERTED_DIR".to_owned(),
                 self.converted_path().display().to_string(),
@@ -1914,9 +1921,16 @@ mod tests {
 
     #[test]
     fn model_profiles_take_their_identity_from_the_model_registry() {
-        assert_eq!(MODEL_PROFILES.len(), sparkflash_model::MODELS.len());
         assert_eq!(SUPPORTED_WEIGHTS, sparkflash_model::WEIGHT_IDS);
+        let mut listed = 0;
         for model in sparkflash_model::MODELS.iter() {
+            // A release whose arm states no deployment row is not listed, and nothing else is
+            // missing.
+            if deployment_for(&model.weights_id).is_none() {
+                assert!(profile_for_weights(&model.weights_id).is_none());
+                continue;
+            }
+            listed += 1;
             let profile = profile_for_weights(&model.weights_id).unwrap_or_else(|| {
                 panic!(
                     "the registry weights {} has no web profile",
@@ -1935,6 +1949,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("model_type {} has no profile", model.model_type));
             assert_eq!(family.model_type, model.model_type);
         }
+        assert_eq!(MODEL_PROFILES.len(), listed);
     }
 
     #[test]
@@ -1977,15 +1992,15 @@ mod tests {
     #[test]
     fn a_solo_qwen_plan_validates_and_uses_the_local_launcher() {
         let mut config = SparkConfig::default();
-        config.model.weights = QWEN_WEIGHTS_ID.to_owned();
-        config.model.id = QWEN_MODEL_ID.to_owned();
-        config.model.checkpoint = "/data/Qwen3.8-Flash-Next-NVFP4".to_owned();
+        config.model.weights = QWEN_FP8_WEIGHTS_ID.to_owned();
+        config.model.id = QWEN_FP8_MODEL_ID.to_owned();
+        config.model.checkpoint = "/data/Qwen3.8-Flash-Next-FP8".to_owned();
         config.model.cubins.clear();
         config.engine.kind = QWEN_ENGINE_ID.to_owned();
         config.runtime.max_context_tokens = QWEN_CONTEXT_TOKENS;
         config.cluster.nodes = vec![NodeConfig::new("this-spark.local", "", true)];
         config.validate().expect("solo Qwen validates");
-        assert!(config.is_qwen());
+        assert!(config.is_solo_pack());
         assert!(config.is_solo());
         assert_eq!(config.world_size(), 1);
         assert!(config.requires_conversion());
@@ -1993,15 +2008,12 @@ mod tests {
         assert!(!config.requires_cubins());
         assert_eq!(config.max_context_tokens(), QWEN_CONTEXT_TOKENS);
         let env = config.local_launch_env();
-        assert_eq!(env["SPARKFLASH_MODEL"], QWEN_WEIGHTS_ID);
+        assert_eq!(env["SPARKFLASH_MODEL"], QWEN_FP8_WEIGHTS_ID);
         assert_eq!(
             env["SPARKFLASH_QWEN_CONVERTED_DIR"],
             config.converted_path().display().to_string()
         );
-        assert_eq!(
-            env["SPARKFLASH_CHECKPOINT"],
-            "/data/Qwen3.8-Flash-Next-NVFP4"
-        );
+        assert_eq!(env["SPARKFLASH_CHECKPOINT"], "/data/Qwen3.8-Flash-Next-FP8");
         assert_eq!(env["SPARKFLASH_CONTEXT"], QWEN_CONTEXT_TOKENS.to_string());
         assert!(!env.contains_key("SPARK_NODES"));
 
@@ -2013,6 +2025,37 @@ mod tests {
         let mut four = SparkConfig::default();
         four.cluster.nodes = vec![NodeConfig::new("this-spark.local", "", true)];
         let error = four.validate().expect_err("V4.1 on one node");
+        assert!(error.message.contains("exactly 4"), "{error}");
+    }
+
+    #[test]
+    fn the_qwen_nvfp4_plan_is_a_four_rank_base_group() {
+        // Qwen3.8 NVFP4 serves on the base (doc 11 C1): four ranks, the base's converter and its
+        // manifest, the cubin directory, and no one-rank slab directory.
+        let mut config = SparkConfig::default();
+        config.model.weights = QWEN_WEIGHTS_ID.to_owned();
+        config.model.id = QWEN_MODEL_ID.to_owned();
+        config.model.checkpoint = "/data/Qwen3.8-Flash-Next-NVFP4".to_owned();
+        config.engine.kind = QWEN_ENGINE_ID.to_owned();
+        config.runtime.max_context_tokens = QWEN_CONTEXT_TOKENS;
+        config
+            .validate()
+            .expect("the Qwen3.8 NVFP4 four-Spark plan validates");
+        assert!(config.is_base());
+        assert!(config.is_lane_group());
+        assert!(!config.is_solo_pack());
+        assert_eq!(config.world_size(), WORLD_SIZE);
+        assert!(config.requires_conversion());
+        assert!(config.requires_conversion_manifest());
+        assert!(config.requires_cubins());
+        assert!(
+            !config
+                .launch_env()
+                .contains_key("SPARKFLASH_QWEN_CONVERTED_DIR")
+        );
+
+        config.cluster.nodes = vec![NodeConfig::new("this-spark.local", "", true)];
+        let error = config.validate().expect_err("Qwen3.8 NVFP4 on one node");
         assert!(error.message.contains("exactly 4"), "{error}");
     }
 
@@ -2034,7 +2077,7 @@ mod tests {
         assert!(config.is_glm());
         assert!(config.is_base());
         assert!(config.is_lane_group());
-        assert!(!config.is_qwen());
+        assert!(!config.is_solo_pack());
         assert!(!config.is_solo());
         assert_eq!(config.world_size(), WORLD_SIZE);
         assert!(config.requires_conversion());

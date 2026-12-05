@@ -1601,17 +1601,20 @@ unsafe fn epoch_env(device: &DeviceServeOptions) {
     }
 }
 
-/// The families whose carried profile's `prefill` section the device arm installs at boot.
+/// The releases (by arm id) whose carried profile's `prefill` section the device arm installs at
+/// boot.
 ///
-/// Every other family's device epoch keeps reading the default profile with the environment's
+/// Every other release's device epoch keeps reading the default profile with the environment's
 /// overrides, as it always has: its carried profile was written for its own crate's arm and has
 /// not been checked against this one, so installing it would change what that model serves.
 /// Qwen4 was written for the base (it never had a crate arm); its prefill section names the
-/// base's own chunk and the one-plane BF16 activation (D168).
-const CARRIED_PREFILL_FAMILIES: &[&str] = &["inkling2", "qwen4_moe"];
+/// base's own chunk and the one-plane BF16 activation (D168). Qwen3.8 NVFP4's section holds only
+/// the 8192-row chunk the base measured (D152, m5qs34), which its m5 runs set by environment. The
+/// FP8 release of the same family is not listed: its chunk was never measured on the base.
+const CARRIED_PREFILL_ARMS: &[&str] = &["Inkling", "Qwen4 (FP8)", "Qwen"];
 
 /// Installs the default profile with the checkpoint's carried `prefill` section (and its
-/// identity) on this rank when its family is in [CARRIED_PREFILL_FAMILIES], the environment's
+/// identity) on this rank when its release is in [CARRIED_PREFILL_ARMS], the environment's
 /// overrides applied last, before the epoch reads it. Without it the epoch read
 /// [sparkflash_model::ModelProfile::default] wherever it asked `active_profile()`, so the
 /// profile's prefill settings (Inkling's `prefill.activation`, D155) were inert and only an
@@ -1633,10 +1636,13 @@ fn install_carried_prefill(
     };
     let (plan, _) = super::checkpoint_plan(checkpoint, world)?;
     let family = plan.family();
-    if !CARRIED_PREFILL_FAMILIES.contains(&family) {
+    let Some(arm) = sparkflash_model::arm_for(plan.architecture())? else {
+        return Ok(());
+    };
+    if !CARRIED_PREFILL_ARMS.contains(&arm.id()) {
         return Ok(());
     }
-    let Some(toml) = super::pack::profile_toml_for_family(family) else {
+    let Some(toml) = arm.profile_toml() else {
         return Ok(());
     };
     let carried = sparkflash_model::ModelProfile::from_toml(toml)
@@ -1901,7 +1907,7 @@ fn start_leader(
     // The checkpoint's stated defaults and its family profile's thinking recipe (D174, D192).
     let sampling = super::sampling::served(
         Some(checkpoint),
-        &super::sampling::family_section(&architecture.family)?,
+        &super::sampling::release_section(&architecture)?,
     )?;
     super::sampling::engine(&sampling, &driver)?;
     let state = AppState::new(Arc::new(driver))
