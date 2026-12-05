@@ -162,15 +162,17 @@ fn qwen_geometry() -> Result<QwenGeometry, String> {
 /// merge cells and the tower writes one row a merge cell.
 const GLM_SLOT_ROWS: usize = sparkflash_vision::plan::glm::MAX_TOKENS;
 
-/// The most merged rows one Qwen image makes: the codec's pixel budget over a cell's area, the
-/// same budget the front plans a canvas by.
+/// The most merged rows one Qwen image makes: the front end's budget, the release's own pixel
+/// budget under the host reference tower's grid limit, the same budget the front plans a canvas by.
 fn qwen_slot_rows() -> Result<usize, String> {
     let architecture = crate::plan::description().plan().architecture();
-    let codec = sparkflash_api::qwen_vision::QwenVisionCodec::from_architecture(architecture)
+    let limits = sparkflash_vision::front_end::FrontEndLimits {
+        max_merged_tokens: Some(sparkflash_api::qwen_codec::MAX_MERGED_TOKENS),
+    };
+    let front = sparkflash_vision::front_end::ImageFrontEnd::from_architecture(architecture, limits)
         .map_err(|error| format!("vision: {error}"))?
         .ok_or("vision: the checkpoint stores Qwen's tower and its description states none")?;
-    let cell = codec.cell();
-    Ok(codec.pixel_budget().1 / (cell * cell))
+    Ok(front.max_merged_tokens())
 }
 
 impl Tower {

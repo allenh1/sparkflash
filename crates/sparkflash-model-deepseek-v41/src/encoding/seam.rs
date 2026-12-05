@@ -827,6 +827,6 @@ impl PromptCodec for TokenizerSeam {
     }
 
     fn vision_codec(&self) -> Option<std::sync::Arc<dyn sparkflash_model::vision::VisionCodec>> {
-        Some(std::sync::Arc::new(*crate::vision::codec()))
+        Some(crate::vision::codec() as std::sync::Arc<dyn sparkflash_model::vision::VisionCodec>)
     }
 }

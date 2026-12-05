@@ -2721,6 +2721,7 @@ dependencies = [
  "image-webp",
  "png",
  "sha2",
+ "sparkflash-model",
  "thiserror 2.0.21",
  "zune-core",
  "zune-jpeg",
