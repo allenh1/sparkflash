@@ -203,9 +203,9 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
         // The compression instances name the released hidden width, the latent width the append
         // packages, the minimum ratio and the source's 2^21-position bound. The rule is generated
         // from kernels/instances.toml, so a width or ratio no instance built is refused by name.
-        // The plan's compression geometry takes its head_dim from the attention part (512 on the
-        // released arm and the proof build), which is the latent the append packs, so the
-        // generated set is the whole rule; no hand-written widening remains.
+        // The plan's compression geometry takes its head_dim from the MLA key/value latent (512
+        // on the released arm and the proof build), which is the row the append packs; the query
+        // head width is not that row.
         (Part::Csa2Compression, Image::Deepseek) => {
             // The append instance pins the latent it packs (512 on the released arm and on the
             // proof build); the compression pooling run plans its row at the compressed latent
@@ -6172,10 +6172,79 @@ mod tests {
                 .routed_shapes
                 .contains(&(4096, 32, 2))
         );
+        // The drafter compiles all six values into one cubin. The released and proof builds
+        // differ in every one of them except the latent, window and Markov rank the attention
+        // and Markov bodies read, so the correlated tuple is the rule rather than six loose sets.
+        assert!(
+            CATALOGUE_DEEPSEEK_MTP
+                .drafter_shapes
+                .contains(&(5120, 4, 3, 512, 128, 256))
+        );
+        assert!(
+            CATALOGUE_DEEPSEEK_MTP
+                .drafter_shapes
+                .contains(&(4096, 2, 2, 512, 128, 256))
+        );
+        assert_eq!(CATALOGUE_DEEPSEEK_MTP.drafter_shapes.len(), 2);
         assert_eq!(
             CATALOGUE_DEEPSEEK_MTP.intermediate_equals, None,
             "the MTP part has no intermediate geometry"
         );
+
+        let drafter = crate::PartGeometry {
+            hidden: 5120,
+            streams: 4,
+            taps: 3,
+            kv_lora: 512,
+            window: 128,
+            markov_rank: 256,
+            experts: 128,
+            top_k: 3,
+            ..crate::PartGeometry::new()
+        };
+        assert_eq!(CATALOGUE_DEEPSEEK_MTP.accepts(&drafter), Ok(()));
+        let proof = crate::PartGeometry {
+            hidden: 4096,
+            streams: 2,
+            taps: 2,
+            experts: 32,
+            top_k: 2,
+            ..drafter
+        };
+        assert_eq!(CATALOGUE_DEEPSEEK_MTP.accepts(&proof), Ok(()));
+        for (what, mixed) in [
+            (
+                "a Markov rank the released drafter was not compiled at",
+                crate::PartGeometry {
+                    markov_rank: 128,
+                    ..drafter
+                },
+            ),
+            (
+                "a tap count the released drafter was not compiled at",
+                crate::PartGeometry { taps: 2, ..drafter },
+            ),
+            (
+                "the proof build's stream count beside the released width",
+                crate::PartGeometry {
+                    streams: 2,
+                    ..drafter
+                },
+            ),
+            (
+                "the released width beside the proof build's taps",
+                crate::PartGeometry {
+                    hidden: 5120,
+                    taps: 2,
+                    ..proof
+                },
+            ),
+        ] {
+            assert!(
+                CATALOGUE_DEEPSEEK_MTP.accepts(&mixed).is_err(),
+                "{what} is refused: {mixed:?}"
+            );
+        }
 
         let routed = crate::PartGeometry {
             hidden: 5120,
@@ -6305,6 +6374,8 @@ mod tests {
         assert!(CATALOGUE_DEEPSEEK_MLA.hidden_in.contains(&5120));
         assert!(CATALOGUE_DEEPSEEK_MLA.hidden_in.contains(&4096));
         assert_eq!(CATALOGUE_DEEPSEEK_MLA.head_dim_in, &[512]);
+        assert_eq!(CATALOGUE_DEEPSEEK_MLA.kv_lora_in, &[512]);
+        assert_eq!(CATALOGUE_DEEPSEEK_MLA.window_in, &[128]);
         assert!(
             CATALOGUE_DEEPSEEK_MLA
                 .hidden_positions
@@ -6340,6 +6411,7 @@ mod tests {
             hidden: 5120,
             head_dim: 512,
             kv_lora: 512,
+            window: 128,
             heads: 16,
             world: 4,
             positions: 1 << 20,
@@ -6362,6 +6434,19 @@ mod tests {
         assert!(
             CATALOGUE_DEEPSEEK_MLA.accepts(&wider_context).is_err(),
             "the 4096-wide build does not inherit the 5120-wide instance's context"
+        );
+        let wrong_latent = crate::PartGeometry {
+            kv_lora: 128,
+            ..mla
+        };
+        assert!(
+            CATALOGUE_DEEPSEEK_MLA.accepts(&wrong_latent).is_err(),
+            "a KV latent no body was compiled for is refused"
+        );
+        let wrong_window = crate::PartGeometry { window: 64, ..mla };
+        assert!(
+            CATALOGUE_DEEPSEEK_MLA.accepts(&wrong_window).is_err(),
+            "a sliding window no body was compiled for is refused"
         );
         for (what, mixed) in [
             (

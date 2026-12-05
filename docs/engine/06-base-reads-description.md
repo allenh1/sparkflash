@@ -385,14 +385,25 @@ six so the compile group has one complete vocabulary; an entry reads only the on
 | `markov_rank` | 256 | markov, markov_seqs, markov_seqs_mma |
 
 **The catalogue.** Every released instance carries `catalogue = "deepseek-mtp"`. The k3 routed
-expert instances already prove that key's `(hidden, experts, top-k)` set, so
-`sparkflash-ops/build.rs` treats a `drafter` row as a hidden-width contributor only: it adds
-`hidden` but does not invent an experts/top-k triple the drafter does not have. The generated
-`CATALOGUE_DEEPSEEK_MTP` carries the two released/proof shapes — `hidden_in(&[4096, 5120])`,
-`routed_shapes = [(4096, 32, 2), (5120, 128, 3)]`, no intermediate width — and
-`(Part::Mtp, Image::Deepseek)` keeps using it. A geometry whose hidden width is neither 5120 nor
-4096, or whose routed triple is not one of those pairs, is refused by name by
-`ShapeConstraint::accepts`; there is no silent fallback.
+expert instances prove that key's `(hidden, experts, top-k)` set, and the drafter rows prove the
+six values their bodies compile. The generated rule is
+
+```text
+CATALOGUE_DEEPSEEK_MTP = ANY
+    .hidden_in(&[4096, 5120])
+    .routed_shapes(&[(4096, 32, 2), (5120, 128, 3)])
+    .drafter_shapes(&[(4096, 2, 2, 512, 128, 256), (5120, 4, 3, 512, 128, 256)])
+```
+
+The six-tuple is `(hidden, streams, taps, KV latent, window, Markov rank)`, one correlated shape
+rather than six independent sets: the 4096-wide build's two taps and two stream copies are not
+accepted beside the 5120-wide body's three. `(Part::Mtp, Image::Deepseek)` keeps using the rule.
+The plan fills the tuple from the description: `hidden` from the architecture, `streams` from the
+first hyper-connection, `taps` from the MTP target layers the forward reads (the same
+`tap_layers` fact the drafter loops over), `kv_lora` and `window` from the last backbone
+attention, and `markov_rank` from the layout's `markov_rank` variable. A geometry that differs in
+any value, or whose routed triple is not one of the pairs, is refused by name by
+`ShapeConstraint::accepts` before a kernel is loaded; there is no silent fallback.
 
 **The source.** The no-instance `#error` lists every entry's macros. Each entry defines the
 shape macros it reads from its own `SPARK_INSTANCE_*` values and `#undef`s them at the end of its
@@ -411,17 +422,28 @@ launch-output comparison was needed.
 | --- | --- | --- |
 | `opt_draft_sm121` | 631,856 | `12743980711ede547cfb32cee2a1ca0ab145228aeb98b73e2fd6b51a5005b161` |
 
-The second shape is `opt_draft_taps_4096h2c2t_sm121` (hidden 4096, hc 2, taps 2; latent 256,
-window 64 and Markov rank 128 are named but not read by the tap body). It builds alone into
+Two second-shape bodies exist and they are not the same evidence. The tap body's own proof is
+`opt_draft_taps_4096h2c2t_sm121` (hidden 4096, hc 2, taps 2; latent 256, window 64 and Markov
+rank 128 are named but not read by the tap body). It builds alone into
 `opt_draft_taps_4096h2c2t_sm121.cubin` (5,976 bytes,
 `4a149c06d19c03ca86477d6b682b642415e1d0539ef7dadf86f898b5caaa854e`), contains only its own
-`STT_FUNC`, and appears in neither the released cubin nor `baseline/kernel_baseline.txt`.
+`STT_FUNC`, carries no catalogue key, and appears in neither the released cubin nor
+`baseline/kernel_baseline.txt`; nothing loads it. The serving second shape is the `_s2` compile
+of the fifteen entries into `opt_draft_sm121_s2.cubin` with hidden 4096, hc 2, taps 2, latent
+512, window 128 and Markov rank 256. `scripts/build-cubins.sh` builds it,
+`scripts/second-shape.py` stages it under the released names, and the catalogue's second tuple
+is exactly that shape. The host arm opens the plan and the install gate accepts the tuple; the
+host reference does not run the MTP stage, and the device arm refuses the backbone's routed
+shape at boot, so the drafter's second shape is an open/compile proof rather than an executed
+stage on either arm.
 
 **For the next family.** `scripts/instances.py`, `sparkflash-kernels/build.rs` and
 `tests/kernel_instances.rs` now know the `drafter` vocabulary. The `deepseek-mtp` key is shared
-with the k3 routed rows, so a change to one must be made with the other in view; a new key would
-have to be named by `shape_for` in `parts.rs`. The released cubin stayed at the baseline bytes
-without a baseline edit, and the second-shape cubin is outside the baseline by construction.
+with the k3 routed rows, so a change to one must be made with the other in view; the six drafter
+values are part of the generated rule, so a source constant and its instance row must move
+together or the rule refuses the plan. A new key would have to be named by `shape_for` in
+`parts.rs`. The released cubin stayed at the baseline bytes without a baseline edit, and the
+second-shape cubin is outside the baseline by construction.
 
 #### D.4 Rows and bulk
 
@@ -654,9 +676,10 @@ The attention and candidate-selection family follows D.1 with two new shape voca
 **Shape keys.** An `mla` instance names `hidden`, `heads`, `head_dim`, `kv_lora`,
 `window`, `index_heads`, `index_head_dim`, `index_topk`, `hsi_blocks`,
 `hsi_block_tokens`, `ring_capacity` and `positions`. A `select` instance names `hidden`,
-`index_heads`, `index_head_dim`, `index_topk` and `positions`. `hidden` and `head_dim`
-are the part geometry the catalogue claims; the attention body reads the latent, heads, window
-and indexer numbers. Every released instance has `hidden = 5120`, `head_dim = 512`,
+`index_heads`, `index_head_dim`, `index_topk` and `positions`. `hidden`, `head_dim`, `kv_lora`
+and `window` are the part geometry the catalogue now claims; the attention body compiles the
+latent it reads and the window it bounds, so they are shape rather than a run-time number.
+Every released instance has `hidden = 5120`, `head_dim = 512`,
 `kv_lora = 512`, `heads = 64`, `window = 128`, `index_heads = 32`,
 `index_head_dim = 128`, `index_topk = 512`, `hsi_blocks = 2048`,
 `hsi_block_tokens = 8`, `ring_capacity = 134` and `positions = 2097152`; a `select`
@@ -680,6 +703,7 @@ generates
 
 ```text
 CATALOGUE_DEEPSEEK_MLA = ANY.hidden_in(&[4096, 5120]).head_dim_in(&[512])
+    .kv_lora_in(&[512]).window_in(&[128])
     .hidden_heads_pairs(&[(4096, 32), (5120, 64)])
     .hidden_positions(&[(4096, 1048576), (5120, 2097152)])
 ```
@@ -695,7 +719,10 @@ CATALOGUE_DEEPSEEK_INDEXER = ANY.hidden_in(&[4096, 5120]).head_dim_in(&[128])
 Those two rules replace the hand-written `(MlaAttention, Deepseek)` and
 `(SparseIndexer, Deepseek)` arms of `shape_for`. The old MLA rule's `head_dim_multiple(16)`
 and `groups_between(1, MAX)` are gone: the compiled head width is exactly 512 and the group
-count is not a shape any listed body reads. The indexer rule keeps `max_heads(32)` because the
+count is not a shape any listed body reads. The generated rule now also claims `kv_lora` and
+`window`, which the attention body compiles and reads, so an MLA geometry whose latent is not
+512 or whose window is not 128 is refused rather than planned and launched on another build's
+body. The indexer rule keeps `max_heads(32)` because the
 selection bodies are runtime-generic over heads and 32 is the widest they address. The
 `Csa2Compression` rule is the next family's (D.8): its catalogue entries are served by
 `compressed_append_sm121.cu`, `opt_misc_sm121.cu` and `pool_group_sm121.cu`.
@@ -753,11 +780,13 @@ CATALOGUE_DEEPSEEK_CSA2 = ANY.hidden_in(&[4096, 5120]).head_dim_in(&[512])
 ```
 
 and `src/parts.rs` uses it for `(Part::Csa2Compression, Image::Deepseek)` with the pooling
-run's 128-wide compression row added to the generated latent set. `AttentionPlan` plans that row
-at the compressed latent (128) and passes it as the geometry's head width, while the append
-instance packs the released 512; both are compiled bodies (the pooling entries take the row width
-at run time), and the hand-written `ANY.hidden_equals(5120).min_ratio(1).positions(0, 1 << 21)`
-arm is gone.
+run's 128-wide compression row added to the generated latent set. The engine plan's
+`Csa2Compression` geometry takes its head width from the MLA key/value latent
+(`kv_lora_rank`, 512 on both builds), which is the row the append packs; `AttentionPlan` plans
+the pooling run's row at the compressed latent (128) and passes it as that geometry's head
+width. Both are compiled bodies (the pooling entries take the row width at run time), so the
+served rule is the generated 512 with the pooling run's 128 added, and the hand-written
+`ANY.hidden_equals(5120).min_ratio(1).positions(0, 1 << 21)` arm is gone.
 
 **The proof.** The three released cubins compiled to the baseline bytes under their instance
 defines on node0 (nvcc 13.0.88, CUDA 13.0, sm_121a), so neither

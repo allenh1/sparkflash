@@ -84,6 +84,21 @@ fn quad_list(values: &BTreeSet<(u64, u64, u64, u64)>) -> String {
     format!("&[{}]", items.join(", "))
 }
 
+/// The six compiled values of one drafter instance: `(hidden, streams, taps, latent, window,
+/// Markov rank)`.
+type DrafterShape = (u64, u64, u64, u64, u64, u64);
+
+/// One `&'static [(usize, usize, usize, usize, usize, usize)]` literal for a generated rule.
+fn six_list(values: &BTreeSet<DrafterShape>) -> String {
+    let items: Vec<String> = values
+        .iter()
+        .map(|(a, b, c, d, e, f)| {
+            format!("({a}usize, {b}usize, {c}usize, {d}usize, {e}usize, {f}usize)")
+        })
+        .collect();
+    format!("&[{}]", items.join(", "))
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed={INSTANCES}");
@@ -136,6 +151,15 @@ fn generate() -> String {
     // the proof build's 32 are different bodies, so a width beside the other build's head count
     // is a shape no instance was built for.
     let mut hidden_heads: BTreeMap<String, BTreeSet<(u64, u64)>> = BTreeMap::new();
+    // The MLA bodies compile the KV latent they read and the sliding window they bound beside
+    // their head width; a plan that names another latent or window has no body.
+    let mut kv_lora: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+    let mut window: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+    // The drafter bodies compile six values into one cubin. The MTP key also carries the routed
+    // k3/expert rows, so the drafter rows are collected separately and emitted as correlated
+    // shapes rather than independent sets (a 4096-wide build does not accept the 5120-wide
+    // build's tap or Markov rank).
+    let mut drafter: BTreeMap<String, BTreeSet<DrafterShape>> = BTreeMap::new();
     // The A8 row padding each routed instance was compiled at, keyed by the (hidden, per-rank
     // intermediate) pair it belongs to. The plan carries the real width; the kernel's staging
     // row is the padded one, so the stage must read the compiled value rather than assume the
@@ -239,6 +263,18 @@ fn generate() -> String {
                         panic!("sparkflash-ops: {key} has no positive integer heads")
                     }),
                 ));
+                kv_lora
+                    .entry(key.clone())
+                    .or_default()
+                    .insert(positive("kv_lora").unwrap_or_else(|| {
+                        panic!("sparkflash-ops: {key} has no positive integer kv_lora")
+                    }));
+                window
+                    .entry(key.clone())
+                    .or_default()
+                    .insert(positive("window").unwrap_or_else(|| {
+                        panic!("sparkflash-ops: {key} has no positive integer window")
+                    }));
             }
             let bound = positive("positions").unwrap_or_else(|| {
                 panic!("sparkflash-ops: {key} has no positive integer positions")
@@ -262,8 +298,27 @@ fn generate() -> String {
             continue;
         }
 
+        // A drafter row compiles its hidden width, stream copies, taps, KV latent, window and
+        // Markov rank together. The key's other rows (the MTP k3 experts) carry the routed
+        // triple; these six are the drafter's own compiled shape.
+        if family == "drafter" {
+            let field = |name: &str| -> u64 {
+                positive(name).unwrap_or_else(|| {
+                    panic!("sparkflash-ops: {key} has no positive integer {name}")
+                })
+            };
+            drafter.entry(key.clone()).or_default().insert((
+                width,
+                field("hc"),
+                field("taps"),
+                field("latent"),
+                field("window"),
+                field("markov_rank"),
+            ));
+        }
+
         // The drafter's key shares its routed triple with the routed-expert instances; the
-        // drafter rows themselves contribute only the hidden width they compile against.
+        // drafter rows contribute the six compiled values (collected above) and their width.
         if let Some(multiple) = table.get("catalogue_dims").and_then(toml::Value::as_array) {
             let names: BTreeSet<String> = multiple
                 .iter()
@@ -496,6 +551,14 @@ fn generate() -> String {
                     parts.push(format!(".max_heads({max})"));
                 }
             }
+            if family == "mla" {
+                if let Some(values) = kv_lora.get(key) {
+                    parts.push(format!(".kv_lora_in({})", list(values)));
+                }
+                if let Some(values) = window.get(key) {
+                    parts.push(format!(".window_in({})", list(values)));
+                }
+            }
             if family == "csa2"
                 && let Some(values) = ratio.get(key)
             {
@@ -589,6 +652,9 @@ fn generate() -> String {
                     .collect::<Vec<_>>()
                     .join(", ");
                 parts.push(format!(".routed_shapes(&[{list}])"));
+            }
+            if let Some(shapes) = drafter.get(key) {
+                parts.push(format!(".drafter_shapes({})", six_list(shapes)));
             }
         }
         let expression = if parts.is_empty() {

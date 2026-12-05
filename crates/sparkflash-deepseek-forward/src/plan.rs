@@ -228,10 +228,11 @@ pub fn plan_from_path(dir: &Path, world: usize, rank: usize) -> Result<EnginePla
 /// not built for has no device combine. The host arm serves the second shape; the serve gate turns
 /// this into a named boot refusal.
 ///
-/// The other compiled-away shapes (the shared expert's width, the MTP routed triple, the mHC
-/// stream count and the head/vocabulary pair) are catalogue rules the plan must already pass before
-/// this gate; the stored combine is the one body whose strides the catalogue cannot express, which
-/// is why this check is the routed tuple and not every geometry.
+/// The other compiled-away shapes (the shared expert's width, the MTP routed triple and the
+/// drafter's six-key shape, the mHC stream count and the head/vocabulary pair) are catalogue
+/// rules the plan must already pass before this gate; [install] runs that boot check. The stored
+/// combine is the one body whose strides the catalogue cannot express, which is why this check
+/// is the routed tuple and not every geometry.
 #[must_use]
 pub fn device_arm_refusal(plan: &EnginePlan) -> Option<String> {
     let moe = plan
@@ -1122,6 +1123,24 @@ static DESCRIPTION: Mutex<Option<&'static Description>> = Mutex::new(None);
 pub fn install(plan: EnginePlan) -> Result<&'static Description, ConfigError> {
     let description: &'static Description = Box::leak(Box::new(Description::new(plan)?));
     check_parts(description)?;
+    // The catalogue's shape rules are the gate for every part whose compiled body the forward
+    // loads by name (the drafter's fifteen entries in particular, which the handle table does not
+    // address). Resolving the whole served set before publishing means a plan with a drafter
+    // tap count, Markov rank or MLA latent no cubin was built for fails the open rather than
+    // sizing a buffer from one build and launching another's kernel.
+    let served = sparkflash_ops::parts::serving(Target::Sm121);
+    let failures =
+        sparkflash_ops::KernelResolver::new(Target::Sm121, sparkflash_ops::Availability::Catalogue)
+            .boot_check_serving(description.plan(), &served)
+            .err()
+            .unwrap_or_default();
+    if !failures.is_empty() {
+        let reasons: Vec<String> = failures.iter().map(ToString::to_string).collect();
+        return Err(format!(
+            "forward open: the catalogue refuses this plan: {}",
+            reasons.join("; ")
+        ));
+    }
     // Resolve every handle against the new description before anything becomes visible: a
     // catalogue that does not answer for this plan must fail the open, not leave a half-installed
     // process whose values are the new plan's and whose handles are the old one's.

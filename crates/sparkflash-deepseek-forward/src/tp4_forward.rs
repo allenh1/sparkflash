@@ -5250,7 +5250,10 @@ fn run_layer_moe_routed(
     let gate_out = alloc(routed_rows * padded_inter * 2, "gate out")?;
     let up_out = alloc(routed_rows * padded_inter * 2, "up out")?;
     let codes = alloc(routed_rows * padded_inter, "swiglu codes")?;
-    let swiglu_scales = alloc(routed_rows * padded_inter / 32, "swiglu scales")?;
+    // One ue8m0 scale a 32-wide block of the padded intermediate row; the readback below uses
+    // the same derivation, so a wider row cannot copy fewer bytes than the buffer holds.
+    let swiglu_scales_bytes = routed_rows * padded_inter / 32;
+    let swiglu_scales = alloc(swiglu_scales_bytes, "swiglu scales")?;
     let w2_stage = alloc(top_k * dim * (inter / 2 / world), "w2 stage")?;
     let w2_scale_stage = alloc(top_k * dim * (inter / 32 / world), "s2 stage")?;
     let slot_ids = alloc(routed_rows * 4, "slot ids")?;
@@ -5495,7 +5498,7 @@ fn run_layer_moe_routed(
             let mut gate_raw = vec![0u8; routed_rows * padded_inter * 2];
             let mut up_raw = vec![0u8; routed_rows * padded_inter * 2];
             let mut codes_raw = vec![0u8; routed_rows * padded_inter];
-            let mut scales_raw = vec![0u8; routed_rows * 20];
+            let mut scales_raw = vec![0u8; swiglu_scales_bytes];
             cuda.copy_dtoh(&mut gate_raw, &gate_out)
                 .map_err(|error| format!("MoE: gate dtoh: {error}"))?;
             cuda.copy_dtoh(&mut up_raw, &up_out)

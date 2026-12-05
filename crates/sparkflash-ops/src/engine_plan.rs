@@ -1331,12 +1331,44 @@ fn global_requirements(
     if let Some(mtp) = &architecture.mtp
         && (mtp.replicated || tp.world() == 1)
     {
+        // The drafter bodies compile the stream copies, taps, KV latent, window and Markov rank
+        // together. The plan names each from the description so the catalogue's correlated
+        // `drafter_shapes` rule can refuse a shape no cubin was built for, rather than sizing a
+        // buffer by one build's tap count and launching another build's body.
+        let streams = architecture
+            .layers
+            .iter()
+            .find_map(|layer| match &layer.residual {
+                sparkflash_model::architecture::Residual::Hyper(hyper) => Some(hyper.streams),
+                _ => None,
+            })
+            .unwrap_or(0);
+        let (kv_lora, window) = architecture.layers.last().map_or((0, 0), |layer| {
+            let latent = match &layer.attention.kind {
+                sparkflash_model::architecture::AttentionKind::Mla { kv_lora_rank, .. } => {
+                    *kv_lora_rank
+                }
+                _ => 0,
+            };
+            (latent, layer.attention.window.unwrap_or(0))
+        });
+        let markov_rank = architecture
+            .layout_vars
+            .get("markov_rank")
+            .copied()
+            .and_then(|rank| usize::try_from(rank).ok())
+            .unwrap_or(0);
         globals.push(PartRequirement {
             part: Part::Mtp,
             geometry: PartGeometry {
                 hidden,
                 rows: mtp.stages,
                 block_size: mtp.block_size.unwrap_or(0),
+                taps: mtp.target_layers.len(),
+                markov_rank,
+                kv_lora,
+                window,
+                streams,
                 experts: mtp.routed_experts.unwrap_or(0),
                 top_k: mtp.active_experts.unwrap_or(0),
                 positions: architecture.max_position_embeddings,
@@ -1541,10 +1573,17 @@ fn geometry_for(
         }
         Part::SoftcappedActivation => {}
         Part::Csa2Compression => {
-            // The compressor pools and appends the MLA head's latent rows, so its compiled body
-            // carries the attention head width beside the compression ratio. The generated
-            // catalogue rule names both; leaving the width at zero refused the released config.
-            geometry.head_dim = attention.head_dim;
+            // The compressor pools and appends the MLA key/value latent rows, so its compiled
+            // body carries the latent width beside the compression ratio. The generated
+            // catalogue rule names both; the attention head width is not the packed row.
+            let latent = match &attention.kind {
+                AttentionKind::Mla { kv_lora_rank, .. } => *kv_lora_rank,
+                // A non-MLA arm has no committed compression body; keep its geometry's head
+                // width so the arm's own catalogue answers for it, as it did before.
+                _ => attention.head_dim,
+            };
+            geometry.head_dim = latent;
+            geometry.kv_lora = latent;
             geometry.ratio = attention
                 .compression
                 .as_ref()

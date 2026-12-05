@@ -872,6 +872,10 @@ pub struct PartGeometry {
     pub table_index: usize,
     /// Tokens one MTP stage drafts.
     pub block_size: usize,
+    /// Taps a drafter reads: its target layers' count.
+    pub taps: usize,
+    /// The DSpark Markov head's rank.
+    pub markov_rank: usize,
     /// Vision patch side.
     pub patch_size: usize,
     /// Vision spatial merge factor.
@@ -960,6 +964,8 @@ impl PartGeometry {
             pad_id: 0,
             table_index: 0,
             block_size: 0,
+            taps: 0,
+            markov_rank: 0,
             patch_size: 0,
             spatial_merge: 0,
             out_hidden: 0,
@@ -986,6 +992,12 @@ impl PartGeometry {
         }
     }
 }
+
+/// One drafter's six compiled shape values.
+///
+/// The tuple is `(hidden, streams, taps, KV latent, window, Markov rank)`: the values a drafter's
+/// tap, Markov and hyper-connection bodies compile into one cubin.
+pub type DrafterShape = (usize, usize, usize, usize, usize, usize);
 
 /// What shapes a kernel implementation accepts.
 ///
@@ -1033,6 +1045,10 @@ pub struct ShapeConstraint {
     pub head_dim_in: &'static [usize],
     /// Residual stream counts this implementation was built for; empty means any.
     pub streams_in: &'static [usize],
+    /// KV latent widths this implementation was built for; empty means any.
+    pub kv_lora_in: &'static [usize],
+    /// Sliding windows this implementation was built for; empty means any.
+    pub window_in: &'static [usize],
     /// Hidden width that must equal this, when named and nonzero.
     pub hidden_equals: Option<usize>,
     /// Vocabulary rows that must equal this, when named and nonzero.
@@ -1106,6 +1122,13 @@ pub struct ShapeConstraint {
     /// The exact `(hidden, residual streams)` pairs this implementation was built for; empty
     /// means any.
     pub hidden_streams_pairs: &'static [(usize, usize)],
+    /// The exact `(hidden, streams, taps, KV latent, window, Markov rank)` drafter shapes this
+    /// implementation was built for; empty means any.
+    ///
+    /// A drafter's tap, Markov and hyper-connection bodies compile these six values into one
+    /// cubin, so a plan beside another build's value is a shape no body was compiled for rather
+    /// than a run-time parameter.
+    pub drafter_shapes: &'static [DrafterShape],
     /// The exact `(hidden, intermediate, experts, top-k)` routed shapes this implementation was
     /// published at; empty means any.
     pub routed_parts: &'static [(usize, usize, usize, usize)],
@@ -1144,6 +1167,8 @@ impl ShapeConstraint {
         top_k_in: &[],
         head_dim_in: &[],
         streams_in: &[],
+        kv_lora_in: &[],
+        window_in: &[],
         hidden_equals: None,
         vocab_equals: None,
         intermediate_equals: None,
@@ -1178,6 +1203,7 @@ impl ShapeConstraint {
         routed_shapes: &[],
         hidden_vocab_pairs: &[],
         hidden_streams_pairs: &[],
+        drafter_shapes: &[],
         routed_parts: &[],
         hidden_positions: &[],
         hidden_heads_pairs: &[],
@@ -1316,6 +1342,20 @@ impl ShapeConstraint {
     #[must_use]
     pub const fn streams_in(mut self, counts: &'static [usize]) -> Self {
         self.streams_in = counts;
+        self
+    }
+
+    /// Accept exactly the KV latent widths the build produced.
+    #[must_use]
+    pub const fn kv_lora_in(mut self, widths: &'static [usize]) -> Self {
+        self.kv_lora_in = widths;
+        self
+    }
+
+    /// Accept exactly the sliding windows the build produced.
+    #[must_use]
+    pub const fn window_in(mut self, windows: &'static [usize]) -> Self {
+        self.window_in = windows;
         self
     }
 
@@ -1469,6 +1509,13 @@ impl ShapeConstraint {
     #[must_use]
     pub const fn hidden_heads_pairs(mut self, pairs: &'static [(usize, usize)]) -> Self {
         self.hidden_heads_pairs = pairs;
+        self
+    }
+
+    /// Restrict a drafter to these exact six-key shapes.
+    #[must_use]
+    pub const fn drafter_shapes(mut self, shapes: &'static [DrafterShape]) -> Self {
+        self.drafter_shapes = shapes;
         self
     }
 
@@ -1656,6 +1703,8 @@ impl ShapeConstraint {
         one_of("top-k", geometry.top_k, self.top_k_in)?;
         one_of("head width", geometry.head_dim, self.head_dim_in)?;
         one_of("streams", geometry.streams, self.streams_in)?;
+        one_of("KV latent", geometry.kv_lora, self.kv_lora_in)?;
+        one_of("window", geometry.window, self.window_in)?;
         equals("hidden", geometry.hidden, self.hidden_equals)?;
         equals("vocab", geometry.vocab, self.vocab_equals)?;
         equals(
@@ -1843,6 +1892,34 @@ impl ShapeConstraint {
                 return Err(format!(
                     "head shape (hidden, vocabulary) ({}, {}) is not one of {:?}",
                     geometry.hidden, geometry.vocab, self.hidden_vocab_pairs
+                ));
+            }
+        }
+        if !self.drafter_shapes.is_empty() {
+            let shape = (
+                geometry.hidden,
+                geometry.streams,
+                geometry.taps,
+                geometry.kv_lora,
+                geometry.window,
+                geometry.markov_rank,
+            );
+            if shape.0 == 0
+                || shape.1 == 0
+                || shape.2 == 0
+                || shape.3 == 0
+                || shape.4 == 0
+                || shape.5 == 0
+            {
+                return Err(format!(
+                    "drafter shape (hidden, streams, taps, KV latent, window, Markov rank) {shape:?} is unknown (zero) but the kernel is published at {:?}",
+                    self.drafter_shapes
+                ));
+            }
+            if !self.drafter_shapes.contains(&shape) {
+                return Err(format!(
+                    "drafter shape (hidden, streams, taps, KV latent, window, Markov rank) {shape:?} is not one of {:?}",
+                    self.drafter_shapes
                 ));
             }
         }

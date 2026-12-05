@@ -102,6 +102,33 @@ fn the_second_shape_installs_and_resolves_every_handle() {
 }
 
 #[test]
+fn a_drafter_shape_the_catalogue_does_not_carry_is_refused_at_open() {
+    // The released drafter compiles three taps and a 256-wide Markov head. A checkpoint that
+    // names another rank still plans (the value is a fact), but the open must refuse it: the
+    // tap and Markov bodies size their writes from the compiled constant, so a plan-sized
+    // buffer at another rank is not a body any cubin carries.
+    let text = std::fs::read_to_string(fixture().join("config.json")).expect("the fixture config");
+    let mut value: serde_json::Value = serde_json::from_str(&text).expect("the fixture parses");
+    value["text_config"]["dspark_markov_rank"] = 128.into();
+    let dir = tempfile::tempdir().expect("a temporary checkpoint directory");
+    std::fs::write(
+        dir.path().join("config.json"),
+        serde_json::to_vec(&value).expect("the doctored config serialises"),
+    )
+    .expect("the doctored config is written");
+    let plan = sparkflash_deepseek_forward::plan::plan_from_path(dir.path(), 4, 0)
+        .expect("the doctored plan is still a plan");
+    let error = match sparkflash_deepseek_forward::plan::install(plan) {
+        Ok(_) => panic!("a Markov rank no drafter body carries must not open"),
+        Err(error) => error,
+    };
+    assert!(
+        error.contains("drafter shape") && error.contains("128"),
+        "the refusal names the drafter shape and the plan's rank: {error}"
+    );
+}
+
+#[test]
 fn every_tensor_the_second_shape_binds_matches_the_writers_stored_form() {
     let dir = fixture();
     let text = std::fs::read_to_string(dir.join("config.json")).expect("the fixture config");

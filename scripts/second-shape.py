@@ -164,11 +164,55 @@ def run_test(args: argparse.Namespace) -> int:
         result = run([str(ROOT / "scripts/build-cubins.sh"), str(out / "built")])
         if result.returncode != 0:
             fail("the cubins did not build")
+    group_env = {
+        **os.environ,
+        "SPARKFLASH_BIN": args.binary,
+        "ONE_HOST_LOGS": str(out / "logs"),
+        # The fixture streams its 2.8 GB checkpoint; the default 6 GiB a rank reserve would
+        # refuse a host whose page cache is holding the released model.
+        "ONE_HOST_SKIP_MEMORY": "1",
+        # The second shape's cubins are built from the instance list, not pinned in the
+        # released baseline; the open manifest records their hashes.
+        "SPARKFLASH_UNPINNED_SECOND_SHAPE": "1",
+    }
     if args.device:
         if not args.released_cubins:
             fail("--device needs --released-cubins: the staged directory keeps the released names")
         built = Path(args.built) if args.built else out / "built"
         stage_cubins(Path(args.released_cubins), built, cubins)
+        # The device arm has no stored combine at this shape, so the four-rank group must refuse
+        # rank 0 at boot rather than serve. The group exits 1 on that death; the assertion is the
+        # named refusal in rank 0's log, not the exit status alone.
+        result = run(
+            [
+                str(ROOT / "scripts/one-host-group.sh"),
+                "deepseek",
+                "4",
+                "--model",
+                MODEL,
+                "--checkpoint",
+                str(checkpoint),
+                "--tokenizer",
+                args.tokenizer or str(Path(args.released) / "tokenizer.json"),
+                "--cubins",
+                str(cubins),
+                "--port",
+                str(args.port),
+                "--apply",
+            ],
+            env=group_env,
+        )
+        rank0 = out / "logs" / "rank0.log"
+        log = rank0.read_text(errors="replace") if rank0.is_file() else ""
+        expected = "the device arm's stored combine still compiles the released"
+        if expected not in log:
+            print(log[-4000:], file=sys.stderr)
+            fail("the device arm did not refuse the second shape at boot")
+        if result.returncode == 0:
+            fail("the group reported success for a run that must refuse at boot")
+        print("second-shape: the device arm refused the second shape at boot (expected)")
+        print("second-shape: VERDICT PASS")
+        return 0
 
     prompts_file = out / "prompts.json"
     expected_file = out / "host-reference.json"
@@ -208,17 +252,7 @@ def run_test(args: argparse.Namespace) -> int:
             compare_cmd,
             "--apply",
         ],
-        env={
-            **os.environ,
-            "SPARKFLASH_BIN": args.binary,
-            "ONE_HOST_LOGS": str(out / "logs"),
-            # The fixture streams its 2.8 GB checkpoint; the default 6 GiB a rank reserve would
-            # refuse a host whose page cache is holding the released model.
-            "ONE_HOST_SKIP_MEMORY": "1",
-            # The second shape's cubins are built from the instance list, not pinned in the
-            # released baseline; the open manifest records their hashes.
-            "SPARKFLASH_UNPINNED_SECOND_SHAPE": "1",
-        },
+        env=group_env,
     )
     return result.returncode
 
