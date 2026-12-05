@@ -15,8 +15,7 @@
 // The tower's order of operations, its position-grid resample and its rounding points follow
 // Hugging Face Transformers' Qwen vision model (the qwen4_exp and qwen3_vl modelling files and
 // vision_utils.get_vision_interpolation_indices_and_weights; Copyright the HuggingFace Team and
-// the Qwen team, Apache License 2.0), as the host reference in sparkflash-model-qwen4-exp's
-// vision.rs does. No Transformers source is copied; see NOTICE.
+// the Qwen team, Apache License 2.0). No Transformers source is copied; see NOTICE.
 
 //! Qwen's vision tower on one device (Qwen4's ViT, the released Qwen3.8 geometry), as launches of
 //! the shared vision bodies in `kernels/opt_vision_sm121.cu`, built into `centred_vision_sm121`.

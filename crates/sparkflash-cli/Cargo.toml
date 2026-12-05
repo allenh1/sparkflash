@@ -53,7 +53,6 @@ sparkflash-trace = { workspace = true }
 sparkflash-model = { workspace = true }
 sparkflash-model-deepseek-v41 = { workspace = true }
 sparkflash-deepseek-forward = { workspace = true }
-sparkflash-model-qwen4-exp = { workspace = true }
 sparkflash-model-dory = { workspace = true }
 sparkflash-model-dense = { workspace = true }
 sparkflash-ops = { workspace = true }

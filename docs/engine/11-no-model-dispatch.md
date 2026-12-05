@@ -465,6 +465,13 @@ Serving cannot lose its model dispatch while a released model still serves from 
     with another model, `SPARKFLASH_QWEN_CONVERTED_DIR`). The web console plans a release's world
     from its registration and launches every base plan through the group launcher with
     `SPARK_WORLD`, so its one-Spark Qwen3.6 offer is a base group of one.
+  * **The Qwen crate's deletion, recorded 2026-12-05.** `sparkflash-model-qwen4-exp` is deleted:
+    after C2b no release serves from it, so its arm's pool export (C5) serves no model. Its tiny
+    documents are carried as configurations (`qwen38-tiny`, `qwen38-tiny-fp8` under the base's
+    fixtures) and the base's layout writer writes their tensors, NVFP4 experts and the PLE hash
+    tables included. A rank file in the crate's walk-ordered format is refused by name at
+    `--inspect`, as Inkling's retired format is. The NOTICE attributions keep their entries,
+    pointing at the files that survive.
 * **C3. Dense takes `Route::Base`.** This is doc 09 section 6.1, steps 3 to 6:
   * the route (D139) at TP 1 and 4;
   * the parity suite on the device (D140);

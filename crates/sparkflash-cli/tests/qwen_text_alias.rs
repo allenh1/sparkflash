@@ -25,20 +25,30 @@ use std::process::Command;
 
 use serde_json::{Value, json};
 use sparkflash_api::qwen_codec::QwenCodec;
-use sparkflash_model_qwen4_exp::{Qwen4ExpConfig, write_synthetic_checkpoint};
+use sparkflash_model_deepseek_v41::checkpoint::write_described_checkpoint;
+
+/// The tiny Qwen3.8 documents, NVFP4 and FP8 (the deleted crate's fixtures, carried as
+/// configurations: the base writes their tensors from the layout).
+const QWEN_TINY: &str =
+    include_str!("../../sparkflash-model-deepseek-v41/tests/fixtures/qwen38-tiny/config.json");
+const QWEN_TINY_FP8: &str =
+    include_str!("../../sparkflash-model-deepseek-v41/tests/fixtures/qwen38-tiny-fp8/config.json");
 
 fn binary() -> Command {
     Command::new(env!("CARGO_BIN_EXE_sparkflash"))
 }
 
-/// A tiny text-only Qwen checkpoint: the synthetic fixture's tensors, with the configuration
-/// flattened to the released text-only schema (`model_type: qwen4_exp_text`, no `text_config`).
-/// A flat text-only checkpoint of the tiny Qwen3.8 document. The FP8 fixture is the crate pack's
-/// release; the NVFP4 one serves on the base (doc 11 C1).
-fn text_only_checkpoint_of(config: &Qwen4ExpConfig) -> (tempfile::TempDir, PathBuf) {
+/// A tiny text-only Qwen checkpoint: the tensors the nested document's layout plans, with the
+/// configuration flattened to the released text-only schema (`model_type: qwen4_exp_text`, no
+/// `text_config`). Both releases serve on the base (doc 11 C1, C2).
+fn text_only_checkpoint_of(document: &str) -> (tempfile::TempDir, PathBuf) {
     let directory = tempfile::tempdir().expect("tempdir");
-    write_synthetic_checkpoint(directory.path(), config, 7).expect("the tiny Qwen checkpoint");
-    let nested: Value = serde_json::from_str(&config.to_json()).expect("the tiny document");
+    std::fs::write(directory.path().join("config.json"), document).expect("the nested config");
+    let architecture = sparkflash_model::Architecture::from_checkpoint_dir(directory.path())
+        .expect("the tiny Qwen parses");
+    write_described_checkpoint(directory.path(), &architecture, 7, 1)
+        .expect("the tiny Qwen checkpoint");
+    let nested: Value = serde_json::from_str(document).expect("the tiny document");
     let mut flat = nested["text_config"].clone();
     flat["model_type"] = json!("qwen4_exp_text");
     flat["architectures"] = json!(["Qwen4ExpTextForCausalLM"]);
@@ -68,14 +78,14 @@ fn text_only_checkpoint_of(config: &Qwen4ExpConfig) -> (tempfile::TempDir, PathB
 }
 
 fn text_only_checkpoint() -> (tempfile::TempDir, PathBuf) {
-    text_only_checkpoint_of(&Qwen4ExpConfig::tiny_fp8())
+    text_only_checkpoint_of(QWEN_TINY_FP8)
 }
 
 /// The flat NVFP4 document names the base's release (D199): without a rank it is refused by
-/// name, never served on DeepSeek's reference path or the crate's pack.
+/// name, never served on DeepSeek's reference path.
 #[test]
 fn a_text_only_qwen_nvfp4_checkpoint_is_the_base_release() {
-    let (_directory, checkpoint) = text_only_checkpoint_of(&Qwen4ExpConfig::tiny());
+    let (_directory, checkpoint) = text_only_checkpoint_of(QWEN_TINY);
     let hub_cache = tempfile::tempdir().expect("hub cache");
     let serve = binary()
         .arg("serve")
@@ -196,11 +206,8 @@ fn a_text_only_qwen_fp8_checkpoint_is_the_base_release() {
 #[test]
 fn the_flat_text_fixture_tokenizer_agrees_with_its_configuration() {
     let (_directory, checkpoint) = text_only_checkpoint();
-    let config = Qwen4ExpConfig::from_checkpoint_dir(&checkpoint)
-        .expect("the flattened text-only document parses as the Qwen pack");
-    QwenCodec::from_path_with_architecture(
-        &checkpoint.join("tokenizer.json"),
-        &config.architecture,
-    )
-    .expect("the fixture tokenizer carries the configuration's eos, image and vision ids");
+    let architecture = sparkflash_model::Architecture::from_checkpoint_dir(&checkpoint)
+        .expect("the flattened text-only document parses");
+    QwenCodec::from_path_with_architecture(&checkpoint.join("tokenizer.json"), &architecture)
+        .expect("the fixture tokenizer carries the configuration's eos, image and vision ids");
 }

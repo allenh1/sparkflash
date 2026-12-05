@@ -377,6 +377,7 @@ pub fn write_described_checkpoint(
     shards: usize,
 ) -> Result<(), String> {
     use sparkflash_model::architecture::{ScaleDType, WeightFormat};
+    use sparkflash_model::format::NvFp4Wide;
     use sparkflash_model::layout::LayoutDtype;
     let planned = sparkflash_model::layout::described_tensors(architecture)
         .map_err(|error| error.to_string())?
@@ -501,6 +502,17 @@ pub fn write_described_checkpoint(
                     bytes,
                 ));
             }
+            WeightFormat::NvFp4 {
+                group_size,
+                wide: wide @ (NvFp4Wide::Folded | NvFp4Wide::None),
+            } => tensors.extend(nvfp4_bytes(
+                &base,
+                &tensor.name,
+                &tensor.shape,
+                group_size,
+                wide,
+                seed,
+            )?),
             other => {
                 return Err(format!(
                     "{}: the described writer has no recipe for the stored format {other:?}",
@@ -516,6 +528,87 @@ pub fn write_described_checkpoint(
     Ok(())
 }
 
+/// One NVFP4 matrix in the folded (ModelOpt) spelling a release stores: the packed E2M1 codes
+/// (two a byte, [NVFP4_STORED_DTYPE], half the logical columns), one E4M3 scale a `group_size`
+/// group (`weight_scale`) and, for the folded convention, the f32 weight and activation globals
+/// (`weight_scale_2`, `input_scale`). The scales are sized so a decoded weight is about
+/// `1 / sqrt(columns)`: E2M1 codes average about 2.9 in magnitude and the weight global is
+/// `1 / 448`, so the group scale is about `154 / sqrt(columns)`, varied group to group.
+///
+/// # Errors
+/// A tensor that is not a `.weight` matrix of an even column count (named).
+///
+/// [NVFP4_STORED_DTYPE]: sparkflash_weights::nvfp4::NVFP4_STORED_DTYPE
+fn nvfp4_bytes(
+    base: &str,
+    name: &str,
+    shape: &[usize],
+    group_size: usize,
+    wide: sparkflash_model::format::NvFp4Wide,
+    seed: u64,
+) -> Result<Vec<(TensorSpec, Vec<u8>)>, String> {
+    const WEIGHT_GLOBAL: f32 = 1.0 / 448.0;
+    const ACTIVATION_GLOBAL: f32 = 0.005;
+    let stem = name
+        .strip_suffix(".weight")
+        .ok_or_else(|| format!("{name}: an NVFP4 class names a .weight tensor"))?;
+    let (&columns, leading) = shape
+        .split_last()
+        .filter(|(columns, _)| **columns % 2 == 0)
+        .ok_or_else(|| format!("{name}: {shape:?} does not pack two codes a byte"))?;
+    let rows: usize = leading.iter().product();
+    let mut rng = TensorRng::new(seed, base);
+    let codes: Vec<u8> = (0..rows * columns / 2)
+        .map(|_| {
+            let low = (rng.unit() * 16.0) as u8 & 0x0f;
+            let high = (rng.unit() * 16.0) as u8 & 0x0f;
+            low | (high << 4)
+        })
+        .collect();
+    // A row narrower than a group (a tiny fixture's) keeps one scale for its partial group.
+    let groups = columns.div_ceil(group_size.max(1));
+    let scale_shape = [leading, &[groups]].concat();
+    let scales: Vec<u8> = (0..rows * groups)
+        .map(|index| {
+            quant::e4m3_encode(154.0 * matrix_width(columns) * scale_at(index, &[rows, groups]))
+        })
+        .collect();
+    let mut written = vec![
+        (
+            TensorSpec {
+                name: name.to_string(),
+                dtype: sparkflash_weights::nvfp4::NVFP4_STORED_DTYPE,
+                shape: [leading, &[columns / 2]].concat(),
+            },
+            codes,
+        ),
+        (
+            TensorSpec {
+                name: format!("{stem}.weight_scale"),
+                dtype: DType::F8E4M3,
+                shape: scale_shape,
+            },
+            scales,
+        ),
+    ];
+    if let Some([weight_leaf, activation_leaf]) = wide.leaves() {
+        for (leaf, value) in [
+            (weight_leaf, WEIGHT_GLOBAL),
+            (activation_leaf, ACTIVATION_GLOBAL),
+        ] {
+            written.push((
+                TensorSpec {
+                    name: format!("{stem}.{leaf}"),
+                    dtype: DType::F32,
+                    shape: Vec::new(),
+                },
+                value.to_le_bytes().to_vec(),
+            ));
+        }
+    }
+    Ok(written)
+}
+
 /// A tensor the layout stores in an explicit low-precision class (`f8e4m3`, `f8e8m0`, `f4e2m1`
 /// or `u8`), written by its role, read from its slot's last leaf: `None` for a tensor in a class
 /// the format axis decides (BF16, F32, the dense and expert classes).
@@ -527,6 +620,8 @@ pub fn write_described_checkpoint(
 ///   per-tensor factor is `amax / 2688` with the recipe's amax near 1.75, so the block scale is
 ///   about `700 / sqrt(columns)`. Any other `f8e4m3` or `f8e8m0` tensor takes
 ///   [write_synthetic_checkpoint]'s recipe for its class.
+/// * `i64` tensors (Qwen3.8's Per-Layer Embedding hash tables, which the walk derives from the
+///   document's seed rather than reads) are zeros, as the release-shaped fixture wrote them.
 ///
 /// # Errors
 /// A `u8` tensor that is neither a weight nor a scale (named).
@@ -541,6 +636,7 @@ fn explicit_bytes(
         LayoutDtype::F8E8M0 => DType::F8E8M0,
         LayoutDtype::F4E2M1 => DType::F4E2M1,
         LayoutDtype::U8 => DType::U8,
+        LayoutDtype::I64 => DType::I64,
         _ => return Ok(None),
     };
     let base = tensor.slot.clone().unwrap_or_else(|| tensor.name.clone());
@@ -554,6 +650,7 @@ fn explicit_bytes(
     let last = tensor.shape.last().copied().unwrap_or(1);
     let mut rng = TensorRng::new(seed, &base);
     let bytes = match (dtype, base.rsplit('.').next().unwrap_or_default()) {
+        (DType::I64, _) => vec![0; elements * 8],
         (DType::U8, "weight") => (0..elements)
             .map(|_| {
                 let low = (rng.unit() * 16.0) as u8 & 0x0f;

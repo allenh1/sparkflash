@@ -2433,7 +2433,6 @@ dependencies = [
  "sparkflash-model-deepseek-v41",
  "sparkflash-model-dense",
  "sparkflash-model-dory",
- "sparkflash-model-qwen4-exp",
  "sparkflash-ops",
  "sparkflash-runtime",
  "sparkflash-scheduler",
@@ -2656,36 +2655,6 @@ dependencies = [
  "sparkflash-runtime",
  "sparkflash-weights",
  "tempfile",
-]
-
-[[package]]
-name = "sparkflash-model-qwen4-exp"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "bytemuck",
- "half",
- "http-body-util",
- "libm",
- "memmap2",
- "serde",
- "serde_json",
- "sha2",
- "sparkflash-api",
- "sparkflash-comm",
- "sparkflash-engram",
- "sparkflash-kernels",
- "sparkflash-model",
- "sparkflash-ops",
- "sparkflash-runtime",
- "sparkflash-serve",
- "sparkflash-vision",
- "sparkflash-weights",
- "tempfile",
- "tokenizers",
- "tokio",
- "tower",
 ]
 
 [[package]]

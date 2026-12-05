@@ -37,11 +37,6 @@ const ENV_READ_EXCEPTIONS: &[(&str, usize)] = &[
     // out of the profile. The third is the part plug-in's integration test, which boots the same
     // synthetic checkpoint through the same switch.
     ("sparkflash-model-dense", 3),
-    // The device arm reads the numerics dumps' switches once a session
-    // (SPARKFLASH_NUMERICS_COVERAGE/_MONITORS/_MODEL/_SAMPLE). They select a diagnostic dump
-    // path, not served arithmetic, so they stay out of the profile table like the recorders'
-    // own reads in sparkflash-model; the third read is the device arm's `Switches`.
-    ("sparkflash-model-qwen4-exp", 3),
 ];
 
 /// The repository root, from this crate's manifest directory.
