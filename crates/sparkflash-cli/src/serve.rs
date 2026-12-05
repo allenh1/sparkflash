@@ -187,7 +187,7 @@ pub use device::DeviceServeOptions;
 #[cfg(feature = "tp4-serve")]
 use sparkflash_comm::control::*;
 #[cfg(test)]
-mod dense_parity;
+mod derived_checkpoints;
 pub(crate) mod dynamic;
 mod dynamic_host;
 pub mod kv_pool;
