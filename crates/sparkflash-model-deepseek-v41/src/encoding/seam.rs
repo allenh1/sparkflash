@@ -173,6 +173,12 @@ pub enum TokenizerSeamError {
     /// chat_template_kwargs was not an object.
     #[error("\"chat_template_kwargs\" must be a JSON object")]
     InvalidChatTemplateKwargs,
+    /// chat_template_kwargs named the encoder's own `thinking_mode`, which the serving wrapper
+    /// does not read: thinking is switched by `thinking` or `enable_thinking`.
+    #[error(
+        "chat_template_kwargs.thinking_mode has no effect here: switch thinking with chat_template_kwargs.thinking or enable_thinking (true or false)"
+    )]
+    ThinkingModeNotRead,
     /// tools was not an array of OpenAI function tools.
     #[error("\"tools\" must be an array of OpenAI function tools")]
     InvalidTools,
@@ -627,6 +633,9 @@ fn apply_chat_template_kwargs(request: &Value) -> Result<Map<String, Value>, Tok
         Some(Value::Object(map)) => map.clone(),
         Some(_) => return Err(TokenizerSeamError::InvalidChatTemplateKwargs),
     };
+    if kwargs.contains_key("thinking_mode") {
+        return Err(TokenizerSeamError::ThinkingModeNotRead);
+    }
     let top_level = request.get("reasoning_effort");
     let top_level = top_level.filter(|value| !value.is_null());
     if let Some(effort) = top_level {
@@ -754,6 +763,10 @@ impl From<TokenizerSeamError> for PromptError {
                 Some("chat_template_kwargs"),
                 Some("invalid_chat_template_kwargs"),
             ),
+            TokenizerSeamError::ThinkingModeNotRead => (
+                Some("chat_template_kwargs.thinking_mode"),
+                Some("unsupported_parameter"),
+            ),
             TokenizerSeamError::InvalidTools => (Some("tools"), Some("invalid_tools")),
             TokenizerSeamError::Continuation(_) => {
                 (Some("messages"), Some("invalid_request_error"))
@@ -801,6 +814,12 @@ impl PromptCodec for TokenizerSeam {
 
     fn decode(&self, ids: &[u32]) -> Option<String> {
         TokenizerSeam::decode(self, ids)
+    }
+
+    /// Never in place (D185): the encoder's chat mode also drops the effort line, so a turn that
+    /// does not reason is built again with thinking off, as the encoder builds it.
+    fn close_thinking(&self, _ids: &mut Vec<u32>) -> bool {
+        false
     }
 
     fn token_str(&self, id: u32) -> Option<String> {

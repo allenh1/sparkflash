@@ -154,7 +154,11 @@ const EXPECTED: &[(&str, &str)] = &[
         "e9cfd8e75d1272633c2e72b3cc76e99567e2bc8912b960483aed483ad35d54c7",
         "typed_messages",
     ),
-    // The DeepSeek-V4.1-Flash-1017 fine-tune's template.
+    // DeepSeek-V4.1-Flash-1017's official template (revision 08c8657f, D186) and a fine-tune's.
+    (
+        "95b7033a693b321ceaefb6f89ad07d1e0cf2b095305711f934a4ac649456739d",
+        "dsml",
+    ),
     (
         "d959d804d5101b79a49b6ff1bf3c54cd5affa9a5a78c503d925f3090040b31c3",
         "dsml",

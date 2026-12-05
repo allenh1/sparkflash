@@ -172,3 +172,60 @@ fn a_continuation_leaves_the_final_assistant_message_open() {
         .expect_err("no header after a user turn");
     assert!(error.to_string().contains("always opens"), "{error}");
 }
+
+/// D185: a turn that does not reason is the prompt the encoder builds in chat mode (no effort
+/// line, `</think>` opening the reply), whichever way the request switched thinking off.
+#[test]
+fn a_turn_without_thinking_is_the_encoders_chat_prompt() {
+    for release in [Release::V41, Release::V41_1017] {
+        let seam =
+            TokenizerSeam::new(load_hf_tokenizer(&reference_tokenizer_path()).expect("tokenizer"))
+                .with_release(release);
+        let hello = serde_json::json!([{"role": "user", "content": "Hello"}]);
+        let chat = "<｜begin▁of▁sentence｜><｜User｜>Hello<｜Assistant｜></think>";
+        for (label, body, constrained) in [
+            (
+                "top-level enable_thinking",
+                serde_json::json!({"model": "m", "messages": hello, "enable_thinking": false}),
+                false,
+            ),
+            (
+                "kwargs thinking",
+                serde_json::json!({"model": "m", "messages": hello,
+                    "chat_template_kwargs": {"thinking": false}}),
+                false,
+            ),
+            (
+                "an enforced schema",
+                serde_json::json!({"model": "m", "messages": hello,
+                    "response_format": {"type": "json_schema", "json_schema": {"name": "x",
+                        "schema": {"type": "object"}}}}),
+                true,
+            ),
+        ] {
+            let ids = sparkflash_api::prompt_plan::chat_prompt(&seam, &body, constrained)
+                .unwrap_or_else(|error| panic!("{label}: {error:?}"));
+            assert_eq!(
+                seam.decode(&ids).expect("decode"),
+                chat,
+                "{} {label}",
+                release.label()
+            );
+        }
+    }
+}
+
+/// The encoder's own `thinking_mode` is not one of the switches the server reads: refused by
+/// name rather than ignored.
+#[test]
+fn thinking_mode_is_refused_by_name() {
+    let seam =
+        TokenizerSeam::new(load_hf_tokenizer(&reference_tokenizer_path()).expect("tokenizer"));
+    let error = seam
+        .encode_chat(&serde_json::json!({
+            "messages": [{"role": "user", "content": "Hello"}],
+            "chat_template_kwargs": {"thinking_mode": "chat"},
+        }))
+        .expect_err("thinking_mode is not read");
+    assert!(error.to_string().contains("thinking_mode"), "{error}");
+}
