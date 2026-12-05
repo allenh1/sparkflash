@@ -1706,3 +1706,15 @@ role = "vision"
 dtype = "bf16"
 shape = ["vision_width"]
 split = "whole"
+
+# The prompt (doc 11, D173): the checkpoint's own chat_template.jinja builds it. The template
+# (Qwen3.8-Flash-Next revisions de4b8e4d43b917e7706784d8bb445c9af86a3540 and the NVFP4
+# fc694b54fb0174e0913e6adf86691ef85a4ead47 ship the same file, lines 46-49 and 165) closes
+# thinking when enable_thinking is false and takes reasoning_effort xhigh (its default), medium
+# or low, refusing any other.
+[prompt]
+thinking = "enable_thinking"
+
+[prompt.effort]
+variable = "reasoning_effort"
+names = ["xhigh", "medium", "low"]

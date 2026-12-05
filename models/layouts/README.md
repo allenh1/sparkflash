@@ -113,6 +113,31 @@ type take different files. A `tiles` split is the whole-`tile` columns a rank ho
 `stacked_columns` give every rank every expert's run of the intermediate axis, on axis 1 or the
 last axis, in whole `tile` blocks when a tile is stated.
 
+## The prompt section
+
+`[prompt]` says how the model's prompt is built (doc 11, D173). A chat template the checkpoint
+ships (chat_template.jinja, chat_template.json, or tokenizer_config.json's chat_template, in the
+release root only) builds the prompt; the layout names a built-in format only for a checkpoint
+that ships none.
+
+```toml
+[prompt]
+dialect = "dsml"                  # built-in format when no template ships: dsml, chatml-segments
+ignore_template = "why"           # use the dialect even though a template ships (needs dialect)
+source = "legacy"                 # transitional: today's hand-written codec stays
+thinking = "enable_thinking"      # the template variable that turns thinking off when false
+
+[prompt.effort]
+variable = "reasoning_effort"     # the template variable for reasoning effort
+names = ["low", "high"]           # the names it accepts
+range = [0.0, 0.99]               # the numbers it accepts, inclusive
+off = ["none"]                    # names that turn thinking off (each one of names)
+```
+
+The precedence: `source = "legacy"`, then a shipped template (unless `ignore_template`), then
+the dialect, else the model is refused. Each value is read from the release's template or
+encoder, never from today's codecs, and carries a comment naming the file and line.
+
 ## Sourcing rule
 
 Each wiring fact and key carries a comment naming where it came from: the producer's

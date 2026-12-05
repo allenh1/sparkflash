@@ -83,6 +83,98 @@ pub struct Layout {
     pub tensors: Vec<TensorDecl>,
     /// Where this layout was read from, for a refusal that names both files.
     pub origin: String,
+    /// How the model's prompt is built (milestone 6, D173), when the file says.
+    pub prompt: Option<LayoutPrompt>,
+}
+
+/// A layout's `[prompt]` section: where the prompt comes from and the request controls the
+/// template reads.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayoutPrompt {
+    /// The built-in prompt format used when the checkpoint ships no template.
+    pub dialect: Option<String>,
+    /// Today's hand-written codec stays (transitional: retired with the codecs).
+    pub legacy: bool,
+    /// Why a shipped template is not used (only beside a dialect).
+    pub ignore_template: Option<String>,
+    /// The template variable that switches thinking off when false.
+    pub thinking: Option<String>,
+    /// The template's reasoning-effort control.
+    pub effort: Option<LayoutEffort>,
+}
+
+/// The template's reasoning-effort variable and the values it accepts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayoutEffort {
+    /// The template variable.
+    pub variable: String,
+    /// The names it accepts.
+    pub names: Vec<String>,
+    /// The numbers it accepts, inclusive.
+    pub range: Option<[f64; 2]>,
+    /// The names that turn thinking off.
+    pub off: Vec<String>,
+}
+
+impl LayoutPrompt {
+    fn read(origin: &str, raw: RawPrompt) -> Result<Self, LayoutError> {
+        let legacy = match raw.source.as_deref() {
+            None => false,
+            Some("legacy") => true,
+            Some(other) => {
+                return Err(LayoutError::invalid(
+                    origin,
+                    format!(
+                        "[prompt] source = {other:?}: the only source a layout can state is \"legacy\""
+                    ),
+                ));
+            }
+        };
+        if raw.ignore_template.is_some() && raw.dialect.is_none() {
+            return Err(LayoutError::invalid(
+                origin,
+                "[prompt] ignore_template needs a dialect to build the prompt instead",
+            ));
+        }
+        let effort = match raw.effort {
+            None => None,
+            Some(effort) => {
+                if effort.names.is_empty() && effort.range.is_none() {
+                    return Err(LayoutError::invalid(
+                        origin,
+                        "[prompt.effort] states neither names nor a range",
+                    ));
+                }
+                if let Some(off) = effort.off.iter().find(|off| !effort.names.contains(off)) {
+                    return Err(LayoutError::invalid(
+                        origin,
+                        format!("[prompt.effort] off value {off:?} is not one of its names"),
+                    ));
+                }
+                if let Some([low, high]) = effort.range
+                    && !(low <= high)
+                {
+                    return Err(LayoutError::invalid(
+                        origin,
+                        format!("[prompt.effort] range [{low}, {high}] is empty"),
+                    ));
+                }
+                Some(LayoutEffort {
+                    variable: effort.variable,
+                    names: effort.names,
+                    range: effort.range,
+                    off: effort.off,
+                })
+            }
+        };
+        Ok(Self {
+            dialect: raw.dialect,
+            legacy,
+            ignore_template: raw.ignore_template,
+            thinking: raw.thinking,
+            effort,
+        })
+    }
 }
 
 /// One config key a layout reads or ignores.
@@ -500,6 +592,35 @@ struct RawLayout {
     vars: BTreeMap<String, toml::Value>,
     #[serde(default, rename = "tensor")]
     tensors: Vec<RawTensor>,
+    #[serde(default)]
+    prompt: Option<RawPrompt>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPrompt {
+    #[serde(default)]
+    dialect: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    ignore_template: Option<String>,
+    #[serde(default)]
+    thinking: Option<String>,
+    #[serde(default)]
+    effort: Option<RawEffort>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawEffort {
+    variable: String,
+    #[serde(default)]
+    names: Vec<String>,
+    #[serde(default)]
+    range: Option<[f64; 2]>,
+    #[serde(default)]
+    off: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1026,6 +1147,10 @@ impl Layout {
             vars,
             tensors,
             origin: origin.to_owned(),
+            prompt: raw
+                .prompt
+                .map(|prompt| LayoutPrompt::read(origin, prompt))
+                .transpose()?,
         })
     }
 
@@ -3789,6 +3914,56 @@ model_types = ["synthetic"]
         assert!(source.contains("w"));
         // An index named elsewhere is the caller's, and still must exist.
         assert!(open_checkpoint(dir.path(), &dir.path().join("other.json")).is_err());
+    }
+
+    #[test]
+    fn prompt_section_parses_every_key() {
+        let text = format!(
+            "{SOURCE}[prompt]\ndialect = \"dsml\"\nsource = \"legacy\"\nignore_template = \"why\"\nthinking = \"enable_thinking\"\n[prompt.effort]\nvariable = \"reasoning_effort\"\nnames = [\"none\", \"low\"]\nrange = [1.0, 100.0]\noff = [\"none\"]\n"
+        );
+        let layout = Layout::parse("one.toml", &text).expect("a layout");
+        let prompt = layout.prompt.expect("a prompt section");
+        assert_eq!(prompt.dialect.as_deref(), Some("dsml"));
+        assert!(prompt.legacy);
+        assert_eq!(prompt.ignore_template.as_deref(), Some("why"));
+        assert_eq!(prompt.thinking.as_deref(), Some("enable_thinking"));
+        let effort = prompt.effort.expect("an effort");
+        assert_eq!(effort.variable, "reasoning_effort");
+        assert_eq!(effort.names, ["none", "low"]);
+        assert_eq!(effort.range, Some([1.0, 100.0]));
+        assert_eq!(effort.off, ["none"]);
+        assert!(
+            Layout::parse("one.toml", SOURCE)
+                .expect("a layout")
+                .prompt
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn prompt_sections_that_cannot_be_read_are_refused() {
+        for (section, says) in [
+            ("[prompt]\ntemplate = \"x\"\n", "unknown field"),
+            ("[prompt]\nignore_template = \"why\"\n", "needs a dialect"),
+            ("[prompt]\nsource = \"template\"\n", "only source"),
+            (
+                "[prompt.effort]\nvariable = \"e\"\n",
+                "neither names nor a range",
+            ),
+            (
+                "[prompt.effort]\nvariable = \"e\"\nnames = [\"low\"]\noff = [\"none\"]\n",
+                "off value",
+            ),
+            (
+                "[prompt.effort]\nvariable = \"e\"\nrange = [2.0, 1.0]\n",
+                "is empty",
+            ),
+        ] {
+            let error = Layout::parse("one.toml", &format!("{SOURCE}{section}"))
+                .expect_err(section)
+                .to_string();
+            assert!(error.contains(says), "{section}: {error}");
+        }
     }
 
     #[test]

@@ -1423,3 +1423,9 @@ role = "vision"
 dtype = "bf16"
 shape = ["vision_width"]
 split = "whole"
+
+# The prompt (doc 11, D173): the checkpoint's own chat_template.jinja builds it. The template
+# (revision c653bba46dfa06e9658dcc0b0dc87fe4685f14a2, line 153) closes thinking when
+# enable_thinking is false; it reads no reasoning effort.
+[prompt]
+thinking = "enable_thinking"

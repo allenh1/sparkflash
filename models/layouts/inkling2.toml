@@ -1850,3 +1850,14 @@ role = "mtp"
 dtype = "bf16"
 shape = ["mtp_hidden"]
 split = "whole"
+
+# The prompt (doc 11, D173): the checkpoint's own chat_template.jinja builds it. The template's
+# effort_map (line 1) names none 0.0, minimal 0.1, low 0.2, medium 0.7, high 0.9, xhigh 0.99 and
+# max 0.99, and lines 13-16 take a number in [0.0, 0.99]; effort 0 asks for no thinking.
+[prompt]
+
+[prompt.effort]
+variable = "reasoning_effort"
+names = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+range = [0.0, 0.99]
+off = ["none"]
