@@ -16,7 +16,7 @@
 //!
 //! The released template opens the generation prompt with `<think>`, so the raw engine stream
 //! carries the model's reasoning and its answer as one content stream, separated only by the
-//! closing `</think>` marker. [`GlmResponseEngine`] splits that stream into
+//! closing `</think>` marker. [`ArgKeyReplyEngine`] splits that stream into
 //! [`EngineEvent::ReasoningDelta`] and [`EngineEvent::ContentDelta`], which is the shape every
 //! API surface expects (and the shape the Qwen arm already produces). The parser holds back only
 //! the bytes that could still become the closing marker, so a streamed answer is never truncated
@@ -25,7 +25,7 @@
 //! The released template wraps a call in `<tool_call>` with a `{name}<arg_key>k</arg_key>
 //! <arg_value>v</arg_value>...</tool_call>` body, which this layer lifts out of the content stream
 //! into [EngineEvent::ToolCallDelta]. The block framing is the shared
-//! [crate::tool_block::BlockSplitter]'s; only the body is GLM's.
+//! [crate::reply::tool_block::BlockSplitter]'s; only the body is GLM's.
 
 use std::sync::Arc;
 
@@ -37,8 +37,8 @@ use crate::engine::{
     Capabilities, ClusterStatsSnapshot, EngineEvent, EngineRequest, FinishReason, InferenceEngine,
     MissingCapability,
 };
+use crate::reply::tool_block::{Block, BlockSplitter, CALL_CLOSE, CALL_OPEN};
 use crate::telemetry_types::{DeepSeekSparkRequestStats, OpenAiUsageWithCache};
-use crate::tool_block::{Block, BlockSplitter, CALL_CLOSE, CALL_OPEN};
 
 /// The marker that ends the GLM reasoning block.
 const THINK_CLOSE: &str = "</think>";
@@ -54,7 +54,7 @@ const ARG_VALUE_CLOSE: &str = "</arg_value>";
 
 /// One parsed GLM answer fragment.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum GlmEvent {
+pub enum ArgKeyEvent {
     /// A fragment of the reasoning channel, before `</think>`.
     Reasoning(String),
     /// Visible answer text, after `</think>`.
@@ -117,7 +117,7 @@ pub fn parse_tool_call(body: &str) -> Option<(String, String)> {
 /// after it is content; a stream that ends before the marker (a length stop mid-thought) is
 /// reported as reasoning.
 #[derive(Debug)]
-pub struct GlmStreamParser {
+pub struct ArgKeyStreamParser {
     reasoning_done: bool,
     buffer: String,
     /// The content stream after the reasoning block, split into text and tool-call bodies.
@@ -126,7 +126,7 @@ pub struct GlmStreamParser {
     calls: usize,
 }
 
-impl GlmStreamParser {
+impl ArgKeyStreamParser {
     /// A parser for one answer.
     #[must_use]
     pub fn new(thinking: bool) -> Self {
@@ -145,14 +145,14 @@ impl GlmStreamParser {
     }
 
     /// Splits content into text and tool calls, and counts the calls.
-    fn advance(&mut self, text: &str) -> Vec<GlmEvent> {
+    fn advance(&mut self, text: &str) -> Vec<ArgKeyEvent> {
         let mut events = Vec::new();
         for block in self.blocks.feed(text) {
             match block {
-                Block::Text(text) => events.push(GlmEvent::Content(text)),
+                Block::Text(text) => events.push(ArgKeyEvent::Content(text)),
                 Block::Call(body) => match parse_tool_call(&body) {
                     Some((name, arguments)) => {
-                        events.push(GlmEvent::ToolCall {
+                        events.push(ArgKeyEvent::ToolCall {
                             index: self.calls,
                             name,
                             arguments,
@@ -161,9 +161,9 @@ impl GlmStreamParser {
                     }
                     // A block this arm cannot spell stays visible: dropping it would lose the
                     // model's answer, and inventing a call is worse.
-                    None => {
-                        events.push(GlmEvent::Content(format!("{CALL_OPEN}{body}{CALL_CLOSE}")))
-                    }
+                    None => events.push(ArgKeyEvent::Content(format!(
+                        "{CALL_OPEN}{body}{CALL_CLOSE}"
+                    ))),
                 },
             }
         }
@@ -171,7 +171,7 @@ impl GlmStreamParser {
     }
 
     /// Feeds one engine delta, returning the fragments that are now unambiguous.
-    pub fn feed(&mut self, text: &str) -> Vec<GlmEvent> {
+    pub fn feed(&mut self, text: &str) -> Vec<ArgKeyEvent> {
         if self.reasoning_done {
             return self.advance(text);
         }
@@ -184,11 +184,11 @@ impl GlmStreamParser {
             }
             let reasoning = self.buffer[..split].to_owned();
             self.buffer.drain(..split);
-            return vec![GlmEvent::Reasoning(reasoning)];
+            return vec![ArgKeyEvent::Reasoning(reasoning)];
         };
         let mut events = Vec::new();
         if index > 0 {
-            events.push(GlmEvent::Reasoning(self.buffer[..index].to_owned()));
+            events.push(ArgKeyEvent::Reasoning(self.buffer[..index].to_owned()));
         }
         let content = self.buffer[index + THINK_CLOSE.len()..].to_owned();
         self.buffer.clear();
@@ -198,23 +198,23 @@ impl GlmStreamParser {
     }
 
     /// Flushes the held-back tail at end of stream.
-    pub fn finish(&mut self) -> Vec<GlmEvent> {
+    pub fn finish(&mut self) -> Vec<ArgKeyEvent> {
         let mut events = Vec::new();
         if !self.buffer.is_empty() {
             let text = std::mem::take(&mut self.buffer);
             if self.reasoning_done {
                 events.extend(self.advance(&text));
             } else {
-                events.push(GlmEvent::Reasoning(text));
+                events.push(ArgKeyEvent::Reasoning(text));
             }
         }
         // A block that never closed stays visible, as the shared splitter reads it.
         for block in self.blocks.finish() {
             match block {
-                Block::Text(text) => events.push(GlmEvent::Content(text)),
-                Block::Call(body) => {
-                    events.push(GlmEvent::Content(format!("{CALL_OPEN}{body}{CALL_CLOSE}")))
-                }
+                Block::Text(text) => events.push(ArgKeyEvent::Content(text)),
+                Block::Call(body) => events.push(ArgKeyEvent::Content(format!(
+                    "{CALL_OPEN}{body}{CALL_CLOSE}"
+                ))),
             }
         }
         events
@@ -238,11 +238,11 @@ fn longest_marker_suffix(text: &str, marker: &str) -> usize {
 
 /// Wraps an engine that serves GLM-5.3-Flash and splits its `<think>` block out of the content
 /// stream.
-pub struct GlmResponseEngine {
+pub struct ArgKeyReplyEngine {
     inner: Arc<dyn InferenceEngine>,
 }
 
-impl GlmResponseEngine {
+impl ArgKeyReplyEngine {
     /// Wraps an engine serving GLM-5.3-Flash.
     #[must_use]
     pub fn new(inner: Arc<dyn InferenceEngine>) -> Self {
@@ -256,7 +256,7 @@ impl GlmResponseEngine {
     }
 }
 
-impl InferenceEngine for GlmResponseEngine {
+impl InferenceEngine for ArgKeyReplyEngine {
     fn model_id(&self) -> &str {
         self.inner.model_id()
     }
@@ -265,7 +265,7 @@ impl InferenceEngine for GlmResponseEngine {
         let thinking = request.thinking;
         let inner = Arc::clone(&self.inner);
         Box::pin(async_stream::stream! {
-            let mut parser = GlmStreamParser::new(thinking);
+            let mut parser = ArgKeyStreamParser::new(thinking);
             let mut events = inner.generate(request);
             let mut finished: Option<(
                 FinishReason,
@@ -336,11 +336,11 @@ impl InferenceEngine for GlmResponseEngine {
     }
 }
 
-fn glm_engine_event(event: GlmEvent) -> EngineEvent {
+fn glm_engine_event(event: ArgKeyEvent) -> EngineEvent {
     match event {
-        GlmEvent::Reasoning(text) => EngineEvent::ReasoningDelta(text),
-        GlmEvent::Content(text) => EngineEvent::ContentDelta(text),
-        GlmEvent::ToolCall {
+        ArgKeyEvent::Reasoning(text) => EngineEvent::ReasoningDelta(text),
+        ArgKeyEvent::Content(text) => EngineEvent::ContentDelta(text),
+        ArgKeyEvent::ToolCall {
             index,
             name,
             arguments,
@@ -357,21 +357,21 @@ fn glm_engine_event(event: GlmEvent) -> EngineEvent {
 mod tests {
     use super::*;
 
-    fn collect(events: Vec<GlmEvent>) -> (String, String) {
+    fn collect(events: Vec<ArgKeyEvent>) -> (String, String) {
         let (reasoning, content, _) = collect_calls(events);
         (reasoning, content)
     }
 
     /// The reasoning, the visible text and each call's `(index, name, arguments)`.
-    fn collect_calls(events: Vec<GlmEvent>) -> (String, String, Vec<(usize, String, String)>) {
+    fn collect_calls(events: Vec<ArgKeyEvent>) -> (String, String, Vec<(usize, String, String)>) {
         let mut reasoning = String::new();
         let mut content = String::new();
         let mut calls = Vec::new();
         for event in events {
             match event {
-                GlmEvent::Reasoning(text) => reasoning.push_str(&text),
-                GlmEvent::Content(text) => content.push_str(&text),
-                GlmEvent::ToolCall {
+                ArgKeyEvent::Reasoning(text) => reasoning.push_str(&text),
+                ArgKeyEvent::Content(text) => content.push_str(&text),
+                ArgKeyEvent::ToolCall {
                     index,
                     name,
                     arguments,
@@ -383,7 +383,7 @@ mod tests {
 
     #[test]
     fn a_tool_call_is_lifted_out_of_the_content() {
-        let mut parser = GlmStreamParser::new(true);
+        let mut parser = ArgKeyStreamParser::new(true);
         let mut events = parser.feed("thinking</think>looking it up");
         events.extend(parser.feed(
             "<tool_call>lookup<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call>",
@@ -401,7 +401,7 @@ mod tests {
 
     #[test]
     fn several_calls_keep_their_order_and_their_types() {
-        let mut parser = GlmStreamParser::new(false);
+        let mut parser = ArgKeyStreamParser::new(false);
         let mut events = parser.feed(
             "<tool_call>a<arg_key>n</arg_key><arg_value>5</arg_value>\
              <arg_key>on</arg_key><arg_value>true</arg_value>\
@@ -453,7 +453,7 @@ mod tests {
                 "<arg_value>src/lib.rs</arg_value></tool_call>",
             ])
             .with_finish_reason(FinishReason::Stop);
-        let engine = GlmResponseEngine::new(Arc::new(engine));
+        let engine = ArgKeyReplyEngine::new(Arc::new(engine));
         let request = crate::engine::test_request("glm", true);
         let events = futures::executor::block_on(engine.generate(request).collect::<Vec<_>>());
         let mut reasoning = String::new();
@@ -486,7 +486,7 @@ mod tests {
 
     #[test]
     fn an_unterminated_call_stays_visible() {
-        let mut parser = GlmStreamParser::new(false);
+        let mut parser = ArgKeyStreamParser::new(false);
         let mut events = parser.feed("answer<tool_call>g(");
         events.extend(parser.finish());
         let (_, content, calls) = collect_calls(events);
@@ -496,7 +496,7 @@ mod tests {
 
     #[test]
     fn a_marker_split_across_deltas_is_not_emitted_as_content() {
-        let mut parser = GlmStreamParser::new(true);
+        let mut parser = ArgKeyStreamParser::new(true);
         let mut events = parser.feed("The answer is 4.");
         events.extend(parser.feed("</thi"));
         events.extend(parser.feed("nk>"));
@@ -510,7 +510,7 @@ mod tests {
 
     #[test]
     fn a_stream_that_ends_inside_the_reasoning_stays_reasoning() {
-        let mut parser = GlmStreamParser::new(true);
+        let mut parser = ArgKeyStreamParser::new(true);
         let mut events = parser.feed("still thinking");
         events.extend(parser.finish());
         assert_eq!(
@@ -521,7 +521,7 @@ mod tests {
 
     #[test]
     fn a_non_thinking_request_is_all_content() {
-        let mut parser = GlmStreamParser::new(false);
+        let mut parser = ArgKeyStreamParser::new(false);
         let mut events = parser.feed("</think>the answer");
         events.extend(parser.finish());
         assert_eq!(
@@ -532,12 +532,12 @@ mod tests {
 
     #[test]
     fn the_content_after_the_marker_is_one_fragment() {
-        let mut parser = GlmStreamParser::new(true);
+        let mut parser = ArgKeyStreamParser::new(true);
         events_are(&mut parser, "reason</think>answer");
         assert!(parser.closed());
     }
 
-    fn events_are(parser: &mut GlmStreamParser, text: &str) {
+    fn events_are(parser: &mut ArgKeyStreamParser, text: &str) {
         let (reasoning, content) = collect(parser.feed(text));
         assert_eq!(reasoning, "reason");
         assert_eq!(content, "answer");
@@ -545,7 +545,7 @@ mod tests {
 
     #[test]
     fn a_partial_marker_at_the_end_is_held_until_the_next_delta() {
-        let mut parser = GlmStreamParser::new(true);
+        let mut parser = ArgKeyStreamParser::new(true);
         assert_eq!(
             collect(parser.feed("abc</thi")),
             ("abc".to_owned(), String::new())

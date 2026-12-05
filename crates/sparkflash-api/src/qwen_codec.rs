@@ -221,8 +221,8 @@ impl QwenCodec {
         let think_open = control(crate::qwen4_prompt::THINK_OPEN)?;
         control(crate::qwen4_prompt::THINK_CLOSE)?;
         let calls = [
-            control(crate::tool_block::CALL_OPEN)?,
-            control(crate::tool_block::CALL_CLOSE)?,
+            control(crate::reply::tool_block::CALL_OPEN)?,
+            control(crate::reply::tool_block::CALL_CLOSE)?,
         ];
         codec.template = Template::Qwen4 { think_open, calls };
         Ok(codec)
@@ -1027,8 +1027,8 @@ mod tests {
             [
                 crate::qwen4_prompt::THINK_OPEN,
                 crate::qwen4_prompt::THINK_CLOSE,
-                crate::tool_block::CALL_OPEN,
-                crate::tool_block::CALL_CLOSE,
+                crate::reply::tool_block::CALL_OPEN,
+                crate::reply::tool_block::CALL_CLOSE,
             ]
             .map(|spelling| tokenizers::AddedToken::from(spelling, true)),
         );

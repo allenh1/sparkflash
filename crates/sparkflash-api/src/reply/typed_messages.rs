@@ -30,7 +30,7 @@
 //! with special tokens) for this layer to see the structure at all; with them stripped a thinking
 //! message and the answer arrive as one undifferentiated string.
 //!
-//! [`InklingStreamParser`] turns that stream into reasoning, content and tool calls; text outside
+//! [`TypedMessagesStreamParser`] turns that stream into reasoning, content and tool calls; text outside
 //! any message (a raw completion continuing plain text) is content. The parser holds back only
 //! the bytes that could still become a marker, so a marker split across two deltas is never
 //! emitted as text. A request with `skip_special_tokens: false` asked for the raw text, markers
@@ -85,7 +85,7 @@ const MARKERS: &[&str] = &[
 
 /// One parsed Inkling answer fragment.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum InklingEvent {
+pub enum TypedMessagesEvent {
     /// A fragment of a thinking message.
     Reasoning(String),
     /// Visible answer text.
@@ -143,7 +143,7 @@ pub fn parse_invocation(header: &str, body: &str) -> Option<(String, String)> {
 
 /// The incremental Inkling answer parser.
 #[derive(Debug)]
-pub struct InklingStreamParser {
+pub struct TypedMessagesStreamParser {
     section: Section,
     /// Bytes not yet attributed: at most a tail that could still become a marker.
     buffer: String,
@@ -154,13 +154,13 @@ pub struct InklingStreamParser {
     calls: usize,
 }
 
-impl Default for InklingStreamParser {
+impl Default for TypedMessagesStreamParser {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl InklingStreamParser {
+impl TypedMessagesStreamParser {
     /// A parser for one answer.
     #[must_use]
     pub fn new() -> Self {
@@ -180,14 +180,14 @@ impl InklingStreamParser {
     }
 
     /// Attributes plain text to the current section.
-    fn text(&mut self, text: &str, events: &mut Vec<InklingEvent>) {
+    fn text(&mut self, text: &str, events: &mut Vec<TypedMessagesEvent>) {
         if text.is_empty() {
             return;
         }
         match self.section {
-            Section::Thinking => push(events, InklingEvent::Reasoning(text.to_owned())),
+            Section::Thinking => push(events, TypedMessagesEvent::Reasoning(text.to_owned())),
             Section::Outside | Section::Text | Section::Other => {
-                push(events, InklingEvent::Content(text.to_owned()));
+                push(events, TypedMessagesEvent::Content(text.to_owned()));
             }
             Section::Header => self.header.push_str(text),
             Section::Invoke => self.invoke.push_str(text),
@@ -195,7 +195,7 @@ impl InklingStreamParser {
     }
 
     /// Applies one complete marker.
-    fn marker(&mut self, marker: &str, events: &mut Vec<InklingEvent>) {
+    fn marker(&mut self, marker: &str, events: &mut Vec<TypedMessagesEvent>) {
         match marker {
             MESSAGE_MODEL | MESSAGE_USER | MESSAGE_SYSTEM | MESSAGE_TOOL => {
                 self.close_invoke(events);
@@ -218,14 +218,14 @@ impl InklingStreamParser {
     }
 
     /// Ends an invocation body: a call when it parses, visible text when it does not.
-    fn close_invoke(&mut self, events: &mut Vec<InklingEvent>) {
+    fn close_invoke(&mut self, events: &mut Vec<TypedMessagesEvent>) {
         if self.section != Section::Invoke {
             return;
         }
         let body = std::mem::take(&mut self.invoke);
         match parse_invocation(&self.header, &body) {
             Some((name, arguments)) => {
-                events.push(InklingEvent::ToolCall {
+                events.push(TypedMessagesEvent::ToolCall {
                     index: self.calls,
                     name,
                     arguments,
@@ -236,14 +236,14 @@ impl InklingStreamParser {
             // answer, and inventing a call is worse.
             None => push(
                 events,
-                InklingEvent::Content(format!("{}{CONTENT_INVOKE_JSON}{body}", self.header)),
+                TypedMessagesEvent::Content(format!("{}{CONTENT_INVOKE_JSON}{body}", self.header)),
             ),
         }
         self.section = Section::Outside;
     }
 
     /// Feeds one engine delta, returning the fragments that are now unambiguous.
-    pub fn feed(&mut self, text: &str) -> Vec<InklingEvent> {
+    pub fn feed(&mut self, text: &str) -> Vec<TypedMessagesEvent> {
         self.buffer.push_str(text);
         let mut events = Vec::new();
         loop {
@@ -278,7 +278,7 @@ impl InklingStreamParser {
     }
 
     /// Flushes the held-back tail at end of stream.
-    pub fn finish(&mut self) -> Vec<InklingEvent> {
+    pub fn finish(&mut self) -> Vec<TypedMessagesEvent> {
         let mut events = Vec::new();
         let pending = std::mem::take(&mut self.buffer);
         self.text(&pending, &mut events);
@@ -287,7 +287,7 @@ impl InklingStreamParser {
             let body = std::mem::take(&mut self.invoke);
             push(
                 &mut events,
-                InklingEvent::Content(format!("{}{CONTENT_INVOKE_JSON}{body}", self.header)),
+                TypedMessagesEvent::Content(format!("{}{CONTENT_INVOKE_JSON}{body}", self.header)),
             );
             self.section = Section::Outside;
         }
@@ -296,20 +296,22 @@ impl InklingStreamParser {
 }
 
 /// Appends an event, merging it into the previous one of the same kind.
-fn push(events: &mut Vec<InklingEvent>, event: InklingEvent) {
+fn push(events: &mut Vec<TypedMessagesEvent>, event: TypedMessagesEvent) {
     match (events.last_mut(), event) {
-        (Some(InklingEvent::Reasoning(last)), InklingEvent::Reasoning(text))
-        | (Some(InklingEvent::Content(last)), InklingEvent::Content(text)) => last.push_str(&text),
+        (Some(TypedMessagesEvent::Reasoning(last)), TypedMessagesEvent::Reasoning(text))
+        | (Some(TypedMessagesEvent::Content(last)), TypedMessagesEvent::Content(text)) => {
+            last.push_str(&text)
+        }
         (_, event) => events.push(event),
     }
 }
 
 /// Wraps an engine that serves Inkling-2 and splits its typed messages into the API's channels.
-pub struct InklingResponseEngine {
+pub struct TypedMessagesReplyEngine {
     inner: Arc<dyn InferenceEngine>,
 }
 
-impl InklingResponseEngine {
+impl TypedMessagesReplyEngine {
     /// Wraps an engine serving Inkling-2.
     #[must_use]
     pub fn new(inner: Arc<dyn InferenceEngine>) -> Self {
@@ -323,7 +325,7 @@ impl InklingResponseEngine {
     }
 }
 
-impl InferenceEngine for InklingResponseEngine {
+impl InferenceEngine for TypedMessagesReplyEngine {
     fn model_id(&self) -> &str {
         self.inner.model_id()
     }
@@ -340,7 +342,7 @@ impl InferenceEngine for InklingResponseEngine {
         let mut request = request;
         request.skip_special_tokens = false;
         Box::pin(async_stream::stream! {
-            let mut parser = InklingStreamParser::new();
+            let mut parser = TypedMessagesStreamParser::new();
             let mut events = inner.generate(request);
             let mut finished: Option<(
                 FinishReason,
@@ -409,11 +411,11 @@ impl InferenceEngine for InklingResponseEngine {
     }
 }
 
-fn inkling_engine_event(event: InklingEvent) -> EngineEvent {
+fn inkling_engine_event(event: TypedMessagesEvent) -> EngineEvent {
     match event {
-        InklingEvent::Reasoning(text) => EngineEvent::ReasoningDelta(text),
-        InklingEvent::Content(text) => EngineEvent::ContentDelta(text),
-        InklingEvent::ToolCall {
+        TypedMessagesEvent::Reasoning(text) => EngineEvent::ReasoningDelta(text),
+        TypedMessagesEvent::Content(text) => EngineEvent::ContentDelta(text),
+        TypedMessagesEvent::ToolCall {
             index,
             name,
             arguments,
@@ -430,15 +432,15 @@ fn inkling_engine_event(event: InklingEvent) -> EngineEvent {
 mod tests {
     use super::*;
 
-    fn collect(events: Vec<InklingEvent>) -> (String, String, Vec<(usize, String, String)>) {
+    fn collect(events: Vec<TypedMessagesEvent>) -> (String, String, Vec<(usize, String, String)>) {
         let mut reasoning = String::new();
         let mut content = String::new();
         let mut calls = Vec::new();
         for event in events {
             match event {
-                InklingEvent::Reasoning(text) => reasoning.push_str(&text),
-                InklingEvent::Content(text) => content.push_str(&text),
-                InklingEvent::ToolCall {
+                TypedMessagesEvent::Reasoning(text) => reasoning.push_str(&text),
+                TypedMessagesEvent::Content(text) => content.push_str(&text),
+                TypedMessagesEvent::ToolCall {
                     index,
                     name,
                     arguments,
@@ -449,7 +451,7 @@ mod tests {
     }
 
     fn parse_all(pieces: &[&str]) -> (String, String, Vec<(usize, String, String)>) {
-        let mut parser = InklingStreamParser::new();
+        let mut parser = TypedMessagesStreamParser::new();
         let mut events = Vec::new();
         for piece in pieces {
             events.extend(parser.feed(piece));
@@ -538,7 +540,7 @@ mod tests {
         let engine = MockEngine::new("inkling")
             .content(&pieces)
             .with_finish_reason(FinishReason::Stop);
-        let engine = InklingResponseEngine::new(Arc::new(engine));
+        let engine = TypedMessagesReplyEngine::new(Arc::new(engine));
         let request = crate::engine::test_request("inkling", true);
         let events = futures::executor::block_on(engine.generate(request).collect::<Vec<_>>());
         let mut reasoning = String::new();
@@ -567,7 +569,7 @@ mod tests {
         assert_eq!(finish, Some(FinishReason::ToolCalls));
 
         let engine = MockEngine::new("inkling").content(&pieces);
-        let engine = InklingResponseEngine::new(Arc::new(engine));
+        let engine = TypedMessagesReplyEngine::new(Arc::new(engine));
         let mut request = crate::engine::test_request("inkling", true);
         request.skip_special_tokens = false;
         let events = futures::executor::block_on(engine.generate(request).collect::<Vec<_>>());
@@ -620,7 +622,7 @@ mod tests {
         let engine = crate::engine::MockEngine::new("inkling")
             .content(&pieces)
             .with_finish_reason(FinishReason::Stop);
-        let engine = InklingResponseEngine::new(Arc::new(ByTheFlag(engine)));
+        let engine = TypedMessagesReplyEngine::new(Arc::new(ByTheFlag(engine)));
         let request = crate::engine::test_request("inkling", true);
         assert!(request.skip_special_tokens);
         let events = futures::executor::block_on(engine.generate(request).collect::<Vec<_>>());
