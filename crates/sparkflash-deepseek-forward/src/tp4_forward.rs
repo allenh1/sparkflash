@@ -8067,16 +8067,38 @@ struct RoutedGeometry {
 impl RoutedGeometry {
     /// The config's routed split, refused by name when it cannot be staged at all.
     ///
+    /// A stack whose every block is dense routes nothing: its geometry is empty (no experts, no
+    /// top-k, no intermediate width), every per-expert buffer is empty and no layer binds a slice.
+    ///
     /// # Errors
     /// A zero world, an intermediate width that does not split over the world, a dim/inter/local
-    /// width that is not a whole number of 32-value blocks, or a top-k that does not fit the routed
-    /// expert count.
+    /// width that is not a whole number of 32-value blocks, a top-k that does not fit the routed
+    /// expert count, or no routed experts beside a routed width or top-k.
     fn new(config: &crate::plan::ModelConfig, world: usize) -> Result<Self, String> {
         let dim = config.dim;
         let inter = config.moe_inter_dim;
         let experts = config.n_routed_experts;
         let top_k = config.n_activated_experts;
-        if world == 0 || !inter.is_multiple_of(world) {
+        if world == 0 {
+            return Err("layer device routed MoE: a zero-rank world".to_owned());
+        }
+        if experts == 0 {
+            if inter != 0 || top_k != 0 {
+                return Err(format!(
+                    "layer device routed MoE: the stack states no routed experts but an intermediate \
+                     width of {inter} and a top-{top_k}"
+                ));
+            }
+            return Ok(Self {
+                dim,
+                inter: 0,
+                local_inter: 0,
+                experts: 0,
+                top_k: 0,
+                world,
+            });
+        }
+        if !inter.is_multiple_of(world) {
             return Err(format!(
                 "layer device routed MoE: intermediate width {inter} does not split over {world} ranks"
             ));
@@ -15463,8 +15485,14 @@ impl<'a> DeviceLayer<'a> {
         let n_layers = self.compress_ratio.len();
         let mut layers = Vec::with_capacity(n_layers);
         for layer in 0..n_layers {
+            let routes = crate::plan::block_has_part(layer, sparkflash_model::Part::Moe);
+            if routes && geometry.experts == 0 {
+                return Err(format!(
+                    "layer device routed MoE: layer {layer} routes, but the stack states no routed experts"
+                ));
+            }
             // A dense-FFN block binds no routed experts (null slices, never launched).
-            if !crate::plan::block_has_part(layer, sparkflash_model::Part::Moe) {
+            if !routes {
                 layers.push(vec![
                     [crate::resident_weights::MatrixBind {
                         weight: Deviceptr(0),
