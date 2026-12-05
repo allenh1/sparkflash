@@ -1690,7 +1690,7 @@ pub const CATALOGUE: &[PartKernel] = &[
         &[
             pre("bulk_epilogue", &[Precision::Bf16]),
             // A Qwen FP8 chunk's MoE SwiGLU is the grouped path's activation, not a BF16
-            // epilogue. Its inputs are the gate/up tile's f32 rows (bulk_moe_swiglu_fp8 takes
+            // epilogue. Its inputs are the gate and up tiles' f32 rows (bulk_moe_swiglu_fp8 takes
             // `const float*`), so the body's operand class is F32 even though the plan that
             // launches it is FP8: both precisions name the same kernel.
             pre("bulk_moe_swiglu_fp8", &[Precision::Fp8E4M3, Precision::F32]),
