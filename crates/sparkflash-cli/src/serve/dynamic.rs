@@ -22,16 +22,13 @@
 //! profile is the canonical preset when the family matches one, else the typed default with the
 //! process environment applied.
 //!
-//! A resolved preset family is served by its existing device arm with the checkpoint's own
-//! identity. Any other family that is the dense grouped-query decoder the shared dense arm
-//! executes ([sparkflash_ops::parts::dense_device_refusal]) is served on the device by
-//! [sparkflash_model_dense::DenseDeviceBackend], with no code of its own; the rest, and an
-//! operator who opts out with [DENSE_DEVICE_ENV]`=0`, are served by
-//! [super::dynamic_host::DynamicHostBackend], the CPU reference path that runs [Architecture]'s
-//! parts. The boot line names which one answers and, on the host, why the device arm did not;
-//! docs/arm-reference.md section 6 states the limits. The dense arm serves on the shared
-//! [sparkflash_runtime::TickEngine] with [dense_lanes] lanes; the host reference answers one
-//! request at a time and refuses `--concurrency` and `--fuse-batch`.
+//! Dory is served by its own arm with the checkpoint's own identity. Any other family is a
+//! novel one: the base serves it as a device group when its layout opens there ([novel_route],
+//! doc 11 C3a), and the rest, and an operator who opts out with [DENSE_DEVICE_ENV]`=0`, are
+//! served by [super::dynamic_host::DynamicHostBackend], the CPU reference path that runs
+//! [Architecture]'s parts. The boot line names why the host reference answers;
+//! docs/arm-reference.md section 6 states the limits. The host reference answers one request at
+//! a time.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -40,10 +37,9 @@ use std::sync::Arc;
 use sparkflash_api::reply::Reply;
 use sparkflash_model::prompt::PromptError;
 use sparkflash_model::{
-    Architecture, Arm as _, Capabilities, ModelBackend, ModelDescriptor, ModelProfile, PromptCodec,
+    Architecture, Capabilities, ModelBackend, ModelDescriptor, ModelProfile, PromptCodec,
     SamplingPolicy, Target,
 };
-use sparkflash_model_dense::{Dense, DenseFamily, DenseParts};
 use sparkflash_ops::engine_plan::EnginePlan;
 use sparkflash_ops::plan::KernelPhase;
 use sparkflash_ops::resolver::{Availability, KernelResolver};
@@ -389,20 +385,6 @@ pub(super) fn prompt_source(
     Ok((source.codec, source.dialect))
 }
 
-/// The families the shared dense arm serves with parts of their own, by `config.json`'s
-/// `model_type`: each one's crate registry (its `parts()`). A family crate adds its row here.
-const DENSE_FAMILIES: &[DenseFamily] = &[];
-
-/// The executors the dense arm opens `architecture` with: its family's registry, or the
-/// catalogue's.
-fn dense_parts(architecture: &Architecture) -> DenseParts {
-    let family = sparkflash_model::canonical_model_type(&architecture.family);
-    DENSE_FAMILIES
-        .iter()
-        .find(|(name, _)| *name == family)
-        .map_or_else(Dense::catalogue, |(_, parts)| parts())
-}
-
 /// Whether a checkpoint family is served by a released device arm (rather than the host
 /// reference), and therefore judged by the kernel catalogue: Dory with its images. Every other
 /// released family serves on the base (doc 11 C2b), whose own boot check judges its parts.
@@ -442,9 +424,9 @@ fn profile_with(
 
 /// Serves a dynamically resolved checkpoint.
 ///
-/// A preset family that this build has an arm for is served by that arm, with the checkpoint's
-/// own id, window and tokenizer. Any other resolved family is served by the shared dense device
-/// arm when it takes the checkpoint, else by the CPU reference host backend ([serve_novel]).
+/// Dory is served by its arm, with the checkpoint's own id, window and tokenizer. Any other
+/// resolved family reaches here only when the base does not take it ([novel_route]), and is
+/// served by the CPU reference host backend ([serve_host]).
 ///
 /// # Errors
 /// The resolution or plan failed, the plan has unresolved parts (the exact list is returned),
@@ -476,6 +458,8 @@ pub(crate) fn waive_the_tools_refusal(reply: Reply) -> Reply {
 }
 
 pub(crate) fn serve(options: &ServeOptions) -> Result<ExitCode, String> {
+    // The route (the base or this host reference) was chosen as the arguments parsed, for a
+    // --checkpoint and for a --model id the hub cache resolved alike.
     let checkpoint = resolve(options)?;
     let on_device = device_family(&checkpoint.architecture.family);
     let unresolved = if on_device {
@@ -486,13 +470,11 @@ pub(crate) fn serve(options: &ServeOptions) -> Result<ExitCode, String> {
         }
         failures(&checkpoint.plan, Availability::Catalogue)
     } else {
-        // The host reference is the executor for a novel family. The CUDA catalogue answers a
-        // different question (whether a kernel image carries the part) and used to over-accept a
-        // catalogue-shaped MLA while refusing a host-runnable GQA at another hidden width.
-        // A part the family registers runs on the dense arm, not the host reference.
-        let own = Dense::own(&dense_parts(&checkpoint.architecture));
-        let mut parts = crate::dynamic::unsupported_parts(&checkpoint.architecture);
-        parts.retain(|part| !own.contains(part));
+        // The host reference is the executor for a novel family the base does not take. The
+        // CUDA catalogue answers a different question (whether a kernel image carries the part)
+        // and used to over-accept a catalogue-shaped MLA while refusing a host-runnable GQA at
+        // another hidden width.
+        let parts = crate::dynamic::unsupported_parts(&checkpoint.architecture);
         if parts.is_empty() {
             Vec::new()
         } else {
@@ -575,25 +557,19 @@ pub(crate) fn serve(options: &ServeOptions) -> Result<ExitCode, String> {
         "sparkflash serve: dynamic plan {}",
         checkpoint.plan.boot_summary()
     );
-    // Only a family the match below sends to serve_novel steps lanes on this path (the shared
-    // dense device arm); every other family keeps one request at a time here, as before.
-    let family = checkpoint.plan.family();
-    let novel = family != "dory";
+    // A --tp4-rank group on this path is the base's, chosen before it (doc 11 C3a); the host
+    // reference and Dory's arm run as one process or Dory's --recurrence-rank group.
     #[cfg(feature = "tp4-serve")]
-    if options.tp4.is_some() && !novel {
+    if options.tp4.is_some() {
         return Err(format!(
-            "--model {} is a {family} checkpoint: its group is --recurrence-rank, and this path \
-             serves a --tp4-rank group only on the shared dense device arm; drop the --tp4-rank \
-             flags",
-            checkpoint.model_id
-        ));
-    }
-    if !novel && (options.concurrency != 1 || options.fuse_batch) && options.recurrence.is_none() {
-        return Err(format!(
-            "--model {} is a {family} checkpoint, which one process serves one request at a time: \
-             --concurrency steps its --recurrence-rank group's lanes, and --fuse-batch the shared \
-             dense device arm's",
-            checkpoint.model_id
+            "--model {} is a {} checkpoint served by one process: drop the --tp4-rank flags{}",
+            checkpoint.model_id,
+            checkpoint.plan.family(),
+            if checkpoint.plan.family() == "dory" {
+                " (its group is --recurrence-rank)"
+            } else {
+                ""
+            }
         ));
     }
     match checkpoint.plan.family() {
@@ -609,21 +585,22 @@ pub(crate) fn serve(options: &ServeOptions) -> Result<ExitCode, String> {
             ),
             None => serve_dory_host(checkpoint, descriptor, seam, reply, context, options),
         },
-        _ => serve_novel(checkpoint, descriptor, seam, reply, context, options),
+        _ => serve_host(checkpoint, descriptor, seam, reply, context, options),
     }
 }
 
-/// The variable that chooses where a family no pack transcribes runs: unset prefers the shared
-/// dense device arm and states why when the host reference answers instead, `1` requires the
-/// arm (a checkpoint it cannot open is a boot refusal), and `0` keeps the host reference.
+/// The variable that chooses where a checkpoint no registration names runs: unset serves it on
+/// the base when the base takes it (refusing a run without the group's flags, which names them)
+/// and states why the host reference answers otherwise, `1` requires the base (a checkpoint it
+/// does not take is a boot refusal), and `0` keeps the host reference.
 pub(crate) const DENSE_DEVICE_ENV: &str = "SPARKFLASH_DENSE_DEVICE";
 
 /// What [DENSE_DEVICE_ENV] asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DenseDevice {
-    /// The arm when it takes the checkpoint, else the host reference with the reason.
+    /// The base when it takes the checkpoint, else the host reference with the reason.
     Prefer,
-    /// The arm, or a refusal.
+    /// The base, or a refusal.
     Require,
     /// The host reference.
     Off,
@@ -635,310 +612,165 @@ fn dense_device(value: Option<&str>) -> Result<DenseDevice, String> {
         Some("1" | "on" | "true") => Ok(DenseDevice::Require),
         Some("0" | "off" | "false") => Ok(DenseDevice::Off),
         Some(other) => Err(format!(
-            "{DENSE_DEVICE_ENV}={other:?} is neither 1 (require the shared dense device arm) nor \
-             0 (serve on the host reference); unset it to prefer the arm"
+            "{DENSE_DEVICE_ENV}={other:?} is neither 1 (require the base) nor 0 (serve on the host \
+             reference); unset it to prefer the base"
         )),
     }
 }
 
-/// Whether a `--tp4-rank` group serves a checkpoint no pack detects on the base (doc 09 D139):
-/// the checkpoint's layout (a shipped or cached file, else one derived from its headers and
-/// registered for this process, D137) plans at `world` and its description opens to the base's
-/// values. `Ok(None)` is the base; `Ok(Some(reason))` is why the base does not take it while
-/// [DENSE_DEVICE_ENV] is unset (the caller states it and serves on the shared dense arm), or
-/// [DENSE_DEVICE_ENV]`=0`; under `=1` that reason is a refusal.
+/// Where a checkpoint no registration names is served (doc 09 D139, doc 11 C3a).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NovelRoute {
+    /// This process is a rank of the base's device group.
+    Base,
+    /// The CPU host reference, for the reason given.
+    Host(String),
+}
+
+/// Routes a checkpoint no registration names, as a rank of `group` (world, rank) or as one
+/// process: the base serves it when its layout (a shipped or cached file, else one derived from
+/// its headers and registered for this process, D137) plans and its description opens to the
+/// base's values; else the host reference, which is one process, serves it, naming why.
 ///
 /// # Errors
-/// [DENSE_DEVICE_ENV] set to neither value, or the base's refusal under `=1`.
-pub(crate) fn base_route(
+/// [DENSE_DEVICE_ENV] set to neither value; a checkpoint the base takes asked for without the
+/// group's flags (the refusal names them); a group the base does not take, or `=0` with a group
+/// (the host reference runs on one rank); `=1` and a checkpoint the base does not take.
+pub(crate) fn novel_route(
+    directory: &Path,
+    config: &str,
+    architecture: &Architecture,
+    group: Option<(usize, usize)>,
+) -> Result<NovelRoute, String> {
+    let wanted = dense_device(std::env::var(DENSE_DEVICE_ENV).ok().as_deref())?;
+    route_as(wanted, directory, config, architecture, group)
+}
+
+/// [novel_route], with [DENSE_DEVICE_ENV] already read.
+fn route_as(
+    wanted: DenseDevice,
+    directory: &Path,
+    config: &str,
+    architecture: &Architecture,
+    group: Option<(usize, usize)>,
+) -> Result<NovelRoute, String> {
+    let shown = directory.display();
+    if wanted == DenseDevice::Off {
+        return match group {
+            Some(_) => Err(format!(
+                "--checkpoint {shown}: {DENSE_DEVICE_ENV}=0 keeps the host reference, which runs \
+                 on one rank; drop the --tp4-rank flags or unset it"
+            )),
+            None => Ok(NovelRoute::Host(format!("{DENSE_DEVICE_ENV}=0"))),
+        };
+    }
+    let (world, rank) = group.unwrap_or((1, 0));
+    match (
+        opens_on_base(directory, config, architecture, world, rank),
+        group,
+    ) {
+        (Ok(()), Some(_)) => Ok(NovelRoute::Base),
+        (Ok(()), None) => Err(format!(
+            "--checkpoint {shown} serves on the base as a device group: pass --checkpoint \
+             {shown} --tp4-rank 0 --tp4-world-size 1 for one Spark, or launch it with \
+             scripts/serve-four-node.sh; {DENSE_DEVICE_ENV}=0 keeps the host reference"
+        )),
+        (Err(reason), _) if wanted == DenseDevice::Require => Err(format!(
+            "--checkpoint {shown}: {DENSE_DEVICE_ENV}=1 requires the base: {reason}"
+        )),
+        (Err(reason), Some(_)) => Err(format!(
+            "--checkpoint {shown}: the base does not take it ({reason}), and the host reference \
+             runs on one rank; drop the --tp4-rank flags"
+        )),
+        (Err(reason), None) => Ok(NovelRoute::Host(reason)),
+    }
+}
+
+/// Whether the base opens `directory` at `world` and `rank`: its layout registered (derived when
+/// no file describes it), every row placed in a resident group (what its converter shards by),
+/// planned, and its description read to the base's values.
+pub(crate) fn opens_on_base(
     directory: &Path,
     config: &str,
     architecture: &Architecture,
     world: usize,
     rank: usize,
-) -> Result<Option<String>, String> {
-    let wanted = dense_device(std::env::var(DENSE_DEVICE_ENV).ok().as_deref())?;
-    if wanted == DenseDevice::Off {
-        return Ok(Some(format!("{DENSE_DEVICE_ENV}=0")));
+) -> Result<(), String> {
+    let value: serde_json::Value =
+        serde_json::from_str(config).map_err(|error| format!("config.json: {error}"))?;
+    let source = sparkflash_weights::safetensors::open_checkpoint(directory)
+        .map_err(|error| format!("{}: {error}", directory.display()))?;
+    sparkflash_ops::derived_layout::register(architecture, &value, &source)?;
+    sparkflash_device::converted::described_classes(architecture)?;
+    let plan =
+        EnginePlan::walk_from_path(&directory.join("config.json"), Target::Sm121, world, rank)
+            .map_err(|error| error.to_string())?;
+    sparkflash_deepseek_forward::plan::values_from_plan(&plan)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+/// States on the boot log that `subject` runs on the host reference, and why.
+pub(crate) fn announce_host(subject: &str, reason: &str) {
+    eprintln!("sparkflash serve: {subject} runs on the host reference, not the base: {reason}");
+}
+
+/// Routes a `--model` id the hub cache resolved to `directory` ([novel_route]) when no
+/// registration names its family: its arguments named no directory, so the base, which is chosen
+/// as `--checkpoint` parses, is refused with the directory to name.
+///
+/// # Errors
+/// As [novel_route], and a checkpoint the base takes.
+pub(crate) fn route_resolved(
+    id: &str,
+    directory: &Path,
+    group: Option<(usize, usize)>,
+) -> Result<(), String> {
+    let path = directory.join("config.json");
+    let Ok(config) = std::fs::read_to_string(&path) else {
+        // No configuration: not a checkpoint this route judges (the boot names what it lacks).
+        return Ok(());
+    };
+    let architecture = Architecture::from_json(&config).map_err(|error| {
+        format!(
+            "--model {id}: {} is not a usable architecture: {error}",
+            path.display()
+        )
+    })?;
+    if sparkflash_model::arm_for(&architecture)
+        .map_err(|error| format!("--model {id}: {error}"))?
+        .is_some()
+    {
+        return Ok(());
     }
-    let opened = (|| {
-        let value: serde_json::Value =
-            serde_json::from_str(config).map_err(|error| format!("config.json: {error}"))?;
-        let source = sparkflash_weights::safetensors::open_checkpoint(directory)
-            .map_err(|error| format!("{}: {error}", directory.display()))?;
-        sparkflash_ops::derived_layout::register(architecture, &value, &source)?;
-        let plan =
-            EnginePlan::walk_from_path(&directory.join("config.json"), Target::Sm121, world, rank)
-                .map_err(|error| error.to_string())?;
-        sparkflash_deepseek_forward::plan::values_from_plan(&plan)
-            .map(|_| ())
-            .map_err(|error| error.to_string())
-    })();
-    match opened {
-        Ok(()) => Ok(None),
-        Err(reason) if wanted == DenseDevice::Require => Err(format!(
-            "--checkpoint {}: {DENSE_DEVICE_ENV}=1 requires the base: {reason}",
+    match novel_route(directory, &config, &architecture, group)? {
+        NovelRoute::Base => Err(format!(
+            "--model {id}: the base serves it from its snapshot; pass --checkpoint {} with the \
+             --tp4-rank flags (--tp4-rank 0 --tp4-world-size 1 for one Spark)",
             directory.display()
         )),
-        Err(reason) => Ok(Some(reason)),
-    }
-}
-
-/// Serves a family no pack transcribes: on the shared dense device arm when it takes the
-/// checkpoint and [DENSE_DEVICE_ENV] allows it, else on the host reference, naming why.
-fn serve_novel(
-    checkpoint: DynamicCheckpoint,
-    descriptor: ModelDescriptor,
-    seam: Arc<dyn PromptCodec>,
-    reply: Reply,
-    context: usize,
-    options: &ServeOptions,
-) -> Result<ExitCode, String> {
-    let wanted = dense_device(std::env::var(DENSE_DEVICE_ENV).ok().as_deref())?;
-    #[cfg(feature = "tp4-serve")]
-    if let Some(tp4) = options.tp4.as_ref() {
-        return serve_dense_group(
-            &checkpoint,
-            descriptor,
-            seam,
-            reply,
-            context,
-            options,
-            tp4,
-            wanted,
-        );
-    }
-    let reason = if wanted == DenseDevice::Off {
-        format!("{DENSE_DEVICE_ENV}=0")
-    } else {
-        let parts = dense_parts(&checkpoint.architecture);
-        let own = Dense::own(&parts);
-        let opened =
-            sparkflash_ops::parts::dynamic_device_arm_hosting(&checkpoint.architecture, &own)
-                .and_then(|arm| {
-                    if arm == sparkflash_ops::parts::DENSE_DEVICE_ARM {
-                        Ok(())
-                    } else {
-                        Err(format!("{arm} is not this path's"))
-                    }
-                })
-                .and_then(|()| {
-                    let source =
-                        sparkflash_weights::safetensors::open_checkpoint(&checkpoint.directory)
-                            .map_err(|error| {
-                                format!("{}: {error}", checkpoint.directory.display())
-                            })?;
-                    sparkflash_model_dense::DenseDeviceBackend::open_with(
-                        descriptor.clone(),
-                        &checkpoint.architecture,
-                        &source,
-                        context,
-                        &parts,
-                    )
-                });
-        match opened {
-            Ok(mut backend) => {
-                let lanes = dense_lanes(
-                    options.concurrency_set.then_some(options.concurrency),
-                    sparkflash_model::active_profile().runtime.concurrency,
-                )?;
-                super::kv_pool::install(
-                    options,
-                    sparkflash_ops::parts::DENSE_DEVICE_ARM,
-                    &checkpoint.directory,
-                )?;
-                backend
-                    .enable_fusion(lanes)
-                    .map_err(|error| format!("--model {}: {error}", checkpoint.model_id))?;
-                let banner = format!(
-                    "{} ({}) at TP=1 on {}, context {context}, shared dense device arm ({:.2} GiB \
-                     of BF16 weights, {lanes} lanes)",
-                    descriptor.id,
-                    descriptor.weights_id,
-                    checkpoint.directory.display(),
-                    backend.weight_bytes() as f64 / f64::from(1u32 << 30)
-                );
-                let mut options = options.clone();
-                options.concurrency = lanes;
-                return serve_backend(
-                    Box::new(backend),
-                    descriptor,
-                    seam,
-                    reply,
-                    super::sampling::served(
-                        Some(&checkpoint.directory),
-                        &sparkflash_model::active_profile().sampling,
-                    )?,
-                    &options,
-                    &banner,
-                );
-            }
-            Err(reason) if wanted == DenseDevice::Require => {
-                return Err(format!(
-                    "--model {}: {DENSE_DEVICE_ENV}=1 requires the shared dense device arm: \
-                     {reason}",
-                    checkpoint.model_id
-                ));
-            }
-            Err(reason) => reason,
+        NovelRoute::Host(reason) => {
+            announce_host(id, &reason);
+            Ok(())
         }
-    };
-    if options.concurrency != 1 || options.fuse_batch {
-        return Err(format!(
-            "--model {}: --concurrency and --fuse-batch step the shared dense device arm's lanes, \
-             and the host reference, which serves one request at a time, answers instead: \
-             {reason}",
-            checkpoint.model_id
-        ));
     }
-    eprintln!(
-        "sparkflash serve: {} runs on the host reference, not the shared dense device arm: \
-         {reason}",
-        checkpoint.model_id
-    );
-    serve_host(checkpoint, descriptor, seam, reply, context, options)
 }
 
-/// Serves one rank of a `--tp4-rank` group on the shared dense device arm: each rank opens its
-/// share of the checkpoint over the pack collective ([super::open_pack_collective]: NCCL by
-/// default, the host seam with `SPARK_COMM_REDUCE=tcp`, both summing in rank order), rank 0 fuses
-/// the group's lanes behind HTTP and the workers mirror them until the group ends. The host
-/// reference runs alone, so a checkpoint the arm does not take is refused here rather than served
-/// at another world than the one asked for.
-#[cfg(feature = "tp4-serve")]
-#[allow(clippy::too_many_arguments)]
-fn serve_dense_group(
-    checkpoint: &DynamicCheckpoint,
-    descriptor: ModelDescriptor,
-    seam: Arc<dyn PromptCodec>,
-    reply: Reply,
-    context: usize,
-    options: &ServeOptions,
-    tp4: &super::Tp4ServeOptions,
-    wanted: DenseDevice,
-) -> Result<ExitCode, String> {
-    let model = &checkpoint.model_id;
-    if wanted == DenseDevice::Off {
-        return Err(format!(
-            "--model {model}: {DENSE_DEVICE_ENV}=0 keeps the host reference, which runs on one \
-             rank; drop the --tp4-rank flags or unset it"
-        ));
-    }
-    if tp4.device.is_some() {
-        return Err(format!(
-            "--model {model}: --tp4-device configures DeepSeek's device harness; the shared dense \
-             device arm's group takes none of it"
-        ));
-    }
-    let parts = dense_parts(&checkpoint.architecture);
-    let own = Dense::own(&parts);
-    let arm = sparkflash_ops::parts::dynamic_device_arm_hosting(&checkpoint.architecture, &own)
-        .map_err(|reason| {
-            format!(
-                "--model {model}: a --tp4-rank group needs the shared dense device arm: {reason}"
-            )
-        })?;
-    if arm != sparkflash_ops::parts::DENSE_DEVICE_ARM {
-        return Err(format!(
-            "--model {model}: a --tp4-rank group needs the shared dense device arm, not {arm}"
-        ));
-    }
-    let lanes = dense_lanes(
-        options.concurrency_set.then_some(options.concurrency),
-        sparkflash_model::active_profile().runtime.concurrency,
-    )?;
-    let mut rank_options = options.clone();
-    rank_options.checkpoint = Some(checkpoint.directory.clone());
-    let mut config = super::tp4_rank_config(&rank_options, tp4, super::TP4_CONTROL_TIMEOUT)?;
-    config.context = context;
-    let started = std::time::Instant::now();
-    let cuda =
-        sparkflash_kernels::cuda_driver::Cuda::load().map_err(|error| format!("CUDA: {error}"))?;
-    let (tp, _gather) = super::open_pack_collective(
-        &config,
-        &cuda,
-        "shared dense",
-        checkpoint.architecture.hidden_size,
-        &format!(
-            "dense-serve;{model};{};{context}",
-            checkpoint.directory.display()
-        ),
-    )?;
-    let label = tp.label();
-    let source = sparkflash_weights::safetensors::open_checkpoint(&checkpoint.directory)
-        .map_err(|error| format!("{}: {error}", checkpoint.directory.display()))?;
-    let mut backend = sparkflash_model_dense::DenseDeviceBackend::open_rank_with(
-        descriptor.clone(),
-        &checkpoint.architecture,
-        &source,
-        context,
-        tp,
-        &parts,
-    )
-    .map_err(|error| format!("--model {model} rank {}: {error}", tp4.rank))?;
-    eprintln!(
-        "sparkflash serve: {model} rank {}/{} loaded in {:.1} s on the shared dense device arm \
-         ({:.2} GiB of weights); {label} collective",
-        tp4.rank,
-        tp4.world_size,
-        started.elapsed().as_secs_f64(),
-        backend.weight_bytes() as f64 / f64::from(1u32 << 30)
-    );
-    if tp4.rank != 0 {
-        let mut control = super::tp4_control_worker(&config)?;
-        match backend
-            .mirror_group(&mut control, lanes)
-            .map_err(|error| format!("rank {}: {error}", tp4.rank))? {}
-    }
-    let hub = sparkflash_comm::control::Tp4ControlHub::start(
-        config.control_address(),
-        config.world_size,
-        config.timeout,
-    )
-    .map_err(|error| format!("rank 0 control channel: {error}"))?;
-    backend
-        .enable_group_fusion(lanes, hub)
-        .map_err(|error| format!("--model {model}: cannot fuse the group's lanes: {error}"))?;
-    let banner = format!(
-        "{} ({}) at TP={} rank 0 on {}, context {context}, shared dense device arm ({lanes} \
-         lanes; workers never detokenize)",
-        descriptor.id,
-        descriptor.weights_id,
-        tp4.world_size,
-        checkpoint.directory.display(),
-    );
-    let mut options = options.clone();
-    options.concurrency = lanes;
-    serve_backend_world(
-        Box::new(backend),
-        descriptor,
-        seam,
-        reply,
-        super::sampling::served(
-            Some(&checkpoint.directory),
-            &sparkflash_model::active_profile().sampling,
-        )?,
-        &options,
-        &banner,
-        tp4.world_size,
-    )
-}
-
-/// The lanes the shared dense device arm steps: `--concurrency` when given, else the profile's
-/// `runtime.concurrency` (`SPARKFLASH_LANES`), else the arm's own default
-/// ([sparkflash_model::GroupDefaults::lanes]). `--concurrency 1` keeps one lane, which still
-/// keeps its conversation between requests.
+/// The lanes a device arm that fuses them steps (Dory's one-process arm): `--concurrency` when
+/// given, else the profile's `runtime.concurrency` (`SPARKFLASH_LANES`), else the shared default
+/// ([sparkflash_model::GROUP_LANES]). `--concurrency 1` keeps one lane, which still keeps its
+/// conversation between requests.
 ///
 /// # Errors
 /// A flag and a profile that ask for different lanes.
-fn dense_lanes(flag: Option<usize>, profile: Option<usize>) -> Result<usize, String> {
+fn fused_lanes(flag: Option<usize>, profile: Option<usize>) -> Result<usize, String> {
     match (flag, profile) {
         (Some(flag), Some(profile)) if flag != profile => Err(format!(
-            "--concurrency {flag} and the profile's runtime.concurrency = {profile} ask the shared \
-             dense device arm for different lanes; give one"
+            "--concurrency {flag} and the profile's runtime.concurrency = {profile} ask the device \
+             arm for different lanes; give one"
         )),
         (Some(lanes), _) | (None, Some(lanes)) => Ok(lanes),
-        (None, None) => Ok(sparkflash_model::Dense.group().lanes),
+        (None, None) => Ok(sparkflash_model::GROUP_LANES),
     }
 }
 
@@ -1057,7 +889,7 @@ fn serve_dory_host(
             context,
         )
         .map_err(|error| format!("--model {}: {error}", checkpoint.model_id))?;
-        let lanes = dense_lanes(
+        let lanes = fused_lanes(
             options.concurrency_set.then_some(options.concurrency),
             sparkflash_model::active_profile().runtime.concurrency,
         )?;
@@ -1115,7 +947,9 @@ pub(crate) fn names_deepseek(options: &ServeOptions) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{DenseDevice, dense_device, dense_lanes, device_family, profile_with};
+    use super::{
+        DenseDevice, NovelRoute, dense_device, device_family, fused_lanes, profile_with, route_as,
+    };
     use sparkflash_model::Target;
     use sparkflash_ops::engine_plan::EnginePlan;
 
@@ -1136,12 +970,50 @@ mod tests {
     }
 
     #[test]
-    fn the_dense_arms_lanes_are_the_flag_the_profile_or_four() {
-        assert_eq!(dense_lanes(None, None), Ok(sparkflash_model::GROUP_LANES));
-        assert_eq!(dense_lanes(Some(1), None), Ok(1));
-        assert_eq!(dense_lanes(None, Some(8)), Ok(8));
-        assert_eq!(dense_lanes(Some(8), Some(8)), Ok(8));
-        assert!(dense_lanes(Some(2), Some(8)).is_err());
+    fn a_fused_arms_lanes_are_the_flag_the_profile_or_the_shared_default() {
+        assert_eq!(fused_lanes(None, None), Ok(sparkflash_model::GROUP_LANES));
+        assert_eq!(fused_lanes(Some(1), None), Ok(1));
+        assert_eq!(fused_lanes(None, Some(8)), Ok(8));
+        assert_eq!(fused_lanes(Some(8), Some(8)), Ok(8));
+        assert!(fused_lanes(Some(2), Some(8)).is_err());
+    }
+
+    /// A novel checkpoint the base does not take (here: no weights to open) runs on the host
+    /// reference alone, saying why; asked for as a group, or required on the base, it is
+    /// refused, and `=0` keeps the host reference, which runs on one rank (doc 11 C3a).
+    #[test]
+    fn a_checkpoint_the_base_does_not_take_is_the_host_references_alone() {
+        let config =
+            include_str!("../../../sparkflash-model/config/qwen36_flash_35b_a3b_fp8.hf.json");
+        let architecture =
+            sparkflash_model::Architecture::from_json(config).expect("the config parses");
+        let directory = tempfile::tempdir().expect("an empty checkpoint");
+        let route =
+            |wanted, group| route_as(wanted, directory.path(), config, &architecture, group);
+        assert!(matches!(
+            route(DenseDevice::Prefer, None),
+            Ok(NovelRoute::Host(_))
+        ));
+        assert_eq!(
+            route(DenseDevice::Off, None),
+            Ok(NovelRoute::Host("SPARKFLASH_DENSE_DEVICE=0".to_owned()))
+        );
+        for (wanted, group, named) in [
+            (
+                DenseDevice::Prefer,
+                Some((1, 0)),
+                "drop the --tp4-rank flags",
+            ),
+            (
+                DenseDevice::Require,
+                None,
+                "SPARKFLASH_DENSE_DEVICE=1 requires the base",
+            ),
+            (DenseDevice::Off, Some((4, 1)), "runs on one rank"),
+        ] {
+            let refused = route(wanted, group).expect_err("refused");
+            assert!(refused.contains(named), "{wanted:?} {group:?}: {refused}");
+        }
     }
 
     #[test]

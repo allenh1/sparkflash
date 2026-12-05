@@ -24,38 +24,27 @@
 //! - A 4096-byte-aligned header block at the start of the file holds the tensor index
 //!   (`name -> offset, length`), `header_hash`, and `file_digest`.
 //!
-//! Qwen3.8's, GLM-5.3's and Inkling-2's checkpoints convert through the base's converter, the
-//! same walk over the description's stated splits. A novel architecture converts into the
-//! slot container, one walk-ordered file a rank of the
-//! `--tp-world-size` world holding that rank's share
-//! ([sparkflash_weights::rank_file::SlotIndex]); one path converts and inspects both. `--inspect`
-//! tells the three apart by the model a file's index names.
+//! Qwen's, GLM-5.3's and Inkling-2's checkpoints convert through the base's converter, the same
+//! walk over the description's stated splits, and so does a checkpoint no registration names: its
+//! layout is derived from its headers when no file describes it (doc 11 C3a). Dory's arm reads
+//! its safetensors, so its checkpoint has nothing to convert and is refused by name. `--inspect`
+//! refuses the retired formats (the Qwen crate's, Inkling-2's, the shared walk's) by the model a
+//! file's index names.
 //!
 //! `--model ORG/REPO` resolves the snapshot through the hub cache. Dispatch is the checkpoint's
 //! own `Architecture` and the converter its family's `sparkflash_model::ARMS` entry names
-//! ([Converter]): a released family keeps its pack converter, DeepSeek keeps the B12x converter,
-//! and any other resolved architecture goes to the generic dynamic writer
-//! (raw tensors in `Architecture` walk order through the same rank-file container). That writer
-//! is the phase-4 placeholder documented in `docs/arm-reference.md` section 6.
+//! ([Converter]).
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Instant;
 
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sparkflash_device::converted::{
-    ConvertOptions, ConvertedPreamble, convert_checkpoint, inspect_converted_rank, read_index,
-    verify_converted_file,
+    ConvertOptions, convert_checkpoint, inspect_converted_rank, read_index, verify_converted_file,
 };
-use sparkflash_engine::parallel_tp::TpLayout;
-use sparkflash_engine::safetensors::SafeTensorsSource;
 use sparkflash_model::{Architecture, Arm as _, Converter, Target};
 use sparkflash_ops::engine_plan::EnginePlan;
-use sparkflash_weights::rank_file::{
-    SlotFileWriter, SlotIndex, SlotPlan, SlotRecords, WrittenRank,
-};
 
 /// Prints one job-progress line for the web control plane and flushes it so the reader sees it
 /// while the conversion is still running.
@@ -69,14 +58,14 @@ fn emit_progress(done: u64, total: u64, detail: &str) {
 /// Usage string for `sparkflash convert`.
 pub const USAGE: &str = "sparkflash convert (--checkpoint DIR | --model ORG/REPO) [--output-dir DIR] [--tp-world-size W] [--tp-rank R | --ranks 0,1,2,3] [--base] [--no-verify] | sparkflash convert --inspect FILE [--verify-weights]";
 
-/// The refusal `--expert-split` gets. The flag chose how Inkling-2's own rank files divided the
-/// routed experts; its family converts through the base's converter now, whose rank files split
-/// the experts by the share the checkpoint's layout states, so the flag has nothing to choose.
 /// The refusal `--no-pad-moe-640` gets. The flag turned off the 640-wide routed down-projection
 /// rows; no served body reads those rows, so the converter writes only the stored ones (doc 11 W3a)
 /// and the flag has nothing to turn off.
 const NO_PAD_RETIRED: &str = "--no-pad-moe-640 is retired: the converter always writes the routed down projections at their stored rows (the 640-wide padding is retired); drop the flag";
 
+/// The refusal `--expert-split` gets. The flag chose how Inkling-2's own rank files divided the
+/// routed experts; its family converts through the base's converter now, whose rank files split
+/// the experts by the share the checkpoint's layout states, so the flag has nothing to choose.
 const EXPERT_SPLIT_RETIRED: &str = "--expert-split is retired: Inkling-2 converts through the base's converter, whose rank files split the routed experts by the share the layout states";
 
 /// The model name Inkling-2's retired plan-ordered rank files recorded in their index.
@@ -84,6 +73,9 @@ const RETIRED_INKLING_MODEL: &str = "inkling2";
 
 /// The model name the Qwen3.8 crate's retired walk-ordered rank files recorded in their index.
 const RETIRED_QWEN_MODEL: &str = "qwen4-exp";
+
+/// The model name the shared walk's retired raw-tensor rank files recorded in their index.
+const RETIRED_DYNAMIC_MODEL: &str = "dynamic";
 
 /// Entry point called by `main.rs`.
 pub fn run(args: impl Iterator<Item = String>) -> ExitCode {
@@ -108,14 +100,11 @@ pub fn run_lines(args: &[&str]) -> Result<Vec<String>, String> {
     let mut checkpoint: Option<PathBuf> = None;
     let mut model: Option<String> = None;
     let mut output_dir: Option<PathBuf> = None;
-    // The V4.1 and GLM packs are four-rank; a Qwen4-Exp checkpoint is TP=1 unless the world is
-    // asked for, so its command from before the sharded converter still writes one file.
+    // The registration's world unless the operator names one.
     let mut world_size: Option<usize> = None;
     let mut ranks: Vec<usize> = Vec::new();
-    // Names the stored routed layout, the only one the base writes; a walk pack without it refuses.
     let mut verify = true;
-    // Qwen, until its arm takes the base (S): convert through the base's converter (W) instead of
-    // the crate's pack. The crate still serves from its own conversions.
+    // States the converter every described family already goes through (the base's).
     let mut base = false;
     let mut inspect: Option<PathBuf> = None;
     let mut verify_weights = false;
@@ -186,7 +175,7 @@ pub fn run_lines(args: &[&str]) -> Result<Vec<String>, String> {
         }
         return inspect_file(&path, verify_weights);
     }
-    // The world a Qwen checkpoint's base conversion writes (its registration's, or the flag's).
+    // The world a base-only family's conversion writes (its registration's, or the flag's).
     let mut base_world: Option<usize> = None;
     let mut described = false;
 
@@ -212,27 +201,44 @@ pub fn run_lines(args: &[&str]) -> Result<Vec<String>, String> {
             .map_err(|error| unparsed(error.to_string()))?;
         // The registration states how the checkpoint converts: the world the release shards at,
         // the converter it goes through and what an error calls it. A family with no entry is a
-        // novel one, converted through the shared architecture walk.
-        let conversion = sparkflash_model::arm_for(&architecture)
-            .map_err(&unparsed)?
-            .map_or(sparkflash_model::Dense.conversion(), |arm| arm.conversion());
-        let world = world_size.unwrap_or(conversion.world_size);
-        if !conversion.released() && world != 1 {
-            return Err(format!(
-                "{} (model_type {:?}) is a dynamic host checkpoint, whose raw walk order is TP1; --tp-world-size {world} would write {world} whole copies, not a shard",
-                checkpoint_dir.display(),
-                architecture.family
-            ));
+        // novel one: it converts on the base, from the layout derived from its headers when no
+        // file describes it (doc 11 C3a, D205).
+        let arm = sparkflash_model::arm_for(&architecture).map_err(&unparsed)?;
+        let conversion = arm.map_or(sparkflash_model::Dense.conversion(), |arm| arm.conversion());
+        if arm.is_none() {
+            let value: Value =
+                serde_json::from_str(&checkpoint_config(&checkpoint_dir)?.unwrap_or_default())
+                    .map_err(|error| unparsed(error.to_string()))?;
+            let source = sparkflash_weights::safetensors::open_checkpoint(&checkpoint_dir)
+                .map_err(|error| format!("{}: {error}", checkpoint_dir.display()))?;
+            let refused = |reason: String| {
+                let unsupported = crate::dynamic::unsupported_parts(&architecture);
+                let host = if unsupported.is_empty() {
+                    "the host reference serves it from its safetensors with no conversion \
+                     (SPARKFLASH_DENSE_DEVICE=0)"
+                        .to_owned()
+                } else {
+                    let names: Vec<String> = unsupported.iter().map(ToString::to_string).collect();
+                    format!(
+                        "nor does the host reference run it: it names parts the host reference \
+                         does not support: {}",
+                        names.join(", ")
+                    )
+                };
+                format!(
+                    "{} (model_type {:?}) does not convert on the base: {reason}; {host}",
+                    checkpoint_dir.display(),
+                    architecture.family
+                )
+            };
+            sparkflash_ops::derived_layout::register(&architecture, &value, &source)
+                .map_err(&refused)?;
+            sparkflash_device::converted::described_classes(&architecture).map_err(&refused)?;
         }
+        let world = world_size.unwrap_or(conversion.world_size);
         let config_path = checkpoint_dir.join("config.json");
         let _plan = EnginePlan::from_path(&config_path, Target::Sm121, world, 0)
             .map_err(|error| unparsed(format!("the execution plan: {error}")))?;
-        let slot_pack = SlotPack {
-            name: conversion.name,
-            world_size: world,
-            ranks: &ranks,
-            verify,
-        };
         match conversion.converter {
             // DeepSeek, GLM and Inkling convert through the base's converter, below, with or
             // without --base: the flag states what they already do. Inkling's expert stacks split
@@ -241,48 +247,19 @@ pub fn run_lines(args: &[&str]) -> Result<Vec<String>, String> {
             // A family with no converter but the base's: its registration's world (or the
             // flag's), with or without --base.
             Converter::Base => base_world = Some(world),
-            Converter::Walk if base => {
+            Converter::Direct => {
                 return Err(format!(
-                    "--base converts a Qwen checkpoint through the base's converter; {:?} has no base conversion yet",
-                    architecture.family
+                    "{} is a {} checkpoint, whose arm reads its safetensors directly: there is \
+                     nothing to convert; serve it from the checkpoint",
+                    checkpoint_dir.display(),
+                    conversion.name
                 ));
-            }
-            Converter::Walk => {
-                // A novel architecture composed of supported parts: convert it through the
-                // shared architecture walk and the existing walk-ordered rank-file writer.
-                // Phase 4's ArchitectureTensorPlan is merged, but its builder names the released
-                // Qwen/GLM families; a novel family still needs this raw-tensor form: every
-                // tensor the dynamic host path reads, in walk order, in the rank file container.
-                // The limitation is stated in docs/arm-reference.md section 6.
-                let unsupported = crate::dynamic::unsupported_parts(&architecture);
-                if !unsupported.is_empty() {
-                    let names: Vec<String> = unsupported.iter().map(ToString::to_string).collect();
-                    return Err(format!(
-                        "{} (model_type {:?}) names parts the dynamic converter does not support: {}",
-                        checkpoint_dir.display(),
-                        architecture.family,
-                        names.join(", ")
-                    ));
-                }
-                return slot_pack.convert::<DynamicRecords>(
-                    &checkpoint_dir,
-                    |source, layout, label| {
-                        convert_dynamic_rank(
-                            source,
-                            &architecture,
-                            layout,
-                            &checkpoint_dir,
-                            &out_dir,
-                            label,
-                        )
-                    },
-                );
             }
         }
     }
     if base && !described {
         return Err(format!(
-            "--base converts a Qwen checkpoint through the base's converter, and {} has no config.json naming one",
+            "--base converts a described checkpoint through the base's converter, and {} has no config.json naming one",
             checkpoint_dir.display()
         ));
     }
@@ -347,57 +324,6 @@ fn resolve_convert_model(model: &str) -> Result<PathBuf, String> {
     })
 }
 
-/// What a dynamic rank file records beside its slots. It stores raw checkpoint tensors in the
-/// shared tensor plan's order, so there are no pack-specific scalars to record yet.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct DynamicRecords {}
-
-impl SlotRecords for DynamicRecords {
-    const MODEL: &'static str = "dynamic";
-}
-
-impl ShownRecords for DynamicRecords {
-    fn shown(&self) -> String {
-        String::new()
-    }
-}
-
-/// Converts one rank of a novel architecture by writing every tensor the shared tensor plan names
-/// for it, in the plan's (the forward's) order.
-///
-/// [crate::dynamic::resolve] reads the checkpoint's spelling and
-/// [ArchitectureTensorPlan::named](sparkflash_ops::tensor_plan::ArchitectureTensorPlan::named)
-/// plans it, so an FP8 weight's tile scale follows it and a tied head is the embedding, written
-/// once. The file records raw checkpoint bytes through [SlotPlan]/[SlotFileWriter]; the dynamic
-/// serving path is TP=1, the shape the zero-code acceptance test uses.
-fn convert_dynamic_rank(
-    source: &dyn sparkflash_weights::WeightSource,
-    architecture: &Architecture,
-    layout: TpLayout,
-    _directory: &Path,
-    output_dir: &Path,
-    label: &str,
-) -> Result<WrittenRank, String> {
-    let names = crate::dynamic::resolve(architecture, source)?;
-    let tp = sparkflash_model::TpPlan::new(1, 0).map_err(|error| error.to_string())?;
-    let tensors =
-        sparkflash_ops::tensor_plan::ArchitectureTensorPlan::named(architecture, tp, &names)
-            .map_err(|error| error.to_string())?;
-    let mut plan = SlotPlan::default();
-    let mut payloads = Vec::with_capacity(tensors.len());
-    for name in tensors.names() {
-        let bytes = source.read(name).map_err(|error| error.to_string())?;
-        plan.place(name, bytes.len());
-        payloads.push((name.to_owned(), bytes));
-    }
-    let index = plan.into_index(layout, label, DynamicRecords {});
-    let mut writer = SlotFileWriter::create(output_dir, index)?;
-    for (name, bytes) in payloads {
-        writer.put(&name, bytes.len(), &bytes)?;
-    }
-    writer.finish()
-}
-
 /// The checkpoint's `config.json`, or `None` when it has none. A checkpoint with no
 /// `config.json` is DeepSeek's.
 fn checkpoint_config(dir: &Path) -> Result<Option<String>, String> {
@@ -412,104 +338,8 @@ fn checkpoint_config(dir: &Path) -> Result<Option<String>, String> {
     Ok(Some(text))
 }
 
-/// How a convert or inspect line shows what a pack's rank file records beside its slots.
-trait ShownRecords: SlotRecords {
-    /// The records, as the line shows them after the weight count.
-    fn shown(&self) -> String;
-}
-
-/// A conversion that writes walk-ordered rank files (the shared walk).
-struct SlotPack<'a> {
-    /// The model, as an error names it.
-    name: &'static str,
-    world_size: usize,
-    /// The ranks to write; every rank when empty, and each below `world_size`.
-    ranks: &'a [usize],
-    verify: bool,
-}
-
-impl SlotPack<'_> {
-    /// Converts each rank of the checkpoint in `dir` with `convert` one at a time, so one rank's
-    /// share is all the converter holds, and reads each file back: its index always, every
-    /// digest when `verify` asks. A world or rank the model does not split over is the pack's to
-    /// refuse.
-    fn convert<X: ShownRecords>(
-        &self,
-        dir: &Path,
-        convert: impl Fn(&SafeTensorsSource, TpLayout, &str) -> Result<WrittenRank, String>,
-    ) -> Result<Vec<String>, String> {
-        let world_size = self.world_size;
-        let ranks = TpLayout::selected_ranks(world_size, self.ranks)
-            .map_err(|error| format!("{}: {error}", self.name))?;
-        let source = sparkflash_weights::safetensors::open_checkpoint(dir)
-            .map_err(|error| format!("{}: {error}", dir.display()))?;
-        let label = dir.file_name().map_or_else(
-            || dir.display().to_string(),
-            |name| name.to_string_lossy().into_owned(),
-        );
-        let mut lines = Vec::new();
-        for rank in ranks {
-            let layout = TpLayout { rank, world_size };
-            let failed = |error: String| format!("{} rank {rank}/{world_size}: {error}", self.name);
-            let started = Instant::now();
-            let converted = convert(&source, layout, &label).map_err(failed)?;
-            let index = if self.verify {
-                SlotIndex::<X>::verify(&converted.path, layout)
-            } else {
-                SlotIndex::<X>::read(&converted.path, layout).map(|(_, index)| index)
-            }
-            .map_err(failed)?;
-            lines.push(format!(
-                "sparkflash convert: {} rank {rank}/{world_size}: wrote {} ({} bytes, {} weights{}, header_hash={:#018x}, file_digest={:#018x}, verified={}, {} ms)",
-                X::MODEL,
-                converted.path.display(),
-                converted.file_bytes,
-                converted.slots,
-                index.extra.shown(),
-                converted.header_hash,
-                converted.file_digest,
-                self.verify,
-                started.elapsed().as_millis(),
-            ));
-        }
-        Ok(lines)
-    }
-}
-
-/// One walk-ordered rank file's index, checked as the rank and world its preamble names, and
-/// with `verify_weights` every slot's digest.
-fn inspect_slot_file<X: ShownRecords>(
-    path: &Path,
-    preamble: ConvertedPreamble,
-    verify_weights: bool,
-) -> Result<Vec<String>, String> {
-    let layout = TpLayout {
-        rank: preamble.rank,
-        world_size: preamble.world,
-    };
-    let index = if verify_weights {
-        SlotIndex::<X>::verify(path, layout)?
-    } else {
-        SlotIndex::<X>::read(path, layout)?.1
-    };
-    Ok(vec![format!(
-        "sparkflash convert inspect {}: {} rank {}/{}, {} weights{} from {}, data_offset={}, padded_data_bytes={}, header_hash={:#018x}, file_digest={:#018x}, weights_verified={verify_weights}",
-        path.display(),
-        index.model,
-        index.rank,
-        index.world,
-        index.slots.len(),
-        index.extra.shown(),
-        index.source,
-        preamble.data_offset,
-        preamble.padded_data_bytes,
-        preamble.header_hash,
-        index.file_digest,
-    )])
-}
-
 fn inspect_file(path: &Path, verify_weights: bool) -> Result<Vec<String>, String> {
-    let (preamble, index): (_, Value) = read_index(path)?;
+    let (_, index): (_, Value) = read_index(path)?;
     let model = index.get("model").and_then(Value::as_str);
     // The Qwen3.8 crate's walk-ordered format went with its crate (doc 11 C-del): both releases
     // convert on the base, so a file from that format is refused by name.
@@ -519,8 +349,13 @@ fn inspect_file(path: &Path, verify_weights: bool) -> Result<Vec<String>, String
             path.display()
         ));
     }
-    if model == Some(DynamicRecords::MODEL) {
-        return inspect_slot_file::<DynamicRecords>(path, preamble, verify_weights);
+    // The shared walk's raw-tensor format went with the walk (doc 11 C3a): nothing served from
+    // it, and a novel checkpoint converts on the base, so a file from it is refused by name.
+    if model == Some(RETIRED_DYNAMIC_MODEL) {
+        return Err(format!(
+            "{} is a rank file in the retired dynamic walk format, which nothing serves from; reconvert the checkpoint (sparkflash convert), which writes the base's ranks, or serve it from its safetensors",
+            path.display()
+        ));
     }
     // Inkling-2's plan-ordered format went with its crate: its family converts on the base now,
     // so a file from that format is refused by name rather than misread as the base's.

@@ -1636,15 +1636,14 @@ fn every_fixture_opens_on_the_base_at_worlds_one_and_two() {
         let directory = root.path().join(&architecture.family);
         let text = write_fixture(&fixture, &directory);
         for world in [1, 2] {
-            match super::dynamic::base_route(&directory, &text, &architecture, world, 0) {
-                Ok(None) => {}
+            match super::dynamic::opens_on_base(&directory, &text, &architecture, world, 0) {
+                Ok(()) => {}
                 // A fixture whose heads do not tile over the world cannot be held at it: the
                 // tensor plan names the split it cannot make. The crate replicated heads; the
                 // base does not yet (doc 09 section 9), so such a fixture is held at world 1
                 // only and the refusal is the named one, never a silently empty plan.
-                Ok(Some(reason)) | Err(reason)
-                    if world > 1 && reason.contains("the tensor plan") => {}
-                Ok(Some(reason)) | Err(reason) => {
+                Err(reason) if world > 1 && reason.contains("the tensor plan") => {}
+                Err(reason) => {
                     refused.push(format!(
                         "{} at world {world}: {reason}",
                         architecture.family

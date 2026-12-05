@@ -85,19 +85,12 @@ fn a_model_without_a_pack_takes_the_group_flags_to_the_dynamic_route() {
 
 #[test]
 fn a_base_group_refuses_the_host_drivers_knobs() {
-    // The base batches with its own scheduler; --concurrency and --fuse-batch step the dynamic
-    // path's host driver, so a base group refuses both by name rather than ignoring them.
+    // The base batches with its own scheduler (SPARKFLASH_LANES); --concurrency steps Dory's
+    // recurrence group alone, so a base group refuses it by name rather than ignoring it.
     let model = sparkflash_model::descriptor::QWEN36_FLASH_35B_A3B_FP8_ID;
-    for (extra, flag) in [
-        (&["--concurrency", "2"][..], "--concurrency"),
-        (&["--concurrency", "2", "--fuse-batch"][..], "--fuse-batch"),
-    ] {
-        let mut args = vec!["--model", model];
-        args.extend_from_slice(extra);
-        let error =
-            ServeOptions::parse(tp4_args(&args)).expect_err("the base has no host-driver lanes");
-        assert!(error.contains(flag), "{error}");
-    }
+    let error = ServeOptions::parse(tp4_args(&["--model", model, "--concurrency", "2"]))
+        .expect_err("the base has no host-driver lanes");
+    assert!(error.contains("--concurrency"), "{error}");
 }
 
 #[test]

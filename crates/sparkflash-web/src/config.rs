@@ -1631,19 +1631,12 @@ impl SparkConfig {
         // The group's rank count: the launcher starts one process on each of the first `world`
         // nodes, so a group of one runs on this Spark alone.
         env.insert("SPARK_WORLD".to_owned(), self.world_size().to_string());
-        // A pack's lane group steps its fused lanes from --concurrency; SPARKFLASH_LANES is the
-        // V4.1 scheduler's, which a family on the base reads too (its group is that engine's).
-        if self.is_lane_group() && !self.is_base() {
-            env.insert(
-                "SPARKFLASH_CONCURRENCY".to_owned(),
-                self.runtime.max_concurrency.to_string(),
-            );
-        } else {
-            env.insert(
-                "SPARKFLASH_LANES".to_owned(),
-                self.runtime.max_concurrency.to_string(),
-            );
-        }
+        // SPARKFLASH_LANES is the V4.1 scheduler's, which every family on the base reads too
+        // (its group is that engine's); no arm steps lanes from --concurrency (doc 11 C3a).
+        env.insert(
+            "SPARKFLASH_LANES".to_owned(),
+            self.runtime.max_concurrency.to_string(),
+        );
         // A packed four-rank model is selected by --model and sizes its window with --context;
         // the V4.1 engine is the launcher's default and reads SPARK_MAX_SEQ_LEN instead.
         if let Some(model) = self.packed_model() {
@@ -2122,8 +2115,8 @@ mod tests {
             env["SPARKFLASH_CUBINS"],
             config.cubins_path().display().to_string()
         );
-        // The base's group reads the V4.1 lane count; --concurrency with --fuse-batch is a
-        // pack's, which the base refuses.
+        // The base's group reads the V4.1 lane count; --concurrency is Dory's, which the base
+        // refuses.
         assert_eq!(
             env["SPARKFLASH_LANES"],
             config.runtime.max_concurrency.to_string()
@@ -2168,8 +2161,8 @@ mod tests {
             env["SPARKFLASH_CUBINS"],
             config.cubins_path().display().to_string()
         );
-        // The base's group reads the V4.1 lane count; --concurrency with --fuse-batch is a
-        // pack's, which the base refuses.
+        // The base's group reads the V4.1 lane count; --concurrency is Dory's, which the base
+        // refuses.
         assert_eq!(env["SPARKFLASH_LANES"], GROUP_LANES.to_string());
         assert!(!env.contains_key("SPARKFLASH_CONCURRENCY"));
         assert!(!env.contains_key("SPARKFLASH_DRAFT"));

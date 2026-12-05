@@ -480,6 +480,13 @@ Serving cannot lose its model dispatch while a released model still serves from 
 
   `SPARKFLASH_DENSE_DEVICE` is refused once the crate's host arm goes. The host reference stays
   reachable through S2.
+  * **C3a, recorded 2026-12-05.** The dense arm states `Route::Base` and the base's converter
+    (D205). A checkpoint no arm names converts at world 1 (or the world the flag names) and
+    serves as a device group when its derived layout registers, its parts' resident groups are
+    described and its plan walks. Otherwise the host reference serves it, naming why.
+    `SPARKFLASH_DENSE_DEVICE=1` requires the base and `=0` keeps the host reference. The dense
+    walk's device group, its `dynamic` rank-file format and `--fuse-batch` are deleted.
+    `Converter::Direct` names Dory, which reads safetensors.
 * **C4. Inkling's open bar: not in this milestone.** The block-residual gate's entry accuracy is
   1.032e-5 against a 1e-5 bar (doc 09 section 9). The owner will revisit it later (Q8). Milestone 6
   neither fixes nor accepts it, and Inkling serves as it does today. Inkling's prefill ceiling is

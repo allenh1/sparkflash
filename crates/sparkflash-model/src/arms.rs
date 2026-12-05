@@ -122,8 +122,10 @@ pub enum Converter {
     /// The base's converted format, for a family that never had another: its ranks are planned
     /// from its layout's stated splits at the world its registration names.
     Base,
-    /// The shared architecture walk: every tensor the dynamic path reads, in walk order, at TP1.
-    Walk,
+    /// No converter: the arm reads the checkpoint's own safetensors (Dory's), so `sparkflash
+    /// convert` refuses it by name. The shared walk's rank files, which nothing read, are retired
+    /// (doc 11 C3a, D205).
+    Direct,
 }
 
 /// How a checkpoint of this arm converts.
@@ -139,10 +141,10 @@ pub struct Conversion {
 }
 
 impl Conversion {
-    /// Whether the converter has a released pack for this family (rather than the shared walk).
+    /// Whether the family converts to rank files at all (rather than serving its safetensors).
     #[must_use]
-    pub fn released(&self) -> bool {
-        self.converter != Converter::Walk
+    pub fn converts(&self) -> bool {
+        self.converter != Converter::Direct
     }
 }
 
@@ -749,8 +751,8 @@ impl Arm for Dory {
     fn conversion(&self) -> Conversion {
         Conversion {
             world_size: 1,
-            converter: Converter::Walk,
-            name: "dynamic",
+            converter: Converter::Direct,
+            name: "Dory",
         }
     }
     fn group(&self) -> GroupDefaults {
@@ -896,9 +898,11 @@ impl Arm for Dense {
     }
     fn conversion(&self) -> Conversion {
         Conversion {
+            // A checkpoint no registration names converts on the base at one Spark unless the
+            // operator names its group's world (doc 11 C3a).
             world_size: 1,
-            converter: Converter::Walk,
-            name: "dynamic",
+            converter: Converter::Base,
+            name: "the checkpoint",
         }
     }
     fn group(&self) -> GroupDefaults {
@@ -915,8 +919,10 @@ impl Arm for Dense {
     }
     fn source(&self) -> Source {
         Source {
+            // The crate still hosts onboarding's emitted parts and the parity backend until
+            // doc 11 C3b/C3c retarget them; the checkpoint itself serves on the base.
             crate_name: "sparkflash-model-dense",
-            route: Route::Dynamic,
+            route: Route::Base,
             switches: &["SPARKFLASH_DENSE_"],
         }
     }

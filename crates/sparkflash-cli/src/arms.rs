@@ -40,10 +40,10 @@ pub fn render_arms() -> String {
             arm.weights().join(", ")
         };
         let conversion = arm.conversion();
-        let released = if conversion.released() {
-            "released"
+        let converts = if conversion.converts() {
+            "converted"
         } else {
-            "dynamic"
+            "direct"
         };
         out.push_str(&format!(
             "| {} | {} | {} | {} | {} | {} | TP{} {} | {} |\n",
@@ -58,7 +58,7 @@ pub fn render_arms() -> String {
             arm.tokenizer().tokenizer_id,
             arm.tokenizer().chat_template(),
             conversion.world_size,
-            released,
+            converts,
             arm.ledger().arm,
         ));
     }

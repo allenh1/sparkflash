@@ -341,7 +341,7 @@ the mechanism there; never copy it into the arm.
 | the descriptor a pack reports (window and vocabulary from the checkpoint) | `sparkflash_model::arm::PackIdentity` |
 | a session's KV claim and the `--concurrency`/`--kv-budget-gib` admission | `sparkflash_model::arm::KvPlan`, printed and refused by `pack::admit` |
 | which drafts a verify keeps, the tokens it queues, the depth, the counters | `sparkflash_model::spec::{verdict, Queue, Speculator}` |
-| sessions stepped together as one pass over the weights (`--fuse-batch`), lanes and multi-token runs | `sparkflash_runtime::{Walk, TickEngine}` ([engine/03-runtime.md](engine/03-runtime.md)) |
+| sessions stepped together as one pass over the weights, lanes and multi-token runs | `sparkflash_runtime::{Walk, TickEngine}` ([engine/03-runtime.md](engine/03-runtime.md)) |
 | several sequences' drafts verified in one walk, and the rows each is given | `sparkflash_runtime::{RoundArm, run_round, share_rows, StepWall}` |
 | a walk's CPU profile tests (compute rows, tick config, prompt chunks, joint and speculative rounds) | `sparkflash_runtime::conformance!(Arm, profile: stated())` over one `testing::ArmProfile`; add `rounds` for a drafting walk |
 | a fixture's stored-format names and token-pass bytes | `sparkflash_runtime::FormatRule::classes` and `sparkflash_runtime::testing::token_bytes` |
@@ -381,76 +381,30 @@ canonical preset for a released family or `ModelProfile::default()` plus the dec
 overrides for a novel one. `MODELS` remains the canonical preset list, not a closed gate.
 
 `sparkflash convert --model ORG/REPO` dispatches from the same plan: the family's `ARMS`
-entry names the converter its checkpoint goes through (the Qwen pack's own, DeepSeek's B12x
-converter; GLM's ranks take the base's converted format since the GLM crate was deleted on
-2026-11-26, and Inkling's since its crate was deleted on 2026-11-30, when its plan-ordered writer
-went too), and a family with no entry goes to the generic dynamic writer.
+entry names the converter its checkpoint goes through (DeepSeek's B12x converter, the base's for
+GLM, Inkling, the Qwen releases and every family no entry names; Dory's arm reads its
+safetensors, so `convert` refuses it with nothing to convert).
 
-**Phase-4 status.** `EngineBuilder`, `ArchitectureTensorPlan` and `SlotPack` are merged. The
-released Qwen and GLM arms implement `EngineBuilder` (`PartsDeviceBackend`; GLM's went with its
-crate on 2026-11-26), and `SlotPack` is
-plan-order TP1. `ArchitectureTensorPlan` names every family: a released one in its pack's
-spelling, any other in the one shared convention of `sparkflash_ops::naming` (runtime step 15).
-`NamingDialect::probe` reads a checkpoint's choices inside the canonical Hugging Face spelling
-(its layer root, its post-attention norm, per-head norms, the router's and GDN projections'
-names, a shared expert's gate, a tied head) from its headers, `NamingDialect::names` spells every
-tensor from the `Architecture`, and `ArchitectureTensorPlan::named` plans them (shapes, rank
-splits, roles, FP8 tile scales) in forward order. The converter, the host reference and the
-web's fit read that one plan, and:
+**A checkpoint no entry names** (doc 11 C3a, D205) serves on the base when the base takes it:
+its layout is a shipped or cached file, else one `sparkflash_ops::derived_layout` derives from
+its `config.json` and safetensors headers and registers for the process, and the base opens it
+when that layout plans and its description reads to the base's values
+(`serve::dynamic::opens_on_base`). Such a checkpoint is served as a base device group, at one
+Spark too: `--checkpoint DIR --tp4-rank 0 --tp4-world-size 1`, or `scripts/serve-four-node.sh`
+for four. Named without the group's flags (or by `--model ORG/REPO`, which names no directory)
+it is refused with the command that serves it. `convert` writes its ranks through the base's
+converter at the world asked (one by default). `SPARKFLASH_DENSE_DEVICE` chooses the route:
+unset prefers the base, and names on the boot line why the host reference answers when the base
+does not take the checkpoint; `=1` requires the base (a checkpoint it does not take is a boot
+refusal); `=0` keeps the host reference, which runs as one process. The shared dense device arm
+that served such checkpoints before, with its `--fuse-batch` lanes, is retired, and so is the
+shared walk's `dynamic` rank file, which nothing served from: `convert --inspect` refuses one by
+name.
 
-- a novel family that is a grouped-query decoder (embedding, RMSNorm, GQA with or without
-  the per-head output gate and `q_norm`/`k_norm`, plain `rotate_half` RoPE over the leading
-  rotated dimensions, Gated DeltaNet layers between them or not, a dense SwiGLU (clamped by a
-  `swiglu_limit` or not) or routed experts, a plain residual and the head), BF16 or with its projections and experts in
-  128 x 128-tile FP8, is served
-  on the device by the shared dense arm, `sparkflash-model-dense` (runtime step 19), with no code
-  of its own: it reads the `Architecture`, the shared names, `DraftUploader` and the typed
-  `sparkflash_ops::calls`, and its prompt projections take the shared wide tile
-  (`WidePolicy::DENSE`). A routed layer (runtime step 21: a softmax, sigmoid or sqrt-softplus
-  router, its top-k with or without renormalising, a sigmoid or sqrt-softplus top-k on score
-  plus a noaux_tc `e_score_correction_bias` (runtime step 25), a routed scale, one shared expert
-  with or without its sigmoid gate) runs the released arms' parts: `token_route`, `MoePlanCall::runs`, the
-  token path's expert passes in their BF16 form and `token_moe_combine`. A release that stores its
-  projections and experts as E4M3 codes under one inverse scale a 128 x 128 tile (runtime step
-  22, the Qwen3 FP8 form) runs Qwen's and GLM's FP8 kernels: the FP8 tile (`Fp8Tile`, by
-  `projection::route_fp8`) for a prompt chunk, the tiled E4M3 GEMV for decode rows, and the
-  expert passes' FP8 form; each tensor is uploaded as it is stored, through
-  `DraftUploader::mat_e4m3_tile`. A Gated DeltaNet layer (runtime step 23, a hybrid family's
-  `linear_attn`) runs the scan image's chunk kernels Qwen's prompts run, through
-  `sparkflash_ops::gdn`'s typed calls (the conv over a segment's rows and its history advanced
-  past them, the prep, the scan its `ScanPlan` resolves for the head pair, the gated norm) at
-  every row count, decode rows included, so a row's state is the same bits alone, in a prompt or
-  in a fused step; each lane holds its conv history and delta-rule state, and the rewind point
-  copies them (`Checkpoint`) at each prompt's end. Every such layer shares one geometry, at a head
-  pair the scan is compiled for ((64, 64), (128, 128), (128, 256)), two to nine conv taps, value
-  heads a multiple of the key heads and a SiLU or sigmoid gate.
-  `sparkflash_ops::parts::dense_device_refusal` is its gate, and
-  it names what it refuses (a window, a rope scaling, another activation, a bias, a projection or
-  expert format other than BF16 and the 128 x 128 FP8 tile, a width that splits a scale tile, a
-  selection bias, a widened residual...). It gates on its own launch list rather than the kernel
-  catalogue, whose rows pin the released presets' shapes. Its check is a per-layer parity report
-  against the host reference (`cli/src/serve/dense_parity.rs`), not a recorded digest: it keeps
-  BF16 keys and values where the reference keeps f32. It serves at TP1 on the serving contract
-  (runtime step 20): `DenseLanes` is the runtime's, so the shared `TickEngine` steps its lanes
-  together (four by default; `--concurrency` or the profile's `runtime.concurrency` sets them,
-  and a mismatch is refused), feeds long prompts in 256-row chunks between other lanes' steps,
-  keeps each conversation for its next turn, and goes back to the prompt when a turn parts from
-  the reply (`SPARKFLASH_REWIND=0` keeps only extensions). Each lane's keys and values grow in
-  `SequenceLanes` memory, and the boot prints the arm's ledger. A member of a fused step gets the
-  bits it would get alone, and `scripts/served-gate.py` gates it served
-  (`scripts/dense-synthetic-checkpoint.py` writes a random checkpoint of a family no pack names
-  for that); `SPARKFLASH_DENSE_DEVICE=0` keeps such a checkpoint on the host reference and `=1` refuses to
-  boot unless the arm opens. Unset, the boot line names which backend answers and, on the host,
-  why the arm did not. The same arm serves a `--tp4-rank` group (runtime step 24):
-  `DenseDeviceBackend::open_rank` holds the rank's share of every tensor as the shared `TpPlan`
-  splits it (query heads, key/value heads shared when the world exceeds them, both Gated DeltaNet
-  head counts, every MLP and expert width; FP8 shares on whole scale tiles), every branch's
-  partial rows are summed in rank order through `sparkflash_ops::tp::RowSums` (the host seam, or
-  NCCL's one-shot and two-shot device legs, which give the same bits), and rank 0's lanes run on
-  every rank through the tick group (`enable_group_fusion`, `mirror_group`). A worker never
-  detokenizes; the host reference runs alone, so a checkpoint the arm refuses is refused at a
-  world above one;
-- any other novel family is served by the CPU reference backend in
+The host reference:
+
+- a checkpoint the base does not take (or `SPARKFLASH_DENSE_DEVICE=0`) is served by the CPU
+  reference backend in
   `sparkflash-cli/src/serve/dynamic_host.rs`, which executes the parts in
   `sparkflash-cli/src/dynamic.rs::DYNAMIC_PARTS` (embedding, RMSNorm, GQA, Gated DeltaNet,
   dense SwiGLU, routed/shared MoE, LM head, plain residual) with the shared names and f32
@@ -462,13 +416,6 @@ web's fit read that one plan, and:
   `q_norm`/`k_norm` weights run before RoPE. A declared `rope.scaling` is applied for
   `default`/`linear` and refused by name for any other rule. It is a bring-up path, not a
   throughput claim, and it plans at TP1;
-- a novel family's rank file is the same `SlotPlan`/`SlotFileWriter` container holding the raw
-  checkpoint tensors in the shared plan's order (`DynamicRecords` in `convert.rs`), not a device
-  layout. The generic writer is TP1: a world above one is refused rather than writing several
-  whole copies labelled as shards. `convert --inspect` recognises the `dynamic` rank file and
-  verifies it, and a conversion with no `--output-dir` writes under the node's shared
-  `~/.cache/sparkflash/converted`, never inside the Hugging Face cache. A family `ArchitectureTensorPlan` names can use
-  `SlotPack` directly; the novel path cannot yet;
 - a family this backend does not execute (MLA, KDA, CSA2, an indexer, a hyper-connection, PLE
   or Engram) is refused with the exact host-part list before a kernel is consulted. An MTP stage
   and a vision tower are optional: the host ignores both and runs the backbone, and a quantized
@@ -484,9 +431,6 @@ web's fit read that one plan, and:
   scales, NVFP4, or an E4M3 tensor without its `_scale_inv` grid) is refused at boot with the
   format and tensor name;
 
-Replacing the remaining novel-family host walk with a shared device `EngineBuilder` is runtime
-steps 18-20 ([engine/03-runtime.md](engine/03-runtime.md)).
-
 The web control plane evaluates a released family with the same `EnginePlan` +
 `KernelResolver` at every width its device arm runs (`crates/sparkflash-web/src/fit.rs`), and
 sizes each width from the tensor plan and the KV cache plan against the per-rank memory budget
@@ -499,8 +443,8 @@ as missing a device engine. A family registered with a `ModelProfile` whose `eng
 `dynamic` is judged by the kernel catalogue when a device arm reads its stored formats
 (`sparkflash_ops::parts::dynamic_device_arm`, the same rule the CLI's dynamic route and the
 arm's load apply), and otherwise by the host-reference gate, reported as running on the CPU host
-reference. Qwen3.6-35B-A3B is the first such entry: its FP8 release runs on the Qwen device arm,
-a BF16 checkpoint of the family on the host. A cached or explicit
+reference. Qwen3.6-35B-A3B is the first such entry: its FP8 release runs on the base, a BF16
+checkpoint of the family on the host. A cached or explicit
 checkpoint is also judged by its safetensors headers, so storage-only quantization is refused
 exactly as the CLI refuses it; a Hub-only preview remains declaration-level until the shards are
 downloaded. An explicit `model.checkpoint` is authoritative over a cached `model.id` for both the

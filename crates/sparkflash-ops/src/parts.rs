@@ -3691,26 +3691,13 @@ const DORY_QWEN_SYMBOLS: &[&str] = &["token_embed", "token_gemv4_bf16", "token_g
 /// The device arm that serves a checkpoint of a family registered on the dynamic engine.
 ///
 /// Dory's device arm reads its released BF16 checkpoint when this build carries its images; every
-/// other released family serves on the base (doc 11 C2b) and is not asked here. This is the one
-/// rule the CLI's dynamic route and the web browser agree on. A family no release names is the
-/// shared dense arm's ([DENSE_DEVICE_ARM]) when [dense_device_refusal] takes it and this
-/// build carries its kernels ([dense_device_images]).
+/// other released family serves on the base (doc 11 C2b), and so does a family no release names
+/// when its layout opens there (doc 11 C3a), so neither is asked here. This is the one rule the
+/// CLI's dynamic route and the web browser agree on.
 ///
 /// # Errors
-/// Why no device arm serves the checkpoint, so the host reference is its executor.
+/// Why no device arm of the dynamic engine serves the checkpoint.
 pub fn dynamic_device_arm(architecture: &Architecture) -> Result<&'static str, String> {
-    dynamic_device_arm_hosting(architecture, &[])
-}
-
-/// [dynamic_device_arm] for a family that registers executors of its own for the parts in
-/// `own`, which the shared dense arm then takes as [dense_device_refusal_hosting] says.
-///
-/// # Errors
-/// As [dynamic_device_arm].
-pub fn dynamic_device_arm_hosting(
-    architecture: &Architecture,
-    own: &[Part],
-) -> Result<&'static str, String> {
     let family = sparkflash_model::canonical_model_type(&architecture.family);
     if family == "dory" {
         // The released BF16 checkpoint has a Dory device arm: its custom kernels live in the
@@ -3745,23 +3732,15 @@ pub fn dynamic_device_arm_hosting(
         }
         return Ok("the Dory device arm");
     }
-    // A family no release names is the shared dense arm's when it is the dense grouped-query
-    // decoder that arm executes and this build carries its kernels.
-    if let Some(refusal) = dense_device_refusal_hosting(architecture, own) {
-        return Err(format!(
-            "this build has no device arm for the {family} family: {refusal}"
-        ));
-    }
-    dense_device_images()?;
-    Ok(DENSE_DEVICE_ARM)
+    Err(format!(
+        "the dynamic engine's only device arm is Dory's; the {family} family serves on the base \
+         when its layout opens there, else on the CPU host reference"
+    ))
 }
 
 /// The columns the shared dense arm's BF16 expert passes read at a time: an expert's width, and
 /// each rank's share of it, is whole runs of this many.
 pub const DENSE_BF16_EXPERT_RUN: usize = 8;
-
-/// The name [dynamic_device_arm] gives the shared dense arm.
-pub const DENSE_DEVICE_ARM: &str = "the shared dense device arm";
 
 /// The token-image kernels the shared dense arm launches.
 pub const DENSE_TOKEN_SYMBOLS: &[&str] = &[
@@ -5195,12 +5174,10 @@ mod tests {
             WeightFormat::Fp8Tile { .. }
         ));
         assert_eq!(dense_device_refusal(&tiled), None, "FP8 projections");
-        let arm = dynamic_device_arm(&dense);
-        if dense_device_images().is_ok() {
-            assert_eq!(arm, Ok(DENSE_DEVICE_ARM));
-        } else {
-            assert!(arm.expect_err("no images, no arm").contains("cubin"));
-        }
+        // The dynamic engine has no device arm for it (doc 11 C3a): the base or the host
+        // reference serves it.
+        let refused = dynamic_device_arm(&dense).expect_err("only Dory's arm is the engine's");
+        assert!(refused.contains("serves on the base"), "{refused}");
         for (edit, named) in [
             (
                 &(|document: &mut serde_json::Value| {

@@ -17,10 +17,12 @@
 //! A temporary `HF_HUB_CACHE` holds a model this build has never seen:
 //! `models--acme--Custom-Flash-Test/snapshots/<rev>` with a hybrid GDN + GQA + MoE
 //! `config.json`, a ChatML `tokenizer.json` and synthetic safetensors. No descriptor or pack
-//! table is edited: `sparkflash convert --model` resolves it through the hub, dispatches from the
-//! shared architecture, and writes `rank-0-of-1.bin`; `sparkflash serve --model` plans it,
-//! resolves every part, advertises the checkpoint's own id on `/v1/models` and completes a
-//! `/v1/chat/completions` request on the dynamic host reference backend.
+//! table is edited: `sparkflash convert --model` resolves it through the hub, derives its layout
+//! from its headers and writes the base's `rank-0-of-1.bin`; `sparkflash serve --model` names the
+//! base's device group that serves it (doc 11 C3a), and with `SPARKFLASH_DENSE_DEVICE=0` plans it
+//! on the host reference, resolves every part, advertises the checkpoint's own id on `/v1/models`
+//! and completes a `/v1/chat/completions` request. The base's group needs a CUDA host; the
+//! cluster gates it.
 //!
 //! D89: the child's `HF_HUB_CACHE` is pinned to the fixture, so the test cannot read or write
 //! the operator's cache.
@@ -40,6 +42,10 @@ use sparkflash_weights::safetensors::write_checkpoint;
 use sparkflash_weights::spec::TensorSpec;
 
 const MODEL_ID: &str = "acme/Custom-Flash-Test";
+
+/// The switch that keeps a checkpoint the base takes on the CPU host reference, which these
+/// tests serve on (the base's device group needs a CUDA host).
+const HOST_REFERENCE: (&str, &str) = ("SPARKFLASH_DENSE_DEVICE", "0");
 const HIDDEN: usize = 2560;
 const VOCAB: usize = 256;
 const HEADS: usize = 1;
@@ -97,6 +103,7 @@ fn custom_config() -> Value {
     json!({
         "model_type": "acme_custom_flash",
         "architectures": ["AcmeCustomFlashForCausalLM"],
+        "torch_dtype": "bfloat16",
         "hidden_size": HIDDEN,
         "intermediate_size": 16,
         "num_hidden_layers": 3,
@@ -439,8 +446,26 @@ fn a_cached_unknown_hybrid_converts_and_serves_without_a_descriptor_entry() {
     );
     let inspected = String::from_utf8_lossy(&inspect.stdout);
     assert!(
-        inspected.contains("dynamic rank 0/1") && inspected.contains("weights_verified=true"),
-        "the dynamic rank file inspects: {inspected}"
+        inspected.contains("rank 0/1") && inspected.contains("weights_verified=true"),
+        "the base's rank file inspects: {inspected}"
+    );
+
+    // The base takes the checkpoint, so a run without the group's flags is refused with the
+    // command that serves it, never quietly answered by the host reference.
+    let base = binary()
+        .arg("serve")
+        .arg("--model")
+        .arg(MODEL_ID)
+        .arg("--bind")
+        .arg("127.0.0.1:0")
+        .env("HF_HUB_CACHE", cache.path())
+        .output()
+        .expect("serve runs");
+    assert_eq!(base.status.code(), Some(2), "a refusal exits 2");
+    let stderr = String::from_utf8_lossy(&base.stderr);
+    assert!(
+        stderr.contains("--checkpoint") && stderr.contains("--tp4-rank"),
+        "the refusal names the base's group: {stderr}"
     );
 
     let mut server = Server::start(cache.path());
@@ -499,7 +524,8 @@ fn an_unresolvable_checkpoint_names_every_missing_part_and_refuses() {
     assert_eq!(convert.status.code(), Some(2), "a refusal exits 2");
     let stderr = String::from_utf8_lossy(&convert.stderr);
     assert!(
-        stderr.contains("parts the dynamic converter does not support")
+        stderr.contains("does not convert on the base")
+            && stderr.contains("parts the host reference does not support")
             && stderr.contains("mla_attention"),
         "the refusal names the missing part: {stderr}"
     );
@@ -537,6 +563,7 @@ fn a_malformed_config_is_a_parse_refusal_not_a_deepseek_fallthrough() {
         .arg("--bind")
         .arg("127.0.0.1:0")
         .env("HF_HUB_CACHE", cache.path())
+        .env(HOST_REFERENCE.0, HOST_REFERENCE.1)
         .output()
         .expect("serve runs");
     assert_eq!(serve.status.code(), Some(2), "a refusal exits 2");
@@ -592,6 +619,7 @@ fn a_quantized_u8_checkpoint_is_refused_before_serving() {
         .arg("--bind")
         .arg("127.0.0.1:0")
         .env("HF_HUB_CACHE", cache.path())
+        .env(HOST_REFERENCE.0, HOST_REFERENCE.1)
         .output()
         .expect("serve runs");
     assert_eq!(serve.status.code(), Some(2), "a refusal exits 2");
@@ -603,7 +631,9 @@ fn a_quantized_u8_checkpoint_is_refused_before_serving() {
 }
 
 #[test]
-fn a_yarn_rope_checkpoint_is_refused_at_boot() {
+fn a_yarn_rope_checkpoint_is_refused_on_the_host_reference() {
+    // The base takes a yarn rotary rule (DeepSeek's), so its group would serve this checkpoint;
+    // the host reference applies only default and linear scaling, and names the rule it refuses.
     let cache = tempfile::tempdir().expect("cache");
     let snapshot = write_fixture_with(cache.path(), |config, _| {
         config["rope_scaling"] = json!({
@@ -619,6 +649,7 @@ fn a_yarn_rope_checkpoint_is_refused_at_boot() {
         .arg("--bind")
         .arg("127.0.0.1:0")
         .env("HF_HUB_CACHE", cache.path())
+        .env(HOST_REFERENCE.0, HOST_REFERENCE.1)
         .output()
         .expect("serve runs");
     assert_eq!(serve.status.code(), Some(2), "a refusal exits 2");
@@ -762,7 +793,9 @@ fn a_default_output_directory_is_outside_the_hub_cache() {
 }
 
 #[test]
-fn the_generic_dynamic_writer_refuses_a_world_above_one() {
+fn a_novel_checkpoint_converts_at_the_world_asked_and_its_plan_refuses_a_world_it_cannot_split() {
+    // The base's converter writes the world the operator asks for; this fixture's one query head
+    // does not divide over four ranks, and the plan says so before a byte is written.
     let cache = cache_fixture();
     let output = tempfile::tempdir().expect("output");
     let convert = binary()
@@ -779,8 +812,15 @@ fn the_generic_dynamic_writer_refuses_a_world_above_one() {
     assert_eq!(convert.status.code(), Some(2), "a refusal exits 2");
     let stderr = String::from_utf8_lossy(&convert.stderr);
     assert!(
-        stderr.contains("TP1") && stderr.contains("whole copies"),
-        "the refusal explains the writer's TP1 shape: {stderr}"
+        stderr.contains("does not divide over 4"),
+        "the plan names the split it cannot make: {stderr}"
+    );
+    assert!(
+        std::fs::read_dir(output.path())
+            .expect("output")
+            .next()
+            .is_none(),
+        "nothing is written"
     );
 }
 
@@ -804,7 +844,8 @@ impl Server {
             .arg(MODEL_ID)
             .arg("--bind")
             .arg("127.0.0.1:0")
-            .env("HF_HUB_CACHE", cache);
+            .env("HF_HUB_CACHE", cache)
+            .env(HOST_REFERENCE.0, HOST_REFERENCE.1);
         Self::spawn(child)
     }
 
@@ -818,7 +859,8 @@ impl Server {
             .arg(tokenizer)
             .arg("--bind")
             .arg("127.0.0.1:0")
-            .env("HF_HUB_CACHE", cache);
+            .env("HF_HUB_CACHE", cache)
+            .env(HOST_REFERENCE.0, HOST_REFERENCE.1);
         Self::spawn(child)
     }
 
