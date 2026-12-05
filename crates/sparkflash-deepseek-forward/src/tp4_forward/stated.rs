@@ -337,6 +337,10 @@ pub(super) struct StatedExperts {
     /// rule and the profile's chunk takes bulk rows (`SPARKFLASH_EXPERT_WALK=items` keeps the
     /// token passes).
     pub(super) grouped: Option<(sparkflash_ops::roles::HeldGroupedExperts, Deviceptr)>,
+    /// A prompt chunk's plain FP8 experts on the grouped MMA (D95, doc 11 C2), opened off the
+    /// typed walk when a layer's softmax route stores E4M3 experts and the profile's chunk takes
+    /// bulk rows (`SPARKFLASH_EXPERT_WALK=items` keeps the token passes).
+    pub(super) fp8_grouped: Option<sparkflash_ops::roles::GroupedFp8Experts>,
 }
 
 impl StatedExperts {
@@ -1189,6 +1193,55 @@ impl DeviceLayer<'_> {
             HeldGroupedExperts::open(cuda)?,
             self.stated_upload(&ones, allocations)?,
         )))
+    }
+
+    /// The plain FP8 experts a softmax route's prompt chunks take on the grouped MMA (D95), when
+    /// `wanted` (the crate-arithmetic walk over E4M3 experts) and the profile's chunk takes bulk
+    /// rows: `None` under `SPARKFLASH_EXPERT_WALK=items`, refused by name under `check` (that
+    /// compares the scaled experts' walks) and where a layer's experts are a shape the tile does
+    /// not cover.
+    fn open_fp8_grouped(
+        &self,
+        cuda: &Cuda,
+        layers: &[StatedLayer],
+        wanted: bool,
+    ) -> Result<Option<sparkflash_ops::roles::GroupedFp8Experts>, String> {
+        use sparkflash_ops::roles::{EXPERT_WALK_ENV, ExpertWalk, GroupedFp8Experts};
+        if !wanted || prefill_chunk() <= super::rows::R_MAX {
+            return Ok(None);
+        }
+        match ExpertWalk::from_env()? {
+            ExpertWalk::Items => return Ok(None),
+            ExpertWalk::Check => {
+                return Err(format!(
+                    "{EXPERT_WALK_ENV}=check compares the scaled experts' two walks; the softmax \
+                     route's FP8 prompt walk has one MMA form (take mma or items)"
+                ));
+            }
+            ExpertWalk::Mma | ExpertWalk::Planes => {}
+        }
+        let geometry = self.routed_geometry;
+        for (layer, stated) in layers.iter().enumerate() {
+            if let FfnTensors::Moe {
+                route:
+                    StatedRoute::Softmax {
+                        form: ExpertForm::Fp8,
+                        inter,
+                        ..
+                    },
+                ..
+            } = stated.ffn
+                && !GroupedFp8Experts::fits(self.dim, inter, geometry.experts)
+            {
+                return Err(format!(
+                    "stated layer {layer}: the grouped FP8 experts' tile does not cover hidden \
+                     {}, intermediate {inter} and {} experts; {EXPERT_WALK_ENV}=items walks a \
+                     prompt on the token passes",
+                    self.dim, geometry.experts
+                ));
+            }
+        }
+        Ok(Some(GroupedFp8Experts::open(cuda)?))
     }
 
     /// A layer's 128-tile E4M3 experts as the expert GEMV and the grouped tile read them: the
@@ -2263,6 +2316,11 @@ impl DeviceLayer<'_> {
                     values.stated().bf16_stream && any_static && stores(true),
                     &mut allocations,
                 )?,
+                fp8_grouped: self.open_fp8_grouped(
+                    cuda,
+                    &layers,
+                    !values.stated().bf16_stream && stores(false),
+                )?,
             })
         } else {
             None
@@ -2523,10 +2581,9 @@ impl StatedRows {
         let grouped = bulk
             && widths.experts > 0
             && (stated.grouped.is_some()
-                || stated
-                    .experts
-                    .as_ref()
-                    .is_some_and(|experts| experts.grouped.is_some()));
+                || stated.experts.as_ref().is_some_and(|experts| {
+                    experts.grouped.is_some() || experts.fp8_grouped.is_some()
+                }));
         let item_rows = if grouped {
             grouped_items(d * widths.top_k, widths.experts) * ITEM_ROWS
         } else {
@@ -4277,6 +4334,56 @@ impl DeviceLayer<'_> {
                                         (n, top_k, dim),
                                     ),
                                 )
+                            };
+                            return run().map_err(what);
+                        }
+                        // A prompt chunk's plain FP8 experts on the grouped MMA (D95): each
+                        // expert's weights read once for the chunk's slots, each slot's down row
+                        // weighted as the token passes weigh it, then the shared expert, its
+                        // gate's logit and the f32 combine over every row at once.
+                        if let (true, Some(plan), Some(grouped), ExpertForm::Fp8, false, None) = (
+                            bulk,
+                            state.bulk,
+                            bodies.fp8_grouped,
+                            form,
+                            held,
+                            rule.as_ref(),
+                        ) {
+                            use sparkflash_ops::roles::DeviceCx;
+                            let run = || -> Result<(), sparkflash_model::backend::BackendError> {
+                                grouped.run(
+                                    &cx,
+                                    table,
+                                    &sparkflash_ops::roles::GroupedFp8Rows {
+                                        indices: state.router.indices,
+                                        weights: state.router.logits,
+                                        input: normed,
+                                        sorted: plan.sorted,
+                                        items: plan.items,
+                                        item_count: plan.item_count,
+                                        gate: state.gate,
+                                        up: state.up,
+                                        activated: state.act,
+                                        partials: state.expert_out,
+                                    },
+                                    shape,
+                                    n,
+                                )?;
+                                mlp(&cx, body, normed, state.shared, n)?;
+                                let gate_row = TiledLinear {
+                                    exact: true,
+                                    ..linear(shared_gate, false)
+                                };
+                                cx.project(&gate_row, normed, gate_logit, n)?;
+                                bodies.combine.run(
+                                    &cx,
+                                    state.branch,
+                                    (state.expert_out, state.shared, Some(gate_logit)),
+                                    Injection::NONE,
+                                    (top_k, dim),
+                                    n,
+                                )?;
+                                cx.call(narrow, calls::narrow(b.attn_out, state.branch.0, n * dim))
                             };
                             return run().map_err(what);
                         }

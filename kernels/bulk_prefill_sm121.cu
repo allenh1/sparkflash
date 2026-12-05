@@ -2330,43 +2330,45 @@ extern "C" __global__ __launch_bounds__(128) void bulk_moe_rows_gate_up_capped(
 // tensor cores. The weight/scale pointer pairs come from the expert table
 // [gate w, gate s, up w, up s, down w, down s], typed: a BF16 scale is read as a BF16 (D88).
 //
-// The activation stays f32. Gate and up read each item's token row and write its slot row of one
-// [slots][2 * intermediate] f32 buffer (sorted[first + token], so a plan permutation follows the
-// row it names), the SwiGLU kernel maps those rows one to one into [slots][intermediate], and the
-// down pass applies the routing weight - probabilities[(slot / topk) * topk + slot % topk] - on
-// the way to token_moe_combine's [slot][hidden] partials. This is a grouped accumulation order, so
-// it is a D67 numerics note against the scalar token path, not a bit-identity claim.
+// The activation stays f32. Gate and up each read an item's token rows and write its slots' rows
+// (sorted[first + token], so a plan permutation follows the row it names) of their own
+// [slots][intermediate] f32 buffer, `out_stride` floats a slot; the SwiGLU kernel maps them one to
+// one into [slots][intermediate], and the down pass applies the routing weight -
+// probabilities[(slot / topk) * topk + slot % topk] - on the way to token_moe_combine's
+// [slot][hidden] partials. This is a grouped accumulation order, so it is a D67 numerics note
+// against the scalar token path, not a bit-identity claim.
 extern "C" __global__ __launch_bounds__(OM_THREADS) void bulk_moe_gate_up_fp8(
     const unsigned long long* __restrict__ table, const int4* __restrict__ items,
     const float* __restrict__ a, float* __restrict__ out, unsigned int cols,
-    unsigned int inner, const int* __restrict__ sorted, unsigned int topk, int matrix) {
+    unsigned int inner, const int* __restrict__ sorted, unsigned int topk, int matrix,
+    unsigned int out_stride) {
     OPT_PDL_ENTRY();
     if (matrix == 0) {
         shared_prefill_mma_body<SPM_W_FP8, true, true, __nv_bfloat16, 6, 0, false, true>(
             a, nullptr, nullptr, table, items, out, cols, inner, BULK_MOE_ROWS, inner,
-            2ull * cols, 0ull, (unsigned long long)BULK_MOE_ROWS * 2ull * cols, 0, 0, sorted,
+            out_stride, 0ull, (unsigned long long)BULK_MOE_ROWS * out_stride, 0, 0, sorted,
             topk);
     } else {
         shared_prefill_mma_body<SPM_W_FP8, true, true, __nv_bfloat16, 6, 2, false, true>(
             a, nullptr, nullptr, table, items, out, cols, inner, BULK_MOE_ROWS, inner,
-            2ull * cols, 0ull, (unsigned long long)BULK_MOE_ROWS * 2ull * cols, 0, 0, sorted,
+            out_stride, 0ull, (unsigned long long)BULK_MOE_ROWS * out_stride, 0, 0, sorted,
             topk);
     }
 }
 
-// gate_up's [items][32][2 * intermediate] f32 rows -> the SwiGLU'd [slots][intermediate] f32
-// rows the down pass takes. One slot row per blockIdx.y.
-extern "C" __global__ void bulk_moe_swiglu_fp8(const float* __restrict__ gate_up,
+// gate's and up's [slots][intermediate] f32 rows -> the SwiGLU'd [slots][intermediate] f32 rows
+// the down pass takes. One slot row per blockIdx.y.
+extern "C" __global__ void bulk_moe_swiglu_fp8(const float* __restrict__ gate,
+                                               const float* __restrict__ up,
                                                float* __restrict__ activated, int slots,
                                                int intermediate) {
     OPT_PDL_ENTRY();
     const int slot = blockIdx.y;
     if (slot >= slots) return;
-    const float* src = gate_up + (unsigned long long)slot * 2u * intermediate;
-    float* dst = activated + (unsigned long long)slot * intermediate;
+    const unsigned long long row = (unsigned long long)slot * intermediate;
     for (int column = blockIdx.x * blockDim.x + threadIdx.x; column < intermediate;
          column += blockDim.x * gridDim.x) {
-        dst[column] = bulk_silu(src[column]) * src[intermediate + column];
+        activated[row + column] = bulk_silu(gate[row + column]) * up[row + column];
     }
 }
 

@@ -1012,6 +1012,186 @@ impl HeldGroupedExperts {
     }
 }
 
+/// The rows [GroupedFp8Experts::run] reads and writes over `count` rows of `top_k` slots.
+#[derive(Clone, Copy, Debug)]
+pub struct GroupedFp8Rows {
+    /// `[slots]` i32, the router's choice.
+    pub indices: Deviceptr,
+    /// `[count][weight_stride]` f32, each row's routing weights in its first `top_k` entries.
+    pub weights: Deviceptr,
+    /// `[count][hidden]` f32, the normed rows.
+    pub input: Deviceptr,
+    /// `[slots]` i32, the plan's slot order.
+    pub sorted: Deviceptr,
+    /// `[4 * items]` i32, the plan's items.
+    pub items: Deviceptr,
+    /// One i32, the plan's item count.
+    pub item_count: Deviceptr,
+    /// `[slots][intermediate]` f32 each: the gate's and the up's sums, then the SwiGLU.
+    pub gate: Deviceptr,
+    /// See [Self::gate].
+    pub up: Deviceptr,
+    /// See [Self::gate].
+    pub activated: Deviceptr,
+    /// `[slots][hidden]` f32, each slot's down row under its routing weight, as
+    /// [TokenExperts]' plain FP8 down pass writes it for the combine.
+    pub partials: Deviceptr,
+}
+
+/// The plain FP8 routed experts over a prompt chunk on the tensor cores (D95, carried from the
+/// Qwen crate onto the base by doc 11 C2): [TokenExperts]' plain FP8 form (E4M3 weights with one
+/// BF16 inverse scale a 128 x 128 tile, the f32 activation) as the grouped MMA on the shared
+/// prefill tile (`bulk_moe_gate_up_fp8` / `bulk_moe_swiglu_fp8` / `bulk_moe_down_fp8`). The
+/// shared plan cuts the chunk's slots into items of [crate::moe::grouped::ITEM_ROWS] an expert,
+/// so each expert's weights are read once a chunk. The activation is the tile's two BF16 planes
+/// (head and remainder) and the E4M3 weights are exact in BF16; each projection's sum is f32 in
+/// the tile's order, a different order from the token passes' (a D67 numerics note).
+#[derive(Clone, Copy, Debug)]
+pub struct GroupedFp8Experts {
+    plan: Bound,
+    gate_up: Bound,
+    swiglu: Bound,
+    down: Bound,
+}
+
+impl GroupedFp8Experts {
+    /// The passes.
+    pub const TABLE: KernelTable<3> = KernelTable {
+        image: Image::BulkPrefill,
+        symbols: [
+            ("bulk_moe_gate_up_fp8", Precision::Fp8E4M3),
+            ("bulk_moe_swiglu_fp8", Precision::Fp8E4M3),
+            ("bulk_moe_down_fp8", Precision::Fp8E4M3),
+        ],
+    };
+    /// The tile's columns and its K block: every width a 128 x 128 scale tile covers whole.
+    const TILE: usize = 128;
+
+    /// Opens the plan and the passes.
+    ///
+    /// # Errors
+    /// As [KernelTable::load].
+    pub fn open(cuda: &Cuda) -> Result<Self, String> {
+        let [plan] = ScaledExperts::PLAN.load(cuda)?;
+        let [gate_up, swiglu, down] = Self::TABLE.load(cuda)?;
+        Ok(Self {
+            plan,
+            gate_up,
+            swiglu,
+            down,
+        })
+    }
+
+    /// Whether the tile covers an expert of `hidden` and `intermediate` on this rank, at most
+    /// [crate::moe::MAX_EXPERTS] of them.
+    #[must_use]
+    pub const fn fits(hidden: usize, intermediate: usize, experts: usize) -> bool {
+        hidden.is_multiple_of(Self::TILE)
+            && intermediate.is_multiple_of(Self::TILE)
+            && intermediate > 0
+            && experts <= crate::moe::MAX_EXPERTS
+    }
+
+    /// The plan, gate and up, the SwiGLU and down over `count` rows of `table` (`[experts][6]`
+    /// gate, up and down weights and BF16 tile scales). `rows.partials` gets each slot's
+    /// weighted row; a slot the plan drops is zeroed.
+    ///
+    /// # Errors
+    /// A shape the tile does not cover, by name, or the driver's refusal.
+    pub fn run<L: Launcher + ?Sized>(
+        &self,
+        cx: &L,
+        table: Deviceptr,
+        rows: &GroupedFp8Rows,
+        shape: ExpertShape,
+        count: usize,
+    ) -> Result<(), BackendError> {
+        use crate::moe::grouped;
+        let ExpertShape {
+            experts,
+            top_k,
+            hidden,
+            intermediate,
+            weight_stride,
+        } = shape;
+        if !Self::fits(hidden, intermediate, experts) {
+            return Err(BackendError::new(
+                ROLE,
+                format!(
+                    "the grouped FP8 experts' tile does not cover hidden {hidden}, intermediate \
+                     {intermediate} and {experts} experts; {EXPERT_WALK_ENV}=items walks them on \
+                     the token passes"
+                ),
+            ));
+        }
+        let slots = count * top_k;
+        let items = grouped::items(slots, experts);
+        let grid_items =
+            u32::try_from(items).map_err(|error| BackendError::new(ROLE, error.to_string()))?;
+        let slot_rows =
+            u32::try_from(slots).map_err(|error| BackendError::new(ROLE, error.to_string()))?;
+        let plan = crate::moe::MoePlanCall::items(
+            rows.indices.0,
+            rows.sorted.0,
+            (rows.items.0, rows.item_count.0),
+            (slots, experts, top_k),
+            grouped::ITEM_ROWS,
+            items,
+        )
+        .zeroing(rows.partials.0, hidden);
+        cx.launch(self.plan, crate::moe::MoePlanCall::launch(), &plan.args())?;
+        let block = (grouped::THREADS, 1, 1);
+        for (matrix, out) in [(0u64, rows.gate), (2, rows.up)] {
+            cx.launch(
+                self.gate_up,
+                (((intermediate / Self::TILE) as u32, 1, grid_items), block),
+                &[
+                    table.0,
+                    rows.items.0,
+                    rows.input.0,
+                    out.0,
+                    intermediate as u64,
+                    hidden as u64,
+                    rows.sorted.0,
+                    top_k as u64,
+                    matrix,
+                    intermediate as u64,
+                ],
+            )?;
+        }
+        cx.launch(
+            self.swiglu,
+            (
+                (intermediate.div_ceil(256).max(1) as u32, slot_rows, 1),
+                (256, 1, 1),
+            ),
+            &[
+                rows.gate.0,
+                rows.up.0,
+                rows.activated.0,
+                slots as u64,
+                intermediate as u64,
+            ],
+        )?;
+        cx.launch(
+            self.down,
+            (((hidden / Self::TILE) as u32, 1, grid_items), block),
+            &[
+                table.0,
+                rows.items.0,
+                rows.activated.0,
+                rows.weights.0,
+                rows.partials.0,
+                hidden as u64,
+                intermediate as u64,
+                rows.sorted.0,
+                top_k as u64,
+                weight_stride as u64,
+            ],
+        )
+    }
+}
+
 impl TokenExperts {
     /// The formats: gate/up, its clamped form under a `swiglu_limit`, down, whether the bodies
     /// read the NVFP4 scale table, and whether they are held (a BF16 producer's types: the down

@@ -51,7 +51,9 @@ fn fail(message: impl std::fmt::Display) -> BackendError {
 /// The drafter `directory` holds, when it holds one: its [DRAFT_FILE] beside a config that
 /// states an `mtp_config`. A config that states one and has no file, or a file whose config
 /// states none, is refused by name: either would serve plain where the checkpoint asked for a
-/// drafter, or the reverse.
+/// drafter, or the reverse. A release whose layout reads its own MTP stage (Qwen3.6's
+/// `mtp_num_hidden_layers`, its stage stored in the same file name) holds no DFlare drafter:
+/// the file is that stage's, which the stated draft stage serves.
 ///
 /// # Errors
 /// An unreadable config, or one half of the drafter without the other.
@@ -67,6 +69,7 @@ pub(super) fn checkpoint_drafter(directory: &Path) -> Result<Option<DflareConfig
     match (stated, file) {
         (Some(config), true) => Ok(Some(config)),
         (None, false) => Ok(None),
+        (None, true) if crate::plan::has_stated_mtp() => Ok(None),
         (Some(_), false) => Err(format!(
             "{}: the config states an mtp_config and the checkpoint holds no {DRAFT_FILE}",
             directory.display()
