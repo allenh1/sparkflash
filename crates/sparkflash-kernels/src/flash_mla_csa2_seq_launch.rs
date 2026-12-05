@@ -22,9 +22,9 @@
 //! check, with a mutation test proving it is not vacuous.
 //!
 //! Geometry. One launch runs one format-2 (CSA union) attention for every query head at ONE
-//! position: grid (HEADS, 1, 1), block (THREADS, 1, 1). That is the base entry's geometry; this
-//! entry exists because the sequence path calls it once per position, and its indexer stage is
-//! position-causal instead of unmasked.
+//! position: grid (heads, 1, 1) for the caller's model, block (THREADS, 1, 1). That is the base
+//! entry's geometry; this entry exists because the sequence path calls it once per position, and
+//! its indexer stage is position-causal instead of unmasked.
 //!
 //! No cubin pin. The device catalog owns the cubin's bytes and digest, as for the other launch
 //! modules here; the harness verifies the pinned artifact through baseline::pin.
@@ -56,8 +56,21 @@ pub const MAX_SELECTED: usize = 512;
 pub const MAX_ATTENDED: usize = MAX_SELECTED + SWA_WINDOW;
 /// 256 threads, one warp per HSI block in the indexer.
 pub const THREADS: u32 = 256;
-/// The launch geometry: every head, one position, one slice.
-pub const GRID: (u32, u32, u32) = (HEADS as u32, 1, 1);
+/// The grid for a model's query-head count: one block per head, one position, one slice.
+///
+/// The released 64-head model and the 32-head second shape are both served by this entry, so
+/// the head count is the caller's (the loaded cubin's instance), not a literal.
+///
+/// # Errors
+/// Zero heads, or a count that does not fit the driver's u32 grid.
+pub fn grid(heads: usize) -> Result<(u32, u32, u32), String> {
+    let heads = u32::try_from(heads)
+        .map_err(|_| format!("{heads} query heads do not fit a u32 launch grid"))?;
+    if heads == 0 {
+        return Err("the CSA union attention needs at least one query head".to_owned());
+    }
+    Ok((heads, 1, 1))
+}
 /// The block geometry.
 pub const BLOCK: (u32, u32, u32) = (THREADS, 1, 1);
 /// K8 batched sequence symbol: one block per head serves six consecutive positions.
@@ -197,9 +210,16 @@ pub fn load(cuda: &Cuda, cubin: &[u8]) -> Result<(Module, Kernel), String> {
 /// Launches the sequence attention once, at the params' position.
 ///
 /// # Errors
-/// Returns the driver's error.
-pub fn launch(cuda: &Cuda, kernel: Kernel, params: &FlashMlaSeqParams) -> Result<(), String> {
-    cuda.launch(kernel, GRID, BLOCK, params.as_slice())
+/// The driver's error, or a head count [grid] refuses. The caller passes the loaded cubin's
+/// query-head count: the released model runs 64 heads and the second shape runs 32.
+pub fn launch(
+    cuda: &Cuda,
+    kernel: Kernel,
+    params: &FlashMlaSeqParams,
+    heads: usize,
+) -> Result<(), String> {
+    let grid = grid(heads)?;
+    cuda.launch(kernel, grid, BLOCK, params.as_slice())
 }
 
 /// Launches the K8 batched sequence entry once: one block per head over six rows.
@@ -223,6 +243,7 @@ pub fn launch_batched(
     cuda: &Cuda,
     kernel: Kernel,
     params: &FlashMlaSeqParams,
+    heads: usize,
 ) -> Result<(), String> {
     if params.as_slice()[5] != FORMAT_CSA_UNION {
         return Err("the batched sequence entry only runs the CSA union format".to_owned());
@@ -230,7 +251,8 @@ pub fn launch_batched(
     if params.as_slice()[14] + (BATCH_ROWS as u64 - 1) > u64::from(u32::MAX) {
         return Err("the six consecutive positions would wrap u32".to_owned());
     }
-    cuda.launch(kernel, GRID, BLOCK, params.as_slice())
+    let grid = grid(heads)?;
+    cuda.launch(kernel, grid, BLOCK, params.as_slice())
 }
 
 #[cfg(test)]
@@ -266,6 +288,7 @@ mod tests {
     fn constants() -> Consts {
         let mut table = Consts::parse(SOURCE);
         table.extend(m4_abi::header_source());
+        table.extend(crate::instances::FLASH_MLA_CSA2_SEQ_SM121_DEFINES);
         table
     }
 
@@ -309,7 +332,9 @@ mod tests {
     #[test]
     fn the_batched_geometry_is_one_block_per_head_over_six_rows() {
         assert_eq!(BATCH_ROWS, 6);
-        assert_eq!(GRID, (HEADS as u32, 1, 1));
+        assert_eq!(grid(HEADS), Ok((HEADS as u32, 1, 1)));
+        assert_eq!(grid(32), Ok((32, 1, 1)));
+        assert!(grid(0).is_err());
         assert_eq!(BLOCK, (THREADS, 1, 1));
         assert_ne!(BATCH_KERNEL, KERNEL);
     }
@@ -333,7 +358,7 @@ mod tests {
         assert_eq!(table.value("SPARK_M4_MLA_WINDOW_KV_FORMAT_CSA_UNION"), 2);
         assert_eq!(FORMAT_CSA_UNION, 2);
         assert_eq!(MAX_ATTENDED, 640);
-        assert_eq!(GRID, (64, 1, 1));
+        assert_eq!(grid(HEADS), Ok((64, 1, 1)));
         assert_eq!(BLOCK, (256, 1, 1));
     }
 }

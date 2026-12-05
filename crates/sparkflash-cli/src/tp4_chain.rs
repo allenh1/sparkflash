@@ -409,18 +409,27 @@ fn parse_token_ids(raw: &str, flag: &str) -> Result<Vec<u32>, String> {
         let id: u32 = part
             .parse()
             .map_err(|error| format!("{flag} {part}: {error}"))?;
-        if id as usize >= crate::tp4_token::VOCAB {
-            return Err(format!(
-                "{flag} {id} is outside the {}-token vocabulary",
-                crate::tp4_token::VOCAB
-            ));
-        }
         ids.push(id);
     }
     if ids.is_empty() {
         return Err(format!("{flag} needs at least one token id"));
     }
     Ok(ids)
+}
+
+/// Refuses an id outside the vocabulary the open plan states.
+///
+/// The vocabulary is a model value read at open, so the flag parser cannot know it. The chain
+/// calls this once the plan is installed, before a token reaches the forward loop.
+fn check_token_ids(ids: &[u32], flag: &str, vocab: usize) -> Result<(), String> {
+    for id in ids {
+        if *id as usize >= vocab {
+            return Err(format!(
+                "{flag} {id} is outside the {vocab}-token vocabulary"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The routed down-projection geometry the bind actually built: the released plan stores one row per
@@ -441,7 +450,7 @@ fn combine_geometry_from_plan(
     let rows = weight
         .and_then(|shard| shard.shard_shape.first().copied())
         .filter(|rows| *rows > 0)
-        .unwrap_or(crate::tp4_forward::DEFAULT_COMBINE_ROWS);
+        .unwrap_or(crate::tp4_forward::default_combine_rows());
     let bytes = match (weight, scale) {
         (Some(weight), Some(scale)) => {
             match (
@@ -578,14 +587,18 @@ fn open_transport(args: &ChainArgs) -> Result<TcpTransport, String> {
 const FORWARD_LOOP_PORT_OFFSET: u16 = 100;
 
 /// bf16 elements of ONE per-layer device collective: the two per-layer reduces (attention output
-/// and the routed MoE delta) are both the plan's dim, 5,120 bf16 = 10,240 B per call in the released
-/// config. This is layer_device's constant, not a second copy: the port's rungs and the warm-up must
-/// agree on the count or the warm-up does not warm the shape the loop enqueues.
-const REDUCE_PAYLOAD_ELEMENTS: usize = crate::layer_device::REDUCE_ELEMENTS;
+/// and the routed MoE delta) are both the plan's dim. This reads layer_device's open value, not a
+/// second copy: the port's rungs and the warm-up must agree on the count or the warm-up does not
+/// warm the shape the loop enqueues.
+fn reduce_payload_elements() -> usize {
+    crate::layer_device::reduce_elements()
+}
 
 /// Device scratch bytes for the communicator's setup warm-up: one payload's worth of bf16, the
 /// in-place buffer the three warm-up collectives reduce over. Setup only; freed after the run.
-const REDUCE_SCRATCH_BYTES: usize = REDUCE_PAYLOAD_ELEMENTS * 2;
+fn reduce_scratch_bytes() -> usize {
+    reduce_payload_elements() * 2
+}
 
 /// The per-process behaviour switches the bootstrap's agreement word carries.
 ///
@@ -902,8 +915,24 @@ fn run_loop(args: &ChainArgs) -> Result<Vec<String>, String> {
     // The request borrows the checkpoint source for the Engram seam (the tables are paged, never
     // bound): keep the source owned here for the whole stage and pass a borrow everywhere else.
     let weights = source.as_ref();
-    let config = sparkflash_engine::config::ModelConfig::v41_flash()
-        .map_err(|error| format!("model config: {error}"))?;
+    let open_plan = tp4_resident::plan_for_chain(&refs)?;
+    // The device arm's stored combine compiles one A8 row layout; a plan that is not that shape has
+    // no device combine and is refused before any stage binds, the same refusal `serve` gives.
+    if let Some(reason) = sparkflash_deepseek_forward::plan::device_arm_refusal(&open_plan) {
+        return Err(format!("tp4-chain rank {}: {reason}", args.rank));
+    }
+    let description =
+        crate::plan::install(open_plan).map_err(|error| format!("forward open: {error}"))?;
+    sparkflash_deepseek_forward::open_manifest::record_model_config(
+        description.values(),
+        args.rank,
+        args.world,
+    );
+    let config = description.values().clone();
+    // The vocabulary is known only after the plan opens; the flag parser checked the syntax.
+    let vocab = crate::tp4_token::vocab();
+    check_token_ids(&args.token_ids, "--token-ids", vocab)?;
+    check_token_ids(&args.reference_ids, "--forward-reference-ids", vocab)?;
     let table =
         crate::resident_weights::rank_attention_plan_shapes(&config, args.rank, args.world)?;
     let mut lines: Vec<String> = vec![format!(
@@ -1059,11 +1088,12 @@ fn run_loop(args: &ChainArgs) -> Result<Vec<String>, String> {
                                     },
                                 )?;
                                 let mut allocated = 0usize;
+                                let scratch_bytes = reduce_scratch_bytes();
                                 let scratch = cuda
-                                    .alloc(REDUCE_SCRATCH_BYTES, &mut allocated)
+                                    .alloc(scratch_bytes, &mut allocated)
                                     .map_err(|error| {
                                         format!(
-                                            "forward reduce bootstrap r{}: allocating the {REDUCE_SCRATCH_BYTES}-byte warm-up scratch: {error}",
+                                            "forward reduce bootstrap r{}: allocating the {scratch_bytes}-byte warm-up scratch: {error}",
                                             args.rank
                                         )
                                     })?;
@@ -1073,7 +1103,7 @@ fn run_loop(args: &ChainArgs) -> Result<Vec<String>, String> {
                                     args.rank,
                                     0, // the legacy default stream: every launch of this loop is on it
                                     scratch.0,
-                                    REDUCE_PAYLOAD_ELEMENTS,
+                                    reduce_payload_elements(),
                                     reduce_config,
                                 )
                                 .map_err(|error| {
@@ -1355,6 +1385,10 @@ fn run_loop(args: &ChainArgs) -> Result<Vec<String>, String> {
 /// Runs one rank and returns its report lines.
 pub fn run_lines(args: &[&str]) -> Result<Vec<String>, String> {
     let args = ChainArgs::parse(args)?;
+    // The trace paths may spell `{rank}`: the four-rank launcher forwards one environment value
+    // to every rank, and this is the process that knows which rank it is.
+    sparkflash_kernels::open_manifest::set_rank(args.rank);
+    sparkflash_kernels::launch_trace::set_rank(args.rank);
     if args.loop_mode {
         return run_loop(&args);
     }
@@ -1864,16 +1898,21 @@ mod forward_args_tests {
             .expect_err("reference ids need --forward");
         assert!(error.contains("only used by --forward"), "{error}");
 
-        let error = parse_with(&[
-            "--loop",
-            "--forward",
-            "--forward-preflight",
-            "--decode-steps",
-            "2",
-            "--forward-reference-ids",
-            "491,999999",
-        ])
-        .expect_err("outside the vocabulary");
+        // The vocabulary is checked after the plan opens; the parser accepts the pair.
+        assert!(
+            parse_with(&[
+                "--loop",
+                "--forward",
+                "--forward-preflight",
+                "--decode-steps",
+                "2",
+                "--forward-reference-ids",
+                "491,999999",
+            ])
+            .is_ok()
+        );
+        let error = check_token_ids(&[999999], "--forward-reference-ids", 129_280)
+            .expect_err("outside the vocabulary");
         assert!(error.contains("--forward-reference-ids 999999"), "{error}");
     }
 
@@ -1935,8 +1974,10 @@ mod forward_args_tests {
         let error =
             parse_with(&["--loop", "--forward", "--token-ids", "5,x"]).expect_err("garbage");
         assert!(error.contains("--token-ids x"), "{error}");
-        let error = parse_with(&["--loop", "--forward", "--token-ids", "129280"])
-            .expect_err("out of vocab");
+        // The vocabulary is a model value read at open, so the parser accepts the syntax and the
+        // chain refuses the id once the plan states the vocabulary.
+        assert!(parse_with(&["--loop", "--forward", "--token-ids", "129280"]).is_ok());
+        let error = check_token_ids(&[129280], "--token-ids", 129_280).expect_err("out of vocab");
         assert!(
             error.contains("outside the 129280-token vocabulary"),
             "{error}"
@@ -1995,7 +2036,7 @@ mod forward_args_tests {
         )
         .expect("minimal plan");
         let (rows, bytes) = combine_geometry_from_plan(&plan);
-        assert_eq!(rows, crate::tp4_forward::DEFAULT_COMBINE_ROWS);
+        assert_eq!(rows, crate::tp4_forward::default_combine_rows());
         assert!(bytes.is_none(), "the preflight must refuse, not guess");
     }
 }

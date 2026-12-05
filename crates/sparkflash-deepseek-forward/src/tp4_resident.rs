@@ -28,7 +28,7 @@
 //! \`device_execution: false\`, \`token_produced: false\` and the RDMA shim mode unconditionally, and
 //! it names the window measurement it does not perform instead of implying one.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -106,6 +106,25 @@ pub fn setup_for_chain(argv: &[&str]) -> Result<(RankSetup, Option<SafeTensorsSo
     let args = ResidentArgs::parse(argv)?;
     let setup = load_rank_setup(&args)?;
     Ok((setup, args.source))
+}
+
+/// The open description's plan for one chain rank, from the checkpoint the chain was given.
+///
+/// The checkpoint path is the same `--checkpoint` the resident setup read. A headers-only
+/// `--tensor-index` run has no `config.json`, so it refuses by name instead of looking one up:
+/// the plan names the tensors and kernels the run binds, and a guessed released checkpoint
+/// would describe a different model.
+///
+/// # Errors
+/// The resident arguments do not parse, the chain named no checkpoint, or the plan refuses the
+/// checkpoint at this world/rank.
+pub fn plan_for_chain(argv: &[&str]) -> Result<sparkflash_ops::engine_plan::EnginePlan, String> {
+    let args = ResidentArgs::parse(argv)?;
+    let dir = args.source_path.as_deref().ok_or_else(|| {
+        "the chain was given a tensor index and no --checkpoint, so it cannot open a plan: the          description needs the checkpoint's config.json"
+            .to_string()
+    })?;
+    crate::plan::plan_from_path(dir, args.world, args.rank)
 }
 
 /// The plan's by-name lookups, built once from the plan record.
@@ -220,6 +239,18 @@ pub struct DeviceBind {
 }
 
 impl DeviceBind {
+    /// Every name this bind actually bound, across the four device-served classes.
+    #[must_use]
+    pub fn bound_names(&self) -> BTreeSet<String> {
+        let mut names: BTreeSet<String> = self.attention.coverage.bound.iter().cloned().collect();
+        names.extend(self.mhc_seam.coverage.bound.iter().cloned());
+        for (_, coverage) in &self.moe.coverage {
+            names.extend(coverage.bound.iter().cloned());
+        }
+        names.extend(self.tail_coverage.bound.iter().cloned());
+        names
+    }
+
     /// The complete bind evidence object, using the same builder the progressive writes use.
     #[must_use]
     pub fn evidence(&self, rank: usize, world: usize, table_entries: usize) -> Value {
@@ -402,7 +433,7 @@ fn bind_in_arena(
     arena: &sparkflash_device::arena::ResidentArena,
     setup: &RankSetup,
     table: &std::collections::BTreeMap<String, (usize, usize)>,
-    config: &sparkflash_engine::config::ModelConfig,
+    config: &crate::plan::ModelConfig,
     rank: usize,
     world: usize,
     evidence_dir: &Path,
@@ -495,7 +526,7 @@ fn bind_in_arena(
         Some(&census),
         None,
     )?;
-    Ok(DeviceBind {
+    let bind = DeviceBind {
         attention,
         mhc_seam,
         moe,
@@ -505,7 +536,11 @@ fn bind_in_arena(
         manifest_lines,
         #[cfg(feature = "cuda")]
         plan_index: PlanIndex::from_plan(&setup.plan),
-    })
+    };
+    // The open manifest records the bind here, before the arena's forward loop starts: a served
+    // process is stopped rather than returned, so a record placed after the loop would never run.
+    crate::open_manifest::record_tensors(&setup.plan, &bind.bound_names(), rank, world);
+    Ok(bind)
 }
 
 /// Streams the rank arena and binds every device-served tensor set: attention projections, routed
@@ -520,7 +555,7 @@ pub fn bind_device_sets_in_arena(
     setup: &RankSetup,
     source: &SafeTensorsSource,
     table: &std::collections::BTreeMap<String, (usize, usize)>,
-    config: &sparkflash_engine::config::ModelConfig,
+    config: &crate::plan::ModelConfig,
     rank: usize,
     world: usize,
     evidence_dir: &Path,
@@ -541,7 +576,7 @@ pub fn bind_device_sets_in_arena_with<T>(
     setup: &RankSetup,
     source: &SafeTensorsSource,
     table: &std::collections::BTreeMap<String, (usize, usize)>,
-    config: &sparkflash_engine::config::ModelConfig,
+    config: &crate::plan::ModelConfig,
     rank: usize,
     world: usize,
     evidence_dir: &Path,
@@ -569,7 +604,7 @@ pub fn bind_device_sets_in_arena(
     _setup: &RankSetup,
     _source: &SafeTensorsSource,
     _table: &std::collections::BTreeMap<String, (usize, usize)>,
-    _config: &sparkflash_engine::config::ModelConfig,
+    _config: &crate::plan::ModelConfig,
     _rank: usize,
     _world: usize,
     _evidence_dir: &Path,
@@ -584,7 +619,7 @@ pub fn bind_device_sets_in_arena_with<T>(
     _setup: &RankSetup,
     _source: &SafeTensorsSource,
     _table: &std::collections::BTreeMap<String, (usize, usize)>,
-    _config: &sparkflash_engine::config::ModelConfig,
+    _config: &crate::plan::ModelConfig,
     _rank: usize,
     _world: usize,
     _evidence_dir: &Path,

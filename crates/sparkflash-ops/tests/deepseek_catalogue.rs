@@ -37,7 +37,20 @@ use sparkflash_ops::CATALOGUE;
 ///
 /// A line is a promise with a citation, not a shortcut: the test fails if the reason is empty or
 /// if the symbol is no longer named by the forward, so the table cannot go stale.
-const ALLOWED_UNCATALOGUED: &[(&str, &str)] = &[];
+const ALLOWED_UNCATALOGUED: &[(&str, &str)] = &[
+    (
+        "opt_draft_markov_seqs",
+        "the forward's non-MMA Markov fallback; the baseline loads opt_draft_markov_seqs_mma",
+    ),
+    (
+        "opt_mma_fp8_rowscale_f32o",
+        "the forward's per-row-scale MMA fallback; the baseline loads opt_mma_bf16a_fp8row_f32o",
+    ),
+    (
+        "opt_ref_select_pre",
+        "the forward's pre-selection probe; the baseline selection uses opt_ref_select_fast",
+    ),
+];
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

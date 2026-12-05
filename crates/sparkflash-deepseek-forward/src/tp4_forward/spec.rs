@@ -25,7 +25,7 @@
 //! counters back and the next step overwrites it. The Engram entries of the verify rows are written
 //! from the step's own token history before it runs.
 
-use super::batch::{Batch, ENCODER_LAYERS, Emission, Pools};
+use super::batch::{Batch, Emission, Pools};
 use super::draft::DraftState;
 use super::rows::{R_MAX, RowsState};
 use super::sample::Sampler;
@@ -43,7 +43,7 @@ const SPEC_EMBED_SEQ: u64 = u64::MAX - 0xE_0000;
 
 /// What the spec loop needs from the forward loop's scope.
 pub(super) struct SpecInputs<'s> {
-    pub(super) config: &'s sparkflash_engine::config::ModelConfig,
+    pub(super) config: &'s crate::plan::ModelConfig,
     pub(super) tail: &'s crate::tp4_tail::TailStage,
     pub(super) transport: &'s dyn sparkflash_comm::transport::Transport,
     pub(super) engram: Option<&'s EngramReader>,
@@ -80,8 +80,8 @@ pub(super) fn gather_rows(
     tokens: &[u32],
 ) -> Result<Vec<f32>, String> {
     let n = tokens.len();
-    let row_bytes = HIDDEN * 2;
-    let mut local = vec![0u16; n * HIDDEN];
+    let row_bytes = crate::plan::hidden() * 2;
+    let mut local = vec![0u16; n * crate::plan::hidden()];
     let mut bytes = vec![0u8; row_bytes];
     for (i, &token) in tokens.iter().enumerate() {
         let (owner, row) = embedding_location(token);
@@ -90,7 +90,7 @@ pub(super) fn gather_rows(
                 &mut bytes,
                 &Deviceptr(inputs.embed.0 + (row * row_bytes) as u64),
             )?;
-            for (slot, word) in local[i * HIDDEN..(i + 1) * HIDDEN]
+            for (slot, word) in local[i * crate::plan::hidden()..(i + 1) * crate::plan::hidden()]
                 .iter_mut()
                 .zip(bytes.as_chunks::<2>().0)
             {
@@ -98,7 +98,7 @@ pub(super) fn gather_rows(
             }
         }
     }
-    let mut gathered = vec![0u16; inputs.world * n * HIDDEN];
+    let mut gathered = vec![0u16; inputs.world * n * crate::plan::hidden()];
     let call = counter.get();
     counter.set(call.wrapping_add(1));
     inputs
@@ -109,12 +109,12 @@ pub(super) fn gather_rows(
             SPEC_EMBED_SEQ.wrapping_sub(call % 0x1_0000),
         )
         .map_err(|error| format!("spec embedding all-gather: {error}"))?;
-    let mut out = Vec::with_capacity(n * HIDDEN);
+    let mut out = Vec::with_capacity(n * crate::plan::hidden());
     for (i, &token) in tokens.iter().enumerate() {
         let (owner, _) = embedding_location(token);
-        let at = (owner * n + i) * HIDDEN;
+        let at = (owner * n + i) * crate::plan::hidden();
         out.extend(
-            gathered[at..at + HIDDEN]
+            gathered[at..at + crate::plan::hidden()]
                 .iter()
                 .map(|&word| f32::from_bits(u32::from(word) << 16)),
         );
@@ -175,22 +175,13 @@ const ENGRAM_URING_ENTRIES: u32 = 512;
 
 impl EngramReader {
     pub(super) fn open(
-        config: &sparkflash_engine::config::ModelConfig,
+        config: &crate::plan::ModelConfig,
         source: &dyn sparkflash_engine::weights::WeightSource,
         tokenizer: &Path,
     ) -> Result<Self, String> {
         use std::os::fd::AsRawFd as _;
-        // The hash constants (primes, offsets, multipliers) are the released model's two layers.
-        if config.engram_layer_ids != sparkflash_engram::ENGRAM_LAYERS
-            || sparkflash_engine::forward::engram::hash_columns(config)
-                != sparkflash_engram::hash::HASH_COLUMNS
-        {
-            return Err(format!(
-                "engram reader: layers {:?} with {} hash columns are not the released Engram layout",
-                config.engram_layer_ids,
-                sparkflash_engine::forward::engram::hash_columns(config)
-            ));
-        }
+        // The layers and hash width are the open plan's facts: the reader opens the tables the
+        // plan's Engram parts claim, and the forward sizes its hash rows from the same facts.
         let compressor =
             sparkflash_engram::compress::TokenizerCompressor::from_tokenizer_json(tokenizer)
                 .map_err(|error| format!("engram reader: {}: {error}", tokenizer.display()))?;
@@ -241,8 +232,10 @@ impl EngramReader {
         };
         let mut slots = Vec::new();
         for layer in &config.engram_layer_ids {
-            let (codes, codes_at) = region(format!("layers.{layer}.engram.embed.weight"))?;
-            let (scales, scales_at) = region(format!("layers.{layer}.engram.embed.scale"))?;
+            let (codes, codes_at) =
+                region(crate::plan::layer_claim(*layer, "engram.embed.weight").to_owned())?;
+            let (scales, scales_at) =
+                region(crate::plan::layer_claim(*layer, "engram.embed.scale").to_owned())?;
             slots.push((codes, codes_at, scales, scales_at));
         }
         Ok(Self {
@@ -314,6 +307,9 @@ fn finish_window(
 /// thread (the scope joins it).
 pub(super) struct Keepalive(Arc<KeepState>);
 
+/// The 4 KiB page the keepalive's O_DIRECT read touches: a host page size, not a model value.
+const PAGE_BYTES: usize = 4096;
+
 /// The keepalive thread's switch: armed, and the stop flag the disarmed thread waits on.
 struct KeepState {
     armed: std::sync::atomic::AtomicBool,
@@ -357,8 +353,8 @@ impl Keepalive {
         let worker = keep.clone();
         scope.spawn(move || {
             let mut page = vec![0u8; 8192];
-            let at = page.as_ptr().align_offset(4096);
-            let page = &mut page[at..at + 4096];
+            let at = page.as_ptr().align_offset(PAGE_BYTES);
+            let page = &mut page[at..at + PAGE_BYTES];
             let mut seed = 0x9E37_79B9_7F4A_7C15u64;
             loop {
                 if !worker.armed.load(Ordering::Acquire) {
@@ -373,7 +369,10 @@ impl Keepalive {
                 seed ^= seed << 13;
                 seed ^= seed >> 7;
                 seed ^= seed << 17;
-                if let Err(error) = file.read_exact_at(page, (seed % (len - 4096)) & !4095) {
+                if let Err(error) = file.read_exact_at(
+                    page,
+                    (seed % (len - PAGE_BYTES as u64)) & !(PAGE_BYTES as u64 - 1),
+                ) {
                     eprintln!("engram keepalive: {error}; stopping");
                     return;
                 }
@@ -1150,7 +1149,7 @@ impl DeviceLayer<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn engram_plan<'r>(
         &mut self,
-        config: &sparkflash_engine::config::ModelConfig,
+        config: &crate::plan::ModelConfig,
         reader: &'r EngramReader,
         history: &[u32],
         p0: usize,
@@ -1373,7 +1372,7 @@ impl DeviceLayer<'_> {
     /// The Engram entries of rows p0..p0+n, read and uploaded before returning.
     pub(super) fn engram_set_rows(
         &mut self,
-        config: &sparkflash_engine::config::ModelConfig,
+        config: &crate::plan::ModelConfig,
         reader: &EngramReader,
         history: &[u32],
         p0: usize,
@@ -1510,7 +1509,7 @@ impl DeviceLayer<'_> {
     /// Engram reads (`task`, staged in its pinned buffer) are waited for and uploaded just before
     /// its slot's layer (the chunks share the arena rows: the run's stream orders each upload after
     /// the previous chunk's reads of them). The first `encoder_only` chunks stop after the
-    /// encoder layers ([`ENCODER_LAYERS`]). Each chunk's launches run on its lane
+    /// encoder layers ([`super::batch::encoder_layers`]). Each chunk's launches run on its lane
     /// ([`DeviceLayer::enter_lane`]; [`super::lanes::NO_LANE`] keeps the selected one). `then`
     /// runs once every layer is queued. Returns the ms spent waiting for reads.
     #[allow(clippy::type_complexity, clippy::too_many_arguments)]
@@ -1537,7 +1536,8 @@ impl DeviceLayer<'_> {
             "prefill",
             chunks.iter().map(|&(_, _, _, n, _)| n).sum(),
         );
-        if encoder_only > chunks.len() || staged.len() < ENCODER_LAYERS {
+        let encoder_layers = super::batch::encoder_layers();
+        if encoder_only > chunks.len() || staged.len() < encoder_layers {
             return Err(format!(
                 "paired prefill: {encoder_only} encoder-only chunks of {} over {} layers",
                 chunks.len(),
@@ -1573,7 +1573,7 @@ impl DeviceLayer<'_> {
             for (layer, weights) in staged.iter().enumerate() {
                 // The decoder layers run the chunks after the encoder-only ones (a suffix, so the
                 // merged pass's rows are the suffix of its list too).
-                let chunks = if layer < ENCODER_LAYERS {
+                let chunks = if layer < encoder_layers {
                     chunks
                 } else {
                     &chunks[encoder_only..]
