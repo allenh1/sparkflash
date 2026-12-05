@@ -18,9 +18,10 @@
 //! with a word-level tokenizer and served twice by the binary: once on the base as a group of
 //! one, once on the host reference (`SPARKFLASH_DENSE_DEVICE=0`). The two answer the same
 //! prompt ids greedily, and their tokens must agree at every step. They may part only where the
-//! base's own top two candidates sit within [MARGIN] of each other and the host's token is the
-//! other of the two: the base keeps its key/value cache in BF16 where the reference keeps f32, so
-//! a near tie may break either way, and nothing after the first parting is compared.
+//! host's token is among the base's own top [CANDIDATES] candidates within [MARGIN] of the base's
+//! choice: the base keeps its key/value cache in BF16 where the reference keeps f32, so a near tie
+//! (of two candidates or more, as a flat step of a small vocabulary has) may break either way, and
+//! nothing after the first parting is compared.
 //!
 //! The base's lanes are gated on the same fixtures: two prompts sent at once answer each its own
 //! tokens and log-probabilities to the bit, as each did alone.
@@ -45,10 +46,13 @@ use sparkflash_model::Architecture;
 
 use fixtures::{Fixture, derived_fixtures, write_fixture};
 
-/// The widest gap, in nats, between the base's top two candidates at which the base and the host
+/// The widest gap, in nats, between two of the base's candidates at which the base and the host
 /// reference may choose differently: the BF16 cache's rounding carried through a fixture's layers
 /// moves a logit by about 2e-2 (the bound the retired dense arm's per-layer gate held).
 const MARGIN: f64 = 0.05;
+
+/// How many of the base's candidates a step reports, to find the host's token among them.
+const CANDIDATES: usize = 5;
 
 /// Decode steps after each prompt's first token.
 const STEPS: usize = 3;
@@ -149,7 +153,7 @@ fn free_port() -> u16 {
         .port()
 }
 
-/// One greedy answer: each step's id, and the base's top two `(id, logprob)` where asked.
+/// One greedy answer: each step's id, and the base's top [CANDIDATES] `(id, logprob)` where asked.
 #[derive(Debug, PartialEq)]
 struct Answer {
     ids: Vec<u32>,
@@ -268,8 +272,8 @@ impl Server {
         }
     }
 
-    /// `prompt`'s greedy answer of `STEPS + 1` tokens, with the top two log-probabilities of
-    /// each step where `top` asks for them.
+    /// `prompt`'s greedy answer of `STEPS + 1` tokens, with the top [CANDIDATES]
+    /// log-probabilities of each step where `top` asks for them.
     fn answer(&self, prompt: &[u32], top: bool) -> Answer {
         let mut body = json!({
             "model": self.model,
@@ -279,7 +283,7 @@ impl Server {
             "return_token_ids": true,
         });
         if top {
-            body["logprobs"] = json!(2);
+            body["logprobs"] = json!(CANDIDATES);
             body["return_tokens_as_token_ids"] = json!(true);
         }
         let (status, text) = exchange(
@@ -393,14 +397,14 @@ fn parting(base: &Answer, host: &Answer) -> Option<String> {
             continue;
         }
         let candidates = &base.top[step];
-        let tie = match candidates.as_slice() {
-            [(first, a), (second, b), ..] => {
-                first == ours && second == theirs && (a - b).abs() <= MARGIN
-            }
+        let chosen = candidates.iter().find(|(id, _)| id == ours);
+        let other = candidates.iter().find(|(id, _)| id == theirs);
+        let tie = match (chosen, other) {
+            (Some((_, a)), Some((_, b))) => (a - b).abs() <= MARGIN,
             _ => false,
         };
         return (!tie).then(|| {
-            format!("step {step}: the base chose {ours}, the host {theirs}; the base's top two {candidates:?}")
+            format!("step {step}: the base chose {ours}, the host {theirs}; the base's top {CANDIDATES} {candidates:?}")
         });
     }
     (base.ids.len() != host.ids.len()).then(|| {
