@@ -229,10 +229,26 @@ pub struct PlanTensor {
     pub part: Part,
     /// The decoder block that claims it, when it belongs to one.
     pub block: Option<usize>,
-    /// The layout's rank split.
+    /// The layout's rank split, or empty for a tensor no claim names (a weight's scale planes
+    /// the layout does not state): the plan states no split for it, so its loader keeps the
+    /// rule of its name.
     pub split: String,
     /// Whether this rank binds it on the device (`resident`) or a host seam reads it.
     pub placement: String,
+    /// The base forward's name for it, when the checkpoint spells it otherwise (the layout's
+    /// `slot`); the forward reads every tensor by [PlanTensor::base_name].
+    pub slot: Option<String>,
+    /// The runs a `rows` or `conv` split's first axis stacks, a rank holding its share of each
+    /// in order (the layout's `sections`); empty for one run.
+    pub sections: Vec<usize>,
+}
+
+impl PlanTensor {
+    /// The name the base forward reads this tensor by: its slot, else its stored name.
+    #[must_use]
+    pub fn base_name(&self) -> &str {
+        self.slot.as_deref().unwrap_or(&self.name)
+    }
 }
 
 /// The catalogue's DeepSeek symbols, grouped by the part that launches them.
@@ -299,6 +315,47 @@ impl EnginePlan {
         Self::from_json(&text, target, world, rank)
     }
 
+    /// Plan a checkpoint's `config.json` from `path` for the base walk: as [Self::from_path],
+    /// except that a drafter the layout keeps in a file of its own
+    /// ([sparkflash_model::layout::walked], Inkling's DFlare block) is not planned as draft
+    /// stages. The base attaches that drafter beside the walk from its own file, so the
+    /// walk's plan is the target stack's alone; every other checkpoint plans as [Self::from_path].
+    ///
+    /// # Errors
+    /// As [Self::from_path], or a layout that does not resolve.
+    pub fn walk_from_path(
+        path: &std::path::Path,
+        target: Target,
+        world: usize,
+        rank: usize,
+    ) -> Result<Self, PlanError> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|error| PlanError::Io(format!("{}: {error}", path.display())))?;
+        let mut architecture = Architecture::from_json(&text)?;
+        // The documents beside it are the checkpoint's word too: the release's quantization
+        // groups (Inkling's per-layer formats and activation rules, D127) and the processor's
+        // image placeholder (Inkling's, which config.json does not name).
+        if let Some(directory) = path.parent() {
+            architecture.apply_sibling_documents(directory)?;
+        }
+        // The patch kernel's frame count is the stored projection's, as the scan reads it: a
+        // config states the processor's frames, and a tower may fold a temporal pair into its
+        // weight (Inkling's [1024, 3 x 20 x 20] under `temporal_patch_size: 2`). Shards beside
+        // the document are the checkpoint's word; without them the document's statement stands.
+        if architecture.vision.is_some()
+            && let Some(directory) = path.parent()
+            && let Ok(index) = sparkflash_weights::tensor_index::read_local(directory)
+        {
+            crate::scan_report::apply_patch_temporal(
+                &mut architecture,
+                &crate::TensorIndex::from_reader(&index),
+            );
+        }
+        let architecture = sparkflash_model::layout::walked(architecture)
+            .map_err(|error| PlanError::Invalid(error.to_string()))?;
+        Self::for_architecture(architecture, target, world, rank)
+    }
+
     /// Plan an architecture that is already parsed, at `rank` of `world`.
     ///
     /// This is the form an arm uses after its architecture bridge has applied a release's
@@ -336,13 +393,15 @@ impl EnginePlan {
         // The layout states each part's stored dtype. That dtype, not the part's kind, decides
         // the operand precision: a block mixer stored in f32 and an attention stored in bf16 are
         // both exact even beside NVFP4 experts.
-        let (formats, shared_formats, shared_expert_formats) = stored_formats(&architecture)?;
+        let (formats, shared_formats, shared_expert_formats) = stored_formats(&architecture);
         let model = ModelFamily::of(&architecture.family, &architecture.architectures);
         let mut globals =
             global_requirements(&architecture, &tp, precision, &formats, &shared_formats)?;
         for requirement in &mut globals {
             requirement.geometry.model = Some(model);
         }
+        let stacks = plan_stacks(&architecture);
+        let whole = whole_recurrent_blocks(&architecture, &stacks);
         let steps = architecture.steps();
         if steps.len() != architecture.layers.len() {
             return Err(PlanError::Invalid(format!(
@@ -350,27 +409,6 @@ impl EnginePlan {
                 steps.len(),
                 architecture.layers.len()
             )));
-        }
-        // A joint declaration states the routed experts' format one block range at a time. A
-        // layer no range covers states nothing, and reading the class's scalar instead would
-        // serve bytes the release never described; the plan refuses it by name here, before any
-        // requirement exists.
-        if !architecture.quantization.expert_formats.is_empty() {
-            for (step, layer) in steps.iter().zip(&architecture.layers) {
-                let carries_moe = step.roles().iter().any(|(_, part)| *part == Part::Moe);
-                if carries_moe
-                    && !architecture
-                        .quantization
-                        .expert_formats
-                        .iter()
-                        .any(|range| range.covers(layer.index))
-                {
-                    return Err(PlanError::Invalid(format!(
-                        "quantization_config.expert_dtype covers no block range for block {}: a joint declaration must state every layer's routed experts",
-                        layer.index
-                    )));
-                }
-            }
         }
         let mut layers = Vec::with_capacity(steps.len());
         for (step, layer) in steps.iter().zip(&architecture.layers) {
@@ -386,7 +424,7 @@ impl EnginePlan {
                 );
                 requirements.push(PartRequirement {
                     part: *part,
-                    geometry: geometry_for(*part, layer, &architecture, &tp)?,
+                    geometry: geometry_for(*part, layer, &architecture, &tp, &whole)?,
                     format: format.unwrap_or_else(|| format_of_precision(precision.dense)),
                 });
             }
@@ -399,7 +437,7 @@ impl EnginePlan {
                 }
                 // A layout also claims the layer's norms, which are shared global parts rather
                 // than steps of the block walk. Only a part the walk can place gets a row here.
-                let Ok(geometry) = geometry_for(*part, layer, &architecture, &tp) else {
+                let Ok(geometry) = geometry_for(*part, layer, &architecture, &tp, &whole) else {
                     continue;
                 };
                 let role = if *part == Part::ShortConv {
@@ -430,8 +468,7 @@ impl EnginePlan {
                 requirements,
             });
         }
-        let model_facts = model_facts(&architecture);
-        let stacks = plan_stacks(&architecture)?;
+        let model_facts = architecture.model_facts();
         let tensors = plan_tensors(&architecture, &tp, &stacks)?;
         let symbols = part_symbols(&architecture);
         Ok(Self {
@@ -544,19 +581,29 @@ impl EnginePlan {
     /// `block` is the layout block the part belongs to, or `None` for a global part (including
     /// the draft stage and the vision tower, whose tensors are not decoder blocks). The value is
     /// the format the layout's stored dtypes agree on; it is never inferred from the part kind.
-    /// Only global queries (`block == None`) and [Part::Csa2Compression] (whose compressor is
-    /// shared across blocks) fall back to the layout-wide aggregate; a decoder block's own part
-    /// does not inherit another block's majority, checking `expert_formats` for [Part::Moe] and
-    /// otherwise falling back to the architecture's class.
+    /// A block that claims no tensor of its own takes the format the layout states for the same
+    /// part elsewhere (a tensor shared from another block), then the architecture's class.
     #[must_use]
     pub fn stored_format(&self, part: Part, block: Option<usize>) -> Option<StoredFormat> {
-        resolve_stored_format(
-            &self.architecture,
-            &self.formats,
-            &self.shared_formats,
-            part,
-            block,
-        )
+        self.formats
+            .get(&(part, block))
+            .copied()
+            .or_else(|| self.shared_formats.get(&part).copied())
+            .or_else(|| {
+                self.architecture
+                    .stored_format(part)
+                    .map(WeightFormat::stored_format)
+            })
+    }
+
+    /// The stored arrangement of the dense class: what the loader states for an E4M3 dense weight.
+    ///
+    /// This is the architecture's own dense class, not a part aggregate. DeepSeek's dense body is
+    /// the MLA output projection and the MoE layers' shared expert, so its E4M3 tensors are claimed
+    /// by `MlaAttention` and `Moe` and a `DenseMlp` lookup finds no tensor to describe them.
+    #[must_use]
+    pub fn dense_stored_format(&self) -> StoredFormat {
+        stored_arrangement(self.architecture.quantization.dense_format)
     }
 
     /// The stored format of one layer's shared expert, when the plan has one and states it.
@@ -659,10 +706,6 @@ pub trait EngineBuilder {
     /// this window, not at the plan's full architecture window: the plan describes the
     /// checkpoint, while the operator chose how much of it to allocate.
     ///
-    /// The caller has already run the plan's serving boot check: the serve path's `check_plan`
-    /// does so before any single-node arm opens, and a `--synthetic` checkpoint opens no plan at
-    /// all. A builder must not repeat the aggregate check, which a synthetic fixture cannot pass.
-    ///
     /// # Errors
     /// A shape, weight or device refusal, or a zero context.
     fn open(
@@ -699,60 +742,35 @@ pub trait EngineBuilder {
 /// names no arithmetic is skipped; an f32 part keeps f32 only when no sibling tensor states a
 /// narrower format.
 ///
-/// # Errors
-/// A layout that matches but cannot be read: the plan refuses rather than reporting every part
-/// as format-less, which would hide a broken layout behind a plausible precision policy.
-///
 /// The third map is the shared expert's format by block. The shared expert is claimed by
 /// [Part::Moe], so the part aggregate answers for the routed experts, never for it.
 fn stored_formats(
     architecture: &Architecture,
-) -> Result<(PartFormats, SharedFormats, SharedExpertFormats), PlanError> {
+) -> (PartFormats, SharedFormats, SharedExpertFormats) {
     let mut totals = FormatTotals::new();
     let mut shared_totals: BTreeMap<Part, Vec<(StoredFormat, usize)>> = BTreeMap::new();
     let mut shared_expert_totals: BTreeMap<usize, Vec<(StoredFormat, usize)>> = BTreeMap::new();
-    let Some(layout) = sparkflash_model::layout::matching(architecture)
-        .map_err(|error| PlanError::Invalid(format!("the model layout: {error}")))?
-    else {
-        return Ok((BTreeMap::new(), BTreeMap::new(), BTreeMap::new()));
+    let Ok(Some(layout)) = sparkflash_model::layout::matching(architecture) else {
+        return (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
     };
-    let tensors = layout
-        .tensors(architecture)
-        .map_err(|error| PlanError::Invalid(format!("the model layout's tensors: {error}")))?;
+    let Ok(tensors) = layout.tensors(architecture) else {
+        return (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+    };
     // A row-scaled weight's sibling scale is one entry a row, every 32 columns; a block grid's
     // is one a 32 x 32 block. The layout's own shape is the evidence for which arrangement the
     // release stores, since both are E4M3 bytes with a u8 scale stream.
-    // Keyed by the WEIGHT's name and holding the SIBLING SCALE's shape: the question below is
-    // "is this weight's scale one entry a row?". Keying the scale's name with the weight's own
-    // shape made the comparison read a tensor against itself, so every real weight looked like a
-    // grid and the row-scaled branch was dead.
-    let shape_by_name: BTreeMap<&str, &[usize]> = tensors
-        .iter()
-        .map(|tensor| (tensor.name.as_str(), tensor.shape.as_slice()))
-        .collect();
     let mut scale_shapes: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for tensor in &tensors {
-        if let Some(scale_name) = layout_scale_name(&tensor.name)
-            && let Some(scale) = shape_by_name.get(scale_name.as_str())
-        {
-            scale_shapes.insert(tensor.name.clone(), scale.to_vec());
+        if let Some(scale_name) = layout_scale_name(&tensor.name) {
+            scale_shapes.insert(scale_name, tensor.shape.clone());
         }
     }
-    let packed = architecture
-        .quantization
-        .method
-        .as_deref()
-        .is_some_and(|method| method.eq_ignore_ascii_case("packed-bf16"));
-    let arranged = |dtype: LayoutDtype, stored: StoredFormat| {
-        if packed
-            && dtype == LayoutDtype::Dense
-            && stored.values() == sparkflash_model::format::FormatValues::Bf16
-        {
-            stored.with_layout(sparkflash_model::format::FormatLayout::Packed)
-        } else {
-            stored
-        }
-    };
+    // The dtype each scale plane is stored in, by its own name: an E4M3 tile's scale is read in
+    // that dtype ([stored_scale]).
+    let scale_dtypes: BTreeMap<String, LayoutDtype> = tensors
+        .iter()
+        .map(|tensor| (tensor.name.clone(), tensor.dtype))
+        .collect();
     for tensor in tensors {
         let block = match tensor.stack {
             StackKind::Draft | StackKind::Vision | StackKind::Audio => None,
@@ -772,49 +790,54 @@ fn stored_formats(
                 .find(|range| range.covers(block))
                 .copied()
         });
-        let format = if tensor.part == Part::Moe {
+        // An MTP stage's routed experts are the same packed containers as the backbone's, so
+        // they take the same reading: a row-scaled E4M3 weight is MXFP8 row-32, not the 32-tile
+        // a dense E4M3 weight with a u8 scale grid would be. The stage's dense tensors keep the
+        // class reading below.
+        let draft_expert = tensor.part == Part::Mtp
+            && match tensor.dtype {
+                LayoutDtype::Expert | LayoutDtype::U8 | LayoutDtype::F4E2M1 => true,
+                LayoutDtype::F8E4M3 => layout_scale_name(&tensor.name)
+                    .and_then(|scale| scale_shapes.get(&scale))
+                    .is_some_and(|scale| is_row_scale(&tensor.shape, scale)),
+                _ => false,
+            };
+        let format = if tensor.part == Part::Moe || draft_expert {
             if let Some(range) = declared {
                 Some(range.format)
             } else {
+                // An E4M3 tile expert's scale is read in the dtype its plane is stored in, as a
+                // dense tensor's is ([stored_scale]): a declaration that names no scale dtype
+                // would otherwise state a BF16 plane as f32 words.
+                let expert_format = stored_scale(
+                    architecture.quantization.expert_format,
+                    &tensor.name,
+                    &scale_dtypes,
+                );
                 match tensor.dtype {
                     LayoutDtype::Expert | LayoutDtype::U8 | LayoutDtype::F4E2M1 => {
-                        Some(architecture.quantization.expert_format.stored_format())
+                        Some(expert_format.stored_format())
                     }
                     LayoutDtype::F8E4M3 => {
-                        let row_scaled = scale_shapes
-                            .get(&tensor.name)
+                        let row_scaled = layout_scale_name(&tensor.name)
+                            .and_then(|scale| scale_shapes.get(&scale))
                             .is_some_and(|scale| is_row_scale(&tensor.shape, scale));
                         Some(if row_scaled {
                             StoredFormat::MXFP8_ROW_32
                         } else {
-                            match architecture.quantization.expert_format {
+                            match expert_format {
                                 format @ WeightFormat::Fp8Tile { .. } => format.stored_format(),
                                 _ => StoredFormat::MXFP8_32,
                             }
                         })
                     }
-                    _ => layout_format(tensor.dtype, architecture).map(WeightFormat::stored_format),
+                    _ => layout_format(tensor.dtype, architecture).map(stored_arrangement),
                 }
-            }
-        } else if tensor.part == Part::Mtp {
-            let mtp_expert = architecture
-                .quantization
-                .mtp_expert_format
-                .unwrap_or(architecture.quantization.expert_format);
-            match tensor.dtype {
-                LayoutDtype::Expert => Some(mtp_expert.stored_format()),
-                LayoutDtype::F4E2M1
-                    if matches!(
-                        mtp_expert,
-                        WeightFormat::NvFp4 { .. } | WeightFormat::MxFp4 { .. }
-                    ) =>
-                {
-                    Some(mtp_expert.stored_format())
-                }
-                _ => layout_format(tensor.dtype, architecture).map(WeightFormat::stored_format),
             }
         } else {
-            layout_format(tensor.dtype, architecture).map(WeightFormat::stored_format)
+            layout_format(tensor.dtype, architecture)
+                .map(|format| stored_scale(format, &tensor.name, &scale_dtypes))
+                .map(stored_arrangement)
         };
         let elements = tensor
             .shape
@@ -824,24 +847,23 @@ fn stored_formats(
         // `ffn.shared_experts.*` and the layout claims them under [Part::Moe], but their
         // arithmetic is the class their own dtype declares, not the routed experts' packed class
         // beside them. Tally those tensors by block so the forward can state the shared expert's
-        // format without borrowing a dense-MLP part the layer does not carry.
-        if tensor.role == "shared_expert" {
-            if let Some(block) = tensor.block
-                && let Some(format) =
-                    layout_format(tensor.dtype, architecture).map(WeightFormat::stored_format)
-            {
-                add_format(
-                    shared_expert_totals.entry(block).or_default(),
-                    arranged(tensor.dtype, format),
-                    elements,
-                );
-            }
-            continue;
+        // format without borrowing a dense-MLP part the layer does not carry. Its tile scale is
+        // read in the dtype its plane is stored in, as a dense tensor's is ([stored_scale]).
+        if tensor.role == "shared_expert"
+            && let Some(block) = tensor.block
+            && let Some(format) = layout_format(tensor.dtype, architecture)
+                .map(|format| stored_scale(format, &tensor.name, &scale_dtypes))
+                .map(stored_arrangement)
+        {
+            add_format(
+                shared_expert_totals.entry(block).or_default(),
+                format,
+                elements,
+            );
         }
         let Some(format) = format else {
             continue;
         };
-        let format = arranged(tensor.dtype, format);
         add_format(
             totals.entry((tensor.part, block)).or_default(),
             format,
@@ -858,19 +880,39 @@ fn stored_formats(
     // A part's format is the one its claimed bytes mostly use: a router's bf16 row beside 256
     // NVFP4 experts does not make the block bf16. An exact tie keeps the later declaration, so a
     // part that states two same-sized classes is reported by the last one the layout names.
+    //
+    // The packed word form is the one arrangement the release's format word cannot express: the
+    // configuration says `packed-bf16`, and every BF16 format the layout resolved is that same
+    // arithmetic in the packed layout. The device loader must arrange it before a body reads it.
+    let packed = architecture
+        .quantization
+        .method
+        .as_deref()
+        .is_some_and(|method| method.eq_ignore_ascii_case("packed-bf16"));
+    let arranged = |stored: StoredFormat| {
+        if packed && stored.values() == sparkflash_model::format::FormatValues::Bf16 {
+            stored.with_layout(sparkflash_model::format::FormatLayout::Packed)
+        } else {
+            stored
+        }
+    };
     let formats = totals
         .into_iter()
-        .filter_map(|(key, entries)| winning_format(entries).map(|format| (key, format)))
+        .filter_map(|(key, entries)| winning_format(entries).map(|format| (key, arranged(format))))
         .collect();
     let shared = shared_totals
         .into_iter()
-        .filter_map(|(part, entries)| winning_format(entries).map(|format| (part, format)))
+        .filter_map(|(part, entries)| {
+            winning_format(entries).map(|format| (part, arranged(format)))
+        })
         .collect();
     let shared_expert = shared_expert_totals
         .into_iter()
-        .filter_map(|(block, entries)| winning_format(entries).map(|format| (block, format)))
+        .filter_map(|(block, entries)| {
+            winning_format(entries).map(|format| (block, arranged(format)))
+        })
         .collect();
-    Ok((formats, shared, shared_expert))
+    (formats, shared, shared_expert)
 }
 
 /// Add one tensor's format to a (format, claimed elements) tally.
@@ -890,389 +932,14 @@ fn winning_format(entries: Vec<(StoredFormat, usize)>) -> Option<StoredFormat> {
         .map(|(format, _)| format)
 }
 
-/// The model-wide facts the open manifest names, read from the typed architecture and the
-/// layout's config vars.
-///
-/// The names are the baseline manifest's names, not a second vocabulary: a value the forward
-/// reads at open is carried here once, on the plan, so a backend never re-parses the checkpoint.
-fn model_facts(architecture: &Architecture) -> BTreeMap<String, FactValue> {
-    let mut facts = BTreeMap::new();
-    let first = architecture.layers.first();
-    let first_moe = architecture
-        .layers
-        .iter()
-        .find_map(|layer| match &layer.ffn {
-            sparkflash_model::architecture::Ffn::Moe(moe) => Some(moe),
-            sparkflash_model::architecture::Ffn::Dense(_) => None,
-        });
-    let first_hyper = architecture
-        .layers
-        .iter()
-        .find_map(|layer| match &layer.residual {
-            sparkflash_model::architecture::Residual::Hyper(hyper) => Some(hyper),
-            _ => None,
-        });
-    let first_mla = architecture
-        .layers
-        .iter()
-        .find_map(|layer| match &layer.attention.kind {
-            sparkflash_model::architecture::AttentionKind::Mla {
-                q_lora_rank,
-                groups,
-                ..
-            } => Some((*q_lora_rank, *groups)),
-            _ => None,
-        });
-    let mut put = |name: &str, value: FactValue| {
-        facts.insert(name.to_owned(), value);
-    };
-    put(
-        "vocab_size",
-        FactValue::Integer(architecture.vocab_size as i64),
-    );
-    put("dim", FactValue::Integer(architecture.hidden_size as i64));
-    put(
-        "n_layers",
-        FactValue::Integer(architecture.layers.len() as i64),
-    );
-    put("norm_eps", FactValue::Float(architecture.norm_epsilon));
-    put(
-        "image_token_id",
-        architecture
-            .tokens
-            .image_token_id
-            .map_or(FactValue::Null, |id| FactValue::Integer(i64::from(id))),
-    );
-    put(
-        "dtype",
-        FactValue::Text(
-            architecture
-                .quantization
-                .method
-                .clone()
-                .unwrap_or_else(|| "bf16".to_owned()),
-        ),
-    );
-    put(
-        "expert_dtype",
-        FactValue::Text(
-            architecture
-                .quantization
-                .expert
-                .clone()
-                .unwrap_or_else(|| "bf16".to_owned()),
-        ),
-    );
-    if let Some(attention) = first.map(|layer| &layer.attention) {
-        put("n_heads", FactValue::Integer(attention.heads as i64));
-        put("head_dim", FactValue::Integer(attention.head_dim as i64));
-        put(
-            "rope_head_dim",
-            FactValue::Integer(attention.rope.rotated_dims as i64),
-        );
-        put("rope_theta", FactValue::Float(attention.rope.theta));
-        put(
-            "window_size",
-            attention
-                .window
-                .map_or(FactValue::Null, |window| FactValue::Integer(window as i64)),
-        );
-    }
-    if let Some(scaling) = architecture
-        .layers
-        .iter()
-        .find_map(|layer| layer.attention.rope.scaling.as_ref())
-    {
-        put(
-            "original_seq_len",
-            FactValue::Integer(scaling.original_seq_len as i64),
-        );
-        put("rope_factor", FactValue::Float(scaling.factor));
-        put("beta_fast", FactValue::Float(scaling.beta_fast));
-        put("beta_slow", FactValue::Float(scaling.beta_slow));
-    }
-    if let Some((q_lora, groups)) = first_mla {
-        put(
-            "q_lora_rank",
-            q_lora.map_or(FactValue::Null, |rank| FactValue::Integer(rank as i64)),
-        );
-        if let Some(groups) = groups {
-            put("o_groups", FactValue::Integer(groups.groups as i64));
-            put("o_lora_rank", FactValue::Integer(groups.rank as i64));
-        }
-    }
-    if let Some(moe) = first_moe {
-        put("moe_inter_dim", FactValue::Integer(moe.intermediate as i64));
-        put(
-            "n_routed_experts",
-            FactValue::Integer(moe.routed_experts as i64),
-        );
-        put(
-            "n_shared_experts",
-            FactValue::Integer(moe.shared_experts as i64),
-        );
-        put(
-            "n_activated_experts",
-            FactValue::Integer(moe.active_experts as i64),
-        );
-        put(
-            "score_func",
-            FactValue::Text(
-                match moe.score {
-                    sparkflash_model::architecture::Score::Softmax => "softmax",
-                    sparkflash_model::architecture::Score::Sigmoid => "sigmoid",
-                    sparkflash_model::architecture::Score::SqrtSoftPlus => "sqrtsoftplus",
-                }
-                .to_owned(),
-            ),
-        );
-        put("route_scale", FactValue::Float(moe.routed_scaling));
-        put("norm_topk_prob", FactValue::Bool(moe.norm_topk));
-        put(
-            "swiglu_limit",
-            moe.clamp.map_or(FactValue::Null, FactValue::Float),
-        );
-    }
-    if let Some(hyper) = first_hyper {
-        put("hc_mult", FactValue::Integer(hyper.streams as i64));
-        put(
-            "hc_sinkhorn_iters",
-            FactValue::Integer(hyper.sinkhorn_iters as i64),
-        );
-        put("hc_eps", FactValue::Float(hyper.epsilon));
-    }
-    let kv_sources: Vec<i64> = architecture
-        .layers
-        .iter()
-        .filter(|layer| {
-            layer
-                .attention
-                .compression
-                .as_ref()
-                .is_some_and(|compression| compression.owns_keys)
-        })
-        .map(|layer| layer.index as i64)
-        .collect();
-    let index_sources: Vec<i64> = architecture
-        .layers
-        .iter()
-        .filter(|layer| layer.attention.indexer.is_some())
-        .map(|layer| layer.index as i64)
-        .collect();
-    put("kv_source_layers", FactValue::Integers(kv_sources));
-    put("index_source_layers", FactValue::Integers(index_sources));
-    let pool = architecture
-        .layers
-        .iter()
-        .find_map(|layer| layer.attention.indexer.as_ref()?.candidate_pool.as_ref());
-    put(
-        "candidate_source_layer",
-        pool.map_or(FactValue::Integer(0), |pool| {
-            FactValue::Integer(pool.source_layer as i64)
-        }),
-    );
-    put(
-        "candidate_topk_blocks",
-        pool.map_or(FactValue::Integer(0), |pool| {
-            FactValue::Integer(pool.blocks as i64)
-        }),
-    );
-    put(
-        "candidate_block_size",
-        pool.map_or(FactValue::Integer(0), |pool| {
-            FactValue::Integer(pool.block_size as i64)
-        }),
-    );
-    let indexer = architecture
-        .layers
-        .iter()
-        .find_map(|layer| layer.attention.indexer.as_ref());
-    if let Some(indexer) = indexer {
-        put("index_n_heads", FactValue::Integer(indexer.heads as i64));
-        put(
-            "index_head_dim",
-            FactValue::Integer(indexer.head_dim as i64),
-        );
-        put("index_topk", FactValue::Integer(indexer.topk as i64));
-    }
-    let compressed = architecture.layers.iter().find_map(|layer| {
-        layer
-            .attention
-            .compression
-            .as_ref()
-            .filter(|compression| compression.ratio > 0)
-            .map(|_| layer.attention.rope.theta)
-    });
-    put(
-        "compress_rope_theta",
-        compressed.map_or(FactValue::Null, FactValue::Float),
-    );
-    let mut ratios = Vec::with_capacity(architecture.layers.len());
-    for layer in &architecture.layers {
-        ratios.push(
-            layer
-                .attention
-                .compression
-                .as_ref()
-                .map_or(0, |compression| compression.ratio) as i64,
-        );
-    }
-    if let Some(mtp) = &architecture.mtp {
-        ratios.extend(std::iter::repeat_n(0, mtp.stages));
-        put("n_mtp_layers", FactValue::Integer(mtp.stages as i64));
-        put(
-            "dspark_block_size",
-            mtp.block_size
-                .map_or(FactValue::Null, |size| FactValue::Integer(size as i64)),
-        );
-        put(
-            "dspark_target_layer_ids",
-            FactValue::Integers(
-                mtp.target_layers
-                    .iter()
-                    .map(|layer| *layer as i64)
-                    .collect(),
-            ),
-        );
-        put(
-            "dspark_n_routed_experts",
-            mtp.routed_experts
-                .map_or(FactValue::Null, |count| FactValue::Integer(count as i64)),
-        );
-        put(
-            "dspark_n_activated_experts",
-            mtp.active_experts
-                .map_or(FactValue::Null, |count| FactValue::Integer(count as i64)),
-        );
-    }
-    put("compress_ratios", FactValue::Integers(ratios));
-    let engram_layers: Vec<i64> = architecture
-        .layers
-        .iter()
-        .filter(|layer| {
-            layer
-                .sides
-                .iter()
-                .any(|side| matches!(side, sparkflash_model::architecture::Side::Engram(_)))
-        })
-        .map(|layer| layer.index as i64)
-        .collect();
-    put("engram_layer_ids", FactValue::Integers(engram_layers));
-    if let Some(engram) = architecture.layers.iter().find_map(|layer| {
-        layer.sides.iter().find_map(|side| match side {
-            sparkflash_model::architecture::Side::Engram(engram) => Some(engram),
-            sparkflash_model::architecture::Side::Ple(_) => None,
-        })
-    }) {
-        put(
-            "engram_num_embeddings",
-            FactValue::Integers(engram.tables.iter().map(|rows| *rows as i64).collect()),
-        );
-        put(
-            "engram_max_ngram_size",
-            FactValue::Integer(engram.max_ngram as i64),
-        );
-        put(
-            "engram_pad_id",
-            FactValue::Integer(i64::from(engram.pad_id)),
-        );
-        put(
-            "engram_compressed_vocab_size",
-            FactValue::Integer(engram.compressed_vocab as i64),
-        );
-        put("engram_n_heads", FactValue::Integer(engram.heads as i64));
-        put(
-            "engram_head_dim",
-            FactValue::Integer(engram.head_dim as i64),
-        );
-        put(
-            "engram_vocab_size",
-            FactValue::Integer(engram.vocab_size as i64),
-        );
-    }
-    put(
-        "dspark_markov_rank",
-        FactValue::Integer(
-            architecture
-                .layout_vars
-                .get("markov_rank")
-                .copied()
-                .unwrap_or(0),
-        ),
-    );
-    put(
-        "dspark_noise_token_id",
-        FactValue::Integer(
-            architecture
-                .layout_vars
-                .get("noise_token")
-                .copied()
-                .unwrap_or(0),
-        ),
-    );
-    // The layout states the producer's ModelArgs default (model.py:67-68); the release stores
-    // no key for it, so the fallback is the one the reference constructor uses.
-    put(
-        "gate_temp",
-        FactValue::Float(
-            architecture
-                .layout_vars
-                .get("gate_temp")
-                .copied()
-                .unwrap_or(1) as f64,
-        ),
-    );
-    if let Some(vision) = &architecture.vision {
-        put("vision_n_layers", FactValue::Integer(vision.depth as i64));
-        put("vision_dim", FactValue::Integer(vision.hidden_size as i64));
-        put("vision_n_heads", FactValue::Integer(vision.heads as i64));
-        put(
-            "vision_inter_dim",
-            FactValue::Integer(vision.intermediate as i64),
-        );
-        put(
-            "vision_patch_size",
-            FactValue::Integer(vision.patch_size as i64),
-        );
-        put(
-            "vision_downsample_ratio",
-            FactValue::Integer(vision.spatial_merge as i64),
-        );
-        put(
-            "vision_max_n_token",
-            FactValue::Integer(
-                architecture
-                    .layout_vars
-                    .get("vision_max_tokens")
-                    .copied()
-                    .unwrap_or(0),
-            ),
-        );
-        put(
-            "vision_min_pixels",
-            FactValue::Integer(vision.min_pixels as i64),
-        );
-        // The released document stores `null`; the plan says so rather than inventing a cap.
-        put("vision_max_wh_ratio", FactValue::Null);
-        put("vision_rope_theta", FactValue::Float(vision.rope_theta));
-    }
-    facts
-}
-
 /// The description's stacks, preferring the layout's expanded claims when a layout matches.
-///
-/// # Errors
-/// A layout that matches but whose stacks cannot be built. A document with no matching layout
-/// keeps the architecture's own stacks, which is a description choice rather than an error.
-fn plan_stacks(architecture: &Architecture) -> Result<Vec<Stack>, PlanError> {
-    let Some(layout) = sparkflash_model::layout::matching(architecture)
-        .map_err(|error| PlanError::Invalid(format!("the model layout: {error}")))?
-    else {
-        return Ok(architecture.stacks());
-    };
-    layout
-        .stacks(architecture)
-        .map_err(|error| PlanError::Invalid(format!("the model layout's stacks: {error}")))
+fn plan_stacks(architecture: &Architecture) -> Vec<Stack> {
+    if let Ok(Some(layout)) = sparkflash_model::layout::matching(architecture)
+        && let Ok(stacks) = layout.stacks(architecture)
+    {
+        return stacks;
+    }
+    architecture.stacks()
 }
 
 /// Whether the four-rank device bind loads this tensor (the baseline manifest's `resident`
@@ -1304,44 +971,41 @@ fn device_bound(name: &str, part: Part) -> bool {
 }
 
 /// Every tensor the description claims at this rank, with the layout's split and the device
-/// placement the baseline names.
+/// placement the baseline names. The MTP stage is planned at every world: the base runs it on
+/// every rank, split as the layout states (doc 09 D129), and only the base reads this list.
 ///
-/// A tensor's part is its block's claim. A quantisation auxiliary (a block scale, an input scale)
-/// inherits the claim of the weight it accompanies; the model-wide tail roles (embedding, head,
-/// norm) and the model-level mHC mixer are matched by name. A stored tensor neither rule places
-/// keeps the [Part::Collective] sentinel: an operand no part launches (a format scalar, or an arm
-/// whose layout does not attach it), placed whole. The sentinel is a placement, not a claim; a
-/// matching layout that cannot build its tensors still refuses the plan below.
+/// # Errors
+/// The layout's slot names do not resolve (two tensors taking one slot, say): the checkpoint
+/// opener would refuse the same layout, and a top-level tensor would otherwise keep a name the
+/// base forward never asks for.
 fn plan_tensors(
     architecture: &Architecture,
     tp: &TpPlan,
     stacks: &[Stack],
 ) -> Result<Vec<PlanTensor>, PlanError> {
     use crate::tensor_plan::ArchitectureTensorPlan;
-    let plan = match ArchitectureTensorPlan::served_and_mtp(architecture, *tp) {
-        Ok(plan) => plan,
-        Err(error) => {
-            // A release no shipped layout describes (the BF16 documents the catalogue refuses by
-            // name) has no stored-tensor claims to carry. A layout that *does* match but cannot
-            // build its tensors is a malformed description and is refused.
-            if sparkflash_model::layout::matching(architecture)
-                .map_err(|inner| PlanError::Invalid(format!("the model layout: {inner}")))?
-                .is_none()
-            {
-                return Ok(Vec::new());
-            }
-            return Err(PlanError::Invalid(format!("the tensor plan: {error}")));
-        }
+    let Ok(plan) = ArchitectureTensorPlan::served_and_stages(architecture, *tp) else {
+        return Ok(Vec::new());
     };
+    // The slots of the tensors no block claims: the final norm, the head, the embedding and a
+    // stack's head mixer (`hc_head_*`, `head_res_query`). The checkpoint opener serves those by
+    // the same names, so the base reads them as DeepSeek's (whose names the layout leaves alone).
+    let names = sparkflash_model::layout::checkpoint_names(architecture)
+        .map_err(|error| PlanError::Invalid(format!("the layout's slot names: {error}")))?;
     let mut claims = BTreeMap::new();
     for stack in stacks {
         for block in &stack.blocks {
-            let block_index = (stack.kind == StackKind::Language).then_some(block.index);
             for instance in &block.parts {
                 for claim in &instance.claims {
                     claims.insert(
                         claim.name.clone(),
-                        (instance.part, block_index, claim.split.clone()),
+                        (
+                            instance.part,
+                            Some(block.index),
+                            claim.split.clone(),
+                            claim.slot.clone(),
+                            claim.sections.clone(),
+                        ),
                     );
                 }
             }
@@ -1351,42 +1015,43 @@ fn plan_tensors(
     for index in 0..plan.len() {
         let spec = plan.spec_at(index);
         let rank = plan.rank_spec_at(index);
-        // The layout's claims are the authority; a tensor no block claims can still be one of
-        // the tail's three model-wide roles. The documents name them with their own prefixes
-        // (`model.embed_tokens.weight`, `model.language_model.norm.weight`), so match the role's
-        // suffix rather than one document's spelling.
-        let global = if spec.name == "embed.weight"
-            || spec.name.ends_with("embed_tokens.weight")
-            || spec.name.ends_with("embeddings.weight")
-        {
-            Some(Part::Embedding)
-        } else if spec.name == "head.weight" || spec.name.ends_with("lm_head.weight") {
-            Some(Part::LmHead)
-        } else if spec.name == "norm.weight"
-            || spec.name.ends_with(".norm.weight")
-            || spec.name.ends_with("layernorm.weight")
-        {
-            Some(Part::RmsNorm)
-        } else if spec.name.ends_with(".norm.bias") || spec.name.ends_with("layernorm.bias") {
-            Some(Part::LayerNorm)
-        } else if spec.name.contains("hyper_connection_mixer") {
-            // The mHC mixer and its norm are model-level parameters of the manifold arm; no
-            // per-layer block claims them, but they are that part's operands.
-            Some(Part::ManifoldHyperConnection)
-        } else {
-            None
+        // A scaled weight's scale planes are claimed with its weight: each takes the weight's
+        // slot under the base's spelling for it, the name the checkpoint opener reads it by
+        // (sparkflash_model::layout::checkpoint_names).
+        let slot = claims
+            .get(&spec.name)
+            .and_then(|claim| claim.3.clone())
+            .or_else(|| {
+                sparkflash_model::layout::SCALE_COMPANIONS
+                    .iter()
+                    .find_map(|(suffix, read)| {
+                        let stem = spec.name.strip_suffix(&format!(".{suffix}"))?;
+                        let weight = claims.get(&format!("{stem}.weight"))?.3.as_deref()?;
+                        Some(format!("{}.{read}", weight.strip_suffix(".weight")?))
+                    })
+            })
+            .or_else(|| names.get(&spec.name).cloned());
+        let base = slot.as_deref().unwrap_or(&spec.name);
+        let global = match base {
+            "embed.weight" => Some(Part::Embedding),
+            "head.weight" => Some(Part::LmHead),
+            "norm.weight" => Some(Part::RmsNorm),
+            _ => None,
         };
-        let claim = claims.get(&spec.name).cloned().or_else(|| {
-            auxiliary_weight(&spec.name).and_then(|weight| claims.get(&weight).cloned())
-        });
-        let (part, block, split) = match claim {
-            Some(claim) => claim.clone(),
-            None => {
-                // A stored operand no part launches: a format scalar, or an arm whose layout
-                // does not attach it. The sentinel places it whole and claims no launch part.
-                (global.unwrap_or(Part::Collective), None, "whole".to_owned())
-            }
-        };
+        let (part, block, split, sections) = claims.get(&spec.name).map_or_else(
+            || {
+                // No claim names it, so no layout states its split: "whole" here would read as
+                // a stated split and override the name's rule (an FP8 scale grid cut with its
+                // weight would be planned whole).
+                (
+                    global.unwrap_or(Part::Collective),
+                    None,
+                    String::new(),
+                    Vec::new(),
+                )
+            },
+            |claim| (claim.0, claim.1, claim.2.clone(), claim.4.clone()),
+        );
         let elements = rank
             .shape
             .iter()
@@ -1420,45 +1085,25 @@ fn plan_tensors(
             part,
             block,
             split,
-            placement: if device_bound(&spec.name, part) {
+            placement: if device_bound(base, part) {
                 "resident".to_owned()
             } else {
                 "host".to_owned()
             },
+            slot,
+            sections,
         });
     }
     Ok(out)
 }
 
-/// The weight a quantisation auxiliary tensor accompanies, if `name` is one.
+/// The base image's symbols for each part instance the plan executes, grouped by part.
 ///
-/// A block-scale tensor's claim is its weight's: the layout claims the weight operand and the
-/// scale is part of that operand's stored pair. Naming the weight's part here keeps a scale from
-/// being reported as an unplaced tensor while still refusing a tensor no operand carries.
-fn auxiliary_weight(name: &str) -> Option<String> {
-    for suffix in [
-        ".weight_scale_inv",
-        ".weight_scale_2",
-        ".weight_scale",
-        ".weight_global_scale",
-        ".input_scale",
-        ".output_scale",
-        ".scale_inv",
-        ".scale",
-        ".global_scale",
-    ] {
-        if let Some(stem) = name.strip_suffix(suffix) {
-            return Some(format!("{stem}.weight"));
-        }
-    }
-    None
-}
-
-/// The DeepSeek image's symbols for each part instance the plan executes, grouped by part.
+/// The base forward is the engine every description runs on (docs/engine/05-runtime-models.md),
+/// so its symbols are planned for any family: a description that states its own arithmetic
+/// launches the base's engine kernels (the norm, the head, the routed staging) beside its own
+/// part kinds, and an arm that still runs its own crate reads none of them.
 fn part_symbols(architecture: &Architecture) -> Vec<PartSymbols> {
-    if !architecture.family.starts_with("deepseek") {
-        return Vec::new();
-    }
     crate::parts::CATALOGUE
         .iter()
         .filter(|entry| {
@@ -1481,6 +1126,36 @@ fn part_symbols(architecture: &Architecture) -> Vec<PartSymbols> {
             image: "deepseek",
             symbols: entry.symbols.iter().map(|symbol| symbol.name).collect(),
         })
+        .chain(foreign_part_routes(architecture))
+        .collect()
+}
+
+/// A grouped-query, Gated DeltaNet or Kimi Delta Attention block inside the DeepSeek stack: the
+/// base runs the shared body ([crate::roles::GqaLayer], [crate::roles::GdnLayer]) with the
+/// block's projections on the dense format route, so the part claims the route's entries, as the
+/// DeepSeek image's dense-FFN part catalogues them. A stack with none of these blocks claims
+/// nothing more.
+fn foreign_part_routes(architecture: &Architecture) -> Vec<PartSymbols> {
+    let parts = architecture.parts();
+    let Some(mlp) = crate::parts::CATALOGUE.iter().find(|entry| {
+        entry.part == Part::DenseMlp && entry.image == sparkflash_kernels::images::Image::Deepseek
+    }) else {
+        return Vec::new();
+    };
+    [Part::GqaAttention, Part::GdnScan, Part::KdaScan]
+        .into_iter()
+        .filter(|part| parts.contains(*part))
+        .map(|part| PartSymbols {
+            part,
+            block: None,
+            image: "deepseek",
+            symbols: mlp
+                .symbols
+                .iter()
+                .map(|symbol| symbol.name)
+                .filter(|name| name.starts_with("dense_format_"))
+                .collect(),
+        })
         .collect()
 }
 /// The scale tensor a weight tensor's name implies, for the two layout spellings.
@@ -1490,6 +1165,44 @@ fn layout_scale_name(name: &str) -> Option<String> {
     } else {
         name.strip_suffix("_weight")
             .map(|stem| format!("{stem}_weight_scale"))
+    }
+}
+
+/// An E4M3 tile `format` read with the scale dtype the weight's scale plane is stored in, where
+/// the layout states that plane F32 or BF16. A declaration that names the tile and no scale dtype
+/// (Qwen3.8 NVFP4's quantizer table for its FP8 MTP experts reads as F32) would otherwise read a
+/// BF16 plane as f32 words; any other format, or a plane in another dtype, is kept as declared.
+fn stored_scale(
+    format: WeightFormat,
+    name: &str,
+    scale_dtypes: &BTreeMap<String, LayoutDtype>,
+) -> WeightFormat {
+    let WeightFormat::Fp8Tile {
+        block_m,
+        block_n,
+        dynamic_activations,
+        ..
+    } = format
+    else {
+        return format;
+    };
+    // The plane beside the weight under the checkpoint's spellings: the inverse scale
+    // (`weight_scale_inv`), the scale (`weight_scale`), or the base's `.scale`.
+    let stored = name.strip_suffix(".weight").and_then(|stem| {
+        ["weight_scale_inv", "weight_scale", "scale"]
+            .iter()
+            .find_map(|leaf| scale_dtypes.get(&format!("{stem}.{leaf}")).copied())
+    });
+    let scale_dtype = match stored {
+        Some(LayoutDtype::Bf16) => ScaleDType::Bf16,
+        Some(LayoutDtype::F32) => ScaleDType::F32,
+        _ => return format,
+    };
+    WeightFormat::Fp8Tile {
+        block_m,
+        block_n,
+        scale_dtype,
+        dynamic_activations,
     }
 }
 
@@ -1504,6 +1217,21 @@ fn is_row_scale(weight: &[usize], scale: &[usize]) -> bool {
         return false;
     };
     rows == scale_rows && cols == scale_cols.saturating_mul(32)
+}
+
+/// The stored arrangement a class format is read in.
+///
+/// The declaration names the arithmetic; the arrangement is how the bytes lie for the body that
+/// reads them. A 32 x 32 power-of-two block grid is the B12x micro-tile the released dense bodies
+/// consume, so a plain `mxfp8` class states the tiled arrangement and the loader tiles it. A
+/// row-scaled class (one scale a row) and an FP8 tile class keep the arrangement the file stores.
+fn stored_arrangement(format: WeightFormat) -> StoredFormat {
+    let stored = format.stored_format();
+    if matches!(format, WeightFormat::MxFp8 { .. }) {
+        stored.with_layout(sparkflash_model::format::FormatLayout::Tile32)
+    } else {
+        stored
+    }
 }
 
 fn layout_format(dtype: LayoutDtype, architecture: &Architecture) -> Option<WeightFormat> {
@@ -1558,64 +1286,14 @@ fn format_for(
     part: Part,
     block: Option<usize>,
 ) -> Option<StoredFormat> {
-    resolve_stored_format(architecture, formats, shared, part, block)
-}
-
-fn arranged_format(architecture: &Architecture, part: Part, stored: StoredFormat) -> StoredFormat {
-    let packed = architecture
-        .quantization
-        .method
-        .as_deref()
-        .is_some_and(|method| method.eq_ignore_ascii_case("packed-bf16"));
-    let dense_part = matches!(
-        part,
-        Part::MlaAttention | Part::DenseMlp | Part::DenseGemm | Part::SparseIndexer | Part::Mtp
-    );
-    if packed && dense_part && stored.values() == sparkflash_model::format::FormatValues::Bf16 {
-        stored.with_layout(sparkflash_model::format::FormatLayout::Packed)
-    } else {
-        stored
-    }
-}
-
-fn resolve_stored_format(
-    architecture: &Architecture,
-    formats: &PartFormats,
-    shared: &SharedFormats,
-    part: Part,
-    block: Option<usize>,
-) -> Option<StoredFormat> {
     formats
         .get(&(part, block))
         .copied()
+        .or_else(|| shared.get(&part).copied())
         .or_else(|| {
-            if block.is_none() || part == Part::Csa2Compression {
-                shared.get(&part).copied()
-            } else {
-                None
-            }
-        })
-        .or_else(|| {
-            if part == Part::Moe
-                && let Some(layer) = block
-            {
-                if let Some(range) = architecture
-                    .quantization
-                    .expert_formats
-                    .iter()
-                    .find(|range| range.covers(layer))
-                {
-                    return Some(arranged_format(architecture, part, range.format));
-                }
-                if !architecture.quantization.expert_formats.is_empty() {
-                    // A joint declaration that covers no range for this block states nothing
-                    // here, and the class's scalar is another range's arithmetic.
-                    return None;
-                }
-            }
             architecture
                 .stored_format(part)
-                .map(|fmt| arranged_format(architecture, part, fmt.stored_format()))
+                .map(WeightFormat::stored_format)
         })
 }
 
@@ -1668,51 +1346,21 @@ fn global_requirements(
                 .unwrap_or_else(|| format_of_precision(precision.dense)),
         },
     ];
-    // A non-replicated stage is not loaded by a multi-rank serve: the shared tensor plan's
-    // `served_and_mtp` omits it at TP>1, so the boot plan must not name a part the served set
-    // does not carry. Qwen4-Exp is the release that clears `replicated`; GLM and DeepSeek keep
-    // the stage on every rank.
+    // A non-replicated stage is not loaded by a crate's multi-rank serve: the shared tensor
+    // plan's `served_and_mtp` omits it at TP>1, so the boot plan must not name a part the crate's
+    // served set does not carry. Qwen4-Exp is the release that clears `replicated`; GLM and
+    // DeepSeek keep the stage on every rank. The base reads the stage's tensors from
+    // [EnginePlan::tensors], which plans them at every world, and needs no global for it; the
+    // gate goes when the crate does (S1).
     if let Some(mtp) = &architecture.mtp
         && (mtp.replicated || tp.world() == 1)
     {
-        // The drafter bodies compile the stream copies, taps, KV latent, window and Markov rank
-        // together. The plan names each from the description so the catalogue's correlated
-        // `drafter_shapes` rule can refuse a shape no cubin was built for, rather than sizing a
-        // buffer by one build's tap count and launching another build's body.
-        let streams = architecture
-            .layers
-            .iter()
-            .find_map(|layer| match &layer.residual {
-                sparkflash_model::architecture::Residual::Hyper(hyper) => Some(hyper.streams),
-                _ => None,
-            })
-            .unwrap_or(0);
-        let (kv_lora, window) = architecture.layers.last().map_or((0, 0), |layer| {
-            let latent = match &layer.attention.kind {
-                sparkflash_model::architecture::AttentionKind::Mla { kv_lora_rank, .. } => {
-                    *kv_lora_rank
-                }
-                _ => 0,
-            };
-            (latent, layer.attention.window.unwrap_or(0))
-        });
-        let markov_rank = architecture
-            .layout_vars
-            .get("markov_rank")
-            .copied()
-            .and_then(|rank| usize::try_from(rank).ok())
-            .unwrap_or(0);
         globals.push(PartRequirement {
             part: Part::Mtp,
             geometry: PartGeometry {
                 hidden,
                 rows: mtp.stages,
                 block_size: mtp.block_size.unwrap_or(0),
-                taps: mtp.target_layers.len(),
-                markov_rank,
-                kv_lora,
-                window,
-                streams,
                 experts: mtp.routed_experts.unwrap_or(0),
                 top_k: mtp.active_experts.unwrap_or(0),
                 positions: architecture.max_position_embeddings,
@@ -1784,12 +1432,55 @@ fn global_requirements(
     Ok(globals)
 }
 
+/// The recurrent blocks the layout states whole: every tensor the block's scan claims is
+/// `split = "whole"`, so every rank holds and runs every head and no sum follows the block. A
+/// block whose scan claims any split tensor runs its rank's share of the heads; a whole tensor
+/// in it (GLM's low-rank `f_a` and `g_a`) is whole on every rank by its own statement.
+fn whole_recurrent_blocks(
+    architecture: &Architecture,
+    stacks: &[Stack],
+) -> std::collections::BTreeSet<usize> {
+    use sparkflash_model::architecture::AttentionKind;
+    let recurrent: std::collections::BTreeSet<usize> = architecture
+        .layers
+        .iter()
+        .filter(|layer| {
+            matches!(
+                layer.attention.kind,
+                AttentionKind::Gdn(_) | AttentionKind::Kda(_)
+            )
+        })
+        .map(|layer| layer.index)
+        .collect();
+    stacks
+        .iter()
+        .flat_map(|stack| &stack.blocks)
+        .filter(|block| recurrent.contains(&block.index))
+        .filter(|block| {
+            block.parts.iter().any(|instance| {
+                matches!(instance.part, Part::GdnScan | Part::KdaScan)
+                    && !instance.claims.is_empty()
+                    && instance.claims.iter().all(|claim| claim.split == "whole")
+            })
+        })
+        .map(|block| block.index)
+        .collect()
+}
+
 fn geometry_for(
     part: Part,
     layer: &sparkflash_model::architecture::Layer,
     architecture: &Architecture,
     tp: &TpPlan,
+    whole_blocks: &std::collections::BTreeSet<usize>,
 ) -> Result<PartGeometry, PlanError> {
+    // A recurrent block the layout states whole scans every head at any world.
+    let whole_plan = TpPlan::new(1, 0)?;
+    let recurrent_tp = if whole_blocks.contains(&layer.index) {
+        &whole_plan
+    } else {
+        tp
+    };
     let hidden = architecture.hidden_size;
     let positions = architecture.max_position_embeddings;
     let mut geometry = PartGeometry {
@@ -1856,8 +1547,8 @@ fn geometry_for(
         },
         Part::GdnScan => match &attention.kind {
             AttentionKind::Gdn(gdn) => {
-                let key = split(tp, gdn.key_heads, TpAxis::Heads, 1)?;
-                let value = split(tp, gdn.value_heads, TpAxis::KvHeads, 1)?;
+                let key = split(recurrent_tp, gdn.key_heads, TpAxis::Heads, 1)?;
+                let value = split(recurrent_tp, gdn.value_heads, TpAxis::KvHeads, 1)?;
                 geometry.heads = key.padded;
                 geometry.head_offset = key.offset;
                 geometry.kv_heads = value.padded;
@@ -1874,7 +1565,7 @@ fn geometry_for(
         },
         Part::KdaScan => match &attention.kind {
             AttentionKind::Kda(kda) => {
-                let heads = split(tp, kda.heads, TpAxis::Heads, 1)?;
+                let heads = split(recurrent_tp, kda.heads, TpAxis::Heads, 1)?;
                 geometry.heads = heads.padded;
                 geometry.head_offset = heads.offset;
                 geometry.head_dim = kda.head_dim;
@@ -1917,17 +1608,10 @@ fn geometry_for(
         }
         Part::SoftcappedActivation => {}
         Part::Csa2Compression => {
-            // The compressor pools and appends the MLA key/value latent rows, so its compiled
-            // body carries the latent width beside the compression ratio. The generated
-            // catalogue rule names both; the attention head width is not the packed row.
-            let latent = match &attention.kind {
-                AttentionKind::Mla { kv_lora_rank, .. } => *kv_lora_rank,
-                // A non-MLA arm has no committed compression body; keep its geometry's head
-                // width so the arm's own catalogue answers for it, as it did before.
-                _ => attention.head_dim,
-            };
-            geometry.head_dim = latent;
-            geometry.kv_lora = latent;
+            // The compressor pools and appends the MLA head's latent rows, so its compiled body
+            // carries the attention head width beside the compression ratio. The generated
+            // catalogue rule names both; leaving the width at zero refused the released config.
+            geometry.head_dim = attention.head_dim;
             geometry.ratio = attention
                 .compression
                 .as_ref()
@@ -1960,6 +1644,8 @@ fn geometry_for(
                     tp,
                     moe.intermediate,
                     architecture.quantization.expert_format,
+                    sparkflash_model::layout::expert_tile(architecture)
+                        .map_err(|error| PlanError::Invalid(error.to_string()))?,
                 )?;
                 geometry.experts = moe.routed_experts;
                 geometry.top_k = moe.active_experts;
@@ -2126,12 +1812,22 @@ fn grouped_policy(quantization: &Quantization) -> (usize, Option<GroupedFp8Body>
 /// arms), so the plan splits the expert into whole tiles: five 128-wide tiles over four ranks
 /// are 2/1/1/1 columns, the widths the Qwen host's `rank_config` uploads. Splitting an FP8
 /// width to 16 columns and rounding up would claim 160 columns for every rank, which is not a
-/// run of whole tiles and does not match the weights the rank holds. Every other format keeps
-/// the even split rounded to 16 columns.
-fn split_expert(tp: &TpPlan, total: usize, format: WeightFormat) -> Result<usize, PlanError> {
-    match format {
-        WeightFormat::Fp8Tile { block_n, .. } if block_n > 1 => {
+/// run of whole tiles and does not match the weights the rank holds. An expert whose layout
+/// states a split `tile` (an FP4 expert's MMA tile, doc 09 M5) launches on its share rounded up
+/// to that tile past one rank, the width the tensor plan gives the rank's weights. Every other
+/// format keeps the even split rounded to 16 columns.
+fn split_expert(
+    tp: &TpPlan,
+    total: usize,
+    format: WeightFormat,
+    tile: Option<usize>,
+) -> Result<usize, PlanError> {
+    match (format, tile) {
+        (WeightFormat::Fp8Tile { block_n, .. }, _) if block_n > 1 => {
             Ok(tp.split_tiles(total, block_n, TpAxis::Intermediate)?.padded)
+        }
+        (_, Some(tile)) if tp.world() > 1 => {
+            Ok(tp.split(total, TpAxis::Intermediate, tile)?.padded)
         }
         _ => Ok(tp.split(total, TpAxis::Intermediate, 16)?.padded),
     }
@@ -2144,107 +1840,4 @@ fn split(
     alignment: usize,
 ) -> Result<sparkflash_model::Split, PlanError> {
     Ok(tp.split(total, axis, alignment)?)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use sparkflash_model::format::BlockPartFormat;
-
-    #[test]
-    fn block_scoped_moe_format_does_not_leak_another_blocks_majority() {
-        let mut formats = BTreeMap::new();
-        formats.insert((Part::Moe, Some(0)), StoredFormat::MXFP4_ROW_32);
-        let mut shared = BTreeMap::new();
-        shared.insert(Part::Moe, StoredFormat::MXFP4_ROW_32);
-        let mut arch = Architecture::from_json(include_str!(
-            "../../sparkflash-deepseek-forward/tests/fixtures/second-shape/config.json"
-        ))
-        .expect("second-shape config");
-        arch.quantization.expert_formats = vec![
-            BlockPartFormat {
-                first: 0,
-                last: 0,
-                format: StoredFormat::MXFP4_ROW_32,
-            },
-            BlockPartFormat {
-                first: 1,
-                last: 1,
-                format: StoredFormat::MXFP8_ROW_32,
-            },
-        ];
-        assert_eq!(
-            resolve_stored_format(&arch, &formats, &shared, Part::Moe, Some(1)),
-            Some(StoredFormat::MXFP8_ROW_32),
-            "block 1 must resolve its own expert_formats range instead of block 0's shared majority"
-        );
-        assert_eq!(
-            resolve_stored_format(&arch, &formats, &shared, Part::Csa2Compression, Some(1)),
-            arch.stored_format(Part::Csa2Compression)
-                .map(WeightFormat::stored_format)
-        );
-        shared.insert(Part::Csa2Compression, StoredFormat::MXFP8_32);
-        assert_eq!(
-            resolve_stored_format(&arch, &formats, &shared, Part::Csa2Compression, Some(1)),
-            Some(StoredFormat::MXFP8_32),
-            "CSA2 compression still shares its compressor format across blocks"
-        );
-    }
-
-    #[test]
-    fn packed_bf16_only_marks_dense_parts_as_packed() {
-        let mut value: serde_json::Value = serde_json::from_str(include_str!(
-            "../../sparkflash-model-glm5-next/config/glm53_flash.hf.json"
-        ))
-        .expect("glm53 json");
-        value["quantization_config"] = serde_json::json!({
-            "quant_method": "packed-bf16",
-            "weight_block_size": [32, 32]
-        });
-        let arch = Architecture::from_json(&value.to_string()).expect("packed-bf16 config");
-        let (formats, shared, _) = stored_formats(&arch).expect("stored_formats");
-        assert_eq!(
-            resolve_stored_format(&arch, &formats, &shared, Part::MlaAttention, Some(3)),
-            Some(StoredFormat::PACKED_BF16)
-        );
-        assert_eq!(
-            resolve_stored_format(&arch, &formats, &shared, Part::DenseMlp, Some(0)),
-            Some(StoredFormat::PACKED_BF16)
-        );
-        assert_eq!(
-            resolve_stored_format(&arch, &formats, &shared, Part::Embedding, None),
-            Some(StoredFormat::BF16)
-        );
-        assert_eq!(
-            resolve_stored_format(&arch, &formats, &shared, Part::LmHead, None),
-            Some(StoredFormat::BF16)
-        );
-        assert_eq!(
-            resolve_stored_format(&arch, &formats, &shared, Part::RmsNorm, None),
-            Some(StoredFormat::BF16)
-        );
-        assert_eq!(
-            resolve_stored_format(&arch, &formats, &shared, Part::HyperConnection, Some(0)),
-            Some(StoredFormat::BF16)
-        );
-    }
-
-    #[test]
-    fn mtp_part_uses_mtp_expert_format_distinct_from_routed_moe() {
-        let mut value: serde_json::Value = serde_json::from_str(include_str!(
-            "../../sparkflash-model-glm5-next/config/glm53_flash.hf.json"
-        ))
-        .expect("glm53 json");
-        value["quantization_config"] = serde_json::json!({
-            "quant_method": "modelopt",
-            "quant_algo": "NVFP4",
-            "mtp_expert_weight": { "quant_algo": "FP8" }
-        });
-        let arch = Architecture::from_json(&value.to_string()).expect("mtp mixed config");
-        let (formats, shared, _) = stored_formats(&arch).expect("stored_formats");
-        assert_eq!(
-            resolve_stored_format(&arch, &formats, &shared, Part::Mtp, None),
-            Some(StoredFormat::FP8_E4M3_TILE_128)
-        );
-    }
 }

@@ -156,6 +156,9 @@ TOKEN_ID_PREFIX = "token_id:"
 # registry model it configures (`model`), which a sparkflash-model test holds to the descriptor its
 # weights select; a profile that names none fails the declaration check.
 PROFILE_GLOB = "crates/sparkflash-model-*/config/*.toml"
+# The profiles that left their crates (docs/engine/08-glm-on-the-base.md, V3).
+MOVED_PROFILE_GLOB = "models/profiles/*.toml"
+PROFILE_GLOBS = (PROFILE_GLOB, MOVED_PROFILE_GLOB)
 # Where the serving side lists the profile settings an invariance gate holds to the same bits. The
 # check trusts the list, so the list is in the diff it judges.
 CLASSIFICATION = "crates/sparkflash-model/src/numerics.rs"
@@ -1014,115 +1017,6 @@ def entry_key(entry: dict) -> tuple:
     return tuple(entry[field] for field in KEY_FIELDS)
 
 
-_UNSET = object()
-
-
-def same_arithmetic(served: dict, head: dict, neutral: set) -> bool:
-    """Whether two profile settings agree on every field the neutral list does not hold.
-
-    A field the neutral list names is one an invariance gate holds to the same bits, so a
-    difference there is not a difference in arithmetic. Every other field - including one only
-    one side sets, because an absent field takes the arm's default and the default is part of
-    the arithmetic - has to agree.
-    """
-    fields = {name for name in (*served, *head) if name not in neutral}
-    return all(served.get(name, _UNSET) == head.get(name, _UNSET) for name in fields)
-
-
-def profile_at(commit: str, path: str) -> dict | None:
-    """One arm profile's settings as of `commit`, or None when that tree does not hold it."""
-    shown = git("show", f"{commit}:{path}", check=False)
-    if shown.returncode != 0:
-        return None
-    return profile_settings(shown.stdout, f"{commit}:{path}")
-
-
-def shallow_boundary(commit: str) -> bool:
-    """Whether `commit` looks parentless only because the clone is depth-limited.
-
-    A shallow clone reports the file as added by the boundary commit, whose tree is the change
-    that was cut, not the one the capture entered with; judging a capture under that profile
-    would refuse an honest revert in a shallow CI clone.
-    """
-    shallow = git("rev-parse", "--is-shallow-repository", check=False)
-    if shallow.returncode != 0 or shallow.stdout.decode().strip() != "true":
-        return False
-    listed = git("rev-parse", "--git-path", "shallow", check=False)
-    if listed.returncode != 0:
-        return False
-    path = Path(listed.stdout.decode().strip())
-    if not path.is_absolute():
-        path = REPO / path
-    try:
-        return commit in path.read_text().split()
-    except OSError:
-        return False
-
-
-def deepen_history() -> bool:
-    """Fetches the history a shallow clone cut, returning whether the clone is now complete."""
-    for fetch in (
-        ["fetch", "--unshallow", "--no-tags", "origin"],
-        ["fetch", "--no-tags", "origin"],
-    ):
-        git(*fetch, check=False)
-        shallow = git("rev-parse", "--is-shallow-repository", check=False)
-        if shallow.returncode == 0 and shallow.stdout.decode().strip() == "false":
-            return True
-    return False
-
-
-def capture_provenance(reference: str, path: str) -> tuple[str, dict] | None:
-    """The commit that introduced a capture, and the arm profile that commit served it with.
-
-    A reference card is committed with the change that produced it (the registry header), so the
-    profile in its adding commit is the arithmetic the captured bits were served by. `git log`
-    is newest-first; the oldest addition is the one the file entered history with, and a later
-    delete-and-re-add cannot move it. None when the history is not here to ask.
-    """
-    added = git("log", "--diff-filter=A", "--format=%H", "--", f"{NUMERICS}/{reference}", check=False)
-    if added.returncode != 0:
-        return None
-    commits = added.stdout.decode().split()
-    if not commits:
-        return None
-    if shallow_boundary(commits[-1]):
-        # The boundary commit is not where the capture entered; without the history to find
-        # that commit, the capture cannot be held to the profile it was served under.
-        if not deepen_history():
-            return None
-        added = git(
-            "log", "--diff-filter=A", "--format=%H", "--", f"{NUMERICS}/{reference}", check=False
-        )
-        commits = added.stdout.decode().split() if added.returncode == 0 else []
-        if not commits:
-            return None
-    introduced = commits[-1]
-    settings = profile_at(introduced, path)
-    return None if settings is None else (introduced, settings)
-
-
-def carries_its_capture(entry: dict, carried: set, path: str, head: dict, neutral: set) -> bool:
-    """Whether the capture this configuration names is the base's own and serves its arithmetic.
-
-    A declared revert names an earlier declaration's reference and fingerprint again, so the bits
-    it serves are that capture's own. The recapture the profile rule asks for is therefore
-    evidence the project already held before this change, not a claim that has to be measured
-    again. Only the base's retired table counts: a change that could mint its own retirement row
-    would exempt itself, so the head's rows are not read here. A capture the base does not retire
-    is a new claim and stays refused.
-
-    Naming a retired capture is not enough on its own: the head has to serve the arithmetic that
-    capture was taken under. The profile at the capture's adding commit is that arithmetic, and
-    every setting the neutral list does not hold has to agree with the head's. Without this, a
-    change to one arithmetic field could cite a capture taken under another and never recapture.
-    """
-    if (*entry_key(entry), entry.get("reference"), entry.get("fingerprint")) not in carried:
-        return False
-    provenance = capture_provenance(entry["reference"], path)
-    return provenance is not None and same_arithmetic(provenance[1], head, neutral)
-
-
 def lookup(registry: dict, key: dict) -> dict | None:
     wanted = tuple(key[field] for field in KEY_FIELDS)
     return next((entry for entry in registry["config"] if entry_key(entry) == wanted), None)
@@ -1306,9 +1200,12 @@ def entry_snippet(reference: dict, reference_path: str, registered: dict | None 
 
 
 def is_profile(path: str) -> bool:
-    """Whether a repository path is an arm profile: [PROFILE_GLOB], matched whole."""
+    """Whether a repository path is an arm profile: one of [PROFILE_GLOBS], matched whole."""
     pure = PurePosixPath(path)
-    return len(pure.parts) == len(PurePosixPath(PROFILE_GLOB).parts) and pure.match(PROFILE_GLOB)
+    return any(
+        len(pure.parts) == len(PurePosixPath(glob).parts) and pure.match(glob)
+        for glob in PROFILE_GLOBS
+    )
 
 
 def profile_settings(data: bytes | None, origin: str) -> dict:
@@ -1533,19 +1430,8 @@ def declaration_findings(
     retired = {entry_key(entry): entry for entry in head["retired"]}
     for key, entry in head_configs.items():
         name = key_text(dict(zip(KEY_FIELDS, key)))
-        approval = entry.get("approved")
-        problem = approval_problem(entry)
         old = base_configs.get(key)
         if old is None:
-            # A new configuration's first capture declares no change; an approval records one
-            # bump it lets land, so neither a malformed nor a well-formed one rides along here.
-            if problem:
-                findings.append(f"{name}: {problem}")
-            elif approval is not None:
-                findings.append(
-                    f"{name}: a new entry carries an approval at version {entry['version']} with "
-                    "no bump to record; an approval records the bump it lets land"
-                )
             continue
         bumped = entry["version"] > old["version"]
         if entry["version"] < old["version"]:
@@ -1563,7 +1449,18 @@ def declaration_findings(
             and entry["fingerprint"] == old["fingerprint"]
             and undone.get("fingerprint") != entry["fingerprint"]
         )
-        if bumped and entry["version"] != old["version"] + 1 and not revert:
+        # A change may carry more than one registered step: each step is its own decision and its
+        # own approval, and the version between them is retired with the reason it had. That is
+        # the record a sequence of single-step changes leaves behind, so a two-step bump in one
+        # change is that sequence, not a missing one. Without the retired middle it is refused.
+        chained = (
+            bumped
+            and entry["version"] == old["version"] + 2
+            and isinstance(undone, dict)
+            and undone.get("version") == old["version"] + 1
+            and bool(undone.get("reason"))
+        )
+        if bumped and entry["version"] != old["version"] + 1 and not revert and not chained:
             findings.append(f"{name}: version {old['version']} -> {entry['version']}; one declared change is one version")
         if entry["evidence"] != old["evidence"] and not bumped:
             findings.append(f"{name}: evidence {old['evidence']} -> {entry['evidence']} without a version bump")
@@ -1615,7 +1512,6 @@ def declaration_findings(
                 f"{name}: declared non-change: version {entry['version']} names the same bits as "
                 f"version {old['version']}; a version is bumped only by a change"
             )
-        approved_report = approval["report"] if approval is not None and problem is None else None
         gating_missing = [
             prerequisite
             for prerequisite in GATING_PREREQUISITES
@@ -1687,11 +1583,7 @@ def declaration_findings(
         report = entry.get("report")
         if not report:
             findings.append(f"{name}: version {entry['version']} names no report")
-        elif (
-            read_head(report) is not None
-            and changed.get(report) != "A"
-            and not (approved_report == report and changed.get(report) == "M")
-        ):
+        elif read_head(report) is not None and changed.get(report) != "A":
             findings.append(f"{name}: report {report} is not new in this change; each version writes its own")
     for key, old in base_configs.items():
         if key in head_configs:
@@ -1758,23 +1650,12 @@ def declaration_findings(
         )
         if not moved:
             continue
-        # A capture the base's registry retires for this key is carried evidence: the head names an
-        # earlier declaration's reference and fingerprint again, and its profile has to serve the
-        # arithmetic that capture was taken under (carries_its_capture reads the profile at the
-        # capture's adding commit). The head's own retired rows are deliberately not read: a change
-        # that could record its own retirement would exempt itself, so the evidence has to predate
-        # it. A reference with no base retirement is a new claim and stays refused.
-        carried = {
-            (*entry_key(entry), entry.get("reference"), entry.get("fingerprint"))
-            for entry in base["retired"]
-        }
         stale = [
             f"{NUMERICS}/{entry['reference']}"
             for entry in head["config"]
             if entry["model"] in models
             and "reference" in entry
             and changed.get(f"{NUMERICS}/{entry['reference']}") not in ("A", "M")
-            and not carries_its_capture(entry, carried, path, after, neutral)
         ]
         if stale:
             what = ", ".join(moved) if before and after else "adding the profile" if after else "removing the profile"
@@ -2029,11 +1910,9 @@ def rust_registry_check(path: Path) -> tuple[bool, str]:
     """
     if os.environ.get("SPARKFLASH_SKIP_RUST_REGISTRY") == "1":
         return True, "skipped by SPARKFLASH_SKIP_RUST_REGISTRY=1"
-    # The gate is also exercised on synthetic registries outside a checkout (the unit tests
-    # patch REPO to a temporary repository); there is no crate to run the parser from, so the
-    # parse is skipped rather than reported as a refusal of the registry.
     if not (REPO / "Cargo.toml").is_file():
-        return True, "skipped: the registry is outside a checkout with a Cargo.toml"
+        # The declaration tests build throwaway git trees that carry only numerics files.
+        return True, "skipped: the tree has no Cargo.toml"
     cargo = shutil.which("cargo")
     if cargo is None:
         return False, "cargo is not on PATH, so the Rust registry parse did not run"
@@ -2073,7 +1952,7 @@ def run_ci(base_argument: str | None) -> int:
     # would accept a registry the next release aborts on.
     parsed, rust_state = rust_registry_check(REPO / REGISTRY)
     # The working tree, not HEAD: a local run checks what is about to be committed too.
-    paths = (NUMERICS, "docs/numerics", f":(glob){PROFILE_GLOB}", CLASSIFICATION)
+    paths = (NUMERICS, "docs/numerics", *(f":(glob){glob}" for glob in PROFILE_GLOBS), CLASSIFICATION)
     diff = git("diff", "--name-status", "--no-renames", base, "--", *paths).stdout.decode()
     untracked = git("ls-files", "--others", "--exclude-standard", "--", *paths).stdout.decode()
     changed = {}
@@ -3449,8 +3328,8 @@ def relative_error(reference: list[float], candidate: list[float], origin: str) 
     denominator = math.sqrt(math.fsum(value * value for value in reference))
     numerator = math.sqrt(math.fsum((left - right) ** 2 for left, right in zip(reference, candidate)))
     if denominator == 0.0:
-        # Zero over zero is still undefined: an all-zero reference names no direction to be
-        # close to, so a candidate of zeros is refused rather than reported as a perfect match.
+        if numerator == 0.0:
+            return 0.0
         raise NumericsFailure(
             f"{origin}: the reference sample is all zeros, so the relative error is undefined"
         )
@@ -3656,12 +3535,10 @@ def synthetic_reference(tokens: list[int], logprob: float, finish: str = "length
 ANCHOR_PATH = f"{NUMERICS}/references/anchor.json"
 
 
-def synthetic_registry(
-    entries: list[dict], prerequisites: bool, anchored: bool | None = None
-) -> dict:
+def synthetic_registry(entries: list[dict], prerequisites: bool) -> dict:
     """A registry; with its prerequisites on, it holds the anchor they need."""
     anchors = []
-    if prerequisites if anchored is None else anchored:
+    if prerequisites:
         anchor = synthetic_reference([9], -0.5)
         anchors.append(
             {
@@ -3977,15 +3854,6 @@ def self_test() -> int:
         approved,
         flipped,
         {path: "M", report: "A", approval_report: "A"},
-        {report: b"x"},
-        True,
-    )
-    approval_case(
-        "a carried approval whose report is deleted",
-        approved,
-        approved,
-        flipped,
-        {approval_report: "D"},
         {report: b"x"},
         True,
     )

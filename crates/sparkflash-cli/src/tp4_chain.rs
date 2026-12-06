@@ -427,40 +427,6 @@ fn check_token_ids(ids: &[u32], flag: &str, vocab: usize) -> Result<(), String> 
     Ok(())
 }
 
-/// The routed down-projection geometry the bind actually built: the released plan stores one row per
-/// output row in `layers.0.ffn.experts.0.w2`, so the first expert's shard is the per-rank shape.
-///
-/// Returns `(rows, Some((weight_bytes, scale_bytes)))`, or `(rows, None)` when the plan does not
-/// carry that expert (which the preflight then reports as a missing bind, not as a stored layout).
-fn combine_geometry_from_plan(
-    plan: &sparkflash_device::resident::ResidentPlan,
-) -> (usize, Option<(usize, usize)>) {
-    let find = |suffix: &str| {
-        plan.shards()
-            .iter()
-            .find(|shard| shard.name == format!("layers.0.ffn.experts.0.{suffix}"))
-    };
-    let weight = find("w2.weight");
-    let scale = find("w2.scale");
-    let rows = weight
-        .and_then(|shard| shard.shard_shape.first().copied())
-        .filter(|rows| *rows > 0)
-        .unwrap_or(crate::tp4_forward::default_combine_rows());
-    let bytes = match (weight, scale) {
-        (Some(weight), Some(scale)) => {
-            match (
-                usize::try_from(weight.shard_bytes),
-                usize::try_from(scale.shard_bytes),
-            ) {
-                (Ok(weight_bytes), Ok(scale_bytes)) => Some((weight_bytes, scale_bytes)),
-                _ => None,
-            }
-        }
-        _ => None,
-    };
-    (rows, bytes)
-}
-
 /// Builds the C4-token request from the argv, the rank plan and the run header.
 fn build_token_request<'a>(
     args: &'a ChainArgs,
@@ -470,7 +436,7 @@ fn build_token_request<'a>(
     weights: Option<&'a sparkflash_engine::safetensors::SafeTensorsSource>,
     header: &crate::run_header::RunHeader,
 ) -> crate::tp4_forward::TokenStageRequest<'a> {
-    let (combine_rows, combine_bytes) = combine_geometry_from_plan(&setup.plan);
+    let (combine_rows, combine_bytes) = crate::tp4_combine::geometry_from_plan(&setup.plan);
     // The run's ONE arm decision was made by the header (crate::run_header::RunHeader::decide),
     // which read each switch exactly once at startup; the request carries it. Evidence recording
     // forces the host arm, so the chain's bootstrap must gate on this decision
@@ -862,6 +828,21 @@ fn resident_argv(args: &ChainArgs) -> Vec<String> {
     resident_args
 }
 
+/// The rank-log line a refused forward produces, or `None` for a run that executed. A refusal is
+/// the group's to stop on: it is reported before the blocking collective walk (never after it),
+/// so a world above 1 cannot hang with the reason only in `tp4-token-r<rank>.json`.
+fn refusal_before_walk(
+    rank: usize,
+    outcome: &crate::tp4_forward::TokenStageOutcome,
+) -> Option<String> {
+    outcome.is_refused().then(|| {
+        format!(
+            "forward refused on rank {rank}: {}",
+            outcome.error().unwrap_or("no reason recorded")
+        )
+    })
+}
+
 /// C1 of the device loop: per-rank plan setup, arena streaming and attention binding only.
 /// No forward pass, no token - the evidence says setup_only: true and must not be read as a step.
 fn run_loop(args: &ChainArgs) -> Result<Vec<String>, String> {
@@ -911,13 +892,17 @@ fn run_loop(args: &ChainArgs) -> Result<Vec<String>, String> {
     // bound): keep the source owned here for the whole stage and pass a borrow everywhere else.
     let weights = source.as_ref();
     let open_plan = tp4_resident::plan_for_chain(&refs)?;
-    // The device arm's stored combine compiles one A8 row layout; a plan that is not that shape has
-    // no device combine and is refused before any stage binds, the same refusal `serve` gives.
-    if let Some(reason) = sparkflash_deepseek_forward::plan::device_arm_refusal(&open_plan) {
-        return Err(format!("tp4-chain rank {}: {reason}", args.rank));
-    }
     let description =
         crate::plan::install(open_plan).map_err(|error| format!("forward open: {error}"))?;
+    // The plan names the width; the width names every cubin this epoch loads. Installing it here —
+    // the first moment the plan exists — is what makes every later loader agree, including the
+    // ones the setup opens (the tail's head and norm, the seams, the shared expert's gather).
+    // A stated stack at a width the families have no build for runs its head and embedding
+    // width-free and loads the released builds; the forward's open refuses any other plan of
+    // such a width by name.
+    if sparkflash_kernels::rows_family::is_built(description.values().dim) {
+        sparkflash_kernels::rows_family::install(description.values().dim);
+    }
     sparkflash_deepseek_forward::open_manifest::record_model_config(
         description.values(),
         args.rank,
@@ -1005,9 +990,9 @@ fn run_loop(args: &ChainArgs) -> Result<Vec<String>, String> {
         // and census) from inside the arena epoch, so the evidence is on disk before the walk
         // and a later failure cannot erase a completed bind stage. A forward pass runs in the
         // same epoch: the arena's device pointers die with it, so bind-and-run is one call.
-        let (bind, arena_evidence, _arena_lines, forward_outcome) = match forward_ready.take() {
+        let (bind, arena_evidence, arena_lines, forward_outcome) = match forward_ready.take() {
             None => {
-                let (bind, arena_evidence, _arena_lines) = tp4_resident::bind_device_sets_in_arena(
+                let (bind, arena_evidence, arena_lines) = tp4_resident::bind_device_sets_in_arena(
                     &setup,
                     source,
                     &table,
@@ -1016,10 +1001,10 @@ fn run_loop(args: &ChainArgs) -> Result<Vec<String>, String> {
                     args.world,
                     &args.evidence_dir,
                 )?;
-                (bind, arena_evidence, _arena_lines, None)
+                (bind, arena_evidence, arena_lines, None)
             }
             Some((request, plan)) => {
-                let (bind, arena_evidence, _arena_lines, outcome) =
+                let (bind, arena_evidence, arena_lines, outcome) =
                     tp4_resident::bind_device_sets_in_arena_with(
                         &setup,
                         source,
@@ -1037,6 +1022,19 @@ fn run_loop(args: &ChainArgs) -> Result<Vec<String>, String> {
                                 )?);
                             }
                             let transport = forward_loop_transport.as_ref();
+                            // A one-rank group has no peers and so no loop transport: its
+                            // communicator is opened over the one-rank gather, whose rendezvous
+                            // returns its own words, so the device arm's per-layer collectives
+                            // run on the same handle at every width (one rank: NCCL's copy).
+                            let rendezvous: Option<
+                                &dyn sparkflash_comm::device_reduce::WordGather,
+                            > = match transport {
+                                Some(transport) => Some(transport),
+                                None if args.world == 1 && args.peers.is_empty() => {
+                                    Some(crate::tp4_forward::single_rank_transport())
+                                }
+                                None => None,
+                            };
                             // The run's ONE NCCL communicator (crate::tp4_reduce): the id rendezvous
                             // over this loop's own transport, one open on every rank, the setup
                             // warm-up and its single sync - all before layer 0 and outside the timed
@@ -1061,7 +1059,7 @@ fn run_loop(args: &ChainArgs) -> Result<Vec<String>, String> {
                                 std::cell::RefCell<sparkflash_comm::RunReduce>,
                             > = None;
                             if request.arm.is_device()
-                                && let Some(transport) = transport
+                                && let Some(rendezvous) = rendezvous
                             {
                                 // The rendezvous agreement words: the arm bit, the run's
                                 // native-rounding selection, the per-process behaviour switches and
@@ -1093,7 +1091,7 @@ fn run_loop(args: &ChainArgs) -> Result<Vec<String>, String> {
                                         )
                                     })?;
                                 let opened = crate::tp4_reduce::open_run_reduce(
-                                    transport,
+                                    rendezvous,
                                     args.world,
                                     args.rank,
                                     0, // the legacy default stream: every launch of this loop is on it
@@ -1142,9 +1140,16 @@ fn run_loop(args: &ChainArgs) -> Result<Vec<String>, String> {
                             Ok(outcome)
                         },
                     )?;
-                (bind, arena_evidence, _arena_lines, Some(outcome))
+                (bind, arena_evidence, arena_lines, Some(outcome))
             }
         };
+        // The arena's own evidence line, including whether the rank read a pre-converted file
+        // ("arena (converted)") or streamed the checkpoint ("arena (streaming)"): the loop path
+        // used to drop it, so a run that loaded a converted rank looked identical to one that did
+        // not. It is init-time evidence, printed once per rank before the first token.
+        for line in &arena_lines {
+            eprintln!("tp4-chain r{}: {line}", args.rank);
+        }
         let bind_path = args
             .evidence_dir
             .join(format!("tp4-bind-r{}.json", args.rank));
@@ -1211,6 +1216,18 @@ fn run_loop(args: &ChainArgs) -> Result<Vec<String>, String> {
     } else {
         false
     };
+    // A refused forward ends the rank HERE, before the group's collective walk. The walk is a
+    // blocking rendezvous: a rank that enters it after its own forward refused waits on peers
+    // that are waiting on it, so the group never becomes ready and the refusal exists only in
+    // this rank's tp4-token file. The refusal is already written as evidence above; the error
+    // reaches stderr (the rank log) and the process exits, which is what stops the group - the
+    // launcher sees the dead rank and tears the rest down.
+    if let Some(reason) = forward_outcome
+        .as_ref()
+        .and_then(|outcome| refusal_before_walk(args.rank, outcome))
+    {
+        return Err(reason);
+    }
     let (transport_evidence, walk_evidence) = if args.peers.is_empty() {
         (
             serde_json::json!({"opened": false, "note": "no --comm-peers: transport not opened"}),
@@ -1366,12 +1383,8 @@ fn run_loop(args: &ChainArgs) -> Result<Vec<String>, String> {
         if !forward_evidence_written {
             lines.extend(write_forward_evidence(args, &outcome)?);
         }
-        if outcome.is_refused() {
-            return Err(format!(
-                "forward refused on rank {}: {}",
-                args.rank,
-                outcome.error().unwrap_or("no reason recorded")
-            ));
+        if let Some(reason) = refusal_before_walk(args.rank, &outcome) {
+            return Err(reason);
         }
     }
     Ok(lines)
@@ -1754,7 +1767,6 @@ mod reduce_arena_tests {
 #[cfg(test)]
 mod forward_args_tests {
     use super::*;
-    use sparkflash_device::resident::{HeaderEntry, ResidentPlan};
     use std::path::Path;
 
     fn base_argv() -> Vec<&'static str> {
@@ -1982,56 +1994,19 @@ mod forward_args_tests {
     }
 
     #[test]
-    fn the_combine_geometry_comes_from_the_released_plan_row_geometry() {
-        // The released plan's routed down projection: stored [5120, 1152] I8 weight (2304 values
-        // packed two per byte) with a [5120, 72] E8M0 scale grid. Column rule shard = 288 packed
-        // bytes + 18 scale bytes per row, i.e. the stored 576-K layout the combine selector
-        // accepts - derived here from the plan API, not from a fixture file.
-        let plan = ResidentPlan::plan(
-            0,
-            4,
-            vec![
-                HeaderEntry::new(
-                    "layers.0.ffn.experts.0.w2.weight".to_string(),
-                    "I8".to_string(),
-                    vec![5120, 1152],
-                ),
-                HeaderEntry::new(
-                    "layers.0.ffn.experts.0.w2.scale".to_string(),
-                    "F8_E8M0".to_string(),
-                    vec![5120, 72],
-                ),
-            ],
-        )
-        .expect("released w2 plan");
-        let (rows, bytes) = combine_geometry_from_plan(&plan);
-        assert_eq!(rows, 5120);
-        let (weight_bytes, scale_bytes) = bytes.expect("w2 shard bytes");
-        assert_eq!(weight_bytes, 5120 * 288);
-        assert_eq!(scale_bytes, 5120 * 18);
-        let geometry =
-            crate::tp4_combine::CombineGeometry::from_shard_bytes(rows, weight_bytes, scale_bytes)
-                .expect("stored geometry");
-        assert_eq!(
-            geometry.layout(),
-            crate::tp4_combine::CombineLayout::Stored576
+    fn a_refused_forward_is_reported_before_the_group_walk() {
+        let outcome = crate::tp4_forward::TokenStageOutcome::Refused(
+            crate::tp4_token::TokenEnvelope::refused(
+                2,
+                4,
+                "layer 3: the KDA body refused".to_string(),
+            ),
         );
-    }
-
-    #[test]
-    fn a_plan_without_the_routed_down_projection_reports_no_bytes_instead_of_inventing_them() {
-        let plan = ResidentPlan::plan(
-            0,
-            4,
-            vec![HeaderEntry::new(
-                "norm.weight".to_string(),
-                "BF16".to_string(),
-                vec![5120],
-            )],
-        )
-        .expect("minimal plan");
-        let (rows, bytes) = combine_geometry_from_plan(&plan);
-        assert_eq!(rows, crate::tp4_forward::default_combine_rows());
-        assert!(bytes.is_none(), "the preflight must refuse, not guess");
+        let reason = refusal_before_walk(2, &outcome).expect("a refusal is a stop");
+        assert_eq!(
+            reason,
+            "forward refused on rank 2: layer 3: the KDA body refused"
+        );
+        assert!(reason.contains("forward refused on rank"), "{reason}");
     }
 }

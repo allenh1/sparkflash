@@ -93,17 +93,6 @@ fn the_kernels_still_compile_to_the_recorded_baseline() {
     print!("{stdout}");
 }
 
-/// Probed sources in `build.rs` that have no single stem cubin because every compiled cubin is a
-/// shape-instanced variant (`instances.toml`); they are probed per instance group and checked by
-/// `tests/kernel_instances.rs` rather than `check-kernel-baseline.sh`.
-///
-/// An entry here is a *debt*, not an exemption: CONTRIBUTING section 2 requires a new device source
-/// to enter `baseline/kernel_baseline.txt` with pinned cubin bytes, the recorded sha256 and its M4
-/// ABI counts, and until that pin exists no catalogue key may claim the source's symbols. A source
-/// is listed here only while its cubins cannot be pinned on this host; removing the entry is part of
-/// pinning it.
-const STEMLESS_PROBED: &[&str] = &["nvfp4_prefill_sm121.cu"];
-
 /// The kernel list in `check-kernel-baseline.sh`, the manifest, the kernels on disk and the build
 /// script's `PROBED_KERNELS` table must name the same forty-three kernels. The script asserts the first
 /// two when it runs; this pins all four without nvcc, so a kernel file added under `kernels/` - or a
@@ -126,8 +115,8 @@ fn the_baseline_list_matches_the_manifest_and_the_kernels_on_disk() {
         .collect();
     assert_eq!(
         listed.len(),
-        49,
-        "the list must name every baseline kernel - the forty-nine entries: the six Milestone 4 \
+        48,
+        "the list must name every baseline kernel - the forty-eight entries: the six Milestone 4 \
          kernels, the M7 SwiGLU quantiser epilogue and its weighted routed variant, the task-37 \
          device router, the task-8 routed gate/up GEMM, the serving tail's RMSNorm, the certified \
          head's device reduce, the CSA2 sequence attention entry, D49's ring-capacity CSA2 entry, \
@@ -138,8 +127,9 @@ fn the_baseline_list_matches_the_manifest_and_the_kernels_on_disk() {
          staging/combine pair), the S1 ratio>0 compressor pooling (the by-name \
          pool_group_f32 symbol), the nine opt decode cubins, \
          the opt bulk-prefill MMA cubin, the opt vision tower cubin, the shared \
-         routed-expert plan and Inkling-2's six sources (attention, convolution, epilogue, MoE, \
-         vision tower, drafter): {listed:?}"
+         routed-expert plan and the relative-attention stack's five sources (attention, \
+         convolution, epilogue, experts, drafter; Inkling-2's tower stages are the opt vision \
+         source's): {listed:?}"
     );
 
     let manifest = std::fs::read_to_string(crate_dir.join("baseline/kernel_baseline.txt"))
@@ -168,22 +158,52 @@ fn the_baseline_list_matches_the_manifest_and_the_kernels_on_disk() {
         .expect("the build script must be readable");
     let (declared, probed) = probed_kernel_files(&build_script)
         .unwrap_or_else(|error| panic!("build.rs PROBED_KERNELS: {error}"));
-    for file in STEMLESS_PROBED {
-        assert!(
-            probed.iter().any(|entry| entry == file),
-            "build.rs PROBED_KERNELS must probe stemless source {file}"
-        );
-    }
     let mut sorted_probed: Vec<&str> = probed
         .iter()
-        .filter(|file| !STEMLESS_PROBED.contains(&file.as_str()))
         .map(|file| file.trim_end_matches(".cu"))
         .collect();
     sorted_probed.sort_unstable();
+    // The NVFP4 prefill source is probed for syntax but is not a baseline kernel: every cubin it
+    // has is an instance build (`nvfp4_prefill_sm121_i512` and its siblings), so there is no stem
+    // cubin for the baseline to compile and pin. It is named here rather than in the script so the
+    // exemption is one statement with a reason, and the assertion below keeps it strict: the source
+    // must be probed, must exist, and must not appear in the manifest. The two format routes are
+    // the same case: their cubins are second-shape builds, one per weight format, and no stem
+    // cubin exists for the baseline to pin.
+    const PROBED_NOT_BASELINED: &[&str] = &[
+        "nvfp4_prefill_sm121",
+        "dense_format_sm121",
+        "routed_format_sm121",
+        // The drafter and dense-rows sources ship a stem cubin, so their baseline pins belong in
+        // the manifest; the pins record nvcc's bytes and are written by the baseline run, which
+        // this host cannot perform (no nvcc). They are probed on every build until then.
+        "dfly2_sm121",
+        "dense_rows_sm121",
+    ];
+    let mut expected_probed = sorted_listed
+        .iter()
+        .map(|name| (*name).to_owned())
+        .chain(PROBED_NOT_BASELINED.iter().map(|name| (*name).to_owned()))
+        .collect::<Vec<String>>();
+    expected_probed.sort_unstable();
     assert_eq!(
-        sorted_probed, sorted_listed,
-        "build.rs PROBED_KERNELS ({probed:?}) and the baseline list ({listed:?}) must name the same kernels"
+        sorted_probed
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect::<Vec<String>>(),
+        expected_probed,
+        "build.rs PROBED_KERNELS ({probed:?}) and the baseline list ({listed:?}) plus the named exceptions must cover the same kernels"
     );
+    for name in PROBED_NOT_BASELINED {
+        assert!(
+            !listed.contains(name),
+            "{name} is an instance-only source and must stay out of the baseline list"
+        );
+        assert!(
+            crate_dir.join(format!("../../kernels/{name}.cu")).is_file(),
+            "{name}.cu must exist under kernels/"
+        );
+    }
     assert_eq!(
         declared,
         probed.len(),
@@ -221,7 +241,9 @@ fn the_baseline_list_matches_the_manifest_and_the_kernels_on_disk() {
         .filter(|file| {
             !listed.contains(&file.trim_end_matches(".cu"))
                 && !model_images.iter().any(|name| name == file)
-                && !STEMLESS_PROBED.contains(file)
+                && !PROBED_NOT_BASELINED
+                    .iter()
+                    .any(|name| *file == format!("{name}.cu"))
                 && *file != "rocenante_oneshot_sm121.cu"
         })
         .collect();
@@ -507,7 +529,11 @@ fn the_loader_resolves_every_name_the_pinned_baseline_uses() {
             || name == "moe_routed_device_sm121"
             || name == "moe_plan_sm121"
             || name == "pool_group_sm121"
-            || name.starts_with("inkling_")
+            || name == "relative_attention_sm121"
+            || name == "short_conv_sm121"
+            || name == "softcap_epilogue_sm121"
+            || name == "scaled_experts_sm121"
+            || name == "draft_round_sm121"
             || name.starts_with("opt_")
         {
             continue;

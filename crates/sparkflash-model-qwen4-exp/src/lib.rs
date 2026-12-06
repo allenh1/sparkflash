@@ -76,7 +76,6 @@
 
 pub mod architecture;
 pub mod checkpoint;
-pub mod codec;
 pub mod config;
 pub mod convert;
 pub mod device;
@@ -94,14 +93,13 @@ pub use checkpoint::{
     CheckpointRows, SyntheticCheckpoint, load_weights, open_ple_table, write_synthetic_checkpoint,
     write_synthetic_checkpoint_sharded,
 };
-pub use codec::QwenCodec;
 pub use config::{ConfigError, ExpertQuant, LayerKind, Qwen4ExpConfig};
 pub use forward::{ForwardError, Qwen4ExpWeights, ReferenceState, ReferenceWeights};
 pub use ngram::{NgramHead, PleHasher, PleLayout, layer_multipliers};
 pub use ple::{PleCacheCounters, PleTable, RowReader, shard_tensor_name};
 pub use sparkflash_model::{Architecture, LayerStep};
 pub use tensor::{Qwen4ExpTensorPlan, Role};
-pub use vision::{Qwen4Vision, QwenVisionCodec, VisionTowerConfig};
+pub use vision::{Qwen4Vision, VisionTowerConfig};
 
 /// The served model id.
 pub const MODEL_ID: &str = sparkflash_model::descriptor::QWEN38_FLASH_NEXT_ID;

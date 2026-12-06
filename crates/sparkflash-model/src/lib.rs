@@ -39,7 +39,9 @@ pub mod coverage;
 pub mod defaults;
 pub mod descriptor;
 pub mod dflash2;
+pub mod dfly2;
 pub mod engine;
+pub mod facts;
 pub mod format;
 pub mod gumbel;
 pub mod layout;
@@ -47,6 +49,7 @@ pub mod ledger;
 pub mod numerics;
 pub mod numerics_coverage;
 pub mod numerics_monitors;
+pub mod numerics_recorder;
 pub mod packed_bf16;
 pub mod parts;
 pub mod prof;
@@ -102,7 +105,7 @@ pub use parts::{Part, PartSet, Target, built, is_built};
 pub use prof::StageProfiler;
 pub use profile::{
     DepthMode, DraftLogitsKernel, DrafterProfile, ModelProfile, PlanProfile, ProfileError,
-    active as active_profile, install_active,
+    active as active_profile, install_active, peek as peek_profile,
 };
 pub use prompt::{PromptCodec, PromptError};
 pub use prompt_ranks::{MergedAlternative, MergedPosition};

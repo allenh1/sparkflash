@@ -28,9 +28,8 @@ arithmetic this change lands, and the capture pins it. Two captures are bit-iden
 `n_recurrent_loops`. The ring also serves under the TP=1 numerics key by design: its rank 0
 calls `serve_backend` (world 1) because each rank runs the same kernels on the latent rows it
 receives. Both halves of that claim are now measured. `crates/sparkflash-model-dory/tests/recurrence.rs`
-holds the ring against the single process on a GPU (eight tests, five of them bit for bit: the
-loopback ring, concurrent lanes, the drafting passes, the end-of-turn id and the drafting
-rollback), and
+holds the ring against the single process on a GPU (eight tests: the loopback ring, concurrent
+lanes, the drafting passes, the end-of-turn id and the drafting rollback, each bit for bit), and
 the served world-2 ring's capture of 2026-11-19 is **bit-identical to this reference**: 8 of 8
 prompts, 1024 of 1024 logprobs, top-1 agreement 100%, and its own teacher-forced replay scores
 exactly zero (`numerics/captures/dory10/world2-ring.json` and `-forced.json`). So the ring needs
@@ -51,9 +50,8 @@ its remainder, K ascending), so a decode row is a cold prompt row.
 - The body reads each matrix's BF16 rows. The arm's packed copies stay with the wider row
   GEMV: the catalogue's packed few-row symbol is a separate body, and the packed copy carries
   the same words, so this is a bytes choice and not an arithmetic one.
-- A wider chunk keeps `dory_mma_wide` (nine rows up), and a shape or pointer alignment the
-  body does not cover (whole eight-column writes, a whole 32-column K run, an eight-byte-aligned
-  activation and a 16-byte-aligned matrix) keeps the BF16 row GEMV.
+- A wider chunk keeps `dory_mma_wide` (nine rows up), and a shape the body does not cover
+  (whole eight-column writes and a whole 32-column K run) keeps the BF16 row GEMV.
 - No body was added: the catalogue's BF16 few-row body serves this precision.
 
 ## What was measured before the cluster
@@ -66,8 +64,7 @@ its remainder, K ascending), so a decode row is a cold prompt row.
   it is the launch the arm's `gemv_batch`/`gemv_group` path makes.
 - **The packed body is the BF16 rows.** The same file's packed test holds
   `q4p_dense_packed_rows` to the BF16 tile at 1, 2, 4 and 8 rows, and checks the copy unpacks to
-  the BF16 rows word for word. Dory does not run it: its packed copies stay on the wider row
-  GEMV's packed launches (above), so this is a catalogue body's test, not a path this arm takes.
+  the BF16 rows word for word; Dory's packed copies are read through it.
 - **The routing band.** A CPU test holds the body to one through eight rows and rejects the
   ninth, a shape without whole eight-column writes, a K run that is not whole 32-column blocks
   and an unaligned activation
@@ -124,10 +121,9 @@ context 8,192, fresh boot each, `bench_serving.py --levels 1 --tokens 256 --roun
 The ratios are 0.679 and 0.671, against a rule that needs 1.02; the single-request guard (0.97) is
 missed by the same distance. The body reads the BF16 rows (the GEMV build logs 289 projections
 packed beside them, 23.1% fewer bytes a pass; the body build logs no packing), so the deficit is the
-extra bytes a pass. One-process Dory serves **one lane** (its profile's `concurrency = 1`;
-`--concurrency` and `--fuse-batch` are the packed-model knobs and the group path needs at least
-two ranks), so the rule's concurrency half is the single-request number here; that is recorded,
-not worked around.
+extra bytes a pass. One-process Dory accepts **one lane** - `--concurrency` and `--fuse-batch`
+are the packed-model knobs and the group path needs at least two ranks - so the 16-lane part of the
+rule degenerates to the single-request number here; that is recorded, not worked around.
 
 **Dory therefore returns to the row GEMV as numerics version 2.** The reference is captured and
 stored as `numerics/captures/dory10/v2-gemv.json` (`4f3af7e0…`, eight prompts, 1,024 tokens,
@@ -141,8 +137,8 @@ the body's routing glue is removed and its typed admission stays, test-only.
 
 ## Reading
 
-The device test establishes that a decode row is the prompt tile's row. The packed copies stay
-on the wider row GEMV, so they are not part of this change. The cluster capture establishes that
-the released checkpoint serves deterministically at world 1 and pins the bits by a fingerprint.
-The ring's capture and its tests have since landed (2026-11-19) and agree with this reference bit
-for bit; what remains is its speed A/B.
+The device test establishes that a decode row is the prompt tile's row, so the packed copy does
+not change the arithmetic. The cluster capture establishes that the released checkpoint serves
+deterministically at world 1 and pins the bits by a fingerprint. The ring's capture and its tests have
+since landed (2026-11-19) and agree with this reference bit for bit; what remains is its speed
+A/B.

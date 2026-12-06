@@ -57,7 +57,6 @@ use serde_json::{Value, json};
 use sparkflash_device::resident::{
     CHAIN_LAYERS, HeaderEntry, MTP_LAYERS, OperandLayout, ResidentPlan,
 };
-use sparkflash_engine::safetensors::{CheckpointIndex, SafeTensorsSource};
 
 /// The stage name in --run-stage.
 pub const STAGE: &str = "attn-operands";
@@ -242,16 +241,10 @@ fn run_lines(args: &[&str]) -> Result<(GateOutcome, PathBuf), String> {
     }
     // The format the configuration declares is the one this gate judges headers against: a
     // 128-tile release is refused here rather than bound as a B12x operand.
-    // `--tensor-index` without `--checkpoint` is a documented form, but the rank geometry and
-    // the declared formats are the plan's: without one this refuses by name rather than reading
-    // a process-global that was never installed (which panics in a release build).
-    let Some(description) = crate::plan::installed() else {
-        return Err(
-            "attn operands: no plan is installed, so the rank geometry has no model description; pass --checkpoint or open the checkpoint first"
-                .to_string(),
-        );
+    let config = match crate::plan::installed() {
+        Some(description) => description.values().clone(),
+        None => crate::plan::cached_values().clone(),
     };
-    let config = description.values().clone();
     let (entries, source) = load_entries(&args, &config)?;
     let plan = ResidentPlan::plan(args.rank, args.world, entries)
         .map_err(|error| format!("plan rank {}: {error}", args.rank))?;
@@ -293,12 +286,13 @@ fn load_entries(
         .as_ref()
         .ok_or_else(|| "one of --tensor-index or --checkpoint is required".to_string())?;
     let index_path = dir.join("model.safetensors.index.json");
-    let index = CheckpointIndex::load(&index_path)
-        .map_err(|error| format!("read the checkpoint index: {error}"))?;
-    let source = SafeTensorsSource::open(dir.clone(), &index_path)
+    let source = sparkflash_model::layout::open_checkpoint(dir.clone(), &index_path)
         .map_err(|error| format!("open the checkpoint {}: {error}", dir.display()))?;
+    // The source's index, not the file's: it answers to the layout's slots.
+    let index = source.index();
     let mut entries = Vec::with_capacity(index.weight_map.len());
-    for name in index.names() {
+    // A stacked expert tensor is planned by its views' per-expert names.
+    for name in source.planned_names() {
         let header = source
             .header(name)
             .map_err(|error| format!("{name}: {error}"))?;
@@ -433,7 +427,7 @@ fn evaluate(
                 inner: planned_inner,
                 ..
             }) if (planned_cols, planned_inner) == (*cols, *inner) => chain_b12x += 1,
-            Some(OperandLayout::B12x { .. } | OperandLayout::B12xBf16 { .. }) => {
+            Some(OperandLayout::B12x { .. }) => {
                 return Err(format!(
                     "{name}: the plan tiles a different geometry than the rank's {cols}x{inner}"
                 ));
@@ -494,7 +488,7 @@ fn evaluate(
                                 .map_or("stored", |format| format.scale_values().name())
                         ));
                     }
-                    Some(OperandLayout::B12x { .. } | OperandLayout::B12xBf16 { .. }) => {
+                    Some(OperandLayout::B12x { .. }) => {
                         return Err(format!(
                             "{scale_name}: a scale grid must be stored, not tiled"
                         ));
@@ -515,21 +509,6 @@ fn evaluate(
                     weight_bytes,
                     scale_bytes,
                 });
-            }
-            OperandLayout::B12xBf16 {
-                cols,
-                inner,
-                weight_bytes,
-            } => {
-                blocked.push(json!({
-                    "name": shard.name,
-                    "leaf": leaf,
-                    "reason": "BF16 host-weight attention projection has no FP8 B12x scale grid on the M=1 FP8 census",
-                    "layout": "b12x-bf16",
-                    "cols": cols,
-                    "inner": inner,
-                    "bytes": weight_bytes,
-                }));
             }
             OperandLayout::Stored { dtype, bytes } => {
                 blocked.push(json!({

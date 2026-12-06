@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! The Qwen FP8 grouped prefill's three kernels on the device, against a scalar oracle:
-//! q4p_moe_gate_up_fp8, q4p_moe_swiglu_fp8 and q4p_moe_down_fp8.
+//! bulk_moe_gate_up_fp8, bulk_moe_swiglu_fp8 and bulk_moe_down_fp8.
 //!
 //! The plan's sorted array is a non-identity permutation in both cases: gate/up must read each
 //! item's *token* row and write its *slot* row, SwiGLU maps those rows one to one, and down must
@@ -92,9 +92,9 @@ fn run_case(cuda: &Cuda, case: &Case<'_>) -> f32 {
             .unwrap_or_else(|error| panic!("{name}: {error}"))
             .1
     };
-    let gate_up = load("q4p_moe_gate_up_fp8");
-    let swiglu = load("q4p_moe_swiglu_fp8");
-    let down = load("q4p_moe_down_fp8");
+    let gate_up = load("bulk_moe_gate_up_fp8");
+    let swiglu = load("bulk_moe_swiglu_fp8");
+    let down = load("bulk_moe_down_fp8");
     let mut rng = Lcg(0x4650_3847 ^ (topk as u64) << 8 ^ experts as u64);
 
     // Per expert: gate [intermediate][hidden] and up, then down [hidden][intermediate], each one

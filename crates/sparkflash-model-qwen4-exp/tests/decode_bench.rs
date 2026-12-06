@@ -32,7 +32,7 @@ use sparkflash_model_qwen4_exp::device::{
     tiled_gemv_e4m3_splits, tiled_gemv_splits,
 };
 
-/// Rows a down-pass warp owns, mirroring `Q4E_DOWN_ROWS_PER_WARP`.
+/// Rows a down-pass warp owns, mirroring `TOKEN_DOWN_ROWS_PER_WARP`.
 const DOWN_ROWS: usize = 4;
 
 /// Launches timed together.
@@ -125,17 +125,17 @@ fn decode_kernels_at_the_released_shapes() {
     let Some(cuda) = open() else {
         return;
     };
-    let gemv = kernel(&cuda, "q4e_gemv_bf16");
-    let tiled = kernel(&cuda, "q4e_gemv_tiled_bf16");
-    let tiled_e4m3 = kernel(&cuda, "q4e_gemv_tiled_e4m3");
-    let tiled_down = kernel(&cuda, "q4e_hyper_down_tiled");
-    let tiled_up = kernel(&cuda, "q4e_hyper_up_tiled");
-    let gemv4 = kernel(&cuda, "q4e_gemv4_bf16");
-    let hyper_down = kernel(&cuda, "q4e_hyper_down");
-    let hyper_up = kernel(&cuda, "q4e_hyper_up");
+    let gemv = kernel(&cuda, "token_gemv_bf16");
+    let tiled = kernel(&cuda, "token_gemv_tiled_bf16");
+    let tiled_e4m3 = kernel(&cuda, "token_gemv_tiled_e4m3");
+    let tiled_down = kernel(&cuda, "token_hyper_down_tiled");
+    let tiled_up = kernel(&cuda, "token_hyper_up_tiled");
+    let gemv4 = kernel(&cuda, "token_gemv4_bf16");
+    let hyper_down = kernel(&cuda, "token_hyper_down");
+    let hyper_up = kernel(&cuda, "token_hyper_up");
     let (_, recur) = cuda
-        .load_named_shared(embedded_cubin(), "q4e_gdn_recur", 128 * 128 * 4)
-        .expect("q4e_gdn_recur with its staged state");
+        .load_named_shared(embedded_cubin(), "token_gdn_recur", 128 * 128 * 4)
+        .expect("token_gdn_recur with its staged state");
     let mut total = 0;
     let x = filled(&cuda, 8 * 16_384 * 4, &mut total);
     let y = cuda.alloc(8 * 248_320 * 4, &mut total).expect("y");
@@ -441,8 +441,8 @@ fn decode_kernels_at_the_released_shapes() {
     {
         let (hidden, inter, topk, experts) = (2560_usize, 640_usize, 10_usize, 512_usize);
         let permute = plan_kernel(&cuda);
-        let gate_up = moe_kernel(&cuda, "q4e_expert_gate_up");
-        let down = moe_kernel(&cuda, "q4e_expert_down");
+        let gate_up = moe_kernel(&cuda, "token_expert_gate_up");
+        let down = moe_kernel(&cuda, "token_expert_down");
         let (gate_bytes, gate_scale_bytes) = (inter * hidden / 2, inter * hidden / 16);
         let (down_bytes, down_scale_bytes) = (hidden * inter / 2, hidden * inter / 16);
         let expert_bytes = 2 * (gate_bytes + gate_scale_bytes) + down_bytes + down_scale_bytes;

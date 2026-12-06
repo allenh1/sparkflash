@@ -102,9 +102,6 @@ fn numerics(declaration: &ArmLedger) -> &'static str {
 }
 
 /// Entry point called by `main.rs` with the arguments after `arms`.
-///
-/// `sparkflash arms [--list|--ledger] | --crate ARM`: the serving arms, the strategy ledger
-/// each states, or one arm's crate and switches.
 pub fn run(mut args: impl Iterator<Item = String>) -> ExitCode {
     const USAGE: &str = "usage: sparkflash arms [--list] [--ledger] | --crate ARM";
     let mut list = false;

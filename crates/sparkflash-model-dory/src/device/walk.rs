@@ -231,37 +231,6 @@ struct Window {
     real: usize,
     /// The position a prompt chunk's batch starts at.
     from: usize,
-    /// The pass row of the window's first own row: a pass that runs in several windows is
-    /// headed at a pass-relative row, and this is where the window begins in it.
-    pass_first: usize,
-}
-
-impl Window {
-    /// The window's own rows: its pass rows past the tile rows it re-ran.
-    fn tokens(&self) -> usize {
-        self.real - self.first
-    }
-
-    /// The batch row a pass row's head reads: the row less the window's pass offset, moved past
-    /// the rows the window re-ran to reach its first query tile.
-    fn head_index(&self, row: usize, count: usize) -> Result<usize, BackendError> {
-        let local = row
-            .checked_sub(self.pass_first)
-            .filter(|local| local + count <= self.tokens())
-            .ok_or_else(|| {
-                BackendError::new(
-                    DEVICE,
-                    format!(
-                        "the head is asked for {} row(s) from row {row} of a window that holds \
-                         rows {}..{}",
-                        count,
-                        self.pass_first,
-                        self.pass_first + self.tokens()
-                    ),
-                )
-            })?;
-        Ok(self.first + local)
-    }
 }
 
 /// One walk's state: the open window.
@@ -416,32 +385,6 @@ fn lane_refusal(lanes: usize) -> BackendError {
     )
 }
 
-/// The rows of a per-loop prompt's first query tile a pass re-runs: where its history sits in
-/// the tile. [PlanHost::windows] and [PlanHost::begin_window] both take the lead from the
-/// history, so a lane a failed window left behind its history plans the same split it re-runs.
-fn window_lead(per_loop: bool, history: usize) -> usize {
-    if per_loop { history % PREFILL_Q } else { 0 }
-}
-
-/// How a per-loop prompt's rows split into windows that each fit one batch with the rows of
-/// their first query tile re-run: the first window takes the batch less the tile position, and
-/// every later one the whole batch, since a batch is a whole number of tiles.
-fn window_split(per_loop: bool, history: usize, rows: usize) -> Vec<usize> {
-    if !per_loop || rows == 0 {
-        return vec![rows];
-    }
-    let mut left = rows;
-    let mut lead = window_lead(per_loop, history);
-    let mut windows = Vec::new();
-    while left > 0 {
-        let take = left.min(PREFILL_BATCH - lead);
-        windows.push(take);
-        left -= take;
-        lead = 0;
-    }
-    windows
-}
-
 impl PlanHost for DoryHost {
     type Parts = DoryParts;
     type Frame = Frame;
@@ -456,7 +399,6 @@ impl PlanHost for DoryHost {
         passes: PassMask::TOKEN_ROWS.union(PassMask::BULK),
         segments: Segments::Many,
         state: StateKind::Positional,
-        group: State::Off("a single process; the ring is its multi-rank shape"),
         // The arm's own four rows, word for word the declaration in
         // `sparkflash_model::ARM_LEDGERS`; a test below holds them equal. The token row is the
         // same one the profile check that refuses `decode.tensor_cores = true` reads.
@@ -467,9 +409,7 @@ impl PlanHost for DoryHost {
             ),
             token: State::Off("warp-dot row kernels; decode.tensor_cores=true is refused"),
             stored: State::Native("BF16 weights and a BF16 KV cache throughout"),
-            rewind: State::Native(
-                "a prompt that goes back to its last prompt's end, all but its last id",
-            ),
+            rewind: State::Native("a prompt that goes back to the last prompt's end"),
         },
     };
     // The penalties, temperature, top-k and top-p run on the host over the row every step
@@ -492,27 +432,6 @@ impl PlanHost for DoryHost {
     // A prompt chunk's rows; a step's lanes are fewer.
     fn pass_rows(&self) -> usize {
         PREFILL_BATCH
-    }
-
-    /// A per-loop prompt re-runs the rows of its first query tile before the chunk, so its first
-    /// window takes the batch less those rows; every later window starts on a tile boundary,
-    /// because each moves the position by a whole batch (a multiple of [`PREFILL_Q`]).
-    fn windows(
-        &self,
-        pass: PlanPass,
-        segments: &PlanRows<'_, '_, StageCore>,
-    ) -> Result<Vec<usize>, BackendError> {
-        let rows: usize = segments.iter().map(|(_, ids)| ids.len()).sum();
-        let [(seq, ids)] = segments else {
-            return Ok(vec![rows]);
-        };
-        if !self.per_loop || !matches!(pass.kind, PassKind::Bulk { .. }) {
-            return Ok(vec![rows]);
-        }
-        // The lead is the sequence's history's, as [Self::begin_window] takes it: a window that
-        // failed before its tail can leave the lane at the tile lead it rewound to, which is
-        // below the history and a whole tile, while the pass still starts at the history's end.
-        Ok(window_split(self.per_loop, seq.history().len(), ids.len()))
     }
 
     fn limits(&self) -> Limits {
@@ -558,25 +477,23 @@ impl PlanHost for DoryHost {
                 // A prompt row's bits are the tile the prompt's own chunks gave it, so a pass
                 // that does not start on a query tile re-runs the few rows of the tile before
                 // it, and a pass too narrow for the wide tile is padded to one.
+                let start = if self.per_loop {
+                    position % PREFILL_Q
+                } else {
+                    0
+                };
                 let kept = seq.history().len();
-                let start = window_lead(self.per_loop, kept);
-                // The pass starts where the sequence's history ends. A window that failed
-                // before its tail may have left the lane at its tile lead; the same lead is
-                // computed again from the history, and the rewind below is idempotent.
-                if position > kept {
+                if kept < start || position != kept {
                     return Err(BackendError::new(
                         DEVICE,
-                        format!(
-                            "the lane is at {position} and the sequence holds {kept} ids: a pass \
-                             cannot start past its own history"
-                        ),
+                        format!("the pass starts at {position} and the sequence holds {kept} ids"),
                     ));
                 }
                 let mut run: Vec<u32> = Vec::with_capacity(start + tokens.len() + PREFILL_Q);
                 run.extend_from_slice(&seq.history()[kept - start..]);
                 run.extend_from_slice(tokens);
                 let real = run.len();
-                let from = kept - start;
+                let from = position - start;
                 // A narrow pass takes the wide tile, as the arm's own prompt loop's chunks did;
                 // the room left in the context caps the padding, and with less than a wide batch
                 // left the pass runs its rows alone.
@@ -590,20 +507,14 @@ impl PlanHost for DoryHost {
                     Some(pad) => padded(&run, pad),
                     None => run,
                 };
-                // The batch starts where the lane will rewind to, not where it stands: a prompt
-                // whose re-run rows reach exactly the context's end fits, and checking from the
-                // position would read it as past it.
-                seq.lane.check_rows_at(from, batch.len())?;
+                seq.lane.rewind(from)?;
+                seq.lane.check_rows(batch.len())?;
                 *open = Window {
                     batch,
                     first: start,
                     real,
                     from,
-                    pass_first: window.first,
                 };
-                // The window is recorded before the lane moves into it: a lane that refuses the
-                // rewind leaves a window `abandon_window` can drop, not a half-open one.
-                seq.lane.rewind(from)?;
             }
             PassKind::TokenRows => {
                 if segments.len() > LANE_BATCH {
@@ -621,20 +532,9 @@ impl PlanHost for DoryHost {
                         ));
                     };
                     seq.lane.check_rows(1)?;
-                    if seq.lane.position() != seq.history().len() {
-                        return Err(BackendError::new(
-                            DEVICE,
-                            format!(
-                                "the lane is at {} and the sequence holds {} ids: a step starts +                                 where its history ends",
-                                seq.lane.position(),
-                                seq.history().len()
-                            ),
-                        ));
-                    }
                     open.batch.push(*token);
                 }
-                (open.first, open.real, open.from, open.pass_first) =
-                    (0, segments.len(), 0, window.first);
+                (open.first, open.real, open.from) = (0, segments.len(), 0);
             }
             PassKind::Paired { .. } | PassKind::Verify { .. } => {
                 return Err(BackendError::new(
@@ -673,13 +573,6 @@ impl PlanHost for DoryHost {
         Ok(())
     }
 
-    /// A window that failed before its tail: its batch and offsets are dropped, so the next
-    /// pass does not read a half-run window. A prompt lane left at its tile lead is recovered by
-    /// the next window, which computes the lead from the sequence's history.
-    fn abandon_window(&self, scratch: &DoryScratch) {
-        *scratch.window.borrow_mut() = Window::default();
-    }
-
     fn ends(&self, token: u32) -> bool {
         self.shared.config.next_token(token).is_none()
     }
@@ -691,10 +584,9 @@ impl PlanHost for DoryHost {
     }
 
     /// A sliding block's cache holds its window and one prompt chunk, so the rows a rewind to
-    /// the prompt's end reads survive a reply of at most [`PREFILL_BATCH`] positions, less the
-    /// rows a pass re-runs to reach its first query tile ([`PREFILL_Q`] - 1 at most).
+    /// the prompt's end reads survive a reply of at most [`PREFILL_BATCH`] positions.
     fn rewind_slack(&self) -> usize {
-        PREFILL_BATCH - (PREFILL_Q - 1)
+        PREFILL_BATCH
     }
 
     /// A lane's caches are its own, sized for the context when it opens.
@@ -769,10 +661,17 @@ impl PlanHost for DoryHost {
         count: usize,
     ) -> Result<Vec<f32>, BackendError> {
         let open = scratch.window.borrow();
-        let index = open.head_index(first, count)?;
+        let rows = open.real - open.first;
+        if first + count > rows {
+            return Err(BackendError::new(
+                DEVICE,
+                format!("the head is asked for row {} of {rows}", first + count - 1),
+            ));
+        }
         let mut logits = Vec::with_capacity(count * self.vocab());
-        for row in index..index + count {
-            head_rows(&self.shared, &self.scratch, open.real, row..row + 1)?;
+        for row in first..first + count {
+            let index = open.first + row;
+            head_rows(&self.shared, &self.scratch, open.real, index..index + 1)?;
             logits.extend(logits_rows(&self.shared, &self.scratch, 1)?.swap_remove(0));
         }
         Ok(logits)
@@ -798,126 +697,6 @@ mod tests {
 
     use super::*;
     use crate::DoryDeviceBackend;
-
-    #[test]
-    fn a_rewind_leaves_the_rows_the_first_tile_re_runs() {
-        // The sliding ring keeps its window and one prompt chunk; a pass re-runs up to
-        // PREFILL_Q - 1 rows before its first tile, so the slack is the batch less those rows.
-        assert_eq!(PREFILL_BATCH - (PREFILL_Q - 1), 4_081);
-    }
-
-    #[test]
-    fn a_prompt_chunk_splits_so_its_first_tile_fits_one_batch() {
-        // A prompt that starts five rows into a tile re-runs those five: its first window takes
-        // the batch less them, and the rest follows in whole batches (a batch is a whole number
-        // of tiles, so every later window starts on one).
-        assert_eq!(
-            window_split(true, 5, 5_000),
-            vec![PREFILL_BATCH - 5, 5_000 - (PREFILL_BATCH - 5)]
-        );
-        assert_eq!(window_split(true, 0, PREFILL_BATCH), vec![PREFILL_BATCH]);
-        let lead = 63 % PREFILL_Q;
-        assert_eq!(
-            window_split(true, 63, PREFILL_BATCH),
-            vec![PREFILL_BATCH - lead, lead]
-        );
-        assert_eq!(window_split(true, 7, 3), vec![3]);
-        // Without the loop's per-pass batches a pass is token-at-a-time and takes one window.
-        assert_eq!(window_split(false, 5, 1), vec![1]);
-        for &start in &[0, 5, 63] {
-            let mut position = start;
-            for window in window_split(true, start, 9_000) {
-                assert!(window + position % PREFILL_Q <= PREFILL_BATCH);
-                position += window;
-            }
-            assert_eq!(position, start + 9_000);
-        }
-    }
-
-    #[test]
-    fn a_pass_plans_the_lead_its_window_re_runs() {
-        // A window that failed before its tail leaves the lane at the tile lead it rewound to,
-        // which is a whole tile below the history. Both the split and the window take the lead
-        // from the history, so the first window still takes the batch less it and re-runs the
-        // rows it left room for, rather than a whole batch plus them.
-        let history = (PREFILL_Q * 3) + 5;
-        let lead = window_lead(true, history);
-        assert_eq!(lead, 5);
-        let split = window_split(true, history, 5_000);
-        assert_eq!(split[0], PREFILL_BATCH - lead);
-        assert_eq!(split[0] + lead, PREFILL_BATCH);
-        // A history on a tile boundary re-runs nothing, and a single-process pass never leads.
-        assert_eq!(window_lead(true, PREFILL_Q * 4), 0);
-        assert_eq!(window_lead(false, 5), 0);
-    }
-
-    #[test]
-    fn a_window_checks_its_rows_from_the_rewind_point() {
-        // The window's batch runs from the rewind point, where the lane starts, not from the
-        // position it holds until the rewind: a batch reaching exactly the context's end fits,
-        // while the same batch measured from the history one tile in would not.
-        assert!(crate::device::chunk_fits(0, PREFILL_BATCH, PREFILL_BATCH));
-        assert!(!crate::device::chunk_fits(5, PREFILL_BATCH, PREFILL_BATCH));
-        assert!(crate::device::chunk_fits(
-            PREFILL_BATCH,
-            PREFILL_Q,
-            PREFILL_BATCH + PREFILL_Q
-        ));
-    }
-
-    /// The last window of a split prompt is headed at a pass-relative row: the runtime heads
-    /// the pass's last row, and the window maps it past its own pass offset and tile lead.
-    #[test]
-    fn a_split_prompts_head_reads_its_last_windows_row() {
-        // A batch of rows at position 63: the first window takes the batch less the tile lead
-        // and the second the rows that were left, at the first window's pass row.
-        let windows = window_split(true, 63, PREFILL_BATCH);
-        let lead = 63 % PREFILL_Q;
-        assert_eq!(windows, vec![PREFILL_BATCH - lead, lead]);
-        let left = windows[1];
-        let pass_first = windows[0];
-        let last = Window {
-            batch: Vec::new(),
-            first: 0,
-            real: left,
-            from: pass_first,
-            pass_first,
-        };
-        // The pass's last row is the last window's last row, at the batch's row for it.
-        assert_eq!(last.head_index(PREFILL_BATCH - 1, 1).unwrap(), left - 1);
-        assert_eq!(last.head_index(pass_first, 1).unwrap(), 0);
-        // A row the window does not hold, or more rows than it has, is a refusal.
-        assert!(last.head_index(pass_first - 1, 1).is_err());
-        assert!(last.head_index(PREFILL_BATCH - 1, 2).is_err());
-        // A re-run tile leads the batch: the window's first own row is past it.
-        let lead = Window {
-            batch: Vec::new(),
-            first: 7,
-            real: 7 + 9,
-            from: 0,
-            pass_first: 0,
-        };
-        assert_eq!(lead.head_index(0, 1).unwrap(), 7);
-        assert_eq!(lead.head_index(8, 1).unwrap(), 15);
-        assert!(lead.head_index(9, 1).is_err());
-    }
-
-    /// The boot ledger is the registration preview: every row `ledger_for` derives equals the
-    /// arm's declared row, so `sparkflash arms --ledger` and a Dory boot cannot disagree. The
-    /// ring's own boot overrides the live rows (its lanes, its prompt schedule, its drafter) on
-    /// top of the same declaration.
-    #[test]
-    fn the_boot_ledger_is_the_declaration() {
-        use sparkflash_runtime::{Mode, Strategy, ledger_for};
-        let declared = sparkflash_model::ledger_for_arm("Dory").expect("the Dory declaration");
-        let derived = ledger_for::<super::DoryWalk>();
-        for strategy in Strategy::ALL {
-            let state = declared
-                .state(strategy)
-                .expect("every strategy is declared");
-            assert_eq!(derived.mode(strategy), Mode::from(state), "{strategy:?}");
-        }
-    }
 
     /// The arm as the record and the generated checks name it: a marker with the walk's own
     /// name, since the walk is the runtime's type. Its fixture is the crate's tiny ring

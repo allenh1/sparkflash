@@ -24,14 +24,15 @@ use crate::plan::{
 use crate::resolver::PlanContext;
 
 /// The selected tokens a grouped attention body stages in shared memory
-/// (`Q4E_ATTN_GROUP_SELECTED`, kernels/qwen4_attn_sm121.cu); a configuration that selects more
-/// attends through `q4e_attn`.
+/// (`TOKEN_ATTN_GROUP_SELECTED`, kernels/token_attention_sm121.cu); a configuration that selects more
+/// attends through `token_attn`.
 pub const GQA_GROUP_SELECTED: usize = 2052;
 
 /// The grouped attention bodies by the query heads one block computes, in the order a
 /// configuration takes them: the first whose head count divides its query groups. Six is a
 /// four-rank group's share of Qwen3.8's twelve.
-pub const GQA_GROUP_KERNELS: [(usize, &str); 2] = [(4, "q4e_attn_group"), (6, "q4e_attn_group6")];
+pub const GQA_GROUP_KERNELS: [(usize, &str); 2] =
+    [(4, "token_attn_group"), (6, "token_attn_group6")];
 
 /// A grouped attention body's dynamic shared memory over `heads` heads: a row of logits and a
 /// block of reduction floats for each head, then the token's selection (45,136 bytes at four
@@ -42,8 +43,8 @@ pub const fn gqa_group_shared_bytes(heads: usize) -> u32 {
 }
 
 /// The body one grouped-query attention launch runs: how many query heads a block computes
-/// together, its symbol and its dynamic shared memory. One head is `q4e_attn`, which reserves
-/// none. Every body computes each head as `q4e_attn` would, so the choice moves no bits.
+/// together, its symbol and its dynamic shared memory. One head is `token_attn`, which reserves
+/// none. Every body computes each head as `token_attn` would, so the choice moves no bits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GqaBody {
     /// The query heads a block computes.
@@ -58,7 +59,7 @@ impl GqaBody {
     /// The per-head body, which takes any configuration.
     pub const PER_HEAD: Self = Self {
         heads: 1,
-        symbol: "q4e_attn",
+        symbol: "token_attn",
         shared_bytes: 0,
     };
 
@@ -189,8 +190,8 @@ impl AttentionPlan {
                 gqa_selected(&requirement.geometry, context_len),
                 |_| true,
             ) {
-                body if body == GqaBody::PER_HEAD => &["q4e_attn"][..],
-                body => &[body.symbol, "q4e_attn"][..],
+                body if body == GqaBody::PER_HEAD => &["token_attn"][..],
+                body => &[body.symbol, "token_attn"][..],
             },
             _ => symbols_for(kind, requirement.precision()),
         };
@@ -396,22 +397,24 @@ const fn symbols_for(kind: AttentionKind, precision: Precision) -> &'static [&'s
             Precision::Bf16 => &[
                 "flash_mla_csa2_seq_sm121",
                 "opt_bulk_attn",
-                "glm_prefill_mla_attend",
+                "sparse_mla_attend",
             ],
             Precision::Fp8E4M3 => &[
-                "glm_prefill_mla_attend",
-                "glm_prefill_mla_attend_bf16a",
-                "q4e_glm_mla_attend",
+                "sparse_mla_attend",
+                "sparse_mla_attend_bf16a",
+                "token_sparse_mla_attend",
             ],
-            Precision::F32 => &["opt_bulk_attn", "glm_prefill_mla_attend"],
+            Precision::F32 => &["opt_bulk_attn", "sparse_mla_attend"],
             // No attention body reads 4-bit weights: the MLA projections are MXFP8 and the cache
             // is E4M3/mxfp8. A 4-bit operand here is a plan error, not a missing build.
             Precision::NvFp4 | Precision::MxFp4 => &[],
         },
-        AttentionKind::Gqa { .. } => &["q4e_attn"], // replaced below for 4/6-head groups
-        AttentionKind::Sparse { .. } => {
-            &["flash_mla_csa2_seq_sm121", "q4e_qsa_pick", "q4e_glm_pick"]
-        }
+        AttentionKind::Gqa { .. } => &["token_attn"], // replaced below for 4/6-head groups
+        AttentionKind::Sparse { .. } => &[
+            "flash_mla_csa2_seq_sm121",
+            "token_qsa_pick",
+            "token_sparse_pick",
+        ],
         AttentionKind::Csa2 { .. } => &["opt_pool_rows", "compressed_append_sm121"],
     }
 }
@@ -533,8 +536,8 @@ impl SplitKvDecodePlan {
                 KernelPhase::for_rows(attention.rows),
                 &[
                     "opt_flash_mla_csa2_seq",
-                    "glm_prefill_mla_attend",
-                    "q4e_glm_mla_attend",
+                    "sparse_mla_attend",
+                    "token_sparse_mla_attend",
                 ],
             )?
             .id();

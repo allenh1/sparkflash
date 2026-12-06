@@ -41,21 +41,79 @@ use std::sync::{Arc, Mutex};
 /// there and SPARKFLASH_VISION is not 0.
 pub const VISION_CUBIN: &str = "opt_vision_sm121.cubin";
 
+/// GLM's vision tower, which is its own image: the four GLM-only bodies (the patch kernel, the
+/// merge, the per-head q/k norm and the clamped activation, plus the merger's two) live here, not
+/// in the released tower's cubin.
+pub const TEMPORAL_VISION_CUBIN: &str = "temporal_vision_sm121.cubin";
+
+/// The axial-rope tower's image (Inkling-2's ViT): its zero-padded patchify, biased LayerNorm,
+/// axial rotary and layer-scaled residual add, with the shared GEMM and attention and the span-row
+/// copy at its language model's width.
+pub const AXIAL_VISION_CUBIN: &str = "axial_vision_sm121.cubin";
+
 /// Whether the device path serves images with the cubins in `cubins`: every rank asks the same
 /// question of the same staged directory, so every rank gives the same answer.
+///
+/// `values` are the served model's: the serve's front reads them from the checkpoint it planned,
+/// before an epoch installs the plan; the epoch reads the installed description's.
 #[must_use]
-pub fn vision_enabled(cubins: &Path) -> bool {
+pub fn vision_enabled(cubins: &Path, values: &sparkflash_engine::config::ModelConfig) -> bool {
     sparkflash_model::active_profile()
         .diagnostics
         .vision
         .unwrap_or(true)
         && cubins.join(VISION_CUBIN).is_file()
+        && tower_refusal(values).is_none()
+}
+
+/// Why the base opens no tower for the model whose values are `values`, if it opens none. Such a
+/// serve takes text only: a request carrying an image is refused by name, and the boot check
+/// judges the language parts alone.
+///
+/// A checkpoint that states no tower (no `vision_config`, so no `vision_n_layers`) has none to
+/// open, whatever cubins are staged: a text-only decoder is one. A grouped-query stack with a
+/// multimodal rotary is the other (Qwen3.8's): the base turns a text token's rotary with its
+/// three positions equal, and an image's positions differ by axis.
+#[must_use]
+pub fn tower_refusal(values: &sparkflash_engine::config::ModelConfig) -> Option<String> {
+    if !values.vision_enabled() {
+        return Some("vision: the checkpoint states no vision tower".to_owned());
+    }
+    values
+        .gqa
+        .and_then(|geometry| geometry.refuse_unbuilt("vision", false).err())
+}
+
+/// The image placeholder's id, from the plan's own description.
+///
+/// It is a fact of the checkpoint, not of this crate: V4.1's is 129,264 and GLM-5.3-Flash's is
+/// 154,854, and the plan reads whichever the served description names.
+/// None when the description names no placeholder: then no id stands for an image.
+#[must_use]
+pub fn image_token_id() -> Option<u32> {
+    crate::plan::cached_values().image_token_id
 }
 
 /// The rank that runs the vision tower: the owner of the image placeholder's embedding row.
+/// A stack with no placeholder has no tower and no image to send it; rank 0 then.
 #[must_use]
 pub fn tower_rank() -> usize {
-    sparkflash_vision::IMAGE_TOKEN_ID as usize / crate::plan::vocab_per_rank()
+    image_token_id().map_or(0, |id| id as usize / crate::plan::vocab_per_rank())
+}
+
+/// Whether every rank runs the tower: a stack whose width the rows family has no build for
+/// (Inkling's 4,608) embeds on each rank from the whole table, with no exchanged gather for one
+/// rank's image rows to ride. Each rank then encodes the image itself and splices its own rows
+/// after its gather; the tower is the same body on the same canvas, so the ranks' rows agree.
+#[must_use]
+pub fn tower_on_every_rank() -> bool {
+    !crate::rows_family::is_built(crate::plan::cached_values().dim)
+}
+
+/// Whether rank `rank` runs the tower ([tower_rank], or every rank by [tower_on_every_rank]).
+#[must_use]
+pub fn runs_tower(rank: usize) -> bool {
+    tower_on_every_rank() || rank == tower_rank()
 }
 
 /// A structured-output constraint a request carries: the schema, and the table that turns it into
@@ -134,6 +192,14 @@ pub struct DeviceJob {
     /// sampled greedily over the ids the schema admits; a drafted row is masked by the automaton
     /// state at its own position.
     pub constraint: Option<Arc<ConstraintSpec>>,
+    /// Teacher forcing: the token ids fed instead of the head's picks, one per emitted token, so
+    /// `max_tokens` is their count. Empty for an ordinary request; a forced request is greedy,
+    /// unconstrained and [`Self::scored`].
+    pub forced_tokens: Vec<u32>,
+    /// Whether every emitted token's row is scored: the head gathers that row's whole vocabulary
+    /// of raw logits and the link's [`DeviceLink::emit`] carries it (logprobs). A scored request
+    /// decodes on the plain step.
+    pub scored: bool,
 }
 
 /// Why a device request ended.
@@ -212,7 +278,10 @@ pub trait DeviceLink: Send {
     /// Sequence `seq`'s tokens from this tick (its first carries the prefill's token). `last` is
     /// true when the sequence ends with them. When rank 0's stream must end before that (a stop
     /// string, the client left), its next tick cancels the sequence.
-    fn emit(&mut self, seq: u64, tokens: &[u32], last: bool);
+    ///
+    /// `scores` is empty unless the request is [scored](DeviceJob::scored); then it holds one row
+    /// a token, in order: that position's whole vocabulary of raw logits, in id order.
+    fn emit(&mut self, seq: u64, tokens: &[u32], scores: &[Vec<f32>], last: bool);
 
     /// Sequence `seq` ended: its outcome, or the error that ended it. A step's error is fatal to
     /// the group (the ranks may have desynchronised): the loop ends every sequence with it and
@@ -250,4 +319,172 @@ pub fn take() -> Option<Box<dyn DeviceLink>> {
     LINK.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take()
+}
+
+/// One command of the runtime's walk ([`crate::base_walk::BaseWalk`]) to the device forward.
+///
+/// The conformance fixture drives the base through the shared runtime's [`sparkflash_runtime::Walk`]
+/// contract instead of the serving link: each command is one of the contract's operations on one
+/// lane, run on the epoch's own thread (the forward's state is not `Send`) by
+/// [`crate::tp4_forward`]'s walk server, which reuses the serving scheduler's prefill and token
+/// rows bodies. Only a one-rank epoch takes it; a group's ranks would need the commands mirrored.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WalkCommand {
+    /// The epoch's limits ([`WalkDescription`]).
+    Describe,
+    /// A lane for a new sequence at position 0; answers [`WalkAnswer::Opened`].
+    Open,
+    /// The sequence on `lane` ends and the lane's memory goes back.
+    Release {
+        /// The lane the sequence held.
+        lane: usize,
+    },
+    /// The sequence on `lane` goes back to position `to`: its counters to the resume point at
+    /// or below it (a recurrent block's saved point, or the start), and the rows after that point
+    /// run again.
+    Rewind {
+        /// The sequence's lane.
+        lane: usize,
+        /// The position it goes back to.
+        to: usize,
+    },
+    /// Prompt rows on `lane` in one pass, the last row headed under `sampler`; answers one pick.
+    /// `more` says more rows of the same prompt follow, so the next chunk continues this one's
+    /// packed-key run; a chunk after one without it starts a run, as a placed prompt does.
+    Chunk {
+        /// The sequence's lane.
+        lane: usize,
+        /// The prompt's ids this pass walks.
+        rows: Vec<u32>,
+        /// The sampler the last row is headed under.
+        sampler: sparkflash_model::gumbel::GumbelSampler,
+        /// Whether more rows of the same prompt follow.
+        more: bool,
+    },
+    /// One token row a lane, in one step, each headed under its own sampler; answers one pick a
+    /// row, in order.
+    Tokens {
+        /// Each row's lane, id and sampler.
+        rows: Vec<(usize, u32, sparkflash_model::gumbel::GumbelSampler)>,
+    },
+    /// Whether the sequence on `lane` can be backed for `positions` positions.
+    Room {
+        /// The sequence's lane.
+        lane: usize,
+        /// The positions it would reach.
+        positions: usize,
+    },
+    /// The draft block after `anchor` on `lane`, its rows' picks under `sampler`; answers
+    /// [`WalkAnswer::Chain`]. The anchor is the sequence's next row, not yet walked.
+    Draft {
+        /// The sequence's lane.
+        lane: usize,
+        /// The sequence's next row, the block drafts after.
+        anchor: u32,
+        /// The sampler the drafted rows' picks are taken under.
+        sampler: sparkflash_model::gumbel::GumbelSampler,
+    },
+    /// One rows step verifying each member's lane and chunk (its drafted anchor, then the
+    /// drafts kept for it), every member its own segment; each keeps its anchor and the drafts
+    /// its picks agree with. Answers [`WalkAnswer::Verified`].
+    Verify {
+        /// Each member's lane and chunk: its anchor, then the drafts kept for it.
+        members: Vec<(usize, Vec<u32>)>,
+    },
+}
+
+/// What the walk server knows about the epoch, for [`sparkflash_runtime::Limits`] and the rewind.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WalkDescription {
+    /// The lanes the scheduler holds (one without the device exchange).
+    pub lanes: usize,
+    /// The most sequences one token pass steps.
+    pub members: usize,
+    /// The most positions a sequence may reach.
+    pub context: usize,
+    /// The widest prompt pass the walk takes: the epoch's bulk chunk ([crate::tp4_forward::prefill_chunk]).
+    pub prompt_rows: usize,
+    /// The resume boundaries' step: a sequence goes back only to a multiple of it.
+    pub resume_step: usize,
+    /// Whether the rows' embeddings and samples are exchanged on the device.
+    pub exchange: bool,
+    /// How many positions past a rewind point a sequence may write and still go back to it: the
+    /// window rings a lane keeps behind its position, less the two windows a resume reads.
+    pub slack: usize,
+    /// A lane's bytes a position, for the runtime's chunk policy.
+    pub row_bytes: usize,
+    /// A lane's live recurrent state's bytes, or 0 when the stack has no recurrent block.
+    pub recurrent_bytes: usize,
+    /// The fewest prompt rows a chunk takes the bulk path with, or 0 when it never does.
+    pub bulk_rows: usize,
+    /// The drafts a block proposes, or 0 when the epoch drafts nothing.
+    pub depth: usize,
+    /// The most rows one verify step holds, its anchors included.
+    pub verify_rows: usize,
+    /// What a shared verify step costs, for the runtime's row share.
+    pub wall: sparkflash_runtime::BandWall,
+    /// The least chance a draft must have to be given a verify row.
+    pub floor: f64,
+}
+
+/// The walk server's answer to one [`WalkCommand`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum WalkAnswer {
+    /// [`WalkCommand::Describe`].
+    Described(WalkDescription),
+    /// [`WalkCommand::Open`]: the lane.
+    Opened(usize),
+    /// A command with nothing to answer.
+    Done,
+    /// The picks of a [`WalkCommand::Chunk`] or [`WalkCommand::Tokens`].
+    Picks(Vec<u32>),
+    /// [`WalkCommand::Room`].
+    Room(bool),
+    /// [`WalkCommand::Draft`]: the drafts, and the chance each leading run is accepted.
+    Chain {
+        /// The drafted ids, in order.
+        drafts: Vec<u32>,
+        /// The chance each leading run of the drafts is accepted.
+        confidence: Vec<f64>,
+    },
+    /// [`WalkCommand::Verify`]: each member's picks for its anchor and the drafts it kept, the
+    /// last one the model's own next token.
+    Verified(Vec<Vec<u32>>),
+}
+
+/// One command and where its answer goes.
+pub struct WalkRequest {
+    /// The command.
+    pub command: WalkCommand,
+    /// The answer, or the server's refusal.
+    pub reply: std::sync::mpsc::Sender<Result<WalkAnswer, String>>,
+}
+
+static WALK: Mutex<Option<std::sync::mpsc::Receiver<WalkRequest>>> = Mutex::new(None);
+
+/// Installs the walk the next device forward epoch serves ([`WalkCommand`]); answers the end the
+/// walk sends its commands to.
+pub fn install_walk() -> std::sync::mpsc::Sender<WalkRequest> {
+    let (send, receive) = std::sync::mpsc::channel();
+    *WALK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(receive);
+    send
+}
+
+/// Takes the installed walk, if any: the forward loop serves its commands until every sender is
+/// gone.
+pub fn take_walk() -> Option<std::sync::mpsc::Receiver<WalkRequest>> {
+    WALK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+}
+
+/// Whether the next device epoch serves (a link or a walk is installed): it then holds lanes.
+pub fn serving() -> bool {
+    installed()
+        || WALK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
 }

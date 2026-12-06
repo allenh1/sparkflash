@@ -37,7 +37,7 @@ use sparkflash_model::{
 use sparkflash_weights::DType;
 use sparkflash_weights::linalg::{ScaleGrid, apply_scales, decode_by_name};
 use sparkflash_weights::linear_attention::{
-    Decay, advance_conv_history, causal_conv, delta_rule_step, l2_normalise, rms_norm_gated,
+    GdnActivations, GdnHeads, GdnState, GdnTensors, gdn_token,
 };
 use sparkflash_weights::weights::WeightSource;
 
@@ -408,13 +408,6 @@ struct SessionShared {
 struct KvCache {
     k: Vec<f32>,
     v: Vec<f32>,
-}
-
-/// One Gated DeltaNet layer's recurrent state.
-#[derive(Default)]
-struct GdnState {
-    conv_history: Vec<Vec<f32>>,
-    recurrent: Vec<Vec<f32>>,
 }
 
 pub(crate) struct HostSession {
@@ -798,41 +791,14 @@ fn gqa_attention(
     apply_rope(&mut keys, kv_heads, head_dim, attention, position)?;
     cache.k.extend_from_slice(&keys);
     cache.v.extend_from_slice(&value);
-    let groups = heads / kv_heads.max(1);
-    let scale = (head_dim as f32).sqrt().recip();
-    let mut out = vec![0.0f32; query_width];
-    for head in 0..heads {
-        let kv_head = head / groups;
-        let mut scores = Vec::with_capacity(cache.k.len() / kv_width);
-        for position in 0..cache.k.len() / kv_width {
-            let key = &cache.k[position * kv_width + kv_head * head_dim
-                ..position * kv_width + (kv_head + 1) * head_dim];
-            let query = &queries[head * head_dim..(head + 1) * head_dim];
-            scores.push(
-                query
-                    .iter()
-                    .zip(key)
-                    .map(|(query, key)| query * key)
-                    .sum::<f32>()
-                    * scale,
-            );
-        }
-        let probabilities = softmax(&scores);
-        let target = &mut out[head * head_dim..(head + 1) * head_dim];
-        for (position, probability) in probabilities.iter().enumerate() {
-            let value = &cache.v[position * kv_width + kv_head * head_dim
-                ..position * kv_width + (kv_head + 1) * head_dim];
-            for (slot, value) in target.iter_mut().zip(value) {
-                *slot += probability * value;
-            }
-        }
-        if let Some(gates) = &gates {
-            for (slot, gate) in target
-                .iter_mut()
-                .zip(&gates[head * head_dim..(head + 1) * head_dim])
-            {
-                *slot *= sigmoid(*gate);
-            }
+    let mut out = sparkflash_weights::gqa::attend(
+        &queries,
+        (&cache.k, &cache.v),
+        (heads, kv_heads, head_dim),
+    );
+    if let Some(gates) = &gates {
+        for (slot, gate) in out.iter_mut().zip(gates) {
+            *slot *= sigmoid(*gate);
         }
     }
     let (_, _, projected) = matrix(source, o, &out)?;
@@ -884,25 +850,17 @@ fn apply_rope(
             }
         }
     }
-    let half = rotated / 2;
-    let pairs = half;
     let theta = attention.rope.theta.max(1.0) as f32;
-    for head in 0..heads {
-        let base = head * head_dim;
-        for pair in 0..pairs {
-            let frequency = 1.0 / theta.powf((2 * pair) as f32 / rotated as f32) / scaling;
-            let angle = position as f32 * frequency;
-            let (sin, cos) = angle.sin_cos();
-            let left = values[base + pair];
-            let right = values[base + pair + half];
-            values[base + pair] = left * cos - right * sin;
-            values[base + pair + half] = left * sin + right * cos;
-        }
-    }
+    sparkflash_weights::gqa::rotate_half(
+        values,
+        (heads, head_dim),
+        rotated,
+        (theta, scaling),
+        position,
+    );
     Ok(())
 }
 
-#[allow(clippy::too_many_lines)]
 fn gdn_attention(
     source: &dyn WeightSource,
     names: &LayerNames,
@@ -926,134 +884,42 @@ fn gdn_attention(
     else {
         return Err("a GDN layer carries another attention's tensors".to_owned());
     };
-    let key_width = gdn.key_heads * gdn.key_dim;
-    let value_width = gdn.value_heads * gdn.value_dim;
-    let width = 2 * key_width + value_width;
+    let heads = GdnHeads {
+        key_heads: gdn.key_heads,
+        value_heads: gdn.value_heads,
+        key_dim: gdn.key_dim,
+        value_dim: gdn.value_dim,
+        taps: gdn.conv_kernel,
+    };
     let (_, _, raw) = matrix(source, qkv, input)?;
-    if raw.len() != width {
-        return Err(format!(
-            "the GDN fused projection is {}, expected {width}",
-            raw.len()
-        ));
-    }
     let conv_kernel =
         decode_host_tensor(source, conv, ELEMENT_LIMIT).map_err(|error| error.to_string())?;
-    if conv_kernel.len() != width * gdn.conv_kernel {
-        return Err(format!(
-            "{conv} holds {} values, expected [{width}, 1, {}]",
-            conv_kernel.len(),
-            gdn.conv_kernel
-        ));
-    }
-    let convolved = causal_conv(
-        std::slice::from_ref(&raw),
-        &state.conv_history,
-        &conv_kernel,
-        width,
-        gdn.conv_kernel,
-        silu,
-    );
     let (_, _, z_values) = matrix(source, z, input)?;
     let (_, _, b_values) = matrix(source, b, input)?;
     let (_, _, a_values) = matrix(source, a, input)?;
-    if z_values.len() != value_width {
-        return Err(format!(
-            "{z} is {} wide, expected {value_width}",
-            z_values.len()
-        ));
-    }
-    for (name, values) in [("in_proj_b", &b_values), ("in_proj_a", &a_values)] {
-        if values.len() != gdn.value_heads {
-            return Err(format!(
-                "the GDN {name} projection is {} wide, expected {} value heads",
-                values.len(),
-                gdn.value_heads
-            ));
-        }
-    }
     let (_, _, a_log_values) = matrix_or_vector(source, a_log)?;
     let (_, _, dt_values) = matrix_or_vector(source, dt_bias)?;
     let (_, _, norm_values) = matrix_or_vector(source, norm)?;
-    if a_log_values.len() != gdn.value_heads || dt_values.len() != gdn.value_heads {
-        return Err(format!(
-            "the GDN decay vectors are {}/{} wide, expected {}",
-            a_log_values.len(),
-            dt_values.len(),
-            gdn.value_heads
-        ));
-    }
-    if norm_values.len() != gdn.value_dim {
-        return Err(format!(
-            "{norm} holds {} values, expected {}",
-            norm_values.len(),
-            gdn.value_dim
-        ));
-    }
-    let mixed = &convolved[0];
-    let groups = gdn.value_heads / gdn.key_heads.max(1);
-    let mut queries = vec![0.0f32; gdn.value_heads * gdn.key_dim];
-    let mut keys = vec![0.0f32; gdn.value_heads * gdn.key_dim];
-    for head in 0..gdn.value_heads {
-        let source_head = head / groups.max(1);
-        for dim in 0..gdn.key_dim {
-            queries[head * gdn.key_dim + dim] = mixed[source_head * gdn.key_dim + dim];
-            keys[head * gdn.key_dim + dim] = mixed[key_width + source_head * gdn.key_dim + dim];
-        }
-    }
-    let values = &mixed[2 * key_width..2 * key_width + value_width];
-    let mut qn = vec![0.0f32; queries.len()];
-    let mut kn = vec![0.0f32; keys.len()];
-    let scale = (gdn.key_dim as f32).sqrt().recip();
-    for ((q, k), (q_out, k_out)) in queries
-        .chunks(gdn.key_dim)
-        .zip(keys.chunks(gdn.key_dim))
-        .zip(qn.chunks_mut(gdn.key_dim).zip(kn.chunks_mut(gdn.key_dim)))
-    {
-        l2_normalise(q, scale, q_out);
-        l2_normalise(k, 1.0, k_out);
-    }
-    if state.recurrent.is_empty() {
-        state.recurrent = (0..gdn.value_heads)
-            .map(|_| vec![0.0f32; gdn.key_dim * gdn.value_dim])
-            .collect();
-    }
-    let mut core = vec![0.0f32; value_width];
-    for head in 0..gdn.value_heads {
-        let a_log = a_log_values.get(head).copied().ok_or_else(|| {
-            format!(
-                "A_log holds {} values, {head} requested",
-                a_log_values.len()
-            )
-        })?;
-        let dt = dt_values
-            .get(head)
-            .copied()
-            .ok_or_else(|| format!("dt_bias holds {} values, {head} requested", dt_values.len()))?;
-        let decay =
-            (-a_log.exp() * softplus(a_values.get(head).copied().unwrap_or(0.0) + dt)).exp();
-        let beta = sigmoid(b_values.get(head).copied().unwrap_or(0.0));
-        delta_rule_step(
-            &mut state.recurrent[head],
-            Decay::Head(decay),
-            &kn[head * gdn.key_dim..(head + 1) * gdn.key_dim],
-            &values[head * gdn.value_dim..(head + 1) * gdn.value_dim],
-            beta,
-            &qn[head * gdn.key_dim..(head + 1) * gdn.key_dim],
-            &mut core[head * gdn.value_dim..(head + 1) * gdn.value_dim],
-        );
-    }
-    let mut normed = vec![0.0f32; value_width];
-    for head in 0..gdn.value_heads {
-        let gated = rms_norm_gated(
-            &core[head * gdn.value_dim..(head + 1) * gdn.value_dim],
-            &norm_values,
-            &z_values[head * gdn.value_dim..(head + 1) * gdn.value_dim],
-            epsilon,
-            activation_of(gdn.output_gate),
-        );
-        normed[head * gdn.value_dim..(head + 1) * gdn.value_dim].copy_from_slice(&gated);
-    }
-    advance_conv_history(&mut state.conv_history, vec![raw], gdn.conv_kernel);
+    let gate = activation_of(gdn.output_gate);
+    let normed = gdn_token(
+        heads,
+        GdnTensors {
+            conv: &conv_kernel,
+            a_log: &a_log_values,
+            dt_bias: &dt_values,
+            norm: &norm_values,
+        },
+        (raw, &z_values, &b_values, &a_values),
+        state,
+        epsilon,
+        GdnActivations {
+            conv: &silu,
+            gate: &gate,
+            softplus: &softplus,
+            sigmoid: &sigmoid,
+            narrow: &|value| value,
+        },
+    )?;
     let (_, _, projected) = matrix(source, out, &normed)?;
     if projected.len() != input.len() {
         return Err(format!(
@@ -1147,7 +1013,11 @@ fn moe_ffn(
     let activation = (moe.activation, moe.clamp);
     let (_, _, logits) = matrix(source, router, input)?;
     let probabilities = match moe.score {
-        Score::Softmax => softmax(&logits),
+        Score::Softmax => {
+            let mut probabilities = logits.clone();
+            sparkflash_weights::linalg::softmax(&mut probabilities);
+            probabilities
+        }
         Score::Sigmoid => logits.iter().map(|value| sigmoid(*value)).collect(),
         Score::SqrtSoftPlus => logits
             .iter()
@@ -1237,18 +1107,6 @@ fn moe_ffn(
         }
     }
     Ok(out)
-}
-
-fn softmax(values: &[f32]) -> Vec<f32> {
-    let max = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let mut out: Vec<f32> = values.iter().map(|value| (value - max).exp()).collect();
-    let total: f32 = out.iter().sum();
-    if total > 0.0 {
-        for value in &mut out {
-            *value /= total;
-        }
-    }
-    out
 }
 
 fn argmax(values: &[f32]) -> Option<usize> {

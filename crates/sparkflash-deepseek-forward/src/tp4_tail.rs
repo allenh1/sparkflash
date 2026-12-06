@@ -47,10 +47,10 @@ pub fn vocab() -> usize {
 }
 
 /// The certified head's screening blocks per output row, read at open from the plan's hidden
-/// width (one 128-value block each).
+/// width (one 128-value block each, the kernel's `CERT_BLOCKS`).
 #[must_use]
 pub fn blocks_per_entry() -> usize {
-    crate::plan::hidden().div_ceil(128)
+    sparkflash_kernels::lm_head_ref::blocks_per_row(crate::plan::hidden())
 }
 /// The certified head's chunk width (one block per chunk).
 pub const CHUNK: u32 = sparkflash_kernels::cert_lm_head_launch::CHUNK;
@@ -66,8 +66,8 @@ pub fn chunks_per_rank() -> usize {
 pub fn logits_bytes_per_rank() -> usize {
     crate::plan::vocab_per_rank() * 4
 }
-/// The BF16 bytes of one rank's derived head block-maxima side tensor.
-/// The BF16 bytes of one rank's derived head block-maxima side tensor.
+/// The BF16 bytes of one rank's derived head block-maxima side tensor: the plan's vocabulary
+/// shard times the plan's screen blocks per row.
 #[must_use]
 pub fn w_block_max_bytes() -> usize {
     crate::plan::vocab_per_rank() * blocks_per_entry() * 2
@@ -341,9 +341,11 @@ mod device {
             check: bool,
             allocated: &mut usize,
         ) -> Result<Self, String> {
-            let (cubin, _sha) =
-                crate::tp4_forward::cached_cubin(&kernel_dir.join("opt_rows_sm121.cubin"))
-                    .map_err(|error| format!("head screen: {error}"))?;
+            let (cubin, _sha) = crate::tp4_forward::cached_cubin(&crate::rows_family::path(
+                kernel_dir,
+                crate::rows_family::ROWS,
+            ))
+            .map_err(|error| format!("head screen: {error}"))?;
             let mut modules = Vec::new();
             let mut load = |name: &'static str| -> Result<Kernel, String> {
                 let (module, kernel) = cuda.load_named(&cubin, name)?;
@@ -834,8 +836,8 @@ mod device {
         pub head_shard_sha256: String,
         /// The bytes the tail allocated (arena-independent).
         pub allocated: usize,
-        /// The bound arena's final-norm weight pointer.
-        pub norm_weight: Deviceptr,
+        /// The bound arena's final-norm weight pointer; none on a stack with no final norm.
+        pub norm_weight: Option<Deviceptr>,
         /// The bound arena's head shard pointer.
         pub head_weight: Deviceptr,
         /// The per-rank buffers.
@@ -852,6 +854,15 @@ mod device {
     // device half cannot bit-rot while the arena sequence is wired.
     #[allow(dead_code)]
     impl TailStage {
+        /// The final norm's gains, refused by name on a stack that states none.
+        fn final_norm(&self) -> Result<Deviceptr, String> {
+            self.norm_weight.ok_or_else(|| {
+                "tail: the stack states no final norm (its head folds through its own \
+                 connection), and this path norms the hidden row"
+                    .to_owned()
+            })
+        }
+
         /// Loads the tail kernels, allocates the buffers and derives w_block_max from the bound
         /// arena's head shard, once. Crate-visible: the bind type is crate-private, and only the
         /// four-rank loop (which owns the arena epoch) may open the tail.
@@ -901,7 +912,7 @@ mod device {
             let mut shard = vec![0u8; shard_bytes];
             cuda.copy_dtoh(&mut shard, &bind.tail.head)
                 .map_err(|error| format!("head shard read for w_block_max: {error}"))?;
-            let maxima = lm_head_ref::block_maxima_bf16(&shard);
+            let maxima = lm_head_ref::block_maxima_bf16(&shard, crate::plan::hidden());
             debug_assert_eq!(maxima.len(), super::w_block_max_bytes());
             cuda.copy_htod(&w_block_max, &maxima)
                 .map_err(|error| format!("w_block_max upload: {error}"))?;
@@ -916,7 +927,16 @@ mod device {
             let (head_module, head) = cert_lm_head_launch::load(cuda, &head_bytes)?;
             let diagnostics = &sparkflash_model::active_profile().diagnostics;
             let check = diagnostics.head_screen_check.unwrap_or(false);
-            let head_screen = if diagnostics.head_screen.unwrap_or(HEAD_SCREEN_DEFAULT) {
+            let screen_width = head_screen_ref::screens(crate::plan::hidden());
+            let screen_supported = screen_width.is_ok();
+            let want_screen = match (diagnostics.head_screen, screen_width) {
+                (Some(true), Err(error)) => {
+                    return Err(format!("head screen: SPARKFLASH_HEAD_SCREEN=1: {error}"));
+                }
+                (Some(flag), _) => flag,
+                (None, _) => HEAD_SCREEN_DEFAULT && screen_supported,
+            };
+            let head_screen = if want_screen {
                 Some(HeadScreen::open(
                     cuda,
                     kernel_dir,
@@ -990,7 +1010,7 @@ mod device {
                 .map_err(|error| format!("tail certified-count reset: {error}"))?;
             let norm = rmsnorm_launch::RmsNormLaunchParams {
                 x: self.buffers.hidden,
-                weight: self.norm_weight,
+                weight: self.final_norm()?,
                 out: self.buffers.normed,
                 rows: 1,
                 cols: crate::plan::hidden() as u32,
@@ -1045,7 +1065,7 @@ mod device {
         ) -> Result<(u32, f32), String> {
             let norm = rmsnorm_launch::RmsNormLaunchParams {
                 x: self.buffers.hidden,
-                weight: self.norm_weight,
+                weight: self.final_norm()?,
                 out: self.buffers.normed,
                 rows: 1,
                 cols: crate::plan::hidden() as u32,
@@ -1128,7 +1148,7 @@ mod device {
         ) -> Result<Vec<f32>, String> {
             let norm = rmsnorm_launch::RmsNormLaunchParams {
                 x: self.buffers.hidden,
-                weight: self.norm_weight,
+                weight: self.final_norm()?,
                 out: self.buffers.normed,
                 rows: 1,
                 cols: crate::plan::hidden() as u32,

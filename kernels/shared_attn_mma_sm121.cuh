@@ -16,7 +16,7 @@
 //
 // The one prompt-attention body on the tensor cores: causal grouped-query attention over a BF16
 // cache, with a sliding window and a ring cache. Dory's prefill (dory_attn_mma) and Inkling's
-// (inkling_attn_mma) instantiate it; each model's own arithmetic around the softmax is a policy
+// (relative_attn_mma) instantiate it; each model's own arithmetic around the softmax is a policy
 // the body calls at fixed points, so neither carries a second staging loop.
 //
 // A block is one kv head and SHARED_ATTN_Q query positions; warp w runs query head
@@ -24,13 +24,14 @@
 // The scores Q K^T and the value sum P V are mma.sync m16n8k16 BF16 products accumulated in f32:
 // K and V are the cache's own BF16, while q and the softmax weights are f32 carried as a BF16
 // head and the BF16 of its remainder (16 significant bits, two MMAs a fragment), as the shared
-// wide tile carries every f32 activation. The online softmax is f32 with expf: a row's tiles in
+// wide tile carries every f32 activation; PLANES = 1 carries the BF16 head alone (one MMA a
+// fragment), the bfloat16 compute a producer states for its attention. The online softmax is f32 with expf: a row's tiles in
 // key order, a tile's maximum before its weights, and each thread's partial row sum folded
 // across its quad once at the end. This is the FlashAttention-2 recurrence (Dao, "FlashAttention-2:
 // Faster Attention with Better Parallelism and Work Partitioning", 2023) on the mma.sync,
 // ldmatrix and cp.async primitives of opt_mma_common_sm121.cuh.
 //
-// Shared memory: q's head and remainder for group x SHARED_ATTN_Q rows, one tile of
+// Shared memory: q's head and (PLANES = 2) remainder for group x SHARED_ATTN_Q rows, one tile of
 // SHARED_ATTN_KEYS keys and one of values, all rows of D BF16 with their 16-byte chunks swizzled,
 // then the policy's own bytes (`extra`, 16-byte aligned). The values for a tile land while its
 // scores run, and the next tile's keys while its values are summed.
@@ -97,7 +98,7 @@ __device__ __forceinline__ void shared_attn_load_tile(uint32_t tile, const __nv_
     }
 }
 
-template <int D, class Policy>
+template <int D, class Policy, int PLANES = 2>
 __device__ __forceinline__ void shared_attn_mma_body(
     const float* __restrict__ q, const __nv_bfloat16* __restrict__ keys,
     const __nv_bfloat16* __restrict__ values, int position, int tokens, int heads, int kv_heads,
@@ -105,6 +106,7 @@ __device__ __forceinline__ void shared_attn_mma_body(
     constexpr int CH = D / 8;   // 16-byte chunks of a row, and n-tiles of a head's output
     constexpr int KS = D / 16;  // k-steps of a score
     constexpr int ROW = D * 2;  // bytes of a BF16 row
+    static_assert(PLANES == 1 || PLANES == 2, "q and P take one or two BF16 planes");
     extern __shared__ __align__(128) uint8_t shared_attn_smem[];
 
     const int group = heads / kv_heads;
@@ -123,7 +125,7 @@ __device__ __forceinline__ void shared_attn_mma_body(
 
     const uint32_t q_hi = om_smem(shared_attn_smem);
     const uint32_t q_lo = q_hi + group * SHARED_ATTN_Q * ROW;
-    const uint32_t k_tile = q_lo + group * SHARED_ATTN_Q * ROW;
+    const uint32_t k_tile = (PLANES == 2 ? q_lo : q_hi) + group * SHARED_ATTN_Q * ROW;
     const uint32_t v_tile = k_tile + SHARED_ATTN_KEYS * ROW;
     const uint32_t extra = v_tile + SHARED_ATTN_KEYS * ROW;
 
@@ -165,8 +167,10 @@ __device__ __forceinline__ void shared_attn_mma_body(
         const uint32_t offset = shared_attn_off<D>(row, chunk);
         asm volatile("st.shared.v4.b32 [%0], {%1,%2,%3,%4};" ::"r"(q_hi + offset), "r"(hi[0]),
                      "r"(hi[1]), "r"(hi[2]), "r"(hi[3]));
-        asm volatile("st.shared.v4.b32 [%0], {%1,%2,%3,%4};" ::"r"(q_lo + offset), "r"(lo[0]),
-                     "r"(lo[1]), "r"(lo[2]), "r"(lo[3]));
+        if (PLANES == 2) {
+            asm volatile("st.shared.v4.b32 [%0], {%1,%2,%3,%4};" ::"r"(q_lo + offset),
+                         "r"(lo[0]), "r"(lo[1]), "r"(lo[2]), "r"(lo[3]));
+        }
     }
 
     const int g = lane >> 2;
@@ -204,7 +208,9 @@ __device__ __forceinline__ void shared_attn_mma_body(
             uint32_t ah[4], al[4];
             const uint32_t a_offset = shared_attn_off<D>(a_row, 2u * ks + a_chunk);
             om_ldsm4(q_hi + a_offset, ah[0], ah[1], ah[2], ah[3]);
-            om_ldsm4(q_lo + a_offset, al[0], al[1], al[2], al[3]);
+            if (PLANES == 2) {
+                om_ldsm4(q_lo + a_offset, al[0], al[1], al[2], al[3]);
+            }
 #pragma unroll
             for (int np = 0; np < 2; ++np) {
                 uint32_t b0, b1, b2, b3;
@@ -212,9 +218,13 @@ __device__ __forceinline__ void shared_attn_mma_body(
                                                      2u * ks + (matrix & 1)),
                          b0, b1, b2, b3);
                 ob_mma(s[2 * np], ah, b0, b1);
-                ob_mma(s[2 * np], al, b0, b1);
+                if (PLANES == 2) {
+                    ob_mma(s[2 * np], al, b0, b1);
+                }
                 ob_mma(s[2 * np + 1], ah, b2, b3);
-                ob_mma(s[2 * np + 1], al, b2, b3);
+                if (PLANES == 2) {
+                    ob_mma(s[2 * np + 1], al, b2, b3);
+                }
             }
         }
         policy.tile(extra, warp, pos0, base, g, t4);
@@ -303,9 +313,13 @@ __device__ __forceinline__ void shared_attn_mma_body(
                                                        2u * c + (matrix >> 1)),
                            b0, b1, b2, b3);
                 ob_mma(o[2 * c], ph, b0, b1);
-                ob_mma(o[2 * c], pl, b0, b1);
+                if (PLANES == 2) {
+                    ob_mma(o[2 * c], pl, b0, b1);
+                }
                 ob_mma(o[2 * c + 1], ph, b2, b3);
-                ob_mma(o[2 * c + 1], pl, b2, b3);
+                if (PLANES == 2) {
+                    ob_mma(o[2 * c + 1], pl, b2, b3);
+                }
             }
         }
         __syncthreads();

@@ -16,7 +16,7 @@
 //
 // The routed-expert plan every arm shares: count the routed slots by expert, order the slots by
 // expert, and cut each expert's run into items of a fixed row count. Qwen's token path
-// (q4e_moe_permute), GLM's bulk prefill (glm_moe_plan), Qwen's bulk prefill (q4p_moe_plan) and
+// (token_moe_permute), GLM's bulk prefill (glm_moe_plan), Qwen's bulk prefill (bulk_moe_plan) and
 // DeepSeek's bulk prefill (opt_mma_moe_plan) each carried their own copy of this algorithm; this
 // is that algorithm once, with what differed between them as arguments.
 //

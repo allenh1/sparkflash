@@ -139,8 +139,8 @@ const BUDGET: &[(&str, Counts)] = &[
             config_reads: 180,
             model_constants: 9,
             shape_literals: 1,
-            tensor_names: 69,
-            kernel_symbols: 65,
+            tensor_names: 73,
+            kernel_symbols: 52,
         },
     ),
     (
@@ -162,7 +162,7 @@ const BUDGET: &[(&str, Counts)] = &[
             model_constants: 0,
             shape_literals: 0,
             tensor_names: 0,
-            kernel_symbols: 14,
+            kernel_symbols: 10,
         },
     ),
     (
@@ -173,7 +173,7 @@ const BUDGET: &[(&str, Counts)] = &[
             model_constants: 0,
             shape_literals: 1,
             tensor_names: 10,
-            kernel_symbols: 31,
+            kernel_symbols: 6,
         },
     ),
     (
@@ -195,11 +195,9 @@ const BUDGET: &[(&str, Counts)] = &[
             model_constants: 0,
             shape_literals: 1,
             tensor_names: 2,
-            // Eight at the milestone-2 tip. The stored-format slice adds
-            // `opt_mma_hostw_bf16a_bf16w` (a BF16-stored projection over BF16 activation rows)
-            // and `opt_rows_hostw_bf16w` (f32 activation rows against B12x-tiled BF16 weights):
-            // two bodies the row band selects that the released path never launched.
-            kernel_symbols: 10,
+            // opt_mma_hostw_bf16a_bf16w is the seventh symbol: a BF16-stored projection over
+            // BF16 activation rows, which the f32 row hostw kernels cannot take.
+            kernel_symbols: 7,
         },
     ),
     (
@@ -223,7 +221,7 @@ const BUDGET: &[(&str, Counts)] = &[
             model_constants: 0,
             shape_literals: 0,
             tensor_names: 0,
-            kernel_symbols: 8,
+            kernel_symbols: 12,
         },
     ),
     (
@@ -273,6 +271,56 @@ const BUDGET: &[(&str, Counts)] = &[
             kernel_symbols: 1,
         },
     ),
+    // Milestone 4's stated walk (GLM-5.3-Flash on the base). Its blocks, draft stack and tower
+    // bind the converted arena by the base's canonical part-tensor names, the spelling the
+    // released walk binds by under its own ceiling above; the draft reads the DFlash 2 config the
+    // drafter was trained with. The narrow is the walk's one table symbol.
+    (
+        "src/tp4_forward/stated.rs",
+        Counts {
+            model_config: 0,
+            config_reads: 0,
+            model_constants: 0,
+            shape_literals: 0,
+            tensor_names: 16,
+            kernel_symbols: 1,
+        },
+    ),
+    (
+        // A new file's stated budget (Inkling's DFlare drafter, doc 09 Inkling D): the drafter's
+        // own block size, read from its stated config.
+        "src/tp4_forward/stated_dflare.rs",
+        Counts {
+            model_config: 0,
+            config_reads: 1,
+            model_constants: 0,
+            shape_literals: 0,
+            tensor_names: 0,
+            kernel_symbols: 0,
+        },
+    ),
+    (
+        "src/tp4_forward/stated_draft.rs",
+        Counts {
+            model_config: 0,
+            config_reads: 9,
+            model_constants: 0,
+            shape_literals: 0,
+            tensor_names: 30,
+            kernel_symbols: 0,
+        },
+    ),
+    (
+        "src/tp4_forward/vision.rs",
+        Counts {
+            model_config: 0,
+            config_reads: 0,
+            model_constants: 0,
+            shape_literals: 0,
+            tensor_names: 2,
+            kernel_symbols: 0,
+        },
+    ),
     (
         "src/tp4_tail.rs",
         Counts {
@@ -281,29 +329,56 @@ const BUDGET: &[(&str, Counts)] = &[
             model_constants: 0,
             shape_literals: 0,
             tensor_names: 0,
-            kernel_symbols: 3,
+            kernel_symbols: 2,
         },
     ),
+    // DFly2's block-6 drafter, added as a Rust arm: it reads the drafter's config and spells the
+    // expert tensors it binds. The row is the debt the ratchet exists to show - the drafter is a
+    // description-shaped model fact living in Rust - and it only goes down from here.
+    (
+        "src/tp4_forward/dfly2.rs",
+        Counts {
+            model_config: 0,
+            config_reads: 29,
+            model_constants: 0,
+            shape_literals: 0,
+            tensor_names: 36,
+            kernel_symbols: 1,
+        },
+    ),
+    (
+        "src/tp4_forward/stated_dfly2.rs",
+        Counts {
+            model_config: 0,
+            config_reads: 33,
+            model_constants: 0,
+            shape_literals: 0,
+            tensor_names: 26,
+            kernel_symbols: 0,
+        },
+    ),
+    // The tower's per-rank decision reads the plan's width; the dense arm's stated block spells
+    // one shape, and the draft binds one more tensor than it did.
     (
         "src/device_link.rs",
         Counts {
-            model_config: 0,
+            model_config: 2,
             config_reads: 0,
             model_constants: 0,
             shape_literals: 0,
             tensor_names: 0,
-            kernel_symbols: 1,
+            kernel_symbols: 0,
         },
     ),
     (
-        "src/rdma_exchange.rs",
+        "src/tp4_forward/stated_block.rs",
         Counts {
             model_config: 0,
             config_reads: 0,
             model_constants: 0,
-            shape_literals: 0,
+            shape_literals: 1,
             tensor_names: 0,
-            kernel_symbols: 1,
+            kernel_symbols: 0,
         },
     ),
 ];
@@ -313,7 +388,11 @@ const BUDGET: &[(&str, Counts)] = &[
 ///
 /// The one entry left is the attn-operands evidence row: it pins the released world-4 plan's own
 /// group bytes, is not on the served path, and its constants are the released instances' sizes.
-const FOUR_RANK_BUDGET: &[(&str, usize)] = &[("src/tp4_operands.rs", 1)];
+const FOUR_RANK_BUDGET: &[(&str, usize)] = &[
+    // The drafter's sum has nothing to exchange at one rank (a world check, not a width).
+    ("src/tp4_forward/stated_dflare.rs", 1),
+    ("src/tp4_operands.rs", 1),
+];
 
 const MODEL_CONSTANTS: &[&str] = &[
     "HIDDEN",
@@ -538,20 +617,16 @@ fn count_file(source: &str) -> (Counts, usize) {
         {
             counts.tensor_names += 1;
         }
-        // A cubin filename names the artifact a kernel is loaded from, so a loader that spells
-        // "moe_router_sm121.cubin" has hard-coded the kernel location exactly like a symbol; the
-        // counter sees the stem as well as the symbol.
-        let stem = text.strip_suffix(".cubin").unwrap_or(text.as_str());
-        let identifier = !stem.is_empty()
-            && stem
+        let identifier = !text.is_empty()
+            && text
                 .chars()
                 .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_');
         if identifier
-            && (stem.contains("_sm121")
-                || stem.contains("_bf16")
-                || stem.contains("_f32")
-                || stem.contains("_fp8")
-                || stem.starts_with("b12x_"))
+            && (text.contains("_sm121")
+                || text.contains("_bf16")
+                || text.contains("_f32")
+                || text.contains("_fp8")
+                || text.starts_with("b12x_"))
         {
             counts.kernel_symbols += 1;
         }

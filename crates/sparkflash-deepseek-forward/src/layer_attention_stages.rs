@@ -436,8 +436,9 @@ pub fn body_params(operands: &BodyOperands) -> Result<FlashMlaSeqParams, String>
 /// Launches the sequence entry once over the per-rank heads.
 ///
 /// The grid is `(heads_per_rank, 1, 1)` and the block `(256, 1, 1)`: the pinned launcher
-/// (`flash_mla_csa2_seq_launch::launch`) takes the same head count, and `launch_batched` is the
-/// six-position entry; the per-rank call is this `cuda.launch` - the same one the host arm makes.
+/// (`flash_mla_csa2_seq_launch::launch`) is fixed at the world-1 grid `(64, 1, 1)` and
+/// `launch_batched` is the six-position entry, so the per-rank call is this `cuda.launch` - the same
+/// one the host arm makes.
 ///
 /// # Errors
 /// [`body_params`]'s refusals, or the driver's launch error.

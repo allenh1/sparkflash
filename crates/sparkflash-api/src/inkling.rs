@@ -334,6 +334,11 @@ impl InferenceEngine for InklingResponseEngine {
         if raw {
             return inner.generate(request);
         }
+        // Every marker is a special token, and the device arm decodes by the request's flag: the
+        // inner engine keeps them whatever the client asked, or a thinking message, the answer
+        // and a call's JSON arrive here as one string and no reasoning or call is ever seen.
+        let mut request = request;
+        request.skip_special_tokens = false;
         Box::pin(async_stream::stream! {
             let mut parser = InklingStreamParser::new();
             let mut events = inner.generate(request);
@@ -574,5 +579,62 @@ mod tests {
             })
             .collect();
         assert_eq!(raw, pieces.concat());
+    }
+
+    /// An engine that decodes as the device arm does: special tokens dropped when the request
+    /// asks for that, so the markers reach the layer only if it asked for them.
+    struct ByTheFlag(crate::engine::MockEngine);
+
+    impl InferenceEngine for ByTheFlag {
+        fn model_id(&self) -> &str {
+            self.0.model_id()
+        }
+
+        fn generate(&self, request: EngineRequest) -> BoxStream<'static, EngineEvent> {
+            let skip = request.skip_special_tokens;
+            Box::pin(self.0.generate(request).map(move |event| {
+                match event {
+                    EngineEvent::ContentDelta(text) if skip => EngineEvent::ContentDelta(
+                        MARKERS
+                            .iter()
+                            .fold(text, |text, marker| text.replace(marker, "")),
+                    ),
+                    other => other,
+                }
+            }))
+        }
+
+        fn cluster_stats(&self) -> ClusterStatsSnapshot {
+            self.0.cluster_stats()
+        }
+    }
+
+    #[test]
+    fn the_adapter_asks_the_engine_for_its_markers() {
+        let pieces = [
+            "<|message_model|><|content_thinking|>I should look.<|end_message|>",
+            "<|message_model|><|content_text|>Looking.<|end_message|>",
+            "<|message_model|>read<|content_invoke_tool_json|>",
+            r#"{"name":"read","args":{"path":"src/lib.rs"}}<|end_message|>"#,
+        ];
+        let engine = crate::engine::MockEngine::new("inkling")
+            .content(&pieces)
+            .with_finish_reason(FinishReason::Stop);
+        let engine = InklingResponseEngine::new(Arc::new(ByTheFlag(engine)));
+        let request = crate::engine::test_request("inkling", true);
+        assert!(request.skip_special_tokens);
+        let events = futures::executor::block_on(engine.generate(request).collect::<Vec<_>>());
+        let (mut reasoning, mut content, mut calls) = (String::new(), String::new(), Vec::new());
+        for event in events {
+            match event {
+                EngineEvent::ReasoningDelta(text) => reasoning.push_str(&text),
+                EngineEvent::ContentDelta(text) => content.push_str(&text),
+                EngineEvent::ToolCallDelta { name, .. } => calls.push(name),
+                _ => {}
+            }
+        }
+        assert_eq!(reasoning, "I should look.");
+        assert_eq!(content, "Looking.");
+        assert_eq!(calls, [Some("read".to_owned())]);
     }
 }

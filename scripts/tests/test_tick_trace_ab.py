@@ -84,26 +84,5 @@ class TickTraceAbTest(unittest.TestCase):
         self.assertIsNone(ab.first_difference(good, good))
 
 
-    def test_control_difference_names_the_unstable_build(self):
-        one = write(self.path("one.trace"), "t=1 clock=1 hold 0\n")
-        two = write(self.path("two.trace"), "t=1 clock=2 hold 1\n")
-        three = write(self.path("three.trace"), "t=1 clock=3 hold 0\n")
-        self.assertIsNone(ab.control_difference([one, three]))
-        left, right, difference = ab.control_difference([one, two, three])
-        self.assertEqual((left, right), (one, two))
-        self.assertIn("hold 1", difference[2])
-
-
-    def test_the_summary_counts_a_change_apart_from_an_unreadable_pair(self):
-        self.assertIn("PASS", ab.summary_line(3, 0, 0, True))
-        text = ab.summary_line(3, 0, 1, True)
-        self.assertIn("0 differ, 1 inconclusive", text)
-        self.assertIn("FAIL", text)
-        self.assertIn("2 differ, 0 inconclusive", ab.summary_line(3, 2, 0, True))
-        # A launch or request failed: no pair may be read as passing.
-        self.assertIn("FAIL", ab.summary_line(0, 0, 0, False))
-        self.assertIn("FAIL", ab.summary_line(1, 0, 0, False))
-
-
 if __name__ == "__main__":
     unittest.main()

@@ -22,19 +22,13 @@
 //! Phase 7 converts one arm at a time. [EXEMPTIONS] is the measured list: one line per file,
 //! its site count and why the string is still there. A conversion deletes lines and the test
 //! fails until the table agrees, so the ban tightens with each arm rather than drifting. The
-//! remaining lines are DeepSeek's: every other arm loads through its bound handle and the
-//! catalogue, and records none.
+//! remaining lines are DeepSeek's and the two loaders each converted arm keeps in Bound.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// The kernel-lookup calls a model crate may not make once it is converted.
-const LOOKUPS: &[&str] = &[
-    "load_named(",
-    "load_named_shared(",
-    "load_named_batch(",
-    "load_function(",
-];
+const LOOKUPS: &[&str] = &["load_named(", "load_named_shared(", "load_function("];
 
 /// One file's recorded string lookups: the crate, the path under it, the number of sites, and
 /// why each is still a string lookup.
@@ -47,9 +41,9 @@ struct Exemption {
 
 /// Every string kernel lookup in a model crate at this tip.
 ///
-/// Dense was the first converted arm and the other four followed: each loads through the
-/// catalogue and a bound handle, so only DeepSeek's forward crate still names a symbol. Phase 7
-/// converts it last and deletes its lines.
+/// Every model arm now loads through the catalogue-bound handle in `sparkflash-ops`, so no
+/// model crate holds a string lookup. The DeepSeek forward is the one remaining caller; phase 7
+/// converts it and deletes its lines.
 const EXEMPTIONS: &[Exemption] = &[
     Exemption {
         crate_name: "sparkflash-deepseek-forward",
@@ -60,7 +54,7 @@ const EXEMPTIONS: &[Exemption] = &[
     Exemption {
         crate_name: "sparkflash-deepseek-forward",
         file: "src/tp4_forward/rows.rs",
-        sites: 3,
+        sites: 2,
         why: "not converted yet: phase 7 runs by arm",
     },
     Exemption {
@@ -71,20 +65,26 @@ const EXEMPTIONS: &[Exemption] = &[
     },
     Exemption {
         crate_name: "sparkflash-deepseek-forward",
-        file: "src/nvfp4_prefill.rs",
+        file: "src/tp4_forward/dfly2.rs",
         sites: 1,
-        why: "the NVFP4 wrappers are new bodies the catalogue does not name yet; one module batch load resolves their symbols",
+        why: "the drafter's cubin is loaded by name: DFly2 is a Rust arm, not yet a description",
+    },
+    Exemption {
+        crate_name: "sparkflash-deepseek-forward",
+        file: "src/tp4_forward/stated_dfly2.rs",
+        sites: 1,
+        why: "the stated drafter reads its body by name for the same reason",
+    },
+    Exemption {
+        crate_name: "sparkflash-deepseek-forward",
+        file: "src/nvfp4_prefill.rs",
+        sites: 8,
+        why: "the NVFP4 wrappers are new bodies the catalogue does not name yet; each loads its own cubin symbol",
     },
     Exemption {
         crate_name: "sparkflash-model-qwen4-exp",
         file: "examples/nvfp4_expert_qwen.rs",
         sites: 4,
-        why: "a single-operation check loads the cubin it measures by symbol, not through a serving arm",
-    },
-    Exemption {
-        crate_name: "sparkflash-model-inkling2",
-        file: "examples/nvfp4_expert_inkling.rs",
-        sites: 3,
         why: "a single-operation check loads the cubin it measures by symbol, not through a serving arm",
     },
     Exemption {
@@ -238,25 +238,20 @@ fn a_converted_model_crate_does_not_look_a_kernel_up_by_string() {
 }
 
 #[test]
-fn every_converted_arm_records_no_string_lookup() {
+fn a_converted_arm_holds_no_string_lookup() {
     let found = lookups();
-    for crate_name in [
+    for arm in [
         "sparkflash-model-dense",
-        "sparkflash-model-dory",
-        "sparkflash-model-glm5-next",
-        "sparkflash-model-inkling2",
         "sparkflash-model-qwen4-exp",
+        "sparkflash-model-dory",
     ] {
         // A file under examples/ is a check tool, not a serving launch: it loads the cubin it
         // measures by name and holds no handle of its own. The ban is on launches.
-        let sites: usize = found
-            .iter()
-            .filter(|((name, file), _)| name == crate_name && !file.starts_with("examples/"))
-            .map(|(_, sites)| *sites)
-            .sum();
-        assert_eq!(
-            sites, 0,
-            "{crate_name} loads through its bound handle and the catalogue"
+        assert!(
+            !found
+                .keys()
+                .any(|(crate_name, file)| crate_name == arm && !file.starts_with("examples/")),
+            "{arm} looks a kernel up by string; its launches must hold a bound handle"
         );
     }
 }

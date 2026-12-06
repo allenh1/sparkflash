@@ -84,7 +84,7 @@
     "candidate_source_layer_id": 6,
     "candidate_topk_blocks": 2048,
     "candidate_block_size": 8,
-    "hc_mult": 2,
+    "hc_mult": 4,
     "hc_sinkhorn_iters": 8,
     "hc_eps": 1e-06,
     "engram_layer_ids": [
@@ -100,7 +100,7 @@
     "engram_n_heads": 8,
     "engram_head_dim": 256,
     "engram_pad_token_id": 2,
-    "engram_compressed_vocab_size": 2048,
+    "engram_compressed_vocab_size": 99092,
     "num_nextn_predict_layers": 2,
     "dspark_block_size": 2,
     "dspark_noise_token_id": 32767,

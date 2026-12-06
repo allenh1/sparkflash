@@ -15,39 +15,39 @@
 //! The images the shared kernel stack builds, re-exported for every arm.
 
 pub use sparkflash_kernels::images::{
-    Image, dflash2_cubin, glm_attention_cubin, glm_decode_cubin, glm_moe_cubin, glm_prefill_cubin,
-    inkling_cubin, qwen4_attn_cubin, qwen4_exp_cubin, qwen4_moe_cubin, qwen4_prefill_cubin,
-    qwen4_scan_cubin,
+    Image, block_prefill_cubin, block_routed_experts_cubin, bulk_prefill_cubin, bulk_scan_cubin,
+    decode_cubin, dflash2_cubin, relative_stack_cubin, sparse_mla_cubin, token_attention_cubin,
+    token_cubin, token_experts_cubin,
 };
 
 /// Whether this build carries the Qwen3.8 attention image.
 #[must_use]
 pub fn qwen4_attn_available() -> bool {
-    Image::Qwen4Attn.available()
+    Image::TokenAttention.available()
 }
 
 /// Whether this build carries the Qwen3.8 token image.
 #[must_use]
 pub fn qwen4_available() -> bool {
-    Image::Qwen4Exp.available()
+    Image::Token.available()
 }
 
 /// Whether this build carries the Qwen3.8 tensor-core prefill image.
 #[must_use]
 pub fn qwen4_prefill_available() -> bool {
-    Image::Qwen4Prefill.available()
+    Image::BulkPrefill.available()
 }
 
 /// Whether this build carries the Qwen3.8 decode/token routed-expert image.
 #[must_use]
 pub fn qwen4_moe_available() -> bool {
-    Image::Qwen4Moe.available()
+    Image::TokenExperts.available()
 }
 
 /// Whether this build carries the Qwen3.8 linear-attention scan image.
 #[must_use]
 pub fn qwen4_scan_available() -> bool {
-    Image::Qwen4Scan.available()
+    Image::BulkScan.available()
 }
 
 /// Whether this build carries the DFlash 2 drafter image.
@@ -58,30 +58,30 @@ pub fn dflash2_available() -> bool {
 
 /// Whether this build carries the GLM-5.3 bulk-prefill image.
 #[must_use]
-pub fn glm_prefill_available() -> bool {
-    Image::GlmPrefill.available()
+pub fn block_prefill_available() -> bool {
+    Image::BlockPrefill.available()
 }
 
 /// Whether this build carries the GLM-5.3 sparse MLA attention image.
 #[must_use]
-pub fn glm_attention_available() -> bool {
-    Image::GlmAttention.available()
+pub fn sparse_mla_available() -> bool {
+    Image::SparseMla.available()
 }
 
 /// Whether this build carries the GLM-5.3 routed-expert (MoE) image.
 #[must_use]
-pub fn glm_moe_available() -> bool {
-    Image::GlmMoe.available()
+pub fn block_routed_experts_available() -> bool {
+    Image::BlockRoutedExperts.available()
 }
 
 /// Whether this build carries the GLM-5.3 decode/token image.
 #[must_use]
-pub fn glm_decode_available() -> bool {
-    Image::GlmDecode.available()
+pub fn decode_available() -> bool {
+    Image::Decode.available()
 }
 
-/// Whether this build carries the Inkling-2 attention, convolution and epilogue image.
+/// Whether this build carries the relative-attention stack's image (first served by Inkling-2).
 #[must_use]
-pub fn inkling_available() -> bool {
-    Image::Inkling.available()
+pub fn relative_stack_available() -> bool {
+    Image::RelativeStack.available()
 }

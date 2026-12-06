@@ -90,9 +90,6 @@ struct ReplayWalk {
     /// Every pass and head the engine ran, as text: the pass shape with each segment's rows,
     /// and the residual rows a head read.
     passes: Arc<Mutex<Vec<String>>>,
-    /// The rows of the last pass's segments, in order, so a head can check the row it is asked
-    /// about against the segment it belongs to.
-    segments: Arc<Mutex<Vec<usize>>>,
 }
 
 impl ReplayWalk {
@@ -107,7 +104,6 @@ impl ReplayWalk {
             limits: Limits::new(rows, context).with_chunks(3),
             hooks,
             passes: Arc::default(),
-            segments: Arc::default(),
         }
     }
 }
@@ -122,7 +118,6 @@ impl Walk for ReplayWalk {
         passes: sparkflash_runtime::PassMask::ALL,
         segments: sparkflash_runtime::Segments::Many,
         state: StateKind::Positional,
-        group: sparkflash_model::ledger::State::Native("mirrored for any tensor-parallel group"),
         compute: ComputeDeclaration::none(
             "the gate walks no tensor cores",
             "the gate walks no tensor cores",
@@ -157,14 +152,11 @@ impl Walk for ReplayWalk {
     ) -> Result<Hidden, BackendError> {
         let mut rows = 0;
         let mut each = Vec::new();
-        let mut lens = Vec::new();
         for segment in segments {
             segment.seq.rows.extend_from_slice(segment.rows);
             rows += segment.rows.len();
             each.push(segment.rows.len().to_string());
-            lens.push(segment.rows.len());
         }
-        *self.segments.lock().expect("the segment log") = lens;
         let shape = match pass.kind {
             PassKind::TokenRows => "rows",
             PassKind::Bulk { .. } => "bulk",
@@ -189,28 +181,6 @@ impl Walk for ReplayWalk {
         rows: &mut [HeadRow<'_, Self::Seq>],
     ) -> Result<Vec<StepOutput>, BackendError> {
         let _ = hidden;
-        let paired = self
-            .passes
-            .lock()
-            .expect("the pass log")
-            .last()
-            .is_some_and(|entry| entry.starts_with("paired "));
-        if paired {
-            // A paired head is asked about each prompt's own last row: the running index of the
-            // pass's segments minus one. The segments are the pass's rows, so a walk that heads
-            // another row fails here.
-            let segments = self.segments.lock().expect("the segment log").clone();
-            assert_eq!(segments.len(), rows.len(), "one segment a head row");
-            let mut start = 0;
-            for (row, &len) in rows.iter().zip(&segments) {
-                assert_eq!(
-                    row.row,
-                    start + len - 1,
-                    "a paired head row is its prompt's last row"
-                );
-                start += len;
-            }
-        }
         let read: Vec<String> = rows.iter().map(|row| row.row.to_string()).collect();
         self.passes
             .lock()

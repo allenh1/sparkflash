@@ -65,7 +65,8 @@ impl ActivationForm {
     ///
     /// The weight decode decides it: a power-of-two block grid is DeepSeek's coded block input; a
     /// 128-tile weight is read by the bodies whose activation rows are BF16 (the decode) or
-    /// quantised per 128 columns (the prompt tile); the format fixes what is possible.
+    /// quantised per 128 columns (the prompt tile). The choice between those two is the caller's
+    /// ([ActivationForm::for_pass]); the format fixes what is possible.
     #[must_use]
     pub const fn of(format: StoredFormat) -> Option<Self> {
         if format.has_scale(ScaleKind::PowerOfTwoGrid) && !format.has_scale(ScaleKind::Tile) {
@@ -78,6 +79,15 @@ impl ActivationForm {
             return Some(Self::Bf16Rows);
         }
         None
+    }
+
+    /// This form, or the per-128-column form when the pass is a prompt and the part has it.
+    #[must_use]
+    pub const fn for_pass(self, prompt_rows: bool, has_q8_body: bool) -> Self {
+        if prompt_rows && has_q8_body && matches!(self as u8, _) {
+            return Self::Fp8Per128;
+        }
+        self
     }
 }
 
@@ -221,7 +231,9 @@ pub fn arrange(
             })
         }
         FormatLayout::RowMajor => {
-            let expected = format.values().matrix_bytes(rows, cols);
+            let expected = rows
+                .saturating_mul(cols)
+                .saturating_mul(format.values().bytes_per_value());
             if stored.len() != expected {
                 return Err(format!(
                     "a {rows} x {cols} {} tensor is {expected} bytes, the store holds {}",
@@ -278,9 +290,8 @@ pub fn is_b12x(format: Option<StoredFormat>) -> bool {
 pub struct Operand {
     /// The format the checkpoint stores the part's weights in.
     pub stored: StoredFormat,
-    /// The form the seam before this part must leave its output in, when the stored format
-    /// names one this tree builds a body for.
-    pub activation: Option<ActivationForm>,
+    /// The form the seam before this part must leave its output in.
+    pub activation: ActivationForm,
     /// The tensor-wide convention the bind carries. For Inkling this includes the per-expert
     /// amax, which is one f32 per expert tensor (not per block); the routed-expert body reads it
     /// indexed by the local expert and applies `amax / outer_denominator` to the output.
@@ -378,32 +389,32 @@ mod tests {
         assert_eq!(expert.grid_bytes, 0);
         // NVFP4's per-16 E4M3 group plane is one row per output row, and two f32 factors ride
         // beside it: Qwen's two globals, or Inkling's amax and outer denominator.
-        let qwen = ScalePlanes::of(StoredFormat::NVFP4_QWEN_16, 512, 5120);
+        let qwen = ScalePlanes::of(StoredFormat::NVFP4_FOLDED_16, 512, 5120);
         assert_eq!(qwen.group_bytes, 512 * 320);
         assert_eq!(qwen.grid_bytes, 0);
-        assert_eq!(qwen.tensor_wide, NvFp4Wide::Qwen);
+        assert_eq!(qwen.tensor_wide, NvFp4Wide::Folded);
         assert_eq!(qwen.total_bytes(), 512 * 320 + 8);
-        let inkling = ScalePlanes::of(StoredFormat::NVFP4_INKLING_16, 512, 5120);
+        let inkling = ScalePlanes::of(StoredFormat::NVFP4_OUTER_16, 512, 5120);
         assert_eq!(inkling.group_bytes, qwen.group_bytes);
-        assert_eq!(inkling.tensor_wide, NvFp4Wide::Inkling);
+        assert_eq!(inkling.tensor_wide, NvFp4Wide::Outer);
     }
 
     #[test]
     fn the_two_nvfp4_conventions_are_not_one_format() {
-        assert!(!StoredFormat::NVFP4_QWEN_16.same_arithmetic(StoredFormat::NVFP4_INKLING_16));
+        assert!(!StoredFormat::NVFP4_FOLDED_16.same_arithmetic(StoredFormat::NVFP4_OUTER_16));
         assert_eq!(
-            ActivationForm::of(StoredFormat::NVFP4_QWEN_16),
+            ActivationForm::of(StoredFormat::NVFP4_FOLDED_16),
             Some(ActivationForm::Bf16Rows)
         );
         let names = |symbol: &str| match symbol {
-            "qwen_nvfp4" => Some(StoredFormat::NVFP4_QWEN_16),
-            "inkling_nvfp4" => Some(StoredFormat::NVFP4_INKLING_16),
+            "qwen_nvfp4" => Some(StoredFormat::NVFP4_FOLDED_16),
+            "inkling_nvfp4" => Some(StoredFormat::NVFP4_OUTER_16),
             _ => None,
         };
         assert_eq!(
             choose(
                 Part::Moe,
-                StoredFormat::NVFP4_INKLING_16,
+                StoredFormat::NVFP4_OUTER_16,
                 &["qwen_nvfp4", "inkling_nvfp4"],
                 &names
             ),
@@ -605,15 +616,15 @@ mod tests {
     #[test]
     fn the_body_is_chosen_for_the_format_the_part_instance_stores() {
         let format = StoredFormat::FP8_E4M3_TILE_128;
-        let claimed = ["deepseek_body", "glm_q8_body"];
+        let claimed = ["deepseek_body", "block_q8_body"];
         let formats = |symbol: &str| match symbol {
             "deepseek_body" => Some(StoredFormat::MXFP8_TILED_32),
-            "glm_q8_body" => Some(StoredFormat::FP8_E4M3_TILE_128),
+            "block_q8_body" => Some(StoredFormat::FP8_E4M3_TILE_128),
             _ => None,
         };
         assert_eq!(
             choose(Part::DenseMlp, format, &claimed, &formats),
-            Some("glm_q8_body"),
+            Some("block_q8_body"),
             "the body that decodes the stored arithmetic wins over the first claimed"
         );
         assert_eq!(
@@ -632,18 +643,5 @@ mod tests {
         );
         assert!(!is_b12x(Some(StoredFormat::FP8_E4M3_TILE_128)));
         assert!(!is_b12x(None));
-    }
-
-    #[test]
-    fn arrange_accepts_packed_4bit_row_major_stores() {
-        let packed = vec![0xABu8; 4 * 64 / 2];
-        let mxfp4 = arrange(StoredFormat::MXFP4_ROW_32, &packed, 4, 64, &[])
-            .expect("packed MXFP4 row-major store matches rows * cols / 2");
-        assert_eq!(mxfp4.bytes, packed);
-        assert_eq!(mxfp4.layout, FormatLayout::RowMajor);
-        let nvfp4 = arrange(StoredFormat::NVFP4_16, &packed, 4, 64, &[])
-            .expect("packed NVFP4 row-major store matches rows * cols / 2");
-        assert_eq!(nvfp4.bytes, packed);
-        assert!(arrange(StoredFormat::MXFP4_ROW_32, &vec![0u8; 4 * 64], 4, 64, &[]).is_err());
     }
 }

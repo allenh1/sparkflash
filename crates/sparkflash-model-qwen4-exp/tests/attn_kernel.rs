@@ -12,10 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The grouped sparse attention (q4e_attn_group) against the per-head kernel it replaces.
+//! The grouped sparse attention (token_attn_group) against the per-head kernel it replaces.
 //!
 //! The grouped kernel reads a token's selected keys and values once for four query heads of a
-//! KV head, and promises each head's output bit for bit as q4e_attn computes it alone. These
+//! KV head, and promises each head's output bit for bit as token_attn computes it alone. These
 //! tests hold it to that at the released shape and a narrower one, over selections from empty
 //! to the most it stages. They skip - loudly - without an embedded cubin or a CUDA driver.
 
@@ -57,7 +57,7 @@ struct Shape {
 
 /// Every token's output from the per-head kernel and the grouped one, bit for bit. A selection
 /// past what the grouped kernel stages is left out: the host sends that configuration to
-/// q4e_attn.
+/// token_attn.
 fn grouped_matches_per_head(shape: &Shape, counts: &[usize]) {
     let Some(cuda) = open() else {
         return;
@@ -114,18 +114,19 @@ fn grouped_matches_per_head(shape: &Shape, counts: &[usize]) {
                 head_dim as u64,
                 groups as u64,
                 MAX_SELECTED_TOKENS as u64,
+                0,
             ],
         )
         .expect("launch");
         download::<u32>(&cuda, &out, tokens * width)
     };
     let (_, per_head) = cuda
-        .load_named(embedded_attn_cubin(), "q4e_attn")
-        .expect("the cubin carries q4e_attn");
+        .load_named(embedded_attn_cubin(), "token_attn")
+        .expect("the cubin carries token_attn");
     let reference = run(per_head, 1);
     assert!(
         reference.iter().all(|&bits| !f32::from_bits(bits).is_nan()),
-        "q4e_attn left an output unwritten"
+        "token_attn left an output unwritten"
     );
     let mut checked = 0;
     for (group, name) in GQA_GROUP_KERNELS {
@@ -150,7 +151,7 @@ fn grouped_matches_per_head(shape: &Shape, counts: &[usize]) {
                 {
                     panic!(
                         "{name}: token {token} ({selected} selected) head {head} channel {dim}: \
-                         {} against q4e_attn's {}",
+                         {} against token_attn's {}",
                         f32::from_bits(grouped[at + dim]),
                         f32::from_bits(reference[at + dim]),
                     );
@@ -277,7 +278,7 @@ fn bench_the_attention_kernels() {
         let grouped = GQA_GROUP_KERNELS
             .iter()
             .map(|&(group, name)| (group, name, gqa_group_shared_bytes(group)));
-        for (group, name, shared) in std::iter::once((1, "q4e_attn", 0)).chain(grouped) {
+        for (group, name, shared) in std::iter::once((1, "token_attn", 0)).chain(grouped) {
             let (_, kernel) = cuda
                 .load_named_shared(embedded_attn_cubin(), name, shared)
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -299,6 +300,7 @@ fn bench_the_attention_kernels() {
                         head_dim as u64,
                         groups as u64,
                         MAX_SELECTED_TOKENS as u64,
+                        0,
                     ],
                 )
                 .expect("launch")

@@ -279,8 +279,10 @@ pub struct Qwen4ExpConfig {
     pub vision_rope_theta: Option<f64>,
 }
 
-const CARRIED_CONFIG: &str = include_str!("../config/qwen38_flash_next_nvfp4.hf.json");
-const CARRIED_FP8_CONFIG: &str = include_str!("../config/qwen38_flash_next_fp8.hf.json");
+const CARRIED_CONFIG: &str =
+    include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json");
+const CARRIED_FP8_CONFIG: &str =
+    include_str!("../../../models/configs/qwen38_flash_next_fp8.hf.json");
 
 impl Qwen4ExpConfig {
     /// The released `nvidia/Qwen3.8-Flash-Next-NVFP4` configuration carried in this crate.
@@ -585,7 +587,8 @@ impl Qwen4ExpConfig {
     ///
     /// Three Gated DeltaNet layers and one full-attention layer, the release's 3:1 schedule, at
     /// widths the device kernels take: every inner dimension is a whole 128-column tile, so the
-    /// FP8 fixture's projections are the tile-scaled kind, and the attention head is 32 wide.
+    /// FP8 fixture's projections are the tile-scaled kind, and every key/value head and fused
+    /// GDN run is whole tiles, as the FP8 layout's head and section splits state them.
     ///
     /// # Panics
     /// Only if the rendered document cannot be parsed again, which its own test rules out.
@@ -602,14 +605,17 @@ impl Qwen4ExpConfig {
         ];
         config.num_attention_heads = 4;
         config.num_key_value_heads = 2;
-        config.head_dim = 32;
+        // A 128-wide head: each key/value head's projection rows are one whole FP8 tile.
+        config.head_dim = 128;
         config.partial_rotary_factor = 0.25;
-        config.mrope_section = [2, 1, 1];
+        config.mrope_section = [8, 4, 4];
         config.vocab_size = 256;
         config.max_position_embeddings = 512;
         config.linear_key_head_dim = 32;
         config.linear_value_head_dim = 32;
-        config.linear_num_key_heads = 2;
+        // Four key heads: the fused projection's query, key and value runs are each a whole
+        // 128-row tile, which a tile-scaled FP8 layout states its scale sections in.
+        config.linear_num_key_heads = 4;
         config.linear_num_value_heads = 4;
         config.moe_intermediate_size = 128;
         config.shared_expert_intermediate_size = 128;
@@ -858,6 +864,10 @@ impl Qwen4ExpConfig {
         // states its gated attention output; render that schema, not zeros the shared parser
         // would read as a one-stream hyper-connection or an empty indexer.
         if let Some(fields) = text.as_object_mut() {
+            // Every release states its stream dtype; the shared layout reads the low-rank
+            // connection's coefficient type from it (and refuses a document without it), so a
+            // rendered fixture states the releases' own.
+            fields.insert("dtype".to_owned(), "bfloat16".into());
             if self.plain_residual() {
                 fields.remove("hc_count");
                 fields.remove("hc_lowrank");
@@ -966,6 +976,18 @@ impl Qwen4ExpConfig {
                         serde_json::json!({ "quant_algo": mtp.name() }),
                     );
                 }
+                // The release's expert group states its activation quantizer (static NVFP4,
+                // sixteen to a group), which the shared layout reads as the activation recipe
+                // and refuses a document without; a rendered fixture states the release's.
+                quant.insert(
+                    "config_groups".to_owned(),
+                    serde_json::json!({ "group_0": { "input_activations": {
+                        "dynamic": false,
+                        "num_bits": 4,
+                        "type": "float",
+                        "group_size": 16,
+                    } } }),
+                );
             }
             ExpertQuant::Fp8Block => {
                 quant.insert("quant_method".to_owned(), serde_json::json!("fp8"));
@@ -1695,6 +1717,17 @@ fn default_vision_end() -> u32 {
 mod tests {
     use super::*;
 
+    /// The FP8 fixture opens its release's layout, which states the fused GDN projection's scale
+    /// rows as tile sections and the key/value projections' rows as whole heads: a fixture whose
+    /// runs or heads straddle a tile is refused by that layout at every world.
+    #[test]
+    fn the_qwen35_moe_fp8_fixture_opens_its_layout() {
+        let config = Qwen4ExpConfig::tiny_qwen35_moe(DenseQuant::Fp8Block);
+        sparkflash_model::layout::described_tensors(&config.architecture)
+            .unwrap_or_else(|error| panic!("{error}"))
+            .expect("the FP8 release's layout describes the fixture");
+    }
+
     /// The packed arm resolves a boot plan from the checkpoint's own `config.json` before it reads
     /// a weight (`check_plan`), so a release that plans at TP1 and not at TP4 is refused at boot
     /// with the missing part named. This is that check, on the carried FP8 document: the release
@@ -1785,7 +1818,7 @@ mod tests {
         let directory = tempfile::TempDir::new().expect("a temporary directory");
         std::fs::write(
             directory.path().join("config.json"),
-            include_str!("../config/qwen38_flash_next_fp8.hf.json"),
+            include_str!("../../../models/configs/qwen38_flash_next_fp8.hf.json"),
         )
         .expect("config.json");
         std::fs::write(
@@ -1911,7 +1944,7 @@ mod tests {
         std::fs::create_dir_all(&directory).expect("a temp directory");
         std::fs::write(
             directory.join("config.json"),
-            include_str!("../config/qwen38_flash_next_nvfp4.hf.json"),
+            include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json"),
         )
         .expect("config.json");
         std::fs::write(
@@ -1944,7 +1977,7 @@ mod tests {
         std::fs::create_dir_all(&directory).expect("a temp directory");
         std::fs::write(
             directory.join("config.json"),
-            include_str!("../config/qwen38_flash_next_nvfp4.hf.json"),
+            include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json"),
         )
         .expect("config.json");
         std::fs::write(
@@ -1967,9 +2000,10 @@ mod tests {
         // A fine-tune may drop `rope_parameters.rope_theta` and inherit the hybrid release's
         // 10,000,000 base. Before the aligned default, the typed parser invented 10,000,000 while
         // the shared architecture invented 10,000, and the cross-check refused the document.
-        let mut document: serde_json::Value =
-            serde_json::from_str(include_str!("../config/qwen38_flash_next_nvfp4.hf.json"))
-                .expect("the carried document");
+        let mut document: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../models/configs/qwen38_flash_next_nvfp4.hf.json"
+        ))
+        .expect("the carried document");
         document
             .get_mut("text_config")
             .and_then(serde_json::Value::as_object_mut)
@@ -2059,10 +2093,13 @@ mod tests {
             let mut parsed = Qwen4ExpConfig::from_json(&rendered).unwrap_or_else(|error| {
                 panic!("rendered config does not parse: {error}\n{rendered}")
             });
-            // The layout vars are derived from the document, not part of it; the rendered
-            // document can take a different path to the same architecture.
-            parsed.architecture.layout_vars.clear();
-            config.architecture.layout_vars.clear();
+            // The layout vars and facts are derived from the document through its layout, not
+            // part of it; the rendered document can take a different path to the same
+            // architecture, and a config built in code (the tiny one) holds no layout's facts.
+            for architecture in [&mut parsed.architecture, &mut config.architecture] {
+                architecture.layout_vars.clear();
+                architecture.layout_facts.clear();
+            }
             assert_eq!(parsed, config);
         }
     }

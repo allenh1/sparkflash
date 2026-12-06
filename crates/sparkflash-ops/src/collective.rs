@@ -111,7 +111,7 @@ impl CollectivePlan {
         plan_inputs.validate()?;
         let symbols: &[&'static str] = match kind {
             CollectiveKind::OneShot => &["rocenante_oneshot_allreduce_bf16_tp4"],
-            CollectiveKind::TwoShot | CollectiveKind::OverlappedHalves => &["q4e_sum_slots"],
+            CollectiveKind::TwoShot | CollectiveKind::OverlappedHalves => &["token_sum_slots"],
             CollectiveKind::ReduceScatter | CollectiveKind::AllGather => {
                 // Neither form has a catalogued kernel: the names the old hardcoded plan used
                 // were split-K GEMM symbols, not collectives. Refuse rather than misdescribe

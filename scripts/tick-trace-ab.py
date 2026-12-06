@@ -37,8 +37,7 @@ Usage:
   --model ID          passed through to `serve --model` for a packed checkpoint.
   --streams           comma list, default 1,8,16.
   --prompt-tokens     comma list, default 2048,16384.
-  --reps              launches of each build for each pair, default 3. Two or more give the
-                      same-build control that says whether a pair is readable at all.
+  --reps              launches of each build for each pair, default 3.
   --max-tokens        completion length a request asks for, default 16.
   --stagger SECONDS   start request N N*stagger after the first. 0 fires them together, which
                       makes a tick's admission set a race between launches; spacing them is how
@@ -55,18 +54,14 @@ Usage:
   --diff A B          compare two trace files and print the first differing decision.
 
 A difference is reported with the tick index and both lines; the script exits non-zero. The
-injected clock is deliberately left out of the comparison, but the hold decision is a function of
-measured time (`Batch::hold_since` reads the tick's wall time), so two runs of the same binary can
-differ. The harness therefore compares each build's repetitions with each other as a control: when
-the control differs, the workload is timing-bound and an old/new difference there is reported as
-inconclusive, not as the new build's decision change; both exit non-zero, and the summary counts
-them apart. The host-independent gate for the decisions the clock does not drive is the replay test (sparkflash-runtime/tests/tick_trace.rs, plus the
-forward crate's CPU mirror).
+injected clock is deliberately left out of the comparison: two live builds measure different wall
+times, and the decision sequence is what must match. The replay gate
+(sparkflash-runtime/tests/tick_trace.rs, plus the forward crate's CPU mirror) is the
+host-independent check of the same decisions.
 """
 
 import argparse
 import concurrent.futures as cf
-from collections import Counter
 import json
 import os
 import re
@@ -135,20 +130,6 @@ def first_difference(old_path, new_path, ignore_tick=False):
     return None
 
 
-def control_difference(paths):
-    """The first difference between any two traces of one build, or None.
-
-    The hold decision is a function of measured time (`Batch::hold_since`), so two runs of the
-    same binary can differ; this is how the harness knows a pair is timing-bound.
-    """
-    for index in range(len(paths)):
-        for other in range(index + 1, len(paths)):
-            difference = first_difference(paths[index], paths[other])
-            if difference is not None:
-                return (paths[index], paths[other], difference)
-    return None
-
-
 def report_diff(label, old_path, new_path, ignore_tick=False):
     difference = first_difference(old_path, new_path, ignore_tick)
     if difference is None:
@@ -182,10 +163,8 @@ def report_unordered(label, old_path, new_path):
             % (label, len(old_decisions)),
         )
         return True
-    # The same multiset test the verdict uses, so a duplicate-count difference prints the
-    # decisions it is actually about instead of an empty pair of set differences.
-    missing = sorted((Counter(old_decisions) - Counter(new_decisions)).elements())
-    extra = sorted((Counter(new_decisions) - Counter(old_decisions)).elements())
+    missing = sorted(set(old_decisions) - set(new_decisions))
+    extra = sorted(set(new_decisions) - set(old_decisions))
     print("RESULT %s: DIFFERENT decisions" % label)
     print("  only in old: %s" % (missing[:4] or "-"))
     print("  only in new: %s" % (extra[:4] or "-"))
@@ -271,9 +250,6 @@ def launch(binary, args, trace_path, log_path, timeout):
         ready = wait_ready("http://" + args[args.index("--bind") + 1], process, timeout)
         if not ready:
             tail(log_path)
-            process.kill()
-            process.wait(timeout=30)
-            log.close()
             return None
         return process, log
     except Exception:
@@ -316,18 +292,16 @@ def wait_ready_url(url, timeout):
     return False
 
 
-def group_launch(script, binary, trace_path, log_path, url, timeout, bind):
+def group_launch(script, binary, trace_path, log_path, url, timeout):
     """Launches the site's four-rank group with `binary`, its trace on rank 0.
 
     The site launcher starts the workers detached, checks that rank 0 survived two seconds and
     exits; the ranks outlive it. So the launcher's exit is not the server's, and readiness is
-    read from the endpoint rather than from the launcher's process. The launcher takes the
-    endpoint from BIND, so --bind is forwarded with the URL it is probed at.
+    read from the endpoint rather than from the launcher's process.
     """
     environment = dict(os.environ)
     environment["SPARKFLASH_BIN"] = binary
     environment["SPARKFLASH_TICK_TRACE"] = trace_path
-    environment["BIND"] = bind
     command = ["bash", script, "launch"]
     print("LAUNCH %s (SPARKFLASH_BIN=%s)" % (" ".join(command), binary))
     print("  SPARKFLASH_TICK_TRACE=%s" % trace_path)
@@ -387,17 +361,6 @@ def server_args(args):
     return out
 
 
-def summary_line(pairs, differed, inconclusive, ok):
-    """The run's last line: PASS only when every launch and request succeeded and no pair differed."""
-    passed = ok and differed == 0 and inconclusive == 0
-    return "tick-trace-ab: %d pair(s), %d differ, %d inconclusive, %s" % (
-        pairs,
-        differed,
-        inconclusive,
-        "PASS" if passed else "FAIL",
-    )
-
-
 def run(args):
     os.makedirs(args.out, exist_ok=True)
     streams = [int(value) for value in args.streams.split(",")]
@@ -406,30 +369,21 @@ def run(args):
     url = "http://%s:%s" % (bind_host, bind_port)
     ok = True
     pairs = 0
-    differed = 0
-    inconclusive = 0
     for tokens in prompts:
         text = prompt_text(tokens)
         for count in streams:
-            workload_label = "s%d-p%d" % (count, tokens)
-            traces = {"old": [], "new": []}
             for rep in range(args.reps):
                 order = [("old", args.old), ("new", args.new)]
                 if rep % 2:
                     order.reverse()
-                label = "%s-r%d" % (workload_label, rep)
+                label = "s%d-p%d-r%d" % (count, tokens, rep)
+                traces = {}
                 for name, binary in order:
                     trace_path = os.path.join(args.out, "%s-%s.trace" % (label, name))
                     log_path = os.path.join(args.out, "%s-%s.log" % (label, name))
                     if args.site_script:
                         started = group_launch(
-                            args.site_script,
-                            binary,
-                            trace_path,
-                            log_path,
-                            url,
-                            args.timeout,
-                            args.bind,
+                            args.site_script, binary, trace_path, log_path, url, args.timeout
                         )
                     else:
                         started = launch(
@@ -437,7 +391,7 @@ def run(args):
                         )
                     if started is None:
                         ok = False
-                        traces[name].append(None)
+                        traces[name] = None
                         continue
                     process, log = started
                     try:
@@ -454,54 +408,15 @@ def run(args):
                                 ok = False
                     finally:
                         stop_server(args, process, log, url)
-                    traces[name].append(trace_path)
-            # The control: the same build's repetitions against each other. The hold decision is
-            # a function of measured time, so two runs of one binary can differ; a pair that does
-            # cannot be read as a decision change, and the harness says so instead of blaming the
-            # new build.
-            control = control_difference([path for path in traces["old"] if path]) or control_difference(
-                [path for path in traces["new"] if path]
-            )
-            if args.reps < 2:
-                print(
-                    "CONTROL %s: one repetition a build, so timing noise is unmeasured"
-                    % workload_label
-                )
-            elif control is not None:
-                left, right, difference = control
-                print(
-                    "CONTROL %s: the same build's repetitions differ at tick %s (%s)"
-                    % (workload_label, difference[0], difference[3])
-                )
-                print("  %s" % difference[1])
-                print("  %s" % difference[2])
-                print(
-                    "CONTROL %s: hold is measured-time driven, so this workload is timing-bound; "
-                    "an old/new difference here is inconclusive"
-                    % workload_label
-                )
-            for rep, (old_trace, new_trace) in enumerate(zip(traces["old"], traces["new"])):
-                label = "%s-r%d" % (workload_label, rep)
-                if not old_trace or not new_trace:
+                    traces[name] = trace_path
+                if traces.get("old") and traces.get("new"):
+                    pairs += 1
+                    if not report_diff(label, traces["old"], traces["new"]):
+                        ok = False
+                else:
                     print("RESULT %s: a trace is missing" % label)
                     ok = False
-                    pairs += 1
-                    inconclusive += 1
-                    continue
-                pairs += 1
-                if report_diff(label, old_trace, new_trace):
-                    continue
-                ok = False
-                if control is not None or args.reps < 2:
-                    inconclusive += 1
-                    print(
-                        "RESULT %s: INCONCLUSIVE, not a decision change: the same build's traces "
-                        "are not reproducible"
-                        % label
-                    )
-                else:
-                    differed += 1
-    print(summary_line(pairs, differed, inconclusive, ok))
+    print("tick-trace-ab: %d pair(s), %s" % (pairs, "PASS" if ok else "FAIL"))
     return 0 if ok else 1
 
 

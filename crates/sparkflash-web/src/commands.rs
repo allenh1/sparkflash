@@ -477,7 +477,8 @@ pub fn sync_command(
         SyncWhat::Software => {
             args.push(format!("--ensure-dir={}", root.display()));
             let mut paths = vec![config.binary_path()];
-            // GLM carries its kernels in the binary and builds no external cubin directory.
+            // The packs carry their kernels in the binary and build no external cubin directory;
+            // the V4.1 engine and the families on its base read it.
             if config.requires_cubins() {
                 paths.push(config.cubins_path());
             }
@@ -608,7 +609,7 @@ mod tests {
     }
 
     #[test]
-    fn a_glm_convert_omits_the_deepseek_padding_flag_and_launch_names_the_pack() {
+    fn a_glm_convert_omits_the_deepseek_padding_flag_and_launch_reads_the_cubins() {
         let mut config = SparkConfig::default();
         config.model.weights = crate::config::GLM_WEIGHTS_ID.to_owned();
         config.model.id = crate::config::GLM_MODEL_ID.to_owned();
@@ -629,7 +630,10 @@ mod tests {
             launch.env["SPARKFLASH_CONTEXT"],
             config.runtime.max_context_tokens.to_string()
         );
-        assert!(!launch.env.contains_key("SPARKFLASH_CUBINS"));
+        assert_eq!(
+            launch.env["SPARKFLASH_CUBINS"],
+            config.cubins_path().display().to_string()
+        );
 
         let targets = [SyncTarget {
             address: "198.51.100.12".to_owned(),
@@ -637,7 +641,7 @@ mod tests {
         }];
         let sync = sync_command(&config, SyncWhat::Software, &targets).expect("software sync");
         assert!(
-            !sync.args.iter().any(|arg| arg.ends_with("/target/cubins")),
+            sync.args.iter().any(|arg| arg.ends_with("/target/cubins")),
             "{:?}",
             sync.args
         );

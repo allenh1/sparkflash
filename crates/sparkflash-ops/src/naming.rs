@@ -431,6 +431,13 @@ impl NamingDialect {
         })
     }
 
+    /// The layer root this dialect spells every layer under (`model.layers` and its kin): a
+    /// layer's tensors are `<root>.<index>.<rest>`.
+    #[must_use]
+    pub fn layer_root(&self) -> &'static str {
+        self.layer_root
+    }
+
     /// Every tensor `architecture` reads, in this dialect.
     ///
     /// # Errors

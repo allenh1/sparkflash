@@ -128,6 +128,17 @@ path = "text_config.initializer_range"
 ignore = "the producer's training-time weight initialization range; this family derives no inference geometry from it"
 
 [[keys]]
+# config.json text_config.linear_attn_config.kda_layers: the KDA layer schedule, which
+# layer_types also states (the parse refuses a disagreement).
+path = "text_config.linear_attn_config.kda_layers"
+fact = "language.linear_attention.kda_layers"
+
+[[keys]]
+# config.json text_config.linear_attn_config.full_attn_layers: the MLA layer schedule, likewise.
+path = "text_config.linear_attn_config.full_attn_layers"
+fact = "language.linear_attention.full_attn_layers"
+
+[[keys]]
 # config.json text_config.use_cache: a producer output switch for returning the KV cache; serving always keeps the cache.
 path = "text_config.use_cache"
 ignore = "a producer output switch for returning the KV cache; serving always keeps the cache"
@@ -138,6 +149,9 @@ order = [
   "hyper_connection",
   "engram",
   "mla_attention",
+  "gqa_attention",
+  "gdn_scan",
+  "kda_scan",
   "csa2_compression",
   "sparse_indexer",
   "moe",
@@ -195,6 +209,26 @@ value = false
 name = "downsample"
 value = "unfold"
 
+# The language stack's wiring that no config key states. inference/model.py:644 and 706: the
+# attention keeps one latent, kv_norm(wkv(x)), which every head reads as its key and value;
+# 1268: the head folds the streams through the last block's pre-mix, layer.hc_pre(h, pre_mix);
+# 981-994: each sublayer collapses the streams with the pre-mix the sublayer before it computed
+# (the attention with the caller's, the FFN with the attention's), seeded one-hot at 1159-1163.
+[[stacks.language.parts]]
+part = "mla_attention"
+[[stacks.language.parts.facts]]
+name = "form"
+value = "latent"
+
+[[stacks.language.parts]]
+part = "manifold_hyper_connection"
+[[stacks.language.parts.facts]]
+name = "collapse"
+value = "previous_mix"
+[[stacks.language.parts.facts]]
+name = "head_fold"
+value = "last_pre_mix"
+
 # The language backbone. model.py:1204-1209 creates the final norm, model.py:1194-1203 the
 # embedding and head; tie_word_embeddings is false in the released config.
 
@@ -231,7 +265,6 @@ dtype = "bf16"
 shape = ["hidden"]
 split = "whole"
 repeat = "layers"
-when = { attention = "mla", ffn = "moe" }
 
 [[tensor]]
 name = "layers.{layer}.ffn_norm.weight"
@@ -241,7 +274,6 @@ dtype = "bf16"
 shape = ["hidden"]
 split = "whole"
 repeat = "layers"
-when = { attention = "mla", ffn = "moe" }
 
 # model.py:939-945: mHC coefficients. mix_hc = (2 + hc_mult) * hc_mult and hc_dim =
 # hc_mult * dim; all six tensors are created inside set_dtype(torch.float32).
@@ -253,7 +285,6 @@ dtype = "f32"
 shape = ["hyper_rows", "hyper_width"]
 split = "whole"
 repeat = "layers"
-when = { attention = "mla", ffn = "moe" }
 
 [[tensor]]
 name = "layers.{layer}.hc_attn_base"
@@ -263,7 +294,6 @@ dtype = "f32"
 shape = ["hyper_rows"]
 split = "whole"
 repeat = "layers"
-when = { attention = "mla", ffn = "moe" }
 
 [[tensor]]
 name = "layers.{layer}.hc_attn_scale"
@@ -273,7 +303,6 @@ dtype = "f32"
 shape = [3]
 split = "whole"
 repeat = "layers"
-when = { attention = "mla", ffn = "moe" }
 
 [[tensor]]
 name = "layers.{layer}.hc_ffn_fn"
@@ -283,7 +312,6 @@ dtype = "f32"
 shape = ["hyper_rows", "hyper_width"]
 split = "whole"
 repeat = "layers"
-when = { attention = "mla", ffn = "moe" }
 
 [[tensor]]
 name = "layers.{layer}.hc_ffn_base"
@@ -293,7 +321,6 @@ dtype = "f32"
 shape = ["hyper_rows"]
 split = "whole"
 repeat = "layers"
-when = { attention = "mla", ffn = "moe" }
 
 [[tensor]]
 name = "layers.{layer}.hc_ffn_scale"
@@ -303,7 +330,6 @@ dtype = "f32"
 shape = [3]
 split = "whole"
 repeat = "layers"
-when = { attention = "mla", ffn = "moe" }
 
 # model.py:639-644: q/k RMSNorms and the per-head learned attention sink.
 [[tensor]]
@@ -314,7 +340,7 @@ dtype = "bf16"
 shape = ["q_lora"]
 split = "whole"
 repeat = "layers"
-when = { attention = "mla", ffn = "moe" }
+when = { attention = "mla" }
 
 [[tensor]]
 name = "layers.{layer}.attn.kv_norm.weight"
@@ -324,7 +350,7 @@ dtype = "bf16"
 shape = ["head_dim"]
 split = "whole"
 repeat = "layers"
-when = { attention = "mla", ffn = "moe" }
+when = { attention = "mla" }
 
 [[tensor]]
 name = "layers.{layer}.attn.attn_sink"
@@ -334,7 +360,7 @@ dtype = "f32"
 shape = ["heads"]
 split = "whole"
 repeat = "layers"
-when = { attention = "mla", ffn = "moe" }
+when = { attention = "mla" }
 
 # model.py:763-787: the MLA projections. wq_a/wq_b produce the low-rank query, wkv the
 # latent KV, wo_a/wo_b the grouped low-rank output; all five are dense FP8 with a 32x32 grid.
@@ -342,11 +368,11 @@ when = { attention = "mla", ffn = "moe" }
 name = "layers.{layer}.attn.wq_a.weight"
 part = "mla_attention"
 role = "attention"
-dtype = "f8e4m3"
+dtype = "dense"
 shape = ["q_lora", "hidden"]
 split = "whole"
 repeat = "layers"
-when = { attention = "mla", ffn = "moe" }
+when = { attention = "mla" }
 
 [[tensor]]
 name = "layers.{layer}.attn.wq_a.scale"
@@ -356,17 +382,17 @@ dtype = "f8e8m0"
 shape = ["(q_lora) / quant_block[0]", "(hidden) / quant_block[0]"]
 split = "whole"
 repeat = "layers"
-when = { attention = "mla", ffn = "moe" }
+when = { attention = "mla" }
 
 [[tensor]]
 name = "layers.{layer}.attn.wq_b.weight"
 part = "mla_attention"
 role = "attention"
-dtype = "f8e4m3"
+dtype = "dense"
 shape = ["heads * head_dim", "q_lora"]
 split = "rows"
 repeat = "layers"
-when = { attention = "mla", ffn = "moe" }
+when = { attention = "mla" }
 
 [[tensor]]
 name = "layers.{layer}.attn.wq_b.scale"
@@ -376,17 +402,17 @@ dtype = "f8e8m0"
 shape = ["(heads * head_dim) / quant_block[0]", "(q_lora) / quant_block[0]"]
 split = "whole"
 repeat = "layers"
-when = { attention = "mla", ffn = "moe" }
+when = { attention = "mla" }
 
 [[tensor]]
 name = "layers.{layer}.attn.wkv.weight"
 part = "mla_attention"
 role = "attention"
-dtype = "f8e4m3"
+dtype = "dense"
 shape = ["head_dim", "hidden"]
 split = "whole"
 repeat = "layers"
-when = { attention = "mla", ffn = "moe" }
+when = { attention = "mla" }
 
 [[tensor]]
 name = "layers.{layer}.attn.wkv.scale"
@@ -396,17 +422,17 @@ dtype = "f8e8m0"
 shape = ["(head_dim) / quant_block[0]", "(hidden) / quant_block[0]"]
 split = "whole"
 repeat = "layers"
-when = { attention = "mla", ffn = "moe" }
+when = { attention = "mla" }
 
 [[tensor]]
 name = "layers.{layer}.attn.wo_a.weight"
 part = "mla_attention"
 role = "attention"
-dtype = "f8e4m3"
+dtype = "dense"
 shape = ["o_groups * o_lora", "heads * head_dim / o_groups"]
 split = "rows"
 repeat = "layers"
-when = { attention = "mla", ffn = "moe" }
+when = { attention = "mla" }
 
 [[tensor]]
 name = "layers.{layer}.attn.wo_a.scale"
@@ -416,17 +442,17 @@ dtype = "f8e8m0"
 shape = ["(o_groups * o_lora) / quant_block[0]", "(heads * head_dim / o_groups) / quant_block[0]"]
 split = "whole"
 repeat = "layers"
-when = { attention = "mla", ffn = "moe" }
+when = { attention = "mla" }
 
 [[tensor]]
 name = "layers.{layer}.attn.wo_b.weight"
 part = "mla_attention"
 role = "attention"
-dtype = "f8e4m3"
+dtype = "dense"
 shape = ["hidden", "o_groups * o_lora"]
 split = "columns"
 repeat = "layers"
-when = { attention = "mla", ffn = "moe" }
+when = { attention = "mla" }
 
 [[tensor]]
 name = "layers.{layer}.attn.wo_b.scale"
@@ -436,7 +462,396 @@ dtype = "f8e8m0"
 shape = ["(hidden) / quant_block[0]", "(o_groups * o_lora) / quant_block[0]"]
 split = "whole"
 repeat = "layers"
-when = { attention = "mla", ffn = "moe" }
+when = { attention = "mla" }
+
+# A grouped-query layer inside the MLA stack (text_config.layer_types names it gqa_attention, and
+# text_config.gqa_attn_config holds its heads, key/value heads and head width): four projections
+# in the dense class, no low-rank query, no latent and no sink. The query and key/value
+# projections split by heads (the key/value rows by key/value heads, which a wider world shares)
+# and the output projection by columns, the dense arm's grouped-query split.
+[[tensor]]
+name = "layers.{layer}.attn.wq.weight"
+part = "gqa_attention"
+role = "attention"
+dtype = "dense"
+shape = ["heads * head_dim", "hidden"]
+split = "rows"
+repeat = "layers"
+when = { attention = "gqa" }
+
+[[tensor]]
+name = "layers.{layer}.attn.wq.scale"
+part = "gqa_attention"
+role = "attention"
+dtype = "f8e8m0"
+shape = ["(heads * head_dim) / quant_block[0]", "(hidden) / quant_block[0]"]
+split = "rows"
+repeat = "layers"
+when = { attention = "gqa" }
+
+[[tensor]]
+name = "layers.{layer}.attn.wk.weight"
+part = "gqa_attention"
+role = "attention"
+dtype = "dense"
+shape = ["kv_heads * head_dim", "hidden"]
+split = "kv_rows"
+repeat = "layers"
+when = { attention = "gqa" }
+
+[[tensor]]
+name = "layers.{layer}.attn.wk.scale"
+part = "gqa_attention"
+role = "attention"
+dtype = "f8e8m0"
+shape = ["(kv_heads * head_dim) / quant_block[0]", "(hidden) / quant_block[0]"]
+split = "kv_rows"
+repeat = "layers"
+when = { attention = "gqa" }
+
+[[tensor]]
+name = "layers.{layer}.attn.wv.weight"
+part = "gqa_attention"
+role = "attention"
+dtype = "dense"
+shape = ["kv_heads * head_dim", "hidden"]
+split = "kv_rows"
+repeat = "layers"
+when = { attention = "gqa" }
+
+[[tensor]]
+name = "layers.{layer}.attn.wv.scale"
+part = "gqa_attention"
+role = "attention"
+dtype = "f8e8m0"
+shape = ["(kv_heads * head_dim) / quant_block[0]", "(hidden) / quant_block[0]"]
+split = "kv_rows"
+repeat = "layers"
+when = { attention = "gqa" }
+
+[[tensor]]
+name = "layers.{layer}.attn.wo.weight"
+part = "gqa_attention"
+role = "attention"
+dtype = "dense"
+shape = ["hidden", "heads * head_dim"]
+split = "columns"
+repeat = "layers"
+when = { attention = "gqa" }
+
+[[tensor]]
+name = "layers.{layer}.attn.wo.scale"
+part = "gqa_attention"
+role = "attention"
+dtype = "f8e8m0"
+shape = ["(hidden) / quant_block[0]", "(heads * head_dim) / quant_block[0]"]
+split = "columns"
+repeat = "layers"
+when = { attention = "gqa" }
+
+# A Gated DeltaNet layer inside the MLA stack (text_config.layer_types names it linear_attention,
+# and the Qwen3-Next linear_* keys hold its heads, widths and conv taps): the five projections in
+# the dense class (the fused q/k/v rows, the output gate z, the beta and decay logits b and a,
+# and the output), and the conv, the decay vectors and the gated norm BF16 as the Qwen3-Next
+# release stores them. No cache, no sink and no compression: the layer keeps one recurrent state.
+# Every tensor is stated whole: the base runs this block on every rank, every head, with no sum
+# after it, and the plan reads the block's split from these statements.
+[[tensor]]
+name = "layers.{layer}.attn.in_proj_qkv.weight"
+part = "gdn_scan"
+role = "attention"
+dtype = "dense"
+shape = ["2 * gdn_key_width + gdn_value_width", "hidden"]
+split = "whole"
+repeat = "layers"
+when = { attention = "gdn" }
+
+[[tensor]]
+name = "layers.{layer}.attn.in_proj_qkv.scale"
+part = "gdn_scan"
+role = "attention"
+dtype = "f8e8m0"
+shape = ["(2 * gdn_key_width + gdn_value_width) / quant_block[0]", "(hidden) / quant_block[0]"]
+split = "whole"
+repeat = "layers"
+when = { attention = "gdn" }
+
+[[tensor]]
+name = "layers.{layer}.attn.in_proj_z.weight"
+part = "gdn_scan"
+role = "attention"
+dtype = "dense"
+shape = ["gdn_value_width", "hidden"]
+split = "whole"
+repeat = "layers"
+when = { attention = "gdn" }
+
+[[tensor]]
+name = "layers.{layer}.attn.in_proj_z.scale"
+part = "gdn_scan"
+role = "attention"
+dtype = "f8e8m0"
+shape = ["(gdn_value_width) / quant_block[0]", "(hidden) / quant_block[0]"]
+split = "whole"
+repeat = "layers"
+when = { attention = "gdn" }
+
+[[tensor]]
+name = "layers.{layer}.attn.in_proj_b.weight"
+part = "gdn_scan"
+role = "attention"
+dtype = "dense"
+shape = ["gdn_value_heads", "hidden"]
+split = "whole"
+repeat = "layers"
+when = { attention = "gdn" }
+
+[[tensor]]
+name = "layers.{layer}.attn.in_proj_b.scale"
+part = "gdn_scan"
+role = "attention"
+dtype = "f8e8m0"
+shape = ["(gdn_value_heads) / quant_block[0]", "(hidden) / quant_block[0]"]
+split = "whole"
+repeat = "layers"
+when = { attention = "gdn" }
+
+[[tensor]]
+name = "layers.{layer}.attn.in_proj_a.weight"
+part = "gdn_scan"
+role = "attention"
+dtype = "dense"
+shape = ["gdn_value_heads", "hidden"]
+split = "whole"
+repeat = "layers"
+when = { attention = "gdn" }
+
+[[tensor]]
+name = "layers.{layer}.attn.in_proj_a.scale"
+part = "gdn_scan"
+role = "attention"
+dtype = "f8e8m0"
+shape = ["(gdn_value_heads) / quant_block[0]", "(hidden) / quant_block[0]"]
+split = "whole"
+repeat = "layers"
+when = { attention = "gdn" }
+
+[[tensor]]
+name = "layers.{layer}.attn.out_proj.weight"
+part = "gdn_scan"
+role = "attention"
+dtype = "dense"
+shape = ["hidden", "gdn_value_width"]
+split = "whole"
+repeat = "layers"
+when = { attention = "gdn" }
+
+[[tensor]]
+name = "layers.{layer}.attn.out_proj.scale"
+part = "gdn_scan"
+role = "attention"
+dtype = "f8e8m0"
+shape = ["(hidden) / quant_block[0]", "(gdn_value_width) / quant_block[0]"]
+split = "whole"
+repeat = "layers"
+when = { attention = "gdn" }
+
+[[tensor]]
+name = "layers.{layer}.attn.conv1d.weight"
+part = "gdn_scan"
+role = "attention"
+dtype = "bf16"
+shape = ["2 * gdn_key_width + gdn_value_width", 1, "gdn_conv"]
+split = "whole"
+repeat = "layers"
+when = { attention = "gdn" }
+
+[[tensor]]
+name = "layers.{layer}.attn.A_log"
+part = "gdn_scan"
+role = "attention"
+dtype = "bf16"
+shape = ["gdn_value_heads"]
+split = "whole"
+repeat = "layers"
+when = { attention = "gdn" }
+
+[[tensor]]
+name = "layers.{layer}.attn.dt_bias"
+part = "gdn_scan"
+role = "attention"
+dtype = "bf16"
+shape = ["gdn_value_heads"]
+split = "whole"
+repeat = "layers"
+when = { attention = "gdn" }
+
+[[tensor]]
+name = "layers.{layer}.attn.norm.weight"
+part = "gdn_scan"
+role = "attention"
+dtype = "bf16"
+shape = ["gdn_value_dim"]
+split = "whole"
+repeat = "layers"
+when = { attention = "gdn" }
+
+# A Kimi Delta Attention layer inside the MLA stack (text_config.layer_types names it
+# linear_attention and text_config.linear_attn_config holds its heads, head width, conv taps and
+# gate bound, the GLM-5.3-Flash spelling): q, k and v [width, hidden] with their own convs
+# [width, 1, taps], the low-rank forget (f_a, f_b) and output-gate (g_a, g_b) projections, the
+# write strength b, A_log and dt_bias f32, the gated norm and o_proj, stored as GLM-5.3-Flash
+# stores them. The block splits by heads: the per-head tensors by rows, the low-rank inputs
+# f_a and g_a and the norm whole, and o_proj by columns, whose partial the base sums.
+[[tensor]]
+name = "layers.{layer}.attn.q_proj.weight"
+part = "kda_scan"
+role = "attention"
+dtype = "bf16"
+shape = ["kda_width", "hidden"]
+split = "rows"
+repeat = "layers"
+when = { attention = "kda" }
+
+[[tensor]]
+name = "layers.{layer}.attn.k_proj.weight"
+part = "kda_scan"
+role = "attention"
+dtype = "bf16"
+shape = ["kda_width", "hidden"]
+split = "rows"
+repeat = "layers"
+when = { attention = "kda" }
+
+[[tensor]]
+name = "layers.{layer}.attn.v_proj.weight"
+part = "kda_scan"
+role = "attention"
+dtype = "bf16"
+shape = ["kda_width", "hidden"]
+split = "rows"
+repeat = "layers"
+when = { attention = "kda" }
+
+[[tensor]]
+name = "layers.{layer}.attn.q_conv1d.weight"
+part = "kda_scan"
+role = "attention"
+dtype = "bf16"
+shape = ["kda_width", 1, "kda_conv"]
+split = "conv"
+repeat = "layers"
+when = { attention = "kda" }
+
+[[tensor]]
+name = "layers.{layer}.attn.k_conv1d.weight"
+part = "kda_scan"
+role = "attention"
+dtype = "bf16"
+shape = ["kda_width", 1, "kda_conv"]
+split = "conv"
+repeat = "layers"
+when = { attention = "kda" }
+
+[[tensor]]
+name = "layers.{layer}.attn.v_conv1d.weight"
+part = "kda_scan"
+role = "attention"
+dtype = "bf16"
+shape = ["kda_width", 1, "kda_conv"]
+split = "conv"
+repeat = "layers"
+when = { attention = "kda" }
+
+[[tensor]]
+name = "layers.{layer}.attn.f_a_proj.weight"
+part = "kda_scan"
+role = "attention"
+dtype = "bf16"
+shape = ["kda_head_dim", "hidden"]
+split = "whole"
+repeat = "layers"
+when = { attention = "kda" }
+
+[[tensor]]
+name = "layers.{layer}.attn.f_b_proj.weight"
+part = "kda_scan"
+role = "attention"
+dtype = "bf16"
+shape = ["kda_width", "kda_head_dim"]
+split = "rows"
+repeat = "layers"
+when = { attention = "kda" }
+
+[[tensor]]
+name = "layers.{layer}.attn.g_a_proj.weight"
+part = "kda_scan"
+role = "attention"
+dtype = "bf16"
+shape = ["kda_head_dim", "hidden"]
+split = "whole"
+repeat = "layers"
+when = { attention = "kda" }
+
+[[tensor]]
+name = "layers.{layer}.attn.g_b_proj.weight"
+part = "kda_scan"
+role = "attention"
+dtype = "bf16"
+shape = ["kda_width", "kda_head_dim"]
+split = "rows"
+repeat = "layers"
+when = { attention = "kda" }
+
+[[tensor]]
+name = "layers.{layer}.attn.b_proj.weight"
+part = "kda_scan"
+role = "attention"
+dtype = "bf16"
+shape = ["kda_heads", "hidden"]
+split = "rows"
+repeat = "layers"
+when = { attention = "kda" }
+
+[[tensor]]
+name = "layers.{layer}.attn.A_log"
+part = "kda_scan"
+role = "attention"
+dtype = "f32"
+shape = ["kda_heads"]
+split = "vector"
+repeat = "layers"
+when = { attention = "kda" }
+
+[[tensor]]
+name = "layers.{layer}.attn.dt_bias"
+part = "kda_scan"
+role = "attention"
+dtype = "f32"
+shape = ["kda_width"]
+split = "vector"
+repeat = "layers"
+when = { attention = "kda" }
+
+[[tensor]]
+name = "layers.{layer}.attn.o_norm.weight"
+part = "kda_scan"
+role = "attention"
+dtype = "bf16"
+shape = ["kda_head_dim"]
+split = "whole"
+repeat = "layers"
+when = { attention = "kda" }
+
+[[tensor]]
+name = "layers.{layer}.attn.o_proj.weight"
+part = "kda_scan"
+role = "attention"
+dtype = "bf16"
+shape = ["hidden", "kda_width"]
+split = "columns"
+repeat = "layers"
+when = { attention = "kda" }
 
 # model.py:798-809: the router matrix is BF16 (the index has no ffn.gate.scale) and its two
 # f32 biases are [routed]; bias_vl exists because the checkpoint has a vision tower.
@@ -448,7 +863,7 @@ dtype = "bf16"
 shape = ["routed", "hidden"]
 split = "whole"
 repeat = "layers"
-when = { attention = "mla", ffn = "moe" }
+when = { ffn = "moe" }
 
 [[tensor]]
 name = "layers.{layer}.ffn.gate.bias"
@@ -458,7 +873,7 @@ dtype = "f32"
 shape = ["routed"]
 split = "whole"
 repeat = "layers"
-when = { attention = "mla", ffn = "moe" }
+when = { ffn = "moe" }
 
 [[tensor]]
 name = "layers.{layer}.ffn.gate.bias_vl"
@@ -468,7 +883,7 @@ dtype = "f32"
 shape = ["routed"]
 split = "whole"
 repeat = "layers"
-when = { attention = "mla", ffn = "moe" }
+when = { ffn = "moe" }
 
 # model.py:886-903: the one shared expert is a dense FP8 set (w1/w3 [shared_width, hidden],
 # w2 [hidden, shared_width]), not a routed expert.
@@ -476,11 +891,11 @@ when = { attention = "mla", ffn = "moe" }
 name = "layers.{layer}.ffn.shared_experts.w1.weight"
 part = "moe"
 role = "shared_expert"
-dtype = "f8e4m3"
+dtype = "dense"
 shape = ["shared_width", "hidden"]
 split = "rows"
 repeat = "layers"
-when = { attention = "mla", ffn = "moe" }
+when = { ffn = "moe" }
 
 [[tensor]]
 name = "layers.{layer}.ffn.shared_experts.w1.scale"
@@ -490,17 +905,17 @@ dtype = "f8e8m0"
 shape = ["(shared_width) / quant_block[0]", "(hidden) / quant_block[0]"]
 split = "rows"
 repeat = "layers"
-when = { attention = "mla", ffn = "moe" }
+when = { ffn = "moe" }
 
 [[tensor]]
 name = "layers.{layer}.ffn.shared_experts.w2.weight"
 part = "moe"
 role = "shared_expert"
-dtype = "f8e4m3"
+dtype = "dense"
 shape = ["hidden", "shared_width"]
 split = "columns"
 repeat = "layers"
-when = { attention = "mla", ffn = "moe" }
+when = { ffn = "moe" }
 
 [[tensor]]
 name = "layers.{layer}.ffn.shared_experts.w2.scale"
@@ -510,17 +925,17 @@ dtype = "f8e8m0"
 shape = ["(hidden) / quant_block[0]", "(shared_width) / quant_block[0]"]
 split = "columns"
 repeat = "layers"
-when = { attention = "mla", ffn = "moe" }
+when = { ffn = "moe" }
 
 [[tensor]]
 name = "layers.{layer}.ffn.shared_experts.w3.weight"
 part = "moe"
 role = "shared_expert"
-dtype = "f8e4m3"
+dtype = "dense"
 shape = ["shared_width", "hidden"]
 split = "rows"
 repeat = "layers"
-when = { attention = "mla", ffn = "moe" }
+when = { ffn = "moe" }
 
 [[tensor]]
 name = "layers.{layer}.ffn.shared_experts.w3.scale"
@@ -530,7 +945,70 @@ dtype = "f8e8m0"
 shape = ["(shared_width) / quant_block[0]", "(hidden) / quant_block[0]"]
 split = "rows"
 repeat = "layers"
-when = { attention = "mla", ffn = "moe" }
+when = { ffn = "moe" }
+
+# A dense-FFN layer (first_k_dense_replace): one gated MLP in the dense class, named like the
+# shared expert one level up (w1/w3 [intermediate, hidden], w2 [hidden, intermediate]). The
+# released checkpoint has none; the shared description plans it for a release that does.
+[[tensor]]
+name = "layers.{layer}.ffn.w1.weight"
+part = "dense_mlp"
+role = "dense_mlp"
+dtype = "dense"
+shape = ["intermediate", "hidden"]
+split = "rows"
+repeat = "layers"
+when = { ffn = "dense" }
+
+[[tensor]]
+name = "layers.{layer}.ffn.w1.scale"
+part = "dense_mlp"
+role = "dense_mlp"
+dtype = "f8e8m0"
+shape = ["(intermediate) / quant_block[0]", "(hidden) / quant_block[0]"]
+split = "rows"
+repeat = "layers"
+when = { ffn = "dense" }
+
+[[tensor]]
+name = "layers.{layer}.ffn.w2.weight"
+part = "dense_mlp"
+role = "dense_mlp"
+dtype = "dense"
+shape = ["hidden", "intermediate"]
+split = "columns"
+repeat = "layers"
+when = { ffn = "dense" }
+
+[[tensor]]
+name = "layers.{layer}.ffn.w2.scale"
+part = "dense_mlp"
+role = "dense_mlp"
+dtype = "f8e8m0"
+shape = ["(hidden) / quant_block[0]", "(intermediate) / quant_block[0]"]
+split = "columns"
+repeat = "layers"
+when = { ffn = "dense" }
+
+[[tensor]]
+name = "layers.{layer}.ffn.w3.weight"
+part = "dense_mlp"
+role = "dense_mlp"
+dtype = "dense"
+shape = ["intermediate", "hidden"]
+split = "rows"
+repeat = "layers"
+when = { ffn = "dense" }
+
+[[tensor]]
+name = "layers.{layer}.ffn.w3.scale"
+part = "dense_mlp"
+role = "dense_mlp"
+dtype = "f8e8m0"
+shape = ["(intermediate) / quant_block[0]", "(hidden) / quant_block[0]"]
+split = "rows"
+repeat = "layers"
+when = { ffn = "dense" }
 
 # model.py:860-903: routed experts. The index stores w1/w3 as [inter, hidden/2] int8 FP4
 # and w2 as [hidden, inter/2]; the arithmetic shapes are [inter, hidden] and [hidden, inter].
@@ -544,7 +1022,7 @@ dtype = "f4e2m1"
 shape = ["moe_intermediate", "hidden"]
 split = "rows"
 repeat = "experts"
-when = { attention = "mla", ffn = "moe" }
+when = { ffn = "moe" }
 
 [[tensor]]
 name = "layers.{layer}.ffn.experts.{expert}.w1.scale"
@@ -554,7 +1032,7 @@ dtype = "f8e8m0"
 shape = ["moe_intermediate", "hidden / quant_block[0]"]
 split = "rows"
 repeat = "experts"
-when = { attention = "mla", ffn = "moe" }
+when = { ffn = "moe" }
 
 [[tensor]]
 name = "layers.{layer}.ffn.experts.{expert}.w2.weight"
@@ -564,7 +1042,7 @@ dtype = "f4e2m1"
 shape = ["hidden", "moe_intermediate"]
 split = "columns"
 repeat = "experts"
-when = { attention = "mla", ffn = "moe" }
+when = { ffn = "moe" }
 
 [[tensor]]
 name = "layers.{layer}.ffn.experts.{expert}.w2.scale"
@@ -574,7 +1052,7 @@ dtype = "f8e8m0"
 shape = ["hidden", "moe_intermediate / quant_block[0]"]
 split = "columns"
 repeat = "experts"
-when = { attention = "mla", ffn = "moe" }
+when = { ffn = "moe" }
 
 [[tensor]]
 name = "layers.{layer}.ffn.experts.{expert}.w3.weight"
@@ -584,7 +1062,7 @@ dtype = "f4e2m1"
 shape = ["moe_intermediate", "hidden"]
 split = "rows"
 repeat = "experts"
-when = { attention = "mla", ffn = "moe" }
+when = { ffn = "moe" }
 
 [[tensor]]
 name = "layers.{layer}.ffn.experts.{expert}.w3.scale"
@@ -594,7 +1072,7 @@ dtype = "f8e8m0"
 shape = ["moe_intermediate", "hidden / quant_block[0]"]
 split = "rows"
 repeat = "experts"
-when = { attention = "mla", ffn = "moe" }
+when = { ffn = "moe" }
 
 # model.py:429-470 and config kv_source_layer_ids: the layers that own a compressed KV. The
 # listed repeat walks the config array, so no name carries a literal layer number.
@@ -607,7 +1085,7 @@ shape = ["head_dim", "hidden"]
 split = "whole"
 repeat = "listed_layers"
 layers = "kv_source_ids"
-when = { attention = "mla", ffn = "moe" }
+when = { attention = "mla" }
 
 [[tensor]]
 name = "layers.{layer}.attn.compressor.norm.weight"
@@ -618,7 +1096,7 @@ shape = ["head_dim"]
 split = "whole"
 repeat = "listed_layers"
 layers = "kv_source_ids"
-when = { attention = "mla", ffn = "moe" }
+when = { attention = "mla" }
 
 # compressor.wgate exists only where compress_ratios[layer] > 1, so the array threshold
 # selects the gated layers from the same config array that states the ratios.
@@ -631,7 +1109,7 @@ shape = ["head_dim", "hidden"]
 split = "whole"
 repeat = "listed_layers"
 layers = "kv_source_ids"
-when = { attention = "mla", ffn = "moe", array = "compress_ratios", gt = 1 }
+when = { attention = "mla", array = "compress_ratios", gt = 1 }
 
 # model.py:488-530 and config index_source_layer_ids: the indexer layers. The listed repeat
 # walks the config array. Only a layer that owns the compressed KV publishes its own index
@@ -640,12 +1118,12 @@ when = { attention = "mla", ffn = "moe", array = "compress_ratios", gt = 1 }
 name = "layers.{layer}.attn.indexer.wq_b.weight"
 part = "sparse_indexer"
 role = "indexer"
-dtype = "f8e4m3"
+dtype = "dense"
 shape = ["index_heads * index_dim", "q_lora"]
 split = "whole"
 repeat = "listed_layers"
 layers = "index_source_ids"
-when = { attention = "mla", ffn = "moe" }
+when = { attention = "mla" }
 
 [[tensor]]
 name = "layers.{layer}.attn.indexer.wq_b.scale"
@@ -656,7 +1134,7 @@ shape = ["(index_heads * index_dim) / quant_block[0]", "q_lora / quant_block[0]"
 split = "whole"
 repeat = "listed_layers"
 layers = "index_source_ids"
-when = { attention = "mla", ffn = "moe" }
+when = { attention = "mla" }
 
 [[tensor]]
 name = "layers.{layer}.attn.indexer.weights_proj.weight"
@@ -667,7 +1145,7 @@ shape = ["index_heads", "hidden"]
 split = "whole"
 repeat = "listed_layers"
 layers = "index_source_ids"
-when = { attention = "mla", ffn = "moe" }
+when = { attention = "mla" }
 
 [[tensor]]
 name = "layers.{layer}.attn.indexer.wk.weight"
@@ -678,7 +1156,7 @@ shape = ["index_dim", "head_dim"]
 split = "whole"
 repeat = "listed_layers"
 layers = "kv_source_ids"
-when = { attention = "mla", ffn = "moe" }
+when = { attention = "mla" }
 
 [[tensor]]
 name = "layers.{layer}.attn.indexer.k_norm.weight"
@@ -689,7 +1167,7 @@ shape = ["index_dim"]
 split = "whole"
 repeat = "listed_layers"
 layers = "kv_source_ids"
-when = { attention = "mla", ffn = "moe" }
+when = { attention = "mla" }
 
 # model.py:328-356 and config engram_layer_ids: the Engram layers. The rows are
 # engram_num_embeddings[list] for the same position in engram_layer_ids; the fetched width is
@@ -880,7 +1358,7 @@ when = { attention = "mla", ffn = "moe" }
 name = "mtp.{stage}.attn.wq_a.weight"
 part = "mtp"
 role = "mtp"
-dtype = "f8e4m3"
+dtype = "dense"
 shape = ["q_lora", "hidden"]
 split = "whole"
 repeat = "mtp_stages"
@@ -900,7 +1378,7 @@ when = { attention = "mla", ffn = "moe" }
 name = "mtp.{stage}.attn.wq_b.weight"
 part = "mtp"
 role = "mtp"
-dtype = "f8e4m3"
+dtype = "dense"
 shape = ["heads * head_dim", "q_lora"]
 split = "whole"
 repeat = "mtp_stages"
@@ -920,7 +1398,7 @@ when = { attention = "mla", ffn = "moe" }
 name = "mtp.{stage}.attn.wkv.weight"
 part = "mtp"
 role = "mtp"
-dtype = "f8e4m3"
+dtype = "dense"
 shape = ["head_dim", "hidden"]
 split = "whole"
 repeat = "mtp_stages"
@@ -940,7 +1418,7 @@ when = { attention = "mla", ffn = "moe" }
 name = "mtp.{stage}.attn.wo_a.weight"
 part = "mtp"
 role = "mtp"
-dtype = "f8e4m3"
+dtype = "dense"
 shape = ["o_groups * o_lora", "heads * head_dim / o_groups"]
 split = "whole"
 repeat = "mtp_stages"
@@ -960,7 +1438,7 @@ when = { attention = "mla", ffn = "moe" }
 name = "mtp.{stage}.attn.wo_b.weight"
 part = "mtp"
 role = "mtp"
-dtype = "f8e4m3"
+dtype = "dense"
 shape = ["hidden", "o_groups * o_lora"]
 split = "whole"
 repeat = "mtp_stages"
@@ -1010,7 +1488,7 @@ when = { attention = "mla", ffn = "moe" }
 name = "mtp.{stage}.ffn.shared_experts.w1.weight"
 part = "mtp"
 role = "mtp"
-dtype = "f8e4m3"
+dtype = "dense"
 shape = ["shared_width", "hidden"]
 split = "whole"
 repeat = "mtp_stages"
@@ -1030,7 +1508,7 @@ when = { attention = "mla", ffn = "moe" }
 name = "mtp.{stage}.ffn.shared_experts.w2.weight"
 part = "mtp"
 role = "mtp"
-dtype = "f8e4m3"
+dtype = "dense"
 shape = ["hidden", "shared_width"]
 split = "whole"
 repeat = "mtp_stages"
@@ -1050,7 +1528,7 @@ when = { attention = "mla", ffn = "moe" }
 name = "mtp.{stage}.ffn.shared_experts.w3.weight"
 part = "mtp"
 role = "mtp"
-dtype = "f8e4m3"
+dtype = "dense"
 shape = ["shared_width", "hidden"]
 split = "whole"
 repeat = "mtp_stages"
@@ -1133,7 +1611,7 @@ when = { attention = "mla", ffn = "moe" }
 name = "mtp.{mtp_targets - mtp_targets}.main_proj.weight"
 part = "mtp"
 role = "mtp"
-dtype = "f8e4m3"
+dtype = "dense"
 shape = ["hidden", "mtp_targets * hidden"]
 split = "whole"
 repeat = "mtp"

@@ -16,11 +16,12 @@ limitations under the License.
 
 # Arm reference
 
-The reference behind [adding-a-model.md](adding-a-model.md): the kernel stack, the typed ops and
-execution plan, the serving contract and what an arm inherits from it, the profile and its
-switches, the parity harness, the shared homes, and the dynamic Hugging Face path. A new family
-reads [adding-a-model.md](adding-a-model.md) first; it needs this page only for a part of its
-own or a released arm's internals.
+The internals of the released arms: the kernel stack, the typed ops and execution plan, the
+serving contract and what an arm inherits from it, the profile and its switches, the parity
+harness, the shared homes, and the dynamic Hugging Face path. A new model is added from its
+checkpoint, without an arm: read [adding-a-model.md](adding-a-model.md). This page is for a
+released arm's internals while the arms are being retired
+([engine/05-runtime-models.md](engine/05-runtime-models.md)).
 
 ## 1. The one stack
 
@@ -29,32 +30,28 @@ exposed through `sparkflash_kernels::images`:
 
 | image | accessor |
 | :-- | :-- |
-| Qwen token/norm/dense/hyper, and the shared tiled decode GEMV body | `qwen4_exp_cubin()` |
-| Qwen attention/sparse indexer/KV cache | `qwen4_attn_cubin()` |
-| Qwen decode/token routed expert (MoE) | `qwen4_moe_cubin()` |
-| Qwen tensor-core bulk prefill | `qwen4_prefill_cubin()` |
-| Qwen Gated DeltaNet / KDA scan | `qwen4_scan_cubin()` |
+| Qwen token/norm/dense/hyper, and the shared tiled decode GEMV body | `token_cubin()` |
+| Qwen attention/sparse indexer/KV cache | `token_attention_cubin()` |
+| Qwen decode/token routed expert (MoE) | `token_experts_cubin()` |
+| Qwen tensor-core bulk prefill | `bulk_prefill_cubin()` |
+| Qwen Gated DeltaNet / KDA scan | `bulk_scan_cubin()` |
 | DFlash 2 block drafter | `dflash2_cubin()` |
-| GLM block-scaled bulk prefill | `glm_prefill_cubin()` |
-| GLM bulk routed expert (MoE) | `glm_moe_cubin()` |
-| GLM decode/token (mHC, router, indexer, absorbed MLA, tiled GEMV wrappers) | `glm_decode_cubin()` |
-| GLM sparse MLA attention | `glm_attention_cubin()` |
+| Block-scaled bulk prefill | `block_prefill_cubin()` |
+| Block-scaled bulk routed experts (MoE) | `block_routed_experts_cubin()` |
+| Sparse-MLA decode/token (mHC, router, indexer, absorbed MLA, tiled GEMV wrappers) | `decode_cubin()` |
+| Sparse MLA attention | `sparse_mla_cubin()` |
 | Dory nGPT tensor-core projections, attention and cache kernels | `dory_cubin()` |
 
 A model crate may not contain a `.cu` or `.cuh` file and may not carry a build script that
 compiles one. The workspace test `sparkflash-ops/tests/one_stack.rs` enforces both, together with
-the rule that no model crate depends on another model crate: the one exception is
-`sparkflash-model-dense`, the shared host an emitted family's parts plug into, which a family
-crate depends on (the test names it `SHARED_HOST`).
+the rule that no model crate depends on another model crate.
 
 ## 1a. The DeepSeek forward
 
 DeepSeek's device forward is model code and lives in crates/sparkflash-deepseek-forward, not in
 sparkflash-cli. The move kept the module names and crate:: paths, so it is numerically inert; the
-CLI is a dispatcher over the forward crate. Its 34k-line gate is waived for the m5/qwen-m4 stack
-([#101](https://github.com/allenh1/sparkflash/issues/101)) until the DeepSeek serving path folds
-into the common entry. The forward crate depends on the V4.1 model pack and the shared kernel
-stack, never on the CLI.
+CLI is a dispatcher over the forward crate and is under the 34k-line gate. The forward crate
+depends on the V4.1 model pack and the shared kernel stack, never on the CLI.
 
 ## 2. Typed ops
 
@@ -213,19 +210,16 @@ Every arm has one typed TOML profile:
 
 | model | profile |
 | :-- | :-- |
-| Qwen3.8-Flash-Next (NVFP4) | `crates/sparkflash-model-qwen4-exp/config/qwen38_flash_next_nvfp4.toml` |
-| Qwen3.8-Flash-Next (FP8) | `crates/sparkflash-model-qwen4-exp/config/qwen38_flash_next_fp8.toml` |
-| GLM-5.3-Flash | `crates/sparkflash-model-glm5-next/config/glm53_flash.toml` |
+| Qwen3.8-Flash-Next (NVFP4 and FP8) | `crates/sparkflash-model-qwen4-exp/config/qwen38_flash_next_nvfp4.toml` |
+| GLM-5.3-Flash | `models/profiles/glm53_flash.toml` |
 | DeepSeek-V4.1-Flash | `crates/sparkflash-model-deepseek-v41/config/deepseek_v41_flash.toml` |
 | NVIDIA Nemotron Labs Dory1.0-4B (BF16) | `crates/sparkflash-model-dory/config/dory1_0_4b_bf16.toml` |
-| thinkingmachines/Inkling-2-Small (NVFP4) | `crates/sparkflash-model-inkling2/config/inkling2_small.toml` |
+| thinkingmachines/Inkling-2-Small (NVFP4) | `models/profiles/inkling2_small.toml` |
 
-Each Qwen3.8 release carries its own profile: version 3's tensor-core decode is the NVFP4
-checkpoint's declared numerics change, and the FP8 release keeps version 2's token-kernel decode
-because it has no `[[config]]` row to declare a movement. The two checkpoints otherwise differ
-only in the routed experts' storage (`ExpertQuant`), which the checkpoint's own
-`quantization_config` declares. A profile opens with the registry model it configures, beside
-its family and weights:
+The FP8 release shares that profile: the switches select arithmetic, and the one difference
+between the two Qwen checkpoints is the routed experts' storage (`ExpertQuant`), which the
+checkpoint's own `quantization_config` declares. A profile opens with the registry model it
+configures, beside its family and weights:
 
 ```toml
 model = "zai-org/GLM-5.3-Flash"
@@ -287,13 +281,9 @@ Rules for a new switch:
 
 `diagnostics.vision` is the neutral vision switch. Its alias `SPARKFLASH_VISION` is on unless
 it is `off` (or the profile's other off spellings, `0` and `false`); the profile's parser
-refuses anything else. Inkling's group reads the same variable at open as well as through the
-profile, because every rank must choose the same image path: a rank 0 with the tower sends its
-request frame before its own prompt start, whose image encode is a collective every rank joins,
-and names the start in the frame after it; a rank 0 without one refuses an image before any
-frame. Both serve on the tick group. The
-per-model `SPARKFLASH_INKLING_VISION` is refused by `REFUSED_ENV` with `SPARKFLASH_VISION` in
-the message. The deployed site file that still sets the old name changes in the deploy that
+refuses anything else. The per-model `SPARKFLASH_INKLING_VISION` is refused by `REFUSED_ENV`
+with `SPARKFLASH_VISION` in the message; since 2026-11-30 Inkling serves on the base, and every
+other name its deleted crate read is refused the same way. The deployed site file that still sets the old name changes in the deploy that
 carries this rename, and that deploy waits for the owner's go-ahead; the repository does not edit
 the deployed file.
 
@@ -310,11 +300,7 @@ Three classes stay raw, and none of them moves a served response's arithmetic:
   `SPARKFLASH_CHECKPOINT` name *where* the process runs, not what it computes.
 - **Harness-only knobs.** `tp4_host`'s reference-thread, prefill-mode and prompt-logprob probe
   variables, and `tp4_forward`'s sampler (`SPARKFLASH_DSPARK_TEMPERATURE`, `_TOP_P`, `_TOP_K`,
-  `_SEED`) belong to a diagnostic subcommand, which the profile does not describe. The
-  onboarding diagnostics are the same: `SPARKFLASH_LAUNCH_TRACE` (the file
-  `scripts/launch-trace.sh` writes), `SPARKFLASH_BITS_RECORD` (the directory the generated
-  checks record an arm's bits in) and `SPARKFLASH_CONFORMANCE_CHECKPOINT` (the dense arm's
-  fixture path) name where an artefact is kept, not what a served request computes.
+  `_SEED`) belong to a diagnostic subcommand, which the profile does not describe.
 
 ## 4. Bring-up parity
 
@@ -357,7 +343,7 @@ the mechanism there; never copy it into the arm.
 | sessions stepped together as one pass over the weights (`--fuse-batch`), lanes and multi-token runs | `sparkflash_runtime::{Walk, TickEngine}` ([engine/03-runtime.md](engine/03-runtime.md)) |
 | several sequences' drafts verified in one walk, and the rows each is given | `sparkflash_runtime::{RoundArm, run_round, share_rows, StepWall}` |
 | a walk's CPU profile tests (compute rows, tick config, prompt chunks, joint and speculative rounds) | `sparkflash_runtime::conformance!(Arm, profile: stated())` over one `testing::ArmProfile`; add `rounds` for a drafting walk |
-| a fixture's stored-format names and token-pass bytes | `sparkflash_runtime::FormatRule::classes` and `sparkflash_runtime::token_bytes` |
+| a fixture's stored-format names and token-pass bytes | `sparkflash_runtime::FormatRule::classes` and `sparkflash_runtime::testing::token_bytes` |
 | splitting a streamed answer into text and `<tool_call>` bodies | `sparkflash_api::tool_block::BlockSplitter` (the family parses the body) |
 | deterministic fixture weights and hash-table sizes | `sparkflash_weights::rng::{splitmix64, is_prime}` |
 
@@ -394,12 +380,14 @@ canonical preset for a released family or `ModelProfile::default()` plus the dec
 overrides for a novel one. `MODELS` remains the canonical preset list, not a closed gate.
 
 `sparkflash convert --model ORG/REPO` dispatches from the same plan: the family's `ARMS`
-entry names the converter its checkpoint goes through (the Qwen and GLM packs' own, Inkling's
-plan-ordered writer, DeepSeek's B12x converter), and a family with no entry goes to the generic
-dynamic writer.
+entry names the converter its checkpoint goes through (the Qwen pack's own, DeepSeek's B12x
+converter; GLM's ranks take the base's converted format since the GLM crate was deleted on
+2026-11-26, and Inkling's since its crate was deleted on 2026-11-30, when its plan-ordered writer
+went too), and a family with no entry goes to the generic dynamic writer.
 
 **Phase-4 status.** `EngineBuilder`, `ArchitectureTensorPlan` and `SlotPack` are merged. The
-released Qwen and GLM arms implement `EngineBuilder` (`PartsDeviceBackend`), and `SlotPack` is
+released Qwen and GLM arms implement `EngineBuilder` (`PartsDeviceBackend`; GLM's went with its
+crate on 2026-11-26), and `SlotPack` is
 plan-order TP1. `ArchitectureTensorPlan` names every family: a released one in its pack's
 spelling, any other in the one shared convention of `sparkflash_ops::naming` (runtime step 15).
 `NamingDialect::probe` reads a checkpoint's choices inside the canonical Hugging Face spelling
@@ -420,8 +408,8 @@ web's fit read that one plan, and:
   (`WidePolicy::DENSE`). A routed layer (runtime step 21: a softmax, sigmoid or sqrt-softplus
   router, its top-k with or without renormalising, a sigmoid or sqrt-softplus top-k on score
   plus a noaux_tc `e_score_correction_bias` (runtime step 25), a routed scale, one shared expert
-  with or without its sigmoid gate) runs the released arms' parts: `q4e_route`, `MoePlanCall::runs`, the
-  token path's expert passes in their BF16 form and `q4e_moe_combine`. A release that stores its
+  with or without its sigmoid gate) runs the released arms' parts: `token_route`, `MoePlanCall::runs`, the
+  token path's expert passes in their BF16 form and `token_moe_combine`. A release that stores its
   projections and experts as E4M3 codes under one inverse scale a 128 x 128 tile (runtime step
   22, the Qwen3 FP8 form) runs Qwen's and GLM's FP8 kernels: the FP8 tile (`Fp8Tile`, by
   `projection::route_fp8`) for a prompt chunk, the tiled E4M3 GEMV for decode rows, and the

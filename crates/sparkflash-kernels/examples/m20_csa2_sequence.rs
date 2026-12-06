@@ -954,14 +954,7 @@ fn run_batched(
     let mut scalar_samples = Vec::with_capacity(rows);
     for (row, case) in cases.iter().enumerate() {
         let scalar_start = Instant::now();
-        let scalar = launch_seq(
-            cuda,
-            seq_kernel,
-            buffers,
-            case,
-            seq::grid(seq::HEADS)?,
-            false,
-        )?;
+        let scalar = launch_seq(cuda, seq_kernel, buffers, case, seq::GRID, false)?;
         scalar_samples.push(scalar_start.elapsed().as_secs_f64() * 1.0e3);
         let out_row = &batch_out[row * HEADS * LATENT * 2..(row + 1) * HEADS * LATENT * 2];
         let scores_row = &batch_scores[row * HSI_BLOCKS * 4..(row + 1) * HSI_BLOCKS * 4];
@@ -1151,22 +1144,8 @@ fn run() -> Result<(), String> {
             case.selected.last(),
             case.position / 2 + 1
         );
-        let first = launch_seq(
-            &cuda,
-            seq_kernel,
-            &buffers,
-            &case,
-            seq::grid(seq::HEADS)?,
-            false,
-        )?;
-        let second = launch_seq(
-            &cuda,
-            seq_kernel,
-            &buffers,
-            &case,
-            seq::grid(seq::HEADS)?,
-            false,
-        )?;
+        let first = launch_seq(&cuda, seq_kernel, &buffers, &case, seq::GRID, false)?;
+        let second = launch_seq(&cuda, seq_kernel, &buffers, &case, seq::GRID, false)?;
 
         // 1. Union attention against the host reference over the exact device bytes.
         let q = case.q_as_read();
@@ -1253,14 +1232,7 @@ fn run() -> Result<(), String> {
 
         // 4. Over-supply: a future selected id is excluded by the kernel's own mask.
         let oversupply_position = position + 2;
-        let over = launch_seq(
-            &cuda,
-            seq_kernel,
-            &buffers,
-            &case,
-            seq::grid(seq::HEADS)?,
-            true,
-        )?;
+        let over = launch_seq(&cuda, seq_kernel, &buffers, &case, seq::GRID, true)?;
         push(
             &mut verdicts,
             format!(
