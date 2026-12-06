@@ -99,6 +99,31 @@ fn six_list(values: &BTreeSet<DrafterShape>) -> String {
     format!("&[{}]", items.join(", "))
 }
 
+/// The `StoredFormat` constant an instance's `format` token names.
+///
+/// The tokens are the build file's vocabulary, not a producer's: the values, the block a scale
+/// covers and the layout the body reads. An unknown token stops the build rather than falling
+/// back to a format no source stated.
+fn stored_format_constant(token: &str, key: &str) -> &'static str {
+    match token {
+        "bf16" => "StoredFormat::BF16",
+        "f32" => "StoredFormat::F32",
+        "fp8" => "StoredFormat::FP8_E4M3_TILE_128",
+        "fp8-bf16" => "StoredFormat::FP8_E4M3_TILE_128_BF16",
+        "mx-fp8" => "StoredFormat::MXFP8_32",
+        "mx-fp8-tiled" => "StoredFormat::MXFP8_TILED_32",
+        "mx-fp8-row" => "StoredFormat::MXFP8_ROW_32",
+        "nvfp4" => "StoredFormat::NVFP4_16",
+        "nvfp4-qwen" => "StoredFormat::NVFP4_QWEN_16",
+        "nvfp4-inkling" => "StoredFormat::NVFP4_INKLING_16",
+        "mx-fp4" | "mx-fp4-row" => "StoredFormat::MXFP4_ROW_32",
+        "mx-fp4-grid" => "StoredFormat::MXFP4_32",
+        other => panic!(
+            "sparkflash-ops: {key} states format {other:?}; the instance list names bf16, f32, fp8, fp8-bf16, mx-fp8, mx-fp8-tiled, mx-fp8-row, nvfp4, nvfp4-qwen, nvfp4-inkling, mx-fp4, mx-fp4-row or mx-fp4-grid"
+        ),
+    }
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed={INSTANCES}");
@@ -165,6 +190,7 @@ fn generate() -> String {
     // row is the padded one, so the stage must read the compiled value rather than assume the
     // released 640.
     let mut routed_padded: BTreeMap<(u64, u64), BTreeSet<u64>> = BTreeMap::new();
+    let mut nvfp4_prefill_cubins: BTreeMap<(u64, u64), BTreeSet<String>> = BTreeMap::new();
     // The compression ratio a CSA2 instance proves. The source takes the ratio at run time, so
     // the catalogue carries the minimum the released instances name rather than an equality.
     let mut ratio: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
@@ -173,6 +199,9 @@ fn generate() -> String {
     let mut dims: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut max_top_k: BTreeMap<String, u64> = BTreeMap::new();
     let mut intermediate_multiple: BTreeMap<String, u64> = BTreeMap::new();
+    // The format each entry symbol decodes. The catalogue's symbols take their format from
+    // here, so a body can never claim a decode the build did not record.
+    let mut entry_formats: BTreeMap<String, &'static str> = BTreeMap::new();
     for row in rows {
         let table = row
             .as_table()
@@ -184,6 +213,52 @@ fn generate() -> String {
                 .filter(|value| *value > 0)
                 .map(|value| value as u64)
         };
+        // Every instance states the stored format its entry decodes. The catalogue's symbols
+        // take it from here, so the format is the build's record of what the source reads, and
+        // a key's rule can never claim a decode no instance was built for.
+        let entry = table
+            .get("entry")
+            .and_then(toml::Value::as_str)
+            .unwrap_or_else(|| panic!("sparkflash-ops: an instance has no string entry"));
+        let token = table
+            .get("format")
+            .and_then(toml::Value::as_str)
+            .unwrap_or_else(|| panic!("sparkflash-ops: instance {entry} states no format"));
+        let format = stored_format_constant(token, entry);
+        if let Some(previous) = entry_formats.insert(entry.to_owned(), format) {
+            assert_eq!(
+                previous, format,
+                "sparkflash-ops: {entry} is listed twice with different formats"
+            );
+        }
+        let family = table
+            .get("family")
+            .and_then(toml::Value::as_str)
+            .unwrap_or_default();
+        // The grouped attention output projection compiles its heads, head width, output-group
+        // count and one group's output rank from the instance, but no catalogue part names that
+        // geometry: the released forward loads these symbols by KernelId. Refuse a claim rather
+        // than generate a rule that cannot constrain the output rank.
+        if family == "woa" {
+            assert!(
+                table.get("catalogue").is_none(),
+                "sparkflash-ops: {entry} is a woa instance and cannot claim a catalogue key"
+            );
+            continue;
+        }
+        // The NVFP4 expert wrappers are staged rather than catalogued, but the table still has
+        // to say which cubin proves which (hidden, rank intermediate): the loader picks by that
+        // pair. Collected before the catalogue-key skip so an unclaimed row still records it.
+        if table.get("source").and_then(toml::Value::as_str) == Some("nvfp4_prefill_sm121.cu")
+            && let Some(hidden) = positive("hidden")
+            && let Some(intermediate) = positive("intermediate")
+            && let Some(cubin) = table.get("cubin").and_then(toml::Value::as_str)
+        {
+            nvfp4_prefill_cubins
+                .entry((hidden, intermediate))
+                .or_default()
+                .insert(cubin.to_owned());
+        }
         let Some(key) = table.get("catalogue").and_then(toml::Value::as_str) else {
             continue;
         };
@@ -193,11 +268,6 @@ fn generate() -> String {
         let width = positive("hidden")
             .unwrap_or_else(|| panic!("sparkflash-ops: {key} has no positive integer hidden"));
         hidden.entry(key.clone()).or_default().insert(width);
-
-        let family = table
-            .get("family")
-            .and_then(toml::Value::as_str)
-            .unwrap_or_default();
         if family == "vision" {
             let row = vision.entry(key.clone()).or_default();
             row.hidden.insert(width);
@@ -419,6 +489,7 @@ fn generate() -> String {
                 .or_default()
                 .insert(padded);
         }
+
         if let Some(multiple) = table.get("intermediate_multiple") {
             let multiple = multiple
                 .as_integer()
@@ -710,5 +781,82 @@ fn generate() -> String {
         "    ROUTED_PADDED.iter().find_map(|(h, i, padded)| (*h == hidden && *i == intermediate).then_some(*padded))"
     );
     let _ = writeln!(generated, "}}");
+    let mut nvfp4_rows = Vec::new();
+    for ((hidden, intermediate), cubins) in &nvfp4_prefill_cubins {
+        assert_eq!(
+            cubins.len(),
+            1,
+            "sparkflash-ops: ({hidden}, {intermediate}) names {cubins:?} nvfp4_prefill cubins"
+        );
+        let cubin = cubins.iter().next().expect("one nvfp4 cubin");
+        nvfp4_rows.push(format!("({hidden}usize, {intermediate}usize, \"{cubin}\")"));
+    }
+    let _ = writeln!(
+        generated,
+        "/// The NVFP4 prefill cubin stem each compiled instance names, by (hidden, rank intermediate)."
+    );
+    let _ = writeln!(
+        generated,
+        "pub const NVFP4_PREFILL_CUBINS: &[(usize, usize, &str)] = &[{}];",
+        nvfp4_rows.join(", ")
+    );
+    let _ = writeln!(
+        generated,
+        "/// The NVFP4 prefill cubin stem for this plan shape, if any."
+    );
+    let _ = writeln!(generated, "#[must_use]");
+    let _ = writeln!(
+        generated,
+        "pub fn nvfp4_prefill_cubin(hidden: usize, intermediate: usize) -> Option<&'static str> {{"
+    );
+    let _ = writeln!(
+        generated,
+        "    NVFP4_PREFILL_CUBINS.iter().find_map(|(h, i, cubin)| (*h == hidden && *i == intermediate).then_some(*cubin))"
+    );
+    let _ = writeln!(generated, "}}");
+    // The per-symbol format table. A symbol's format is looked up by its entry name at compile
+    // time, so a catalogue helper cannot forget it and a body can never claim a decode no
+    // instance recorded. This is the generated rule the catalogue key uses.
+    generated.push_str(
+        "/// The stored format each built entry symbol decodes, from its instance table.\n",
+    );
+    generated.push_str("#[allow(dead_code)] // a generated table exists for every built entry\n");
+    generated.push_str("pub(crate) const INSTANCE_FORMATS: &[(&str, StoredFormat)] = &[\n");
+    for (entry, format) in &entry_formats {
+        let _ = writeln!(generated, "    (\"{entry}\", {format}),");
+    }
+    generated.push_str("];\n\n");
+    generated.push_str("/// Whether two entry names are the same bytes.\n");
+    generated.push_str("const fn entry_name_eq(left: &str, right: &str) -> bool {\n");
+    generated.push_str("    let left = left.as_bytes();\n");
+    generated.push_str("    let right = right.as_bytes();\n");
+    generated.push_str("    if left.len() != right.len() {\n");
+    generated.push_str("        return false;\n");
+    generated.push_str("    }\n");
+    generated.push_str("    let mut index = 0;\n");
+    generated.push_str("    while index < left.len() {\n");
+    generated.push_str("        if left[index] != right[index] {\n");
+    generated.push_str("            return false;\n");
+    generated.push_str("        }\n");
+    generated.push_str("        index += 1;\n");
+    generated.push_str("    }\n");
+    generated.push_str("    true\n");
+    generated.push_str("}\n\n");
+    generated.push_str("/// The stored format the instance that builds `entry` states.\n");
+    generated.push_str("///\n");
+    generated
+        .push_str("/// `None` is a symbol no instance builds: an embedded image's body, whose\n");
+    generated.push_str("/// format the catalogue states by hand.\n");
+    generated.push_str("#[allow(dead_code)]\n");
+    generated.push_str("pub(crate) const fn entry_format(entry: &str) -> Option<StoredFormat> {\n");
+    generated.push_str("    let mut index = 0;\n");
+    generated.push_str("    while index < INSTANCE_FORMATS.len() {\n");
+    generated.push_str("        if entry_name_eq(INSTANCE_FORMATS[index].0, entry) {\n");
+    generated.push_str("            return Some(INSTANCE_FORMATS[index].1);\n");
+    generated.push_str("        }\n");
+    generated.push_str("        index += 1;\n");
+    generated.push_str("    }\n");
+    generated.push_str("    None\n");
+    generated.push_str("}\n");
     generated
 }

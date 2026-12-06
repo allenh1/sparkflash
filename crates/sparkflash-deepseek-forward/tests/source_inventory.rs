@@ -75,12 +75,17 @@ const BUDGET: &[(&str, Counts)] = &[
     (
         "src/moe_device.rs",
         Counts {
-            model_config: 6,
-            config_reads: 16,
+            // The expert bind carries both NVFP4 factors, the packed escape plane and the row
+            // scale plane, so the module names the conventions, reads the group geometry from the
+            // opened plan, and loads the row-scaled expert body by symbol.
+            model_config: 8,
+            config_reads: 20,
             model_constants: 0,
             shape_literals: 0,
             tensor_names: 3,
-            kernel_symbols: 0,
+            // opt_mma_fp8_rowscale_f32o for gate/up and for down, and the activation quantiser that
+            // feeds them: the row-scaled expert path's three launch symbols.
+            kernel_symbols: 3,
         },
     ),
     (
@@ -190,7 +195,11 @@ const BUDGET: &[(&str, Counts)] = &[
             model_constants: 0,
             shape_literals: 1,
             tensor_names: 2,
-            kernel_symbols: 8,
+            // Eight at the milestone-2 tip. The stored-format slice adds
+            // `opt_mma_hostw_bf16a_bf16w` (a BF16-stored projection over BF16 activation rows)
+            // and `opt_rows_hostw_bf16w` (f32 activation rows against B12x-tiled BF16 weights):
+            // two bodies the row band selects that the released path never launched.
+            kernel_symbols: 10,
         },
     ),
     (
@@ -205,13 +214,29 @@ const BUDGET: &[(&str, Counts)] = &[
         },
     ),
     (
-        "src/tp4_operands.rs",
+        "src/nvfp4_prefill.rs",
         Counts {
+            // The eight wrappers of the shared tile body's FP4 weight mode: two conventions and
+            // the prompt and rows forms, plus the release's own gate/up and down pair.
             model_config: 0,
             config_reads: 0,
             model_constants: 0,
             shape_literals: 0,
-            tensor_names: 2,
+            tensor_names: 0,
+            kernel_symbols: 8,
+        },
+    ),
+    (
+        "src/tp4_operands.rs",
+        Counts {
+            // The operands module names the seven projection leaves a shard can be and reads
+            // the format the opened plan states, so the header gate judges a checkpoint by the
+            // description it was opened with rather than by a second copy of the model's facts.
+            model_config: 2,
+            config_reads: 1,
+            model_constants: 0,
+            shape_literals: 0,
+            tensor_names: 7,
             kernel_symbols: 1,
         },
     ),
@@ -283,13 +308,12 @@ const BUDGET: &[(&str, Counts)] = &[
     ),
 ];
 
-/// The four-rank sites, on their own list so milestone 3 can drain them without touching A's
+/// The rank-count sites, on their own list so milestone 3 can drain them without touching A's
 /// model-value and tensor-name budgets.
-const FOUR_RANK_BUDGET: &[(&str, usize)] = &[
-    ("src/tp4_forward.rs", 1),
-    ("src/tp4_operands.rs", 1),
-    ("src/tp4_token.rs", 1),
-];
+///
+/// The one entry left is the attn-operands evidence row: it pins the released world-4 plan's own
+/// group bytes, is not on the served path, and its constants are the released instances' sizes.
+const FOUR_RANK_BUDGET: &[(&str, usize)] = &[("src/tp4_operands.rs", 1)];
 
 const MODEL_CONSTANTS: &[&str] = &[
     "HIDDEN",
@@ -534,12 +558,21 @@ fn count_file(source: &str) -> (Counts, usize) {
     }
     let compact: String = code.chars().filter(|ch| !ch.is_whitespace()).collect();
     let four_rank = [
+        // A served path's world check: one rank's shapes come from the plan at that world.
         "world==4",
         "world!=4",
         "world<4",
         "world>4",
         "world_size==4",
         "world_size!=4",
+        "world==1",
+        "world!=1",
+        "world<1",
+        // A per-rank width taken from the model instead of the plan's split at its world.
+        "vocab()/4",
+        "n_heads()/4",
+        "moe_inter_dim/4",
+        "moe_inter_dim()/4",
     ]
     .iter()
     .map(|pattern| compact.matches(pattern).count())

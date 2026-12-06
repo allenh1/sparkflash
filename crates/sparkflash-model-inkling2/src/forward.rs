@@ -249,7 +249,7 @@ impl Inkling2Weights {
             .layer_format(layer)
             .unwrap_or(WeightFormat::Bf16)
         {
-            WeightFormat::NvFp4 { group_size } => {
+            WeightFormat::NvFp4 { group_size, .. } => {
                 let amax = self.vector(&format!("{prefix}_weight_amax"))?;
                 let outer = self.vector(&format!("{prefix}_weight_outer_scale_denominator"))?;
                 let code_stride = rows * columns.div_ceil(2);
@@ -269,7 +269,7 @@ impl Inkling2Weights {
                 crate::reference::nvfp4_matvec(&codes, &scales, scale_2, input, rows, columns)
                     .map_err(|error| format!("{prefix}: {error}"))
             }
-            WeightFormat::MxFp8 { block } => {
+            WeightFormat::MxFp8 { block } | WeightFormat::MxFp8Row { block } => {
                 let code_stride = rows * columns;
                 let scale_stride = rows * columns.div_ceil(block);
                 let codes = self.range(

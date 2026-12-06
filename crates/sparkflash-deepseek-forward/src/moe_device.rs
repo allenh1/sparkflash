@@ -49,6 +49,7 @@ use sparkflash_kernels::routed_gate_up_launch::{self, GateUpLaunchParams};
 use sparkflash_kernels::routed_gate_up_ref as gate_up_ref;
 use sparkflash_kernels::router_launch::{self, RouterLaunchParams};
 use sparkflash_kernels::{router_ref, swiglu_ref};
+use sparkflash_model::format::StoredFormat;
 
 fn router_symbol() -> &'static str {
     crate::plan::handles().moe_router
@@ -77,17 +78,23 @@ fn head_reduce_symbol() -> &'static str {
 fn rmsnorm_symbol() -> &'static str {
     crate::plan::handles().rmsnorm
 }
-const RANKS: usize = 4;
+/// The shard count `lm_head_reduce_launch` compiles its parameter block for.
+///
+/// This is the launcher's ABI, not the plan's `world()`: the reduce body takes four shard
+/// pointers, so the device head runs only on a four-shard plan and any other world is served
+/// by the gather tail. The routed-expert path below reads `crate::plan::world()` instead.
+const HEAD_REDUCE_RANKS: usize = 4;
 
 /// The routed kernels a layer launches, by kind. The plan is one device router, then for each of
 /// the four serial ranks a gate GEMM, an up GEMM, the weighted SwiGLU quantiser and the combine
 /// add. The plan is a constant here so the counter in the routed path can be checked against what
 /// actually launched: a launch left out of the plan, or a readback turned into a launch, mismatches.
 const ROUTED_ROUTER_LAUNCHES: usize = 1;
-const ROUTED_GATE_UP_LAUNCHES: usize = RANKS * 2;
-const ROUTED_WEIGHTED_LAUNCHES: usize = RANKS;
-const ROUTED_COMBINE_LAUNCHES: usize = RANKS;
+const ROUTED_GATE_UP_LAUNCHES: usize = HEAD_REDUCE_RANKS * 2;
+const ROUTED_WEIGHTED_LAUNCHES: usize = HEAD_REDUCE_RANKS;
+const ROUTED_COMBINE_LAUNCHES: usize = HEAD_REDUCE_RANKS;
 /// Routed launches one layer performs: the router plus four rank kernels per rank.
+#[cfg(test)]
 const ROUTED_LAUNCHES_PER_LAYER: usize = ROUTED_ROUTER_LAUNCHES
     + ROUTED_GATE_UP_LAUNCHES
     + ROUTED_WEIGHTED_LAUNCHES
@@ -96,11 +103,9 @@ const SWIGLU_LIMIT_BITS: u64 = 10.0f32.to_bits() as u64;
 const QUANT_BLOCK: usize = 32;
 
 /// The shared expert's two E8M0 scale grids, as (w1/w3, w2): one block scale per 32x32 tile.
-fn shared_scale_shapes(inter: usize, dim: usize) -> ([usize; 2], [usize; 2]) {
-    (
-        [inter / QUANT_BLOCK, dim / QUANT_BLOCK],
-        [dim / QUANT_BLOCK, inter / QUANT_BLOCK],
-    )
+fn shared_scale_shapes(inter: usize, dim: usize, format: StoredFormat) -> ([usize; 2], [usize; 2]) {
+    let block = format.block().max(1);
+    ([inter / block, dim / block], [dim / block, inter / block])
 }
 
 type SharedScaleGrids = (Vec<u8>, Vec<u8>, Vec<u8>);
@@ -114,24 +119,15 @@ pub fn read_shared_scale_grids(
     base: &str,
     inter: usize,
     dim: usize,
+    format: StoredFormat,
 ) -> Result<SharedScaleGrids, EngineError> {
-    let (up_scale_shape, down_scale_shape) = shared_scale_shapes(inter, dim);
-    let s1 = read_spec(
-        source,
-        &format!("{base}.w1.scale"),
-        DType::F8E8M0,
-        &up_scale_shape,
-    )?;
-    let s3 = read_spec(
-        source,
-        &format!("{base}.w3.scale"),
-        DType::F8E8M0,
-        &up_scale_shape,
-    )?;
-    let s2 = read_spec(
+    let (up_scale_shape, down_scale_shape) = shared_scale_shapes(inter, dim, format);
+    let s1 = read_scale_spec(source, &format!("{base}.w1.scale"), format, &up_scale_shape)?;
+    let s3 = read_scale_spec(source, &format!("{base}.w3.scale"), format, &up_scale_shape)?;
+    let s2 = read_scale_spec(
         source,
         &format!("{base}.w2.scale"),
-        DType::F8E8M0,
+        format,
         &down_scale_shape,
     )?;
     Ok((s1, s3, s2))
@@ -197,7 +193,7 @@ pub struct MoeDeviceStats {
     /// Total certified (pruned) head entries over the four rank shards.
     pub head_certified: usize,
     /// Certified count per rank shard, in rank order.
-    pub head_certified_by_rank: [usize; RANKS],
+    pub head_certified_by_rank: [usize; HEAD_REDUCE_RANKS],
     /// Host microseconds staging the head weight and converting the hidden row.
     pub head_staging_us: u64,
     /// Host microseconds in the four head launches and their readbacks.
@@ -276,6 +272,8 @@ struct Kernels {
     head: Kernel,
     head_reduce: Kernel,
     rmsnorm: Kernel,
+    /// The row-scaled MXFP8 expert body, when `opt_mma_sm121.cubin` is staged.
+    mxfp8_row: Option<Kernel>,
     _router_module: Module,
     _router_topk_module: Module,
     _gate_up_module: Module,
@@ -286,12 +284,14 @@ struct Kernels {
     _head_module: Module,
     _head_reduce_module: Module,
     _rmsnorm_module: Module,
+    _mxfp8_row_module: Option<Module>,
 }
 
 /// The c4b routed-MoE device backend.
 pub struct MoeDeviceBackendImpl {
     cuda: Cuda,
     kernels: Kernels,
+    nvfp4: Option<crate::nvfp4_prefill::Nvfp4Kernels>,
     stats: MoeDeviceStats,
     launches_by_layer: Vec<usize>,
     diagnose_layer0: bool,
@@ -333,8 +333,29 @@ impl MoeDeviceBackendImpl {
         let (head_module, head) = cert_lm_head_launch::load(&cuda, &head_bytes)?;
         let (head_reduce_module, head_reduce) = head_reduce::load(&cuda, &head_reduce_bytes)?;
         let (rmsnorm_module, rmsnorm) = rmsnorm_launch::load(&cuda, &rmsnorm_bytes)?;
+        let nvfp4 = crate::nvfp4_prefill::Nvfp4Kernels::load(dir, &cuda)?;
+        // The row-scaled MXFP8 body is the drafter head's own tensor-core GEMM, staged in the
+        // shared opt_mma cubin. It is loaded only when that cubin is present; a checkpoint that
+        // stores this format and a window without the cubin meets the refusal in `ffn`.
+        let (mxfp8_row_module, mxfp8_row) = {
+            let path = sparkflash_device::cubins::cubin_path(dir, "opt_mma_sm121");
+            if path.is_file() {
+                let bytes =
+                    std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+                if !crate::plan::unpinned_second_shape()
+                    && let Some(pin) = sparkflash_kernels::baseline::pin("opt_mma_sm121")?
+                {
+                    sparkflash_device::cubins::verify_bytes(&bytes, &pin)?;
+                }
+                let (module, kernel) = cuda.load_named(&bytes, "opt_mma_fp8_rowscale_f32o")?;
+                (Some(module), Some(kernel))
+            } else {
+                (None, None)
+            }
+        };
         Ok(Self {
             cuda,
+            nvfp4,
             kernels: Kernels {
                 router,
                 router_topk,
@@ -346,6 +367,7 @@ impl MoeDeviceBackendImpl {
                 head,
                 head_reduce,
                 rmsnorm,
+                mxfp8_row,
                 _router_module: router_module,
                 _router_topk_module: router_topk_module,
                 _gate_up_module: gate_up_module,
@@ -356,6 +378,7 @@ impl MoeDeviceBackendImpl {
                 _head_module: head_module,
                 _head_reduce_module: head_reduce_module,
                 _rmsnorm_module: rmsnorm_module,
+                _mxfp8_row_module: mxfp8_row_module,
             },
             stats: MoeDeviceStats {
                 layer0_host_max_abs: f32::NAN,
@@ -381,6 +404,483 @@ impl MoeDeviceBackendImpl {
             head_weight: None,
             head_block_max: None,
         })
+    }
+
+    /// One layer's routed experts in a stored NVFP4 convention, on the shared bulk-prefill tile.
+    ///
+    /// The tile body reads one expert matrix at a time, so this path gathers the slots that chose
+    /// an expert into contiguous f32 rows, launches gate and up on the prompt tile (or its
+    /// few-row form for eight rows or fewer), applies the SwiGLU and routing weight on the host,
+    /// and launches down. The activations are the reference's f32 rows; the weight decode is the
+    /// shared body's SPM_W_FP4 mode. It is a correctness path for the synthetic device proof, not
+    /// a throughput path.
+    #[allow(clippy::too_many_arguments)]
+    fn ffn_nvfp4(
+        &mut self,
+        config: &ModelConfig,
+        layer: usize,
+        x: &[f32],
+        source: &dyn WeightSource,
+        table: &[(usize, usize)],
+        weights: &[f32],
+        local_ids: &[u32],
+        tokens: usize,
+        topk: usize,
+        dim: usize,
+        inter: usize,
+        format: StoredFormat,
+        out: &mut [f32],
+    ) -> Result<(), EngineError> {
+        use sparkflash_model::format::NvFp4Wide;
+        let Some(kernels) = self.nvfp4.as_ref() else {
+            return Err(err(
+                "device routed MoE",
+                "the checkpoint stores NVFP4 experts, but no NVFP4 cubin is staged".to_owned(),
+            ));
+        };
+        if dim == 0 || !dim.is_multiple_of(32) || inter == 0 || !inter.is_multiple_of(32) {
+            return Err(err(
+                "device routed NVFP4 experts",
+                format!("dim {dim} and intermediate {inter} must be positive multiples of 32"),
+            ));
+        }
+        // This proof path gathers an expert's whole matrix from the checkpoint; it has no
+        // per-rank slice, so on a split plan every rank would add the global expert and the
+        // layer sum would be a multiple of the right answer. Refusing by name is the honest
+        // gate until the rows are sliced like `ffn_mxfp8_row` does.
+        if crate::plan::world() > 1 {
+            return Err(err(
+                "device routed NVFP4 experts",
+                format!(
+                    "this NVFP4 proof path reads one rank's whole expert; the {}-rank split is not implemented, so the layer refuses instead of summing the global expert on every rank",
+                    crate::plan::world()
+                ),
+            ));
+        }
+        let qwen = format.tensor_wide() == NvFp4Wide::Qwen;
+        let mut allocated = 0usize;
+        let mut ptrs = Vec::new();
+        let started = std::time::Instant::now();
+        for &(local, expert) in table {
+            let base = crate::plan::layer_prefix(layer, &format!("ffn.experts.{expert}"));
+            let w1 = read_spec(source, &format!("{base}.w1.weight"), format, &[inter, dim])?;
+            let s1 = read_scale_spec(
+                source,
+                &format!("{base}.w1.scale"),
+                format,
+                &[inter, dim / 16],
+            )?;
+            let w3 = read_spec(source, &format!("{base}.w3.weight"), format, &[inter, dim])?;
+            let s3 = read_scale_spec(
+                source,
+                &format!("{base}.w3.scale"),
+                format,
+                &[inter, dim / 16],
+            )?;
+            let w2 = read_spec(source, &format!("{base}.w2.weight"), format, &[dim, inter])?;
+            let s2 = read_scale_spec(
+                source,
+                &format!("{base}.w2.scale"),
+                format,
+                &[dim, inter / 16],
+            )?;
+            let wide1 = nvfp4_wide(source, &format!("{base}.w1"), format)?;
+            let wide3 = nvfp4_wide(source, &format!("{base}.w3"), format)?;
+            let wide2 = nvfp4_wide(source, &format!("{base}.w2"), format)?;
+            let gate_planes = crate::operand::ScalePlanes::of(format, inter, dim);
+            let down_planes = crate::operand::ScalePlanes::of(format, dim, inter);
+            if gate_planes.group_bytes != s1.len() as u64
+                || gate_planes.group_bytes != s3.len() as u64
+                || down_planes.group_bytes != s2.len() as u64
+                || gate_planes.tensor_wide != format.tensor_wide()
+            {
+                return Err(err(
+                    "NVFP4 expert bind",
+                    format!(
+                        "{base}: the plan sizes a {} group plane and two {:?} factors, the store has {} / {} / {} bytes",
+                        gate_planes.group_bytes,
+                        format.tensor_wide(),
+                        s1.len(),
+                        s3.len(),
+                        s2.len()
+                    ),
+                ));
+            }
+
+            let slots: Vec<usize> = local_ids
+                .iter()
+                .enumerate()
+                .filter(|(_, id)| **id as usize == local)
+                .map(|(slot, _)| slot)
+                .collect();
+            if slots.is_empty() {
+                continue;
+            }
+            let count = slots.len();
+            let mut a = Vec::with_capacity(count * dim);
+            for &slot in &slots {
+                let token = slot / topk;
+                a.extend_from_slice(&x[token * dim..(token + 1) * dim]);
+            }
+            let a_d = self.cuda.alloc(a.len() * 4, &mut allocated).map_err(drv)?;
+            ptrs.push(a_d);
+            let mut a_bytes = Vec::with_capacity(a.len() * 4);
+            for value in &a {
+                a_bytes.extend_from_slice(&value.to_le_bytes());
+            }
+            self.cuda.copy_htod(&a_d, &a_bytes).map_err(drv)?;
+
+            let rows = count <= 8;
+            let grid = if rows {
+                ((inter as u32).div_ceil(32), 1, 1)
+            } else {
+                (
+                    (inter as u32).div_ceil(128),
+                    (count as u32).div_ceil(128),
+                    1,
+                )
+            };
+            let block = if rows { (128, 1, 1) } else { (256, 1, 1) };
+            let mut branches = Vec::with_capacity(2 * count * inter);
+            for (w, s, wide) in [(&w1, &s1, wide1), (&w3, &s3, wide3)] {
+                let w_d = self.cuda.alloc(w.len(), &mut allocated).map_err(drv)?;
+                let s_d = self.cuda.alloc(s.len(), &mut allocated).map_err(drv)?;
+                let out_d = self
+                    .cuda
+                    .alloc(count * inter * 4, &mut allocated)
+                    .map_err(drv)?;
+                ptrs.push(w_d);
+                ptrs.push(s_d);
+                ptrs.push(out_d);
+                self.cuda.copy_htod(&w_d, w).map_err(drv)?;
+                self.cuda.copy_htod(&s_d, s).map_err(drv)?;
+                let params = crate::nvfp4_prefill::Nvfp4PrefillParams {
+                    w: w_d,
+                    ws: s_d,
+                    wide,
+                    a: a_d,
+                    out: out_d,
+                    cols: inter as u32,
+                    inner: dim as u32,
+                    tokens: count as u32,
+                };
+                let kernel = if rows {
+                    kernels.rows_gate_up(qwen)
+                } else {
+                    kernels.prompt_gate_up(qwen)
+                };
+                self.cuda
+                    .launch(kernel, grid, block, &params.words())
+                    .map_err(drv)?;
+                let mut bytes = vec![0u8; count * inter * 4];
+                self.cuda.copy_dtoh(&mut bytes, &out_d).map_err(drv)?;
+                branches.extend(
+                    bytes
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|chunk| f32::from_le_bytes(*chunk)),
+                );
+            }
+            let (gate, up) = branches.split_at_mut(count * inter);
+            let limit = config.swiglu_limit as f32;
+            let mut activated = Vec::with_capacity(count * inter);
+            for row in 0..count {
+                let route = weights[slots[row]];
+                for column in 0..inter {
+                    let g = gate[row * inter + column];
+                    let u = up[row * inter + column];
+                    let value = if limit > 0.0 {
+                        sparkflash_weights::linalg::silu(g.min(limit)) * u.clamp(-limit, limit)
+                    } else {
+                        sparkflash_weights::linalg::silu(g) * u
+                    };
+                    activated.push(value * route);
+                }
+            }
+            let act_bytes: Vec<u8> = activated
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect();
+            let act_d = self
+                .cuda
+                .alloc(act_bytes.len(), &mut allocated)
+                .map_err(drv)?;
+            ptrs.push(act_d);
+            self.cuda.copy_htod(&act_d, &act_bytes).map_err(drv)?;
+            let w_d = self.cuda.alloc(w2.len(), &mut allocated).map_err(drv)?;
+            let s_d = self.cuda.alloc(s2.len(), &mut allocated).map_err(drv)?;
+            let out_d = self
+                .cuda
+                .alloc(count * dim * 4, &mut allocated)
+                .map_err(drv)?;
+            ptrs.push(w_d);
+            ptrs.push(s_d);
+            ptrs.push(out_d);
+            self.cuda.copy_htod(&w_d, &w2).map_err(drv)?;
+            self.cuda.copy_htod(&s_d, &s2).map_err(drv)?;
+            let grid = if rows {
+                ((dim as u32).div_ceil(32), 1, 1)
+            } else {
+                ((dim as u32).div_ceil(128), (count as u32).div_ceil(128), 1)
+            };
+            let params = crate::nvfp4_prefill::Nvfp4PrefillParams {
+                w: w_d,
+                ws: s_d,
+                wide: wide2,
+                a: act_d,
+                out: out_d,
+                cols: dim as u32,
+                inner: inter as u32,
+                tokens: count as u32,
+            };
+            let kernel = if rows {
+                kernels.rows_down(qwen)
+            } else {
+                kernels.prompt_down(qwen)
+            };
+            self.cuda
+                .launch(kernel, grid, block, &params.words())
+                .map_err(drv)?;
+            let mut bytes = vec![0u8; count * dim * 4];
+            self.cuda.copy_dtoh(&mut bytes, &out_d).map_err(drv)?;
+            for (row, &slot) in slots.iter().enumerate() {
+                let token = slot / topk;
+                for column in 0..dim {
+                    let at = (row * dim + column) * 4;
+                    out[token * dim + column] +=
+                        f32::from_le_bytes(bytes[at..at + 4].try_into().expect("four bytes"));
+                }
+            }
+        }
+        self.cuda.free_buffers(&ptrs.iter().collect::<Vec<_>>());
+        self.stats.device_us += started.elapsed().as_micros() as u64;
+        let _ = tokens;
+        Ok(())
+    }
+
+    /// One layer's routed experts stored row-scaled MXFP8, on the tensor-core GEMM the drafter
+    /// head already launches.
+    ///
+    /// The body reads E4M3 codes with one `ue8m0` scale a row every 32 columns and the seam's
+    /// block-quantised activation rows. Each rank's intermediate slice is one launch for gate and
+    /// one for up; the SwiGLU, routing weight and the down projection's activation quantisation
+    /// are the reference's f32/host arithmetic; the down projection is one launch a rank over a
+    /// gathered `[dim, width]` slice because the stored `w2` is row-major with the full
+    /// intermediate width. The rank partials are added into `out` in rank order.
+    #[allow(clippy::too_many_arguments)]
+    fn ffn_mxfp8_row(
+        &mut self,
+        config: &ModelConfig,
+        layer: usize,
+        act_codes: &[u8],
+        act_scales: &[u8],
+        experts: &[Expert],
+        weights: &[f32],
+        local_ids: &[u32],
+        tokens: usize,
+        topk: usize,
+        dim: usize,
+        inter: usize,
+        out: &mut [f32],
+    ) -> Result<(), EngineError> {
+        let Some(kernel) = self.kernels.mxfp8_row else {
+            return Err(err(
+                "device routed MoE",
+                "the checkpoint stores row-scaled MXFP8 experts, but opt_mma_sm121.cubin with opt_mma_fp8_rowscale_f32o is not staged".to_owned(),
+            ));
+        };
+        let ranks = crate::plan::world().max(1);
+        let scale_block = 32usize;
+        if inter == 0
+            || !inter.is_multiple_of(ranks)
+            || dim == 0
+            || !dim.is_multiple_of(scale_block)
+        {
+            return Err(err(
+                "device routed MXFP8 experts",
+                format!(
+                    "dim {dim} and intermediate {inter} must divide into {ranks} ranks and 32-element blocks"
+                ),
+            ));
+        }
+        let width = inter / ranks;
+        if !width.is_multiple_of(scale_block) {
+            return Err(err(
+                "device routed MXFP8 experts",
+                format!("per-rank intermediate width {width} must be a multiple of {scale_block}"),
+            ));
+        }
+        let limit = config.swiglu_limit as f32;
+        let started = std::time::Instant::now();
+        let mut allocated = 0usize;
+        let mut ptrs = Vec::new();
+        for (local, expert) in experts.iter().enumerate() {
+            let slots: Vec<usize> = local_ids
+                .iter()
+                .enumerate()
+                .filter(|(_, id)| **id as usize == local)
+                .map(|(slot, _)| slot)
+                .collect();
+            if slots.is_empty() {
+                continue;
+            }
+            let count = slots.len();
+            let mut a_codes = Vec::with_capacity(count * dim);
+            let mut a_scales = Vec::with_capacity(count * (dim / scale_block));
+            for &slot in &slots {
+                let token = slot / topk;
+                a_codes.extend_from_slice(&act_codes[token * dim..(token + 1) * dim]);
+                a_scales.extend_from_slice(
+                    &act_scales[token * (dim / scale_block)..(token + 1) * (dim / scale_block)],
+                );
+            }
+            let a_codes_d = self
+                .cuda
+                .alloc(a_codes.len(), &mut allocated)
+                .map_err(drv)?;
+            let a_scales_d = self
+                .cuda
+                .alloc(a_scales.len(), &mut allocated)
+                .map_err(drv)?;
+            ptrs.push(a_codes_d);
+            ptrs.push(a_scales_d);
+            self.cuda.copy_htod(&a_codes_d, &a_codes).map_err(drv)?;
+            self.cuda.copy_htod(&a_scales_d, &a_scales).map_err(drv)?;
+            for rank in 0..ranks {
+                let row_start = rank * width;
+                // s1 and s3 are [inter, dim / 32], one scale per output row every 32 columns.
+                let scale_start = row_start;
+                let mut branches: Vec<Vec<f32>> = Vec::with_capacity(2);
+                for (values, scales) in [(&expert.w1, &expert.s1), (&expert.w3, &expert.s3)] {
+                    let w_start = row_start * dim;
+                    let w_end = w_start + width * dim;
+                    let s_start = scale_start * (dim / scale_block);
+                    let s_end = s_start + width * (dim / scale_block);
+                    let w_slice = &values[w_start..w_end];
+                    let s_slice = &scales[s_start..s_end];
+                    let w_d = self
+                        .cuda
+                        .alloc(w_slice.len(), &mut allocated)
+                        .map_err(drv)?;
+                    let s_d = self
+                        .cuda
+                        .alloc(s_slice.len(), &mut allocated)
+                        .map_err(drv)?;
+                    let out_d = self
+                        .cuda
+                        .alloc(count * width * 4, &mut allocated)
+                        .map_err(drv)?;
+                    ptrs.extend([w_d, s_d, out_d]);
+                    self.cuda.copy_htod(&w_d, w_slice).map_err(drv)?;
+                    self.cuda.copy_htod(&s_d, s_slice).map_err(drv)?;
+                    self.cuda
+                        .launch(
+                            kernel,
+                            (
+                                (count as u32).div_ceil(128),
+                                (width as u32).div_ceil(128),
+                                1,
+                            ),
+                            (256, 1, 1),
+                            &[
+                                a_codes_d.0,
+                                a_scales_d.0,
+                                w_d.0,
+                                s_d.0,
+                                out_d.0,
+                                width as u64,
+                                dim as u64,
+                                count as u64,
+                                dim as u64,
+                                width as u64,
+                            ],
+                        )
+                        .map_err(drv)?;
+                    let mut bytes = vec![0u8; count * width * 4];
+                    self.cuda.copy_dtoh(&mut bytes, &out_d).map_err(drv)?;
+                    branches.push(
+                        bytes
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|chunk| f32::from_le_bytes(*chunk))
+                            .collect(),
+                    );
+                }
+                let (gate, up) = branches.split_at(1);
+                let gate = &gate[0];
+                let up = &up[0];
+                let mut codes = Vec::with_capacity(count * width);
+                let mut scales = Vec::with_capacity(count * (width / scale_block));
+                for row in 0..count {
+                    let (row_codes, row_scales) = swiglu_ref::quantise_row_weighted(
+                        &gate[row * width..(row + 1) * width],
+                        &up[row * width..(row + 1) * width],
+                        limit,
+                        weights[slots[row]],
+                    );
+                    codes.extend(row_codes);
+                    scales.extend(row_scales);
+                }
+                // The stored down projection is [dim, inter]; this rank owns the contiguous
+                // column block [rank * width, (rank + 1) * width), gathered row by row.
+                let mut w2 = Vec::with_capacity(dim * width);
+                let mut s2 = Vec::with_capacity(dim * (width / scale_block));
+                for row in 0..dim {
+                    let at = row * inter + rank * width;
+                    w2.extend_from_slice(&expert.w2[at..at + width]);
+                    let sat = row * (inter / scale_block) + rank * (width / scale_block);
+                    s2.extend_from_slice(&expert.s2[sat..sat + width / scale_block]);
+                }
+                let c_d = self.cuda.alloc(codes.len(), &mut allocated).map_err(drv)?;
+                let cs_d = self.cuda.alloc(scales.len(), &mut allocated).map_err(drv)?;
+                let w_d = self.cuda.alloc(w2.len(), &mut allocated).map_err(drv)?;
+                let s_d = self.cuda.alloc(s2.len(), &mut allocated).map_err(drv)?;
+                let out_d = self
+                    .cuda
+                    .alloc(count * dim * 4, &mut allocated)
+                    .map_err(drv)?;
+                ptrs.extend([c_d, cs_d, w_d, s_d, out_d]);
+                self.cuda.copy_htod(&c_d, &codes).map_err(drv)?;
+                self.cuda.copy_htod(&cs_d, &scales).map_err(drv)?;
+                self.cuda.copy_htod(&w_d, &w2).map_err(drv)?;
+                self.cuda.copy_htod(&s_d, &s2).map_err(drv)?;
+                self.cuda
+                    .launch(
+                        kernel,
+                        ((count as u32).div_ceil(128), (dim as u32).div_ceil(128), 1),
+                        (256, 1, 1),
+                        &[
+                            c_d.0,
+                            cs_d.0,
+                            w_d.0,
+                            s_d.0,
+                            out_d.0,
+                            dim as u64,
+                            width as u64,
+                            count as u64,
+                            width as u64,
+                            dim as u64,
+                        ],
+                    )
+                    .map_err(drv)?;
+                let mut bytes = vec![0u8; count * dim * 4];
+                self.cuda.copy_dtoh(&mut bytes, &out_d).map_err(drv)?;
+                for (row, &slot) in slots.iter().enumerate() {
+                    let token = slot / topk;
+                    for column in 0..dim {
+                        let at = (row * dim + column) * 4;
+                        out[token * dim + column] +=
+                            f32::from_le_bytes(bytes[at..at + 4].try_into().expect("four bytes"));
+                    }
+                }
+            }
+        }
+        self.cuda.free_buffers(&ptrs.iter().collect::<Vec<_>>());
+        self.stats.device_us += started.elapsed().as_micros() as u64;
+        let _ = (layer, tokens);
+        Ok(())
     }
 
     /// Prints the per-stage layer-0 diagnostics (router, gate/up, weighted operand, combine) in
@@ -571,26 +1071,6 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
             ));
         }
         let tokens = x.len() / dim;
-        if !inter.is_multiple_of(RANKS) {
-            return Err(err(
-                "device routed MoE",
-                format!("intermediate width {inter} is not four rank slices"),
-            ));
-        }
-        let width = inter / RANKS;
-        // The A8 staging row is the compiled instance's, not a released constant: a shape the
-        // instance table does not prove is refused here, before any allocation.
-        let padded = sparkflash_ops::parts::routed_padded(crate::plan::hidden(), width).ok_or_else(
-            || {
-                err(
-                    "device routed MoE",
-                    format!(
-                        "no routed instance was compiled at hidden {} with a {width}-wide rank intermediate",
-                        crate::plan::hidden()
-                    ),
-                )
-            },
-        )?;
         let rows = tokens * top_k;
         let staging = std::time::Instant::now();
         let mut ptrs: Vec<Deviceptr> = Vec::new();
@@ -710,7 +1190,126 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
             Vec::new()
         };
 
-        let experts = read_experts(source, layer, &table, dim, inter)?;
+        // The plan states this block's expert format; the bind and the launch read that one
+        // statement. A block the plan does not state is refused by name.
+        let Some(routed_format) = crate::plan::description()
+            .operand(Some(layer), sparkflash_model::Part::Moe)
+            .map(|operand| operand.stored)
+        else {
+            let refs: Vec<&Deviceptr> = ptrs.iter().collect();
+            self.cuda.free_buffers(&refs);
+            return Err(err(
+                "device routed MoE bind",
+                format!("the plan states no expert format for block {layer}"),
+            ));
+        };
+        if routed_format.has_scale(sparkflash_model::format::ScaleKind::Group) {
+            let mut weight_bytes = vec![0u8; rows * 4];
+            let copy_res = self.cuda.copy_dtoh(&mut weight_bytes, &weights_d);
+            let refs: Vec<&Deviceptr> = ptrs.iter().collect();
+            self.cuda.free_buffers(&refs);
+            copy_res.map_err(drv)?;
+            let weights: Vec<f32> = weight_bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| f32::from_le_bytes(*chunk))
+                .collect();
+            self.ffn_nvfp4(
+                config,
+                layer,
+                x,
+                source,
+                &table,
+                &weights,
+                &local_ids,
+                tokens,
+                top_k,
+                dim,
+                inter,
+                routed_format,
+                out,
+            )?;
+            self.stats.routed_launches += 0;
+            self.stats.launches += 0;
+            return Ok(true);
+        }
+
+        let experts = match read_experts(source, layer, &table, dim, inter, routed_format) {
+            Ok(experts) => experts,
+            Err(error) => {
+                let refs: Vec<&Deviceptr> = ptrs.iter().collect();
+                self.cuda.free_buffers(&refs);
+                return Err(error);
+            }
+        };
+        if routed_format.same_arithmetic(StoredFormat::MXFP8_ROW_32) {
+            let mut weight_bytes = vec![0u8; rows * 4];
+            let copy_res = self.cuda.copy_dtoh(&mut weight_bytes, &weights_d);
+            let refs: Vec<&Deviceptr> = ptrs.iter().collect();
+            self.cuda.free_buffers(&refs);
+            copy_res.map_err(drv)?;
+            let routing: Vec<f32> = weight_bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| f32::from_le_bytes(*chunk))
+                .collect();
+            self.ffn_mxfp8_row(
+                config,
+                layer,
+                &act_codes,
+                &act_scales,
+                &experts,
+                &routing,
+                &local_ids,
+                tokens,
+                top_k,
+                dim,
+                inter,
+                out,
+            )?;
+            self.stats.routed_launches += 0;
+            self.stats.launches += 0;
+            return Ok(true);
+        }
+        // The staged operand below is packed E2M1; another arithmetic is refused by name rather
+        // than sliced at an FP4 row width.
+        if routed_format.values() != sparkflash_model::format::FormatValues::Fp4E2M1 {
+            let refs: Vec<&Deviceptr> = ptrs.iter().collect();
+            self.cuda.free_buffers(&refs);
+            return Err(err(
+                "device routed MoE launch",
+                format!(
+                    "{} is bound and arranged, but this routed launch has no body for it",
+                    routed_format.describe()
+                ),
+            ));
+        }
+        let ranks = crate::plan::world().max(1);
+        if !inter.is_multiple_of(ranks) {
+            let refs: Vec<&Deviceptr> = ptrs.iter().collect();
+            self.cuda.free_buffers(&refs);
+            return Err(err(
+                "device routed MoE",
+                format!("intermediate width {inter} is not {ranks} rank slices"),
+            ));
+        }
+        let width = inter / ranks;
+        // The A8 staging row is the compiled instance's, not a released constant: a shape the
+        // instance table does not prove is refused here, before any allocation.
+        let Some(padded) = sparkflash_ops::parts::routed_padded(crate::plan::hidden(), width)
+        else {
+            let refs: Vec<&Deviceptr> = ptrs.iter().collect();
+            self.cuda.free_buffers(&refs);
+            return Err(err(
+                "device routed MoE",
+                format!(
+                    "no routed instance was compiled at hidden {} with a {width}-wide rank intermediate",
+                    crate::plan::hidden()
+                ),
+            ));
+        };
         let expert_bytes: usize = experts.iter().map(Expert::bytes).sum();
         staged_bytes += expert_bytes as u64;
         host_bytes += expert_bytes as u64;
@@ -814,12 +1413,12 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
         staged_bytes += (act_codes.len() + act_scales.len() + ids_local_bytes.len()) as u64;
 
         let out_values = rows * padded;
-        let mut gate_outs = Vec::with_capacity(RANKS);
-        let mut up_outs = Vec::with_capacity(RANKS);
-        let mut codes = Vec::with_capacity(RANKS);
-        let mut scales = Vec::with_capacity(RANKS);
-        let mut rank_gate = Vec::with_capacity(RANKS);
-        for rank in 0..RANKS {
+        let mut gate_outs = Vec::with_capacity(ranks);
+        let mut up_outs = Vec::with_capacity(ranks);
+        let mut codes = Vec::with_capacity(ranks);
+        let mut scales = Vec::with_capacity(ranks);
+        let mut rank_gate = Vec::with_capacity(ranks);
+        for rank in 0..ranks {
             let w_gate = rank_slice(&experts, |expert| &expert.w1, rank, width * (dim / 2));
             let s_gate = rank_slice(
                 &experts,
@@ -899,7 +1498,7 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
                     &params,
                 )
                 .map_err(drv)?;
-            launched += ROUTED_WEIGHTED_LAUNCHES / RANKS;
+            launched += 1;
             if layer == 0 {
                 rank_gate.push((w_gate, s_gate, w_up, s_up));
             }
@@ -909,9 +1508,9 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
             scales.push(scales_d);
         }
         let _ = (&gate_outs, &up_outs);
-        let mut device_operand = Vec::with_capacity(RANKS);
+        let mut device_operand = Vec::with_capacity(ranks);
         if layer == 0 {
-            for rank in 0..RANKS {
+            for rank in 0..ranks {
                 let mut rank_codes = vec![0u8; rows * padded];
                 let mut rank_scales = vec![0u8; rows * (padded / QUANT_BLOCK)];
                 self.cuda
@@ -962,9 +1561,9 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
         self.cuda
             .copy_htod(&slot_acc_d, &vec![0u8; tokens * top_k * dim * 4])
             .map_err(drv)?;
-        let mut rank_w2 = Vec::with_capacity(RANKS);
-        let mut rank_s2 = Vec::with_capacity(RANKS);
-        for rank in 0..RANKS {
+        let mut rank_w2 = Vec::with_capacity(ranks);
+        let mut rank_s2 = Vec::with_capacity(ranks);
+        for rank in 0..ranks {
             let w2 = rank_slice_padded(
                 &experts,
                 |expert| &expert.w2,
@@ -1006,7 +1605,7 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
                 ),
             )
             .map_err(drv)?;
-            launched += ROUTED_COMBINE_LAUNCHES / RANKS;
+            launched += 1;
             if layer == 0 {
                 rank_w2.push(w2);
                 rank_s2.push(s2);
@@ -1038,11 +1637,12 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
         self.stats.routed_staging_us += routed_staging_us;
         // The plan is a constant but the count is measured: a launch that moved, appeared or did
         // not run fails here rather than being recorded as if the plan had run.
-        if launched != ROUTED_LAUNCHES_PER_LAYER {
+        let expected_launches = ROUTED_ROUTER_LAUNCHES + ranks * 4;
+        if launched != expected_launches {
             return Err(err(
                 "device routed MoE launches",
                 format!(
-                    "the layer launched {launched} kernels but the plan is {ROUTED_LAUNCHES_PER_LAYER}: one router, then per rank a gate GEMM, an up GEMM, the weighted SwiGLU quantiser and the combine add"
+                    "the layer launched {launched} kernels but the plan is {expected_launches}: one router, then per rank a gate GEMM, an up GEMM, the weighted SwiGLU quantiser and the combine add"
                 ),
             ));
         }
@@ -1065,7 +1665,7 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
             // bytes and the SAME rank weight slices, then the same routed epilogue over that twin
             // accumulator; any mismatch is a wiring defect, not FP4 spread.
             let mut twin_acc = vec![0.0f32; tokens * top_k * dim];
-            for rank in 0..RANKS {
+            for rank in 0..ranks {
                 let _cost = mxfp4_ref::moe_combine_rank(
                     &mut twin_acc,
                     &device_operand[rank].0,
@@ -1137,7 +1737,7 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
             }
 
             if self.diagnose_layer0 {
-                let width = inter / RANKS;
+                let width = inter / ranks;
                 let (device_gate, device_up) = diag_gate_up
                     .as_ref()
                     .expect("diagnose mode reads the rank-0 gate/up outputs");
@@ -1255,25 +1855,22 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
         let tokens = x.len() / dim;
         let staging_started = std::time::Instant::now();
         let base = crate::plan::layer_prefix(layer, "ffn.shared_experts");
-        let w1 = read_spec(
-            source,
-            &format!("{base}.w1.weight"),
-            DType::F8E4M3,
-            &[inter, dim],
-        )?;
-        let (s1, s3, s2) = read_shared_scale_grids(source, base, inter, dim)?;
-        let w3 = read_spec(
-            source,
-            &format!("{base}.w3.weight"),
-            DType::F8E4M3,
-            &[inter, dim],
-        )?;
-        let w2 = read_spec(
-            source,
-            &format!("{base}.w2.weight"),
-            DType::F8E4M3,
-            &[dim, inter],
-        )?;
+        let format = shared_format(layer)?;
+        // This body packs the release's row-major bytes itself (`pack_b12x` below), so the gate
+        // asks the arithmetic it decodes, not the layout the checkpoint stored.
+        if !sparkflash_device::arena::reads_b12x_arithmetic(Some(format)) {
+            return Err(err(
+                "device shared expert",
+                format!(
+                    "{} is bound and arranged, but the device shared expert body reads 32x32 B12x E4M3 only",
+                    format.describe()
+                ),
+            ));
+        }
+        let w1 = read_spec(source, &format!("{base}.w1.weight"), format, &[inter, dim])?;
+        let (s1, s3, s2) = read_shared_scale_grids(source, base, inter, dim, format)?;
+        let w3 = read_spec(source, &format!("{base}.w3.weight"), format, &[inter, dim])?;
+        let w2 = read_spec(source, &format!("{base}.w2.weight"), format, &[dim, inter])?;
         let w1_packed = pack_b12x(&w1, inter, dim);
         let w3_packed = pack_b12x(&w3, inter, dim);
         let w2_packed = pack_b12x(&w2, dim, inter);
@@ -1470,7 +2067,7 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
         let rows = x.len() / dim;
         let eps = config.norm_eps as f32;
         let started = std::time::Instant::now();
-        let weight = read_spec(source, "norm.weight", DType::BF16, &[dim])?;
+        let weight = read_spec(source, "norm.weight", StoredFormat::BF16, &[dim])?;
         let x_bf16: Vec<u8> = x
             .iter()
             .flat_map(|value| bf16_bits(*value).to_le_bytes())
@@ -1542,13 +2139,18 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
         let vocab = config.vocab_size;
         if dim == 0
             || vocab == 0
-            || !vocab.is_multiple_of(RANKS)
+            || !vocab.is_multiple_of(HEAD_REDUCE_RANKS)
             || hidden.len() != dim
             || logits.len() != vocab
         {
             return Ok(None);
         }
-        let per_rank = vocab / RANKS;
+        if crate::plan::world() != HEAD_REDUCE_RANKS {
+            // The reduce launcher's parameter block is four shards; another world's head rows
+            // are the gather tail's, not a shard count this body cannot take.
+            return Ok(None);
+        }
+        let per_rank = vocab / HEAD_REDUCE_RANKS;
         if per_rank != crate::plan::vocab_per_rank() {
             return Ok(None);
         }
@@ -1560,7 +2162,7 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
             let head = Arc::new(read_spec(
                 source,
                 "head.weight",
-                DType::BF16,
+                StoredFormat::BF16,
                 &[vocab, dim],
             )?);
             self.head_weight = Some(Arc::clone(&head));
@@ -1608,9 +2210,9 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
             .map_err(drv)?;
         let per_rank_out = per_rank * 4;
         let block_count = per_rank.div_ceil(cert_lm_head_launch::CHUNK as usize);
-        let mut logits_d = Vec::with_capacity(RANKS);
-        let mut certified_d = Vec::with_capacity(RANKS);
-        for _ in 0..RANKS {
+        let mut logits_d = Vec::with_capacity(HEAD_REDUCE_RANKS);
+        let mut certified_d = Vec::with_capacity(HEAD_REDUCE_RANKS);
+        for _ in 0..HEAD_REDUCE_RANKS {
             logits_d.push(self.cuda.alloc(per_rank_out, &mut allocated).map_err(drv)?);
             certified_d.push(self.cuda.alloc(per_rank, &mut allocated).map_err(drv)?);
         }
@@ -1668,7 +2270,7 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
         let mut best_value = f32::NEG_INFINITY;
         let mut best_index = 0u32;
         let mut certified_total = 0usize;
-        let mut certified_by_rank = [0usize; RANKS];
+        let mut certified_by_rank = [0usize; HEAD_REDUCE_RANKS];
         let mut certified_flags = vec![0u8; vocab];
         let mut host_top: Vec<(f32, u32)> = Vec::new();
         let head_position = self.stats.head_calls;
@@ -1676,7 +2278,7 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
         let head_staging_us = staging_started.elapsed().as_micros() as u64;
         self.stats.head_staging_us += head_staging_us;
         self.stats.head_staged_bytes += head.len() as u64;
-        for rank in 0..RANKS {
+        for rank in 0..HEAD_REDUCE_RANKS {
             self.cuda.copy_htod(&count_d, &[0u8; 4]).map_err(drv)?;
             let params = CertLmHeadParams::new(
                 hidden_d,
@@ -1845,7 +2447,7 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
         }
         if force_host && !reduce_winner_certified {
             let head_device_us = started.elapsed().as_micros() as u64 - head_staging_us;
-            self.stats.head_launches += RANKS + 1;
+            self.stats.head_launches += HEAD_REDUCE_RANKS + 1;
             self.stats.head_certified += certified_total;
             self.stats.head_certified_by_rank = certified_by_rank;
             self.head_certified = certified_flags;
@@ -1868,7 +2470,7 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
         let head_device_end_us = started.elapsed().as_micros() as u64;
         if head_action(reduce_winner_certified, self.diagnose_layer0) == HeadAction::Refuse {
             let head_device_us = head_device_end_us - head_staging_us;
-            self.stats.head_launches += RANKS + 1;
+            self.stats.head_launches += HEAD_REDUCE_RANKS + 1;
             self.stats.head_certified += certified_total;
             self.stats.head_certified_by_rank = certified_by_rank;
             self.head_certified = certified_flags;
@@ -1935,7 +2537,7 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
             }
         }
         self.cuda.free_buffers(&ptrs.iter().collect::<Vec<_>>());
-        self.stats.head_launches += RANKS + 1;
+        self.stats.head_launches += HEAD_REDUCE_RANKS + 1;
         self.stats.head_certified += certified_total;
         self.stats.head_certified_by_rank = certified_by_rank;
         self.head_certified = certified_flags;
@@ -1978,28 +2580,43 @@ fn read_experts(
     table: &[(usize, usize)],
     dim: usize,
     inter: usize,
+    format: StoredFormat,
 ) -> Result<Vec<Expert>, EngineError> {
+    // The bind carries the planes the format names: a row plane, a block grid, or a tensor-wide
+    // factor. This reader carries the first two; a format that also needs a tensor-wide factor is
+    // refused by name rather than decoded without it.
+    let planes = |rows: usize, cols: usize| crate::operand::ScalePlanes::of(format, rows, cols);
+    if planes(inter, dim).tensor_wide != sparkflash_model::format::NvFp4Wide::None {
+        return Err(err(
+            "device routed MoE bind",
+            format!(
+                "{} needs a tensor-wide scale the routed bind does not carry",
+                format.describe()
+            ),
+        ));
+    }
     let mut experts = Vec::with_capacity(table.len());
+    let read_pair = |base: &str, rows: usize, cols: usize| {
+        let plane = planes(rows, cols);
+        let values = read_len(
+            source,
+            &format!("{base}.weight"),
+            format.values().matrix_bytes(rows, cols),
+        )?;
+        // The loader's one arrangement: as stored for a row-major format, the 32 x 32 B12x
+        // permutation for a tiled one. The body reads what this returns, never the file order.
+        let arranged =
+            crate::operand::arrange(format, &values, rows, cols, plane.escapes.unwrap_or(&[]))
+                .map_err(|detail| err("device routed MoE bind", detail))?;
+        let scale_bytes = plane.row_bytes + plane.grid_bytes + plane.group_bytes;
+        let scales = read_len(source, &format!("{base}.scale"), scale_bytes as usize)?;
+        Ok::<_, EngineError>((arranged.bytes, scales))
+    };
     for (_, expert) in table {
         let base = crate::plan::layer_prefix(layer, &format!("ffn.experts.{expert}"));
-        let w1 = read_len(source, &format!("{base}.w1.weight"), inter * (dim / 2))?;
-        let s1 = read_len(
-            source,
-            &format!("{base}.w1.scale"),
-            inter * (dim / QUANT_BLOCK),
-        )?;
-        let w3 = read_len(source, &format!("{base}.w3.weight"), inter * (dim / 2))?;
-        let s3 = read_len(
-            source,
-            &format!("{base}.w3.scale"),
-            inter * (dim / QUANT_BLOCK),
-        )?;
-        let w2 = read_len(source, &format!("{base}.w2.weight"), dim * (inter / 2))?;
-        let s2 = read_len(
-            source,
-            &format!("{base}.w2.scale"),
-            dim * (inter / QUANT_BLOCK),
-        )?;
+        let (w1, s1) = read_pair(&format!("{base}.w1"), inter, dim)?;
+        let (w3, s3) = read_pair(&format!("{base}.w3"), inter, dim)?;
+        let (w2, s2) = read_pair(&format!("{base}.w2"), dim, inter)?;
         experts.push(Expert {
             w1,
             s1,
@@ -2020,21 +2637,118 @@ fn read_experts(
 fn read_spec(
     source: &dyn WeightSource,
     name: &str,
-    dtype: DType,
+    format: StoredFormat,
     shape: &[usize],
 ) -> Result<Vec<u8>, EngineError> {
     let spec = source.spec(name).map_err(|error| read_err(name, error))?;
+    let dtype = values_dtype(format);
     if spec.dtype != dtype || spec.shape != shape {
         return Err(err(
             name,
             format!(
-                "declared {:?} {:?}, expected {:?} {:?}",
-                spec.dtype, spec.shape, dtype, shape
+                "declared {:?} {:?}, the plan's {} operand is {:?} {:?}",
+                spec.dtype,
+                spec.shape,
+                format.describe(),
+                dtype,
+                shape
             ),
         ));
     }
     let elements = shape.iter().product::<usize>();
     read_len(source, name, dtype.storage_bytes(elements))
+}
+
+/// The storage dtype a format's values need in the checkpoint's file.
+///
+/// This is the bind's arrangement of the format, not a producer's name: the plan states the
+/// format, and the file's dtype word is only compared against it.
+const fn values_dtype(format: StoredFormat) -> DType {
+    match format.values() {
+        sparkflash_model::format::FormatValues::Bf16 => DType::BF16,
+        sparkflash_model::format::FormatValues::F32 => DType::F32,
+        sparkflash_model::format::FormatValues::Fp8E4M3 => DType::F8E4M3,
+        sparkflash_model::format::FormatValues::Fp4E2M1 => DType::F4E2M1,
+    }
+}
+
+/// Reads one block scale plane after checking the dtype and shape its format implies.
+fn read_scale_spec(
+    source: &dyn WeightSource,
+    name: &str,
+    format: StoredFormat,
+    shape: &[usize],
+) -> Result<Vec<u8>, EngineError> {
+    let spec = source.spec(name).map_err(|error| read_err(name, error))?;
+    let dtype = scales_dtype(format);
+    if spec.dtype != dtype || spec.shape != shape {
+        return Err(err(
+            name,
+            format!(
+                "declared {:?} {:?}, the plan's {} scale plane is {:?} {:?}",
+                spec.dtype,
+                spec.shape,
+                format.describe(),
+                dtype,
+                shape
+            ),
+        ));
+    }
+    let elements = shape.iter().product::<usize>();
+    read_len(source, name, dtype.storage_bytes(elements))
+}
+
+/// The shared expert's stored format for `layer`, from the open engine plan.
+fn shared_format(layer: usize) -> Result<StoredFormat, EngineError> {
+    crate::plan::shared_expert_format(layer).map_err(|detail| err("device shared expert", detail))
+}
+
+/// The one f32 an NVFP4 convention multiplies a matrix by.
+///
+/// Qwen's weight global is `weight_scale_2`; `input_scale` is the activation's static global
+/// and is read but not applied to the weight. Inkling's is `amax / outer_scale_denominator`.
+fn nvfp4_wide(
+    source: &dyn WeightSource,
+    name: &str,
+    format: StoredFormat,
+) -> Result<f32, EngineError> {
+    use sparkflash_model::format::NvFp4Wide;
+    let scalar = |suffix: &str| -> Result<f32, EngineError> {
+        let tensor = format!("{name}.{suffix}");
+        let bytes = source
+            .read(&tensor)
+            .map_err(|error| read_err(&tensor, error))?;
+        let word: [u8; 4] = bytes.as_slice().try_into().map_err(|_| {
+            err(
+                &tensor,
+                format!("expected one f32, got {} bytes", bytes.len()),
+            )
+        })?;
+        Ok(f32::from_le_bytes(word))
+    };
+    match format.tensor_wide() {
+        NvFp4Wide::None => Ok(1.0),
+        NvFp4Wide::Qwen => {
+            let weight = scalar("weight_scale_2")?;
+            let _activation = scalar("input_scale")?;
+            Ok(weight)
+        }
+        NvFp4Wide::Inkling => {
+            let amax = scalar("weight_amax")?;
+            let denominator = scalar("weight_outer_scale_denominator")?;
+            Ok(amax / denominator)
+        }
+    }
+}
+
+/// The storage dtype a format's block scale plane needs in the file.
+const fn scales_dtype(format: StoredFormat) -> DType {
+    match format.scale_values() {
+        sparkflash_model::format::ScaleValues::Ue8m0 => DType::F8E8M0,
+        sparkflash_model::format::ScaleValues::E4M3 => DType::F8E4M3,
+        sparkflash_model::format::ScaleValues::Bf16 => DType::BF16,
+        sparkflash_model::format::ScaleValues::F32 => DType::F32,
+    }
 }
 
 fn read_len(
@@ -2343,7 +3057,11 @@ mod tests {
     #[test]
     fn the_shared_scale_reads_pin_the_32x32_grid_shapes() {
         let (inter, dim) = (2304usize, 5120usize);
-        assert_eq!(shared_scale_shapes(inter, dim), ([72, 160], [160, 72]));
+        let format = StoredFormat::MXFP8_32;
+        assert_eq!(
+            shared_scale_shapes(inter, dim, format),
+            ([72, 160], [160, 72])
+        );
         let mut source = GridSource::default();
         for (name, shape) in [
             ("layers.0.ffn.shared_experts.w1.scale", [72usize, 160]),
@@ -2363,7 +3081,7 @@ mod tests {
                 .insert(name.to_string(), vec![0u8; shape[0] * shape[1]]);
         }
         let (s1, s3, s2) =
-            read_shared_scale_grids(&source, "layers.0.ffn.shared_experts", inter, dim)
+            read_shared_scale_grids(&source, "layers.0.ffn.shared_experts", inter, dim, format)
                 .expect("literal grids");
         assert_eq!(
             (s1.len(), s3.len(), s2.len()),
@@ -2379,8 +3097,9 @@ mod tests {
                 shape: vec![160, 72],
             },
         );
-        let error = read_shared_scale_grids(&source, "layers.0.ffn.shared_experts", inter, dim)
-            .expect_err("a swapped w1/w2 grid must be refused");
+        let error =
+            read_shared_scale_grids(&source, "layers.0.ffn.shared_experts", inter, dim, format)
+                .expect_err("a swapped w1/w2 grid must be refused");
         assert!(error.to_string().contains("declared"), "{error}");
     }
 
@@ -2420,20 +3139,19 @@ mod tests {
     /// into a launch would be 21 and fail the check inside the layer.
     #[test]
     fn the_routed_launch_plan_counts_seventeen_kernels_per_layer() {
-        assert_eq!(
-            RANKS, 4,
-            "the c4c routed path is four tensor-parallel ranks"
-        );
+        // The reference plan is the four-shard one the log's per-kind counts state; the
+        // routed path itself counts `crate::plan::world()` launches.
+        const REFERENCE_RANKS: usize = 4;
         assert_eq!(ROUTED_ROUTER_LAUNCHES, 1);
         assert_eq!(
             ROUTED_GATE_UP_LAUNCHES,
-            RANKS * 2,
+            REFERENCE_RANKS * 2,
             "a gate and an up GEMM per rank"
         );
-        assert_eq!(ROUTED_WEIGHTED_LAUNCHES, RANKS);
-        assert_eq!(ROUTED_COMBINE_LAUNCHES, RANKS);
+        assert_eq!(ROUTED_WEIGHTED_LAUNCHES, REFERENCE_RANKS);
+        assert_eq!(ROUTED_COMBINE_LAUNCHES, REFERENCE_RANKS);
         assert_eq!(ROUTED_LAUNCHES_PER_LAYER, 17);
-        assert_eq!(RANKS * 4 + 1, ROUTED_LAUNCHES_PER_LAYER);
+        assert_eq!(REFERENCE_RANKS * 4 + 1, ROUTED_LAUNCHES_PER_LAYER);
         let stats = MoeDeviceStats {
             layers: 1,
             routed_launches: ROUTED_LAUNCHES_PER_LAYER,
@@ -2572,6 +3290,46 @@ mod tests {
             vec![1, 2, 0, 5, 6, 0],
             "columns 0..2 and a zero pad column"
         );
+    }
+
+    #[test]
+    fn read_experts_accepts_packed_mxfp4_experts() {
+        let (dim, inter) = (64usize, 32usize);
+        let format = StoredFormat::MXFP4_ROW_32;
+        let mut source = GridSource::default();
+        for (proj, rows, cols) in [("w1", inter, dim), ("w3", inter, dim), ("w2", dim, inter)] {
+            let wname = format!("layers.0.ffn.experts.0.{proj}.weight");
+            let sname = format!("layers.0.ffn.experts.0.{proj}.scale");
+            let wbytes = format.values().matrix_bytes(rows, cols);
+            let planes = crate::operand::ScalePlanes::of(format, rows, cols);
+            let sbytes = (planes.row_bytes + planes.grid_bytes + planes.group_bytes) as usize;
+            source.bytes.insert(wname, vec![0x5Au8; wbytes]);
+            source.bytes.insert(sname, vec![127u8; sbytes]);
+        }
+        let experts = read_experts(&source, 0, &[(0, 0)], dim, inter, format)
+            .expect("MXFP4 routed experts must arrange cleanly");
+        assert_eq!(experts.len(), 1);
+        assert_eq!(experts[0].w1.len(), inter * dim / 2);
+        assert_eq!(experts[0].w2.len(), dim * inter / 2);
+        assert_eq!(experts[0].s1.len(), inter * (dim / 32));
+    }
+
+    #[test]
+    fn mxfp8_row_scale_slice_indexes_by_row_not_row_over_block() {
+        let (inter, dim, ranks, scale_block) = (256usize, 128usize, 4usize, 32usize);
+        let width = inter / ranks;
+        let scales_per_row = dim / scale_block;
+        let s1: Vec<u8> = (0..(inter * scales_per_row))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        for rank in 0..ranks {
+            let row_start = rank * width;
+            let s_start = row_start * scales_per_row;
+            let s_end = s_start + width * scales_per_row;
+            assert_eq!(s_end - s_start, width * scales_per_row);
+            assert_eq!(s_start, (rank * width) * scales_per_row);
+            assert_eq!(s1[s_start], (s_start % 251) as u8);
+        }
     }
 }
 

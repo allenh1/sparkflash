@@ -53,6 +53,7 @@
 use sparkflash_kernels::images::Image;
 use sparkflash_model::Architecture;
 use sparkflash_model::architecture::WeightFormat;
+use sparkflash_model::format::StoredFormat;
 use sparkflash_model::vision_geometry::{
     VisionActivation, VisionDownsample, VisionNorm, VisionPosition,
 };
@@ -69,8 +70,45 @@ use sparkflash_model::parts::PartSet;
 // width or expert count the cubins do not carry.
 include!(concat!(env!("OUT_DIR"), "/kernel_instances.rs"));
 
+impl PartKernel {
+    /// Whether some symbol of this implementation decodes `format`.
+    #[must_use]
+    pub fn decodes(&self, format: StoredFormat) -> bool {
+        self.symbols.iter().any(|symbol| symbol.decodes(format))
+    }
+
+    /// The stored formats at least one symbol of this implementation decodes.
+    pub fn formats(&self) -> impl Iterator<Item = StoredFormat> + '_ {
+        let mut seen: Vec<StoredFormat> = Vec::new();
+        self.symbols.iter().filter_map(move |symbol| {
+            let format = symbol.format?;
+            if seen.contains(&format) {
+                None
+            } else {
+                seen.push(format);
+                Some(format)
+            }
+        })
+    }
+}
+
+/// The stored format the instance that builds `symbol` states, if an instance builds it.
+///
+/// The build's record of what the source reads, generated from `kernels/instances.toml`: a
+/// catalogue symbol that an instance builds cannot claim another format, and a format the build
+/// did not state is refused at both ends.
+#[must_use]
+pub fn built_format(symbol: &str) -> Option<StoredFormat> {
+    entry_format(symbol)
+}
+
 /// One implementation of a [Part]: the target it runs on, the image that carries it and the
 /// kernel symbols the image exports.
+///
+/// The catalogue is keyed by the part, the image and the stored format a symbol decodes. A
+/// symbol's [KernelSymbol::format] is the format the build recorded for it
+/// ([built_format]), so two bodies in one image that read different arithmetic are told apart
+/// by this key rather than by their names or their position in a list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PartKernel {
     /// The model-side part this entry implements.
@@ -723,13 +761,13 @@ pub const CATALOGUE: &[PartKernel] = &[
             ),
             KernelSymbol::both(
                 "opt_rows_argmax_fold",
-                &[Precision::F32],
+                &[Precision::Bf16, Precision::F32],
                 ComputeClass::Elementwise,
                 RowBand::at_most(DEEPSEEK_ROWS_MAX),
             ),
             KernelSymbol::both(
                 "opt_rows_argmax_pick",
-                &[Precision::F32],
+                &[Precision::Bf16, Precision::F32],
                 ComputeClass::Elementwise,
                 RowBand::at_most(DEEPSEEK_ROWS_MAX),
             ),
@@ -759,7 +797,7 @@ pub const CATALOGUE: &[PartKernel] = &[
             ),
             KernelSymbol::both(
                 "opt_head_screen_rows",
-                &[Precision::Bf16],
+                &[Precision::Bf16, Precision::F32],
                 ComputeClass::Elementwise,
                 RowBand::at_most(DEEPSEEK_ROWS_MAX),
             ),
@@ -773,7 +811,7 @@ pub const CATALOGUE: &[PartKernel] = &[
             // certified screen is unavailable: four rank shards folded to one logit row.
             KernelSymbol::both(
                 "lm_head_reduce_sm121",
-                &[Precision::Bf16],
+                &[Precision::Bf16, Precision::F32],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
@@ -798,25 +836,25 @@ pub const CATALOGUE: &[PartKernel] = &[
         &[
             KernelSymbol::both(
                 "opt_bulk_attn",
-                &[Precision::MxFp8, Precision::Bf16],
+                &[Precision::Bf16, Precision::Fp8E4M3, Precision::MxFp8],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_flash_mla_csa2_seq",
-                &[Precision::MxFp8, Precision::Bf16],
+                &[Precision::Bf16, Precision::Fp8E4M3, Precision::MxFp8],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "kv_append_bf16",
-                &[Precision::Bf16],
+                &[Precision::Bf16, Precision::Fp8E4M3, Precision::MxFp8],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_rows_kv",
-                &[Precision::Bf16],
+                &[Precision::Bf16, Precision::Fp8E4M3, Precision::MxFp8],
                 ComputeClass::Elementwise,
                 RowBand::at_most(DEEPSEEK_ROWS_MAX),
             ),
@@ -846,7 +884,7 @@ pub const CATALOGUE: &[PartKernel] = &[
             ),
             KernelSymbol::both(
                 "flash_mla_csa2_seq_sm121",
-                &[Precision::MxFp8, Precision::Bf16],
+                &[Precision::Bf16, Precision::Fp8E4M3, Precision::MxFp8],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
@@ -854,7 +892,7 @@ pub const CATALOGUE: &[PartKernel] = &[
             // compressed view, the same arithmetic without the sequence entry's batching.
             KernelSymbol::both(
                 "flash_mla_csa2_sm121",
-                &[Precision::MxFp8, Precision::Bf16],
+                &[Precision::Bf16, Precision::Fp8E4M3, Precision::MxFp8],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
@@ -907,13 +945,13 @@ pub const CATALOGUE: &[PartKernel] = &[
         &[
             KernelSymbol::both(
                 "compressed_append_sm121",
-                &[Precision::MxFp8, Precision::Bf16],
+                &[Precision::Bf16, Precision::F32],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "compressed_selected_fill_sm121",
-                &[Precision::MxFp8, Precision::Bf16],
+                &[Precision::Bf16, Precision::F32],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
@@ -931,19 +969,19 @@ pub const CATALOGUE: &[PartKernel] = &[
             ),
             KernelSymbol::both(
                 "opt_rows_group_pool",
-                &[Precision::Bf16, Precision::Fp8E4M3],
+                &[Precision::Bf16, Precision::F32],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_rows_group_keys",
-                &[Precision::Bf16, Precision::NvFp4],
+                &[Precision::Bf16, Precision::F32],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_rows_group_append",
-                &[Precision::Bf16, Precision::NvFp4],
+                &[Precision::Bf16, Precision::F32],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
@@ -1022,55 +1060,55 @@ pub const CATALOGUE: &[PartKernel] = &[
         &[
             KernelSymbol::both(
                 "opt_ref_select_fast",
-                &[Precision::Bf16, Precision::F32, Precision::Fp8E4M3],
+                &[Precision::MxFp8],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_mma_index_scores",
-                &[Precision::Bf16, Precision::Fp8E4M3],
+                &[Precision::MxFp8],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_select_scores",
-                &[Precision::Bf16, Precision::Fp8E4M3],
+                &[Precision::MxFp8],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_select_scores_rows",
-                &[Precision::Bf16, Precision::Fp8E4M3],
+                &[Precision::MxFp8],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_select_scores_seg",
-                &[Precision::Bf16, Precision::Fp8E4M3],
+                &[Precision::MxFp8],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_select_scores_segs",
-                &[Precision::Bf16, Precision::Fp8E4M3],
+                &[Precision::MxFp8],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_select_rows",
-                &[Precision::Bf16, Precision::Fp8E4M3],
+                &[Precision::MxFp8],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_select_rows_bf16",
-                &[Precision::Bf16],
+                &[Precision::MxFp8],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_select_rows_tab",
-                &[Precision::Bf16, Precision::Fp8E4M3],
+                &[Precision::MxFp8],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
@@ -1130,13 +1168,13 @@ pub const CATALOGUE: &[PartKernel] = &[
             ),
             KernelSymbol::both(
                 "scale_index_weights_bf16_to_f32",
-                &[Precision::Bf16, Precision::F32],
+                &[Precision::F32],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "ref_select_sm121",
-                &[Precision::MxFp8, Precision::Bf16, Precision::Fp8E4M3],
+                &[Precision::MxFp8],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
@@ -1278,37 +1316,37 @@ pub const CATALOGUE: &[PartKernel] = &[
         &[
             KernelSymbol::both(
                 "swiglu_mxfp8_quant_sm121",
-                &[Precision::MxFp8],
+                &[Precision::Bf16, Precision::F32, Precision::MxFp8],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_mma_bf16a_bf16o",
-                &[Precision::Bf16],
+                &[Precision::MxFp8],
                 ComputeClass::TensorCore,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_mma_f32a_f32o",
-                &[Precision::F32],
+                &[Precision::MxFp8],
                 ComputeClass::TensorCore,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_mma_fp8_bf16o",
-                &[Precision::Fp8E4M3],
+                &[Precision::MxFp8],
                 ComputeClass::TensorCore,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_mma_bf16a_f32o",
-                &[Precision::Bf16],
+                &[Precision::MxFp8],
                 ComputeClass::TensorCore,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "shared_swiglu_f32",
-                &[Precision::F32],
+                &[Precision::Bf16, Precision::F32],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
@@ -1391,7 +1429,8 @@ pub const CATALOGUE: &[PartKernel] = &[
                 &[Precision::MxFp8],
                 ComputeClass::TensorCore,
                 RowBand::ALL,
-            ),
+            )
+            .decoding(StoredFormat::MXFP8_TILED_32),
             KernelSymbol::decode(
                 "b12x_mxfp8_gemv_m1_sm121",
                 &[Precision::MxFp8],
@@ -1412,19 +1451,19 @@ pub const CATALOGUE: &[PartKernel] = &[
             ),
             KernelSymbol::both(
                 "opt_mma_bf16a_bf16o",
-                &[Precision::Bf16],
+                &[Precision::MxFp8],
                 ComputeClass::TensorCore,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_mma_f32a_f32o",
-                &[Precision::F32],
+                &[Precision::MxFp8],
                 ComputeClass::TensorCore,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_mma_fp8_bf16o",
-                &[Precision::Fp8E4M3],
+                &[Precision::MxFp8],
                 ComputeClass::TensorCore,
                 RowBand::ALL,
             ),
@@ -1628,7 +1667,8 @@ pub const CATALOGUE: &[PartKernel] = &[
                 &[Precision::MxFp8],
                 ComputeClass::TensorCore,
                 RowBand::ALL,
-            ),
+            )
+            .decoding(StoredFormat::MXFP8_TILED_32),
             // The dense GEMM family the rewrite dropped: the split-K, par-K, tiled, warp and
             // one-row bodies plus the BF16-activation form. The rows family above is the newer
             // instance list; both sets answer the DeepSeek arm. The plain dense body is the
@@ -1668,7 +1708,8 @@ pub const CATALOGUE: &[PartKernel] = &[
                 &[Precision::MxFp8],
                 ComputeClass::TensorCore,
                 RowBand::ALL,
-            ),
+            )
+            .decoding(StoredFormat::MXFP8_TILED_32),
         ],
         true,
     ),
@@ -1801,25 +1842,25 @@ pub const CATALOGUE: &[PartKernel] = &[
         &[
             KernelSymbol::both(
                 "swiglu_mxfp8_quant_sm121",
-                &[Precision::MxFp8],
+                &[Precision::Bf16, Precision::F32, Precision::MxFp8],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "swiglu_mxfp8_quant_weighted_sm121",
-                &[Precision::MxFp8],
+                &[Precision::Bf16, Precision::F32, Precision::MxFp8],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "shared_swiglu_f32",
-                &[Precision::F32],
+                &[Precision::Bf16, Precision::F32],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_rows_shared_swiglu",
-                &[Precision::F32],
+                &[Precision::Bf16, Precision::F32, Precision::MxFp8],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
@@ -2013,37 +2054,37 @@ pub const CATALOGUE: &[PartKernel] = &[
         &[
             KernelSymbol::both(
                 "opt_bulk_fp4_pack",
-                &[Precision::F32],
+                &[Precision::F32, Precision::Bf16, Precision::NvFp4],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "w8a8_prologue_e4m3",
-                &[Precision::F32],
+                &[Precision::F32, Precision::Bf16, Precision::MxFp8],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_rows_prologue_bf16",
-                &[Precision::Bf16],
+                &[Precision::F32, Precision::Bf16, Precision::MxFp8],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "window_quant_fp8_bf16",
-                &[Precision::Bf16],
+                &[Precision::F32, Precision::Bf16, Precision::MxFp8],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "fp4_round_trip_bf16_to_f32",
-                &[Precision::Bf16, Precision::F32],
+                &[Precision::Bf16, Precision::F32, Precision::NvFp4],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "w8a8_prologue_bf16_e4m3",
-                &[Precision::Bf16, Precision::Fp8E4M3],
+                &[Precision::F32, Precision::Bf16, Precision::MxFp8],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
@@ -2080,73 +2121,73 @@ pub const CATALOGUE: &[PartKernel] = &[
         &[
             KernelSymbol::both(
                 "b12x_mxfp4_moe_stored_sm121",
-                &[Precision::NvFp4],
+                &[Precision::MxFp4],
                 ComputeClass::TensorCore,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_moe_gate_up_sm121",
-                &[Precision::NvFp4],
+                &[Precision::MxFp4],
                 ComputeClass::TensorCore,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_moe_gate_up_k3_sm121",
-                &[Precision::NvFp4],
+                &[Precision::MxFp4],
                 ComputeClass::TensorCore,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_moe_down_combine_sm121",
-                &[Precision::NvFp4],
+                &[Precision::MxFp4],
                 ComputeClass::TensorCore,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_moe_down_combine_k3_sm121",
-                &[Precision::NvFp4],
+                &[Precision::MxFp4],
                 ComputeClass::TensorCore,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_mma_moe_gate_up",
-                &[Precision::NvFp4],
+                &[Precision::MxFp4],
                 ComputeClass::TensorCore,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_mma_moe_down",
-                &[Precision::NvFp4],
+                &[Precision::MxFp4],
                 ComputeClass::TensorCore,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "moe_expert_stage_sm121",
-                &[Precision::Bf16],
+                &[Precision::MxFp4],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::decode(
                 "opt_moe_down_dedup_sm121",
-                &[Precision::NvFp4],
+                &[Precision::MxFp4],
                 ComputeClass::Row,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "routed_gate_up_sm121",
-                &[Precision::NvFp4],
+                &[Precision::MxFp4],
                 ComputeClass::Row,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_moe_gate_up_dedup_sm121",
-                &[Precision::NvFp4],
+                &[Precision::MxFp4],
                 ComputeClass::Row,
                 RowBand::ALL,
             ),
             KernelSymbol::decode(
                 "opt_moe_gate_up_dedup_k3_sm121",
-                &[Precision::NvFp4],
+                &[Precision::MxFp4],
                 ComputeClass::Row,
                 RowBand::ALL,
             ),
@@ -2154,10 +2195,21 @@ pub const CATALOGUE: &[PartKernel] = &[
             // codes over the 640-K row layout, one rank's selected slots.
             KernelSymbol::both(
                 "b12x_mxfp4_moe_sm121",
-                &[Precision::NvFp4],
+                &[Precision::MxFp4],
                 ComputeClass::TensorCore,
                 RowBand::ALL,
             ),
+            // The row-scaled MXFP8 expert body the forward launches over a layer whose expert
+            // table already read (E4M3 codes, one ue8m0 scale a row every 32 columns, row-major),
+            // launched over an expert's [rows, dim] slice. `opt_mma_sm121.cu` reads it at any
+            // token count, so it serves the prompt rows and the token rows.
+            KernelSymbol::both(
+                "opt_mma_fp8_rowscale_f32o",
+                &[Precision::MxFp8],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
+            )
+            .decoding(StoredFormat::MXFP8_ROW_32),
         ],
         true,
     ),
@@ -2300,25 +2352,25 @@ pub const CATALOGUE: &[PartKernel] = &[
             ),
             KernelSymbol::both(
                 "opt_router_sm121",
-                &[Precision::Bf16],
+                &[Precision::Bf16, Precision::F32],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_router_e128k3_sm121",
-                &[Precision::Bf16],
+                &[Precision::Bf16, Precision::F32],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_mma_router_dots",
-                &[Precision::Bf16],
+                &[Precision::Bf16, Precision::F32],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_mma_router_topk",
-                &[Precision::Bf16],
+                &[Precision::Bf16, Precision::F32],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
@@ -2365,7 +2417,7 @@ pub const CATALOGUE: &[PartKernel] = &[
             ),
             KernelSymbol::both(
                 "opt_mma_moe_combine",
-                &[Precision::NvFp4],
+                &[Precision::Bf16, Precision::F32],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
@@ -2398,31 +2450,31 @@ pub const CATALOGUE: &[PartKernel] = &[
         &[
             KernelSymbol::both(
                 "b12x_mxfp4_moe_stored_sm121",
-                &[Precision::NvFp4],
+                &[Precision::MxFp4],
                 ComputeClass::TensorCore,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_moe_gate_up_sm121",
-                &[Precision::NvFp4],
+                &[Precision::MxFp4],
                 ComputeClass::TensorCore,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_moe_down_combine_sm121",
-                &[Precision::NvFp4],
+                &[Precision::MxFp4],
                 ComputeClass::TensorCore,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_mma_moe_gate_up",
-                &[Precision::NvFp4],
+                &[Precision::MxFp4],
                 ComputeClass::TensorCore,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_mma_moe_down",
-                &[Precision::NvFp4],
+                &[Precision::MxFp4],
                 ComputeClass::TensorCore,
                 RowBand::ALL,
             ),
@@ -2520,13 +2572,13 @@ pub const CATALOGUE: &[PartKernel] = &[
         &[
             KernelSymbol::both(
                 "moe_plan",
-                &[Precision::Bf16],
+                &[Precision::Bf16, Precision::F32],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_moe_plan_sm121",
-                &[Precision::Bf16],
+                &[Precision::Bf16, Precision::F32],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
@@ -2548,7 +2600,7 @@ pub const CATALOGUE: &[PartKernel] = &[
         &[
             KernelSymbol::both(
                 "opt_sum_ranks_bf16",
-                &[Precision::Bf16],
+                &[Precision::Bf16, Precision::F32],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
@@ -2566,7 +2618,7 @@ pub const CATALOGUE: &[PartKernel] = &[
             ),
             KernelSymbol::both(
                 "opt_exchange_stage_bf16",
-                &[Precision::Bf16],
+                &[Precision::Bf16, Precision::F32],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
@@ -2594,91 +2646,91 @@ pub const CATALOGUE: &[PartKernel] = &[
         &[
             KernelSymbol::both(
                 "opt_mhc_seam",
-                &[Precision::MxFp8, Precision::Bf16, Precision::Fp8E4M3],
+                &[Precision::Bf16, Precision::F32],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_mhc_post",
-                &[Precision::MxFp8, Precision::Bf16, Precision::Fp8E4M3],
+                &[Precision::Bf16, Precision::F32],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_bulk_mhc_tail",
-                &[Precision::MxFp8, Precision::Bf16, Precision::Fp8E4M3],
+                &[Precision::Bf16, Precision::F32],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_bulk_mhc_partials",
-                &[Precision::MxFp8, Precision::Bf16, Precision::Fp8E4M3],
+                &[Precision::Bf16, Precision::F32],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_bulk_mhc_post_partials",
-                &[Precision::MxFp8, Precision::Bf16, Precision::Fp8E4M3],
+                &[Precision::Bf16, Precision::F32],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "mhc_entry_bf16",
-                &[Precision::Bf16],
+                &[Precision::Bf16, Precision::F32],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "mhc_ffn_seams",
-                &[Precision::Bf16],
+                &[Precision::Bf16, Precision::F32],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "mhc_attn_residual",
-                &[Precision::Bf16],
+                &[Precision::Bf16, Precision::F32],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "mhc_ffn_epilogue",
-                &[Precision::Bf16],
+                &[Precision::Bf16, Precision::F32],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_bulk_seam_derive",
-                &[Precision::Bf16, Precision::Fp8E4M3],
+                &[Precision::Bf16, Precision::F32],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_rows_mhc_post",
-                &[Precision::Bf16],
+                &[Precision::Bf16, Precision::F32],
                 ComputeClass::Elementwise,
                 RowBand::at_most(DEEPSEEK_ROWS_MAX),
             ),
             KernelSymbol::both(
                 "opt_rows_mhc_seam",
-                &[Precision::Bf16],
+                &[Precision::Bf16, Precision::F32],
                 ComputeClass::Elementwise,
                 RowBand::at_most(DEEPSEEK_ROWS_MAX),
             ),
             KernelSymbol::both(
                 "opt_rows_mhc_tail",
-                &[Precision::Bf16],
+                &[Precision::Bf16, Precision::F32],
                 ComputeClass::Elementwise,
                 RowBand::at_most(DEEPSEEK_ROWS_MAX),
             ),
             KernelSymbol::both(
                 "opt_rows_hc_pre_collapse",
-                &[Precision::Bf16],
+                &[Precision::Bf16, Precision::F32],
                 ComputeClass::Elementwise,
                 RowBand::at_most(DEEPSEEK_ROWS_MAX),
             ),
             KernelSymbol::both(
                 "hc_pre_collapse_bf16",
-                &[Precision::Bf16],
+                &[Precision::Bf16, Precision::F32],
                 ComputeClass::Elementwise,
                 RowBand::at_most(DEEPSEEK_ROWS_MAX),
             ),
@@ -2782,6 +2834,11 @@ pub const CATALOGUE: &[PartKernel] = &[
         Part::Engram,
         Image::Deepseek,
         &[
+            // The Engram table and its key/value projection store different arrangements (one
+            // scale a row versus a 32 x 32 grid) under one part instance, and the plan states
+            // one format per instance. Both bodies therefore stay formatless here: the entry's
+            // requirement is the part's aggregate, and the gather that uses this table names
+            // `engram_embed_sm121` directly.
             KernelSymbol::both(
                 "engram_embed_sm121",
                 &[Precision::MxFp8, Precision::Bf16, Precision::Fp8E4M3],
@@ -2907,98 +2964,119 @@ pub const CATALOGUE: &[PartKernel] = &[
         &[
             KernelSymbol::both(
                 "opt_draft_fold_prob",
-                &[Precision::NvFp4],
+                &[Precision::Bf16, Precision::F32],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_draft_pick_prob",
-                &[Precision::NvFp4],
+                &[Precision::Bf16, Precision::F32],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_draft_embed_blocks",
-                &[Precision::NvFp4],
+                &[Precision::Bf16],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_draft_fold_seqs",
-                &[Precision::NvFp4],
+                &[Precision::Bf16, Precision::F32],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_draft_pick_seqs",
-                &[Precision::NvFp4],
+                &[Precision::Bf16, Precision::F32],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_draft_attn",
-                &[Precision::NvFp4],
+                &[Precision::Bf16, Precision::F32],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_draft_logits",
-                &[Precision::NvFp4],
+                &[Precision::Bf16, Precision::F32],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_draft_markov",
-                &[Precision::NvFp4],
+                &[Precision::Bf16, Precision::F32],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_draft_markov_seqs_mma",
-                &[Precision::NvFp4],
+                &[Precision::Bf16, Precision::F32],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_draft_head_fp8",
-                &[Precision::Fp8E4M3],
+                &[Precision::MxFp8],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_draft_head_fp8t",
-                &[Precision::Fp8E4M3],
+                &[Precision::MxFp8],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::both(
                 "opt_draft_logits_fp8",
-                &[Precision::Fp8E4M3],
+                &[Precision::MxFp8],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::decode(
                 "opt_draft_taps",
-                &[Precision::F32],
+                &[Precision::Bf16],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::decode(
                 "opt_draft_norm_quant",
-                &[Precision::Bf16, Precision::MxFp8],
+                &[Precision::Bf16, Precision::F32],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
             KernelSymbol::decode(
                 "opt_mma_bf16a_fp8row_f32o",
-                &[Precision::Fp8E4M3],
+                &[Precision::MxFp8],
                 ComputeClass::TensorCore,
                 RowBand::ALL,
             ),
             KernelSymbol::decode(
                 "opt_mma_head_fp8t_f32o",
-                &[Precision::Fp8E4M3],
+                &[Precision::MxFp8],
                 ComputeClass::TensorCore,
+                RowBand::ALL,
+            ),
+            // The MTP stage's routed experts are the backbone's MXFP4 arithmetic in the k3
+            // forms the draft walk launches, so the stage's principal stored tensors have a
+            // body here.
+            KernelSymbol::both(
+                "opt_moe_gate_up_dedup_k3_sm121",
+                &[Precision::MxFp4],
+                ComputeClass::Row,
+                RowBand::ALL,
+            ),
+            KernelSymbol::both(
+                "opt_moe_down_dedup_sm121",
+                &[Precision::MxFp4],
+                ComputeClass::Row,
+                RowBand::ALL,
+            ),
+            KernelSymbol::both(
+                "opt_moe_combine_k3_sm121",
+                &[Precision::Bf16, Precision::F32],
+                ComputeClass::Elementwise,
                 RowBand::ALL,
             ),
         ],
@@ -3297,6 +3375,27 @@ pub const WAIVERS: &[Waiver] = &[
         measurement: "Inkling's routed experts are row matvecs (inkling_*_expert_matvec); no \
                       tensor-core f32 routed body and no measurement recorded",
     },
+    // DenseGemm/DenseMlp f32 is only used by host-weight row GEMVs and f32-accumulating row
+    // bodies (b12x_hostw_gemv_m1_f32w_f32o_sm121, q4e_gemm_bf16); opt_mma_f32a_f32o reads
+    // tiled MXFP8 weights, so no tensor-core f32-weight body exists in either pass.
+    Waiver {
+        part: Some(Part::DenseGemm),
+        precision: Some(Precision::F32),
+        phase: KernelPhase::Both,
+        rows: RowBand::ALL,
+        measurement: "DenseGemm f32 is only row/host-weight bodies \
+                      (b12x_hostw_gemv_m1_f32w_f32o_sm121, q4e_gemm_bf16); no tensor-core f32 \
+                      body and no measurement recorded",
+    },
+    Waiver {
+        part: Some(Part::DenseMlp),
+        precision: Some(Precision::F32),
+        phase: KernelPhase::Both,
+        rows: RowBand::ALL,
+        measurement: "DenseMlp f32 is only row/accumulator bodies (q4e_gemm_bf16, \
+                      q4e_shared_gate_up, q4e_swiglu); no tensor-core f32 body and no \
+                      measurement recorded",
+    },
     // The grouped FP8/MXFP8 tile is prefill-only; the token pass runs the row experts.
     Waiver {
         part: Some(Part::GroupedMoeGemm),
@@ -3382,12 +3481,13 @@ pub const fn is_gemm_class(part: Part) -> bool {
 }
 
 /// Every precision a kernel can name.
-const PRECISIONS: [Precision; 5] = [
+const PRECISIONS: [Precision; 6] = [
     Precision::F32,
     Precision::Bf16,
     Precision::Fp8E4M3,
     Precision::MxFp8,
     Precision::NvFp4,
+    Precision::MxFp4,
 ];
 
 /// The row-count probe for the prompt pass (Qwen's chunk threshold, one bulk row count).
@@ -3653,8 +3753,8 @@ pub fn tensor_core_gaps(architecture: &Architecture, target: Target) -> TensorCo
         Ok(plan) => {
             for requirement in plan.requirements() {
                 let precisions = per_part.entry(requirement.part).or_default();
-                if !precisions.contains(&requirement.precision) {
-                    precisions.push(requirement.precision);
+                if !precisions.contains(&requirement.precision()) {
+                    precisions.push(requirement.precision());
                 }
             }
         }

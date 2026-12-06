@@ -56,12 +56,14 @@ fn the_released_architecture_names_its_schedule() {
     assert!(
         config.quant.layer_expert_formats[..40]
             .iter()
-            .all(|format| matches!(format, WeightFormat::NvFp4 { group_size: 16 }))
+            .all(|format| matches!(format, WeightFormat::NvFp4 { group_size: 16, .. }))
     );
+    // The upper stack is the row-scaled arrangement, not the 2-D grid: the layout's
+    // `w13_weight_scale` is one entry a row of 32 values.
     assert!(
         config.quant.layer_expert_formats[40..]
             .iter()
-            .all(|format| matches!(format, WeightFormat::MxFp8 { block: 32 }))
+            .all(|format| matches!(format, WeightFormat::MxFp8Row { block: 32 }))
     );
     assert_eq!(config.vision.as_ref().map(|vision| vision.depth), Some(23));
     assert_eq!(

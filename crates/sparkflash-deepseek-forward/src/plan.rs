@@ -103,6 +103,9 @@ fn boolean(facts: &BTreeMap<String, FactValue>, name: &str, default: bool) -> bo
 /// value.
 pub fn values_from_plan(plan: &EnginePlan) -> Result<ModelConfig, ConfigError> {
     let facts = plan.model_facts();
+    let dense_format = plan
+        .stored_format(sparkflash_model::Part::DenseMlp, None)
+        .ok_or_else(|| "the plan does not state a dense MLP stored format".to_owned())?;
     let compress_ratios = integers(facts, "compress_ratios")?;
     let n_layers = int(facts, "n_layers")?;
     let n_mtp_layers = opt_int(facts, "n_mtp_layers").unwrap_or(0);
@@ -167,6 +170,10 @@ pub fn values_from_plan(plan: &EnginePlan) -> Result<ModelConfig, ConfigError> {
         engram_head_dim: opt_int(facts, "engram_head_dim").unwrap_or(0),
         dtype: text(facts, "dtype")?,
         expert_dtype: text(facts, "expert_dtype")?,
+        // The block and the scale values are the plan's own statement of its linear format, not
+        // facts the released manifest records: read them from the resolved format.
+        weight_block: dense_format.block(),
+        weight_scale: dense_format.scale_values().name().to_owned(),
         compress_rope_theta: float(facts, "compress_rope_theta")?,
         compress_ratios,
         image_token_id: u32::try_from(opt_int(facts, "image_token_id").unwrap_or(0))
@@ -251,13 +258,37 @@ pub fn device_arm_refusal(plan: &EnginePlan) -> Option<String> {
         geometry.experts,
         geometry.top_k,
     );
-    (planned != compiled).then(|| {
-        format!(
+    if planned != compiled {
+        return Some(format!(
             "the device arm's stored combine still compiles the released ({}, {}, {}, {}) A8 row layout; the plan's routed shape is (hidden {}, intermediate {}, experts {}, top-k {}). Run this checkpoint on the host arm (scripts/second-shape.py without --device)",
-            compiled.0, compiled.1, compiled.2, compiled.3,
-            planned.0, planned.1, planned.2, planned.3
-        )
-    })
+            compiled.0,
+            compiled.1,
+            compiled.2,
+            compiled.3,
+            planned.0,
+            planned.1,
+            planned.2,
+            planned.3
+        ));
+    }
+    // The served rows path launches the MXFP4 k3 gate/up and down/combine handles, whose
+    // symbols are fixed catalogue positions, so EVERY layer's routed experts must be the
+    // arithmetic those bodies decode. A joint declaration may differ per block range, so the
+    // check reads each requirement's own format from this plan: a row-scaled or 8-bit expert
+    // class resolves through the catalogue but has no launch here.
+    for requirement in plan
+        .requirements()
+        .filter(|requirement| requirement.part == Part::Moe)
+    {
+        let stored = requirement.format;
+        if !stored.same_arithmetic(sparkflash_model::format::StoredFormat::MXFP4_ROW_32) {
+            return Some(format!(
+                "the device rows path launches the MXFP4 k3 expert bodies; this plan stores routed experts as {} (run this checkpoint on the host arm)",
+                stored.describe()
+            ));
+        }
+    }
+    None
 }
 
 /// The released values, built from the checkpoint plan.
@@ -300,7 +331,12 @@ pub fn cached_values() -> &'static ModelConfig {
             released_values().expect("the released checkpoint must plan on this host")
         });
         // Publish the released plan like an installed description so a unit test that only asks
-        // for a geometry value sees the plan.
+        // for a geometry value sees the plan. The vendored document is planned at world 4.
+        std::sync::atomic::AtomicUsize::store(
+            &WORLD_VALUE,
+            4,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         publish_geometry(values);
         values
     }
@@ -365,6 +401,8 @@ pub fn tiny_values() -> ModelConfig {
         engram_head_dim: 8,
         dtype: "fp8".to_owned(),
         expert_dtype: "fp4".to_owned(),
+        weight_block: 32,
+        weight_scale: "ue8m0".to_owned(),
         compress_rope_theta: 160_000.0,
         compress_ratios: vec![2, 2, 0],
         image_token_id: 127,
@@ -390,6 +428,9 @@ pub struct Description {
     tensors: BTreeMap<String, usize>,
     claims: BTreeMap<(usize, Part), Vec<String>>,
     symbols: BTreeMap<(Option<usize>, Part), Vec<&'static str>>,
+    /// Each part instance's operand: its stored format, the activation form its seam ends in and
+    /// the body the plan claims for it. Built once, per block and part, at open.
+    operands: BTreeMap<(Option<usize>, Part), crate::operand::Operand>,
     /// The draft block's tap layers, read from its part facts once at open.
     tap_layers: Box<[usize]>,
 }
@@ -410,6 +451,11 @@ impl Description {
     /// # Errors
     /// A plan whose facts do not fill the value object.
     pub fn new(plan: EnginePlan) -> Result<Self, ConfigError> {
+        std::sync::atomic::AtomicUsize::store(
+            &WORLD_VALUE,
+            plan.tp().world(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let values = values_from_plan(&plan)?;
         let mut tensors = BTreeMap::new();
         for (index, tensor) in plan.tensors().iter().enumerate() {
@@ -438,6 +484,42 @@ impl Description {
                 .or_default()
                 .extend(entry.symbols.iter().copied());
         }
+        // The operand of every part instance, per block: the format the plan resolved for it,
+        // the activation form that format's seam ends in, and the catalogue body that decodes it.
+        // A format no claimed body decodes stays without a body here, which the scan shows.
+        let mut operands = BTreeMap::new();
+        for stack in plan.stacks() {
+            for block in &stack.blocks {
+                let stored_block =
+                    (stack.kind == sparkflash_model::StackKind::Language).then_some(block.index);
+                for instance in &block.parts {
+                    let Some(stored) = plan.stored_format(instance.part, stored_block) else {
+                        continue;
+                    };
+                    // `part_symbols` groups a stack-level part under `None`, so a block's
+                    // claim list is that entry unless the part is per-block.
+                    let claimed = symbols
+                        .get(&(Some(block.index), instance.part))
+                        .or_else(|| symbols.get(&(None, instance.part)))
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let operand = crate::operand::Operand {
+                        stored,
+                        // A format whose seam form this tree does not name states none: the
+                        // operand carries no body either, rather than a substituted default.
+                        activation: crate::operand::ActivationForm::of(stored),
+                        tensor_wide: stored.tensor_wide(),
+                        body: crate::operand::choose(
+                            instance.part,
+                            stored,
+                            claimed,
+                            &sparkflash_ops::parts::built_format,
+                        ),
+                    };
+                    operands.insert((Some(block.index), instance.part), operand);
+                }
+            }
+        }
         let tap_layers = plan
             .stacks()
             .iter()
@@ -465,6 +547,7 @@ impl Description {
             tensors,
             claims,
             symbols,
+            operands,
             tap_layers,
         })
     }
@@ -536,6 +619,12 @@ impl Description {
     #[must_use]
     pub fn layer_tensor_owned(&self, block: usize, part: Part, tail: &str) -> String {
         self.layer_tensor_name(block, part, tail).to_owned()
+    }
+
+    /// One part instance's operand, when the plan states its format.
+    #[must_use]
+    pub fn operand(&self, block: Option<usize>, part: Part) -> Option<&crate::operand::Operand> {
+        self.operands.get(&(block, part))
     }
 
     /// The catalogue symbols of one part instance, in catalogue order.
@@ -920,6 +1009,7 @@ static DSPARK_EXPERTS_VALUE: std::sync::atomic::AtomicUsize =
 static DSPARK_TOP_K_VALUE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static DSPARK_MARKOV_RANK_VALUE: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
+static WORLD_VALUE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn publish_geometry(values: &ModelConfig) {
     use std::sync::atomic::Ordering;
@@ -949,6 +1039,16 @@ fn publish_geometry(values: &ModelConfig) {
     DSPARK_MARKOV_RANK_VALUE.store(values.dspark_markov_rank, Ordering::Relaxed);
 }
 
+/// The world size this process's plan was opened at.
+///
+/// The plan's split is the one authority for every per-rank width: a model runs at the worlds its
+/// scan resolves, and a world the kernels were not built for is a row the scan shows.
+#[must_use]
+pub fn world() -> usize {
+    ensure_geometry();
+    std::sync::atomic::AtomicUsize::load(&WORLD_VALUE, std::sync::atomic::Ordering::Relaxed).max(1)
+}
+
 /// The residual stream width, read at open from the plan.
 #[must_use]
 pub fn hidden() -> usize {
@@ -963,11 +1063,11 @@ pub fn vocab() -> usize {
     std::sync::atomic::AtomicUsize::load(&VOCAB, std::sync::atomic::Ordering::Relaxed)
 }
 
-/// One rank's vocabulary shard, computed at open from the plan's vocabulary and the four-rank
-/// split. Four ranks is milestone 3 and is left in place here.
+/// One rank's vocabulary shard, computed at open from the plan's vocabulary and the world the
+/// plan resolved at.
 #[must_use]
 pub fn vocab_per_rank() -> usize {
-    vocab() / 4
+    vocab() / world()
 }
 
 /// The mHC stream count, read at open from the plan.
@@ -1077,10 +1177,10 @@ pub fn dspark_markov_rank() -> usize {
     )
 }
 
-/// The attention heads this rank runs: the model's heads over the four-rank split.
+/// The attention heads this rank runs: the model's heads over the world the plan resolved at.
 #[must_use]
 pub fn heads_per_rank() -> usize {
-    n_heads() / 4
+    n_heads() / world()
 }
 
 /// The most positions one attention row attends: the selected bound plus one full window.
@@ -1386,6 +1486,42 @@ pub fn unpinned_second_shape() -> bool {
         });
     }
     unpinned
+}
+
+/// The installed plan's operand for one part instance.
+///
+/// The format, activation form and body were decided at open, per block and part. A caller that
+/// needs to know what a part's tensors are stored as asks here rather than comparing a dtype word
+/// or a byte count of a tensor it read.
+///
+/// # Panics
+/// No description is installed. The open path installs before any stage reads a part.
+#[must_use]
+pub fn operand(block: Option<usize>, part: Part) -> &'static crate::operand::Operand {
+    description().operand(block, part).unwrap_or_else(|| {
+        panic!("forward open: the plan states no format for {part:?} at {block:?}")
+    })
+}
+
+/// The stored format the plan states for one layer's shared expert.
+///
+/// The shared expert's tensors are claimed by the MoE part (`ffn.shared_experts.w1/w3/w2`), but
+/// they are a dense-class MLP, so neither the routed-experts aggregate nor a dense-MLP part the
+/// layer does not carry speaks for them. The plan collects the format from the layout's own
+/// `shared_expert` role.
+///
+/// # Errors
+/// The layer has no shared expert, or the plan's layout states no format for its tensors. The
+/// refusal names the layer; it never falls back to a neighbouring class.
+pub fn shared_expert_format(
+    block: usize,
+) -> Result<sparkflash_model::format::StoredFormat, ConfigError> {
+    description()
+        .plan()
+        .shared_expert_format(block)
+        .ok_or_else(|| {
+            format!("the plan states no stored format for layer {block}'s shared expert")
+        })
 }
 
 /// The layer `block` claims a tensor whose name ends with `tail`.

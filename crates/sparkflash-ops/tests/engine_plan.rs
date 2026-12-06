@@ -400,9 +400,9 @@ fn both_qwen_arms_resolve_their_own_dense_prefill_body() {
                 rank: 0,
                 ..PartGeometry::new()
             },
-            precision: plan.precision().dense,
+            format: sparkflash_ops::engine_plan::format_of_precision(plan.precision().dense),
         };
-        assert_eq!(requirement.precision, Precision::Bf16, "{name}");
+        assert_eq!(requirement.precision(), Precision::Bf16, "{name}");
         let resolver = KernelResolver::new(Target::Sm121, Availability::Catalogue);
         let prefill = resolver
             .resolve_for(&requirement, KernelPhase::Prefill)
@@ -489,9 +489,9 @@ fn the_qwen_fp8_arm_boot_checks_both_passes_at_tp4() {
                 rank: 0,
                 ..PartGeometry::new()
             },
-            precision: plan.precision().dense,
+            format: sparkflash_ops::engine_plan::format_of_precision(plan.precision().dense),
         };
-        assert_eq!(dense.precision, Precision::Bf16, "Qwen FP8 TP{world}");
+        assert_eq!(dense.precision(), Precision::Bf16, "Qwen FP8 TP{world}");
         let prefill = resolver
             .resolve_for(&dense, KernelPhase::Prefill)
             .unwrap_or_else(|error| panic!("Qwen FP8 TP{world} dense prefill: {error}"));
@@ -512,7 +512,7 @@ fn the_qwen_fp8_arm_resolves_the_grouped_fp8_symbols_at_tp4() {
         .requirements()
         .find(|requirement| requirement.part == Part::Moe)
         .expect("a Qwen FP8 MoE requirement");
-    assert_eq!(moe.precision, Precision::Fp8E4M3, "Qwen FP8 experts");
+    assert_eq!(moe.precision(), Precision::Fp8E4M3, "Qwen FP8 experts");
     // Rank 0 of four holds two of the expert's five 128-wide scale tiles (256 columns), the
     // width `rank_config` uploads; the old 160-column even split is not a run of whole tiles.
     assert_eq!(moe.geometry.intermediate, 256, "Qwen FP8 TP4 rank 0");
@@ -557,7 +557,7 @@ fn the_qwen_fp8_arm_resolves_the_grouped_fp8_symbols_at_tp4() {
                 &["q4p_moe_gate_up_fp8", "q4e_expert_gate_up_fp8"],
             )
             .unwrap_or_else(|error| panic!("Qwen FP8 TP4 {phase:?}: {error}"));
-        assert_eq!(resolved.precision, Precision::Fp8E4M3, "{phase:?}");
+        assert_eq!(resolved.precision(), Precision::Fp8E4M3, "{phase:?}");
         assert_ne!(resolved.symbol_name(), "q4p_moe_gate_up", "{phase:?}");
     }
 }
@@ -573,7 +573,7 @@ fn the_glm_fp8_arm_inherits_its_grouped_policy_from_the_plan() {
         .requirements()
         .find(|requirement| requirement.part == Part::Moe)
         .expect("a GLM FP8 MoE requirement");
-    assert_eq!(moe.precision, Precision::Fp8E4M3, "GLM FP8 experts");
+    assert_eq!(moe.precision(), Precision::Fp8E4M3, "GLM FP8 experts");
     // The released-defaults case: no profile override is applied here, so the plan must carry
     // the dynamic q8 body and the host's nine-token grouped start (`MAX_ROWS` is 8).
     assert_eq!(
@@ -675,16 +675,22 @@ fn every_released_document_boot_checks_or_is_an_explicit_refusal() {
             for error in errors.iter().filter(|error| error.part != Part::Vision) {
                 assert_eq!(error.part, Part::Moe, "{}: {error}", document.name);
                 assert_eq!(
-                    error.precision,
+                    sparkflash_ops::engine_plan::precision_of_stored(error.format),
                     Precision::Bf16,
                     "{}: {error}",
                     document.name
                 );
+                // The refusal is keyed on the stored format, so it names the format the
+                // catalogue cannot decode as well as the precision no body accepts; the wording
+                // is either "no symbol accepting bf16 in the <pass> pass" or "<image> exports no
+                // symbol decoding BF16 (...)".
+                let message = error.to_string();
                 assert!(
-                    error.to_string().contains(&format!(
+                    message.contains(&format!(
                         "no symbol accepting bf16 in the {} pass",
                         error.phase.name()
-                    )),
+                    )) || (message.contains("exports no symbol decoding BF16")
+                        && message.contains(&format!("in the {} pass", error.phase.name()))),
                     "{}: {error}",
                     document.name
                 );
@@ -757,7 +763,7 @@ fn the_qwen_fp8_expert_plan_splits_whole_128_tiles() {
             .requirements()
             .find(|requirement| requirement.part == Part::Moe)
             .expect("a Qwen FP8 MoE requirement");
-        assert_eq!(moe.precision, Precision::Fp8E4M3, "rank {rank}");
+        assert_eq!(moe.precision(), Precision::Fp8E4M3, "rank {rank}");
         assert_eq!(moe.geometry.intermediate, width, "rank {rank}");
     }
     let plan = plan_for(&document, 1);
@@ -766,6 +772,29 @@ fn the_qwen_fp8_expert_plan_splits_whole_128_tiles() {
         .find(|requirement| requirement.part == Part::Moe)
         .expect("a Qwen FP8 MoE requirement");
     assert_eq!(moe.geometry.intermediate, 640, "TP1 holds the whole expert");
+}
+
+#[test]
+fn packed_bf16_is_refused_by_serving_boot_check() {
+    let mut value: serde_json::Value = serde_json::from_str(include_str!(
+        "../../sparkflash-model-glm5-next/config/glm53_flash.hf.json"
+    ))
+    .expect("glm53 json");
+    value["quantization_config"] = serde_json::json!({
+        "quant_method": "packed-bf16",
+        "weight_block_size": [32, 32]
+    });
+    let arch = sparkflash_model::architecture::Architecture::from_json(&value.to_string())
+        .expect("packed-bf16 arch");
+    let plan = EnginePlan::for_architecture(arch, Target::Sm121, 4, 0).expect("packed-bf16 plan");
+    let resolver = KernelResolver::new(Target::Sm121, Availability::Catalogue);
+    let err = resolver
+        .boot_check_serving(
+            &plan,
+            &sparkflash_ops::parts::serving_language(Target::Sm121),
+        )
+        .expect_err("packed-bf16 has no packed device body and must be refused at boot check");
+    assert!(!err.is_empty());
 }
 
 #[test]
@@ -888,8 +917,8 @@ fn the_catalogue_picks_the_image_by_shape_precision_and_pass() {
         .expect("a DeepSeek MoE requirement");
     assert_eq!(resolver.resolve(moe).expect("MoE").image, Image::Deepseek);
     assert_eq!(
-        resolver.resolve(moe).expect("MoE").precision,
-        Precision::NvFp4
+        resolver.resolve(moe).expect("MoE").precision(),
+        Precision::MxFp4
     );
 }
 
@@ -940,12 +969,13 @@ fn the_quantization_block_selects_the_precision_class() {
     assert_eq!(deepseek.precision().dense, Precision::MxFp8);
     assert_eq!(
         deepseek.precision().experts,
-        Precision::NvFp4,
-        "\"fp4\" is a 4-bit expert format, not BF16"
+        Precision::MxFp4,
+        "\"fp4\" beside a ue8m0 scale is MXFP4: one power-of-two code a 32 values, its own \
+         arithmetic rather than NVFP4's per-16 group and tensor-wide factor"
     );
     assert_eq!(
         deepseek.precision().mtp,
-        Precision::NvFp4,
+        Precision::MxFp4,
         "an unnamed MTP format uses the backbone experts'"
     );
 
@@ -976,7 +1006,7 @@ fn the_quantization_block_selects_the_precision_class() {
         .iter()
         .find(|requirement| requirement.part == Part::Mtp)
         .expect("Qwen's boot plan carries an MTP part");
-    assert_eq!(mtp.precision, Precision::Fp8E4M3);
+    assert_eq!(mtp.precision(), Precision::Fp8E4M3);
 
     // The Qwen FP8 pack stores only the routed experts as E4M3; the document's global
     // `quant_method: fp8` is the producer's ambiguous flag, and the arm's architecture bridge
@@ -991,7 +1021,7 @@ fn the_quantization_block_selects_the_precision_class() {
         .find(|requirement| requirement.part == Part::Moe)
         .expect("a Qwen MoE requirement");
     assert_eq!(
-        moe.precision,
+        moe.precision(),
         Precision::Fp8E4M3,
         "the routed experts are FP8"
     );
@@ -1000,13 +1030,17 @@ fn the_quantization_block_selects_the_precision_class() {
         .iter()
         .find(|requirement| requirement.part == Part::Mtp)
         .expect("Qwen's boot plan carries an MTP part");
-    assert_eq!(mtp.precision, Precision::Fp8E4M3, "the MTP experts are FP8");
+    assert_eq!(
+        mtp.precision(),
+        Precision::Fp8E4M3,
+        "the MTP experts are FP8"
+    );
     let attention = qwen_fp8
         .requirements()
         .find(|requirement| requirement.part == Part::GqaAttention)
         .expect("a Qwen GQA requirement");
     assert_eq!(
-        attention.precision,
+        attention.precision(),
         Precision::Bf16,
         "the attention weights are BF16"
     );
@@ -1180,4 +1214,30 @@ fn a_non_replicated_qwen_mtp_is_not_a_tp4_global() {
         .iter()
         .find(|requirement| requirement.part == Part::Mtp)
         .expect("the GLM TP4 boot plan carries its replicated MTP stage");
+}
+
+/// Inkling's upper stack stores its routed experts one `ue8m0` scale a row of 32 values, and the
+/// plan must carry that arrangement rather than the 2-D grid: the layout's `w13_weight_scale`
+/// is the evidence, read through the weight's own name.
+#[test]
+fn the_row_scaled_layout_reaches_the_plan_as_the_row_form() {
+    let plan = EnginePlan::from_json(
+        include_str!("../../sparkflash-model-inkling2/config/inkling2_small.hf.json"),
+        Target::Sm121,
+        4,
+        0,
+    )
+    .expect("the Inkling plan");
+    for block in 40..48 {
+        assert_eq!(
+            plan.stored_format(Part::Moe, Some(block)),
+            Some(sparkflash_model::format::StoredFormat::MXFP8_ROW_32),
+            "block {block} is the row-scaled arrangement"
+        );
+    }
+    assert_eq!(
+        plan.stored_format(Part::Moe, Some(0)),
+        Some(sparkflash_model::format::StoredFormat::NVFP4_QWEN_16),
+        "the lower stack is Qwen-convention NVFP4"
+    );
 }

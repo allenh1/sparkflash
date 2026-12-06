@@ -46,7 +46,8 @@
 use std::collections::BTreeMap;
 
 use crate::config::ModelConfig;
-use crate::dtype::{DType, dense_scale_shape, expert_scale_shape};
+use crate::dtype::DType;
+use sparkflash_model::format::{FormatValues, ScaleKind, ScaleValues, StoredFormat};
 
 pub use sparkflash_weights::TensorSpec;
 
@@ -74,12 +75,34 @@ pub fn checkpoint_storage_dtype(name: &str) -> Option<DType> {
 pub struct TensorPlan {
     specs: Vec<TensorSpec>,
     by_name: BTreeMap<String, usize>,
+    /// The dense projections' stored format; the released 32 x 32 tiled MXFP8 when unset.
+    dense_format: Option<StoredFormat>,
+    /// The routed experts' stored format; the released row-scaled MXFP4 when unset.
+    expert_format: Option<StoredFormat>,
+    /// One expert format per backbone layer, when the declaration states block-part ranges.
+    expert_formats: Vec<Option<StoredFormat>>,
+    /// The dense and expert weights this plan stores in a format, by tensor name. The writer
+    /// packs exactly these where the format's layout is the packed word form; a plain BF16 tensor
+    /// (an embedding, a norm, a router) is not one of them, and the Engram table keeps its own
+    /// grid rather than the dense class's.
+    scaled_weights: BTreeMap<String, StoredFormat>,
 }
 
 impl TensorPlan {
     /// Plan every tensor the language-model forward reads, in a stable order.
+    ///
+    /// The two quantised classes take the formats the configuration declares: a release stored as
+    /// 128 x 128 FP8 tiles writes f32 or bf16 inverse scales on that grid, and one stored the
+    /// released way writes a power-of-two grid a 32-value block.
     pub fn language_model(config: &ModelConfig) -> Self {
-        let mut plan = TensorPlan::default();
+        let mut plan = TensorPlan {
+            dense_format: Some(config.dense_format()),
+            expert_format: Some(config.expert_format()),
+            expert_formats: (0..config.n_layers)
+                .map(|layer| config.expert_format_at(layer))
+                .collect(),
+            ..TensorPlan::default()
+        };
         plan.push_globals(config);
         for layer in 0..config.n_layers {
             plan.push_block(&format!("layers.{layer}"), config, false, layer);
@@ -103,22 +126,91 @@ impl TensorPlan {
         self.specs.push(TensorSpec { name, dtype, shape });
     }
 
-    fn dense(&mut self, name: &str, out: usize, r#in: usize) {
-        self.insert(format!("{name}.weight"), DType::F8E4M3, vec![out, r#in]);
-        self.insert(
-            format!("{name}.scale"),
-            DType::F8E8M0,
-            dense_scale_shape(out, r#in).to_vec(),
-        );
+    /// The dense projections' format, or the released one when the plan states none.
+    fn dense_stored(&self) -> StoredFormat {
+        self.dense_format.unwrap_or(StoredFormat::MXFP8_TILED_32)
     }
 
-    fn expert(&mut self, name: &str, out: usize, r#in: usize) {
-        self.insert(format!("{name}.weight"), DType::F4E2M1, vec![out, r#in]);
-        self.insert(
-            format!("{name}.scale"),
-            DType::F8E8M0,
-            expert_scale_shape(out, r#in).to_vec(),
-        );
+    /// The routed experts' format for one layer, or the class's when the plan states no list.
+    ///
+    /// An MTP stage takes the class's format: the ranges a checkpoint declares are its backbone
+    /// layers' expert formats.
+    fn expert_stored(&self, mtp: bool, layer: usize) -> StoredFormat {
+        if mtp {
+            return self.expert_format.unwrap_or(StoredFormat::MXFP4_ROW_32);
+        }
+        self.expert_formats
+            .get(layer)
+            .copied()
+            .flatten()
+            .or(self.expert_format)
+            .unwrap_or(StoredFormat::MXFP4_ROW_32)
+    }
+
+    fn dense(&mut self, name: &str, out: usize, r#in: usize) {
+        let format = self.dense_stored();
+        self.scaled(name, format, out, r#in);
+    }
+
+    fn expert(&mut self, name: &str, out: usize, r#in: usize, mtp: bool, layer: usize) {
+        let format = self.expert_stored(mtp, layer);
+        self.scaled(name, format, out, r#in);
+    }
+
+    /// One quantised weight and its scale grid, in the format the plan resolved for its class.
+    ///
+    /// The values dtype, the scale dtype and the grid's shape all come from the format: a 128-tile
+    /// release's scale is one f32 or bf16 a tile, and the released expert's is one byte a row per
+    /// 32 values along the contraction.
+    fn scaled(&mut self, name: &str, format: StoredFormat, out: usize, r#in: usize) {
+        self.scaled_weights.insert(format!("{name}.weight"), format);
+        let values = match format.values() {
+            FormatValues::Fp8E4M3 => DType::F8E4M3,
+            FormatValues::Fp4E2M1 => DType::F4E2M1,
+            FormatValues::Bf16 => DType::BF16,
+            FormatValues::F32 => DType::F32,
+        };
+        let scale = match format.scale_values() {
+            ScaleValues::Ue8m0 => DType::F8E8M0,
+            ScaleValues::E4M3 => DType::F8E4M3,
+            ScaleValues::Bf16 => DType::BF16,
+            ScaleValues::F32 => DType::F32,
+        };
+        let block = format.block().max(1);
+        let shape = if format.has_scale(ScaleKind::Row) || format.has_scale(ScaleKind::Group) {
+            vec![out, r#in.div_ceil(block)]
+        } else {
+            vec![out.div_ceil(block), r#in.div_ceil(block)]
+        };
+        self.insert(format!("{name}.weight"), values, vec![out, r#in]);
+        // An unscaled format has no plane to write. The weight still travels through this method
+        // so the plan states its format, not only its dtype.
+        if !format.is_unscaled() {
+            self.insert(format!("{name}.scale"), scale, shape);
+            // A tensor-wide convention names its own companions. They are per tensor, not per
+            // block: one f32 each, read once beside the matrix they scale.
+            match format.tensor_wide() {
+                sparkflash_model::format::NvFp4Wide::None => {}
+                sparkflash_model::format::NvFp4Wide::Qwen => {
+                    self.plain(&format!("{name}.weight_scale_2"), DType::F32, vec![1]);
+                    self.plain(&format!("{name}.input_scale"), DType::F32, vec![1]);
+                }
+                sparkflash_model::format::NvFp4Wide::Inkling => {
+                    self.plain(&format!("{name}.weight_amax"), DType::F32, vec![1]);
+                    self.plain(
+                        &format!("{name}.weight_outer_scale_denominator"),
+                        DType::F32,
+                        vec![1],
+                    );
+                }
+            }
+        }
+    }
+
+    /// The format this plan stores `weight_name` in, or `None` for a plain tensor.
+    #[must_use]
+    pub fn weight_format(&self, weight_name: &str) -> Option<StoredFormat> {
+        self.scaled_weights.get(weight_name).copied()
     }
 
     fn plain(&mut self, name: &str, dtype: DType, shape: Vec<usize>) {
@@ -240,9 +332,27 @@ impl TensorPlan {
 
         for expert in 0..n_routed {
             let base = format!("{prefix}.ffn.experts.{expert}");
-            self.expert(&format!("{base}.w1"), inter_for_expert(config), dim);
-            self.expert(&format!("{base}.w2"), dim, inter_for_expert(config));
-            self.expert(&format!("{base}.w3"), inter_for_expert(config), dim);
+            self.expert(
+                &format!("{base}.w1"),
+                inter_for_expert(config),
+                dim,
+                mtp,
+                layer,
+            );
+            self.expert(
+                &format!("{base}.w2"),
+                dim,
+                inter_for_expert(config),
+                mtp,
+                layer,
+            );
+            self.expert(
+                &format!("{base}.w3"),
+                inter_for_expert(config),
+                dim,
+                mtp,
+                layer,
+            );
         }
         let _ = layer;
     }
@@ -324,8 +434,12 @@ impl TensorPlan {
         // 3, while the test configuration in this crate has 2 and gives 1, so a hardcoded 3 would be
         // wrong for it.
         let fetched = (config.engram_max_ngram_size - 1) * config.engram_n_heads * width;
-        self.dense(
+        // The Engram table's own format is a model fact, not the dense class's: E4M3 codes with
+        // one ue8m0 scale a 32-value block (model.py:345). A release that stores its linears as
+        // FP8 tiles still stores this table the released way.
+        self.scaled(
             &format!("{prefix}.engram.wkv"),
+            StoredFormat::MXFP8_32,
             config.dim * (config.hc_mult + 1),
             fetched,
         );
@@ -437,4 +551,48 @@ impl TensorPlan {
 /// The intermediate width of one routed expert: `moe_inter_dim`, independent of the shared expert.
 fn inter_for_expert(config: &ModelConfig) -> usize {
     config.moe_inter_dim
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ModelConfig;
+    use crate::dtype::DType;
+
+    #[test]
+    fn a_joint_declaration_states_one_expert_format_a_block_range() {
+        let mut config = ModelConfig::tiny();
+        config.n_layers = 8;
+        config.n_mtp_layers = 0;
+        config.dspark_target_layer_ids.clear();
+        config.compress_ratios = vec![0; 8];
+        config.expert_dtype = "nvfp4-qwen@0-3,mx-fp8-row@4-7".to_owned();
+        config.validate().expect("the joint declaration validates");
+        assert_eq!(
+            config.expert_format_at(0),
+            Some(sparkflash_model::format::StoredFormat::NVFP4_QWEN_16)
+        );
+        assert_eq!(
+            config.expert_format_at(4),
+            Some(sparkflash_model::format::StoredFormat::MXFP8_ROW_32)
+        );
+        let plan = TensorPlan::language_model(&config);
+        let dtype = |layer: usize| {
+            plan.get(&format!("layers.{layer}.ffn.experts.0.w1.weight"))
+                .expect("the layer's expert is planned")
+                .dtype
+        };
+        assert_eq!(dtype(0), DType::F4E2M1);
+        assert_eq!(dtype(3), DType::F4E2M1);
+        assert_eq!(dtype(4), DType::F8E4M3);
+        assert_eq!(dtype(7), DType::F8E4M3);
+        assert!(
+            plan.contains("layers.0.ffn.experts.0.w1.input_scale"),
+            "the NVFP4 layers carry their convention companions"
+        );
+        assert!(
+            !plan.contains("layers.4.ffn.experts.0.w1.input_scale"),
+            "the row-scaled layers do not"
+        );
+    }
 }

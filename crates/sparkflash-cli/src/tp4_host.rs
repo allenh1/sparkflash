@@ -2082,19 +2082,12 @@ impl SharedSource {
 
     fn bound_refusal(&self, name: &str) -> Option<WeightError> {
         let category = category_of(name)?;
-        if self.bound.contains(&category) {
-            Some(WeightError::Malformed {
-                name: name.to_owned(),
-                detail: format!(
-                    "rank {} of {} host weight read of an arena-owned category: ",
-                    self.rank, self.world
-                ) + &format!(
-                    "{name}: {category} is bound in the device arena; the host path must not materialise it (weight H2D must stay zero)"
-                ),
-            })
-        } else {
-            None
-        }
+        self.bound.contains(&category).then(|| {
+            malformed_weight(
+                name,
+                format!("rank {} of {} host weight read of an arena-owned category: {name}: {category} is bound in the device arena; the host path must not materialise it (weight H2D must stay zero)", self.rank, self.world),
+            )
+        })
     }
 }
 
@@ -2174,15 +2167,107 @@ impl RankWeights {
     fn shard_read_bytes(&self) -> u64 {
         self.read_bytes.load(Ordering::Relaxed)
     }
+
+    /// The escape tensor beside a packed BF16 weight, when the checkpoint stores it that way.
+    fn packed_escape(&self, name: &str) -> Option<String> {
+        let base = name.strip_suffix(".weight")?;
+        let escape = format!("{base}.escape");
+        self.source.contains(&escape).then_some(escape)
+    }
+
+    /// A packed weight's logical (rows, columns), from the packed row header.
+    fn packed_shape(&self, name: &str) -> Result<Option<(usize, usize)>, WeightError> {
+        if self.packed_escape(name).is_none() {
+            return Ok(None);
+        }
+        let header = self.source.header(name)?;
+        let descriptor = header.tensor(name).map_err(|error| WeightError::Missing {
+            name: format!("{name} ({error})"),
+        })?;
+        let [rows, stride] = descriptor.shape.as_slice() else {
+            return Err(malformed_weight(
+                name,
+                "a packed BF16 weight is two-dimensional",
+            ));
+        };
+        let columns =
+            sparkflash_model::packed_bf16::columns_of_row_bytes(*stride).ok_or_else(|| {
+                malformed_weight(
+                    name,
+                    format!("a packed row of {stride} bytes is not one of the form's strides"),
+                )
+            })?;
+        Ok(Some((*rows, columns)))
+    }
+
+    /// The logical rows and columns this rank reads of a packed matrix.
+    fn local_packed(&self, rule: ShardRule, (rows, columns): (usize, usize)) -> (usize, usize) {
+        match rule {
+            ShardRule::Replicated => (rows, columns),
+            ShardRule::Column => (rows / self.world, columns),
+            ShardRule::Row => (rows, columns / self.world),
+        }
+    }
+
+    /// Reads a packed BF16 matrix, unpacks it and returns this rank's logical slice.
+    fn read_packed(
+        &self,
+        name: &str,
+        escape: &str,
+        rule: ShardRule,
+    ) -> Result<Vec<u8>, WeightError> {
+        let packed = self.source.read(name)?;
+        let escapes = self.source.read(escape)?;
+        let (rows, columns) = self.packed_shape(name)?.ok_or_else(|| {
+            malformed_weight(name, "missing escape descriptor for packed BF16 weight")
+        })?;
+        let (chunks, rem) = escapes.as_chunks::<4>();
+        if !rem.is_empty() {
+            return Err(malformed_weight(
+                escape,
+                format!(
+                    "escape stream length {} is not a multiple of 4",
+                    escapes.len()
+                ),
+            ));
+        }
+        let entries: Vec<u32> = chunks.iter().map(|e| u32::from_le_bytes(*e)).collect();
+        let logical = sparkflash_model::packed_bf16::unpack(rows, columns, &packed, &entries)
+            .map_err(|d| malformed_weight(name, d))?;
+        let (local_rows, local_columns) = self.local_packed(rule, (rows, columns));
+        let rank = self.plan.tp_rank();
+        let mut out = Vec::with_capacity(local_rows * local_columns * 2);
+        match rule {
+            ShardRule::Replicated => return Ok(logical),
+            ShardRule::Column => {
+                let first = rank * local_rows;
+                out.extend_from_slice(
+                    &logical[first * columns * 2..(first + local_rows) * columns * 2],
+                );
+            }
+            ShardRule::Row => {
+                let first = rank * local_columns;
+                for row in 0..rows {
+                    let start = (row * columns + first) * 2;
+                    out.extend_from_slice(&logical[start..start + local_columns * 2]);
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn malformed_weight(name: &str, detail: impl Into<String>) -> WeightError {
+    WeightError::Malformed {
+        name: name.to_owned(),
+        detail: detail.into(),
+    }
 }
 
 fn shard_error_to_weight(name: &str, error: ShardError) -> WeightError {
     match error {
         ShardError::Weights(inner) => inner,
-        ShardError::Plan(detail) => WeightError::Malformed {
-            name: name.to_owned(),
-            detail,
-        },
+        ShardError::Plan(detail) => malformed_weight(name, detail),
     }
 }
 
@@ -2195,21 +2280,36 @@ impl WeightSource for RankWeights {
         match self.plan.rule(name) {
             None => self.source.spec(name),
             Some(rule) => {
+                if let Some((rows, columns)) = self.packed_shape(name)? {
+                    let (rows, columns) = self.local_packed(rule, (rows, columns));
+                    return Ok(TensorSpec {
+                        name: name.to_owned(),
+                        dtype: DType::BF16,
+                        shape: vec![rows, columns],
+                    });
+                }
                 let header = self.source.header(name)?;
                 let descriptor = header.tensor(name).map_err(|error| WeightError::Missing {
                     name: format!("{name} ({error})"),
                 })?;
-                shard_spec(name, descriptor, rule, self.world).map_err(|detail| {
-                    WeightError::Malformed {
-                        name: name.to_owned(),
-                        detail,
-                    }
-                })
+                shard_spec(name, descriptor, rule, self.world)
+                    .map_err(|detail| malformed_weight(name, detail))
             }
         }
     }
 
     fn read(&self, name: &str) -> Result<Vec<u8>, WeightError> {
+        // A packed weight is not a byte range of its stored tensor: it is unpacked and sliced by
+        // rows and columns, so it bypasses the resident cache (which holds stored slices).
+        if let Some(escape) = self.packed_escape(name)
+            && let Some(rule) = self.plan.rule(name)
+        {
+            self.read_calls.fetch_add(1, Ordering::Relaxed);
+            let bytes = self.read_packed(name, &escape, rule)?;
+            self.read_bytes
+                .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            return Ok(bytes);
+        }
         if let Some(cache) = &self.cache
             && let Some(bytes) = cache.get(name)
         {
@@ -2232,6 +2332,10 @@ impl WeightSource for RankWeights {
     }
 
     fn read_view(&self, name: &str) -> Result<Option<&[u8]>, WeightError> {
+        // A packed weight's stored bytes are not its logical rows; the reader unpacks them.
+        if self.packed_escape(name).is_some() {
+            return Ok(None);
+        }
         Ok(self
             .cache
             .as_ref()
@@ -2455,9 +2559,11 @@ fn expert_shard_plan(
             // one block and stay replicated (every rank reads the same block scale); the released
             // 64-head geometry divides exactly.
             if name.ends_with(".scale") {
+                // A grid shards along the axis its weight does, so a Row grid is divisibility-
+                // checked on its columns rather than on its rows.
                 let rows = source
                     .spec(name)
-                    .map(|spec| spec.shape.first().copied().unwrap_or(0))
+                    .map(|spec| spec.shape.get(rule.axis()).copied().unwrap_or(0))
                     .unwrap_or(0);
                 if rows == 0 || !rows.is_multiple_of(world) {
                     continue;
@@ -3254,6 +3360,21 @@ fn resident_estimate(source: &SafeTensorsSource, plan: &ShardPlan) -> Result<u64
     for (name, rule) in plan.rules() {
         let header = source.header(name).map_err(|error| error.to_string())?;
         let descriptor = header.tensor(name).map_err(|error| error.to_string())?;
+        // A packed BF16 weight's stored bytes are not its logical rows; the estimate counts the
+        // BF16 values the unfold produces, not the packed bytes.
+        if source.contains(&format!("{}.escape", name.trim_end_matches(".weight"))) {
+            let columns = sparkflash_model::packed_bf16::columns_of_row_bytes(
+                descriptor.shape.get(1).copied().unwrap_or(0),
+            )
+            .ok_or_else(|| format!("{name}: a packed row is not one of the form's strides"))?;
+            let (rows, columns) = match rule {
+                ShardRule::Replicated => (descriptor.shape[0], columns),
+                ShardRule::Column => (descriptor.shape[0] / plan.tp_world(), columns),
+                ShardRule::Row => (descriptor.shape[0], columns / plan.tp_world()),
+            };
+            bytes = bytes.saturating_add((rows * columns * 2) as u64);
+            continue;
+        }
         let mut stored = descriptor.shape.clone();
         match rule {
             ShardRule::Replicated => {}

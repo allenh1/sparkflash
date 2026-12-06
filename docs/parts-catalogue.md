@@ -51,7 +51,8 @@ quantiser, and the decode image exports a decode body beside a prefill projectio
 
 * `name` - the exported symbol the driver loads;
 * `precisions` - a `PrecisionMask` of the operand classes that symbol accepts;
-* `phase` - `Both`, `Prefill` or `Decode`.
+* `phase` - `Both`, `Prefill` or `Decode`;
+* `format` - the `StoredFormat` this body decodes when it reads a stored tensor (derived from `kernels/instances.toml` or stated explicitly). A symbol the build gives no row has `None`, which the resolver accepts only after every exactly-keyed symbol of that part has been tried.
 
 The resolver selects a symbol only when that symbol's own mask contains the requested precision
 and its own phase serves the requested pass. `q4e_gemm_bf16` cannot satisfy an NVFP4 request
@@ -73,7 +74,7 @@ implement names its own canonical image.
 
 `sparkflash_ops::KernelResolver` maps a `PartRequirement` to one catalogue entry and one
 of its symbols as a pure function of `Part`, `Target`, `PartGeometry`,
-`Precision`, `KernelPhase` and the availability policy. A request may name the symbols its
+`StoredFormat` (`Precision`), `KernelPhase` and the availability policy. A request may name the symbols its
 arithmetic needs; those are a priority list, and the selected symbol is always one of them. The
 resolver reads no checkpoint string. The plan carries its declared model family on the
 requirement's geometry (`PartGeometry.model`, set from the checkpoint's `model_type`/`architectures`
@@ -148,8 +149,13 @@ The constraints are the ones the kernels were compiled for, not the ones a check
 name:
 
 * DeepSeek's routed MoE bodies are compiled for the rank-local shapes in
-  `kernels/instances.toml`: `(hidden 4096, intermediate 128, 64 experts, top-4)` and
-  `(hidden 5120, intermediate 576, 384 experts, top-6)`. `CATALOGUE_DEEPSEEK_MOE` is the generated
+  `kernels/instances.toml`: `(hidden 4096, intermediate 128, 64 experts, top-4)`, the same
+  4096-hidden 64-expert form at intermediate 256 and 512 for the GateUp/`opt_moe` bodies, and
+  `(hidden 5120, intermediate 576, 384 experts, top-6)`. The generated rule is the union of the
+  rows a key names, so it cannot say which source was built at which width: the `b12x_mxfp4_moe`
+  and `b12x_mxfp4_moe_stored` bodies have only the 128 and 576 builds, and a 256/512 rank
+  intermediate has no cubin of theirs (the device arm refuses that routed shape at open).
+  `CATALOGUE_DEEPSEEK_MOE` is the generated
   tuple set, so a wider rank-local intermediate (TP1 or TP2 at 2304 or 1152) is an explicit
   refusal, not a resolution.
 * The shared GDN scan is compiled for the `(64, 64)`, `(128, 128)` and `(128, 256)` key/value

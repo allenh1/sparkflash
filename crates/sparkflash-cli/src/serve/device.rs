@@ -222,6 +222,35 @@ impl DeviceServeOptions {
     fn positions(&self) -> usize {
         self.max_model_len + POSITION_HEADROOM
     }
+
+    /// The loadability policy this device run's boot gate must use.
+    ///
+    /// The gate reads the arm's own kernel directory (`--tp4-device DIR`), not
+    /// `SPARKFLASH_CUBINS`: a direct launch that names the directory is a complete
+    /// statement of where the run's cubins are, and an operator who passes the flag
+    /// should not also have to repeat it in the environment. The launcher exports
+    /// `SPARKFLASH_CUBINS` for the same reason, so both routes now answer alike.
+    fn availability(&self) -> sparkflash_ops::resolver::Availability {
+        let has_cubins = self.cubins.is_dir()
+            && std::fs::read_dir(&self.cubins)
+                .ok()
+                .is_some_and(|mut entries| entries.next().is_some());
+        sparkflash_ops::resolver::Availability::runtime(has_cubins)
+    }
+
+    /// The pre-boot plan gate for this device run: resolve the checkpoint at this group's
+    /// world against the cubin directory the flag names.
+    ///
+    /// # Errors
+    /// The plan does not open, or a required part has no loadable implementation.
+    fn boot_check(&self, checkpoint: Option<&std::path::Path>, world: usize) -> Result<(), String> {
+        match checkpoint {
+            Some(checkpoint) => {
+                super::check_checkpoint_plan(checkpoint, world, self.availability())
+            }
+            None => Ok(()),
+        }
+    }
 }
 
 /// One admitted request, from the driver to rank 0's link.
@@ -1228,7 +1257,7 @@ fn epoch_args(
     device: &DeviceServeOptions,
 ) -> Result<Vec<String>, String> {
     let checkpoint = options.checkpoint.as_ref().ok_or(
-        "--tp4-device requires --checkpoint DIR: the four ranks serve one released sharded checkpoint",
+        "--tp4-device requires --checkpoint DIR: the ranks serve one released sharded checkpoint",
     )?;
     let positions = device.positions();
     let cubins = device.cubins.display().to_string();
@@ -1300,13 +1329,7 @@ pub(super) fn run(
         std::env::set_var("SPARKFLASH_DSPARK", "1");
         std::env::set_var(MAX_SEQ_LEN_ENV, device.max_model_len.to_string());
     }
-    if let Some(checkpoint) = options.checkpoint.as_deref()
-        && let Err(message) = super::check_checkpoint_plan(
-            checkpoint,
-            tp4.world_size,
-            sparkflash_ops::resolver::Availability::runtime_env(),
-        )
-    {
+    if let Err(message) = device.boot_check(options.checkpoint.as_deref(), tp4.world_size) {
         eprintln!("sparkflash serve: {message}");
         return ExitCode::from(EXIT_REFUSED);
     }
@@ -1323,7 +1346,8 @@ pub(super) fn run(
             return ExitCode::from(EXIT_REFUSED);
         }
     };
-    let control = SocketAddr::new(tp4.peers[0], tp4.control_port);
+    let ip = tp4.peers.first().copied().unwrap_or([127, 0, 0, 1].into());
+    let control = SocketAddr::new(ip, tp4.control_port);
     if tp4.rank != 0 {
         let started = (|| -> Result<(), String> {
             // Before the control channel: an admit frame may carry a constraint schema on the
@@ -1429,8 +1453,8 @@ fn start_leader(
         )
     })?;
     println!(
-        "sparkflash serve: TP=4 device rank 0/{}: waiting for the workers on control {control}",
-        tp4.world_size
+        "sparkflash serve: TP={} device rank 0/{}: waiting for the workers on control {control}",
+        tp4.world_size, tp4.world_size
     );
     let hub = Tp4ControlHub::start(control, tp4.world_size, TP4_CONTROL_TIMEOUT)
         .map_err(|error| format!("rank 0 control channel: {error}"))?;
@@ -1857,6 +1881,68 @@ mod tests {
         let (reasoning, content) = drain(&mut answers);
         assert_eq!(reasoning, "Use ");
         assert_eq!(content, "`cargo test`");
+    }
+
+    #[test]
+    fn the_boot_gate_reads_the_cubin_directory_the_device_flag_names() {
+        // A direct `--tp4-device DIR` launch (the world-1 command) need not also export
+        // SPARKFLASH_CUBINS. The gate must take the directory from the flag, or the DeepSeek
+        // run-time image is judged unloadable and the run refuses before it opens a cubin.
+        // SAFETY: every test in this binary tolerates the variable being unset.
+        unsafe { std::env::remove_var(sparkflash_ops::parts::CUBIN_DIR_ENV) };
+        let dir = tempfile::tempdir().expect("a temporary checkpoint");
+        std::fs::write(
+            dir.path().join(crate::serve::CHECKPOINT_CONFIG_NAME),
+            include_str!(
+                "../../../sparkflash-deepseek-forward/tests/fixtures/second-shape/config.json"
+            ),
+        )
+        .expect("the second-shape configuration");
+        let device = DeviceServeOptions {
+            cubins: dir.path().join("missing-cubins"),
+            max_model_len: DEFAULT_MAX_MODEL_LEN,
+            evidence_dir: dir.path().join("evidence"),
+        };
+        assert!(
+            !device
+                .availability()
+                .loadable(sparkflash_kernels::images::Image::Deepseek),
+            "a nonexistent cubin directory does not make the DeepSeek image loadable"
+        );
+        assert!(
+            device.boot_check(Some(dir.path()), 1).is_err(),
+            "a nonexistent cubin directory must be refused by the boot gate"
+        );
+        let empty_cubins = dir.path().join("empty-cubins");
+        std::fs::create_dir_all(&empty_cubins).expect("empty cubin dir");
+        let empty_device = DeviceServeOptions {
+            cubins: empty_cubins,
+            max_model_len: DEFAULT_MAX_MODEL_LEN,
+            evidence_dir: dir.path().join("evidence"),
+        };
+        assert!(
+            !empty_device
+                .availability()
+                .loadable(sparkflash_kernels::images::Image::Deepseek),
+            "an empty cubin directory does not make the DeepSeek image loadable"
+        );
+        let cubins = dir.path().join("cubins-w1");
+        std::fs::create_dir_all(&cubins).expect("cubin dir");
+        std::fs::write(cubins.join("deepseek_v41_sm121.cubin"), b"cubin").expect("cubin");
+        let ready = DeviceServeOptions {
+            cubins,
+            max_model_len: DEFAULT_MAX_MODEL_LEN,
+            evidence_dir: dir.path().join("evidence"),
+        };
+        assert!(
+            ready
+                .availability()
+                .loadable(sparkflash_kernels::images::Image::Deepseek),
+            "the flag's directory makes the DeepSeek image loadable without the environment"
+        );
+        ready.boot_check(Some(dir.path()), 1).expect(
+            "the second shape's TP1 plan resolves against the cubins the device flag names",
+        );
     }
 
     #[test]
