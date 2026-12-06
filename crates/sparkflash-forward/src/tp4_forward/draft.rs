@@ -1458,6 +1458,7 @@ impl DeviceLayer<'_> {
                 u64::from(self.rope_head_dim),
                 p0 as u64,
                 table,
+                u64::from(crate::plan::release_arithmetic()),
             ],
         )
     }
@@ -2045,6 +2046,8 @@ impl DeviceLayer<'_> {
                         u64::from(self.rope_head_dim),
                         0,
                         table,
+                        // the released o quantiser (the MTP block's Attention, D254)
+                        u64::from(crate::plan::release_arithmetic()),
                     ],
                 )?;
             } else {
@@ -2108,6 +2111,8 @@ impl DeviceLayer<'_> {
                             u64::from(self.rope_head_dim),
                             seg.p0 as u64,
                             0,
+                            // the released o quantiser (the MTP block's Attention, D254)
+                            u64::from(crate::plan::release_arithmetic()),
                         ],
                     )?;
                 }
@@ -2317,12 +2322,20 @@ impl DeviceLayer<'_> {
             )
             .map_err(|error| format!("draft shared expert: {error}"))?;
         } else {
+            // The released shared expert (the MTP block's Expert, model.py:841-851, D254): gate
+            // and up read the FFN rows' act_quant codes and write BF16, and the SwiGLU rounds to
+            // BF16 and takes w2's quantiser. Any other stack's drafter keeps its f32 arm.
+            let released = crate::plan::release_arithmetic();
             draft_launch(
                 self.cuda,
-                OptKind::F32aF32o,
+                if released {
+                    OptKind::Fp8aBf16o
+                } else {
+                    OptKind::F32aF32o
+                },
                 &OptArgs {
-                    a: b.seam_row,
-                    a_scales: 0,
+                    a: if released { b.ffn_codes } else { b.seam_row },
+                    a_scales: if released { b.ffn_scales } else { 0 },
                     w: w1,
                     ws: s1,
                     out: b.shared_gate,
@@ -2340,14 +2353,27 @@ impl DeviceLayer<'_> {
                 },
             )
             .map_err(|error| format!("draft shared gate/up: {error}"))?;
-            rows.swiglu(
-                self.cuda,
-                b.shared_gate,
-                b.shared_gate + (n * local * 4) as u64,
-                b.shared_swiglu,
-                self.swiglu_limit,
-                n * local,
-            )
+            if released {
+                rows.swiglu_released(
+                    self.cuda,
+                    (
+                        b.shared_gate,
+                        b.shared_gate + (n * local * 2) as u64,
+                        b.shared_swiglu,
+                    ),
+                    self.swiglu_limit,
+                    n * local,
+                )
+            } else {
+                rows.swiglu(
+                    self.cuda,
+                    b.shared_gate,
+                    b.shared_gate + (n * local * 4) as u64,
+                    b.shared_swiglu,
+                    self.swiglu_limit,
+                    n * local,
+                )
+            }
             .map_err(|error| format!("draft shared swiglu: {error}"))?;
             draft_launch(
                 self.cuda,

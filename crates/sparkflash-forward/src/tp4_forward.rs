@@ -753,6 +753,22 @@ impl NativeRounding {
         }
     }
 
+    /// The installed model's own rounding, which a run takes unless `--native-rounding` names
+    /// another (D254). A release stack whose blocks carry the manifold hyper-connection keeps its
+    /// stream at BF16: model.py's hc_pre casts the collapsed copies back to the stream type,
+    /// RMSNorm casts its output to its input's, and hc_post's `type_as` rounds the update
+    /// (model.py:288-293, 959-968). The f32 stream fed the attention's compressor and the shared
+    /// expert unrounded values the released model never sees, and with the other departures D254
+    /// names it turned "The capital of France is" from " Paris" into " ____". A stated stack
+    /// states its stream type itself ([sparkflash_engine::config::StatedWiring::bf16_stream]).
+    #[must_use]
+    pub fn of_model() -> Self {
+        Self {
+            mhc: crate::plan::release_arithmetic(),
+            ..Self::NONE
+        }
+    }
+
     /// Whether any native path is selected.
     #[must_use]
     pub fn any(self) -> bool {

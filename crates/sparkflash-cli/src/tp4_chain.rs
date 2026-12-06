@@ -84,9 +84,10 @@ struct ChainArgs {
     /// full prompt plus decode rows. It exercises the real body/staging/rope/head path on
     /// a few positions; absent means the whole sequence.
     prefill_limit: Option<usize>,
-    /// The native-rounding switch value for the forward loop (the D41 native arm). Default none,
-    /// which is the f32 arm; the active set is printed and recorded in the run evidence.
-    native_rounding: crate::tp4_forward::NativeRounding,
+    /// The native-rounding switch value for the forward loop (the D41 native arm), when the run
+    /// names one; absent, the run takes the model's own ([ChainArgs::native_rounding], D254). The
+    /// active set is printed and recorded in the run evidence.
+    native_rounding: Option<crate::tp4_forward::NativeRounding>,
     /// The rank-0 native dense launch-parity capture (--forward-native-dense-parity). Off when
     /// absent; the mode is a one-shot diagnostic that never changes the loop's arithmetic or its
     /// existing evidence.
@@ -115,6 +116,13 @@ enum CudaGraphs {
 }
 
 impl ChainArgs {
+    /// The run's native rounding: the one `--native-rounding` names, else the installed model's
+    /// own ([crate::tp4_forward::NativeRounding::of_model]). Read only once the plan is installed.
+    fn native_rounding(&self) -> crate::tp4_forward::NativeRounding {
+        self.native_rounding
+            .unwrap_or_else(crate::tp4_forward::NativeRounding::of_model)
+    }
+
     fn parse(args: &[&str]) -> Result<Self, String> {
         let mut rank: Option<usize> = None;
         let mut world: Option<usize> = None;
@@ -141,7 +149,7 @@ impl ChainArgs {
         let mut token_ids: Vec<u32> = Vec::new();
         let mut reference_ids: Vec<u32> = Vec::new();
         let mut prefill_limit: Option<usize> = None;
-        let mut native_rounding = crate::tp4_forward::NativeRounding::NONE;
+        let mut native_rounding: Option<crate::tp4_forward::NativeRounding> = None;
         let mut native_dense_parity: Option<crate::tp4_forward::NativeDenseParitySpec> = None;
         let mut forward_lean = false;
         let mut forward_perf_probe = false;
@@ -232,8 +240,9 @@ impl ChainArgs {
                     prefill_limit = Some(value);
                 }
                 "--native-rounding" => {
-                    native_rounding =
-                        crate::tp4_forward::NativeRounding::parse(&take("--native-rounding")?)?;
+                    native_rounding = Some(crate::tp4_forward::NativeRounding::parse(&take(
+                        "--native-rounding",
+                    )?)?);
                 }
                 "--forward-native-dense-parity" => {
                     native_dense_parity = Some(match peek_next {
@@ -322,7 +331,7 @@ impl ChainArgs {
         if !token_ids.is_empty() && !forward {
             return Err("--token-ids is only used by --forward".to_string());
         }
-        if native_rounding != crate::tp4_forward::NativeRounding::NONE && !forward {
+        if native_rounding.is_some() && !forward {
             return Err("--native-rounding is only used by --forward".to_string());
         }
         if native_dense_parity.is_some() && !forward {
@@ -463,7 +472,7 @@ fn build_token_request<'a>(
         engram_tokenizer: args.engram_tokenizer.as_deref(),
         weights,
         prefill_limit: args.prefill_limit,
-        native_rounding: args.native_rounding,
+        native_rounding: args.native_rounding(),
         native_dense_parity: args.native_dense_parity,
         // None here is the HOST arm and the plan-only default. The arena path's closure in run_loop
         // replaces this field with Some(DeviceReduce) after the bootstrap opens the run's
@@ -500,10 +509,10 @@ fn write_forward_evidence(
     lines.push(format!(
         "tp4-chain r{} forward: native_rounding={} (combine={}, mhc={}, shared={})",
         args.rank,
-        args.native_rounding.as_str(),
-        args.native_rounding.combine,
-        args.native_rounding.mhc,
-        args.native_rounding.shared
+        args.native_rounding().as_str(),
+        args.native_rounding().combine,
+        args.native_rounding().mhc,
+        args.native_rounding().shared
     ));
     if args.forward_lean {
         lines.push(format!(
@@ -1066,9 +1075,9 @@ fn run_loop(args: &ChainArgs) -> Result<Vec<String>, String> {
                                 // the plan digest. Every rank must match or no rank enters NCCL.
                                 let reduce_config =
                                     sparkflash_comm::device_reduce::BootstrapConfig {
-                                        native_rounding: u16::from(args.native_rounding.combine)
-                                            | (u16::from(args.native_rounding.mhc) << 1)
-                                            | (u16::from(args.native_rounding.shared) << 2),
+                                        native_rounding: u16::from(args.native_rounding().combine)
+                                            | (u16::from(args.native_rounding().mhc) << 1)
+                                            | (u16::from(args.native_rounding().shared) << 2),
                                         env_toggles: behaviour_toggles(),
                                         plan_digest: setup.plan.plan_hash(),
                                     };

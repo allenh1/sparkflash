@@ -1759,6 +1759,30 @@ impl RowsState {
             .map_err(|error| error.to_string())
     }
 
+    /// The released shared expert's SwiGLU (model.py:841-851, D254): BF16 gate and up rows in
+    /// (w1's and w3's outputs), and w2's quantised activation out as f32 values, each an E4M3
+    /// code times its block's ue8m0 scale, so w2's f32-activation GEMV reads exactly the codes.
+    /// `count` is rows times the rank's columns, both whole 32-value blocks.
+    pub(super) fn swiglu_released(
+        &self,
+        cuda: &Cuda,
+        (gate, up, out): (u64, u64, u64),
+        limit: f32,
+        count: usize,
+    ) -> Result<(), String> {
+        if !count.is_multiple_of(32) {
+            return Err(format!(
+                "rows released swiglu: {count} values are not whole 32-value blocks"
+            ));
+        }
+        cuda.launch(
+            self.kernels.swiglu,
+            ((count as u32).div_ceil(256), 1, 1),
+            (256, 1, 1),
+            &[gate, up, out, u64::from(limit.to_bits()), count as u64, 1],
+        )
+    }
+
     /// Frees the row buffers (the modules drop with the state).
     pub(super) fn release(self, cuda: &Cuda) {
         let borrowed: Vec<&Deviceptr> = self.allocations.iter().collect();
@@ -1794,6 +1818,7 @@ impl sparkflash_ops::roles::SwiGluBody for RowsSwiGlu {
                 out.0,
                 u64::from(limit.unwrap_or(0.0).to_bits()),
                 count as u64,
+                0,
             ],
         )
     }
@@ -4935,6 +4960,7 @@ impl DeviceLayer<'_> {
                     u64::from(self.rope_head_dim),
                     seg.p0 as u64,
                     table.unwrap_or(0),
+                    u64::from(crate::plan::release_arithmetic()),
                 ],
             )?;
         }
@@ -5884,6 +5910,8 @@ impl DeviceLayer<'_> {
                     u64::from(self.rope_head_dim),
                     seg.p0 as u64,
                     table.unwrap_or(0),
+                    // the released o quantiser before wo_a (model.py:775-778, D254)
+                    u64::from(crate::plan::release_arithmetic()),
                 ],
             )?;
         }
@@ -6260,9 +6288,9 @@ impl DeviceLayer<'_> {
                 (b.shared_out, sparkflash_kernels::dense_format::RowForm::F32),
             );
         }
-        let gate_up = |a: u64| OptArgs {
+        let gate_up = |a: u64, a_scales: u64| OptArgs {
             a,
-            a_scales: 0,
+            a_scales,
             w: ops.w1.0 + rank * local_tiles * dim_blocks * 1024,
             ws: ops.s1.0 + rank * local_tiles * dim_blocks,
             out: b.shared_gate,
@@ -6278,21 +6306,47 @@ impl DeviceLayer<'_> {
             out_grp_stride: (n * local) as u64,
             k_stride_blocks: 0,
         };
-        // A split chunk's FFN rows are its gathered bf16 rows (no f32 seam rows).
-        match bulk.filter(|_| self.sp_rows(rows, n).is_some()) {
-            Some(bulk) => bulk.mma(self.cuda, bulk.k.bf16a_f32o, &gate_up(b.ffn_x)),
-            None => launch_opt_rows(self.cuda, OptKind::F32aF32o, &gate_up(b.seam_row), R_MAX),
+        if !crate::plan::release_arithmetic() {
+            // A split chunk's FFN rows are its gathered bf16 rows (no f32 seam rows).
+            match bulk.filter(|_| self.sp_rows(rows, n).is_some()) {
+                Some(bulk) => bulk.mma(self.cuda, bulk.k.bf16a_f32o, &gate_up(b.ffn_x, 0)),
+                None => {
+                    launch_opt_rows(self.cuda, OptKind::F32aF32o, &gate_up(b.seam_row, 0), R_MAX)
+                }
+            }
+            .map_err(|error| format!("rows shared gate/up: {error}"))?;
+            rows.swiglu(
+                self.cuda,
+                b.shared_gate,
+                b.shared_gate + (n * local * 4) as u64,
+                b.shared_swiglu,
+                self.swiglu_limit,
+                n * local,
+            )
+            .map_err(|error| format!("rows shared swiglu: {error}"))?;
+        } else {
+            // The released shared expert (model.py:841-851, 903, D254): gate and up read the
+            // FFN rows' own act_quant (the codes the routed experts read) and write BF16; the
+            // SwiGLU rounds to BF16 and takes w2's quantiser.
+            launch_opt_rows(
+                self.cuda,
+                OptKind::Fp8aBf16o,
+                &gate_up(b.ffn_codes, b.ffn_scales),
+                R_MAX,
+            )
+            .map_err(|error| format!("rows shared gate/up: {error}"))?;
+            rows.swiglu_released(
+                self.cuda,
+                (
+                    b.shared_gate,
+                    b.shared_gate + (n * local * 2) as u64,
+                    b.shared_swiglu,
+                ),
+                self.swiglu_limit,
+                n * local,
+            )
+            .map_err(|error| format!("rows shared swiglu: {error}"))?;
         }
-        .map_err(|error| format!("rows shared gate/up: {error}"))?;
-        rows.swiglu(
-            self.cuda,
-            b.shared_gate,
-            b.shared_gate + (n * local * 4) as u64,
-            b.shared_swiglu,
-            self.swiglu_limit,
-            n * local,
-        )
-        .map_err(|error| format!("rows shared swiglu: {error}"))?;
         let kb0 = rank * local_tiles;
         launch_opt_rows(
             self.cuda,

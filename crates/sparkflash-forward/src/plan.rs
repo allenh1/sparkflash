@@ -1566,6 +1566,17 @@ pub fn stated_stack() -> bool {
     !description().config().stated().is_release()
 }
 
+/// Whether the stack runs the release's own arithmetic (DeepSeek's model.py, D254): an installed
+/// description that states no wiring beside the release's and whose blocks carry the
+/// manifold hyper-connection. Its BF16 stream, KV tail, attention output quantiser and shared
+/// expert are the reference's; a stated stack or another release-wired layout keeps its own.
+#[must_use]
+pub fn release_arithmetic() -> bool {
+    installed().is_some()
+        && !stated_stack()
+        && (0..n_layers()).any(|layer| block_has_part(layer, Part::ManifoldHyperConnection))
+}
+
 /// Whether block `layer` runs the release's MLA (the V4 latent with its sink, window, compression
 /// and grouped output). A stated stack's MLA is the absorbed form ([StatedMixer::Absorbed]),
 /// which the stated walk runs and which claims none of those tensors.

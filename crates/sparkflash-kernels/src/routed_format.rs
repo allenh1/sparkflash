@@ -426,6 +426,8 @@ impl RoutedFormatDevice {
                     self.act.0,
                     u64::from(self.limit.to_bits()),
                     values as u64,
+                    // Not the released checkpoint's shared expert: f32 in and out (D254).
+                    0,
                 ],
             )
             .map_err(|error| format!("routed format layer {layer}: SwiGLU: {error}"))?;

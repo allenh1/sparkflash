@@ -999,7 +999,8 @@ extern "C" __global__ void __launch_bounds__(256) opt_rows_kv(
     const uint32_t head_width,
     const uint32_t rope_head_dim,
     const uint32_t p0,
-    const uint64_t *__restrict__ row_tab) {         // null, or the batched rows (cache null)
+    const uint64_t *__restrict__ row_tab,           // null, or the batched rows (cache null)
+    const uint32_t bf16_norm) {                     // round kv_norm's output to BF16 first
     OPT_PDL_ENTRY();
     __shared__ float s_part[8];
     const uint32_t y = blockIdx.x;
@@ -1036,6 +1037,12 @@ extern "C" __global__ void __launch_bounds__(256) opt_rows_kv(
         const uint32_t w = __ldg(row2 + p), n = __ldg(norm2 + p);
         float a = __fmul_rn(__fmul_rn(or_bf16lo(w), inv), or_bf16lo(n));
         float b = __fmul_rn(__fmul_rn(or_bf16hi(w), inv), or_bf16hi(n));
+        if (bf16_norm != 0u) {
+            // The release's kv_norm output is BF16 before the rope reads it (model.py:288-293,
+            // 706-707, D254).
+            a = or_bf16_round(a);
+            b = or_bf16_round(b);
+        }
         if (p >= start_pair) {
             const uint32_t q = p - start_pair;
             const float c = __ldg(cos + q), s = __ldg(sin + q);
@@ -1721,7 +1728,10 @@ extern "C" __global__ void __launch_bounds__(256) opt_rows_attn_values(
 }
 
 // rope_rotate_rows_bf16 with sin_sign = -1 for head row (y, head) at position p0 + y (or the row
-// table's), in place.
+// table's), in place. With fp8_round set, the head row then takes the reference's in-place
+// act_quant before wo_a (model.py:775-778: o viewed per group, 32-value blocks, ue8m0 scales,
+// E4M3 codes, written back as their BF16 values), which a head's blocks never cross. One warp a
+// head row: the launch is (heads, rows) blocks of 32 threads.
 extern "C" __global__ void opt_rows_inv_rope(
     __nv_bfloat16 *__restrict__ rows_all,      // [rows][heads][head_width]
     const float *__restrict__ cos_table,       // [max_positions][pairs]
@@ -1729,7 +1739,8 @@ extern "C" __global__ void opt_rows_inv_rope(
     const uint32_t head_width,
     const uint32_t rope_head_dim,
     const uint32_t p0,
-    const uint64_t *__restrict__ row_tab) {
+    const uint64_t *__restrict__ row_tab,
+    const uint32_t fp8_round) {
     OPT_PDL_ENTRY();
     const uint32_t head = blockIdx.x;
     const uint32_t heads = gridDim.x;
@@ -1750,6 +1761,24 @@ extern "C" __global__ void opt_rows_inv_rope(
                                         __fmul_rn(b, cos[pair]));
         row[tail + 2u * pair] = __float2bfloat16_rn(first);
         row[tail + 2u * pair + 1u] = __float2bfloat16_rn(second);
+    }
+    if (fp8_round == 0u) return;
+    __syncwarp();
+    const uint32_t lane = threadIdx.x;
+    for (uint32_t base = 0u; base < head_width; base += SPARK_M4_QUANT_BLOCK) {
+        const float value = __bfloat162float(row[base + lane]);
+        float amax = value < 0.0f ? -value : value;
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const float other = __shfl_xor_sync(0xFFFFFFFFu, amax, offset);
+            amax = other > amax ? other : amax;
+        }
+        const float scale = spark_ue8m0_decode(spark_act_quant_scale_code(amax));
+        float scaled = __fdiv_rn(value, scale);
+        scaled = scaled > SPARK_M4_ACT_E4M3_MAX ? SPARK_M4_ACT_E4M3_MAX : scaled;
+        scaled = scaled < -SPARK_M4_ACT_E4M3_MAX ? -SPARK_M4_ACT_E4M3_MAX : scaled;
+        row[base + lane] =
+            __float2bfloat16_rn(__fmul_rn(spark_fp8_e4m3_decode(spark_fp8_e4m3_encode(scaled)), scale));
     }
 }
 
@@ -2982,21 +3011,49 @@ extern "C" __global__ void __launch_bounds__(256) opt_rows_prologue_bf16(
 }
 
 // shared_swiglu_f32 with the PDL entry: out = silu(clamped gate) * clamped up, per element.
+//
+// With `released` set it is the released expert's (model.py:841-851, D254): gate and up are the
+// BF16 outputs of w1 and w3, widened; the product is rounded to BF16 (`x.to(dtype)`) and then
+// takes w2's act_quant, 32-value blocks with ue8m0 scales and E4M3 codes. Each output is the code's
+// value times its scale, exact in f32, so w2's f32-activation GEMV reads the quantised activation.
+// A warp's 32 lanes are one block: `inter` (rows * cols) and each row's cols are whole blocks.
 #if defined(SPARK_INSTANCE_OPT_ROWS_SHARED_SWIGLU_HIDDEN)
 extern "C" __global__ void __launch_bounds__(256) opt_rows_shared_swiglu(
-    const float *__restrict__ gate, const float *__restrict__ up, float *__restrict__ out,
-    const float limit, const uint32_t inter) {
+    const void *__restrict__ gate_in, const void *__restrict__ up_in, float *__restrict__ out,
+    const float limit, const uint32_t inter, const uint32_t released) {
     OPT_PDL_ENTRY();
     const uint32_t index = blockIdx.x * blockDim.x + threadIdx.x;
     if (index >= inter) return;
-    float g = gate[index];
-    float u = up[index];
+    float g, u;
+    if (released != 0u) {
+        g = __bfloat162float(reinterpret_cast<const __nv_bfloat16 *>(gate_in)[index]);
+        u = __bfloat162float(reinterpret_cast<const __nv_bfloat16 *>(up_in)[index]);
+    } else {
+        g = reinterpret_cast<const float *>(gate_in)[index];
+        u = reinterpret_cast<const float *>(up_in)[index];
+    }
     if (limit > 0.0f) {
         g = fminf(g, limit);
         u = fminf(fmaxf(u, -limit), limit);
     }
     const float silu = __fdiv_rn(g, __fadd_rn(1.0f, expf(-g)));
-    out[index] = __fmul_rn(silu, u);
+    const float value = __fmul_rn(silu, u);
+    if (released == 0u) {
+        out[index] = value;
+        return;
+    }
+    const float h = or_bf16_round(value);
+    float amax = h < 0.0f ? -h : h;
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const float other = __shfl_xor_sync(0xFFFFFFFFu, amax, offset);
+        amax = other > amax ? other : amax;
+    }
+    const float scale = spark_ue8m0_decode(spark_act_quant_scale_code(amax));
+    float scaled = __fdiv_rn(h, scale);
+    scaled = scaled > SPARK_M4_ACT_E4M3_MAX ? SPARK_M4_ACT_E4M3_MAX : scaled;
+    scaled = scaled < -SPARK_M4_ACT_E4M3_MAX ? -SPARK_M4_ACT_E4M3_MAX : scaled;
+    out[index] = __fmul_rn(spark_fp8_e4m3_decode(spark_fp8_e4m3_encode(scaled)), scale);
 }
 #endif
 
