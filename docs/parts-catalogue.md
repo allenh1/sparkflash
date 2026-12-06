@@ -149,7 +149,8 @@ The constraints are the ones the kernels were compiled for, not the ones a check
 name:
 
 * DeepSeek's routed MoE bodies are compiled for the rank-local shapes in
-  `kernels/instances.toml`: `(hidden 4096, intermediate 128, 64 experts, top-4)` and
+  `kernels/instances.toml`: `(hidden 4096, intermediate 128, 64 experts, top-4)`, the same
+  4096-hidden 64-expert form at intermediate 256 and 512, and
   `(hidden 5120, intermediate 576, 384 experts, top-6)`. `CATALOGUE_DEEPSEEK_MOE` is the generated
   tuple set, so a wider rank-local intermediate (TP1 or TP2 at 2304 or 1152) is an explicit
   refusal, not a resolution.

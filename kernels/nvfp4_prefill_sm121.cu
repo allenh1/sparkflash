@@ -36,9 +36,9 @@
 #include "opt_mma_common_sm121.cuh"
 #include "shared_prefill_mma_sm121.cuh"
 
-// The matrix shapes are runtime launch words; the instance's hidden/intermediate values only pin
-// the build the device arm loads. They are used in the static assertion so a row that claims a
-// shape cannot be built without it.
+// The matrix shapes are runtime launch words: the wrappers take the geometry as arguments, and
+// the instance's hidden/intermediate values pin which build the device arm loads. This source
+// therefore asserts nothing about them at compile time; the instance table is the record.
 extern "C" __global__ __launch_bounds__(OM_THREADS) void nvfp4_prefill_qwen_gate_up_sm121(
     const uint8_t *__restrict__ w, const uint8_t *__restrict__ ws, float wide,
     const float *__restrict__ a, float *__restrict__ out, uint32_t cols, uint32_t inner,

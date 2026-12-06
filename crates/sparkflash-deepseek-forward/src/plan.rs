@@ -272,20 +272,21 @@ pub fn device_arm_refusal(plan: &EnginePlan) -> Option<String> {
         ));
     }
     // The served rows path launches the MXFP4 k3 gate/up and down/combine handles, whose
-    // symbols are fixed catalogue positions, so the plan's routed experts must be the
-    // arithmetic those bodies decode. A row-scaled or 8-bit expert class resolves a Moe
-    // requirement through the catalogue but has no launch here: refusing by name is the
-    // honest gate until the rows path selects its body from the format.
-    let stored = crate::plan::description()
-        .operand(Some(0), Part::Moe)
-        .map(|operand| operand.stored);
-    if let Some(stored) = stored
-        && !stored.same_arithmetic(sparkflash_model::format::StoredFormat::MXFP4_ROW_32)
+    // symbols are fixed catalogue positions, so EVERY layer's routed experts must be the
+    // arithmetic those bodies decode. A joint declaration may differ per block range, so the
+    // check reads each requirement's own format from this plan: a row-scaled or 8-bit expert
+    // class resolves through the catalogue but has no launch here.
+    for requirement in plan
+        .requirements()
+        .filter(|requirement| requirement.part == Part::Moe)
     {
-        return Some(format!(
-            "the device rows path launches the MXFP4 k3 expert bodies; the plan stores the routed experts as {} (run this checkpoint on the host arm)",
-            stored.describe()
-        ));
+        let stored = requirement.format;
+        if !stored.same_arithmetic(sparkflash_model::format::StoredFormat::MXFP4_ROW_32) {
+            return Some(format!(
+                "the device rows path launches the MXFP4 k3 expert bodies; this plan stores routed experts as {} (run this checkpoint on the host arm)",
+                stored.describe()
+            ));
+        }
     }
     None
 }

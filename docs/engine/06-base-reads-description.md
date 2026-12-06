@@ -849,9 +849,11 @@ generating a shape rule it cannot enforce.
 in the baseline or loaded by an arm.
 
 **Verification.** This host has no nvcc and no GPU, so the cubins were not regenerated and no
-byte, PTX or launch claim is made here. The clang CUDA frontend parsed every instance compile
-group, released and second shape, against the stub headers; the released defines reproduce the
-numbers the sources stated before the conversion, so the pinned cubin bytes are unchanged.
+byte, PTX or launch claim is made here. On the authoring host the clang CUDA frontend parsed every
+instance compile group, released and second shape, against the stub headers; the released defines
+reproduce the numbers the sources stated before the conversion, so the pinned cubin bytes are
+unchanged. That probe needs a host with clang++, so a checkout without one reports the sources as
+UNVERIFIED rather than reproducing the parse.
 `scripts/instances.py --check`, the kernel and ops test suites, and the instance test that
 pins these rows are the gates run for this change.
 

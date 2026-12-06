@@ -77,3 +77,29 @@ fn the_format_is_stated_before_the_chain_installs_its_open() {
         "the checkpoint header states BF16 without an installed plan"
     );
 }
+
+/// The device arm refuses a plan whose routed experts are not the MXFP4 row arithmetic the k3
+/// bodies decode. It reads the plan it is handed, so a fresh process with nothing installed is
+/// refused by name instead of panicking on the process-global description or reading another
+/// plan's format.
+#[test]
+fn the_device_arm_refuses_routed_experts_of_another_arithmetic() {
+    let mut value: serde_json::Value = serde_json::from_str(include_str!(
+        "../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
+    ))
+    .expect("the released document");
+    value["quantization_config"]["expert_dtype"] = serde_json::json!("mx-fp8-row");
+    let plan = sparkflash_ops::EnginePlan::from_json(
+        &value.to_string(),
+        sparkflash_model::Target::Sm121,
+        4,
+        0,
+    )
+    .expect("the row-scaled plan");
+    let reason = sparkflash_deepseek_forward::plan::device_arm_refusal(&plan)
+        .expect("a row-scaled expert plan is not the device arm's");
+    assert!(
+        reason.contains("MXFP4"),
+        "the refusal names the bodies it cannot decode: {reason}"
+    );
+}
