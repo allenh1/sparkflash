@@ -786,10 +786,13 @@ Serving cannot lose its model dispatch while a released model still serves from 
     is identical. Listed and kept: Pillow 13 clips 16-bit samples where the engine rounds
     `v / 257`; JPEG decoding parts by at most 0.06; Qwen4 plans at most 576 merged tokens an image
     (the engine's limit) where its producer allows more.
-  * **Inkling's image answers, 2026-12-05.** On the four c2t images Inkling answers wrongly
-    ("red, white, red" for two halves). It is not m6's: production's pre-m6 build answers all
-    four byte-equal (window c2w), and the front end matches the producer. What is left is the
-    tower, its projector or the model itself, outside V.
+  * **Inkling's image answers, 2026-12-05 (D226).** On the four c2t images Inkling answered
+    wrongly ("red, white, red" for two halves), on production's pre-m6 build too (window c2w).
+    `inkling_vision_golden` proves the device tower and projector against transformers' vision
+    model (cos 0.9988-0.9999 on five images, within the bf16 reference's own distance from f32).
+    The fault was the order: the producer norms the embedded ids and then scatters the image rows
+    in, and the base normed the image rows with them. Layer 0 now writes the image runs after its
+    norm, and Inkling answers all four images right (window c2x).
 * **V2. Unsupported media.** Video and audio stay refused by name for every release. Audio is
   refused from the stack kind; nothing in the tree serves it.
   * **V2, recorded 2026-12-05 (D217).** The router refuses a video or audio content part by its
