@@ -1,8 +1,8 @@
 # Qwen3.6-35B-A3B-FP8 runtime profile.
 #
-# The typed source of truth for this arm. A field left unset takes the arm's default; the
-# environment variables listed in sparkflash_model::profile::ENV_OVERRIDES remain overrides and
-# are documented in docs/arm-reference.md.
+# Every setting here is installed whole at boot (doc 11 S3). The file states only what the device
+# serve applies: a value it never applied was dropped rather than switched on unmeasured (D228).
+# The environment variables in sparkflash_model::profile::ENV_OVERRIDES still override a field.
 
 model = "Qwen/Qwen3.6-35B-A3B-FP8"
 family = "qwen3.6"
@@ -10,28 +10,6 @@ weights = "qwen3.6-35b-a3b-fp8"
 
 [runtime]
 context_tokens = 262144
-concurrency = 1
-
-[prefill]
-enabled = true
-chunk = 4096
-tensor_cores = true
-exact = false
-
-[decode]
-tensor_cores = true
 
 [speculation]
-# The release's own MTP stage (`mtp.fc` over a plain residual) drafts on the base, at the
-# stage's default depth. Measured at TP=1 on sm_121a (docs/numerics/qwen36/fp8-w1-v1-base.md):
-# one stream 41.0 -> 58.6 tok/s (acceptance 0.64), four streams 105.1 -> 135.8.
 enabled = true
-
-[sequence]
-parallel = true
-overlap = true
-
-[diagnostics]
-profile = false
-trace = false
-spec_trace = false

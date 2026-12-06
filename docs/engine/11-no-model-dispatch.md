@@ -928,6 +928,14 @@ Serving cannot lose its model dispatch while a released model still serves from 
   * **Before that switch:** each carried profile is audited against what the base serves today.
     A value that differs is either dropped or measured. GLM's `glm53_flash.toml` is the first
     (defect 8). This is why `CARRIED_PREFILL_FAMILIES` exists, and it goes after the audit.
+  * **S3a, recorded 2026-12-06 (D228).** `tests/profile_audit.rs` lists, per profile, every key
+    the device serve did not apply before S3b (the default, plus the carried `[prefill]` of
+    Inkling, Qwen4 FP8 and Qwen3.8 NVFP4, drafting on, and `[sampling]`). Every such key was
+    dropped except Inkling's lane budget and drafter window, the owner's 1M defaults (D153),
+    which are neutral fields. Among the dropped: GLM's one lane, MTP depth 3 and a crate-era
+    `row_ms`; Inkling's `decode.tensor_cores = false`, four lanes and sequence switches; every
+    depth (Qwen4's equalled its stage default, DFlash 2 reads none); `attention.selected_tokens`,
+    which nothing reads; and restated defaults. Each stated context equals its release's window.
   * The profiles inside crates move to `models/profiles/`.
   * Per-model `ENV_OVERRIDES` aliases are refused by name with their shared keys, and
     `serve-four-node.sh` forwards no per-model prefix.
