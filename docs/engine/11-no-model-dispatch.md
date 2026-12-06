@@ -1111,8 +1111,11 @@ named for DeepSeek.
        `bin10`. It is registered uncaptured (D239): a first reference needs the floor's producer
        comparison, and Qwen4's transformers class is not on the cluster.
      * **Known answers.** 3 of 3 on every release but DeepSeek's fine-tune, which continues "The
-       capital of France is" with soup. Production's `bin10` gives the same tokens on the same
-       checkpoint, so this is the fine-tune's raw continuation, not this milestone.
+       capital of France is" with soup. The m6 note blamed the fine-tune; it was wrong. The
+       device departed from the release's arithmetic in five places, and D254 brings them back.
+       After D254 the no-BOS France prompt still misses, because that prompt sits on a knife
+       edge: the reference itself, with noise the size of the device's remaining local error,
+       answers blanks on 2 of 16 seeds and something other than " Paris" on 4 (D254).
      * **The gates.** Lanes, sampled lanes and interleave pass on every release but DeepSeek.
        DeepSeek fails lanes and interleave where a resumed prefix gives different greedy text
        from a cold one, NUMERICS.md section 7's open item. Turns fail on every release, as they
