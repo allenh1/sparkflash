@@ -1,0 +1,21 @@
+# The dense ledger: a checkpoint no shipped layout describes, on a layout derived from its headers.
+#
+# What the serve does with each run-time strategy, printed at boot as the ledger line
+# (sparkflash_runtime::Ledger). A row is native (the walk takes the shape), looped (the runtime
+# loops a shape the walk takes) or off, each with its detail; every strategy is stated once. The
+# layouts that name this file serve under it (`ledger = "dense"`, doc 11 S2b).
+
+arm = "dense"
+
+[rows]
+lanes = { native = "four fused lanes" }
+prompt_parts = { native = "256-row chunks" }
+tensor_core_prompt = { native = "prompt projections on the shared wide tile" }
+tensor_core_decode = { off = "row GEMV; decode.tensor_cores=true is refused" }
+drafting = { off = "no drafter" }
+joint_rounds = { off = "no drafter configured" }
+runs = { off = "the arm holds no answers past a step" }
+prefix_reuse = { native = "a prompt that extends a lane's sequence" }
+rewind = { native = "a prompt that goes back to the last prompt's end" }
+stored_arithmetic = { native = "BF16, FP8 E4M3 and NVFP4 parts run in their stored formats" }
+group = { native = "a tensor-parallel group over the shared RDMA exchange" }

@@ -20,6 +20,8 @@ schema = 1
 id = "qwen38-flash-next-nvfp4"
 # The carried profile the serve installs whole (doc 11 S3b, D228).
 profile = "qwen38_flash_next_nvfp4"
+# The strategy ledger the serve prints and holds itself to (doc 11 S2b).
+ledger = "qwen"
 
 # The release this layout describes (doc 11 S4, D231): what its checkpoint's config.json does
 # not say. The served card reads the model_type and vocabulary from the checkpoint, and serves

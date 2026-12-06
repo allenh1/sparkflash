@@ -17,14 +17,15 @@
 //!
 //! `--list` reads `sparkflash_model::ARMS`, the one model table: the console id, the registry
 //! weight selectors, the default context, the tokenizer, the prompt its layout states, the conversion
-//! defaults and the ledger pointer. `--ledger` reads `sparkflash_model::ARM_LEDGERS`, the same
-//! declaration an arm's ledger returns at boot, so the gap table is a preview of the
-//! boot line and not a second hand-kept list. No device is opened: an arm with no checkpoint and
+//! defaults and the ledger pointer. `--ledger` reads the ledger files the binary carries
+//! (`models/ledgers/*.toml`, `sparkflash_model::ledger`), the same declaration a serve prints and
+//! holds itself to at boot, so the gap table is a preview of the boot line and not a second
+//! hand-kept list. No device is opened: an arm with no checkpoint and
 //! no cubin still prints.
 
 use std::process::ExitCode;
 
-use sparkflash_model::{ARM_LEDGERS, ARMS, Arm, ArmLedger, Strategy};
+use sparkflash_model::{ARMS, Arm, Strategy, ledger};
 
 /// The prompt an arm's checkpoints read, as its layout states it (D173, doc 11 P6): the
 /// checkpoint's own chat template, or the built-in format the layout names (in place of the
@@ -109,12 +110,15 @@ pub fn render() -> String {
         out.push_str(" :-- |");
     }
     out.push('\n');
-    for declaration in ARM_LEDGERS {
-        out.push_str(&format!(
-            "| {} | {} |",
-            declaration.arm,
-            numerics(declaration)
-        ));
+    for stem in ledger::stems() {
+        let declaration = match ledger::named(stem) {
+            Ok(declaration) => declaration,
+            Err(error) => {
+                out.push_str(&format!("| {stem} | {} |\n", error.replace('|', "\\|")));
+                continue;
+            }
+        };
+        out.push_str(&format!("| {} | {} |", declaration.arm, numerics(stem)));
         for strategy in Strategy::ALL {
             let state = declaration
                 .state(strategy)
@@ -126,9 +130,26 @@ pub fn render() -> String {
     out
 }
 
-/// What the numerics registry holds for an arm's weights ([sparkflash_model::numerics_status]).
-fn numerics(declaration: &ArmLedger) -> &'static str {
-    sparkflash_model::weights_numerics_status(&declaration.weights())
+/// The weight selectors of the shipped layouts that name the ledger `stem` (a layout that names
+/// none holds to [`ledger::DEFAULT`]); a ledger only derived layouts hold to has none.
+fn weights_of(stem: &str) -> Vec<String> {
+    let Ok(layouts) = sparkflash_model::layout::LayoutSet::load() else {
+        return Vec::new();
+    };
+    layouts
+        .layouts()
+        .iter()
+        .filter(|layout| layout.ledger.as_deref().unwrap_or(ledger::DEFAULT) == stem)
+        .filter_map(|layout| layout.release.as_ref().map(|release| release.weights.clone()))
+        .collect()
+}
+
+/// What the numerics registry holds for the releases that hold to the ledger `stem`
+/// ([sparkflash_model::weights_numerics_status]).
+fn numerics(stem: &str) -> &'static str {
+    let weights = weights_of(stem);
+    let weights: Vec<&str> = weights.iter().map(String::as_str).collect();
+    sparkflash_model::weights_numerics_status(&weights)
 }
 
 /// Entry point called by `main.rs` with the arguments after `arms`.
@@ -206,7 +227,8 @@ mod tests {
     #[test]
     fn the_table_names_every_arm_and_every_strategy() {
         let text = render();
-        for declaration in ARM_LEDGERS {
+        for stem in ledger::stems() {
+            let declaration = ledger::named(stem).expect("every carried ledger parses");
             assert!(
                 text.contains(declaration.arm),
                 "missing {}",
@@ -227,24 +249,23 @@ mod tests {
     fn an_arm_with_no_capture_has_a_registered_uncaptured_entry() {
         let registry = sparkflash_model::numerics::Registry::embedded()
             .expect("the embedded numerics registry parses");
-        for declaration in ARM_LEDGERS {
-            let weights = declaration.weights();
+        for stem in ledger::stems() {
+            let weights = weights_of(stem);
             if weights.is_empty() {
-                // The dense arm serves no registry model, so the registry cannot name it.
+                // A ledger only derived layouts hold to serves no registry model.
                 continue;
             }
-            if !numerics(declaration).starts_with("none") {
+            if !numerics(stem).starts_with("none") {
                 continue;
             }
             let uncaptured = registry.config.iter().any(|entry| {
                 !entry.is_captured()
                     && sparkflash_model::find_model(&entry.model)
-                        .is_some_and(|model| weights.contains(&model.weights_id.as_str()))
+                        .is_some_and(|model| weights.contains(&model.weights_id))
             });
             assert!(
                 uncaptured,
-                "{} shows numerics: none but has no uncaptured entry",
-                declaration.arm
+                "{stem} shows numerics: none but has no uncaptured entry"
             );
         }
     }

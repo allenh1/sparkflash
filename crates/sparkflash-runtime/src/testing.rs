@@ -33,7 +33,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use sparkflash_model::backend::{BackendError, Sampling, Speculation, StepOutput};
-use sparkflash_model::ledger::{Strategy, ledger_for_arm};
+use sparkflash_model::ledger::Strategy;
 use sparkflash_model::state::{
     Resumed, STATE_PAGE_TOKENS, StateImage, StateShape, StateStore, StateTier, StateUses,
 };
@@ -895,7 +895,7 @@ pub struct ArmProfile {
 }
 
 impl ArmProfile {
-    /// An arm named `ledger` in [`sparkflash_model::ledger::ARM_LEDGERS`], with `layout` as its
+    /// An arm under the ledger file `ledger` ([`sparkflash_model::ledger::named`]), with `layout` as its
     /// sequence state and `limits` as the limits its walk states by default. It drafts nothing
     /// until [`Self::drafting`] says so.
     #[must_use]
@@ -1000,7 +1000,7 @@ impl ArmProfile {
 /// If the arm has no ledger entry, or a row the walk declares differs from the entry's.
 pub fn check_compute_rows<W: Walk>(profile: &ArmProfile) {
     let arm = profile.ledger;
-    let declared = ledger_for_arm(arm).unwrap_or_else(|| panic!("{arm} has no ledger entry"));
+    let declared = sparkflash_model::ledger::named(arm).unwrap_or_else(|error| panic!("{error}"));
     let capabilities = W::CAPABILITIES.compute;
     for (strategy, stated) in [
         (Strategy::TensorCorePrompt, capabilities.prompt),

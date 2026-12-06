@@ -16,7 +16,7 @@
 //!
 //! [ARMS] is the model table, not the serving paths. Each entry names the arm the console prints,
 //! the registry weight selectors it serves, the profile TOML it carries, its default context,
-//! its ledger declaration ([crate::ARM_LEDGERS]), the tokenizer it reads, the
+//! its ledger declaration ([crate::ledger]), the tokenizer it reads, the
 //! converter its checkpoint goes through, the defaults its group serves by, the row the web
 //! console launches it from and the crate and switches the scripts know it by. [crate::MODELS]
 //! remains the registry: an arm's weights are selectors into it, and a test holds every one to a
@@ -34,7 +34,7 @@ use crate::descriptor::{
     QWEN36_CONTEXT_TOKENS, QWEN36_FLASH_35B_A3B_FP8_WEIGHTS_ID, QWEN38_CONTEXT_TOKENS,
     QWEN38_FLASH_NEXT_FP8_WEIGHTS_ID, QWEN38_FLASH_NEXT_WEIGHTS_ID, V41_CONTEXT_TOKENS,
 };
-use crate::ledger::{ArmLedger, ledger_for_arm};
+use crate::ledger::ArmLedger;
 
 /// The lanes a lane group steps when its operator names none: the CLI's default for a
 /// `--tp4-rank` group whose arm opens its ranks as lanes, a checkpoint no arm names, and what the web console writes into a lane group's plan.
@@ -179,7 +179,7 @@ pub trait Arm: Sync {
     fn profile_toml(&self) -> Option<&'static str>;
     /// The window served when the operator names none.
     fn default_context(&self) -> usize;
-    /// The ledger declaration, from [crate::ARM_LEDGERS].
+    /// The ledger declaration, from its file ([crate::ledger]).
     fn ledger(&self) -> &'static ArmLedger;
     /// The tokenizer and prompt dialect the arm reads.
     fn tokenizer(&self) -> Tokenizer;
@@ -264,7 +264,7 @@ impl Arm for DeepSeek {
         V41_CONTEXT_TOKENS
     }
     fn ledger(&self) -> &'static ArmLedger {
-        ledger_for_arm("DeepSeek").expect("the DeepSeek ledger is declared")
+        crate::ledger::named("deepseek").expect("the DeepSeek ledger is carried")
     }
     fn tokenizer(&self) -> Tokenizer {
         Tokenizer {
@@ -330,7 +330,7 @@ impl Arm for Qwen {
         QWEN38_CONTEXT_TOKENS
     }
     fn ledger(&self) -> &'static ArmLedger {
-        ledger_for_arm("Qwen").expect("the Qwen ledger is declared")
+        crate::ledger::named("qwen").expect("the Qwen ledger is carried")
     }
     fn tokenizer(&self) -> Tokenizer {
         Tokenizer {
@@ -401,7 +401,7 @@ impl Arm for QwenFp8 {
         QWEN38_CONTEXT_TOKENS
     }
     fn ledger(&self) -> &'static ArmLedger {
-        ledger_for_arm("Qwen").expect("the Qwen ledger is declared")
+        crate::ledger::named("qwen").expect("the Qwen ledger is carried")
     }
     fn tokenizer(&self) -> Tokenizer {
         Tokenizer {
@@ -471,7 +471,7 @@ impl Arm for Qwen36 {
         QWEN36_CONTEXT_TOKENS
     }
     fn ledger(&self) -> &'static ArmLedger {
-        ledger_for_arm("Qwen").expect("the Qwen ledger is declared")
+        crate::ledger::named("qwen").expect("the Qwen ledger is carried")
     }
     fn tokenizer(&self) -> Tokenizer {
         Tokenizer {
@@ -542,7 +542,7 @@ impl Arm for Qwen4Moe {
         QWEN4_35B_CONTEXT_TOKENS
     }
     fn ledger(&self) -> &'static ArmLedger {
-        ledger_for_arm("Qwen").expect("the Qwen ledger is declared")
+        crate::ledger::named("qwen").expect("the Qwen ledger is carried")
     }
     fn tokenizer(&self) -> Tokenizer {
         Tokenizer {
@@ -602,7 +602,7 @@ impl Arm for Glm {
         GLM53_CONTEXT_TOKENS
     }
     fn ledger(&self) -> &'static ArmLedger {
-        ledger_for_arm("GLM").expect("the GLM ledger is declared")
+        crate::ledger::named("glm").expect("the GLM ledger is carried")
     }
     fn tokenizer(&self) -> Tokenizer {
         Tokenizer {
@@ -673,7 +673,7 @@ impl Arm for Dory {
         DORY1_0_4B_CONTEXT_TOKENS
     }
     fn ledger(&self) -> &'static ArmLedger {
-        ledger_for_arm("Dory").expect("the Dory ledger is declared")
+        crate::ledger::named("dory").expect("the Dory ledger is carried")
     }
     fn tokenizer(&self) -> Tokenizer {
         Tokenizer {
@@ -742,7 +742,7 @@ impl Arm for Inkling {
         INKLING2_CONTEXT_TOKENS
     }
     fn ledger(&self) -> &'static ArmLedger {
-        ledger_for_arm("Inkling").expect("the Inkling ledger is declared")
+        crate::ledger::named("inkling").expect("the Inkling ledger is carried")
     }
     fn tokenizer(&self) -> Tokenizer {
         Tokenizer {
@@ -819,7 +819,7 @@ impl Arm for Dense {
         0
     }
     fn ledger(&self) -> &'static ArmLedger {
-        ledger_for_arm("dense").expect("the dense ledger is declared")
+        crate::ledger::named("dense").expect("the dense ledger is carried")
     }
     fn tokenizer(&self) -> Tokenizer {
         Tokenizer {

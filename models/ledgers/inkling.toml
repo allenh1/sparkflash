@@ -1,0 +1,21 @@
+# The Inkling ledger: Inkling-2 on the base.
+#
+# What the serve does with each run-time strategy, printed at boot as the ledger line
+# (sparkflash_runtime::Ledger). A row is native (the walk takes the shape), looped (the runtime
+# loops a shape the walk takes) or off, each with its detail; every strategy is stated once. The
+# layouts that name this file serve under it (`ledger = "inkling"`, doc 11 S2b).
+
+arm = "Inkling"
+
+[rows]
+lanes = { native = "four fused lanes" }
+prompt_parts = { native = "bulk chunks of up to 8,192 tokens: 4,096 until 16,384 positions remain" }
+tensor_core_prompt = { native = "dense projections and NVFP4/MXFP8 experts on the grouped MMAs" }
+tensor_core_decode = { native = "BF16 projections on the row GEMV's MMA form, the experts on the grouped MMA" }
+drafting = { native = "prompt lookup or the DSpark stage" }
+joint_rounds = { native = "lanes' rounds share one verify" }
+runs = { native = "an accepted run reaches the request at once" }
+prefix_reuse = { native = "a prompt that extends a lane's sequence" }
+rewind = { native = "a prompt that goes back to the last prompt's end" }
+stored_arithmetic = { native = "NVFP4 and MXFP8 experts, BF16 dense, in their stored formats" }
+group = { native = "a four-rank group on the tick engine: rank 0 decides each tick and the workers replay its rows; a rank 0 that holds the vision tower keeps the fused group, whose request frame is ordered before its image encode" }

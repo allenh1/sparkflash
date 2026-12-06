@@ -155,7 +155,7 @@ impl Ledger {
         let names: Vec<&str> = missing.iter().map(|strategy| strategy.name()).collect();
         Err(format!(
             "ledger {}: the arm states no {}; every arm must state every strategy, and the \
-             declaration is sparkflash-model's ARM_LEDGERS",
+             declaration is its file in models/ledgers",
             self.arm,
             names.join(", ")
         ))
@@ -360,7 +360,7 @@ mod tests {
 
     #[test]
     fn a_declaration_states_every_strategy_and_a_new_ledger_states_none() {
-        let declaration = sparkflash_model::ledger_for_arm("dense").expect("the dense declaration");
+        let declaration = sparkflash_model::ledger::named("dense").expect("the dense declaration");
         let ledger = Ledger::from_declaration(declaration);
         assert_eq!(ledger.arm(), "dense");
         assert!(ledger.unstated().is_empty());

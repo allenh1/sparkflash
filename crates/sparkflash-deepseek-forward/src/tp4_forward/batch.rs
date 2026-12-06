@@ -509,8 +509,9 @@ fn slid_past(floor: usize, start: usize, need: usize) -> bool {
 
 /// The ledger line's name and declared rows for a serve of `family`: the base scheduler's rows
 /// (DeepSeek's declaration), with the kernel rows (tensor-core prompt and decode, stored
-/// arithmetic) taken from the arm `family` belongs to, since a stated stack runs that arm's
-/// bodies. A family no arm declares keeps the base's rows under its own name.
+/// arithmetic) taken from the ledger `family`'s layouts name, since a stated stack runs that
+/// release's bodies. A family no shipped layout names a ledger for keeps the base's rows under its
+/// own name.
 fn declared_rows(
     family: &str,
 ) -> (
@@ -518,8 +519,8 @@ fn declared_rows(
     Vec<(sparkflash_model::Strategy, sparkflash_model::State)>,
 ) {
     use sparkflash_model::Strategy;
-    let base = sparkflash_model::ledger_for_arm("DeepSeek").expect("the DeepSeek arm is declared");
-    let arm = sparkflash_model::arm_for_family(family).map(|arm| arm.ledger());
+    let base = sparkflash_model::ledger::named("deepseek").expect("the DeepSeek ledger is carried");
+    let arm = sparkflash_model::ledger::for_family(family);
     let kernels = [
         Strategy::TensorCorePrompt,
         Strategy::TensorCoreDecode,
@@ -4171,14 +4172,15 @@ mod tests {
     /// tensor-core decode; DeepSeek keeps its own; an undeclared family keeps the base's rows.
     #[test]
     fn the_ledgers_kernel_rows_are_the_served_arms() {
-        use sparkflash_model::{State, Strategy, ledger_for_arm};
+        use sparkflash_model::ledger::named;
+        use sparkflash_model::{State, Strategy};
         let row = |rows: &[(Strategy, State)], strategy| {
             rows.iter()
                 .find(|(s, _)| *s == strategy)
                 .map(|(_, state)| *state)
         };
-        let glm = ledger_for_arm("GLM").expect("the GLM arm is declared");
-        let base = ledger_for_arm("DeepSeek").expect("the DeepSeek arm is declared");
+        let glm = named("glm").expect("the GLM ledger is carried");
+        let base = named("deepseek").expect("the DeepSeek ledger is carried");
         let (name, rows) = super::declared_rows("glm5_next");
         assert_eq!(name, "GLM");
         for strategy in [

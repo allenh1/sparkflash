@@ -1,0 +1,21 @@
+# The Dory ledger: Dory1.0's recurrence group, served by its own crate (D172).
+#
+# What the serve does with each run-time strategy, printed at boot as the ledger line
+# (sparkflash_runtime::Ledger). A row is native (the walk takes the shape), looped (the runtime
+# loops a shape the walk takes) or off, each with its detail; every strategy is stated once. The
+# layouts that name this file serve under it (`ledger = "dory"`, doc 11 S2b).
+
+arm = "Dory"
+
+[rows]
+lanes = { native = "eight lanes, up to 32 rows a pass, a batch on every rank" }
+prompt_parts = { native = "chunks of up to 4096 rows between the other lanes' steps" }
+tensor_core_prompt = { native = "prompt projections over eight rows on dory_mma_wide; attention on the MMA instances" }
+tensor_core_decode = { off = "warp-dot row kernels; decode.tensor_cores=true is refused" }
+drafting = { native = "loop-1 exit on the drafter rank while at most its lanes run" }
+joint_rounds = { native = "one verify walk over the ring's lanes" }
+runs = { off = "the ring hands back one token a lane" }
+prefix_reuse = { native = "a prompt that extends a lane's sequence" }
+rewind = { native = "a prompt that goes back to the last prompt's end" }
+stored_arithmetic = { native = "BF16 weights and a BF16 KV cache throughout" }
+group = { native = "a rank ring: each rank runs its loops, rank 0 schedules" }
