@@ -171,6 +171,19 @@ pub trait PromptCodec: Send + Sync {
         true
     }
 
+    /// Whether the generation prompt `ids` left a thinking block open, so the reply starts in
+    /// the reasoning channel and runs to `</think>`.
+    ///
+    /// The default reads a prompt that ends on a single-token `<think>` (DeepSeek V4.1's and
+    /// GLM's generation prompts). A template that writes more after the marker (Qwen's
+    /// `<think>\n`) overrides this, or its reasoning reaches the client as answer text.
+    fn opens_thinking(&self, ids: &[u32]) -> bool {
+        match self.encode_text("<think>", false) {
+            Ok(tokens) if tokens.len() == 1 => ids.last() == tokens.first(),
+            _ => false,
+        }
+    }
+
     /// The model's image front end, when it has vision.
     ///
     /// This lives on the prompt codec because both are model-owned front ends selected together

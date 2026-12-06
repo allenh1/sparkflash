@@ -348,7 +348,7 @@ pub fn gemv_e4m3(
 }
 
 /// output = matrix input over a block-scaled E4M3 matrix for up to GEMV_MAX_BATCH rows, the
-/// activations kept f32 (q4e_gemv_tiled_e4m3_tile).
+/// activations kept f32 (token_gemv_tiled_e4m3_tile).
 ///
 /// # Errors
 /// When there are more rows than the kernel takes, the columns are not whole 128-column tiles,

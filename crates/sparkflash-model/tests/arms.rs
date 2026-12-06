@@ -22,7 +22,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use sparkflash_model::{ARMS, Arm as _, ModelProfile, Strategy, arm_for_weights};
+use sparkflash_model::{ARMS, ModelProfile, Strategy, arm_for_weights};
 
 /// The model crates whose arms still read the environment at the point of use.
 ///
@@ -37,16 +37,6 @@ const ENV_READ_EXCEPTIONS: &[(&str, usize)] = &[
     // out of the profile. The third is the part plug-in's integration test, which boots the same
     // synthetic checkpoint through the same switch.
     ("sparkflash-model-dense", 3),
-    // Two are the L2 prefetch knobs. The third is the monitor dump's switches, read once when
-    // the rank loads (`SPARKFLASH_NUMERICS_MONITORS` and its `_MODEL`/`_SAMPLE` overrides,
-    // `crates/sparkflash-model-glm5-next/src/device/numerics.rs`); they select a diagnostic dump
-    // path, not served arithmetic, so they stay out of the profile table like Qwen's.
-    ("sparkflash-model-glm5-next", 3),
-    // The arm's own switches stay at the point of use. One of the twenty is the neutral
-    // SPARKFLASH_VISION read at a group's open: the profile's alias writes diagnostics.vision
-    // for DeepSeek, and the group reads the same variable directly so every rank chooses the
-    // same engine. The per-model SPARKFLASH_INKLING_VISION is refused by profile.rs.
-    ("sparkflash-model-inkling2", 20),
     // The device arm reads the numerics dumps' switches once a session
     // (SPARKFLASH_NUMERICS_COVERAGE/_MONITORS/_MODEL/_SAMPLE). They select a diagnostic dump
     // path, not served arithmetic, so they stay out of the profile table like the recorders'
@@ -163,31 +153,6 @@ fn every_carried_profile_parses() {
 }
 
 #[test]
-fn the_fp8_release_keeps_its_own_decode_switch() {
-    // The two Qwen3.8 releases share the arm's code, not the profile: version 3's tensor-core
-    // decode is the NVFP4 checkpoint's declared change, and the FP8 release has no [[config]]
-    // row, so it keeps version 2's token kernels rather than moving uncaptured.
-    let nvfp4 = ModelProfile::from_toml(
-        sparkflash_model::Qwen
-            .profile_toml()
-            .expect("the NVFP4 release carries a profile"),
-    )
-    .expect("the NVFP4 profile parses");
-    let fp8 = ModelProfile::from_toml(
-        sparkflash_model::QwenFp8
-            .profile_toml()
-            .expect("the FP8 release carries a profile"),
-    )
-    .expect("the FP8 profile parses");
-    assert_eq!(nvfp4.decode.tensor_cores, Some(true));
-    assert_eq!(fp8.decode.tensor_cores, Some(false));
-    assert_eq!(
-        fp8.weights.as_deref(),
-        Some(sparkflash_model::descriptor::QWEN38_FLASH_NEXT_FP8_WEIGHTS_ID)
-    );
-}
-
-#[test]
 fn every_model_crate_is_named_in_both_ci_files() {
     let gitlab = fs::read_to_string(root().join(".gitlab-ci.yml")).expect("the GitLab pipeline");
     let github = fs::read_to_string(root().join(".github/workflows/ci.yml"))
@@ -231,7 +196,7 @@ fn a_model_crate_reads_no_environment_beyond_the_recorded_table() {
         let expected = allowed.get(name).copied().unwrap_or(0);
         assert_eq!(
             measured, expected,
-            "{name} has {measured} direct environment reads; {expected} are in the exception table (move the rest through profile.rs, or record them here)"
+            "{name} has {measured} direct environment reads; {expected} are in the exception              table (move the rest through profile.rs, or record them here)"
         );
     }
 }
@@ -307,14 +272,5 @@ fn the_group_launcher_forwards_every_arms_switches() {
                 arm.id()
             );
         }
-    }
-    // Inkling's site launcher forwards the arm's own prefix the same way.
-    let inkling = fs::read_to_string(root().join("scripts/inkling-env.sh"))
-        .expect("the Inkling launcher's environment");
-    for switch in sparkflash_model::Inkling.source().switches {
-        assert!(
-            inkling.contains(&format!("grep '^{switch}'")),
-            "scripts/inkling-env.sh does not forward {switch}*"
-        );
     }
 }

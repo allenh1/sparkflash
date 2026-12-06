@@ -20,7 +20,7 @@
 //! improvement land in every model without a graph runtime or a host round trip.
 
 use sparkflash_model::Target;
-use sparkflash_model::format::{FormatLayout, StoredFormat};
+use sparkflash_model::format::StoredFormat;
 
 use crate::error::OpError;
 
@@ -713,21 +713,15 @@ impl KernelSymbol {
 
     /// Whether this body decodes `format`'s arithmetic.
     ///
-    /// A body that names no format accepts any: `None` is a symbol whose entry records no stored
-    /// tensor it reads (an activation-only body, or an embedded arm with no instance row), and
-    /// refusing those would refuse half the catalogue. A body that names one accepts the same
-    /// values, block and scales, read through whichever layout the body was compiled for - so a
-    /// packed requirement is refused by every symbol that records the unpacked form.
+    /// A body that names no format accepts any; a body that names one accepts the same values,
+    /// block and scales, read through whichever layout the body was compiled for.
     #[must_use]
     pub fn decodes(&self, format: StoredFormat) -> bool {
         self.format.is_none_or(|declared| {
-            let packed_mismatch = (declared.layout() == FormatLayout::Packed)
-                != (format.layout() == FormatLayout::Packed);
-            !packed_mismatch
-                && (declared.same_arithmetic(format)
-                    // Both unscaled: bf16 and f32 are one operand class, and the precision mask
-                    // decides which of the two the body's arithmetic accepts.
-                    || (declared.is_unscaled() && format.is_unscaled()))
+            declared.same_arithmetic(format)
+                // Both unscaled: bf16 and f32 are one operand class, and the precision mask
+                // decides which of the two the body's arithmetic accepts.
+                || (declared.is_unscaled() && format.is_unscaled())
         })
     }
 }
@@ -800,16 +794,16 @@ impl PrecisionMask {
 /// plan's symbol priority the host's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GroupedFp8Body {
-    /// Qwen's grouped 128-tile over E4M3 weights (`q4p_moe_*_fp8`), with its f32
+    /// Qwen's grouped 128-tile over E4M3 weights (`bulk_moe_*_fp8`), with its f32
     /// activations and slot layout.
     Tiled,
-    /// GLM's dynamic-activation q8 MMA (`glm_moe_q8_mma`): activations quantised per row,
+    /// GLM's dynamic-activation q8 MMA (`block_experts_q8_mma`): activations quantised per row,
     /// with the split-activation and BF16-activation block MMAs as its fallbacks.
     QuantizedActivation,
     /// GLM's block MMA over an unquantised BF16 activation
-    /// (`glm_moe_fp8b128_mma_bf16a`), selected by `prefill.activation = "bf16"`.
+    /// (`block_experts_fp8b128_mma_bf16a`), selected by `prefill.activation = "bf16"`.
     Bf16Activation,
-    /// GLM's block MMA over a split bf16 activation (`glm_moe_fp8b128_mma`), the
+    /// GLM's block MMA over a split bf16 activation (`block_experts_fp8b128_mma`), the
     /// `prefill.activation = "split"` body.
     SplitActivation,
 }
@@ -921,10 +915,6 @@ pub struct PartGeometry {
     pub table_index: usize,
     /// Tokens one MTP stage drafts.
     pub block_size: usize,
-    /// Taps a drafter reads: its target layers' count.
-    pub taps: usize,
-    /// The DSpark Markov head's rank.
-    pub markov_rank: usize,
     /// Vision patch side.
     pub patch_size: usize,
     /// Vision spatial merge factor.
@@ -1013,8 +1003,6 @@ impl PartGeometry {
             pad_id: 0,
             table_index: 0,
             block_size: 0,
-            taps: 0,
-            markov_rank: 0,
             patch_size: 0,
             spatial_merge: 0,
             out_hidden: 0,
@@ -1041,12 +1029,6 @@ impl PartGeometry {
         }
     }
 }
-
-/// One drafter's six compiled shape values.
-///
-/// The tuple is `(hidden, streams, taps, KV latent, window, Markov rank)`: the values a drafter's
-/// tap, Markov and hyper-connection bodies compile into one cubin.
-pub type DrafterShape = (usize, usize, usize, usize, usize, usize);
 
 /// What shapes a kernel implementation accepts.
 ///
@@ -1094,10 +1076,6 @@ pub struct ShapeConstraint {
     pub head_dim_in: &'static [usize],
     /// Residual stream counts this implementation was built for; empty means any.
     pub streams_in: &'static [usize],
-    /// KV latent widths this implementation was built for; empty means any.
-    pub kv_lora_in: &'static [usize],
-    /// Sliding windows this implementation was built for; empty means any.
-    pub window_in: &'static [usize],
     /// Hidden width that must equal this, when named and nonzero.
     pub hidden_equals: Option<usize>,
     /// Vocabulary rows that must equal this, when named and nonzero.
@@ -1118,6 +1096,10 @@ pub struct ShapeConstraint {
     pub max_top_k: Option<usize>,
     /// Most heads this implementation addresses.
     pub max_heads: Option<usize>,
+    /// Widest hidden row this implementation addresses.
+    pub max_hidden: Option<usize>,
+    /// Widest head this implementation addresses.
+    pub max_head_dim: Option<usize>,
     /// Fewest residual streams this implementation accepts.
     pub min_streams: Option<usize>,
     /// Most residual streams this implementation accepts.
@@ -1148,6 +1130,15 @@ pub struct ShapeConstraint {
     pub attention_bias: Option<bool>,
     /// Whether the vision attention must carry q/k norms, when named.
     pub qk_norm: Option<bool>,
+    /// Whether this body serves a plan whose q/k norm is applied *before* it rather than inside it.
+    ///
+    /// A tower can state a q/k norm the way GLM's does (its description sets `qk_norm`) while the
+    /// body only attends: the norm is then a separate step the caller runs, over the same rows,
+    /// with its own kernel (`opt_vision_head_rmsnorm`). Such a body accepts a plan whose
+    /// `qk_norm` is set; a body that normalises says `qk_norm(true)` and one that neither
+    /// normalises nor is preceded by a norm says `qk_norm(false)`.
+    pub qk_norm_by_caller: bool,
+
     /// The vision position code this implementation carries, when named.
     pub vision_position: Option<u8>,
     /// The vision downsample code this implementation carries, when named.
@@ -1163,31 +1154,6 @@ pub struct ShapeConstraint {
     /// The routed-expert `(hidden, experts, top-k)` shapes this implementation is published at;
     /// empty means any.
     pub routed_shapes: &'static [(usize, usize, usize)],
-    /// The exact `(hidden, vocabulary)` pairs this implementation was built for; empty means any.
-    ///
-    /// The two fields are checked together: a head body compiled for one pair does not accept
-    /// either dimension beside the other pair's value.
-    pub hidden_vocab_pairs: &'static [(usize, usize)],
-    /// The exact `(hidden, residual streams)` pairs this implementation was built for; empty
-    /// means any.
-    pub hidden_streams_pairs: &'static [(usize, usize)],
-    /// The exact `(hidden, streams, taps, KV latent, window, Markov rank)` drafter shapes this
-    /// implementation was built for; empty means any.
-    ///
-    /// A drafter's tap, Markov and hyper-connection bodies compile these six values into one
-    /// cubin, so a plan beside another build's value is a shape no body was compiled for rather
-    /// than a run-time parameter.
-    pub drafter_shapes: &'static [DrafterShape],
-    /// The exact `(hidden, intermediate, experts, top-k)` routed shapes this implementation was
-    /// published at; empty means any.
-    pub routed_parts: &'static [(usize, usize, usize, usize)],
-    /// The largest context each hidden width was built for, as `(hidden, positions)`; empty means
-    /// any. A narrower build does not inherit a wider instance's context.
-    pub hidden_positions: &'static [(usize, usize)],
-    /// The exact `(hidden, query heads)` pairs this implementation was built for; empty means
-    /// any. The head count is the model's global count, so the check multiplies the plan's
-    /// rank-local head count by its world.
-    pub hidden_heads_pairs: &'static [(usize, usize)],
     /// The tensor-parallel world this implementation requires, when named.
     pub world_equals: Option<usize>,
     /// The smallest tensor-parallel world this implementation addresses.
@@ -1216,8 +1182,6 @@ impl ShapeConstraint {
         top_k_in: &[],
         head_dim_in: &[],
         streams_in: &[],
-        kv_lora_in: &[],
-        window_in: &[],
         hidden_equals: None,
         vocab_equals: None,
         intermediate_equals: None,
@@ -1228,6 +1192,8 @@ impl ShapeConstraint {
         max_experts: None,
         max_top_k: None,
         max_heads: None,
+        max_hidden: None,
+        max_head_dim: None,
         min_streams: None,
         max_streams: None,
         min_window: None,
@@ -1243,6 +1209,7 @@ impl ShapeConstraint {
         vision_activation: None,
         attention_bias: None,
         qk_norm: None,
+        qk_norm_by_caller: false,
         vision_position: None,
         vision_downsample: None,
         merger_intermediate_equals: None,
@@ -1250,12 +1217,6 @@ impl ShapeConstraint {
         out_hidden_in: &[],
         head_pairs: &[],
         routed_shapes: &[],
-        hidden_vocab_pairs: &[],
-        hidden_streams_pairs: &[],
-        drafter_shapes: &[],
-        routed_parts: &[],
-        hidden_positions: &[],
-        hidden_heads_pairs: &[],
         world_equals: None,
         world_min: None,
     };
@@ -1394,20 +1355,6 @@ impl ShapeConstraint {
         self
     }
 
-    /// Accept exactly the KV latent widths the build produced.
-    #[must_use]
-    pub const fn kv_lora_in(mut self, widths: &'static [usize]) -> Self {
-        self.kv_lora_in = widths;
-        self
-    }
-
-    /// Accept exactly the sliding windows the build produced.
-    #[must_use]
-    pub const fn window_in(mut self, windows: &'static [usize]) -> Self {
-        self.window_in = windows;
-        self
-    }
-
     /// Require an exact hidden width.
     ///
     /// # Panics
@@ -1481,6 +1428,20 @@ impl ShapeConstraint {
         self
     }
 
+    /// Cap the hidden width this implementation addresses.
+    #[must_use]
+    pub const fn max_hidden(mut self, max: usize) -> Self {
+        self.max_hidden = Some(max);
+        self
+    }
+
+    /// Cap the head width this implementation addresses.
+    #[must_use]
+    pub const fn max_head_dim(mut self, max: usize) -> Self {
+        self.max_head_dim = Some(max);
+        self
+    }
+
     /// Restrict the residual stream count to `min..=max`.
     #[must_use]
     pub const fn streams_between(mut self, min: usize, max: usize) -> Self {
@@ -1523,48 +1484,6 @@ impl ShapeConstraint {
     #[must_use]
     pub const fn routed_shapes(mut self, shapes: &'static [(usize, usize, usize)]) -> Self {
         self.routed_shapes = shapes;
-        self
-    }
-
-    /// Restrict the head to these exact `(hidden, vocabulary)` pairs.
-    #[must_use]
-    pub const fn hidden_vocab_pairs(mut self, pairs: &'static [(usize, usize)]) -> Self {
-        self.hidden_vocab_pairs = pairs;
-        self
-    }
-
-    /// Restrict the residual seams to these exact `(hidden, streams)` pairs.
-    #[must_use]
-    pub const fn hidden_streams_pairs(mut self, pairs: &'static [(usize, usize)]) -> Self {
-        self.hidden_streams_pairs = pairs;
-        self
-    }
-
-    /// Restrict the routed experts to these exact `(hidden, intermediate, experts, top-k)` shapes.
-    #[must_use]
-    pub const fn routed_parts(mut self, shapes: &'static [(usize, usize, usize, usize)]) -> Self {
-        self.routed_parts = shapes;
-        self
-    }
-
-    /// Bind each hidden width to the largest context its build serves.
-    #[must_use]
-    pub const fn hidden_positions(mut self, pairs: &'static [(usize, usize)]) -> Self {
-        self.hidden_positions = pairs;
-        self
-    }
-
-    /// Restrict the MLA body to these exact `(hidden, global query heads)` pairs.
-    #[must_use]
-    pub const fn hidden_heads_pairs(mut self, pairs: &'static [(usize, usize)]) -> Self {
-        self.hidden_heads_pairs = pairs;
-        self
-    }
-
-    /// Restrict a drafter to these exact six-key shapes.
-    #[must_use]
-    pub const fn drafter_shapes(mut self, shapes: &'static [DrafterShape]) -> Self {
-        self.drafter_shapes = shapes;
         self
     }
 
@@ -1617,7 +1536,15 @@ impl ShapeConstraint {
         self
     }
 
-    /// Require a vision q/k norm.
+    /// Require a vision q/k norm: it runs before this body rather than inside it.
+    #[must_use]
+    pub const fn qk_norm_by_caller(mut self) -> Self {
+        self.qk_norm_by_caller = true;
+        self
+    }
+
+    /// State whether this vision body runs the q/k norm itself (`true`) or has none (`false`),
+    /// as opposed to [Self::qk_norm_by_caller], which says the norm runs before the body.
     #[must_use]
     pub const fn qk_norm(mut self, norm: bool) -> Self {
         self.qk_norm = Some(norm);
@@ -1752,8 +1679,6 @@ impl ShapeConstraint {
         one_of("top-k", geometry.top_k, self.top_k_in)?;
         one_of("head width", geometry.head_dim, self.head_dim_in)?;
         one_of("streams", geometry.streams, self.streams_in)?;
-        one_of("KV latent", geometry.kv_lora, self.kv_lora_in)?;
-        one_of("window", geometry.window, self.window_in)?;
         equals("hidden", geometry.hidden, self.hidden_equals)?;
         equals("vocab", geometry.vocab, self.vocab_equals)?;
         equals(
@@ -1768,6 +1693,8 @@ impl ShapeConstraint {
         at_most("experts", geometry.experts, self.max_experts)?;
         at_most("top-k", geometry.top_k, self.max_top_k)?;
         at_most("heads", geometry.heads, self.max_heads)?;
+        at_most("hidden", geometry.hidden, self.max_hidden)?;
+        at_most("head width", geometry.head_dim, self.max_head_dim)?;
         at_least("streams", geometry.streams, self.min_streams)?;
         at_most("streams", geometry.streams, self.max_streams)?;
         at_least("window", geometry.window, self.min_window)?;
@@ -1851,7 +1778,8 @@ impl ShapeConstraint {
                 geometry.attention_bias
             ));
         }
-        if let Some(norm) = self.qk_norm
+        if !self.qk_norm_by_caller
+            && let Some(norm) = self.qk_norm
             && geometry.qk_norm != Some(norm)
         {
             return Err(format!(
@@ -1923,138 +1851,6 @@ impl ShapeConstraint {
                 return Err(format!(
                     "routed shape (hidden, experts, top-k) {shape:?} is not one of {:?}",
                     self.routed_shapes
-                ));
-            }
-        }
-        if !self.hidden_vocab_pairs.is_empty() {
-            if geometry.hidden == 0 || geometry.vocab == 0 {
-                return Err(format!(
-                    "head shape (hidden, vocabulary) ({}, {}) is unknown (zero) but the kernel was built for {:?}",
-                    geometry.hidden, geometry.vocab, self.hidden_vocab_pairs
-                ));
-            }
-            if !self
-                .hidden_vocab_pairs
-                .iter()
-                .any(|(hidden, vocab)| *hidden == geometry.hidden && *vocab == geometry.vocab)
-            {
-                return Err(format!(
-                    "head shape (hidden, vocabulary) ({}, {}) is not one of {:?}",
-                    geometry.hidden, geometry.vocab, self.hidden_vocab_pairs
-                ));
-            }
-        }
-        if !self.drafter_shapes.is_empty() {
-            let shape = (
-                geometry.hidden,
-                geometry.streams,
-                geometry.taps,
-                geometry.kv_lora,
-                geometry.window,
-                geometry.markov_rank,
-            );
-            if shape.0 == 0
-                || shape.1 == 0
-                || shape.2 == 0
-                || shape.3 == 0
-                || shape.4 == 0
-                || shape.5 == 0
-            {
-                return Err(format!(
-                    "drafter shape (hidden, streams, taps, KV latent, window, Markov rank) {shape:?} is unknown (zero) but the kernel is published at {:?}",
-                    self.drafter_shapes
-                ));
-            }
-            if !self.drafter_shapes.contains(&shape) {
-                return Err(format!(
-                    "drafter shape (hidden, streams, taps, KV latent, window, Markov rank) {shape:?} is not one of {:?}",
-                    self.drafter_shapes
-                ));
-            }
-        }
-        if !self.hidden_streams_pairs.is_empty() {
-            if geometry.hidden == 0 || geometry.streams == 0 {
-                return Err(format!(
-                    "seam shape (hidden, streams) ({}, {}) is unknown (zero) but the kernel was built for {:?}",
-                    geometry.hidden, geometry.streams, self.hidden_streams_pairs
-                ));
-            }
-            if !self
-                .hidden_streams_pairs
-                .iter()
-                .any(|(hidden, streams)| *hidden == geometry.hidden && *streams == geometry.streams)
-            {
-                return Err(format!(
-                    "seam shape (hidden, streams) ({}, {}) is not one of {:?}",
-                    geometry.hidden, geometry.streams, self.hidden_streams_pairs
-                ));
-            }
-        }
-        if !self.routed_parts.is_empty() {
-            let shape = (
-                geometry.hidden,
-                geometry.intermediate,
-                geometry.experts,
-                geometry.top_k,
-            );
-            if shape.0 == 0 || shape.1 == 0 || shape.2 == 0 || shape.3 == 0 {
-                return Err(format!(
-                    "routed shape (hidden, intermediate, experts, top-k) {shape:?} is unknown (zero) but the kernel is published at {:?}",
-                    self.routed_parts
-                ));
-            }
-            if !self.routed_parts.contains(&shape) {
-                return Err(format!(
-                    "routed shape (hidden, intermediate, experts, top-k) {shape:?} is not one of {:?}",
-                    self.routed_parts
-                ));
-            }
-        }
-        if !self.hidden_positions.is_empty() {
-            if geometry.hidden == 0 || geometry.positions == 0 {
-                return Err(format!(
-                    "positions are unknown (zero) but the kernel was built for {:?}",
-                    self.hidden_positions
-                ));
-            }
-            let Some((_, max)) = self
-                .hidden_positions
-                .iter()
-                .find(|(hidden, _)| *hidden == geometry.hidden)
-            else {
-                return Err(format!(
-                    "hidden width {} has no compiled context among {:?}",
-                    geometry.hidden, self.hidden_positions
-                ));
-            };
-            if geometry.positions > *max {
-                return Err(format!(
-                    "positions {} exceed the {} the {}-wide build serves",
-                    geometry.positions, max, geometry.hidden
-                ));
-            }
-        }
-        if !self.hidden_heads_pairs.is_empty() {
-            if geometry.hidden == 0 || geometry.heads == 0 || geometry.world == 0 {
-                return Err(format!(
-                    "MLA heads are unknown (hidden {}, heads {}, world {}) but the kernel was built for {:?}",
-                    geometry.hidden, geometry.heads, geometry.world, self.hidden_heads_pairs
-                ));
-            }
-            let Some(global) = geometry.heads.checked_mul(geometry.world) else {
-                return Err(format!(
-                    "MLA heads {} at world {} overflow the global head count the kernel was built for {:?}",
-                    geometry.heads, geometry.world, self.hidden_heads_pairs
-                ));
-            };
-            if !self
-                .hidden_heads_pairs
-                .iter()
-                .any(|(hidden, heads)| *hidden == geometry.hidden && *heads == global)
-            {
-                return Err(format!(
-                    "MLA shape (hidden, query heads) ({}, {}) is not one of {:?}",
-                    geometry.hidden, global, self.hidden_heads_pairs
                 ));
             }
         }

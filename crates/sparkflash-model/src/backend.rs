@@ -114,10 +114,6 @@ pub struct Sampling {
     pub seed: u64,
     /// How many of the consumed tokens are the prompt.
     pub prompt_len: usize,
-    /// Whether the caller will read this step's logits row (a request for logprobs). A head
-    /// whose pick is the row's argmax may choose it on the device and leave the row there when
-    /// this is false, because nothing reads it; when it is true the row must come back.
-    pub logprobs: bool,
 }
 
 impl Default for Sampling {
@@ -131,7 +127,6 @@ impl Default for Sampling {
             frequency_penalty: 0.0,
             seed: 0,
             prompt_len: 0,
-            logprobs: false,
         }
     }
 }

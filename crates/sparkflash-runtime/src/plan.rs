@@ -690,12 +690,7 @@ pub fn walk_rows<H: PlanHost>(
             rows: count,
             after,
         };
-        if let Err(error) = host.begin_window(scratch, &mut window, &planned) {
-            // A window that failed before its tail puts back what it opened, exactly as one that
-            // failed inside the layers does.
-            host.abandon_window(scratch);
-            return Err(error);
-        }
+        host.begin_window(scratch, &mut window, &planned)?;
         let mut run = || {
             host.embed(scratch, &ids)?;
             for index in 0..host.walked_layers(scratch).min(layers) {
@@ -785,12 +780,6 @@ impl<H: PlanHost> PlanWalk<H> {
     }
 }
 
-/// Whether the head may choose this row on the device and leave the logits there: the sampler
-/// is greedy with penalties that change nothing, and the request reads no row (no logprobs).
-fn chooses_on_the_device(sampler: &Sampler, sampling: &Sampling) -> bool {
-    !sampling.logprobs && sampler.takes_argmax(sampling)
-}
-
 /// The head of `rows`, from the residual rows the last walk left: each row's input recorded in
 /// its sampler first and a lane's held answer taken as it stands ([`PlanHost::answered`]); then
 /// one device pick a row when every other row takes its argmax and the host keeps no logits
@@ -821,16 +810,12 @@ pub fn plan_head<H: PlanHost>(
     let open: Vec<usize> = (0..asked).filter(|&at| steps[at].is_none()).collect();
     let contiguous = open.len() == asked && rows.iter().enumerate().all(|(at, row)| row.row == at);
     let ends = |token: u32| (!host.ends(token)).then_some(token);
-    // A greedy sampler whose penalties change nothing takes the row's argmax as it stands, and a
-    // request that reads no logits row lets the device choose it and leave the row there: one u32
-    // a row crosses, not the vocabulary. A logprob request reads the row, so the host head
-    // below copies it whatever the sampler would have chosen.
-    // A batch the host answered whole has nothing to choose: no row is asked for.
-    if !open.is_empty()
-        && !H::KEEPS_LOGITS
+    // A greedy sampler whose penalties change nothing takes the row's argmax as it stands.
+    // Choose it on the device and copy one u32 a row, not the vocabulary.
+    if !H::KEEPS_LOGITS
         && open
             .iter()
-            .all(|&at| chooses_on_the_device(&rows[at].seq.sampler, &rows[at].seq.sampling))
+            .all(|&at| rows[at].seq.sampler.takes_argmax(&rows[at].seq.sampling))
     {
         let picks: Vec<u32> = if contiguous {
             host.choices(scratch, 0, asked)?
@@ -932,22 +917,10 @@ impl<H: PlanHost> Walk for PlanWalk<H> {
     ) -> Result<Hidden, BackendError> {
         let Pass {
             kind,
-            constraint,
+            constraint: _,
             prompt_end,
             hook,
         } = pass;
-        // No plan host or part sees the constraint: a forced token would be silently ignored.
-        if let Some(constraint) = &constraint
-            && !constraint.fixed.is_empty()
-        {
-            return Err(BackendError::new(
-                H::DEVICE,
-                format!(
-                    "a planned walk does not apply an output constraint's {} fixed tokens",
-                    constraint.fixed.len()
-                ),
-            ));
-        }
         let rows: usize = segments.iter().map(|segment| segment.rows.len()).sum();
         let scratch = self.scratch()?;
         let plan = PlanPass { kind, prompt_end };
@@ -982,12 +955,6 @@ impl<H: PlanHost> Walk for PlanWalk<H> {
         }
         let scratch = self.scratch()?;
         plan_head(&*self.host, &scratch, rows)
-    }
-
-    /// The rows a pass did not keep are forgotten, not rewound: a verify pass's rejected rows
-    /// sit past the kept prefix in the lane, and the next row overwrites them.
-    fn keep(&self, seq: &mut Self::Seq, to: usize) -> Result<(), BackendError> {
-        seq.keep(to)
     }
 }
 
@@ -1078,259 +1045,5 @@ mod tests {
                 (StepRole::Ffn, PartKind::DenseMlp),
             ]
         );
-    }
-
-    /// A toy host for the window bookkeeping: two segments, no layers, and windows of at most
-    /// two rows, so a window may end inside a segment and the next continues it.
-    struct ToyHost {
-        windows: std::sync::Mutex<Vec<WindowRecord>>,
-    }
-
-    /// One recorded window: its number, the pass row it starts at, the rows it runs from each
-    /// segment, and the rows each segment holds after it.
-    type WindowRecord = (usize, usize, Vec<usize>, Vec<usize>);
-
-    #[derive(Default)]
-    struct ToyLane;
-
-    impl PlanLane for ToyLane {
-        const DEVICE: &'static str = "toy";
-        fn save(&mut self, _at: usize) -> Result<(), BackendError> {
-            Ok(())
-        }
-        fn restore(&mut self, _to: usize) -> Result<(), BackendError> {
-            Ok(())
-        }
-        fn clear(&mut self) -> Result<(), BackendError> {
-            Ok(())
-        }
-        fn room(&self, _positions: usize, _reset: bool) -> bool {
-            true
-        }
-    }
-
-    struct ToyParts;
-
-    impl PartHost for ToyParts {
-        type Pass<'a> = ();
-        type Open<'a> = ();
-        type Handle = ();
-    }
-
-    impl PlanHost for ToyHost {
-        type Parts = ToyParts;
-        type Frame = ();
-        type Lane = ToyLane;
-        type Scratch = ();
-        type Mode = ();
-        type Drafter = crate::Absent<&'static str>;
-        type Vision = crate::NoVision;
-        const DEVICE: &'static str = "toy";
-        const CAPABILITIES: crate::WalkCapabilities = crate::WalkCapabilities {
-            passes: crate::PassMask::ALL,
-            segments: crate::Segments::Many,
-            state: crate::StateKind::None,
-            group: sparkflash_model::ledger::State::Off("one process"),
-            compute: crate::ComputeDeclaration::none(
-                "the toy walk runs no tensor cores",
-                "the toy walk runs no tensor cores",
-                "the toy walk stores BF16",
-                "the toy walk keeps no rewind point",
-            ),
-        };
-        fn layers(&self) -> usize {
-            0
-        }
-        fn branches(&self, _layer: usize) -> &[PlanBranch<ToyParts, ()>] {
-            &[]
-        }
-        fn vocab(&self) -> usize {
-            8
-        }
-        fn pass_rows(&self) -> usize {
-            16
-        }
-        fn limits(&self) -> crate::Limits {
-            crate::Limits::new(16, 64)
-        }
-        fn scratch(_this: &Arc<Self>, _rows: usize) -> Result<(), BackendError> {
-            Ok(())
-        }
-        fn lane(_this: &Arc<Self>) -> Result<ToyLane, BackendError> {
-            Ok(ToyLane)
-        }
-        fn drafter(_this: &Arc<Self>) -> Result<crate::Absent<&'static str>, BackendError> {
-            Ok(crate::Absent("the toy walk drafts nothing"))
-        }
-        fn mode(&self, _pass: PlanPass, _rows: usize) {}
-        fn windows(
-            &self,
-            _pass: PlanPass,
-            segments: &PlanRows<'_, '_, ToyLane>,
-        ) -> Result<Vec<usize>, BackendError> {
-            let rows: usize = segments.iter().map(|(_, ids)| ids.len()).sum();
-            Ok((0..rows.div_ceil(2))
-                .map(|at| 2.min(rows - at * 2))
-                .collect())
-        }
-        fn begin_window(
-            &self,
-            _scratch: &(),
-            segments: &mut PlanRows<'_, '_, ToyLane>,
-            window: &PlanWindow,
-        ) -> Result<(), BackendError> {
-            self.windows.lock().expect("the toy host's windows").push((
-                window.number,
-                window.first,
-                segments.iter().map(|(_, ids)| ids.len()).collect(),
-                window.after.clone(),
-            ));
-            Ok(())
-        }
-        fn back(&self, _lane: &mut ToyLane, _reach: usize) -> Result<(), BackendError> {
-            Ok(())
-        }
-        fn embed(&self, _scratch: &(), _ids: &[u32]) -> Result<(), BackendError> {
-            Ok(())
-        }
-        fn enter(&self, _scratch: &(), _frame: &(), _rows: usize) -> Result<(), BackendError> {
-            Ok(())
-        }
-        fn pass<'a>(
-            &'a self,
-            _scratch: &'a (),
-            _segments: &'a [(&'a mut PlanSeq<ToyLane>, &'a [u32])],
-            _layer: usize,
-            _slot: usize,
-            _rows: usize,
-            _mode: (),
-        ) {
-        }
-        fn leave(
-            &self,
-            _scratch: &(),
-            _frame: &(),
-            _next: Option<&()>,
-            _summed: bool,
-            _rows: usize,
-        ) -> Result<(), BackendError> {
-            Ok(())
-        }
-        fn residual(&self, _scratch: &(), _rows: usize) -> Result<Vec<f32>, BackendError> {
-            Ok(Vec::new())
-        }
-        fn logits(
-            &self,
-            _scratch: &(),
-            _first: usize,
-            count: usize,
-        ) -> Result<Vec<f32>, BackendError> {
-            Ok(vec![0.0; count * 8])
-        }
-        fn choices(
-            &self,
-            _scratch: &(),
-            _first: usize,
-            count: usize,
-        ) -> Result<Vec<u32>, BackendError> {
-            Ok(vec![0; count])
-        }
-    }
-
-    /// A window may end inside a segment: the next window carries the segment's rest and the
-    /// rows it takes after, and every segment's history gets all of its ids once.
-    #[test]
-    fn a_window_may_end_inside_a_segment_and_the_next_continues_it() {
-        let host = Arc::new(ToyHost {
-            windows: std::sync::Mutex::new(Vec::new()),
-        });
-        let walk = PlanWalk::new(Arc::clone(&host), 1).expect("the toy walk opens");
-        let mut first = walk.open().expect("a first sequence");
-        let mut second = walk.open().expect("a second sequence");
-        let hidden = walk
-            .walk(
-                &mut [
-                    Segment::new(&mut first, &[1, 2, 3]),
-                    Segment::new(&mut second, &[4, 5, 6, 7]),
-                ],
-                Pass::bulk(7),
-            )
-            .expect("the toy walk runs");
-        assert_eq!(hidden.rows, 7, "the pass's rows, not a window's");
-        let windows = host.windows.lock().expect("the toy host's windows");
-        assert_eq!(windows.len(), 4, "{windows:?}");
-        assert_eq!(
-            (windows[0].0, windows[0].1, &windows[0].2[..]),
-            (0, 0, &[2][..])
-        );
-        assert_eq!(windows[1].0, 1);
-        assert_eq!(windows[1].1, 2, "the second window starts at pass row 2");
-        assert_eq!(windows[1].2, vec![1, 1], "one row of each segment");
-        assert_eq!(
-            windows[1].3,
-            vec![0, 3],
-            "the rows each segment holds after"
-        );
-        assert_eq!(windows[2].2, vec![2]);
-        assert_eq!(windows[2].3, vec![1], "the segment's last row is next");
-        assert_eq!(windows[3].2, vec![1]);
-        assert_eq!(windows[3].3, vec![0], "the pass ends with this window");
-        assert_eq!(first.history(), &[1, 2, 3]);
-        assert_eq!(second.history(), &[4, 5, 6, 7]);
-    }
-
-    /// A verify pass's rejected rows are dropped from the plan sequence: [Walk::keep] forgets
-    /// them without a device rewind, and the next row is written at the kept prefix's end.
-    #[test]
-    fn a_kept_prefix_drops_the_rows_a_pass_did_not_keep() {
-        let host = Arc::new(ToyHost {
-            windows: std::sync::Mutex::new(Vec::new()),
-        });
-        let walk = PlanWalk::new(Arc::clone(&host), 1).expect("the toy walk opens");
-        let mut seq = walk.open().expect("a sequence");
-        walk.walk(
-            &mut [Segment::new(&mut seq, &[1, 2, 3, 4])],
-            Pass::verify(4, crate::OutputConstraint::new(&[], 4)),
-        )
-        .expect("the verify pass");
-        assert_eq!(seq.position(), 4);
-        walk.keep(&mut seq, 2).expect("the kept prefix");
-        assert_eq!(seq.position(), 2);
-        assert_eq!(seq.history(), &[1, 2]);
-    }
-
-    /// No plan host or part sees a pass's output constraint, so a fixed token would be silently
-    /// ignored: the walk refuses one by name before any host runs.
-    #[test]
-    fn a_planned_walk_refuses_a_fixed_output_constraint() {
-        let host = Arc::new(ToyHost {
-            windows: std::sync::Mutex::new(Vec::new()),
-        });
-        let walk = PlanWalk::new(Arc::clone(&host), 1).expect("the toy walk opens");
-        let mut seq = walk.open().expect("a sequence");
-        let error = match walk.walk(
-            &mut [Segment::new(&mut seq, &[1, 2])],
-            Pass::verify(2, crate::OutputConstraint::new(&[7, 8], 2)),
-        ) {
-            Ok(_) => panic!("the planned walk applied a fixed token it cannot see"),
-            Err(error) => error,
-        };
-        assert!(error.message().contains("fixed tokens"), "{error}");
-        assert_eq!(seq.position(), 0, "the refused pass walked its rows");
-    }
-    /// A request that reads the row keeps it: the device head may choose a greedy row on the
-    /// device only when nothing scores it afterwards.
-    #[test]
-    fn a_logprob_request_keeps_the_row_the_sampler_would_have_chosen_on_the_device() {
-        let sampler = Sampler::new();
-        let greedy = Sampling::default();
-        assert!(chooses_on_the_device(&sampler, &greedy));
-        assert!(!chooses_on_the_device(
-            &sampler,
-            &Sampling {
-                logprobs: true,
-                ..greedy
-            }
-        ));
     }
 }

@@ -90,7 +90,10 @@ pub mod attention;
 pub mod calls;
 pub mod codec;
 pub mod collective;
+pub mod derived_layout;
+pub mod dflare;
 pub mod dflash;
+pub mod dfly2;
 #[cfg(feature = "rdma")]
 pub mod doorbell;
 pub mod engine_plan;
@@ -108,6 +111,7 @@ pub mod parts;
 pub mod parts_backend;
 pub mod plan;
 pub mod projection;
+pub mod relative_walk;
 pub mod resolver;
 pub mod roles;
 pub mod sampler;
@@ -115,6 +119,7 @@ pub mod scan;
 pub mod scan_report;
 pub mod slot_pack;
 pub mod tensor_plan;
+pub mod tiled;
 
 pub mod gdn;
 pub mod gemv;

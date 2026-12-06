@@ -46,7 +46,7 @@ Every command ran with `--test-threads=1`. Logs and exit codes are in
 | Test / command | Host | Result | What it proves, or what it needs |
 |---|---|---|---|
 | `cargo build --workspace --all-targets` | aarch64 + nvcc 13.4 | **PASS**, 1m56s, 13 cubins | The tree builds for `sm_121a` on the CUDA host; no source error. |
-| `cargo test -p sparkflash-model-glm5-next -- --ignored` | aarch64 + GPU | **FAIL** (exit 101): 0 passed, 7 failed — the seven generated conformance checks | Not a code fault: the checks are stubs. First line: `the check needs a device: BackendError { code: "conformance", message: "alone = four at once needs sparkflash_model_glm5_next::walk::GlmWalk's device fixture; run scripts/onboard-gate.sh <arm>" }` at `walk.rs:1319`. Needs the arm's fixture. |
+| `cargo test -p the (deleted) GLM crate -- --ignored` | aarch64 + GPU | **FAIL** (exit 101): 0 passed, 7 failed — the seven generated conformance checks | Not a code fault: the checks are stubs. First line: `the check needs a device: BackendError { code: "conformance", message: "alone = four at once needs the_deleted_glm_crate::walk::GlmWalk's device fixture; run scripts/onboard-gate.sh <arm>" }` at `walk.rs:1319`. Needs the arm's fixture. |
 | `cargo test -p sparkflash-model-qwen4-exp -- --ignored` | aarch64 + GPU | **FAIL** (exit 101): 0 passed, 7 failed | Same seven stubs for `QwenWalk` at `device/walk.rs:930`. First: `"alone = four at once needs sparkflash_model_qwen4_exp::device::walk::QwenWalk's device fixture"`. Needs the arm's fixture. |
 | `cargo test -p sparkflash-model-dense -- --ignored` | aarch64 + GPU | **FAIL** (exit 101): 0 passed, 7 failed | Same seven stubs for `DenseWalk` at `walk.rs:745`. Needs the arm's fixture. |
 | `cargo test -p sparkflash-runtime -- --ignored` | aarch64 + GPU | **FAIL** (exit 101): 0 passed, 7 failed | Same seven stubs for the runtime's `ToyWalk` at `runtime.rs:1818`. The runtime's own `tick_trace` gate is a normal test and passes below. |
@@ -58,7 +58,7 @@ Every command ran with `--test-threads=1`. Logs and exit codes are in
 | Qwen `batch_exactness` (`tests/batch_exactness.rs`) | aarch64 + GPU | **PASS**: 4 passed | A fused batch emits what its members emit alone; one-slot, two-slot, four-on-one-prompt and reopen-cold cases all agree. |
 | Qwen `joint_off` (`tests/joint_off.rs`) | aarch64 + GPU | **PASS**: 1 passed | With `SPARKFLASH_JOINT_ROUNDS=off` each lane walks its round alone, drafts nothing, and still emits the plain tokens. |
 | Dense device head: `tests::the_cuda_head_choice_is_the_host_samplers_token_on_the_toy_rows` | aarch64 + GPU | **PASS** (0.38s) | The device `q4e_argmax_slices` picks the host `Sampler`'s token on every toy row. `the_dense_tile_and_the_row_gemv_move_a_nine_row_projection_in_the_last_bits` also passed. |
-| Full `cargo test -p sparkflash-model-glm5-next -- --test-threads=1 --no-fail-fast` | aarch64 + GPU | **FAIL**: lib 66 passed; `device_forward` 11 passed; `serve_tiny` 7 passed; `engine_builder` 2 passed, 1 failed | The failure is `a_small_checkpoint_opens_through_the_engine_builder` at `tests/engine_builder.rs:103`: `the serving boot check refuses 14 part instance(s) ... dense_mlp on sm121 at e4m3 ... hidden 256 does not equal 4096`. With real cubins embedded, the boot check (`crates/sparkflash-ops/src/parts_backend.rs:84`) resolves the 256-hidden tiny plan against the released image shapes and refuses it. Nothing else failed. |
+| Full `cargo test -p the (deleted) GLM crate -- --test-threads=1 --no-fail-fast` | aarch64 + GPU | **FAIL**: lib 66 passed; `device_forward` 11 passed; `serve_tiny` 7 passed; `engine_builder` 2 passed, 1 failed | The failure is `a_small_checkpoint_opens_through_the_engine_builder` at `tests/engine_builder.rs:103`: `the serving boot check refuses 14 part instance(s) ... dense_mlp on sm121 at e4m3 ... hidden 256 does not equal 4096`. With real cubins embedded, the boot check (`crates/sparkflash-ops/src/parts_backend.rs:84`) resolves the 256-hidden tiny plan against the released image shapes and refuses it. Nothing else failed. |
 | Full `cargo test -p sparkflash-model-qwen4-exp -- --test-threads=1 --no-fail-fast` | aarch64 + GPU | **FAIL**: every other target passed; `engine_builder` 4 passed, 1 failed | `a_tiny_checkpoint_opens_through_the_engine_builder` fails the same way at `tests/engine_builder.rs:103`: the 32-hidden/64-vocab tiny plan is refused by the boot check (`vocab 64 is not a multiple of 128`, `hidden 32 is not a multiple of 256`, ...). This is the GPU-build form of the tiny fixture, not a token difference. |
 | Full `cargo test -p sparkflash-model-dense -- --test-threads=1` | aarch64 + GPU | **PASS**: 17 passed, 7 ignored | The dense arm's CPU tests and its two device tests pass; the seven ignored are the conformance stubs. |
 | Full `cargo test -p sparkflash-runtime -- --test-threads=1` | aarch64 + GPU | **PASS**: 69 passed, 7 ignored; `tick_trace` 1 passed; doctests 2 passed | The runtime's scheduling and strategy tests, including the committed tick trace, pass on aarch64. |
@@ -74,7 +74,7 @@ Every command ran with `--test-threads=1`. Logs and exit codes are in
 * `decode_mma_device` is **(a) a missing fixture** when `SPARKFLASH_KERNEL_DIR` is unset. Here
   the directory was assembled from the build's 53 PTX files and the test passed.
 * The `engine_builder` failures are **genuine device-only failures** (b) of the tiny fixture
-  against the real image boot check, at `crates/sparkflash-model-glm5-next/tests/engine_builder.rs:103`
+  against the real image boot check, at `the (deleted) GLM crate's tests/engine_builder.rs:103`
   and `crates/sparkflash-model-qwen4-exp/tests/engine_builder.rs:103`; the refusal is raised at
   `crates/sparkflash-ops/src/parts_backend.rs:84`. They are independent of the three arm moves and
   are not fixed here.
@@ -108,11 +108,11 @@ The seven checks above were stubs at that tip. Now each arm supplies a `WalkFixt
 | Arm | Command | Result |
 |---|---|---|
 | runtime | `cargo test -p sparkflash-runtime --lib conformance:: -- --ignored --nocapture` | 5 PASS; `drafted = plain` SKIP (the toy walk has no drafter); `TP 1 = TP 2 = TP 4` SKIP: `TP 2: the toy walk has one rank; there is no TP group` |
-| GLM | `cargo test -p sparkflash-model-glm5-next --lib conformance:: -- --ignored --nocapture` | 7 passed: whole prompt / alone = four / continued = cold / rewound = cold / no unrecorded widening / drafted = plain PASS; TP SKIP for the missing group |
+| GLM | `cargo test -p the (deleted) GLM crate --lib conformance:: -- --ignored --nocapture` | 7 passed: whole prompt / alone = four / continued = cold / rewound = cold / no unrecorded widening / drafted = plain PASS; TP SKIP for the missing group |
 | Qwen | `cargo test -p sparkflash-model-qwen4-exp --lib conformance:: -- --ignored --nocapture` | 7 passed, same five plus drafted = plain PASS; TP SKIP for the missing group |
 | Inkling | `cargo test -p sparkflash-model-inkling2 --lib conformance:: -- --ignored --nocapture` | 7 passed, same five plus drafted = plain PASS; TP SKIP for the missing group |
 | dense | `cargo test -p sparkflash-model-dense --lib conformance:: -- --ignored --nocapture` | 5 PASS; drafted = plain SKIP (dense declares no drafter); TP SKIP |
-| GLM builder | `cargo test -p sparkflash-model-glm5-next --test engine_builder a_serving_fixture_passes_the_boot_check_and_opens -- --nocapture` | PASS: `serving_fixture` passes `PartsDeviceRank::open` and opens the arm on the same plan |
+| GLM builder | `cargo test -p the (deleted) GLM crate --test engine_builder a_serving_fixture_passes_the_boot_check_and_opens -- --nocapture` | PASS: `serving_fixture` passes `PartsDeviceRank::open` and opens the arm on the same plan |
 
 The fixture notes that matter:
 

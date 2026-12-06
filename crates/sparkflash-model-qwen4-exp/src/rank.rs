@@ -299,8 +299,8 @@ impl Tp4RankApi for QwenTp4Rank {
     fn metrics(&self) -> Tp4RankMetrics {
         Tp4RankMetrics {
             load_ms: self.load_ms,
-            // Like the GLM arm, the collective and the resident bytes are not instrumented here;
-            // the fields report zero rather than a number nobody measured.
+            // As in the (deleted) GLM arm, the collective and the resident bytes are not
+            // instrumented here; the fields report zero rather than a number nobody measured.
             resident_cache_bytes: 0,
             resident_cache_tensors: 0,
             reduce_calls: 0,

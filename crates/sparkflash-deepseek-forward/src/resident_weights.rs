@@ -36,14 +36,24 @@ use crate::plan::ModelConfig;
 use sparkflash_device::arena::{
     ArenaAllocator, ArenaTensor, ResidentArena, TensorLayout, tile_b12x,
 };
-use sparkflash_device::resident::{ResidentGroup, ResidentPlan};
+use sparkflash_device::resident::{OperandLayout, ResidentGroup, ResidentPlan};
+use sparkflash_engine::config::Mixer;
+use sparkflash_engine::tensor::{self, scale_of};
 use sparkflash_engine::weights::WeightSource;
 use sparkflash_kernels::cuda_driver::Deviceptr;
 use sparkflash_kernels::mxfp8_ref::b12x_buffer_bytes;
 use sparkflash_model::format::StoredFormat;
 /// Host seams are row-major BF16 weights with no scale grid and no device kernel; they are
 /// computed on the host (CompressorCache / IndexerWeights) and must never enter the device bind.
+///
+/// A stated stack has no host seam: its pooled indexer's keys and head weights are device
+/// operands of the stated walk.
 fn is_host_seam_weight(name: &str) -> bool {
+    !crate::plan::stated_stack() && is_release_host_seam(name)
+}
+
+/// The release's host-seam names ([is_host_seam_weight]).
+fn is_release_host_seam(name: &str) -> bool {
     name.contains(".compressor.wgate.")
         || name.contains(".compressor.wkv.")
         || name.contains("indexer.weights_proj.")
@@ -105,7 +115,7 @@ impl ResidentAttention {
                     .map_err(|error| format!("{name}: {error}"))?;
                 let tiled =
                     tile_b12x(&raw, cols, inner).map_err(|error| format!("{name}: {error}"))?;
-                let scale_name = format!("{}.scale", name.trim_end_matches(".weight"));
+                let scale_name = scale_of(&name);
                 let scales = source
                     .read(&scale_name)
                     .map_err(|error| format!("{scale_name}: {error}"))?;
@@ -184,7 +194,7 @@ impl ResidentAttention {
                 slice.bytes
             ));
         }
-        let scale_name = format!("{}.scale", name.trim_end_matches(".weight"));
+        let scale_name = scale_of(name);
         let expected_scales = cols.div_ceil(32) * inner.div_ceil(32);
         let Some(scale) = self.arena.slice(&scale_name) else {
             return Err(format!("{name}: resident weight without its scale grid"));
@@ -235,6 +245,11 @@ pub fn rank_attention_geometry(
         ));
     }
     let wide = config.n_heads * config.head_dim;
+    let dim = config.dim;
+    // The released MLA's low-rank widths, each read once: the query's rank, and the grouped
+    // output's groups and their summed rank.
+    let q_lora = config.q_lora_rank;
+    let (o_groups, o_inner) = (config.o_groups, config.o_groups * config.o_lora_rank);
     let split = |value: usize, axis: &str, name: &str| -> Result<usize, String> {
         if !value.is_multiple_of(world) {
             return Err(format!(
@@ -245,34 +260,153 @@ pub fn rank_attention_geometry(
     };
     let mut map = BTreeMap::new();
     for layer in 0..config.n_layers {
+        let mixer = config
+            .mixer(layer)
+            .map_err(|error| format!("rank_attention_geometry: {error}"))?;
+        let stacked: Vec<(&str, (usize, usize))> = match mixer {
+            // A grouped-query block: wq/wk/wv split their output rows (the rank's heads; a
+            // gated wq's rows pair each query head with its gate head, so a rank's share is whole
+            // pairs), wo its inner axis, as the resident plan shards them; the q/k norms' gains
+            // whole where the layout states them.
+            Mixer::Gqa(gqa) => {
+                let query = split(gqa.heads * gqa.head_dim, "cols", "wq")?;
+                let kv = split(gqa.kv_heads * gqa.head_dim, "cols", "wk/wv")?;
+                let names = tensor::GQA_TENSORS;
+                let mut shapes = vec![
+                    (names.q, (if gqa.gated { 2 * query } else { query }, dim)),
+                    (names.k, (kv, dim)),
+                    (names.v, (kv, dim)),
+                    (names.o, (dim, query)),
+                ];
+                if gqa.qk_norm == Some(true) {
+                    shapes.push((names.q_norm, (gqa.head_dim, 1)));
+                    shapes.push((names.k_norm, (gqa.head_dim, 1)));
+                }
+                // A sparse grouped-query block's mean-pooled indexer, whole on every rank: its
+                // one projection (the index heads, then the one raw key head) and its two gains.
+                if crate::plan::layer_claim_if(layer, names.index_qk).is_some() {
+                    let index = config.index_head_dim;
+                    shapes.push((names.index_qk, ((config.index_n_heads + 1) * index, dim)));
+                    shapes.push((names.index_q_norm, (index, 1)));
+                    shapes.push((names.index_k_norm, (index, 1)));
+                }
+                shapes
+            }
+            // A Gated DeltaNet block: every projection whole on every rank, as the resident plan
+            // keeps it, and the conv, decay vectors and gated norm its body reads beside them (BF16,
+            // bound by their stored bytes).
+            Mixer::Gdn(gdn) => {
+                let (key, value) = (gdn.key_heads * gdn.key_dim, gdn.value_heads * gdn.value_dim);
+                let names = tensor::GDN_TENSORS;
+                vec![
+                    (names.qkv, (2 * key + value, dim)),
+                    (names.z, (value, dim)),
+                    (names.b, (gdn.value_heads, dim)),
+                    (names.a, (gdn.value_heads, dim)),
+                    (names.out, (dim, value)),
+                    (names.conv, (2 * key + value, gdn.conv)),
+                    (names.a_log, (gdn.value_heads, 1)),
+                    (names.dt_bias, (gdn.value_heads, 1)),
+                    (names.norm, (gdn.value_dim, 1)),
+                ]
+            }
+            // A Kimi Delta Attention block split by heads, as its layout states: q, k, v, their
+            // convs, the second halves of the gates, the write strength and the decay vectors
+            // take the rank's heads; f_a, g_a and the norm stay whole, and o_proj splits its
+            // inner axis (a partial the base sums).
+            Mixer::Kda(kda) => {
+                let heads = split(kda.heads, "heads", "Kimi Delta Attention")?;
+                let width = heads * kda.head_dim;
+                let low = kda.head_dim;
+                let names = tensor::KDA_TENSORS;
+                let mut shapes = Vec::new();
+                for name in names.qkv {
+                    shapes.push((name, (width, dim)));
+                }
+                for name in names.conv {
+                    shapes.push((name, (width, kda.conv)));
+                }
+                for [first, second] in [names.forget, names.gate] {
+                    shapes.push((first, (low, dim)));
+                    shapes.push((second, (width, low)));
+                }
+                shapes.extend([
+                    (names.b, (heads, dim)),
+                    (names.a_log, (heads, 1)),
+                    (names.dt_bias, (width, 1)),
+                    (names.norm, (kda.head_dim, 1)),
+                    (names.out, (dim, width)),
+                ]);
+                shapes
+            }
+            // A stated stack's absorbed MLA, with its pooled indexer on an index source; the
+            // description crate states the shapes beside the names.
+            Mixer::Mla if crate::plan::stated_stack() => {
+                let heads = split(config.n_heads, "heads", "the absorbed MLA")?;
+                tensor::absorbed_mla_rank_shapes(config, layer, heads)
+                    .map_err(|error| format!("rank_attention_geometry: {error}"))?
+            }
+            Mixer::Mla => Vec::new(),
+            // Relative attention (doc 09 A) split by heads, as its layout states: the query,
+            // relative-state, gate and sink projections take the rank's heads, the key and value
+            // projections (and a full layer's tap projections) its key/value heads, and wo its
+            // inner axis (a partial the base sums).
+            Mixer::Relative { geometry, windowed } => {
+                let heads = split(geometry.heads, "heads", "relative attention")?;
+                let kv_heads = split(geometry.kv_heads, "key/value heads", "relative attention")?;
+                let (query, kv) = (heads * geometry.head_dim, kv_heads * geometry.head_dim);
+                let names = tensor::RELATIVE_TENSORS;
+                let mut shapes = vec![
+                    (names.q, (query, dim)),
+                    (names.k, (kv, dim)),
+                    (names.v, (kv, dim)),
+                    (names.o, (dim, query)),
+                    (names.rel, (heads * geometry.d_rel, dim)),
+                    (names.gate, (query, dim)),
+                    (names.sink, (heads, dim)),
+                ];
+                if !windowed {
+                    let taps = config.short_conv.map(|conv| conv.kernel).ok_or_else(|| {
+                        format!(
+                            "rank_attention_geometry: layer {layer}'s relative attention \
+                                 reads a short convolution and the stack states none"
+                        )
+                    })?;
+                    for name in names.conv_proj {
+                        shapes.push((name, (kv_heads * taps, dim)));
+                    }
+                }
+                shapes
+            }
+        };
+        if !stacked.is_empty() {
+            for (tail, shape) in stacked {
+                map.insert(crate::plan::layer_claim(layer, tail).to_owned(), shape);
+            }
+            continue;
+        }
         // Replicated: the whole projection on every rank.
         map.insert(
             crate::plan::layer_claim(layer, "attn.wq_a.weight").to_owned(),
-            (config.q_lora_rank, config.dim),
+            (q_lora, dim),
         );
         map.insert(
             crate::plan::layer_claim(layer, "attn.wkv.weight").to_owned(),
-            (config.head_dim, config.dim),
+            (config.head_dim, dim),
         );
         // Column: split cols (the kernel's output rows) across ranks.
         map.insert(
             crate::plan::layer_claim(layer, "attn.wq_b.weight").to_owned(),
-            (split(wide, "cols", "wq_b")?, config.q_lora_rank),
+            (split(wide, "cols", "wq_b")?, q_lora),
         );
         map.insert(
             crate::plan::layer_claim(layer, "attn.wo_a.weight").to_owned(),
-            (
-                split(config.o_groups * config.o_lora_rank, "cols", "wo_a")?,
-                wide / config.o_groups,
-            ),
+            (split(o_inner, "cols", "wo_a")?, wide / o_groups),
         );
         // Row: split inner (the kernel's reduction width) across ranks.
         map.insert(
             crate::plan::layer_claim(layer, "attn.wo_b.weight").to_owned(),
-            (
-                config.dim,
-                split(config.o_groups * config.o_lora_rank, "inner", "wo_b")?,
-            ),
+            (dim, split(o_inner, "inner", "wo_b")?),
         );
     }
     Ok(map)
@@ -368,6 +502,11 @@ pub fn rank_attention_plan_shapes(
         }
     }
     for layer in crate::plan::layers_with_fact("index_source", true) {
+        // A grouped-query block's indexer is the mean-pooled one, stated with its block above;
+        // `wq_b` is the latent indexer's query projection, which only an MLA block claims.
+        if matches!(config.mixer(layer), Ok(Mixer::Gqa(_))) {
+            continue;
+        }
         map.insert(
             crate::plan::layer_claim(layer, "attn.indexer.wq_b.weight").to_owned(),
             (
@@ -382,7 +521,8 @@ pub fn rank_attention_plan_shapes(
 /// The ten stored per-layer tensors the whole-layer device seam bodies read and the attention
 /// projection bind cannot carry: the six mHC tensors, the two block norms and the q/kv norms. Every
 /// one is planned as a stored operand (no B12x payload, no scale grid), which is why it is not in
-/// the attention projection table and why this class binds it by stored_bytes instead of a geometry.
+/// the attention projection table and why this class binds it by this rank's stored slice instead
+/// of a B12x geometry.
 ///
 /// The list is (plan-name suffix, planned format), in the order a reader meets them: the two block
 /// norms the seam bodies take as norm_w, then the q/kv norms the attention body reads, then the mHC
@@ -408,8 +548,17 @@ pub const MHC_SEAM_PARTS: [(&str, StoredFormat); 10] = [
 pub fn mhc_seam_plan_names(config: &ModelConfig) -> Vec<String> {
     let mut names = Vec::with_capacity(config.n_layers * MHC_SEAM_PARTS.len());
     for layer in 0..config.n_layers {
+        // A block claims the ones its parts hold: a grouped-query block has no q/kv norm.
         for (suffix, _dtype) in MHC_SEAM_PARTS {
-            names.push(crate::plan::layer_claim(layer, suffix).to_owned());
+            if let Some(name) = crate::plan::layer_claim_if(layer, suffix) {
+                // The class is the backbone's. A vision block is claimed under its own block
+                // index, which shares this index space from zero, so `vision.blocks.0.attn.q_norm.weight`
+                // ends with the same suffix a backbone q norm does and must not answer for it —
+                // that put 383 expected names against the released checkpoint's 382.
+                if name.starts_with("layers.") {
+                    names.push(name.to_owned());
+                }
+            }
         }
     }
     names
@@ -478,8 +627,17 @@ fn mhc_seam_bound_shards<'a>(
     let mut selected = Vec::with_capacity(config.n_layers * MHC_SEAM_PARTS.len());
     for layer in 0..config.n_layers {
         for (suffix, format) in MHC_SEAM_PARTS {
-            let name = crate::plan::layer_claim(layer, suffix);
+            let Some(name) = crate::plan::layer_claim_if(layer, suffix) else {
+                continue;
+            };
             if let Some(shard) = by_name.get(name) {
+                // A stated stack's mix weight is the type its layout states (the producer's: BF16
+                // or F32, unscaled), which its stated walk reads as it is.
+                let stated_mix = crate::plan::stated_stack() && suffix.ends_with("_fn");
+                let format = match shard.format {
+                    Some(stated @ (StoredFormat::BF16 | StoredFormat::F32)) if stated_mix => stated,
+                    _ => format,
+                };
                 selected.push((*shard, format));
             }
         }
@@ -540,7 +698,9 @@ pub fn bind_rank_mhc_seam(
                 shard.name
             )
         })?;
-        let expected_bytes = shard.stored_bytes as usize;
+        // This rank's slice, not the whole tensor: the seam class is replicated today, so the two
+        // agree, and a future split seam cannot pass a world-blind comparison here.
+        let expected_bytes = usize::try_from(shard.shard_bytes).unwrap_or(usize::MAX);
         if slice.bytes != expected_bytes {
             return Err(format!(
                 "{}: arena slice is {} bytes but the stored {} layout expects {expected_bytes} bytes (no B12x, no scale)",
@@ -864,11 +1024,14 @@ pub struct RankBind {
 /// `RankBind`: the (weight, scales) pointers the kernels must be launched with plus the named
 /// coverage report of this pass.
 ///
-/// This is the bind-time byte check the seam relies on: the weight slice must be exactly the B12x
-/// payload for the (cols, inner) the kernel will read, and the scale slice exactly the 32x32 grid,
-/// or the bind fails naming the tensor rather than launching on the wrong bytes. Every table key
-/// that is resident in this rank's plan must be bound: a missing entry means the arena and the
-/// expected-shape table disagree, which is a bug, not a fallback.
+/// This is the bind-time byte check the seam relies on: the weight slice must be exactly the
+/// operand the plan records for this rank - the B12x payload for the (cols, inner) the kernel will
+/// read, or the stored slice's own bytes - and a B12x scale slice exactly the 32x32 grid, or the
+/// bind fails naming the tensor rather than launching on the wrong bytes. Both sides are the
+/// per-rank plan: the expectation is `shard.operand_layout()`, never the whole tensor's stored
+/// length, so a row-split tensor is checked against the slice the arena actually holds. Every
+/// table key that is resident in this rank's plan must be bound: a missing entry means the arena
+/// and the expected-shape table disagree, which is a bug, not a fallback.
 ///
 /// # Errors
 /// A missing arena slice, a payload whose bytes do not match the geometry, or a table key the plan
@@ -900,17 +1063,26 @@ pub fn bind_rank_attention(
                 shard.name
             )
         })?;
-        match sparkflash_device::arena::b12x_layout(shard) {
-            Some((cols, inner, _block)) => {
-                let expected_weight = b12x_buffer_bytes(cols, inner);
+        // The expected bytes are this rank's planned operand, never the whole tensor: a row-split
+        // tensor's arena slice is `shard_bytes`, so an expectation read from `stored_bytes` would
+        // hold at world 1 and refuse every wider world by a factor of the world.
+        match shard.operand_layout() {
+            OperandLayout::B12x {
+                cols,
+                inner,
+                weight_bytes,
+                scale_bytes,
+                ..
+            } => {
+                let expected_weight = usize::try_from(weight_bytes).unwrap_or(usize::MAX);
                 if weight.bytes != expected_weight {
                     return Err(format!(
                         "{}: arena slice is {} bytes but the {cols}x{inner} B12x payload is {expected_weight}",
                         shard.name, weight.bytes
                     ));
                 }
-                let scale_name = format!("{}.scale", shard.name.trim_end_matches(".weight"));
-                let expected_scale = cols.div_ceil(32) * inner.div_ceil(32);
+                let scale_name = scale_of(&shard.name);
+                let expected_scale = usize::try_from(scale_bytes).unwrap_or(usize::MAX);
                 let scales = arena.slice(&scale_name).ok_or_else(|| {
                     format!("{scale_name}: no arena slice for the weight's scale grid")
                 })?;
@@ -922,36 +1094,34 @@ pub fn bind_rank_attention(
                 }
                 bound.insert(shard.name.clone(), (weight.ptr, scales.ptr));
             }
-            None => {
-                if let Some((cols, inner)) = sparkflash_device::arena::b12x_hostw_layout(shard) {
-                    let expected = b12x_buffer_bytes(cols, inner) * 2;
-                    if weight.layout != TensorLayout::B12xBf16 {
-                        return Err(format!(
-                            "{}: arena slice has layout {}, expected B12xBf16 for BF16 attention",
-                            shard.name,
-                            weight.layout.as_str()
-                        ));
-                    }
-                    if weight.bytes != expected {
-                        return Err(format!(
-                            "{}: arena slice is {} bytes but the {cols}x{inner} B12x BF16 payload is {expected}",
-                            shard.name, weight.bytes
-                        ));
-                    }
-                    bound.insert(shard.name.clone(), (weight.ptr, weight.ptr));
-                    continue;
-                }
-                let expected = shard.stored_bytes as usize;
+            OperandLayout::Stored { bytes, .. } => {
+                let expected = usize::try_from(bytes).unwrap_or(usize::MAX);
                 if weight.bytes != expected {
                     return Err(format!(
-                        "{}: arena slice is {} bytes but the stored {} layout expects {expected} bytes (no B12x, no scale)",
+                        "{}: arena slice is {} bytes but this rank's stored {} slice is {expected} bytes (no B12x, no scale)",
                         shard.name, weight.bytes, shard.dtype
                     ));
                 }
-                // No scale grid exists for a stored tensor. The weight pointer is repeated so the
-                // tuple stays non-null; consumers must select the stored path by dtype and never
-                // read this second field (currently only the host CompressorCache reads wgate).
-                bound.insert(shard.name.clone(), (weight.ptr, weight.ptr));
+                // A scaled stored class (a dense FP8 class the B12x bodies do not read) keeps its
+                // scale plane as stored, beside the weight: the dense format route reads that
+                // plane, so the pair carries it, and a missing plane is refused rather than the
+                // codes read as their own scales. An unscaled tensor has no plane; the weight
+                // pointer is repeated so the tuple stays non-null, and its consumers select the
+                // stored path by dtype and never read the second field.
+                let scaled = shard.format.is_some_and(|format| !format.is_unscaled());
+                let scales = if scaled {
+                    let scale_name = scale_of(&shard.name);
+                    let plane = arena.slice(&scale_name).ok_or_else(|| {
+                        format!(
+                            "{scale_name}: no arena slice for the stored scale plane of the scaled class {}",
+                            shard.name
+                        )
+                    })?;
+                    plane.ptr
+                } else {
+                    weight.ptr
+                };
+                bound.insert(shard.name.clone(), (weight.ptr, scales));
             }
         }
     }
@@ -986,6 +1156,9 @@ pub enum Matrix {
     Up,
     /// Down projection (w2).
     Down,
+    /// The gate and up projections in one matrix, their rows interleaved (w13: row `2c` the
+    /// gate of column `c`, `2c + 1` its up; `moe.gate_up = interleaved`).
+    GateUp,
 }
 
 impl Matrix {
@@ -996,6 +1169,7 @@ impl Matrix {
             Self::Gate => "w1",
             Self::Up => "w3",
             Self::Down => "w2",
+            Self::GateUp => "w13",
         }
     }
 }
@@ -1039,6 +1213,11 @@ pub struct MatrixBind {
 pub struct MoeBind {
     /// (layer, expert, matrix) -> arena pointers.
     pub routed: BTreeMap<(usize, usize, Matrix), MatrixBind>,
+    /// (layer, expert, matrix) -> the two tensor-wide factor leaves of a layer whose expert
+    /// format carries an NVFP4 convention ([NvFp4Wide::leaves] order); absent elsewhere.
+    ///
+    /// [NvFp4Wide::leaves]: sparkflash_model::format::NvFp4Wide::leaves
+    pub routed_wide: BTreeMap<(usize, usize, Matrix), [Deviceptr; 2]>,
     /// (layer, matrix) -> arena pointers.
     pub shared: BTreeMap<(usize, Matrix), MatrixBind>,
     /// (layer, router part) -> arena pointer.
@@ -1056,6 +1235,15 @@ impl MoeBind {
         Some([
             *self.routed.get(&(layer, expert, Matrix::Gate))?,
             *self.routed.get(&(layer, expert, Matrix::Up))?,
+            *self.routed.get(&(layer, expert, Matrix::Down))?,
+        ])
+    }
+
+    /// One routed expert's interleaved gate/up (`w13`) and down, if both bound.
+    #[must_use]
+    pub fn expert_interleaved(&self, layer: usize, expert: usize) -> Option<[MatrixBind; 2]> {
+        Some([
+            *self.routed.get(&(layer, expert, Matrix::GateUp))?,
             *self.routed.get(&(layer, expert, Matrix::Down))?,
         ])
     }
@@ -1081,8 +1269,9 @@ pub struct TailBind {
     pub embed: Deviceptr,
     /// head.weight row shard [vocab / world, dim] BF16.
     pub head: Deviceptr,
-    /// norm.weight [dim] BF16 (replicated).
-    pub norm: Deviceptr,
+    /// norm.weight [dim] BF16 (replicated); none on a stack with no final norm (the low-rank
+    /// residual's head folds through its own connection, doc 09 H).
+    pub norm: Option<Deviceptr>,
 }
 
 /// The resident plan's tensors by the class the four-rank arm gives them, so no resident tensor is
@@ -1192,6 +1381,7 @@ fn matrix_and_scale(name: &str) -> Option<(Matrix, bool)> {
         "w1" => Matrix::Gate,
         "w3" => Matrix::Up,
         "w2" => Matrix::Down,
+        "w13" => Matrix::GateUp,
         _ => return None,
     };
     Some((matrix, scale))
@@ -1274,9 +1464,37 @@ pub fn resident_plan_census(
 
 /// Binds one plan weight shard (and its scale grid when the plan carries one) to the arena.
 ///
-/// The byte check is the same rule for every class: a B12x-served FP8 weight must be exactly the
-/// tiled payload for its (cols, inner), a stored tensor exactly its rank shard's bytes, and a scale
-/// grid exactly its rank shard's bytes.
+/// The bytes a planned shard's arena slice holds in `layout`: the 640-wide K rows of a padded MoE
+/// down projection, the share held to its tile ([sparkflash_device::resident::ShareFill], an NVFP4
+/// expert's 160 columns as 192 at TP 4, the rest zero), the tiled payload of a B12x-served FP8
+/// weight, else the rank shard's bytes. A padded-share slice whose plan holds no fill is refused
+/// by name: the file and the plan disagree on what the rank holds.
+fn planned_slice_bytes(
+    shard: &sparkflash_device::resident::ResidentShard,
+    layout: TensorLayout,
+) -> Result<usize, String> {
+    if layout == TensorLayout::MoePadded640
+        && let Some((rows, _unpadded, padded_row)) =
+            sparkflash_device::arena::moe_padded_640_layout(shard)
+    {
+        return Ok(rows * padded_row);
+    }
+    if layout == TensorLayout::PaddedShare {
+        return shard.fill.map(|fill| fill.bytes()).ok_or_else(|| {
+            format!(
+                "{}: the arena holds a padded share, but this rank's plan holds the share as read",
+                shard.name
+            )
+        });
+    }
+    Ok(match sparkflash_device::arena::b12x_layout(shard) {
+        Some((cols, inner, _block)) => b12x_buffer_bytes(cols, inner),
+        None => shard.shard_bytes as usize,
+    })
+}
+
+/// The byte check is the same rule for every class ([planned_slice_bytes]) over the weight and
+/// its scale grid.
 fn bind_plan_pair(
     arena: &ResidentArena,
     shard: &sparkflash_device::resident::ResidentShard,
@@ -1288,46 +1506,20 @@ fn bind_plan_pair(
             shard.name
         )
     })?;
-    let expected_weight = if weight.layout == TensorLayout::MoePadded640
-        && let Some((rows, _unpadded, padded_row)) =
-            sparkflash_device::arena::moe_padded_640_layout(shard)
-    {
-        rows * padded_row
-    } else if let Some((cols, inner)) = sparkflash_device::arena::b12x_hostw_layout(shard) {
-        if weight.layout != TensorLayout::B12xBf16 {
-            return Err(format!(
-                "{}: arena slice has layout {}, expected B12xBf16 for BF16 attention",
-                shard.name,
-                weight.layout.as_str()
-            ));
-        }
-        b12x_buffer_bytes(cols, inner) * 2
-    } else {
-        match sparkflash_device::arena::b12x_layout(shard) {
-            Some((cols, inner, _block)) => b12x_buffer_bytes(cols, inner),
-            None => shard.shard_bytes as usize,
-        }
-    };
+    let expected_weight = planned_slice_bytes(shard, weight.layout)?;
     if weight.bytes != expected_weight {
         return Err(format!(
             "{}: arena slice is {} bytes but this rank's planned payload is {expected_weight}",
             shard.name, weight.bytes
         ));
     }
-    let scale_name = format!("{}.scale", shard.name.trim_end_matches(".weight"));
+    let scale_name = scale_of(&shard.name);
     let scales = match by_name.get(scale_name.as_str()) {
         Some(scale_shard) => {
             let slice = arena
                 .slice(&scale_name)
                 .ok_or_else(|| format!("{scale_name}: no arena slice for the scale grid"))?;
-            let expected_scale = if slice.layout == TensorLayout::MoePadded640
-                && let Some((rows, _unpadded, padded_row)) =
-                    sparkflash_device::arena::moe_padded_640_layout(scale_shard)
-            {
-                rows * padded_row
-            } else {
-                scale_shard.shard_bytes as usize
-            };
+            let expected_scale = planned_slice_bytes(scale_shard, slice.layout)?;
             if slice.bytes != expected_scale {
                 return Err(format!(
                     "{scale_name}: arena slice is {} bytes but this rank's planned grid is {expected_scale}",
@@ -1366,35 +1558,74 @@ pub fn moe_expected_sets(config: &ModelConfig) -> MoeExpectedSets {
     let mut down: BTreeSet<String> = BTreeSet::new();
     let mut shared: BTreeSet<String> = BTreeSet::new();
     let mut router: BTreeSet<String> = BTreeSet::new();
+    // The description states how the routed gate and up rows are stored (a stack that
+    // interleaves them stores the one `w13`) and whether a shared expert stands beside them
+    // (Inkling's stack has none, and claims none).
+    let values = crate::plan::description().values();
+    let gate_up_matrices: &[Matrix] = if values.stated().interleaved_gate_up {
+        &[Matrix::GateUp]
+    } else {
+        &[Matrix::Gate, Matrix::Up]
+    };
+    let shared_matrices: &[Matrix] = if values.n_shared_experts == 0 {
+        &[]
+    } else {
+        &[Matrix::Gate, Matrix::Up, Matrix::Down]
+    };
     for layer in 0..config.n_layers {
+        // A dense-FFN block carries no MoE class: its gated MLP is staged with the shared experts'
+        // gather ([crate::plan::layer_mlp]).
+        if !crate::plan::block_has_part(layer, sparkflash_model::Part::Moe) {
+            continue;
+        }
+        // A layer whose expert format carries an NVFP4 convention stores its two factors beside
+        // every matrix; the set names them so a plan that dropped one is refused here.
+        let wide = config
+            .expert_format_at(layer)
+            .map_or(sparkflash_model::format::NvFp4Wide::None, |format| {
+                format.tensor_wide()
+            });
         for expert in 0..config.n_routed_experts {
-            for matrix in [Matrix::Gate, Matrix::Up] {
+            for &matrix in gate_up_matrices {
                 let base = crate::plan::layer_claim(
                     layer,
                     &format!("ffn.experts.{expert}.{}.weight", matrix.as_str()),
                 )
                 .to_owned();
                 gate_up.insert(base.clone());
-                gate_up.insert(format!("{}.scale", base.trim_end_matches(".weight")));
+                gate_up.insert(scale_of(&base));
+                gate_up.extend(wide_leaf_names(&base, wide));
             }
             let base = crate::plan::layer_claim(layer, &format!("ffn.experts.{expert}.w2.weight"))
                 .to_owned();
             down.insert(base.clone());
-            down.insert(format!("{}.scale", base.trim_end_matches(".weight")));
+            down.insert(scale_of(&base));
+            down.extend(wide_leaf_names(&base, wide));
         }
-        for matrix in [Matrix::Gate, Matrix::Up, Matrix::Down] {
+        for &matrix in shared_matrices {
             let base = crate::plan::layer_claim(
                 layer,
                 &format!("ffn.shared_experts.{}.weight", matrix.as_str()),
             )
             .to_owned();
             shared.insert(base.clone());
-            shared.insert(format!("{}.scale", base.trim_end_matches(".weight")));
+            shared.insert(scale_of(&base));
         }
-        for part in [RouterPart::Weight, RouterPart::Bias, RouterPart::BiasVl] {
+        // A router that selects on its scores alone (a softmax stack's) stores no selection bias,
+        // and its stack claims none.
+        let parts: &[RouterPart] = if values.stated().unbiased_router {
+            &[RouterPart::Weight]
+        } else {
+            &[RouterPart::Weight, RouterPart::Bias]
+        };
+        for &part in parts {
             router.insert(
                 crate::plan::layer_claim(layer, &format!("ffn.gate.{}", part.as_str())).to_owned(),
             );
+        }
+        // The image-span bias is a vision stack's: a stack whose gate has none claims none.
+        if let Some(name) = crate::plan::layer_claim_if(layer, "ffn.gate.bias_vl") {
+            router.insert(name.to_owned());
         }
     }
     MoeExpectedSets {
@@ -1403,6 +1634,28 @@ pub fn moe_expected_sets(config: &ModelConfig) -> MoeExpectedSets {
         shared,
         router,
     }
+}
+
+/// The factor leaves an NVFP4 convention stores beside the weight `base` (`<matrix>.weight`).
+fn wide_leaf_names(base: &str, wide: sparkflash_model::format::NvFp4Wide) -> Vec<String> {
+    let matrix = tensor::matrix(base);
+    wide.leaves()
+        .into_iter()
+        .flatten()
+        .map(|leaf| format!("{matrix}.{leaf}"))
+        .collect()
+}
+
+/// The (matrix, factor index) a routed expert's tensor-wide factor leaf names, for any NVFP4
+/// convention's spelling.
+fn wide_leaf(name: &str) -> Option<(Matrix, usize)> {
+    use sparkflash_model::format::NvFp4Wide;
+    let (matrix_name, leaf) = name.rsplit_once('.')?;
+    let index = [NvFp4Wide::Folded, NvFp4Wide::Outer]
+        .into_iter()
+        .find_map(|wide| wide.leaves()?.iter().position(|known| *known == leaf))?;
+    let (matrix, _) = matrix_and_scale(&format!("{matrix_name}.weight"))?;
+    Some((matrix, index))
 }
 
 /// Binds the routed experts, shared experts and routers of one rank to its arena, with one set
@@ -1423,6 +1676,7 @@ pub fn bind_rank_moe(
         .collect();
     let empty_table: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     let mut routed: BTreeMap<(usize, usize, Matrix), MatrixBind> = BTreeMap::new();
+    let mut routed_wide: BTreeMap<(usize, usize, Matrix), [Option<Deviceptr>; 2]> = BTreeMap::new();
     let mut shared: BTreeMap<(usize, Matrix), MatrixBind> = BTreeMap::new();
     let mut router: BTreeMap<(usize, RouterPart), Deviceptr> = BTreeMap::new();
     let mut routed_gate_up: BTreeSet<String> = BTreeSet::new();
@@ -1443,6 +1697,25 @@ pub fn bind_rank_moe(
                     .ok_or_else(|| format!("{}: no layer index", shard.name))?;
                 let expert = plan_expert(&shard.name)
                     .ok_or_else(|| format!("{}: no expert index", shard.name))?;
+                if let Some((matrix, index)) = wide_leaf(&shard.name) {
+                    let slice = arena.slice(&shard.name).ok_or_else(|| {
+                        format!("{}: no arena slice for the tensor-wide factor", shard.name)
+                    })?;
+                    if slice.bytes != 4 {
+                        return Err(format!(
+                            "{}: a tensor-wide factor is one f32, the arena slice is {} bytes",
+                            shard.name, slice.bytes
+                        ));
+                    }
+                    routed_wide.entry((layer, expert, matrix)).or_default()[index] =
+                        Some(slice.ptr);
+                    match matrix {
+                        Matrix::Down => &mut routed_down,
+                        Matrix::Gate | Matrix::Up | Matrix::GateUp => &mut routed_gate_up,
+                    }
+                    .insert(shard.name.clone());
+                    continue;
+                }
                 let Some((matrix, false)) = matrix_and_scale(&shard.name) else {
                     return Err(format!(
                         "{}: a routed expert leaf is not a w1/w3/w2 weight",
@@ -1451,10 +1724,10 @@ pub fn bind_rank_moe(
                 };
                 let bind = bind_plan_pair(arena, shard, &by_name)?;
                 routed.insert((layer, expert, matrix), bind);
-                let scale = format!("{}.scale", shard.name.trim_end_matches(".weight"));
+                let scale = scale_of(&shard.name);
                 let set = match matrix {
                     Matrix::Down => &mut routed_down,
-                    Matrix::Gate | Matrix::Up => &mut routed_gate_up,
+                    Matrix::Gate | Matrix::Up | Matrix::GateUp => &mut routed_gate_up,
                 };
                 set.insert(shard.name.clone());
                 set.insert(scale);
@@ -1471,7 +1744,7 @@ pub fn bind_rank_moe(
                 let bind = bind_plan_pair(arena, shard, &by_name)?;
                 shared.insert((layer, matrix), bind);
                 shared_names.insert(shard.name.clone());
-                shared_names.insert(format!("{}.scale", shard.name.trim_end_matches(".weight")));
+                shared_names.insert(scale_of(&shard.name));
             }
             PlanClass::Router => {
                 let layer = plan_layer(&shard.name)
@@ -1594,7 +1867,14 @@ pub fn bind_rank_moe(
             ),
         }),
     ];
+    // A factor pair the plan carried only half of is refused by the coverage sets above; the
+    // pairs left are whole.
+    let routed_wide = routed_wide
+        .into_iter()
+        .filter_map(|(key, [first, second])| Some((key, [first?, second?])))
+        .collect();
     Ok(MoeBind {
+        routed_wide,
         routed,
         shared,
         router,
@@ -1631,13 +1911,21 @@ pub fn bind_rank_tail(
         }
         Ok(slice.ptr)
     };
+    // A low-rank stack folds its streams through hc_head, the stack's last norm: it states no
+    // final norm, and every other stack's is required.
+    let final_norm = !crate::plan::description().values().stated().low_rank;
     let tail = TailBind {
         embed: point("embed.weight")?,
         head: point("head.weight")?,
-        norm: point("norm.weight")?,
+        norm: if final_norm {
+            Some(point("norm.weight")?)
+        } else {
+            None
+        },
     };
     let expected: BTreeSet<String> = ["embed.weight", "head.weight", "norm.weight"]
         .into_iter()
+        .filter(|name| final_norm || *name != "norm.weight")
         .map(str::to_string)
         .collect();
     let coverage = check_bind_coverage("tail", &expected, &expected, &BTreeSet::new())?;
@@ -2180,5 +2468,35 @@ mod mhc_seam_class_tests {
         assert!(error.contains("399 bound"), "{error}");
         assert!(error.contains("layers.7.hc_ffn_scale"), "{error}");
         assert_eq!(expected.len(), mhc_seam_plan_names(&config).len());
+    }
+
+    /// A padded share binds at the bytes the rank holds (an NVFP4 expert's 160 columns as 192 at
+    /// TP 4), and a padded slice the plan holds as read is refused by name.
+    #[test]
+    fn a_padded_share_binds_at_the_bytes_the_rank_holds() {
+        use sparkflash_device::resident::{ShareKind, SplitTile};
+        let tile = Some(SplitTile {
+            axis: 0,
+            extent: 640,
+            tile: 64,
+            kind: ShareKind::Padded,
+        });
+        let name = "layers.0.ffn.experts.0.w1.weight";
+        let entries = |tile| vec![HeaderEntry::new(name, "U8", vec![640, 1280]).with_tile(tile)];
+        let tp = sparkflash_model::TpPlan::new(4, 1).expect("a rank");
+        let padded = ResidentPlan::plan_with_tp(tp, entries(tile)).expect("the padded plan");
+        let shard = padded.shards().iter().find(|s| s.name == name).expect("w1");
+        assert_eq!(
+            planned_slice_bytes(shard, TensorLayout::PaddedShare),
+            Ok(192 * 1280)
+        );
+        assert_eq!(
+            planned_slice_bytes(shard, TensorLayout::Stored),
+            Ok(160 * 1280)
+        );
+        let even = ResidentPlan::plan_with_tp(tp, entries(None)).expect("the even plan");
+        let shard = even.shards().iter().find(|s| s.name == name).expect("w1");
+        let error = planned_slice_bytes(shard, TensorLayout::PaddedShare).expect_err("refused");
+        assert!(error.contains("holds the share as read"), "{error}");
     }
 }

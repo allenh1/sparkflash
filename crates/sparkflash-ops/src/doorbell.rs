@@ -94,7 +94,7 @@ pub fn with_doorbell(
         replaces: REPLACES,
     };
     let Some(state) = write_exchange::shared_in(&cuda, world, rank, opening, Some(table), || {
-        let image = sparkflash_kernels::images::qwen4_exp_cubin();
+        let image = sparkflash_kernels::images::token_cubin();
         if image.is_empty() {
             return Err(
                 "this build carries no Qwen3.8 token image, whose image holds the exchange's \

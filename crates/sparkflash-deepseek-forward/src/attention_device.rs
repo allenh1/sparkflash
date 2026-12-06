@@ -847,7 +847,7 @@ impl AttentionDeviceBackend {
 
 fn verified_cubin(dir: &Path, name: &str) -> Result<Vec<u8>, String> {
     let path = sparkflash_device::cubins::cubin_path(dir, name);
-    if crate::plan::unpinned_second_shape() {
+    if std::env::var_os("SPARKFLASH_UNPINNED_SECOND_SHAPE").is_some() {
         return std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()));
     }
     let pin = sparkflash_kernels::baseline::pin(name)?
@@ -1275,11 +1275,12 @@ impl AttentionDeviceBackend {
             })?,
             0,
         );
-        flash_mla_csa2_seq_launch::launch(&self.cuda, self.kernels.flash_seq, &params, heads)
-            .map_err(|detail| EngineError::Shape {
+        flash_mla_csa2_seq_launch::launch(&self.cuda, self.kernels.flash_seq, &params).map_err(
+            |detail| EngineError::Shape {
                 what: "csa2 sequence attention launch".to_owned(),
                 detail,
-            })?;
+            },
+        )?;
         let mut raw = vec![0u8; heads * head_dim * 2];
         self.cuda
             .copy_dtoh(&mut raw, &self.mla.out)

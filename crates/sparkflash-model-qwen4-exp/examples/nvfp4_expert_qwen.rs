@@ -17,8 +17,8 @@
 //!
 //! It reads one released expert's gate/up/down codes, per-16 E4M3 scales and `weight_scale_2`
 //! from the checkpoint, and one real activation row from `embed_tokens.weight`. The serving arm
-//! is the embedded `q4e_expert_gate_up`/`q4e_expert_down`; the candidate is
-//! `nvfp4_prefill_qwen_{gate_up,down}_sm121` from the shared bulk-prefill tile.
+//! is the embedded `token_expert_gate_up`/`token_expert_down`; the candidate is
+//! `nvfp4_prefill_folded_{gate_up,down}_sm121` from the shared bulk-prefill tile.
 //!
 //! Gate/up: the serving arm writes the activated (`silu(gate) * up`) rows itself; the shared tile
 //! is launched twice (gate and up) and the same host `silu(gate) * up` is applied. Down: both
@@ -264,21 +264,21 @@ fn run() -> Result<(), String> {
     let shared = (2 * HIDDEN.max(INTER).div_ceil(32) * 33 * std::mem::size_of::<f32>()) as u32;
     let (_serving_gate_up_module, serving_gate_up) = cuda.load_named_shared(
         sparkflash_model_qwen4_exp::device::embedded_moe_cubin(),
-        "q4e_expert_gate_up",
+        "token_expert_gate_up",
         shared,
     )?;
     let (_serving_down_module, serving_down) = cuda.load_named_shared(
         sparkflash_model_qwen4_exp::device::embedded_moe_cubin(),
-        "q4e_expert_down",
+        "token_expert_down",
         shared,
     )?;
 
-    let cubin_path = args.cubin_dir.join("nvfp4_prefill_sm121_qwen.cubin");
+    let cubin_path = args.cubin_dir.join("nvfp4_prefill_sm121_folded.cubin");
     let cubin = std::fs::read(&cubin_path).map_err(|e| format!("{}: {e}", cubin_path.display()))?;
     let (_tile_gate_up_module, tile_gate_up) =
-        cuda.load_named(&cubin, "nvfp4_prefill_qwen_gate_up_sm121")?;
+        cuda.load_named(&cubin, "nvfp4_prefill_folded_gate_up_sm121")?;
     let (_tile_down_module, tile_down) =
-        cuda.load_named(&cubin, "nvfp4_prefill_qwen_down_sm121")?;
+        cuda.load_named(&cubin, "nvfp4_prefill_folded_down_sm121")?;
 
     let gate_grid = (((INTER as u32).div_ceil(16)), 1, 1);
     let down_grid = (((HIDDEN as u32).div_ceil(32)), 1, 1);

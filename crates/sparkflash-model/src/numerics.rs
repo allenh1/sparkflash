@@ -59,6 +59,7 @@ pub const ARCH_HOST: &str = "host";
 /// reference proves it - and it is not the proof that nothing else matters; the captured
 /// fingerprint is.
 pub const ARITHMETIC_FIELDS: &[&str] = &[
+    "runtime.on_base",
     "prefill.enabled",
     "prefill.chunk",
     "prefill.drafting_prompt",
@@ -74,6 +75,7 @@ pub const ARITHMETIC_FIELDS: &[&str] = &[
     "prefill.pair",
     "decode.tensor_cores",
     "attention.latent_cache",
+    "numerics.activations",
     "sequence.parallel",
     "sequence.overlap",
     "plan.threads",
@@ -96,6 +98,7 @@ pub const ARITHMETIC_FIELDS: &[&str] = &[
     "diagnostics.route_dump",
     "diagnostics.reduce_dump",
     "diagnostics.device_diff_dump",
+    "diagnostics.rows_dump",
     "diagnostics.generate",
     "diagnostics.print_argmax",
     "diagnostics.l2_prefetch",
@@ -113,6 +116,7 @@ pub const ARITHMETIC_FIELDS: &[&str] = &[
     "diagnostics.tolerance_arm",
     "diagnostics.router_twin",
     "diagnostics.head_host_assembly",
+    "diagnostics.crate_arithmetic",
     "diagnostics.resident_attention",
     "drafter.logits",
     "drafter.head_tiled",
@@ -124,7 +128,6 @@ pub const ARITHMETIC_FIELDS: &[&str] = &[
     "diagnostics.layer_device",
     "diagnostics.prefix_cache",
     "diagnostics.prefix_reuse_min_rows",
-    "diagnostics.unpinned_second_shape",
 ];
 
 /// The profile fields that cannot change the bits a request gets, each because an invariance gate
@@ -133,6 +136,7 @@ pub const ARITHMETIC_FIELDS: &[&str] = &[
 /// Every [crate::profile::ENV_OVERRIDES] field is in exactly one of the two lists; a test keeps a
 /// new override from landing unclassified.
 pub const NEUTRAL_FIELDS: &[&str] = &[
+    "diagnostics.setup_trace",
     "runtime.context_tokens",
     "runtime.concurrency",
     "runtime.lane_memory_mb",
@@ -148,6 +152,9 @@ pub const NEUTRAL_FIELDS: &[&str] = &[
     "prefill.warmup",
     "prefill.warmup_steps",
     "prefill.tick_ahead",
+    // Each output column is the same sum in the same order at any band count (native-experts-bench
+    // --bands holds the mix bit-identical; served greedy equal).
+    "prefill.expert_down_bands",
     "prefill.decode_share",
     "prefill.deadline_ms",
     "prefill.index_pack_append",
@@ -167,6 +174,7 @@ pub const NEUTRAL_FIELDS: &[&str] = &[
     "speculation.row_ms",
     "speculation.batch_spec_cost",
     "speculation.drafter",
+    "speculation.draft_window",
     "diagnostics.profile",
     "diagnostics.probe",
     "diagnostics.trace",
@@ -203,6 +211,7 @@ pub const NEUTRAL_FIELDS: &[&str] = &[
     "drafter.seqs",
     "drafter.seed_split",
     "drafter.row_table",
+    "diagnostics.group_trace",
 ];
 
 /// The arithmetic switches an arm still reads directly, outside the profile table, until their
@@ -498,15 +507,14 @@ pub struct ConfigEntry {
     /// The quality report a declared change committed; required from version 2 on.
     #[serde(default)]
     pub report: Option<String>,
-    /// The owner's recorded approval of this entry's one declared change, when it landed before
-    /// the global prerequisites did (docs/NUMERICS.md §5).
-    #[serde(default)]
-    pub approved: Option<Approval>,
     /// The date the reference was captured (YYYY-MM-DD).
     pub captured: String,
     /// What a reader should know about this entry.
     #[serde(default)]
     pub note: Option<String>,
+    /// The owner's recorded approval of the change this version declared, if it landed under one.
+    #[serde(default)]
+    pub approved: Option<Approval>,
 }
 
 impl ConfigEntry {
@@ -593,9 +601,7 @@ pub struct RetiredEntry {
     pub arch: String,
     /// The last version it served.
     pub version: u32,
-    /// Why it was retired: the configuration was removed, or the change it is served at has no
-    /// capture in this world (a served world whose entry a later version superseded without a
-    /// recapture keeps its last capture here and reports `unregistered` at boot).
+    /// Why it was retired.
     pub reason: String,
     /// The capture the retired version left in history, when it had one: a path under
     /// `references/`. A retired configuration keeps its last reference named, so the declaration

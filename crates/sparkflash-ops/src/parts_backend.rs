@@ -75,36 +75,11 @@ impl PartsDeviceRank {
         weights: &dyn WeightSource,
         context: PlanContext,
     ) -> Result<Self, PlanError> {
-        Self::open_inner(plan, weights, context, true)
-    }
-
-    /// [Self::open] without the aggregate serving boot check.
-    ///
-    /// For a caller that already ran [crate::resolver::KernelResolver::boot_check_serving] over the same plan: the
-    /// CLI's `check_plan` does so before a single-node arm opens, and `--synthetic` opens no plan
-    /// at all. The weight and kernel checks are the same as [Self::open].
-    ///
-    /// # Errors
-    /// As [Self::open], without the aggregate prefill/decode body refusal.
-    pub fn open_after_boot_check(
-        plan: &EnginePlan,
-        weights: &dyn WeightSource,
-        context: PlanContext,
-    ) -> Result<Self, PlanError> {
-        Self::open_inner(plan, weights, context, false)
-    }
-
-    fn open_inner(
-        plan: &EnginePlan,
-        weights: &dyn WeightSource,
-        context: PlanContext,
-        boot_check: bool,
-    ) -> Result<Self, PlanError> {
         let resolver = context.resolver();
         // The language-only serving set: every released document plans a vision tower, but no
         // arm in this tree stages one, so the boot gate must not demand a tower body.
         let serving = crate::parts::serving_language(context.target());
-        if boot_check && let Err(errors) = resolver.boot_check_serving(plan, &serving) {
+        if let Err(errors) = resolver.boot_check_serving(plan, &serving) {
             let reasons: Vec<String> = errors.iter().map(ToString::to_string).collect();
             return Err(PlanError::Invalid(format!(
                 "the serving boot check refuses {} part instance(s) in the prefill and decode \

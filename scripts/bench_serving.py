@@ -163,9 +163,8 @@ def main():
     )
     if all(row["accept"] == 0.0 for rows in measured.values() for row in rows):
         print(
-            "accept 0.00 throughout: the server is not verifying drafts. A fused batch verifies\n"
-            "only with SPARKFLASH_QWEN4_FUSE_SPEC=1, and a session verifies only when a drafter\n"
-            "loaded (the startup line names it)."
+            "accept 0.00 throughout: the server is not verifying drafts. A session verifies only\n"
+            "when a drafter loaded (the startup line names it)."
         )
     return 0
 

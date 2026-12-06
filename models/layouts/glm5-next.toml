@@ -148,7 +148,13 @@ order = [
 ]
 
 [stacks.draft]
-order = ["mtp"]
+order = [
+  "rms_norm",
+  "mla_attention",
+  "sparse_indexer",
+  "moe",
+  "mtp",
+]
 
 [stacks.vision]
 order = [
@@ -168,10 +174,136 @@ part = "vision_position"
 [[stacks.vision.parts.facts]]
 name = "position"
 value = "rotary"
+# The tower's wiring, each from the producer reference. modeling_glm5_next.py:1568-1583 is an
+# RMSNorm (mean square in f32, the normalised value cast back before the weight) at the vision
+# config's rms_norm_eps; 1698-1725 are the blocks, whose qkv and proj carry biases and whose
+# attention normalises q and k per head (1623-1624); 1525-1542 is the gated MLP at the config's
+# swiglu_limit; 1832-1837 is a stride-2 2 x 2 convolution from the ViT width to the output width,
+# and 1545-1565 the merger: proj, a LayerNorm, GELU, then a clamped gated SwiGLU.
+[[stacks.vision.parts]]
+part = "vision_norm"
+[[stacks.vision.parts.facts]]
+name = "norm"
+value = "rms"
+[[stacks.vision.parts.facts]]
+name = "norm_epsilon"
+value = { key = "vision_config.rms_norm_eps" }
+
+[[stacks.vision.parts]]
+part = "vision_attention"
+[[stacks.vision.parts.facts]]
+name = "attention_bias"
+value = true
+[[stacks.vision.parts.facts]]
+name = "qk_norm"
+value = true
+
+[[stacks.vision.parts]]
+part = "vision_mlp"
+[[stacks.vision.parts.facts]]
+name = "activation"
+value = "swiglu"
+
+[[stacks.vision.parts]]
+part = "vision_merger"
+[[stacks.vision.parts.facts]]
+name = "downsample"
+value = "conv"
+[[stacks.vision.parts.facts]]
+name = "merger_activation"
+value = "swiglu"
+[[stacks.vision.parts.facts]]
+name = "merger_final_norm"
+value = false
+
+# The language stack's wiring that no config key states, each from the producer reference.
+# The stream and every module output take the config's dtype; the producer casts to f32 only
+# where a fact below says so, and the base computes in no wider and no narrower type.
+#
+# modeling_glm5_next.py:74-79: the RMSNorm takes its mean square in f32 and casts the
+# normalised value back to the input dtype before the weight.
+[[stacks.language.parts]]
+part = "rms_norm"
+[[stacks.language.parts.facts]]
+name = "accumulate"
+value = "f32"
+
+# modeling_glm5_next.py:300-303: the flattened streams are widened to f32, normed with the
+# weightless norm (215, at rms_norm_eps) and mixed by the BF16 weight widened to f32, with no
+# activation quantiser on the input; 304-324: the coefficients and the Sinkhorn stay f32;
+# 1336-1346: post and comb are cast to the stream dtype before the stream update; 336 and
+# 1510: the head folds the streams by their unweighted mean; 295, 1297 and 1324: each sublayer
+# collapses the streams with the pre-mix its own connection just computed.
+[[stacks.language.parts]]
+part = "manifold_hyper_connection"
+[[stacks.language.parts.facts]]
+name = "collapse"
+value = "own_mix"
+[[stacks.language.parts.facts]]
+name = "mix_input"
+value = "f32"
+[[stacks.language.parts.facts]]
+name = "coefficients"
+value = "f32"
+[[stacks.language.parts.facts]]
+name = "stream_update"
+value = { key = "text_config.dtype" }
+[[stacks.language.parts.facts]]
+name = "head_fold"
+value = "mean"
+
+# modeling_glm5_next.py: the sparse layers are the V3 form, q_a/q_b, kv_a_proj_with_mqa and
+# kv_b with a plain o_proj (the tensor index below proves each), absorbed through kv_b; 1093:
+# the softmax runs in f32 and its probabilities are cast back to the query's dtype.
+[[stacks.language.parts]]
+part = "mla_attention"
+[[stacks.language.parts.facts]]
+name = "form"
+value = "absorbed"
+[[stacks.language.parts.facts]]
+name = "softmax"
+value = "f32"
+[[stacks.language.parts.facts]]
+name = "probabilities"
+value = "query"
+
+# modeling_glm5_next.py:862 and 866: the pooled scores and the head weights are f32; 999: the
+# pool's gate-plus-position logits take their softmax in f32; 800: the index keys' LayerNorm
+# (weight and bias) is built at eps 1e-6, which no config key states.
+[[stacks.language.parts]]
+part = "sparse_indexer"
+[[stacks.language.parts.facts]]
+name = "scores"
+value = "f32"
+[[stacks.language.parts.facts]]
+name = "pool_softmax"
+value = "f32"
+[[stacks.language.parts.facts]]
+name = "key_norm_eps"
+value = 1e-6
+
+# modeling_glm5_next.py:357-358: the forget gate and decay are f32; 476 and 533: the chunked
+# and recurrent forms run in f32; 763: the recurrent state is stored f32; 385-391: the gated
+# output norm is strict f32, weight and gate included.
+[[stacks.language.parts]]
+part = "kda_scan"
+[[stacks.language.parts.facts]]
+name = "decay"
+value = "f32"
+[[stacks.language.parts.facts]]
+name = "recurrence"
+value = "f32"
+[[stacks.language.parts.facts]]
+name = "state"
+value = "f32"
+[[stacks.language.parts.facts]]
+name = "output_norm"
+value = "f32"
 
 # The language backbone.
 [[tensor]]
 name = "model.language_model.embed_tokens.weight"
+slot = "embed.weight"
 part = "embedding"
 role = "embedding"
 dtype = "bf16"
@@ -180,6 +312,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.language_model.norm.weight"
+slot = "norm.weight"
 part = "rms_norm"
 role = "norm"
 dtype = "bf16"
@@ -188,6 +321,7 @@ split = "whole"
 
 [[tensor]]
 name = "lm_head.weight"
+slot = "head.weight"
 part = "lm_head"
 role = "lm_head"
 dtype = "bf16"
@@ -196,6 +330,7 @@ split = "rows"
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.input_layernorm.weight"
+slot = "layers.{layer}.attn_norm.weight"
 part = "rms_norm"
 role = "norm"
 dtype = "bf16"
@@ -205,6 +340,7 @@ repeat = "layers"
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.post_attention_layernorm.weight"
+slot = "layers.{layer}.ffn_norm.weight"
 part = "rms_norm"
 role = "norm"
 dtype = "bf16"
@@ -216,6 +352,7 @@ repeat = "layers"
 # base is one row per mixer, and its scale is three f32 entries (modeling line 1436).
 [[tensor]]
 name = "model.language_model.layers.{layer}.hc_attn_fn"
+slot = "layers.{layer}.hc_attn_fn"
 part = "hyper_connection"
 role = "hyper"
 dtype = "bf16"
@@ -225,6 +362,7 @@ repeat = "layers"
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.hc_attn_base"
+slot = "layers.{layer}.hc_attn_base"
 part = "hyper_connection"
 role = "hyper"
 dtype = "f32"
@@ -234,6 +372,7 @@ repeat = "layers"
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.hc_attn_scale"
+slot = "layers.{layer}.hc_attn_scale"
 part = "hyper_connection"
 role = "hyper"
 dtype = "f32"
@@ -243,6 +382,7 @@ repeat = "layers"
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.hc_ffn_fn"
+slot = "layers.{layer}.hc_ffn_fn"
 part = "hyper_connection"
 role = "hyper"
 dtype = "bf16"
@@ -252,6 +392,7 @@ repeat = "layers"
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.hc_ffn_base"
+slot = "layers.{layer}.hc_ffn_base"
 part = "hyper_connection"
 role = "hyper"
 dtype = "f32"
@@ -261,6 +402,7 @@ repeat = "layers"
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.hc_ffn_scale"
+slot = "layers.{layer}.hc_ffn_scale"
 part = "hyper_connection"
 role = "hyper"
 dtype = "f32"
@@ -272,6 +414,7 @@ repeat = "layers"
 # convolution is [width, 1, taps], and the two gate projections are low-rank.
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.q_proj.weight"
+slot = "layers.{layer}.attn.q_proj.weight"
 part = "kda_scan"
 role = "attention"
 dtype = "bf16"
@@ -282,6 +425,7 @@ when = { attention = "kda" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.k_proj.weight"
+slot = "layers.{layer}.attn.k_proj.weight"
 part = "kda_scan"
 role = "attention"
 dtype = "bf16"
@@ -292,6 +436,7 @@ when = { attention = "kda" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.v_proj.weight"
+slot = "layers.{layer}.attn.v_proj.weight"
 part = "kda_scan"
 role = "attention"
 dtype = "bf16"
@@ -302,6 +447,7 @@ when = { attention = "kda" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.q_conv1d.weight"
+slot = "layers.{layer}.attn.q_conv1d.weight"
 part = "kda_scan"
 role = "attention"
 dtype = "bf16"
@@ -312,6 +458,7 @@ when = { attention = "kda" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.k_conv1d.weight"
+slot = "layers.{layer}.attn.k_conv1d.weight"
 part = "kda_scan"
 role = "attention"
 dtype = "bf16"
@@ -322,6 +469,7 @@ when = { attention = "kda" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.v_conv1d.weight"
+slot = "layers.{layer}.attn.v_conv1d.weight"
 part = "kda_scan"
 role = "attention"
 dtype = "bf16"
@@ -332,6 +480,7 @@ when = { attention = "kda" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.f_a_proj.weight"
+slot = "layers.{layer}.attn.f_a_proj.weight"
 part = "kda_scan"
 role = "attention"
 dtype = "bf16"
@@ -342,6 +491,7 @@ when = { attention = "kda" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.f_b_proj.weight"
+slot = "layers.{layer}.attn.f_b_proj.weight"
 part = "kda_scan"
 role = "attention"
 dtype = "bf16"
@@ -352,6 +502,7 @@ when = { attention = "kda" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.g_a_proj.weight"
+slot = "layers.{layer}.attn.g_a_proj.weight"
 part = "kda_scan"
 role = "attention"
 dtype = "bf16"
@@ -362,6 +513,7 @@ when = { attention = "kda" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.g_b_proj.weight"
+slot = "layers.{layer}.attn.g_b_proj.weight"
 part = "kda_scan"
 role = "attention"
 dtype = "bf16"
@@ -372,6 +524,7 @@ when = { attention = "kda" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.b_proj.weight"
+slot = "layers.{layer}.attn.b_proj.weight"
 part = "kda_scan"
 role = "attention"
 dtype = "bf16"
@@ -382,6 +535,7 @@ when = { attention = "kda" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.A_log"
+slot = "layers.{layer}.attn.A_log"
 part = "kda_scan"
 role = "attention"
 dtype = "f32"
@@ -392,6 +546,7 @@ when = { attention = "kda" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.dt_bias"
+slot = "layers.{layer}.attn.dt_bias"
 part = "kda_scan"
 role = "attention"
 dtype = "f32"
@@ -402,6 +557,7 @@ when = { attention = "kda" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.o_norm.weight"
+slot = "layers.{layer}.attn.o_norm.weight"
 part = "kda_scan"
 role = "attention"
 dtype = "bf16"
@@ -412,6 +568,7 @@ when = { attention = "kda" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.o_proj.weight"
+slot = "layers.{layer}.attn.o_proj.weight"
 part = "kda_scan"
 role = "attention"
 dtype = "bf16"
@@ -423,6 +580,7 @@ when = { attention = "kda" }
 # Sparse MLA (deepseek_sparse_attention layers).
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.q_a_proj.weight"
+slot = "layers.{layer}.attn.wq_a.weight"
 part = "mla_attention"
 role = "attention"
 dtype = "dense"
@@ -433,7 +591,8 @@ when = { attention = "mla" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.q_a_proj.weight"
-part = "mtp"
+slot = "mtp.{stage}.attn.wq_a.weight"
+part = "mla_attention"
 role = "mtp"
 dtype = "dense"
 shape = ["q_lora", "hidden"]
@@ -443,6 +602,7 @@ when = { attention = "mla" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.q_a_layernorm.weight"
+slot = "layers.{layer}.attn.q_norm.weight"
 part = "mla_attention"
 role = "attention"
 dtype = "bf16"
@@ -453,7 +613,8 @@ when = { attention = "mla" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.q_a_layernorm.weight"
-part = "mtp"
+slot = "mtp.{stage}.attn.q_norm.weight"
+part = "mla_attention"
 role = "mtp"
 dtype = "bf16"
 shape = ["q_lora"]
@@ -463,6 +624,7 @@ when = { attention = "mla" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.q_b_proj.weight"
+slot = "layers.{layer}.attn.wq_b.weight"
 part = "mla_attention"
 role = "attention"
 dtype = "dense"
@@ -473,7 +635,8 @@ when = { attention = "mla" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.q_b_proj.weight"
-part = "mtp"
+slot = "mtp.{stage}.attn.wq_b.weight"
+part = "mla_attention"
 role = "mtp"
 dtype = "dense"
 shape = ["heads * nope", "q_lora"]
@@ -483,6 +646,7 @@ when = { attention = "mla" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.kv_a_proj_with_mqa.weight"
+slot = "layers.{layer}.attn.wkv.weight"
 part = "mla_attention"
 role = "attention"
 dtype = "dense"
@@ -493,7 +657,8 @@ when = { attention = "mla" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.kv_a_proj_with_mqa.weight"
-part = "mtp"
+slot = "mtp.{stage}.attn.wkv.weight"
+part = "mla_attention"
 role = "mtp"
 dtype = "dense"
 shape = ["kv_lora", "hidden"]
@@ -503,6 +668,7 @@ when = { attention = "mla" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.kv_a_layernorm.weight"
+slot = "layers.{layer}.attn.kv_norm.weight"
 part = "mla_attention"
 role = "attention"
 dtype = "bf16"
@@ -513,7 +679,8 @@ when = { attention = "mla" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.kv_a_layernorm.weight"
-part = "mtp"
+slot = "mtp.{stage}.attn.kv_norm.weight"
+part = "mla_attention"
 role = "mtp"
 dtype = "bf16"
 shape = ["kv_lora"]
@@ -523,6 +690,7 @@ when = { attention = "mla" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.kv_b_proj.weight"
+slot = "layers.{layer}.attn.wkv_b.weight"
 part = "mla_attention"
 role = "attention"
 dtype = "bf16"
@@ -533,7 +701,8 @@ when = { attention = "mla" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.kv_b_proj.weight"
-part = "mtp"
+slot = "mtp.{stage}.attn.wkv_b.weight"
+part = "mla_attention"
 role = "mtp"
 dtype = "bf16"
 shape = ["heads * (nope + v_head)", "kv_lora"]
@@ -543,6 +712,7 @@ when = { attention = "mla" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.o_proj.weight"
+slot = "layers.{layer}.attn.wo.weight"
 part = "mla_attention"
 role = "attention"
 dtype = "dense"
@@ -554,7 +724,8 @@ when = { attention = "mla" }
 # The sparse indexer (modeling line 1958-2082).
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.o_proj.weight"
-part = "mtp"
+slot = "mtp.{stage}.attn.wo.weight"
+part = "mla_attention"
 role = "mtp"
 dtype = "dense"
 shape = ["hidden", "heads * v_head"]
@@ -565,6 +736,7 @@ when = { attention = "mla" }
 # The sparse indexer (modeling line 1958-2082).
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.indexer.wq_b.weight"
+slot = "layers.{layer}.attn.indexer.wq_b.weight"
 part = "sparse_indexer"
 role = "indexer"
 dtype = "bf16"
@@ -575,7 +747,8 @@ when = { attention = "mla", indexer = true }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.indexer.wq_b.weight"
-part = "mtp"
+slot = "mtp.{stage}.attn.indexer.wq_b.weight"
+part = "sparse_indexer"
 role = "mtp"
 dtype = "bf16"
 shape = ["index_heads * index_dim", "q_lora"]
@@ -585,6 +758,7 @@ when = { attention = "mla", indexer = true }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.indexer.wk.weight"
+slot = "layers.{layer}.attn.indexer.wk.weight"
 part = "sparse_indexer"
 role = "indexer"
 dtype = "bf16"
@@ -595,7 +769,8 @@ when = { attention = "mla", indexer = true }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.indexer.wk.weight"
-part = "mtp"
+slot = "mtp.{stage}.attn.indexer.wk.weight"
+part = "sparse_indexer"
 role = "mtp"
 dtype = "bf16"
 shape = ["index_dim", "hidden"]
@@ -605,6 +780,7 @@ when = { attention = "mla", indexer = true }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.indexer.k_norm.weight"
+slot = "layers.{layer}.attn.indexer.k_norm.weight"
 part = "sparse_indexer"
 role = "indexer"
 dtype = "bf16"
@@ -615,7 +791,8 @@ when = { attention = "mla", indexer = true }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.indexer.k_norm.weight"
-part = "mtp"
+slot = "mtp.{stage}.attn.indexer.k_norm.weight"
+part = "sparse_indexer"
 role = "mtp"
 dtype = "bf16"
 shape = ["index_dim"]
@@ -625,6 +802,7 @@ when = { attention = "mla", indexer = true }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.indexer.k_norm.bias"
+slot = "layers.{layer}.attn.indexer.k_norm.bias"
 part = "sparse_indexer"
 role = "indexer"
 dtype = "bf16"
@@ -635,7 +813,8 @@ when = { attention = "mla", indexer = true }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.indexer.k_norm.bias"
-part = "mtp"
+slot = "mtp.{stage}.attn.indexer.k_norm.bias"
+part = "sparse_indexer"
 role = "mtp"
 dtype = "bf16"
 shape = ["index_dim"]
@@ -645,6 +824,7 @@ when = { attention = "mla", indexer = true }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.indexer.weights_proj.weight"
+slot = "layers.{layer}.attn.indexer.weights_proj.weight"
 part = "sparse_indexer"
 role = "indexer"
 dtype = "bf16"
@@ -655,7 +835,8 @@ when = { attention = "mla", indexer = true }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.indexer.weights_proj.weight"
-part = "mtp"
+slot = "mtp.{stage}.attn.indexer.weights_proj.weight"
+part = "sparse_indexer"
 role = "mtp"
 dtype = "bf16"
 shape = ["index_heads", "hidden"]
@@ -665,6 +846,7 @@ when = { attention = "mla", indexer = true }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.indexer.index_kpool_compress_gate"
+slot = "layers.{layer}.attn.indexer.kpool_gate"
 part = "sparse_indexer"
 role = "indexer"
 dtype = "bf16"
@@ -675,7 +857,8 @@ when = { attention = "mla", indexer = true }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.indexer.index_kpool_compress_gate"
-part = "mtp"
+slot = "mtp.{stage}.attn.indexer.kpool_gate"
+part = "sparse_indexer"
 role = "mtp"
 dtype = "bf16"
 shape = ["index_dim", "hidden"]
@@ -685,6 +868,7 @@ when = { attention = "mla", indexer = true }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.indexer.index_kpool_compress_ape"
+slot = "layers.{layer}.attn.indexer.kpool_ape"
 part = "sparse_indexer"
 role = "indexer"
 dtype = "bf16"
@@ -696,7 +880,8 @@ when = { attention = "mla", indexer = true }
 # Dense and routed feed-forward blocks.
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.indexer.index_kpool_compress_ape"
-part = "mtp"
+slot = "mtp.{stage}.attn.indexer.kpool_ape"
+part = "sparse_indexer"
 role = "mtp"
 dtype = "bf16"
 shape = ["index_pool", "index_dim"]
@@ -707,6 +892,7 @@ when = { attention = "mla", indexer = true }
 # Dense and routed feed-forward blocks.
 [[tensor]]
 name = "model.language_model.layers.{layer}.mlp.gate_proj.weight"
+slot = "layers.{layer}.ffn.w1.weight"
 part = "dense_mlp"
 role = "dense_mlp"
 dtype = "dense"
@@ -717,6 +903,7 @@ when = { ffn = "dense" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.mlp.up_proj.weight"
+slot = "layers.{layer}.ffn.w3.weight"
 part = "dense_mlp"
 role = "dense_mlp"
 dtype = "dense"
@@ -727,6 +914,7 @@ when = { ffn = "dense" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.mlp.down_proj.weight"
+slot = "layers.{layer}.ffn.w2.weight"
 part = "dense_mlp"
 role = "dense_mlp"
 dtype = "dense"
@@ -737,6 +925,7 @@ when = { ffn = "dense" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.mlp.gate.weight"
+slot = "layers.{layer}.ffn.gate.weight"
 part = "moe"
 role = "router"
 dtype = "bf16"
@@ -747,7 +936,8 @@ when = { ffn = "moe" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.mlp.gate.weight"
-part = "mtp"
+slot = "mtp.{stage}.ffn.gate.weight"
+part = "moe"
 role = "mtp"
 dtype = "bf16"
 shape = ["routed", "hidden"]
@@ -757,6 +947,7 @@ when = { ffn = "moe" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.mlp.gate.e_score_correction_bias"
+slot = "layers.{layer}.ffn.gate.bias"
 part = "moe"
 role = "router"
 dtype = "f32"
@@ -767,7 +958,8 @@ when = { ffn = "moe" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.mlp.gate.e_score_correction_bias"
-part = "mtp"
+slot = "mtp.{stage}.ffn.gate.bias"
+part = "moe"
 role = "mtp"
 dtype = "f32"
 shape = ["routed"]
@@ -777,6 +969,7 @@ when = { ffn = "moe" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.mlp.shared_experts.gate_proj.weight"
+slot = "layers.{layer}.ffn.shared_experts.w1.weight"
 part = "moe"
 role = "shared_expert"
 dtype = "dense"
@@ -787,7 +980,8 @@ when = { ffn = "moe" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.mlp.shared_experts.gate_proj.weight"
-part = "mtp"
+slot = "mtp.{stage}.ffn.shared_experts.w1.weight"
+part = "moe"
 role = "mtp"
 dtype = "dense"
 shape = ["shared_width", "hidden"]
@@ -797,6 +991,7 @@ when = { ffn = "moe" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.mlp.shared_experts.up_proj.weight"
+slot = "layers.{layer}.ffn.shared_experts.w3.weight"
 part = "moe"
 role = "shared_expert"
 dtype = "dense"
@@ -807,7 +1002,8 @@ when = { ffn = "moe" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.mlp.shared_experts.up_proj.weight"
-part = "mtp"
+slot = "mtp.{stage}.ffn.shared_experts.w3.weight"
+part = "moe"
 role = "mtp"
 dtype = "dense"
 shape = ["shared_width", "hidden"]
@@ -817,6 +1013,7 @@ when = { ffn = "moe" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.mlp.shared_experts.down_proj.weight"
+slot = "layers.{layer}.ffn.shared_experts.w2.weight"
 part = "moe"
 role = "shared_expert"
 dtype = "dense"
@@ -827,7 +1024,8 @@ when = { ffn = "moe" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.mlp.shared_experts.down_proj.weight"
-part = "mtp"
+slot = "mtp.{stage}.ffn.shared_experts.w2.weight"
+part = "moe"
 role = "mtp"
 dtype = "dense"
 shape = ["hidden", "shared_width"]
@@ -837,6 +1035,7 @@ when = { ffn = "moe" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.mlp.experts.{expert}.gate_proj.weight"
+slot = "layers.{layer}.ffn.experts.{expert}.w1.weight"
 part = "moe"
 role = "experts"
 dtype = "expert"
@@ -847,6 +1046,7 @@ when = { ffn = "moe" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.mlp.experts.{expert}.up_proj.weight"
+slot = "layers.{layer}.ffn.experts.{expert}.w3.weight"
 part = "moe"
 role = "experts"
 dtype = "expert"
@@ -857,6 +1057,7 @@ when = { ffn = "moe" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.mlp.experts.{expert}.down_proj.weight"
+slot = "layers.{layer}.ffn.experts.{expert}.w2.weight"
 part = "moe"
 role = "experts"
 dtype = "expert"
@@ -870,7 +1071,8 @@ when = { ffn = "moe" }
 # The MTP stage repeats the selected MoE layer's experts at layer num_hidden_layers.
 [[tensor]]
 name = "model.language_model.layers.{layer}.mlp.experts.{expert}.gate_proj.weight"
-part = "mtp"
+slot = "mtp.{stage}.ffn.experts.{expert}.w1.weight"
+part = "moe"
 role = "mtp"
 dtype = "expert"
 shape = ["moe_intermediate", "hidden"]
@@ -880,7 +1082,8 @@ when = { ffn = "moe" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.mlp.experts.{expert}.up_proj.weight"
-part = "mtp"
+slot = "mtp.{stage}.ffn.experts.{expert}.w3.weight"
+part = "moe"
 role = "mtp"
 dtype = "expert"
 shape = ["moe_intermediate", "hidden"]
@@ -890,7 +1093,8 @@ when = { ffn = "moe" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.mlp.experts.{expert}.down_proj.weight"
-part = "mtp"
+slot = "mtp.{stage}.ffn.experts.{expert}.w2.weight"
+part = "moe"
 role = "mtp"
 dtype = "expert"
 shape = ["hidden", "moe_intermediate"]
@@ -901,6 +1105,7 @@ when = { ffn = "moe" }
 # sparse-MLA layer's attention and the first MoE layer's experts.
 [[tensor]]
 name = "model.language_model.layers.{layer}.enorm.weight"
+slot = "mtp.{stage}.enorm.weight"
 part = "mtp"
 role = "mtp"
 dtype = "bf16"
@@ -910,6 +1115,7 @@ repeat = "mtp"
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.hnorm.weight"
+slot = "mtp.{stage}.hnorm.weight"
 part = "mtp"
 role = "mtp"
 dtype = "bf16"
@@ -919,6 +1125,7 @@ repeat = "mtp"
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.shared_head.norm.weight"
+slot = "mtp.{stage}.norm.weight"
 part = "mtp"
 role = "mtp"
 dtype = "bf16"
@@ -928,6 +1135,7 @@ repeat = "mtp"
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.eh_proj.weight"
+slot = "mtp.{stage}.eh_proj.weight"
 part = "mtp"
 role = "mtp"
 dtype = "bf16"
@@ -937,7 +1145,8 @@ repeat = "mtp"
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.input_layernorm.weight"
-part = "mtp"
+slot = "mtp.{stage}.attn_norm.weight"
+part = "rms_norm"
 role = "mtp"
 dtype = "bf16"
 shape = ["hidden"]
@@ -946,7 +1155,8 @@ repeat = "mtp"
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.post_attention_layernorm.weight"
-part = "mtp"
+slot = "mtp.{stage}.ffn_norm.weight"
+part = "rms_norm"
 role = "mtp"
 dtype = "bf16"
 shape = ["hidden"]
@@ -956,6 +1166,7 @@ repeat = "mtp"
 # The vision tower (modeling_glm5_next.py:1525-1890).
 [[tensor]]
 name = "model.visual.patch_embed.proj.weight"
+slot = "vision.patch_embed.proj.weight"
 part = "vision_patch_embed"
 role = "vision"
 dtype = "bf16"
@@ -970,6 +1181,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.visual.patch_embed.proj.bias"
+slot = "vision.patch_embed.proj.bias"
 part = "vision_patch_embed"
 role = "vision"
 dtype = "bf16"
@@ -978,6 +1190,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.visual.blocks.{block}.norm1.weight"
+slot = "vision.blocks.{block}.norm1.weight"
 part = "vision_norm"
 role = "vision"
 dtype = "bf16"
@@ -987,6 +1200,7 @@ repeat = "vision_blocks"
 
 [[tensor]]
 name = "model.visual.blocks.{block}.norm2.weight"
+slot = "vision.blocks.{block}.norm2.weight"
 part = "vision_norm"
 role = "vision"
 dtype = "bf16"
@@ -996,6 +1210,7 @@ repeat = "vision_blocks"
 
 [[tensor]]
 name = "model.visual.blocks.{block}.attn.qkv.weight"
+slot = "vision.blocks.{block}.attn.qkv.weight"
 part = "vision_attention"
 role = "vision"
 dtype = "bf16"
@@ -1005,6 +1220,7 @@ repeat = "vision_blocks"
 
 [[tensor]]
 name = "model.visual.blocks.{block}.attn.qkv.bias"
+slot = "vision.blocks.{block}.attn.qkv.bias"
 part = "vision_attention"
 role = "vision"
 dtype = "bf16"
@@ -1014,6 +1230,7 @@ repeat = "vision_blocks"
 
 [[tensor]]
 name = "model.visual.blocks.{block}.attn.q_norm.weight"
+slot = "vision.blocks.{block}.attn.q_norm.weight"
 part = "vision_attention"
 role = "vision"
 dtype = "bf16"
@@ -1023,6 +1240,7 @@ repeat = "vision_blocks"
 
 [[tensor]]
 name = "model.visual.blocks.{block}.attn.k_norm.weight"
+slot = "vision.blocks.{block}.attn.k_norm.weight"
 part = "vision_attention"
 role = "vision"
 dtype = "bf16"
@@ -1032,6 +1250,7 @@ repeat = "vision_blocks"
 
 [[tensor]]
 name = "model.visual.blocks.{block}.attn.proj.weight"
+slot = "vision.blocks.{block}.attn.proj.weight"
 part = "vision_attention"
 role = "vision"
 dtype = "bf16"
@@ -1041,6 +1260,7 @@ repeat = "vision_blocks"
 
 [[tensor]]
 name = "model.visual.blocks.{block}.attn.proj.bias"
+slot = "vision.blocks.{block}.attn.proj.bias"
 part = "vision_attention"
 role = "vision"
 dtype = "bf16"
@@ -1050,6 +1270,7 @@ repeat = "vision_blocks"
 
 [[tensor]]
 name = "model.visual.blocks.{block}.mlp.gate_proj.weight"
+slot = "vision.blocks.{block}.mlp.gate_proj.weight"
 part = "vision_mlp"
 role = "vision"
 dtype = "bf16"
@@ -1059,6 +1280,7 @@ repeat = "vision_blocks"
 
 [[tensor]]
 name = "model.visual.blocks.{block}.mlp.gate_proj.bias"
+slot = "vision.blocks.{block}.mlp.gate_proj.bias"
 part = "vision_mlp"
 role = "vision"
 dtype = "bf16"
@@ -1068,6 +1290,7 @@ repeat = "vision_blocks"
 
 [[tensor]]
 name = "model.visual.blocks.{block}.mlp.up_proj.weight"
+slot = "vision.blocks.{block}.mlp.up_proj.weight"
 part = "vision_mlp"
 role = "vision"
 dtype = "bf16"
@@ -1077,6 +1300,7 @@ repeat = "vision_blocks"
 
 [[tensor]]
 name = "model.visual.blocks.{block}.mlp.up_proj.bias"
+slot = "vision.blocks.{block}.mlp.up_proj.bias"
 part = "vision_mlp"
 role = "vision"
 dtype = "bf16"
@@ -1086,6 +1310,7 @@ repeat = "vision_blocks"
 
 [[tensor]]
 name = "model.visual.blocks.{block}.mlp.down_proj.weight"
+slot = "vision.blocks.{block}.mlp.down_proj.weight"
 part = "vision_mlp"
 role = "vision"
 dtype = "bf16"
@@ -1095,6 +1320,7 @@ repeat = "vision_blocks"
 
 [[tensor]]
 name = "model.visual.blocks.{block}.mlp.down_proj.bias"
+slot = "vision.blocks.{block}.mlp.down_proj.bias"
 part = "vision_mlp"
 role = "vision"
 dtype = "bf16"
@@ -1104,6 +1330,7 @@ repeat = "vision_blocks"
 
 [[tensor]]
 name = "model.visual.post_layernorm.weight"
+slot = "vision.post_layernorm.weight"
 part = "vision_norm"
 role = "vision"
 dtype = "bf16"
@@ -1112,6 +1339,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.visual.downsample.weight"
+slot = "vision.downsample.weight"
 part = "vision_downsample"
 role = "vision"
 dtype = "bf16"
@@ -1120,6 +1348,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.visual.downsample.bias"
+slot = "vision.downsample.bias"
 part = "vision_downsample"
 role = "vision"
 dtype = "bf16"
@@ -1128,6 +1357,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.visual.merger.proj.weight"
+slot = "vision.merger.proj.weight"
 part = "vision_merger"
 role = "vision"
 dtype = "bf16"
@@ -1136,6 +1366,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.visual.merger.post_projection_norm.weight"
+slot = "vision.merger.post_projection_norm.weight"
 part = "vision_merger"
 role = "vision"
 dtype = "bf16"
@@ -1144,6 +1375,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.visual.merger.post_projection_norm.bias"
+slot = "vision.merger.post_projection_norm.bias"
 part = "vision_merger"
 role = "vision"
 dtype = "bf16"
@@ -1152,6 +1384,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.visual.merger.gate_proj.weight"
+slot = "vision.merger.gate_proj.weight"
 part = "vision_merger"
 role = "vision"
 dtype = "bf16"
@@ -1160,6 +1393,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.visual.merger.up_proj.weight"
+slot = "vision.merger.up_proj.weight"
 part = "vision_merger"
 role = "vision"
 dtype = "bf16"
@@ -1168,6 +1402,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.visual.merger.down_proj.weight"
+slot = "vision.merger.down_proj.weight"
 part = "vision_merger"
 role = "vision"
 dtype = "bf16"

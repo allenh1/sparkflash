@@ -249,6 +249,7 @@ impl DeviceSequence {
                     config.rotary_dim().min(config.indexer_head_dim) as u64,
                     (config.rope_theta as f32).to_bits() as u64,
                     (config.rms_norm_eps as f32).to_bits() as u64,
+                    0,
                 ],
             )?;
         }
@@ -293,7 +294,7 @@ impl DeviceSequence {
             self.probe_selected(slot, base, rows)?;
             self.prof_mark("sparse_pick")?;
             // A grouped kernel reads a token's selection once for several heads and computes
-            // each as q4e_attn would. Which body runs is ops' rule over the kernels the device
+            // each as token_attn would. Which body runs is ops' rule over the kernels the device
             // granted (GqaBody::choose), the same rule the rank's boot plan names.
             let granted = |heads: usize| {
                 kernels
@@ -328,6 +329,7 @@ impl DeviceSequence {
                     config.head_dim as u64,
                     config.query_groups() as u64,
                     MAX_SELECTED_TOKENS as u64,
+                    0,
                 ],
             )?;
             // Marked inside the loop, or the next piece's pick would be charged for this attention.
@@ -338,8 +340,8 @@ impl DeviceSequence {
     }
 
     /// Gated attention over every causal position, for a configuration with no sparse indexer
-    /// (Qwen3.5/3.6): q4e_attn_full splits each row's context over up to FULL_ATTENTION_SPLITS
-    /// CTAs a head into `self.qsa_block_scores`, and q4e_attn_full_combine folds the splits and
+    /// (Qwen3.5/3.6): token_attn_full splits each row's context over up to FULL_ATTENTION_SPLITS
+    /// CTAs a head into `self.qsa_block_scores`, and token_attn_full_combine folds the splits and
     /// applies the sigmoid gate into `self.attention_out`. A row's split count is a function of
     /// its own position alone, so its bits do not depend on the chunk it is in.
     fn full_attention(
@@ -772,7 +774,7 @@ impl DeviceSequence {
             intermediate: config.moe_intermediate_size,
             weight_stride: config.num_experts,
         };
-        // The FP8 body tiles Q4E_DOWN_ROWS_PER_WARP rows a warp as the NVFP4 one does, so both
+        // The FP8 body tiles TOKEN_DOWN_ROWS_PER_WARP rows a warp as the NVFP4 one does, so both
         // take the same down grid.
         match experts {
             ExpertOperand::NvFp4(experts) => kernels.experts_nvfp4.run(
@@ -781,7 +783,7 @@ impl DeviceSequence {
                 &rows,
                 shape,
                 batch,
-                None,
+                (None, None),
             ),
             ExpertOperand::Fp8(experts) => kernels.experts_fp8.run(
                 self,
@@ -789,7 +791,7 @@ impl DeviceSequence {
                 &rows,
                 shape,
                 batch,
-                None,
+                (None, None),
             ),
         }
     }

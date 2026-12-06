@@ -144,6 +144,7 @@ fn main() -> Result<(), String> {
         port: 1,
         rail_count: rails,
         timeout: Duration::from_millis(5_000),
+        rendezvous: Duration::from_millis(5_000),
         max_frame_bytes: bytes,
     };
     let mut exchange = comm(WriteExchange::open(&config, slab.cast::<c_void>(), layout))?;

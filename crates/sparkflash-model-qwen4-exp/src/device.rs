@@ -44,7 +44,7 @@
 //!
 //! # Arithmetic
 //!
-//! Every kernel in kernels/qwen4_exp_sm121.cu and kernels/qwen4_attn_sm121.cu mirrors
+//! Every kernel in kernels/token_sm121.cu and kernels/token_attention_sm121.cu mirrors
 //! [crate::forward], which is the oracle:
 //! 256-thread blocks, f32 accumulation and exact BF16 widening, no tensor cores. The NVFP4 expert
 //! kernels dequantise on the fly (E2M1 nibble x E4M3 block scale x per-tensor scale) and use f32
@@ -100,8 +100,7 @@ pub use dflash::embedded_dflash2_cubin;
 pub use prefill::{
     ATTENTION_CHUNK, CONV_HISTORY, DEFAULT_PREFILL_CHUNK, DENSE_ROWS, GDN_KEY, GDN_QK_ROW,
     GDN_VALUE, MAX_PREFILL_CHUNK, MIN_PREFILL_CHUNK, PrefillPlan, TOKEN_PREFILL_CHUNK,
-    embedded_glm_moe_cubin, embedded_glm_prefill_cubin, embedded_prefill_cubin,
-    embedded_scan_cubin, gdn_scan_shape, gdn_scan_shape_for,
+    embedded_prefill_cubin, embedded_scan_cubin, gdn_scan_shape, gdn_scan_shape_for,
 };
 use prefill::{PrefillKernels, PrefillScratch, Projection};
 use sparkflash_ops::attention::{GQA_GROUP_KERNELS, gqa_group_shared_bytes};
@@ -203,7 +202,7 @@ mod prof {
 }
 
 /// The QSA selection buffer and the selection kernel's pools: the shared indexer's
-/// (`Q4E_MAX_SELECTED`, `Q4E_MAX_BUDGET`), refused here when a configuration outgrows them.
+/// (`TOKEN_MAX_SELECTED`, `TOKEN_MAX_BUDGET`), refused here when a configuration outgrows them.
 pub use sparkflash_ops::indexer::{MAX_BUDGET_BLOCKS, MAX_SELECTED_TOKENS};
 
 /// Per-row activation buffers a session exposes to a batch, in one canonical order.
@@ -242,16 +241,16 @@ pub use sparkflash_ops::calls::{
 /// The rows an MTP verify forward takes at most: the token being decoded and two chained drafts.
 const MTP_VERIFY_ROWS: usize = 3;
 
-/// The hyper-connection bottleneck the mix kernel's shared buffer holds (Q4E_MAX_LOWRANK).
+/// The hyper-connection bottleneck the mix kernel's shared buffer holds (TOKEN_MAX_LOWRANK).
 pub const MAX_LOWRANK: usize = 1024;
 
 /// The expert intermediate width the expert kernel's shared buffer holds
-/// (Q4E_MAX_INTERMEDIATE).
+/// (TOKEN_MAX_INTERMEDIATE).
 pub const MAX_INTERMEDIATE: usize = 1024;
 
-/// The indexer heads (Q4E_QSA_MAX_HEADS) and channels a pooled key scores against.
+/// The indexer heads (TOKEN_QSA_MAX_HEADS) and channels a pooled key scores against.
 pub const MAX_INDEXER_HEADS: usize = 8;
-/// The widest indexer head the kernel holds (Q4E_QSA_HEAD_DIM).
+/// The widest indexer head the kernel holds (TOKEN_QSA_HEAD_DIM).
 pub const MAX_INDEXER_HEAD_DIM: usize = 128;
 
 /// Tokens the token GEMM's tile holds (QG_TOKENS); a wider chunk goes through it in slices.
@@ -273,7 +272,7 @@ const GEMM_PARTIAL_FLOATS: usize = 4 << 20;
 
 /// Arrival counters after the partials of every `gemm_partials` region, so they go wherever the
 /// region is swapped or carved: one for each tile of a split few-row launch, which counts its
-/// slices in and whose last slice resets it (q4p_last_slice). Zero between launches.
+/// slices in and whose last slice resets it (bulk_last_slice). Zero between launches.
 const GEMM_SPLIT_TICKETS: usize = GEMM_PARTIAL_FLOATS / 256;
 
 /// The words a `gemm_partials` region holds: its partials, then its tickets.
@@ -328,7 +327,7 @@ pub fn cubin_available() -> bool {
 /// a wrong index from it is otherwise only visible as a panic two hundred lines away.
 #[must_use]
 pub fn embedded_cubin() -> &'static [u8] {
-    sparkflash_kernels::images::qwen4_exp_cubin()
+    sparkflash_kernels::images::token_cubin()
 }
 
 /// The attention, sparse-indexer and KV-cache cubin this build embeds.
@@ -337,7 +336,7 @@ pub fn embedded_cubin() -> &'static [u8] {
 /// used to live in the token image; they now have their own image.
 #[must_use]
 pub fn embedded_attn_cubin() -> &'static [u8] {
-    sparkflash_kernels::images::qwen4_attn_cubin()
+    sparkflash_kernels::images::token_attention_cubin()
 }
 
 /// The decode/token routed-expert (MoE) cubin this build embeds.
@@ -346,7 +345,7 @@ pub fn embedded_attn_cubin() -> &'static [u8] {
 /// image; they now have their own image so the token image carries no routed-expert kernel.
 #[must_use]
 pub fn embedded_moe_cubin() -> &'static [u8] {
-    sparkflash_kernels::images::qwen4_moe_cubin()
+    sparkflash_kernels::images::token_experts_cubin()
 }
 
 pub use sparkflash_ops::gemv::{GpuMat, GpuMatE4m3, GpuMatE4m3Tile};
@@ -635,7 +634,7 @@ struct Kernels {
     qsa_scores: Bound,
     qsa_pick: Bound,
     attn: Bound,
-    /// q4e_attn for several query heads of a KV head at once, bit-identical per head: the
+    /// token_attn for several query heads of a KV head at once, bit-identical per head: the
     /// [GQA_GROUP_KERNELS] the device grants their shared memory, by their head counts. Which one
     /// a configuration launches is ops' rule
     /// ([sparkflash_ops::attention::GqaBody::choose]), the one its boot plan names.
@@ -645,7 +644,7 @@ struct Kernels {
     copy_flat: Bound,
     /// Narrow a f32 projection row into the BF16 KV cache one row at a time.
     cache_rows_bf16: Bound,
-    /// The tensor-core forms a prefill chunk takes (kernels/qwen4_prefill_sm121.cu).
+    /// The tensor-core forms a prefill chunk takes (kernels/bulk_prefill_sm121.cu).
     prefill: PrefillKernels,
 }
 
@@ -655,7 +654,7 @@ impl Kernels {
             return Err(
                 "this build has no Qwen4-Exp cubin: rebuild on a host with nvcc (or set \
                  SPARKFLASH_NVCC) so build.rs compiles \
-                 kernels/qwen4_exp_sm121.cu"
+                 kernels/token_sm121.cu"
                     .to_owned(),
             );
         }
@@ -663,7 +662,7 @@ impl Kernels {
             return Err(
                 "this build has no Qwen4-Exp attention cubin: rebuild on a host with nvcc (or set \
                  SPARKFLASH_NVCC) so build.rs compiles \
-                 kernels/qwen4_attn_sm121.cu"
+                 kernels/token_attention_sm121.cu"
                     .to_owned(),
             );
         }
@@ -671,29 +670,35 @@ impl Kernels {
             return Err(
                 "this build has no Qwen4-Exp MoE cubin: rebuild on a host with nvcc (or set \
                  SPARKFLASH_NVCC) so build.rs compiles \
-                 kernels/qwen4_moe_sm121.cu"
+                 kernels/token_experts_sm121.cu"
                     .to_owned(),
             );
         }
         let token = |name: &'static str, precision: Precision| {
-            Bound::new(cuda, Image::Qwen4Exp, embedded_cubin(), name, precision)
+            Bound::new(cuda, Image::Token, embedded_cubin(), name, precision)
         };
         // The attention, indexer and KV-cache family lives in its own image
-        // (kernels/qwen4_attn_sm121.cu).
+        // (kernels/token_attention_sm121.cu).
         let attn = |name: &'static str, precision: Precision| {
             Bound::new(
                 cuda,
-                Image::Qwen4Attn,
+                Image::TokenAttention,
                 embedded_attn_cubin(),
                 name,
                 precision,
             )
         };
-        // The routed-expert family lives in its own image (kernels/qwen4_moe_sm121.cu). Its
+        // The routed-expert family lives in its own image (kernels/token_experts_sm121.cu). Its
         // activation staging is dynamic shared memory, so every expert launch reserves the
         // function's size explicitly.
         let moe = |name: &'static str, precision: Precision| {
-            Bound::new(cuda, Image::Qwen4Moe, embedded_moe_cubin(), name, precision)
+            Bound::new(
+                cuda,
+                Image::TokenExperts,
+                embedded_moe_cubin(),
+                name,
+                precision,
+            )
         };
         let moe_staged = |name: &'static str, precision: Precision, shared: u32| {
             if shared == 0 {
@@ -701,7 +706,7 @@ impl Kernels {
             }
             Bound::shared(
                 cuda,
-                Image::Qwen4Moe,
+                Image::TokenExperts,
                 embedded_moe_cubin(),
                 name,
                 precision,
@@ -716,7 +721,7 @@ impl Kernels {
             }
             match Bound::shared(
                 cuda,
-                Image::Qwen4Exp,
+                Image::Token,
                 embedded_cubin(),
                 name,
                 precision,
@@ -744,101 +749,103 @@ impl Kernels {
             Precision::Bf16,
         )?;
         Ok(Self {
-            embed: token("q4e_embed", Precision::Bf16)?,
-            gemv_bf16: token("q4e_gemv_bf16", Precision::Bf16)?,
-            gemv_tiled_bf16: token("q4e_gemv_tiled_bf16", Precision::Bf16)?,
-            gemv_tiled_e4m3_tile: token("q4e_gemv_tiled_e4m3_tile", Precision::Fp8E4M3)?,
-            gemv4_bf16: token("q4e_gemv4_bf16", Precision::Bf16)?,
-            gemm_bf16: token("q4e_gemm_bf16", Precision::Bf16)?,
-            gemm_reduce: token("q4e_gemm_reduce", Precision::Bf16)?,
-            shared_gate_up: token("q4e_shared_gate_up", Precision::Bf16)?,
+            embed: token("token_embed", Precision::Bf16)?,
+            gemv_bf16: token("token_gemv_bf16", Precision::Bf16)?,
+            gemv_tiled_bf16: token("token_gemv_tiled_bf16", Precision::Bf16)?,
+            gemv_tiled_e4m3_tile: token("token_gemv_tiled_e4m3_tile", Precision::Fp8E4M3)?,
+            gemv4_bf16: token("token_gemv4_bf16", Precision::Bf16)?,
+            gemm_bf16: token("token_gemm_bf16", Precision::Bf16)?,
+            gemm_reduce: token("token_gemm_reduce", Precision::Bf16)?,
+            shared_gate_up: token("token_shared_gate_up", Precision::Bf16)?,
             norm: Norm::new(
-                token("q4e_rmsnorm", Precision::Bf16)?,
-                Some(token("q4e_rmsnorm_rows", Precision::Bf16)?),
+                token("token_rmsnorm", Precision::Bf16)?,
+                Some(token("token_rmsnorm_rows", Precision::Bf16)?),
             )?,
-            zero: token("q4e_zero", Precision::Bf16)?,
-            add: token("q4e_add", Precision::Bf16)?,
-            hyper_down: token("q4e_hyper_down", Precision::Bf16)?,
-            hyper_up: token("q4e_hyper_up", Precision::Bf16)?,
-            hyper_down_tiled: token("q4e_hyper_down_tiled", Precision::Bf16)?,
-            hyper_up_tiled: token("q4e_hyper_up_tiled", Precision::Bf16)?,
-            hyper_mix: token("q4e_hyper_mix", Precision::Bf16)?,
-            hyper_inject: token("q4e_hyper_inject", Precision::Bf16)?,
-            inject: token("q4e_inject", Precision::F32)?,
-            sum_slots: token("q4e_sum_slots", Precision::Bf16)?,
-            swiglu: SplitSwiGlu::new(token("q4e_swiglu", Precision::Bf16)?, None)?,
-            router: Router::new(moe("q4e_router", Precision::Bf16)?)?,
+            zero: token("token_zero", Precision::Bf16)?,
+            add: token("token_add", Precision::Bf16)?,
+            hyper_down: token("token_hyper_down", Precision::Bf16)?,
+            hyper_up: token("token_hyper_up", Precision::Bf16)?,
+            hyper_down_tiled: token("token_hyper_down_tiled", Precision::Bf16)?,
+            hyper_up_tiled: token("token_hyper_up_tiled", Precision::Bf16)?,
+            hyper_mix: token("token_hyper_mix", Precision::Bf16)?,
+            hyper_inject: token("token_hyper_inject", Precision::Bf16)?,
+            inject: token("token_inject", Precision::F32)?,
+            sum_slots: token("token_sum_slots", Precision::Bf16)?,
+            swiglu: SplitSwiGlu::new(token("token_swiglu", Precision::Bf16)?, None)?,
+            router: Router::new(moe("token_router", Precision::Bf16)?)?,
             moe_plan,
             experts_nvfp4: TokenExperts::new(
                 moe_plan,
-                moe_staged("q4e_expert_gate_up", Precision::NvFp4, expert_stage_bytes)?,
+                moe_staged("token_expert_gate_up", Precision::NvFp4, expert_stage_bytes)?,
                 None,
-                moe_staged("q4e_expert_down", Precision::NvFp4, expert_stage_bytes)?,
+                moe_staged("token_expert_down", Precision::NvFp4, expert_stage_bytes)?,
             )?,
             experts_fp8: TokenExperts::new(
                 moe_plan,
                 moe_staged(
-                    "q4e_expert_gate_up_fp8",
+                    "token_expert_gate_up_fp8",
                     Precision::Fp8E4M3,
                     expert_stage_bytes,
                 )?,
                 None,
                 moe_staged(
-                    "q4e_expert_down_fp8",
+                    "token_expert_down_fp8",
                     Precision::Fp8E4M3,
                     expert_stage_bytes,
                 )?,
             )?,
-            fold_streams: token("q4e_fold_streams", Precision::F32)?,
-            widen_streams: token("q4e_widen_streams", Precision::F32)?,
-            combine: Combine::new(moe("q4e_moe_combine", Precision::Bf16)?)?,
-            gdn_conv: TokenConv::new(token("q4e_gdn_conv", Precision::Bf16)?)?,
-            gdn_recur: staged("q4e_gdn_recur", Precision::Bf16, gdn_stage_bytes)?,
+            fold_streams: token("token_fold_streams", Precision::F32)?,
+            widen_streams: token("token_widen_streams", Precision::F32)?,
+            combine: Combine::new(moe("token_moe_combine", Precision::Bf16)?)?,
+            gdn_conv: TokenConv::new(token("token_gdn_conv", Precision::Bf16)?)?,
+            gdn_recur: staged("token_gdn_recur", Precision::Bf16, gdn_stage_bytes)?,
             // Every causal position, split over the context, and the splits' fold, is the
             // attention of a configuration with no sparse indexer
             // ([Qwen4ExpConfig::full_attention]).
             gqa: GqaAttention::new(
                 [
-                    token("q4e_deinterleave", Precision::Bf16)?,
-                    token("q4e_rope", Precision::Bf16)?,
-                    attn("q4e_cache_bf16", Precision::Bf16)?,
-                    attn("q4e_attn_full", Precision::Bf16)?,
-                    attn("q4e_attn_full_combine", Precision::Bf16)?,
+                    token("token_deinterleave", Precision::Bf16)?,
+                    token("token_rope", Precision::Bf16)?,
+                    attn("token_cache_bf16", Precision::Bf16)?,
+                    attn("token_attn_full", Precision::Bf16)?,
+                    attn("token_attn_full_combine", Precision::Bf16)?,
                 ],
                 Some(ATTENTION_CHUNK),
             )?,
-            qsa_pool: attn("q4e_qsa_pool", Precision::Bf16)?,
-            qsa_scores: attn("q4e_qsa_scores", Precision::Bf16)?,
-            qsa_pick: attn("q4e_qsa_pick", Precision::Bf16)?,
-            attn: attn("q4e_attn", Precision::Bf16)?,
-            // Their buffers live only in the dynamic reservation, so a refusal means q4e_attn.
+            qsa_pool: attn("token_qsa_pool", Precision::Bf16)?,
+            qsa_scores: attn("token_qsa_scores", Precision::Bf16)?,
+            qsa_pick: attn("token_qsa_pick", Precision::Bf16)?,
+            attn: attn("token_attn", Precision::Bf16)?,
+            // Their buffers live only in the dynamic reservation, so a refusal means token_attn.
             attn_group: GQA_GROUP_KERNELS.map(|(heads, name)| {
                 let bytes = gqa_group_shared_bytes(heads);
                 Bound::shared(
                     cuda,
-                    Image::Qwen4Attn,
+                    Image::TokenAttention,
                     embedded_attn_cubin(),
                     name,
                     Precision::Bf16,
                     bytes,
                 )
                 .map_err(|error| {
-                    eprintln!("{name}: {bytes} bytes of shared memory refused ({error}); q4e_attn");
+                    eprintln!(
+                        "{name}: {bytes} bytes of shared memory refused ({error}); token_attn"
+                    );
                 })
                 .ok()
                 .map(|bound| (heads, bound))
             }),
-            ple_gate: token("q4e_ple_gate", Precision::Bf16)?,
-            ple_conv: token("q4e_ple_conv", Precision::Bf16)?,
-            copy_flat: token("q4e_copy_flat", Precision::F32)?,
-            cache_rows_bf16: attn("q4e_cache_rows_bf16", Precision::Bf16)?,
+            ple_gate: token("token_ple_gate", Precision::Bf16)?,
+            ple_conv: token("token_ple_conv", Precision::Bf16)?,
+            copy_flat: token("token_copy_flat", Precision::F32)?,
+            cache_rows_bf16: attn("token_cache_rows_bf16", Precision::Bf16)?,
             prefill: PrefillKernels::load(cuda)?,
         })
     }
 }
 
-/// The routed-expert token kernels stage Q4E_MEMBER_GROUP rows of their activation in dynamic
-/// shared memory, one padded float a column group (kernels/qwen4_moe_sm121.cu).
+/// The routed-expert token kernels stage TOKEN_MEMBER_GROUP rows of their activation in dynamic
+/// shared memory, one padded float a column group (kernels/token_experts_sm121.cu).
 /// The dynamic shared memory a routed-expert token launch reserves, for the largest geometry the
 /// config serves: the shared token rule ([sparkflash_ops::moe::token::stage_bytes]).
 fn moe_expert_stage_bytes(config: &Qwen4ExpConfig) -> Result<u32, String> {
@@ -2532,17 +2539,15 @@ impl sparkflash_ops::EngineBuilder for Qwen4ExpDeviceBackend {
 
     /// Open the Qwen arm from the shared execution plan.
     ///
-    /// The plan's own target and world gate the open ([EnginePlan::single_rank_context]). The
-    /// caller has already run the plan's serving boot check — the serve path's `check_plan`
-    /// does so before any single-node arm opens — so the shared rank view validates the
-    /// checkpoint's tensors and kernels and records any unresolved part; the arm then opens the
-    /// same plan for its numeric forward. A plan at another target, at TP>1, or describing a
-    /// different checkpoint never reaches a kernel launch; the TP4 group opens its ranks through
-    /// the pack's `OPEN_RANK` instead.
+    /// The plan's own target and world gate the open ([EnginePlan::single_rank_context]), the
+    /// shared rank view then validates the checkpoint and proves both passes before a weight is
+    /// uploaded, and the arm opens the same plan for its numeric forward. A plan at another
+    /// target, at TP>1, or describing a different checkpoint never reaches a kernel launch; the
+    /// TP4 group opens its ranks through the pack's `OPEN_RANK` instead.
     ///
     /// # Errors
     /// A plan this build's single-rank arm cannot open, a weight the plan names and the source
-    /// lacks, or an arm-open refusal.
+    /// lacks, a part no catalogue kernel serves in either pass, or an arm-open refusal.
     fn open(
         plan: &EnginePlan,
         weights: &dyn WeightSource,
@@ -2578,10 +2583,7 @@ impl Qwen4ExpDeviceBackend {
         // `plan.architecture().max_position_embeddings` silently served the full window whenever
         // the plan-aware path ran.
         let context = plan.admitted_context(requested_context)?;
-        // The serve path's `check_plan` already ran the serving boot check over this plan, so
-        // the rank view does not repeat it (a synthetic fixture cannot pass a real-geometry gate).
-        let rank =
-            sparkflash_ops::PartsDeviceRank::open_after_boot_check(plan, weights, plan_context)?;
+        let rank = sparkflash_ops::PartsDeviceRank::open(plan, weights, plan_context)?;
         let directory = weights.directory().ok_or_else(|| {
             sparkflash_ops::PlanError::Invalid(
                 "the Qwen arm needs the checkpoint directory beside its weight source".to_owned(),
@@ -2925,7 +2927,7 @@ impl Qwen4ExpDeviceBackend {
         }
         // Before anything uploads: a family or format with no registered release or no kernel.
         identity_for(&config).map_err(|error| BackendError::new("qwen4_device", error))?;
-        // q4e_attn_full holds a head's accumulator a thread of its 256.
+        // token_attn_full holds a head's accumulator a thread of its 256.
         if config.full_attention() && config.head_dim > FULL_ATTENTION_TILE {
             return Err(BackendError::new(
                 "qwen4_device",
@@ -2956,7 +2958,7 @@ impl Qwen4ExpDeviceBackend {
                 "qwen4_device",
                 "this build has no Qwen4-Exp sm_121 cubin. Rebuild with nvcc available (or \
                  SPARKFLASH_NVCC pointing at it) so build.rs compiles \
-                 kernels/qwen4_exp_sm121.cu.",
+                 kernels/token_sm121.cu.",
             ));
         }
         let cuda = Cuda::load()
@@ -3486,10 +3488,10 @@ struct DeviceSequence {
     index_query: Deviceptr,
     selected: Deviceptr,
     selected_count: Deviceptr,
-    /// One score per compressed indexer block, written by `q4e_qsa_scores` and folded by
-    /// `q4e_qsa_pick`.
+    /// One score per compressed indexer block, written by `token_qsa_scores` and folded by
+    /// `token_qsa_pick`.
     qsa_block_scores: Deviceptr,
-    /// Every compressed indexer block's pooled key, written by `q4e_qsa_pool` once a layer for
+    /// Every compressed indexer block's pooled key, written by `token_qsa_pool` once a layer for
     /// all the rows of a forward.
     qsa_pooled_keys: Deviceptr,
     linear_qkv: Deviceptr,
@@ -3974,7 +3976,7 @@ impl Drop for SequenceShared {
 /// a sliver of a step's bytes and not worth an arena entry.
 const PACK_MIN_WEIGHTS: usize = 1 << 20;
 
-/// Packs the layers' BF16 projections that the few-row tensor-core tile (q4p_dense_rows) reads,
+/// Packs the layers' BF16 projections that the few-row tensor-core tile (bulk_dense_rows) reads,
 /// beside their rows: each layer's attention or GDN projections, its shared expert and its
 /// router, and the hyper-connection's bottleneck, the ones of at least [PACK_MIN_WEIGHTS] weights
 /// whose shape the tile and the form both take. The bulk prefill's MMA and every token kernel
@@ -4472,7 +4474,7 @@ impl DeviceSequence {
             0_u64
         };
         let count = batch * matrix.rows();
-        // A few rows take q4p_gemm_rows, the same sums a thread an output, whose split tiles add
+        // A few rows take bulk_gemm_rows, the same sums a thread an output, whose split tiles add
         // their slices themselves: one ticket a 128-output tile of a run.
         let rows_kernel = batch < GEMM_MIN_BATCH;
         // The runs whose slices fit the partials, and their tiles the tickets, at once. A run
@@ -4511,7 +4513,7 @@ impl DeviceSequence {
                 partials,
                 tickets,
             ];
-            // q4e_gemm_bf16 takes no tickets.
+            // token_gemm_bf16 takes no tickets.
             let arity = if rows_kernel { 11 } else { 10 };
             self.launch(
                 kernel,
@@ -4925,6 +4927,8 @@ impl DeviceSequence {
                     config.hidden_size as u64,
                     config.hc_count as u64,
                     batch as u64,
+                    // The crate's f32 stream.
+                    0,
                 ],
             )?;
             self.prof_mark("hyper_down")?;
@@ -5322,6 +5326,7 @@ impl DeviceSequence {
                 config.hc_count as u64,
                 config.hidden_size as u64,
                 (config.rms_norm_eps as f32).to_bits() as u64,
+                0,
             ],
         )?;
         self.probe_finite(index, "ple_gated", self.ple_gated, batch * width)?;
@@ -5344,6 +5349,7 @@ impl DeviceSequence {
                 ple_snapshot,
                 snapshot_rows as u64,
                 region_stride,
+                0,
             ],
         )?;
         self.probe_finite(index, "ple_conv_out", self.ple_conv_out, batch * width)?;
@@ -5893,7 +5899,7 @@ impl DeviceSequence {
         // feeds, are kept.
         let rows = shared.prefill.chunk;
         let attention_rows = rows.min(ATTENTION_CHUNK);
-        // A row's indexer block scores; with no indexer, q4e_attn_full's split partials. The
+        // A row's indexer block scores; with no indexer, token_attn_full's split partials. The
         // batch's combined rows take the same stride ([BatchBuffers::new]).
         let score_stride = if config.full_attention() {
             config.num_attention_heads * FULL_ATTENTION_SPLITS * (config.head_dim + 2)
@@ -7058,95 +7064,111 @@ mod tests {
     /// drafter's quantiser resolve. Kept beside the loaders so a symbol that drifts out of the
     /// catalogue fails on the CPU, before a device boots.
     const LOADED_SYMBOLS: &[(Image, &str, Precision)] = &[
-        (Image::Qwen4Exp, "q4e_embed", Precision::Bf16),
-        (Image::Qwen4Exp, "q4e_gemv_bf16", Precision::Bf16),
-        (Image::Qwen4Exp, "q4e_gemv_tiled_bf16", Precision::Bf16),
+        (Image::Token, "token_embed", Precision::Bf16),
+        (Image::Token, "token_gemv_bf16", Precision::Bf16),
+        (Image::Token, "token_gemv_tiled_bf16", Precision::Bf16),
         (
-            Image::Qwen4Exp,
-            "q4e_gemv_tiled_e4m3_tile",
+            Image::Token,
+            "token_gemv_tiled_e4m3_tile",
             Precision::Fp8E4M3,
         ),
-        (Image::Qwen4Exp, "q4e_gemv4_bf16", Precision::Bf16),
-        (Image::Qwen4Exp, "q4e_gemm_bf16", Precision::Bf16),
-        (Image::Qwen4Exp, "q4e_gemm_reduce", Precision::Bf16),
-        (Image::Qwen4Exp, "q4e_shared_gate_up", Precision::Bf16),
-        (Image::Qwen4Exp, "q4e_rmsnorm", Precision::Bf16),
-        (Image::Qwen4Exp, "q4e_zero", Precision::Bf16),
-        (Image::Qwen4Exp, "q4e_add", Precision::Bf16),
-        (Image::Qwen4Exp, "q4e_hyper_down", Precision::Bf16),
-        (Image::Qwen4Exp, "q4e_hyper_up", Precision::Bf16),
-        (Image::Qwen4Exp, "q4e_hyper_down_tiled", Precision::Bf16),
-        (Image::Qwen4Exp, "q4e_hyper_up_tiled", Precision::Bf16),
-        (Image::Qwen4Exp, "q4e_hyper_mix", Precision::Bf16),
-        (Image::Qwen4Exp, "q4e_hyper_inject", Precision::Bf16),
-        (Image::Qwen4Exp, "q4e_inject", Precision::F32),
-        (Image::Qwen4Exp, "q4e_sum_slots", Precision::Bf16),
-        (Image::Qwen4Exp, "q4e_swiglu", Precision::Bf16),
-        (Image::Qwen4Moe, "q4e_router", Precision::Bf16),
+        (Image::Token, "token_gemv4_bf16", Precision::Bf16),
+        (Image::Token, "token_gemm_bf16", Precision::Bf16),
+        (Image::Token, "token_gemm_reduce", Precision::Bf16),
+        (Image::Token, "token_shared_gate_up", Precision::Bf16),
+        (Image::Token, "token_rmsnorm", Precision::Bf16),
+        (Image::Token, "token_zero", Precision::Bf16),
+        (Image::Token, "token_add", Precision::Bf16),
+        (Image::Token, "token_hyper_down", Precision::Bf16),
+        (Image::Token, "token_hyper_up", Precision::Bf16),
+        (Image::Token, "token_hyper_down_tiled", Precision::Bf16),
+        (Image::Token, "token_hyper_up_tiled", Precision::Bf16),
+        (Image::Token, "token_hyper_mix", Precision::Bf16),
+        (Image::Token, "token_hyper_inject", Precision::Bf16),
+        (Image::Token, "token_inject", Precision::F32),
+        (Image::Token, "token_sum_slots", Precision::Bf16),
+        (Image::Token, "token_swiglu", Precision::Bf16),
+        (Image::TokenExperts, "token_router", Precision::Bf16),
         (Image::MoePlan, "moe_plan", Precision::Bf16),
-        (Image::Qwen4Moe, "q4e_expert_gate_up", Precision::NvFp4),
-        (Image::Qwen4Moe, "q4e_expert_down", Precision::NvFp4),
         (
-            Image::Qwen4Moe,
-            "q4e_expert_gate_up_fp8",
-            Precision::Fp8E4M3,
-        ),
-        (Image::Qwen4Moe, "q4e_expert_down_fp8", Precision::Fp8E4M3),
-        (Image::Qwen4Exp, "q4e_fold_streams", Precision::F32),
-        (Image::Qwen4Exp, "q4e_widen_streams", Precision::F32),
-        (Image::Qwen4Moe, "q4e_moe_combine", Precision::Bf16),
-        (Image::Qwen4Exp, "q4e_gdn_conv", Precision::Bf16),
-        (Image::Qwen4Exp, "q4e_gdn_recur", Precision::Bf16),
-        (Image::Qwen4Exp, "q4e_rope", Precision::Bf16),
-        (Image::Qwen4Attn, "q4e_qsa_pool", Precision::Bf16),
-        (Image::Qwen4Attn, "q4e_qsa_scores", Precision::Bf16),
-        (Image::Qwen4Attn, "q4e_qsa_pick", Precision::Bf16),
-        (Image::Qwen4Attn, "q4e_attn", Precision::Bf16),
-        (Image::Qwen4Attn, "q4e_attn_group", Precision::Bf16),
-        (Image::Qwen4Attn, "q4e_attn_group6", Precision::Bf16),
-        (Image::Qwen4Attn, "q4e_attn_full", Precision::Bf16),
-        (Image::Qwen4Attn, "q4e_attn_full_combine", Precision::Bf16),
-        (Image::Qwen4Exp, "q4e_ple_gate", Precision::Bf16),
-        (Image::Qwen4Exp, "q4e_ple_conv", Precision::Bf16),
-        (Image::Qwen4Exp, "q4e_deinterleave", Precision::Bf16),
-        (Image::Qwen4Exp, "q4e_rmsnorm_rows", Precision::Bf16),
-        (Image::Qwen4Exp, "q4e_copy_flat", Precision::F32),
-        (Image::Qwen4Attn, "q4e_cache_bf16", Precision::Bf16),
-        (Image::Qwen4Attn, "q4e_cache_rows_bf16", Precision::Bf16),
-        (Image::Qwen4Prefill, "q4p_dense_mma", Precision::Bf16),
-        (Image::Qwen4Prefill, "q4p_dense_fp8", Precision::Fp8E4M3),
-        (Image::Qwen4Prefill, "q4p_dense_rows", Precision::Bf16),
-        (Image::Qwen4Prefill, "q4p_hyper_up_rows", Precision::Bf16),
-        (Image::Qwen4Prefill, "q4p_gemm_rows", Precision::Bf16),
-        (Image::Qwen4Prefill, "q4p_epilogue", Precision::Bf16),
-        (Image::Qwen4Prefill, "q4p_split_bf16", Precision::Bf16),
-        (Image::Qwen4Prefill, "q4p_moe_gate_up", Precision::NvFp4),
-        (Image::Qwen4Prefill, "q4p_moe_down", Precision::NvFp4),
-        (
-            Image::Qwen4Prefill,
-            "q4p_moe_rows_gate_up",
+            Image::TokenExperts,
+            "token_expert_gate_up",
             Precision::NvFp4,
         ),
-        (Image::Qwen4Prefill, "q4p_moe_rows_down", Precision::NvFp4),
+        (Image::TokenExperts, "token_expert_down", Precision::NvFp4),
         (
-            Image::Qwen4Prefill,
-            "q4p_moe_gate_up_fp8",
+            Image::TokenExperts,
+            "token_expert_gate_up_fp8",
             Precision::Fp8E4M3,
         ),
         (
-            Image::Qwen4Prefill,
-            "q4p_moe_swiglu_fp8",
+            Image::TokenExperts,
+            "token_expert_down_fp8",
             Precision::Fp8E4M3,
         ),
-        (Image::Qwen4Prefill, "q4p_moe_down_fp8", Precision::Fp8E4M3),
-        (Image::Qwen4Scan, "q4p_gdn_conv", Precision::Bf16),
-        (Image::Qwen4Scan, "q4p_gdn_conv_state", Precision::Bf16),
-        (Image::Qwen4Scan, "q4p_gdn_prep", Precision::Bf16),
-        (Image::Qwen4Scan, "q4p_gdn_scan", Precision::Bf16),
-        (Image::Qwen4Scan, "q4p_gdn_scan_64_64", Precision::Bf16),
-        (Image::Qwen4Scan, "q4p_gdn_scan_128_256", Precision::Bf16),
-        (Image::Qwen4Scan, "q4p_gdn_gate", Precision::Bf16),
-        (Image::Qwen4Exp, "q4e_quantize_e4m3_rows", Precision::Bf16),
+        (Image::Token, "token_fold_streams", Precision::F32),
+        (Image::Token, "token_widen_streams", Precision::F32),
+        (Image::TokenExperts, "token_moe_combine", Precision::Bf16),
+        (Image::Token, "token_gdn_conv", Precision::Bf16),
+        (Image::Token, "token_gdn_recur", Precision::Bf16),
+        (Image::Token, "token_rope", Precision::Bf16),
+        (Image::TokenAttention, "token_qsa_pool", Precision::Bf16),
+        (Image::TokenAttention, "token_qsa_scores", Precision::Bf16),
+        (Image::TokenAttention, "token_qsa_pick", Precision::Bf16),
+        (Image::TokenAttention, "token_attn", Precision::Bf16),
+        (Image::TokenAttention, "token_attn_group", Precision::Bf16),
+        (Image::TokenAttention, "token_attn_group6", Precision::Bf16),
+        (Image::TokenAttention, "token_attn_full", Precision::Bf16),
+        (
+            Image::TokenAttention,
+            "token_attn_full_combine",
+            Precision::Bf16,
+        ),
+        (Image::Token, "token_ple_gate", Precision::Bf16),
+        (Image::Token, "token_ple_conv", Precision::Bf16),
+        (Image::Token, "token_deinterleave", Precision::Bf16),
+        (Image::Token, "token_rmsnorm_rows", Precision::Bf16),
+        (Image::Token, "token_copy_flat", Precision::F32),
+        (Image::TokenAttention, "token_cache_bf16", Precision::Bf16),
+        (
+            Image::TokenAttention,
+            "token_cache_rows_bf16",
+            Precision::Bf16,
+        ),
+        (Image::BulkPrefill, "bulk_dense_mma", Precision::Bf16),
+        (Image::BulkPrefill, "bulk_dense_fp8", Precision::Fp8E4M3),
+        (Image::BulkPrefill, "bulk_dense_rows", Precision::Bf16),
+        (Image::BulkPrefill, "bulk_hyper_up_rows", Precision::Bf16),
+        (Image::BulkPrefill, "bulk_gemm_rows", Precision::Bf16),
+        (Image::BulkPrefill, "bulk_epilogue", Precision::Bf16),
+        (Image::BulkPrefill, "bulk_split_bf16", Precision::Bf16),
+        (Image::BulkPrefill, "bulk_moe_gate_up", Precision::NvFp4),
+        (Image::BulkPrefill, "bulk_moe_down", Precision::NvFp4),
+        (
+            Image::BulkPrefill,
+            "bulk_moe_rows_gate_up",
+            Precision::NvFp4,
+        ),
+        (Image::BulkPrefill, "bulk_moe_rows_down", Precision::NvFp4),
+        (
+            Image::BulkPrefill,
+            "bulk_moe_gate_up_fp8",
+            Precision::Fp8E4M3,
+        ),
+        (
+            Image::BulkPrefill,
+            "bulk_moe_swiglu_fp8",
+            Precision::Fp8E4M3,
+        ),
+        (Image::BulkPrefill, "bulk_moe_down_fp8", Precision::Fp8E4M3),
+        (Image::BulkScan, "bulk_gdn_conv", Precision::Bf16),
+        (Image::BulkScan, "bulk_gdn_conv_state", Precision::Bf16),
+        (Image::BulkScan, "bulk_gdn_prep", Precision::Bf16),
+        (Image::BulkScan, "bulk_gdn_scan", Precision::Bf16),
+        (Image::BulkScan, "bulk_gdn_scan_64_64", Precision::Bf16),
+        (Image::BulkScan, "bulk_gdn_scan_128_256", Precision::Bf16),
+        (Image::BulkScan, "bulk_gdn_gate", Precision::Bf16),
+        (Image::Token, "token_quantize_e4m3_rows", Precision::Bf16),
     ];
 
     #[test]
@@ -7161,12 +7183,12 @@ mod tests {
     /// A bound handle names a symbol the image exports and carries at the handle's precision.
     #[test]
     fn a_bound_handle_names_a_catalogued_symbol_and_precision() {
-        Bound::carried(Image::Qwen4Exp, "q4e_gemv_bf16", Precision::Bf16)
-            .expect("the catalogue carries q4e_gemv_bf16 at bf16");
-        let error = Bound::carried(Image::Qwen4Exp, "q4e_gemv_bf16", Precision::Fp8E4M3)
-            .expect_err("q4e_gemv_bf16 is a bf16 body, not an FP8 one");
+        Bound::carried(Image::Token, "token_gemv_bf16", Precision::Bf16)
+            .expect("the catalogue carries token_gemv_bf16 at bf16");
+        let error = Bound::carried(Image::Token, "token_gemv_bf16", Precision::Fp8E4M3)
+            .expect_err("token_gemv_bf16 is a bf16 body, not an FP8 one");
         assert!(error.contains("accepting e4m3"), "{error}");
-        let error = Bound::carried(Image::Qwen4Exp, "q4e_not_a_kernel", Precision::Bf16)
+        let error = Bound::carried(Image::Token, "token_not_a_kernel", Precision::Bf16)
             .expect_err("the image does not export it");
         assert!(error.contains("does not export"), "{error}");
     }
@@ -7249,7 +7271,7 @@ mod tests {
         std::fs::create_dir_all(&directory).expect("a temp directory");
         std::fs::write(
             directory.join("config.json"),
-            include_str!("../config/qwen38_flash_next_nvfp4.hf.json"),
+            include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json"),
         )
         .expect("config.json");
         std::fs::write(

@@ -112,9 +112,10 @@ pub enum Converter {
     DeepSeek,
     /// The Qwen pack's walk-ordered rank files, with their NVFP4 scale pairs.
     Qwen,
-    /// The GLM pack's walk-ordered rank files.
+    /// GLM's ranks in the base's converted format (its walk-ordered files went with its crate).
     Glm,
-    /// Inkling-2's plan-ordered rank files, verified slot by slot against the checkpoint.
+    /// Inkling-2's ranks in the base's converted format (its plan-ordered files went with its
+    /// crate).
     Inkling,
     /// The shared architecture walk: every tensor the dynamic path reads, in walk order, at TP1.
     Walk,
@@ -186,6 +187,11 @@ pub enum Route {
     Pack,
     /// The dynamic path: the checkpoint's own arm, opened from its configuration.
     Dynamic,
+    /// The base's engine, serving the checkpoint from its own description: the V4.1 path,
+    /// with no arm crate of its own. The checkpoint's `config.json` is the description, so the
+    /// weights, the plan and the prompt are read from one document ([`Route::Reference`] is the
+    /// base's own family, this is another family on it).
+    Base,
 }
 
 /// Where an arm's code lives and how the scripts name it.
@@ -225,8 +231,8 @@ pub trait Arm: Sync {
     fn conversion(&self) -> Conversion;
     /// The defaults a group of this arm serves by.
     fn group(&self) -> GroupDefaults;
-    /// The document that holds the arm's tensor-core decode back, when its decode is the row GEMV
-    /// ([check_profile]); `None` for an arm that takes `decode.tensor_cores`.
+    /// The numerics report that holds the arm's tensor-core decode back, when its decode is the
+    /// row GEMV ([check_profile]); `None` for an arm that takes `decode.tensor_cores`.
     fn row_decode_report(&self) -> Option<&'static str>;
     /// The web console's row, for an arm the console launches by a registry selector.
     fn deployment(&self) -> Option<Deployment>;
@@ -248,9 +254,7 @@ pub fn check_profile(arm: &dyn Arm, profile: &crate::ModelProfile) -> Result<(),
     }
 }
 
-/// The numerics registry's status for an arm: it reads the arm's own first weight through [Arm::weights]. The console's
-/// `sparkflash arms` classifies the registry row's `ledger.weights_ids` instead, so the
-/// two can differ for an aggregate row (Qwen's).
+/// The numerics registry's status for an arm: the same classification `sparkflash arms` prints.
 #[must_use]
 pub fn numerics_status(arm: &dyn Arm) -> &'static str {
     weights_numerics_status(arm.weights())
@@ -438,12 +442,7 @@ impl Arm for QwenFp8 {
         &["qwen4_exp", "qwen4_exp_text"]
     }
     fn profile_toml(&self) -> Option<&'static str> {
-        // The FP8 release carries its own profile: it keeps version 2's token-kernel decode
-        // while the NVFP4 checkpoint declares version 3's tensor-core decode, and it has no
-        // [[config]] row to declare a movement of its own.
-        Some(include_str!(
-            "../../sparkflash-model-qwen4-exp/config/qwen38_flash_next_fp8.toml"
-        ))
+        Qwen.profile_toml()
     }
     fn default_context(&self) -> usize {
         QWEN38_CONTEXT_TOKENS
@@ -472,9 +471,7 @@ impl Arm for QwenFp8 {
         }
     }
     fn row_decode_report(&self) -> Option<&'static str> {
-        // The FP8 release keeps version 2's token-kernel decode in its own profile; an operator
-        // switch to the tile is refused with the report that measured that route.
-        Some("docs/numerics/qwen38/v2-token-kernels.md")
+        None
     }
     fn deployment(&self) -> Option<Deployment> {
         Qwen.deployment()
@@ -568,9 +565,7 @@ impl Arm for Glm {
         &["glm5_next"]
     }
     fn profile_toml(&self) -> Option<&'static str> {
-        Some(include_str!(
-            "../../sparkflash-model-glm5-next/config/glm53_flash.toml"
-        ))
+        Some(include_str!("../../../models/profiles/glm53_flash.toml"))
     }
     fn default_context(&self) -> usize {
         GLM53_CONTEXT_TOKENS
@@ -606,19 +601,23 @@ impl Arm for Glm {
             engine: engine::GLM,
             search: "GLM-5.3-Flash",
             world_size: 4,
-            // The pack's single-node arm (which refuses the released 328 GB on memory, not on
-            // capability) and its TP=2/TP=4 group.
+            // Served by the base's four-rank group from the checkpoint's own description: the
+            // base's kernels are the external cubin directory, as the released DeepSeek's are.
             org: "zai-org",
             requires_conversion: true,
-            requires_cubins: false,
+            requires_cubins: true,
             lane_group: true,
         })
     }
     fn source(&self) -> Source {
         Source {
-            crate_name: "sparkflash-model-glm5-next",
-            route: Route::Pack,
-            switches: &["SPARKFLASH_GLM_"],
+            // The base crate carries this family's hosted proof (its described_glm
+            // test); the family has no arm crate of its own.
+            crate_name: "sparkflash-model-deepseek-v41",
+            route: Route::Base,
+            // Its per-model names are refused (profile.rs's REFUSED_ENV): the shared prefixes at
+            // the top of the launcher's list cover every setting it reads.
+            switches: &[],
         }
     }
 }
@@ -696,12 +695,6 @@ impl Arm for Dory {
     }
 }
 
-/// The window Inkling's device group admits when the operator names none.
-///
-/// The release's window is 1M tokens; 256K is the arm's documented serving default, and the
-/// difference is 6 GiB of KV a rank.
-pub const INKLING2_GROUP_CONTEXT_TOKENS: usize = 262_144;
-
 /// The thinkingmachines Inkling-2-Small arm.
 pub struct Inkling;
 impl Arm for Inkling {
@@ -718,9 +711,7 @@ impl Arm for Inkling {
         &["inkling2"]
     }
     fn profile_toml(&self) -> Option<&'static str> {
-        Some(include_str!(
-            "../../sparkflash-model-inkling2/config/inkling2_small.toml"
-        ))
+        Some(include_str!("../../../models/profiles/inkling2_small.toml"))
     }
     fn default_context(&self) -> usize {
         INKLING2_CONTEXT_TOKENS
@@ -736,7 +727,7 @@ impl Arm for Inkling {
     }
     fn conversion(&self) -> Conversion {
         Conversion {
-            world_size: 1,
+            world_size: 4,
             converter: Converter::Inkling,
             name: "Inkling-2-Small",
             takes_no_pad: true,
@@ -744,8 +735,10 @@ impl Arm for Inkling {
     }
     fn group(&self) -> GroupDefaults {
         GroupDefaults {
-            context: Some(INKLING2_GROUP_CONTEXT_TOKENS),
-            lanes: 1,
+            // The release's whole window (1M): the model card's, and the group's rank files plus
+            // its KV fit the four Sparks at it. --context narrows it.
+            context: None,
+            lanes: GROUP_LANES,
         }
     }
     fn row_decode_report(&self) -> Option<&'static str> {
@@ -759,17 +752,21 @@ impl Arm for Inkling {
             // The 393.5 GB checkpoint fits four Sparks; it does not fit one or two.
             org: "thinkingmachines",
             requires_conversion: true,
-            // The arm's kernels are built into the binary (SPARKFLASH_INKLING_CUBIN at build
-            // time); its group takes no cubin directory.
-            requires_cubins: false,
+            // Served by the base's four-rank group from the checkpoint's own description: the
+            // base's kernels are the external cubin directory, as the released DeepSeek's are.
+            requires_cubins: true,
             lane_group: true,
         })
     }
     fn source(&self) -> Source {
         Source {
-            crate_name: "sparkflash-model-inkling2",
-            route: Route::Dynamic,
-            switches: &["SPARKFLASH_INKLING_"],
+            // The base crate carries this family's hosted proof (its described_inkling test);
+            // the family has no arm crate of its own.
+            crate_name: "sparkflash-model-deepseek-v41",
+            route: Route::Base,
+            // Its per-model names are refused (profile.rs's REFUSED_ENV): the shared prefixes at
+            // the top of the launcher's list cover every setting it reads.
+            switches: &[],
         }
     }
 }
@@ -821,9 +818,7 @@ impl Arm for Dense {
         }
     }
     fn row_decode_report(&self) -> Option<&'static str> {
-        // The dense arm steps one row a member on the row GEMV, so the switch is refused with the
-        // document that says why; the walk's own `TOKEN_DECODE` is the ledger's row.
-        Some("docs/engine/03-runtime.md")
+        None
     }
     fn deployment(&self) -> Option<Deployment> {
         None
@@ -840,8 +835,8 @@ impl Arm for Dense {
 /// Every serving arm this build knows, in the console's order.
 ///
 /// One entry per serving arm: the three Qwen releases are three entries because they are three
-/// selectors with their own checkpoints, Qwen and QwenFp8 share the Qwen3.8 ledger and profile;
-/// Qwen3.6 carries its own. The dense arm is last because it serves no registry model.
+/// selectors with their own checkpoints, and they share the Qwen ledger and profile. The dense
+/// arm is last because it serves no registry model.
 pub static ARMS: &[&dyn Arm] = &[
     &DeepSeek, &Qwen, &QwenFp8, &Qwen36, &Glm, &Dory, &Inkling, &Dense,
 ];
@@ -894,7 +889,7 @@ mod tests {
                 assert_eq!(found, Some(krate), "{name} resolves to {found:?}");
             }
         }
-        assert_eq!(crate_for("glm"), Some("sparkflash-model-glm5-next"));
+        assert_eq!(crate_for("glm"), Some("sparkflash-model-deepseek-v41"));
         assert_eq!(crate_for("no-such-arm"), None);
     }
 

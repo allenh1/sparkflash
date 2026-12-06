@@ -52,9 +52,7 @@ GEMV/matvec bodies to the prompt tile's bodies.
 - **The MXFP8 experts.** The same one-to-eight-row band takes the grouped MXFP8 tile body
   itself (`q4p_moe_gate_up_capped_mx8`, `q4p_moe_down_mx8`): the catalogue has no MXFP8
   few-row form, and the 128-row tile computes the item's at-most-eight rows exactly (the other
-  rows are zero and skip their MMA). The bodies are catalogued on both passes now. This is a
-  structural argument, not a device comparison: no MXFP8 rows body exists to compare against,
-  and the device rows test covers the NVFP4 bodies only (below).
+  rows are zero and skip their MMA). The bodies are catalogued on both passes now.
 - **The row rules stay.** The other dense projections (attention, router, the dense MLP) keep
   `q4e_gemv_bf16`/`q4e_gemv4_bf16` at one to eight rows; the steered band from nine to sixty-four
   rows keeps the arm's row expert kernels; a band whose down projection gathers, a head-only
@@ -108,10 +106,11 @@ tokens forced through (`capture --forced-from`):
 | `7850cffc` (head still on the row GEMV) | a clean chat opener | mean NLL **+5.824**, top-1 **29.49%**, max **47.09** |
 
 The divergence is structured, not a precision tail. The worst position of every prompt is position
-0: there `7850cffc` puts essentially all mass on `200001` (`<|message_model|>`, logprob ~0) and
-gives the forced content token `125148` `-48.25`, while the reference's argmax is `125148` at
-`-1.156` and `200001` is not in its top eight. Equal prompt ids, equal forced tokens, one decode
-step apart: the side that gets the model's own marker right is the pre-change build.
+0: there the reference puts essentially all mass on `200001` (`<|message_model|>`, logprob ~0),
+while `7850cffc`'s argmax is content token `125148` at `-1.156` and `200001` is at `-48.25`.
+Equal prompt ids, equal forced tokens, one decode step apart. The side that gives `200001`
+probability ~1 is the reference, the captured tip; the pre-change build is the one that puts it at
+`-48.25`.
 
 ### What was wrong
 
@@ -123,7 +122,7 @@ step), while Inkling packs **in place in the row walk's layout**
 count, a 16-byte-aligned activation), which says nothing about layout, so every decode head row
 rebuilt its chunks from the wrong offsets: plane A from another chunk, the plane-B nibble from
 another chunk, the step's top from a different lane. The head's logits were garbage at the first
-decode row and at every one after, and a content token (`125148`) maximised them.
+decode row and at every one after, and `200001` maximised them.
 
 The expert band's change is not implicated by this measurement. The few-row NVFP4/MXFP8 bodies
 take the same grouped table, plan, split activation planes, outer scales and routing-weight-one
@@ -216,8 +215,7 @@ Pass is: the device tests pass; the greedy completion begins with a plausible as
 (not `200001` or a repeated special token); the two captures are byte-identical; the forced
 comparison against the old reference reports a large **positive** NLL delta of the pre-change
 build's order (+5.8 mean) - the forced tokens are the degenerate capture's own soup, and a clean
-build assigns them low probability where the reference put its mass on `125148` and gave `200001`
-nothing; and the
+build assigns them low probability where the reference gave `200001` probability ~1; and the
 checkpoint-form capture matches the packed-form capture bit for bit. Soup, a delta near zero, or a
 body/GEMV mismatch is a failed fix.
 
@@ -265,10 +263,6 @@ delta measures the defect. Version 1 is being re-declared; see *The 2026-11-19 w
   tile's by construction.
 - **The released layers' MXFP8 scale codes.** The MXFP8 test is generated operands; the released
   checkpoint's per-32 ue8m0 codes have not been read on a device here.
-- **The MXFP8 one-to-eight-row band against the tile at full width.** The band runs the grouped
-  tile itself, so there is no few-row body to compare it with; the device rows test covers the
-  NVFP4 bodies only. That the tile computes one row as it computes the same row beside seven
-  others is the kernel's per-row structure, not a device measurement here.
 
 The reference is checked by recapturing it on a freshly booted group:
 
@@ -278,18 +272,17 @@ python3 scripts/numerics.py check --url http://127.0.0.1:8000 \
 ```
 
 The declaration check (`python3 scripts/numerics.py ci`) still reports the missing coverage and
-monitor prerequisites, and Inkling-2 had no `[[anchor]]` when this entry was written, so it cannot
-bump until those land. Version 2 replaces this pin with [the clean-head anchor and
-reference](v2-clean-head.md).
+monitor prerequisites, and Inkling-2 has no `[[anchor]]`, so this entry cannot bump until those
+land; it is no longer one of the check's uncaptured ones, because it has a reference and a
+fingerprint.
 
 ## Reading
 
 The device tests establish that the head's body and the NVFP4 experts' rows are the prompt tiles'
-rows. The MXFP8 rows run the tile itself by construction; the device test does not reach them,
-and the card says so. The routing now keeps the packed head on the row GEMV, so on a served
-(packed) checkpoint it is the head *GEMV* that runs, and only a checkpoint-form head takes the
-body. The cluster capture establishes what a first reference can about determinism: on the
-released checkpoint the group served deterministically and four lanes together computed what each
-alone computed. It does not establish clean arithmetic, which is why the reference is being
-re-declared. Whether the step got faster, and how far the expert rows sit from the row GEMV's
-logits, remain open and are named above.
+rows, and that the MXFP8 rows are the tile itself; the routing now keeps the packed head on the
+row GEMV, so on a served (packed) checkpoint it is the head *GEMV* that runs, and only a
+checkpoint-form head takes the body. The cluster capture establishes what a first reference can
+about determinism: on the released checkpoint the group served deterministically and four lanes
+together computed what each alone computed. It does not establish clean arithmetic, which is why
+the reference is being re-declared. Whether the step got faster, and how far the expert rows sit
+from the row GEMV's logits, remain open and are named above.

@@ -25,11 +25,6 @@ The point of this loop is **independence**, not agreement. Each round gets one f
 sees the current diff and nothing about earlier rounds. The lead fixes what is real, proves it,
 and only then asks a new critic.
 
-The reviewer prompt is a fixed artifact, not a briefing. Independence breaks the moment the prompt
-carries a round number, a summary of earlier findings, or a nudge toward approval: a critic told
-what to look for only confirms or contradicts the lead, and a critic told the branch is nearly done
-reads for confirmation. Copy the prompt, fill the brackets, send nothing else.
-
 ## Non-negotiable rules
 
 - **One isolated worktree.** Never review or edit the primary checkout. Record the branch and the
@@ -39,15 +34,7 @@ reads for confirmation. Copy the prompt, fill the brackets, send nothing else.
 - **No self-review.** While the critic works, do not "also" review the same diff or fix things
   they have not reported. Wait.
 - **No pressure words.** Never say "final", "ship it", "last round", "this should pass now", or
-  give an iteration count. Do not tell the critic what earlier critics found, what you fixed, or
-  what you expect it to conclude.
-- **Copy the prompt, do not compose one.** The [Reviewer prompt](#reviewer-prompt) below is the
-  artifact: copy it and fill only the bracketed fields. A prompt that names a round, counts
-  reviews, lists earlier findings, or asks the critic to confirm a fix is out of protocol; discard
-  that review unread and spawn a new critic with the copied prompt.
-- **Freeze the branch while a critic reads.** No commits, amends, rebases or force-pushes between
-  spawning and the verdict. A head that moves under the critic voids the review and wastes the
-  round; anything you notice yourself goes in the ledger and waits.
+  give an iteration count. Do not tell the critic what earlier critics found.
 - **Do not busy-wait.** After spawning, end the turn. The runtime wakes you when the critic
   finishes. Use a job wait only when you are genuinely blocked.
 - **Commit before review.** The critic diffs the branch against the base; uncommitted files are
@@ -68,12 +55,9 @@ reads for confirmation. Copy the prompt, fill the brackets, send nothing else.
      tree. Fix mechanical breakage before review.
 
 2. **Spawn one fresh critic**
-   - Paste the [Reviewer prompt](#reviewer-prompt) and fill in only the brackets: worktree,
-     branch, base, scope, commands. Do not attach the lead's conclusions, a round number, a
-     history of earlier findings, or a request to confirm anything.
-   - Run the [prompt pre-flight](#prompt-pre-flight) before sending. If a line fails, rewrite the
-     prompt rather than spawning.
-   - Use `subagent` with a new name. Tell it to be read-only and not to use sandbox escalation.
+   - Use `subagent` with a new name. Give it the worktree, branch, base, scope, rules to check,
+     commands it may run, and the report format. Do not attach the lead's conclusions.
+   - Tell it to be read-only and not to use sandbox escalation.
 
 3. **Wait**
    - End the turn. Do not poll. When the completion arrives, read the verdict and every finding.
@@ -97,20 +81,6 @@ reads for confirmation. Copy the prompt, fill the brackets, send nothing else.
 
 6. **Spawn the next fresh critic**
    - New name, same neutral prompt, current HEAD. Do not mention prior rounds or the fixes.
-
-## Prompt pre-flight
-
-Read the prompt once before sending it. It must contain: the worktree, the branch, the base SHA,
-one paragraph of scope, the docs to read, the commands, and the report format.
-
-It must not contain:
-
-- a round number, or a count of reviews;
-- the words "final", "last", "ship", "close", "should pass", or any prediction of the verdict;
-- an earlier critic's findings, or a list of fixes to verify;
-- the lead's own conclusions about the diff.
-
-If any of those slipped in, the prompt is already biased: delete it and copy this one again.
 
 ## Reviewer prompt
 
@@ -181,9 +151,6 @@ The ledger is for the lead. It must not leak into the next critic's prompt.
 
 - Reusing the same critic because they "already know the code".
 - Telling the critic "this is the final check" or how many rounds have run.
-- Briefing the critic: a round number, earlier findings, a fix list, or a nudge toward approval.
-- Committing, amending or force-pushing while a critic reads; the verdict then describes a head
-  that no longer exists.
 - Fixing while the critic reads, then forgetting to rebuild or rerun the tests.
 - Turning a red test green by making the assertion laxer.
 - Letting a GPU test print a skip and return, then calling the suite green without saying so.

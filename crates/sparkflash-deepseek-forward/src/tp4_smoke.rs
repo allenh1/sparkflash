@@ -422,16 +422,9 @@ impl SmokeArgs {
             .collect()
     }
 
-    /// The payload width a synthetic, checkpoint-less run uses when the flag names none.
-    ///
-    /// This stage checks the collective and the ABI, not the model arithmetic: it runs without a
-    /// checkpoint and therefore without a description, so its payload is the stage's own size and
-    /// not a model width. `--payload-elements` names any other size.
-    const SYNTHETIC_ELEMENTS: usize = 512;
-
     /// The activation/payload element count for a synthetic checkpoint-less run.
     fn synthetic_elements(&self) -> usize {
-        self.payload_elements.unwrap_or(Self::SYNTHETIC_ELEMENTS)
+        self.payload_elements.unwrap_or_else(crate::plan::hidden)
     }
 }
 
@@ -2677,38 +2670,6 @@ mod tests {
     }
 
     #[test]
-    fn a_synthetic_run_without_a_payload_flag_uses_the_stage_size() {
-        let args = parse(&[
-            "--synthetic",
-            "--tp-rank",
-            "0",
-            "--tp-world-size",
-            "1",
-            "--comm-backend",
-            "lo",
-            "--evidence-dir",
-            "/tmp/tp4-oneshot-preflight",
-        ])
-        .expect("a synthetic run parses");
-        assert_eq!(args.synthetic_elements(), SmokeArgs::SYNTHETIC_ELEMENTS);
-        let named = parse(&[
-            "--synthetic",
-            "--tp-rank",
-            "0",
-            "--tp-world-size",
-            "1",
-            "--comm-backend",
-            "lo",
-            "--evidence-dir",
-            "/tmp/tp4-oneshot-preflight",
-            "--payload-elements",
-            "1024",
-        ])
-        .expect("a named payload parses");
-        assert_eq!(named.synthetic_elements(), 1024);
-    }
-
-    #[test]
     fn the_oneshot_abi_pins_agree_across_the_two_crates() {
         oneshot_abi_parity().expect("the comm and kernels pins agree");
     }
@@ -2730,8 +2691,6 @@ mod tests {
             "--oneshot-preflight",
             "--prefill-plan-elements",
             "20971520",
-            "--payload-elements",
-            "5120",
         ])
         .expect("a four-rank preflight parses");
         validate_oneshot_preflight(&args).expect("the contract holds");

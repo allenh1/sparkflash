@@ -125,6 +125,21 @@ pub fn causal_conv(
     taps: usize,
     activation: impl Fn(f32) -> f32,
 ) -> Vec<Vec<f32>> {
+    causal_conv_with(rows, history, kernel, width, taps, |sum, _| activation(sum))
+}
+
+/// [causal_conv] with an epilogue that also reads the row's own input: `epilogue(sum, input)`
+/// for each channel, the sum taken in the same order (a residual convolution such as Inkling's
+/// `(sum + x) / sqrt(taps + 1)` is the epilogue `|sum, x| (sum + x) * scale`).
+#[must_use]
+pub fn causal_conv_with(
+    rows: &[Vec<f32>],
+    history: &[Vec<f32>],
+    kernel: &[f32],
+    width: usize,
+    taps: usize,
+    epilogue: impl Fn(f32, f32) -> f32,
+) -> Vec<Vec<f32>> {
     let mut out = Vec::with_capacity(rows.len());
     for index in 0..rows.len() {
         let mut convolved = vec![0.0f32; width];
@@ -144,7 +159,7 @@ pub fn causal_conv(
                 };
                 accumulator += kernel[channel * taps + tap] * source;
             }
-            convolved[channel] = activation(accumulator);
+            convolved[channel] = epilogue(accumulator, rows[index][channel]);
         }
         out.push(convolved);
     }
@@ -209,6 +224,26 @@ pub fn rms_norm_gated(
     eps: f32,
     activation: impl Fn(f32) -> f32,
 ) -> Vec<f32> {
+    rms_norm_gated_rounded(input, weight, gate, eps, activation, |value| value)
+}
+
+/// [rms_norm_gated] with the producer's typed values passed through `round`: the normalised
+/// value cast back to the input's type, its product with the weight in that type, and the f32
+/// product with the gate's activation cast back once (`modeling_qwen4_exp.py` 195-204). The
+/// identity is [rms_norm_gated]'s arithmetic, bit for bit.
+///
+/// # Panics
+///
+/// As [rms_norm_gated].
+#[must_use]
+pub fn rms_norm_gated_rounded(
+    input: &[f32],
+    weight: &[f32],
+    gate: &[f32],
+    eps: f32,
+    activation: impl Fn(f32) -> f32,
+    round: impl Fn(f32) -> f32,
+) -> Vec<f32> {
     let width = input.len();
     assert!(
         weight.len() == width && gate.len() == width,
@@ -219,13 +254,440 @@ pub fn rms_norm_gated(
     let mean_square: f32 = input.iter().map(|value| value * value).sum::<f32>() / width as f32;
     let scale = 1.0 / (mean_square + eps).sqrt();
     (0..width)
-        .map(|index| input[index] * scale * weight[index] * activation(gate[index]))
+        .map(|index| {
+            round(round(round(input[index] * scale) * weight[index]) * activation(gate[index]))
+        })
         .collect()
+}
+
+/// One Gated DeltaNet layer's recurrent state on the host: the raw fused q/k/v rows before the
+/// next (oldest first, at most `taps - 1`, the [causal_conv] history) and each value head's
+/// `[key_dim][value_dim]` delta-rule state (empty before the first token).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GdnState {
+    /// The conv history.
+    pub conv_history: Vec<Vec<f32>>,
+    /// Each value head's state.
+    pub recurrent: Vec<Vec<f32>>,
+}
+
+/// A Gated DeltaNet layer's heads on the host: the key heads q and k come in, the value heads
+/// (a whole multiple of them) v and the state, each head's floats, and the conv's taps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GdnHeads {
+    /// The key heads.
+    pub key_heads: usize,
+    /// The value heads.
+    pub value_heads: usize,
+    /// A key head's floats.
+    pub key_dim: usize,
+    /// A value head's floats.
+    pub value_dim: usize,
+    /// The conv's taps.
+    pub taps: usize,
+}
+
+impl GdnHeads {
+    /// A key row's floats (the q part, or the k part, of the fused row).
+    #[must_use]
+    pub const fn key_width(&self) -> usize {
+        self.key_heads * self.key_dim
+    }
+
+    /// A value row's floats.
+    #[must_use]
+    pub const fn value_width(&self) -> usize {
+        self.value_heads * self.value_dim
+    }
+
+    /// The fused q/k/v row's floats, which the conv runs over.
+    #[must_use]
+    pub const fn conv_width(&self) -> usize {
+        2 * self.key_width() + self.value_width()
+    }
+}
+
+/// A Gated DeltaNet layer's weights past its projections, as f32: the conv `[conv_width][taps]`,
+/// the per-value-head `A_log` and `dt_bias`, and the gated norm's gains (a value head's width).
+#[derive(Debug, Clone, Copy)]
+pub struct GdnTensors<'a> {
+    /// The conv.
+    pub conv: &'a [f32],
+    /// `A_log`.
+    pub a_log: &'a [f32],
+    /// `dt_bias`.
+    pub dt_bias: &'a [f32],
+    /// The gated norm's gains.
+    pub norm: &'a [f32],
+}
+
+/// The activations a pack's Gated DeltaNet takes, its own numerics: the conv's (SiLU), the output
+/// gate's, the softplus of the decay and the sigmoid of beta.
+#[derive(Clone, Copy)]
+pub struct GdnActivations<'a> {
+    /// After the conv.
+    pub conv: &'a dyn Fn(f32) -> f32,
+    /// On the output gate.
+    pub gate: &'a dyn Fn(f32) -> f32,
+    /// `softplus`, inside the decay.
+    pub softplus: &'a dyn Fn(f32) -> f32,
+    /// `sigmoid`, of beta.
+    pub sigmoid: &'a dyn Fn(f32) -> f32,
+    /// The stream type's cast of each value the producer returns typed: beta, the delta rule's
+    /// output and the gated norm's products (`modeling_qwen4_exp.py` 195-204, 408, 476 and
+    /// 598); the identity on an f32 stream.
+    pub narrow: &'a dyn Fn(f32) -> f32,
+}
+
+/// One token through a Gated DeltaNet layer after its projections: the fused row `raw` convolved
+/// over `state`'s history (then appended to it), each value head's q and k from its key head
+/// L2-normalised (q scaled by `1 / sqrt(key_dim)`), the decay `exp(-exp(A_log) softplus(a +
+/// dt_bias))` and `beta = sigmoid(b)`, the delta-rule step on each head's state, and each head's
+/// gated RMSNorm by `z` at `epsilon`. Returns the normed heads, `[value_width]`, which `out_proj`
+/// takes.
+///
+/// # Errors
+/// A projection or a tensor whose length is not the heads', by name.
+pub fn gdn_token(
+    heads: GdnHeads,
+    tensors: GdnTensors<'_>,
+    (raw, z, b, a): (Vec<f32>, &[f32], &[f32], &[f32]),
+    state: &mut GdnState,
+    epsilon: f32,
+    activations: GdnActivations<'_>,
+) -> Result<Vec<f32>, String> {
+    let GdnHeads {
+        value_heads,
+        key_dim,
+        value_dim,
+        taps,
+        ..
+    } = heads;
+    let (key_width, value_width, width) =
+        (heads.key_width(), heads.value_width(), heads.conv_width());
+    let lengths = [
+        ("the fused q/k/v projection", raw.len(), width),
+        ("the output gate's projection", z.len(), value_width),
+        ("in_proj_b", b.len(), value_heads),
+        ("in_proj_a", a.len(), value_heads),
+        ("the conv", tensors.conv.len(), width * taps),
+        ("A_log", tensors.a_log.len(), value_heads),
+        ("dt_bias", tensors.dt_bias.len(), value_heads),
+        ("the gated norm", tensors.norm.len(), value_dim),
+    ];
+    for (name, got, want) in lengths {
+        if got != want {
+            return Err(format!(
+                "the Gated DeltaNet's {name} holds {got} floats, expected {want}"
+            ));
+        }
+    }
+    if heads.key_heads == 0 || value_heads % heads.key_heads != 0 {
+        return Err(format!(
+            "{value_heads} Gated DeltaNet value heads over {} key heads",
+            heads.key_heads
+        ));
+    }
+    let convolved = causal_conv(
+        std::slice::from_ref(&raw),
+        &state.conv_history,
+        tensors.conv,
+        width,
+        taps,
+        activations.conv,
+    );
+    let mixed = &convolved[0];
+    let groups = value_heads / heads.key_heads;
+    let scale = (key_dim as f32).sqrt().recip();
+    let mut qn = vec![0.0f32; value_heads * key_dim];
+    let mut kn = vec![0.0f32; value_heads * key_dim];
+    for head in 0..value_heads {
+        let source = (head / groups) * key_dim;
+        let span = head * key_dim..(head + 1) * key_dim;
+        l2_normalise(
+            &mixed[source..source + key_dim],
+            scale,
+            &mut qn[span.clone()],
+        );
+        l2_normalise(
+            &mixed[key_width + source..key_width + source + key_dim],
+            1.0,
+            &mut kn[span],
+        );
+    }
+    let values = &mixed[2 * key_width..2 * key_width + value_width];
+    if state.recurrent.is_empty() {
+        state.recurrent = vec![vec![0.0f32; key_dim * value_dim]; value_heads];
+    }
+    let mut core = vec![0.0f32; value_width];
+    for head in 0..value_heads {
+        let decay = (-tensors.a_log[head].exp()
+            * (activations.softplus)(a[head] + tensors.dt_bias[head]))
+        .exp();
+        let beta = (activations.narrow)((activations.sigmoid)(b[head]));
+        let (keys, values_at) = (
+            head * key_dim..(head + 1) * key_dim,
+            head * value_dim..(head + 1) * value_dim,
+        );
+        delta_rule_step(
+            &mut state.recurrent[head],
+            Decay::Head(decay),
+            &kn[keys.clone()],
+            &values[values_at.clone()],
+            beta,
+            &qn[keys],
+            &mut core[values_at],
+        );
+    }
+    for value in &mut core {
+        *value = (activations.narrow)(*value);
+    }
+    let mut normed = vec![0.0f32; value_width];
+    for head in 0..value_heads {
+        let span = head * value_dim..(head + 1) * value_dim;
+        let gated = rms_norm_gated_rounded(
+            &core[span.clone()],
+            tensors.norm,
+            &z[span.clone()],
+            epsilon,
+            activations.gate,
+            activations.narrow,
+        );
+        normed[span].copy_from_slice(&gated);
+    }
+    advance_conv_history(&mut state.conv_history, vec![raw], taps);
+    Ok(normed)
+}
+
+/// One Kimi Delta Attention layer's recurrent state on the host: the raw q, k and v rows before
+/// the next (oldest first, at most `taps - 1` each, the [causal_conv] histories) and each head's
+/// `[head_dim][head_dim]` memory, row-major by key channel (empty before the first token).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct KdaState {
+    /// The q, k and v conv histories.
+    pub conv: [Vec<Vec<f32>>; 3],
+    /// Each head's memory.
+    pub recurrent: Vec<Vec<f32>>,
+}
+
+/// A Kimi Delta Attention layer's heads on the host: `heads` heads (a rank's share, or all of
+/// them) of `head_dim` keys and values each, and the conv's taps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KdaHeads {
+    /// The heads.
+    pub heads: usize,
+    /// A head's key and value width.
+    pub head_dim: usize,
+    /// The conv's taps.
+    pub taps: usize,
+}
+
+impl KdaHeads {
+    /// The q, k or v row's floats, and the gates' and the output's.
+    #[must_use]
+    pub const fn width(&self) -> usize {
+        self.heads * self.head_dim
+    }
+}
+
+/// A Kimi Delta Attention layer's weights past its projections, as f32: the q, k and v convs
+/// (`[width][taps]` each), `A_log` a head's, `dt_bias` a channel's and the gated norm's gains (a
+/// head's width).
+#[derive(Debug, Clone, Copy)]
+pub struct KdaTensors<'a> {
+    /// The q, k and v convs.
+    pub conv: [&'a [f32]; 3],
+    /// `A_log`.
+    pub a_log: &'a [f32],
+    /// `dt_bias`.
+    pub dt_bias: &'a [f32],
+    /// The gated norm's gains.
+    pub norm: &'a [f32],
+}
+
+/// The activations a pack's Kimi Delta Attention takes, its own numerics: the conv's (SiLU) and
+/// the sigmoid of the decay, of beta and of the output gate.
+#[derive(Clone, Copy)]
+pub struct KdaActivations<'a> {
+    /// After the conv.
+    pub conv: &'a dyn Fn(f32) -> f32,
+    /// `sigmoid`.
+    pub sigmoid: &'a dyn Fn(f32) -> f32,
+    /// The type `beta` and the delta rule's output are held in before the gated norm: the
+    /// identity for an f32 body, a BF16 round where the producer returns BF16 there.
+    pub narrow: &'a dyn Fn(f32) -> f32,
+}
+
+/// A layer's four inputs after its projections: q, k and v (each `[width]`), then the low-rank
+/// forget projection's, the write gate's and the output gate's rows.
+type KdaInputs<'a> = ([Vec<f32>; 3], &'a [f32], &'a [f32], &'a [f32]);
+
+/// One token through a Kimi Delta Attention layer after its projections (GLM-5.3-Flash's linear
+/// attention, `modeling_glm5_next.py` 357-391 and 533): q, k and v each convolved over its own
+/// history (then appended to it), each head's q and k L2-normalised (q scaled by `1 /
+/// sqrt(head_dim)`), each key channel's decay [kda_channel_decay] from the low-rank forget
+/// projection `forget` at `lower_bound`, `beta = sigmoid(write)`, the delta-rule step on each
+/// head's memory, and each head's gated RMSNorm by the output gate `gate` with a sigmoid at
+/// `epsilon`. Returns the normed heads, `[width]`, which `o_proj` takes.
+///
+/// # Errors
+/// A projection or a tensor whose length is not the heads', by name.
+pub fn kda_token(
+    heads: KdaHeads,
+    tensors: KdaTensors<'_>,
+    inputs: KdaInputs<'_>,
+    state: &mut KdaState,
+    (epsilon, lower_bound): (f32, f32),
+    activations: KdaActivations<'_>,
+) -> Result<Vec<f32>, String> {
+    let (qkv, forget, write, gate) = inputs;
+    let KdaHeads {
+        heads: count,
+        head_dim,
+        taps,
+    } = heads;
+    let width = heads.width();
+    let lengths = [
+        ("q_proj", qkv[0].len(), width),
+        ("k_proj", qkv[1].len(), width),
+        ("v_proj", qkv[2].len(), width),
+        ("the forget gate's projection", forget.len(), width),
+        ("b_proj", write.len(), count),
+        ("the output gate's projection", gate.len(), width),
+        ("q_conv1d", tensors.conv[0].len(), width * taps),
+        ("k_conv1d", tensors.conv[1].len(), width * taps),
+        ("v_conv1d", tensors.conv[2].len(), width * taps),
+        ("A_log", tensors.a_log.len(), count),
+        ("dt_bias", tensors.dt_bias.len(), width),
+        ("the gated norm", tensors.norm.len(), head_dim),
+    ];
+    for (name, got, want) in lengths {
+        if got != want {
+            return Err(format!(
+                "the KDA layer's {name} holds {got} floats, expected {want}"
+            ));
+        }
+    }
+    let mut convolved: Vec<Vec<f32>> = Vec::with_capacity(3);
+    for ((row, kernel), history) in qkv.into_iter().zip(tensors.conv).zip(&mut state.conv) {
+        let mut out = causal_conv(
+            std::slice::from_ref(&row),
+            history,
+            kernel,
+            width,
+            taps,
+            activations.conv,
+        );
+        advance_conv_history(history, vec![row], taps);
+        convolved.push(out.swap_remove(0));
+    }
+    if state.recurrent.is_empty() {
+        state.recurrent = vec![vec![0.0f32; head_dim * head_dim]; count];
+    }
+    // `1 / sqrt(head_dim)` taken in f64 and rounded once, as GLM's host reference took it.
+    let query_scale = (1.0 / (head_dim as f64).sqrt()) as f32;
+    let mut out = vec![0.0f32; width];
+    let mut query = vec![0.0f32; head_dim];
+    let mut key = vec![0.0f32; head_dim];
+    for (head, memory) in state.recurrent.iter_mut().enumerate() {
+        let channels = head * head_dim..(head + 1) * head_dim;
+        l2_normalise(&convolved[0][channels.clone()], query_scale, &mut query);
+        l2_normalise(&convolved[1][channels.clone()], 1.0, &mut key);
+        let rate = tensors.a_log[head].exp();
+        let decay: Vec<f32> = channels
+            .clone()
+            .map(|channel| {
+                kda_channel_decay(
+                    lower_bound,
+                    rate,
+                    forget[channel],
+                    tensors.dt_bias[channel],
+                    activations.sigmoid,
+                )
+            })
+            .collect();
+        delta_rule_step(
+            memory,
+            Decay::Channel(&decay),
+            &key,
+            &convolved[2][channels.clone()],
+            (activations.narrow)((activations.sigmoid)(write[head])),
+            &query,
+            &mut out[channels],
+        );
+    }
+    for value in &mut out {
+        *value = (activations.narrow)(*value);
+    }
+    Ok(out
+        .chunks(head_dim)
+        .zip(gate.chunks(head_dim))
+        .flat_map(|(head, gate)| {
+            rms_norm_gated(head, tensors.norm, gate, epsilon, activations.sigmoid)
+        })
+        .collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_gated_deltanet_token_reads_its_key_head_and_keeps_its_state() {
+        let heads = GdnHeads {
+            key_heads: 1,
+            value_heads: 2,
+            key_dim: 2,
+            value_dim: 2,
+            taps: 2,
+        };
+        let width = heads.conv_width();
+        assert_eq!(width, 8);
+        let conv: Vec<f32> = (0..width * 2).map(|i| 0.1 * (i % 3) as f32 + 0.2).collect();
+        let tensors = GdnTensors {
+            conv: &conv,
+            a_log: &[0.1, -0.2],
+            dt_bias: &[0.0, 0.5],
+            norm: &[1.0, 0.5],
+        };
+        let identity = |x: f32| x;
+        let softplus = |x: f32| (1.0 + x.exp()).ln();
+        let sigmoid = |x: f32| 1.0 / (1.0 + (-x).exp());
+        let activations = GdnActivations {
+            conv: &identity,
+            gate: &identity,
+            softplus: &softplus,
+            sigmoid: &sigmoid,
+            narrow: &identity,
+        };
+        let raw: Vec<f32> = (0..width).map(|i| i as f32 * 0.25 - 0.5).collect();
+        let mut state = GdnState::default();
+        let z = [1.0, 2.0, 0.5, 1.5];
+        let out = gdn_token(
+            heads,
+            tensors,
+            (raw.clone(), &z, &[0.3, -0.3], &[0.2, 0.1]),
+            &mut state,
+            1e-6,
+            activations,
+        )
+        .expect("token");
+        assert_eq!(out.len(), 4);
+        assert!(out.iter().all(|value| value.is_finite()));
+        assert_eq!(state.conv_history, vec![raw.clone()]);
+        assert_eq!(state.recurrent.len(), 2);
+        assert!(state.recurrent.iter().all(|head| head.len() == 4));
+        let short = gdn_token(
+            heads,
+            tensors,
+            (raw[1..].to_vec(), &z, &[0.3, -0.3], &[0.2, 0.1]),
+            &mut state,
+            1e-6,
+            activations,
+        )
+        .unwrap_err();
+        assert!(short.contains("fused q/k/v"), "{short}");
+    }
 
     #[test]
     fn a_head_decay_is_a_channel_decay_with_one_value() {

@@ -16,8 +16,9 @@
 //
 // The direct-RDMA exchange's two device kernels, in one header so every image that runs the
 // exchange compiles the same source: kernels/opt_misc_sm121.cu (the DeepSeek arm, which loads it
-// from the cubin directory) and kernels/inkling_sm121.cu (the Inkling image) both include it. The
-// host side is sparkflash_kernels::write_exchange over sparkflash_comm::rdma::WriteExchange.
+// from the cubin directory) and kernels/relative_stack_sm121.cu (the relative-attention stack's
+// image) both include it. The host side is sparkflash_kernels::write_exchange over
+// sparkflash_comm::rdma::WriteExchange.
 #pragma once
 
 #include <stdint.h>

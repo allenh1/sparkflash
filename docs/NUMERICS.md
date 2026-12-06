@@ -15,13 +15,10 @@ least as strong as the bit gate. The decision is [D67](DECISIONS.md); the issue 
 
 1. **Bit-exactness is the default gate for every change.** A change that declares nothing must
    reproduce the current references bit for bit. A bit change in such a change is a bug.
-2. **The invariances are hard gates:** run-to-run determinism, batch and concurrency invariance,
-   speculation never changes the output, chunk-width invariance, and a resumed request matches a
-   fresh one. A change that breaks one says so in its decision, and §7 names the break of every
-   configuration it measures (DeepSeek's device path; Qwen3.8-Flash-Next version 2, D124);
-   Inkling-2-Small's tensor-core prompt walk records its own in D117. They cost almost nothing (the
-   batch-invariant tensor-core decode made eight-stream steps faster) and they are the guarantees
-   users see.
+2. **The invariances are hard gates in every configuration:** run-to-run determinism, batch and
+   concurrency invariance, speculation never changes the output, chunk-width invariance, and a
+   resumed request matches a fresh one. They cost almost nothing (the batch-invariant tensor-core
+   decode made eight-stream steps faster) and they are the guarantees users see.
 3. **Frozen references are never edited quietly.** An anchor (§4) is never edited at all.
 
 ## 2. Declared changes
@@ -148,9 +145,7 @@ a version: the declaration check refuses its removal, and refuses an empty `deci
 `report` that does not exist, and an approved bump that changes nothing.
 
 `[[retired]]` keeps a removed configuration's last version, so removing and re-adding one cannot
-reset it. A world that is still served but has no capture at the version its profile now serves is
-retired the same way, with its last capture named: the world keeps serving, the boot reports
-`unregistered`, and a later capture fills the entry in at the new version. A reference's `server` card is what the capturing binary reported, and it is outside the
+reset it. A reference's `server` card is what the capturing binary reported, and it is outside the
 fingerprint: the registry can name a capture's fingerprint only after the capture exists, so a
 first capture reads `unregistered`, and a recapture names the version and fingerprint it replaced.
 The registry entry is the record; `check` and `ci` accept the card's shape and never compare the
@@ -194,9 +189,7 @@ The card's `floor` object sits outside the fingerprint, like the server card, an
   what is 2 + 2?"), not a bare continuation ("2+2="), which asks the model to continue web text:
   version 2's floor recorded "5 ... I have a 2+2=5 problem" for the bare form, which is a
   corpus completion, not an arithmetic answer. A failed known answer is fixed by changing the
-  probe or the model, never waved through because two builds agree: a floor may keep the
-  `pass: false` and an explanation that names its cause, but the explanation does not make it a
-  pass, and a corrected probe is what the next capture uses.
+  probe or the model, never waved through because two builds agree.
 - `nll_per_token`: the reference's own mean NLL on its natural-text prompts.
 - `explanation`: null, or the reason a bar below is deliberately exceeded.
 
@@ -286,12 +279,13 @@ the push's previous tip, or the merge base with `main`). It fails:
   the base's own reference and fingerprint again, and the version between them is in
   `[[retired]]` with the arithmetic it had. A revert is a change, and it may jump the versions it
   undoes; without the retired record the bump reads as a jump and a non-change;
-- a bump by more than one, or a version that went down;
-- a bump while the global `declaration_check` is false at the base or at the head, or while the
-  bumping configuration's own model has no passing `[[coverage]]` or `[[monitors]]` row, and the
-  entry carries no usable `approved` record; or while that model has no `[[anchor]]` or no
-  committed capture teacher-forced from it (an approval does not replace the per-model anchor
-  rule);
+- a bump by more than one, unless every version between is retired in the same change with the
+  arithmetic it carried (one declared change per registered step), or a version that went down;
+- a bump while `declaration_check` (the one global prerequisite) is false at the base or at the
+  head and the entry carries no usable `approved` record, while the model's own `coverage` or
+  `monitors` row is missing or failing and the entry carries no usable `approved` record, or while the
+  bumping configuration's own model has no `[[anchor]]` or no committed capture teacher-forced
+  from it (an approval does not replace the per-model rule);
 - an `approved` record that is not a table, whose `decision` or `date` is empty, whose `date` is
   not `YYYY-MM-DD`, or whose `report` is not under `docs/numerics/`;
 - an approved bump whose report does not exist, is not new or changed in this change, or that
@@ -315,18 +309,8 @@ the push's previous tip, or the merge base with `main`). It fails:
 - an edited or deleted file under `numerics/captures/`, which holds the evidence behind reports;
 - a changed setting in an arm profile (`crates/sparkflash-model-*/config/*.toml`) that
   `sparkflash_model::numerics::NEUTRAL_FIELDS` does not list, at the base and at the head, unless
-  every reference of that model is recaptured in the same change or the configuration names a
-  capture the registry already retires for its key and the head's profile serves the arithmetic
-  that capture was taken under. The second is a declared revert: the head names an earlier
-  declaration's reference and fingerprint again, so the bits it serves are that capture's own and
-  a recapture would reproduce it bit for bit. Naming the capture is not enough on its own: the
-  profile at the commit that introduced the reference has to agree with the changed profile on
-  every setting `NEUTRAL_FIELDS` does not hold, or an edit to one arithmetic field could cite a
-  capture taken under another and never recapture. A reference with no retirement record for its
-  key is a new claim and still needs the recapture; a depth-limited clone fetches the history the
-  judgement needs, and one whose history cannot be fetched is refused. The rules above then judge
-  the recaptured
-  bits. The profile names its model (`model`, held to its weights' descriptor by a
+  every reference of that model is recaptured in the same change. The rules above then judge the
+  recaptured bits. The profile names its model (`model`, held to its weights' descriptor by a
   `sparkflash-model` test), and a profile that names none fails. A profile moved to another path
   with every setting kept is a rename and needs nothing. Only Qwen3.8's profile is compiled into
   a binary today; GLM-5.3 and DeepSeek take their defaults from code, and their profiles are gated
@@ -351,8 +335,7 @@ No version may be bumped, which is to say no arithmetic change may land, until t
 per-model prerequisites — a frozen anchor with a teacher-forced comparison, its own `[[coverage]]`
 row that passes, and its own `[[monitors]]` row that passes — **or** the entry carries an
 `approved` record, the owner's decision that one declared change is expected, which replaces the
-declaration check and the bumping model's coverage and monitors prerequisites for that one bump,
-and nothing else: the declared change, the entry's own report and the model's anchor still apply.
+coverage and monitors prerequisites but nothing else.
 
 `anchor`, `coverage` and `monitors` are **per model**, shaped like `[[anchor]]`: the registry
 holds one row a model, and `ci` resolves the bumping entry's model to its rows. A model with no
@@ -366,13 +349,13 @@ lookup is what refuses that model).
 | :-- | :-- |
 | `anchor`: the frozen anchor and the teacher-forced comparison | per model. Qwen3.8, GLM-5.3, Inkling-2 and Dory1.0 each have a `[[anchor]]` and a committed capture teacher-forced from it; DeepSeek is exempt (its device path serves no logprobs, so a text reference has no token ids and cannot teacher-force), and a text-evidence change is refused rather than excused. The aggregate flag is **true**; `scripts/numerics.py ci` prints the covered, exempt and uncovered models, and refuses a true flag whose coverage is incomplete. |
 | `declaration_check`: the CI check above | **done**, and global: it gates every bump. |
-| `coverage`: inputs that reach at least `coverage_slots` of the routed (layer, expert) slots, with hit counts | per model. **Qwen3.8 world 1 and GLM-5.3 world 4 have their rows** — Qwen's swept dump reaches **24,494 of 24,576** slots (99.67%) over 416 inputs and GLM's reaches **12,096 of 12,096** (100%) over 83 inputs, both judged at the declared **0.93** with `min_inputs = 8`. **Inkling-2 and Dory1.0 have no row**, so an unapproved bump on either is refused with the model named; the aggregate flag is therefore **false**. |
+| `coverage`: inputs that reach at least `coverage_slots` of the routed (layer, expert) slots, with hit counts | per model. **Qwen3.8 world 1 has its row** — the swept dump reaches **24,494 of 24,576** slots (99.67%) over 416 inputs, judged at the declared **0.93** with `min_inputs = 8`. **GLM-5.3 world 4 has its row** — the swept dump reaches **12,096 of 12,096** slots (100.00%), judged at the declared **0.93** with `min_inputs = 8`. **Inkling-2 and Dory1.0 have no row**, so an unapproved bump on either is refused with the model named; the aggregate flag is therefore **false**. |
 | `monitors`: per-layer and per-shared-expert relative error against the reference, with any routing divergence reported | per model. **GLM-5.3 has its row** — the committed pair is judged at layer bar **0.5** and expert bar **0.5**, and passes with maxima **3.158e-01** per layer and **3.511e-01** per shared expert; 7 of 42 layers routed one row to a different expert, leaving 14 experts unshared (7 reference-only, 7 candidate-only) and 329 shared. **Qwen3.8, Inkling-2 and Dory1.0 have no row**, so the aggregate flag is **false**. |
 
-**GLM-5.3 has both rows; Qwen3.8 has coverage and no pair; Inkling-2 and Dory1.0 have
-neither.** Every *unapproved* bump on a model without both rows is therefore refused, naming the
-model and the missing item; GLM-5.3's unapproved bump now passes both. An approved bump still
-lands, because the approval replaces exactly these two prerequisites. Nothing here grows a model's coverage or judges a new pair: that is the
+**GLM-5.3 is the one model with both rows.** Qwen3.8 has coverage and no pair; Inkling-2 and
+Dory1.0 have neither. Every *unapproved* bump on a model missing an item is therefore refused,
+naming the model and the missing item; an approved bump still lands, because the approval replaces
+exactly these two prerequisites. Nothing here grows a model's coverage or judges a new pair: that is the
 coverage and monitor windows' work, and it adds the model's row in the same reviewed change.
 
 The coverage evidence is one row a model:
@@ -426,21 +409,19 @@ evidence: the model '<model>' has no [[coverage]] row; ... (docs/NUMERICS.md §5
 
 An `approved` record accepts that one bump when its `decision` is a non-empty one line, its
 `date` is the day the decision was taken, and its `report` exists and is new or changed in the
-same diff. It replaces the declaration check and the bumping model's coverage and monitors
-prerequisites (per model, whatever rows exist); the declared change (a changed fingerprint), the
-entry's own `report` and the model's anchor and teacher-forced comparison still apply, so a model
-with no anchor cannot bump under an approval. The record stays with the entry afterwards and its
-removal is refused. This is how a deliberate arithmetic change whose output shift the owner has
-accepted lands while that model's coverage or monitor evidence is missing. A defect is still a
-defect: the approval says a shift is expected, not that any output is acceptable.
+same diff. It replaces the coverage and monitors prerequisites (per model, whatever rows exist);
+the declared change (a changed fingerprint), the entry's own `report` and the model's anchor and
+teacher-forced comparison still apply, so a model with no anchor cannot bump under an approval.
+The record stays with the entry afterwards and its removal is refused. This is how a deliberate
+arithmetic change whose output shift the owner has accepted lands while a model's coverage or
+monitor evidence is missing. A defect is still a defect: the approval says a shift is expected,
+not that any output is acceptable.
 
 Otherwise the gate is exactly the bit gate. The per-model rules are enforced by
 `scripts/numerics.py ci`: a bump whose model has no `[[anchor]]`, no `[[coverage]]` row or no
 `[[monitors]]` row, whose anchor has no committed teacher-forced capture, or whose evidence is
 `text` is refused with the model named, while a model that has its own evidence is not blocked
 by another model's missing row.
-
-
 
 #### The coverage dump
 
@@ -457,7 +438,8 @@ layer: it appears with an empty hit list. The format is versioned as
   "layers": [
     {"layer": 0, "hits": []},
     {"layer": 3, "hits": [12, 4, 1]}
-  ]
+  ],
+  "captured": "2026-11-19"
 }
 ```
 
@@ -515,13 +497,12 @@ The corpus is [`numerics/coverage/corpus.json`](../numerics/coverage/corpus.json
 adds a deterministic generated corpus from character classes, code, numerals, non-Latin scripts,
 long documents and repetition.
 
-**The estimate that sized the sweep, and the result.** 48 x 512 = 24,576 routed slots. The two
-early runs reached 92-93%, leaving about 1,720-1,966 of them (the judge's rounded gap is
-1,800-2,000). Taken as a bracket (240 inputs at 92%, 330 at 93%), the difference is 246 slots over
-90 inputs, about 2.7 new slots per input at the tail, so the remaining gap needed roughly 650-750
-*contributing* prompts. A greedy sweep discards non-contributors; budget 1,500-2,500 measured
-candidates for 650-800 kept. The sweep then reached **24,494 of 24,576 (99.67%) over 416 inputs**,
-which is the committed dump's record; the rest of this subsection is the estimate as it was made.
+**Estimate.** 48 x 512 = 24,576 routed slots. The two runs reached 92-93%, leaving about
+1,720-1,966 of them (the judge's rounded gap is 1,800-2,000). Taken as a bracket (240 inputs at
+92%, 330 at 93%), the difference is 246 slots over 90 inputs, about 2.7 new slots per input at the
+tail, so the remaining gap needs roughly 650-750 *contributing* prompts. A greedy sweep discards non-contributors; budget 1,500-2,500 measured
+candidates for 650-800 kept. That is an estimate from the two runs' marginal rate, not a measured
+coverage claim.
 
 The window command, on an idle world-1 server already writing the dump:
 
@@ -577,7 +558,8 @@ versioned as `sparkflash-numerics-monitors/1`:
   "layers": [
     {"layer": 3, "values": [0.1, 0.2, 0.3, 0.4],
      "experts": [{"expert": 0, "values": [0.1, 0.2, 0.3, 0.4]}]}
-  ]
+  ],
+  "captured": "2026-11-19"
 }
 ```
 
@@ -638,14 +620,14 @@ request after `/readyz`.
 This rule is why the probe can see a decode-only change. Before it the probe was the process's
 first forward, which on a real request is the prompt's prefill; a prefill runs the bulk GEMM on
 both builds, so a pair taken then was blind to a difference confined to the decode body. The first
-GLM-5.3 pair — one build with `SPARKFLASH_DECODE_MMA=off`, one with version 2's default — came out
+GLM-5.3 pair — one build with `SPARKFLASH_DECODE_MMA=off`, one with the shipped default — came out
 byte-identical and the judge passed at 0.000e+00 without measuring the body. It was retaken; the
 committed pair probes the first decode step and measures the FP8 few-row body, as the numbers
 above record.
 
 A real reference/candidate pair needs two builds. The echo of one process is not a candidate. The
 first real pair is committed under `numerics/monitors/` — GLM-5.3's reference build
-(`SPARKFLASH_DECODE_MMA=off`, the tiled row GEMV) against version 2's default (the FP8 few-row
+(`SPARKFLASH_DECODE_MMA=off`, the tiled row GEMV) against the shipped default (the FP8 few-row
 body) — and `numerics/registry.toml` names it in GLM-5.3's `[[monitors]]` row. The aggregate
 `[prerequisites] monitors` flag stays false while any captured logprobs model has no row. On the
 cluster, with the wired Qwen3.8 host
@@ -721,7 +703,7 @@ run, not merged.
 | Model | Coverage emission site | Monitor emission site |
 | :-- | :-- | :-- |
 | Qwen3.8-Flash-Next | `crates/sparkflash-model-qwen4-exp/src/forward.rs`, `moe_forward` (the host reference forward; **wired**, test `the_reference_forward_can_record_routing_for_a_coverage_dump`), and the world-1 device arm's `crates/sparkflash-model-qwen4-exp/src/device/blocks.rs`, `DeviceSequence::mlp_branch` after the router launch (**wired**, `DeviceSequence::record_routing`) | the same host reference `moe_forward` (**wired**, test `the_reference_forward_can_record_a_monitor_dump`), and the world-1 device arm's `DeviceSequence::record_probe` after `moe_combine` (**wired**, sampling `branch` and each slot of `expert_accumulator`); the TP arm is named |
-| GLM-5.3-Flash | the device arm's `crates/sparkflash-model-glm5-next/src/device.rs`, `DeviceRank::combine_experts` after its combine kernel (**wired**, `DeviceRank::record_routing` reads the router's `expert_indices` back into `crates/sparkflash-model-glm5-next/src/device/numerics.rs`, `record_routing`; the MTP draft passes `None` and records nothing); the host reference's `crates/sparkflash-model-glm5-next/src/forward.rs`, `Moe::apply` — **named** | the device arm's `crates/sparkflash-model-glm5-next/src/device.rs`, `combine_experts` after its combine kernel (**wired**, `DeviceRank::record_layer` and `crates/sparkflash-model-glm5-next/src/device/numerics.rs`, sampling `partial` and each slot of `expert_out` on rank 0); the host reference's `Moe::apply` — **named** |
+| GLM-5.3-Flash (**the crate was deleted 2026-11-26; the recorder adapter now lives in the shared `sparkflash_model::numerics_recorder`, and the base's step calls it: coverage since `a394e423`, and version 4's monitor dumps come from the base too, [v4-producer-types.md](numerics/glm53/v4-producer-types.md)**) | the device arm's `the (deleted) GLM crate's src/device.rs`, `DeviceRank::combine_experts` after its combine kernel (**wired**, `DeviceRank::record_routing` reads the router's `expert_indices` back into `the (deleted) GLM crate's src/device/numerics.rs`, `record_routing`; the MTP draft passes `None` and records nothing); the host reference's `the (deleted) GLM crate's src/forward.rs`, `Moe::apply` — **named** | the device arm's `the (deleted) GLM crate's src/device.rs`, `combine_experts` after its combine kernel (**wired**, `DeviceRank::record_layer` and `the (deleted) GLM crate's src/device/numerics.rs`, sampling `partial` and each slot of `expert_out` on rank 0); the host reference's `Moe::apply` — **named** |
 | DeepSeek-V4.1-Flash | `crates/sparkflash-deepseek-forward/src/moe_device.rs`, `MoeDeviceBackendImpl::ffn` (the selected ids are already copied to the host at `moe_device.rs:643`) — **named** | `crates/sparkflash-deepseek-forward/src/moe_device.rs`, `MoeDeviceBackendImpl::ffn`'s routed combine — **named** |
 
 The Qwen host reference is wired for **both** dumps and is covered by the two CPU tests named
@@ -744,7 +726,8 @@ arm — the path the cluster window exercised — is wired for both as well:
 GLM's device arm is wired for both dumps:
 
 - `DeviceRank::begin_numerics` opens the recorders once a step from the step's first run
-  (`crates/sparkflash-model-glm5-next/src/device/numerics.rs`, `Switches::begin`). Coverage opens
+  (the GLM crate's `src/device/numerics.rs`, deleted with that crate on 2026-11-26 — see the
+  note above the table: the base's step now calls the shared recorder). Coverage opens
   one content-addressed input on every forward, the prompt's prefill included, and on every rank:
   the router's chosen ids are the same view of the layer on every rank and the coverage format has
   no rank field. The monitor recorder takes only a decode step, and `DeviceRank` passes its rank
@@ -772,8 +755,8 @@ environment read, no formatting, no allocation. A recorder that cannot open or w
 serving continues; a request never fails for a diagnostic. The rules — the document shapes, the
 input naming and accumulation, and the one-probe rule — are unit-tested with a synthetic table in
 each wired device arm's `device/numerics.rs`
-(`crates/sparkflash-model-qwen4-exp/src/device/numerics.rs` and
-`crates/sparkflash-model-glm5-next/src/device/numerics.rs`), so they need no GPU. The GLM
+(`crates/sparkflash-model-qwen4-exp/src/device/numerics.rs`; the GLM crate's was deleted with the
+crate on 2026-11-26), so they need no GPU. The GLM
 coverage recorder is seeded from `mlp_layer_types`: a dense decoder layer has no routed experts,
 so it is listed with an empty hit list, as `numerics/layouts/glm53.json` declares it.
 
@@ -817,8 +800,8 @@ python3 scripts/numerics.py monitors --reference "$W/qwen38-monitors-reference.j
 ```
 
 The GLM-5.3-Flash arm serves only at world 4, so its pair is **one build run twice**: the tip with
-`SPARKFLASH_DECODE_MMA=off` (the tiled row GEMV, which is version 1's arithmetic) and the same
-build with version 2's default (the tile's few-row body, before version 3's flip). Only rank 0 records — the dump is rank
+`SPARKFLASH_DECODE_MMA=off` (the tiled row GEMV, which is version 1's arithmetic) and the tip with
+the shipped default (the tile's few-row body, version 2). Only rank 0 records — the dump is rank
 0's slot of the tensor-parallel expert sum — so run with rank 0 local, use a fresh path for each
 run, and send the request after `/readyz`:
 
@@ -882,9 +865,8 @@ that generates the first token after the prompt's prefill, so the two runs measu
 decode body writes. A pair taken before this rule recorded the prompt's prefill instead, whose bulk
 GEMM runs on both builds — that pair's dumps came out byte-identical and the judge passed at
 0.000e+00 without measuring the body, so it is blind to the difference it was meant to measure and
-must not be used. Before judging a dump, check that `probe.rows` is within the token band the
-recorder takes (at most 8; the committed GLM pair probes four rows) and that `probe.position` is
-the probe prompt's length. A boot warmup that generates a token first can still become the probe, so a
+must not be used. Before judging a dump, check that `probe.rows` is 1 and `probe.position` is the
+probe prompt's length. A boot warmup that generates a token first can still become the probe, so a
 fresh path and a post-`/readyz` request are what name the forward the two runs share.
 
 **A GLM-5.3-Flash coverage sweep.** The GLM arm serves only at world 4, so a coverage window is one
@@ -999,22 +981,17 @@ ignored where they cannot be honoured:
 
 ## 7. Where it stands
 
-Measured on sm_121a from the official checkpoints: 2026-11-03 for the first round, 2026-11-19 for
-the version-2 windows and 2026-11-20 for the version-3 revert. Every served configuration below is
-registered at the version its entry names. Qwen3.8-Flash-Next's row is version 3, which serves
-version 1's arithmetic again on version 1's own reference and restores worlds 2 and 4 on their
-tensor-core captures; version 2 is retired with its own card ([the version 3
-report](numerics/qwen38/v3-tensor-core-decode.md)). GLM-5.3-Flash's
-row is version 1's distance from its anchor; the entry is now at version 3, which serves version
-1's own arithmetic on version 1's reference, so that distance is the entry's. The retired version
-2's anchor comparison remains owed ([its report](numerics/glm53/v2-fp8-token-body.md)).
+Measured 2026-11-03 on sm_121a from the official checkpoints. Every served configuration below is
+registered at version 1.
 
 | Configuration | Evidence | Anchor | Distance from the anchor |
 | :-- | :-- | :-- | :-- |
-| Qwen3.8-Flash-Next, world 1 | logprobs | world 1, token-kernel decode | mean KL 2.8e-04, 24% above the TP=4 floor, with 6 top-1 flips in 988 each within 0.072 nats: version 3 serves version 1's tensor-core arithmetic again ([report](numerics/qwen38/v3-tensor-core-decode.md), [the route](numerics/qwen38/v1-tc-decode.md)) |
+| Qwen3.8-Flash-Next, world 1 | logprobs | world 1, token-kernel decode | mean KL 2.8e-04, top-1 99.39% ([report](numerics/qwen38/v1-tc-decode.md)) |
+| Qwen3.8-Flash-Next, world 2 | logprobs | world 1, token-kernel decode | mean KL 1.1e-04, top-1 99.70% ([report](numerics/qwen38/v1-tc-decode.md)) |
+| Qwen3.8-Flash-Next, world 4 | logprobs | world 1, token-kernel decode | mean KL 2.4e-04, top-1 99.60% ([report](numerics/qwen38/v1-tc-decode.md)) |
 | GLM-5.3-Flash, world 4 | logprobs | world 4, f32 latent cache | mean KL 1.7e-02, top-1 96.70% ([report](numerics/glm53/v1-e4m3-window.md)) |
-| Inkling-2-Small, world 4 | logprobs | world 4, the fixed head | 0 over the anchor's 128 scored positions: the version-2 reference is teacher-forced from it ([report](numerics/inkling2/v2-clean-head.md)) |
-| Dory1.0-4B-BF16, world 1 | logprobs | world 1, version 1's few-row body | mean NLL delta -3.062e-05, top-1 100% over the 1,024-position floor against version 1's reference, whose 128 positions are the anchor's ([report](numerics/dory10/v2-gemv.md)) |
+| GLM-5.3-Flash, world 4, version 4 (2026-11-28, on the base) | logprobs | world 4, f32 latent cache | mean KL 2.0e-02, top-1 96.60%; 97.89% and 2.85e-02 nat from version 3, rule 2's drift bar missed and recorded (D126; [report](numerics/glm53/v4-producer-types.md)) |
+| GLM-5.3-Flash, world 4, version 5 (2026-11-29, bulk prefill) | logprobs | world 4, f32 latent cache | top-1 97.01%, mean abs NLL 4.52e-02; 97.50% and 3.14e-02 nat from version 4, rule 2's drift bar missed and recorded (D132; [report](numerics/glm53/v5-bulk-prefill.md)) |
 | DeepSeek-V4.1-Flash, world 4 | text | none | not measurable: the path serves no logprobs |
 
 What the round established:
@@ -1032,16 +1009,11 @@ What the round established:
   decode the anchor keeps, TP=2 sits at mean KL 1.3e-04 and TP=4 at 2.3e-04 from it, and every
   top-1 flip sits where the anchor's top two tokens were within 0.02 nats
   ([report](numerics/qwen38/v1-tp-floor.md)).
-- **Qwen3.8 decodes on its tensor-core image again (D124, withdrawn by version 3).** The token
-  kernels version 2 served match the tile to a tolerance rather than to its bits, so a continued
-  turn stopped being a cold prefill's: `a_continued_conversation_is_the_bits_of_a_cold_prefill`,
-  built from the shipped profile, fails 64 of 64 logits on the 73-token prompt. The speed rule now
-  compares only routes that both hold §1, so version 2's 2.45% does not keep it. Version 3 is
-  version 1's arithmetic on version 1's reference: against the anchor it sits at mean KL 2.8e-04,
-  24% above the TP=4 reassociation floor, with 6 top-1 flips in 988, each within 0.072 nats, and
-  worlds 2 and 4 sit on their floors ([the route](numerics/qwen38/v1-tc-decode.md)). The arm's
-  serving check accepts `decode.tensor_cores = true` for Qwen again and still refuses it for
-  Inkling, GLM and Dory, whose token kernels are not the tile's twins.
+- **Qwen3.8 decodes on the tensor cores (D68), just above that floor.** Version 1 runs decode
+  steps and verifies through the tensor-core image its prefill already used, in few-row forms
+  that give each row the wide tiles' bits. Against the anchor, world 1 sits 24% above the TP=4
+  floor's KL with 6 top-1 flips in 988, every one within 0.072 nats; worlds 2 and 4 sit on their
+  floors. `SPARKFLASH_DECODE_MMA=off` serves the anchor's arithmetic, reported as `overridden`.
 - **GLM-5.3's shipped E4M3 window is a real quality change.** It sits about 75 times above
   Qwen3.8's floor, and some of its flips are confident. Nearly all of the distance is the E4M3
   cache, not the bulk FP8 prefill. The report says what the measurement cannot settle.
@@ -1054,17 +1026,16 @@ What the round established:
   comparison of the resumed and whole prefills, can. Until it is fixed, DeepSeek's reference is the
   suite's first pass on a freshly booted server, so its check needs one too: the operator boots the
   server and runs `numerics.py check` before any other request, since the tool only takes `--url`.
-- **Qwen3.8's continued turns are the bits of cold ones again.** The host driver's prefix reuse
-  (D66) continues a chat turn from the sequence a worker kept and prefills only the new suffix. On
-  the token-kernel decode (version 2) the continued turn's history had been computed in different
-  arithmetic from a cold prefill of the same transcript: on the suite, continued turns sat at mean
-  KL 6.4e-04 from cold ones and changed the greedy text of 2 of 8 prompts (3 of 8 without
-  speculation). Version 3 returns the decode to the tensor-core image, whose few-row twins give a
-  row the wide tiles' bits, so D68's hold is back: 8 of 8 continued turns bit-exact, with and
-  without speculation. `a_continued_conversation_is_the_bits_of_a_cold_prefill` now builds its
-  plan from the shipped profile, so the shipped route is the one it pins. The host driver also
-  serves GLM-5.3 on a single node, which no registered configuration covers; whether its bulk
-  prefill and token path agree bit for bit was not measured here.
+- **Qwen3.8's continued turns are the bits of cold ones (D68).** The host driver's prefix reuse
+  (D66) continues a chat turn from the sequence a worker kept and prefills only the new suffix.
+  While Qwen3.8 decoded on its token kernels, the continued turn's history had been computed in
+  different arithmetic from a cold prefill of the same transcript. On the suite, continued turns
+  sat at mean KL 6.4e-04 from cold ones and changed the greedy text of 2 of 8 prompts (3 of 8
+  without speculation). With the tensor-core decode, 8 of 8 continued turns are bit-exact, with
+  and without speculation, and `a_continued_conversation_is_the_bits_of_a_cold_prefill` holds the
+  invariance on the device. The host driver also serves GLM-5.3 on a single node, which no
+  registered configuration covers; whether its bulk prefill and token path agree bit for bit was
+  not measured here.
 - **A capture must ask for greedy.** The API samples at its default temperature of 1.0 when a
   request names none, so `numerics.py` sends `temperature: 0` explicitly.
 
@@ -1086,18 +1057,19 @@ coverage and monitor evidence is per model (§5). Qwen3.8 has a `[[coverage]]` r
 dump reaches 24,494 of 24,576 slots (99.67%) at the declared 0.93 — and GLM-5.3 has a
 `[[monitors]]` row: the committed reference/candidate pair is judged at layer bar 0.5 and expert
 bar 0.5, with 7 of 42 layers routing one row to a different expert (14 experts unshared, 329
-shared) and maxima 3.158e-01 per layer and 3.511e-01 per shared expert. GLM-5.3 has both rows (its coverage dump reaches
-100% of its routed slots over 83 inputs, and its monitor pair passes); Inkling-2 and Dory1.0 have
-neither row, and Qwen3.8 has no monitor pair, so the aggregate `monitors` flag is **false** and an
-unapproved bump on a model without both rows is refused with the model named. An approved bump
+shared) and maxima 3.158e-01 per layer and 3.511e-01 per shared expert. Inkling-2 and Dory1.0 have
+neither row, and GLM-5.3 has no coverage dump while Qwen3.8 has no monitor pair, so both aggregate
+flags are **false** and every unapproved bump is refused with the model named. An approved bump
 needs neither row. No flag was flipped on synthetic data, and no model's coverage was grown or new
 pair judged to make a flag true. The coverage suite is now
 growable: `coverage-gaps` names the missing experts, `coverage-sweep` measures a deterministic
 corpus and writes the kept prompts as the next batch, and the corpus and generator live under
 `numerics/coverage/`. The commands that wrote the coverage dump and the monitor pair are in §5;
-DeepSeek's device site and the GLM host reference are still named there. The sweep closed Qwen3.8's
-remaining gap to 24,494 of 24,576 routed slots (99.67%) over 416 inputs; the 650-750 contributing
-prompts (1,500-2,500 measured candidates) were the estimate that sized it.
+DeepSeek's device site and the GLM host reference are still named there; the GLM device arm now
+counts coverage, but no GLM coverage dump has been run yet. The sweep's estimate for Qwen3.8's remaining
+gap is 650-750
+contributing prompts (1,500-2,500 measured candidates); that is an estimate from the two runs'
+marginal rate, not a measured coverage claim.
 
 ## How this reconciles the earlier decisions
 

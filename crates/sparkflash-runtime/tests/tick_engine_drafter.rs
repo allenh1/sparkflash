@@ -24,7 +24,7 @@
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
-use sparkflash_model::backend::{BackendError, ModelSession, Sampling, StepOutput};
+use sparkflash_model::backend::{BackendError, Sampling, StepOutput};
 use sparkflash_model::verdict;
 use sparkflash_runtime::{
     Draft, Drafter, HeadInput, HeadRow, Hidden, LaneState, Limits, NoVision, OutputConstraint,
@@ -113,26 +113,9 @@ impl DraftWalk {
                 bytes_per_row: 4,
             }]),
             limits: Limits::new(64, 4_096).with_members(members),
-            drafter: DraftDrafter {
-                depth,
-                members,
-                fail_give_back: false,
-                fail_held: false,
-            },
+            drafter: DraftDrafter { depth, members },
             shapes: Mutex::new(Vec::new()),
         }
-    }
-
-    /// The same walk whose drafter refuses a give-back, for the error path.
-    fn refusing_give_back(mut self) -> Self {
-        self.drafter.fail_give_back = true;
-        self
-    }
-
-    /// The same walk whose drafter fails the answer it already holds.
-    fn failing_held(mut self) -> Self {
-        self.drafter.fail_held = true;
-        self
     }
 
     /// The passes so far.
@@ -148,8 +131,6 @@ impl DraftWalk {
 struct DraftDrafter {
     depth: usize,
     members: usize,
-    fail_give_back: bool,
-    fail_held: bool,
 }
 
 impl Walk for DraftWalk {
@@ -243,9 +224,6 @@ impl Drafter<DraftWalk> for DraftDrafter {
         if let Some((front, _)) = seq.pending.front()
             && *front == token
         {
-            if self.fail_held {
-                return Err(BackendError::new("draft", "the held answer failed"));
-            }
             let (_, step) = seq.pending.pop_front().expect("the front was read");
             return Ok(Draft::Held(step));
         }
@@ -314,12 +292,6 @@ impl Drafter<DraftWalk> for DraftDrafter {
     }
 
     fn give_back(&self, seq: &mut Seq, to: usize) -> Result<(), BackendError> {
-        if self.fail_give_back {
-            return Err(BackendError::new(
-                "draft",
-                "the toy drafter refuses to go back",
-            ));
-        }
         seq.rows.truncate(to.min(seq.rows.len()));
         seq.pending.clear();
         Ok(())
@@ -537,46 +509,6 @@ fn a_speculative_round_keeps_its_accepted_rows_only() {
             .contains("plan=spec"),
         "one row takes the speculative plan"
     );
-}
-
-/// A refused give-back fails the request and releases its lane; it never parks a history the
-/// caller did not use.
-#[test]
-fn a_refused_give_back_fails_the_request() {
-    let engine = sparkflash_runtime::TickServe::start(DraftWalk::new(4, 2).refusing_give_back(), 1)
-        .expect("the serving engine starts");
-    let mut session = engine.open().expect("a handle");
-    let first = session.prefill(&[10, 11, 12, 13]).expect("the prompt");
-    let anchor = first.next_token.expect("a token");
-    // The round returns two steps and the session holds the second back.
-    let step = session.decode(anchor).expect("the step");
-    assert_eq!(step.next_token, Some(pick(anchor)), "the anchor's step");
-    // A new prompt gives the held step back; the drafter refuses, and the request fails rather
-    // than continuing on a lane that still holds it.
-    let error = session
-        .prefill(&[20, 21, 22, 23])
-        .expect_err("the give-back is refused");
-    assert!(error.message().contains("refuses"), "{}", error.message());
-    drop(session);
-}
-
-/// A held answer that fails fails the request; the call that would have returned the run gets
-/// the error instead of a truncated history.
-#[test]
-fn a_failed_held_answer_fails_the_request() {
-    let engine = sparkflash_runtime::TickServe::start(DraftWalk::new(4, 2).failing_held(), 1)
-        .expect("the serving engine starts");
-    let mut session = engine.open().expect("a handle");
-    let first = session.prefill(&[10, 11, 12, 13]).expect("the prompt");
-    let error = session
-        .decode(first.next_token.expect("a token"))
-        .expect_err("the held answer fails");
-    assert!(
-        error.message().contains("held answer failed"),
-        "{}",
-        error.message()
-    );
-    drop(session);
 }
 
 /// A tick-ahead plan is a decision, not an execution: a plan that names no round is not used

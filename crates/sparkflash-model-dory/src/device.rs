@@ -36,7 +36,7 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use sparkflash_kernels::cuda_driver::{Cuda, Deviceptr, Kernel};
-use sparkflash_kernels::images::{Image, dory_cubin, qwen4_exp_cubin, qwen4_prefill_cubin};
+use sparkflash_kernels::images::{Image, bulk_prefill_cubin, dory_cubin, token_cubin};
 use sparkflash_model::ModelDescriptor;
 use sparkflash_model::backend::{BackendError, ModelBackend, ModelSession};
 use sparkflash_ops::formats::{Bf16, FormatKind, Mat, Scales, Tensor, upload as upload_format};
@@ -312,7 +312,7 @@ struct Kernels {
     embed: Bound,
     gemv_bf16: Bound,
     gemv4_bf16: Bound,
-    /// The wide tile's few-row BF16 body (`q4p_dense_rows`): a decode row is
+    /// The wide tile's few-row BF16 body (`bulk_dense_rows`): a decode row is
     /// `dory_mma_wide`'s row, and the body takes the matrix's packed copy where there is one.
     /// Version 2 serves the row GEMV, so only the typed admission and its tests read it.
     #[allow(dead_code)]
@@ -375,7 +375,7 @@ impl DoryDeviceBackend {
     /// Whether this build embeds every cubin the arm needs.
     #[must_use]
     pub fn available() -> bool {
-        !dory_cubin().is_empty() && !qwen4_exp_cubin().is_empty()
+        !dory_cubin().is_empty() && !token_cubin().is_empty()
     }
 
     /// Opens the checkpoint and uploads every tensor.
@@ -572,7 +572,7 @@ impl DeviceShared {
             return Err(
                 "this build has no Dory/Qwen cubin: rebuild on a host with nvcc (or set \
                  SPARKFLASH_NVCC) so build.rs compiles kernels/dory_sm121.cu and \
-                 kernels/qwen4_exp_sm121.cu"
+                 kernels/token_sm121.cu"
                     .to_owned(),
             );
         }
@@ -660,19 +660,13 @@ impl Kernels {
     /// PREFILL_HEAD_DIMS; attention_fits refuses the rest first).
     fn load(cuda: &Cuda, head_dim: usize) -> Result<Self, String> {
         let token = |symbol: &'static str| {
-            Bound::new(
-                cuda,
-                Image::Qwen4Exp,
-                qwen4_exp_cubin(),
-                symbol,
-                Precision::Bf16,
-            )
+            Bound::new(cuda, Image::Token, token_cubin(), symbol, Precision::Bf16)
         };
         let prefill = |symbol: &'static str| {
             Bound::new(
                 cuda,
-                Image::Qwen4Prefill,
-                qwen4_prefill_cubin(),
+                Image::BulkPrefill,
+                bulk_prefill_cubin(),
                 symbol,
                 Precision::Bf16,
             )
@@ -700,10 +694,10 @@ impl Kernels {
         let shared = u32::try_from(prefill_attention_shared(head_dim))
             .map_err(|_| format!("{attn_mma}: shared memory past u32"))?;
         Ok(Self {
-            embed: token("q4e_embed")?,
-            gemv_bf16: token("q4e_gemv_bf16")?,
-            gemv4_bf16: token("q4e_gemv4_bf16")?,
-            dense_rows: prefill("q4p_dense_rows")?,
+            embed: token("token_embed")?,
+            gemv_bf16: token("token_gemv_bf16")?,
+            gemv4_bf16: token("token_gemv4_bf16")?,
+            dense_rows: prefill("bulk_dense_rows")?,
             mma_wide: dory_shared("dory_mma_wide", WIDE_SHARED)?,
             mma_wide4: dory_shared("dory_mma_wide4", WIDE_SHARED)?,
             rope_norm: dory("dory_rope_norm")?,
@@ -1322,14 +1316,6 @@ impl Drop for StageCore {
     }
 }
 
-/// Whether `rows` rows at `from` fit the served context.
-///
-/// A window checks its rows from the point it rewinds to, not from the position the lane holds
-/// before the rewind: a prompt whose re-run rows reach exactly the context's end fits.
-pub(crate) fn chunk_fits(from: usize, rows: usize, context: usize) -> bool {
-    from.saturating_add(rows) <= context
-}
-
 impl StageCore {
     /// One sequence on a scratch set of its own: a session that shares no pass with another.
     #[cfg(test)]
@@ -1398,21 +1384,13 @@ impl StageCore {
 
     /// Refuses `rows` rows at the current position when they are not one chunk of the context.
     pub(crate) fn check_rows(&self, rows: usize) -> Result<(), BackendError> {
-        self.check_rows_at(self.position, rows)
-    }
-
-    /// Refuses `rows` rows at `from` when they are not one chunk of the context.
-    ///
-    /// A window that rewinds before it runs checks its rows from where it will start, which is
-    /// below the position the lane holds until the rewind.
-    pub(crate) fn check_rows_at(&self, from: usize, rows: usize) -> Result<(), BackendError> {
         if rows == 0 || rows > PREFILL_BATCH {
             return Err(BackendError::new(
                 DEVICE,
                 format!("a chunk of {rows} rows is outside 1..={PREFILL_BATCH}"),
             ));
         }
-        if !chunk_fits(from, rows, self.shared.context) {
+        if self.position + rows > self.shared.context {
             return Err(BackendError::new(
                 DEVICE,
                 format!(
@@ -2517,7 +2495,7 @@ fn dense_rows_fits(rows: Bf16Rows<'_>, input: Deviceptr, batch: usize) -> bool {
         && matrix.pointer().0.is_multiple_of(8)
 }
 
-/// One to four projections of one `input` of `batch` rows through `q4p_dense_rows`, the wide
+/// One to four projections of one `input` of `batch` rows through `bulk_dense_rows`, the wide
 /// tile's few-row body: each output's row is `dory_mma_wide`'s row, read from the matrix's BF16
 /// rows. (The body's packed path is Qwen's packed copy of the same words; the arm's packed copies
 /// stay with the wider row GEMV.)
@@ -2574,7 +2552,7 @@ fn gemv_batch(
     match route_bf16(Some(WidePolicy::DORY), matrix.rows, matrix.columns, batch) {
         // One 128-token x 256-column tensor-core block per grid point: the whole prompt chunk
         // is one launch, and the row-major checkpoint weights are loaded a tile at a time.
-        // The eight-token path keeps q4e_gemv_bf16, whose per-token dot is the token kernel's
+        // The eight-token path keeps token_gemv_bf16, whose per-token dot is the token kernel's
         // bits.
         Route::Wide => {
             let tile = WideTile::call(
@@ -2625,8 +2603,8 @@ fn gemv_batch(
 
 /// Up to four projections of one `input`, each into its own output.
 ///
-/// Up to TOKEN_ROWS rows run as one q4e_gemv4_bf16 launch over all the matrices' rows. That
-/// kernel gives every row q4e_gemv_bf16's dot (the same lane split, the same warp sum), so each
+/// Up to TOKEN_ROWS rows run as one token_gemv4_bf16 launch over all the matrices' rows. That
+/// kernel gives every row token_gemv_bf16's dot (the same lane split, the same warp sum), so each
 /// output has the bits its own launch gives it, and a decode step's four attention projections
 /// and two MLP inputs cost two launches rather than six. A wider chunk runs one dory_mma_wide4
 /// launch over all the matrices' column tiles, each tile dory_mma_wide's own, so the outputs keep
@@ -2696,7 +2674,7 @@ fn gemv_group(
             ],
         );
     }
-    // Packed matrices take the packed launch, whose rows have q4e_gemv4_bf16's bits; a group
+    // Packed matrices take the packed launch, whose rows have token_gemv4_bf16's bits; a group
     // that mixes the two forms goes out a matrix at a time, which is the same bits.
     let packed_parts: Vec<_> = projections
         .iter()

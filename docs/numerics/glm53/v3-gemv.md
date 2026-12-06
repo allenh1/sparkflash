@@ -16,7 +16,8 @@ limitations under the License.
 
 # GLM-5.3-Flash, numerics version 3: back to the row GEMV
 
-**Registry state: version 3, on the reference version 1 declared**
+**Retired 2026-11-28:** version 4 ([v4-producer-types.md](v4-producer-types.md)) serves GLM on
+the base engine, and version 3 is retired with the GLM crate. **Registry state until then: version 3, on the reference version 1 declared**
 (`numerics/references/glm53-tp4-sm121a.json`, `827ec5f6…`, captured 2026-11-05). Version 2 is
 retired with "the FP8 few-row body is slower in both measured pairs; version 3 returns to the row
 GEMV"; its reference file stays in history and the committed monitor pair still guards it.
@@ -57,15 +58,14 @@ depressed by an outside deploy loop (two rounds at 42.34 and 47.93 tok/s); its c
 56.08 tok/s, is still 0.912 of the OFF median, so the verdict does not depend on that load.
 
 **The FP8 few-row body is slower on both axes in both pairs.** It misses the +2% four-lane bar by
-about ten and a half points (0.914 against 1.02) and the -3% single-request guard by about six.
-The quality cost buys nothing.
+about nine points and the -3% single-request guard by about six. The quality cost buys nothing.
 
 ## What changed
 
-- `crates/sparkflash-model-glm5-next/src/device.rs`: the code default for `decode.tensor_cores`
+- `the (deleted) GLM crate's src/device.rs`: the code default for `decode.tensor_cores`
   is off (`unwrap_or(false)`); the shipped `glm53_flash.toml` still leaves the field unset, so the
   served default is the tiled row GEMV.
-- `crates/sparkflash-model-glm5-next/src/lib.rs`: `TOKEN_DECODE` states the row GEMV, and the
+- `the (deleted) GLM crate's src/lib.rs`: `TOKEN_DECODE` states the row GEMV, and the
   serving profile check refuses `decode.tensor_cores = true` with that reason. The ledger row and
   the check are the same constant, as before.
 - The FP8 few-row body is still in the catalogue and on the device path; a build that wants to
@@ -77,14 +77,12 @@ top-1 100%), and this window's OFF boots are that route. The reference named her
 version 1's own card, not a recapture.
 
 The declared quality distance of version 2 (+1.373e-01 mean NLL, 93.38% top-1 against version 1's
-reference; version 2's own anchor comparison is still owed) is now history: the served arithmetic
-is the one the anchor was captured on.
+anchor) is now history: the served arithmetic is the one the anchor was captured on.
 
 ## Reading
 
 GLM is back on the arithmetic its anchor and version 1 describe, with the version 2 body recorded
 as measured-and-held. The committed monitor pair (`glm53-tp4-v1-reference.json` against
-`glm53-tp4-v2-candidate.json`) still passes at its bars and remains a regression guard for a
-routed-expert-local perturbation (7 of 42 layers route one row to a different expert, 14 experts
-are unshared of 343, and the bars sit just above those maxima). It is no longer the served
-default, and the bars are not a quality claim. No open speed item remains for GLM.
+`glm53-tp4-v2-candidate.json`) still passes at its bars and remains the evidence that the body is
+a small, routed-expert-local perturbation; it is no longer the served default. No open speed item
+remains for GLM.

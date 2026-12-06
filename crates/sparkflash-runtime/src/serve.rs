@@ -175,10 +175,7 @@ pub fn mirror(
 /// # Errors
 /// A walk the arm cannot build, or one the runtime refuses.
 pub fn lane_limit(arm: &impl WalkArm) -> Result<usize, BackendError> {
-    let width = Runtime::new(arm.walk(usize::MAX)?, 0)?.limits().members;
-    // A walk states its batch width, which for a prompt arm is its rows: the group's default lane
-    // count caps it, so a walk that keeps every row its scratch holds cannot open 256 lanes.
-    Ok(sparkflash_model::GROUP_LANES.min(width))
+    Ok(Runtime::new(arm.walk(usize::MAX)?, 0)?.limits().members)
 }
 
 #[cfg(test)]

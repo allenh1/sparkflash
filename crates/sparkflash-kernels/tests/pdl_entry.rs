@@ -24,7 +24,7 @@
 use sparkflash_kernels::cuda_driver::PROGRAMMATIC_PREFIXES;
 
 /// Kernels that need no wait: L2 prefetches of constant weight spans, which write nothing.
-const WRITES_NOTHING: [&str; 2] = ["opt_rows_prefetch_l2", "q4e_prefetch_l2"];
+const WRITES_NOTHING: [&str; 2] = ["opt_rows_prefetch_l2", "token_prefetch_l2"];
 
 /// The index just past the bracket that closes the one opened before `from`.
 fn closing(text: &str, from: usize, open: u8, close: u8) -> usize {

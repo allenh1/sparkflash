@@ -87,8 +87,10 @@ dtype = "bf16"                   # bf16, f32, f8e4m3, f8e8m0, f4e2m1, u8, i64,
                                  # dense or expert
 shape = ["kda_width", "hidden"]  # arithmetic over facts, never a repeated literal
 split = "rows"                   # whole, rows, columns, kv_rows, vector, conv,
-                                 # expert_rows, expert_columns, expert_axis, tiles or tile_rows
-tile = 128                       # the block width a tiles or tile_rows split cuts on
+                                 # expert_rows, expert_columns, expert_axis,
+                                 # stacked_rows, stacked_columns, tiles or tile_rows
+tile = 128                       # the block width a tiles or tile_rows split cuts on,
+                                 # an expert share's round-up, a stacked run's block
 repeat = "layers"                # once, layers, listed_layers, experts, mtp, mtp_experts,
                                  # mtp_stages, mtp_stage_experts, ple_shards or vision_blocks
 when = { attention = "kda" }     # attention, ffn, indexer, layers, residual, side,
@@ -107,7 +109,9 @@ takes the checkpoint's dense format and adds its scale tensor; `dtype = "expert"
 same for a routed expert. `match.quantization` narrows a file to a release whose parsed
 quantization method is one of the strings, so an FP8 and an NVFP4 checkpoint of the same model
 type take different files. A `tiles` split is the whole-`tile` columns a rank holds; an
-`expert_axis` split cuts a stacked expert tensor on axis 0.
+`expert_axis` split cuts a stacked expert tensor on axis 0; `stacked_rows` and
+`stacked_columns` give every rank every expert's run of the intermediate axis, on axis 1 or the
+last axis, in whole `tile` blocks when a tile is stated.
 
 ## Sourcing rule
 

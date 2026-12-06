@@ -12,20 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The NVFP4 routed-experts few-row bodies against the grouped tiles they must reproduce:
-//! `q4p_moe_rows_gate_up_capped`/`q4p_moe_rows_down` (Inkling's interleaved w13 and
-//! softcapped SwiGLU), against `q4p_moe_gate_up_capped`/`q4p_moe_down`.
+//! The routed-experts few-row bodies against the grouped tiles they must reproduce:
+//! `bulk_moe_rows_gate_up_capped`/`bulk_moe_rows_down` (NVFP4, Inkling's interleaved w13 and
+//! softcapped SwiGLU) and `bulk_moe_rows_gate_up_capped_mx8`/`bulk_moe_rows_down_mx8` (MXFP8),
+//! against `bulk_moe_gate_up_capped`/`bulk_moe_down` and their `_mx8` forms.
 //!
 //! Both walk the same plan (one item, one expert) over the same weights, activations and routing
 //! weights. The gate/up output's two bf16 planes and the down pass's f32 partials must agree
-//! word for word at every token count in 1, 2, 4 and 8. MXFP8 has no few-row body: Inkling's
-//! one-to-eight-row MXFP8 experts run the grouped tile itself, and this test does not compare
-//! that path. Ignored by default (it needs a CUDA device); run on the CUDA host:
+//! word for word at every token count in 1, 2, 4 and 8. Ignored by default (it needs a CUDA
+//! device); run on the CUDA host:
 //!
 //!   cargo test -p sparkflash-kernels --test expert_rows_device -- --ignored --nocapture
 
 use sparkflash_kernels::cuda_driver::{Cuda, Deviceptr, Kernel};
-use sparkflash_kernels::images::qwen4_prefill_cubin;
+use sparkflash_kernels::images::bulk_prefill_cubin;
 use sparkflash_kernels::m4_quant::fp8_e4m3_encode;
 use sparkflash_kernels::test_io::{self, download, upload};
 
@@ -170,8 +170,8 @@ fn check(
     });
     let planes = upload::<u8>(cuda, &vec![0u8; 2 * tokens * hidden * 2]);
     let (_split_module, split) = cuda
-        .load_named(qwen4_prefill_cubin(), "q4p_split_bf16")
-        .expect("q4p_split_bf16");
+        .load_named(bulk_prefill_cubin(), "bulk_split_bf16")
+        .expect("bulk_split_bf16");
     cuda.launch(
         split,
         (((tokens * hidden / 2).div_ceil(256)) as u32, 1, 1),
@@ -293,35 +293,56 @@ fn check(
 #[ignore = "needs a CUDA device and the shared model images"]
 fn the_expert_rows_bodies_are_the_grouped_tiles_rows() {
     let Some(cuda) = test_io::cuda_or_skip(
-        qwen4_prefill_cubin()
+        bulk_prefill_cubin()
             .is_empty()
             .then_some("the Qwen prefill image"),
     ) else {
         return;
     };
     let load = |name: &'static str| {
-        cuda.load_named(qwen4_prefill_cubin(), name)
+        cuda.load_named(bulk_prefill_cubin(), name)
             .unwrap_or_else(|error| panic!("{name}: {error}"))
             .1
     };
     let hidden = 256usize;
     let intermediate = 256usize;
-    let body = nvfp4_body(hidden, intermediate, Lcg(0x1234));
-    for count in TOKENS {
-        check(
-            &cuda,
-            "nvfp4",
-            load("q4p_moe_gate_up_capped"),
-            load("q4p_moe_rows_gate_up_capped"),
-            load("q4p_moe_down"),
-            load("q4p_moe_rows_down"),
-            &body,
-            hidden,
-            intermediate,
-            0.0,
-            0.0,
-            count,
-            (128, 64),
-        );
+    for (label, body) in [("nvfp4", nvfp4_body(hidden, intermediate, Lcg(0x1234)))] {
+        for count in TOKENS {
+            let (tile_gate_up, rows_gate_up, tile_down, rows_down) = if label == "nvfp4" {
+                (
+                    load("bulk_moe_gate_up_capped"),
+                    load("bulk_moe_rows_gate_up_capped"),
+                    load("bulk_moe_down"),
+                    load("bulk_moe_rows_down"),
+                )
+            } else {
+                (
+                    load("bulk_moe_gate_up_capped_mx8"),
+                    load("bulk_moe_rows_gate_up_capped_mx8"),
+                    load("bulk_moe_down_mx8"),
+                    load("bulk_moe_rows_down_mx8"),
+                )
+            };
+            let down_columns = if label == "nvfp4" {
+                (128, 64)
+            } else {
+                (128, 32)
+            };
+            check(
+                &cuda,
+                label,
+                tile_gate_up,
+                rows_gate_up,
+                tile_down,
+                rows_down,
+                &body,
+                hidden,
+                intermediate,
+                0.0,
+                0.0,
+                count,
+                down_columns,
+            );
+        }
     }
 }

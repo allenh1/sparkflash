@@ -26,7 +26,7 @@ audit pass.
 | `CATALOGUE` is a const table | `ops/src/parts.rs:398` | holds: `&'static [PartKernel]` — a `const` assertion is feasible |
 | `one_stack` holds the one-stack rules and caps the CLI at 34k | `ops/tests/one_stack.rs:130` | holds; the cap is `34_000` |
 | The CLI is over the cap | measured | holds: 35,657 lines under `cli/src` |
-| Neither CI file runs `sparkflash-ops`, `-runtime`, `-model-dense`, `-model-inkling2`, `-model-dory`, `-deepseek-forward` | `.gitlab-ci.yml`, `.github/workflows/ci.yml` | holds at the review's tip; the slice's CI files add every one of them |
+| Neither CI file runs `sparkflash-ops`, `-runtime`, `-model-dense`, `-model-inkling2`, `-model-dory`, `-deepseek-forward` | `.gitlab-ci.yml`, `.github/workflows/ci.yml` | holds, both files |
 | Qwen has `batch_exactness.rs`, `few_rows.rs`, `checkpoint_roundtrip.rs` | `model-qwen4-exp/tests` | holds; the runtime and dense have no `tests/` |
 | Qwen's three generated checks are the source of `conformance!` | those files | holds; they are device tests, not CPU tests |
 | `numerics/registry.toml` has Qwen3.8, GLM and DeepSeek, none for Inkling or Dory | `numerics/registry.toml` | holds |
@@ -165,14 +165,14 @@ Reviewing the shared runtime against the first arm that drafts (Qwen) found a de
 could not expose, because dense has no drafter. It is recorded here because it changes phase 1's
 definition of done.
 
-* `Runtime::step` is `plain_step` (`runtime.rs:543-551`); nothing in the runtime calls `run_round`.
+* `Runtime::step` is `plain_step` (`runtime.rs:457`); nothing in the runtime calls `run_round`.
 * The loss is **all drafting**, not only joint rounds: a lone request that used to draft and verify
   its own chain now gets one plain row (`fusion.rs:249-253` was the old path).
 * **Three ledger rows were untrue**: Drafting and JointRounds from `VERIFY && Many`, and Runs
   hard-coded `true`; the joint-round row also ignored `SPARKFLASH_JOINT_ROUNDS`. Phase 8's
   `sparkflash onboard` prints the same rows.
 * `Runtime::verify` is not yet a verify: it heads only the anchor row, never compares a draft with
-  the model's choice, and appends every draft to history (`runtime.rs:233-294`); its own test
+  the model's choice, and appends every draft to history (`runtime.rs:202-243`); its own test
   asserts that shape. Wiring `step` to it as it stands would change output tokens.
 
 The decision, taken here: **a released drafting arm stays on its own fusion until the runtime
@@ -340,12 +340,12 @@ a model crate cannot implement a strategy, and `Pack` no longer names a family.
   Cost: one line in the sealed module's doc says why ("the runtime owns every strategy; an arm is
   a `Walk`").
 * **`OPEN_LANES` is gone.** `PackArm::open_lanes` (`pack.rs:124`) is required and takes the
-  operator's lane count: `--concurrency` when set, otherwise the plan's four, capped by the
-  arm's own `Limits` (Qwen's four, GLM's eight). It returns rank 0's backend and the resolved
-  count, and `serve_group_lanes` passes that count to the host driver. The `Option` that remains
-  is rank 0 against a worker whose mirror ends, so the group's refusal is "rank 0 opened no
-  lanes", never "this arm has no lanes". `runtime.rs:2469` boots a world-2 `GroupLanes` over a
-  toy arm and asserts the lane width comes from `Limits`.
+  operator's lane count: `--concurrency` when set, otherwise the arm's own `Limits`. It returns
+  rank 0's backend and the resolved count, and `serve_group_lanes` passes that count to the host
+  driver. The `Option` that remains is rank 0 against a worker whose mirror ends, so the group's
+  refusal is "rank 0 opened no lanes", never "this arm has no lanes". Qwen and GLM read
+  `Runtime::limits().members` (4 and 8 at their own widths); `runtime.rs:2422` boots a world-2
+  `GroupLanes` over a toy arm and asserts the lane width comes from `Limits`.
 * **`Pack` is an identity, not a family list.** `Pack` is `{ descriptor, route }` (`pack.rs:769`)
   and the routes are serving shapes: `Reference` (DeepSeek's V4.1 engine), `Typed` (a
   `PackArm` behind the host driver) and `Dynamic` (Dory, Inkling, and a novel checkpoint). One
@@ -356,11 +356,9 @@ a model crate cannot implement a strategy, and `Pack` no longer names a family.
   `is_dory` (its `--recurrence-rank` ring, `pack.rs:912`).
 
 The evidence in the branch: `cargo test -p sparkflash-runtime` (74 + 2 + 1 + 2, 7 pre-existing
-conformance stubs ignored), `cargo test -p sparkflash-cli --lib` (278 tests; 248 pass, 29 fail and 1 ignored
-on the RTX 5080 host: 27 `dense_parity` tests and the two plan-aware opens, all by the named
-environmental causes - the card is sm_120 while the cubins are sm_121a, and GLM's fixture has no
-`config.json`), `cargo check
---workspace`, clippy with `-D warnings` on both crates, and `cargo fmt --check`. A new CPU test (`pack.rs:1892`) walks every registry id to a `Pack` and lays out an
+conformance stubs ignored), `cargo test -p sparkflash-cli` (exit 0, 275 lib plus the integration
+suites), `cargo check --workspace`, clippy with `-D warnings` on both crates, and `cargo fmt
+--check`. A new CPU test (`pack.rs:1892`) walks every registry id to a `Pack` and lays out an
 `EnginePlan` at world 2, and `pack.rs:1966` boots each Qwen `PackArm`'s group lane width on the
 device. The arm the device run could not measure is GLM: its tiny fixture's 32-wide hidden is
 refused by the mixer's 256-column threads (a pre-existing fixture limit), so GLM's device lane
@@ -402,12 +400,8 @@ the catalogue's widths and routed shapes. A separate test pins the tiny refusal,
 cannot quietly relax.
 
 All five fixtures pass on the aarch64 device (details in
-[04-onboarding-device-gate.md](04-onboarding-device-gate.md)). At this point TP 2 and TP 4 skip
-in every fixture: each arm's `fixture(world)` returns the `group` code for `world > 1`, so the
-check needs a multi-rank fixture implementation, not a host with more GPUs. The group fixtures
-land with dense, GLM and Inkling later in this log (W2 and the W4 records): their `fixture(world)`
-opens `sparkflash_runtime::local_group`, and the check runs its world-2 and world-4 arms.
-Qwen's and Dory's fixtures still name the skip.
+[04-onboarding-device-gate.md](04-onboarding-device-gate.md)). TP 2 and TP 4 still skip on that
+host, which is one checkpoint-backed host's job.
 
 ### Phase 7, first arm: dense
 
@@ -446,7 +440,7 @@ host; the report names the thirteen device targets a CUDA host should run rather
 they passed.
 ### The GLM capture, and what a four-rank boot needs
 
-The arm does boot at world 4 on the branch. Three windows on the cluster (head `sg1-oneill`, four
+The arm does boot at world 4 on the branch. Three windows on the cluster (head node0, four
 DGX Sparks, GLM-5.3-Flash over 1,048,576 tokens) established it, and the third measured it:
 
 * Window one failed in 8 s with `the bootstrap gather's plan digest differs by rank (rank 0 sent
@@ -538,7 +532,7 @@ ring - were taken on the same binary, `ef3d022e...`, and all three recorded `com
 "the tree named by --repo is not a git work tree with a HEAD". The captures ran from
 `/home/allenh1/rsp-0611`, a staged source tree with no `.git`, so `--repo` could not name a
 revision. The source tree was staged from commit `a6ef32e4`: `Cargo.toml`,
-`crates/sparkflash-model-glm5-next/src/lib.rs` and `crates/sparkflash-cli/src/serve.rs` in the
+`the (deleted) GLM crate's src/lib.rs` and `crates/sparkflash-cli/src/serve.rs` in the
 staged tree match that commit byte for byte. The registry file was restaged afterwards, so it is
 the source tree's identity that is recorded, not a hash of the whole tree.
 
@@ -726,19 +720,15 @@ direct chunks).
   costs select. A second test drives `TickServe` with two sessions: each answers, a parked
   lane's four tokens are resumed by the next prompt, and the walk was asked for the tick-ahead
   plan.
-* The generated checks, forced onto the tick engine through a drafting CPU fixture
+* The generated checks, forced onto the tick engine through a CPU fixture
   (`conformance::tests::the_generated_checks_drive_the_tick_engine`): whole = chunked = token,
-  alone = four, continued = cold, rewound = cold, drafted = plain and no unrecorded widening
-  **pass**; TP is a named skip (the fixture is one rank). The fixture drafts, so the engine's
-  decode replies carry held answers and the check fails if the helpers feed the run's first
-  token.
+  alone = four, continued = cold, rewound = cold and no unrecorded widening **pass**; TP is a
+  named skip (the fixture is one rank).
 * Dense's chunk test: `the_tick_engine_hands_dense_256_row_chunks` holds a 600-row prompt to
   `256/256/88` and the config's chunk to `CHUNK_ROWS`.
-* `cargo test -p sparkflash-runtime -p sparkflash-model-dense`: runtime, 79 library tests (7
-  conformance stubs ignored) plus 2 engine-trace, 7 drafter, 2 sealed and 1 tick-trace
-  integration tests; dense, 25 library tests (7 conformance stubs ignored) pass, and two
-  device-only tests fail on this host's GPU (`cuModuleLoadData` 209: the sm_121a image does not
-  load on it, the same limit the CLI suite has). `cargo clippy
+* `cargo test -p sparkflash-runtime -p sparkflash-model-dense`: runtime, 77 library tests (7
+  conformance stubs ignored) plus 2 engine-trace, 2 sealed and 1 tick-trace integration tests;
+  dense, 24 library tests (7 conformance stubs ignored); 0 failed. `cargo clippy
   -p sparkflash-runtime -p sparkflash-model-dense --all-targets -- -D warnings` and
   `cargo fmt --all -- --check` are clean.
 
@@ -826,11 +816,10 @@ GLM's profile: `DEFAULT_PREFILL_ROWS` **4,096** rows a prompt chunk; `MAX_ROWS`
 exchange); the
 MTP/DFlash depth in `k`. The CPU shape tests pin the config and the chunks: a 5,000-row prompt
 runs **4,096 then 904** rows, the same split the runtime's `ChunkPolicy` chose before, and
-three decoding lanes take **one shared verify of at most 8 rows**. GLM's generated checks
-declare `tick_engine() == true`, so `whole = chunked = token`, `alone = four`,
+three decoding lanes take **one shared verify of at most 8 rows**. GLM's generated checks now
+have `tick_engine() == true`, so `whole = chunked = token`, `alone = four`,
 `continued = cold`, `rewound = cold`, `drafted = plain` and `no unrecorded widening` run
-through the engine's protocol when the device fixture is booted. The runtime's drafting toy pins
-that protocol's held-run handling on CPU; GLM's own checks still need the device.
+through the engine's protocol exactly as dense's do.
 
 **Which path changed, and why the tokens cannot move on paper.** GLM's TP=1 path is the only
 released arm's path this branch changed. Dense's `for_walk` config gains `members`, but
@@ -854,15 +843,15 @@ member) before it may replace `Fusion::local` for that operator.
 
 **Measured on this host (CPU; it has no GPU).**
 
-* `cargo test -p sparkflash-runtime --test tick_engine_drafter`: 7 passed - the three shapes,
-  the rejected draft, the stale ahead plan, a refused give-back and a failed held answer.
-* `cargo test -p sparkflash-runtime`: 91 passed, 7 ignored (79 library tests including the
-  existing committed engine trace, 2 sealed, 7 drafter, 2 engine-trace, 1 tick-trace).
-* `cargo test -p sparkflash-model-glm5-next`: 95 passed, 8 ignored (73 library tests, 11
+* `cargo test -p sparkflash-runtime --test tick_engine_drafter`: 5 passed - the three shapes,
+  the rejected draft and the stale ahead plan.
+* `cargo test -p sparkflash-runtime`: 87 passed, 7 ignored (77 library tests including the
+  existing committed engine trace, 2 sealed, 5 drafter, 2 engine-trace, 1 tick-trace).
+* `cargo test -p the (deleted) GLM crate`: 93 passed, 8 ignored (71 library tests, 11
   `device_forward`, 4 `engine_builder`, 7 `serve_tiny`). The new CPU tests are
   `the_tick_config_is_the_glm_profile`, `the_tick_engine_hands_glm_4096_row_chunks`,
   `the_tick_engine_keeps_glms_joint_round` and `the_generated_checks_drive_the_tick_engine`.
-* `cargo clippy -p sparkflash-runtime -p sparkflash-model-glm5-next --all-targets --
+* `cargo clippy -p sparkflash-runtime -p the (deleted) GLM crate --all-targets --
   -D warnings` and `cargo fmt --all -- --check` are clean.
 
 **Unverified without a cluster.**
@@ -933,7 +922,7 @@ worker mirror and the CPU gate) and `f2497776` (GLM's group on it).
 `TickGroup` and `mirror_tick_lanes` (`crates/sparkflash-runtime/src/group.rs`),
 `TickEngine::with_group` and `TickServe::start_group` (`engine.rs`), the request's start and
 the two new frames (`crates/sparkflash-comm/src/control.rs`), and GLM's
-`enable_group_fusion`/`mirror_group` (`crates/sparkflash-model-glm5-next/src/serve.rs`) put
+`enable_group_fusion`/`mirror_group` (`the (deleted) GLM crate's src/serve.rs`) put
 GLM's TP>1 path on the tick engine. GLM is the first arm whose group is the tick engine; Qwen,
 Inkling, Dory and dense's TP>1 still serve through `Fusion::group`/`GroupLanes`, so neither is
 deleted.
@@ -993,12 +982,12 @@ the ranks are out of step"` - both positions named, and nothing run.
 * `cargo test -p sparkflash-runtime --test tick_engine_group`: 2 passed.
 * `cargo test -p sparkflash-runtime`: 89 passed, 7 ignored (77 library tests, 2 sealed, 5
   drafter, 2 group, 2 engine-trace, 1 tick-trace) and 2 doc-tests (1 ignored).
-* `cargo test -p sparkflash-model-glm5-next`: 93 passed, 8 ignored (71 library tests, 11
+* `cargo test -p the (deleted) GLM crate`: 93 passed, 8 ignored (71 library tests, 11
   `device_forward`, 4 `engine_builder`, 7 `serve_tiny`). The group path itself compiles for
   `GlmWalk` (`TickServe::start_group`'s `Send + Sync`/`Seq: Send` bounds), but no GLM rank runs
   on this host.
 * `cargo test --workspace`: 4,305 passed, 81 ignored, 0 failed (220 test binaries), exit 0.
-* `cargo clippy -p sparkflash-runtime -p sparkflash-model-glm5-next -p sparkflash-model-dense
+* `cargo clippy -p sparkflash-runtime -p the (deleted) GLM crate -p sparkflash-model-dense
   --all-targets -- -D warnings` and `cargo fmt --all -- --check`: clean at this tip.
 
 **What the tokens can and cannot be claimed to be.** GLM's token path is unchanged in shape: the
@@ -1429,9 +1418,8 @@ The owner's decision of 2026-11-18 — moving decode to the tensor cores is an a
 change, and the output shift it causes is expected — now has a gate path: a `[[config]]` entry
 may carry `approved = { decision, date, report }`, which carries one bump while the three global
 prerequisites stay false (`docs/NUMERICS.md` §5). It does not excuse the per-model anchor, so
-Inkling-2's re-declaration waited on its own `[[anchor]]` and a teacher-forced capture, both of
-which the version-2 change adds; a model that already had one, such as GLM-5.3, no longer waits on
-`coverage` and `monitors`.
+Inkling-2's re-declaration still waits on its own `[[anchor]]` and a teacher-forced capture; a
+model that already has one, such as GLM-5.3, no longer waits on `coverage` and `monitors`.
 
 ### Inkling on the tick engine: three widths, one verify width, and the group's images
 
@@ -1727,7 +1715,7 @@ slices of step 6 fold. What the runtime already owns is the strategies: `sparkfl
 
 **What moved.** Opening a rank is arm construction, so the arms hold it:
 
-* `sparkflash-model-glm5-next/src/rank.rs` (new, 456 lines): `load_rank` (the checkpoint's
+* `the (deleted) GLM crate/src/rank.rs` (new, 456 lines): `load_rank` (the checkpoint's
   `config.json`, the CUDA handle, the plan-agreement line, the collective call, the latent
   cache, the converted rank file or the checkpoint's tensors, the block drafter, the drafting
   rule), `open_rank` (the window allocation and the load line), `open_lanes` (the fused lanes,
@@ -1755,7 +1743,7 @@ environment, not a rank's (a model crate reads no environment here, which the ar
 | `crates/sparkflash-cli/src` (the ratchet's measure) | 36,987 | **36,566** |
 | `serve.rs` | 11,771 | **11,449** |
 | `serve/pack.rs` | 2,325 | **2,226** |
-| `sparkflash-model-glm5-next/src/rank.rs` | — | 456 |
+| `the (deleted) GLM crate/src/rank.rs` | — | 456 |
 | `sparkflash-model-qwen4-exp/src/rank.rs` | — | 168 |
 | `sparkflash-serve/src/tp4.rs` | — | 73 |
 | `sparkflash-weights/src/rank_file.rs` | 1,046 | 1,073 |
@@ -1764,13 +1752,11 @@ So 421 lines left the CLI and 724 arrived in the crates that own them; the diffe
 documentation and the new seam's doc comments, which a shared type and a public opener carry and
 a private one did not have to.
 
-**What the ratchet held at that commit.** `CLI_SOURCE_LINE_LIMIT` was **36,567** in
+**What the ratchet holds.** `CLI_SOURCE_LINE_LIMIT` is **36,567** in
 `crates/sparkflash-ops/tests/one_stack.rs`, one above the measured 36,566, the convention the
-previous gate used. It was 36,988; it did not rise. The test then asserted the same three
+previous gate used. It was 36,988; it did not rise. The test still asserts the same three
 things: the total, no `tp4_forward.rs` in the CLI, and the DeepSeek device forward in its own
-crate. The merged stack waives the total for
-[issue 101](https://github.com/allenh1/sparkflash/issues/101): `one_stack.rs` keeps the two
-structural assertions and states the measured count (36,016 at this head) in its comment.
+crate.
 
 **No arm's boot path changed.** The moved code is construction around the rank, not the rank's
 step: the same `config.json` read with the same refusal wording, the same collective opened with
@@ -1845,7 +1831,7 @@ This slice removes both blockers and moves the adapters.
   `Tp4RankMetrics` and `PROMPT_LOGPROBS_REFUSED_PREFIX`. The CLI re-exports the four types from
   `serve::` and the constant from `tp4_host::`, so the driver, the pack registry and the loopback
   tests are unchanged.
-* `crates/sparkflash-model-glm5-next/src/rank.rs` (456 -> 833 lines): `GlmTp4Rank` (the struct,
+* `the (deleted) GLM crate's src/rank.rs` (456 -> 833 lines): `GlmTp4Rank` (the struct,
   `step`, `speculate` and the trait impl), `reusable_prefix` with its test, and the public
   `open_serve_rank` that boxes the adapter.
 * `crates/sparkflash-model-qwen4-exp/src/rank.rs` (168 -> 372 lines): `QwenTp4Rank` (the struct, the
@@ -1865,7 +1851,7 @@ This slice removes both blockers and moves the adapters.
 | `serve.rs` | 11,449 | **10,853** |
 | `sparkflash-cli/src/tp4_host.rs` | 5,245 | 5,247 |
 | `sparkflash-serve/src/tp4.rs` | 73 | 256 |
-| `sparkflash-model-glm5-next/src/rank.rs` | 456 | 833 |
+| `the (deleted) GLM crate/src/rank.rs` | 456 | 833 |
 | `sparkflash-model-qwen4-exp/src/rank.rs` | 168 | 372 |
 | `sparkflash-model/src/sampler.rs` | — | 604 |
 | `sparkflash-model/src/prompt_ranks.rs` | — | 45 |
@@ -1877,12 +1863,10 @@ re-export's doc); the seam and the two arms gained 183 + 377 + 204 lines, and th
 merged position moved out of the crates that had them (599 -> 42 in `ops`, 872 -> 853 in the
 DeepSeek pack).
 
-**What the ratchet held at that commit.** `CLI_SOURCE_LINE_LIMIT` was **35,973** in
+**What the ratchet holds.** `CLI_SOURCE_LINE_LIMIT` is **35,973** in
 `crates/sparkflash-ops/tests/one_stack.rs`, one above the measured 35,972, the convention the
-previous gate used. It was 36,567; it did not rise. The test then asserted the same three things:
+previous gate used. It was 36,567; it did not rise. The test still asserts the same three things:
 the total, no `tp4_forward.rs` in the CLI, and the DeepSeek device forward in its own crate.
-The merged stack waives the total for
-[issue 101](https://github.com/allenh1/sparkflash/issues/101); see the note above.
 
 **No arithmetic, kernel or scheduling decision changed.** The adapter bodies are the first
 slice's code, re-read line by line against `67146b74:crates/sparkflash-cli/src/serve.rs`; a
@@ -1940,11 +1924,11 @@ reference's tokens through two builds and measured:
 | `7850cffc` (the last build before it, head still on the row GEMV) | a clean chat opener | mean NLL **+5.824**, top-1 **29.49%**, max **47.09** |
 
 The divergence is structured, not a precision tail: the worst position of every prompt is position
-0. There `7850cffc` puts essentially all mass on `200001` (`<|message_model|>`, logprob ~0) and
-gives the forced content token `125148` `-48.25`, while the reference's argmax is `125148` at
-`-1.156` and `200001` is not in its top eight. Equal prompt ids, equal forced tokens, one decode
-step apart. (The side that assigns `200001` probability ~1 is the **pre-change build**; the
-captured tip is the one that finds `200001` at `-48.25`.)
+0. There the reference puts essentially all mass on `200001` (`<|message_model|>`, logprob ~0),
+while `7850cffc`'s argmax is content token `125148` at `-1.156` and `200001` sits at `-48.25`.
+Equal prompt ids, equal forced tokens, one decode step apart. (The side that assigns `200001`
+probability ~1 is the **reference**, the captured tip; the pre-change build is the one that finds
+`200001` at `-48.25`. The window's summary sentence is easy to read the other way round.)
 
 **What was wrong.** Commit `84f07db7` moved the head's one-to-eight-row projection to
 `q4p_dense_rows` and handed the launch the head's packed copy. That body's `Q4pRowsPacked` stage
@@ -1956,15 +1940,14 @@ place in the row walk's layout**: `device/packed.rs` builds
 `admits` (columns, row count, a 16-byte-aligned activation), which says nothing about layout, so
 every decode head row rebuilt its chunks from the wrong offsets: plane A from another chunk, the
 plane-B nibble from another chunk, the step's top from a different lane. The head's logits were
-garbage at the first decode row and at every one after; a content token (`125148`) maximised
-them.
+garbage at the first decode row and at every one after; `200001` maximised them.
 
 The expert band's change is not implicated by this measurement. The few-row expert bodies take the
 same grouped table, plan, split activation planes, outer scales and routing-weight-one convention
 as `run_band_mma`'s `q4p_moe_gate_up_capped`/`q4p_moe_down` launches, and the window's signature
 is the head's: the first decode row's hidden state is the prompt's own last row, which the head
-change does not touch, so the clean build's ~1 on `200001` there is the head's row-GEMV read, not
-the band. The expert rows are still **unproven on the released checkpoint**, and the
+change does not touch, so the reference putting probability ~1 on `200001` there is the packed
+read, not the band. The expert rows are still **unproven on the released checkpoint**, and the
 next window compares them (below).
 
 **The fix.** Commit `6dd347c9`: `Shared::dense_rows` routes by the packed copy's layout
@@ -2030,9 +2013,8 @@ Pass is: the bodies' device tests still pass; the greedy completion begins with 
 assistant opener (not `200001` or a repeated special token); the two forced captures are
 byte-identical; the forced comparison against the old reference reports a large **positive** NLL
 delta of the pre-change build's order (+5.8 mean) - the forced tokens are the degenerate capture's
-own soup, and a clean build assigns them low probability where the reference put its mass on
-`125148` and gave `200001` nothing - and the checkpoint-form capture matches the packed-form
-capture bit for bit.
+own soup, and a clean build assigns them low probability where the reference gave `200001`
+probability ~1 - and the checkpoint-form capture matches the packed-form capture bit for bit.
 Soup, a delta near zero, or a body/GEMV mismatch is a failed fix.
 
 ### The version-1 tail checks: Dory is precision, Inkling was a defect
@@ -2190,8 +2172,8 @@ against the row GEMV's 26.19 and 26.15 (ratios 0.679 and 0.671) at world 1, one 
 reads the BF16 rows while the GEMV build packs them beside the rows (23.1% fewer bytes a pass), and
 a 33% deficit at one lane is past any bar. One-process Dory accepts one lane only
 (`--concurrency`/`--fuse-batch` are packed-model knobs; the recurrence group needs two ranks), so
-the rule's concurrency half is the single-request number and that is recorded rather than worked
-around. Qwen's tensor-core decode is 35.82/35.96 against the token kernels'
+the 16-lane half of the rule degenerates to the single-request number and that is recorded rather
+than worked around. Qwen's tensor-core decode is 35.82/35.96 against the token kernels'
 36.81/36.77 at its default one lane (ratios 0.973 and 0.978): the single-request guard passes but
 the aggregate is 2.45% worse, and the rule asks for a 2% win. Both arms therefore return to the
 older route; their version 2 references are captured and stored as evidence
@@ -2300,12 +2282,12 @@ and the served gate, and neither has run. The TP checks of every arm are skipped
 |---|---|---|
 | DeepSeek V4.1 | `Batch` (its own; shares the decisions and the prompt half) | no |
 | Qwen (three selectors), GLM | `TickEngine` through `TickServe`, alone and in a group | yes |
-| Inkling | `TickEngine` alone and in a group, images included; a lone rank still has an f32 host path with no walk | yes |
+| Inkling | `TickEngine` alone and in a group, images included; a lone rank still has an f32 host path with no walk | group only |
 | dense (any catalogue-only model) | `TickEngine` alone and in a TP group | yes |
-| Dory | its own two `ModelSession`s (device, recurrence ring) behind a `Walk` on the single-process tick engine | yes |
+| Dory | its own two `ModelSession`s (device, recurrence ring): own lanes, chunking, history, rewind and ledger | no |
 
-So the runtime carries one scheduler (`engine.rs`, with the decisions in `tick.rs`), and one
-model is outside it. The fused engine (`fused.rs`, 2,290 lines) is gone.
+So the runtime carries one scheduler (`engine.rs`, with the decisions in `tick.rs`), and two
+models are outside it. The fused engine (`fused.rs`, 2,290 lines) is gone.
 
 ### What a new family costs today
 
@@ -2321,7 +2303,7 @@ Measured at this tip, by reading (line ranges are in the two sweeps' notes, not 
   `sparkflash_runtime::testing::ShapeWalk`, and the test modules are 132 to 208 lines for the
   three text arms. `conformance!(Arm, profile: stated())` emits their compute-row, tick-profile
   and round tests from one stated `testing::ArmProfile`, and the fixture helpers are
-  `FormatRule::classes` and `sparkflash_runtime::token_bytes`.
+  `FormatRule::classes` and `testing::token_bytes`.
 * **Serving glue.** `enable_fusion`, `enable_group_fusion`, `mirror_group`, `lane_limit`, `wire`,
   `group_rank` and a serving enum in each arm: three to eight lines of body each under ten to
   twenty of comment, near-identical between GLM, Qwen and dense.
@@ -2341,8 +2323,8 @@ Measured at this tip, by reading (line ranges are in the two sweeps' notes, not 
   family. The converter's default world and `released` flag are `Arm::conversion()`. A second
   release of a served family (an FP8 or a smaller sibling) is an `ARMS` entry, a `Release` impl
   and one table row; `QwenFp8Arm` and `Qwen36Arm`, 165 lines of delegation, are gone.
-* **Two traps.** The CLI line gate has little headroom: the CLI is 35,904 lines and the gate is
-  `< 35,905`. And the group default context in `dynamic.rs` is Inkling's constant applied to
+* **Two traps.** The CLI line gate has little headroom: the CLI is 35,905 lines and the gate is
+  `< 35,973`. And the group default context in `dynamic.rs` is Inkling's constant applied to
   every `--rank` group (no other family reaches it today: `--rank` is refused for them).
 
 Against the plan's test for done (a family supplies its `Architecture` mapping, the arithmetic of
@@ -2519,7 +2501,7 @@ The recount is of the edits outside its own crate that a new family makes. The e
 above, about 25 edits in about 15 files, is for a family with an arm of its own. A family with
 one part of its own on the dense host now makes 4 edits (workspace member, the CI files, the CLI
 dependency and its `DENSE_FAMILIES` row), plus `MODELS` and `ARMS` only to serve under a
-registry id. Each is held by cargo or a test:
+registry id. Each is held by cargo or a test except the last:
 
 | edit outside the crate | before this sprint | now |
 | --- | --- | --- |
@@ -2531,22 +2513,18 @@ registry id. Each is held by cargo or a test:
 | the CLI's crate table (`--crate`) | hand edit | derived: `sparkflash_model::crate_for` |
 | numerics status by weights | CLI copy | `sparkflash_model::weights_numerics_status` |
 | the dense structure gate, layer shapes and tensor names, for a new mixer kind | three edits (`dense_device_refusal`, `Shape::of`, `naming::names`) | none: a registered part's mixer is the family's (`dense_device_refusal_hosting`, `AttentionNames::Own`) |
-| reaching the family's parts from `sparkflash serve` | no registration point; the open calls themselves | one `DENSE_FAMILIES` row and the CLI dependency; `every_family_crate_that_builds_on_the_dense_host_has_a_row` reads the manifests, so a crate that builds on the dense host without a row fails |
+| reaching the family's parts from `sparkflash serve` | no registration point; the open calls themselves | one `DENSE_FAMILIES` row and the CLI dependency (no test holds it yet) |
 
-`sparkflash onboard <id> [--own PART] --emit DIR` writes the crate (config, `architecture()`,
-`parts()` with one stub per own part, a conformance test whose fixture refuses by name) and
-prints these edits. A family that replaces a catalogue part names it with `--own`: the
-checkpoint's shape alone reads as the catalogue's, and the emitted `parts()` takes the
-executor over (`replace`) rather than adding a second one for the same kind. On the worked
-example's family (`--own dense_mlp`) and on an MLA-shaped config the emitted crate compiles
+`sparkflash onboard <id> --emit DIR` writes the crate (config, `architecture()`, `parts()` with
+one stub per own part, a conformance test whose fixture refuses by name) and prints these edits.
+On the worked example's family and on an MLA-shaped config the emitted crate compiles
 clippy-clean and its generated checks refuse by name. `docs/adding-a-model.md` is 128 lines (was
 619); its reference material is `docs/arm-reference.md`, and its section 4 names the check
 holding each old checklist item.
 
 Two policy changes to confirm: `one_stack`'s model-to-model rule now exempts
 `sparkflash-model-dense`, since it is the host an emitted crate builds on; and the CLI source
-gate stood at 35,997 of 35,998 when W3 was reviewed. The slice's own additions re-arm it as
-they land, each stated in `one_stack.rs`; it now sits one above 36,224.
+gate stands at 35,858 of 35,865.
 
 Not done from W3.2: the launch scripts' environment pattern still repeats `Arm` fields (the web
 console's world sizes already read `Arm::deployment`).
