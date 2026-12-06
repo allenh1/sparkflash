@@ -1567,14 +1567,23 @@ pub fn stated_stack() -> bool {
 }
 
 /// Whether the stack runs the release's own arithmetic (DeepSeek's model.py, D254): an installed
-/// description that states no wiring beside the release's and whose blocks carry the
-/// manifold hyper-connection. Its BF16 stream, KV tail, attention output quantiser and shared
-/// expert are the reference's; a stated stack or another release-wired layout keeps its own.
+/// description whose blocks run the release's MLA ([release_mla]: no wiring stated beside the
+/// release's) between hyper-connected streams. Its BF16 stream, KV tail, attention output
+/// quantiser and shared expert are the reference's; a stated stack or another layout keeps its
+/// own. The released blocks carry [Part::HyperConnection] (the stack's manifold form is a stack
+/// part with its facts, not a block instance), so either part marks the streams.
 #[must_use]
 pub fn release_arithmetic() -> bool {
-    installed().is_some()
-        && !stated_stack()
-        && (0..n_layers()).any(|layer| block_has_part(layer, Part::ManifoldHyperConnection))
+    installed().is_some() && release_blocks()
+}
+
+/// [release_arithmetic]'s reading of the description's blocks.
+fn release_blocks() -> bool {
+    (0..n_layers()).any(release_mla)
+        && (0..n_layers()).any(|layer| {
+            block_has_part(layer, Part::HyperConnection)
+                || block_has_part(layer, Part::ManifoldHyperConnection)
+        })
 }
 
 /// Whether block `layer` runs the release's MLA (the V4 latent with its sink, window, compression
@@ -2177,6 +2186,14 @@ pub fn check_language_parts(description: &Description) -> Result<(), ConfigError
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The released description takes the release's arithmetic (D254): a predicate that read a part
+    /// its blocks do not carry left every D254 switch off in the serve.
+    #[test]
+    fn the_released_description_runs_the_release_arithmetic() {
+        assert!(!stated_stack());
+        assert!(release_blocks());
+    }
 
     #[test]
     fn a_stated_block_runs_one_recurrent_or_attention_mixer() {

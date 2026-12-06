@@ -754,7 +754,7 @@ impl NativeRounding {
     }
 
     /// The installed model's own rounding, which a run takes unless `--native-rounding` names
-    /// another (D254). A release stack whose blocks carry the manifold hyper-connection keeps its
+    /// another (D254). A release stack ([crate::plan::release_arithmetic]) keeps its
     /// stream at BF16: model.py's hc_pre casts the collapsed copies back to the stream type,
     /// RMSNorm casts its output to its input's, and hc_post's `type_as` rounds the update
     /// (model.py:288-293, 959-968). The f32 stream fed the attention's compressor and the shared
