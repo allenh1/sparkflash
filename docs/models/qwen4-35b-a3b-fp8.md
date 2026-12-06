@@ -31,7 +31,7 @@ is no conversion step.
 | Wiring, each fact cited to the producer's line | `models/layouts/qwen4-moe-fp8.toml` |
 | Settings | `models/profiles/qwen4_35b_a3b_fp8.toml` |
 | Arm (`Qwen4Moe`, `Route::Base`) | `crates/sparkflash-model/src/arms.rs` |
-| Routed experts under run-time activation tiles | `StatedRoute::SoftmaxTiled`, `crates/sparkflash-deepseek-forward/src/tp4_forward/stated.rs` |
+| Routed experts under run-time activation tiles | `StatedRoute::SoftmaxTiled`, `crates/sparkflash-forward/src/tp4_forward/stated.rs` |
 | Draft stage entry | `StreamFold::Each`, `crates/sparkflash-ops/src/roles.rs` |
 | Chat protocol | `crates/sparkflash-api/src/chatml_segments.rs`, the layout's `chatml-segments` prompt format |
 

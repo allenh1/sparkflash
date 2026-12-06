@@ -38,9 +38,9 @@
 
 use std::path::Path;
 
-use sparkflash_model_deepseek_v41::config::ModelConfig;
-use sparkflash_model_deepseek_v41::forward::boundary::BoundaryData;
-use sparkflash_model_deepseek_v41::forward::{InferenceEngine, SequenceState};
+use sparkflash_engine::config::ModelConfig;
+use sparkflash_engine::forward::boundary::BoundaryData;
+use sparkflash_engine::forward::{InferenceEngine, SequenceState};
 
 /// The largest single tensor the reference will materialise unless `--tensor-limit` says more.
 const TENSOR_LIMIT: usize = 512 * 1024 * 1024;
@@ -91,7 +91,7 @@ fn main() -> Result<(), String> {
     // The value table from the checkpoint's description, the route the device forward reads
     // through its plan, so the reference and the device open one table: the directory's own
     // documents apply (a release's quantization groups), as the device's plan reads them.
-    let config: ModelConfig = sparkflash_model_deepseek_v41::described::host_config_dir(dir)
+    let config: ModelConfig = sparkflash_engine::described::host_config_dir(dir)
         .map_err(|error| format!("config: {error}"))?;
     let source =
         sparkflash_model::layout::open_checkpoint(dir, &dir.join("model.safetensors.index.json"))

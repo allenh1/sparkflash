@@ -59,7 +59,7 @@ since GLM's stated walk never launches those images (`=0` is accepted). The crat
 `SPARKFLASH_GLM_*` names are gone.
 
 The proofs are doc 08 section 3's: the described-model tests
-(`crates/sparkflash-model-deepseek-v41/tests/described_glm.rs`), the `glm-wiring` seam gate at
+(`crates/sparkflash-engine/tests/described_glm.rs`), the `glm-wiring` seam gate at
 worlds 1, 2 and 4, the registered card (`numerics/references/glm53-tp4-sm121a-v4.json`) and the
 served gate.
 
@@ -112,7 +112,7 @@ curl -s localhost:8000/v1/chat/completions -H 'content-type: application/json' \
 The fixture runs with a byte codec: it proves the dispatch, driver, backend, session and router,
 not the released tokenizer or the model's quality. The gate was the crate's `tests/serve_tiny.rs`
 (deleted with it); the hosted proof is
-`crates/sparkflash-model-deepseek-v41/tests/described_glm.rs`.
+`crates/sparkflash-engine/tests/described_glm.rs`.
 
 ### The released model at TP=4
 

@@ -315,7 +315,7 @@ mod tests {
     const DOT: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
 
     fn vision() -> Arc<ImageFrontEnd> {
-        sparkflash_model_deepseek_v41::vision::codec()
+        sparkflash_engine::vision::codec()
     }
 
     #[test]

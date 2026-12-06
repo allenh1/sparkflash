@@ -165,7 +165,7 @@ use sparkflash_kernels::images::CUDA_ARCH;
 use sparkflash_kv::PrefixMatchPlan;
 use sparkflash_model::Target;
 use sparkflash_model::numerics::{ARCH_HOST, ConfigKey, NumericsIdentity, NumericsProfile};
-use sparkflash_model_deepseek_v41::encoding::{
+use sparkflash_engine::encoding::{
     HfTokenizerEncoder, TokenizerSeam, load_hf_tokenizer, resolve_reference_tokenizer,
 };
 use sparkflash_ops::engine_plan::EnginePlan;
@@ -1835,7 +1835,7 @@ fn load_tokenizer(path: &Path) -> Result<HfTokenizerEncoder, String> {
 /// DeepSeek's prompt seam over the tokenizer at `path`, following the encoder its checkpoint
 /// ships beside it (the boot line names which); an encoder the port does not follow refuses.
 fn load_seam(path: &Path) -> Result<TokenizerSeam, String> {
-    let (release, line) = sparkflash_model_deepseek_v41::encoding::Release::beside(path)?;
+    let (release, line) = sparkflash_engine::encoding::Release::beside(path)?;
     let seam = TokenizerSeam::new(load_tokenizer(path)?).with_release(release);
     eprintln!("sparkflash serve: {line}");
     Ok(seam)
@@ -5646,7 +5646,7 @@ async fn bind_and_serve(router: axum::Router, state: AppState, requested: Socket
 /// the largest entry in every other rank's line and has the smallest figures in its own.
 #[cfg(feature = "cuda")]
 fn print_exchange_stats() {
-    let Some(stats) = sparkflash_deepseek_forward::rdma_exchange::stats() else {
+    let Some(stats) = sparkflash_forward::rdma_exchange::stats() else {
         return;
     };
     let rounds = stats.rounds.max(1) as f64;
@@ -7444,7 +7444,7 @@ mod tests {
     use sparkflash_engine::loader::Treatment;
 
     use super::*;
-    use sparkflash_model_deepseek_v41::encoding::reference_tokenizer_path;
+    use sparkflash_engine::encoding::reference_tokenizer_path;
 
     #[cfg(feature = "tp4-serve")]
     #[test]
@@ -9583,7 +9583,7 @@ mod engram_packed_store {
     use sparkflash_engram::layout::{ENGRAM_HEAD_DIM, ENGRAM_ROW_BYTES};
     use sparkflash_engram::packer::align_up;
     use sparkflash_engram::store::{TableSpec, TailFill};
-    use sparkflash_model_deepseek_v41::encoding::reference_tokenizer_path;
+    use sparkflash_engine::encoding::reference_tokenizer_path;
 
     use super::*;
 
@@ -9863,7 +9863,7 @@ mod tp4_serve_tests;
 #[cfg(test)]
 mod device_token_serve_tests {
     use super::*;
-    use sparkflash_model_deepseek_v41::encoding::reference_tokenizer_path;
+    use sparkflash_engine::encoding::reference_tokenizer_path;
 
     #[test]
     fn device_token_flags_parse_and_require_each_other() {
@@ -9925,7 +9925,7 @@ mod device_token_serve_tests {
         std::fs::write(
             dir.path().join(CHECKPOINT_CONFIG_NAME),
             include_str!(
-                "../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
+                "../../sparkflash-engine/config/deepseek_v41_flash.released.json"
             ),
         )
         .expect("the released configuration");
@@ -9941,7 +9941,7 @@ mod device_token_serve_tests {
         std::fs::write(
             dir.path().join(CHECKPOINT_CONFIG_NAME),
             include_str!(
-                "../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
+                "../../sparkflash-engine/config/deepseek_v41_flash.released.json"
             ),
         )
         .expect("the released configuration");
@@ -9976,7 +9976,7 @@ mod device_token_serve_tests {
         std::fs::write(
             dir.path().join(CHECKPOINT_CONFIG_NAME),
             include_str!(
-                "../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
+                "../../sparkflash-engine/config/deepseek_v41_flash.released.json"
             ),
         )
         .expect("the released configuration");
@@ -10007,7 +10007,7 @@ mod device_token_serve_tests {
             .expect("Qwen3.8 NVFP4's language parts resolve at TP4");
         let released = EnginePlan::from_json(
             include_str!(
-                "../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
+                "../../sparkflash-engine/config/deepseek_v41_flash.released.json"
             ),
             Target::Sm121,
             4,
@@ -10065,7 +10065,7 @@ mod device_token_serve_tests {
     #[test]
     fn the_serve_plan_check_never_reads_the_model_type() {
         let released = include_str!(
-            "../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
+            "../../sparkflash-engine/config/deepseek_v41_flash.released.json"
         );
         for (label, text) in [
             ("released", released.to_owned()),
@@ -10179,7 +10179,7 @@ mod device_token_serve_tests {
         std::fs::write(
             snapshot.join(CHECKPOINT_CONFIG_NAME),
             include_str!(
-                "../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
+                "../../sparkflash-engine/config/deepseek_v41_flash.released.json"
             ),
         )
         .expect("the config");

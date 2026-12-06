@@ -30,7 +30,7 @@ use serde_json::{Value, json};
 use sparkflash_api::engine::{Capabilities, ClusterStatsSnapshot, MockEngine};
 use sparkflash_api::server::router;
 use sparkflash_api::state::AppState;
-use sparkflash_model_deepseek_v41::encoding::{
+use sparkflash_engine::encoding::{
     TokenizerSeam, TokenizerSeamError, reference_tokenizer_path,
 };
 use tower::ServiceExt as _;

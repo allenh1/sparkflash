@@ -4105,7 +4105,7 @@ mod tests {
     }
 
     const DEEPSEEK: &str =
-        include_str!("../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json");
+        include_str!("../../sparkflash-engine/config/deepseek_v41_flash.released.json");
     const GLM: &str = include_str!("../../../models/configs/glm53_flash.hf.json");
     const QWEN: &str = include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json");
 
@@ -5270,7 +5270,7 @@ mod tests {
             include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json"),
             include_str!("../../../models/configs/glm53_flash.hf.json"),
             include_str!(
-                "../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
+                "../../sparkflash-engine/config/deepseek_v41_flash.released.json"
             ),
         ] {
             let root: Value = serde_json::from_str(text).expect("released JSON");
@@ -5287,7 +5287,7 @@ mod tests {
         (
             "deepseek",
             include_str!(
-                "../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
+                "../../sparkflash-engine/config/deepseek_v41_flash.released.json"
             ),
         ),
         (
@@ -5385,7 +5385,7 @@ mod tests {
         for (config, plan, patch, merge, enclosed) in [
             (
                 include_str!(
-                    "../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
+                    "../../sparkflash-engine/config/deepseek_v41_flash.released.json"
                 ),
                 "pad_to_grid",
                 14,
@@ -5483,7 +5483,7 @@ mod tests {
     fn deepseek_image_processor_matches_geometry_v41() {
         use crate::image_processor::{Alpha, ImagePlan, Pad, PadFill, Placement, SpanShape};
         let architecture = Architecture::from_json(include_str!(
-            "../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
+            "../../sparkflash-engine/config/deepseek_v41_flash.released.json"
         ))
         .expect("the DeepSeek config");
         let processor = architecture.image_processor.expect("a processor");

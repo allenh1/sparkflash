@@ -708,9 +708,9 @@ fn verified_constructor_requires_the_reference_digest() {
 }
 
 /// The released configuration, as the checkpoint describes it.
-fn released_config() -> sparkflash_model_deepseek_v41::config::ModelConfig {
-    sparkflash_model_deepseek_v41::config::ModelConfig::from_released_json(include_str!(
-        "../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
+fn released_config() -> sparkflash_engine::config::ModelConfig {
+    sparkflash_engine::config::ModelConfig::from_released_json(include_str!(
+        "../../sparkflash-engine/config/deepseek_v41_flash.released.json"
     ))
     .expect("the released config parses")
 }
@@ -722,7 +722,7 @@ fn released_config() -> sparkflash_model_deepseek_v41::config::ModelConfig {
 /// tables, and it checks the NumPy multiplier port against the reference's own output.
 #[test]
 fn the_configuration_hash_matches_the_reference_for_the_released_model() {
-    use sparkflash_model_deepseek_v41::forward::engram::{
+    use sparkflash_engine::forward::engram::{
         HASH_SENTINEL, check_token_map, ngram_hashes_mapped,
     };
     let config = released_config();
@@ -784,7 +784,7 @@ fn the_configuration_hash_matches_the_reference_for_the_released_model() {
 /// the vocabulary and dead ids included), so the two agree beyond the goldens' few scenarios.
 #[test]
 fn the_configuration_hash_equals_the_constant_tables_on_random_histories() {
-    use sparkflash_model_deepseek_v41::forward::engram::{HASH_SENTINEL, ngram_hashes_mapped};
+    use sparkflash_engine::forward::engram::{HASH_SENTINEL, ngram_hashes_mapped};
     let config = released_config();
     let compressor = shared_compressor();
     let mut state = 0x9e37_79b9_7f4a_7c15u64;

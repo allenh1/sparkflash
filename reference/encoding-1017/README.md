@@ -5,7 +5,7 @@ the DeepSeek-V4.1-Flash-1017 release, copied unchanged (MIT, Copyright (c)
 DeepSeek; see `NOTICE` section 6). `../encoding/` holds the first V4.1 release's
 encoder. The server picks between them by the sha256 of the
 `encoding/encoding.py` a checkpoint ships (`Release` in
-`crates/sparkflash-model-deepseek-v41/src/encoding/release.rs`).
+`crates/sparkflash-engine/src/encoding/release.rs`).
 
 What 1017 changes from the first release:
 

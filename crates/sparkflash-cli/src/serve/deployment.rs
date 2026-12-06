@@ -467,7 +467,7 @@ mod tests {
         "../../../sparkflash-model-dory/config/nvidia_nemotron_labs_dory1_0_4b_bf16.hf.json"
     );
     const DEEPSEEK: &str = include_str!(
-        "../../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
+        "../../../sparkflash-engine/config/deepseek_v41_flash.released.json"
     );
 
     fn args(extra: &[&str]) -> ServeArgs {

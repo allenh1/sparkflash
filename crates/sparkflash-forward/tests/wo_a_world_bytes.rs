@@ -28,8 +28,8 @@ use std::path::{Path, PathBuf};
 
 use sparkflash_device::resident::{HeaderEntry, OperandLayout, ResidentPlan};
 use sparkflash_model::Target;
-use sparkflash_model_deepseek_v41::config::ModelConfig;
-use sparkflash_model_deepseek_v41::tensor::TensorPlan;
+use sparkflash_engine::config::ModelConfig;
+use sparkflash_engine::tensor::TensorPlan;
 use sparkflash_ops::engine_plan::EnginePlan;
 
 fn second_shape() -> PathBuf {
@@ -38,7 +38,7 @@ fn second_shape() -> PathBuf {
 
 fn released() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json")
+        .join("../sparkflash-engine/config/deepseek_v41_flash.released.json")
 }
 
 fn model_config(path: &Path) -> ModelConfig {
@@ -60,7 +60,7 @@ fn resident(path: &Path, world: usize, written: &TensorPlan, names: &[&str]) -> 
         .map(|spec| {
             let dtype = spec.dtype.name();
             let format =
-                sparkflash_deepseek_forward::tp4_resident::tensor_format(&plan, &spec.name, dtype);
+                sparkflash_forward::tp4_resident::tensor_format(&plan, &spec.name, dtype);
             HeaderEntry::new(spec.name.clone(), dtype, spec.shape.clone()).with_format(format)
         });
     let entries =

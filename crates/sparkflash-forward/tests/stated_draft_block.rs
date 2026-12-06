@@ -22,7 +22,7 @@
 //! block ("draft: block at 40 with 1 drafts is outside the run"). Its own process, so no other
 //! test's install races the global it reads.
 
-use sparkflash_deepseek_forward::{device_link, plan};
+use sparkflash_forward::{device_link, plan};
 use sparkflash_model::Target;
 use sparkflash_ops::engine_plan::EnginePlan;
 

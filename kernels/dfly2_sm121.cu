@@ -19,7 +19,7 @@
 
 // kernels/dfly2_sm121.cu
 //
-// The DFly2 drafter's own kernels (crates/sparkflash-deepseek-forward/src/tp4_forward/dfly2.rs,
+// The DFly2 drafter's own kernels (crates/sparkflash-forward/src/tp4_forward/dfly2.rs,
 // docs/models/ds41-dfly2-b6.md). A drafter only proposes: the target verifies every token, so
 // these follow the reference's operations without the verify kernels' rounding contract.
 //
@@ -38,7 +38,7 @@
 //   dfly2_widen_row  one embedding row widened to f32 (the mask row of the block).
 //   dfly2_copy_u32   an on-stream copy of 32-bit words.
 //
-// The GLM-5.3-Flash drafter's (crates/sparkflash-deepseek-forward/src/tp4_forward/stated_dfly2.rs,
+// The GLM-5.3-Flash drafter's (crates/sparkflash-forward/src/tp4_forward/stated_dfly2.rs,
 // docs/models/glm53-dfly2-b6.md), whose attention runs on the base's absorbed MLA bodies:
 //
 //   dfly2_block_select      each block row's picks: the paired layer's picks of the anchor's

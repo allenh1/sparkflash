@@ -17,7 +17,7 @@
 use serde_json::json;
 use sparkflash_api::prompt_plan::chat_prompt;
 use sparkflash_model::PromptCodec;
-use sparkflash_model_deepseek_v41::encoding::{TokenizerSeam, reference_tokenizer_path};
+use sparkflash_engine::encoding::{TokenizerSeam, reference_tokenizer_path};
 
 fn seam() -> TokenizerSeam {
     TokenizerSeam::from_path(&reference_tokenizer_path()).expect("load seam tokenizer")

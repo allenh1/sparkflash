@@ -18,17 +18,26 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Model configuration, the checkpoint tensor plan, and a weight source that runs without the weights"
+rust-version.workspace = true
+description = "The base's model reader: configuration, the checkpoint loader and tensor plan, the host reference forward, the sequence fixture and the encoder seam"
 
 [dependencies]
+sparkflash-model = { workspace = true }
+sparkflash-weights = { workspace = true }
+sparkflash-vision = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-# Logits digests in the Phase 2 sequence fixture. The reference forward itself still hashes nothing.
-sha2 = { workspace = true }
 thiserror = { workspace = true }
-sparkflash-model-deepseek-v41 = { workspace = true }
+# Logits digests in the sequence fixture.
+sha2 = { workspace = true }
+anyhow = { workspace = true }
+tokenizers = "0.23"
+deepseek-recipe-core = { workspace = true }
+deepseek-recipe-encoding = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
-# The 2A pin test that the engine layer plan and the kv CED schedule agree on all 40 layers.
+# The pin test that the layer plan and the kv CED schedule agree on all 40 layers.
 sparkflash-kv = { workspace = true }
+# host-reference builds the Engram token map with the same builder the device forward uses.
+sparkflash-engram = { workspace = true }

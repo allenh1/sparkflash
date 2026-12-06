@@ -2,7 +2,7 @@
 
 Status: **drafts served GLM-5.3-Flash at TP=4, lossless; below the DFlash 2 bar (§6-§7).**
 Written 2026-12-01 from the release's own files (snapshot `d714f8ed`) and AngelSpec at `9f11dd0`
-(the producer). The arm is `crates/sparkflash-deepseek-forward/src/tp4_forward/stated_dfly2.rs`;
+(the producer). The arm is `crates/sparkflash-forward/src/tp4_forward/stated_dfly2.rs`;
 the document parser and its refusals are `Dfly2GlmConfig` in `crates/sparkflash-model/src/dfly2.rs`.
 The DeepSeek release of the same family is [ds41-dfly2-b6.md](ds41-dfly2-b6.md).
 

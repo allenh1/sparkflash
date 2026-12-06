@@ -21,8 +21,8 @@
 
 use std::path::PathBuf;
 
-use sparkflash_model_deepseek_v41::config::ModelConfig;
-use sparkflash_model_deepseek_v41::tensor::TensorPlan;
+use sparkflash_engine::config::ModelConfig;
+use sparkflash_engine::tensor::TensorPlan;
 
 fn fixture() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/second-shape")
@@ -35,7 +35,7 @@ fn every_tensor_the_second_shape_binds_is_one_the_writer_names() {
     let config = ModelConfig::from_json(&text).expect("the fixture parses");
     let written = TensorPlan::language_model(&config);
     for rank in 0..4 {
-        let plan = sparkflash_deepseek_forward::plan::plan_from_path(&dir, 4, rank)
+        let plan = sparkflash_forward::plan::plan_from_path(&dir, 4, rank)
             .unwrap_or_else(|error| panic!("rank {rank}: {error}"));
         for tensor in plan.tensors() {
             assert!(
@@ -55,32 +55,32 @@ fn one_ranks_shapes_come_from_the_plans_world() {
     // One process opens one plan; the test opens them in sequence, so each world's split is read
     // through the same accessors the forward uses.
     for world in [1usize, 2, 4] {
-        let plan = sparkflash_deepseek_forward::plan::plan_from_path(&dir, world, 0)
+        let plan = sparkflash_forward::plan::plan_from_path(&dir, world, 0)
             .unwrap_or_else(|error| panic!("world {world}: {error}"));
-        sparkflash_deepseek_forward::plan::install(plan).expect("the plan installs");
+        sparkflash_forward::plan::install(plan).expect("the plan installs");
         // The forward's shared-expert gather asks the installed plan for this format; every MoE
         // layer carries one shared expert, and the plan states the format of its own tensors.
-        let shared = sparkflash_deepseek_forward::plan::shared_expert_format(0)
+        let shared = sparkflash_forward::plan::shared_expert_format(0)
             .unwrap_or_else(|error| panic!("world {world}: {error}"));
         assert_eq!(
             shared.block(),
             32,
             "world {world}: shared-expert scale block"
         );
-        assert_eq!(sparkflash_deepseek_forward::plan::world(), world);
+        assert_eq!(sparkflash_forward::plan::world(), world);
         assert_eq!(
-            sparkflash_deepseek_forward::plan::vocab_per_rank(),
+            sparkflash_forward::plan::vocab_per_rank(),
             config.vocab_size / world,
             "vocabulary at world {world}"
         );
         assert_eq!(
-            sparkflash_deepseek_forward::plan::heads_per_rank(),
+            sparkflash_forward::plan::heads_per_rank(),
             config.n_heads / world,
             "heads at world {world}"
         );
         assert_eq!(
-            sparkflash_deepseek_forward::plan::moe_inter_dim()
-                / sparkflash_deepseek_forward::plan::world(),
+            sparkflash_forward::plan::moe_inter_dim()
+                / sparkflash_forward::plan::world(),
             config.moe_inter_dim / world,
             "expert width at world {world}"
         );
@@ -92,8 +92,8 @@ fn the_second_shape_values_reach_the_forward() {
     let dir = fixture();
     let text = std::fs::read_to_string(dir.join("config.json")).expect("the fixture config");
     let config = ModelConfig::from_json(&text).expect("the fixture parses");
-    let plan = sparkflash_deepseek_forward::plan::plan_from_path(&dir, 4, 0).expect("the plan");
-    let values = sparkflash_deepseek_forward::plan::values_from_plan(&plan).expect("the values");
+    let plan = sparkflash_forward::plan::plan_from_path(&dir, 4, 0).expect("the plan");
+    let values = sparkflash_forward::plan::values_from_plan(&plan).expect("the values");
     assert_eq!(values.dim, config.dim);
     assert_eq!(values.n_heads, config.n_heads);
     assert_eq!(values.n_layers, config.n_layers);
@@ -121,15 +121,15 @@ fn the_draft_blocks_last_stage_is_the_plans() {
     // draft block reads at the last stage are claimed there.
     let dir = fixture();
     for world in [1usize, 2, 4] {
-        let plan = sparkflash_deepseek_forward::plan::plan_from_path(&dir, world, 0)
+        let plan = sparkflash_forward::plan::plan_from_path(&dir, world, 0)
             .unwrap_or_else(|error| panic!("world {world}: {error}"));
-        sparkflash_deepseek_forward::plan::install(plan).expect("the plan installs");
-        let stages = sparkflash_deepseek_forward::plan::n_mtp_layers();
+        sparkflash_forward::plan::install(plan).expect("the plan installs");
+        let stages = sparkflash_forward::plan::n_mtp_layers();
         assert!(
             stages >= 1,
             "world {world}: the plan states {stages} stages"
         );
-        let last = sparkflash_deepseek_forward::plan::mtp_last_stage()
+        let last = sparkflash_forward::plan::mtp_last_stage()
             .unwrap_or_else(|error| panic!("world {world}: {error}"));
         assert_eq!(last, stages - 1, "world {world}: the last stage");
         for tail in [
@@ -139,18 +139,18 @@ fn the_draft_blocks_last_stage_is_the_plans() {
             "confidence_head.proj.weight",
         ] {
             assert!(
-                sparkflash_deepseek_forward::plan::mtp_claim_result(last, tail).is_ok(),
+                sparkflash_forward::plan::mtp_claim_result(last, tail).is_ok(),
                 "world {world}: the last stage claims no {tail}"
             );
         }
         for tail in ["main_proj.weight", "main_proj.scale", "main_norm.weight"] {
             assert!(
-                sparkflash_deepseek_forward::plan::mtp_claim_result(0, tail).is_ok(),
+                sparkflash_forward::plan::mtp_claim_result(0, tail).is_ok(),
                 "world {world}: the first stage claims no {tail}"
             );
         }
         assert!(
-            sparkflash_deepseek_forward::plan::mtp_claim_result(2, "markov_head.head.weight")
+            sparkflash_forward::plan::mtp_claim_result(2, "markov_head.head.weight")
                 .is_err(),
             "world {world}: a {stages}-stage plan answered for the released stage two"
         );

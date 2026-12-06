@@ -14,7 +14,7 @@
 
 //! The serving defaults DeepSeek measured, and the citation an arm needs to depart from one.
 //!
-//! The numbers live in `sparkflash-deepseek-forward`; this table is their one description for
+//! The numbers live in `sparkflash-forward`; this table is their one description for
 //! the rest of the tree, with the line that states each. An arm's carried profile may override
 //! one only when the same TOML section (or the document root) carries
 //! `measured = "docs/…"` naming where the replacement was measured. [crate::ModelProfile]
@@ -67,61 +67,61 @@ pub struct Defaults {
     pub note: &'static str,
 }
 
-/// DeepSeek's scheduler and serving defaults, read from `sparkflash-deepseek-forward`.
+/// DeepSeek's scheduler and serving defaults, read from `sparkflash-forward`.
 pub const DEFAULTS: &[Defaults] = &[
     Defaults {
         key: "prefill.chunk",
         value: DefaultValue::Count(4096),
-        site: "crates/sparkflash-deepseek-forward/src/tp4_forward.rs:17454-17460",
+        site: "crates/sparkflash-forward/src/tp4_forward.rs:17454-17460",
         section: "prefill",
         note: "The rows one idle prompt chunk takes; 4096 by the sweep at :17455.",
     },
     Defaults {
         key: "prefill.chunk_busy",
         value: DefaultValue::Count(2048),
-        site: "crates/sparkflash-deepseek-forward/src/tp4_forward/batch.rs:84-91",
+        site: "crates/sparkflash-forward/src/tp4_forward/batch.rs:84-91",
         section: "prefill",
         note: "The rows one prompt chunk takes while another sequence decodes.",
     },
     Defaults {
         key: "runtime.rows",
         value: DefaultValue::Count(64),
-        site: "crates/sparkflash-deepseek-forward/src/tp4_forward/rows.rs:44",
+        site: "crates/sparkflash-forward/src/tp4_forward/rows.rs:44",
         section: "runtime",
         note: "The most rows one decode or verify step takes (R_MAX).",
     },
     Defaults {
         key: "runtime.queue_depth",
         value: DefaultValue::Count(64),
-        site: "crates/sparkflash-deepseek-forward/src/tp4_forward/batch.rs:79-80",
+        site: "crates/sparkflash-forward/src/tp4_forward/batch.rs:79-80",
         section: "runtime",
         note: "The sequences that may wait for a lane past the lanes themselves (QUEUE).",
     },
     Defaults {
         key: "speculation.band_rows",
         value: DefaultValue::Count(16),
-        site: "crates/sparkflash-deepseek-forward/src/tp4_forward/spec.rs:1679-1681",
+        site: "crates/sparkflash-forward/src/tp4_forward/spec.rs:1679-1681",
         section: "speculation",
         note: "The rows at which the shared step's cost model bends (BAND_ROWS).",
     },
     Defaults {
         key: "speculation.step_ms",
         value: DefaultValue::Milliseconds(27.0),
-        site: "crates/sparkflash-deepseek-forward/src/tp4_forward/spec.rs:1669-1677",
+        site: "crates/sparkflash-forward/src/tp4_forward/spec.rs:1669-1677",
         section: "speculation",
         note: "The flat band's fixed part for a one-sequence step (STEP_COST.step_ms).",
     },
     Defaults {
         key: "speculation.row_ms",
         value: DefaultValue::Milliseconds(4.0),
-        site: "crates/sparkflash-deepseek-forward/src/tp4_forward/spec.rs:1669-1677",
+        site: "crates/sparkflash-forward/src/tp4_forward/spec.rs:1669-1677",
         section: "speculation",
         note: "Each verified row's cost on the flat band (STEP_COST.row_ms).",
     },
     Defaults {
         key: "speculation.seq_ms",
         value: DefaultValue::Milliseconds(2.3),
-        site: "crates/sparkflash-deepseek-forward/src/tp4_forward/spec.rs:1683-1687",
+        site: "crates/sparkflash-forward/src/tp4_forward/spec.rs:1683-1687",
         section: "speculation",
         note: "Each sequence past the first in a shared step (SEQ_MS).",
     },
@@ -205,7 +205,7 @@ mod tests {
             assert!(
                 default
                     .site
-                    .starts_with("crates/sparkflash-deepseek-forward/"),
+                    .starts_with("crates/sparkflash-forward/"),
                 "{} cites {}",
                 default.key,
                 default.site

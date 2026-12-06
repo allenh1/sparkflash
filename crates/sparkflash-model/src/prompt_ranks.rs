@@ -15,7 +15,7 @@
 //! The merged prompt-logprob contract: one scored prompt position, after every rank's shard has
 //! been merged.
 //!
-//! These are protocol values, not arithmetic: a rank's own contract (`sparkflash-model-deepseek-v41`
+//! These are protocol values, not arithmetic: a rank's own contract (`sparkflash-engine`
 //! and `sparkflash-engine`) produces them, a served group's step adapter carries them, and the
 //! HTTP layer renders them. They live here so a model crate's rank opener and the serving crate's
 //! rank seam can both name them without one model crate depending on another.

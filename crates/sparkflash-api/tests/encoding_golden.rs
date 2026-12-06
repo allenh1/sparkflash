@@ -28,7 +28,7 @@ use deepseek_recipe_encoding::PromptEncoding;
 use deepseek_recipe_encoding::dsv41::DeepseekV41Encoding;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sparkflash_model_deepseek_v41::encoding::{
+use sparkflash_engine::encoding::{
     EncodingCase, HfTokenizerEncoder, IMAGE_PLACEHOLDER, MessageContent, OpenAiTool,
     SparkV41Encoding, ThinkingMode, TokenizerSeam, load_first_case, load_hf_tokenizer,
     reference_tokenizer_path,
@@ -131,7 +131,7 @@ fn golden_vectors_of_the_1017_release() {
         let case = load_first_case(&read(format!("test_input_{case_id}.json")))
             .unwrap_or_else(|error| panic!("1017 vector {case_id}: {error}"));
         let rendered = SparkV41Encoding::new()
-            .with_release(sparkflash_model_deepseek_v41::encoding::Release::V41_1017)
+            .with_release(sparkflash_engine::encoding::Release::V41_1017)
             .render_case(&case, None)
             .unwrap_or_else(|error| panic!("1017 vector {case_id} failed to render: {error}"));
         assert_prompt_eq(

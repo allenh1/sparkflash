@@ -22,7 +22,7 @@
 | [models/hy4-flash-onboarding.md](models/hy4-flash-onboarding.md) | Tencent Hy4-Flash (FP8): the onboarding proof of concept; what `sparkflash onboard --emit` wrote, the four outside edits, and the roles the shared walk still refuses |
 | [engine/09-qwen-inkling-dense-on-the-base.md](engine/09-qwen-inkling-dense-on-the-base.md) | Inkling-2-Small: the family runs on the base's engine from its own description; the crate that used to carry it was deleted on 2026-11-30, and doc 09 is the record of the move |
 | [models/glm53-flash.md](models/glm53-flash.md), [engine/08-glm-on-the-base.md](engine/08-glm-on-the-base.md) | GLM-5.3-Flash: the family runs on the base's engine from its own description; the crate that used to carry it was deleted, and doc 08 is the record of the move |
-| [../crates/sparkflash-deepseek-forward/](../crates/sparkflash-deepseek-forward/) | The V4.1 device forward, moved out of sparkflash-cli and composed from the model pack and the shared kernel stack |
+| [../crates/sparkflash-forward/](../crates/sparkflash-forward/) | The V4.1 device forward, moved out of sparkflash-cli and composed from the model pack and the shared kernel stack |
 | [architecture/](architecture/) | The model: CSA2 attention, mHC, MoE, Engram, DSpark, vision, prompt encoding, KV footprint |
 | [engine/01-forward-order.md](engine/01-forward-order.md) | The reference forward pass in execution order, with the tensor map |
 | [engine/03-runtime.md](engine/03-runtime.md) | The shared runtime: one home for lanes, drafting rounds, prefill and group mirroring, and the plan to move every arm onto it |

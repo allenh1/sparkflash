@@ -24,7 +24,7 @@ use sparkflash_ops::EnginePlan;
 
 const CONFIG: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../sparkflash-deepseek-forward/tests/fixtures/second-shape/config.json"
+    "/../sparkflash-forward/tests/fixtures/second-shape/config.json"
 );
 
 #[test]

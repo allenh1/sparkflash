@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Checkpoint skeletons for the release open gate and the plan pins (crates/sparkflash-deepseek-forward/tests/release_open_gate.rs, plan_pins.rs).
+"""Checkpoint skeletons for the release open gate and the plan pins (crates/sparkflash-forward/tests/release_open_gate.rs, plan_pins.rs).
 
 A skeleton is a checkpoint with every *.safetensors file's data left as a hole: the 8-byte length and
 JSON header, then a sparse extent to the stored size. Every plan, shard rule and claim reads only
@@ -23,8 +23,8 @@ headers, so the gate runs on a host without the weights, in a few hundred MB of 
   build OUT < tar    unpack under OUT and turn each header into its sparse file.
 
   ssh host 'python3 release-skeleton.py dump qwen=/path/to/snapshot' | python3 scripts/release-skeleton.py build skel
-  SPARKFLASH_RELEASE_SKELETON=skel/qwen cargo test -p sparkflash-deepseek-forward --test release_open_gate -- --ignored
-  SPARKFLASH_RELEASE_SKELETON=skel cargo test -p sparkflash-deepseek-forward --test plan_pins -- --ignored
+  SPARKFLASH_RELEASE_SKELETON=skel/qwen cargo test -p sparkflash-forward --test release_open_gate -- --ignored
+  SPARKFLASH_RELEASE_SKELETON=skel cargo test -p sparkflash-forward --test plan_pins -- --ignored
 """
 import io
 import os

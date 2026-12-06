@@ -401,7 +401,7 @@ fn run_checked(args: &[&str]) -> Result<ExitCode, String> {
                 .tokenizer
                 .as_deref()
                 .ok_or("--prompt needs --tokenizer PATH")?;
-            let encoder = sparkflash_model_deepseek_v41::encoding::load_hf_tokenizer(path)
+            let encoder = sparkflash_engine::encoding::load_hf_tokenizer(path)
                 .map_err(|error| format!("tokenizer: {error}"))?;
             encoder
                 .tokenizer()
@@ -1845,8 +1845,8 @@ fn checkpoint_config(directory: &std::path::Path) -> Result<ModelConfig, String>
 /// Writes the deterministic 40-layer twin fixture and its index.
 fn write_twin_fixture(
     dir: &Path,
-) -> Result<sparkflash_model_deepseek_v41::checkpoint::FixtureSummary, String> {
-    sparkflash_model_deepseek_v41::checkpoint::write_twin_fixture(dir, &twin_config())
+) -> Result<sparkflash_engine::checkpoint::FixtureSummary, String> {
+    sparkflash_engine::checkpoint::write_twin_fixture(dir, &twin_config())
 }
 
 /// Every non-Engram tensor the forward can touch, held in this process's memory exactly once.
@@ -3543,7 +3543,7 @@ fn run_rank_with_transport(
     }
     let completion_text = match &input.tokenizer {
         Some(path) => {
-            let encoder = sparkflash_model_deepseek_v41::encoding::load_hf_tokenizer(path)
+            let encoder = sparkflash_engine::encoding::load_hf_tokenizer(path)
                 .map_err(|error| format!("tokenizer: {error}"))?;
             encoder.tokenizer().decode(&generated, false).ok()
         }

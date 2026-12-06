@@ -487,7 +487,7 @@ mod tests {
         (
             "DeepSeek-V4.1-Flash",
             include_str!(
-                "../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
+                "../../sparkflash-engine/config/deepseek_v41_flash.released.json"
             ),
         ),
         (

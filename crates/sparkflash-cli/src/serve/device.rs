@@ -57,7 +57,7 @@ use sparkflash_api::engine::{
 use sparkflash_api::reply::ReasoningIds;
 use sparkflash_api::telemetry_types::DSparkStepStats;
 use sparkflash_model::numerics::ConfigKey;
-use sparkflash_model_deepseek_v41::encoding::{HfTokenizerEncoder, TokenizerSeam};
+use sparkflash_engine::encoding::{HfTokenizerEncoder, TokenizerSeam};
 
 use super::{
     ENGINE_ERROR_CODE, ENGINE_GONE_CODE, EXIT_REFUSED, REFUSED_CODE, RequestTiming, RunSummary,
@@ -1906,7 +1906,7 @@ fn start_leader(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sparkflash_model_deepseek_v41::encoding::{load_hf_tokenizer, reference_tokenizer_path};
+    use sparkflash_engine::encoding::{load_hf_tokenizer, reference_tokenizer_path};
     use std::net::TcpStream;
 
     #[test]
@@ -2416,7 +2416,7 @@ mod tests {
         std::fs::write(
             dir.path().join(crate::serve::CHECKPOINT_CONFIG_NAME),
             include_str!(
-                "../../../sparkflash-deepseek-forward/tests/fixtures/second-shape/config.json"
+                "../../../sparkflash-forward/tests/fixtures/second-shape/config.json"
             ),
         )
         .expect("the second-shape configuration");
@@ -2465,13 +2465,13 @@ mod tests {
 }
 
 /// The DeepSeek base's generated conformance checks: one device epoch at world 1, its walk
-/// server driven through [`sparkflash_deepseek_forward::base_walk::BaseWalk`].
+/// server driven through [`sparkflash_forward::base_walk::BaseWalk`].
 #[cfg(all(test, feature = "cuda"))]
 mod base_conformance {
     use super::{DeviceServeOptions, Tp4ServeOptions, chain_args, epoch_env};
-    use sparkflash_deepseek_forward::base_walk::{BaseWalk, CODE, layout};
-    use sparkflash_deepseek_forward::device_link::{WalkRequest, install_walk, take_walk};
-    use sparkflash_deepseek_forward::tp4_forward::{VERIFY_ROWS, prefill_chunk, step_wall};
+    use sparkflash_forward::base_walk::{BaseWalk, CODE, layout};
+    use sparkflash_forward::device_link::{WalkRequest, install_walk, take_walk};
+    use sparkflash_forward::tp4_forward::{VERIFY_ROWS, prefill_chunk, step_wall};
     use sparkflash_model::TpPlan;
     use sparkflash_model::backend::BackendError;
     use sparkflash_ops::tensor_plan::{ArchitectureTensorPlan, Role};

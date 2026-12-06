@@ -43,7 +43,7 @@ use sparkflash_ops::scan::{ScanKind, ScanPlan};
 const CTX: PlanContext = PlanContext::SM121_CATALOGUE;
 
 const DEEPSEEK: &str =
-    include_str!("../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json");
+    include_str!("../../sparkflash-engine/config/deepseek_v41_flash.released.json");
 const GLM: &str = include_str!("../../../models/configs/glm53_flash.hf.json");
 const QWEN: &str = include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json");
 const QWEN4: &str = include_str!("../../../models/configs/qwen4_35b_a3b_fp8.hf.json");

@@ -15,7 +15,7 @@
 //! A stated block on the rows path ([crate::plan::BlockSteps::Stated]): a stack whose layout
 //! states its own wiring (GLM-5.3-Flash's), each block walked on the shared role bodies at the
 //! producer's types, as the host's whole-model reference walks it
-//! (`sparkflash-model-deepseek-v41` `forward::stated`).
+//! (`sparkflash-engine` `forward::stated`).
 //!
 //! Every sublayer is the residual's entry with its own mix and the stated norm
 //! ([ManifoldMixer::enter], or the low-rank gated residual's [LowRankMixer::enter]), the token
@@ -5549,7 +5549,7 @@ mod tests {
     #[test]
     fn a2_shared_indexer_layer_allocates_no_indexer_regions() {
         const TINY: &str = include_str!(
-            "../../../sparkflash-model-deepseek-v41/tests/fixtures/glm-tiny/config.json"
+            "../../../sparkflash-engine/tests/fixtures/glm-tiny/config.json"
         );
         let plan = sparkflash_ops::engine_plan::EnginePlan::from_json(
             TINY,

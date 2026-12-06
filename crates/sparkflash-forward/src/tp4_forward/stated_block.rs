@@ -22,7 +22,7 @@
 //! ([BlockResidualMixer::leave]). The head reads its own entry and the final norm, and its
 //! logits are softcapped and cut at the unpadded vocabulary on the device.
 //!
-//! The host reference (`sparkflash-model-deepseek-v41` `forward::relative` and the block
+//! The host reference (`sparkflash-engine` `forward::relative` and the block
 //! residual of `forward::stated`) walks the same order. Its arithmetic is held by device equals
 //! host on the `inkling` synthetic variant at worlds 1, 2 and 4 (doc 09); the walk's one bit
 //! change is version 3's.

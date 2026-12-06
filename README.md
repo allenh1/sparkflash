@@ -326,12 +326,12 @@ crates/
   sparkflash-cli/        the `sparkflash` binary: serve, convert, models, the TP=4 device runtime
   sparkflash-api/        OpenAI / Anthropic HTTP + SSE server, tool and reasoning parsing
   sparkflash-model/      model descriptors, registry, engine selectors and PromptCodec contract
-  sparkflash-model-deepseek-v41/  the V4.1 model pack: config, plans, host forward, encoding, loader
+  sparkflash-engine/     the base's model reader: config, plans, host forward, encoding, loader
+  sparkflash-forward/    the base's device forward: every released model but Dory serves from it
   sparkflash-weights/    generic storage formats, safetensors container, weight sources, host arithmetic
   sparkflash-kernels/    sm_121a CUDA kernels' Rust bindings and CPU reference kernels
   sparkflash-device/     device arena, converted-weight loader, device sessions
   sparkflash-comm/       NCCL and one-shot RDMA collectives
-  sparkflash-engine/     compatibility facade re-exporting the V4.1 host pack
   sparkflash-engram/     Engram n-gram hashing and table storage
   sparkflash-kv/         KV cache planning
   sparkflash-kvpd/       `kvpd`: the remote KV cache pool daemon (RAM and disk tiers, manifest WAL)
@@ -380,7 +380,7 @@ SparkFlash serves one model, DeepSeek-V4.1-Flash, on one topology: four DGX Spar
 parallelism 4. Other models, node counts and GPUs are not supported yet. The model identity and
 selector boundary now lives in `sparkflash-model`, and the V4.1 host model — plans, reference
 forward, checkpoint loader, sequence fixture and prompt encoding — lives in
-`sparkflash-model-deepseek-v41`; `sparkflash-engine` is a compatibility facade. The generic
+`sparkflash-engine`. The generic
 storage container, weight sources and host arithmetic are in `sparkflash-weights`, the HTTP
 layer holds `Arc<dyn PromptCodec>`, and a toy dense model in `sparkflash-model`'s tests keeps
 the contracts from assuming V4.1 geometry. Shared telemetry and the vision front end are model

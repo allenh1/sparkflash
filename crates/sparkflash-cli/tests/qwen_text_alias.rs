@@ -24,14 +24,14 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use serde_json::{Value, json};
-use sparkflash_model_deepseek_v41::checkpoint::write_described_checkpoint;
+use sparkflash_engine::checkpoint::write_described_checkpoint;
 
 /// The tiny Qwen3.8 documents, NVFP4 and FP8 (the deleted crate's fixtures, carried as
 /// configurations: the base writes their tensors from the layout).
 const QWEN_TINY: &str =
-    include_str!("../../sparkflash-model-deepseek-v41/tests/fixtures/qwen38-tiny/config.json");
+    include_str!("../../sparkflash-engine/tests/fixtures/qwen38-tiny/config.json");
 const QWEN_TINY_FP8: &str =
-    include_str!("../../sparkflash-model-deepseek-v41/tests/fixtures/qwen38-tiny-fp8/config.json");
+    include_str!("../../sparkflash-engine/tests/fixtures/qwen38-tiny-fp8/config.json");
 
 fn binary() -> Command {
     Command::new(env!("CARGO_BIN_EXE_sparkflash"))

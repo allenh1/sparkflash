@@ -14,7 +14,7 @@
 
 //! The DeepSeek catalogue tripwire.
 //!
-//! `sparkflash-deepseek-forward` picks its kernels by name: every launch resolves through
+//! `sparkflash-forward` picks its kernels by name: every launch resolves through
 //! `sparkflash_kernels::cuda_driver::Cuda::load_named`. The names reach those sites as string
 //! literals through local loader closures (`load`, `load_misc`, the draft's `load(file, name)`,
 //! and the two `opt_select` loaders), so the literal set is the set the forward loads. This test
@@ -120,7 +120,7 @@ fn string_literals(source: &str) -> impl Iterator<Item = &str> {
 fn every_forward_named_deepseek_kernel_is_catalogued() {
     let forward = workspace_root()
         .join("crates")
-        .join("sparkflash-deepseek-forward")
+        .join("sparkflash-forward")
         .join("src");
     assert!(
         forward.is_dir(),

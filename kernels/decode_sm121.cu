@@ -38,7 +38,7 @@
 //     See the root NOTICE file for full provenance details.
 //
 // The arithmetic mirrors the base's stated host forward
-// (crates/sparkflash-model-deepseek-v41/src/forward/; the GLM arm's forward.rs until its crate was
+// (crates/sparkflash-engine/src/forward/; the GLM arm's forward.rs until its crate was
 // deleted on 2026-11-26), which is the host reference oracle. Each kernel
 // is named token_* and is loaded by name from the cubin, so a missing symbol is a load error rather
 // than a silent wrong launch.

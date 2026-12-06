@@ -4232,7 +4232,7 @@ pub const GROUP_LANES: usize = 4;
 
 /// The crate the base's code lives in: every schedule but the recurrence, and a checkpoint no
 /// shipped layout releases (its layout derived from its headers, doc 11 C3).
-pub const BASE_CRATE: &str = "sparkflash-model-deepseek-v41";
+pub const BASE_CRATE: &str = "sparkflash-engine";
 
 /// The crate the recurrence schedule's code lives in (Q2).
 pub const RECURRENCE_CRATE: &str = "sparkflash-model-dory";
@@ -5417,7 +5417,8 @@ split = "whole"
                 .ledger()
                 .unwrap_or_else(|error| panic!("{}: {error}", serving.layout));
         }
-        assert_eq!(crate_for("deepseek-v41"), Some(BASE_CRATE));
+        assert_eq!(crate_for("deepseek-v41-flash"), Some(BASE_CRATE));
+        assert_eq!(crate_for("sparkflash-engine"), Some(BASE_CRATE));
         assert_eq!(crate_for("Dory"), Some(RECURRENCE_CRATE));
         assert_eq!(crate_for("dense"), Some(BASE_CRATE));
         assert_eq!(crate_for("no-such-release"), None);

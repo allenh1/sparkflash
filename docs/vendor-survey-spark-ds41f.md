@@ -530,7 +530,7 @@ paragraphs below are a record of how the A/B was obtained rather than a descript
 
 **The A/B, and why it is a 2% win and not a 20% one.** The exchange is now wired behind
 `SPARKFLASH_EXCHANGE=rdma`: it opens once per process on the first collective
-(`crates/sparkflash-deepseek-forward/src/rdma_exchange.rs`, a `OnceLock` and a mutex, so the pinned
+(`crates/sparkflash-forward/src/rdma_exchange.rs`, a `OnceLock` and a mutex, so the pinned
 registration and the QP mesh are paid once and every step borrows them) and replaces the per-layer
 group with a staging kernel, one write per peer, and the same `opt_sum_ranks_bf16` fold over the
 slab. Both arms ran the same binary, the switch being the only difference:

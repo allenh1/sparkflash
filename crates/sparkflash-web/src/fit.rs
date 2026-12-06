@@ -1095,7 +1095,7 @@ mod tests {
         include_str!("../../sparkflash-model/config/qwen36_flash_35b_a3b_fp8.hf.json");
     const GLM: &str = include_str!("../../../models/configs/glm53_flash.hf.json");
     const DEEPSEEK: &str =
-        include_str!("../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json");
+        include_str!("../../sparkflash-engine/config/deepseek_v41_flash.released.json");
 
     fn four() -> Cluster {
         Cluster::nominal(4)

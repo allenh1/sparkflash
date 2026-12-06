@@ -28,13 +28,13 @@
 
 use std::path::{Path, PathBuf};
 
-use sparkflash_deepseek_forward::{plan, tp4_resident, tp4_tail};
+use sparkflash_forward::{plan, tp4_resident, tp4_tail};
 use sparkflash_device::resident::{HeaderEntry, OperandLayout, ResidentPlan};
 use sparkflash_kernels::moe_routed_device::MoeRoutedGeometry;
 use sparkflash_kernels::{baseline, head_screen_ref, lm_head_ref};
 use sparkflash_model::{Part, Target};
-use sparkflash_model_deepseek_v41::config::ModelConfig;
-use sparkflash_model_deepseek_v41::tensor::TensorPlan;
+use sparkflash_engine::config::ModelConfig;
+use sparkflash_engine::tensor::TensorPlan;
 use sparkflash_ops::engine_plan::EnginePlan;
 
 /// The worlds the device arm is measured at.
@@ -118,7 +118,7 @@ fn the_second_shape_opens_from_its_own_plan_at_one_two_and_four_ranks() {
 /// gather writes rows of a width no kernel reads.
 fn check_streams(gate: &mut Refusals, world: usize) {
     let stated = plan::hc_mult();
-    let built = sparkflash_deepseek_forward::tp4_forward::rows_streams();
+    let built = sparkflash_forward::tp4_forward::rows_streams();
     gate.require("embedding gather streams", stated == built, || {
         format!(
             "world {world}: the plan states {stated} hidden streams; the rows kernels are \

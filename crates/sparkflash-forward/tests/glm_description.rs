@@ -18,7 +18,7 @@
 //! process. In the library's test binary an install outlives its test, and every DeepSeek test
 //! scheduled after it would read GLM's geometry.
 
-use sparkflash_deepseek_forward::{plan, resident_weights};
+use sparkflash_forward::{plan, resident_weights};
 use sparkflash_model::Target;
 use sparkflash_ops::engine_plan::EnginePlan;
 

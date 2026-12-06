@@ -21,7 +21,7 @@
 
 use std::path::Path;
 
-use sparkflash_deepseek_forward::tp4_resident::setup_for_chain;
+use sparkflash_forward::tp4_resident::setup_for_chain;
 use sparkflash_model::format::StoredFormat;
 use sparkflash_weights::safetensors::write_checkpoint;
 use sparkflash_weights::{DType, TensorSpec};
@@ -62,7 +62,7 @@ fn the_format_is_stated_before_the_chain_installs_its_open() {
     ])
     .expect("the checkpoint plans without an installed description");
     assert!(
-        sparkflash_deepseek_forward::plan::installed().is_none(),
+        sparkflash_forward::plan::installed().is_none(),
         "the test must observe the pre-install order"
     );
     let shard = setup

@@ -12,26 +12,50 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The SparkFlash engine facade.
+//! The base's model reader.
 //!
-//! The V4.1 model pack now owns the configuration, plans, host reference forward, loader,
-//! sequence fixture, and prompt encoding. This crate re-exports those modules so the existing
-//! `sparkflash_engine::...` paths used by the CLI, device crates, kernels and tests keep working
-//! while the rest of the workspace migrates to the model pack directly.
+//! The flat runtime hyperparameters and the released-HF mapping, the storage formats, the tensor
+//! and layer plans, the host reference forward, the checkpoint loader, the sequence fixture, and
+//! the prompt encoding/tokenizer seam (DeepSeek's encoder is a dialect here). The device forward
+//! (`sparkflash-forward`) and the CLI read these. Until N (D237) this crate was named for
+//! DeepSeek V4.1 and re-exported by a facade under this name; the facade is gone.
 
 #![forbid(unsafe_code)]
 
-pub use sparkflash_model_deepseek_v41::{
-    AttentionGeometry, CompressionKind, DType, LayerMode, LayerPlan, LayerSpec, ModelConfig,
-    PlanError, TensorPlan, TensorSpec, TensorView, WeightError, WeightSource, config, described,
-    dtype, encoding, forward, layer_plan, linalg, loader, parallel, parallel_tp, prompt_ranks,
-    quant, report, safetensors, sequence_fixture, synthetic, tensor, weights,
-};
+pub mod architecture;
+pub mod checkpoint;
+pub mod config;
+pub mod described;
+pub mod dtype;
+pub mod encoding;
+pub mod forward;
+pub mod layer_plan;
+pub mod linalg;
+pub mod loader;
+pub mod parallel;
+pub mod parallel_tp;
+pub mod prompt_ranks;
+pub mod quant;
+pub mod report;
+pub mod safetensors;
+pub mod sequence_fixture;
+pub mod synthetic;
+pub mod tensor;
+pub mod vision;
+pub mod weights;
 
-pub use sparkflash_model_deepseek_v41::sequence_fixture::{
+pub use architecture::{architecture_from_carried, architecture_from_json};
+pub use config::ModelConfig;
+pub use dtype::DType;
+pub use layer_plan::{
+    AttentionGeometry, CompressionKind, LayerMode, LayerPlan, LayerSpec, PlanError,
+};
+pub use sequence_fixture::{
     CertifiedMask, CompareError, DeviceStep, FixtureError, FixtureProvenance, FixtureSource,
     FixtureStep, FixtureWeightKind, FixtureWeights, KvRowDigest, KvRowKind, LogitsCapture,
     MaskedCompareError, MaskedLogitsComparison, ScreenedLogits, SequenceFixture, compare_logits,
     compare_logits_exact, compare_steps, compared_positions, deterministic_prompt,
     exclusion_boundary, generate_fixture,
 };
+pub use tensor::{TensorPlan, TensorSpec};
+pub use weights::{TensorView, WeightError, WeightSource};

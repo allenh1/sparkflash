@@ -307,12 +307,12 @@ pub(crate) fn prompt_codec(
 /// DeepSeek's encoder port, the `dsml` prompt format, following the encoder release the
 /// checkpoint ships beside its tokenizer (the boot line names it).
 fn open_dsml(path: &Path, _: &Architecture) -> Result<Arc<dyn PromptCodec>, String> {
-    let (release, line) = sparkflash_model_deepseek_v41::encoding::Release::beside(path)?;
-    let tokenizer = sparkflash_model_deepseek_v41::encoding::load_hf_tokenizer(path)
+    let (release, line) = sparkflash_engine::encoding::Release::beside(path)?;
+    let tokenizer = sparkflash_engine::encoding::load_hf_tokenizer(path)
         .map_err(|error| format!("{}: {error}", path.display()))?;
     eprintln!("sparkflash serve: {line}");
     Ok(Arc::new(
-        sparkflash_model_deepseek_v41::encoding::TokenizerSeam::new(tokenizer)
+        sparkflash_engine::encoding::TokenizerSeam::new(tokenizer)
             .with_release(release),
     ))
 }
@@ -643,7 +643,7 @@ pub(crate) fn opens_on_base(
     let plan =
         EnginePlan::walk_from_path(&directory.join("config.json"), Target::Sm121, world, rank)
             .map_err(|error| error.to_string())?;
-    sparkflash_deepseek_forward::plan::values_from_plan(&plan)
+    sparkflash_forward::plan::values_from_plan(&plan)
         .map(|_| ())
         .map_err(|error| error.to_string())
 }
@@ -971,7 +971,7 @@ mod tests {
             (
                 "deepseek",
                 include_str!(
-                    "../../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
+                    "../../../sparkflash-engine/config/deepseek_v41_flash.released.json"
                 ),
             ),
         ] {

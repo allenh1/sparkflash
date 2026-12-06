@@ -2571,7 +2571,7 @@ extern "C" __global__ void token_copy_rows(float* __restrict__ dst, const float*
 // release's FP8 experts): out = bf16(bf16(silu(min(gate, limit))) * clamp(up, -limit, limit)),
 // the clamps only when limit > 0, gate and up the BF16 module outputs, rounded here on the read so
 // a projection need not round them in a pass of its own (a value already held reads as itself).
-// The host twin is sparkflash-model-deepseek-v41 forward/moe.rs stated_expert_body. count values,
+// The host twin is sparkflash-engine forward/moe.rs stated_expert_body. count values,
 // a thread each.
 extern "C" __global__ void token_swiglu_held(const float* __restrict__ gate,
                                            const float* __restrict__ up, float* __restrict__ out,
@@ -2706,7 +2706,7 @@ extern "C" __global__ void token_combine_held_bf16y(const __nv_bfloat16* __restr
 //
 // This section once held the GLM-5.3-Flash kernels of a device arm deleted on 2026-11-26. They are
 // kernels/decode_sm121.cu's now, run on DeepSeek-V4.1-Flash's base forward, and their host twin is
-// the base's stated forward (crates/sparkflash-model-deepseek-v41/src/forward/) with
+// the base's stated forward (crates/sparkflash-engine/src/forward/) with
 // sparkflash_weights' mhc, linalg and topk. Where a comment says a kernel mirrors the host, it
 // takes the host's operations in the host's order, each rounded on its own (__fmul_rn /
 // __fadd_rn, so nvcc does not fuse them), and the accurate expf.
