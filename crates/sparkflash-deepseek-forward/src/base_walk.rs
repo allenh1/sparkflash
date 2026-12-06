@@ -203,7 +203,7 @@ impl Walk for BaseWalk {
         segments: Segments::Many,
         // A stack may hold a Gated DeltaNet block; the epoch's layout says whether this one does.
         state: StateKind::Both,
-        // Word for word the arm's rows in `sparkflash_model::ARM_LEDGERS`; the generated
+        // Word for word the rows in `models/ledgers/deepseek.toml`; the generated
         // profile test holds them equal.
         compute: ComputeDeclaration {
             prompt: State::Native("bulk chunks on the FP8 x FP4/FP8 MMAs"),

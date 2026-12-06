@@ -12,16 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! What each serving arm states of the runtime's strategies: the gap table.
+//! What each release's serve states of the runtime's strategies: the gap table.
 //!
 //! The runtime prints a ledger when an engine starts ([sparkflash_runtime::Ledger]) and refuses
-//! an arm that leaves a strategy unstated. The facts come from here, beside [MODELS](crate::MODELS),
-//! so the boot path and `sparkflash arms --ledger` read one declaration and a missing row is a
-//! boot error rather than a log line.
+//! a serve that leaves a strategy unstated. The declarations are files, `models/ledgers/*.toml`,
+//! compiled in; a layout names its file (`ledger = "<stem>"`, doc 11 S2b) and a layout that names
+//! none (a derived one) serves under [DEFAULT]. The boot path and `sparkflash arms --ledger` read
+//! the same declaration, and a missing row is refused where the file is read rather than logged.
 //!
-//! Every arm states every [Strategy]. A row says whether the arm runs the strategy natively, has
-//! the runtime loop it, or has it off with the reason. The detail is the arm's fixed statement;
-//! a boot may refine a row with what it actually opened (lane counts, a drafter's depth), but it
+//! Every ledger states every [Strategy]. A row says whether the serve runs the strategy natively,
+//! has the runtime loop it, or has it off with the reason. The detail is the fixed statement; a
+//! boot may refine a row with what it actually opened (lane counts, a drafter's depth), but it
 //! cannot add or remove one.
 
 use std::fmt;
@@ -68,6 +69,24 @@ impl Strategy {
         Self::StoredArithmetic,
         Self::Group,
     ];
+
+    /// The key a ledger file states the strategy under (`models/ledgers/*.toml`).
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Lanes => "lanes",
+            Self::PromptParts => "prompt_parts",
+            Self::TensorCorePrompt => "tensor_core_prompt",
+            Self::TensorCoreDecode => "tensor_core_decode",
+            Self::Drafting => "drafting",
+            Self::JointRounds => "joint_rounds",
+            Self::Runs => "runs",
+            Self::PrefixReuse => "prefix_reuse",
+            Self::Rewind => "rewind",
+            Self::StoredArithmetic => "stored_arithmetic",
+            Self::Group => "group",
+        }
+    }
 
     /// The name the ledger prints.
     #[must_use]
@@ -122,322 +141,172 @@ impl fmt::Display for State {
     }
 }
 
-/// One arm's complete statement, one row per [Strategy].
+/// One ledger's complete statement, one row per [Strategy].
 #[derive(Debug)]
 pub struct ArmLedger {
     /// The name the ledger prints.
     pub arm: &'static str,
-    /// Every strategy's mode. A [Strategy] missing here is refused at boot.
+    /// Every strategy's mode. A [Strategy] missing here is refused where the file is read.
     pub rows: &'static [(Strategy, State)],
 }
 
-/// A ledger entry, by the arm's name.
-#[must_use]
-pub fn ledger_for_arm(arm: &str) -> Option<&'static ArmLedger> {
-    ARM_LEDGERS.iter().find(|ledger| ledger.arm == arm)
-}
+/// The ledger a layout names when it names none: a checkpoint no shipped layout describes.
+pub const DEFAULT: &str = "dense";
 
-/// A ledger entry, by a registry weight selector the arm serves.
-#[must_use]
-pub fn ledger_for_weights(weights_id: &str) -> Option<&'static ArmLedger> {
-    crate::arm_for_weights(weights_id).map(|arm| arm.ledger())
-}
-
-impl ArmLedger {
-    /// The registry weight selectors this ledger answers for: every [crate::ARMS] entry whose
-    /// [crate::Arm::ledger] is this one, so a selector is named once, on its arm. Empty for a
-    /// ledger no registry model uses.
-    #[must_use]
-    pub fn weights(&self) -> Vec<&'static str> {
-        crate::ARMS
-            .iter()
-            .filter(|arm| arm.ledger().arm == self.arm)
-            .flat_map(|arm| arm.weights().iter().copied())
-            .collect()
-    }
-}
-
-/// Every serving arm's declaration.
-pub static ARM_LEDGERS: &[ArmLedger] = &[
-    ArmLedger {
-        arm: "DeepSeek",
-        rows: &[
-            (
-                Strategy::Lanes,
-                State::Native("32 lanes in a 64-deep queue, rows gathered on the device"),
-            ),
-            (
-                Strategy::PromptParts,
-                State::Native("bulk chunks, 4096 rows a tick when idle and 2048 busy"),
-            ),
-            (
-                Strategy::TensorCorePrompt,
-                State::Native("bulk chunks on the FP8 x FP4/FP8 MMAs"),
-            ),
-            (
-                Strategy::TensorCoreDecode,
-                State::Native("one-to-eight-row steps on the MMA (opt_gemv_mma)"),
-            ),
-            (Strategy::Drafting, State::Native("DSpark block drafter")),
-            (
-                Strategy::JointRounds,
-                State::Native("up to 32 lanes share one speculative step"),
-            ),
-            (
-                Strategy::Runs,
-                State::Native("an accepted run reaches the request at once"),
-            ),
-            (
-                Strategy::PrefixReuse,
-                State::Native(
-                    "a lane keeps its sequence and resumes from the longest shared prefix",
-                ),
-            ),
-            (
-                Strategy::Rewind,
-                State::Native("positional state: a changed turn moves its counters back"),
-            ),
-            (
-                Strategy::StoredArithmetic,
-                State::Native("FP8 projections, FP4 and MXFP8 experts in their stored formats"),
-            ),
-            (
-                Strategy::Group,
-                State::Native("a tensor-parallel group: rank 0 decides each tick and broadcasts"),
-            ),
-        ],
-    },
-    ArmLedger {
-        arm: "Qwen",
-        rows: &[
-            (Strategy::Lanes, State::Native("four fused lanes")),
-            (
-                Strategy::PromptParts,
-                State::Native("the prefill plan's chunks"),
-            ),
-            (
-                Strategy::TensorCorePrompt,
-                State::Native("prompt chunks on the wide tile and the grouped expert MMAs"),
-            ),
-            (
-                Strategy::TensorCoreDecode,
-                State::Native("few-row twins of the tile at every row count"),
-            ),
-            (Strategy::Drafting, State::Native("DFlash 2 or MTP")),
-            (
-                Strategy::JointRounds,
-                State::Native("lanes' rounds share one verify"),
-            ),
-            (
-                Strategy::Runs,
-                State::Native("an accepted run reaches the request at once"),
-            ),
-            (
-                Strategy::PrefixReuse,
-                State::Native("a prompt that extends a lane's sequence"),
-            ),
-            (
-                Strategy::Rewind,
-                State::Native("a prompt that goes back to the last prompt's end"),
-            ),
-            (
-                Strategy::StoredArithmetic,
-                State::Native("NVFP4 weights with BF16 activation pairs"),
-            ),
-            (
-                Strategy::Group,
-                State::Native(
-                    "a tensor-parallel group on the tick engine: rank 0 decides each tick and the workers replay its rows",
-                ),
-            ),
-        ],
-    },
-    ArmLedger {
-        arm: "GLM",
-        rows: &[
-            (Strategy::Lanes, State::Native("four fused lanes")),
-            (
-                Strategy::PromptParts,
-                State::Native("bulk prefill chunks of 4096 rows"),
-            ),
-            (
-                Strategy::TensorCorePrompt,
-                State::Native("bulk GEMMs on the FP8 E4M3 MMAs; BF16 as head and remainder"),
-            ),
-            (
-                Strategy::TensorCoreDecode,
-                State::Off("row GEMV; decode.tensor_cores=true is refused"),
-            ),
-            (Strategy::Drafting, State::Native("MTP or DFlash 2")),
-            (
-                Strategy::JointRounds,
-                State::Native("lanes' rounds share one verify"),
-            ),
-            (
-                Strategy::Runs,
-                State::Native("an accepted run reaches the request at once"),
-            ),
-            (
-                Strategy::PrefixReuse,
-                State::Native("a prompt that extends a lane's sequence"),
-            ),
-            (
-                Strategy::Rewind,
-                State::Native("a prompt that goes back to the last prompt's end"),
-            ),
-            (
-                Strategy::StoredArithmetic,
-                State::Native("FP8 E4M3 projections and experts run E4M3 x E4M3; BF16 stays BF16"),
-            ),
-            (
-                Strategy::Group,
-                State::Native(
-                    "a four-rank group on the tick engine: rank 0 decides each tick and the workers replay its rows",
-                ),
-            ),
-        ],
-    },
-    ArmLedger {
-        arm: "Inkling",
-        rows: &[
-            (Strategy::Lanes, State::Native("four fused lanes")),
-            (
-                Strategy::PromptParts,
-                State::Native(
-                    "bulk chunks of up to 8,192 tokens: 4,096 until 16,384 positions remain",
-                ),
-            ),
-            (
-                Strategy::TensorCorePrompt,
-                State::Native("dense projections and NVFP4/MXFP8 experts on the grouped MMAs"),
-            ),
-            (
-                Strategy::TensorCoreDecode,
-                State::Native(
-                    "BF16 projections on the row GEMV's MMA form, the experts on the grouped MMA",
-                ),
-            ),
-            (
-                Strategy::Drafting,
-                State::Native("prompt lookup or the DSpark stage"),
-            ),
-            (
-                Strategy::JointRounds,
-                State::Native("lanes' rounds share one verify"),
-            ),
-            (
-                Strategy::Runs,
-                State::Native("an accepted run reaches the request at once"),
-            ),
-            (
-                Strategy::PrefixReuse,
-                State::Native("a prompt that extends a lane's sequence"),
-            ),
-            (
-                Strategy::Rewind,
-                State::Native("a prompt that goes back to the last prompt's end"),
-            ),
-            (
-                Strategy::StoredArithmetic,
-                State::Native("NVFP4 and MXFP8 experts, BF16 dense, in their stored formats"),
-            ),
-            (
-                Strategy::Group,
-                State::Native(
-                    "a four-rank group on the tick engine: rank 0 decides each tick and the workers replay its rows; a rank 0 that holds the vision tower keeps the fused group, whose request frame is ordered before its image encode",
-                ),
-            ),
-        ],
-    },
-    ArmLedger {
-        arm: "Dory",
-        rows: &[
-            (
-                Strategy::Lanes,
-                State::Native("eight lanes, up to 32 rows a pass, a batch on every rank"),
-            ),
-            (
-                Strategy::PromptParts,
-                State::Native("chunks of up to 4096 rows between the other lanes' steps"),
-            ),
-            (
-                Strategy::TensorCorePrompt,
-                State::Native(
-                    "prompt projections over eight rows on dory_mma_wide; attention on the MMA instances",
-                ),
-            ),
-            (
-                Strategy::TensorCoreDecode,
-                State::Off("warp-dot row kernels; decode.tensor_cores=true is refused"),
-            ),
-            (
-                Strategy::Drafting,
-                State::Native("loop-1 exit on the drafter rank while at most its lanes run"),
-            ),
-            (
-                Strategy::JointRounds,
-                State::Native("one verify walk over the ring's lanes"),
-            ),
-            (
-                Strategy::Runs,
-                State::Off("the ring hands back one token a lane"),
-            ),
-            (
-                Strategy::PrefixReuse,
-                State::Native("a prompt that extends a lane's sequence"),
-            ),
-            (
-                Strategy::Rewind,
-                State::Native("a prompt that goes back to the last prompt's end"),
-            ),
-            (
-                Strategy::StoredArithmetic,
-                State::Native("BF16 weights and a BF16 KV cache throughout"),
-            ),
-            (
-                Strategy::Group,
-                State::Native("a rank ring: each rank runs its loops, rank 0 schedules"),
-            ),
-        ],
-    },
-    ArmLedger {
-        arm: "dense",
-        rows: &[
-            (Strategy::Lanes, State::Native("four fused lanes")),
-            (Strategy::PromptParts, State::Native("256-row chunks")),
-            (
-                Strategy::TensorCorePrompt,
-                State::Native("prompt projections on the shared wide tile"),
-            ),
-            (
-                Strategy::TensorCoreDecode,
-                State::Off("row GEMV; decode.tensor_cores=true is refused"),
-            ),
-            (Strategy::Drafting, State::Off("no drafter")),
-            (Strategy::JointRounds, State::Off("no drafter configured")),
-            (
-                Strategy::Runs,
-                State::Off("the arm holds no answers past a step"),
-            ),
-            (
-                Strategy::PrefixReuse,
-                State::Native("a prompt that extends a lane's sequence"),
-            ),
-            (
-                Strategy::Rewind,
-                State::Native("a prompt that goes back to the last prompt's end"),
-            ),
-            (
-                Strategy::StoredArithmetic,
-                State::Native("BF16, FP8 E4M3 and NVFP4 parts run in their stored formats"),
-            ),
-            (
-                Strategy::Group,
-                State::Native("a tensor-parallel group over the shared RDMA exchange"),
-            ),
-        ],
-    },
+/// The ledger files this build carries, by file stem.
+const SOURCES: &[(&str, &str)] = &[
+    (
+        "deepseek",
+        include_str!("../../../models/ledgers/deepseek.toml"),
+    ),
+    ("dense", include_str!("../../../models/ledgers/dense.toml")),
+    ("dory", include_str!("../../../models/ledgers/dory.toml")),
+    ("glm", include_str!("../../../models/ledgers/glm.toml")),
+    (
+        "inkling",
+        include_str!("../../../models/ledgers/inkling.toml"),
+    ),
+    ("qwen", include_str!("../../../models/ledgers/qwen.toml")),
 ];
+
+/// Every carried ledger file's stem.
+pub fn stems() -> impl Iterator<Item = &'static str> {
+    SOURCES.iter().map(|(stem, _)| *stem)
+}
+
+/// Whether this build carries the ledger file `stem`.
+#[must_use]
+pub fn carries(stem: &str) -> bool {
+    SOURCES.iter().any(|(name, _)| *name == stem)
+}
+
+/// The carried ledgers, read once. A file that does not read is a build defect every reader
+/// reports, by name.
+fn carried() -> Result<&'static [(&'static str, &'static ArmLedger)], String> {
+    static LEDGERS: std::sync::OnceLock<
+        Result<Vec<(&'static str, &'static ArmLedger)>, String>,
+    > = std::sync::OnceLock::new();
+    LEDGERS
+        .get_or_init(|| {
+            SOURCES
+                .iter()
+                .map(|(stem, text)| {
+                    let ledger: &'static ArmLedger = Box::leak(Box::new(parse(stem, text)?));
+                    Ok((*stem, ledger))
+                })
+                .collect()
+        })
+        .as_deref()
+        .map_err(Clone::clone)
+}
+
+/// The ledger file `stem` (`models/ledgers/<stem>.toml`).
+///
+/// # Errors
+/// No carried file has that stem, or a carried file does not read.
+pub fn named(stem: &str) -> Result<&'static ArmLedger, String> {
+    carried()?
+        .iter()
+        .find(|(name, _)| *name == stem)
+        .map(|(_, ledger)| *ledger)
+        .ok_or_else(|| {
+            format!(
+                "ledger {stem:?} names no carried ledger (models/ledgers/*.toml: {})",
+                stems().collect::<Vec<_>>().join(", ")
+            )
+        })
+}
+
+/// The ledger `layout` names, or [DEFAULT] for none (no layout, or a derived one).
+///
+/// # Errors
+/// As [named].
+pub fn of_layout(layout: Option<&crate::Layout>) -> Result<&'static ArmLedger, String> {
+    named(
+        layout
+            .and_then(|layout| layout.ledger.as_deref())
+            .unwrap_or(DEFAULT),
+    )
+}
+
+/// The ledger the shipped layouts describing the `model_type` `family` name, when they name one
+/// (a family with two releases, Qwen3.8's, names the same file from both). None when no shipped
+/// layout describes it, or its layouts name different ledgers or none.
+#[must_use]
+pub fn for_family(family: &str) -> Option<&'static ArmLedger> {
+    let set = crate::layout::LayoutSet::shipped().ok()?;
+    let mut stems = set
+        .layouts()
+        .iter()
+        .filter(|layout| layout.model_types.iter().any(|name| name == family))
+        .map(|layout| layout.ledger.as_deref());
+    let first = stems.next()??;
+    if stems.any(|stem| stem != Some(first)) {
+        return None;
+    }
+    named(first).ok()
+}
+
+/// A ledger file as it is spelled: the name it prints and one row a strategy.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawLedger {
+    arm: String,
+    rows: std::collections::BTreeMap<String, RawState>,
+}
+
+/// One row: exactly one of `native`, `looped` and `off`, with its detail.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawState {
+    native: Option<String>,
+    looped: Option<String>,
+    off: Option<String>,
+}
+
+/// Reads the ledger file `stem`: every [Strategy] stated once, under its [Strategy::key], each
+/// row one mode; the strings are kept for the process's life, as the carried tables were.
+fn parse(stem: &str, text: &str) -> Result<ArmLedger, String> {
+    fn keep(text: String) -> &'static str {
+        Box::leak(text.into_boxed_str())
+    }
+    let origin = format!("models/ledgers/{stem}.toml");
+    let raw: RawLedger = toml::from_str(text).map_err(|error| format!("{origin}: {error}"))?;
+    if let Some(key) = raw
+        .rows
+        .keys()
+        .find(|key| !Strategy::ALL.iter().any(|strategy| strategy.key() == key.as_str()))
+    {
+        return Err(format!(
+            "{origin}: {key:?} is no strategy ({})",
+            Strategy::ALL.map(Strategy::key).join(", ")
+        ));
+    }
+    let mut rows = Vec::with_capacity(Strategy::ALL.len());
+    let mut raw_rows = raw.rows;
+    for strategy in Strategy::ALL {
+        let Some(row) = raw_rows.remove(strategy.key()) else {
+            return Err(format!("{origin} leaves {} unstated", strategy.key()));
+        };
+        let state = match (row.native, row.looped, row.off) {
+            (Some(detail), None, None) => State::Native(keep(detail)),
+            (None, Some(detail), None) => State::Looped(keep(detail)),
+            (None, None, Some(detail)) => State::Off(keep(detail)),
+            _ => {
+                return Err(format!(
+                    "{origin}: {} states one of native, looped and off",
+                    strategy.key()
+                ));
+            }
+        };
+        rows.push((strategy, state));
+    }
+    Ok(ArmLedger {
+        arm: keep(raw.arm),
+        rows: Box::leak(rows.into_boxed_slice()),
+    })
+}
+
 
 impl ArmLedger {
     /// The state this arm declares for `strategy`, if it declares one.
@@ -465,51 +334,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_arm_states_every_strategy_once() {
-        for ledger in ARM_LEDGERS {
-            assert!(
-                ledger.unstated().is_empty(),
-                "{} leaves {:?} unstated",
-                ledger.arm,
-                ledger.unstated()
-            );
-            assert_eq!(
-                ledger.rows.len(),
-                Strategy::ALL.len(),
-                "{} states a row twice",
-                ledger.arm
-            );
+    fn every_carried_ledger_states_every_strategy_once() {
+        for stem in stems() {
+            let ledger = named(stem).unwrap_or_else(|error| panic!("{error}"));
+            assert!(ledger.unstated().is_empty(), "{stem}");
+            assert_eq!(ledger.rows.len(), Strategy::ALL.len(), "{stem}");
         }
     }
 
+    /// Every shipped layout names a carried ledger, and the names each prints are the ones the
+    /// arms table printed before the files (doc 11 S2b).
     #[test]
-    fn every_registered_model_has_an_arm_and_every_weights_id_resolves() {
-        for model in crate::MODELS.iter() {
+    fn every_shipped_layout_names_its_ledger() {
+        let set = crate::layout::LayoutSet::shipped().expect("the shipped layouts");
+        let named_by: Vec<(String, &str)> = set
+            .layouts()
+            .iter()
+            .map(|layout| {
+                (
+                    layout.id.clone(),
+                    of_layout(Some(layout)).expect("a carried ledger").arm,
+                )
+            })
+            .collect();
+        for (id, arm) in [
+            ("deepseek-v41-flash", "DeepSeek"),
+            ("glm5-next-fp8", "GLM"),
+            ("inkling2-small", "Inkling"),
+            ("dory1-4b-bf16", "Dory"),
+        ] {
             assert!(
-                ledger_for_weights(&model.weights_id).is_some(),
-                "{} has no arm ledger",
-                model.id
+                named_by.iter().any(|(layout, name)| layout == id && *name == arm),
+                "{id} should print {arm}: {named_by:?}"
             );
         }
-        for ledger in ARM_LEDGERS {
-            assert!(
-                crate::ARMS.iter().any(|arm| arm.ledger().arm == ledger.arm),
-                "the {} ledger has no ARMS entry",
-                ledger.arm
-            );
-            for weights in ledger.weights() {
-                assert!(
-                    crate::find_model_by_weights(weights).is_some(),
-                    "{} names {weights}, which no registry model uses",
-                    ledger.arm
-                );
+        for (layout, name) in &named_by {
+            if layout.starts_with("qwen") {
+                assert_eq!(*name, "Qwen", "{layout}");
             }
         }
+        assert_eq!(of_layout(None).expect("the default").arm, "dense");
+        assert_eq!(for_family("glm5_next").map(|ledger| ledger.arm), Some("GLM"));
+        assert_eq!(for_family("deepseek_v41").map(|ledger| ledger.arm), Some("DeepSeek"));
+        assert!(for_family("no_such_family").is_none());
     }
 
     #[test]
-    fn a_dense_arm_states_what_it_lacks() {
-        let dense = ledger_for_arm("dense").expect("the dense arm is declared");
+    fn a_dense_ledger_states_what_it_lacks() {
+        let dense = named("dense").expect("the dense ledger");
         assert_eq!(
             dense.state(Strategy::TensorCoreDecode),
             Some(State::Off("row GEMV; decode.tensor_cores=true is refused"))
@@ -518,5 +390,17 @@ mod tests {
             dense.state(Strategy::Drafting),
             Some(State::Off("no drafter"))
         );
+    }
+
+    #[test]
+    fn a_ledger_file_that_misstates_a_row_is_refused_by_name() {
+        let text = SOURCES[0].1;
+        let missing = text.replace("\ngroup = ", "\n# group = ");
+        assert!(parse("x", &missing).expect_err("missing").contains("leaves group unstated"));
+        let unknown = format!("{text}speed = {{ native = \"fast\" }}\n");
+        assert!(parse("x", &unknown).expect_err("unknown").contains("\"speed\" is no strategy"));
+        let both = text.replace("\ngroup = { native = ", "\ngroup = { off = \"no\", native = ");
+        assert!(parse("x", &both).expect_err("both").contains("group states one of"));
+        assert!(named("nope").expect_err("unknown stem").contains("names no carried ledger"));
     }
 }

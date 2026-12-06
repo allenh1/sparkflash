@@ -636,7 +636,7 @@ impl PlanHost for DoryHost {
         segments: Segments::Many,
         state: StateKind::Positional,
         // The arm's own four rows, word for word the declaration in
-        // `sparkflash_model::ARM_LEDGERS`; a test below holds them equal. The token row is the
+        // `models/ledgers/dory.toml`; a test below holds them equal. The token row is the
         // same one the profile check that refuses `decode.tensor_cores = true` reads.
         compute: ComputeDeclaration {
             prompt: State::Native(
@@ -1130,7 +1130,7 @@ mod tests {
         }]);
         let per_loop = walk_limits(true, 8_192);
         let last_loop = walk_limits(false, 8_192);
-        ArmProfile::new("Dory", layout, per_loop)
+        ArmProfile::new("dory", layout, per_loop)
             .with_code(DEVICE)
             .prompt(per_loop, 5_000, &[PREFILL_BATCH, 5_000 - PREFILL_BATCH])
             .prompt(last_loop, 3, &[1, 1, 1])

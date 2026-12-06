@@ -118,6 +118,9 @@ pub struct Layout {
     /// `profile`: the carried profile the serve installs whole, by file stem (doc 11 S3b,
     /// [crate::profiles]). None serves the default profile.
     pub profile: Option<String>,
+    /// `ledger`: the strategy ledger the serve prints and holds itself to, by file stem (doc 11
+    /// S2b, [crate::ledger]). None serves under [crate::ledger::DEFAULT].
+    pub ledger: Option<String>,
 }
 
 /// How a release's forward is scheduled, as its layout states it (doc 11 S1b, D227).
@@ -723,6 +726,8 @@ struct RawLayout {
     schedule: Option<String>,
     #[serde(default)]
     profile: Option<String>,
+    #[serde(default)]
+    ledger: Option<String>,
 }
 
 /// `[image]`, as the file spells it.
@@ -1574,6 +1579,18 @@ impl Layout {
                     ));
                 }
                 profile => profile,
+            },
+            ledger: match raw.ledger {
+                Some(stem) if !crate::ledger::carries(&stem) => {
+                    return Err(LayoutError::invalid(
+                        origin,
+                        format!(
+                            "ledger {stem:?} names no carried ledger (models/ledgers/*.toml: {})",
+                            crate::ledger::stems().collect::<Vec<_>>().join(", ")
+                        ),
+                    ));
+                }
+                ledger => ledger,
             },
         })
     }

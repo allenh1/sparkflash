@@ -1290,7 +1290,7 @@ impl DoryRecurrenceBackend {
         let lanes = self.lanes();
         let drafting = self.group.draft_lanes > 0;
         let mut ledger = Ledger::from_declaration(
-            sparkflash_model::ledger_for_arm("Dory").expect("the Dory arm is declared"),
+            sparkflash_model::ledger::named("dory").expect("the Dory ledger is carried"),
         );
         ledger
             .set(
