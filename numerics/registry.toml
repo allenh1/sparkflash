@@ -255,6 +255,24 @@ report = "docs/numerics/dory10/v2-gemv.md"
 approved = { decision = "The few-row body is 33% slower at one lane; Dory returns to the row GEMV as version 2", date = "2026-11-19", report = "docs/numerics/dory10/v2-gemv.md" }
 note = "Version 2 returns Dory's one-to-eight-row projections to the row GEMV, on the pre-change build 84f07db7 (binary 4de25a5e still). The speed rule decided it: body 17.77 and 17.55 tok/s against GEMV 26.19 and 26.15 at world 1, one process, context 8192 (ratios 0.679 and 0.671), and one-process Dory serves one lane (its profile's concurrency = 1), so the rule's concurrency half is the single number. The floor's forced comparison against version 1's reference over 1024 positions is a precision tail: mean delta -3.062e-05, mean absolute 4.962e-04, max 1.006e-02, top-1 100%; the capital known answer is Paris, and the two empty probes are a 128-token reasoning-budget artifact recorded in the report. The reference's own mean NLL is 0.1616 a token. The committed world-2 ring capture's token ids and logprobs are version 1's reference's (numerics/captures/dory10/world2-ring.json; its top-k lists are 20 wide against the reference's 8, so the fingerprints differ). The ring shares version 2's decode change, so a version-2 ring capture is owed and the ring keeps no entry of its own until one lands."
 
+# Qwen4-35B-A3B FP8 has served production at world 4 since 2026-12-05 with no row. Doc 11 S7
+# recaptured it at m6's head: two free captures are bit-identical (b22d4c59...) and equal production's
+# build, known answers 3 of 3 (numerics/captures/qwen4/s7-w4-free.json). It is registered uncaptured,
+# because a first reference must carry the floor's forced comparison against the producer or a host
+# reference (docs/NUMERICS.md section 5), and neither runs yet: the release's transformers class
+# (qwen4_moe, 5.26) is not installed on the cluster, and the host reference does not fit one node. D239.
+[[config]]
+model = "Qwen/Qwen4-35B-A3B-FP8"
+world = 4
+profile = "reference"
+plan = "tp"
+arch = "sm_121a"
+description = "ea5fe7a7864c55ee"
+version = 1
+evidence = "logprobs"
+captured = "2026-12-06"
+note = "Registered, not yet captured (D239). The S7 capture b22d4c59 (two free captures, equal to production's bin10) is kept in numerics/captures/qwen4/s7-w4-free.json for the registration that follows the producer floor."
+
 [[retired]]
 model = "nvidia/Qwen3.8-Flash-Next-NVFP4"
 world = 1

@@ -43,6 +43,11 @@ const RELEASES: &[(&str, &str, &str)] = &[
         include_str!("../../../models/configs/inkling2_small.hf.json"),
     ),
     (
+        "Qwen/Qwen4-35B-A3B-FP8",
+        "qwen4_35b_a3b_fp8",
+        include_str!("../../../models/configs/qwen4_35b_a3b_fp8.hf.json"),
+    ),
+    (
         "nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16",
         "dory1_0_4b_bf16",
         include_str!(
