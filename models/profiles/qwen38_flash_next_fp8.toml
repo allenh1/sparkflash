@@ -1,0 +1,16 @@
+# Qwen3.8-Flash-Next-FP8 runtime profile.
+#
+# Every setting here is installed whole at boot (doc 11 S3). The file states only what the device
+# serve applies: the NVFP4 release's 8192-row prompt chunk was measured on that release only
+# (D152), so this one keeps DeepSeek's (D228). The environment variables in
+# sparkflash_model::profile::ENV_OVERRIDES still override a field.
+
+model = "Qwen/Qwen3.8-Flash-Next-FP8"
+family = "qwen4-exp"
+weights = "qwen3.8-flash-next-fp8"
+
+[runtime]
+context_tokens = 262144
+
+[speculation]
+enabled = true

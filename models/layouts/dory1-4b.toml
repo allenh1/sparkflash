@@ -17,6 +17,8 @@
 
 schema = 1
 id = "dory1-4b-bf16"
+# The carried profile the serve installs whole (doc 11 S3b, D228).
+profile = "dory1_0_4b_bf16"
 # The shared recurrent block runs as loops, one rank a loop stage (--recurrence-rank); Dory serves
 # from its own crate (D172). Every other layout runs as the base's lanes, the default.
 schedule = "recurrence"

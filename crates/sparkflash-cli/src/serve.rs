@@ -164,7 +164,7 @@ use sparkflash_engram::store::{BackendPreference, DirectTable, RowTable, specs_f
 use sparkflash_kernels::images::CUDA_ARCH;
 use sparkflash_kv::PrefixMatchPlan;
 use sparkflash_model::numerics::{ARCH_HOST, ConfigKey, NumericsIdentity, NumericsProfile};
-use sparkflash_model::{ModelProfile, Target};
+use sparkflash_model::Target;
 use sparkflash_model_deepseek_v41::encoding::{
     HfTokenizerEncoder, TokenizerSeam, load_hf_tokenizer, resolve_reference_tokenizer,
 };
@@ -4791,12 +4791,9 @@ fn run_tp4(options: &ServeOptions, tp4: Tp4ServeOptions) -> ExitCode {
     // The host TP4 arm runs the f32 twin and launches no kernel, like the reference engine: a
     // world the device kernels were not built for is a row the device scan shows, not a reason
     // this arm cannot open. The device arm's own gate runs before its first kernel.
-    match load_deepseek_profile() {
-        Ok(profile) => sparkflash_model::install_active(profile),
-        Err(message) => {
-            eprintln!("sparkflash serve: {message}");
-            return ExitCode::from(EXIT_REFUSED);
-        }
+    if let Err(message) = options.deployment.install_profile() {
+        eprintln!("sparkflash serve: {message}");
+        return ExitCode::from(EXIT_REFUSED);
     }
     let rank_config = match tp4_rank_config(options, &tp4, TP4_CONTROL_TIMEOUT) {
         Ok(config) => config,
@@ -5015,22 +5012,6 @@ fn check_serve_plan(engine: EngineChoice, checkpoint: Option<&Path>) -> Result<(
     check_checkpoint_plan(checkpoint, 1, Availability::runtime_env())
 }
 
-/// Load the default DeepSeek arm's typed profile and apply the declared environment overrides.
-fn load_deepseek_profile() -> Result<ModelProfile, String> {
-    let mut profile = ModelProfile::from_toml(pack::DEEPSEEK_PROFILE_TOML)
-        .map_err(|error| format!("the DeepSeek profile: {error}"))?;
-    profile
-        .apply_process_env()
-        .map_err(|error| format!("the DeepSeek profile: {error}"))?;
-    eprintln!(
-        "sparkflash serve: DeepSeek profile model={} family={} weights={}",
-        profile.model.as_deref().unwrap_or("-"),
-        profile.family.as_deref().unwrap_or("-"),
-        profile.weights.as_deref().unwrap_or("-")
-    );
-    Ok(profile)
-}
-
 /// Entry point main.rs calls: parses arguments, starts the engine, binds the router.
 pub fn run(args: impl IntoIterator<Item = String>) -> ExitCode {
     let options = match ServeOptions::parse(args) {
@@ -5116,12 +5097,9 @@ pub fn run(args: impl IntoIterator<Item = String>) -> ExitCode {
             eprintln!("sparkflash serve: {message}");
             return ExitCode::from(EXIT_REFUSED);
         }
-        match load_deepseek_profile() {
-            Ok(profile) => sparkflash_model::install_active(profile),
-            Err(message) => {
-                eprintln!("sparkflash serve: {message}");
-                return ExitCode::from(EXIT_REFUSED);
-            }
+        if let Err(message) = options.deployment.install_profile() {
+            eprintln!("sparkflash serve: {message}");
+            return ExitCode::from(EXIT_REFUSED);
         }
     }
 

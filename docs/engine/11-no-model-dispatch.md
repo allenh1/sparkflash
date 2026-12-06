@@ -937,6 +937,19 @@ Serving cannot lose its model dispatch while a released model still serves from 
     depth (Qwen4's equalled its stage default, DFlash 2 reads none); `attention.selected_tokens`,
     which nothing reads; and restated defaults. Each stated context equals its release's window.
   * The profiles inside crates move to `models/profiles/`.
+  * **S3b, 2026-12-06.** Each shipped layout names its profile (`profile = "<stem>"`); an unknown
+    stem is refused at parse. `sparkflash_model::profiles` compiles every carried profile in
+    (Dory's still read from its crate) and is the one installer. The deployment carries the
+    stem, and the device group, the host TP4 arm, the reference engine and the dynamic path each
+    install it whole through `Deployment::install_profile`, the environment applied last. A
+    checkpoint without `config.json` serves the reference profile; a derived layout serves the
+    default. Qwen3.8 FP8 gets its own `qwen38_flash_next_fp8.toml` rather than sharing the NVFP4
+    release's chunk, which was never measured on FP8. `CARRIED_PREFILL_ARMS`,
+    `install_carried_prefill`, `load_deepseek_profile`, `DEEPSEEK_PROFILE_TOML` and
+    `profile_toml_for` are gone; the device sampling reads the installed profile, and each arm's
+    `profile_toml` answers from the same table until S2b. An environment override the profile
+    refuses now stops the serve when it parses its arguments; before, a read of the uninstalled
+    profile dropped it.
   * Per-model `ENV_OVERRIDES` aliases are refused by name with their shared keys, and
     `serve-four-node.sh` forwards no per-model prefix.
 * **S4. Served ids come from the checkpoint.**

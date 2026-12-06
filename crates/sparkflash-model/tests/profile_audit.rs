@@ -15,7 +15,7 @@ use sparkflash_model::ModelProfile;
 const PROFILES: &[(&str, &str, bool)] = &[
     (
         "deepseek_v41_flash",
-        include_str!("../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.toml"),
+        include_str!("../../../models/profiles/deepseek_v41_flash.toml"),
         false,
     ),
     (
@@ -31,6 +31,11 @@ const PROFILES: &[(&str, &str, bool)] = &[
     (
         "qwen36_35b_a3b_fp8",
         include_str!("../../../models/profiles/qwen36_35b_a3b_fp8.toml"),
+        false,
+    ),
+    (
+        "qwen38_flash_next_fp8",
+        include_str!("../../../models/profiles/qwen38_flash_next_fp8.toml"),
         false,
     ),
     (
@@ -117,6 +122,7 @@ fn each_profile_departs_from_the_served_defaults_only_where_listed() {
             &["runtime.lane_memory_mb = 10240", "speculation.draft_window = 65536"],
         ),
         ("qwen36_35b_a3b_fp8", &[]),
+        ("qwen38_flash_next_fp8", &[]),
         ("qwen38_flash_next_nvfp4", &[]),
         ("qwen4_35b_a3b_fp8", &[]),
     ];

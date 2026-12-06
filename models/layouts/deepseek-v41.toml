@@ -21,6 +21,8 @@
 
 schema = 1
 id = "deepseek-v41-flash"
+# The carried profile the serve installs whole (doc 11 S3b, D228).
+profile = "deepseek_v41_flash"
 
 [match]
 architectures = ["DeepseekV41ForCausalLM"]

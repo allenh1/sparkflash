@@ -62,6 +62,43 @@ pub(crate) struct Deployment {
     pub(crate) directory: Option<PathBuf>,
     /// Where its forward runs.
     pub(crate) walk: Walk,
+    /// The carried profile the serve installs whole, by file stem: the one the checkpoint's
+    /// layout names (doc 11 S3b). None installs the default profile, and a synthetic serve
+    /// installs none.
+    pub(crate) profile: Option<String>,
+}
+
+impl Deployment {
+    /// Installs this deployment's profile, with the environment's overrides applied last, and
+    /// returns it; a synthetic serve installs none.
+    ///
+    /// # Errors
+    /// As [sparkflash_model::profiles::install], or the named profile does not parse.
+    pub(crate) fn install_profile(&self) -> Result<Option<sparkflash_model::ModelProfile>, String> {
+        if self.walk == Walk::Synthetic {
+            return Ok(None);
+        }
+        let name = self.profile.as_deref().unwrap_or("default");
+        let carried = match self.profile.as_deref() {
+            Some(stem) => sparkflash_model::profiles::named(stem)?,
+            None => sparkflash_model::ModelProfile::default(),
+        };
+        let profile = sparkflash_model::profiles::install(carried, name)?;
+        eprintln!(
+            "sparkflash serve: profile {name} model={} family={} weights={}",
+            profile.model.as_deref().unwrap_or("-"),
+            profile.family.as_deref().unwrap_or("-"),
+            profile.weights.as_deref().unwrap_or("-")
+        );
+        Ok(Some(profile))
+    }
+}
+
+/// The profile the layout matching `architecture` names.
+fn layout_profile(architecture: &Architecture) -> Result<Option<String>, String> {
+    Ok(sparkflash_model::layout::matching(architecture)
+        .map_err(|error| error.to_string())?
+        .and_then(|layout| layout.profile))
 }
 
 /// Whether `architecture`'s layout states the recurrence schedule: the one check that hands a
@@ -124,6 +161,11 @@ fn scan_with(
     cli: &mut ServeArgs,
     hub: &dyn Fn(&str) -> Option<PathBuf>,
 ) -> Result<Deployment, String> {
+    // An environment override the profile refuses stops the boot here, by message, before any
+    // read of the uninstalled profile would have to stop it.
+    sparkflash_model::ModelProfile::default()
+        .apply_process_env()
+        .map_err(|error| format!("the process environment's profile overrides: {error}"))?;
     if cli.synthetic {
         if let Some(model) = cli.model.as_deref()
             && !pack::Pack::named(model).is_some_and(pack::Pack::is_reference)
@@ -136,6 +178,7 @@ fn scan_with(
         return Ok(Deployment {
             directory: None,
             walk: Walk::Synthetic,
+            profile: None,
         });
     }
     let directory = match cli.checkpoint.as_deref() {
@@ -152,34 +195,52 @@ fn scan_with(
             directory
         }
     };
-    let walk = walk(cli, &directory)?;
+    let (walk, profile) = walk(cli, &directory)?;
     Ok(Deployment {
         directory: Some(directory),
         walk,
+        profile,
     })
 }
 
 /// The walk of the checkpoint at `directory`, read from its own documents.
-fn walk(cli: &mut ServeArgs, directory: &Path) -> Result<Walk, String> {
-    let shown = directory.display();
+fn walk(cli: &mut ServeArgs, directory: &Path) -> Result<(Walk, Option<String>), String> {
     let config = directory.join(CHECKPOINT_CONFIG_NAME);
     let Ok(text) = std::fs::read_to_string(&config) else {
         // No configuration: the base's own engine reads what it can and names what it lacks.
-        return Ok(Walk::Base {
-            host_reference: true,
-        });
+        return Ok((
+            Walk::Base {
+                host_reference: true,
+            },
+            Some(sparkflash_model::profiles::REFERENCE.to_owned()),
+        ));
     };
     let architecture = Architecture::from_json(&text).map_err(|error| {
         format!(
-            "--checkpoint {shown}: {} is not a usable architecture: {error}",
+            "--checkpoint {}: {} is not a usable architecture: {error}",
+            directory.display(),
             config.display()
         )
     })?;
+    let walk = route(cli, directory, &config, &text, &architecture)?;
+    // Read after the route: a checkpoint the base takes by a derived layout has registered it.
+    Ok((walk, layout_profile(&architecture)?))
+}
+
+/// How a checkpoint with a parsed `config.json` is served.
+fn route(
+    cli: &mut ServeArgs,
+    directory: &Path,
+    config: &Path,
+    text: &str,
+    architecture: &Architecture,
+) -> Result<Walk, String> {
+    let shown = directory.display();
     // A checkpoint whose family has two releases and whose layout names neither is refused
     // here, before anything serves it under the wrong one (D199).
     let release = pack::Pack::detect_checked(directory)
         .map_err(|error| format!("--checkpoint {shown}: {error}"))?;
-    if recurrent(&architecture)? {
+    if recurrent(architecture)? {
         let missing = pack::Pack::missing_parts(directory);
         if !missing.is_empty() {
             let names: Vec<String> = missing.iter().map(ToString::to_string).collect();
@@ -220,7 +281,7 @@ fn walk(cli: &mut ServeArgs, directory: &Path) -> Result<Walk, String> {
         // No release names it: the base takes it when its layout opens there (doc 09 D139, doc
         // 11 C3a), else the generic host backend, which says why. Every rank parses these
         // arguments, so each registers the same derived layout before it reads a weight.
-        None => match dynamic::novel_route(directory, &text, &architecture, group)? {
+        None => match dynamic::novel_route(directory, text, architecture, group)? {
             dynamic::NovelRoute::Base => {
                 cli.model = None;
                 Ok(Walk::Base {
@@ -229,9 +290,9 @@ fn walk(cli: &mut ServeArgs, directory: &Path) -> Result<Walk, String> {
             }
             dynamic::NovelRoute::Host(reason) => {
                 dynamic::announce_host(&shown.to_string(), &reason);
-                EnginePlan::from_path(&config, Target::Sm121, 1, 0)
+                EnginePlan::from_path(config, Target::Sm121, 1, 0)
                     .map_err(|error| format!("--checkpoint {shown}: {error}"))?;
-                let parts = crate::dynamic::unsupported_parts(&architecture);
+                let parts = crate::dynamic::unsupported_parts(architecture);
                 if !parts.is_empty() {
                     let names: Vec<String> = parts.iter().map(ToString::to_string).collect();
                     return Err(format!(
@@ -279,15 +340,16 @@ mod tests {
     }
 
     /// A `--model` id and `--checkpoint` on its snapshot reach the same deployment (doc 11 S1c):
-    /// the hub id only finds the folder, and the folder's own documents route it.
+    /// the hub id only finds the folder, and the folder's own documents route it and name its
+    /// profile.
     #[test]
     fn a_hub_id_and_its_snapshot_deploy_alike() {
         #[cfg(feature = "tp4-serve")]
         let group: &[&str] = &["--tp4-rank", "0", "--tp4-world-size", "1"];
         #[cfg(not(feature = "tp4-serve"))]
         let group: &[&str] = &[];
-        for (name, config, flags, walk) in [
-            ("dory", DORY, &[][..], Walk::Recurrence),
+        for (name, config, flags, walk, profile) in [
+            ("dory", DORY, &[][..], Walk::Recurrence, "dory1_0_4b_bf16"),
             (
                 "deepseek",
                 DEEPSEEK,
@@ -295,6 +357,7 @@ mod tests {
                 Walk::Base {
                     host_reference: true,
                 },
+                "deepseek_v41_flash",
             ),
             (
                 "glm",
@@ -303,6 +366,7 @@ mod tests {
                 Walk::Base {
                     host_reference: false,
                 },
+                "glm53_flash",
             ),
         ] {
             if flags.is_empty() && name == "glm" {
@@ -319,6 +383,8 @@ mod tests {
                 scan_with(&mut by_path, &hub).unwrap_or_else(|error| panic!("{name}: {error}"));
             assert_eq!(from_id, from_path, "{name}");
             assert_eq!(from_id.walk, walk, "{name}");
+            // The layout names the profile the serve installs whole (doc 11 S3b).
+            assert_eq!(from_id.profile.as_deref(), Some(profile), "{name}");
             assert_eq!(
                 from_id.directory.as_deref(),
                 Some(directory.as_path()),

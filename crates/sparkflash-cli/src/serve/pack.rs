@@ -36,31 +36,6 @@ use sparkflash_model::{ModelProfile, Target};
 
 use super::{CHECKPOINT_CONFIG_NAME, ServeOptions, serve_with_seam};
 
-/// The default DeepSeek arm's carried profile, which its boot reads as every release's is read.
-pub(super) const DEEPSEEK_PROFILE_TOML: &str =
-    include_str!("../../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.toml");
-
-/// The carried profile of the Dory host-reference arm.
-#[cfg(test)]
-pub(super) const DORY_PROFILE_TOML: &str =
-    include_str!("../../../sparkflash-model-dory/config/dory1_0_4b_bf16.toml");
-
-/// The carried profile the release a checkpoint describes serves, when this build carries one.
-///
-/// A dynamic checkpoint whose `model_type` names a released family still reads that release's
-/// typed profile; a novel family gets `ModelProfile::default()` plus the declared environment
-/// overrides, which is the documented fallback (issue #17 step 2.2). A family with two releases (Qwen3.8's NVFP4 and FP8 checkpoints) names each by its layout
-/// (D199), so a reader with the architecture in hand asks here rather than by family, which
-/// would answer the family's first release for both.
-///
-/// # Errors
-/// A family with releases whose layout matches none of them ([sparkflash_model::arm_for]).
-pub(super) fn profile_toml_for(
-    architecture: &sparkflash_model::Architecture,
-) -> Result<Option<&'static str>, String> {
-    Ok(sparkflash_model::arm_for(architecture)?.and_then(|arm| arm.profile_toml()))
-}
-
 /// How a pack's process is served: the route its [sparkflash_model::Arm] states in its
 /// [sparkflash_model::Source].
 pub(super) use sparkflash_model::Route;
@@ -284,32 +259,21 @@ pub(super) fn serve_backend(
 
 #[cfg(test)]
 mod tests {
-    use sparkflash_model::{Glm, Qwen36, QwenFp8};
+    use sparkflash_model::Glm;
     use sparkflash_ops::engine_plan::EnginePlan;
 
     use super::*;
 
-    /// The profile a release carries.
-    /// GLM's carried profile. The arm's [Release] impl is gone (it serves on the base), so the
-    /// tests that read its settings read the document the arm itself carries.
+    /// GLM's carried profile.
     const GLM_PROFILE_TOML: &str = include_str!("../../../../models/profiles/glm53_flash.toml");
-    /// Inkling's carried profile, read from the document its arm carries for the same reason
-    /// (its crate is gone; the family serves on the base).
-    const INKLING_PROFILE_TOML: &str =
-        include_str!("../../../../models/profiles/inkling2_small.toml");
     /// Inkling's released description and its quantization groups.
     const INKLING_CONFIG: &str = include_str!("../../../../models/configs/inkling2_small.hf.json");
     const INKLING_QUANT: &str =
         include_str!("../../../../models/configs/inkling2_small.hf_quant.json");
 
-    /// Qwen3.6's carried profile, which its release serves on the base.
-    fn qwen36_toml() -> &'static str {
-        sparkflash_model::Arm::profile_toml(&Qwen36).expect("the Qwen3.6 profile")
-    }
-
-    /// Qwen3.8-Flash-Next's profile, which both of its releases serve on the base.
+    /// Qwen3.8-Flash-Next NVFP4's profile.
     fn qwen_toml() -> &'static str {
-        sparkflash_model::Arm::profile_toml(&sparkflash_model::Qwen).expect("the Qwen profile")
+        sparkflash_model::profiles::text("qwen38_flash_next_nvfp4").expect("the Qwen profile")
     }
 
     const GLM_CONFIG: &str = include_str!("../../../../models/configs/glm53_flash.hf.json");
@@ -320,40 +284,33 @@ mod tests {
         "../../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
     );
     #[test]
-    fn the_arms_table_carries_the_same_profile_as_the_pack() {
-        // Every route reads the release the checkpoint's layout names (D199): each release of a family serves its own
-        // registration's profile, and a family of one release reads that release's.
-        let profile_of = |config: &str| {
+    fn each_released_layout_names_its_arms_profile() {
+        // The serve installs the profile the layout names (doc 11 S3b); the arms the console still
+        // reads until S2b answer with the same text, each release its own (D199).
+        for config in [
+            QWEN_CONFIG,
+            include_str!("../../../../models/configs/qwen38_flash_next_fp8.hf.json"),
+            QWEN4_CONFIG,
+            DEEPSEEK_CONFIG,
+            GLM_CONFIG,
+            INKLING_CONFIG,
+            include_str!("../../../../models/configs/qwen36_35b_a3b_fp8.hf.json"),
+            include_str!(
+                "../../../sparkflash-model-dory/config/nvidia_nemotron_labs_dory1_0_4b_bf16.hf.json"
+            ),
+        ] {
             let architecture =
                 sparkflash_model::Architecture::from_json(config).expect("the released config");
-            profile_toml_for(&architecture).expect("the release is named")
-        };
-        assert_eq!(
-            profile_of(QWEN_CONFIG),
-            sparkflash_model::Arm::profile_toml(&sparkflash_model::Qwen)
-        );
-        assert_eq!(
-            profile_of(include_str!(
-                "../../../../models/configs/qwen38_flash_next_fp8.hf.json"
-            )),
-            sparkflash_model::Arm::profile_toml(&QwenFp8)
-        );
-        assert_eq!(profile_of(DEEPSEEK_CONFIG), Some(DEEPSEEK_PROFILE_TOML));
-        assert_eq!(
-            profile_of(include_str!(
-                "../../../../models/configs/glm53_flash.hf.json"
-            )),
-            Some(GLM_PROFILE_TOML)
-        );
-        for (family, toml) in [
-            ("qwen3_5_moe", qwen36_toml()),
-            ("dory", DORY_PROFILE_TOML),
-            ("inkling2", INKLING_PROFILE_TOML),
-        ] {
+            let stem = sparkflash_model::layout::matching(&architecture)
+                .expect("the layouts load")
+                .and_then(|layout| layout.profile)
+                .unwrap_or_else(|| panic!("{} names no profile", architecture.family));
             assert_eq!(
-                sparkflash_model::arm_for_family(family).and_then(|arm| arm.profile_toml()),
-                Some(toml),
-                "{family} moved out of ARMS"
+                sparkflash_model::arm_for(&architecture)
+                    .expect("one release")
+                    .and_then(|arm| arm.profile_toml()),
+                sparkflash_model::profiles::text(&stem),
+                "{stem}"
             );
         }
         assert!(sparkflash_model::arm_for_family("a_dynamic_family").is_none());
@@ -361,12 +318,8 @@ mod tests {
 
     #[test]
     fn every_carried_profile_parses_and_keeps_its_registry_identity() {
-        for (name, toml) in [
-            ("DeepSeek-V4.1-Flash", DEEPSEEK_PROFILE_TOML),
-            ("Qwen3.8-Flash-Next", qwen_toml()),
-            ("GLM-5.3-Flash", GLM_PROFILE_TOML),
-            ("Dory1.0-4B", DORY_PROFILE_TOML),
-        ] {
+        for name in sparkflash_model::profiles::stems() {
+            let toml = sparkflash_model::profiles::text(name).expect("a carried profile");
             let profile = ModelProfile::from_toml(toml)
                 .unwrap_or_else(|error| panic!("{name} profile: {error}"));
             let weights = profile
