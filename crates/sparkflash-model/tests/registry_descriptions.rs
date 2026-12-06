@@ -30,7 +30,7 @@ const RELEASES: &[(&str, &str, &str)] = &[
     (
         "deepseek-ai/DeepSeek-V4.1-Flash",
         "deepseek_v41_flash",
-        include_str!("../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"),
+        include_str!("../../sparkflash-engine/config/deepseek_v41_flash.released.json"),
     ),
     (
         "zai-org/GLM-5.3-Flash",

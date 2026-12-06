@@ -15,7 +15,7 @@
 //! The DeepSeek-V4.1-Flash layout against the plan its arm builds today.
 //!
 //! The arm plans the language model and its MTP stages with
-//! [sparkflash_model_deepseek_v41::TensorPlan], not with
+//! [sparkflash_engine::TensorPlan], not with
 //! [sparkflash_ops::ArchitectureTensorPlan]. This test is the oracle for that plan: every
 //! language/MTP tensor the layout claims must be in the arm's plan with the same logical shape
 //! and stored dtype, and every arm tensor must be claimed by the layout.
@@ -28,12 +28,12 @@
 use std::collections::BTreeSet;
 
 use sparkflash_model::{Architecture, TpPlan};
-use sparkflash_model_deepseek_v41::{ModelConfig, TensorPlan};
+use sparkflash_engine::{ModelConfig, TensorPlan};
 use sparkflash_ops::ArchitectureTensorPlan;
 use sparkflash_ops::tensor_plan::TensorClaims;
 
 const RELEASED: &str =
-    include_str!("../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json");
+    include_str!("../../sparkflash-engine/config/deepseek_v41_flash.released.json");
 
 /// The rank count the checkpoint is served at.
 const WORLD: usize = 4;

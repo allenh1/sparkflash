@@ -17,8 +17,7 @@ members = [
     "crates/sparkflash-trace",
     "crates/sparkflash-model",
     "crates/sparkflash-runtime",
-    "crates/sparkflash-model-deepseek-v41",
-    "crates/sparkflash-deepseek-forward",
+    "crates/sparkflash-forward",
     "crates/sparkflash-model-dory",
     "crates/sparkflash-weights",
     "crates/sparkflash-api",
@@ -49,8 +48,7 @@ rust-version = "1.88"
 sparkflash-trace = { path = "crates/sparkflash-trace" }
 sparkflash-model = { path = "crates/sparkflash-model" }
 sparkflash-runtime = { path = "crates/sparkflash-runtime" }
-sparkflash-model-deepseek-v41 = { path = "crates/sparkflash-model-deepseek-v41" }
-sparkflash-deepseek-forward = { path = "crates/sparkflash-deepseek-forward" }
+sparkflash-forward = { path = "crates/sparkflash-forward" }
 sparkflash-model-dory = { path = "crates/sparkflash-model-dory" }
 sparkflash-weights = { path = "crates/sparkflash-weights" }
 sparkflash-api = { path = "crates/sparkflash-api" }

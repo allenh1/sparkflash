@@ -1369,7 +1369,7 @@ mod tests {
         fs::write(
             dir.join("config.json"),
             include_str!(
-                "../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
+                "../../sparkflash-engine/config/deepseek_v41_flash.released.json"
             ),
         )
         .expect("write config.json");
@@ -1847,7 +1847,7 @@ mod tests {
         let ckpt_dir = tempfile::tempdir().expect("ckpt_dir");
         let out_dir = tempfile::tempdir().expect("out_dir");
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../sparkflash-model-deepseek-v41/tests/fixtures/glm-tiny/config.json");
+            .join("../sparkflash-engine/tests/fixtures/glm-tiny/config.json");
         let cfg_text = fs::read_to_string(&fixture).expect("read glm-tiny config");
         fs::write(ckpt_dir.path().join("config.json"), &cfg_text).expect("write config.json");
 

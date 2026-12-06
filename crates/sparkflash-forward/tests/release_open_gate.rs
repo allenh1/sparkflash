@@ -33,7 +33,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use sparkflash_deepseek_forward::plan;
+use sparkflash_forward::plan;
 use sparkflash_device::converted::load_checkpoint_headers_once;
 use sparkflash_device::resident::{Placement, ResidentPlan};
 use sparkflash_kernels::dense_format::DenseIo;

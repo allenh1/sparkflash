@@ -1932,7 +1932,7 @@ extern "C" __global__ void opt_rows_argmax_pick(
 // ---------------------------------------------------------------------------------------------
 // The arg-max head behind a screen
 // ---------------------------------------------------------------------------------------------
-// The verify head behind a screen (crates/sparkflash-deepseek-forward/src/tp4_forward/rows.rs,
+// The verify head behind a screen (crates/sparkflash-forward/src/tp4_forward/rows.rs,
 // head_rows_multi_c). A greedy step wants only the arg-max of the rank's 32,320 logits per row (a
 // temperature-sampled one the arg-max of its noised scores: see "Sampled rows" below), but
 // opt_rows_lm_head reads the whole bf16 head (331 MB a rank) to get it. Here an int8 copy of the head

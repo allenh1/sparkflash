@@ -903,7 +903,7 @@ fn run_loop(args: &ChainArgs) -> Result<Vec<String>, String> {
     if sparkflash_kernels::rows_family::is_built(description.values().dim) {
         sparkflash_kernels::rows_family::install(description.values().dim);
     }
-    sparkflash_deepseek_forward::open_manifest::record_model_config(
+    sparkflash_forward::open_manifest::record_model_config(
         description.values(),
         args.rank,
         args.world,

@@ -377,9 +377,9 @@ mod tests {
     /// The tiny Qwen3.8 documents, NVFP4 and FP8 (the deleted crate's fixtures, carried as
     /// configurations: the base writes their tensors from the layout).
     const QWEN_TINY: &str =
-        include_str!("../../sparkflash-model-deepseek-v41/tests/fixtures/qwen38-tiny/config.json");
+        include_str!("../../sparkflash-engine/tests/fixtures/qwen38-tiny/config.json");
     const QWEN_TINY_FP8: &str = include_str!(
-        "../../sparkflash-model-deepseek-v41/tests/fixtures/qwen38-tiny-fp8/config.json"
+        "../../sparkflash-engine/tests/fixtures/qwen38-tiny-fp8/config.json"
     );
 
     /// Write a tiny Qwen3.8 checkpoint into `directory`: `document` with its `text_config`
@@ -393,7 +393,7 @@ mod tests {
         fs::write(directory.join("config.json"), config.to_string()).expect("the config writes");
         let architecture = sparkflash_model::Architecture::from_checkpoint_dir(directory)
             .expect("the tiny Qwen parses");
-        sparkflash_model_deepseek_v41::checkpoint::write_described_checkpoint(
+        sparkflash_engine::checkpoint::write_described_checkpoint(
             directory,
             &architecture,
             7,
@@ -462,7 +462,7 @@ mod tests {
         fs::write(
             dir.join("config.json"),
             include_str!(
-                "../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
+                "../../sparkflash-engine/config/deepseek_v41_flash.released.json"
             ),
         )
         .expect("write config.json");
@@ -555,7 +555,7 @@ mod tests {
     #[test]
     fn an_inkling_checkpoint_converts_through_the_base_converter() {
         const CONFIG: &str = include_str!(
-            "../../sparkflash-model-deepseek-v41/tests/fixtures/inkling-tiny/config.json"
+            "../../sparkflash-engine/tests/fixtures/inkling-tiny/config.json"
         );
         const QUANT: &str = include_str!("../../../models/configs/inkling2_small.hf_quant.json");
         let directory = tempfile::tempdir().expect("a temporary directory");
@@ -569,7 +569,7 @@ mod tests {
             .expect("the groups write");
         let architecture = sparkflash_model::Architecture::from_checkpoint_dir(directory.path())
             .expect("Inkling parses");
-        sparkflash_model_deepseek_v41::checkpoint::write_described_checkpoint(
+        sparkflash_engine::checkpoint::write_described_checkpoint(
             directory.path(),
             &architecture,
             7,

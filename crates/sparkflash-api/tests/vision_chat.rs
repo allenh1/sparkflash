@@ -31,7 +31,7 @@ use sparkflash_api::engine::{
 use sparkflash_api::server::router;
 use sparkflash_api::state::AppState;
 use sparkflash_model::vision::{PreparedImage, VisionCodec as _, VisionOptions};
-use sparkflash_model_deepseek_v41::encoding::{TokenizerSeam, reference_tokenizer_path};
+use sparkflash_engine::encoding::{TokenizerSeam, reference_tokenizer_path};
 use sparkflash_vision::DecodeLimits;
 use tower::ServiceExt as _;
 
@@ -49,7 +49,7 @@ const IMAGE_TOKEN_ID: u32 = 129_264;
 /// An image prepared by the carried release's front end, as the chat route prepares it: the
 /// decode limits are the recipe's, and `max_long_side` is the low-detail shrink.
 fn prepare(bytes: &[u8], max_long_side: Option<u32>) -> PreparedImage {
-    sparkflash_model_deepseek_v41::vision::codec()
+    sparkflash_engine::vision::codec()
         .prepare(
             bytes,
             &VisionOptions {
@@ -64,7 +64,7 @@ fn prepare(bytes: &[u8], max_long_side: Option<u32>) -> PreparedImage {
 #[test]
 fn the_placeholder_is_the_carried_releases() {
     assert_eq!(
-        sparkflash_model_deepseek_v41::vision::codec().image_token_id(),
+        sparkflash_engine::vision::codec().image_token_id(),
         IMAGE_TOKEN_ID
     );
 }

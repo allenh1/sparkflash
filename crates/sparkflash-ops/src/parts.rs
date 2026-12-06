@@ -2689,7 +2689,7 @@ pub const CATALOGUE: &[PartKernel] = &[
             deepseek_sym("opt_mma_bf16a_fp8row_f32o", &[Precision::MxFp8]),
             deepseek_sym("opt_mma_head_fp8t_f32o", &[Precision::MxFp8]),
             // The MTP stage's routed experts are the backbone's MXFP4 arithmetic in the k3 forms
-            // the draft walk launches (crates/sparkflash-deepseek-forward/src/tp4_forward/
+            // the draft walk launches (crates/sparkflash-forward/src/tp4_forward/
             // draft.rs names opt_moe_gate_up_dedup_k3, opt_moe_down_dedup and
             // opt_moe_combine_k3). The stage's principal stored tensor is those experts, so the
             // entry must carry their bodies or the scan reports a format with no body.
@@ -3112,7 +3112,7 @@ pub const WAIVERS: &[Waiver] = &[
         phase: KernelPhase::Decode,
         rows: RowBand::at_most(1),
         measurement: "DeepSeek launches b12x_mxfp8_gemv_m1_sm121 on the one-row band \
-                      (crates/sparkflash-deepseek-forward); the tile body exists from one row \
+                      (crates/sparkflash-forward); the tile body exists from one row \
                       and no one-row measurement of the tile is recorded",
     },
     Waiver {
@@ -4111,7 +4111,7 @@ mod tests {
     use std::collections::HashSet;
 
     const DEEPSEEK: &str =
-        include_str!("../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json");
+        include_str!("../../sparkflash-engine/config/deepseek_v41_flash.released.json");
     const GLM: &str = include_str!("../../../models/configs/glm53_flash.hf.json");
     const QWEN: &str = include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json");
 

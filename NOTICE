@@ -164,11 +164,11 @@ Attribution:
   reference/encoding-1017/ is the 1017 release's encoding/ directory
   (encoding.py, test_encoding.py, tests/), copied unchanged; the release's
   repository states the MIT License. The 1017 rules in
-  crates/sparkflash-model-deepseek-v41/src/encoding/ (effort table, tool
+  crates/sparkflash-engine/src/encoding/ (effort table, tool
   namespaces, tool-result turns) follow that encoder.
 - Prompt formatting, DSML tool-call parsing, thinking-mode sampling defaults,
   and dynamic-resolution vision preprocessing in crates/sparkflash-api,
-  crates/sparkflash-model-deepseek-v41, and crates/sparkflash-vision follow the
+  crates/sparkflash-engine, and crates/sparkflash-vision follow the
   official deepseek-recipe Rust crates.
 - The host mHC reference in crates/sparkflash-weights/src/mhc.rs (the
   coefficient mixes, the split Sinkhorn, hc_pre and hc_post) follows the
@@ -193,7 +193,7 @@ Papers:
 
 Attribution:
 - The Qwen4ExpForConditionalGeneration architecture served on the base (its
-  layout in crates/sparkflash-model, walked by crates/sparkflash-deepseek-forward;
+  layout in crates/sparkflash-model, walked by crates/sparkflash-forward;
   first implemented in the since-deleted crates/sparkflash-model-qwen4-exp) (48-layer 3:1 hybrid Gated DeltaNet linear
   attention + Qwen Sparse Attention with 4-token block-compressed indexer,
   4-stream gated hyper-connections, 512-expert top-10 MoE + sigmoid-gated
@@ -220,7 +220,7 @@ Attribution:
 - The Qwen4MoeForConditionalGeneration release served on the shared base
   (models/layouts/qwen4-moe-fp8.toml; the softmax route under run-time
   activation tiles in
-  crates/sparkflash-deepseek-forward/src/tp4_forward/stated.rs) follows
+  crates/sparkflash-forward/src/tp4_forward/stated.rs) follows
   https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8 (Alibaba Cloud Qwen Team,
   Apache-2.0) and its reference implementation in Hugging Face Transformers
   (models/qwen4_moe and integrations/finegrained_fp8.py, Apache-2.0), which
@@ -283,7 +283,7 @@ Attribution:
   geometry (4,096 wide, target layers 5/14/24/33/42), served by the same drafter
   code (crates/sparkflash-ops/src/dflash.rs) on the tensor-parallel ranks of
   DeepSeek-V4.1-Flash's base forward
-  (crates/sparkflash-deepseek-forward/src/tp4_forward/stated_draft.rs; before
+  (crates/sparkflash-forward/src/tp4_forward/stated_draft.rs; before
   2026-11-26, on the ranks of crates/sparkflash-model-glm5-next, deleted that
   day): every rank runs it whole, scores its blocks with its own
   slice of the target head, and the ranks merge their candidates. Its target
@@ -333,8 +333,8 @@ Attribution:
   288-expert top-8 sigmoid MoE with one shared expert, and one MTP layer), planned from
   the checkpoint's description (crates/sparkflash-model/src/architecture.rs and
   models/layouts/glm5-next.toml) and run on DeepSeek-V4.1-Flash's base forward
-  (the host reference in crates/sparkflash-model-deepseek-v41/src/forward/, the
-  device forward in crates/sparkflash-deepseek-forward), follows Z.ai's
+  (the host reference in crates/sparkflash-engine/src/forward/, the
+  device forward in crates/sparkflash-forward), follows Z.ai's
   GLM-5.3-Flash release and its reference implementation in Transformers
   (src/transformers/models/glm5_next), which was read for the arithmetic; no
   Transformers source is copied. Until 2026-11-26 it was planned and run in
@@ -351,7 +351,7 @@ Attribution:
   without hyper-connections, the head norm and the shared LM head) is
   DeepSeek-V3's multi-token prediction module as Z.ai's release ships it. The
   speculative decoding that drafts with it and verifies the drafts in one step
-  (crates/sparkflash-deepseek-forward/src/tp4_forward/stated_draft.rs, which
+  (crates/sparkflash-forward/src/tp4_forward/stated_draft.rs, which
   runs the MTP layer as a stated draft stack on the base's own bodies;
   formerly crates/sparkflash-model-glm5-next/src/device.rs, deleted
   2026-11-26) is an independent implementation.
@@ -368,7 +368,7 @@ Attribution:
   zero scale). The tensor plan's byte totals are pinned to both Z.ai releases' model.safetensors.index.json
   files.
 - The device forward
-  (crates/sparkflash-deepseek-forward/src/tp4_forward/stated.rs, on the role
+  (crates/sparkflash-forward/src/tp4_forward/stated.rs, on the role
   bodies in crates/sparkflash-ops; formerly the device arm
   crates/sparkflash-model-glm5-next/src/device.rs, deleted 2026-11-26) decodes
   through the decode cubin (kernels/decode_sm121.cu, once the GLM-5.3-Flash
@@ -422,13 +422,13 @@ Attribution:
   opt_vision_layernorm_bias, opt_vision_rope_axial and
   opt_vision_layer_scale_add entries of kernels/opt_vision_sm121.cu, and the
   driver crates/sparkflash-kernels/src/inkling_tower.rs, which the base runs
-  from crates/sparkflash-deepseek-forward/src/tp4_forward/vision.rs; formerly
+  from crates/sparkflash-forward/src/tp4_forward/vision.rs; formerly
   also crates/sparkflash-model-inkling2/src/device/tower.rs, deleted 2026-11-30)
   are an independent implementation of that arithmetic; they reuse this
   repository's DeepSeek vision GEMM and attention kernels
   (kernels/opt_vision_sm121.cu).
 - The DSpark drafter in crates/sparkflash-ops/src/dflare.rs,
-  crates/sparkflash-deepseek-forward/src/tp4_forward/stated_dflare.rs and
+  crates/sparkflash-forward/src/tp4_forward/stated_dflare.rs and
   kernels/draft_round_sm121.cu (formerly
   crates/sparkflash-model-inkling2/src/device/draft.rs, deleted 2026-11-30; the
   checkpoint's mtp.safetensors: the eight target taps, the softmax fusion rows,
@@ -458,7 +458,7 @@ Repositories & Models:
   is claimed here)
 
 Attribution:
-- The DFly2 drafter in crates/sparkflash-deepseek-forward/src/tp4_forward/dfly2.rs
+- The DFly2 drafter in crates/sparkflash-forward/src/tp4_forward/dfly2.rs
   and kernels/dfly2_sm121.cu (three block layers that attend the paired target
   layers' window and selected compressed keys at the anchor's previous row with
   the block's own keys, the gated embedding-and-hidden fusion into the block's
@@ -473,7 +473,7 @@ Attribution:
   (tp4_forward/draft.rs). Running the correction as a Jacobi iteration over the
   block, rather than one slot after another, is this repository's.
 - The GLM-5.3-Flash DFly2 drafter in
-  crates/sparkflash-deepseek-forward/src/tp4_forward/stated_dfly2.rs and the
+  crates/sparkflash-forward/src/tp4_forward/stated_dfly2.rs and the
   dfly2_* kernels in kernels/dfly2_sm121.cu (three MLA and routed-expert
   layers under staggered manifold hyper-connections that attend the paired
   target layers' latent cache at the indexer's picks of the anchor's previous

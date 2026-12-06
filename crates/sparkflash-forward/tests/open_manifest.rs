@@ -14,8 +14,8 @@
 
 //! The open manifest's model-value records, written with no GPU.
 
-use sparkflash_deepseek_forward::open_manifest::record_model_config;
-use sparkflash_deepseek_forward::plan::tiny_values;
+use sparkflash_forward::open_manifest::record_model_config;
+use sparkflash_forward::plan::tiny_values;
 
 #[test]
 fn every_configuration_field_is_one_ranked_record() {

@@ -1902,7 +1902,7 @@ stack = "vision"
 unloaded = "the resident image path reads this delimiter directly; the language plan never loads it"
 
 # The prompt (doc 11): the built-in dsml format (DeepSeek's encoder port,
-# crates/sparkflash-model-deepseek-v41/src/encoding, following the encoder release the checkpoint
+# crates/sparkflash-engine/src/encoding, following the encoder release the checkpoint
 # ships, D179) builds it. The served snapshot ships no chat template; a revision that ships one
 # (the 1017 release's chat_template.jinja) still takes the encoder, because the template's ids
 # differ from the encoder's on 9 of 52 corpus cases (D186), and doc 11's Q3 gate lets a DeepSeek

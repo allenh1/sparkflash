@@ -26,7 +26,7 @@ use sparkflash_ops::resolver::{Availability, KernelResolver, PlanContext, Resolv
 use sparkflash_ops::tensor_plan::{ArchitectureTensorPlan, Role};
 
 const DEEPSEEK: &str =
-    include_str!("../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json");
+    include_str!("../../sparkflash-engine/config/deepseek_v41_flash.released.json");
 const GLM: &str = include_str!("../../../models/configs/glm53_flash.hf.json");
 const QWEN_NVFP4: &str = include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json");
 const QWEN_FP8: &str = include_str!("../../../models/configs/qwen38_flash_next_fp8.hf.json");
@@ -1548,9 +1548,9 @@ fn the_qwen_nvfp4_scale_planes_take_the_base_names() {
 #[test]
 fn the_qwen_ple_tensors_are_planned_under_their_slots() {
     use sparkflash_model::layout::LayoutDtype;
-    use sparkflash_model_deepseek_v41::described;
-    use sparkflash_model_deepseek_v41::dtype::DType;
-    use sparkflash_model_deepseek_v41::tensor::TensorPlan;
+    use sparkflash_engine::described;
+    use sparkflash_engine::dtype::DType;
+    use sparkflash_engine::tensor::TensorPlan;
     for (name, text) in [("Qwen NVFP4", QWEN_NVFP4), ("Qwen FP8", QWEN_FP8)] {
         let config = described::from_config(text).expect(name);
         let ple = config.ple.clone().expect("the PLE stack");
@@ -1567,7 +1567,7 @@ fn the_qwen_ple_tensors_are_planned_under_their_slots() {
         assert_eq!(ple.shards, 128, "{name}: the table's shards");
         // The MTP stage is a grouped-query block the base plans at D; the language stack is
         // what P reads.
-        let language = sparkflash_model_deepseek_v41::config::ModelConfig {
+        let language = sparkflash_engine::config::ModelConfig {
             n_mtp_layers: 0,
             ..config.clone()
         };
@@ -1621,13 +1621,13 @@ fn the_qwen_ple_tensors_are_planned_under_their_slots() {
 }
 
 /// The host reference and the device forward fill one value table from one description: the
-/// host from the config text (sparkflash_model_deepseek_v41::described::from_config), the device
+/// host from the config text (sparkflash_engine::described::from_config), the device
 /// from its plan's facts and resolved dense format. Both routes agree, and for the released
 /// DeepSeek both are the table the DeepSeek config parser reads.
 #[test]
 fn the_host_and_the_plan_fill_one_value_table() {
-    use sparkflash_model_deepseek_v41::config::ModelConfig;
-    use sparkflash_model_deepseek_v41::described;
+    use sparkflash_engine::config::ModelConfig;
+    use sparkflash_engine::described;
     let route = |text: &str| {
         let plan = EnginePlan::from_json(text, Target::Sm121, 4, 0).expect("plan");
         described::from_facts(
@@ -1653,7 +1653,7 @@ fn the_host_and_the_plan_fill_one_value_table() {
 /// the released DeepSeek opens on both, and the KDA facts the shared body runs are not named.
 #[test]
 fn an_arm_refuses_the_wiring_it_does_not_run_by_name() {
-    use sparkflash_model_deepseek_v41::described;
+    use sparkflash_engine::described;
     described::host_config(DEEPSEEK).expect("the released DeepSeek opens on the host");
     described::host_config(GLM).expect("GLM's described wiring opens on the host");
     let facts = |text: &str| {
@@ -1688,7 +1688,7 @@ fn an_arm_refuses_the_wiring_it_does_not_run_by_name() {
 /// agrees with the stated one.
 #[test]
 fn the_qwen_layouts_state_the_producers_wiring() {
-    use sparkflash_model_deepseek_v41::described;
+    use sparkflash_engine::described;
     for (name, activations, hyper) in [
         ("Qwen NVFP4", "nvfp4_static", true),
         ("Qwen FP8", "dynamic", true),
@@ -1775,7 +1775,7 @@ fn the_qwen_layouts_state_the_producers_wiring() {
 /// stated null SwiGLU limit is the reference's unclamped zero.
 #[test]
 fn the_qwen_layouts_open_on_the_base_value_table() {
-    use sparkflash_model_deepseek_v41::described;
+    use sparkflash_engine::described;
     for (name, streams) in [
         ("Qwen BF16", 4),
         ("Qwen NVFP4", 4),
@@ -1932,7 +1932,7 @@ fn the_inkling_relative_layers_take_the_base_slots() {
             .find(|tensor| tensor.slot.as_deref() == Some(name))
             .map(|tensor| tensor.shape.clone())
     };
-    let names = sparkflash_model_deepseek_v41::tensor::RELATIVE_TENSORS;
+    let names = sparkflash_engine::tensor::RELATIVE_TENSORS;
     let (hidden, heads, kv, kernel, d_rel, extent) = (4608, 48 * 128, 8 * 128, 4, 16, 1024);
     let common = [
         (names.q, vec![heads, hidden]),
@@ -2035,7 +2035,7 @@ fn the_inkling_block_residual_takes_the_base_slots() {
 /// base plans for it is a slot or an expert view the layout gives.
 #[test]
 fn the_inkling_target_opens_on_the_base_value_table() {
-    use sparkflash_model_deepseek_v41::described;
+    use sparkflash_engine::described;
     let text = include_str!("../../../models/configs/inkling2_small.hf.json");
     // A config-only parse is refused: the release states its experts' activation rules in its
     // parameter groups (D127), which such a parse does not read.
@@ -2083,7 +2083,7 @@ fn the_inkling_target_opens_on_the_base_value_table() {
     assert_eq!(config.swiglu_limit, 0.0);
     assert_eq!(
         config.softcaps,
-        Some(sparkflash_model_deepseek_v41::config::ActivationSoftcaps {
+        Some(sparkflash_engine::config::ActivationSoftcaps {
             gate: 4.0,
             up: 25.0
         })
@@ -2107,7 +2107,7 @@ fn the_inkling_target_opens_on_the_base_value_table() {
         .map(String::as_str)
         .chain(views.keys().map(String::as_str))
         .collect();
-    let plan = sparkflash_model_deepseek_v41::tensor::TensorPlan::language_model(&config);
+    let plan = sparkflash_engine::tensor::TensorPlan::language_model(&config);
     let missing: Vec<&str> = plan.names().filter(|name| !slots.contains(name)).collect();
     let pattern = |name: &str| {
         name.split('.')
@@ -2207,7 +2207,7 @@ fn the_walk_takes_the_patch_frames_from_the_stored_projection() {
 
 #[test]
 fn the_walk_plans_the_target_beside_a_drafter_in_its_own_file() {
-    use sparkflash_model_deepseek_v41::described;
+    use sparkflash_engine::described;
     let directory = tempfile::tempdir().expect("a scratch directory");
     let inkling = directory.path().join("inkling.json");
     std::fs::write(
@@ -2242,7 +2242,7 @@ fn the_walk_plans_the_target_beside_a_drafter_in_its_own_file() {
     let deepseek = directory.path().join("deepseek.json");
     std::fs::write(
         &deepseek,
-        include_str!("../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"),
+        include_str!("../../sparkflash-engine/config/deepseek_v41_flash.released.json"),
     )
     .expect("write the DeepSeek config");
     let walk = EnginePlan::walk_from_path(&deepseek, Target::Sm121, 4, 0).expect("DeepSeek");

@@ -16,7 +16,7 @@
 
 use std::collections::BTreeSet;
 
-use sparkflash_deepseek_forward::open_manifest::record_tensors;
+use sparkflash_forward::open_manifest::record_tensors;
 use sparkflash_device::resident::{HeaderEntry, ResidentPlan};
 
 #[test]
@@ -30,7 +30,7 @@ fn a_bound_tensor_records_its_stored_shape_format_and_rank_slice() {
     }
     let name = "layers.0.attn.wq_b.weight";
     let architecture = sparkflash_model::Architecture::from_json(include_str!(
-        "../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
+        "../../sparkflash-engine/config/deepseek_v41_flash.released.json"
     ))
     .expect("the released configuration");
     let entries = sparkflash_device::converted::with_described_classes(

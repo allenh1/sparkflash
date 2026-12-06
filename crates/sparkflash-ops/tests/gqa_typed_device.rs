@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! The typed GQA parts on the device (doc 09 N3: a BF16 producer's types, Qwen's
-//! modeling_qwen4_exp.py) against the host's typed GQA (sparkflash-model-deepseek-v41
+//! modeling_qwen4_exp.py) against the host's typed GQA (sparkflash-engine
 //! forward/grouped.rs) on the same rows: the rounded head norm (`token_rmsnorm`'s rounded bit
 //! against `lowrank_hyper::grouped_norm_rounded`), the typed turn (`token_rope` against
 //! `gqa::rotate_half_rounded`), the typed mean pool (`token_qsa_pool`: the rounded mean, the

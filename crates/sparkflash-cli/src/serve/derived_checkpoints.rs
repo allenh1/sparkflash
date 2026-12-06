@@ -90,7 +90,7 @@ fn every_fixture_reads_through_its_derived_layout() {
 /// open refused before the run list named it.
 #[test]
 fn every_derived_stack_opens_on_the_stated_device_runs() {
-    use sparkflash_model_deepseek_v41::described;
+    use sparkflash_engine::described;
     for fixture in derived_fixtures() {
         let source = fixture.source();
         let architecture =

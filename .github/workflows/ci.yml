@@ -197,10 +197,10 @@ jobs:
       - uses: actions/checkout@v4
       - name: Workspace tests
         run: |
-          cargo test -p sparkflash-api -p sparkflash-comm -p sparkflash-engine -p sparkflash-model-deepseek-v41
+          cargo test -p sparkflash-api -p sparkflash-comm -p sparkflash-engine
           cargo test -p sparkflash-ops -p sparkflash-runtime
           cargo test -p sparkflash-model-dory
-          cargo test -p sparkflash-deepseek-forward
+          cargo test -p sparkflash-forward
           cargo test -p sparkflash-kv -p sparkflash-kvpd -p sparkflash-engram -p sparkflash-scheduler -p sparkflash-device -p sparkflash-web
           cargo test -p sparkflash-weights -p sparkflash-trace
           cargo test -p sparkflash-trace --no-default-features

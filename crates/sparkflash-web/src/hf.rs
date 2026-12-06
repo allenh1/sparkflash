@@ -883,7 +883,7 @@ pub(crate) mod tests {
     fn released_document(model_type: &str) -> String {
         match model_type {
             "deepseek_v41" => include_str!(
-                "../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
+                "../../sparkflash-engine/config/deepseek_v41_flash.released.json"
             )
             .to_owned(),
             "glm5_next" => include_str!("../../../models/configs/glm53_flash.hf.json").to_owned(),
@@ -1119,7 +1119,7 @@ pub(crate) mod tests {
             (
                 "deepseek",
                 include_str!(
-                    "../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
+                    "../../sparkflash-engine/config/deepseek_v41_flash.released.json"
                 ),
             ),
         ] {

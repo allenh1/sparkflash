@@ -22,7 +22,7 @@
 use std::path::PathBuf;
 
 use serde_json::Value;
-use sparkflash_model_deepseek_v41::encoding::{
+use sparkflash_engine::encoding::{
     Release, TokenizerSeam, load_hf_tokenizer, reference_tokenizer_path,
 };
 
@@ -81,7 +81,7 @@ fn the_first_release_builds_its_encoders_prompts() {
     check(
         Release::V41,
         "v41.json",
-        sparkflash_model_deepseek_v41::encoding::V41_ENCODER_SHA256,
+        sparkflash_engine::encoding::V41_ENCODER_SHA256,
     );
 }
 
@@ -90,7 +90,7 @@ fn the_1017_release_builds_its_encoders_prompts() {
     check(
         Release::V41_1017,
         "v41-1017.json",
-        sparkflash_model_deepseek_v41::encoding::V41_1017_ENCODER_SHA256,
+        sparkflash_engine::encoding::V41_1017_ENCODER_SHA256,
     );
 }
 

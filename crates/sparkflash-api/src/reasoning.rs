@@ -28,7 +28,7 @@
 //! The numeric table is the protocol-level default (low/minimal 25, medium/high 50,
 //! xhigh 75, max 100, absent 50): the first V4.1 encoder's, with OpenAI's names folded
 //! in. It is informational: no engine reads it. A DeepSeek prompt takes its effort from
-//! the encoder its checkpoint ships (`Release` in sparkflash-model-deepseek-v41; the
+//! the encoder its checkpoint ships (`Release` in sparkflash-engine; the
 //! 1017 release maps low/high/max to 50/75/100 and refuses xhigh), and a templated model
 //! takes it from its template. A test pins this table to the first release's.
 
@@ -334,7 +334,7 @@ fn render(value: &Value) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
-    use sparkflash_model_deepseek_v41::encoding::resolve_reasoning_effort;
+    use sparkflash_engine::encoding::resolve_reasoning_effort;
 
     #[test]
     fn absent_and_null_effort_default_to_50() {

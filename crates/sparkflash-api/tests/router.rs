@@ -4417,8 +4417,8 @@ async fn device_claimed_chat_with_tokenizer_seam_captures_prompt_token_ids() {
     let source = Arc::new(TestDeviceTokenSource::new(true));
     let last = Arc::clone(&source.last);
     let seam = Arc::new(
-        sparkflash_model_deepseek_v41::encoding::TokenizerSeam::from_path(
-            &sparkflash_model_deepseek_v41::encoding::reference_tokenizer_path(),
+        sparkflash_engine::encoding::TokenizerSeam::from_path(
+            &sparkflash_engine::encoding::reference_tokenizer_path(),
         )
         .expect("load reference tokenizer seam"),
     );
@@ -4455,8 +4455,8 @@ async fn responses_and_messages_tokenize_with_the_checkpoint_tokenizer() {
     let engine = RecordingRequestEngine::new();
     let requests = Arc::clone(&engine.requests);
     let seam: Arc<dyn sparkflash_model::PromptCodec> = Arc::new(
-        sparkflash_model_deepseek_v41::encoding::TokenizerSeam::from_path(
-            &sparkflash_model_deepseek_v41::encoding::reference_tokenizer_path(),
+        sparkflash_engine::encoding::TokenizerSeam::from_path(
+            &sparkflash_engine::encoding::reference_tokenizer_path(),
         )
         .expect("load reference tokenizer seam"),
     );

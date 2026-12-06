@@ -28,9 +28,9 @@
 
 use std::path::PathBuf;
 
-use sparkflash_model_deepseek_v41::checkpoint::write_described_checkpoint;
-use sparkflash_model_deepseek_v41::described::host_config;
-use sparkflash_model_deepseek_v41::forward::{InferenceEngine, SequenceState};
+use sparkflash_engine::checkpoint::write_described_checkpoint;
+use sparkflash_engine::described::host_config;
+use sparkflash_engine::forward::{InferenceEngine, SequenceState};
 
 const CONFIG: &str = include_str!("fixtures/glm-tiny/config.json");
 
@@ -182,7 +182,7 @@ fn the_expanded_mla_form_meets_the_absorbed_form_as_a_reorder() {
             .tensors()
             .iter()
             .find(|tensor| {
-                tensor.name() == sparkflash_model_deepseek_v41::forward::boundary::ATTENTION_OUT
+                tensor.name() == sparkflash_engine::forward::boundary::ATTENTION_OUT
             })
             .expect("the block's attention output");
         attention.push(tensor.data().as_f32().expect("f32 rows").to_vec());

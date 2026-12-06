@@ -92,18 +92,18 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-FIXTURE = ROOT / "crates/sparkflash-deepseek-forward/tests/fixtures/second-shape/config.json"
+FIXTURE = ROOT / "crates/sparkflash-forward/tests/fixtures/second-shape/config.json"
 # GLM-5.3-Flash's architecture at small widths (the base host's described-GLM fixture): KDA
 # blocks split by heads, absorbed NoPE MLA with the pooled indexer, a dense prefix, the
 # noaux_tc router, FP8 128 x 128 tiles with f32 scales on dynamic activations, and the MTP layer.
-GLM_FIXTURE = ROOT / "crates/sparkflash-model-deepseek-v41/tests/fixtures/glm-tiny/config.json"
+GLM_FIXTURE = ROOT / "crates/sparkflash-engine/tests/fixtures/glm-tiny/config.json"
 # Inkling-2-Small's architecture at small widths (the base host's described-Inkling fixture): the
 # block attention residual, relative attention (windowed and global) with its short convolutions,
 # the softcapped scaled experts on the release's NVFP4/MXFP8 split, and the capped head. The split
 # and the BF16 dense class are written only in the release's quantization groups, which sit beside
 # the config as `hf_quant_config.json`.
 INKLING_FIXTURE = (
-    ROOT / "crates/sparkflash-model-deepseek-v41/tests/fixtures/inkling-tiny/config.json"
+    ROOT / "crates/sparkflash-engine/tests/fixtures/inkling-tiny/config.json"
 )
 INKLING_QUANT = ROOT / "models/configs/inkling2_small.hf_quant.json"
 INKLING_RELEASE = ROOT / "models/configs/inkling2_small.hf.json"

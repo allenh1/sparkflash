@@ -62,7 +62,7 @@ parking_lot = { workspace = true }
 flate2 = { workspace = true }
 
 [dev-dependencies]
-sparkflash-model-deepseek-v41 = { workspace = true }
+sparkflash-engine = { workspace = true }
 deepseek-recipe = { workspace = true }
 deepseek-recipe-core = { workspace = true }
 deepseek-recipe-encoding = { workspace = true }

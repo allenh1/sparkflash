@@ -94,7 +94,7 @@ pub fn released_values() -> Result<ModelConfig, ConfigError> {
     // The vendored released document is the plan's own input, so a unit test does not need the
     // 510 GB checkpoint on disk to ask what the released values are.
     let plan = EnginePlan::from_json(
-        include_str!("../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"),
+        include_str!("../../sparkflash-engine/config/deepseek_v41_flash.released.json"),
         Target::Sm121,
         4,
         0,
@@ -114,7 +114,7 @@ pub(crate) fn released_entries(
         std::sync::OnceLock::new();
     let classes = CLASSES.get_or_init(|| {
         let architecture = sparkflash_model::Architecture::from_json(include_str!(
-            "../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
+            "../../sparkflash-engine/config/deepseek_v41_flash.released.json"
         ))
         .expect("the vendored released configuration");
         sparkflash_device::converted::described_classes(&architecture)
@@ -876,7 +876,7 @@ pub fn handles() -> KernelHandles {
     {
         if let Ok(plan) = EnginePlan::from_json(
             include_str!(
-                "../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
+                "../../sparkflash-engine/config/deepseek_v41_flash.released.json"
             ),
             Target::Sm121,
             4,
@@ -1223,7 +1223,7 @@ pub fn description() -> &'static Description {
         // test resolves the released description without the 510 GB checkpoint on disk.
         let plan = EnginePlan::from_json(
             include_str!(
-                "../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
+                "../../sparkflash-engine/config/deepseek_v41_flash.released.json"
             ),
             Target::Sm121,
             4,
@@ -2687,7 +2687,7 @@ mod tests {
         const QWEN: &str = include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json");
         const GLM: &str = include_str!("../../../models/configs/glm53_flash.hf.json");
         const RELEASED: &str = include_str!(
-            "../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
+            "../../sparkflash-engine/config/deepseek_v41_flash.released.json"
         );
         for world in [1, 4] {
             let plan = |json: &str| {

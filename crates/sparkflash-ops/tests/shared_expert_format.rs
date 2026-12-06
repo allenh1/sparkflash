@@ -25,10 +25,10 @@ use sparkflash_model::format::{FormatValues, ScaleValues};
 use sparkflash_ops::EnginePlan;
 
 const RELEASED: &str =
-    include_str!("../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json");
+    include_str!("../../sparkflash-engine/config/deepseek_v41_flash.released.json");
 const SECOND: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../sparkflash-deepseek-forward/tests/fixtures/second-shape/config.json"
+    "/../sparkflash-forward/tests/fixtures/second-shape/config.json"
 );
 
 fn second_shape() -> String {

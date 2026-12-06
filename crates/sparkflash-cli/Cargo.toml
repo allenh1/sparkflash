@@ -38,11 +38,11 @@ tp4-serve = []
 # (scripts/build-aarch64.sh --features=cuda) produces a binary that can resolve the RoCE reduce
 # transport. The backend stays inert unless SPARK_COMM_REDUCE=roce asks for it; a TCP row is the
 # row it always was, and the run prints the path it resolved.
-cuda = ["sparkflash-device/cuda", "sparkflash-deepseek-forward/cuda", "rdma", "dep:io-uring"]
+cuda = ["sparkflash-device/cuda", "sparkflash-forward/cuda", "rdma", "dep:io-uring"]
 # The real libibverbs RDMA backend, forwarded from sparkflash-comm. No build dependency is added
 # (libibverbs is dlopen'd at run time); this only compiles the backend in and makes
 # --comm-backend rdma reachable. The four-node window is still what the run needs.
-rdma = ["sparkflash-comm/rdma", "sparkflash-deepseek-forward/rdma", "sparkflash-ops/rdma"]
+rdma = ["sparkflash-comm/rdma", "sparkflash-forward/rdma", "sparkflash-ops/rdma"]
 
 [[bin]]
 name = "sparkflash"
@@ -51,8 +51,7 @@ path = "src/main.rs"
 [dependencies]
 sparkflash-trace = { workspace = true }
 sparkflash-model = { workspace = true }
-sparkflash-model-deepseek-v41 = { workspace = true }
-sparkflash-deepseek-forward = { workspace = true }
+sparkflash-forward = { workspace = true }
 sparkflash-model-dory = { workspace = true }
 sparkflash-ops = { workspace = true }
 sparkflash-weights = { workspace = true }
@@ -88,7 +87,7 @@ io-uring = { workspace = true, optional = true }
 [dev-dependencies]
 # The DeepSeek base's generated conformance checks (`serve/device.rs`).
 sparkflash-runtime = { workspace = true }
-sparkflash-deepseek-forward = { workspace = true, features = ["test-support"] }
+sparkflash-forward = { workspace = true, features = ["test-support"] }
 # The `--checkpoint` fixture tests build a tiny safetensors checkpoint in a temporary directory.
 tempfile = { workspace = true }
 # The device-token window tests write a synthetic four-rank envelope: paper records, UNMEASURED.

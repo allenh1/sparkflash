@@ -27,7 +27,7 @@ use sparkflash_api::reply::Reply;
 use sparkflash_api::template_codec::{TemplateCodec, TemplateOptions};
 use sparkflash_model::chat_files::ChatTemplates;
 use sparkflash_model::prompt::PromptCodec;
-use sparkflash_model_deepseek_v41::encoding::{
+use sparkflash_engine::encoding::{
     Release, TokenizerSeam, load_hf_tokenizer, reference_tokenizer_path,
 };
 

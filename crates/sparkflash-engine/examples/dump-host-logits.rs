@@ -27,8 +27,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use sparkflash_model_deepseek_v41::described::host_config;
-use sparkflash_model_deepseek_v41::forward::{InferenceEngine, SequenceState};
+use sparkflash_engine::described::host_config;
+use sparkflash_engine::forward::{InferenceEngine, SequenceState};
 
 /// Twenty tokens: five complete pools of four, past the tiny budget of two pools, so the ranking
 /// and the tail both decide what a query reads (the described-GLM host test's prompt).
@@ -128,7 +128,7 @@ fn main() -> Result<(), String> {
             wiring.activation_tile = 0;
         }
     }
-    sparkflash_model_deepseek_v41::quant::set_wide_types(wide_types);
+    sparkflash_engine::quant::set_wide_types(wide_types);
     let source = sparkflash_model::layout::open_checkpoint(
         directory,
         &directory.join("model.safetensors.index.json"),

@@ -1071,6 +1071,15 @@ named for DeepSeek.
 * What remains is the base and DeepSeek's own config reader. The rename is mechanical, but it
   conflicts with every open branch. The owner has no preference on timing (Q7), so it is this
   milestone's last commit, made when no other branch is open against the renamed crates.
+* **N, 2026-12-06 (D237).** `sparkflash-deepseek-forward` is `sparkflash-forward`. The model
+  crate `sparkflash-model-deepseek-v41` folds into `sparkflash-engine`, the facade that only
+  re-exported it, so every `sparkflash_engine::` path still resolves and one crate goes. The crate
+  rule in `one_stack.rs` allows Dory's crate alone. The Qwen4 branch, the one branch open against
+  the renamed crates, is contained in milestone 6 and rebases over the moves. DeepSeek's host
+  reference stays in the engine crate beside its config reader, its encoder a dialect there;
+  moving it into `sparkflash-weights` is a move with no rule behind it, so it is left. Milestone
+  records (docs/engine/0x, the decisions log, numerics reports) keep the names they were written
+  with.
 
 ## 5. Order and windows
 

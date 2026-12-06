@@ -21,10 +21,10 @@
 
 use std::path::Path;
 
-use sparkflash_model_deepseek_v41::checkpoint::{
+use sparkflash_engine::checkpoint::{
     write_described_checkpoint, write_synthetic_checkpoint,
 };
-use sparkflash_model_deepseek_v41::config::ModelConfig;
+use sparkflash_engine::config::ModelConfig;
 
 fn main() -> Result<(), String> {
     let mut args = std::env::args().skip(1);

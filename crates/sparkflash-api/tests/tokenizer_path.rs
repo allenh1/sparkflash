@@ -19,7 +19,7 @@
 use std::fs;
 use std::path::Path;
 
-use sparkflash_model_deepseek_v41::encoding::{
+use sparkflash_engine::encoding::{
     reference_tokenizer_path, resolve_reference_tokenizer,
 };
 

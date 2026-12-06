@@ -2180,7 +2180,7 @@ pub fn evidence_f32_sha256(values: &[f32]) -> String {
 ///
 /// The narrowing is idempotent on a value that is already BF16-exact (a device GEMM output read
 /// back as f32), so it is safe at every W8A8 activation seam. This mirrors the single-node native
-/// chain's quantise_native_activation (crates/sparkflash-deepseek-forward/src/attention_device.rs) exactly, so
+/// chain's quantise_native_activation (crates/sparkflash-forward/src/attention_device.rs) exactly, so
 /// the four-rank loop and that chain feed the same codes and scales to the same kernel.
 ///
 /// # Errors
@@ -2593,7 +2593,7 @@ fn native_dense_parity_checks(
     let (chain_mismatches, chain_slots, chain_max_abs, chain_length_mismatch) =
         native_parity_compare_bf16(&chain_out, out_bf16);
     let chain_launch = serde_json::json!({
-        "construction": "Mxfp8DenseParams::new(a_fp8, a_scales, w_fp8, w_scales, out, rows=1, cols, inner, trace_ring=0, layer_id, step_seq=0) + mxfp8_dense_launch::launch (the single-node chain's dense() construction, crates/sparkflash-deepseek-forward/src/attention_device.rs)",
+        "construction": "Mxfp8DenseParams::new(a_fp8, a_scales, w_fp8, w_scales, out, rows=1, cols, inner, trace_ring=0, layer_id, step_seq=0) + mxfp8_dense_launch::launch (the single-node chain's dense() construction, crates/sparkflash-forward/src/attention_device.rs)",
         "trace_ring": "0 (the chain's value); the loop passes a zeroed 64-B ring whose active_scope_mask is 0, so the trace path is off in both",
         "cubin_sha256": cubin_sha256,
         "out_sha256": sha256_hex(&chain_out),
@@ -21273,7 +21273,7 @@ mod tests {
     ///
     /// It is ignored because the engine's 4 ms a row does not fit them - 27 + 4 x 6 = 51 against the
     /// measured 38 - and the replacement (a shape-dependent floor plus a marginal-expert term) needs
-    /// its own A/B. Run `cargo test -p sparkflash-deepseek-forward -- --ignored` to see the gap.
+    /// its own A/B. Run `cargo test -p sparkflash-forward -- --ignored` to see the gap.
     #[cfg(feature = "cuda")]
     #[test]
     #[ignore = "the 4 ms a row is 2.1x the marginal a measured step pays; WS4's A/B decides the model"]

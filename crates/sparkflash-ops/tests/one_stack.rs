@@ -172,7 +172,7 @@ fn the_vision_stack_parts_match_the_plan_and_the_declared_set() {
         (
             "deepseek",
             include_str!(
-                "../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
+                "../../sparkflash-engine/config/deepseek_v41_flash.released.json"
             ),
         ),
         (
@@ -655,7 +655,7 @@ fn the_deepseek_forward_is_out_of_the_cli_and_the_cli_is_below_34k_lines() {
         "DeepSeek's device forward is still in sparkflash-cli"
     );
     assert!(
-        root.join("crates/sparkflash-deepseek-forward/src/tp4_forward.rs")
+        root.join("crates/sparkflash-forward/src/tp4_forward.rs")
             .is_file(),
         "the DeepSeek device forward crate is missing"
     );
@@ -668,7 +668,7 @@ fn each_released_vision_tower_is_a_stack_of_named_components() {
     use sparkflash_ops::scan::{ScanInputs, scan};
 
     const DEEPSEEK: &str =
-        include_str!("../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json");
+        include_str!("../../sparkflash-engine/config/deepseek_v41_flash.released.json");
     const INKLING: &str = include_str!("../../../models/configs/inkling2_small.hf.json");
     const GLM: &str = include_str!("../../../models/configs/glm53_flash.hf.json");
     const QWEN: &str = include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json");
@@ -902,7 +902,7 @@ fn no_image_geometry_or_normalisation_in_rust() {
     rust_sources(&root.join("crates/sparkflash-vision/src"), &mut files);
     for file in [
         "crates/sparkflash-api/src/vision.rs",
-        "crates/sparkflash-deepseek-forward/src/tp4_forward/vision.rs",
+        "crates/sparkflash-forward/src/tp4_forward/vision.rs",
         "crates/sparkflash-model/src/image_processor.rs",
         "crates/sparkflash-kernels/src/vision_tower.rs",
         "crates/sparkflash-kernels/src/glm_tower.rs",
@@ -995,7 +995,7 @@ fn every_vision_layout_has_an_image_section() {
 // `build.rs`; not `tests/`, `benches/` or `examples/`, not a file's test module, not a `//` line)
 // and holds an allow-list that only shrinks: each entry is a file and how many it may hold, so a
 // new one anywhere fails, and so does an entry that has fallen (lower it in the same change).
-// The base's crates (`sparkflash-model-deepseek-v41`, `sparkflash-deepseek-forward`) are allowed
+// The base's crates (`sparkflash-engine`, `sparkflash-forward`) are allowed
 // what they hold until N renames them; Dory's crate, and the one check that hands Dory's family
 // to it, are the exception Q2 keeps.
 
@@ -1156,15 +1156,11 @@ fn hold_to_allow_list(rule: &str, found: &[(String, String)], allowed: &[(&str, 
     assert!(failures.is_empty(), "{rule}:\n{}", failures.join("\n"));
 }
 
-/// Rule: no crate is named for a model. Dory's crate stays its own (Q2); the base's two crates
-/// carry DeepSeek's name until N renames them.
+/// Rule: no crate is named for a model. Dory's crate stays its own (Q2); the base's crates lost
+/// DeepSeek's name in N (D237).
 #[test]
 fn no_crate_is_named_for_a_model() {
-    const ALLOWED: [&str; 3] = [
-        "sparkflash-deepseek-forward",
-        "sparkflash-model-deepseek-v41",
-        "sparkflash-model-dory",
-    ];
+    const ALLOWED: [&str; 1] = ["sparkflash-model-dory"];
     let families = model_families();
     let mut named: Vec<String> = std::fs::read_dir(workspace_root().join("crates"))
         .expect("the workspace has a crates directory")
@@ -1188,7 +1184,7 @@ fn no_crate_is_named_for_a_model() {
 fn no_model_type_is_spelled_outside_the_layout_reader() {
     const ALLOWED: [(&str, usize); 5] = [
         // DeepSeek's own reader, until N.
-        ("crates/sparkflash-model-deepseek-v41/src/config.rs", 3),
+        ("crates/sparkflash-engine/src/config.rs", 3),
         // Dory's crate (Q2).
         ("crates/sparkflash-model-dory/src/config.rs", 2),
         ("crates/sparkflash-model-dory/src/device.rs", 1),
@@ -1316,11 +1312,11 @@ fn no_token_spelling_outside_a_dialect() {
         ("crates/sparkflash-model/src/prompt.rs", 2),
         // DeepSeek's encoder, until N.
         (
-            "crates/sparkflash-model-deepseek-v41/src/encoding/case.rs",
+            "crates/sparkflash-engine/src/encoding/case.rs",
             1,
         ),
         (
-            "crates/sparkflash-model-deepseek-v41/src/encoding/render.rs",
+            "crates/sparkflash-engine/src/encoding/render.rs",
             7,
         ),
         // Dory renders its own template (D172).

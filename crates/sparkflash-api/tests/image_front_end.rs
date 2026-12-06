@@ -44,7 +44,7 @@ fn architecture(path: &str) -> Architecture {
 const DESCRIBED: [(&str, &str); 6] = [
     (
         "deepseek-v41",
-        "crates/sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json",
+        "crates/sparkflash-engine/config/deepseek_v41_flash.released.json",
     ),
     ("glm53-flash", "models/configs/glm53_flash.hf.json"),
     (
