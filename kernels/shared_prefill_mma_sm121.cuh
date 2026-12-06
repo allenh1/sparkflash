@@ -32,9 +32,10 @@
 // output is f32. A routed-expert item's rows are its BLOCK_MOE_ROWS entries of the shared plan's
 // sorted array, from the item's first rank: without route, row r reads the token row of slot
 // sorted[first + r]; with route, it reads the item row and writes slot row sorted[first + r]
-// times route[slot]. kSlotRows reads each item row from its slot row (Qwen's prefill); without
-// route, kOutSlotRows writes each row to its slot row as well, so gate/up can hand SwiGLU the
-// [slot][width] activation the down pass reads.
+// times route[slot]. kSlotRows reads each item row from its slot row (Qwen's prefill), with or
+// without route, and without route writes it to its slot row unweighted (a held down pass, whose
+// combine weighs the rows); kOutSlotRows writes each row to its slot row as well, so gate/up can
+// hand SwiGLU the [slot][width] activation the down pass reads.
 //
 // The tile geometry is a tuning decision the dense GEMM, the routed experts and the sparse MLA
 // attention share, so it is stated once here. GLM's images and Qwen's prefill include this
@@ -193,7 +194,7 @@ __device__ __forceinline__ void shared_prefill_mma_body(
     uint64_t out_grp_stride, uint64_t w_grp_stride = 0, uint64_t ws_grp_stride = 0,
     const int *__restrict__ sorted = nullptr, uint32_t topk = 1,
     const float *__restrict__ route = nullptr, uint32_t route_stride = 0,
-    float wide = 1.0f) {
+    float wide = 1.0f, uint32_t k_slice = 0, uint32_t k_slices = 1, uint64_t k_plane = 0) {
     constexpr bool kFp8 = kFormat == SPM_W_FP8;
     constexpr bool kFp4 = kFormat == SPM_W_FP4;
     constexpr bool kMx8r = kFormat == SPM_W_MX8R;
@@ -212,9 +213,16 @@ __device__ __forceinline__ void shared_prefill_mma_body(
     const uint32_t warp = tid >> 5;
     const uint2 place = kRoutedMoe ? make_uint2(blockIdx.x, blockIdx.y) : block_raster();
     const uint32_t n0 = place.x * BLOCK_BN;
-    const uint32_t m0 = place.y * BLOCK_BM;
+    // A sliced launch (k_plane nonzero, even over one slice) gives each block slice k_slice of
+    // the k_slices runs of 32-column K blocks and writes its f32 partial sums to plane k_slice,
+    // k_plane floats past plane 0, for a reader that adds the planes in slice order. Its grid y
+    // is its own (the slice, and which matrix), so its tile starts at row 0: an MoE item holds
+    // at most BLOCK_MOE_ROWS rows, one tile.
+    const uint32_t m0 = k_plane != 0 ? 0u : place.y * BLOCK_BM;
     const uint32_t group = blockIdx.z;
     const uint32_t k_blocks = inner >> 5;
+    const uint32_t kb_begin = k_slice * k_blocks / k_slices;
+    const uint32_t kb_end = (k_slice + 1u) * k_blocks / k_slices;
     const uint32_t col_tiles = min(BLOCK_BN / 32u, (cols - n0) >> 5);
 
     const uint8_t *w_grp = w + group * w_grp_stride;
@@ -253,7 +261,7 @@ __device__ __forceinline__ void shared_prefill_mma_body(
         const uint32_t token = m0 + ((tid + i * OM_THREADS) >> 3);
         a_row[i] = -1;
         if (token < tokens) {
-            if (kRoutedMoe && route == nullptr) {
+            if (kRoutedMoe && !kSlotRows && route == nullptr) {
                 const int slot = item_slots[token];
                 if (slot >= 0) a_row[i] = (long long)(slot / (int)topk) * (long long)a_tok_stride;
             } else if (kRoutedMoe && kSlotRows) {
@@ -421,11 +429,11 @@ __device__ __forceinline__ void shared_prefill_mma_body(
 #pragma unroll
                 for (uint32_t e = 0; e < 4; ++e) accum[a][i][j][e] = 0.0f;
 
-    load(0);
-    for (uint32_t kb = 0; kb < k_blocks; ++kb) {
+    load(kb_begin);
+    for (uint32_t kb = kb_begin; kb < kb_end; ++kb) {
         store();
         __syncthreads();
-        if (kb + 1u < k_blocks) load(kb + 1u);
+        if (kb + 1u < kb_end) load(kb + 1u);
         if (active) {
 #pragma unroll
             for (uint32_t ks = 0; ks < 2u; ++ks) {
@@ -460,7 +468,7 @@ __device__ __forceinline__ void shared_prefill_mma_body(
         if constexpr (kFp8) {
             // A 128-wide block is four 32-column stages. Fold its scaled sum into the total in
             // ascending block order, then start the next block from zero.
-            if ((kb & 3u) == 3u || kb + 1u == k_blocks) {
+            if ((kb & 3u) == 3u || kb + 1u == kb_end) {
 #pragma unroll
                 for (uint32_t mt = 0; mt < 4u; ++mt)
 #pragma unroll
@@ -503,7 +511,7 @@ __device__ __forceinline__ void shared_prefill_mma_body(
                 if (slot < 0) continue;
                 row = (uint64_t)slot * out_tok_stride;
             }
-            const uint64_t base = row + n0 + wn * 32u + 2u * q;
+            const uint64_t base = row + (uint64_t)k_slice * k_plane + n0 + wn * 32u + 2u * q;
 #pragma unroll
             for (uint32_t nt = 0; nt < 4u; ++nt) {
                 const uint64_t o = base + nt * 8u;

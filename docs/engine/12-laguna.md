@@ -1,6 +1,6 @@
 # Milestone 7: Laguna-S-2.1 and its DFlash drafter on the base
 
-Status: **L1-L3 done 2026-12-06 (D240-D242); L4 next.** The owner picked the release: Laguna-S-2.1 with its DFlash drafter,
+Status: **L1-L4 done 2026-12-06 (D240-D243); L5 next.** The owner picked the release: Laguna-S-2.1 with its DFlash drafter,
 served on the KV pool. The owner gave autonomous authority for milestones 6 and 7 on 2026-12-05.
 Each decision below is recorded in `docs/DECISIONS.md`, to be reviewed.
 
@@ -196,7 +196,26 @@ bits, in one window.
   MMA expert passes for decode and verify rows. The combine stays L3's summed held combine. Done
   when the tiny Laguna agrees with the host at 1, 8 and 64 rows, and the BF16 passes beat the row
   passes on the real shapes.
+  * One body serves every row count: the held BF16 experts run the shared grouped tile
+    (`GroupedTokenExperts`, form `Bf16Held`) in prompt chunks, verify blocks and decode steps.
+    A prompt chunk reads each expert's weights once per 128 of its slots. A row's result does not
+    depend on the rows beside it, so lanes, chunking and a pool resume keep a cold prefill's bits.
+  * Gate and up run in one launch over K slices fixed by the shape (4 on the release's rank
+    share), which put more blocks on a step's few items. `token_swiglu_held_parts` adds the
+    slices in order before the held SwiGLU. The slices never depend on the rows, which is what
+    keeps the arithmetic one.
+  * A held layer the tile does not cover (an expert width that is not a multiple of 32) keeps the
+    token passes, logged once at open.
+  * The device test holds both walks to an f64 host walk: the grouped walk is 99.4-100% bit-equal,
+    every row within two BF16 ulps. The bar was one ulp before the first run (D243 says why it
+    moved). The base parity gate's 12 fixtures pass with lanes and pool legs.
+  * On the release's rank share the tile beats the token passes from 64 rows up (1.06x at 64,
+    3.7x at 256, 18x at 2048) and is 8-18% slower at 1-32 rows. The decode sizes' gap goes to
+    L5 (D243).
 * **L5. The real release.** Convert at world 4 and serve on 8011.
+  * Decode's experts at the DRAM floor: a few-row form of the grouped tile whose weight stream
+    reaches the floor (about 175 us a layer at 1 row on the rank share), with L4's arithmetic
+    kept, so it beats the token passes at 1-32 rows as well (D243).
   * Known answers.
   * Teacher-forced agreement with the producer over the numerics corpus. The producer runs
     transformers layer by layer on one node, because 219 GB does not fit in one node's memory.
