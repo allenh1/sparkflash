@@ -187,6 +187,8 @@ note = "Production's launch (debug build, NCCL reduce, prefix reuse on), 128 gre
 # and records the drift bar it misses (D126).
 # Version 5 moves its prompt chunks onto the bulk bodies and splits them by rows, as the crate's
 # prefill did (rule 4 of milestone 4); v5-bulk-prefill.md measures the reorder (D132).
+# Version 6 decodes every plain BF16 matrix on the tensor cores (the tiled BF16 MMA GEMV, the
+# owner's rule that decode and verify run on MMA on every model); v6-tc-gemv.md measures it (D234).
 [[config]]
 model = "zai-org/GLM-5.3-Flash"
 world = 4
@@ -194,14 +196,14 @@ profile = "reference"
 plan = "tp"
 arch = "sm_121a"
 description = "4d2c3b9dfc176e5a"
-version = 5
+version = 6
 evidence = "logprobs"
-reference = "references/glm53-tp4-sm121a-v5.json"
-fingerprint = "b01c4c97cf1e5efd74247fc4ccf1c6cb1a1cf6d782b2413778e56f0a21a106a6"
-report = "docs/numerics/glm53/v5-bulk-prefill.md"
-captured = "2026-11-29"
-approved = { decision = "GLM's prompt chunks run on the bulk bodies and split by rows (rule 4); registered with the drift bar recorded as missed", date = "2026-11-29", report = "docs/numerics/glm53/v5-bulk-prefill.md" }
-note = "Version 5 is rule 4 of milestone 4: a prompt chunk takes the bulk tiles for its projections, the run body for its pool scores and the chunk attention body, and splits by rows over the ranks; a decode row keeps the row GEMV. Each is a summation reorder over version 4's types (no type changes, D124). Clean build c12e6785, binary 364813c4; two free captures and the card's own check are bit-identical. Teacher-forced over 998 positions it is 97.495% top-1 and 3.140e-02 mean abs NLL from version 4 (rule 2's drift bar, 98% and 0.02 nat, missed and not raised, as D126 did for version 4), and 97.010% / 4.524e-02 from the anchor, against version 4's 96.598% / 5.244e-02. Known answers 3 of 3, own NLL 0.1231 nat a token (version 4: 0.1276). Decided overnight for the owner (D132). The committed monitor pair is unchanged."
+reference = "references/glm53-tp4-sm121a-v6.json"
+fingerprint = "bd7e781cd8f324b456ae807c5230adf8e9b3416f41af1d4454c911b738a973f6"
+report = "docs/numerics/glm53/v6-tc-gemv.md"
+captured = "2026-12-06"
+approved = { decision = "GLM's plain BF16 matrices decode on the tensor cores (the owner's MMA-everywhere rule); registered with the NLL half of the drift bar recorded as missed", date = "2026-12-06", report = "docs/numerics/glm53/v6-tc-gemv.md" }
+note = "Version 6 is the tiled BF16 GEMV on mma.sync (27ca11ea), which TiledProjection takes for every plain BF16 matrix, and 214a56bc, which runs a prompt one forward covers in one chunk and resumes a continued turn at the lane's live recurrent state (a chunking reorder; window s4z). Build aff20cfb, binary 7bf3f820; the m6 capture, two bisect steps' captures and the card's own check are bit-identical (bd7e781c). Teacher-forced over 998 positions it is 98.697% top-1 and 2.231e-02 mean abs NLL from version 5 (rule 2's drift bar: top-1 met, NLL missed by 0.0023 nat, recorded and not raised as D126 and D132 did), and 97.216% / 4.151e-02 from the anchor, against version 5's 97.010% / 4.524e-02. Known answers 3 of 3, own NLL 0.1282 nat a token (version 5: 0.1231). Decided for the owner under the 2026-12-05 mandate (D234). The committed monitor pair is unchanged."
 
 # Inkling-2-Small and Dory1.0-4B were registered before their first capture: both entries named
 # the configuration, version and evidence and left `reference` and `fingerprint` out. That is the
@@ -351,6 +353,17 @@ version = 4
 reference = "references/glm53-tp4-sm121a-v4.json"
 fingerprint = "a903ff5e2651c5eb5a500180ca2d420a75aed5a8c33e94419e6d9279acb0baba"
 reason = "the base's prompt chunks run on the bulk bodies and split by rows; version 5 is rule 4's reorder"
+
+[[retired]]
+model = "zai-org/GLM-5.3-Flash"
+world = 4
+profile = "reference"
+plan = "tp"
+arch = "sm_121a"
+version = 5
+reference = "references/glm53-tp4-sm121a-v5.json"
+fingerprint = "b01c4c97cf1e5efd74247fc4ccf1c6cb1a1cf6d782b2413778e56f0a21a106a6"
+reason = "GLM's plain BF16 matrices decode on the tensor cores; version 6 is the tiled BF16 MMA GEMV"
 
 [[retired]]
 model = "thinkingmachines/Inkling-2-Small"
