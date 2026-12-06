@@ -1,8 +1,8 @@
 # Qwen3.8-Flash-Next-NVFP4 runtime profile.
 #
-# The typed source of truth for this arm. A field left unset takes the arm's default; the
-# environment variables listed in sparkflash_model::profile::ENV_OVERRIDES remain overrides and
-# are documented in docs/arm-reference.md.
+# Every setting here is installed whole at boot (doc 11 S3). The file states only what the device
+# serve applies: a value it never applied was dropped rather than switched on unmeasured (D228).
+# The environment variables in sparkflash_model::profile::ENV_OVERRIDES still override a field.
 
 model = "nvidia/Qwen3.8-Flash-Next-NVFP4"
 family = "qwen4-exp"
@@ -10,43 +10,13 @@ weights = "qwen3.8-flash-next-nvfp4"
 
 [runtime]
 context_tokens = 262144
-concurrency = 1
 
 [prefill]
 # The base serves Qwen3.8's prompt in 8192-row chunks (D152, m5qs34: about 2.0k tok/s on a
 # 22,131-token prompt at TP=4). Only the chunk departs from DeepSeek's prefill defaults, which
-# is what m5qs34 ran on; the crate arm clamps its own chunk to 4096 and reads nothing else here.
+# is what m5qs34 ran on.
 chunk = 8192
 measured = "docs/engine/09-qwen-inkling-dense-on-the-base.md"
 
-[decode]
-# Version 2 served the token kernels for the 2.45% speed win the rule measured at one lane, but
-# they compute a row a tolerance away from the tensor cores, not to its bits: a resumed turn
-# stopped matching a cold prefill. Version 3 serves the tensor-core decode again
-# (docs/numerics/qwen38/v3-tensor-core-decode.md).
-tensor_cores = true
-
-[attention]
-latent_cache = "auto"
-selected_tokens = 2304
-
 [speculation]
 enabled = true
-# The DFlash 2 block's full width: it proposes block_size - 1 = 7 drafts and the policy decides
-# per step how many of them are worth their rows. Measured at TP=4, one stream, 256 tokens,
-# median of three (sparkDash's DecodeBench protocol, prose / code):
-#
-#   depth 3  52.1 / 66.7      depth 5  56.9 / 72.8      depth 7  59.9 / 78.1
-#
-# Deeper is not free - a fixed depth 7 gives 53.6 on prose - but the adaptive policy backs off
-# when the block's confidences are low, so the ceiling can be the whole block.
-depth = 7
-
-[sequence]
-parallel = true
-overlap = true
-
-[diagnostics]
-profile = false
-trace = false
-spec_trace = false

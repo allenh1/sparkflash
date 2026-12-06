@@ -398,9 +398,8 @@ mod tests {
     fn a_profile_environment_override_wins_over_the_carried_toml() {
         let carried = ModelProfile::from_toml(qwen_toml()).expect("the carried profile");
         assert_eq!(carried.prefill.chunk, Some(8192));
-        // The block drafter's whole width: seven drafts, with the adaptive policy choosing how
-        // many of them a step verifies (the measured table is beside the setting).
-        assert_eq!(carried.speculation.depth, Some(7));
+        // The profile states no depth (D228): the device serve never applied one.
+        assert_eq!(carried.speculation.depth, None);
         let mut overridden = carried.clone();
         overridden
             .apply_env(|name| match name {

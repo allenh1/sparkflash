@@ -1,8 +1,8 @@
 # Qwen4-35B-A3B (FP8) runtime profile.
 #
-# The typed source of truth for this arm. A field left unset takes the base's default; the
-# environment variables listed in sparkflash_model::profile::ENV_OVERRIDES remain overrides and
-# are documented in docs/arm-reference.md.
+# Every setting here is installed whole at boot (doc 11 S3). The file states only what the device
+# serve applies: a value it never applied was dropped rather than switched on unmeasured (D228).
+# The environment variables in sparkflash_model::profile::ENV_OVERRIDES still override a field.
 
 model = "Qwen/Qwen4-35B-A3B-FP8"
 family = "qwen4-moe"
@@ -10,7 +10,6 @@ weights = "qwen4-35b-a3b-fp8"
 
 [runtime]
 context_tokens = 1048576
-concurrency = 1
 
 [prefill]
 enabled = true
@@ -20,34 +19,10 @@ exact = false
 # The prompt projections take one BF16 copy of their inputs, not the two-plane split that carries
 # an f32 input's remainder: every input this stack hands them is a BF16 value already (the typed
 # stream), so the split's low plane is zero and its second tensor-core chain adds nothing. Same
-# bits, one chain (D168). The base installs this section at boot (CARRIED_PREFILL_FAMILIES);
-# SPARKFLASH_PREFILL_ACTIVATION=split restores the two chains.
+# bits, one chain (D168). SPARKFLASH_PREFILL_ACTIVATION=split restores the two chains.
 activation = "bf16"
 
-[decode]
-tensor_cores = true
-
-[attention]
-latent_cache = "auto"
-# config.json text_config.indexer_budget: the sparse attention reads at most 2048 selected
-# blocks' tokens plus the incomplete tail.
-selected_tokens = 2304
-
 [speculation]
+# The release's own MTP stage drafts, two drafts a step (its default and the measured best,
+# D165); a cached DFlash 2 block is drafted with when named (`drafter = "dflash2"`).
 enabled = true
-# The release's own MTP stage is the drafter; a cached DFlash 2 block that fits is drafted with
-# when named (`drafter = "dflash2"`), and refused at TP=4, where it cannot shard. Two
-# drafts a step is the stage's default and the measured best (D165: four reach 2.32 tokens a
-# step against 2.22 and lose 10% of the rate). The base serves this family from the default
-# profile and the environment's overrides and installs nothing from this file (D166), so the
-# depth is stated here for the record and set by SPARKFLASH_DRAFT_DEPTH.
-depth = 2
-
-[sequence]
-parallel = true
-overlap = true
-
-[diagnostics]
-profile = false
-trace = false
-spec_trace = false

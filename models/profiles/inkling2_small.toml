@@ -6,6 +6,12 @@
 # 8608 bytes a position past its window rings, and one of 1,048,576 positions holds up to 10710
 # MiB of lane memory on its way (the lanes log both at boot, with the longest sequence the budget
 # backs).
+#
+# Every setting here is installed whole at boot (doc 11 S3). The file states only what the device
+# serve applies, and the owner's 1M defaults (D153) that it had never applied: the lane budget and
+# the drafter window. A value it never applied otherwise was dropped rather than switched on
+# unmeasured (D228). The environment variables in sparkflash_model::profile::ENV_OVERRIDES still
+# override a field.
 
 model = "thinkingmachines/Inkling-2-Small"
 family = "inkling2"
@@ -13,8 +19,6 @@ weights = "inkling2-small-nvfp4"
 
 [runtime]
 context_tokens = 1048576
-# The four-rank group serves four lanes at once, the registration's GROUP_LANES.
-concurrency = 4
 # The memory every lane's chunks may hold together on a rank (MiB). The base refuses a budget it
 # cannot back once setup is done (the 24 GiB default is refused here); 10240 backs one sequence
 # of up to 991,232 positions, or four lanes sharing it, and leaves ~3.2 GiB on the lead rank once
@@ -46,10 +50,6 @@ exact = false
 # owner ruled for prefill speed (D155), held by the teacher-forced distance and quality checks.
 activation = "bf16"
 
-[decode]
-# Decode runs the shared GEMV path; the new attention body is warp-per-head.
-tensor_cores = false
-
 [speculation]
 # The checkpoint's own DFlare drafter (its `mtp.safetensors`) drafts: on the base a drafted
 # turn's tokens equal the plain turn's, and it decodes faster.
@@ -57,12 +57,3 @@ enabled = true
 # The drafter's full-attention layer reads the last 65536 positions: a ring of that many rows a
 # lane instead of 2 KiB a position a rank (~2 GiB at 1M). Drafted ids still equal plain.
 draft_window = 65536
-
-[sequence]
-parallel = false
-overlap = false
-
-[diagnostics]
-profile = false
-trace = false
-spec_trace = false
