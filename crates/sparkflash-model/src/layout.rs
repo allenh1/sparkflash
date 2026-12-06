@@ -113,6 +113,44 @@ pub struct Layout {
     pub reply_format: Option<String>,
     /// `[image]`: the image processor facts only the producer's code states (doc 11 V1a, D212).
     pub image: Option<crate::image_processor::LayoutImage>,
+    /// `schedule`: how the release's forward is scheduled across ranks (doc 11 S1b, D227).
+    pub schedule: Schedule,
+}
+
+/// How a release's forward is scheduled, as its layout states it (doc 11 S1b, D227).
+///
+/// This is the one fact a serve reads to hand a release to its own crate: Dory's latent recurrence
+/// runs its loops rank to rank and stays in its crate (D172). Every other release runs as the
+/// base's lanes. Nothing compares a family name to choose between them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Schedule {
+    /// The base's lanes: one sequence a lane, every layer sharded across the group. The default.
+    #[default]
+    Lanes,
+    /// A shared recurrent block run as loops, one rank a loop stage (`schedule = "recurrence"`).
+    Recurrence,
+}
+
+impl Schedule {
+    /// The spelling a layout file uses.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Lanes => "lanes",
+            Self::Recurrence => "recurrence",
+        }
+    }
+
+    fn read(origin: &str, raw: Option<&str>) -> Result<Self, LayoutError> {
+        match raw {
+            None | Some("lanes") => Ok(Self::Lanes),
+            Some("recurrence") => Ok(Self::Recurrence),
+            Some(other) => Err(LayoutError::invalid(
+                origin,
+                format!("schedule {other:?} is neither \"lanes\" nor \"recurrence\""),
+            )),
+        }
+    }
 }
 
 /// A layout's `[prompt]` section: where the prompt comes from and the request controls the
@@ -678,6 +716,8 @@ struct RawLayout {
     reply: Option<RawReply>,
     #[serde(default)]
     image: Option<RawImage>,
+    #[serde(default)]
+    schedule: Option<String>,
 }
 
 /// `[image]`, as the file spells it.
@@ -1430,6 +1470,7 @@ impl Layout {
                 .image
                 .map(|image| read_image(origin, image))
                 .transpose()?,
+            schedule: Schedule::read(origin, raw.schedule.as_deref())?,
         })
     }
 
@@ -4235,6 +4276,41 @@ id = "one"
 [match]
 model_types = ["synthetic"]
 "#;
+
+    /// Only Dory's layout states the recurrence schedule (D172, D227): it is the one release a
+    /// serve hands to its own crate, and the layout's statement is how a serve knows, never a
+    /// family name.
+    #[test]
+    fn only_the_dory_layout_states_a_recurrence_schedule() {
+        let mut recurrent = Vec::new();
+        for (name, text) in SHIPPED {
+            let layout = Layout::parse(name, text).expect("a shipped layout parses");
+            if layout.schedule == Schedule::Recurrence {
+                recurrent.push(*name);
+            }
+        }
+        assert_eq!(recurrent, ["dory1-4b.toml"]);
+        let plain = Layout::parse("one", SOURCE).expect("the small layout parses");
+        assert_eq!(plain.schedule, Schedule::Lanes, "lanes is the default");
+    }
+
+    /// A schedule the reader does not know is refused by name, never read as the lanes.
+    #[test]
+    fn an_unknown_schedule_is_refused_by_name() {
+        let text = SOURCE.replace("id = \"one\"\n", "id = \"one\"\nschedule = \"pipeline\"\n");
+        let error = Layout::parse("one", &text).expect_err("an unknown schedule is refused");
+        assert!(error.to_string().contains("\"pipeline\""), "{error}");
+        for schedule in [Schedule::Lanes, Schedule::Recurrence] {
+            let text = SOURCE.replace(
+                "id = \"one\"\n",
+                &format!("id = \"one\"\nschedule = \"{}\"\n", schedule.name()),
+            );
+            assert_eq!(
+                Layout::parse("one", &text).expect("it parses").schedule,
+                schedule
+            );
+        }
+    }
 
     /// A small Hugging Face release ships a lone `model.safetensors` and no index; the base's
     /// open reads it from the file's own header, as conversion does.

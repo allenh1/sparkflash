@@ -902,6 +902,19 @@ Serving cannot lose its model dispatch while a released model still serves from 
     world and the served id.
   * One function builds the server from it. The three `AppState` builders and two funnels become
     one, and the drift of section 1.1 goes with them.
+  * **S1a, recorded 2026-12-06.** `served_state` builds the app state for the seam path, the host
+    twin and the device group alike: the device group gained the settings and the debug
+    keep-alive, and the twin clamps its card to the output ceiling. A `--tp4-device` group refuses
+    the recorded device-token flags, which only the twin replays. `tp4_serve_tests` holds one
+    `AppState::new(` in the serve module.
+  * **S1b and S1c, recorded 2026-12-06 (D227).** `serve/deployment.rs` scans once: `--model ID`
+    finds its hub snapshot and routes as `--checkpoint` on it does, and the walk (synthetic, the
+    base's lanes, the release's own crate, or the generic host backend) is what every flag check
+    and `run`'s one dispatch read. The layout states the recurrence schedule (only Dory's), so
+    the serve path compares no family name to reach Dory's crate. The scan lives in the CLI
+    because a derived layout needs `sparkflash-ops`. Still to come with S2 and S4: the scan's
+    prompt, parsers, generation defaults, image front end, drafter and served id, which today
+    are read where each path opens.
 * **S2. The engine is a stated schedule and an operator choice.**
   * The engine is the base's lanes. The operator chooses the device or the host reference.
   * Dory keeps its own serve path (Q2). The one dispatch left is a single check, in one place,

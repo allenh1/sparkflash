@@ -295,7 +295,7 @@ pub(super) fn codec(
     architecture: &Architecture,
     configured: Option<&Path>,
 ) -> Result<Arc<dyn PromptCodec>, String> {
-    if architecture.family == "dory" {
+    if super::deployment::recurrent(architecture)? {
         return Err(format!(
             "{}: Dory builds its own codec (D172); the shared prompt source does not serve it",
             directory.display()
@@ -313,7 +313,7 @@ pub(crate) fn prompt_codec(
 ) -> Result<Arc<dyn PromptCodec>, String> {
     let architecture = Architecture::from_checkpoint_dir(directory)
         .map_err(|error| format!("{}: {error}", directory.display()))?;
-    if architecture.family == "dory" {
+    if super::deployment::recurrent(&architecture)? {
         return dory_codec(directory, &architecture, configured);
     }
     codec(directory, &architecture, configured)
@@ -364,15 +364,6 @@ pub(super) fn prompt_source(
     let source = sparkflash_api::prompt_source::open(&inputs)?;
     eprintln!("sparkflash serve: {}", source.origin.boot_line());
     Ok(source.codec)
-}
-
-/// Whether a checkpoint family is served by a released device arm (rather than the host
-/// reference), and therefore judged by the kernel catalogue: Dory with its images. Every other
-/// released family serves on the base (doc 11 C2b), whose own boot check judges its parts.
-fn device_family(family: &str) -> bool {
-    // A Dory checkpoint is judged by the kernel catalogue only when this build carries the
-    // Dory cubins; otherwise the CPU host reference is its executor.
-    family == "dory" && sparkflash_model_dory::DoryDeviceBackend::available()
 }
 
 /// The typed profile a family serves: its carried preset when one exists, else the default with
@@ -455,13 +446,14 @@ pub(crate) fn serve(options: &ServeOptions) -> Result<ExitCode, String> {
     // The route (the base or this host reference) was chosen as the arguments parsed, for a
     // --checkpoint and for a --model id the hub cache resolved alike.
     let checkpoint = resolve(options)?;
-    let on_device = device_family(&checkpoint.architecture.family);
+    // The layout's recurrence schedule hands the release to its own crate (D172, D227), which runs
+    // on the device when this build carries its cubins and on its CPU host reference otherwise.
+    let recurrent = options.deployment.walk == super::deployment::Walk::Recurrence;
+    let on_device = recurrent && sparkflash_model_dory::DoryDeviceBackend::available();
     let unresolved = if on_device {
         // The catalogue resolver sorts canonical entries first, so a Dory plan can resolve
         // through a Qwen image. Check the Dory image's own symbol list before advertising it.
-        if checkpoint.architecture.family == "dory" {
-            sparkflash_ops::parts::dynamic_device_arm(&checkpoint.architecture)?;
-        }
+        sparkflash_ops::parts::dynamic_device_arm(&checkpoint.architecture)?;
         failures(&checkpoint.plan, Availability::Catalogue)
     } else {
         // The host reference is the executor for a novel family the base does not take. The
@@ -490,14 +482,6 @@ pub(crate) fn serve(options: &ServeOptions) -> Result<ExitCode, String> {
             unresolved.join("; ")
         ));
     }
-    if options.recurrence.is_some() && checkpoint.plan.family() != "dory" {
-        return Err(format!(
-            "--recurrence-rank runs Dory's shared recurrent block a rank; --model {} is a {} \
-             checkpoint, which has no latent recurrence to split",
-            checkpoint.model_id,
-            checkpoint.plan.family()
-        ));
-    }
     let window = checkpoint.architecture.max_position_embeddings;
     let context = options
         .context
@@ -510,7 +494,7 @@ pub(crate) fn serve(options: &ServeOptions) -> Result<ExitCode, String> {
     }
     // Dory builds its own codec in its own branch (D172); every other family goes through the
     // shared codec choice.
-    let (seam, reply) = if checkpoint.plan.family() == "dory" {
+    let (seam, reply) = if recurrent {
         let seam = dory_codec(
             &checkpoint.directory,
             &checkpoint.architecture,
@@ -559,15 +543,17 @@ pub(crate) fn serve(options: &ServeOptions) -> Result<ExitCode, String> {
             "--model {} is a {} checkpoint served by one process: drop the --tp4-rank flags{}",
             checkpoint.model_id,
             checkpoint.plan.family(),
-            if checkpoint.plan.family() == "dory" {
+            if recurrent {
                 " (its group is --recurrence-rank)"
             } else {
                 ""
             }
         ));
     }
-    match checkpoint.plan.family() {
-        "dory" => match options.recurrence.as_ref() {
+    if !recurrent {
+        return serve_host(checkpoint, descriptor, seam, reply, context, options);
+    }
+    match options.recurrence.as_ref() {
             #[cfg(feature = "cuda")]
             Some(group) => super::recurrence::serve(
                 checkpoint, descriptor, seam, reply, context, options, group,
@@ -577,9 +563,7 @@ pub(crate) fn serve(options: &ServeOptions) -> Result<ExitCode, String> {
                 "--recurrence-rank runs the Dory device arm over NCCL, and this build has no cuda feature"
                     .to_owned(),
             ),
-            None => serve_dory_host(checkpoint, descriptor, seam, reply, context, options),
-        },
-        _ => serve_host(checkpoint, descriptor, seam, reply, context, options),
+        None => serve_dory_host(checkpoint, descriptor, seam, reply, context, options),
     }
 }
 
@@ -707,47 +691,6 @@ pub(crate) fn opens_on_base(
 /// States on the boot log that `subject` runs on the host reference, and why.
 pub(crate) fn announce_host(subject: &str, reason: &str) {
     eprintln!("sparkflash serve: {subject} runs on the host reference, not the base: {reason}");
-}
-
-/// Routes a `--model` id the hub cache resolved to `directory` ([novel_route]) when no
-/// registration names its family: its arguments named no directory, so the base, which is chosen
-/// as `--checkpoint` parses, is refused with the directory to name.
-///
-/// # Errors
-/// As [novel_route], and a checkpoint the base takes.
-pub(crate) fn route_resolved(
-    id: &str,
-    directory: &Path,
-    group: Option<(usize, usize)>,
-) -> Result<(), String> {
-    let path = directory.join("config.json");
-    let Ok(config) = std::fs::read_to_string(&path) else {
-        // No configuration: not a checkpoint this route judges (the boot names what it lacks).
-        return Ok(());
-    };
-    let architecture = Architecture::from_json(&config).map_err(|error| {
-        format!(
-            "--model {id}: {} is not a usable architecture: {error}",
-            path.display()
-        )
-    })?;
-    if sparkflash_model::arm_for(&architecture)
-        .map_err(|error| format!("--model {id}: {error}"))?
-        .is_some()
-    {
-        return Ok(());
-    }
-    match novel_route(directory, &config, &architecture, group)? {
-        NovelRoute::Base => Err(format!(
-            "--model {id}: the base serves it from its snapshot; pass --checkpoint {} with the \
-             --tp4-rank flags (--tp4-rank 0 --tp4-world-size 1 for one Spark)",
-            directory.display()
-        )),
-        NovelRoute::Host(reason) => {
-            announce_host(id, &reason);
-            Ok(())
-        }
-    }
 }
 
 /// The lanes a device arm that fuses them steps (Dory's one-process arm): `--concurrency` when
@@ -929,21 +872,9 @@ fn serve_dory_host(
     )
 }
 
-/// Whether a non-registry `--model` names a DeepSeek checkpoint, which the existing reference
-/// path serves rather than the dynamic host.
-#[must_use]
-pub(crate) fn names_deepseek(options: &ServeOptions) -> bool {
-    resolve_directory(options)
-        .ok()
-        .and_then(|(directory, _)| Architecture::from_checkpoint_dir(&directory).ok())
-        .is_some_and(|architecture| architecture.family == "deepseek_v41")
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        DenseDevice, NovelRoute, dense_device, device_family, fused_lanes, profile_with, route_as,
-    };
+    use super::{DenseDevice, NovelRoute, dense_device, fused_lanes, profile_with, route_as};
     use sparkflash_model::Target;
     use sparkflash_ops::engine_plan::EnginePlan;
 
@@ -1023,23 +954,46 @@ mod tests {
     }
 
     #[test]
-    fn only_dory_is_judged_as_a_released_device_family_here() {
+    fn only_dorys_release_leaves_the_base_for_its_crate() {
         // Every other released family serves on the base (doc 11 C2b), whose boot check judges
-        // its parts; a novel family is the base's, or the host reference's when the base refuses it.
-        for family in [
-            "qwen4_exp",
-            "qwen4_exp_text",
-            "qwen3_5_moe",
-            "glm5_next",
-            "inkling2",
-            "acme_custom_flash",
+        // its parts; a novel family is the base's, or the host reference's when the base refuses
+        // it. The one hand-off is the layout's recurrence schedule (D172, D227), not a family name.
+        for (name, config) in [
+            (
+                "glm",
+                include_str!("../../../../models/configs/glm53_flash.hf.json"),
+            ),
+            (
+                "inkling",
+                include_str!("../../../../models/configs/inkling2_small.hf.json"),
+            ),
+            (
+                "qwen3.8",
+                include_str!("../../../../models/configs/qwen38_flash_next_nvfp4.hf.json"),
+            ),
+            (
+                "qwen4",
+                include_str!("../../../../models/configs/qwen4_35b_a3b_fp8.hf.json"),
+            ),
+            (
+                "deepseek",
+                include_str!(
+                    "../../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
+                ),
+            ),
         ] {
-            assert!(!device_family(family), "{family}");
+            let architecture = sparkflash_model::Architecture::from_json(config).expect(name);
+            assert_eq!(
+                super::super::deployment::recurrent(&architecture),
+                Ok(false),
+                "{name}"
+            );
         }
-        assert_eq!(
-            device_family("dory"),
-            sparkflash_model_dory::DoryDeviceBackend::available()
-        );
+        let dory = sparkflash_model::Architecture::from_json(include_str!(
+            "../../../sparkflash-model-dory/config/nvidia_nemotron_labs_dory1_0_4b_bf16.hf.json"
+        ))
+        .expect("Dory's released config parses");
+        assert_eq!(super::super::deployment::recurrent(&dory), Ok(true));
     }
 
     #[test]

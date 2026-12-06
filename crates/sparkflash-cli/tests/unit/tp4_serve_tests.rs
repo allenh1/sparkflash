@@ -9,13 +9,33 @@ use super::*;
 #[test]
 fn a_base_family_takes_the_group_flags_by_its_checkpoint() {
     // Qwen3.6 FP8 serves on the base (doc 11 C2b), as GLM and both Qwen3.8 releases do: its
-    // name resolves to the base's path, so with a checkpoint the group flags are taken with no
-    // model set, and the checkpoint's own description names what is served.
+    // checkpoint's own description routes it (D227), so the group flags are taken, the name the
+    // operator gave is not the card (the checkpoint's description names what is served), and the
+    // deployment is the base's lanes.
+    const QWEN36: &str = include_str!("../../../../models/configs/qwen36_35b_a3b_fp8.hf.json");
+    let directory = tempfile::tempdir().expect("a temporary checkpoint");
+    std::fs::write(directory.path().join(CHECKPOINT_CONFIG_NAME), QWEN36).expect("write");
+    let shown = directory.path().display().to_string();
     let model = sparkflash_model::descriptor::QWEN36_FLASH_35B_A3B_FP8_ID;
-    let options =
-        ServeOptions::parse(tp4_args(&["--model", model])).expect("the base takes the group flags");
+    let args: Vec<String> = tp4_args(&["--model", model])
+        .into_iter()
+        .map(|arg| {
+            if arg == "/tmp/tp4-checkpoint" {
+                shown.clone()
+            } else {
+                arg
+            }
+        })
+        .collect();
+    let options = ServeOptions::parse(args).expect("the base takes the group flags");
     assert_eq!(options.model, None);
     assert!(options.tp4.is_some());
+    assert_eq!(
+        options.deployment.walk,
+        deployment::Walk::Base {
+            host_reference: false
+        }
+    );
 }
 
 /// A family served by the base engine is selected by its checkpoint, so nothing names it: the
@@ -85,7 +105,8 @@ fn the_serve_module_builds_its_app_state_once_and_names_the_descriptor() {
             .match_indices("\n#[cfg(test)]\nmod ")
             .find(|(at, marker)| {
                 let rest = &source[at + marker.len()..];
-                rest.find('\n').is_some_and(|eol| rest[..eol].trim_end().ends_with('{'))
+                rest.find('\n')
+                    .is_some_and(|eol| rest[..eol].trim_end().ends_with('{'))
             })
             .map_or(source, |(end, _)| &source[..end]);
         let mut from = 0usize;

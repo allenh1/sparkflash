@@ -107,7 +107,7 @@ pub use generation::{
 };
 pub use layout::{
     Layout, LayoutDescription, LayoutDtype, LayoutError, LayoutSet, LayoutTensor, LayoutValue,
-    TensorSplit,
+    Schedule, TensorSplit,
 };
 pub use ledger::{ARM_LEDGERS, ArmLedger, State, Strategy, ledger_for_arm, ledger_for_weights};
 pub use numerics::{ConfigKey, NumericsIdentity, NumericsProfile, NumericsStatus};
