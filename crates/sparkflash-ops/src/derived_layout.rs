@@ -33,7 +33,7 @@ use std::fmt::Write as _;
 
 use serde_json::Value;
 use sparkflash_model::Architecture;
-use sparkflash_model::architecture::{AttentionKind, Ffn, Score, WeightFormat};
+use sparkflash_model::architecture::{AttentionKind, Ffn, OutputGate, Score, WeightFormat};
 use sparkflash_weights::dtype::DType;
 use sparkflash_weights::weights::WeightSource;
 
@@ -449,7 +449,7 @@ pub fn derive<S: WeightSource + ?Sized>(
         Reading::new("norm.weight", "rms_norm", "norm", &["hidden"]),
     )?;
     let (mut gqa, mut gdn, mut dense, mut moe) = (false, false, false, false);
-    let (mut qk_norm, mut gated) = (false, false);
+    let (mut qk_norm, mut gate) = (false, None);
     for (layer, spelled) in architecture.layers.iter().zip(&names.layers) {
         let index = layer.index;
         reader.add(
@@ -485,12 +485,13 @@ pub fn derive<S: WeightSource + ?Sized>(
                     o,
                     q_norm,
                     k_norm,
+                    g,
                 },
                 AttentionKind::Gqa { output_gate, .. },
             ) => {
                 gqa = true;
-                gated |= *output_gate;
-                let query = if *output_gate {
+                gate = gate.or(*output_gate);
+                let query = if *output_gate == Some(OutputGate::QueryChannels) {
                     "2 * heads * head_dim"
                 } else {
                     "heads * head_dim"
@@ -532,6 +533,16 @@ pub fn derive<S: WeightSource + ?Sized>(
                     ),
                 ] {
                     reader.add(name, Some(index), None, reading)?;
+                }
+                // A gate of its own: one value a head, or one a channel, cut by head.
+                let gate_rows = match output_gate {
+                    Some(OutputGate::OwnHeads) => Some("heads"),
+                    Some(OutputGate::OwnChannels) => Some("heads * head_dim"),
+                    Some(OutputGate::QueryChannels) | None => None,
+                };
+                if let (Some(rows), Some(g)) = (gate_rows, g) {
+                    let reading = at("layers.{layer}.attn.wg.weight", &[rows, "hidden"], "rows");
+                    reader.add(g, Some(index), None, reading)?;
                 }
                 for (name, slot) in [
                     (q_norm, "layers.{layer}.attn.q_head_norm.weight"),
@@ -751,13 +762,26 @@ pub fn derive<S: WeightSource + ?Sized>(
         set(&mut parts, "rms_norm", "weight", text("zero_centred"));
         set(&mut parts, "rms_norm", "weight_multiply", text("f32"));
     }
-    if gqa && gated {
-        set(
-            &mut parts,
-            "gqa_attention",
-            "gate_activation",
-            text("sigmoid"),
-        );
+    match gate.filter(|_| gqa) {
+        Some(OutputGate::QueryChannels) => {
+            set(
+                &mut parts,
+                "gqa_attention",
+                "gate_activation",
+                text("sigmoid"),
+            );
+        }
+        // transformers' Laguna: `softplus(g_proj(x).float())`, cast back to the input type.
+        Some(own @ (OutputGate::OwnHeads | OutputGate::OwnChannels)) => {
+            set(
+                &mut parts,
+                "gqa_attention",
+                "gate_activation",
+                text("softplus"),
+            );
+            set(&mut parts, "gqa_attention", "gate_form", text(own.name()));
+        }
+        None => {}
     }
     if gqa && qk_norm {
         set(&mut parts, "gqa_attention", "qk_norm", text("rms"));

@@ -1,0 +1,173 @@
+# Milestone 7: Laguna-S-2.1 and its DFlash drafter on the base
+
+Status: **L1 under way 2026-12-06.** The owner picked the release: Laguna-S-2.1 with its DFlash drafter,
+served on the KV pool. The owner gave autonomous authority for milestones 6 and 7 on 2026-12-05.
+Each decision below is recorded in `docs/DECISIONS.md`, to be reviewed.
+
+This is item 7 of [05-runtime-models.md](05-runtime-models.md) section 6: "a model the owner picks,
+onboarded with zero Rust unless it has a new part kind". Milestone 6
+([11](11-no-model-dispatch.md)) left one serving path and one weight path. So the release is a
+layout file, plus Rust only where Laguna has a part no served model has had.
+
+## 0. Where it starts
+
+* **The tree.** `m7/main` branches from `m6/main` once doc 11's S7 end battery is recorded.
+* **The checkpoints.** Both are in the lead's hub cache, which is the pool host's bulk store mounted
+  on every node:
+  * `poolside/Laguna-S-2.1` at `00af5a51`: 46 shards, 219 GB, all BF16, OpenMDW-1.1;
+  * `poolside/Laguna-S-2.1-DFlash` at `b0486d15`: one 2.1 GB file.
+* **The producer reference.** transformers `models/laguna` (5.24, in the lead's
+  `glm-producer-gpu2` venv). The modular file builds Laguna from Afmoe's attention, Gemma 3's
+  per-type rotary, Qwen3.5's partial rotation and top-k router, Qwen3's experts and GLM-4-MoE-Lite's
+  decoder layer. The drafter's reference is vLLM's `laguna_dflash` (the drafter's README); no copy of
+  it is on the lead, so line D reads it before anything is built.
+* **What the scan says.** `sparkflash onboard poolside/Laguna-S-2.1` at `2669e65b` derives a
+  description with no layout. Every part resolves to a kernel at sm121, but the description is wrong
+  in four ways the scan names:
+  * 16 config keys are unknown: `gating`, `gating_types`, `num_attention_heads_per_layer`,
+    `moe_routed_scaling_factor`, `moe_router_logit_softcapping`, `moe_apply_router_weight_on_input`,
+    `rope_parameters.full_attention.attention_factor`, `rope_parameters.sliding_attention.rope_type`,
+    `mlp_only_layers`, `decoder_sparse_step`, `router_aux_loss_coef`, `attention_dropout`,
+    `use_cache` and `auto_map` (three keys);
+  * every sliding layer's `q_proj` and `o_proj` hold 72 heads where the plan expects 48;
+  * the plan expects Qwen2-MoE's `shared_expert_gate`, which Laguna does not have;
+  * `g_proj` and `e_score_correction_bias` are claimed by no part.
+
+## 1. The release
+
+| | Laguna-S-2.1 |
+|---|---|
+| Layers | 48: layer 0 dense (SwiGLU 12,288), 1-47 routed |
+| Width | hidden 3072, vocabulary 100,352, untied head, RMSNorm eps 1e-6, pre-norm residual |
+| Attention | grouped-query, 8 key/value heads of 128. Every fourth layer (0, 4, ..., 44) is full attention with 48 query heads. The other 36 layers slide over 512 positions with 72 query heads |
+| Query and key norms | per-head RMSNorm over 128, before the rotation |
+| Rotary | full layers: theta 500,000, the first 64 of 128 dimensions, YaRN (factor 128 over 8,192, beta 32/1, attention factor 1.4852 on cos and sin). Sliding layers: theta 10,000, all 128 dimensions, unscaled. NeoX half rotation |
+| Output gate | `softplus(g_proj(x))`, one value per head (`g_proj` is hidden to heads), in f32 then cast, times the head's attention output before `o_proj` |
+| Router | BF16 logits over 256 experts, sigmoid in f32, plus a BF16 selection bias, top 10, the chosen scores renormalised and cast to BF16 |
+| Experts | 256 SwiGLU experts of 1,024 plus one ungated shared expert of 1,024. The routed sum is multiplied by 2.5, then the shared row is added. transformers sums the weighted expert rows in BF16 in ascending expert order |
+| Window | 1,048,576 positions |
+| Sampling | `generation_config.json`: temperature 1.0, top_k 20, top_p 1.0, min_p 0. End ids 2 and 24 |
+| Prompt | `chat_template.jinja` with `{% generation %}` tags, thinking on by default. Tool calls are `<tool_call>name<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>`, the format GLM's replies already use |
+
+The drafter (`DFlashLagunaForCausalLM`) has 6 sliding layers (512) of the same attention, with
+72 heads, a fused `qkv_proj` and the per-head softplus gate, and a dense SwiGLU of 12,288. It reads
+the target's hidden rows after layers 1, 10, 19, 29, 38 and 47. Each tap has its own RMSNorm, then
+`fc` (18,432 to 3,072) and `hidden_norm`. It drafts blocks of 16 from mask id 12, with
+`causal = true` inside the block. It shares the target's embedding and head. The release's
+`generation_config.json` names it with 15 speculative tokens.
+
+## 2. What the base does not have
+
+Each item is a new part kind or a new fact on an existing one. Everything else in section 1 is
+already served:
+
+* grouped-query attention with query and key norms, on Qwen;
+* sigmoid routing with a learned selection bias, on GLM and Inkling;
+* the BF16 token route with its held combine (D214, D216);
+* the dense SwiGLU layer;
+* the chat-template engine with `{% generation %}` tags;
+* the arg-key tool-call reply format;
+* sliding windows over a ring cache, on Dory and Inkling's attention bodies.
+
+| Id | Gap | Where |
+|---|---|---|
+| G1 | **Per-layer query heads.** The architecture already carries `heads` on each layer; the reader takes one count for the whole stack | architecture reader, layout shapes |
+| G2 | **The per-head softplus output gate** from its own projection. Today's grouped-query gate is Qwen's: sigmoid, one value per channel, folded into `q_proj` | description fact, host body, device kernels |
+| G3 | **A sliding window on the grouped-query body**, with each layer type's own rotary. The per-type rotary already parses (Dory's looped release keys it the same way); the base's host and device run one rotary for the stack. The sliding layers also need a **query group of 9** (72 query heads over 8 key/value heads, 18 over 2 at world 4): `token_attention_sm121` serves groups 1, 2, 3, 4, 6, 8 and 12, so the scan's only unresolved rows at sm121 are those layers' attention | host body, device attention (decode, verify, prefill) and its group-9 tiles, cache sizing |
+| G4 | **YaRN's attention factor on the rotated dimensions only.** DeepSeek's YaRN scales the softmax. Laguna's multiplies cos and sin, so only the first 64 dimensions of each query and key are scaled | rotary fact, host and device rotary |
+| G5 | **The routed scale, the ungated shared expert and BF16 router logits.** The token route has a route scale (Inkling's). Laguna applies it to the routed sum before the shared row is added. Its router rounds the logits to BF16 before the f32 sigmoid (`F.linear` in BF16, then `.float()`); the layout states that as the new fact `language.moe.router_logits = "bfloat16"`, which the base refuses by name until L2 runs it. Softcapping and weights-on-input are refused by name unless they are 0 and false | description facts, token route, combine |
+| G6 | **BF16 routed experts on the tensor cores**, for prefill chunks and for decode and verify rows. D214 and D216 owe this: the BF16 token route runs row passes | kernels, the stated route |
+| G7 | **Laguna's DFlash drafter**: a block drafter over tapped target rows, with Laguna's own layers | drafter kind, device drafter |
+| G8 | **The KV pool for sliding layers.** A sliding layer needs only its last 512 rows, but a pool page must still give a resumed lane exactly what a cold prefill would have built | KV layout, the pool leg |
+
+## 3. The lines of work
+
+Each line ends with its tests passing. The cluster gate runs once per line that moves device
+bits, in one window.
+
+* **L1. The layout and the reader.** `models/layouts/laguna.toml` states the release: the `[release]`
+  card, every config key read or ignored with a reason, the parts and their facts, and every tensor.
+  The reader learns the generic spellings: `num_attention_heads_per_layer`, `gating` and
+  `gating_types`, `mlp_layer_types`, and the rotary `attention_factor`. Laguna's skeleton (its
+  config, index and shard headers, with no weights) joins the lead's skeleton set. Done when the scan
+  of the real checkpoint shows no unknown key, no unclaimed tensor and no shape mismatch, and
+  `tests/plan_pins.rs` pins its plan.
+
+  What L1 found:
+  * Laguna's config names no routing rule (no `scoring_func`, no `topk_method`), so `onboard --emit`
+    cannot derive one. The layout states it as facts (`language.moe.router = "sigmoid"`,
+    `language.moe.selection_bias = "learned"`), which the layout applies to the typed stack. A
+    config that states either key is checked against the fact and refused when they disagree.
+  * `mlp_only_layers` and `decoder_sparse_step` are Qwen2-MoE's spellings; transformers' Laguna
+    does not read them, and `mlp_layer_types` decides. The reader reads both and refuses a document
+    where they disagree with `mlp_layer_types`, so neither is ignored.
+  * The release states no output limit, so `max_output_tokens` is the window, as Inkling's is.
+  * The scan of the real checkpoint's headers is clean: every config key read or ignored with a
+    reason, every tensor claimed, every shape as planned. Until L2 and L3 run them, the base
+    refuses what it does not build by name: the value table refuses the sliding layers and the
+    scaled rotary (`gqa_windowed_layers`, `gqa_rope_scaled`), and the host's open refuses the BF16
+    router logits and the softplus gate (`crates/sparkflash-engine/tests/described_laguna.rs`).
+* **L2. The host reference.** The host forward runs G1-G5 in the producer's types. A tiny Laguna
+  (random weights, two full and two sliding layers, a 16-position window, 8 experts) is generated
+  by transformers on the lead. Its logits for a fixed prompt are committed as a fixture. Done when
+  the host matches the fixture inside D206's near-tie band, and the derived parity gate serves it.
+* **L3. The device's attention.** G2-G4 on the grouped-query body, in all three passes. The
+  softplus gate fuses into the attention output as Qwen's sigmoid gate does. The window and the
+  per-layer rotary come from the stated walk's layer rows. Tensor cores everywhere: the MMA decode
+  and prefill bodies take the window. Done when the tiny Laguna serves on the device and agrees with
+  the host.
+* **L4. The device's experts.** G5 and G6: a BF16 grouped MMA body for chunks, and BF16 MMA expert
+  passes for decode and verify rows. The combine stays D216's held combine. Done when the tiny
+  Laguna agrees with the host at 1, 8 and 64 rows, and the BF16 passes beat the row passes on the
+  real shapes.
+* **L5. The real release.** Convert at world 4 and serve on 8011.
+  * Known answers.
+  * Teacher-forced agreement with the producer over the numerics corpus. The producer runs
+    transformers layer by layer on one node, because 219 GB does not fit in one node's memory.
+  * `numerics.py capture` twice, then register version 1 with a report.
+  * The served gate and decode at 1, 4 and 8.
+* **L6. The pool.** G8, and the pool leg of the parity gate (D221) on the tiny Laguna and the real
+  release. The cache sizes each layer by its own reach: a sliding layer holds a ring of 512 rows
+  (plus the verify block), a full layer the whole window. At 1M positions the 12 full layers'
+  keys and values are 12 x 2 x 8 x 128 x 2 bytes = 48 KiB a position before sharding, so the
+  sliding layers' rings are what keep the window inside memory. A pool page keeps the full layers'
+  rows and the sliding layers' last 512, which is everything a resumed lane's cold prefill would
+  have left in its rings.
+* **L7. The drafter.** Read vLLM's `laguna_dflash` and write the drafter's facts into
+  `models/drafters/`. Run its forward on the host against a transformers-style reference of the
+  drafter, then on the device. Done when it serves losslessly: greedy output equals the undrafted
+  output. Report its acceptance and the speed it buys at 1 and 8.
+* **L8. The battery.** Every registered release, as doc 11 S7, plus Laguna with and without the
+  drafter and with the pool.
+
+## 4. Checks
+
+* **Bits.** Laguna is new, so there is nothing to keep equal. Its version 1 is its first capture,
+  held to the producer by teacher-forced agreement. The other releases must not move: a line that
+  touches a shared body reruns their numerics check. G3 and G6 extend shared bodies, so a layer
+  without a window, or an FP8 expert, must take today's code path.
+* **The producer comparison** is what a new release has instead of a crate to match. The bars are
+  NUMERICS.md section 5's: the known answers, the release's own NLL on its free tokens, and
+  teacher-forced top-1 and mean absolute NLL against the producer. The producer runs in BF16 as
+  released.
+* **Lossless drafting.** A drafted greedy run must equal the undrafted one token for token.
+
+## 5. Decisions taken under the mandate
+
+* **The demonstration does not take production.** Production stays on Qwen4 at port 8000. Laguna
+  serves on 8011 inside windows, and production is restored after each one.
+* **The lead's rank file.** The lead's root disk has about 5 GB free. A world-4 rank file of Laguna
+  is about 55 GB, and every node's rank file lives on that node. Nothing is deleted to make room.
+  The lead's rank-0 file goes under the bulk-store mount. The three workers each have 230-500 GB
+  free and keep theirs local. A resident rank file is read once at boot, so the network read costs
+  load time, not decode speed. Only paged tables, which Laguna has none of, read the disk while
+  serving.
+* **Sampling and thinking defaults** follow the release, as D174 and D173 say: temperature 1.0 and
+  top_k 20, and thinking on unless the request turns it off.
+
+## 6. Out of scope
+
+* Laguna's other releases (XS.2, the GGUF builds).
+* FP8 or NVFP4 Laguna. The release is BF16, and the engine does not quantise a release by itself
+  (D124).
+* Switching production to Laguna. That is the owner's call after the report.

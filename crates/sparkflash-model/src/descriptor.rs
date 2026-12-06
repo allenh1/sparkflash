@@ -490,6 +490,17 @@ mod tests {
                 true,
             ),
             (
+                "poolside/Laguna-S-2.1",
+                "laguna-s-2.1-bf16",
+                "laguna",
+                "laguna",
+                "Laguna",
+                1_048_576,
+                1_048_576,
+                false,
+                true,
+            ),
+            (
                 "Qwen/Qwen3.6-35B-A3B-FP8",
                 "qwen3.6-35b-a3b-fp8",
                 "qwen3.6",
@@ -626,7 +637,7 @@ mod tests {
         assert_eq!(ids.len(), models.len(), "weight selectors must be unique");
         assert_eq!(default_model().weights_id, DEFAULT_WEIGHTS_ID);
         assert_eq!(default_model().id, DEFAULT_MODEL_ID);
-        assert_eq!(models.len(), 8, "the shipped layouts state eight releases");
+        assert_eq!(models.len(), 9, "the shipped layouts state nine releases");
     }
 
     #[test]

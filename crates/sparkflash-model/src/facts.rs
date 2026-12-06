@@ -197,6 +197,11 @@ fn model_facts(architecture: &Architecture) -> BTreeMap<String, FactValue> {
         put("rope_factor", FactValue::Float(scaling.factor));
         put("beta_fast", FactValue::Float(scaling.beta_fast));
         put("beta_slow", FactValue::Float(scaling.beta_slow));
+        // Stated only when the document states it, so a rule without it carries the facts it
+        // carried before.
+        if let Some(factor) = scaling.attention_factor {
+            put("rope_attention_factor", FactValue::Float(factor));
+        }
     }
     if let Some((q_lora, groups)) = first_mla {
         put(
@@ -232,12 +237,43 @@ fn model_facts(architecture: &Architecture) -> BTreeMap<String, FactValue> {
         );
     }
     // The grouped-query layers of an MLA or mixed stack, or of a grouped-query stack, and their
-    // one geometry.
-    let gqa_layers: Vec<&crate::architecture::Layer> = architecture
+    // one geometry. Layers that slide over a window (Laguna's) carry a second geometry of their
+    // own (`gqa_windowed_*`): their heads, window and rotary; [Architecture::unmodelled_features]
+    // names a stack whose two kinds differ in anything else.
+    let all_gqa: Vec<&crate::architecture::Layer> = architecture
         .layers
         .iter()
         .filter(|layer| gqa_stack || foreign_gqa(layer))
         .collect();
+    let (windowed, gqa_layers): (Vec<&crate::architecture::Layer>, Vec<_>) = all_gqa
+        .iter()
+        .partition(|layer| layer.attention.window.is_some());
+    if let Some(slide) = windowed.first() {
+        let indices = windowed.iter().map(|layer| layer.index as i64).collect();
+        put("gqa_windowed_layers", FactValue::Integers(indices));
+        put(
+            "gqa_windowed_heads",
+            FactValue::Integer(slide.attention.heads as i64),
+        );
+        put(
+            "gqa_window",
+            FactValue::Integer(slide.attention.window.unwrap_or(0) as i64),
+        );
+        put(
+            "gqa_windowed_rotary",
+            FactValue::Integer(slide.attention.rope.rotated_dims as i64),
+        );
+        put(
+            "gqa_windowed_rope_theta",
+            FactValue::Float(slide.attention.rope.theta),
+        );
+    }
+    let gqa_layers = if gqa_layers.is_empty() {
+        // A stack whose grouped-query layers all slide states them as its one geometry too.
+        windowed.clone()
+    } else {
+        gqa_layers
+    };
     if let Some(gqa) = gqa_layers.first() {
         let indices = gqa_layers.iter().map(|layer| layer.index as i64).collect();
         put("gqa_layers", FactValue::Integers(indices));
@@ -257,10 +293,19 @@ fn model_facts(architecture: &Architecture) -> BTreeMap<String, FactValue> {
         // Stated only when on, so a stack without the gate or the multimodal rotary carries
         // the facts it carried before.
         if let AttentionKind::Gqa {
-            output_gate: true, ..
+            output_gate: Some(gate),
+            ..
         } = gqa.attention.kind
         {
             put("gqa_output_gate", FactValue::Bool(true));
+            // Qwen's query-carried sigmoid gate is the form a stack states by the flag alone.
+            if gate != crate::architecture::OutputGate::QueryChannels {
+                put("gqa_gate_form", FactValue::Text(gate.name().to_owned()));
+            }
+        }
+        // The stack-wide YaRN facts above are this geometry's rotary scaling too.
+        if gqa.attention.rope.scaling.is_some() {
+            put("gqa_rope_scaled", FactValue::Bool(true));
         }
         if let Some(section) = gqa.attention.rope.mrope_section {
             put(

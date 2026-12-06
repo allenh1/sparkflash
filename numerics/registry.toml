@@ -273,6 +273,22 @@ evidence = "logprobs"
 captured = "2026-12-06"
 note = "Registered, not yet captured (D239). The S7 capture b22d4c59 (two free captures, equal to production's bin10) is kept in numerics/captures/qwen4/s7-w4-free.json for the registration that follows the producer floor."
 
+# Laguna-S-2.1 is registered before its first capture, as Inkling and Dory were: the entry names
+# the configuration, version and evidence and leaves `reference` and `fingerprint` out, so the
+# binary reports it unregistered until milestone 7's L5 captures version 1 at the arithmetic the
+# release serves on (docs/engine/12-laguna.md).
+[[config]]
+model = "poolside/Laguna-S-2.1"
+world = 4
+profile = "reference"
+plan = "tp"
+arch = "sm_121a"
+description = "0bf3f09f003382e7"
+version = 1
+evidence = "logprobs"
+captured = "2026-12-06"
+note = "Registered, not yet captured. Milestone 7 (doc 12): L5 captures version 1 and holds it to the producer by teacher-forced agreement."
+
 [[retired]]
 model = "nvidia/Qwen3.8-Flash-Next-NVFP4"
 world = 1

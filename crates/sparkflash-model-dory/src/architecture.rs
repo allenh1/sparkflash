@@ -56,7 +56,7 @@ mod tests {
         assert!(matches!(
             architecture.layers[0].attention.kind,
             AttentionKind::Gqa {
-                output_gate: true,
+                output_gate: Some(sparkflash_model::architecture::OutputGate::QueryChannels),
                 ..
             }
         ));

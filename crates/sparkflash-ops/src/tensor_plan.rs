@@ -28,7 +28,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use sparkflash_model::architecture::{Architecture, AttentionKind, Ffn, ScaleDType, WeightFormat};
+use sparkflash_model::architecture::{
+    Architecture, AttentionKind, Ffn, OutputGate, ScaleDType, WeightFormat,
+};
 use sparkflash_model::layout::{LayoutDtype, LayoutTensor, TensorSplit};
 use sparkflash_model::{TpAxis, TpPlan};
 use sparkflash_weights::{DType, TensorPlan, TensorSpec};
@@ -1190,13 +1192,29 @@ impl Builder {
                         o,
                         q_norm,
                         k_norm,
+                        g,
                     },
                 ) => {
                     let head_dim = layer.attention.head_dim;
                     let width = layer.attention.heads * head_dim;
                     let kv_width = kv_heads * head_dim;
-                    let query = if *output_gate { 2 * width } else { width };
+                    let query = if *output_gate == Some(OutputGate::QueryChannels) {
+                        2 * width
+                    } else {
+                        width
+                    };
+                    // A gate of its own projects the hidden row to one value a head, or one a
+                    // channel.
+                    let gate_rows = match output_gate {
+                        Some(OutputGate::OwnHeads) => Some(layer.attention.heads),
+                        Some(OutputGate::OwnChannels) => Some(width),
+                        Some(OutputGate::QueryChannels) | None => None,
+                    };
                     let attention = Role::Attention;
+                    if let (Some(rows), Some(g)) = (gate_rows, g) {
+                        // Split by head, as the query rows it gates.
+                        self.dense_linear(stem(g)?, rows, hidden, dense, attention, LinearSplit::Rows)?;
+                    }
                     self.dense_linear(
                         stem(q)?,
                         query,

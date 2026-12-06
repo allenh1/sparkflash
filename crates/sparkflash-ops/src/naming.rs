@@ -29,7 +29,7 @@
 //! [resolve] checks that the checkpoint holds each one.
 
 use sparkflash_model::Architecture;
-use sparkflash_model::architecture::{AttentionKind, Ffn, Residual};
+use sparkflash_model::architecture::{AttentionKind, Ffn, OutputGate, Residual};
 use sparkflash_weights::WeightSource;
 
 /// Every tensor a novel family's backbone reads, by name.
@@ -66,10 +66,12 @@ impl TensorNames {
                     o,
                     q_norm,
                     k_norm,
+                    g,
                 } => {
                     out.extend([q.clone(), k.clone(), v.clone(), o.clone()]);
                     out.extend(q_norm.iter().cloned());
                     out.extend(k_norm.iter().cloned());
+                    out.extend(g.iter().cloned());
                 }
                 AttentionNames::Gdn(gdn) => out.extend(gdn.all().into_iter().map(str::to_owned)),
                 // The family's part checks its own tensors when it opens.
@@ -134,6 +136,8 @@ pub enum AttentionNames {
         q_norm: Option<String>,
         /// Per-head key RMSNorm, when the checkpoint carries one.
         k_norm: Option<String>,
+        /// The output gate's own projection (`g_proj`), when the gate has one.
+        g: Option<String>,
     },
     /// Gated DeltaNet.
     Gdn(GdnNames),
@@ -303,6 +307,9 @@ pub struct NamingDialect {
     /// Whether the GDN projections are spelled `in_qkv` rather than `in_proj_qkv`.
     gdn_short: bool,
     router: &'static str,
+    /// The module that holds the selection's correction bias: the router (DeepSeek's, GLM's) or
+    /// the experts (Laguna's `mlp.experts.e_score_correction_bias`).
+    bias_root: &'static str,
     /// The shared expert's spelling: Qwen's `shared_expert` or DeepSeek's `shared_experts`.
     shared: &'static str,
     /// Whether a shared expert carries its scalar gate, or `None` to take the document's word.
@@ -324,6 +331,7 @@ impl NamingDialect {
             qk_norm: false,
             gdn_short: false,
             router: ROUTERS[0],
+            bias_root: ROUTERS[0],
             shared: SHARED_EXPERTS[0],
             shared_gate: None,
         }
@@ -424,6 +432,20 @@ impl NamingDialect {
             }
             None => ROUTERS[0],
         };
+        // The first layer whose selection adds a bias says where it is held.
+        let bias_root = architecture
+            .layers
+            .iter()
+            .find(|layer| matches!(&layer.ffn, Ffn::Moe(moe) if moe.selection_bias))
+            .map_or(Ok(router), |layer| {
+                let held = if router == "router" { "mlp.router" } else { "mlp.gate" };
+                let found = pick(
+                    layer.index,
+                    &[held, "mlp.experts"],
+                    ".e_score_correction_bias",
+                )?;
+                Ok::<_, String>(if found.ends_with("experts") { "experts" } else { router })
+            })?;
         // The first layer that holds a shared expert says how it is spelled.
         let shared = architecture
             .layers
@@ -453,6 +475,7 @@ impl NamingDialect {
             qk_norm,
             gdn_short,
             router,
+            bias_root,
             shared,
             shared_gate,
         })
@@ -487,8 +510,12 @@ impl NamingDialect {
             }
             let p = format!("{}.{}", self.layer_root, layer.index);
             let attention = match &layer.attention.kind {
-                AttentionKind::Gqa { .. } => {
+                AttentionKind::Gqa { output_gate, .. } => {
                     let a = format!("{p}.self_attn");
+                    let own_gate = matches!(
+                        output_gate,
+                        Some(OutputGate::OwnHeads | OutputGate::OwnChannels)
+                    );
                     AttentionNames::Gqa {
                         q: format!("{a}.q_proj.weight"),
                         k: format!("{a}.k_proj.weight"),
@@ -496,6 +523,7 @@ impl NamingDialect {
                         o: format!("{a}.o_proj.weight"),
                         q_norm: self.qk_norm.then(|| format!("{a}.q_norm.weight")),
                         k_norm: self.qk_norm.then(|| format!("{a}.k_norm.weight")),
+                        g: own_gate.then(|| format!("{a}.g_proj.weight")),
                     }
                 }
                 AttentionKind::Gdn(_) => {
@@ -527,7 +555,7 @@ impl NamingDialect {
                     router: format!("{p}.mlp.{}.weight", self.router),
                     bias: moe
                         .selection_bias
-                        .then(|| format!("{p}.mlp.{}.e_score_correction_bias", self.router)),
+                        .then(|| format!("{p}.mlp.{}.e_score_correction_bias", self.bias_root)),
                     experts: (0..moe.routed_experts)
                         .map(|expert| ExpertNames::under(&format!("{p}.mlp.experts.{expert}")))
                         .collect(),

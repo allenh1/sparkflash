@@ -16,7 +16,7 @@
 
 use sparkflash_model::architecture::{
     Activation, Architecture, Attention, AttentionKind, DenseMlp, Ffn, HyperConnection, Kda, Layer,
-    Moe, Quantization, Residual, Rope, ScaleDType, Score, WeightFormat,
+    Moe, OutputGate, Quantization, Residual, Rope, ScaleDType, Score, WeightFormat,
 };
 use sparkflash_model::{Target, TpPlan};
 use sparkflash_ops::PartsDeviceRank;
@@ -119,7 +119,7 @@ fn hybrid() -> Architecture {
     });
     let gqa = AttentionKind::Gqa {
         kv_heads: 8,
-        output_gate: true,
+        output_gate: Some(OutputGate::QueryChannels),
     };
     Architecture {
         looped: None,

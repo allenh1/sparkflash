@@ -1,0 +1,17 @@
+# Laguna-S-2.1 (BF16) runtime profile (milestone 7, docs/engine/12-laguna.md).
+#
+# Every setting here is installed whole at boot (doc 11 S3). The file states only what the device
+# serve applies (D228). Nothing about Laguna has been measured on the device yet, so it states the
+# release's window and leaves every other field at its default. The release's DFlash drafter is
+# milestone 7's L7; until it serves, the stack does not draft. The environment variables in
+# sparkflash_model::profile::ENV_OVERRIDES still override a field.
+
+model = "poolside/Laguna-S-2.1"
+family = "laguna"
+weights = "laguna-s-2.1-bf16"
+
+[runtime]
+context_tokens = 1048576
+
+[speculation]
+enabled = false

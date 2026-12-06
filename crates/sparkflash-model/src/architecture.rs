@@ -282,8 +282,8 @@ pub enum AttentionKind {
     Gqa {
         /// Key/value heads.
         kv_heads: usize,
-        /// Whether the output is multiplied by a learned gate.
-        output_gate: bool,
+        /// The learned gate the output is multiplied by before the output projection, if any.
+        output_gate: Option<OutputGate>,
     },
     /// Inkling-2 attention: GQA with a learned relative bias, no RoPE, a sink and a gate.
     Inkling {
@@ -294,6 +294,41 @@ pub enum AttentionKind {
     Gdn(Gdn),
     /// Kimi Delta Attention.
     Kda(Kda),
+}
+
+/// The learned gate a grouped-query layer multiplies its attention output by, before the output
+/// projection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputGate {
+    /// Qwen's (`attn_output_gate`): the query projection carries one gate value a channel,
+    /// interleaved with each head's query, through a sigmoid.
+    QueryChannels,
+    /// A projection of its own (`g_proj`, hidden to heads) through a softplus in f32, one value a
+    /// head broadcast over the head's channels (Laguna's `gating = "per-head"`).
+    OwnHeads,
+    /// A projection of its own (`g_proj`, hidden to heads x head width) through a softplus in
+    /// f32, one value a channel (Laguna's `gating = "per-element"`).
+    OwnChannels,
+}
+
+impl OutputGate {
+    /// The gate's name in a description's facts.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::QueryChannels => "query_channels",
+            Self::OwnHeads => "own_heads",
+            Self::OwnChannels => "own_channels",
+        }
+    }
+
+    /// The gate a description's fact names.
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        [Self::QueryChannels, Self::OwnHeads, Self::OwnChannels]
+            .into_iter()
+            .find(|gate| gate.name() == name)
+    }
 }
 
 /// The grouped low-rank output of MLA.
@@ -364,6 +399,10 @@ pub struct RopeScaling {
     pub beta_fast: f64,
     /// The YaRN slow correction bound.
     pub beta_slow: f64,
+    /// The factor a transformers-style YaRN multiplies the rotation's cos and sin by, when the
+    /// document states it (`attention_factor`). It scales only the rotated dimensions of each
+    /// query and key; a rule that does not state it keeps the engine's existing reading.
+    pub attention_factor: Option<f64>,
 }
 
 /// CSA2 compression on one layer.
@@ -1230,6 +1269,45 @@ impl Architecture {
         ] {
             if !typed && optional_bool(text, field).ok().flatten() == Some(true) {
                 found.push(format!("{field} ({what})"));
+            }
+        }
+        // A description states two grouped-query geometries at most: its full layers' and its
+        // windowed layers' (heads, window and rotary). Layers that differ otherwise are named.
+        let gqa: Vec<&Layer> = layers
+            .iter()
+            .filter(|layer| matches!(layer.attention.kind, AttentionKind::Gqa { .. }))
+            .collect();
+        if let Some(head) = gqa.first() {
+            let shared = |layer: &Layer| match layer.attention.kind {
+                AttentionKind::Gqa {
+                    kv_heads,
+                    output_gate,
+                } => Some((kv_heads, output_gate, layer.attention.head_dim)),
+                _ => None,
+            };
+            let own = |layer: &Layer| {
+                (
+                    layer.attention.heads,
+                    layer.attention.window,
+                    layer.attention.rope.rotated_dims,
+                    layer.attention.rope.theta.to_bits(),
+                    layer.attention.rope.scaling.clone(),
+                )
+            };
+            let first_of_kind = |windowed: bool| {
+                gqa.iter()
+                    .find(|layer| layer.attention.window.is_some() == windowed)
+            };
+            for layer in &gqa {
+                let kind = first_of_kind(layer.attention.window.is_some()).unwrap_or(head);
+                if shared(layer) != shared(head) || own(layer) != own(kind) {
+                    found.push(format!(
+                        "layer {} (grouped-query layers past two geometries, a full and a \
+                         windowed one, are not modelled)",
+                        layer.index
+                    ));
+                    break;
+                }
             }
         }
         if !engram && read_key(text, "engram_layer_head_vocab_sizes").is_some() {
@@ -2555,8 +2633,11 @@ pub const GDN_LAYER_TYPE: &str = "linear_attention";
 /// The keys a stack spells for its own attention (MLA, its compressor and its indexer, and the
 /// rotary scaling its long context is trained under) that a `gqa_attention` layer does not
 /// inherit: its geometry, and any rotary scaling, is the nested object's alone.
-const STACK_ATTENTION_KEYS: [&str; 27] = [
+const STACK_ATTENTION_KEYS: [&str; 30] = [
     "num_attention_heads",
+    "num_attention_heads_per_layer",
+    "gating",
+    "gating_types",
     "num_key_value_heads",
     "head_dim",
     "q_lora_rank",
@@ -2659,7 +2740,15 @@ fn attention(
             )));
         }
     }
-    let heads = required_usize(text, "num_attention_heads", "text_config")?;
+    // `num_attention_heads` is the stack's count, which a per-layer list overrides (transformers'
+    // Laguna fills the list with it when none is stated); it is read, and so claimed, either way.
+    let heads = match layer_heads(text, index)? {
+        Some(heads) => {
+            optional_usize(text, "num_attention_heads")?;
+            heads
+        }
+        None => required_usize(text, "num_attention_heads", "text_config")?,
+    };
     if heads == 0 {
         return Err(invalid(format!("layer {index} has zero query heads")));
     }
@@ -2784,13 +2873,23 @@ fn attention(
         ]
         .iter()
         .any(|field| read_key(text, field).is_some());
-        let output_gate = optional_bool(text, "attn_output_gate")?
+        let query_gate = optional_bool(text, "attn_output_gate")?
             .or(optional_bool(text, "use_output_gate")?)
             .unwrap_or_else(|| {
                 optional_string(text, "output_gate_type").is_some()
                     || declares_indexer
                     || read_key(text, "attention_output_gate_logit_scale_init").is_some()
             });
+        let output_gate = match own_output_gate(text, index)? {
+            Some(_) if query_gate => {
+                return Err(invalid(format!(
+                    "layer {index} states both a query-carried output gate and `gating`; a \
+                     layer runs one gate"
+                )));
+            }
+            Some(gate) => Some(gate),
+            None => query_gate.then_some(OutputGate::QueryChannels),
+        };
         AttentionKind::Gqa {
             kv_heads: optional_usize(text, "num_key_value_heads")?.unwrap_or(heads),
             output_gate,
@@ -2820,6 +2919,98 @@ fn attention(
         compression,
         indexer,
     })
+}
+
+/// The query heads of layer `index` when the document states one count a layer
+/// (`num_attention_heads_per_layer`, Laguna's spelling); None when it states one for the stack.
+/// The list must cover every layer, as the producer's configuration requires.
+/// Whether layer `index` routes by Qwen2-MoE's spelling (`mlp_only_layers`, then every
+/// `decoder_sparse_step`-th layer when the stack has experts), or None when neither key is stated.
+/// The base reads the layer kinds from `mlp_layer_types` or `first_k_dense_replace`; a checkpoint
+/// that also states these keys must agree with them, so no kind is served that one spelling denies.
+fn qwen2_moe_sparse(
+    text: &Value,
+    index: usize,
+    routed: Option<usize>,
+) -> Result<Option<bool>, ConfigError> {
+    let only = read_key(text, "mlp_only_layers");
+    let step = optional_usize(text, "decoder_sparse_step")?;
+    if only.is_none() && step.is_none() {
+        return Ok(None);
+    }
+    let only = usize_list(only)?;
+    let step = step.unwrap_or(1);
+    if step == 0 {
+        return Err(invalid("decoder_sparse_step is 0".to_string()));
+    }
+    Ok(Some(
+        !only.contains(&index)
+            && routed.is_some_and(|experts| experts > 0)
+            && (index + 1) % step == 0,
+    ))
+}
+
+fn layer_heads(text: &Value, index: usize) -> Result<Option<usize>, ConfigError> {
+    let heads = usize_list(read_key(text, "num_attention_heads_per_layer"))?;
+    if heads.is_empty() {
+        return Ok(None);
+    }
+    let layers = required_usize(text, "num_hidden_layers", "text_config")?;
+    if heads.len() != layers {
+        return Err(invalid(format!(
+            "num_attention_heads_per_layer lists {} counts for {layers} layers",
+            heads.len()
+        )));
+    }
+    Ok(Some(heads[index]))
+}
+
+/// The gate a grouped-query layer computes from a projection of its own, as `gating` states it
+/// (transformers' Laguna: `True` or `"per-head"` is one softplus value a head, any other value
+/// one a channel). `gating_types`, one form a layer, is not read by the producer; a list that
+/// disagrees with `gating` is refused rather than either one served.
+fn own_output_gate(text: &Value, index: usize) -> Result<Option<OutputGate>, ConfigError> {
+    fn form(name: &str, field: &str) -> Result<OutputGate, ConfigError> {
+        match name {
+            "per-head" | "per_head" => Ok(OutputGate::OwnHeads),
+            "per-element" | "per_element" => Ok(OutputGate::OwnChannels),
+            other => Err(invalid(format!(
+                "{field} {other:?} names no gate form (per-head or per-element)"
+            ))),
+        }
+    }
+    let stated = match read_key(text, "gating") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(true)) => Some(OutputGate::OwnHeads),
+        Some(Value::Bool(false)) => Some(OutputGate::OwnChannels),
+        Some(Value::String(name)) => Some(form(name, "gating")?),
+        Some(other) => return Err(invalid(format!("gating is {other}, not a gate form"))),
+    };
+    let per_layer = string_list(read_key(text, "gating_types"))?;
+    if per_layer.is_empty() {
+        return Ok(stated);
+    }
+    let layers = required_usize(text, "num_hidden_layers", "text_config")?;
+    if per_layer.len() != layers {
+        return Err(invalid(format!(
+            "gating_types lists {} forms for {layers} layers",
+            per_layer.len()
+        )));
+    }
+    let listed = form(&per_layer[index], "gating_types")?;
+    match stated {
+        Some(gate) if gate == listed => Ok(Some(gate)),
+        Some(gate) => Err(invalid(format!(
+            "layer {index}: gating states {} but gating_types states {}; the producer reads \
+             gating alone",
+            gate.name(),
+            listed.name()
+        ))),
+        None => Err(invalid(format!(
+            "gating_types states a gate for layer {index} but gating states none; the producer \
+             reads gating alone"
+        ))),
+    }
 }
 
 /// Whether MLA's output takes the learned gate `gated_mla` declares; a gate of a kind other than
@@ -2966,6 +3157,20 @@ fn ffn(
         }
         None => routed.is_some() && index >= first_dense,
     };
+    if let Some(sparse) = qwen2_moe_sparse(text, index, routed)? {
+        if sparse != is_moe {
+            return Err(invalid(format!(
+                "layer {index} is {} by mlp_only_layers and decoder_sparse_step but {} by {}",
+                if sparse { "routed" } else { "dense" },
+                if is_moe { "routed" } else { "dense" },
+                if selected_by_name.is_some() {
+                    "mlp_layer_types"
+                } else {
+                    "first_k_dense_replace"
+                }
+            )));
+        }
+    }
     if !is_moe {
         return Ok(Ffn::Dense(dense()?));
     }
@@ -2990,6 +3195,32 @@ fn ffn(
         .ok_or_else(|| invalid(format!("layer {index} has no MoE intermediate width")))?;
     let shared_intermediate =
         optional_usize(text, "shared_expert_intermediate_size")?.unwrap_or(expert_intermediate);
+    // Laguna's spellings of two router variants the engine does not run: refused by name unless
+    // they state the plain router.
+    if let Some(cap) = optional_f64(text, "moe_router_logit_softcapping")?
+        && cap != 0.0
+    {
+        return Err(invalid(format!(
+            "moe_router_logit_softcapping {cap}: a softcapped router is not run"
+        )));
+    }
+    if optional_bool(text, "moe_apply_router_weight_on_input")? == Some(true) {
+        return Err(invalid(
+            "moe_apply_router_weight_on_input: weighting the expert's input rather than its \
+             output is not run",
+        ));
+    }
+    let routed_scaling = match (
+        optional_f64(text, "routed_scaling_factor")?,
+        optional_f64(text, "moe_routed_scaling_factor")?,
+    ) {
+        (Some(one), Some(other)) if one != other => {
+            return Err(invalid(format!(
+                "routed_scaling_factor {one} and moe_routed_scaling_factor {other} disagree"
+            )));
+        }
+        (one, other) => one.or(other).unwrap_or(1.0),
+    };
     Ok(Ffn::Moe(Moe {
         routed_experts,
         active_experts: required_usize(text, "num_experts_per_tok", "text_config")?,
@@ -3000,7 +3231,7 @@ fn ffn(
         shared_gated: optional_usize(text, "n_shared_experts")?.is_none()
             && optional_usize(text, "shared_expert_intermediate_size")?.is_some(),
         score: score(optional_string(text, "scoring_func").as_deref())?,
-        routed_scaling: optional_f64(text, "routed_scaling_factor")?.unwrap_or(1.0),
+        routed_scaling,
         norm_topk: optional_bool(text, "norm_topk_prob")?.unwrap_or(true),
         selection_bias: optional_string(text, "topk_method").as_deref() == Some("noaux_tc"),
         group_limit: group_limit(text)?,
@@ -3070,6 +3301,23 @@ fn rope(
     let scaling = if ratio == 0 && read_key(text, "compress_ratios").is_some() {
         None
     } else {
+        // A scaling rule named with nothing to scale by is refused, never served unscaled.
+        // `default` and Qwen2-VL's legacy `mrope` name the unscaled rotation.
+        if let Some(value) = scaling_json {
+            let named =
+                optional_string(value, "rope_type").or_else(|| optional_string(value, "type"));
+            let sized = optional_f64(value, "factor")?.is_some()
+                || optional_usize(value, "original_max_position_embeddings")?
+                    .is_some_and(|length| length > 0);
+            if let Some(named) =
+                named.filter(|named| !matches!(named.as_str(), "default" | "mrope"))
+                && !sized
+            {
+                return Err(invalid(format!(
+                    "rope_type {named:?} states no factor and no original length to scale by"
+                )));
+            }
+        }
         scaling_json
             .filter(|value| {
                 optional_f64(value, "factor").ok().flatten().is_some()
@@ -3098,6 +3346,7 @@ fn rope(
                     .ok()
                     .flatten()
                     .unwrap_or(1.0),
+                attention_factor: optional_f64(value, "attention_factor").ok().flatten(),
             })
     };
     let mrope_section = parameters
@@ -4186,6 +4435,198 @@ mod tests {
         );
     }
 
+    /// A four-layer document in Laguna's spelling (doc 12 L1): a full layer with 4 query heads
+    /// and three sliding ones with 6, a per-head gate from `g_proj`, Qwen2-MoE's dense-layer keys
+    /// beside `mlp_layer_types`, and each layer type's own rotary.
+    fn laguna_like() -> serde_json::Value {
+        serde_json::from_str(
+            r#"{
+    "architectures": ["LagunaForCausalLM"],
+    "model_type": "laguna",
+    "torch_dtype": "bfloat16",
+    "vocab_size": 64,
+    "hidden_size": 16,
+    "intermediate_size": 32,
+    "num_hidden_layers": 4,
+    "num_attention_heads": 4,
+    "num_attention_heads_per_layer": [4, 6, 6, 6],
+    "num_key_value_heads": 2,
+    "head_dim": 8,
+    "max_position_embeddings": 1024,
+    "rms_norm_eps": 1e-6,
+    "tie_word_embeddings": false,
+    "attention_bias": false,
+    "attention_dropout": 0.0,
+    "use_cache": true,
+    "router_aux_loss_coef": 0.0,
+    "num_experts": 8,
+    "num_experts_per_tok": 2,
+    "moe_intermediate_size": 8,
+    "shared_expert_intermediate_size": 8,
+    "norm_topk_prob": true,
+    "moe_routed_scaling_factor": 2.5,
+    "moe_router_logit_softcapping": 0.0,
+    "moe_apply_router_weight_on_input": false,
+    "mlp_only_layers": [0],
+    "decoder_sparse_step": 1,
+    "mlp_layer_types": ["dense", "sparse", "sparse", "sparse"],
+    "gating": "per-head",
+    "gating_types": ["per_head", "per_head", "per_head", "per_head"],
+    "sliding_window": 16,
+    "layer_types": [
+        "full_attention",
+        "sliding_attention",
+        "sliding_attention",
+        "sliding_attention"
+    ],
+    "rope_parameters": {
+        "full_attention": {
+            "rope_type": "yarn",
+            "rope_theta": 500000.0,
+            "factor": 4.0,
+            "original_max_position_embeddings": 256,
+            "beta_fast": 32.0,
+            "beta_slow": 1.0,
+            "attention_factor": 1.25,
+            "partial_rotary_factor": 0.5
+        },
+        "sliding_attention": {
+            "rope_type": "default",
+            "rope_theta": 10000.0,
+            "partial_rotary_factor": 1.0
+        }
+    }
+}"#,
+        )
+        .expect("the test document is JSON")
+    }
+
+    fn laguna_with(edit: impl FnOnce(&mut serde_json::Value)) -> Result<Architecture, String> {
+        let mut text = laguna_like();
+        edit(&mut text);
+        Architecture::from_json(&text.to_string()).map_err(|error| error.to_string())
+    }
+
+    /// Laguna's spellings read into the generic stack: per-layer query heads, its own per-head
+    /// gate, a window on the sliding layers alone, each type's rotary (YaRN's attention factor on
+    /// the full layers), the routed scale, a dense first layer, and (from the shipped layout) the
+    /// sigmoid router with its learned selection bias and an ungated shared expert.
+    #[test]
+    fn a_laguna_document_reads_into_the_generic_stack() {
+        let architecture = laguna_with(|_| {}).expect("the Laguna-shaped document parses");
+        let heads: Vec<usize> = architecture
+            .layers
+            .iter()
+            .map(|layer| layer.attention.heads)
+            .collect();
+        assert_eq!(heads, [4, 6, 6, 6]);
+        for layer in &architecture.layers {
+            assert_eq!(
+                layer.attention.kind,
+                AttentionKind::Gqa {
+                    kv_heads: 2,
+                    output_gate: Some(OutputGate::OwnHeads),
+                },
+                "layer {}",
+                layer.index
+            );
+        }
+        let full = &architecture.layers[0].attention;
+        assert_eq!(full.window, None);
+        assert_eq!(full.rope.theta, 500_000.0);
+        assert_eq!(full.rope.rotated_dims, 4);
+        let scaling = full.rope.scaling.as_ref().expect("the full layer's YaRN");
+        assert_eq!(scaling.factor, 4.0);
+        assert_eq!(scaling.original_seq_len, 256);
+        assert_eq!(scaling.attention_factor, Some(1.25));
+        for layer in &architecture.layers[1..] {
+            assert_eq!(layer.attention.window, Some(16), "layer {}", layer.index);
+            assert_eq!(layer.attention.rope.theta, 10_000.0);
+            assert_eq!(layer.attention.rope.rotated_dims, 8);
+            assert_eq!(layer.attention.rope.scaling, None);
+        }
+        assert!(matches!(architecture.layers[0].ffn, Ffn::Dense(_)));
+        for layer in &architecture.layers[1..] {
+            let Ffn::Moe(moe) = &layer.ffn else {
+                panic!("layer {} routes", layer.index);
+            };
+            assert_eq!(moe.routed_scaling, 2.5);
+            assert_eq!(moe.score, Score::Sigmoid, "the layout's router");
+            assert!(moe.selection_bias, "the layout's learned bias");
+            assert!(!moe.shared_gated, "the layout's ungated shared expert");
+            assert!(moe.norm_topk);
+        }
+        let per_element = laguna_with(|text| {
+            text["gating"] = "per-element".into();
+            text["gating_types"] =
+                serde_json::json!(["per_element", "per_element", "per_element", "per_element"]);
+        })
+        .expect("a per-element gate");
+        assert_eq!(
+            per_element.layers[1].attention.kind,
+            AttentionKind::Gqa {
+                kv_heads: 2,
+                output_gate: Some(OutputGate::OwnChannels),
+            }
+        );
+    }
+
+    /// Every Laguna spelling the base does not run, or that disagrees with another, is refused
+    /// by name rather than read one way.
+    #[test]
+    fn laguna_spellings_the_base_cannot_honour_are_refused_by_name() {
+        let refused = |what: &str, edit: &dyn Fn(&mut serde_json::Value), expected: &str| {
+            let error = laguna_with(|text| edit(text)).expect_err(what);
+            assert!(error.contains(expected), "{what}: {error}");
+        };
+        refused(
+            "a short head list",
+            &|text| text["num_attention_heads_per_layer"] = serde_json::json!([4, 6, 6]),
+            "num_attention_heads_per_layer lists 3 counts for 4 layers",
+        );
+        refused(
+            "gate forms that disagree",
+            &|text| text["gating_types"][2] = "per_element".into(),
+            "gating_types",
+        );
+        refused(
+            "a softcapped router",
+            &|text| text["moe_router_logit_softcapping"] = 30.0.into(),
+            "moe_router_logit_softcapping",
+        );
+        refused(
+            "weights on the expert's input",
+            &|text| text["moe_apply_router_weight_on_input"] = true.into(),
+            "moe_apply_router_weight_on_input",
+        );
+        refused(
+            "two routed scales",
+            &|text| text["routed_scaling_factor"] = 1.0.into(),
+            "disagree",
+        );
+        refused(
+            "dense layers that disagree",
+            &|text| text["mlp_only_layers"] = serde_json::json!([0, 2]),
+            "mlp_only_layers and decoder_sparse_step",
+        );
+        refused(
+            "a named scaling with nothing to scale by",
+            &|text| {
+                let full = &mut text["rope_parameters"]["full_attention"];
+                full.as_object_mut().expect("an object").remove("factor");
+                full.as_object_mut()
+                    .expect("an object")
+                    .remove("original_max_position_embeddings");
+            },
+            "states no factor and no original length",
+        );
+        refused(
+            "a stated softmax beside the layout's sigmoid",
+            &|text| text["scoring_func"] = "softmax".into(),
+            "language.moe.router",
+        );
+    }
+
     fn count<F: Fn(&Layer) -> bool>(architecture: &Architecture, predicate: F) -> usize {
         architecture
             .layers
@@ -4221,7 +4662,7 @@ mod tests {
             &layer.attention.kind,
             AttentionKind::Gqa {
                 kv_heads: 2,
-                output_gate: false
+                output_gate: None
             }
         )));
         assert!(
@@ -4249,7 +4690,7 @@ mod tests {
         assert!(matches!(
             ungated.layers[0].attention.kind,
             AttentionKind::Gqa {
-                output_gate: false,
+                output_gate: None,
                 ..
             }
         ));
@@ -4261,7 +4702,7 @@ mod tests {
         assert!(matches!(
             gated.layers[0].attention.kind,
             AttentionKind::Gqa {
-                output_gate: true,
+                output_gate: Some(OutputGate::QueryChannels),
                 ..
             }
         ));
@@ -5733,11 +6174,16 @@ mod tests {
             // entries; the joint declaration adds the per-block expert formats, which is the one
             // field that moved this digest from 0x4632_a934_d263_eaa1 (measured 2026-11-24, and
             // the only difference in the {:#?} text).
-            0xbc06_4714_6882_6ee1,
+            // It moved (2026-12-06, milestone 7 L1) by two field changes alone: grouped-query
+            // attention's `output_gate: bool` became `Option<OutputGate>` (Laguna's own gate), and
+            // the rotary scaling carries YaRN's `attention_factor` (None here). With `None` spelled
+            // `false`, `Some(QueryChannels)` spelled `true` and the factor line removed, DeepSeek and
+            // Dory hash to their earlier pins (0xbc06_4714_6882_6ee1, 0xb454_ed3d_93ad_9c10).
+            0xa51c_b6f4_f9db_17d5,
             // Dory's layout supplies layout_vars (the attention and MLP widths), so its
             // parse carries those four facts and does not hash at the field's default. Its
             // digest moved with the DeepSeek one, by the same joint expert-format field.
-            0xb454_ed3d_93ad_9c10,
+            0x0ee8_bb83_522c_bfe2,
             // GLM's layout states its vision tower's wiring (RMSNorm at rms_norm_eps, q/k norm,
             // attention bias, SwiGLU MLP and merger, conv downsample; d9029a63), moving its digest
             // from 0x25a3_8b8d_51cf_6d38. It moved again (2026-12-05, d8cfd671, D225) by its
@@ -5782,9 +6228,12 @@ mod tests {
             // All three moved again (2026-12-05, d8cfd671, D225) by their layouts' image alpha
             // alone (`drop` -> `blend` onto white): with `alpha = "drop"` and no background they
             // hash to 0x626b_ea1d_4d4a_60b9, 0x6e7c_b8cf_cc0f_95af and 0x2302_ae4b_0a61_26fd.
-            0x8813_96a7_f58b_0342,
-            0x3170_a8dd_9681_9098,
-            0xe1ad_ff17_19e2_51ce,
+            // All three moved again (2026-12-06, milestone 7 L1) by the same two field changes as
+            // DeepSeek's: with them spelled the old way they hash to 0x8813_96a7_f58b_0342,
+            // 0x3170_a8dd_9681_9098 and 0xe1ad_ff17_19e2_51ce.
+            0xc875_5c75_48ce_37d0,
+            0x6503_03c6_188e_a358,
+            0xbbaf_1021_5f02_878e,
         ];
         let mut moved = Vec::new();
         for ((name, text), pin) in RELEASED.iter().zip(pinned) {
