@@ -3474,30 +3474,11 @@ impl DeviceLayer<'_> {
             .and_then(|body| body.rows(&cx, Deviceptr(rows.b.stream), Deviceptr(ids), n))
             .map_err(|error| format!("width-free embedding: {error}"))?;
         // A prefill chunk's image rows: no exchanged gather carries the tower rank's splice here,
-        // so every rank ran the tower and widens the encoded rows over the placeholder's with the
-        // same body, the encoded image standing for the table.
+        // so every rank ran the tower and widens the encoded rows over the placeholder's. A stack
+        // that norms its embedding writes them again after that norm ([Self::widen_image_rows]).
         if spans {
-            let (run_ids, runs) = self.vision_image_runs()?;
-            let row = streams * self.dim;
-            for run in runs {
-                if run.offset + run.count > n {
-                    return Err(format!(
-                        "width-free embedding: image rows {}..{} pass the chunk's {n}",
-                        run.offset,
-                        run.offset + run.count
-                    ));
-                }
-                sparkflash_ops::roles::Embed::new(free.embed, run.slot, self.dim, streams)
-                    .and_then(|body| {
-                        body.rows(
-                            &cx,
-                            Deviceptr(rows.b.stream + (run.offset * row * 4) as u64),
-                            Deviceptr(run_ids.0 + (run.ids_at * 4) as u64),
-                            run.count,
-                        )
-                    })
-                    .map_err(|error| format!("width-free embedding: image rows: {error}"))?;
-            }
+            self.widen_image_rows(&cx, rows.b.stream, n)
+                .map_err(|error| format!("width-free embedding: {error}"))?;
         }
         if total > n {
             let row = streams * self.dim;
@@ -3511,6 +3492,56 @@ impl DeviceLayer<'_> {
                 ),
             )
             .map_err(|error| format!("width-free embedding: {error}"))?;
+        }
+        Ok(())
+    }
+
+    /// Widens the chunk's encoded image rows over their placeholders' rows of `stream` (`n` rows
+    /// of the stack's streams, the chunk's first at `stream`), with the width-free embedding's
+    /// token body, the encoded image standing for the table. Nothing when the chunk has none.
+    ///
+    /// The producers scatter an image's rows into the embedded prompt after every embedding
+    /// step, so a stack that norms its embedding (Inkling's block residual) calls this again on
+    /// the normed rows: the norm is the text's alone.
+    ///
+    /// # Errors
+    /// A run past the chunk's rows, no width-free body, or the driver.
+    pub(super) fn widen_image_rows(
+        &self,
+        cx: &RowsCx<TiledLinear<'_>>,
+        stream: u64,
+        n: usize,
+    ) -> Result<(), String> {
+        let (run_ids, runs) = self.vision_image_runs()?;
+        if runs.is_empty() {
+            return Ok(());
+        }
+        let embed = self
+            .stated
+            .as_ref()
+            .and_then(|stated| stated.width_free.as_ref())
+            .ok_or("image rows: the rows family is built at this width")?
+            .embed;
+        let streams = self.hc_mult;
+        let row = streams * self.dim;
+        for run in runs {
+            if run.offset + run.count > n {
+                return Err(format!(
+                    "image rows {}..{} pass the chunk's {n}",
+                    run.offset,
+                    run.offset + run.count
+                ));
+            }
+            sparkflash_ops::roles::Embed::new(embed, run.slot, self.dim, streams)
+                .and_then(|body| {
+                    body.rows(
+                        cx,
+                        Deviceptr(stream + (run.offset * row * 4) as u64),
+                        Deviceptr(run_ids.0 + (run.ids_at * 4) as u64),
+                        run.count,
+                    )
+                })
+                .map_err(|error| format!("image rows: {error}"))?;
         }
         Ok(())
     }
