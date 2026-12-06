@@ -4,7 +4,7 @@
   "fingerprint": "1886df61cb3b97fa8c1c8c540327d62ac57ae016c386d7dc9a324ac2109ceefb",
   "forced_from": {
     "fingerprint": "a6f415ff97ee8f58ef939e2fc3099e1db671562cf94e4fd4ab5755c4e62ba541",
-    "reference": "/home/allenh1/cluster-tests/20261120T001806Z/inkling2-anchor-v2-a.json"
+    "reference": "references/inkling2-anchor-v2.json"
   },
   "key": {
     "arch": "sm_121a",

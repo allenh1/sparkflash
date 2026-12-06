@@ -16,10 +16,10 @@ limitations under the License.
 
 # Coverage dumps and the growing suite
 
-Qwen3.8 world 1's swept dump is committed at 24,494 of 24,576 routed slots (99.67%) and is named
-by Qwen's `[[coverage]]` row. The aggregate `[prerequisites] coverage` flag is false because
-GLM-5.3, Inkling-2 and Dory1.0 have no coverage row, so an unapproved bump on any of them is
-refused. Do not add a dump that was not produced by a serving run; a synthetic fixture belongs in
+Qwen3.8 world 1's swept dump is committed at 24,494 of 24,576 routed slots (99.67%) and GLM-5.3
+world 4's at 12,096 of 12,096 (100%), each named by its model's `[[coverage]]` row. The aggregate
+`[prerequisites] coverage` flag is false because Inkling-2 and Dory1.0 have no coverage row, so
+an unapproved bump on either is refused; GLM-5.3's passes both prerequisites. Do not add a dump that was not produced by a serving run; a synthetic fixture belongs in
 the self-tests, not here.
 
 ## The bar, and the judge
@@ -106,12 +106,13 @@ prompt the sweep sent.
 
 ## Estimate for Qwen3.8
 
-24,576 routed slots. The two real runs reached 92-93%, leaving about 1,720-1,966 of them (the
+24,576 routed slots. The two early runs reached 92-93%, leaving about 1,720-1,966 of them (the
 judge's rounded gap is 1,800-2,000). Taken as a bracket (240 inputs at 92%, 330 at 93%), the
 difference is 246 slots over 90 inputs, about 2.7 new slots per input at the tail, so closing the
-remaining gap needs roughly 650-750 *contributing* prompts. A greedy sweep discards non-contributors, so budget 1,500-2,500 measured candidates for
-650-800 kept. This is an estimate from the two runs' marginal rate, not a measured coverage claim;
-the only real numbers are 92-93% after 240-330 inputs.
+remaining gap needed roughly 650-750 *contributing* prompts. A greedy sweep discards
+non-contributors, so budget 1,500-2,500 measured candidates for 650-800 kept. The sweep then
+reached **24,494 of 24,576 (99.67%) over 416 inputs** — the committed dump's record, 82 slots short —
+and the 650-750 figure is the estimate that sized it.
 
 ## The window command
 

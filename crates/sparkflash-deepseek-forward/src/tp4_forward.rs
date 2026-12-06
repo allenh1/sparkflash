@@ -2896,7 +2896,12 @@ pub fn token_stage(request: &TokenStageRequest<'_>) -> TokenStageOutcome {
 /// and change no arithmetic, launch, allocation or ordering.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 fn setup_trace_on() -> bool {
-    std::env::var_os("SPARKFLASH_SETUP_TRACE").is_some()
+    // A switch is a typed profile field with an ENV_OVERRIDES alias, never a direct environment
+    // read at its point of use (docs/arm-reference.md).
+    sparkflash_model::active_profile()
+        .diagnostics
+        .setup_trace
+        .unwrap_or(false)
 }
 
 /// Runs the forward loop with the live arena and bind: the only place the arena pointers are used.
@@ -16696,6 +16701,16 @@ impl crate::layer_device::LayerStages for DeviceLayer<'_> {
             // 384, eight at the second shape's 64. A released grid here would have every block past
             // the expert count score a gate row that is not in the expert's weight and write a
             // score column past the row.
+            // A count that is not whole blocks would leave the tail experts unscored and a count
+            // below one block would launch zero blocks, so it is refused rather than truncated.
+            if !experts
+                .is_multiple_of(sparkflash_kernels::moe_routed_device::OPT_ROUTER_EXPERTS_PER_BLOCK)
+            {
+                return Err(format!(
+                    "layer device stage moe_router: {experts} experts are not whole blocks of {}",
+                    sparkflash_kernels::moe_routed_device::OPT_ROUTER_EXPERTS_PER_BLOCK
+                ));
+            }
             let blocks = u32::try_from(
                 experts / sparkflash_kernels::moe_routed_device::OPT_ROUTER_EXPERTS_PER_BLOCK,
             )

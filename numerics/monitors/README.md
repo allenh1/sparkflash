@@ -27,7 +27,8 @@ The first real pair is here:
 
 - `glm53-tp4-v1-reference.json` — GLM-5.3 at world 4 with `SPARKFLASH_DECODE_MMA=off`, whose
   decode runs the tiled row GEMV (version 1's arithmetic).
-- `glm53-tp4-v2-candidate.json` — the shipped default, the FP8 few-row body (version 2).
+- `glm53-tp4-v2-candidate.json` — version 2's default, the FP8 few-row body (version 3
+  retired it for the tiled row GEMV, which is what ships now).
 
 Both ran the probe `decode-position-20` at position 20 with four rows, sampled the same 8 of 4096
 hidden values, and hold the same 42 MoE layers.

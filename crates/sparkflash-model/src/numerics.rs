@@ -133,6 +133,7 @@ pub const ARITHMETIC_FIELDS: &[&str] = &[
 /// Every [crate::profile::ENV_OVERRIDES] field is in exactly one of the two lists; a test keeps a
 /// new override from landing unclassified.
 pub const NEUTRAL_FIELDS: &[&str] = &[
+    "diagnostics.setup_trace",
     "runtime.context_tokens",
     "runtime.concurrency",
     "runtime.lane_memory_mb",

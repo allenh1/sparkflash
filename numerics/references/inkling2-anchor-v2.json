@@ -3,8 +3,8 @@
   "evidence": "logprobs",
   "fingerprint": "a6f415ff97ee8f58ef939e2fc3099e1db671562cf94e4fd4ab5755c4e62ba541",
   "floor": {
-    "against": "7850cffc, the pre-change row-GEMV build (binary sha256 32b7bd03e74397cf0155b73fc2699c2ae65f5c8282bbde000d9096c16050ca50), teacher-forced on this capture's own 970 greedy tokens",
-    "explanation": "The '2+2=' known answer decodes '5' on the pre-change build too, with the identical text and 970/970 identical greedy tokens; it is the small model's own answer, not a regression, and the capital and opener answers are correct. The forced distance against 7850cffc is a precision tail: top-1 agreement 100%, mean |delta NLL| 1.69e-04, max 7.31e-02 nat, with 0 of the worst 20 positions at position 0 and the worst 20 spread over 7 of the 8 prompts.",
+    "against": "7850cffc, the pre-change row-GEMV build (binary sha256 32b7bd03e74397cf0155b73fc2699c2ae65f5c8282bbde000d9096c16050ca50), teacher-forced on the version-2 reference capture's 970 greedy tokens, which is the comparison this replacement is recorded on",
+    "explanation": "The anchor's own replay over its 128 scored positions scores exactly zero (the version-2 reference is teacher-forced from it); this block records the replacement's justification, a 970-position comparison. The '2+2=' known answer decodes '5' on the pre-change build too, with the identical text and 970/970 identical greedy tokens; it is the small model's own answer, not a regression, and the capital and opener answers are correct. The forced distance against 7850cffc is a precision tail: top-1 agreement 100%, mean |delta NLL| 1.69e-04, max 7.31e-02 nat, with 0 of the worst 20 positions at position 0 and the worst 20 spread over 7 of the 8 prompts.",
     "forced": {
       "max_abs_delta": 0.073075,
       "mean_abs_delta": 0.00016914,

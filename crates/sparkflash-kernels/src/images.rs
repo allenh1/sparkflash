@@ -547,6 +547,20 @@ impl Image {
                 "moe_router_sm121",
                 "moe_router_topk_sm121",
                 "mxfp8_quantize_activations_sm121",
+                // kernels/routed_format_sm121.cu: the stored-format routed-expert route, one
+                // gate/up and down pair a stored format and tensor-wide convention, plus the
+                // row widener the BF16-activation arms read.
+                "routed_format_down_fp8_bf16_sm121",
+                "routed_format_down_fp8_sm121",
+                "routed_format_down_mxfp8_row_sm121",
+                "routed_format_down_nvfp4_inkling_sm121",
+                "routed_format_down_nvfp4_qwen_sm121",
+                "routed_format_gate_up_fp8_bf16_sm121",
+                "routed_format_gate_up_fp8_sm121",
+                "routed_format_gate_up_mxfp8_row_sm121",
+                "routed_format_gate_up_nvfp4_inkling_sm121",
+                "routed_format_gate_up_nvfp4_qwen_sm121",
+                "routed_format_widen_sm121",
                 "opt_bulk_attn",
                 "opt_bulk_engram_embed",
                 "opt_bulk_engram_post",

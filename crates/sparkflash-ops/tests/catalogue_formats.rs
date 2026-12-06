@@ -80,18 +80,29 @@ fn the_mxfp4_experts_are_not_nvfp4_or_mxfp8() {
                 continue;
             };
             if format.values() == sparkflash_model::format::FormatValues::Fp4E2M1 {
+                // A 4-bit body's arithmetic is its scale convention: the power-of-two row form
+                // is MXFP4, and the per-16-group plus tensor-wide form is NVFP4. The mask must
+                // name the arithmetic the format states, and an MXFP4 body must not also
+                // claim the NVFP4 one - that was the old table's position-filled bug.
+                let expected = precision_of_stored(format);
                 assert!(
-                    symbol.accepts(Precision::MxFp4),
-                    "{} decodes {} but does not accept MXFP4",
+                    symbol.accepts(expected),
+                    "{} decodes {} but does not accept {expected:?}",
                     symbol.name,
                     format.describe()
                 );
-                assert_eq!(
-                    precision_of_stored(format),
-                    Precision::MxFp4,
-                    "{}: a 4-bit format is its own arithmetic",
+                assert!(
+                    matches!(expected, Precision::MxFp4 | Precision::NvFp4),
+                    "{}: a 4-bit format is a 4-bit arithmetic, not {expected:?}",
                     symbol.name
                 );
+                if expected == Precision::MxFp4 {
+                    assert!(
+                        !symbol.accepts(Precision::NvFp4),
+                        "{} decodes MXFP4 but also claims NVFP4",
+                        symbol.name
+                    );
+                }
             }
         }
     }

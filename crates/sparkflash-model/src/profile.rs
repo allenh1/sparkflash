@@ -512,6 +512,8 @@ pub struct DiagnosticsProfile {
     pub device_diff_dump: Option<String>,
     /// Directory for the rows path's per-layer stream dump of the first prefill.
     pub rows_dump: Option<String>,
+    /// Print the setup milestone lines while a wide second shape opens.
+    pub setup_trace: Option<bool>,
     /// Generate measurement-only tokens.
     pub generate: Option<bool>,
     /// Print the per-position argmax.
@@ -760,6 +762,7 @@ pub const ENV_OVERRIDES: &[(&str, &str)] = &[
         "diagnostics.device_diff_dump",
     ),
     ("SPARKFLASH_ROWS_DUMP", "diagnostics.rows_dump"),
+    ("SPARKFLASH_SETUP_TRACE", "diagnostics.setup_trace"),
     ("SPARKFLASH_GENERATE", "diagnostics.generate"),
     ("SPARKFLASH_PRINT_ARGMAX", "diagnostics.print_argmax"),
     ("SPARKFLASH_L2_PREFETCH", "diagnostics.l2_prefetch"),
@@ -870,6 +873,9 @@ type TextField = fn(&mut ModelProfile) -> &mut Option<String>;
 
 /// The boolean fields an [ENV_OVERRIDES] alias writes.
 const BOOL_FIELDS: &[(&str, BoolField)] = &[
+    ("diagnostics.setup_trace", |p| {
+        &mut p.diagnostics.setup_trace
+    }),
     ("prefill.enabled", |p| &mut p.prefill.enabled),
     ("prefill.exact", |p| &mut p.prefill.exact),
     ("prefill.moe_merge", |p| &mut p.prefill.moe_merge),

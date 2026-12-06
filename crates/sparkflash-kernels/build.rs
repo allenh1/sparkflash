@@ -633,7 +633,7 @@ __global__ void sparkflash_roce_abi_probe(RoceOneShotSlot *slot, uint64_t *sink)
 /// baseline/kernel_baseline.txt records their cubins. Every one of the fifty is probed on every
 /// build: a kernel that is only ever compiled by hand on a GPU host is a kernel nobody has
 /// type-checked, and the CI cuda-tests job runs exactly this probe.
-const PROBED_KERNELS: [(&str, &str); 50] = [
+const PROBED_KERNELS: [(&str, &str); 51] = [
     ("mega_mhc_sm121.cu", "mega_mhc_sm121"),
     ("b12x_mxfp8_dense_sm121.cu", "b12x_mxfp8_dense_sm121"),
     ("b12x_mxfp8_dense_m1_sm121.cu", "b12x_mxfp8_dense_m1_sm121"),
@@ -709,6 +709,11 @@ const PROBED_KERNELS: [(&str, &str); 50] = [
     // wrappers take their geometry as launch words. The combined translation unit therefore
     // skips it; each of its instance groups is still probed on its own below.
     ("nvfp4_prefill_sm121.cu", "nvfp4_prefill_sm121"),
+    // The stored-format routed-expert route: one wrapper a (format, convention) pair over the
+    // shared tile body. Like the NVFP4 wrappers it has no stem cubin - its rows are the
+    // released and synthetic expert geometries - so the combined translation unit skips it and
+    // each instance group is probed on its own.
+    ("routed_format_sm121.cu", "routed_format_sm121"),
 ];
 
 /// The shared header every one of those kernels includes for its model constants, the MX codecs
