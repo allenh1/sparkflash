@@ -403,10 +403,11 @@ impl RowsState {
         if device.dim != crate::plan::hidden() || device.hc_mult != crate::plan::hc_mult() {
             return refuse("the row kernels hold the plan dim and hc only");
         }
-        if device.dim % 128 != 0
-            || device.routed_geometry.experts
-                % sparkflash_kernels::moe_routed_device::OPT_ROUTER_EXPERTS_PER_BLOCK
-                != 0
+        if !device.dim.is_multiple_of(128)
+            || !device
+                .routed_geometry
+                .experts
+                .is_multiple_of(sparkflash_kernels::moe_routed_device::OPT_ROUTER_EXPERTS_PER_BLOCK)
         {
             return Err(format!(
                 "rows: hidden {} is not whole 128-column blocks or {} experts are not whole \

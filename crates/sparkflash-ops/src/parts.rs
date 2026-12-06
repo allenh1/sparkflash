@@ -1524,12 +1524,24 @@ pub const CATALOGUE: &[PartKernel] = &[
             // format from the instance list.
             deepseek_sym("routed_format_gate_up_fp8_sm121", &[Precision::Fp8E4M3]),
             deepseek_sym("routed_format_down_fp8_sm121", &[Precision::Fp8E4M3]),
-            deepseek_sym("routed_format_gate_up_fp8_bf16_sm121", &[Precision::Fp8E4M3]),
+            deepseek_sym(
+                "routed_format_gate_up_fp8_bf16_sm121",
+                &[Precision::Fp8E4M3],
+            ),
             deepseek_sym("routed_format_down_fp8_bf16_sm121", &[Precision::Fp8E4M3]),
-            deepseek_sym("routed_format_gate_up_nvfp4_qwen_sm121", &[Precision::NvFp4]),
+            deepseek_sym(
+                "routed_format_gate_up_nvfp4_qwen_sm121",
+                &[Precision::NvFp4],
+            ),
             deepseek_sym("routed_format_down_nvfp4_qwen_sm121", &[Precision::NvFp4]),
-            deepseek_sym("routed_format_gate_up_nvfp4_inkling_sm121", &[Precision::NvFp4]),
-            deepseek_sym("routed_format_down_nvfp4_inkling_sm121", &[Precision::NvFp4]),
+            deepseek_sym(
+                "routed_format_gate_up_nvfp4_inkling_sm121",
+                &[Precision::NvFp4],
+            ),
+            deepseek_sym(
+                "routed_format_down_nvfp4_inkling_sm121",
+                &[Precision::NvFp4],
+            ),
             deepseek_sym("routed_format_gate_up_mxfp8_row_sm121", &[Precision::MxFp8]),
             deepseek_sym("routed_format_down_mxfp8_row_sm121", &[Precision::MxFp8]),
         ],
@@ -2164,12 +2176,24 @@ pub const CATALOGUE: &[PartKernel] = &[
             // (kernels/routed_format_sm121.cu) at the stage's top-k.
             deepseek_sym("routed_format_gate_up_fp8_sm121", &[Precision::Fp8E4M3]),
             deepseek_sym("routed_format_down_fp8_sm121", &[Precision::Fp8E4M3]),
-            deepseek_sym("routed_format_gate_up_fp8_bf16_sm121", &[Precision::Fp8E4M3]),
+            deepseek_sym(
+                "routed_format_gate_up_fp8_bf16_sm121",
+                &[Precision::Fp8E4M3],
+            ),
             deepseek_sym("routed_format_down_fp8_bf16_sm121", &[Precision::Fp8E4M3]),
-            deepseek_sym("routed_format_gate_up_nvfp4_qwen_sm121", &[Precision::NvFp4]),
+            deepseek_sym(
+                "routed_format_gate_up_nvfp4_qwen_sm121",
+                &[Precision::NvFp4],
+            ),
             deepseek_sym("routed_format_down_nvfp4_qwen_sm121", &[Precision::NvFp4]),
-            deepseek_sym("routed_format_gate_up_nvfp4_inkling_sm121", &[Precision::NvFp4]),
-            deepseek_sym("routed_format_down_nvfp4_inkling_sm121", &[Precision::NvFp4]),
+            deepseek_sym(
+                "routed_format_gate_up_nvfp4_inkling_sm121",
+                &[Precision::NvFp4],
+            ),
+            deepseek_sym(
+                "routed_format_down_nvfp4_inkling_sm121",
+                &[Precision::NvFp4],
+            ),
             deepseek_sym("routed_format_gate_up_mxfp8_row_sm121", &[Precision::MxFp8]),
             deepseek_sym("routed_format_down_mxfp8_row_sm121", &[Precision::MxFp8]),
         ],

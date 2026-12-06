@@ -4991,7 +4991,10 @@ mod tests {
             let architecture = Architecture::from_json(&text).expect("the release parses");
             assert_eq!(
                 architecture.quantization.expert_format,
-                WeightFormat::NvFp4 { group_size: 16, wide },
+                WeightFormat::NvFp4 {
+                    group_size: 16,
+                    wide
+                },
                 "{name}"
             );
         }
