@@ -178,6 +178,8 @@ pub fn tiny_values() -> ModelConfig {
         dense_inter_dim: 0,
         gqa_layers: Vec::new(),
         gqa: None,
+        gqa_windowed_layers: Vec::new(),
+        gqa_windowed: None,
         gdn_layers: Vec::new(),
         gdn: None,
         kda_layers: Vec::new(),
@@ -2047,6 +2049,15 @@ pub fn language_steps(
         "forward open: the device forward",
         &runs,
     )?;
+    // Geometry the host runs ahead of the device (doc 12 L2): refused by name, never served as
+    // the stack's one unscaled, unwindowed, query-gated geometry.
+    let ahead = values.host_only_forms();
+    if !ahead.is_empty() {
+        return Err(format!(
+            "forward open: the device forward does not run {} (the host forward does; doc 12 L3)",
+            ahead.join(", ")
+        ));
+    }
     if stated && crate_arithmetic {
         let facts = plan.model_facts();
         let crate_run: Vec<&str> = CRATE_ARITHMETIC

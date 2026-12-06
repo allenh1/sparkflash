@@ -102,6 +102,9 @@ pub struct GqaTensors {
     pub v: &'static str,
     /// The output projection, `dim` rows over the query width.
     pub o: &'static str,
+    /// An own-projection output gate (doc 12 G2): one row a head (`own_heads`) or one a query
+    /// channel (`own_channels`).
+    pub g: &'static str,
     /// The query heads' RMSNorm gains, `head_dim` BF16, where the layout states the q/k norm.
     pub q_norm: &'static str,
     /// The key heads' RMSNorm gains, `head_dim` BF16, beside the query's.
@@ -121,6 +124,7 @@ pub const GQA_TENSORS: GqaTensors = GqaTensors {
     k: "attn.wk.weight",
     v: "attn.wv.weight",
     o: "attn.wo.weight",
+    g: "attn.wg.weight",
     q_norm: "attn.q_head_norm.weight",
     k_norm: "attn.k_head_norm.weight",
     index_qk: "attn.indexer.wqk.weight",
@@ -729,6 +733,13 @@ impl TensorPlan {
                 (names.o, dim, query),
             ] {
                 self.dense(&format!("{prefix}.{}", matrix(name)), out, r#in);
+            }
+            if let Some(gate) = gqa.own_gate {
+                let rows = match gate {
+                    crate::config::OwnGate::Heads => gqa.heads,
+                    crate::config::OwnGate::Channels => query,
+                };
+                self.dense(&format!("{prefix}.{}", matrix(names.g)), rows, dim);
             }
             if gqa.qk_norm == Some(true) {
                 for norm in [names.q_norm, names.k_norm] {

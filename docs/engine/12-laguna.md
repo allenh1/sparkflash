@@ -1,6 +1,6 @@
 # Milestone 7: Laguna-S-2.1 and its DFlash drafter on the base
 
-Status: **L1 under way 2026-12-06.** The owner picked the release: Laguna-S-2.1 with its DFlash drafter,
+Status: **L1 and L2 done 2026-12-06 (D240, D241); L3 next.** The owner picked the release: Laguna-S-2.1 with its DFlash drafter,
 served on the KV pool. The owner gave autonomous authority for milestones 6 and 7 on 2026-12-05.
 Each decision below is recorded in `docs/DECISIONS.md`, to be reviewed.
 
@@ -75,7 +75,7 @@ already served:
 | G2 | **The per-head softplus output gate** from its own projection. Today's grouped-query gate is Qwen's: sigmoid, one value per channel, folded into `q_proj` | description fact, host body, device kernels |
 | G3 | **A sliding window on the grouped-query body**, with each layer type's own rotary. The per-type rotary already parses (Dory's looped release keys it the same way); the base's host and device run one rotary for the stack. The sliding layers also need a **query group of 9** (72 query heads over 8 key/value heads, 18 over 2 at world 4): `token_attention_sm121` serves groups 1, 2, 3, 4, 6, 8 and 12, so the scan's only unresolved rows at sm121 are those layers' attention | host body, device attention (decode, verify, prefill) and its group-9 tiles, cache sizing |
 | G4 | **YaRN's attention factor on the rotated dimensions only.** DeepSeek's YaRN scales the softmax. Laguna's multiplies cos and sin, so only the first 64 dimensions of each query and key are scaled | rotary fact, host and device rotary |
-| G5 | **The routed scale, the ungated shared expert and BF16 router logits.** The token route has a route scale (Inkling's). Laguna applies it to the routed sum before the shared row is added. Its router rounds the logits to BF16 before the f32 sigmoid (`F.linear` in BF16, then `.float()`); the layout states that as the new fact `language.moe.router_logits = "bfloat16"`, which the base refuses by name until L2 runs it. Softcapping and weights-on-input are refused by name unless they are 0 and false | description facts, token route, combine |
+| G5 | **The routed scale, the ungated shared expert and BF16 router logits.** The token route has a route scale (Inkling's). Laguna applies it to the routed sum before the shared row is added. Its router rounds the logits to BF16 before the f32 sigmoid (`F.linear` in BF16, then `.float()`); the layout states that as the new fact `language.moe.router_logits = "bfloat16"`, which the host runs since L2 and the device refuses by name until L3. Softcapping and weights-on-input are refused by name unless they are 0 and false | description facts, token route, combine |
 | G6 | **BF16 routed experts on the tensor cores**, for prefill chunks and for decode and verify rows. D214 and D216 owe this: the BF16 token route runs row passes | kernels, the stated route |
 | G7 | **Laguna's DFlash drafter**: a block drafter over tapped target rows, with Laguna's own layers | drafter kind, device drafter |
 | G8 | **The KV pool for sliding layers.** A sliding layer needs only its last 512 rows, but a pool page must still give a resumed lane exactly what a cold prefill would have built | KV layout, the pool leg |
@@ -104,13 +104,49 @@ bits, in one window.
   * The release states no output limit, so `max_output_tokens` is the window, as Inkling's is.
   * The scan of the real checkpoint's headers is clean: every config key read or ignored with a
     reason, every tensor claimed, every shape as planned. Until L2 and L3 run them, the base
-    refuses what it does not build by name: the value table refuses the sliding layers and the
-    scaled rotary (`gqa_windowed_layers`, `gqa_rope_scaled`), and the host's open refuses the BF16
-    router logits and the softplus gate (`crates/sparkflash-engine/tests/described_laguna.rs`).
+    refuses what it does not build by name. Since L2 the host runs them, and only the device's
+    stated walk refuses them (L2 below).
 * **L2. The host reference.** The host forward runs G1-G5 in the producer's types. A tiny Laguna
   (random weights, two full and two sliding layers, a 16-position window, 8 experts) is generated
   by transformers on the lead. Its logits for a fixed prompt are committed as a fixture. Done when
   the host matches the fixture inside D206's near-tie band, and the derived parity gate serves it.
+
+  What L2 found (D241):
+  * Each grouped-query layer takes its own geometry through `ModelConfig::mixer`. The description
+    carries two: the full layers' (`gqa`) and the sliding layers' (`gqa_windowed`, from the
+    `gqa_windowed_*` facts), each with its heads, window, rotary and YaRN scaling. A sliding
+    layer's own YaRN scaling is stated as `gqa_windowed_rope_scaled`, which no release states yet.
+  * The YaRN frequencies follow transformers' arithmetic (`truncate`, f64 band edges, f32 tensor
+    steps). The attention factor multiplies cos and sin before they narrow to BF16. A stated
+    scaling without `attention_factor` is refused by name, since the producer's default for it
+    reads fields the description does not carry.
+  * The gate's form is stated by `gqa_gate_form`. Qwen's query-carried gate stays `gated`; an own
+    projection (`attn.wg`, one row a head or a channel) is `own_gate`. Its softplus uses torch's
+    threshold of 20 and narrows before the multiply. A stated activation that is not its form's
+    (sigmoid for the query-carried gate, softplus for an own one) is refused by name.
+  * The MoE steps are three new layout facts. `moe.router_logits = bfloat16` rounds the logits
+    before the score function. `moe.combine = bfloat16` adds each weighted expert row into a BF16
+    row in ascending expert order. `moe.route_scale = routed_sum` scales the combined row in BF16
+    rather than each weight. Each needs a BF16 stream, so a stack that states one without a stream
+    type is refused by name.
+  * The device refuses what the host runs ahead of it, by name. The wiring sits on its own list
+    (`described::HOST_AHEAD`), which the host's open reads and the device's stated walk does not.
+    The geometry is named by `ModelConfig::host_only_forms`, which the stated walk refuses.
+  * The host engine's validation required Sinkhorn passes of every stack without a block residual.
+    A plain residual has none, so no plain-residual stack could open the host engine. It is exempt
+    now.
+  * The fixture (`crates/sparkflash-engine/tests/fixtures/laguna-tiny`) is the config and the
+    producer's top eight log-probabilities at each of 24 positions. The weights are the shared
+    writer's at seed 7 in one shard, which the test writes again; transformers 5.24 ran them on the
+    lead's CPU with its default SDPA attention. Every argmax agrees. The largest log-probability
+    gap over the top eight is 0.05 nats, a few BF16 steps of the head's logits. Eager attention
+    gives the same spread. Token by token and in chunks across the window, the host's logits are
+    bit-identical to the whole prompt's.
+  * The argmax alone does not see the geometry: the random head's wide rows decide every position.
+    So the test also bounds the log-probability gap at 0.1 nats. Dropping the window moves it to
+    0.41, the YaRN scaling to 0.33 and the softplus gate to 1.65.
+  * The derived parity gate compares the device with the host. The device refuses Laguna until L3,
+    so the tiny joins the gate's fixtures with L3.
 * **L3. The device's attention.** G2-G4 on the grouped-query body, in all three passes. The
   softplus gate fuses into the attention output as Qwen's sigmoid gate does. The window and the
   per-layer rotary come from the stated walk's layer rows. Tensor cores everywhere: the MMA decode

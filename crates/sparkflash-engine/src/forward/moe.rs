@@ -1009,12 +1009,19 @@ impl Routing<'_> {
         // The bias only decides *which* experts: the weights come from the unbiased scores
         // (model.py:818-823). Then weights /= (sum + 1e-20) when norm_topk_prob and topk > 1,
         // and weights *= route_scale (model.py:824-826).
+        // A stack that scales the routed sum (`moe.route_scale = routed_sum`, doc 12 L2) leaves
+        // each weight unscaled; its FFN multiplies the combined row instead.
+        let route_scale = if cfg.stated().scale_routed_sum {
+            1.0
+        } else {
+            cfg.route_scale as f32
+        };
         noaux_top_k(
             scores,
             bias_vl.unwrap_or(bias),
             topk,
             cfg.norm_topk_prob,
-            cfg.route_scale as f32,
+            route_scale,
             self.selected,
         );
         Ok(())
@@ -1542,7 +1549,8 @@ fn stated_expert_body(
         // router whose weights take its BF16 logits' type (`modeling_qwen4_exp.py` 968, 990); the
         // plain BF16 grouped-mm body (`moe.py:523-535`) multiplies in f32 and sums in f32 before
         // casting once to BF16.
-        if cfg.stated().activation_tile != 0 || cfg.stated().typed_router {
+        let wiring = cfg.stated();
+        if wiring.activation_tile != 0 || wiring.typed_router || wiring.bf16_router_logits {
             let weight = bf16(weight);
             for value in &mut out[..dim] {
                 *value = bf16(*value * weight);
@@ -1629,7 +1637,9 @@ fn stated_ffn_forward(
         };
         for token in 0..tokens {
             let row = &x[token * dim..][..dim];
-            if cfg.stated().typed_router {
+            // Logits rounded to BF16 before the score function: a router whose weights take its
+            // logits' type, or one whose logits the layout states BF16 (`moe.router_logits`).
+            if cfg.stated().typed_router || cfg.stated().bf16_router_logits {
                 routing.run_typed(cfg, prefix, row, &gate, &bias)?;
             } else {
                 routing.run_with_gate(cfg, prefix, row, &gate, &bias, None)?;
@@ -1659,12 +1669,28 @@ fn stated_ffn_forward(
                 (&mut scratch.gate_branch, &mut scratch.up_branch),
                 &mut expert_out,
             )?;
-            for (sum, value) in routed[token * dim..][..dim].iter_mut().zip(&expert_out) {
-                *sum += value;
+            let row = routed[token * dim..][..dim].iter_mut().zip(&expert_out);
+            if cfg.stated().bf16_combine {
+                // Each weighted output added into the token's BF16 row in ascending expert order,
+                // every add rounding (`index_add_` on a BF16 tensor, `moe.combine = bfloat16`).
+                for (sum, value) in row {
+                    *sum = bf16(*sum + value);
+                }
+            } else {
+                for (sum, value) in row {
+                    *sum += value;
+                }
             }
         }
     }
     scratch.choices = choices;
+    if cfg.stated().scale_routed_sum {
+        // The route scale on the combined BF16 row, in BF16 (`moe.route_scale = routed_sum`).
+        let scale = cfg.route_scale as f32;
+        for sum in &mut routed {
+            *sum = bf16(bf16(*sum) * scale);
+        }
+    }
     if cfg.n_shared_experts == 0 {
         // No shared expert: the f32 sum is cast once (`modeling_inkling2.py` 676).
         for (slot, sum) in out.iter_mut().zip(&routed) {

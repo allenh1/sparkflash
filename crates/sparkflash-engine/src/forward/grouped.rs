@@ -25,6 +25,10 @@
 //! gains when the stack's norms are) after its projection and before the rotary, which turns the
 //! geometry's leading `rotary` floats of a head. A multimodal rotary turns a text position as the
 //! plain one does (its three positions are equal); the host feeds text positions alone.
+//!
+//! Each layer takes its own geometry (doc 12 L2): a windowed layer's heads, window and rotary,
+//! a YaRN-scaled rotary's frequencies and attention factor, and an output gate of its own
+//! projection (`attn.wg`), whose softplus multiplies each head or channel before `attn.wo`.
 
 use super::weight_view::WeightView;
 use crate::config::{GqaGeometry, ModelConfig};
@@ -94,12 +98,17 @@ pub(crate) fn grouped_attention_forward(
     limit: usize,
 ) -> Result<(), EngineError> {
     let what = format!("layer {layer} grouped-query attention");
-    let geometry = config.gqa.as_ref().ok_or_else(|| {
-        shape(
-            &what,
-            "the block is gqa_attention and the stack states no gqa_attn_config".to_owned(),
-        )
-    })?;
+    // The layer's own geometry: a windowed layer's heads, window and rotary are its kind's.
+    let geometry = match config.mixer(layer) {
+        Ok(crate::config::Mixer::Gqa(geometry)) => geometry,
+        _ => {
+            return Err(shape(
+                &what,
+                "the block is gqa_attention and the stack states no geometry for it".to_owned(),
+            ));
+        }
+    };
+    let geometry = &geometry;
     geometry
         .refuse_unbuilt(&what, true)
         .map_err(|detail| shape(&what, detail))?;
@@ -200,27 +209,53 @@ pub(crate) fn grouped_attention_forward(
             }
         }
     }
-    let theta = geometry.theta.max(1.0) as f32;
+    // The rotary's frequencies, YaRN's where the geometry scales them (doc 12 G4), whose
+    // attention factor multiplies the cosine and sine before they narrow.
+    let (frequencies, attention_factor) = match geometry.yarn {
+        Some(yarn) => (
+            sparkflash_weights::gqa::yarn_frequencies(
+                geometry.theta,
+                geometry.rotary,
+                &yarn.rule(),
+            ),
+            yarn.attention_factor as f32,
+        ),
+        None => (
+            sparkflash_weights::gqa::rotary_frequencies(
+                geometry.theta.max(1.0) as f32,
+                geometry.rotary,
+                1.0,
+            ),
+            1.0,
+        ),
+    };
     let indexer = MeanPoolIndexer::open(config, layer, prefix, x, start_pos, cache, source, limit)?;
+    if indexer.is_some() && geometry.window.is_some() {
+        return Err(shape(
+            &what,
+            "the layer runs an indexer over a sliding window, which the base has not built"
+                .to_owned(),
+        ));
+    }
     let mut selected = Vec::new();
     let mut attended = vec![0.0f32; rows * query_width];
     for row in 0..rows {
         let position = start_pos + row;
         let query = &mut queries[row * query_width..(row + 1) * query_width];
         let key = &mut keys[row * kv_width..(row + 1) * kv_width];
-        sparkflash_weights::gqa::rotate_half_rounded(
+        sparkflash_weights::gqa::rotate_half_at(
             query,
             (heads, head_dim),
-            geometry.rotary,
-            (theta, 1.0),
+            &frequencies,
+            attention_factor,
             position,
             round,
         );
-        sparkflash_weights::gqa::rotate_half_rounded(
+        sparkflash_weights::gqa::rotate_half_at(
             key,
             (kv_heads, head_dim),
-            geometry.rotary,
-            (theta, 1.0),
+            &frequencies,
+            attention_factor,
             position,
             round,
         );
@@ -245,19 +280,48 @@ pub(crate) fn grouped_attention_forward(
                     round,
                 )
             }
-            None => sparkflash_weights::gqa::attend_rounded(
-                query,
-                (&cache.keys, &cache.values),
-                (heads, kv_heads, head_dim),
-                None,
-                round,
-            ),
+            // A windowed layer attends to the row and the `window - 1` before it, the producer's
+            // sliding mask (doc 12 G3).
+            None => match geometry.window {
+                Some(window) => {
+                    selected.clear();
+                    selected.extend((position + 1).saturating_sub(window)..=position);
+                    sparkflash_weights::gqa::attend_rounded(
+                        query,
+                        (&cache.keys, &cache.values),
+                        (heads, kv_heads, head_dim),
+                        Some(&selected),
+                        round,
+                    )
+                }
+                None => sparkflash_weights::gqa::attend_rounded(
+                    query,
+                    (&cache.keys, &cache.values),
+                    (heads, kv_heads, head_dim),
+                    None,
+                    round,
+                ),
+            },
         };
         attended[row * query_width..(row + 1) * query_width].copy_from_slice(&heads_out);
     }
     if let Some(gates) = gates {
         for (value, gate) in attended.iter_mut().zip(&gates) {
             *value = round(*value * round(sparkflash_weights::lowrank_hyper::sigmoid(*gate)));
+        }
+    }
+    // An own-projection gate (doc 12 G2): the softplus of `attn.wg`'s projection of the block
+    // input, one value a head or a channel, narrowed and multiplied into the attended heads.
+    if let Some(form) = geometry.own_gate {
+        let (width, span) = match form {
+            crate::config::OwnGate::Heads => (heads, head_dim),
+            crate::config::OwnGate::Channels => (query_width, 1),
+        };
+        let gates = project(short(names.g), width, dim, x)?;
+        for (index, value) in attended.iter_mut().enumerate() {
+            let (row, channel) = (index / query_width, index % query_width);
+            let gate = gates[row * width + channel / span];
+            *value = round(*value * round(super::moe::softplus(gate)));
         }
     }
     let projected = project(short(names.o), dim, query_width, &attended)?;
@@ -525,6 +589,9 @@ mod tests {
                 mrope_section: None,
                 mrope_interleaved: false,
                 qk_norm: None,
+                window: None,
+                yarn: None,
+                own_gate: None,
             }),
             // The tiny stack's MLA layer keeps its indexer; the grouped block runs none.
             index_source_layers: vec![0],

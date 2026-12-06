@@ -133,6 +133,16 @@ value = "selected_share"
 [[stacks.language.parts.facts]]
 name = "router_logits"
 value = "bfloat16"
+# `final_hidden_states.index_add_` on a BF16 tensor: each expert's weighted output is added into
+# the token's BF16 row in ascending expert order, every add rounding.
+[[stacks.language.parts.facts]]
+name = "combine"
+value = "bfloat16"
+# `routed_scaling_factor` multiplies the combined routed row, in BF16, before the shared expert
+# is added, not each selected weight.
+[[stacks.language.parts.facts]]
+name = "route_scale"
+value = "routed_sum"
 [[stacks.language.parts.facts]]
 name = "shared_gated"
 value = false
