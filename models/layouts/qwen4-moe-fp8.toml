@@ -40,6 +40,7 @@ family = "qwen4-moe"
 label = "Qwen"
 context_tokens = 1_048_576
 max_output_tokens = 393_216
+world = 1
 vision = false
 
 [match]

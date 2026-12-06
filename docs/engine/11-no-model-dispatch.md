@@ -923,6 +923,20 @@ Serving cannot lose its model dispatch while a released model still serves from 
     the three engine vocabularies.
   * The host reference opens only for a description its host walk opens. Otherwise it is refused
     by name, so GLM no longer falls onto DeepSeek's reference path (defect 5).
+  * **S2b, recorded 2026-12-06.** The ledgers are files (`models/ledgers/*.toml`) that layouts
+    name (`ledger = "<stem>"`, default `dense`); `ARM_LEDGERS` is gone. A layout states the rest
+    of what `Route`, `Converter`, `Tokenizer` and `GroupDefaults` said: `host_reference = true`
+    (only DeepSeek's) says the base's host reference opens the description, and `[release] world`
+    is the conversion's default world. The serve walk reads the release (`find_model_for`, D199's
+    refusal) and its layout; `serve/pack.rs` and `Pack` are gone, and the dynamic path holds the
+    host driver it used. A `--tp4-rank` group without `--tp4-device` on a layout that states no
+    host reference is refused by name (defect 5). `sparkflash convert` dispatches on the layout:
+    the recurrence schedule has nothing to convert, every other release converts at its world. A
+    profile asking tensor-core decode of a ledger whose row states it off is refused by
+    `ArmLedger::refuse_profile`, which replaces `arms::check_profile`. The window a group serves
+    is its release's, else the checkpoint's `max_position_embeddings`. `ARMS`, `MODELS`, the
+    `Arm` trait's console methods and the engine selectors go with S5, when the console reads
+    the scan.
 * **S3. Profiles are named by the layout.** Each profile holds only measured departures from
   DeepSeek's defaults (the 2026-11-02 rule), and every section of the named profile is installed.
   * **Before that switch:** each carried profile is audited against what the base serves today.

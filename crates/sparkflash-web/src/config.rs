@@ -176,9 +176,10 @@ pub struct ModelProfile {
     /// Whether the family's four-rank group steps concurrent requests as fused lanes on every
     /// rank, with the drafting and lane-memory knobs of [RuntimeConfig].
     pub lane_group: bool,
-    /// Whether the family serves on the base's engine from its own description
-    /// ([sparkflash_model::Route::Base]): its group is the V4.1 `--tp4-rank` group, which reads
-    /// its lane count from `SPARKFLASH_LANES`, not a pack's `--concurrency`.
+    /// Whether the family serves on the base's engine as a device group from its own
+    /// description (its layout states the lanes schedule and not the host reference): its group
+    /// is the V4.1 `--tp4-rank` group, which reads its lane count from `SPARKFLASH_LANES`, not
+    /// `--concurrency`.
     pub base: bool,
 }
 
@@ -216,8 +217,10 @@ pub static MODEL_PROFILES: LazyLock<Vec<ModelProfile>> = LazyLock::new(|| {
                 requires_conversion: deployment.requires_conversion,
                 requires_cubins: deployment.requires_cubins,
                 lane_group: deployment.lane_group,
-                base: sparkflash_model::arm_for_weights(&model.weights_id)
-                    .is_some_and(|arm| arm.source().route == sparkflash_model::Route::Base),
+                base: sparkflash_model::layout::of_release(&model.id).is_some_and(|layout| {
+                    !layout.host_reference
+                        && layout.schedule != sparkflash_model::Schedule::Recurrence
+                }),
             })
         })
         .collect()

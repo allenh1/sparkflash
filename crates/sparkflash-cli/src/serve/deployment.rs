@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use sparkflash_model::{Architecture, Schedule, Target};
 use sparkflash_ops::engine_plan::EnginePlan;
 
-use super::{CHECKPOINT_CONFIG_NAME, ServeArgs, dynamic, no_weights_message, pack};
+use super::{CHECKPOINT_CONFIG_NAME, ServeArgs, dynamic, no_weights_message};
 
 /// Where a deployment's forward runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +74,10 @@ pub(crate) struct Deployment {
     /// D232), which the numerics registry holds the served id to. None for a synthetic serve, a
     /// checkpoint with no configuration, and one no layout describes.
     pub(crate) description: Option<String>,
+    /// The window a group allocates when the operator names no `--context`: the release's, else
+    /// the checkpoint's own `max_position_embeddings`. None for a synthetic serve and a
+    /// checkpoint with no configuration, which serve the reference release's.
+    pub(crate) window: Option<usize>,
 }
 
 impl Deployment {
@@ -102,21 +106,42 @@ impl Deployment {
     }
 }
 
-/// The profile the layout matching `architecture` names, and the fingerprint of the
-/// description it reads from `root` (D232).
+/// What a checkpoint's layout states for its deployment ([Deployment]).
+#[derive(Debug, Default)]
+struct LayoutFacts {
+    profile: Option<String>,
+    description: Option<String>,
+    window: Option<usize>,
+}
+
+/// The profile the layout matching `architecture` names, the fingerprint of the description it
+/// reads from `root` (D232), and the window its release states, else the description's own.
 fn layout_facts(
     architecture: &Architecture,
     root: &serde_json::Value,
-) -> Result<(Option<String>, Option<String>), String> {
+) -> Result<LayoutFacts, String> {
+    let declared =
+        (architecture.max_position_embeddings > 0).then_some(architecture.max_position_embeddings);
     let Some(layout) =
         sparkflash_model::layout::matching(architecture).map_err(|error| error.to_string())?
     else {
-        return Ok((None, None));
+        return Ok(LayoutFacts {
+            window: declared,
+            ..LayoutFacts::default()
+        });
     };
     let description = layout
         .description_fingerprint(root)
         .map_err(|error| error.to_string())?;
-    Ok((layout.profile, Some(description)))
+    Ok(LayoutFacts {
+        window: layout
+            .release
+            .as_ref()
+            .map(|release| release.context_tokens)
+            .or(declared),
+        profile: layout.profile,
+        description: Some(description),
+    })
 }
 
 /// Whether `architecture`'s layout states the recurrence schedule: the one check that hands a
@@ -142,6 +167,33 @@ fn group(cli: &ServeArgs) -> Option<(usize, usize)> {
         let _ = cli;
         None
     }
+}
+
+/// Whether a parse names a device group (`--tp4-device`), rather than the host twin.
+fn device_group(cli: &ServeArgs) -> bool {
+    #[cfg(feature = "tp4-serve")]
+    {
+        cli.tp4_device.is_some()
+    }
+    #[cfg(not(feature = "tp4-serve"))]
+    {
+        let _ = cli;
+        false
+    }
+}
+
+/// The parts a recurrent release's checkpoint names that this build cannot load for the device
+/// arm its crate opens. Without that crate's kernels it opens its host reference, which needs
+/// no image, so nothing is missing (D172).
+fn recurrent_missing_parts(architecture: &Architecture) -> Vec<sparkflash_model::Part> {
+    if !sparkflash_model_dory::DoryDeviceBackend::available() {
+        return Vec::new();
+    }
+    let served = sparkflash_ops::parts::serving(Target::Sm121);
+    sparkflash_ops::parts::missing_loadable(architecture, Target::Sm121)
+        .into_iter()
+        .filter(|part| served.contains(*part))
+        .collect()
 }
 
 /// The hub cache's answer for `id` through `hub`, or the refusal naming where it looked.
@@ -213,7 +265,8 @@ fn scan_with(
     }
     if cli.synthetic {
         if let Some(model) = cli.model.as_deref()
-            && !pack::Pack::named(model).is_some_and(pack::Pack::is_reference)
+            && !sparkflash_model::layout::of_release(model)
+                .is_some_and(|layout| layout.host_reference)
         {
             return Err(format!(
                 "--synthetic serves the V4.1 engine's tiny plan; --model {model} serves its own \
@@ -229,10 +282,11 @@ fn scan_with(
                 .clone()
                 .unwrap_or_else(|| sparkflash_model::descriptor::DEFAULT_MODEL_ID.to_owned()),
             description: None,
+            window: None,
         });
     }
     let directory = match cli.checkpoint.as_deref() {
-        Some(path) => pack::checkpoint_directory(path),
+        Some(path) => sparkflash_serve::tp4::checkpoint_directory(path),
         None => {
             let directory = match cli.model.as_deref() {
                 Some(model) => cached(hub, &dynamic::served_id_for(model))?,
@@ -245,7 +299,7 @@ fn scan_with(
             directory
         }
     };
-    let (walk, profile, description) = walk(cli, &directory)?;
+    let (walk, facts) = walk(cli, &directory)?;
     let served_id = cli
         .served_model_name
         .clone()
@@ -253,18 +307,16 @@ fn scan_with(
     Ok(Deployment {
         directory: Some(directory),
         walk,
-        profile,
+        profile: facts.profile,
         served_id,
-        description,
+        description: facts.description,
+        window: facts.window,
     })
 }
 
 /// The walk of the checkpoint at `directory`, read from its own documents, with its layout's
 /// profile and description fingerprint.
-fn walk(
-    cli: &mut ServeArgs,
-    directory: &Path,
-) -> Result<(Walk, Option<String>, Option<String>), String> {
+fn walk(cli: &mut ServeArgs, directory: &Path) -> Result<(Walk, LayoutFacts), String> {
     let config = directory.join(CHECKPOINT_CONFIG_NAME);
     let Ok(text) = std::fs::read_to_string(&config) else {
         // No configuration: the base's own engine reads what it can and names what it lacks.
@@ -272,8 +324,10 @@ fn walk(
             Walk::Base {
                 host_reference: true,
             },
-            Some(sparkflash_model::profiles::REFERENCE.to_owned()),
-            None,
+            LayoutFacts {
+                profile: Some(sparkflash_model::profiles::REFERENCE.to_owned()),
+                ..LayoutFacts::default()
+            },
         ));
     };
     let architecture = Architecture::from_json(&text).map_err(|error| {
@@ -292,8 +346,7 @@ fn walk(
         )
     })?;
     // Read after the route: a checkpoint the base takes by a derived layout has registered it.
-    let (profile, description) = layout_facts(&architecture, &root)?;
-    Ok((walk, profile, description))
+    Ok((walk, layout_facts(&architecture, &root)?))
 }
 
 /// How a checkpoint with a parsed `config.json` is served.
@@ -307,10 +360,15 @@ fn route(
     let shown = directory.display();
     // A checkpoint whose family has two releases and whose layout names neither is refused
     // here, before anything serves it under the wrong one (D199).
-    let release = pack::Pack::detect_checked(directory)
+    let release = sparkflash_model::find_model_for(architecture)
         .map_err(|error| format!("--checkpoint {shown}: {error}"))?;
-    if recurrent(architecture)? {
-        let missing = pack::Pack::missing_parts(directory);
+    let layout =
+        sparkflash_model::layout::matching(architecture).map_err(|error| error.to_string())?;
+    if layout
+        .as_ref()
+        .is_some_and(|layout| layout.schedule == Schedule::Recurrence)
+    {
+        let missing = recurrent_missing_parts(architecture);
         if !missing.is_empty() {
             let names: Vec<String> = missing.iter().map(ToString::to_string).collect();
             return Err(format!(
@@ -320,32 +378,33 @@ fn route(
         }
         if cli.model.is_none() {
             cli.model = Some(match release {
-                Some(release) => release.model_id().to_owned(),
+                Some(release) => release.id.clone(),
                 None => dynamic::directory_id(directory),
             });
         }
         return Ok(Walk::Recurrence);
     }
     let group = group(cli);
-    match release {
-        // The base's own family: its host reference opens the description, and a fine-tune keeps
+    let host_reference = layout.as_ref().is_some_and(|layout| layout.host_reference);
+    let walk = match release {
+        // A description the base's host reference opens (its layout says so): a fine-tune keeps
         // the id it was asked for.
-        Some(release) if release.is_reference() => Ok(Walk::Base {
+        Some(_) if host_reference => Walk::Base {
             host_reference: true,
-        }),
+        },
         Some(release) => {
             if group.is_none() {
                 return Err(format!(
                     "--checkpoint {shown}: {} serves on the base as a device group; pass \
                      --tp4-rank and --tp4-world-size (--tp4-rank 0 --tp4-world-size 1 for one \
                      rank), or launch it with scripts/serve-four-node.sh",
-                    release.model_id()
+                    release.id
                 ));
             }
             cli.model = None;
-            Ok(Walk::Base {
+            Walk::Base {
                 host_reference: false,
-            })
+            }
         }
         // No release names it: the base takes it when its layout opens there (doc 09 D139, doc
         // 11 C3a), else the generic host backend, which says why. Every rank parses these
@@ -353,9 +412,9 @@ fn route(
         None => match dynamic::novel_route(directory, text, architecture, group)? {
             dynamic::NovelRoute::Base => {
                 cli.model = None;
-                Ok(Walk::Base {
+                Walk::Base {
                     host_reference: false,
-                })
+                }
             }
             dynamic::NovelRoute::Host(reason) => {
                 dynamic::announce_host(&shown.to_string(), &reason);
@@ -374,10 +433,27 @@ fn route(
                 if cli.model.is_none() {
                     cli.model = Some(dynamic::directory_id(directory));
                 }
-                Ok(Walk::Host(reason))
+                return Ok(Walk::Host(reason));
             }
         },
+    };
+    // A group without --tp4-device runs the base's host twin, which opens only a description
+    // its layout says it opens: any other is refused by name, never served as the reference
+    // release's arithmetic (doc 11 S2b, defect 5).
+    if walk
+        == (Walk::Base {
+            host_reference: false,
+        })
+        && group.is_some()
+        && !device_group(cli)
+    {
+        return Err(format!(
+            "--checkpoint {shown}: the base's host reference does not open this description \
+             (its layout states no host_reference); serve it as a device group with \
+             --tp4-device DIR"
+        ));
     }
+    Ok(walk)
 }
 
 #[cfg(test)]
@@ -414,7 +490,14 @@ mod tests {
     #[test]
     fn a_hub_id_and_its_snapshot_deploy_alike() {
         #[cfg(feature = "tp4-serve")]
-        let group: &[&str] = &["--tp4-rank", "0", "--tp4-world-size", "1"];
+        let group: &[&str] = &[
+            "--tp4-rank",
+            "0",
+            "--tp4-world-size",
+            "1",
+            "--tp4-device",
+            "/tmp/tp4-cubins",
+        ];
         #[cfg(not(feature = "tp4-serve"))]
         let group: &[&str] = &[];
         for (name, config, flags, walk, profile) in [
@@ -540,5 +623,235 @@ mod tests {
             synthetic.served_id,
             sparkflash_model::descriptor::DEFAULT_MODEL_ID
         );
+    }
+
+    const QWEN: &str = include_str!("../../../../models/configs/qwen38_flash_next_nvfp4.hf.json");
+    const QWEN4: &str = include_str!("../../../../models/configs/qwen4_35b_a3b_fp8.hf.json");
+    const QWEN36_FP8: &str =
+        include_str!("../../../sparkflash-model/config/qwen36_flash_35b_a3b_fp8.hf.json");
+    const INKLING: &str = include_str!("../../../../models/configs/inkling2_small.hf.json");
+
+    /// The release a carried `config.json` names (D199's refusal is the error).
+    fn release_of(config: &str) -> Option<&'static str> {
+        let architecture = Architecture::from_json(config).expect("the released config");
+        sparkflash_model::find_model_for(&architecture)
+            .expect("one release")
+            .map(|release| release.id.as_str())
+    }
+
+    #[test]
+    fn every_carried_profile_parses_and_keeps_its_registry_identity() {
+        for name in sparkflash_model::profiles::stems() {
+            let toml = sparkflash_model::profiles::text(name).expect("a carried profile");
+            let profile = sparkflash_model::ModelProfile::from_toml(toml)
+                .unwrap_or_else(|error| panic!("{name} profile: {error}"));
+            let weights = profile
+                .weights
+                .as_deref()
+                .unwrap_or_else(|| panic!("{name} names no weights"));
+            let descriptor = sparkflash_model::find_model_by_weights(weights)
+                .unwrap_or_else(|| panic!("{name} weights {weights} are not in the registry"));
+            assert_eq!(profile.model.as_deref(), Some(descriptor.id.as_str()));
+            // The two spellings a family is named in differ by punctuation alone: the descriptor
+            // carries the release's dotted name and a profile may carry the architecture's, so
+            // the comparison folds punctuation out rather than forcing one spelling into a
+            // profile - an edit there is a served setting the numerics gate judges.
+            let fold = |name: &str| {
+                name.chars()
+                    .filter(char::is_ascii_alphanumeric)
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect::<String>()
+            };
+            assert_eq!(
+                profile.family.as_deref().map(fold),
+                Some(fold(descriptor.family.as_str())),
+                "{name} names a different family than its weights"
+            );
+        }
+    }
+
+    #[test]
+    fn a_profile_environment_override_wins_over_the_carried_toml() {
+        let toml =
+            sparkflash_model::profiles::text("qwen38_flash_next_nvfp4").expect("the Qwen profile");
+        let carried = sparkflash_model::ModelProfile::from_toml(toml).expect("the profile");
+        assert_eq!(carried.prefill.chunk, Some(8192));
+        // The profile states no depth (D228): the device serve never applied one.
+        assert_eq!(carried.speculation.depth, None);
+        let mut overridden = carried.clone();
+        overridden
+            .apply_env(|name| match name {
+                "SPARKFLASH_PREFILL_CHUNK" => Some("2048".to_owned()),
+                "SPARKFLASH_DRAFT_DEPTH" => Some("5".to_owned()),
+                _ => None,
+            })
+            .expect("an environment override is valid");
+        assert_eq!(overridden.prefill.chunk, Some(2048));
+        assert_eq!(overridden.speculation.depth, Some(5));
+    }
+
+    #[test]
+    fn glms_ledger_refuses_tensor_core_decode_where_its_profile_is_read() {
+        // Version 3's token row is the tiled row GEMV: the switch that would run the FP8 body is
+        // refused by the ledger's row, and =off (the served route) is accepted.
+        let toml = sparkflash_model::profiles::text("glm53_flash").expect("the GLM profile");
+        let ledger = sparkflash_model::ledger::named("glm").expect("the GLM ledger");
+        let switched = |value: &str| {
+            let mut profile = sparkflash_model::ModelProfile::from_toml(toml).expect("the profile");
+            profile
+                .apply_env(|name| (name == "SPARKFLASH_DECODE_MMA").then(|| value.to_owned()))
+                .expect("the switch parses");
+            profile
+        };
+        let error = ledger
+            .refuse_profile(&switched("on"))
+            .expect_err("version 3 does not run the tile's few-row body");
+        assert!(error.contains("GLM"), "{error}");
+        let carried = sparkflash_model::ModelProfile::from_toml(toml).expect("the profile");
+        assert_eq!(carried.decode.tensor_cores, None);
+        ledger
+            .refuse_profile(&carried)
+            .expect("the carried profile serves");
+        ledger
+            .refuse_profile(&switched("off"))
+            .expect("off is the served route");
+    }
+
+    #[test]
+    fn every_released_config_names_its_own_release() {
+        for (config, expected) in [
+            (DEEPSEEK, sparkflash_model::descriptor::DEFAULT_MODEL_ID),
+            (QWEN, sparkflash_model::descriptor::QWEN38_FLASH_NEXT_ID),
+            (GLM, sparkflash_model::descriptor::GLM53_FLASH_ID),
+            (DORY, sparkflash_model::descriptor::DORY1_0_4B_BF16_ID),
+            (INKLING, sparkflash_model::descriptor::INKLING2_SMALL_ID),
+        ] {
+            assert_eq!(release_of(config), Some(expected));
+        }
+    }
+
+    #[test]
+    fn a_flat_text_only_qwen_checkpoint_names_the_qwen_release() {
+        // The released text-only Qwen writes the language configuration at the document root
+        // and names itself `qwen4_exp_text`: the family folds to Qwen3.8's.
+        let nested: serde_json::Value = serde_json::from_str(QWEN).expect("the Qwen config");
+        let mut flat = nested["text_config"].clone();
+        flat["model_type"] = serde_json::json!("qwen4_exp_text");
+        flat["architectures"] = serde_json::json!(["Qwen4ExpTextForCausalLM"]);
+        for key in [
+            "tie_word_embeddings",
+            "image_token_id",
+            "vision_start_token_id",
+            "vision_end_token_id",
+            // The quantizer is what tells Qwen3.8's two releases apart (D199).
+            "quantization_config",
+        ] {
+            flat[key] = nested[key].clone();
+        }
+        assert_eq!(
+            release_of(&flat.to_string()),
+            Some(sparkflash_model::descriptor::QWEN38_FLASH_NEXT_ID)
+        );
+        // The family names neither of its two releases (doc 11 defect 6).
+        assert!(sparkflash_model::find_model("qwen4_exp_text").is_none());
+    }
+
+    #[test]
+    fn only_the_deepseek_layout_states_the_host_reference() {
+        for model in sparkflash_model::MODELS.iter() {
+            for id in [model.id.as_str(), model.weights_id.as_str()] {
+                let layout = sparkflash_model::layout::of_release(id)
+                    .unwrap_or_else(|| panic!("the registry id {id} names no layout"));
+                assert_eq!(
+                    layout.host_reference,
+                    model.id == sparkflash_model::descriptor::DEFAULT_MODEL_ID,
+                    "{id}"
+                );
+            }
+        }
+        assert!(sparkflash_model::layout::of_release("example/no-arm").is_none());
+        let dory =
+            sparkflash_model::layout::of_release(sparkflash_model::descriptor::DORY1_0_4B_BF16_ID)
+                .expect("Dory's layout");
+        assert_eq!(dory.schedule, Schedule::Recurrence);
+        // Without a Dory cubin the recurrence opens its CPU host reference, which needs no image.
+        if !sparkflash_model_dory::DoryDeviceBackend::available() {
+            let dory = Architecture::from_json(DORY).expect("the Dory config");
+            assert!(recurrent_missing_parts(&dory).is_empty());
+        }
+    }
+
+    #[cfg(feature = "tp4-serve")]
+    #[test]
+    fn a_host_twin_group_on_a_description_it_does_not_open_is_refused_by_name() {
+        let directory = tempfile::tempdir().expect("a temporary checkpoint");
+        std::fs::write(directory.path().join(CHECKPOINT_CONFIG_NAME), GLM).expect("write");
+        let shown = directory.path().display().to_string();
+        let mut cli = args(&[
+            "--checkpoint",
+            shown.as_str(),
+            "--tp4-rank",
+            "0",
+            "--tp4-world-size",
+            "4",
+        ]);
+        let error = walk(&mut cli, directory.path()).expect_err("the host twin does not open GLM");
+        assert!(error.contains("--tp4-device DIR"), "{error}");
+    }
+
+    #[test]
+    fn every_profiled_layout_opens_a_group_at_world_two() {
+        for (config, stem) in [
+            (DEEPSEEK, "deepseek_v41_flash"),
+            (QWEN, "qwen38_flash_next_nvfp4"),
+            (QWEN36_FP8, "qwen36"),
+            (QWEN4, "qwen4"),
+            (GLM, "glm53_flash"),
+            (DORY, "dory"),
+            (INKLING, "inkling"),
+        ] {
+            let architecture = Architecture::from_json(config).expect("the released config");
+            let layout = sparkflash_model::layout::matching(&architecture)
+                .expect("the layouts load")
+                .unwrap_or_else(|| panic!("{stem} has no layout"));
+            assert!(layout.profile.is_some(), "{stem} names no profile");
+            // World 2 is a group the plan can lay out for every profiled layout.
+            let plan = EnginePlan::for_architecture(architecture, Target::Sm121, 2, 0)
+                .unwrap_or_else(|error| panic!("{stem} at TP2: {error}"));
+            assert!(plan.boot_summary().contains("TP0/2"), "{stem}");
+        }
+    }
+
+    #[test]
+    fn missing_parts_needs_an_image_this_build_can_load() {
+        let architecture = Architecture::from_json(DEEPSEEK).expect("the config");
+        // The catalogue carries every part; a part only DeepSeek's run-time image implements is
+        // not loadable unless its cubin directory is configured.
+        assert!(sparkflash_ops::parts::missing(&architecture, Target::Sm121).is_empty());
+        if std::env::var_os(sparkflash_ops::parts::CUBIN_DIR_ENV).is_none() {
+            let missing = sparkflash_ops::parts::missing_loadable(&architecture, Target::Sm121);
+            assert!(
+                missing.contains(&sparkflash_model::Part::Csa2Compression),
+                "{missing:?}"
+            );
+        }
+    }
+
+    /// Qwen3.6's released FP8 document plans at one rank on the base: the routed experts stay
+    /// FP8 and the one rank holds the whole expert (doc 11 C2b serves it as a group of one).
+    #[test]
+    fn the_released_qwen36_fp8_plans_at_one_rank() {
+        let architecture = Architecture::from_json(QWEN36_FP8).expect("the released config");
+        let plan = EnginePlan::for_architecture(architecture, Target::Sm121, 1, 0)
+            .unwrap_or_else(|error| panic!("Qwen3.6 FP8 TP1: {error}"));
+        assert_eq!(
+            plan.precision().experts,
+            sparkflash_ops::plan::Precision::Fp8E4M3
+        );
+        let moe = plan
+            .requirements()
+            .find(|requirement| requirement.part == sparkflash_model::Part::Moe)
+            .expect("a Qwen3.6 MoE requirement");
+        assert_eq!(moe.geometry.intermediate, 512, "TP1 holds the whole expert");
     }
 }

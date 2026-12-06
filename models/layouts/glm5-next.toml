@@ -36,6 +36,7 @@ family = "glm5-next"
 label = "GLM"
 context_tokens = 1_048_576
 max_output_tokens = 32_768
+world = 4
 vision = false
 
 [match]

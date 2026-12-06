@@ -25,6 +25,9 @@ id = "deepseek-v41-flash"
 profile = "deepseek_v41_flash"
 # The strategy ledger the serve prints and holds itself to (doc 11 S2b).
 ledger = "deepseek"
+# The base's host reference opens this description, as one process or a group's host twin
+# (doc 11 S2b). No other layout states it: the base serves those only as device groups.
+host_reference = true
 
 # The release this layout describes (doc 11 S4, D231): what its checkpoint's config.json does
 # not say. The served card reads the model_type and vocabulary from the checkpoint, and serves
@@ -36,6 +39,7 @@ family = "deepseek-v4.1"
 label = "DeepSeek"
 context_tokens = 1_048_576
 max_output_tokens = 393_216
+world = 4
 vision = true
 
 [match]

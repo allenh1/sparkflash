@@ -34,7 +34,10 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use sparkflash_api::engine::InferenceEngine as ApiInferenceEngine;
 use sparkflash_api::reply::Reply;
+use sparkflash_kernels::images::CUDA_ARCH;
+use sparkflash_model::numerics::ConfigKey;
 use sparkflash_model::prompt::PromptError;
 use sparkflash_model::{
     Architecture, Capabilities, ModelBackend, ModelDescriptor, ModelProfile, PromptCodec,
@@ -45,7 +48,7 @@ use sparkflash_ops::plan::KernelPhase;
 use sparkflash_ops::resolver::{Availability, KernelResolver};
 
 use super::dynamic_host::DynamicHostBackend;
-use super::{ServeOptions, pack};
+use super::{ServeOptions, serve_with_seam};
 
 /// A checkpoint resolved from `--model` or `--checkpoint`, with its execution plan.
 pub(crate) struct DynamicCheckpoint {
@@ -106,7 +109,7 @@ pub(crate) fn resolve_directory(options: &ServeOptions) -> Result<(PathBuf, Stri
         .as_deref()
         .ok_or_else(|| "no --model or --checkpoint to resolve".to_owned())?;
     Ok((
-        super::pack::checkpoint_directory(checkpoint),
+        sparkflash_serve::tp4::checkpoint_directory(checkpoint),
         options.deployment.served_id.clone(),
     ))
 }
@@ -348,13 +351,13 @@ pub(super) fn prompt_source(
     Ok(source.codec)
 }
 
-/// Refuses a profile `architecture`'s arm cannot honour: an arm whose decode is the row GEMV
-/// refuses the tensor-core switch, in the one message every such arm gives.
-fn check_arm(architecture: &Architecture, profile: &ModelProfile) -> Result<(), String> {
-    if let Some(arm) = sparkflash_model::arm_for(architecture)? {
-        sparkflash_model::arms::check_profile(arm, profile)?;
-    }
-    Ok(())
+/// Refuses a profile asking for a strategy `architecture`'s ledger states off (the ledger its
+/// layout names, or the dense one): a ledger whose decode is the row GEMV refuses the
+/// tensor-core switch ([sparkflash_model::ArmLedger::refuse_profile], doc 11 S2b).
+fn check_ledger(architecture: &Architecture, profile: &ModelProfile) -> Result<(), String> {
+    let layout =
+        sparkflash_model::layout::matching(architecture).map_err(|error| error.to_string())?;
+    sparkflash_model::ledger::of_layout(layout.as_ref())?.refuse_profile(profile)
 }
 
 /// Serves a dynamically resolved checkpoint.
@@ -487,7 +490,7 @@ pub(crate) fn serve(options: &ServeOptions) -> Result<ExitCode, String> {
     );
     // The layout's whole profile (doc 11 S3b); a synthetic serve never reaches here.
     let profile = options.deployment.install_profile()?.unwrap_or_default();
-    check_arm(&checkpoint.architecture, &profile)?;
+    check_ledger(&checkpoint.architecture, &profile)?;
     eprintln!(
         "sparkflash serve: dynamic plan {}",
         checkpoint.plan.boot_summary()
@@ -726,8 +729,10 @@ pub(crate) fn serve_backend(
 ///
 /// The single-process path is [serve_backend] with `world = 1`; a four-rank device arm names its
 /// own world so the boot line's numerics identity is the configuration that actually answered.
-/// The driver is the typed route's ([pack::serve_backend]), with the operator's own output cap
-/// and concurrency.
+/// The driver is the generic host driver ([`sparkflash_serve::HostDriver`]): one session a
+/// concurrent request, under the operator's own output cap and concurrency, read as `reply` (its
+/// format's layer over the driver, or the router's DSML parser). Every path that serves a
+/// [`ModelBackend`] serves it here.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn serve_backend_world(
     backend: Box<dyn ModelBackend>,
@@ -740,18 +745,25 @@ pub(crate) fn serve_backend_world(
     world: usize,
 ) -> Result<ExitCode, String> {
     let ceiling = options.output_ceiling(descriptor.max_output_tokens);
-    pack::serve_backend(
-        options,
+    super::kv_pool::check_bound(options)?;
+    let driver = sparkflash_serve::HostDriver::start(
         backend,
-        descriptor,
-        seam,
-        ceiling,
-        world,
-        reply,
-        sampling,
-        &format!("sparkflash serve: {banner}"),
-        options.concurrency,
-    )
+        Arc::clone(&seam),
+        sparkflash_serve::HostOptions {
+            max_tokens: ceiling,
+            concurrency: options.concurrency,
+            ..sparkflash_serve::HostOptions::default()
+        }
+        .with_env()?,
+    )?;
+    let metrics = driver.metrics();
+    println!("sparkflash serve: {banner}");
+    let driver: Arc<dyn ApiInferenceEngine> = Arc::new(driver);
+    let numerics = ConfigKey::tp(descriptor.id.clone(), world, options.numerics, CUDA_ARCH)
+        .describing(options.deployment.description.clone());
+    Ok(serve_with_seam(
+        driver, metrics, seam, None, options, descriptor, numerics, reply, sampling,
+    ))
 }
 
 /// Serves a Dory checkpoint through its device arm, or the host reference when this build has
@@ -831,7 +843,7 @@ fn serve_dory_host(
 
 #[cfg(test)]
 mod tests {
-    use super::{DenseDevice, NovelRoute, check_arm, dense_device, fused_lanes, route_as};
+    use super::{DenseDevice, NovelRoute, check_ledger, dense_device, fused_lanes, route_as};
     use sparkflash_model::Target;
     use sparkflash_ops::engine_plan::EnginePlan;
 
@@ -850,10 +862,29 @@ mod tests {
                     _ => None,
                 })
                 .expect("the switch parses");
-            check_arm(&architecture, &profile)
+            check_ledger(&architecture, &profile)
                 .unwrap_or_else(|error| panic!("SPARKFLASH_DECODE_MMA={value}: {error}"));
         }
-        check_arm(&architecture, &carried).expect("the carried Inkling profile boots");
+        check_ledger(&architecture, &carried).expect("the carried Inkling profile boots");
+    }
+
+    /// Dory's ledger states its decode on the warp-dot row kernels, so the tensor-core switch is
+    /// refused by the ledger's row; the carried profile boots.
+    #[test]
+    fn dorys_ledger_refuses_the_tensor_core_switch() {
+        let architecture = sparkflash_model::Architecture::from_json(include_str!(
+            "../../../sparkflash-model-dory/config/nvidia_nemotron_labs_dory1_0_4b_bf16.hf.json"
+        ))
+        .expect("the carried Dory config parses");
+        let carried = sparkflash_model::profiles::named("dory1_0_4b_bf16").expect("the profile");
+        check_ledger(&architecture, &carried).expect("the carried Dory profile boots");
+        let mut on = carried;
+        on.decode.tensor_cores = Some(true);
+        let refused = check_ledger(&architecture, &on).expect_err("Dory decodes on row kernels");
+        assert!(
+            refused.contains("the Dory ledger states tensor-core decode off"),
+            "{refused}"
+        );
     }
 
     #[test]

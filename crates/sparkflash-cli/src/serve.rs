@@ -175,12 +175,6 @@ use sparkflash_scheduler::config::SchedulerConfig;
 use sparkflash_scheduler::prefill::ChunkedPrefillPlan;
 
 #[cfg(feature = "tp4-serve")]
-use sparkflash_engine::parallel_tp::{BitGatherHandle, TpLayout, TpRuntime, Wire};
-
-#[cfg(feature = "tp4-serve")]
-use crate::run_header::{COMM_REDUCE_ENV, ReducePath};
-
-#[cfg(feature = "tp4-serve")]
 mod device;
 #[cfg(feature = "tp4-serve")]
 pub use device::DeviceServeOptions;
@@ -192,7 +186,6 @@ mod derived_checkpoints;
 pub(crate) mod dynamic;
 mod dynamic_host;
 pub mod kv_pool;
-mod pack;
 mod recurrence;
 mod sampling;
 pub use recurrence::{RECURRENCE_DEFAULT_PORT, RecurrenceNet, RecurrenceServeOptions};
@@ -3531,18 +3524,13 @@ fn tp4_rank_config(
         "--tp4-rank requires --checkpoint DIR: the four ranks serve one released sharded checkpoint"
             .to_owned()
     })?;
-    // The context belongs to the arm being served: `--model` names it, else the checkpoint's own
-    // configuration does. A group with no pack (a dynamic family) sizes its own state, and the
-    // default arm is the fallback.
-    let pack = options
-        .model
-        .as_deref()
-        .and_then(pack::Pack::named)
-        .or_else(|| pack::Pack::detect(&pack::checkpoint_directory(&checkpoint)));
-    let default_context = pack.map_or(
-        sparkflash_model::descriptor::V41_CONTEXT_TOKENS,
-        pack::Pack::default_context,
-    );
+    // The context belongs to the release being served: the deployment's window (its release's,
+    // else the checkpoint's own), and the reference release's for a checkpoint with no
+    // configuration.
+    let default_context = options
+        .deployment
+        .window
+        .unwrap_or_else(|| sparkflash_model::default_model().context_tokens);
     Ok(Tp4RankConfig {
         rank: tp4.rank,
         world_size: tp4.world_size,
@@ -3680,114 +3668,6 @@ fn open_tp4_rank(config: &Tp4RankConfig) -> Result<Box<dyn Tp4RankApi>, String> 
     })
     .map_err(|error| format!("TP=4 rank {} open failed: {error}", config.rank))?;
     Ok(Box::new(HostTp4Rank { rank }))
-}
-
-/// The engine collective of one rank of a pack's serve group: the TCP seams the pack's harness
-/// opens, on `base_port + rank`, with the run's NCCL communicator as their device leg.
-///
-/// The partials travel on the f32 wire, exchanged on the devices over NCCL by default
-/// (ReducePath::default_for, the device arms' path for every model) and on the host seam with
-/// `SPARK_COMM_REDUCE=tcp`; both sum them in rank order, so the two give the same tokens. A world
-/// of 1 has nothing to exchange, so it defaults to the seam alone. `run` names the run every rank
-/// must agree on before the communicator opens.
-#[cfg(feature = "tp4-serve")]
-fn open_pack_collective(
-    config: &Tp4RankConfig,
-    cuda: &sparkflash_kernels::cuda_driver::Cuda,
-    model: &str,
-    hidden: usize,
-    run: &str,
-) -> Result<(TpRuntime, BitGatherHandle), String> {
-    let layout = TpLayout {
-        rank: config.rank,
-        world_size: config.world_size,
-    };
-    let value = std::env::var(COMM_REDUCE_ENV).ok();
-    let default = if config.world_size > 1 {
-        ReducePath::Nccl
-    } else {
-        ReducePath::Tcp
-    };
-    let nccl = match ReducePath::parse(value.as_deref(), default)? {
-        ReducePath::Nccl if config.world_size > 1 => true,
-        ReducePath::Nccl => {
-            return Err(format!(
-                "{COMM_REDUCE_ENV}=nccl needs a world of 2 or more; a world of 1 has nothing to exchange"
-            ));
-        }
-        ReducePath::Tcp => false,
-        ReducePath::Roce => {
-            return Err(format!(
-                "{COMM_REDUCE_ENV}={:?} has no {model} path: nccl or tcp",
-                value.unwrap_or_default()
-            ));
-        }
-    };
-    // The engine collective is a separate socket set from the serve control channel: one
-    // transport per rank, on base_port + rank, exactly as the harness opens it.
-    let mut reduce = None;
-    let transport: Option<Box<dyn sparkflash_comm::Transport>> = if config.world_size > 1 {
-        let tcp = crate::tp4_host::tcp_config(config.rank, &config.peers, config.base_port, true)?;
-        let transport = sparkflash_comm::TcpTransport::connect(tcp)
-            .map_err(|error| format!("tcp connect: {error}"))?;
-        if nccl {
-            reduce = Some(crate::tp4_reduce::open_exchange_reduce(
-                cuda, &transport, layout, hidden, run,
-            )?);
-        }
-        Some(Box::new(transport))
-    } else {
-        None
-    };
-    let (mut collective, gather) =
-        crate::tp4_host::tp4_seams(config.rank, config.world_size, transport, Wire::F32);
-    if let Some(reduce) = reduce {
-        collective = Box::new(crate::tp4_reduce::DeviceExchange::new(collective, reduce)?);
-        collective = with_group_doorbell(collective, config)?;
-    }
-    let tp = TpRuntime::new(layout, collective).map_err(|error| error.to_string())?;
-    Ok((tp, BitGatherHandle::new(gather)))
-}
-
-/// `collective` with the direct-RDMA exchange in front of its NCCL device leg
-/// ([sparkflash_ops::doorbell]), the default for every pack model's group of two or more ranks.
-///
-/// The exchange's address table is the group's own `--tp4-peers` and its control port the one
-/// past the serve control port, unless `SPARK_COMM_PEERS` and `SPARK_COMM_CONTROL_PORT` say
-/// otherwise; `SPARKFLASH_EXCHANGE=nccl` keeps the NCCL group.
-#[cfg(feature = "tp4-serve")]
-fn with_group_doorbell(
-    collective: Box<dyn sparkflash_weights::tp::TpCollective>,
-    config: &Tp4RankConfig,
-) -> Result<Box<dyn sparkflash_weights::tp::TpCollective>, String> {
-    #[cfg(feature = "rdma")]
-    {
-        let control_port = config.control_port.checked_add(1).ok_or_else(|| {
-            format!(
-                "--tp4-control-port {} leaves no port for the direct-RDMA exchange's control plane; set SPARK_COMM_CONTROL_PORT",
-                config.control_port
-            )
-        })?;
-        let table = sparkflash_kernels::write_exchange::GroupTable {
-            peers: config.peers.iter().map(ToString::to_string).collect(),
-            control_port,
-        };
-        sparkflash_ops::doorbell::with_doorbell(collective, table)
-    }
-    #[cfg(not(feature = "rdma"))]
-    {
-        let _ = config;
-        match std::env::var("SPARKFLASH_EXCHANGE")
-            .ok()
-            .as_deref()
-            .map(str::trim)
-        {
-            None | Some("" | "0" | "nccl" | "off" | "NCCL" | "OFF") => Ok(collective),
-            Some(other) => Err(format!(
-                "SPARKFLASH_EXCHANGE={other:?}: this build has no direct-RDMA exchange (it was built without the rdma feature); unset it or say nccl"
-            )),
-        }
-    }
 }
 
 /// What the TP=4 driver serves and how it opens its rank.
@@ -5286,7 +5166,7 @@ fn served_card(
 
 /// The shared architecture a checkpoint's own `config.json` states, when it has a usable one.
 fn checkpoint_architecture(checkpoint: &std::path::Path) -> Option<sparkflash_model::Architecture> {
-    let directory = pack::checkpoint_directory(checkpoint);
+    let directory = sparkflash_serve::tp4::checkpoint_directory(checkpoint);
     let text = std::fs::read_to_string(directory.join(CHECKPOINT_CONFIG_NAME)).ok()?;
     sparkflash_model::Architecture::from_json(&text).ok()
 }
@@ -7603,6 +7483,8 @@ mod tests {
                     "2",
                     "--tp4-peers",
                     "127.0.0.1,127.0.0.2",
+                    "--tp4-device",
+                    "/tmp/tp4-cubins",
                 ]
                 .into_iter()
                 .map(str::to_owned),
@@ -8574,7 +8456,9 @@ mod tests {
                     id.to_owned(),
                     "--synthetic".to_owned(),
                 ]);
-                if !pack::Pack::named(id).is_some_and(pack::Pack::is_reference) {
+                if !sparkflash_model::layout::of_release(id)
+                    .is_some_and(|layout| layout.host_reference)
+                {
                     let error = parsed.expect_err("only the reference has a synthetic plan");
                     assert!(
                         error.contains("--synthetic serves the V4.1 engine's tiny plan")
@@ -8588,7 +8472,7 @@ mod tests {
                 assert_eq!(options.deployment.walk, deployment::Walk::Synthetic);
             }
         }
-        assert_eq!(pack::Pack::named("example/no-arm"), None);
+        assert_eq!(sparkflash_model::layout::of_release("example/no-arm"), None);
     }
 
     #[test]
@@ -8605,9 +8489,10 @@ mod tests {
                 "device".to_owned(),
             ])
             .expect("the default model takes the V4.1 engine flag");
-            assert_eq!(
-                pack::Pack::named(id).map(|pack| pack.arm().id()),
-                Some("DeepSeek")
+            assert!(
+                sparkflash_model::layout::of_release(id)
+                    .is_some_and(|layout| layout.host_reference),
+                "{id}"
             );
             assert_eq!(options.engine, EngineChoice::Device);
         }
