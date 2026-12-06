@@ -242,6 +242,24 @@ bits, in one window.
   `models/drafters/`. Run its forward on the host against a transformers-style reference of the
   drafter, then on the device. Done when it serves losslessly: greedy output equals the undrafted
   output. Report its acceptance and the speed it buys at 1 and 8.
+  * Done 2026-12-06 (D252). The drafter runs on the DFlash 2 arm in Laguna's form: the six tap
+    rows normed per tap before `fc`, each layer's context normed before its keys and values,
+    `qkv_proj`'s fused rows read as q, k and v, the per-head softplus gate after attention, no
+    convolutions and no selector (each mask row takes its head's argmax). The host reference
+    `scripts/laguna-dflash-reference.py` runs it in torch on the streamed producer's taps.
+  * Its sliding layers take the release's top-level rotary base, 500,000, as vLLM serves them.
+    The greedy walk over version 1's free capture accepts 2.43 drafts a step at 500,000 and 2.13
+    at 10,000 (Laguna's own sliding base, which a transformers read of the file would give).
+  * Lossless: drafted greedy text captures of the numerics corpus (no logprobs, since a scored
+    request takes the plain step) equal version 1 on every prompt, at both bases, and again on a
+    prompt resumed from the pool. The undrafted serve on the same build answers version 1's
+    fingerprint bit for bit.
+  * Acceptance on the device: 3.25-3.30 tokens a step against the reference's 3.43 (2.97
+    against 3.13 at 10,000). Five of eight prompts land within two steps of the reference walk;
+    retrieval and the short raw continuation take 4-7 more steps on the device.
+  * Speed (window w14, 256 tokens a stream, the probe's essay prompt): 40.6-42.2 tok/s alone
+    against 34.8-35.2 undrafted, 71.1-73.0 four at once against 66.7-67.4, and 73.7-76.2 eight at
+    once against 69.7-70.6.
 * **L8. The battery.** Every registered release, as doc 11 S7, plus Laguna with and without the
   drafter and with the pool.
 
