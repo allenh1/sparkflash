@@ -351,6 +351,27 @@ impl EnginePlan {
                 architecture.layers.len()
             )));
         }
+        // A joint declaration states the routed experts' format one block range at a time. A
+        // layer no range covers states nothing, and reading the class's scalar instead would
+        // serve bytes the release never described; the plan refuses it by name here, before any
+        // requirement exists.
+        if !architecture.quantization.expert_formats.is_empty() {
+            for (step, layer) in steps.iter().zip(&architecture.layers) {
+                let carries_moe = step.roles().iter().any(|(_, part)| *part == Part::Moe);
+                if carries_moe
+                    && !architecture
+                        .quantization
+                        .expert_formats
+                        .iter()
+                        .any(|range| range.covers(layer.index))
+                {
+                    return Err(PlanError::Invalid(format!(
+                        "quantization_config.expert_dtype covers no block range for block {}: a joint declaration must state every layer's routed experts",
+                        layer.index
+                    )));
+                }
+            }
+        }
         let mut layers = Vec::with_capacity(steps.len());
         for (step, layer) in steps.iter().zip(&architecture.layers) {
             let mut roles = step.roles();
@@ -1567,13 +1588,20 @@ fn resolve_stored_format(
         .or_else(|| {
             if part == Part::Moe
                 && let Some(layer) = block
-                && let Some(range) = architecture
+            {
+                if let Some(range) = architecture
                     .quantization
                     .expert_formats
                     .iter()
                     .find(|range| range.covers(layer))
-            {
-                return Some(arranged_format(architecture, part, range.format));
+                {
+                    return Some(arranged_format(architecture, part, range.format));
+                }
+                if !architecture.quantization.expert_formats.is_empty() {
+                    // A joint declaration that covers no range for this block states nothing
+                    // here, and the class's scalar is another range's arithmetic.
+                    return None;
+                }
             }
             architecture
                 .stored_format(part)

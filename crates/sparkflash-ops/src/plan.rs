@@ -713,8 +713,11 @@ impl KernelSymbol {
 
     /// Whether this body decodes `format`'s arithmetic.
     ///
-    /// A body that names no format accepts any; a body that names one accepts the same values,
-    /// block and scales, read through whichever layout the body was compiled for.
+    /// A body that names no format accepts any: `None` is a symbol whose entry records no stored
+    /// tensor it reads (an activation-only body, or an embedded arm with no instance row), and
+    /// refusing those would refuse half the catalogue. A body that names one accepts the same
+    /// values, block and scales, read through whichever layout the body was compiled for - so a
+    /// packed requirement is refused by every symbol that records the unpacked form.
     #[must_use]
     pub fn decodes(&self, format: StoredFormat) -> bool {
         self.format.is_none_or(|declared| {

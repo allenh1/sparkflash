@@ -472,14 +472,18 @@ impl Description {
                     let Some(stored) = plan.stored_format(instance.part, stored_block) else {
                         continue;
                     };
+                    // `part_symbols` groups a stack-level part under `None`, so a block's
+                    // claim list is that entry unless the part is per-block.
                     let claimed = symbols
                         .get(&(Some(block.index), instance.part))
+                        .or_else(|| symbols.get(&(None, instance.part)))
                         .map(Vec::as_slice)
                         .unwrap_or(&[]);
                     let operand = crate::operand::Operand {
                         stored,
-                        activation: crate::operand::ActivationForm::of(stored)
-                            .unwrap_or(crate::operand::ActivationForm::Bf16Rows),
+                        // A format whose seam form this tree does not name states none: the
+                        // operand carries no body either, rather than a substituted default.
+                        activation: crate::operand::ActivationForm::of(stored),
                         tensor_wide: stored.tensor_wide(),
                         body: crate::operand::choose(
                             instance.part,

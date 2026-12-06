@@ -3745,7 +3745,9 @@ impl DeviceLayer<'_> {
         // The shared expert's rank slice: gate/up as [group][row][local], SwiGLU, down.
         let shared_format = crate::plan::shared_expert_format(layer)
             .map_err(|error| format!("rows shared: layer {layer}: {error}"))?;
-        if !sparkflash_device::arena::reads_b12x(Some(shared_format)) {
+        // The rank slice is tiled into B12x order here, so the gate asks the arithmetic, not the
+        // store's layout.
+        if !sparkflash_device::arena::reads_b12x_arithmetic(Some(shared_format)) {
             return Err(format!(
                 "rows shared: layer {layer} is {}, which has no B12x device body yet",
                 shared_format.describe()

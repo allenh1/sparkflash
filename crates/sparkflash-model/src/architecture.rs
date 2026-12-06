@@ -798,8 +798,12 @@ impl WeightFormat {
             return Self::F32;
         }
         if name.contains("nvfp4") {
+            // The group is the arithmetic's, not `weight_block_size`'s: NVFP4 is one E4M3
+            // scale a 16-value group whatever block the dense path declares. A producer that
+            // states a group of its own records it in [DeclaredFormat::group_size], which
+            // overrides this after the name is read.
             return Self::NvFp4 {
-                group_size: block.unwrap_or(16),
+                group_size: 16,
                 wide: if name.contains("inkling") {
                     crate::format::NvFp4Wide::Inkling
                 } else {
@@ -841,7 +845,8 @@ impl WeightFormat {
                 }
             } else {
                 Self::NvFp4 {
-                    group_size: block.unwrap_or(16),
+                    // NVFP4's group is 16 values, never the dense declaration's block.
+                    group_size: 16,
                     wide: crate::format::NvFp4Wide::Qwen,
                 }
             };

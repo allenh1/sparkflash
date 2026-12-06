@@ -917,11 +917,23 @@ pub fn released_tiled_operand(dtype: &str, group: ResidentGroup) -> bool {
 /// same arithmetic row-major is not a B12x operand, and one stored tiled is, whatever it is called.
 #[must_use]
 pub fn reads_b12x(format: Option<sparkflash_model::format::StoredFormat>) -> bool {
-    use sparkflash_model::format::{FormatLayout, FormatValues, ScaleKind};
+    use sparkflash_model::format::FormatLayout;
+    reads_b12x_arithmetic(format)
+        && format.is_some_and(|format| format.layout() == FormatLayout::Tile32)
+}
+
+/// Whether a stored format is the B12x weight arithmetic, whatever layout it is stored in.
+///
+/// A checkpoint keeps the same arithmetic row-major and the forward tiles it itself (the shared
+/// expert's `tile_b12x` staging), so the gate that asks "is there a B12x body for this operand?"
+/// must read the values, the block and the scale, not the file's arrangement. [reads_b12x] is
+/// the narrower question the arena's own upload answers.
+#[must_use]
+pub fn reads_b12x_arithmetic(format: Option<sparkflash_model::format::StoredFormat>) -> bool {
+    use sparkflash_model::format::{FormatValues, ScaleKind};
     matches!(format, Some(format)
         if format.values() == FormatValues::Fp8E4M3
             && format.block() == 32
-            && format.layout() == FormatLayout::Tile32
             && format.has_scale(ScaleKind::PowerOfTwoGrid))
 }
 

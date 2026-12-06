@@ -78,16 +78,21 @@ fn head_reduce_symbol() -> &'static str {
 fn rmsnorm_symbol() -> &'static str {
     crate::plan::handles().rmsnorm
 }
-const RANKS: usize = 4;
+/// The shard count `lm_head_reduce_launch` compiles its parameter block for.
+///
+/// This is the launcher's ABI, not the plan's `world()`: the reduce body takes four shard
+/// pointers, so the device head runs only on a four-shard plan and any other world is served
+/// by the gather tail. The routed-expert path below reads `crate::plan::world()` instead.
+const HEAD_REDUCE_RANKS: usize = 4;
 
 /// The routed kernels a layer launches, by kind. The plan is one device router, then for each of
 /// the four serial ranks a gate GEMM, an up GEMM, the weighted SwiGLU quantiser and the combine
 /// add. The plan is a constant here so the counter in the routed path can be checked against what
 /// actually launched: a launch left out of the plan, or a readback turned into a launch, mismatches.
 const ROUTED_ROUTER_LAUNCHES: usize = 1;
-const ROUTED_GATE_UP_LAUNCHES: usize = RANKS * 2;
-const ROUTED_WEIGHTED_LAUNCHES: usize = RANKS;
-const ROUTED_COMBINE_LAUNCHES: usize = RANKS;
+const ROUTED_GATE_UP_LAUNCHES: usize = HEAD_REDUCE_RANKS * 2;
+const ROUTED_WEIGHTED_LAUNCHES: usize = HEAD_REDUCE_RANKS;
+const ROUTED_COMBINE_LAUNCHES: usize = HEAD_REDUCE_RANKS;
 /// Routed launches one layer performs: the router plus four rank kernels per rank.
 #[cfg(test)]
 const ROUTED_LAUNCHES_PER_LAYER: usize = ROUTED_ROUTER_LAUNCHES
@@ -188,7 +193,7 @@ pub struct MoeDeviceStats {
     /// Total certified (pruned) head entries over the four rank shards.
     pub head_certified: usize,
     /// Certified count per rank shard, in rank order.
-    pub head_certified_by_rank: [usize; RANKS],
+    pub head_certified_by_rank: [usize; HEAD_REDUCE_RANKS],
     /// Host microseconds staging the head weight and converting the hidden row.
     pub head_staging_us: u64,
     /// Host microseconds in the four head launches and their readbacks.
@@ -2119,13 +2124,18 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
         let vocab = config.vocab_size;
         if dim == 0
             || vocab == 0
-            || !vocab.is_multiple_of(RANKS)
+            || !vocab.is_multiple_of(HEAD_REDUCE_RANKS)
             || hidden.len() != dim
             || logits.len() != vocab
         {
             return Ok(None);
         }
-        let per_rank = vocab / RANKS;
+        if crate::plan::world() != HEAD_REDUCE_RANKS {
+            // The reduce launcher's parameter block is four shards; another world's head rows
+            // are the gather tail's, not a shard count this body cannot take.
+            return Ok(None);
+        }
+        let per_rank = vocab / HEAD_REDUCE_RANKS;
         if per_rank != crate::plan::vocab_per_rank() {
             return Ok(None);
         }
@@ -2185,9 +2195,9 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
             .map_err(drv)?;
         let per_rank_out = per_rank * 4;
         let block_count = per_rank.div_ceil(cert_lm_head_launch::CHUNK as usize);
-        let mut logits_d = Vec::with_capacity(RANKS);
-        let mut certified_d = Vec::with_capacity(RANKS);
-        for _ in 0..RANKS {
+        let mut logits_d = Vec::with_capacity(HEAD_REDUCE_RANKS);
+        let mut certified_d = Vec::with_capacity(HEAD_REDUCE_RANKS);
+        for _ in 0..HEAD_REDUCE_RANKS {
             logits_d.push(self.cuda.alloc(per_rank_out, &mut allocated).map_err(drv)?);
             certified_d.push(self.cuda.alloc(per_rank, &mut allocated).map_err(drv)?);
         }
@@ -2245,7 +2255,7 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
         let mut best_value = f32::NEG_INFINITY;
         let mut best_index = 0u32;
         let mut certified_total = 0usize;
-        let mut certified_by_rank = [0usize; RANKS];
+        let mut certified_by_rank = [0usize; HEAD_REDUCE_RANKS];
         let mut certified_flags = vec![0u8; vocab];
         let mut host_top: Vec<(f32, u32)> = Vec::new();
         let head_position = self.stats.head_calls;
@@ -2253,7 +2263,7 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
         let head_staging_us = staging_started.elapsed().as_micros() as u64;
         self.stats.head_staging_us += head_staging_us;
         self.stats.head_staged_bytes += head.len() as u64;
-        for rank in 0..RANKS {
+        for rank in 0..HEAD_REDUCE_RANKS {
             self.cuda.copy_htod(&count_d, &[0u8; 4]).map_err(drv)?;
             let params = CertLmHeadParams::new(
                 hidden_d,
@@ -2422,7 +2432,7 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
         }
         if force_host && !reduce_winner_certified {
             let head_device_us = started.elapsed().as_micros() as u64 - head_staging_us;
-            self.stats.head_launches += RANKS + 1;
+            self.stats.head_launches += HEAD_REDUCE_RANKS + 1;
             self.stats.head_certified += certified_total;
             self.stats.head_certified_by_rank = certified_by_rank;
             self.head_certified = certified_flags;
@@ -2445,7 +2455,7 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
         let head_device_end_us = started.elapsed().as_micros() as u64;
         if head_action(reduce_winner_certified, self.diagnose_layer0) == HeadAction::Refuse {
             let head_device_us = head_device_end_us - head_staging_us;
-            self.stats.head_launches += RANKS + 1;
+            self.stats.head_launches += HEAD_REDUCE_RANKS + 1;
             self.stats.head_certified += certified_total;
             self.stats.head_certified_by_rank = certified_by_rank;
             self.head_certified = certified_flags;
@@ -2512,7 +2522,7 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
             }
         }
         self.cuda.free_buffers(&ptrs.iter().collect::<Vec<_>>());
-        self.stats.head_launches += RANKS + 1;
+        self.stats.head_launches += HEAD_REDUCE_RANKS + 1;
         self.stats.head_certified += certified_total;
         self.stats.head_certified_by_rank = certified_by_rank;
         self.head_certified = certified_flags;
@@ -3114,20 +3124,19 @@ mod tests {
     /// into a launch would be 21 and fail the check inside the layer.
     #[test]
     fn the_routed_launch_plan_counts_seventeen_kernels_per_layer() {
-        assert_eq!(
-            RANKS, 4,
-            "the c4c routed path is four tensor-parallel ranks"
-        );
+        // The reference plan is the four-shard one the log's per-kind counts state; the
+        // routed path itself counts `crate::plan::world()` launches.
+        const REFERENCE_RANKS: usize = 4;
         assert_eq!(ROUTED_ROUTER_LAUNCHES, 1);
         assert_eq!(
             ROUTED_GATE_UP_LAUNCHES,
-            RANKS * 2,
+            REFERENCE_RANKS * 2,
             "a gate and an up GEMM per rank"
         );
-        assert_eq!(ROUTED_WEIGHTED_LAUNCHES, RANKS);
-        assert_eq!(ROUTED_COMBINE_LAUNCHES, RANKS);
+        assert_eq!(ROUTED_WEIGHTED_LAUNCHES, REFERENCE_RANKS);
+        assert_eq!(ROUTED_COMBINE_LAUNCHES, REFERENCE_RANKS);
         assert_eq!(ROUTED_LAUNCHES_PER_LAYER, 17);
-        assert_eq!(RANKS * 4 + 1, ROUTED_LAUNCHES_PER_LAYER);
+        assert_eq!(REFERENCE_RANKS * 4 + 1, ROUTED_LAUNCHES_PER_LAYER);
         let stats = MoeDeviceStats {
             layers: 1,
             routed_launches: ROUTED_LAUNCHES_PER_LAYER,

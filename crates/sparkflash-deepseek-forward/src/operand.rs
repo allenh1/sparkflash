@@ -278,8 +278,9 @@ pub fn is_b12x(format: Option<StoredFormat>) -> bool {
 pub struct Operand {
     /// The format the checkpoint stores the part's weights in.
     pub stored: StoredFormat,
-    /// The form the seam before this part must leave its output in.
-    pub activation: ActivationForm,
+    /// The form the seam before this part must leave its output in, when the stored format
+    /// names one this tree builds a body for.
+    pub activation: Option<ActivationForm>,
     /// The tensor-wide convention the bind carries. For Inkling this includes the per-expert
     /// amax, which is one f32 per expert tensor (not per block); the routed-expert body reads it
     /// indexed by the local expert and applies `amax / outer_denominator` to the output.
