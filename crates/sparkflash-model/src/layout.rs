@@ -4103,6 +4103,208 @@ impl LayoutSet {
     }
 }
 
+/// How a released description serves, as its shipped layout states it (doc 11 S5).
+///
+/// This is the one answer the serve, the converter, the CLI's tables and the web console read
+/// for "how does this checkpoint run": the release the layout states, whether the base's host
+/// reference opens it, how its forward is scheduled, and the profile it installs. Every fact a
+/// control surface needs (the world, whether its group steps lanes, whether it converts) is
+/// derived here, so no surface keeps a table of models of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Serving {
+    /// The shipped layout's id.
+    pub layout: String,
+    /// What the layout states about the release.
+    pub release: Release,
+    /// The `model_type` the layout lists first: the release's own spelling.
+    pub model_type: String,
+    /// Whether the base's host reference opens the description ([Layout::host_reference]).
+    pub host_reference: bool,
+    /// How the release's forward is scheduled.
+    pub schedule: Schedule,
+    /// The carried profile the layout names, by file stem.
+    pub profile: Option<String>,
+    /// The strategy ledger the layout names, by file stem.
+    pub ledger: Option<String>,
+}
+
+impl Serving {
+    /// What `layout` states, when it states a release (a derived layout states none).
+    #[must_use]
+    pub fn of(layout: &Layout) -> Option<Self> {
+        Some(Self {
+            layout: layout.id.clone(),
+            release: layout.release.clone()?,
+            model_type: layout.model_types.first()?.clone(),
+            host_reference: layout.host_reference,
+            schedule: layout.schedule,
+            profile: layout.profile.clone(),
+            ledger: layout.ledger.clone(),
+        })
+    }
+
+    /// How the checkpoint `architecture` describes serves: the shipped layout that matches it,
+    /// when that layout states a release. A fine-tune of a release serves as the release does;
+    /// a description no shipped layout states a release for has none.
+    ///
+    /// # Errors
+    /// As [LayoutSet::shipped] and [LayoutSet::select].
+    pub fn of_architecture(architecture: &Architecture) -> Result<Option<Self>, LayoutError> {
+        let set = LayoutSet::shipped()?;
+        Ok(set.select(architecture)?.and_then(Self::of))
+    }
+
+    /// How the release `query` names serves ([of_release]), for a release not downloaded yet.
+    #[must_use]
+    pub fn of_release(query: &str) -> Option<Self> {
+        of_release(query).as_ref().and_then(Self::of)
+    }
+
+    /// Every release the shipped layouts state: the host reference's first, the rest in
+    /// layout-file order.
+    ///
+    /// # Panics
+    /// Only if the shipped layouts do not parse, which every build's tests refuse.
+    #[must_use]
+    pub fn releases() -> Vec<Self> {
+        let set = LayoutSet::shipped().expect("the shipped layouts parse");
+        let mut releases: Vec<Self> = set.layouts().iter().filter_map(Self::of).collect();
+        releases.sort_by_key(|serving| !serving.host_reference);
+        releases
+    }
+
+    /// The group world the release converts at and launches on when the operator names none.
+    #[must_use]
+    pub const fn world(&self) -> usize {
+        self.release.world
+    }
+
+    /// Whether the release serves as the base's lanes from its own description: a lane group
+    /// on the device, with the drafting and lane-memory knobs. The host reference's release
+    /// steps the V4.1 scheduler's lanes instead, and the recurrence runs in its own crate.
+    #[must_use]
+    pub fn lanes(&self) -> bool {
+        !self.host_reference && self.schedule == Schedule::Lanes
+    }
+
+    /// Whether launch needs a per-rank converted file and the device's cubins: every schedule
+    /// but the recurrence, which reads its safetensors directly.
+    #[must_use]
+    pub fn converts(&self) -> bool {
+        self.schedule != Schedule::Recurrence
+    }
+
+    /// Whether the release drafts when the operator leaves drafting at its default: its
+    /// profile's `speculation.enabled`. A profile that does not parse does not draft.
+    #[must_use]
+    pub fn drafts_by_default(&self) -> bool {
+        crate::profiles::of_layout_profile(self.profile.as_deref())
+            .ok()
+            .and_then(|profile| profile.speculation.enabled)
+            .unwrap_or(false)
+    }
+
+    /// The strategy ledger the release holds itself to ([crate::ledger]).
+    ///
+    /// # Errors
+    /// The layout names a ledger no file carries, or it does not parse.
+    pub fn ledger(&self) -> Result<&'static crate::ArmLedger, String> {
+        crate::ledger::named(self.ledger.as_deref().unwrap_or(crate::ledger::DEFAULT))
+    }
+
+    /// The crate the release's code lives in: the recurrence's own (Q2), else the base's.
+    #[must_use]
+    pub fn crate_name(&self) -> &'static str {
+        crate_of(self.schedule)
+    }
+
+    /// What the numerics registry holds for the release ([numerics_status]).
+    #[must_use]
+    pub fn numerics_status(&self) -> &'static str {
+        numerics_status(&[self.release.weights.as_str()])
+    }
+}
+
+/// The lanes a lane group steps when its operator names none: the CLI's default for a
+/// `--tp4-rank` group that opens its ranks as lanes, and what the web console writes into a lane
+/// group's plan.
+pub const GROUP_LANES: usize = 4;
+
+/// The crate the base's code lives in: every schedule but the recurrence, and a checkpoint no
+/// shipped layout releases (its layout derived from its headers, doc 11 C3).
+pub const BASE_CRATE: &str = "sparkflash-model-deepseek-v41";
+
+/// The crate the recurrence schedule's code lives in (Q2).
+pub const RECURRENCE_CRATE: &str = "sparkflash-model-dory";
+
+/// The crate a layout of `schedule` serves from.
+#[must_use]
+pub fn crate_of(schedule: Schedule) -> &'static str {
+    if schedule == Schedule::Recurrence {
+        RECURRENCE_CRATE
+    } else {
+        BASE_CRATE
+    }
+}
+
+/// The crate a release's code lives in, by its layout id, its release id, its weight selector,
+/// or a crate's name with or without `sparkflash-model-`, ignoring case; `dense` names a
+/// checkpoint no layout releases, which serves on the base. `sparkflash arms --crate` prints it,
+/// and `scripts/onboard-gate.sh` reads a release's conformance crate through that, so the script
+/// keeps no list of its own.
+#[must_use]
+pub fn crate_for(name: &str) -> Option<&'static str> {
+    let name = name.trim();
+    let crate_named = [BASE_CRATE, RECURRENCE_CRATE].into_iter().find(|krate| {
+        let short = krate.strip_prefix("sparkflash-model-").unwrap_or(krate);
+        krate.eq_ignore_ascii_case(name) || short.eq_ignore_ascii_case(name)
+    });
+    if crate_named.is_some() {
+        return crate_named;
+    }
+    if name.eq_ignore_ascii_case("dense") {
+        return Some(BASE_CRATE);
+    }
+    Serving::releases()
+        .into_iter()
+        .find(|serving| {
+            [
+                serving.layout.as_str(),
+                serving.release.id.as_str(),
+                serving.release.weights.as_str(),
+            ]
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(name))
+        })
+        .map(|serving| serving.crate_name())
+}
+
+/// The numerics registry's status for a set of weight selectors: `captured` when any has a
+/// capture, else whether any has an entry at all. `sparkflash arms` prints it.
+#[must_use]
+pub fn numerics_status(weights: &[&str]) -> &'static str {
+    let registry = match crate::numerics::Registry::embedded() {
+        Ok(registry) => registry,
+        Err(_) => return "none (the registry does not parse)",
+    };
+    let mut registered = false;
+    let mut captured = false;
+    for entry in &registry.config {
+        let Some(model) = crate::find_model(&entry.model) else {
+            continue;
+        };
+        if weights.contains(&model.weights_id.as_str()) {
+            registered = true;
+            captured |= entry.is_captured();
+        }
+    }
+    match (registered, captured) {
+        (_, true) => "captured",
+        (true, false) => "none (registered, uncaptured)",
+        (false, false) => "none (no entry)",
+    }
+}
+
 /// The shipped layout stating the release `query` names, if any: a served id, weight selector or
 /// id leaf, or a family one release has ([crate::find_model]).
 #[must_use]
@@ -5179,5 +5381,45 @@ split = "whole"
         let architecture = Architecture::from_json(&root.to_string())
             .expect("a tower-free GLM checkpoint opens without vision_config keys");
         assert!(architecture.vision.is_none());
+    }
+
+    /// Every release resolves to its crate by its layout id, its release id and its weight
+    /// selector, the recurrence to its own; a crate's short name and `dense` resolve too, and a
+    /// name no release has resolves to none.
+    #[test]
+    fn a_release_names_its_crate() {
+        let releases = Serving::releases();
+        assert!(!releases.is_empty());
+        for serving in &releases {
+            let krate = serving.crate_name();
+            assert_eq!(
+                krate == RECURRENCE_CRATE,
+                serving.schedule == Schedule::Recurrence,
+                "{}",
+                serving.layout
+            );
+            for name in [
+                &serving.layout,
+                &serving.release.id,
+                &serving.release.weights,
+            ] {
+                assert_eq!(crate_for(&name.to_ascii_uppercase()), Some(krate), "{name}");
+            }
+            let status = serving.numerics_status();
+            assert!(
+                status == "captured"
+                    || status == "none (registered, uncaptured)"
+                    || status == "none (no entry)",
+                "{} has no numerics status: {status}",
+                serving.layout
+            );
+            serving
+                .ledger()
+                .unwrap_or_else(|error| panic!("{}: {error}", serving.layout));
+        }
+        assert_eq!(crate_for("deepseek-v41"), Some(BASE_CRATE));
+        assert_eq!(crate_for("Dory"), Some(RECURRENCE_CRATE));
+        assert_eq!(crate_for("dense"), Some(BASE_CRATE));
+        assert_eq!(crate_for("no-such-release"), None);
     }
 }

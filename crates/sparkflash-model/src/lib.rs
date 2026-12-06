@@ -30,7 +30,6 @@
 
 pub mod architecture;
 pub mod arm;
-pub mod arms;
 pub mod backend;
 pub mod capabilities;
 pub mod chat_files;
@@ -77,11 +76,6 @@ pub use arm::{
     Admission, AdmissionRefusal, KvPlan, MEMORY_FLOOR_BYTES, NODE_MEMORY_BUDGET_BYTES,
     PackIdentity, gib, kv_budget_bytes,
 };
-pub use arms::{
-    ARMS, Arm, DeepSeek, Dense, Deployment, Dory, GROUP_LANES, Glm, Inkling, Qwen, Qwen4Moe,
-    Qwen36, QwenFp8, Source, arm_for, arm_for_family, arm_for_weights, crate_for, numerics_status,
-    weights_numerics_status,
-};
 pub use backend::{BackendError, ModelBackend, ModelSession, Sampling, Speculation, StepOutput};
 pub use capabilities::Capabilities;
 pub use compose::{LayerStep, StepRole};
@@ -89,13 +83,8 @@ pub use config::ConfigError;
 pub use coverage::{ConfigCoverage, IgnoredKey, KeyCoverageState, UnknownKey};
 pub use defaults::{DEFAULTS, DefaultValue, Defaults, check_profile};
 pub use descriptor::{
-    DEFAULT_MODEL_ID, DEFAULT_WEIGHTS_ID, DORY1_0_4B_BF16_ID, DORY1_0_4B_BF16_WEIGHTS_ID,
-    DORY1_0_4B_CONTEXT_TOKENS, INKLING2_CONTEXT_TOKENS, INKLING2_SMALL_ID,
-    INKLING2_SMALL_WEIGHTS_ID, MODELS, ModelDescriptor, QWEN4_35B_A3B_FP8_ID,
-    QWEN4_35B_A3B_FP8_WEIGHTS_ID, QWEN4_35B_CONTEXT_TOKENS, QWEN36_CONTEXT_TOKENS,
-    QWEN36_FLASH_35B_A3B_FP8_ID, QWEN36_FLASH_35B_A3B_FP8_WEIGHTS_ID, V41_CONTEXT_TOKENS,
-    V41_MAX_OUTPUT_TOKENS, WEIGHT_IDS, canonical_model_type, default_model, find_model,
-    find_model_by_weights, find_model_for, model_context_tokens, model_max_output_tokens,
+    ModelDescriptor, canonical_model_type, default_model, find_model, find_model_by_weights,
+    find_model_for, model_context_tokens, model_max_output_tokens, release_cards,
 };
 pub use engine::{DEFAULT_ENGINE_KIND, ENGINE_NAMES, EngineKind, parse_engine_kind};
 pub use format::{FormatLayout, FormatValues, ScaleKind, StoredFormat};
@@ -104,8 +93,8 @@ pub use generation::{
     ThinkingRecipe,
 };
 pub use layout::{
-    Layout, LayoutDescription, LayoutDtype, LayoutError, LayoutSet, LayoutTensor, LayoutValue,
-    Release, Schedule, TensorSplit,
+    GROUP_LANES, Layout, LayoutDescription, LayoutDtype, LayoutError, LayoutSet, LayoutTensor,
+    LayoutValue, Release, Schedule, Serving, TensorSplit,
 };
 pub use ledger::{ArmLedger, State, Strategy};
 pub use numerics::{ConfigKey, NumericsIdentity, NumericsProfile, NumericsStatus};

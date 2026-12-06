@@ -1251,7 +1251,7 @@ free converted 2000000000000
     }
 
     #[test]
-    fn a_glm_rank_file_is_complete_without_a_manifest() {
+    fn a_rank_file_without_its_manifest_is_partial_for_every_converting_release() {
         let probes: Vec<ProbeResult> = cluster()
             .into_iter()
             .map(|probe| {
@@ -1261,20 +1261,20 @@ free converted 2000000000000
                 })
             })
             .collect();
-        let mut config = SparkConfig::default();
-        config.model.weights = crate::config::GLM_WEIGHTS_ID.to_owned();
-        config.model.id = crate::config::GLM_MODEL_ID.to_owned();
-        config.model.checkpoint = "/data/GLM-5.3-Flash".to_owned();
-        config.engine.kind = crate::config::GLM_ENGINE_ID.to_owned();
-        let report = analyze(&config, &probes, true, 1);
-        assert!(report.findings.is_empty(), "{:?}", report.findings);
-        for node in &report.nodes {
-            assert_eq!(node.converted, Check::Ready, "rank {}", node.rank);
+        // Every converting release writes the manifest as its completion marker (D235), GLM's
+        // as DeepSeek's, so the same file set is partial for both.
+        for config in [
+            crate::config::tests::plan("glm5-next-fp8"),
+            SparkConfig::default(),
+        ] {
+            let report = analyze(&config, &probes, true, 1);
+            assert_eq!(
+                report.nodes[0].converted,
+                Check::Partial,
+                "{}",
+                config.model.id
+            );
         }
-
-        // V4.1 uses the manifest as its completion marker, so the same file set is partial.
-        let report = analyze(&SparkConfig::default(), &probes, true, 1);
-        assert_eq!(report.nodes[0].converted, Check::Partial);
     }
 
     #[test]

@@ -137,6 +137,12 @@ pub struct PromptControls {
     pub can_close: bool,
 }
 
+/// The spelling that opens a reasoning block, in the formats that have one: the one place a
+/// crate spells it (doc 11 S6).
+pub const THINK_OPEN: &str = "<think>";
+/// The spelling that closes a reasoning block, in the formats that have one.
+pub const THINK_CLOSE: &str = "</think>";
+
 /// What the HTTP surface needs from a model's prompt handling.
 pub trait PromptCodec: Send + Sync {
     /// Render a chat-completion request body and tokenize it.
@@ -187,7 +193,7 @@ pub trait PromptCodec: Send + Sync {
             Ok(tokens) if tokens.len() == 1 => tokens.first().copied(),
             _ => None,
         };
-        let (Some(start), Some(end)) = (single("<think>"), single("</think>")) else {
+        let (Some(start), Some(end)) = (single(THINK_OPEN), single(THINK_CLOSE)) else {
             return false;
         };
         let Some(last) = ids.last_mut().filter(|last| **last == start) else {
@@ -204,7 +210,7 @@ pub trait PromptCodec: Send + Sync {
     /// GLM's generation prompts). A template that writes more after the marker (Qwen's
     /// `<think>\n`) overrides this, or its reasoning reaches the client as answer text.
     fn opens_thinking(&self, ids: &[u32]) -> bool {
-        match self.encode_text("<think>", false) {
+        match self.encode_text(THINK_OPEN, false) {
             Ok(tokens) if tokens.len() == 1 => ids.last() == tokens.first(),
             _ => false,
         }

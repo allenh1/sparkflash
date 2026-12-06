@@ -31,11 +31,11 @@ use serde::Deserialize;
 use sparkflash_model::ConfigError;
 use sparkflash_model::config::OneOrMany;
 
-/// The served model id.
-pub const MODEL_ID: &str = sparkflash_model::descriptor::DORY1_0_4B_BF16_ID;
+/// The served model id, as the release's layout states it (`the_ids_are_the_layouts_release`).
+pub const MODEL_ID: &str = "nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16";
 
 /// The control-plane weight selector.
-pub const WEIGHTS_ID: &str = sparkflash_model::descriptor::DORY1_0_4B_BF16_WEIGHTS_ID;
+pub const WEIGHTS_ID: &str = "dory1.0-4b-bf16";
 
 /// The released model_type.
 pub const MODEL_TYPE: &str = "dory";
@@ -645,6 +645,15 @@ fn invalid(message: impl Into<String>) -> ConfigError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_ids_are_the_layouts_release() {
+        let serving = sparkflash_model::layout::Serving::of_release(MODEL_ID)
+            .expect("a shipped layout states the recurrence release");
+        assert_eq!(serving.release.id, MODEL_ID);
+        assert_eq!(serving.release.weights, WEIGHTS_ID);
+        assert_eq!(serving.model_type, MODEL_TYPE);
+    }
 
     const RELEASED: &str = include_str!("../config/nvidia_nemotron_labs_dory1_0_4b_bf16.hf.json");
 

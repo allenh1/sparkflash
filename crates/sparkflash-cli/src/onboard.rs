@@ -16,7 +16,8 @@
 //!
 //! The preview reads the checkpoint's own `config.json` (the operator's `--config`, the local
 //! Hugging Face cache, and only then the Hub) through [Architecture], then reads the registrations
-//! this tree already has: `ARMS`, `MODELS`, `DEFAULTS` and the kernel catalogue behind the scan.
+//! this tree already has: the shipped layouts' releases, `DEFAULTS` and the kernel catalogue behind
+//! the scan.
 //! Nothing is copied into a second table here.
 //!
 //! The output answers three questions in order:
@@ -41,9 +42,10 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
+use sparkflash_model::layout::Serving;
 use sparkflash_model::{
-    ARMS, Architecture, DEFAULTS, MEMORY_FLOOR_BYTES, NODE_MEMORY_BUDGET_BYTES, Part, Target,
-    canonical_model_type, find_model_for, gib,
+    Architecture, DEFAULTS, MEMORY_FLOOR_BYTES, NODE_MEMORY_BUDGET_BYTES, Part, Target,
+    find_model_for, gib,
 };
 use sparkflash_ops::{EnginePlan, stored_bytes_floor};
 
@@ -343,40 +345,32 @@ fn render(input: &Input) -> String {
         let _ = writeln!(out, "unmodelled: {}", input.unmodelled.join("; "));
     }
 
-    let canonical = canonical_model_type(&architecture.family);
-    // A family with two releases is told apart by the checkpoint's layout (D199).
-    let model = find_model_for(&architecture).unwrap_or(None);
-    let arm = model
-        .and_then(|model| sparkflash_model::arm_for_weights(&model.weights_id))
-        .or_else(|| {
-            ARMS.iter()
-                .find(|arm| arm.families().contains(&canonical))
-                .copied()
-        });
-    match arm {
-        Some(arm) => {
+    // The shipped layout that describes the checkpoint states the release it serves as (a
+    // fine-tune of a release serves as the release does).
+    let serving = Serving::of_architecture(architecture).unwrap_or(None);
+    let model = find_model_for(architecture).unwrap_or(None);
+    match &serving {
+        Some(serving) => {
             let _ = writeln!(
                 out,
-                "registered arm: {} (model {}, weights {}, context {}, prompt {}, conversion {}, \
-                 ledger {})",
-                arm.id(),
-                arm.model_id(),
-                if arm.weights().is_empty() {
-                    "the checkpoint".to_owned()
-                } else {
-                    arm.weights().join(", ")
-                },
-                arm.default_context(),
-                crate::arms::prompt_of(arm),
-                crate::arms::conversion_of(arm.model_id()),
-                arm.ledger().arm
+                "registered release: {} (model {}, weights {}, context {}, prompt {}, conversion \
+                 {}, ledger {})",
+                serving.layout,
+                serving.release.id,
+                serving.release.weights,
+                serving.release.context_tokens,
+                crate::arms::prompt_of(serving),
+                crate::arms::conversion_of(serving),
+                serving
+                    .ledger()
+                    .map_or_else(|error| error, |ledger| ledger.arm.to_owned())
             );
         }
         None => {
             let _ = writeln!(
                 out,
-                "registered arm: none (the catalogue can preview it; a new ARMS entry is part of \
-                 what you supply)"
+                "registered release: none (the catalogue can preview it; a layout stating its \
+                 release is part of what you supply)"
             );
         }
     }
@@ -389,7 +383,7 @@ fn render(input: &Input) -> String {
     } else {
         let _ = writeln!(
             out,
-            "registered model: none (MODELS has no descriptor for this family)"
+            "registered model: none (no shipped layout states a release for this family)"
         );
     }
     let defaults = DEFAULTS
@@ -399,10 +393,14 @@ fn render(input: &Input) -> String {
         .join(", ");
     let _ = writeln!(out, "serving defaults (DEFAULTS): {defaults}");
 
-    render_formats(&mut out, architecture, input, arm.is_some());
+    render_formats(&mut out, architecture, input, serving.is_some());
     render_tensor_core(&mut out, architecture);
     render_scan(&mut out, input);
-    render_fit(&mut out, architecture, arm.map(|arm| arm.default_context()));
+    render_fit(
+        &mut out,
+        architecture,
+        serving.map(|serving| serving.release.context_tokens),
+    );
     out
 }
 
@@ -430,9 +428,9 @@ fn render_formats(out: &mut String, architecture: &Architecture, input: &Input, 
         "checkpoint: id {}, register {}",
         input.id.as_deref().unwrap_or("not named"),
         if registered {
-            "already in ARMS"
+            "already a release"
         } else {
-            "new to ARMS"
+            "new to the layouts"
         }
     );
     let plan = EnginePlan::for_architecture(architecture.clone(), TARGET, 1, 0);
@@ -498,9 +496,9 @@ fn render_scan(out: &mut String, input: &Input) {
 }
 
 /// The fit at each world and the stored-bytes-per-token floor.
-fn render_fit(out: &mut String, architecture: &Architecture, arm_context: Option<usize>) {
+fn render_fit(out: &mut String, architecture: &Architecture, release_context: Option<usize>) {
     let declared = architecture.max_position_embeddings;
-    let requested = arm_context
+    let requested = release_context
         .filter(|context| *context > 0)
         .unwrap_or(declared);
     let context = match (requested, declared) {
@@ -510,7 +508,7 @@ fn render_fit(out: &mut String, architecture: &Architecture, arm_context: Option
     let budget = NODE_MEMORY_BUDGET_BYTES.saturating_sub(MEMORY_FLOOR_BYTES);
     let _ = writeln!(
         out,
-        "fit at {context} tokens (arm/default context, capped by the checkpoint), one DGX Spark \
+        "fit at {context} tokens (the release's window, capped by the checkpoint), one DGX Spark \
          node, {} budget:",
         gib(budget)
     );

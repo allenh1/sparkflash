@@ -56,14 +56,8 @@ fn a_checkpoints_family_names_the_card_it_serves() {
     std::fs::write(directory.path().join(CHECKPOINT_CONFIG_NAME), GLM).expect("write");
     let descriptor = served_card("example/glm-copy".to_owned(), Some(directory.path()));
     assert_eq!(descriptor.id, "example/glm-copy");
-    assert_eq!(
-        descriptor.weights_id,
-        sparkflash_model::descriptor::GLM53_FLASH_WEIGHTS_ID
-    );
-    assert_eq!(
-        descriptor.context_tokens,
-        sparkflash_model::descriptor::GLM53_CONTEXT_TOKENS
-    );
+    assert_eq!(descriptor.weights_id, "glm5.3-flash-fp8");
+    assert_eq!(descriptor.context_tokens, 1_048_576);
     assert_eq!(descriptor.vocab_size, Some(154_880));
 }
 
@@ -209,16 +203,13 @@ fn a_checkpoint_names_its_release_from_its_own_config() {
 
     let glm = tempfile::tempdir().expect("tempdir");
     std::fs::write(glm.path().join(CHECKPOINT_CONFIG_NAME), GLM).expect("write");
-    assert_eq!(
-        released_id(glm.path()),
-        Some(sparkflash_model::descriptor::GLM53_FLASH_ID)
-    );
+    assert_eq!(released_id(glm.path()), Some("zai-org/GLM-5.3-Flash"));
 
     let qwen = tempfile::tempdir().expect("tempdir");
     std::fs::write(qwen.path().join(CHECKPOINT_CONFIG_NAME), QWEN).expect("write");
     assert_eq!(
         released_id(qwen.path()),
-        Some(sparkflash_model::descriptor::QWEN38_FLASH_NEXT_ID)
+        Some("nvidia/Qwen3.8-Flash-Next-NVFP4")
     );
 
     // The V4.1 document is the default model; its layout states the host reference.
@@ -226,7 +217,7 @@ fn a_checkpoint_names_its_release_from_its_own_config() {
     std::fs::write(deepseek.path().join(CHECKPOINT_CONFIG_NAME), DEEPSEEK).expect("write");
     assert_eq!(
         released_id(deepseek.path()),
-        Some(sparkflash_model::descriptor::DEFAULT_MODEL_ID)
+        Some("deepseek-ai/DeepSeek-V4.1-Flash")
     );
 
     // The NVFP4 release serves on the base as a device group (doc 11 C1): its checkpoint alone,

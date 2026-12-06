@@ -55,7 +55,7 @@
 #                          outside the hub cache). The checkpoint alone names the weights
 #                          (doc 11 S4, D231); SPARKFLASH_MODEL, which named them a second way,
 #                          is refused by name
-#   SPARKFLASH_CONTEXT     packed model context window: adds --context
+#   SPARKFLASH_CONTEXT     the window every rank allocates: adds --context (else the release's)
 #   SPARKFLASH_CONCURRENCY retired with the packs' fused lanes: every group is the base's, whose
 #                          lanes are SPARKFLASH_LANES; naming it is refused
 #   SPARKFLASH_GROUP_FORM  tp4, the only form: every group, GLM's and Inkling's on the base

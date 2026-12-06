@@ -31,104 +31,21 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
+use sparkflash_model::layout::Serving;
 
-/// The model ids this build can serve.
-///
-/// "Model" means the weights, not the runtime. Adding another checkpoint is a deliberate
-/// change here, plus the conversion and engine code that knows how to read it.
-pub const SUPPORTED_WEIGHTS: &[&str] = sparkflash_model::WEIGHT_IDS;
-
-/// The engines this build can run the weights with.
-///
-/// V4.1-Flash and GLM-5.3-Flash are tensor-parallel-4 packs. Qwen3.8-Flash-Next is the TP=1
-/// pack engine: it converts its checkpoint into one rank file and boots from that file.
-pub const SUPPORTED_ENGINES: &[&str] = &[
-    DEFAULT_ENGINE_ID,
-    QWEN_ENGINE_ID,
-    GLM_ENGINE_ID,
-    INKLING_ENGINE_ID,
-    DYNAMIC_ENGINE_ID,
-];
-
-/// The control-plane engine selector for a checkpoint launched under its own id: the dynamic
-/// route opens a device arm when one reads its stored formats
-/// (`sparkflash_ops::parts::dynamic_device_arm`), and the CPU host reference otherwise.
-///
-/// The weights selector is the checkpoint's own Hugging Face id: a novel family has no registry
-/// entry, so the id is the only stable selector it has.
-pub const DYNAMIC_ENGINE_ID: &str = sparkflash_model::arms::engine::DYNAMIC;
-
-/// The control-plane weight selector for V4.1-Flash.
-pub const DEFAULT_WEIGHTS_ID: &str = sparkflash_model::DEFAULT_WEIGHTS_ID;
-
-/// The control-plane engine selector for the TP=4 V4.1 engine.
-pub const DEFAULT_ENGINE_ID: &str = sparkflash_model::arms::engine::DEEPSEEK;
-
-/// The canonical Hugging Face id of the checkpoint the default engine reads.
-pub const DEFAULT_MODEL_ID: &str = sparkflash_model::DEFAULT_MODEL_ID;
-
-/// The control-plane weight selector for Qwen3.8-Flash-Next (NVFP4).
-pub const QWEN_WEIGHTS_ID: &str = sparkflash_model::descriptor::QWEN38_FLASH_NEXT_WEIGHTS_ID;
-
-/// The control-plane weight selector for the official Qwen3.8-Flash-Next FP8 release, a
-/// four-rank group on the base as the NVFP4 release is (doc 11 C1 and C2a).
-pub const QWEN_FP8_WEIGHTS_ID: &str =
-    sparkflash_model::descriptor::QWEN38_FLASH_NEXT_FP8_WEIGHTS_ID;
-
-/// The control-plane weight selector for Qwen3.6-35B-A3B (FP8).
-pub const QWEN36_WEIGHTS_ID: &str =
-    sparkflash_model::descriptor::QWEN36_FLASH_35B_A3B_FP8_WEIGHTS_ID;
-
-/// The control-plane weight selector for Dory1.0-4B (BF16).
-pub const DORY_WEIGHTS_ID: &str = sparkflash_model::descriptor::DORY1_0_4B_BF16_WEIGHTS_ID;
-
-/// The control-plane weight selector for Inkling-2-Small (NVFP4).
-pub const INKLING_WEIGHTS_ID: &str = sparkflash_model::descriptor::INKLING2_SMALL_WEIGHTS_ID;
-
-/// The control-plane engine selector for the TP=4 Inkling-2-Small pack.
-pub const INKLING_ENGINE_ID: &str = sparkflash_model::arms::engine::INKLING;
-
-/// The canonical Hugging Face id of the Qwen3.6-35B-A3B checkpoint.
-pub const QWEN36_MODEL_ID: &str = sparkflash_model::descriptor::QWEN36_FLASH_35B_A3B_FP8_ID;
-
-/// The control-plane engine selector for the TP=1 Qwen pack.
-pub const QWEN_ENGINE_ID: &str = sparkflash_model::arms::engine::QWEN;
-
-/// The canonical Hugging Face id of the Qwen3.8-Flash-Next checkpoint.
-pub const QWEN_MODEL_ID: &str = sparkflash_model::descriptor::QWEN38_FLASH_NEXT_ID;
-
-/// The canonical Hugging Face id of the official Qwen3.8-Flash-Next FP8 checkpoint.
-pub const QWEN_FP8_MODEL_ID: &str = sparkflash_model::descriptor::QWEN38_FLASH_NEXT_FP8_ID;
-
-/// The control-plane weight selector for the GLM-5.3-Flash FP8 checkpoint.
-pub const GLM_WEIGHTS_ID: &str = sparkflash_model::descriptor::GLM53_FLASH_WEIGHTS_ID;
-
-/// The control-plane engine selector for the TP=4 GLM-5.3-Flash pack.
-pub const GLM_ENGINE_ID: &str = sparkflash_model::arms::engine::GLM;
-
-/// The canonical Hugging Face id of the GLM-5.3-Flash checkpoint.
-pub const GLM_MODEL_ID: &str = sparkflash_model::descriptor::GLM53_FLASH_ID;
-
-/// The maximum context window of V4.1-Flash.
-pub const MODEL_CONTEXT_TOKENS: usize = sparkflash_model::V41_CONTEXT_TOKENS;
-
-/// The maximum context window of Qwen3.8-Flash-Next.
-pub const QWEN_CONTEXT_TOKENS: usize = sparkflash_model::descriptor::QWEN38_CONTEXT_TOKENS;
-
-/// The maximum context window of GLM-5.3-Flash.
-pub const GLM_CONTEXT_TOKENS: usize = sparkflash_model::descriptor::GLM53_CONTEXT_TOKENS;
-
-/// The tensor-parallel width of the V4.1 and GLM clusters.
+/// The node count a cluster plan discovers and lists: the four Sparks of a group. A release
+/// launches on the first `world` of them ([sparkflash_model::layout::Serving::world]).
 pub const WORLD_SIZE: usize = 4;
 
-/// The tensor-parallel width of a TP=1 pack such as Qwen3.8-Flash-Next.
+/// The world of one process on this Spark: a release whose layout states a world of one, or a
+/// checkpoint no release describes, run on the CPU host reference.
 pub const SOLO_WORLD_SIZE: usize = 1;
 
 /// The largest concurrency the current engine is designed for.
 pub const MAX_CONCURRENCY: usize = 32;
 
-/// The lanes a lane group (GLM-5.3-Flash's and Inkling-2-Small's four-rank groups, both on the
-/// base) steps unless the plan says otherwise: the registration's default for such a group.
+/// The lanes a lane group steps unless the plan says otherwise: what the console writes into a
+/// lane group's plan ([sparkflash_model::GROUP_LANES]).
 pub const GROUP_LANES: usize = sparkflash_model::GROUP_LANES;
 
 /// The widest prefill chunk a lane group's plan may name (`SPARKFLASH_PREFILL_CHUNK`): a chunk's
@@ -143,113 +60,40 @@ pub const DEFAULT_CONFIG_PATH: &str = sparkflash_weights::home::CONFIG_FILE;
 /// directory. A file still there is refused unless it is the shared one, never silently passed over.
 pub const LEGACY_CONFIG_PATH: &str = "sparkflash.toml";
 
-/// One checkpoint family this build knows how to run, and the selector pair that runs it.
+/// Every release this build serves, as its shipped layout states it (doc 11 S5): the host
+/// reference's release first, the rest in layout-file order.
 ///
-/// The Hugging Face cache is the source of model *instances*; this table is the source of model
-/// *families*. A cached checkpoint is selectable only when its `config.json` names one of these
-/// `model_type`s, and choosing it fixes `model.weights` and `engine.kind` instead of leaving the
-/// operator to pair them by hand.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ModelProfile {
-    /// The `model_type` the checkpoint's `config.json` carries.
-    pub model_type: &'static str,
-    /// The family name the model browser shows beside DeepSeek, Qwen and GLM.
-    pub label: &'static str,
-    /// The default Hugging Face search term for this family.
-    pub search: &'static str,
-    /// How many ranks the console launches the family on.
-    pub world_size: usize,
-    /// The organization most of the family's checkpoints live under.
-    pub org: &'static str,
-    /// The control-plane weight selector.
-    pub weights: &'static str,
-    /// The engine selector that runs those weights.
-    pub engine: &'static str,
-    /// The canonical Hugging Face id, used for the option shown before the model is downloaded.
-    pub id: &'static str,
-    /// The model's context ceiling.
-    pub context_tokens: usize,
-    /// Whether launch needs a per-rank converted file.
-    pub requires_conversion: bool,
-    /// Whether launch loads the external cubin directory built by scripts/build-cubins.sh.
-    pub requires_cubins: bool,
-    /// Whether the family's four-rank group steps concurrent requests as fused lanes on every
-    /// rank, with the drafting and lane-memory knobs of [RuntimeConfig].
-    pub lane_group: bool,
-    /// Whether the family serves on the base's engine as a device group from its own
-    /// description (its layout states the lanes schedule and not the host reference): its group
-    /// is the V4.1 `--tp4-rank` group, which reads its lane count from `SPARKFLASH_LANES`, not
-    /// `--concurrency`.
-    pub base: bool,
-}
-
-/// The deployment fields for the weights selector: the row its arm's registration states
-/// ([sparkflash_model::Arm::deployment]), or `None` for a release the console does not launch
-/// (its arm states no row, as Qwen4's does while it is served by hand). A registry model with no
-/// arm at all is a panic naming it: the registry and `ARMS` are one table.
-fn deployment_for(weights: &str) -> Option<sparkflash_model::Deployment> {
-    sparkflash_model::arm_for_weights(weights)
-        .unwrap_or_else(|| panic!("no ARMS entry for the registry weights {weights}"))
-        .deployment()
-}
-
-/// Every model family the web control plane can configure.
-///
-/// The identity fields (model_type, label, id, weights, context) are the model registry's and the
-/// deployment fields are its arm's registration, so a new registry model is configurable here
-/// once its `sparkflash_model::ARMS` entry states a deployment row; one that states none is not
-/// listed.
-pub static MODEL_PROFILES: LazyLock<Vec<ModelProfile>> = LazyLock::new(|| {
-    sparkflash_model::MODELS
-        .iter()
-        .filter_map(|model| {
-            let deployment = deployment_for(&model.weights_id)?;
-            Some(ModelProfile {
-                model_type: &model.model_type,
-                label: &model.label,
-                search: deployment.search,
-                world_size: deployment.world_size,
-                org: deployment.org,
-                weights: &model.weights_id,
-                engine: deployment.engine,
-                id: &model.id,
-                context_tokens: model.context_tokens,
-                requires_conversion: deployment.requires_conversion,
-                requires_cubins: deployment.requires_cubins,
-                lane_group: deployment.lane_group,
-                base: sparkflash_model::layout::of_release(&model.id).is_some_and(|layout| {
-                    !layout.host_reference
-                        && layout.schedule != sparkflash_model::Schedule::Recurrence
-                }),
-            })
-        })
-        .collect()
-});
-
-/// The profile for a checkpoint's `config.json` `model_type`, including the text-only Qwen
-/// alias the pack also releases.
+/// The Hugging Face cache is the source of model *instances*; the shipped layouts are the source
+/// of releases. The console keeps no table of its own: a checkpoint serves as the release whose
+/// layout matches its `config.json`, a fine-tune as its release does.
 #[must_use]
-pub fn profile_for_model_type(model_type: &str) -> Option<&'static ModelProfile> {
-    let wanted = sparkflash_model::canonical_model_type(model_type);
-    MODEL_PROFILES
-        .iter()
-        .find(|profile| profile.model_type == wanted)
+pub fn releases() -> &'static [Serving] {
+    static RELEASES: LazyLock<Vec<Serving>> = LazyLock::new(Serving::releases);
+    &RELEASES
 }
 
-/// The profile for a control-plane weight selector.
+/// The release `id` names, by its hub id, ignoring case.
 #[must_use]
-pub fn profile_for_weights(weights: &str) -> Option<&'static ModelProfile> {
-    MODEL_PROFILES
+pub fn release(id: &str) -> Option<&'static Serving> {
+    releases()
         .iter()
-        .find(|profile| profile.weights.eq_ignore_ascii_case(weights.trim()))
+        .find(|serving| serving.release.id.eq_ignore_ascii_case(id.trim()))
 }
 
-/// The profile for a canonical released Hugging Face id.
+/// The release the console selects on a fresh plan: the host reference's.
 #[must_use]
-pub fn profile_for_id(id: &str) -> Option<&'static ModelProfile> {
-    MODEL_PROFILES
-        .iter()
-        .find(|profile| profile.id.eq_ignore_ascii_case(id.trim()))
+pub fn default_release() -> &'static Serving {
+    releases()
+        .first()
+        .expect("a shipped layout states a release")
+}
+
+/// How the checkpoint `text` (its `config.json`) serves: the release its matched shipped layout
+/// states. None for a document that does not parse or that no shipped layout releases.
+#[must_use]
+pub fn serving_of_document(text: &str) -> Option<Serving> {
+    let architecture = sparkflash_model::Architecture::from_json(text).ok()?;
+    Serving::of_architecture(&architecture).ok().flatten()
 }
 
 /// A configuration that failed to parse or validate.
@@ -303,9 +147,12 @@ pub struct SparkConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ModelConfig {
-    /// The weights id shown in the model selector.
-    pub weights: String,
-    /// The checkpoint's Hugging Face model id, e.g. `deepseek-ai/DeepSeek-V4.1-Flash`.
+    /// Retired (doc 11 S5): the checkpoint's layout states how it serves. Read only so a file
+    /// that still states it is refused by name ([SparkConfig::validate]); never written.
+    #[serde(skip_serializing)]
+    pub weights: Option<String>,
+    /// The checkpoint's Hugging Face model id, e.g. `deepseek-ai/DeepSeek-V4.1-Flash`, and the
+    /// id the server answers as (`SPARKFLASH_SERVED_MODEL_NAME`).
     pub id: String,
     /// The checkpoint directory, the same path on every node. Empty looks `id` up in the
     /// Hugging Face hub cache (see [`crate::hf`]).
@@ -335,8 +182,8 @@ pub struct ModelConfig {
 impl Default for ModelConfig {
     fn default() -> Self {
         Self {
-            weights: SUPPORTED_WEIGHTS[0].to_owned(),
-            id: DEFAULT_MODEL_ID.to_owned(),
+            weights: None,
+            id: default_release().release.id.clone(),
             checkpoint: String::new(),
             hub_cache: String::new(),
             tokenizer: String::new(),
@@ -351,16 +198,20 @@ impl Default for ModelConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct EngineConfig {
-    /// The engine id shown in the engine selector.
-    pub kind: String,
-    /// Run the TP=4 device forward. The host twin is only useful for a CPU-only smoke test.
+    /// Retired (doc 11 S5): the checkpoint's layout states its schedule. Read only so a file
+    /// that still states it is refused by name ([SparkConfig::validate]); never written.
+    #[serde(skip_serializing)]
+    pub kind: Option<String>,
+    /// Run on the device. False runs the CPU host reference: the host twin of a release whose
+    /// layout states the host reference, or one process for a checkpoint no release describes.
+    /// It is only useful for a CPU-only smoke test.
     pub device: bool,
 }
 
 impl Default for EngineConfig {
     fn default() -> Self {
         Self {
-            kind: SUPPORTED_ENGINES[0].to_owned(),
+            kind: None,
             device: true,
         }
     }
@@ -390,7 +241,7 @@ impl Drafting {
 
 /// The runtime knobs the model exposes to the operator.
 ///
-/// The first two apply to every model. The rest are the lane groups' ([ModelProfile::lane_group]),
+/// The first two apply to every model. The rest are the lane groups' ([SparkConfig::is_lane_group]),
 /// and a plan that sets one for a model that would not read it is refused by
 /// [SparkConfig::validate] rather than launched without it.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -426,7 +277,7 @@ pub struct RuntimeConfig {
 impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
-            max_context_tokens: MODEL_CONTEXT_TOKENS,
+            max_context_tokens: default_release().release.context_tokens,
             max_concurrency: MAX_CONCURRENCY,
             drafting: Drafting::Default,
             lane_memory_mb: None,
@@ -671,34 +522,19 @@ impl SparkConfig {
     /// # Errors
     /// Returns a message naming the first field that is wrong.
     pub fn validate(&self) -> Result<(), ConfigError> {
-        let dynamic = self.is_dynamic();
-        if !dynamic && !SUPPORTED_WEIGHTS.contains(&self.model.weights.as_str()) {
-            return Err(ConfigError::new(format!(
-                "model.weights {:?} is not supported by this build (supported: {})",
-                self.model.weights,
-                SUPPORTED_WEIGHTS.join(", ")
-            )));
-        }
-        if !SUPPORTED_ENGINES.contains(&self.engine.kind.as_str()) {
-            return Err(ConfigError::new(format!(
-                "engine.kind {:?} is not supported by this build (supported: {})",
-                self.engine.kind,
-                SUPPORTED_ENGINES.join(", ")
-            )));
-        }
-        if !dynamic {
-            let expected_engine = profile_for_weights(&self.model.weights)
-                .map_or(DEFAULT_ENGINE_ID, |profile| profile.engine);
-            if self.engine.kind != expected_engine {
+        // The selectors the checkpoint's layout replaced (doc 11 S5) are refused by name rather
+        // than read past: a file that states one was written for a console that chose the
+        // engine by it.
+        for (stated, name) in [
+            (self.model.weights.is_some(), "model.weights"),
+            (self.engine.kind.is_some(), "engine.kind"),
+        ] {
+            if stated {
                 return Err(ConfigError::new(format!(
-                    "model.weights {:?} runs with engine.kind {expected_engine:?}, not {:?}",
-                    self.model.weights, self.engine.kind
+                    "{name} is retired: remove it; the checkpoint's layout states how it serves \
+                     (model.id and model.checkpoint name the checkpoint)"
                 )));
             }
-        } else if self.model.weights.trim().is_empty() {
-            return Err(ConfigError::new(
-                "a dynamic engine needs model.weights (the checkpoint id it serves)",
-            ));
         }
         if self.model.id.trim().is_empty() {
             return Err(ConfigError::new("model.id must not be empty"));
@@ -723,7 +559,7 @@ impl SparkConfig {
         if !(1..=max_context).contains(&self.runtime.max_context_tokens) {
             return Err(ConfigError::new(format!(
                 "runtime.max_context_tokens must be in 1..={max_context} for {:?}, got {}",
-                self.model.weights, self.runtime.max_context_tokens
+                self.model.id, self.runtime.max_context_tokens
             )));
         }
         if !(1..=MAX_CONCURRENCY).contains(&self.runtime.max_concurrency) {
@@ -749,7 +585,7 @@ impl SparkConfig {
             return Err(ConfigError::new(format!(
                 "cluster.nodes must list exactly {expected_nodes} node{} for {:?} ({topology}), got {}",
                 if solo { "" } else { "s" },
-                self.model.weights,
+                self.model.id,
                 self.cluster.nodes.len()
             )));
         }
@@ -871,13 +707,6 @@ impl SparkConfig {
         Ok(())
     }
 
-    /// Refuses a model this build cannot run before anything is downloaded or converted.
-    ///
-    /// The cache is authoritative for a cached checkpoint: its `config.json` `model_type` must
-    /// be one of [`MODEL_PROFILES`], and the saved weight and engine selectors must be the pair
-    /// that runs it. An explicit checkpoint is checked the same way when it carries a
-    /// `config.json`. A model that is neither cached nor an explicit directory must be one of
-    /// the canonical releases, so the download step cannot be pointed at an arbitrary repository.
     /// Refuses a lane-group knob the selected model would not read, so a plan is never launched
     /// with a setting silently dropped.
     fn validate_lane_knobs(&self) -> Result<(), ConfigError> {
@@ -895,9 +724,9 @@ impl SparkConfig {
             ];
             if let Some((_, name)) = set.iter().find(|(set, _)| *set) {
                 return Err(ConfigError::new(format!(
-                    "{name} is a lane group's knob (GLM-5.3-Flash, Inkling-2-Small); {:?} does \
-                     not read it",
-                    self.model.weights
+                    "{name} is a lane group's knob (a release whose layout states the base's \
+                     lanes); {:?} does not read it",
+                    self.model.id
                 )));
             }
         }
@@ -924,102 +753,75 @@ impl SparkConfig {
         Ok(())
     }
 
+    /// Refuses a model this build cannot run before anything is downloaded or converted.
+    ///
+    /// The checkpoint's own `config.json` (explicit, else cached) selects the layout that serves
+    /// it; a layout running the base's lanes is never put on the host reference. A checkpoint no
+    /// shipped layout releases runs only where `engine.device = false` says so, and a model that
+    /// is neither cached nor an explicit directory must be a release, so the download step
+    /// cannot be pointed at an arbitrary repository.
     fn validate_model_family(&self) -> Result<(), ConfigError> {
-        if self.is_host_reference() {
-            return self.validate_dynamic_family();
+        let document = self.checkpoint_document()?;
+        if let Some(serving) = self.serving_with(document.as_deref()) {
+            // A release's description is served by its layout. The host reference opens only a
+            // description its layout says it opens (defect 5): any other release on the host
+            // would run under another release's arithmetic.
+            if !self.engine.device && serving.lanes() {
+                return Err(ConfigError::new(format!(
+                    "engine.device = false runs the CPU host reference, which does not open {}'s \
+                     description; set engine.device = true",
+                    serving.release.id
+                )));
+            }
+            return Ok(());
         }
-        let model_type = if !self.model.checkpoint.trim().is_empty() {
-            let path = self.node_path(&self.model.checkpoint).join("config.json");
-            match std::fs::read_to_string(&path) {
-                Ok(text) => serde_json::from_str::<serde_json::Value>(&text)
-                    .ok()
-                    .and_then(|config| config["model_type"].as_str().map(str::to_owned)),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                Err(error) => {
+        if document.is_none() && !self.model.checkpoint.trim().is_empty() {
+            return Err(ConfigError::new(format!(
+                "the checkpoint {} has no config.json, so this build cannot tell how it serves",
+                self.node_path(&self.model.checkpoint).display()
+            )));
+        }
+        if document.is_none() {
+            match self
+                .hub_cache_dir()
+                .as_deref()
+                .and_then(|cache| crate::hf::lookup(cache, &self.model.id))
+            {
+                // The repository is still downloading and names no release: there is no
+                // document to judge yet, and the download remains the next action.
+                Some(cached) if !cached.complete => return Ok(()),
+                Some(_) => {
                     return Err(ConfigError::new(format!(
-                        "cannot read the checkpoint configuration {}: {error}",
-                        path.display()
+                        "the cached checkpoint {} has no config.json model_type, so this build \
+                         cannot tell how it serves",
+                        self.model.id
+                    )));
+                }
+                None => {
+                    return Err(ConfigError::new(format!(
+                        "model.id {:?} is not in the Hugging Face cache and is not a release this \
+                         build knows; download a supported model or select one already in the \
+                         cache",
+                        self.model.id
                     )));
                 }
             }
-        } else if let Some(cached) = self
-            .hub_cache_dir()
-            .as_deref()
-            .and_then(|cache| crate::hf::lookup(cache, &self.model.id))
-        {
-            if cached.model_type.is_none() {
-                // A download writes the large shards before config.json. A canonical id still
-                // identifies the family, so selecting it while it downloads is valid.
-                if let Some(profile) = profile_for_id(&self.model.id) {
-                    if self.model.weights != profile.weights || self.engine.kind != profile.engine {
-                        return Err(ConfigError::new(format!(
-                            "{} runs with model.weights {:?} and engine.kind {:?}, not {:?}/{:?}",
-                            self.model.id,
-                            profile.weights,
-                            profile.engine,
-                            self.model.weights,
-                            self.engine.kind
-                        )));
-                    }
-                    return Ok(());
-                }
-                if !cached.complete {
-                    // The repository is still downloading and is not a canonical id. There is no
-                    // model_type to check yet; the download step remains the next action.
-                    return Ok(());
-                }
-                return Err(ConfigError::new(format!(
-                    "the cached checkpoint {} has no config.json model_type, so this build cannot \
-                     tell whether it can run it",
-                    self.model.id
-                )));
-            }
-            cached.model_type
-        } else {
-            let profile = profile_for_id(&self.model.id).ok_or_else(|| {
-                ConfigError::new(format!(
-                    "model.id {:?} is not in the Hugging Face cache and is not a release this build \
-                     knows; download a supported model or select one already in the cache",
-                    self.model.id
-                ))
-            })?;
-            if self.model.weights != profile.weights || self.engine.kind != profile.engine {
-                return Err(ConfigError::new(format!(
-                    "{} runs with model.weights {:?} and engine.kind {:?}, not {:?}/{:?}",
-                    self.model.id,
-                    profile.weights,
-                    profile.engine,
-                    self.model.weights,
-                    self.engine.kind
-                )));
-            }
-            return Ok(());
-        };
-
-        let Some(model_type) = model_type else {
-            // An explicit checkpoint without a config.json is a fixture-style directory. Its
-            // weights selector is the only evidence available, so keep the existing validation.
-            return Ok(());
-        };
-        let profile = profile_for_model_type(&model_type).ok_or_else(|| {
-            ConfigError::new(format!(
-                "the checkpoint's model_type {model_type:?} is not one this build can run \
-                 (supported: {})",
-                MODEL_PROFILES
-                    .iter()
-                    .map(|profile| profile.model_type)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ))
-        })?;
-        if self.model.weights != profile.weights || self.engine.kind != profile.engine {
+        }
+        // A checkpoint no shipped layout releases runs only on the CPU host reference, and only
+        // when the plan says so: the device serves releases.
+        if self.engine.device {
+            let model_type = document
+                .as_deref()
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+                .and_then(|root| root.get("model_type")?.as_str().map(str::to_owned))
+                .unwrap_or_default();
             return Err(ConfigError::new(format!(
-                "the checkpoint's model_type {model_type:?} runs with model.weights {:?} and \
-                 engine.kind {:?}, not {:?}/{:?}",
-                profile.weights, profile.engine, self.model.weights, self.engine.kind
+                "no shipped layout releases {} (model_type {model_type:?}), so the device does \
+                 not serve it; set engine.device = false to run it on the CPU host reference",
+                self.model.id
             )));
         }
-        Ok(())
+        self.validate_dynamic_family()
     }
 
     /// Refuses a dynamic checkpoint the host reference cannot execute.
@@ -1027,8 +829,7 @@ impl SparkConfig {
     /// An explicit `model.checkpoint` comes first: its `config.json` is parsed and checked
     /// against the same `HOST_REFERENCE_PARTS` set the CLI uses, and its shards are inspected
     /// for storage-only quantization. Otherwise the cached entry for `model.id` answers. There
-    /// is no profile-family check: a dynamic checkpoint is deliberately one the registry does
-    /// not name.
+    /// is no release check: a host-reference checkpoint is one no shipped layout releases.
     fn validate_dynamic_family(&self) -> Result<(), ConfigError> {
         if !self.model.checkpoint.trim().is_empty() {
             let directory = self.node_path(&self.model.checkpoint);
@@ -1096,11 +897,9 @@ impl SparkConfig {
                 cached.id
             ))),
             None => Err(ConfigError::new(format!(
-                "{} is a {} checkpoint, which its device engine serves; select engine.kind {:?} \
-                 rather than the dynamic host reference",
+                "{} serves as the release {}, which the device serves; set engine.device = true",
                 cached.id,
-                cached.model_type.as_deref().unwrap_or_default(),
-                cached.engine.as_deref().unwrap_or_default()
+                cached.release.as_deref().unwrap_or_default()
             ))),
         }
     }
@@ -1178,7 +977,7 @@ impl SparkConfig {
     }
 
     /// If the selected model is not a complete cache snapshot, switch to the best complete cached
-    /// model in the same weight family.
+    /// checkpoint of the same release.
     ///
     /// A fresh checkout keeps the canonical id in its defaults; on a Spark whose cache already
     /// holds `...-1017`, that would make the Setup page offer a 510 GB download that is already
@@ -1188,21 +987,14 @@ impl SparkConfig {
         if crate::hf::lookup(&cache, &self.model.id).is_some_and(|model| model.complete) {
             return None;
         }
-        let profile = profile_for_weights(&self.model.weights)?;
+        let release = Serving::of_release(&self.model.id)?.release;
         let models = crate::hf::list(&cache).ok()?;
-        let preferred =
-            crate::hf::preferred_cached(&models, &self.model.weights, profile.id)?.clone();
+        let preferred = crate::hf::preferred_cached(&models, &release.id)?.clone();
         if preferred.id == self.model.id {
             return None;
         }
         self.model.id = preferred.id.clone();
         self.model.context_tokens = preferred.context_tokens;
-        if let Some(weights) = preferred.weights.as_deref() {
-            self.model.weights = weights.to_owned();
-        }
-        if let Some(engine) = preferred.engine.as_deref() {
-            self.engine.kind = engine.to_owned();
-        }
         if let Some(context) = preferred.context_tokens {
             self.runtime.max_context_tokens = self.runtime.max_context_tokens.min(context);
         }
@@ -1213,24 +1005,25 @@ impl SparkConfig {
 
     /// A copy that selects `model` from the Hugging Face cache and resolves its checkpoint.
     ///
-    /// The architecture, engine and context ceiling come from the cached checkpoint's profile,
-    /// never from the caller. This is the one place the model shelf and the swap action build a
-    /// target configuration, so a prepared model cannot be paired with the wrong engine.
+    /// How it serves and its context ceiling come from the cached checkpoint's own layout, never
+    /// from the caller. This is the one place the model shelf and the swap action build a target
+    /// configuration.
     ///
-    /// The cluster plan itself is never rewritten: a target whose family launches at another
+    /// The cluster plan itself is never rewritten: a target whose release launches at another
     /// width than this plan names is refused by validation, so the operator changes the plan
     /// knowingly instead of finding a four-Spark plan saved as one node.
     ///
     /// # Errors
-    /// When no device engine serves the cache entry, or the target cannot share this cluster (a
-    /// TP=1 pack on a four-Spark plan, for example), or its checkpoint does not resolve.
+    /// When the device does not serve the cache entry, or the target cannot share this cluster (a
+    /// release of one Spark on a four-Spark plan, for example), or its checkpoint does not
+    /// resolve.
     pub fn for_cached_model(&self, model: &crate::hf::CachedModel) -> Result<Self, ConfigError> {
         if !model.supported {
             return Err(ConfigError::new(format!(
-                "no device engine in this build serves {}: it is missing {}",
+                "this build's device does not serve {}: it is missing {}",
                 model.id,
                 if model.missing_parts.is_empty() {
-                    "a device engine for its family".to_owned()
+                    "a release whose layout describes it".to_owned()
                 } else {
                     model.missing_parts.join("; ")
                 }
@@ -1242,22 +1035,11 @@ impl SparkConfig {
                 model.id
             )));
         }
-        let weights = model.weights.as_deref().ok_or_else(|| {
-            ConfigError::new(format!(
-                "{} has no control-plane weights selector",
-                model.id
-            ))
-        })?;
-        let engine = model.engine.as_deref().ok_or_else(|| {
-            ConfigError::new(format!("{} has no control-plane engine selector", model.id))
-        })?;
         let mut config = self.clone();
         config.model.id = model.id.clone();
         config.model.context_tokens = model.context_tokens;
         config.model.checkpoint.clear();
         config.model.tokenizer.clear();
-        config.model.weights = weights.to_owned();
-        config.engine.kind = engine.to_owned();
         if let Some(context) = model.context_tokens {
             config.runtime.max_context_tokens = config.runtime.max_context_tokens.min(context);
         }
@@ -1265,69 +1047,95 @@ impl SparkConfig {
         config.resolved()
     }
 
-    /// Whether this plan launches on the dynamic engine, straight from the checkpoint.
+    /// The selected checkpoint's `config.json`: an explicit `model.checkpoint`'s, else the cached
+    /// `model.id` snapshot's when it holds a whole document. None when neither has one (a
+    /// release not downloaded yet, or a download still writing its shards).
+    ///
+    /// # Errors
+    /// An explicit checkpoint whose `config.json` exists but cannot be read.
+    fn checkpoint_document(&self) -> Result<Option<String>, ConfigError> {
+        if !self.model.checkpoint.trim().is_empty() {
+            let path = self.node_path(&self.model.checkpoint).join("config.json");
+            return match std::fs::read_to_string(&path) {
+                Ok(text) => Ok(Some(text)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(ConfigError::new(format!(
+                    "cannot read the checkpoint configuration {}: {error}",
+                    path.display()
+                ))),
+            };
+        }
+        let Some(cached) = self
+            .hub_cache_dir()
+            .as_deref()
+            .and_then(|cache| crate::hf::lookup(cache, &self.model.id))
+        else {
+            return Ok(None);
+        };
+        Ok(
+            std::fs::read_to_string(Path::new(&cached.snapshot).join("config.json"))
+                .ok()
+                .filter(|text| serde_json::from_str::<serde_json::Value>(text).is_ok()),
+        )
+    }
+
+    /// How the selected checkpoint serves (doc 11 S5): the release its own `config.json`'s
+    /// shipped layout states, else, while no document is on disk, the release `model.id` names.
+    /// None for a checkpoint no shipped layout releases, which only the CPU host reference runs.
+    #[must_use]
+    pub fn serving(&self) -> Option<Serving> {
+        self.serving_with(self.checkpoint_document().ok().flatten().as_deref())
+    }
+
+    fn serving_with(&self, document: Option<&str>) -> Option<Serving> {
+        match document {
+            Some(text) => serving_of_document(text),
+            None => Serving::of_release(&self.model.id),
+        }
+    }
+
+    /// Whether this plan launches as one process on this Spark (`scripts/serve-single-node.sh`)
+    /// rather than as a group: a release whose layout runs it in its own crate (the recurrence
+    /// schedule), or a checkpoint no release describes, on the CPU host reference.
     #[must_use]
     pub fn is_dynamic(&self) -> bool {
-        self.engine.kind == DYNAMIC_ENGINE_ID
+        self.serving()
+            .is_none_or(|serving| serving.schedule == sparkflash_model::Schedule::Recurrence)
     }
 
-    /// Whether this is a hand-written dynamic plan under a checkpoint's own id: a selector the
-    /// registry does not name, judged against what the host reference executes and the window
-    /// the checkpoint declares. A released family the dynamic engine launches on its own device
-    /// arm (Qwen3.6, Dory) is not one: it is checked by its profile, as every release is.
+    /// Whether this plan runs a checkpoint no shipped layout releases, on the CPU host reference:
+    /// it is judged against what the host reference executes and the window the checkpoint
+    /// declares.
     #[must_use]
-    pub fn is_host_reference(&self) -> bool {
-        self.is_dynamic() && profile_for_weights(&self.model.weights).is_none()
+    pub fn is_unreleased(&self) -> bool {
+        self.serving().is_none()
     }
 
-    /// Whether the selected weights are the TP=4 GLM-5.3-Flash pack.
-    #[must_use]
-    pub fn is_glm(&self) -> bool {
-        self.model.weights == GLM_WEIGHTS_ID
-    }
-
-    /// Whether the selected family's four-rank group steps concurrent requests as fused lanes
-    /// ([ModelProfile::lane_group]).
+    /// Whether the selected release's group steps concurrent requests as the base's lanes
+    /// ([Serving::lanes]): the drafting and lane-memory knobs apply.
     #[must_use]
     pub fn is_lane_group(&self) -> bool {
-        !self.is_dynamic()
-            && profile_for_weights(&self.model.weights).is_some_and(|profile| profile.lane_group)
+        self.serving().is_some_and(|serving| serving.lanes())
     }
 
-    /// Whether the selected family serves on the base's engine from its own description
-    /// ([ModelProfile::base]).
-    #[must_use]
-    pub fn is_base(&self) -> bool {
-        !self.is_dynamic()
-            && profile_for_weights(&self.model.weights).is_some_and(|profile| profile.base)
-    }
-
-    /// The model selector a packed four-rank launcher passes as its --model argument.
-    ///
-    /// The V4.1 engine is the launcher's default and takes no --model; a packed model names its
-    /// stable weight selector so a fine-tune of the same family still dispatches to its arm.
-    #[must_use]
-    pub fn packed_model(&self) -> Option<&'static str> {
-        let profile = profile_for_weights(&self.model.weights)?;
-        (profile.weights != DEFAULT_WEIGHTS_ID).then_some(profile.weights)
-    }
-
-    /// Whether this configuration is one dynamic-engine process the local launcher starts
-    /// (`scripts/serve-single-node.sh`). A base family runs as a group from the group launcher
-    /// at any world, one included (doc 11 C2b), so a one-node base plan is not solo.
+    /// Whether this configuration is one process the local launcher starts
+    /// (`scripts/serve-single-node.sh`). A release on the base runs as a group from the group
+    /// launcher at any world, one included (doc 11 C2b), so a one-node base plan is not solo.
     #[must_use]
     pub fn is_solo(&self) -> bool {
         self.is_dynamic()
     }
 
-    /// The rank count the selected release launches at: one for the dynamic engine, otherwise
-    /// its deployment's world (the V4.1 four when the weights name no profile).
+    /// The rank count the selected release launches at: one for a solo process, otherwise its
+    /// layout's world.
     #[must_use]
     pub fn planned_world(&self) -> usize {
-        if self.is_dynamic() {
-            return SOLO_WORLD_SIZE;
+        match self.serving() {
+            Some(serving) if serving.schedule != sparkflash_model::Schedule::Recurrence => {
+                serving.world()
+            }
+            _ => SOLO_WORLD_SIZE,
         }
-        profile_for_weights(&self.model.weights).map_or(WORLD_SIZE, |profile| profile.world_size)
     }
 
     /// The number of ranks this configuration names.
@@ -1336,38 +1144,36 @@ impl SparkConfig {
         self.cluster.nodes.len()
     }
 
-    /// The context ceiling of the selected weights.
+    /// The context ceiling of the selected checkpoint.
     ///
-    /// A registry profile carries its family's ceiling. A host-reference plan has no profile;
-    /// its ceiling is the document's own `max_position_embeddings`, read in that precedence:
-    /// an explicit `model.checkpoint` first, then the cached `model.id`, then the value a
-    /// selection stored in [`ModelConfig::context_tokens`]. Falling back to the V4.1 default
-    /// would let the web accept a window the CLI refuses and show a limit the checkpoint does
-    /// not have.
+    /// A release carries its window. A checkpoint no release describes has its document's own
+    /// `max_position_embeddings`, read in that precedence: an explicit `model.checkpoint` first,
+    /// then the cached `model.id`, then the value a selection stored in
+    /// [`ModelConfig::context_tokens`]. Falling back to another release's window would let the
+    /// web accept a window the CLI refuses and show a limit the checkpoint does not have.
     #[must_use]
     pub fn max_context_tokens(&self) -> usize {
-        if self.is_host_reference() {
-            // An explicit checkpoint is authoritative: it is the directory launch and validation
-            // read, so a stored selection's ceiling or a cached id must not outvote it.
-            if let Some(context) = self.explicit_checkpoint_context() {
-                return context;
-            }
-            if let Some(context) = self
-                .hub_cache_dir()
-                .as_deref()
-                .and_then(|cache| crate::hf::lookup(cache, &self.model.id))
-                .and_then(|model| model.context_tokens)
-                .filter(|context| *context > 0)
-            {
-                return context;
-            }
-            if let Some(context) = self.model.context_tokens.filter(|context| *context > 0) {
-                return context;
-            }
-            return MODEL_CONTEXT_TOKENS;
+        if let Some(serving) = self.serving() {
+            return serving.release.context_tokens;
         }
-        profile_for_weights(&self.model.weights)
-            .map_or(MODEL_CONTEXT_TOKENS, |profile| profile.context_tokens)
+        // An explicit checkpoint is authoritative: it is the directory launch and validation
+        // read, so a stored selection's ceiling or a cached id must not outvote it.
+        if let Some(context) = self.explicit_checkpoint_context() {
+            return context;
+        }
+        if let Some(context) = self
+            .hub_cache_dir()
+            .as_deref()
+            .and_then(|cache| crate::hf::lookup(cache, &self.model.id))
+            .and_then(|model| model.context_tokens)
+            .filter(|context| *context > 0)
+        {
+            return context;
+        }
+        if let Some(context) = self.model.context_tokens.filter(|context| *context > 0) {
+            return context;
+        }
+        default_release().release.context_tokens
     }
 
     /// The window an explicit `model.checkpoint`'s own `config.json` declares.
@@ -1388,7 +1194,7 @@ impl SparkConfig {
     /// selection and must not be used as the ceiling. The next [Self::max_context_tokens] reads
     /// the authoritative document instead.
     pub fn discard_stale_context_tokens(&mut self) {
-        if !self.is_host_reference() {
+        if !self.is_unreleased() {
             return;
         }
         let authoritative = if self.model.checkpoint.trim().is_empty() {
@@ -1406,41 +1212,26 @@ impl SparkConfig {
         }
     }
 
-    /// Whether launch must run the one-time per-rank conversion first.
-    ///
-    /// Every pack boots from the rank file its converter writes: V4.1 and GLM at four ranks,
-    /// Qwen3.8-Flash-Next at one. [Self::requires_conversion_manifest] says whether the file
-    /// alone is the completion marker.
+    /// Whether launch must run the one-time per-rank conversion first: a group of a release
+    /// whose layout converts ([Serving::converts]). A solo process reads the checkpoint's
+    /// safetensors directly; a rank file can be written with `sparkflash convert`, but launch
+    /// does not need one.
     #[must_use]
     pub fn requires_conversion(&self) -> bool {
-        if self.is_dynamic() {
-            // The dynamic engine reads the checkpoint's safetensors directly, on the host
-            // reference or on a device arm that reads its formats. A rank file can be written
-            // with `sparkflash convert`, but launch does not need one.
-            return false;
-        }
-        profile_for_weights(&self.model.weights).is_none_or(|profile| profile.requires_conversion)
+        !self.is_dynamic() && self.serving().is_some_and(|serving| serving.converts())
     }
 
-    /// Whether the engine needs the external cubin directory.
+    /// Whether the engine needs the external cubin directory: a converted group on the device.
     #[must_use]
     pub fn requires_cubins(&self) -> bool {
-        if self.is_dynamic() {
-            return false;
-        }
-        self.engine.device
-            && profile_for_weights(&self.model.weights)
-                .is_none_or(|profile| profile.requires_cubins)
+        self.engine.device && self.requires_conversion()
     }
 
-    /// Whether the node check should require a conversion manifest beside this rank's file.
-    ///
-    /// The base's converter (V4.1's, and every family that serves on the
-    /// base, Inkling and Qwen3.8 NVFP4 among them) writes a manifest after each rank file. GLM keeps the rank-file marker it had when its own
-    /// converter wrote no manifest.
+    /// Whether the node check should require a conversion manifest beside this rank's file: the
+    /// one converter writes one after every rank file it writes, for every release.
     #[must_use]
     pub fn requires_conversion_manifest(&self) -> bool {
-        !(self.is_glm() || self.is_dynamic())
+        self.requires_conversion()
     }
 
     /// The single-node launcher script, next to the four-node one.
@@ -1660,14 +1451,12 @@ impl SparkConfig {
         // The checkpoint names the weights; the launch states the id the group answers as
         // (doc 11 S4, D231), so the served name never depends on where the weights sit.
         self.insert_served_name(&mut env);
-        // A packed four-rank model sizes its window with --context; the V4.1 engine reads
-        // SPARK_MAX_SEQ_LEN instead.
-        if self.packed_model().is_some() {
-            env.insert(
-                "SPARKFLASH_CONTEXT".to_owned(),
-                self.runtime.max_context_tokens.to_string(),
-            );
-        }
+        // Every rank allocates the window it serves (`--context`); without it a rank takes its
+        // release's whole window, which SPARK_MAX_SEQ_LEN would only narrow at the router.
+        env.insert(
+            "SPARKFLASH_CONTEXT".to_owned(),
+            self.runtime.max_context_tokens.to_string(),
+        );
         self.insert_lane_env(&mut env);
         if !self.cluster.ssh_user.trim().is_empty() {
             env.insert("SSH_USER".to_owned(), self.cluster.ssh_user.clone());
@@ -1928,70 +1717,87 @@ pub fn shell_quote(value: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// SHA-256 of the bytes the binary-adoption fixtures write.
     const RUNNING_SHA256: &str = "c071cf5f5ed6f884cc70155b6f05f755fd46a302d05e4261b7e92ce878bbfed8";
 
+    /// The release a shipped layout states, by the layout's id.
+    pub(crate) fn serving(layout: &str) -> &'static Serving {
+        releases()
+            .iter()
+            .find(|serving| serving.layout == layout)
+            .unwrap_or_else(|| panic!("no shipped layout {layout} states a release"))
+    }
+
+    /// The plan for the release `layout` states: its hub id, a checkpoint directory with no
+    /// document on this machine (the release's id answers for it), its window, and one node for
+    /// a release of one Spark.
+    pub(crate) fn plan(layout: &str) -> SparkConfig {
+        let serving = serving(layout);
+        let mut config = SparkConfig::default();
+        config.model.id = serving.release.id.clone();
+        config.model.checkpoint = format!(
+            "/data/{}",
+            serving.release.id.rsplit('/').next().expect("a hub id")
+        );
+        config.runtime.max_context_tokens = serving.release.context_tokens;
+        if serving.world() == SOLO_WORLD_SIZE {
+            config.cluster.nodes = vec![NodeConfig::new("this-spark.local", "", true)];
+        }
+        config
+    }
+
     #[test]
-    fn qwen36_launches_on_the_base_as_a_group_of_one() {
-        // Doc 11 C2b: Qwen3.6 serves on the base from its one converted rank file.
-        let profile = profile_for_weights(QWEN36_WEIGHTS_ID).expect("the Qwen3.6 profile");
-        assert_eq!(profile.model_type, "qwen3_5_moe");
-        assert_eq!(profile.engine, QWEN_ENGINE_ID);
-        assert_eq!(profile.world_size, 1);
-        assert!(profile.base);
-        assert!(profile.requires_conversion);
-        assert!(profile.requires_cubins);
-        // The text-only spelling the checkpoint's text_config carries resolves to the same entry.
+    fn every_release_is_listed_once_as_its_layout_states_it() {
+        let listed = releases();
+        assert_eq!(listed[0].release.id, sparkflash_model::default_model().id);
+        assert!(listed[0].host_reference);
+        assert_eq!(default_release(), &listed[0]);
+        let mut ids = std::collections::BTreeSet::new();
+        for serving in listed {
+            assert!(
+                ids.insert(serving.release.id.as_str()),
+                "{} is listed twice",
+                serving.release.id
+            );
+            assert_eq!(release(&serving.release.id), Some(serving));
+            assert_eq!(
+                Serving::of_release(&serving.release.id).as_ref(),
+                Some(serving)
+            );
+        }
+        // Only the reference release's layout states the host reference.
         assert_eq!(
-            profile_for_model_type("qwen3_5_moe_text").map(|profile| profile.weights),
-            Some(QWEN36_WEIGHTS_ID)
+            listed
+                .iter()
+                .filter(|serving| serving.host_reference)
+                .count(),
+            1
         );
     }
 
     #[test]
-    fn dory_launches_on_the_dynamic_engine_at_one_rank() {
-        let profile = profile_for_weights(DORY_WEIGHTS_ID).expect("the Dory profile");
-        assert_eq!(profile.model_type, "dory");
-        assert_eq!(profile.engine, DYNAMIC_ENGINE_ID);
-        assert_eq!(profile.world_size, 1);
-        assert!(!profile.requires_conversion);
-        assert!(!profile.requires_cubins);
+    fn qwen36_launches_on_the_base_as_a_group_of_one() {
+        // Doc 11 C2b: Qwen3.6 serves on the base from its one converted rank file.
+        let serving = serving("qwen36-35b-a3b-fp8");
+        assert_eq!(serving.world(), 1);
+        assert!(serving.lanes());
+        assert!(serving.converts());
+        // The released document serves as the release its layout states.
+        let document =
+            include_str!("../../sparkflash-model/config/qwen36_flash_35b_a3b_fp8.hf.json");
+        assert_eq!(serving_of_document(document).as_ref(), Some(serving));
     }
 
     #[test]
-    fn model_profiles_take_their_identity_from_the_model_registry() {
-        assert_eq!(SUPPORTED_WEIGHTS, sparkflash_model::WEIGHT_IDS);
-        let mut listed = 0;
-        for model in sparkflash_model::MODELS.iter() {
-            // A release whose arm states no deployment row is not listed, and nothing else is
-            // missing.
-            if deployment_for(&model.weights_id).is_none() {
-                assert!(profile_for_weights(&model.weights_id).is_none());
-                continue;
-            }
-            listed += 1;
-            let profile = profile_for_weights(&model.weights_id).unwrap_or_else(|| {
-                panic!(
-                    "the registry weights {} has no web profile",
-                    model.weights_id
-                )
-            });
-            assert_eq!(profile.id, model.id);
-            assert_eq!(profile.weights, model.weights_id);
-            assert_eq!(profile.model_type, model.model_type);
-            assert_eq!(profile.label, model.label);
-            assert_eq!(profile.context_tokens, model.context_tokens);
-            assert_eq!(profile_for_id(&model.id), Some(profile));
-            // Two releases share the qwen4_exp model_type (NVFP4 and FP8); a checkpoint's own
-            // document names the family, and either release's profile is the family's.
-            let family = profile_for_model_type(&model.model_type)
-                .unwrap_or_else(|| panic!("model_type {} has no profile", model.model_type));
-            assert_eq!(family.model_type, model.model_type);
-        }
-        assert_eq!(MODEL_PROFILES.len(), listed);
+    fn dory_launches_as_one_process_at_one_rank() {
+        let serving = serving("dory1-4b-bf16");
+        assert_eq!(serving.world(), 1);
+        assert_eq!(serving.schedule, sparkflash_model::Schedule::Recurrence);
+        assert!(!serving.lanes());
+        assert!(!serving.converts());
     }
 
     #[test]
@@ -2025,7 +1831,9 @@ mod tests {
         let env = config.launch_env();
         assert_eq!(env["SPARK_NODES"], "spark0 spark1 spark2 spark3");
         assert_eq!(env["SPARK_PEERS"], "10.0.0.1 10.0.0.2 10.0.0.3 10.0.0.4");
-        assert_eq!(env["SPARK_MAX_SEQ_LEN"], MODEL_CONTEXT_TOKENS.to_string());
+        let window = default_release().release.context_tokens.to_string();
+        assert_eq!(env["SPARK_MAX_SEQ_LEN"], window);
+        assert_eq!(env["SPARKFLASH_CONTEXT"], window);
         assert_eq!(env["SPARKFLASH_LANES"], MAX_CONCURRENCY.to_string());
         assert_eq!(env["NCCL_IB_GID_INDEX"], "3");
         assert_eq!(env["SPARK_LOCAL_RANKS"], "0");
@@ -2033,17 +1841,11 @@ mod tests {
 
     #[test]
     fn a_one_spark_qwen36_plan_is_a_base_group_of_one() {
-        let mut config = SparkConfig::default();
-        config.model.weights = QWEN36_WEIGHTS_ID.to_owned();
-        config.model.id = QWEN36_MODEL_ID.to_owned();
-        config.model.checkpoint = "/data/Qwen3.6-35B-A3B-FP8".to_owned();
-        config.engine.kind = QWEN_ENGINE_ID.to_owned();
-        config.runtime.max_context_tokens = sparkflash_model::descriptor::QWEN36_CONTEXT_TOKENS;
-        config.cluster.nodes = vec![NodeConfig::new("this-spark.local", "", true)];
+        let mut config = plan("qwen36-35b-a3b-fp8");
         config.validate().expect("one-Spark Qwen3.6 validates");
-        // The group launcher starts it, not the dynamic engine's local launcher.
+        // The group launcher starts it, not the local launcher.
         assert!(!config.is_solo());
-        assert!(config.is_base());
+        assert!(config.is_lane_group());
         assert_eq!(config.world_size(), 1);
         assert!(config.requires_conversion());
         assert!(config.requires_conversion_manifest());
@@ -2069,16 +1871,9 @@ mod tests {
 
     #[test]
     fn a_dory_plan_is_one_dynamic_process_on_the_local_launcher() {
-        let mut config = SparkConfig::default();
-        config.model.weights = DORY_WEIGHTS_ID.to_owned();
-        config.model.id = sparkflash_model::descriptor::DORY1_0_4B_BF16_ID.to_owned();
+        let mut config = plan("dory1-4b-bf16");
         config.model.checkpoint = "/data/Dory1.0-4B".to_owned();
         config.model.cubins.clear();
-        config.engine.kind = DYNAMIC_ENGINE_ID.to_owned();
-        config.runtime.max_context_tokens = profile_for_weights(DORY_WEIGHTS_ID)
-            .expect("the Dory profile")
-            .context_tokens;
-        config.cluster.nodes = vec![NodeConfig::new("this-spark.local", "", true)];
         config.validate().expect("one-Spark Dory validates");
         assert!(config.is_solo());
         assert_eq!(config.world_size(), 1);
@@ -2095,16 +1890,10 @@ mod tests {
     fn the_qwen_nvfp4_plan_is_a_four_rank_base_group() {
         // Qwen3.8 NVFP4 serves on the base (doc 11 C1): four ranks, the base's converter and its
         // manifest, the cubin directory, and no one-rank slab directory.
-        let mut config = SparkConfig::default();
-        config.model.weights = QWEN_WEIGHTS_ID.to_owned();
-        config.model.id = QWEN_MODEL_ID.to_owned();
-        config.model.checkpoint = "/data/Qwen3.8-Flash-Next-NVFP4".to_owned();
-        config.engine.kind = QWEN_ENGINE_ID.to_owned();
-        config.runtime.max_context_tokens = QWEN_CONTEXT_TOKENS;
+        let mut config = plan("qwen38-flash-next-nvfp4");
         config
             .validate()
             .expect("the Qwen3.8 NVFP4 four-Spark plan validates");
-        assert!(config.is_base());
         assert!(config.is_lane_group());
         assert_eq!(config.world_size(), WORLD_SIZE);
         assert!(config.requires_conversion());
@@ -2122,35 +1911,26 @@ mod tests {
     }
 
     #[test]
-    fn a_glm_plan_validates_and_uses_the_packed_ranks() {
-        assert_eq!(
-            profile_for_model_type("glm5_next").map(|profile| profile.weights),
-            Some(GLM_WEIGHTS_ID)
-        );
-        let mut config = SparkConfig::default();
-        config.model.weights = GLM_WEIGHTS_ID.to_owned();
-        config.model.id = GLM_MODEL_ID.to_owned();
-        config.model.checkpoint = "/data/GLM-5.3-Flash".to_owned();
-        config.engine.kind = GLM_ENGINE_ID.to_owned();
-        config.runtime.max_context_tokens = GLM_CONTEXT_TOKENS;
+    fn a_glm_plan_validates_and_uses_the_converted_ranks() {
+        let config = plan("glm5-next-fp8");
+        let window = serving("glm5-next-fp8").release.context_tokens;
         config
             .validate()
             .expect("the GLM four-Spark plan validates");
-        assert!(config.is_glm());
-        assert!(config.is_base());
         assert!(config.is_lane_group());
         assert!(!config.is_solo());
         assert_eq!(config.world_size(), WORLD_SIZE);
         assert!(config.requires_conversion());
-        // The base's kernels are the external cubin directory.
+        // The base's kernels are the external cubin directory, and the one converter writes its
+        // manifest for every release.
         assert!(config.requires_cubins());
-        assert!(!config.requires_conversion_manifest());
-        assert_eq!(config.max_context_tokens(), GLM_CONTEXT_TOKENS);
+        assert!(config.requires_conversion_manifest());
+        assert_eq!(config.max_context_tokens(), window);
         let env = config.launch_env();
         assert_eq!(env["SPARKFLASH_SERVED_MODEL_NAME"], config.model.id);
         assert!(!env.contains_key("SPARKFLASH_MODEL"));
-        assert_eq!(env["SPARKFLASH_CONTEXT"], GLM_CONTEXT_TOKENS.to_string());
-        assert_eq!(env["SPARK_MAX_SEQ_LEN"], GLM_CONTEXT_TOKENS.to_string());
+        assert_eq!(env["SPARKFLASH_CONTEXT"], window.to_string());
+        assert_eq!(env["SPARK_MAX_SEQ_LEN"], window.to_string());
         assert_eq!(
             env["SPARKFLASH_CUBINS"],
             config.cubins_path().display().to_string()
@@ -2165,12 +1945,7 @@ mod tests {
     }
 
     fn inkling_plan() -> SparkConfig {
-        let mut config = SparkConfig::default();
-        config.model.weights = INKLING_WEIGHTS_ID.to_owned();
-        config.model.id = sparkflash_model::descriptor::INKLING2_SMALL_ID.to_owned();
-        config.model.checkpoint = "/data/Inkling-2-Small".to_owned();
-        config.engine.kind = INKLING_ENGINE_ID.to_owned();
-        config.runtime.max_context_tokens = sparkflash_model::descriptor::INKLING2_CONTEXT_TOKENS;
+        let mut config = plan("inkling2-small");
         config.runtime.max_concurrency = GROUP_LANES;
         config
     }
@@ -2184,7 +1959,7 @@ mod tests {
         config
             .validate()
             .expect("the Inkling four-Spark plan validates");
-        assert!(config.is_base() && config.is_lane_group());
+        assert!(config.is_lane_group());
         assert_eq!(config.world_size(), WORLD_SIZE);
         assert!(config.requires_conversion());
         // The base's kernels are the external cubin directory, and its converter writes a
@@ -2196,7 +1971,7 @@ mod tests {
         assert!(!env.contains_key("SPARKFLASH_MODEL"));
         assert_eq!(
             env["SPARKFLASH_CONTEXT"],
-            sparkflash_model::descriptor::INKLING2_CONTEXT_TOKENS.to_string()
+            serving("inkling2-small").release.context_tokens.to_string()
         );
         assert_eq!(
             env["SPARKFLASH_CUBINS"],
@@ -2238,12 +2013,7 @@ mod tests {
 
     #[test]
     fn lane_knobs_are_refused_for_a_model_that_would_not_read_them() {
-        let mut glm = SparkConfig::default();
-        glm.model.weights = GLM_WEIGHTS_ID.to_owned();
-        glm.model.id = GLM_MODEL_ID.to_owned();
-        glm.model.checkpoint = "/data/GLM-5.3-Flash".to_owned();
-        glm.engine.kind = GLM_ENGINE_ID.to_owned();
-        glm.runtime.max_context_tokens = GLM_CONTEXT_TOKENS;
+        let mut glm = plan("glm5-next-fp8");
         glm.runtime.drafting = Drafting::Off;
         glm.validate().expect("GLM drafts");
         assert_eq!(glm.launch_env()["SPARKFLASH_DRAFT"], "off");
@@ -2299,13 +2069,33 @@ mod tests {
 
     #[test]
     fn validation_names_the_bad_field() {
+        // The selectors the layout replaced are refused by name, whatever they say.
         let mut config = SparkConfig::default();
-        config.engine.kind = "vllm".to_owned();
-        let error = config.validate().expect_err("unsupported engine");
-        assert!(error.message.contains("engine.kind"), "{error}");
+        config.engine.kind = Some("vllm".to_owned());
+        let error = config.validate().expect_err("a retired engine selector");
+        assert!(error.message.contains("engine.kind is retired"), "{error}");
+        let mut config = SparkConfig::default();
+        config.model.weights = Some(default_release().release.weights.clone());
+        let error = config.validate().expect_err("a retired weights selector");
+        assert!(
+            error.message.contains("model.weights is retired"),
+            "{error}"
+        );
+        let text = "[model]\nweights = \"deepseek-v4.1-flash\"\n";
+        let error = SparkConfig::from_toml(text).expect_err("a file that states one");
+        assert!(
+            error.message.contains("model.weights is retired"),
+            "{error}"
+        );
+        // A file never writes one back.
+        let written = SparkConfig::default().to_toml().expect("encodes");
+        assert!(
+            !written.contains("weights =") && !written.contains("kind ="),
+            "{written}"
+        );
 
         let mut config = SparkConfig::default();
-        config.runtime.max_context_tokens = MODEL_CONTEXT_TOKENS + 1;
+        config.runtime.max_context_tokens = default_release().release.context_tokens + 1;
         let error = config.validate().expect_err("context too wide");
         assert!(error.message.contains("max_context_tokens"), "{error}");
 
@@ -2338,8 +2128,12 @@ mod tests {
     #[test]
     fn an_empty_checkpoint_resolves_the_model_id_in_the_hub_cache() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let snapshot =
-            crate::hf::tests::cache_model(dir.path(), DEFAULT_MODEL_ID, "1bae0e1", "deepseek_v41");
+        let snapshot = crate::hf::tests::cache_model(
+            dir.path(),
+            &default_release().release.id,
+            "1bae0e1",
+            "deepseek_v41",
+        );
         let mut config = SparkConfig::default();
         config.model.hub_cache = dir.path().display().to_string();
         config.validate().expect("an id is enough");
@@ -2367,15 +2161,19 @@ mod tests {
     }
 
     #[test]
-    fn a_non_hub_id_needs_an_explicit_checkpoint() {
+    fn a_non_hub_id_needs_an_explicit_checkpoint_with_its_document() {
         let mut config = SparkConfig::default();
         config.model.id = "my model".to_owned();
         let error = config.validate().expect_err("no lookup possible");
         assert!(error.message.contains("model.checkpoint"), "{error}");
+        // The explicit directory answers for the id, but only its own document says how it
+        // serves: a directory without one is refused by name rather than guessed at.
         config.model.checkpoint = "/data/DeepSeek-V4.1-Flash".to_owned();
-        config
+        let error = config
             .validate()
-            .expect("an explicit checkpoint needs no hub id");
+            .expect_err("a checkpoint with no document cannot be judged");
+        assert!(error.message.contains("has no config.json"), "{error}");
+        assert!(!error.message.contains("model.checkpoint"), "{error}");
     }
 
     #[test]
@@ -2511,30 +2309,48 @@ mod tests {
     }
 
     #[test]
-    fn a_cached_checkpoint_must_match_the_selected_model_family() {
+    fn a_cached_checkpoint_serves_as_the_release_its_document_states() {
         let dir = tempfile::tempdir().expect("tempdir");
         let cache = dir.path();
-        crate::hf::tests::cache_model(cache, DEFAULT_MODEL_ID, "abc123", "deepseek_v41");
+        let reference = &default_release().release.id;
+        crate::hf::tests::cache_model(cache, reference, "abc123", "deepseek_v41");
         let mut config = SparkConfig::default();
         config.model.hub_cache = cache.display().to_string();
-        config.validate().expect("the supported pair validates");
+        config.validate().expect("the cached release validates");
+        assert_eq!(config.serving().as_ref(), Some(default_release()));
 
-        config.model.weights = QWEN_WEIGHTS_ID.to_owned();
-        config.engine.kind = QWEN_ENGINE_ID.to_owned();
-        let error = config
+        // A fine-tune under another id serves as the release its document's layout states.
+        crate::hf::tests::cache_model(cache, "org/glm-finetune", "abc124", "glm5_next");
+        let mut finetune = SparkConfig::default();
+        finetune.model.hub_cache = cache.display().to_string();
+        finetune.model.id = "org/glm-finetune".to_owned();
+        finetune.runtime.max_context_tokens = 4096;
+        finetune
             .validate()
-            .expect_err("a V4.1 checkpoint cannot run Qwen");
-        assert!(
-            error.message.contains("model.weights") && error.message.contains("engine.kind"),
-            "{error}"
+            .expect("a fine-tune of a release validates");
+        assert_eq!(
+            finetune.serving().map(|serving| serving.layout),
+            Some("glm5-next-fp8".to_owned())
         );
+        assert!(finetune.is_lane_group());
+        // The host reference does not open a lane release's description (defect 5).
+        finetune.engine.device = false;
+        let error = finetune.validate().expect_err("GLM on the host reference");
+        assert!(error.message.contains("engine.device = false"), "{error}");
 
         let mut unknown = SparkConfig::default();
         unknown.model.hub_cache = cache.display().to_string();
         unknown.model.id = "org/llama".to_owned();
         crate::hf::tests::cache_model(cache, "org/llama", "def456", "llama");
-        let error = unknown.validate().expect_err("an unsupported checkpoint");
-        assert!(error.message.contains("model_type"), "{error}");
+        let error = unknown
+            .validate()
+            .expect_err("an unreleased checkpoint on the device");
+        assert!(
+            error
+                .message
+                .contains("no shipped layout releases org/llama"),
+            "{error}"
+        );
 
         let mut absent = SparkConfig::default();
         absent.model.hub_cache = cache.display().to_string();
@@ -2549,8 +2365,12 @@ mod tests {
     #[test]
     fn a_canonical_model_is_valid_while_its_download_is_incomplete() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let snapshot =
-            crate::hf::tests::cache_model(dir.path(), DEFAULT_MODEL_ID, "abc123", "deepseek_v41");
+        let snapshot = crate::hf::tests::cache_model(
+            dir.path(),
+            &default_release().release.id,
+            "abc123",
+            "deepseek_v41",
+        );
         std::fs::remove_file(snapshot.join("config.json")).expect("drop config");
         let mut config = SparkConfig::default();
         config.model.hub_cache = dir.path().display().to_string();
@@ -2570,7 +2390,7 @@ mod tests {
         );
         crate::hf::tests::cache_model(
             dir.path(),
-            "pqhaz/DeepSeek-V4.1-Flash-1017-heretic",
+            "acme/DeepSeek-V4.1-Flash-1017-abliterated",
             "bbb",
             "deepseek_v41",
         );
@@ -2579,8 +2399,7 @@ mod tests {
         let selected = config.prefer_cached_model().expect("a cached model");
         assert_eq!(selected.id, "deepseek-ai/DeepSeek-V4.1-Flash-1017");
         assert_eq!(config.model.id, selected.id);
-        assert_eq!(config.model.weights, DEFAULT_WEIGHTS_ID);
-        assert_eq!(config.engine.kind, DEFAULT_ENGINE_ID);
+        assert_eq!(config.serving().as_ref(), Some(default_release()));
         assert_eq!(config.model.checkpoint, "");
         config
             .validate()
@@ -2591,7 +2410,12 @@ mod tests {
     fn converted_weights_are_scoped_to_the_selected_checkpoint() {
         let dir = tempfile::tempdir().expect("tempdir");
         let cache = dir.path();
-        crate::hf::tests::cache_model(cache, DEFAULT_MODEL_ID, "aaaaaaaa", "deepseek_v41");
+        crate::hf::tests::cache_model(
+            cache,
+            &default_release().release.id,
+            "aaaaaaaa",
+            "deepseek_v41",
+        );
         crate::hf::tests::cache_model(cache, "org/finetune", "bbbbbbbb", "deepseek_v41");
         let mut config = SparkConfig::default();
         config.model.hub_cache = cache.display().to_string();
@@ -2701,7 +2525,10 @@ mod tests {
     fn the_checked_in_example_stays_valid() {
         let text = include_str!("../../../sparkflash.toml.example");
         let config = SparkConfig::from_toml(text).expect("example parses and validates");
-        assert_eq!(config.runtime.max_context_tokens, MODEL_CONTEXT_TOKENS);
+        assert_eq!(
+            config.runtime.max_context_tokens,
+            default_release().release.context_tokens
+        );
         assert_eq!(config.cluster.nodes.len(), WORLD_SIZE);
         assert!(text.contains("max_concurrency"));
         assert!(text.contains("_sparkflash._tcp.local."));
@@ -2727,14 +2554,15 @@ mod tests {
         let error = config
             .for_cached_model(&model)
             .expect_err("a host-only checkpoint is not served");
-        assert!(error.message.contains("device engine"), "{error}");
+        assert!(error.message.contains("does not serve"), "{error}");
         assert_eq!(config.cluster.nodes.len(), WORLD_SIZE);
     }
 
     #[test]
-    fn an_explicit_dynamic_plan_still_validates_against_the_host_reference() {
-        // engine.kind = "dynamic" written by hand is the opt-in the console never offers: it is
-        // checked against the same host predicate the CLI boots with.
+    fn an_explicit_host_reference_plan_still_validates_against_the_host_reference() {
+        // engine.device = false on a checkpoint no release describes, written by hand, is the
+        // opt-in the console never offers: it is checked against the same host predicate the
+        // CLI boots with.
         let dir = tempfile::tempdir().expect("tempdir");
         let snapshot = crate::hf::tests::cache_config(
             dir.path(),
@@ -2758,22 +2586,25 @@ mod tests {
         let mut selected = SparkConfig::default();
         selected.model.hub_cache = dir.path().display().to_string();
         selected.model.id = "acme/Custom-Flash-Test".to_owned();
-        selected.model.weights = "acme/Custom-Flash-Test".to_owned();
-        selected.engine.kind = DYNAMIC_ENGINE_ID.to_owned();
         let mut node = selected.cluster.nodes[0].clone();
         node.peer.clear();
         node.local = true;
         selected.cluster.nodes = vec![node];
         selected.runtime.max_context_tokens = 128;
+        let error = selected
+            .validate()
+            .expect_err("an unreleased checkpoint is not run on the device");
+        assert!(error.message.contains("engine.device = false"), "{error}");
+        selected.engine.device = false;
         selected
             .validate()
-            .expect("the hand-written dynamic plan is valid");
-        assert!(selected.is_dynamic());
+            .expect("the hand-written host-reference plan is valid");
+        assert!(selected.is_dynamic() && selected.is_unreleased());
         assert!(!selected.requires_conversion());
         assert!(!selected.requires_cubins());
         assert!(!selected.requires_conversion_manifest());
-        // The selector has no registry profile, so the ceiling comes from the checkpoint's own
-        // 128-token window rather than the V4.1 default. A 129-token window must be refused.
+        // No release states its window, so the ceiling comes from the checkpoint's own 128-token
+        // window rather than the reference release's. A 129-token window must be refused.
         assert_eq!(selected.max_context_tokens(), 128);
         let mut too_wide = selected.clone();
         too_wide.runtime.max_context_tokens = 129;
@@ -2786,16 +2617,17 @@ mod tests {
             "acme/Custom-Flash-Test"
         );
 
-        // A dynamic plan naming a released family is pointed at its device engine instead.
-        crate::hf::tests::cache_model(dir.path(), GLM_MODEL_ID, "def456", "glm5_next");
+        // A host-reference plan naming a release whose layout runs lanes is refused by name
+        // (defect 5): the host reference does not open its description.
+        let glm = &serving("glm5-next-fp8").release.id;
+        crate::hf::tests::cache_model(dir.path(), glm, "def456", "glm5_next");
         let mut released = selected.clone();
-        released.model.id = GLM_MODEL_ID.to_owned();
-        released.model.weights = GLM_MODEL_ID.to_owned();
+        released.model.id = glm.clone();
         released.model.context_tokens = None;
         let error = released
             .validate()
-            .expect_err("a released family is not run on the host reference");
-        assert!(error.message.contains(GLM_ENGINE_ID), "{error}");
+            .expect_err("a lane release is not run on the host reference");
+        assert!(error.message.contains("engine.device = true"), "{error}");
     }
 
     #[test]
@@ -2830,10 +2662,9 @@ mod tests {
         let mut config = SparkConfig::default();
         config.model.hub_cache = cache.display().to_string();
         config.model.id = "acme/Wide-Cached".to_owned();
-        config.model.weights = "acme/Wide-Cached".to_owned();
         config.model.checkpoint = explicit.display().to_string();
         config.model.context_tokens = Some(262_144);
-        config.engine.kind = DYNAMIC_ENGINE_ID.to_owned();
+        config.engine.device = false;
         config.runtime.max_context_tokens = 200_000;
         config.cluster.nodes = vec![NodeConfig::new("this-spark.local", "", true)];
 
@@ -2887,9 +2718,8 @@ mod tests {
         let mut config = SparkConfig::default();
         config.model.hub_cache = dir.path().join("hub").display().to_string();
         config.model.id = "acme/Explicit-Storage-Quantized".to_owned();
-        config.model.weights = config.model.id.clone();
         config.model.checkpoint = checkpoint.display().to_string();
-        config.engine.kind = DYNAMIC_ENGINE_ID.to_owned();
+        config.engine.device = false;
         config.cluster.nodes = vec![NodeConfig::new("this-spark.local", "", true)];
 
         let error = config

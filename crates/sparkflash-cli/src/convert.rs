@@ -68,15 +68,6 @@ const NO_PAD_RETIRED: &str = "--no-pad-moe-640 is retired: the converter always 
 /// the experts by the share the checkpoint's layout states, so the flag has nothing to choose.
 const EXPERT_SPLIT_RETIRED: &str = "--expert-split is retired: Inkling-2 converts through the base's converter, whose rank files split the routed experts by the share the layout states";
 
-/// The model name Inkling-2's retired plan-ordered rank files recorded in their index.
-const RETIRED_INKLING_MODEL: &str = "inkling2";
-
-/// The model name the Qwen3.8 crate's retired walk-ordered rank files recorded in their index.
-const RETIRED_QWEN_MODEL: &str = "qwen4-exp";
-
-/// The model name the shared walk's retired raw-tensor rank files recorded in their index.
-const RETIRED_DYNAMIC_MODEL: &str = "dynamic";
-
 /// Entry point called by `main.rs`.
 pub fn run(args: impl Iterator<Item = String>) -> ExitCode {
     let collected: Vec<String> = args.collect();
@@ -345,27 +336,14 @@ fn checkpoint_config(dir: &Path) -> Result<Option<String>, String> {
 fn inspect_file(path: &Path, verify_weights: bool) -> Result<Vec<String>, String> {
     let (_, index): (_, Value) = read_index(path)?;
     let model = index.get("model").and_then(Value::as_str);
-    // The Qwen3.8 crate's walk-ordered format went with its crate (doc 11 C-del): both releases
-    // convert on the base, so a file from that format is refused by name.
-    if model == Some(RETIRED_QWEN_MODEL) {
+    // The base's rank index names no model. A walk-ordered index that does is from a retired
+    // crate's format (Qwen3.8's, Inkling-2's or the shared dynamic walk's, doc 11 C-del and
+    // C3a): nothing serves from it, so it is refused by name rather than misread as the base's.
+    if let Some(model) = model {
         return Err(format!(
-            "{} is a Qwen3.8 rank file in the retired crate's walk-ordered format; reconvert the checkpoint (sparkflash convert), which writes the base's ranks",
-            path.display()
-        ));
-    }
-    // The shared walk's raw-tensor format went with the walk (doc 11 C3a): nothing served from
-    // it, and a novel checkpoint converts on the base, so a file from it is refused by name.
-    if model == Some(RETIRED_DYNAMIC_MODEL) {
-        return Err(format!(
-            "{} is a rank file in the retired dynamic walk format, which nothing serves from; reconvert the checkpoint (sparkflash convert), which writes the base's ranks, or serve it from its safetensors",
-            path.display()
-        ));
-    }
-    // Inkling-2's plan-ordered format went with its crate: its family converts on the base now,
-    // so a file from that format is refused by name rather than misread as the base's.
-    if model == Some(RETIRED_INKLING_MODEL) {
-        return Err(format!(
-            "{} is an Inkling-2 rank file in the retired plan-ordered format; reconvert the checkpoint (sparkflash convert), which writes the base's ranks",
+            "{} is a rank file in a retired format (its index names the model {model:?}), which \
+             nothing serves from; reconvert the checkpoint (sparkflash convert), which writes \
+             the base's ranks",
             path.display()
         ));
     }

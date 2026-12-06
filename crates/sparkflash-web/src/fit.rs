@@ -18,12 +18,12 @@
 //! which configurations, and if not, what is missing?* The answer is a [Fit]: one
 //! [Configuration] a width in [WORLDS], each judged on three things in this order.
 //!
-//! 1. **An engine.** A family with a device arm must run at the width, its `config.json` must
-//!    plan there, and every served part must resolve a sm121 kernel. A family registered with
-//!    `engine = "dynamic"` is judged the same way when a device arm reads its stored formats
-//!    ([sparkflash_ops::parts::dynamic_device_arm]: Dory's released checkpoint), and by the shared
-//!    CPU host reference otherwise, whose summary says so; an unregistered family is missing an
-//!    engine.
+//! 1. **An engine.** A shipped layout must state a release for the document
+//!    ([Serving::of_architecture]), its `config.json` must plan at the width, and every served
+//!    part must resolve a sm121 kernel. A release whose layout schedules a recurrence is judged
+//!    the same way when a device arm reads its stored formats
+//!    ([sparkflash_ops::parts::dynamic_device_arm]), and by the shared CPU host reference
+//!    otherwise, whose summary says so; a document no release describes is missing an engine.
 //! 2. **Sparks.** The width cannot exceed the Sparks the cluster has.
 //! 3. **Memory.** The rank's weights plus the caches of one session must fit one node's budget,
 //!    which is its unified memory less the [MEMORY_FLOOR_BYTES] guard band. The rank's weights
@@ -39,6 +39,7 @@ use std::sync::{LazyLock, Mutex};
 
 use serde::Serialize;
 use serde_json::Value;
+use sparkflash_model::layout::{Schedule, Serving};
 use sparkflash_model::{
     Architecture, MEMORY_FLOOR_BYTES, NODE_MEMORY_BUDGET_BYTES, Target, TpPlan,
     canonical_model_type, gib,
@@ -47,9 +48,7 @@ use sparkflash_ops::parts::serving_language;
 use sparkflash_ops::tensor_plan::{ArchitectureTensorPlan, Role};
 use sparkflash_ops::{CoverageState, ScanInputs, ScanReport, ScanStatus, TensorIndex, scan};
 
-use crate::config::{
-    DEFAULT_WEIGHTS_ID, DYNAMIC_ENGINE_ID, MODEL_PROFILES, ModelProfile, profile_for_model_type,
-};
+use crate::config::releases;
 
 /// The tensor-parallel widths a checkpoint is judged at: every width a device arm runs.
 pub const WORLDS: [usize; 3] = [1, 2, 4];
@@ -323,6 +322,9 @@ pub struct Evidence<'a> {
     /// The `config.json` subset a Hub search returns (`model_type`, `quantization_config`),
     /// used when the whole document was not fetched.
     pub declared: Option<&'a Value>,
+    /// The release the checkpoint's id names, for a document not read yet (a download in
+    /// progress); a document that was read is judged by its own layout instead.
+    pub release: Option<&'a Serving>,
     /// The checkpoint's stored weights, when known.
     pub weights: Option<WeightBytes>,
     /// The checkpoint's tensor index, when its safetensors headers were read.
@@ -389,12 +391,12 @@ pub struct Fit {
     pub summary: String,
     /// The checkpoint's `model_type`, when declared.
     pub model_type: Option<String>,
-    /// The family label of the device arm that serves it, when one does.
+    /// The label of the release whose layout describes it, when one does.
     pub family: Option<String>,
-    /// The engine selector of that arm.
-    pub engine: Option<String>,
-    /// Whether the CPU host reference, not a device arm, executes it: a family registered on the
-    /// dynamic engine whose stored formats no device arm reads.
+    /// The id of that release: the checkpoint serves as it does.
+    pub release: Option<String>,
+    /// Whether the CPU host reference, not the device, executes it: a release whose layout
+    /// schedules a recurrence and whose stored formats no device arm reads.
     pub host_reference: bool,
     /// The checkpoint's own window.
     pub window: Option<usize>,
@@ -428,27 +430,20 @@ impl Fit {
     }
 }
 
-/// Parses a document the way the serving arm for its family does.
-///
-/// The Qwen arm's bridge canonicalizes the text-only alias and applies its FP8 producer
-/// correction ([Architecture::experts_only_fp8]); without it the plan would ask for FP8 dense
-/// kernels the release does not store. On a Qwen3.5/3.6 release it applies
-/// [Architecture::weight_only_fp8], the arm's W8A16 arithmetic. Every other family is read as
-/// the shared parser reads it.
+/// Parses a document the way the serve does: the shared parser, with no correction of the
+/// console's own (doc 11 S5). Every release serves on the base from what its layout reads.
 ///
 /// # Errors
 /// The shared parser's message.
 pub fn architecture(text: &str) -> Result<Architecture, String> {
-    let mut architecture = Architecture::from_json(text).map_err(|error| error.to_string())?;
-    match canonical_model_type(&architecture.family) {
-        "qwen4_exp" => {
-            architecture.family = "qwen4_exp".to_owned();
-            architecture.experts_only_fp8();
-        }
-        "qwen3_5_moe" => architecture.weight_only_fp8(),
-        _ => {}
-    }
-    Ok(architecture)
+    Architecture::from_json(text).map_err(|error| error.to_string())
+}
+
+/// How the checkpoint `architecture` describes serves, as the shipped layouts state it; an
+/// error when the layouts cannot choose one (it is a gap the browser names).
+fn serving_of(architecture: &Architecture) -> Result<Option<Serving>, String> {
+    Serving::of_architecture(architecture)
+        .map_err(|error| format!("one shipped layout that describes it ({error})"))
 }
 
 /// Why the device path cannot serve `config` at `world`, or `Ok` when it can.
@@ -465,14 +460,14 @@ fn scan_gaps(
     world: usize,
     tensors: Option<&TensorIndex>,
 ) -> Result<(), Vec<String>> {
-    let profile = profile_for_model_type(&architecture.family);
+    let serving = serving_of(architecture).ok().flatten();
     // The scan below is the rank-count authority, at every width: a world the kernels were not
     // built for is an unresolved row it reports, and the console shows that row rather than a list
     // of widths the registry carries.
     // A checkpoint no device arm reads may still be executable by the shared CPU host
     // reference. It is judged by that backend's own gate, not by the kernel catalogue: the
     // catalogue answers what a device kernel exists for, which is a different question.
-    if on_host_reference(profile, Some(architecture)) {
+    if on_host_reference(serving.as_ref(), Some(architecture)) {
         return sparkflash_ops::parts::host_reference_refusal(architecture)
             .map_or(Ok(()), |reason| Err(vec![reason]));
     }
@@ -515,26 +510,37 @@ fn scan_gaps(
     if gaps.is_empty() { Ok(()) } else { Err(gaps) }
 }
 
-/// What a family with no device arm is missing.
-/// Whether the shared CPU host reference executes a checkpoint under its family's profile: a
-/// family registered on the dynamic engine whose stored formats no device arm reads. A document
-/// not read yet is judged by its profile alone.
-fn on_host_reference(profile: Option<&ModelProfile>, architecture: Option<&Architecture>) -> bool {
-    profile.is_some_and(|profile| profile.engine == DYNAMIC_ENGINE_ID)
+/// Whether the shared CPU host reference executes a checkpoint of `serving`'s release: one whose
+/// layout schedules a recurrence and whose stored formats no device arm reads. A document not
+/// read yet is judged by its release alone.
+fn on_host_reference(serving: Option<&Serving>, architecture: Option<&Architecture>) -> bool {
+    serving.is_some_and(|serving| serving.schedule == Schedule::Recurrence)
         && architecture.is_none_or(|architecture| {
             sparkflash_ops::parts::dynamic_device_arm(architecture).is_err()
         })
 }
 
-fn no_engine(model_type: &str) -> String {
-    let mut served: Vec<&str> = MODEL_PROFILES
+/// Whether a shipped layout states a release for `model_type` (its text-only alias folded).
+#[must_use]
+pub fn is_released_model_type(model_type: &str) -> bool {
+    let kind = canonical_model_type(model_type);
+    releases()
         .iter()
-        .map(|profile| profile.model_type)
+        .any(|serving| canonical_model_type(&serving.model_type) == kind)
+}
+
+/// What a document no shipped layout states a release for is missing.
+fn no_engine(model_type: &str) -> String {
+    let mut served: Vec<&str> = releases()
+        .iter()
+        .map(|serving| serving.model_type.as_str())
         .collect();
+    served.sort_unstable();
     served.dedup();
     format!(
-        "a device engine for model_type {model_type:?} (this build's engines serve {}; the CPU \
-         host reference runs test checkpoints, not models)",
+        "a device engine for model_type {model_type:?} (no shipped layout states a release for \
+         it; this build's layouts release {}; the CPU host reference runs test checkpoints, not \
+         models)",
         served.join(", ")
     )
 }
@@ -562,10 +568,11 @@ pub fn launch_check(text: &str) -> LaunchCheck {
     match architecture(text) {
         Ok(architecture) => {
             gaps.extend(switch_gaps(&architecture));
-            match profile_for_model_type(&architecture.family) {
-                None => gaps.push(no_engine(&architecture.family)),
-                Some(profile) => {
-                    if let Err(more) = scan_gaps(text, &architecture, profile.world_size, None) {
+            match serving_of(&architecture) {
+                Err(gap) => gaps.push(gap),
+                Ok(None) => gaps.push(no_engine(&architecture.family)),
+                Ok(Some(serving)) => {
+                    if let Err(more) = scan_gaps(text, &architecture, serving.world(), None) {
                         gaps.extend(more);
                     }
                 }
@@ -617,8 +624,22 @@ pub fn judge(evidence: &Evidence<'_>, cluster: &Cluster) -> Fit {
     if let Some(architecture) = architecture {
         missing.extend(switch_gaps(architecture));
     }
-    let profile = model_type.as_deref().and_then(profile_for_model_type);
-    if let (Some(kind), None) = (&model_type, profile) {
+    // The document's own layout states its release; a checkpoint whose document was not read
+    // yet is the release its id names, when it names one.
+    let serving = match architecture.map(serving_of) {
+        Some(Ok(serving)) => serving,
+        Some(Err(gap)) => {
+            missing.push(gap);
+            None
+        }
+        None => evidence.release.cloned(),
+    };
+    let serving = serving.as_ref();
+    // A read document no layout releases is missing its engine; an unread one only when no
+    // release has its model_type at all (the document may still select one).
+    if let (Some(kind), None) = (&model_type, serving)
+        && (architecture.is_some() || !is_released_model_type(kind))
+    {
         missing.push(no_engine(kind));
     }
     missing.extend(evidence.missing.iter().cloned());
@@ -628,7 +649,7 @@ pub fn judge(evidence: &Evidence<'_>, cluster: &Cluster) -> Fit {
     let window = architecture
         .map(|architecture| architecture.max_position_embeddings)
         .filter(|window| *window > 0)
-        .or(profile.map(|profile| profile.context_tokens));
+        .or(serving.map(|serving| serving.release.context_tokens));
     // Anything the whole checkpoint lacks blocks every width; a family whose arm is known but
     // whose document was not read leaves the engine undecided rather than refused.
     let blocked = !missing.is_empty();
@@ -644,7 +665,7 @@ pub fn judge(evidence: &Evidence<'_>, cluster: &Cluster) -> Fit {
                 world,
                 architecture: architecture.map(|architecture| (architecture, document_key)),
                 config: evidence.config,
-                profile,
+                serving,
                 blocked,
                 weights: evidence.weights,
                 tensors: evidence.tensors,
@@ -658,9 +679,9 @@ pub fn judge(evidence: &Evidence<'_>, cluster: &Cluster) -> Fit {
         verdict,
         summary: String::new(),
         model_type,
-        family: profile.map(|profile| profile.label.to_owned()),
-        engine: profile.map(|profile| profile.engine.to_owned()),
-        host_reference: on_host_reference(profile, architecture),
+        family: serving.map(|serving| serving.release.label.clone()),
+        release: serving.map(|serving| serving.release.id.clone()),
+        host_reference: on_host_reference(serving, architecture),
         window,
         weights_bytes: evidence.weights.map(|weights| weights.bytes),
         weights_measured: evidence.weights.is_some_and(|weights| weights.measured),
@@ -679,7 +700,7 @@ struct ConfigurationInputs<'a> {
     world: usize,
     architecture: Option<(&'a Architecture, Option<u64>)>,
     config: Option<&'a str>,
-    profile: Option<&'a ModelProfile>,
+    serving: Option<&'a Serving>,
     blocked: bool,
     weights: Option<WeightBytes>,
     tensors: Option<&'a TensorIndex>,
@@ -692,7 +713,7 @@ fn configuration(inputs: ConfigurationInputs<'_>) -> Configuration {
         world,
         architecture,
         config,
-        profile,
+        serving,
         blocked,
         weights,
         tensors,
@@ -706,28 +727,28 @@ fn configuration(inputs: ConfigurationInputs<'_>) -> Configuration {
     let architecture = architecture.map(|(architecture, _)| architecture);
     let engine_ready = match &derived {
         Some(derived) => match &derived.gaps {
-            Ok(()) => Some(profile.is_some() && !blocked),
+            Ok(()) => Some(serving.is_some() && !blocked),
             Err(gaps) => {
                 reasons.extend(gaps.iter().cloned());
                 Some(false)
             }
         },
-        None if blocked || profile.is_none() => Some(false),
+        None if blocked => Some(false),
         None => None,
     };
-    if on_host_reference(profile, architecture) {
+    if on_host_reference(serving, architecture) {
         notes.push(
             "the shared CPU host reference executes it (f32, one rank); it is a correctness \
              bring-up path, not a throughput claim"
                 .to_owned(),
         );
-    } else if let Some(arm) = profile
-        .filter(|profile| profile.engine == DYNAMIC_ENGINE_ID)
+    } else if let Some(arm) = serving
+        .filter(|serving| serving.schedule == Schedule::Recurrence)
         .and(architecture)
         .and_then(|architecture| sparkflash_ops::parts::dynamic_device_arm(architecture).ok())
     {
         notes.push(format!(
-            "{arm} executes it on the GPU; the dynamic engine launches it from the checkpoint"
+            "{arm} executes it on the GPU; the recurrence group launches it from the checkpoint"
         ));
     }
     if world > cluster.nodes {
@@ -738,16 +759,16 @@ fn configuration(inputs: ConfigurationInputs<'_>) -> Configuration {
     }
 
     let budget = cluster.budget();
-    let deployed = profile.is_some_and(|profile| {
-        profile.weights == DEFAULT_WEIGHTS_ID && profile.world_size == world
-    });
+    // The host reference's release keeps its Engram tables on NVMe, so its checkpoint bytes are
+    // not its resident set.
+    let host_release = serving.is_some_and(|serving| serving.host_reference);
+    let deployed = host_release && serving.is_some_and(|serving| serving.world() == world);
     let planned = derived.as_ref().and_then(|derived| derived.planned);
     let rank_weights = planned.or_else(|| {
-        // DeepSeek's checkpoint bytes include the Engram tables, which stay on NVMe; a share of
-        // them is not its resident set, so no estimate is better than a wrong one.
-        let deepseek = profile.is_some_and(|profile| profile.weights == DEFAULT_WEIGHTS_ID);
+        // A share of the host reference's checkpoint bytes is not its resident set, so no
+        // estimate is better than a wrong one.
         weights
-            .filter(|_| !deepseek)
+            .filter(|_| !host_release)
             .map(|weights| weights.bytes.div_ceil(world as u64))
     });
     let kv = architecture.and_then(|architecture| architecture.kv_plan(world, world > 1).ok());
@@ -806,7 +827,7 @@ fn configuration(inputs: ConfigurationInputs<'_>) -> Configuration {
                  size is not the resident set)"
                     .to_owned(),
             );
-            max_context = profile.map(|profile| profile.context_tokens);
+            max_context = serving.map(|serving| serving.release.context_tokens);
             Some(true)
         }
         None => None,
@@ -838,7 +859,7 @@ fn configuration(inputs: ConfigurationInputs<'_>) -> Configuration {
         world,
         verdict,
         engine_ready,
-        launch: profile.is_some_and(|profile| profile.world_size == world),
+        launch: serving.is_some_and(|serving| serving.world() == world),
         rank_weights_bytes: rank_weights,
         rank_weights_planned: planned.is_some(),
         kv_bytes_per_token: kv.map(|kv| kv.per_token()),
@@ -1172,7 +1193,7 @@ mod tests {
         // kernel catalogue at the planned rank share like every other base family.
         assert_eq!(fit.verdict, Verdict::Runs, "{fit:#?}");
         assert_eq!(fit.family.as_deref(), Some("Qwen"));
-        assert_eq!(fit.engine.as_deref(), Some(crate::config::QWEN_ENGINE_ID));
+        assert_eq!(fit.release.as_deref(), Some("Qwen/Qwen3.6-35B-A3B-FP8"));
         assert!(!fit.host_reference);
         assert!(fit.missing.is_empty(), "{:?}", fit.missing);
         let tp1 = of(&fit, 1);
@@ -1281,7 +1302,7 @@ mod tests {
         );
         assert_eq!(fit.verdict, Verdict::Missing, "{fit:#?}");
         assert!(fit.summary.contains("device engine"), "{}", fit.summary);
-        assert!(fit.engine.is_none());
+        assert!(fit.release.is_none());
         for entry in &fit.configurations {
             assert_eq!(entry.verdict, Verdict::Missing);
             assert_eq!(entry.engine_ready, Some(false));

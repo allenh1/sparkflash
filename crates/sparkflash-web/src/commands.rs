@@ -604,11 +604,7 @@ mod tests {
 
     #[test]
     fn a_glm_convert_is_planned_at_its_world_and_launch_reads_the_cubins() {
-        let mut config = SparkConfig::default();
-        config.model.weights = crate::config::GLM_WEIGHTS_ID.to_owned();
-        config.model.id = crate::config::GLM_MODEL_ID.to_owned();
-        config.model.checkpoint = "/data/GLM-5.3-Flash".to_owned();
-        config.engine.kind = crate::config::GLM_ENGINE_ID.to_owned();
+        let config = crate::config::tests::plan("glm5-next-fp8");
         let convert = convert_command(&config, 0);
         assert_eq!(convert.program, config.binary_path().display().to_string());
         assert!(convert.args.iter().any(|arg| arg == "--tp-world-size"));
@@ -644,7 +640,11 @@ mod tests {
         config.model.checkpoint = "/data/DeepSeek-V4.1-Flash".to_owned();
         let prepare = prepare_command(&config, 1);
         assert_eq!(prepare.kind, "prepare-r1");
-        assert!(prepare.label.contains(crate::config::DEFAULT_MODEL_ID));
+        assert!(
+            prepare
+                .label
+                .contains(&crate::config::default_release().release.id)
+        );
         assert_eq!(prepare.program, "ssh");
         assert!(
             prepare
@@ -731,13 +731,8 @@ mod tests {
     fn a_one_spark_qwen36_launch_is_the_group_launcher_at_world_one() {
         // Doc 11 C2b: Qwen3.6 serves on the base, so one Spark is a group of one that the group
         // launcher starts on this Spark (rank 0 is local, so no ssh).
-        let mut config = SparkConfig::default();
-        config.model.weights = crate::config::QWEN36_WEIGHTS_ID.to_owned();
-        config.model.id = crate::config::QWEN36_MODEL_ID.to_owned();
-        config.model.checkpoint = "/data/Qwen3.6-35B-A3B-FP8".to_owned();
-        config.engine.kind = crate::config::QWEN_ENGINE_ID.to_owned();
-        config.runtime.max_context_tokens = sparkflash_model::descriptor::QWEN36_CONTEXT_TOKENS;
-        config.cluster.nodes = vec![crate::config::NodeConfig::new("this-spark.local", "", true)];
+        let config = crate::config::tests::plan("qwen36-35b-a3b-fp8");
+        assert_eq!(config.cluster.nodes.len(), 1);
         let command = serve_action_command(&config, ServeAction::Launch);
         assert_eq!(command.program, "bash");
         assert!(command.args[0].ends_with("scripts/serve-four-node.sh"));
@@ -749,15 +744,11 @@ mod tests {
     }
 
     #[test]
-    fn a_dynamic_launch_uses_the_local_script_and_no_ssh() {
-        let mut config = SparkConfig::default();
-        config.model.weights = crate::config::DORY_WEIGHTS_ID.to_owned();
-        config.model.id = sparkflash_model::descriptor::DORY1_0_4B_BF16_ID.to_owned();
-        config.model.checkpoint = "/data/Dory1.0-4B".to_owned();
+    fn a_recurrence_launch_uses_the_local_script_and_no_ssh() {
+        let mut config = crate::config::tests::plan("dory1-4b-bf16");
         config.model.cubins.clear();
-        config.engine.kind = crate::config::DYNAMIC_ENGINE_ID.to_owned();
         config.runtime.max_context_tokens = 4_096;
-        config.cluster.nodes = vec![crate::config::NodeConfig::new("this-spark.local", "", true)];
+        assert_eq!(config.cluster.nodes.len(), 1);
         let command = serve_action_command(&config, ServeAction::Launch);
         assert_eq!(command.program, "bash");
         assert!(command.args[0].ends_with("scripts/serve-single-node.sh"));

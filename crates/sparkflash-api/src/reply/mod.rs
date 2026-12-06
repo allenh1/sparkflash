@@ -50,10 +50,8 @@ use crate::engine::InferenceEngine;
 
 use self::tool_block::{CALL_CLOSE, CALL_OPEN};
 
-/// The spelling that opens a reasoning block, in the formats that have one.
-pub const THINK_OPEN: &str = "<think>";
-/// The spelling that closes a reasoning block, in the formats that have one.
-pub const THINK_CLOSE: &str = "</think>";
+/// The reasoning block's spellings, which the model crate states once.
+pub use sparkflash_model::prompt::{THINK_CLOSE, THINK_OPEN};
 
 /// A whole reply split into the channels the API exposes.
 #[derive(Debug, Clone, PartialEq, Default)]

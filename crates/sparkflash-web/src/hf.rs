@@ -44,24 +44,11 @@ use sparkflash_ops::parts::{
     host_reference_storage_quantization_refusal,
 };
 
-use crate::config::{ModelProfile, profile_for_id, profile_for_model_type};
-use crate::fit::{self, Cluster, Evidence, Fit, WeightBytes};
+use sparkflash_model::canonical_model_type;
+use sparkflash_model::layout::Serving;
 
-/// The `config.json` `model_type` values the released presets load.
-///
-/// Kept as documentation for the canonical families; it is no longer the gate. A cached model is
-/// supported when a device engine serves its own configuration at the width the console launches
-/// its family at (see [fit::launch_check]).
-pub const SUPPORTED_MODEL_TYPES: &[&str] = &[
-    "deepseek_v41",
-    "qwen4_exp",
-    "qwen4_exp_text",
-    "qwen3_5_moe",
-    "qwen3_5_moe_text",
-    "glm5_next",
-    "dory",
-    "inkling2",
-];
+use crate::config::{release, releases, serving_of_document};
+use crate::fit::{self, Cluster, Evidence, Fit, WeightBytes};
 
 /// What the CLI's CPU host reference cannot execute in a checkpoint; empty when it can run it.
 ///
@@ -109,14 +96,16 @@ pub struct CachedModel {
     pub snapshot: String,
     /// `config.json`'s `model_type`, when the snapshot has one.
     pub model_type: Option<String>,
-    /// Whether an engine serves the checkpoint at the width the console launches its family at.
-    /// A registered host-reference family (`engine = "dynamic"`) counts, because its profile
-    /// names the one width that engine runs; it is labelled in the fit summary.
+    /// Whether the checkpoint serves at the world its release's layout launches it on.
     pub supported: bool,
-    /// The control-plane weight selector of the family's device arm.
-    pub weights: Option<String>,
-    /// The engine selector of the family's device arm.
-    pub engine: Option<String>,
+    /// The release the checkpoint serves as: the one its matched shipped layout states (a
+    /// fine-tune serves as its release), or, while its `config.json` is still downloading, the
+    /// release its id names.
+    pub release: Option<String>,
+    /// The world the release launches on.
+    pub world_size: Option<usize>,
+    /// Whether the release's group steps the base's lanes ([Serving::lanes]).
+    pub lane_group: bool,
     /// The checkpoint's context ceiling.
     pub context_tokens: Option<usize>,
     /// Whether a launch needs per-rank converted weights.
@@ -131,8 +120,9 @@ pub struct CachedModel {
     pub complete: bool,
     /// The cluster fit, when the caller judged one (see [fit_cached]).
     pub fit: Option<Fit>,
-    /// What the CLI's CPU host reference cannot execute, for a family with no device arm:
-    /// `Some(empty)` when it can. Only an explicit `engine.kind = "dynamic"` plan reads it.
+    /// What the CLI's CPU host reference cannot execute, for a checkpoint no release describes
+    /// (or a recurrence release): `Some(empty)` when it can. Only an explicit
+    /// `engine.device = false` plan reads it.
     #[serde(skip)]
     pub host_reference: Option<Vec<String>>,
 }
@@ -173,23 +163,24 @@ fn scan(cache: &Path, keep: impl Fn(&str) -> bool) -> Result<Vec<CachedModel>, S
     Ok(models)
 }
 
-/// The best complete cached model for a weight family, preferring the canonical repository and
-/// then the closest name to it.
+/// The best complete cached checkpoint that serves as the release `release_id`, preferring the
+/// release's own repository, then a name it begins, then its organization, then the closest
+/// name to it.
 ///
 /// This is what the console selects on a fresh checkout: a machine that already has
 /// `org/model-1017` should not offer to download `org/model` again.
 #[must_use]
 pub fn preferred_cached<'a>(
     models: &'a [CachedModel],
-    weights: &str,
-    canonical_id: &str,
+    release_id: &str,
 ) -> Option<&'a CachedModel> {
+    let org = release_id.split_once('/').map(|(org, _)| format!("{org}/"));
     let rank = |model: &CachedModel| {
-        if model.id == canonical_id {
+        if model.id == release_id {
             0
-        } else if model.id.starts_with(canonical_id) {
+        } else if model.id.starts_with(release_id) {
             1
-        } else if model.id.starts_with("deepseek-ai/") {
+        } else if org.as_deref().is_some_and(|org| model.id.starts_with(org)) {
             2
         } else {
             3
@@ -198,7 +189,7 @@ pub fn preferred_cached<'a>(
     models
         .iter()
         .filter(|model| model.complete && model.supported)
-        .filter(|model| model.weights.as_deref() == Some(weights))
+        .filter(|model| model.release.as_deref() == Some(release_id))
         .min_by(|left, right| {
             (rank(left), left.id.len(), left.id.as_str()).cmp(&(
                 rank(right),
@@ -231,37 +222,39 @@ fn read_model(repo: &Path, id: &str) -> Option<CachedModel> {
         .and_then(|text| serde_json::from_str::<Value>(text).ok())
         .and_then(|config| config["model_type"].as_str().map(str::to_owned));
     let (bytes, complete) = blob_totals(&repo.join("blobs"));
-    // An in-progress download may not have config.json yet. A canonical repository id still
-    // identifies the family, so the selected model does not appear unsupported mid-download; a
-    // complete document is judged by the device path at its family's launch width.
-    let profile = match model_type.as_deref() {
-        Some(kind) => profile_for_model_type(kind),
-        None => profile_for_id(id),
+    // An in-progress download may not have config.json yet. A release's own repository id still
+    // names the release, so the selected model does not appear unsupported mid-download; a
+    // complete document is judged by its own layout at its release's world.
+    let serving = match document {
+        Some(text) => serving_of_document(text),
+        None => release(id).cloned(),
     };
     let check = document.map(fit::launch_check);
     let supported = match &check {
         Some(check) => check.gaps.is_empty(),
-        None => profile.is_some(),
+        None => serving.is_some(),
     };
-    let context_tokens = check
-        .as_ref()
-        .and_then(|check| check.window)
-        .or_else(|| profile.map(|profile| profile.context_tokens));
-    let host_reference = match (profile, document) {
-        // A family with no arm, and a registered host-reference family (engine "dynamic"), are
-        // both judged by the host predicate so an explicit dynamic plan can be validated.
+    let context_tokens = check.as_ref().and_then(|check| check.window).or_else(|| {
+        serving
+            .as_ref()
+            .map(|serving| serving.release.context_tokens)
+    });
+    let host_reference = match (&serving, document) {
+        // A checkpoint no release describes, and a recurrence release, are both judged by the
+        // host predicate so an explicit `engine.device = false` plan can be validated.
         (None, Some(text)) => Some(host_reference_gaps(text, Some(&snapshot.path))),
-        (Some(profile), Some(text)) if profile.engine == crate::config::DYNAMIC_ENGINE_ID => {
+        (Some(serving), Some(text)) if !serving.converts() => {
             Some(host_reference_gaps(text, Some(&snapshot.path)))
         }
         _ => None,
     };
     Some(CachedModel {
         supported,
-        weights: profile.map(|profile| profile.weights.to_owned()),
-        engine: profile.map(|profile| profile.engine.to_owned()),
+        release: serving.as_ref().map(|serving| serving.release.id.clone()),
+        world_size: serving.as_ref().map(Serving::world),
+        lane_group: serving.as_ref().is_some_and(Serving::lanes),
         context_tokens,
-        requires_conversion: profile.map(|profile| profile.requires_conversion),
+        requires_conversion: serving.as_ref().map(Serving::converts),
         missing_parts: check.map(|check| check.gaps).unwrap_or_default(),
         has_tokenizer: snapshot.path.join("tokenizer.json").is_file(),
         snapshot: snapshot.path.display().to_string(),
@@ -278,9 +271,9 @@ fn read_model(repo: &Path, id: &str) -> Option<CachedModel> {
 /// The cluster fit of a cached checkpoint, from its own `config.json` and the safetensors bytes
 /// on disk.
 ///
-/// A download that has not finished has neither a reliable document nor its final size; its
-/// canonical family (when the id names one) still says which engine would serve it, and the
-/// verdict stays [fit::Verdict::Unknown] until the files land.
+/// A download that has not finished has neither a reliable document nor its final size; the
+/// release its id names (when it names one) still says how it would serve, and the verdict
+/// stays [fit::Verdict::Unknown] until the files land.
 #[must_use]
 pub fn fit_cached(model: &CachedModel, cluster: &Cluster) -> Fit {
     let snapshot = Path::new(&model.snapshot);
@@ -288,9 +281,12 @@ pub fn fit_cached(model: &CachedModel, cluster: &Cluster) -> Fit {
     let document = text
         .as_deref()
         .filter(|text| serde_json::from_str::<Value>(text).is_ok());
-    let declared = profile_for_id(&model.id)
-        .filter(|_| document.is_none())
-        .map(|profile| serde_json::json!({ "model_type": profile.model_type }));
+    let named = model
+        .release
+        .as_deref()
+        .and_then(release)
+        .filter(|_| document.is_none());
+    let declared = named.map(|serving| serde_json::json!({ "model_type": serving.model_type }));
     let weights = safetensors_bytes(snapshot)
         .filter(|_| model.complete)
         .map(|bytes| WeightBytes {
@@ -313,6 +309,7 @@ pub fn fit_cached(model: &CachedModel, cluster: &Cluster) -> Fit {
         &Evidence {
             config: document,
             declared: declared.as_ref(),
+            release: named,
             weights,
             tensors: tensors.as_ref(),
             missing: &lacks,
@@ -371,19 +368,17 @@ pub struct RemoteModel {
     pub cached: bool,
     /// Whether the cached snapshot is complete; false for a Hub-only entry.
     pub complete: bool,
-    /// Whether a device engine serves it at the width the console launches its family at.
+    /// Whether it serves at the world its release's layout launches it on.
     pub supported: bool,
-    /// The control-plane weight selector, when a device arm serves the family.
-    pub weights: Option<String>,
-    /// The engine selector, when a device arm serves the family.
-    pub engine: Option<String>,
+    /// The release it serves as, when a shipped layout states one for it.
+    pub release: Option<String>,
     /// The checkpoint's context ceiling, when known.
     pub context_tokens: Option<usize>,
     /// Whether a launch needs per-rank converted weights, when known.
     pub requires_conversion: Option<bool>,
     /// What the device path is missing at the launch width, when the model is unsupported.
     pub missing_parts: Vec<String>,
-    /// The family label, when the model type is known.
+    /// The release's label, when it serves as one.
     pub family: Option<String>,
     /// Whether the Hub gates the repository behind accepted terms.
     pub gated: bool,
@@ -391,37 +386,47 @@ pub struct RemoteModel {
     pub fit: Option<Fit>,
 }
 
-/// The families the browser lists on its side, from the build's model profiles.
+/// The releases the browser lists on its side, one entry each, from the shipped layouts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Family {
     /// The label shown in the sidebar, for example `DeepSeek`.
     pub label: String,
-    /// The default search term for the family.
+    /// The default search term: the release repository's name.
     pub search: String,
-    /// The organization the family's checkpoints usually live under.
+    /// The organization the release lives under.
     pub org: String,
-    /// The family's canonical checkpoint id.
+    /// The release's hub id.
     pub id: String,
-    /// The weight selector that runs it.
-    pub weights: String,
-    /// How many ranks the console launches the family on.
+    /// How many ranks the release launches on.
     pub world_size: usize,
 }
 
-/// The families this build can configure, in sidebar order.
+impl Family {
+    fn of(serving: &Serving) -> Self {
+        let id = &serving.release.id;
+        let (org, name) = id.split_once('/').unwrap_or(("", id));
+        Self {
+            label: serving.release.label.clone(),
+            search: name.to_owned(),
+            org: org.to_owned(),
+            id: id.clone(),
+            world_size: serving.world(),
+        }
+    }
+}
+
+/// The releases this build serves, in sidebar order.
 #[must_use]
 pub fn families() -> Vec<Family> {
-    crate::config::MODEL_PROFILES
+    releases().iter().map(Family::of).collect()
+}
+
+/// A release whose layout lists `model_type` (its text-only alias folded), when one does.
+fn released_model_type(model_type: &str) -> Option<&'static Serving> {
+    let kind = canonical_model_type(model_type);
+    releases()
         .iter()
-        .map(|profile| Family {
-            label: profile.label.to_owned(),
-            search: profile.search.to_owned(),
-            org: profile.org.to_owned(),
-            id: profile.id.to_owned(),
-            weights: profile.weights.to_owned(),
-            world_size: profile.world_size,
-        })
-        .collect()
+        .find(|serving| canonical_model_type(&serving.model_type) == kind)
 }
 
 /// A Hub model, as the search and model endpoints return it with the expanded fields.
@@ -472,15 +477,17 @@ impl HubHit {
     }
 
     /// Judges the hit. `fetch_any` fetches `config.json` for any family (an inspection); a
-    /// search fetches it only for a family a device arm serves, since a family with none is
-    /// missing its engine whatever the document says.
+    /// search fetches it only for a `model_type` a release has, since a document no layout
+    /// releases is missing its engine whatever else it says.
     fn judge(&self, cluster: &Cluster, fetch_any: bool) -> RemoteModel {
-        let profile = self.declared_model_type().and_then(profile_for_model_type);
+        let released = self
+            .declared_model_type()
+            .is_some_and(|kind| released_model_type(kind).is_some());
         let mut lacks = Vec::new();
         if self.safetensors.is_none() {
             lacks.push(NO_SAFETENSORS.to_owned());
         }
-        let text = if profile.is_some() || fetch_any {
+        let text = if released || fetch_any {
             match hub_config(&self.id, self.sha.as_deref()) {
                 Ok(text) => Some(text),
                 Err(HttpError {
@@ -533,6 +540,7 @@ impl HubHit {
             &Evidence {
                 config: text.as_deref(),
                 declared: self.config.as_ref(),
+                release: release(&self.id).filter(|_| text.is_none()),
                 weights,
                 tensors: tensors.as_ref(),
                 missing: &lacks,
@@ -558,12 +566,15 @@ impl HubHit {
             cached: false,
             complete: false,
             supported,
-            weights: profile.map(|profile| profile.weights.to_owned()),
-            engine: profile.map(|profile| profile.engine.to_owned()),
+            requires_conversion: fit
+                .release
+                .as_deref()
+                .and_then(release)
+                .map(Serving::converts),
+            release: fit.release.clone(),
             context_tokens: fit.window,
-            requires_conversion: profile.map(|profile| profile.requires_conversion),
             missing_parts,
-            family: profile.map(|profile| profile.label.to_owned()),
+            family: fit.family.clone(),
             gated: self.is_gated(),
             fit: Some(fit),
         }
@@ -577,15 +588,15 @@ impl HubHit {
 /// real size, completion state and `config.json`. A Hub hit that is not cached is judged from
 /// the search's expanded fields; for a family a device arm serves, its `config.json` is fetched
 /// too (in parallel, and remembered by commit), so the plan, the kernels and the caches are
-/// judged on the real document. When `family` is set, an empty query searches for that
-/// family's default term; a query overrides it.
+/// judged on the real document. When `family` (a release id) is set, an empty query searches
+/// for that release's default term; a query overrides it.
 ///
 /// # Errors
 /// A message only when the Hub request fails and there is no local result to fall back to.
 pub fn search(
     cache: Option<&Path>,
     query: &str,
-    family: Option<&ModelProfile>,
+    family: Option<&Family>,
     limit: usize,
     cluster: &Cluster,
 ) -> Result<Vec<RemoteModel>, String> {
@@ -600,12 +611,12 @@ pub fn search(
         })
         .unwrap_or_default();
     let in_family = |model: &CachedModel| {
-        family.is_none_or(|profile| {
-            model.weights.as_deref() == Some(profile.weights)
+        family.is_none_or(|family| {
+            model.release.as_deref() == Some(family.id.as_str())
                 || model
                     .id
                     .to_ascii_lowercase()
-                    .contains(&profile.search.to_ascii_lowercase())
+                    .contains(&family.search.to_ascii_lowercase())
         })
     };
     let mut results: BTreeMap<String, RemoteModel> = BTreeMap::new();
@@ -614,7 +625,7 @@ pub fn search(
     }
 
     let term = if query.is_empty() {
-        family.map_or("", |profile| profile.search)
+        family.map_or("", |family| family.search.as_str())
     } else {
         query
     };
@@ -627,7 +638,7 @@ pub fn search(
         Ok(hits) => {
             let fresh: Vec<HubHit> = hits
                 .into_iter()
-                .filter(|hit| family.is_none_or(|profile| family_matches(&hit.id, profile)))
+                .filter(|hit| family.is_none_or(|family| family_matches(&hit.id, family)))
                 .filter(|hit| !results.contains_key(&hit.id))
                 .collect();
             let judged: Vec<RemoteModel> = std::thread::scope(|scope| {
@@ -689,16 +700,15 @@ fn cached_remote(model: &CachedModel, cluster: &Cluster) -> RemoteModel {
         cached: true,
         complete: model.complete,
         supported: model.supported,
-        weights: model.weights.clone(),
-        engine: model.engine.clone(),
+        release: model.release.clone(),
         context_tokens: model.context_tokens,
         requires_conversion: model.requires_conversion,
         missing_parts: model.missing_parts.clone(),
         family: model
-            .weights
+            .release
             .as_deref()
-            .and_then(crate::config::profile_for_weights)
-            .map(|profile| profile.label.to_owned()),
+            .and_then(release)
+            .map(|serving| serving.release.label.clone()),
         gated: false,
         fit: Some(
             model
@@ -709,7 +719,7 @@ fn cached_remote(model: &CachedModel, cluster: &Cluster) -> RemoteModel {
     }
 }
 
-fn family_matches(id: &str, family: &ModelProfile) -> bool {
+fn family_matches(id: &str, family: &Family) -> bool {
     let id = id.to_ascii_lowercase();
     id.contains(&family.org.to_ascii_lowercase())
         || id.contains(&family.search.to_ascii_lowercase())
@@ -894,6 +904,14 @@ pub(crate) mod tests {
         Cluster::nominal(4)
     }
 
+    /// The release the shipped layout `layout` states.
+    fn of_layout(layout: &str) -> &'static Serving {
+        releases()
+            .iter()
+            .find(|serving| serving.layout == layout)
+            .unwrap_or_else(|| panic!("the {layout} layout states a release"))
+    }
+
     /// Writes a cached model the way `huggingface_hub` does, and returns its snapshot path.
     pub(crate) fn cache_model(cache: &Path, id: &str, revision: &str, model_type: &str) -> PathBuf {
         let repo = cache.join(repo_folder(id));
@@ -921,38 +939,27 @@ pub(crate) mod tests {
         );
         cache_model(
             dir.path(),
-            "pqhaz/DeepSeek-V4.1-Flash-1017-heretic",
+            "acme/DeepSeek-V4.1-Flash-1017-abliterated",
             "bbb",
             "deepseek_v41",
         );
         cache_model(dir.path(), "other/unrelated", "ccc", "llama");
         let models = list(dir.path()).expect("list");
-        let preferred = preferred_cached(
-            &models,
-            crate::config::DEFAULT_WEIGHTS_ID,
-            crate::config::DEFAULT_MODEL_ID,
-        )
-        .expect("a cached model");
+        let deepseek = &of_layout("deepseek-v41-flash").release.id;
+        let preferred = preferred_cached(&models, deepseek).expect("a cached model");
         assert_eq!(preferred.id, "deepseek-ai/DeepSeek-V4.1-Flash-1017");
     }
 
     #[test]
     fn a_canonical_model_is_supported_while_its_config_is_still_downloading() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let snapshot = cache_model(
-            dir.path(),
-            crate::config::DEFAULT_MODEL_ID,
-            "abc123",
-            "deepseek_v41",
-        );
+        let deepseek = &of_layout("deepseek-v41-flash").release.id;
+        let snapshot = cache_model(dir.path(), deepseek, "abc123", "deepseek_v41");
         std::fs::remove_file(snapshot.join("config.json")).expect("drop config");
-        let model = lookup(dir.path(), crate::config::DEFAULT_MODEL_ID).expect("cache entry");
+        let model = lookup(dir.path(), deepseek).expect("cache entry");
         assert!(model.supported);
         assert_eq!(model.model_type, None);
-        assert_eq!(
-            model.weights.as_deref(),
-            Some(crate::config::DEFAULT_WEIGHTS_ID)
-        );
+        assert_eq!(model.release.as_deref(), Some(deepseek.as_str()));
         assert_eq!(model.requires_conversion, Some(true));
     }
 
@@ -978,22 +985,22 @@ pub(crate) mod tests {
         assert!(models[0].has_tokenizer);
         assert_eq!(models[0].revision, "abc123");
         assert_eq!(models[0].model_type.as_deref(), Some("deepseek_v41"));
+        // A fine-tune under another id serves as the release its document's layout states.
+        let deepseek = of_layout("deepseek-v41-flash");
         assert_eq!(
-            models[0].weights.as_deref(),
-            Some(crate::config::DEFAULT_WEIGHTS_ID)
+            models[0].release.as_deref(),
+            Some(deepseek.release.id.as_str())
         );
-        assert_eq!(
-            models[0].engine.as_deref(),
-            Some(crate::config::DEFAULT_ENGINE_ID)
-        );
+        assert_eq!(models[0].world_size, Some(deepseek.world()));
+        assert!(!models[0].lane_group);
         assert_eq!(
             models[0].context_tokens,
-            Some(crate::config::MODEL_CONTEXT_TOKENS)
+            Some(deepseek.release.context_tokens)
         );
         assert_eq!(models[0].requires_conversion, Some(true));
         assert!(models[0].bytes > 0);
         assert!(!models[1].supported);
-        assert!(models[1].weights.is_none());
+        assert!(models[1].release.is_none());
         assert!(!models[1].complete);
 
         let flash = lookup(dir.path(), "org/flash").expect("targeted lookup");
@@ -1007,31 +1014,27 @@ pub(crate) mod tests {
     #[test]
     fn a_cached_glm_checkpoint_is_selectable() {
         let dir = tempfile::tempdir().expect("tempdir");
-        cache_model(
-            dir.path(),
-            crate::config::GLM_MODEL_ID,
-            "abc123",
-            "glm5_next",
-        );
-        let model = lookup(dir.path(), crate::config::GLM_MODEL_ID).expect("cache entry");
+        let glm = of_layout("glm5-next-fp8");
+        cache_model(dir.path(), &glm.release.id, "abc123", "glm5_next");
+        let model = lookup(dir.path(), &glm.release.id).expect("cache entry");
         assert!(model.supported);
         assert_eq!(model.model_type.as_deref(), Some("glm5_next"));
-        assert_eq!(
-            model.weights.as_deref(),
-            Some(crate::config::GLM_WEIGHTS_ID)
-        );
-        assert_eq!(model.engine.as_deref(), Some(crate::config::GLM_ENGINE_ID));
-        assert_eq!(
-            model.context_tokens,
-            Some(crate::config::GLM_CONTEXT_TOKENS)
-        );
+        assert_eq!(model.release.as_deref(), Some(glm.release.id.as_str()));
+        assert!(model.lane_group);
+        assert_eq!(model.world_size, Some(4));
+        assert_eq!(model.context_tokens, Some(glm.release.context_tokens));
         assert_eq!(model.requires_conversion, Some(true));
     }
 
     #[test]
-    fn the_browser_lists_families_from_the_profiles() {
+    fn the_browser_lists_every_release_the_layouts_state() {
         let families = families();
-        assert_eq!(families.len(), crate::config::MODEL_PROFILES.len());
+        assert_eq!(families.len(), releases().len());
+        assert!(
+            families
+                .iter()
+                .all(|family| family.id == format!("{}/{}", family.org, family.search))
+        );
         assert!(families.iter().any(|family| family.label == "DeepSeek"));
         assert!(families.iter().any(|family| family.label == "Qwen"));
         assert!(families.iter().any(|family| family.label == "GLM"));
@@ -1041,39 +1044,27 @@ pub(crate) mod tests {
     #[test]
     fn an_empty_query_returns_the_cached_models_without_the_network() {
         let dir = tempfile::tempdir().expect("tempdir");
-        cache_model(
-            dir.path(),
-            crate::config::DEFAULT_MODEL_ID,
-            "abc123",
-            "deepseek_v41",
-        );
+        let deepseek = &of_layout("deepseek-v41-flash").release.id;
+        cache_model(dir.path(), deepseek, "abc123", "deepseek_v41");
         let models = search(Some(dir.path()), "", None, 10, &nominal()).expect("cache search");
         assert_eq!(models.len(), 1);
-        assert_eq!(models[0].id, crate::config::DEFAULT_MODEL_ID);
+        assert_eq!(&models[0].id, deepseek);
         assert!(models[0].cached);
         assert!(models[0].supported);
         assert_eq!(models[0].family.as_deref(), Some("DeepSeek"));
-        assert_eq!(
-            models[0].weights.as_deref(),
-            Some(crate::config::DEFAULT_WEIGHTS_ID)
-        );
+        assert_eq!(models[0].release.as_deref(), Some(deepseek.as_str()));
     }
 
     #[test]
     fn inspecting_a_cached_model_does_not_reach_the_network() {
         let dir = tempfile::tempdir().expect("tempdir");
-        cache_model(
-            dir.path(),
-            crate::config::GLM_MODEL_ID,
-            "abc123",
-            "glm5_next",
-        );
-        let model = inspect(Some(dir.path()), crate::config::GLM_MODEL_ID, &nominal())
-            .expect("cached inspect");
+        let glm = &of_layout("glm5-next-fp8").release.id;
+        cache_model(dir.path(), glm, "abc123", "glm5_next");
+        let model = inspect(Some(dir.path()), glm, &nominal()).expect("cached inspect");
         assert!(model.cached);
         assert!(model.supported);
         assert_eq!(model.family.as_deref(), Some("GLM"));
-        assert_eq!(model.engine.as_deref(), Some(crate::config::GLM_ENGINE_ID));
+        assert_eq!(model.release.as_deref(), Some(glm.as_str()));
         let fit = model.fit.expect("an inspection carries its fit");
         assert_eq!(fit.verdict, fit::Verdict::Runs, "{fit:#?}");
         assert!(fit.launch().is_some_and(|launch| launch.world == 4));
@@ -1162,8 +1153,7 @@ pub(crate) mod tests {
             "{:?}",
             model.missing_parts
         );
-        assert_eq!(model.engine, None);
-        assert_eq!(model.weights, None);
+        assert_eq!(model.release, None);
         let fit = fit_cached(&model, &nominal());
         assert_eq!(fit.verdict, fit::Verdict::Missing);
         assert!(fit.summary.contains("device engine"), "{}", fit.summary);
@@ -1308,8 +1298,7 @@ pub(crate) mod tests {
         let model = lookup(dir.path(), "acme/Custom-Small").expect("cache entry");
         assert!(!model.supported);
         assert_eq!(model.host_reference.as_deref(), Some(&[][..]));
-        assert_eq!(model.engine, None);
-        assert_eq!(model.weights, None);
+        assert_eq!(model.release, None);
         assert_eq!(model.requires_conversion, None);
     }
 
@@ -1342,26 +1331,22 @@ pub(crate) mod tests {
         assert!(fit.weights_measured);
         assert_eq!(fit.verdict, fit::Verdict::Runs, "{fit:#?}");
 
-        // Mid-download the canonical family still names its engine, but nothing is claimed.
-        let canonical = cache_model(
-            dir.path(),
-            crate::config::GLM_MODEL_ID,
-            "def456",
-            "glm5_next",
-        );
+        // Mid-download the release's own id still names the release, but nothing is claimed.
+        let glm = &of_layout("glm5-next-fp8").release.id;
+        let canonical = cache_model(dir.path(), glm, "def456", "glm5_next");
         std::fs::remove_file(canonical.join("config.json")).expect("drop config");
         std::fs::write(
             dir.path()
-                .join(repo_folder(crate::config::GLM_MODEL_ID))
+                .join(repo_folder(glm))
                 .join("blobs/shard.incomplete"),
             "xx",
         )
         .expect("partial blob");
-        let downloading = lookup(dir.path(), crate::config::GLM_MODEL_ID).expect("cache entry");
+        let downloading = lookup(dir.path(), glm).expect("cache entry");
         assert!(downloading.supported);
         let fit = fit_cached(&downloading, &nominal());
         assert_eq!(fit.verdict, fit::Verdict::Unknown, "{fit:#?}");
-        assert_eq!(fit.engine.as_deref(), Some(crate::config::GLM_ENGINE_ID));
+        assert_eq!(fit.release.as_deref(), Some(glm.as_str()));
         assert_eq!(fit.weights_bytes, None);
     }
 

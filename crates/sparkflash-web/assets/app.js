@@ -243,8 +243,10 @@ function requireSaved() {
 
 /* Topology: the four-Spark V4.1 plan, or one TP=1 pack on this machine. */
 
+// The release offered as "run on this Spark only": a release whose layout launches one rank.
 function soloDefaults() {
-  return S.state?.supported?.solo || null;
+  const id = S.state?.supported?.solo;
+  return (S.state?.supported?.models || []).find((model) => model.id === id) || null;
 }
 
 // One Spark: a dynamic-engine process, or a base release's group of one (doc 11 C2b).
@@ -252,12 +254,10 @@ function isSolo(state = S.state) {
   return (state?.config?.cluster?.nodes?.length || 0) === 1;
 }
 
-// Whether the selected release launches from per-rank converted files: its deployment says so.
-// A selector the registry does not name (a dynamic-engine checkpoint) reads its own tensors.
+// Whether the saved checkpoint launches from per-rank converted files: the release its layout
+// states says so. A checkpoint no release describes reads its own tensors.
 function wantsConversion(state = S.state) {
-  const weights = state?.config?.model?.weights;
-  const model = (state?.supported?.models || []).find((entry) => entry.weights === weights);
-  return !!model && !!model.requires_conversion;
+  return !!state?.checkpoint?.requires_conversion;
 }
 
 function setButtonLabel(id, label) {
@@ -419,8 +419,7 @@ function paintConfig(config, report, force = false) {
   if (!force && signature === S.configSignature) return;
   S.configSignature = signature;
 
-  populateSelect("model-weights", S.state?.supported?.weights || [config.model.weights], config.model.weights);
-  populateSelect("engine-kind", S.state?.supported?.engines || [config.engine.kind], config.engine.kind);
+  showRelease(S.state?.checkpoint?.release ?? null);
 
   setValue("max-context", config.runtime.max_context_tokens);
   setValue("max-concurrency", config.runtime.max_concurrency);
@@ -465,17 +464,6 @@ function paintConfig(config, report, force = false) {
   syncContextChips();
 }
 
-function populateSelect(id, values, current) {
-  const select = $(id);
-  const all = Array.from(new Set([...(values || []), current].filter(Boolean)));
-  const signature = all.join("|");
-  if (select.dataset.signature !== signature) {
-    select.innerHTML = all.map((value) => '<option value="' + esc(value) + '">' + esc(value) + "</option>").join("");
-    select.dataset.signature = signature;
-  }
-  select.value = current;
-}
-
 /* Models in the Hugging Face cache */
 
 async function loadModels(quiet = false) {
@@ -507,13 +495,13 @@ function paintFamilies() {
   if (!host) return;
   const active = S.browser.family || "";
   host.innerHTML = modelFamilies().map((family) => {
-    const value = family.label === "All" ? "" : (family.weights || family.label);
+    const value = family.label === "All" ? "" : family.id;
     const selected = value === active;
     const worlds = family.worlds?.length ? family.worlds : (family.world_size ? [family.world_size] : []);
     const meta = worlds.length ? "TP=" + worlds.join("/") : "";
     return '<button type="button" role="option" aria-selected="' + selected + '" class="model-family' +
       (selected ? " active" : "") + '" data-family="' + esc(value) + '">' +
-      '<span>' + esc(family.label) + "</span>" +
+      '<span>' + esc(family.label === "All" ? "All" : family.search) + "</span>" +
       (meta ? '<small>' + esc(meta) + "</small>" : "") + "</button>";
   }).join("");
 }
@@ -636,7 +624,7 @@ function fitDetail(model) {
     parts.push('<p class="fit-detail-summary ' + esc(fit.verdict) + '">' + esc(fit.summary) + "</p>");
     const facts = [];
     if (fit.model_type) facts.push("model_type " + fit.model_type);
-    if (fit.engine) facts.push("engine " + fit.engine);
+    if (fit.release) facts.push("serves as " + fit.release);
     if (fit.window) facts.push(fmtInt(fit.window) + "-token window");
     if (fit.weights_bytes) {
       facts.push((fit.weights_measured ? "" : "≈") + formatGib(fit.weights_bytes) +
@@ -807,11 +795,10 @@ function chooseBrowsedModel(model) {
     select.appendChild(option);
   }
   select.value = model.id;
-  if (model.weights && $("model-weights").value !== model.weights) {
-    $("model-weights").value = model.weights;
-    resetRuntimeFor(model.weights);
+  if ((model.release ?? null) !== selectedRelease()) {
+    showRelease(model.release ?? null);
+    resetRuntimeFor(model.release ?? null);
   }
-  if (model.engine) $("engine-kind").value = model.engine;
   if (model.context_tokens) {
     $("max-context").max = model.context_tokens;
     if (Number($("max-context").value) > model.context_tokens) {
@@ -889,17 +876,28 @@ function paintModels(selected) {
   paintModelSource();
 }
 
-// The build's family entry for a weights selector: whether its group steps fused lanes, and
-// which lane knobs it reads.
-function familyFor(weights) {
-  return (S.state?.supported?.models || []).find((model) => model.weights === weights) || null;
+// The build's entry for a release: whether its group steps fused lanes, and which lane knobs it
+// reads. None for a checkpoint no release describes.
+function familyFor(release) {
+  return (S.state?.supported?.models || []).find((model) => model.id === release) || null;
+}
+
+// The release the selected checkpoint serves as, shown under the model selector.
+function selectedRelease() {
+  return $("model-release").dataset.release || null;
+}
+
+function showRelease(release) {
+  const field = $("model-release");
+  field.dataset.release = release || "";
+  field.value = release || "no release (the CPU host reference only)";
 }
 
 // Moving to another family resets the knobs only the old one read, and starts the new one at its
 // own lane count: four lanes for a lane group, the scheduler's 32 for V4.1. The prefill chunk
 // starts empty, which keeps the family profile's own chunk.
-function resetRuntimeFor(weights) {
-  const family = familyFor(weights);
+function resetRuntimeFor(release) {
+  const family = familyFor(release);
   const limits = S.state?.limits || {};
   $("max-concurrency").value = family?.lane_group ? (limits.group_lanes || 4) : (limits.max_concurrency || 32);
   $("drafting").value = "default";
@@ -910,7 +908,7 @@ function resetRuntimeFor(weights) {
 
 // The lane knobs, the concurrency hint and the context presets follow the selected family.
 function paintRuntimeKnobs() {
-  const family = familyFor($("model-weights").value);
+  const family = familyFor(selectedRelease());
   const lanes = Boolean(family?.lane_group);
   $("lane-knobs").classList.toggle("hidden", !lanes);
   $("prefill-chunk-field").classList.toggle("hidden", !family?.prefill_chunk);
@@ -931,13 +929,10 @@ function applyModelProfile(id = $("model-id").value, dirty = true) {
   const profile = modelProfile(id);
   if (!profile) return false;
   let changed = false;
-  if (profile.weights && $("model-weights").value !== profile.weights) {
-    $("model-weights").value = profile.weights;
-    if (dirty) resetRuntimeFor(profile.weights);
-    changed = true;
-  }
-  if (profile.engine && $("engine-kind").value !== profile.engine) {
-    $("engine-kind").value = profile.engine;
+  const release = profile.release ?? null;
+  if (release !== selectedRelease()) {
+    showRelease(release);
+    if (dirty) resetRuntimeFor(release);
     changed = true;
   }
   if (profile.context_tokens) {
@@ -1075,7 +1070,7 @@ function renderShelf() {
     const bars = status.jobs.map((job) => progressBar(job, "Preparing…")).join("");
     return '<div class="shelf-model' + (status.active ? " active" : "") + '">' +
       '<div class="shelf-main"><strong title="' + esc(entry.id) + '">' + esc(entry.id) + "</strong>" +
-      '<span class="shelf-meta">' + esc(formatSize(entry.bytes)) + " · " + esc(entry.weights || "unknown") +
+      '<span class="shelf-meta">' + esc(formatSize(entry.bytes)) + " · " + esc(entry.release || "no release") +
       " · " + (entry.requires_conversion ? "converted rank file" : "direct checkpoint") + "</span>" +
       '<span class="shelf-note-line' + (entry.note && !entry.active ? " warn" : "") + '">' + esc(notes.join(" · ")) + "</span>" +
       (bars ? '<div class="shelf-bars">' + bars + "</div>" : "") + "</div>" +
@@ -1175,7 +1170,6 @@ function collectConfig() {
   const config = JSON.parse(JSON.stringify(base));
   config.model = {
     ...config.model,
-    weights: $("model-weights").value,
     id: $("model-id").value.trim(),
     checkpoint: $("checkpoint").value.trim(),
     hub_cache: $("hub-cache").value.trim(),
@@ -1183,7 +1177,6 @@ function collectConfig() {
     converted_dir: $("converted-dir").value.trim(),
     cubins: $("cubins").value.trim(),
   };
-  config.engine = { ...config.engine, kind: $("engine-kind").value };
   config.runtime = {
     max_context_tokens: numberValue("max-context", config.runtime.max_context_tokens),
     max_concurrency: numberValue("max-concurrency", config.runtime.max_concurrency),
@@ -1483,7 +1476,7 @@ function codeBlock(heading, text) {
 
 function findBody(state) {
   if (isSolo(state)) {
-    const model = state.config.model.id || state.config.model.weights;
+    const model = state.config.model.id;
     const source = state.checkpoint?.path && !state.checkpoint.from_cache
       ? "Checkpoint " + state.checkpoint.path
       : "Hugging Face cache" + (state.checkpoint?.cache ? ": " + state.checkpoint.cache : "");
@@ -1573,7 +1566,7 @@ async function useSolo() {
   const state = S.state;
   const solo = soloDefaults();
   if (!solo) {
-    toast("This build has no single-node model profile.", true);
+    toast("This build has no release that launches on one Spark.", true);
     return;
   }
   if (state.config_exists && !isSolo(state)) {
@@ -1586,15 +1579,14 @@ async function useSolo() {
     if (!ok) return;
   }
   const config = JSON.parse(JSON.stringify(state.config));
-  const wasQwen = config.model.weights === solo.weights;
-  config.model.weights = solo.weights;
+  const same = state.checkpoint?.release === solo.id;
   config.model.id = solo.id;
-  if (!wasQwen) {
-    // Do not carry a V4.1 checkpoint path over to a different model.
+  if (!same) {
+    // Do not carry another release's checkpoint path over to this one.
     config.model.checkpoint = "";
     config.model.tokenizer = "";
   }
-  config.engine = { ...config.engine, kind: solo.engine, device: true };
+  config.engine = { ...config.engine, device: true };
   config.runtime.max_context_tokens = Math.min(
     config.runtime.max_context_tokens || solo.context_tokens,
     solo.context_tokens,
@@ -1844,8 +1836,6 @@ async function useCachedModel(id) {
   config.model.id = model.id;
   config.model.checkpoint = "";
   config.model.tokenizer = "";
-  if (model.weights) config.model.weights = model.weights;
-  if (model.engine) config.engine = { ...config.engine, kind: model.engine };
   if (model.context_tokens) {
     config.runtime.max_context_tokens = Math.min(
       config.runtime.max_context_tokens || model.context_tokens,

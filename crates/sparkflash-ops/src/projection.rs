@@ -173,60 +173,6 @@ impl WidePolicy {
     }
 }
 
-/// A released arm's present row thresholds, named so its bits cannot move.
-///
-/// This is the only list a released arm may name. A new arm has no variant here and takes
-/// [WidePolicy::DEFAULT]; a future arm that needs a different boundary adds a variant and the
-/// measurement that justifies it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LegacyPolicy {
-    /// GLM-5.
-    Glm,
-    /// Qwen3.8 and its siblings.
-    Qwen,
-    /// Inkling-2.
-    Inkling,
-    /// Dory.
-    Dory,
-    /// The shared dense arm.
-    Dense,
-}
-
-impl LegacyPolicy {
-    /// Every released policy, in the order its threshold was recorded.
-    pub const ALL: &'static [Self] = &[
-        Self::Glm,
-        Self::Qwen,
-        Self::Inkling,
-        Self::Dory,
-        Self::Dense,
-    ];
-
-    /// The stable name used in diagnostics.
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Glm => "glm",
-            Self::Qwen => "qwen",
-            Self::Inkling => "inkling",
-            Self::Dory => "dory",
-            Self::Dense => "dense",
-        }
-    }
-
-    /// The policy the released arm runs today.
-    #[must_use]
-    pub const fn policy(self) -> WidePolicy {
-        match self {
-            Self::Glm => WidePolicy::GLM,
-            Self::Qwen => WidePolicy::QWEN,
-            Self::Inkling => WidePolicy::INKLING_TENSOR,
-            Self::Dory => WidePolicy::DORY,
-            Self::Dense => WidePolicy::DENSE,
-        }
-    }
-}
-
 /// The kernel a projection takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
@@ -527,6 +473,58 @@ impl Fp8Tile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A released arm's present row thresholds, named so its bits cannot move.
+    ///
+    /// This is the only list a released arm may name. A new arm has no variant here and takes
+    /// [WidePolicy::DEFAULT]; a future arm that needs a different boundary adds a variant and the
+    /// measurement that justifies it.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum LegacyPolicy {
+        /// GLM-5.
+        Glm,
+        /// Qwen3.8 and its siblings.
+        Qwen,
+        /// Inkling-2.
+        Inkling,
+        /// Dory.
+        Dory,
+        /// The shared dense arm.
+        Dense,
+    }
+
+    impl LegacyPolicy {
+        /// Every released policy, in the order its threshold was recorded.
+        const ALL: &'static [Self] = &[
+            Self::Glm,
+            Self::Qwen,
+            Self::Inkling,
+            Self::Dory,
+            Self::Dense,
+        ];
+
+        /// The stable name used in diagnostics.
+        const fn name(self) -> &'static str {
+            match self {
+                Self::Glm => "glm",
+                Self::Qwen => "qwen",
+                Self::Inkling => "inkling",
+                Self::Dory => "dory",
+                Self::Dense => "dense",
+            }
+        }
+
+        /// The policy the released arm runs today.
+        const fn policy(self) -> WidePolicy {
+            match self {
+                Self::Glm => WidePolicy::GLM,
+                Self::Qwen => WidePolicy::QWEN,
+                Self::Inkling => WidePolicy::INKLING_TENSOR,
+                Self::Dory => WidePolicy::DORY,
+                Self::Dense => WidePolicy::DENSE,
+            }
+        }
+    }
 
     #[test]
     fn a_decode_step_keeps_the_row_gemv_under_every_policy() {

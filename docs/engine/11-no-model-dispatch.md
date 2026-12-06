@@ -1015,6 +1015,25 @@ Serving cannot lose its model dispatch while a released model still serves from 
     cache and the deployment of S1.
   * `MODEL_PROFILES`, `is_qwen`, `is_glm`, `SoloDefaults`, `fit.rs`'s Qwen corrections,
     `SUPPORTED_MODEL_TYPES` and `app.js`'s `wasQwen` go.
+  * **S5a, 2026-12-06 (D235).** The console's facts come from `layout::Serving`: the release a
+    shipped layout states, its world, its schedule, its profile and its ledger. A checkpoint
+    serves as the release its own `config.json` selects (explicit directory, else cache
+    snapshot), and a release id not downloaded yet as itself. Derived from it: the world, a lane
+    group (`Serving::lanes`), conversion and cubins (every schedule but the recurrence), the
+    conversion manifest (every converting release, GLM's exception gone), the window, and
+    drafting by default (the layout's profile). `model.weights` and `engine.kind` are retired and
+    refused by name; `engine.device = false` is how a checkpoint no release describes runs on the
+    CPU host reference, and it is refused for a release whose layout runs lanes. The browser
+    lists one entry a release, the fit reads documents with the shared parser alone (the
+    console's Qwen producer corrections are gone), the solo offer is the first lane release of
+    world one, the launch always passes `SPARKFLASH_CONTEXT`, and `app.js` shows the release a
+    checkpoint serves as instead of two disabled selectors.
+  * **S5b, 2026-12-06 (D235).** `ARMS`, the `Arm` trait, its engine selectors, `Deployment`,
+    `Source`, `arm_for*`, `crate_for` and `numerics_status` are gone. `sparkflash arms --list`
+    prints a row a release and the derived row; `--crate` (which `onboard-gate.sh` reads) matches
+    a layout id, served id, weight selector or crate name; `sparkflash onboard` names the release
+    a checkpoint serves as; `GROUP_LANES` lives in the layout module. `MODELS` stays until S6,
+    which `Serving::of_release` and the registry's lookups still read.
 * **S6. The rules as tests,** in `one_stack.rs`:
   * no crate named for a model, with an allow-list of Dory's crate (Q2) and the base's crates
     until N;
@@ -1026,6 +1045,14 @@ Serving cannot lose its model dispatch while a released model still serves from 
   * every request member is in the census table.
 
   The CLI line ratchet falls to what is left.
+  * **S6, 2026-12-06 (D236).** Five of the six rules are tests in `one_stack.rs`. Each scans served
+    Rust (no `tests/`, no test module, no `//` line) and holds a per-file count that only shrinks.
+    To pass them, `MODELS` and the per-release constants are gone: cards come from the layouts,
+    and Dory's crate spells its own id. The ledger and profile lists come from the build script,
+    the zero-centred norm families from `models/families.toml`, and the looped stack from its
+    document. The reasoning markers are stated once. The census waits on D181's production
+    capture. The CLI gate is 32,981. Kernel image and attention-kind names, and the
+    `x_deepseek_spark_stats` member, wait for N and the census.
 * **Done when:** a checkpoint goes from a path or hub id to a served endpoint through one
   construction; and no table, enum or string in Rust names a model, except Dory's crate and the
   one check that reaches it (Q2).

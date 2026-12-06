@@ -134,7 +134,7 @@ fn bf16(value: f32) -> [u8; 2] {
 #[test]
 fn the_toy_descriptor_is_not_the_v41_shape() {
     let descriptor = toy_descriptor();
-    assert!(!descriptor.is_v41_flash());
+    assert!(!descriptor.is_reference());
     assert_eq!(descriptor.context_tokens, 128);
     assert_eq!(descriptor.vocab_size, Some(258));
     assert_eq!(descriptor.capabilities, Capabilities::default());
