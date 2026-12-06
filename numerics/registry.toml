@@ -274,10 +274,10 @@ evidence = "logprobs"
 captured = "2026-12-06"
 note = "Registered, not yet captured (D239). The S7 capture b22d4c59 (two free captures, equal to production's bin10) is kept in numerics/captures/qwen4/s7-w4-free.json for the registration that follows the producer floor."
 
-# Laguna-S-2.1 is registered before its first capture, as Inkling and Dory were: the entry names
-# the configuration, version and evidence and leaves `reference` and `fingerprint` out, so the
-# binary reports it unregistered until milestone 7's L5 captures version 1 at the arithmetic the
-# release serves on (docs/engine/12-laguna.md).
+# Laguna-S-2.1 serves on the base at world 4 (milestone 7, doc 12 L5). No other engine serves the
+# release here, so version 1 is held to the producer itself: the release's own model class streamed
+# one decoder layer at a time over the base's first free capture (the anchor below), and the base
+# teacher-forced on that anchor agrees on 98.94% of top-1 tokens at 1.69e-02 mean absolute NLL.
 [[config]]
 model = "poolside/Laguna-S-2.1"
 world = 4
@@ -287,8 +287,11 @@ arch = "sm_121a"
 description = "0bf3f09f003382e7"
 version = 1
 evidence = "logprobs"
+reference = "references/laguna-s21-tp4-sm121a.json"
+fingerprint = "4b5c250fe9f227a4318a7258951c6ca100a7405114d0a7be72333025785d5a29"
 captured = "2026-12-06"
-note = "Registered, not yet captured. Milestone 7 (doc 12): L5 captures version 1 and holds it to the producer by teacher-forced agreement."
+report = "docs/numerics/laguna/v1-base.md"
+note = "The base engine (doc 12 L5), build d01d2850, binary 1c511774: BF16 as released, the held BF16 experts on the grouped MMA tile (L4) and BF16 router logits; captured at temperature 0, two free captures bit-identical."
 
 [[retired]]
 model = "nvidia/Qwen3.8-Flash-Next-NVFP4"
@@ -474,6 +477,22 @@ The crate's own world-4 capture of the release (top-20 logprobs, drafting, warm-
 cache off), taken in the C1c window before the release moved to the base (doc 11 C2b). The crate \
 never registered the release, so this is the arithmetic it served; the base's version 1 is \
 teacher-forced on it in numerics/captures/qwen36/fp8-w1-v1-anchor-forced.json."""
+
+[[anchor]]
+model = "poolside/Laguna-S-2.1"
+world = 4
+profile = "reference"
+plan = "tp"
+arch = "sm_121a"
+evidence = "logprobs"
+reference = "references/laguna-s21-anchor.json"
+fingerprint = "32e08b6e1c4c86bb3abeb9852df3215990c47b68ce692fe6b00522bf2e6dad5a"
+captured = "2026-12-06"
+note = """\
+The producer's own arithmetic: LagunaForCausalLM (transformers 5.24.0.dev0, BF16 as released) \
+streamed one decoder layer at a time (scripts/layer_stream.py) over the tokens of the base's first \
+free capture, top-20 logprobs at every position. The base's version 1 is teacher-forced on it in \
+numerics/captures/laguna/v1-anchor-forced.json."""
 
 [[anchor]]
 model = "zai-org/GLM-5.3-Flash"
