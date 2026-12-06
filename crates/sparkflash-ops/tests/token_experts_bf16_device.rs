@@ -526,7 +526,14 @@ fn bf16_held_walks_match_the_host() {
         top_k: 4,
         pool: 12,
     };
-    case(&cuda, &walks(&cuda, tiny), tiny, &[1, 8, 64, 200], None, 7);
+    case(
+        &cuda,
+        &walks(&cuda, tiny),
+        tiny,
+        &[1, 8, 20, 64, 200],
+        None,
+        7,
+    );
     case(
         &cuda,
         &walks(&cuda, tiny),
@@ -550,7 +557,75 @@ fn bf16_held_walks_match_the_host() {
         top_k: 10,
         pool: 40,
     };
-    case(&cuda, &walks(&cuda, rank), rank, &[1, 8, 64], None, 17);
+    case(&cuda, &walks(&cuda, rank), rank, &[1, 8, 20, 64], None, 17);
+}
+
+/// The few-row passes (doc 12 L5) give every slot the tile's bits: steps of 1 to 32 rows on
+/// both, clamped and not, on the tiny, an odd shape and the release's rank share.
+#[test]
+fn bf16_held_few_rows_take_the_tiles_bits() {
+    let Some(cuda) = open() else { return };
+    let shapes = [
+        Shape {
+            hidden: 256,
+            inter: 64,
+            experts: 16,
+            top_k: 4,
+            pool: 12,
+        },
+        Shape {
+            hidden: 384,
+            inter: 160,
+            experts: 24,
+            top_k: 6,
+            pool: 20,
+        },
+        Shape {
+            hidden: 3072,
+            inter: 256,
+            experts: 256,
+            top_k: 10,
+            pool: 40,
+        },
+    ];
+    for (at, shape) in shapes.into_iter().enumerate() {
+        let few = walks(&cuda, shape);
+        let tile = Walks {
+            token: few.token,
+            grouped: few.grouped.with_few_rows(0),
+        };
+        let experts = experts(&cuda, shape, 23 + at as u64);
+        let (input, indices, weights) = routed(shape, 32, 29 + at as u64);
+        for limit in [None, Some(0.25)] {
+            for count in [1, 2, 5, 16, 17, 32] {
+                let slots = count * shape.top_k;
+                let run = |walks: &Walks| {
+                    let device = rows(
+                        &cuda,
+                        shape,
+                        (
+                            &input[..count * shape.hidden],
+                            &indices[..slots],
+                            &weights[..slots],
+                        ),
+                    );
+                    run_grouped(&cuda, walks, &experts, &device, count, (limit, None));
+                    download::<f32>(&cuda, &device.partials, slots * shape.hidden)
+                };
+                let (want, got) = (run(&tile), run(&few));
+                let differ = want
+                    .iter()
+                    .zip(&got)
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count();
+                eprintln!("{shape:?} {count} rows limit {limit:?}: {differ} values differ");
+                assert_eq!(
+                    differ, 0,
+                    "{shape:?} {count} rows: the few-row passes moved bits"
+                );
+            }
+        }
+    }
 }
 
 /// Both walks on the release's rank share at world 4, as the stated walk takes them: the token
@@ -588,20 +663,20 @@ fn bf16_grouped_bench() {
         "the layer's own K slices: {}",
         walks.grouped.slices(shape.hidden)
     );
+    let tile = Walks {
+        token: walks.token,
+        grouped: walks.grouped.with_few_rows(0),
+    };
     for count in [1, 2, 4, 8, 16, 32, 64, 256, 2048] {
         let token = time(&|| run_token(&cuda, &walks, &experts, &device, count, None));
         let mut line = format!("rows {count:>5}: token passes {token:>9.1} us");
+        if count <= GroupedTokenExperts::FEW_ROWS_MOST {
+            let few = time(&|| run_grouped(&cuda, &walks, &experts, &device, count, (None, None)));
+            line += &format!(", few rows {few:>9.1} us ({:.2}x)", token / few);
+        }
         for slices in [1, 2, 4, MOST_SLICES] {
-            let grouped = time(&|| {
-                run_grouped(
-                    &cuda,
-                    &walks,
-                    &experts,
-                    &device,
-                    count,
-                    (None, Some(slices)),
-                )
-            });
+            let grouped =
+                time(&|| run_grouped(&cuda, &tile, &experts, &device, count, (None, Some(slices))));
             line += &format!(
                 ", {slices} slices {grouped:>9.1} us ({:.2}x)",
                 token / grouped

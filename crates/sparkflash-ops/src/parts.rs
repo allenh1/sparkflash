@@ -2118,6 +2118,12 @@ pub const CATALOGUE: &[PartKernel] = &[
             // row count's body (a decode step's rows are the tile's own bits for those rows).
             tc("bulk_moe_gate_up_bf16", &[Precision::Bf16]),
             tc("bulk_moe_down_bf16", &[Precision::Bf16]),
+            // Their few-row form (doc 12 L5): the same chain a warp eight columns, for a step's
+            // items of at most 16 or 32 rows.
+            tc("bulk_moe_gate_up_bf16_rows16", &[Precision::Bf16]),
+            tc("bulk_moe_gate_up_bf16_rows32", &[Precision::Bf16]),
+            tc("bulk_moe_down_bf16_rows16", &[Precision::Bf16]),
+            tc("bulk_moe_down_bf16_rows32", &[Precision::Bf16]),
             // Their typed forms: the sums and the activation each rounded to BF16.
             tc_tile("bulk_moe_gate_up_capped_typed", &[Precision::NvFp4]),
             tc("bulk_moe_gate_up_capped_mx8_typed", &[Precision::MxFp8]),
@@ -2309,6 +2315,12 @@ pub const CATALOGUE: &[PartKernel] = &[
             // row count's body (a decode step's rows are the tile's own bits for those rows).
             tc("bulk_moe_gate_up_bf16", &[Precision::Bf16]),
             tc("bulk_moe_down_bf16", &[Precision::Bf16]),
+            // Their few-row form (doc 12 L5): the same chain a warp eight columns, for a step's
+            // items of at most 16 or 32 rows.
+            tc("bulk_moe_gate_up_bf16_rows16", &[Precision::Bf16]),
+            tc("bulk_moe_gate_up_bf16_rows32", &[Precision::Bf16]),
+            tc("bulk_moe_down_bf16_rows16", &[Precision::Bf16]),
+            tc("bulk_moe_down_bf16_rows32", &[Precision::Bf16]),
             // Their typed forms: the sums and the activation each rounded to BF16.
             tc_tile("bulk_moe_gate_up_capped_typed", &[Precision::NvFp4]),
             tc("bulk_moe_gate_up_capped_mx8_typed", &[Precision::MxFp8]),

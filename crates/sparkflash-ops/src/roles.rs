@@ -1071,6 +1071,11 @@ pub struct GroupedTokenExperts {
     swiglu: Bound,
     down: Bound,
     form: GroupedTokenForm,
+    /// The held BF16 form's few-row passes, `[gate/up, down]` at 16 and at 32 rows an item
+    /// ([Self::FEW_ROWS]).
+    few: Option<[[Bound; 2]; 2]>,
+    /// The most rows a step takes on [Self::few] ([Self::with_few_rows]).
+    few_rows: usize,
 }
 
 impl GroupedTokenExperts {
@@ -1091,6 +1096,20 @@ impl GroupedTokenExperts {
             ("bulk_moe_down_bf16", Precision::Bf16),
         ],
     };
+    /// The held BF16 form's few-row passes (doc 12 L5): the tile's chain a warp eight columns,
+    /// gate/up and down for items of at most 16 rows, then of at most 32.
+    pub const FEW_ROWS: KernelTable<4> = KernelTable {
+        image: Image::BulkPrefill,
+        symbols: [
+            ("bulk_moe_gate_up_bf16_rows16", Precision::Bf16),
+            ("bulk_moe_down_bf16_rows16", Precision::Bf16),
+            ("bulk_moe_gate_up_bf16_rows32", Precision::Bf16),
+            ("bulk_moe_down_bf16_rows32", Precision::Bf16),
+        ],
+    };
+    /// The most rows a step takes on the few-row passes: an item holds at most a step's rows (a
+    /// row routes to an expert once), and the widest few-row pass holds 32.
+    pub const FEW_ROWS_MOST: usize = 32;
     /// The held BF16 form's SwiGLU: the stated stacks' held activation over the K slices' sums.
     pub const HELD_SWIGLU: KernelTable<1> = KernelTable {
         image: Image::Token,
@@ -1111,15 +1130,21 @@ impl GroupedTokenExperts {
     /// As [KernelTable::load].
     pub fn open(cuda: &Cuda, form: GroupedTokenForm) -> Result<Self, String> {
         let [plan] = ScaledExperts::PLAN.load(cuda)?;
-        let (gate_up, swiglu, down) = match form {
+        let (gate_up, swiglu, down, few) = match form {
             GroupedTokenForm::Fp8 => {
                 let [gate_up, swiglu, down] = Self::FP8.load(cuda)?;
-                (gate_up, swiglu, down)
+                (gate_up, swiglu, down, None)
             }
             GroupedTokenForm::Bf16Held => {
                 let [gate_up, down] = Self::BF16_HELD.load(cuda)?;
                 let [swiglu] = Self::HELD_SWIGLU.load(cuda)?;
-                (gate_up, swiglu, down)
+                let [up16, down16, up32, down32] = Self::FEW_ROWS.load(cuda)?;
+                (
+                    gate_up,
+                    swiglu,
+                    down,
+                    Some([[up16, down16], [up32, down32]]),
+                )
             }
         };
         Ok(Self {
@@ -1128,7 +1153,24 @@ impl GroupedTokenExperts {
             swiglu,
             down,
             form,
+            few,
+            few_rows: Self::FEW_ROWS_MOST,
         })
+    }
+
+    /// The same passes with steps of at most `rows` rows on the few-row passes (capped at
+    /// [Self::FEW_ROWS_MOST]; 0 puts every step on the tile): a measurement's hook, since both
+    /// give a row the same bits.
+    #[must_use]
+    pub const fn with_few_rows(self, rows: usize) -> Self {
+        Self {
+            few_rows: if rows < Self::FEW_ROWS_MOST {
+                rows
+            } else {
+                Self::FEW_ROWS_MOST
+            },
+            ..self
+        }
     }
 
     /// The form the passes run.
@@ -1302,6 +1344,16 @@ impl GroupedTokenExperts {
         cx.launch(self.plan, crate::moe::MoePlanCall::launch(), &plan.args())?;
         let block = (grouped::THREADS, 1, 1);
         let columns = |width: usize| width.div_ceil(Self::FP8_TILE) as u32;
+        // A step of at most [Self::few_rows] rows takes the few-row passes (an item holds at
+        // most the step's rows): four warps a block, eight columns a warp.
+        const FEW_BLOCK: (u32, u32, u32) = (128, 1, 1);
+        let few_columns = |width: usize| width.div_ceil(32) as u32;
+        let few = match self.few {
+            Some([narrow, wide]) if count <= self.few_rows => {
+                Some(if count <= 16 { narrow } else { wide })
+            }
+            _ => None,
+        };
         // A K slice's plane of gate or up.
         let plane = slots * intermediate;
         match self.form {
@@ -1327,10 +1379,14 @@ impl GroupedTokenExperts {
                 }
             }
             GroupedTokenForm::Bf16Held => cx.launch(
-                self.gate_up,
+                few.map_or(self.gate_up, |[gate_up, _]| gate_up),
                 (
-                    (columns(intermediate), 2 * slices as u32, grid_items),
-                    block,
+                    (
+                        few.map_or(columns(intermediate), |_| few_columns(intermediate)),
+                        2 * slices as u32,
+                        grid_items,
+                    ),
+                    few.map_or(block, |_| FEW_BLOCK),
                 ),
                 &[
                     table.0,
@@ -1373,7 +1429,10 @@ impl GroupedTokenExperts {
                 ),
             )?,
         }
-        let down = ((columns(hidden), 1, grid_items), block);
+        let down = match few {
+            Some(_) => ((few_columns(hidden), 1, grid_items), FEW_BLOCK),
+            None => ((columns(hidden), 1, grid_items), block),
+        };
         match self.form {
             GroupedTokenForm::Fp8 => cx.launch(
                 self.down,
@@ -1392,7 +1451,7 @@ impl GroupedTokenExperts {
                 ],
             ),
             GroupedTokenForm::Bf16Held => cx.launch(
-                self.down,
+                few.map_or(self.down, |[_, down]| down),
                 down,
                 &[
                     table.0,

@@ -547,32 +547,32 @@ __device__ __forceinline__ void shared_prefill_mma_body(
 // `threadIdx.x >> 2` and part `threadIdx.x & 3`, eight bf16 words a part - and returns the scale
 // that block's 128-column K block was stored with (unread when kScaled is false).
 //
-// The chain is the prompt tile's: for each 16-column step of the block, the activation's bf16
-// head MMA and then the bf16 of what the head leaves, K ascending, into one f32 accumulator. With
-// kScaled the 128-column fold is the prompt body's too: the four stages of a block accumulate
-// into a separate sum, which is multiplied by that block's scale and added to the total in
-// ascending block order, the last and short block included, as shared_prefill_mma_body folds it.
-template <bool kScaled, class Stage>
-__device__ __forceinline__ void shared_prefill_mma_rows_chain(
-    Stage &stage, const float *__restrict__ a, uint32_t inner, uint32_t tokens, bool live,
-    uint32_t n0, uint32_t k_blocks, unsigned char *tile, float acc[4]) {
+// The walk is the prompt tile's chain: for each 16-column step of a block, the activation's bf16
+// head MMA and then (kLow) the bf16 of what the head leaves, K ascending from `kb_begin` to
+// `kb_end`, into one f32 accumulator a row and column. With kScaled the 128-column fold is the
+// prompt body's too: the four stages of a block accumulate into a separate sum, which is
+// multiplied by that block's scale and added to the total in ascending block order, the last and
+// short block included, as shared_prefill_mma_body folds it. The lane's rows are MT m16 tiles:
+// `rows[2 m + h]` is row g + 8 h + 16 m's activation (from its first column, plus 2 q), or null
+// for a row the walk leaves zero. A row's sums never read another row, so they are the tile's
+// bits for the same row whatever rows stand beside it.
+template <bool kScaled, bool kLow, uint32_t MT, class Stage>
+__device__ __forceinline__ void shared_prefill_mma_rows_walk(
+    Stage &stage, const float *const (&rows)[2 * MT], uint32_t kb_begin, uint32_t kb_end,
+    bool live, uint32_t n0, unsigned char *tile, float (&acc)[MT][4]) {
     const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t g = lane >> 2;
-    const uint32_t q = lane & 3u;
-    const bool low_row = g < tokens;
-    const bool high_row = g + 8u < tokens;
-    const float *a_low = a + (unsigned long long)g * inner + 2u * q;
-    const float *a_high = a_low + 8ull * inner;
     // ldmatrix's row addresses: lane l points its matrix l / 8 - the 16-byte part (l / 8) of a
     // row - at staged row l % 8, the layout bulk_rows_tile fills.
     const uint32_t parts = om_smem(tile + (lane & 7u) * SPM_ROWS_STRIDE + 16u * (lane >> 3));
-    float part[4];
+    float part[MT][4];
 #pragma unroll
-    for (uint32_t r = 0; r < 4u; ++r) {
-        acc[r] = 0.0f;
-        part[r] = 0.0f;
-    }
-    for (uint32_t kb = 0; kb < k_blocks; ++kb) {
+    for (uint32_t m = 0; m < MT; ++m)
+#pragma unroll
+        for (uint32_t r = 0; r < 4u; ++r) {
+            acc[m][r] = 0.0f;
+            part[m][r] = 0.0f;
+        }
+    for (uint32_t kb = kb_begin; kb < kb_end; ++kb) {
         __syncwarp();
         const float scale = stage(kb, n0, tile, live);
         (void)scale;
@@ -583,36 +583,63 @@ __device__ __forceinline__ void shared_prefill_mma_rows_chain(
         for (uint32_t ks = 0; ks < 2u; ++ks) {
             const uint32_t k = kb * 32u + ks * 16u;
             const float2 zero = make_float2(0.0f, 0.0f);
-            const float2 v[4] = {
-                low_row ? __ldg(reinterpret_cast<const float2 *>(a_low + k)) : zero,
-                high_row ? __ldg(reinterpret_cast<const float2 *>(a_high + k)) : zero,
-                low_row ? __ldg(reinterpret_cast<const float2 *>(a_low + k + 8u)) : zero,
-                high_row ? __ldg(reinterpret_cast<const float2 *>(a_high + k + 8u)) : zero,
-            };
-            uint32_t head[4];
-            uint32_t rest[4];
 #pragma unroll
-            for (uint32_t r = 0; r < 4u; ++r) {
-                const __nv_bfloat16 h0 = __float2bfloat16_rn(v[r].x);
-                const __nv_bfloat16 h1 = __float2bfloat16_rn(v[r].y);
-                head[r] = ob_pack(h0, h1);
-                rest[r] = ob_pack(__float2bfloat16_rn(v[r].x - __bfloat162float(h0)),
-                                  __float2bfloat16_rn(v[r].y - __bfloat162float(h1)));
-            }
-            float *dst = kScaled ? part : acc;
-            ob_mma(dst, head, b[2u * ks], b[2u * ks + 1u]);
-            ob_mma(dst, rest, b[2u * ks], b[2u * ks + 1u]);
-        }
-        if constexpr (kScaled) {
-            if ((kb & 3u) == 3u || kb + 1u == k_blocks) {
+            for (uint32_t m = 0; m < MT; ++m) {
+                const float *low = rows[2u * m];
+                const float *high = rows[2u * m + 1u];
+                const float2 v[4] = {
+                    low != nullptr ? __ldg(reinterpret_cast<const float2 *>(low + k)) : zero,
+                    high != nullptr ? __ldg(reinterpret_cast<const float2 *>(high + k)) : zero,
+                    low != nullptr ? __ldg(reinterpret_cast<const float2 *>(low + k + 8u)) : zero,
+                    high != nullptr ? __ldg(reinterpret_cast<const float2 *>(high + k + 8u))
+                                    : zero,
+                };
+                uint32_t head[4];
+                uint32_t rest[4];
 #pragma unroll
                 for (uint32_t r = 0; r < 4u; ++r) {
-                    acc[r] += part[r] * scale;
-                    part[r] = 0.0f;
+                    const __nv_bfloat16 h0 = __float2bfloat16_rn(v[r].x);
+                    const __nv_bfloat16 h1 = __float2bfloat16_rn(v[r].y);
+                    head[r] = ob_pack(h0, h1);
+                    rest[r] = ob_pack(__float2bfloat16_rn(v[r].x - __bfloat162float(h0)),
+                                      __float2bfloat16_rn(v[r].y - __bfloat162float(h1)));
                 }
+                float *dst = kScaled ? part[m] : acc[m];
+                ob_mma(dst, head, b[2u * ks], b[2u * ks + 1u]);
+                if constexpr (kLow) ob_mma(dst, rest, b[2u * ks], b[2u * ks + 1u]);
+            }
+        }
+        if constexpr (kScaled) {
+            if ((kb & 3u) == 3u || kb + 1u == kb_end) {
+#pragma unroll
+                for (uint32_t m = 0; m < MT; ++m)
+#pragma unroll
+                    for (uint32_t r = 0; r < 4u; ++r) {
+                        acc[m][r] += part[m][r] * scale;
+                        part[m][r] = 0.0f;
+                    }
             }
         }
     }
+}
+
+// The dense few-row chain: `tokens` contiguous rows of `inner` floats from `a`, at most 16, over
+// every K block, with the remainder plane (shared_prefill_mma_rows_walk).
+template <bool kScaled, class Stage>
+__device__ __forceinline__ void shared_prefill_mma_rows_chain(
+    Stage &stage, const float *__restrict__ a, uint32_t inner, uint32_t tokens, bool live,
+    uint32_t n0, uint32_t k_blocks, unsigned char *tile, float acc[4]) {
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t g = lane >> 2;
+    const uint32_t q = lane & 3u;
+    const float *a_low = a + (unsigned long long)g * inner + 2u * q;
+    const float *const rows[2] = {g < tokens ? a_low : nullptr,
+                                  g + 8u < tokens ? a_low + 8ull * inner : nullptr};
+    float sums[1][4];
+    shared_prefill_mma_rows_walk<kScaled, true, 1>(stage, rows, 0u, k_blocks, live, n0, tile,
+                                                   sums);
+#pragma unroll
+    for (uint32_t r = 0; r < 4u; ++r) acc[r] = sums[0][r];
 }
 
 // One CTA of the few-row grid: four warps, each an m16 x n8 tile of up to [SPM_ROWS_MAX] token

@@ -29,6 +29,9 @@
 //     remainder, two MMAs a fragment, as the dense projections. The _mx8 forms are the same body
 //     over MXFP8 weights (E4M3 bytes, a ue8m0 power of two a 32 columns): Inkling-2-Small's
 //     layers 40-47.
+//   - bulk_moe_gate_up_bf16 / bulk_moe_down_bf16 (Laguna's held BF16 experts) and their few-row
+//     form bulk_moe_*_bf16_rows16 / _rows32: the shared tile's chain a warp eight columns, a
+//     decode or verify step's bits equal to the tile's for the same rows (doc 12 L5).
 //   - bulk_gdn_conv / bulk_gdn_conv_state, bulk_gdn_prep / bulk_gdn_scan / bulk_gdn_gate and
 //     bulk_kda_prep / bulk_kda_scan (Gated DeltaNet and Kimi Delta Attention) live in their own
 //     image, kernels/bulk_scan_sm121.cu, not in this cubin.
@@ -2436,4 +2439,104 @@ extern "C" __global__ __launch_bounds__(OM_THREADS) void bulk_moe_down_bf16(
                             true>(a, nullptr, nullptr, table, items, out, cols, inner,
                                   BLOCK_MOE_ROWS, inner, cols, 0ull, 0ull, 0, 0, sorted, topk);
 }
+
+// The held BF16 experts' few-row form (doc 12 L5): a decode or verify step's items, each at most
+// 16 x MT rows, on the shared tile's MMA chain (shared_prefill_mma_rows_walk) - the same staged
+// BF16 words, the same head-then-remainder chain over the same K slice - so a slot's partial
+// rows are bulk_moe_gate_up_bf16's and bulk_moe_down_bf16's bits for the same slot, and the
+// grouped walk keeps one arithmetic at every row count. A warp is eight output columns of one
+// item's rows, so a step's few items spread over every SM while the weights stream (the tile's
+// 128 x 128 blocks leave a decode step's grid a few waves with a ragged last one). Gate and up:
+// grid (width / 32, 2 x slices, items), block y as bulk_moe_gate_up_bf16's; down: grid
+// (hidden / 32, 1, items). 128 threads; an item with more rows than the form holds traps, as the
+// host never launches one.
+struct BulkMoeRowsBf16 {
+    const __nv_bfloat16 *w;
+    uint32_t inner;
+    __device__ __forceinline__ float operator()(uint32_t kb, uint32_t n0, unsigned char *tile,
+                                                bool live) const {
+        const uint32_t lane = threadIdx.x & 31u;
+        const uint32_t r = lane >> 2;
+        const uint32_t part = lane & 3u;
+        const uint4 value =
+            live ? bulk_stream16(w + (unsigned long long)(n0 + r) * inner + kb * 32u + 8u * part)
+                 : make_uint4(0u, 0u, 0u, 0u);
+        *reinterpret_cast<uint4 *>(tile + r * SPM_ROWS_STRIDE + 16u * part) = value;
+        return 1.0f;
+    }
+};
+
+// One item's rows of one matrix over K slice `slice` of `slices`: kSlotIn reads each slot's own
+// row (down's activation), else the slot's token row; kHeld rounds the sums to BF16 on the store
+// (down's held rows). `out` takes slot rows of `cols`, slice `slice`'s plane `plane` floats on.
+template <uint32_t MT, bool kLow, bool kSlotIn, bool kHeld>
+__device__ __forceinline__ void bulk_moe_rows_bf16(
+    const unsigned long long *__restrict__ table, int offset, const int4 *__restrict__ items,
+    const float *__restrict__ a, unsigned long long a_stride, float *__restrict__ out,
+    uint32_t cols, uint32_t inner, const int *__restrict__ sorted, uint32_t topk,
+    uint32_t slice, uint32_t slices, unsigned long long plane) {
+    __shared__ __align__(16) unsigned char tile[4][8u * SPM_ROWS_STRIDE];
+    const int4 item = items[blockIdx.z];
+    if (item.z <= 0) return;
+    if ((uint32_t)item.z > 16u * MT) __trap();
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t g = lane >> 2;
+    const uint32_t q = lane & 3u;
+    const int *slots = sorted + item.y;
+    int slot[2 * MT];
+    const float *rows[2 * MT];
+#pragma unroll
+    for (uint32_t r = 0; r < 2u * MT; ++r) {
+        const uint32_t row = g + 8u * r;
+        slot[r] = row < (uint32_t)item.z ? slots[row] : -1;
+        rows[r] = slot[r] < 0 ? nullptr
+                              : a + (unsigned long long)(kSlotIn ? slot[r] : slot[r] / (int)topk) *
+                                        a_stride +
+                                    2u * q;
+    }
+    const uint32_t n0 = (blockIdx.x * 4u + warp) * 8u;
+    const bool live = n0 < cols;
+    const uint32_t k_blocks = inner >> 5;
+    BulkMoeRowsBf16 stage{
+        reinterpret_cast<const __nv_bfloat16 *>(table[(unsigned long long)item.x * 6u + offset]),
+        inner};
+    float acc[MT][4];
+    shared_prefill_mma_rows_walk<false, kLow, MT>(stage, rows, slice * k_blocks / slices,
+                                                  (slice + 1u) * k_blocks / slices, live, n0,
+                                                  tile[warp], acc);
+    if (!live) return;
+#pragma unroll
+    for (uint32_t r = 0; r < 2u * MT; ++r) {
+        if (slot[r] < 0) continue;
+        float2 v = make_float2(acc[r >> 1][2u * (r & 1u)], acc[r >> 1][2u * (r & 1u) + 1u]);
+        if constexpr (kHeld) v = make_float2(spm_held(v.x), spm_held(v.y));
+        *reinterpret_cast<float2 *>(out + (unsigned long long)slot[r] * cols +
+                                    (unsigned long long)slice * plane + n0 + 2u * q) = v;
+    }
+}
+
+#define BULK_MOE_ROWS_BF16(MT, NAME)                                                              \
+    extern "C" __global__ __launch_bounds__(128) void bulk_moe_gate_up_bf16_rows##NAME(          \
+        const unsigned long long *__restrict__ table, const int4 *__restrict__ items,           \
+        const float *__restrict__ a, float *__restrict__ gate, float *__restrict__ up,          \
+        unsigned int cols, unsigned int inner, const int *__restrict__ sorted,                  \
+        unsigned int topk, unsigned int slices, unsigned long long plane) {                     \
+        OPT_PDL_ENTRY();                                                                        \
+        const unsigned int up_half = blockIdx.y >= slices;                                      \
+        bulk_moe_rows_bf16<MT, true, false, false>(                                             \
+            table, up_half ? 2 : 0, items, a, inner, up_half ? up : gate, cols, inner, sorted,  \
+            topk, blockIdx.y % slices, slices, plane);                                          \
+    }                                                                                           \
+    extern "C" __global__ __launch_bounds__(128) void bulk_moe_down_bf16_rows##NAME(             \
+        const unsigned long long *__restrict__ table, const int4 *__restrict__ items,           \
+        const float *__restrict__ a, float *__restrict__ out, unsigned int cols,                \
+        unsigned int inner, const int *__restrict__ sorted, unsigned int topk) {                \
+        OPT_PDL_ENTRY();                                                                        \
+        bulk_moe_rows_bf16<MT, false, true, true>(table, 4, items, a, inner, out, cols, inner,  \
+                                                  sorted, topk, 0u, 1u, 0ull);                  \
+    }
+
+BULK_MOE_ROWS_BF16(1, 16)
+BULK_MOE_ROWS_BF16(2, 32)
 
