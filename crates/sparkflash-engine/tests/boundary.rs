@@ -23,7 +23,7 @@
 //!    per backbone layer with the full documented tensor set, in the documented order and shapes,
 //!    and the observed step returns exactly what the unobserved step returns - the capture only
 //!    reads.
-//! 2. A one-code change in layer 17's `wq_b` weight flags layer 17's row and nothing else, and the
+//! 2. A one-code change in layer 17's `wo_a` weight flags layer 17's row and nothing else, and the
 //!    table is asserted non-empty and the perturbed run is asserted to differ, so a capture that
 //!    returned nothing, or a perturbation that did nothing, fails the test rather than passing it.
 //! 3. The MTP stages record their own rows when they run. This engine skips the MTP pass on a first
@@ -35,9 +35,13 @@
 //!    divergence is the changed layer, which is the format document's default attribution rule, not
 //!    a proof of where the fault is - localising it needs the document's layer replay.
 //!
+//! The perturbations sit in `wo_a`, not in a projection ahead of the attention: the attention output
+//! takes the release's fp8 quantiser before `wo_a` (model.py:786-787, D254), which absorbs a one-code
+//! change upstream of it in this fixture as it would in the release.
+//!
 //! The weight source is [BoundarySource]: the plan's own names and shapes served as finite f32
 //! values from a seed, with an optional one-code change in one element of one named tensor. The
-//! stored checkpoint carries layer 17's `wq_b` as FP8 E4M3, but this fixture is f32, so the change
+//! stored checkpoint carries layer 17's `wo_a` as FP8 E4M3, but this fixture is f32, so the change
 //! is a code-space stand-in rather than a byte reproduction of the checkpoint: re-encode the clean
 //! f32 value to E4M3, move the code by one, and decode it back to the f32 that code stands for. It
 //! is not claimed to be the stored tensor's decoded value; the format document calls the source a
@@ -366,14 +370,14 @@ fn observed_prefill(
 }
 
 #[test]
-fn a_one_code_change_in_layer_17s_wq_b_flags_layer_17_and_no_other_layer() {
+fn a_one_code_change_in_layer_17s_wo_a_flags_layer_17_and_no_other_layer() {
     let config = eighteen_layers();
     let clean = observed_prefill(&config, 23, None);
     let perturbed = observed_prefill(
         &config,
         23,
         Some(OneCodeChange {
-            tensor: format!("layers.{PERTURBED_LAYER}.attn.wq_b.weight"),
+            tensor: format!("layers.{PERTURBED_LAYER}.attn.wo_a.weight"),
             element: 0,
         }),
     );
@@ -439,7 +443,7 @@ fn a_one_code_change_in_layer_17s_wq_b_flags_layer_17_and_no_other_layer() {
 
     // Inside the flagged row, the boundary is localised to what the changed weight feeds: the
     // entry stream, the input mix, both coefficient sets above the change and the attention block
-    // input are computed before `wq_b` is read and are bit-identical; the attention output and
+    // input are computed before `wo_a` is read and are bit-identical; the attention output and
     // everything downstream of it differ.
     let flagged = diff
         .rows()
@@ -465,27 +469,34 @@ fn a_one_code_change_in_layer_17s_wq_b_flags_layer_17_and_no_other_layer() {
         assert_eq!(
             flagged.tensor(name).expect("documented tensor").differing(),
             0,
-            "{name} is computed before the changed wq_b weight"
+            "{name} is computed before the changed wo_a weight"
         );
     }
-    // The changed query reaches the attention output and then the stream every later tensor of
-    // the row is computed from. A one-code weight change is small: it survives in some values of
+    // The changed `wo_a` code reaches the attention output and then the stream every later tensor
+    // of the row is computed from. A one-code weight change is small: it survives in some values of
     // the row and rounds away in others (the quantised block input can snap to the same E4M3 code,
     // for one), which is why the format document gives every boundary its own comparison class
     // (docs/archive/build/phase1-boundary-table.md section 5) instead of one bar for the whole row.
-    // The row's full measured result, pinned: these five tensors differ and the other thirteen are
-    // bit-identical. The counts and deltas are deterministic for this configuration and seed and
-    // are the numbers format document section 6 quotes; comparing the deltas by bits keeps the
-    // test and the document from drifting apart. The row maximum is now 1.49e-8 on three tensors
-    // (`post_attention_hidden`, `pre_ffn_hidden`, `residual_out`); `hc_ffn_comb` used to carry the
-    // 5.96e-8 maximum and now rounds the one-code change away entirely, because the host reference
-    // rounds the block's bf16 module outputs the way native does (task-10, audit F5).
+    // The row's full measured result, pinned: these six tensors differ and the other twelve are
+    // bit-identical. The counts and deltas are deterministic for this configuration and seed;
+    // comparing the deltas by bits keeps the test from drifting. They were measured when the
+    // perturbation moved from `wq_b` to `wo_a` (D254: the o quantiser absorbs the `wq_b` change
+    // here, so the archived section 6 numbers, which were `wq_b`'s, no longer apply).
     let measured = [
-        (boundary::ATTENTION_OUT, 64usize, 1.396_983_9e-9f32),
-        (boundary::POST_ATTENTION_HIDDEN, 5, 1.490_116_1e-8),
-        (boundary::PRE_FFN_HIDDEN, 4, 1.490_116_1e-8),
-        (boundary::FFN_OUT, 8, 2.328_306_4e-10),
-        (boundary::RESIDUAL_OUT, 6, 1.490_116_1e-8),
+        (
+            boundary::ATTENTION_OUT,
+            64usize,
+            f32::from_bits(0x3522_e000),
+        ),
+        (
+            boundary::POST_ATTENTION_HIDDEN,
+            128,
+            f32::from_bits(0x3564_0000),
+        ),
+        (boundary::HC_FFN_COMB, 4, f32::from_bits(0x3440_0000)),
+        (boundary::PRE_FFN_HIDDEN, 61, f32::from_bits(0x34b8_0000)),
+        (boundary::FFN_OUT, 64, f32::from_bits(0x30c0_0000)),
+        (boundary::RESIDUAL_OUT, 128, f32::from_bits(0x3568_0000)),
     ];
     for (name, count, max) in measured {
         let tensor = flagged
@@ -504,20 +515,20 @@ fn a_one_code_change_in_layer_17s_wq_b_flags_layer_17_and_no_other_layer() {
             assert_eq!(
                 tensor.differing(),
                 0,
-                "{} is computed before wq_b or rounds the change away",
+                "{} is computed before wo_a or rounds the change away",
                 tensor.name()
             );
         }
     }
     assert_eq!(
         flagged.differing(),
-        87,
-        "the row's measured total, across five tensors"
+        449,
+        "the row's measured total, across six tensors"
     );
     assert_eq!(
         flagged.max_abs_delta().to_bits(),
-        1.490_116_1e-8f32.to_bits(),
-        "the row maximum is the 1.49e-8 shared by three tensors"
+        0x3568_0000,
+        "the row maximum is residual_out's"
     );
 
     // The boundary chain has no gap: every backbone layer's output stream is the next layer's
@@ -1105,7 +1116,7 @@ fn a_middle_layer_change_propagates_and_the_first_divergence_is_its_layer() {
         &config,
         37,
         Some(OneCodeChange {
-            tensor: format!("layers.{changed_layer}.attn.wq_b.weight"),
+            tensor: format!("layers.{changed_layer}.attn.wo_a.weight"),
             element: 3,
         }),
     );

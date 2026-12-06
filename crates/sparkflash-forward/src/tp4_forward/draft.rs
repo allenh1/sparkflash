@@ -2322,7 +2322,7 @@ impl DeviceLayer<'_> {
             )
             .map_err(|error| format!("draft shared expert: {error}"))?;
         } else {
-            // The released shared expert (the MTP block's Expert, model.py:841-851, D254): gate
+            // The released shared expert (the MTP block's Expert, model.py:843-853, D254): gate
             // and up read the FFN rows' act_quant codes and write BF16, and the SwiGLU rounds to
             // BF16 and takes w2's quantiser. Any other stack's drafter keeps its f32 arm.
             let released = crate::plan::release_arithmetic();

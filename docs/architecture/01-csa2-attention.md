@@ -279,13 +279,19 @@ Compressed positions use the group index j, i.e. position j * ratio, not the tok
 ## 10. Grouped low-rank output (the o_groups / o_lora_rank twin)
 
 ```
+o:    [b, s, 64, 512]                                    # after the inverse rope on its tail
+act_quant(o) in place                                    # 32-value blocks, ue8m0 scales, E4M3 model.py:786-787
 o:    [b, s, 64, 512] -> view(b, s, 8, 4096)             # 8 groups x 8 heads each
 wo_a: [8192, 4096]    -> view(8, 1024, 4096)             # per-group block, no cross-group mixing
 o = einsum("bsgd,grd->bsgr", o, wo_a) -> [b, s, 8, 1024]                    model.py:785-787
 x = wo_b(o.flatten(2))                -> [b, s, 5120]    # 8192 in, 5120 out    model.py:788
 ```
 
-wo_a is stored bf16 (model.py:645-649) and convert.py dequantises the checkpoint's fp8 copy to bf16
+wo_a reads o after an in-place activation quantiser: every 32-value block of each head takes a ue8m0
+scale and E4M3 codes and is written back as their BF16 values (model.py:786-787), so the einsum's
+input is fp8-valued although its weight is BF16. An engine that skips this round trip feeds wo_a
+values the released model never sees; with the other departures D254 names it changed DeepSeek's
+greedy text. wo_a is stored bf16 (model.py:645-649) and convert.py dequantises the checkpoint's fp8 copy to bf16
 (convert.py:156-173); an fp8 grouped GEMM would halve its bytes (comment at model.py:783-784). A
 tensor-parallel engine shards groups across ranks (n_local_groups = 8 // world_size, model.py:634)
 and wo_b is a row-parallel layer with an fp32 all-reduce (model.py:260-278).

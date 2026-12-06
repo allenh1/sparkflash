@@ -45,8 +45,9 @@
 //!    kernel.py:98-124). This module multiplies decoded f32 weights by f32 activations, because
 //!    [`crate::linalg`] exposes plain matmuls and nothing else. The round trips that change what a
 //!    later step *reads* are reproduced: the window KV through fp8 (model.py:707), the compressed
-//!    latent through fp4 with E4M3 scales (model.py:760), and the index keys and queries through fp4
-//!    (model.py:546, 552).
+//!    latent through fp4 with E4M3 scales (model.py:760), the index keys and queries through fp4
+//!    (model.py:546, 552), and the attention output through fp8 before wo_a (model.py:786-787, the
+//!    in-place quantiser whose values the BF16 einsum reads; D254).
 //! 2. There is no bf16 arithmetic in this crate, so the reference's bf16 roundings of module outputs
 //!    are not reproduced either. The clearest case is the compressor: model.py:446 keeps its weights
 //!    bf16 at ratio 1 and model.py:485 casts the pooled result back, where this is f32 throughout.
@@ -3684,6 +3685,8 @@ fn attention_forward_with(
     }
     let tables =
         rope_tables_for_layer(config, layer, &head_row_positions(start_pos, seqlen, heads));
+    // sparse_attn hands back BF16 o, which the inverse rope reads (model.py:780-781).
+    narrow_bf16(&mut out[..seqlen * heads * head_dim]);
     rotate_rows(
         &mut out[..seqlen * heads * head_dim],
         seqlen * heads,
@@ -3692,6 +3695,15 @@ fn attention_forward_with(
         &tables,
         true,
     )?;
+    // o takes act_quant in place before wo_a: 32-value blocks of each head, ue8m0 scales, E4M3
+    // codes written back as BF16 values (model.py:786-787, 1073; D254).
+    narrow_and_round_trip(
+        &mut out[..seqlen * heads * head_dim],
+        head_dim,
+        WINDOW_QUANT_BLOCK,
+        Element::Fp8,
+        ScaleRule::PowerOfTwo,
+    );
     output_projection_with(
         config, prefix, out, seqlen, src.source, src.limit, backend, shard,
     )?;
@@ -3980,6 +3992,8 @@ pub fn dspark_attention_forward(
         layer,
         &head_row_positions(draft_start, block_rows, heads),
     );
+    // sparse_attn hands back BF16 o, which the inverse rope reads (model.py:780-781).
+    narrow_bf16(&mut out[..block_rows * heads * head_dim]);
     rotate_rows(
         &mut out[..block_rows * heads * head_dim],
         block_rows * heads,
@@ -3988,6 +4002,15 @@ pub fn dspark_attention_forward(
         &tables,
         true,
     )?;
+    // o takes act_quant in place before wo_a: 32-value blocks of each head, ue8m0 scales, E4M3
+    // codes written back as BF16 values (model.py:786-787, 1073; D254).
+    narrow_and_round_trip(
+        &mut out[..block_rows * heads * head_dim],
+        head_dim,
+        WINDOW_QUANT_BLOCK,
+        Element::Fp8,
+        ScaleRule::PowerOfTwo,
+    );
     output_projection(config, prefix, src, out, block_rows)?;
     if main_rows == 0 {
         // With no main rows the stage's own rows are what a later step can attend to.

@@ -1759,7 +1759,7 @@ impl RowsState {
             .map_err(|error| error.to_string())
     }
 
-    /// The released shared expert's SwiGLU (model.py:841-851, D254): BF16 gate and up rows in
+    /// The released shared expert's SwiGLU (model.py:843-853, D254): BF16 gate and up rows in
     /// (w1's and w3's outputs), and w2's quantised activation out as f32 values, each an E4M3
     /// code times its block's ue8m0 scale, so w2's f32-activation GEMV reads exactly the codes.
     /// `count` is rows times the rank's columns, both whole 32-value blocks.
@@ -5910,7 +5910,7 @@ impl DeviceLayer<'_> {
                     u64::from(self.rope_head_dim),
                     seg.p0 as u64,
                     table.unwrap_or(0),
-                    // the released o quantiser before wo_a (model.py:775-778, D254)
+                    // the released o quantiser before wo_a (model.py:786-787, D254)
                     u64::from(crate::plan::release_arithmetic()),
                 ],
             )?;
@@ -6325,7 +6325,7 @@ impl DeviceLayer<'_> {
             )
             .map_err(|error| format!("rows shared swiglu: {error}"))?;
         } else {
-            // The released shared expert (model.py:841-851, 903, D254): gate and up read the
+            // The released shared expert (model.py:843-853, 903, D254): gate and up read the
             // FFN rows' own act_quant (the codes the routed experts read) and write BF16; the
             // SwiGLU rounds to BF16 and takes w2's quantiser.
             launch_opt_rows(

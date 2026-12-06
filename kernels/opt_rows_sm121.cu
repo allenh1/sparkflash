@@ -1729,7 +1729,7 @@ extern "C" __global__ void __launch_bounds__(256) opt_rows_attn_values(
 
 // rope_rotate_rows_bf16 with sin_sign = -1 for head row (y, head) at position p0 + y (or the row
 // table's), in place. With fp8_round set, the head row then takes the reference's in-place
-// act_quant before wo_a (model.py:775-778: o viewed per group, 32-value blocks, ue8m0 scales,
+// act_quant before wo_a (model.py:786-787: o viewed per group, 32-value blocks, ue8m0 scales,
 // E4M3 codes, written back as their BF16 values), which a head's blocks never cross. One warp a
 // head row: the launch is (heads, rows) blocks of 32 threads.
 extern "C" __global__ void opt_rows_inv_rope(
@@ -3012,7 +3012,7 @@ extern "C" __global__ void __launch_bounds__(256) opt_rows_prologue_bf16(
 
 // shared_swiglu_f32 with the PDL entry: out = silu(clamped gate) * clamped up, per element.
 //
-// With `released` set it is the released expert's (model.py:841-851, D254): gate and up are the
+// With `released` set it is the released expert's (model.py:843-853, D254): gate and up are the
 // BF16 outputs of w1 and w3, widened; the product is rounded to BF16 (`x.to(dtype)`) and then
 // takes w2's act_quant, 32-value blocks with ue8m0 scales and E4M3 codes. Each output is the code's
 // value times its scale, exact in f32, so w2's f32-activation GEMV reads the quantised activation.
