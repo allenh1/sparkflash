@@ -221,6 +221,11 @@ bits, in one window.
     transformers layer by layer on one node, because 219 GB does not fit in one node's memory.
   * `numerics.py capture` twice, then register version 1 with a report.
   * The served gate and decode at 1, 4 and 8.
+  * Done so far: group 9 in the catalogue (D244), the template's self-read `set` (D245), the
+    release's vLLM-only generation keys waived by name (D246), keys cut at fixed positions so a
+    decode step splits its keys with a chunk's bits (D247), the few-row expert form at 1-32 rows
+    (D248), rank files on every node's own disk (D249), and prompt chunks at an exact step's bits
+    so a resumed prompt answers as the whole one does (D250).
 * **L6. The pool.** G8, and the pool leg of the parity gate (D221) on the tiny Laguna and the real
   release. The cache sizes each layer by its own reach: a sliding layer holds a ring of 512 rows
   (plus the verify block), a full layer the whole window. At 1M positions the 12 full layers'
@@ -251,12 +256,14 @@ bits, in one window.
 
 * **The demonstration does not take production.** Production stays on Qwen4 at port 8000. Laguna
   serves on 8011 inside windows, and production is restored after each one.
-* **The lead's rank file.** The lead's root disk has about 5 GB free. A world-4 rank file of Laguna
-  is about 55 GB, and every node's rank file lives on that node. Nothing is deleted to make room.
-  The lead's rank-0 file goes under the bulk-store mount. The three workers each have 230-500 GB
-  free and keep theirs local. A resident rank file is read once at boot, so the network read costs
-  load time, not decode speed. Only paged tables, which Laguna has none of, read the disk while
-  serving.
+* **Rank files on every node's own disk (D249).** A serve never reads weights over the bulk-store
+  mount: at ~25 MB/s a world-4 window spent about 40 minutes on rank 0's 55 GB alone, and every
+  window would pay it again. The checkpoint lives on node0's own disk (copied once over the
+  inter-node link, ~2 minutes), is converted there at world 4 one rank at a time, and each rank
+  file goes over the link to its node's local disk. The serve names that home with
+  `SPARKFLASH_CONVERTED_DIR`; `--checkpoint` names node0's local snapshot, and a worker without
+  one reads only the config, tokenizer and tensor headers from the mount's. The owner freed room
+  on node0 rather than have anything served from the mount. Boot is about 30 s.
 * **Sampling and thinking defaults** follow the release, as D174 and D173 say: temperature 1.0 and
   top_k 20, and thinking on unless the request turns it off.
 
