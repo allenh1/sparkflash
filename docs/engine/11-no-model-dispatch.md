@@ -1096,6 +1096,32 @@ named for DeepSeek.
 5. **The end battery.** One window runs section 3's served battery for every model. One speed run
    holds rule 1, and nothing in this milestone is meant to move bits. Dry-run it on the Mac first
    (efficient windows).
+   * **S7, 2026-12-06: windows s7 and s7b, build `2669e65b` (binary `d0c9efc7`).** Each release
+     was booted fresh on 8011 with no KV pool and drafting off. It got its numerics, the known
+     answers, `served-gate.py all` and decode at 1 and 4. Production (Qwen4 on 8000) was stopped
+     by PID and restored after each window (readyz 200).
+     * **Numerics.** GLM version 6, Qwen3.8 NVFP4 version 2, Qwen3.8 FP8 version 1 and Qwen3.6
+       FP8 version 1 pass `numerics.py check` under their hub ids. s7 served the three Qwen
+       releases under their snapshot names, so their checks found no row; s7b reran them under
+       their ids.
+     * **The fine-tunes.** The cluster holds DeepSeek's and Inkling's fine-tunes, not the
+       official checkpoints their rows were captured on (S4e). Each is bit-equal to its S4
+       recapture at m6: DeepSeek's text `d60c0eff…`, Inkling's logprobs `466f4ba5…`.
+     * **Qwen4.** Two free captures are bit-identical (`b22d4c59…`) and equal to production's
+       `bin10`. It is registered uncaptured (D239): a first reference needs the floor's producer
+       comparison, and Qwen4's transformers class is not on the cluster.
+     * **Known answers.** 3 of 3 on every release but DeepSeek's fine-tune, which continues "The
+       capital of France is" with soup. Production's `bin10` gives the same tokens on the same
+       checkpoint, so this is the fine-tune's raw continuation, not this milestone.
+     * **The gates.** Lanes, sampled lanes and interleave pass on every release but DeepSeek.
+       DeepSeek fails lanes and interleave where a resumed prefix gives different greedy text
+       from a cold one, NUMERICS.md section 7's open item. Turns fail on every release, as they
+       did before this milestone (doc 09): a continued turn's template render diverges from the
+       first turn's before the lane's checkpoint.
+     * **Speed (rule 1).** DeepSeek alternated `bin10` and m6, two rounds each, 256 tokens. At
+       one stream, `bin10` decoded 47.6 tok/s and m6 47.4 (each request: 47.15-47.82 against
+       46.96-47.68). At eight streams, each ran 23.7-24.3 tok/s on both builds. Boot to ready
+       took 56-59 s on both builds.
 
 The CLI's serve path has one owner at a time for S. The lines touch the same files, so S starts
 only after P, T and D have merged.
