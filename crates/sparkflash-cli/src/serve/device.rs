@@ -1346,7 +1346,8 @@ pub(super) fn run(
             return ExitCode::from(EXIT_REFUSED);
         }
     };
-    let control = SocketAddr::new(tp4.peers[0], tp4.control_port);
+    let ip = tp4.peers.first().copied().unwrap_or([127, 0, 0, 1].into());
+    let control = SocketAddr::new(ip, tp4.control_port);
     if tp4.rank != 0 {
         let started = (|| -> Result<(), String> {
             // Before the control channel: an admit frame may carry a constraint schema on the

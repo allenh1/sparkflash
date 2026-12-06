@@ -20,7 +20,7 @@
 //! improvement land in every model without a graph runtime or a host round trip.
 
 use sparkflash_model::Target;
-use sparkflash_model::format::StoredFormat;
+use sparkflash_model::format::{FormatLayout, StoredFormat};
 
 use crate::error::OpError;
 
@@ -718,10 +718,13 @@ impl KernelSymbol {
     #[must_use]
     pub fn decodes(&self, format: StoredFormat) -> bool {
         self.format.is_none_or(|declared| {
-            declared.same_arithmetic(format)
-                // Both unscaled: bf16 and f32 are one operand class, and the precision mask
-                // decides which of the two the body's arithmetic accepts.
-                || (declared.is_unscaled() && format.is_unscaled())
+            let packed_mismatch = (declared.layout() == FormatLayout::Packed)
+                != (format.layout() == FormatLayout::Packed);
+            !packed_mismatch
+                && (declared.same_arithmetic(format)
+                    // Both unscaled: bf16 and f32 are one operand class, and the precision mask
+                    // decides which of the two the body's arithmetic accepts.
+                    || (declared.is_unscaled() && format.is_unscaled()))
         })
     }
 }

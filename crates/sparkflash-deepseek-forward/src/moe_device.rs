@@ -89,6 +89,7 @@ const ROUTED_GATE_UP_LAUNCHES: usize = RANKS * 2;
 const ROUTED_WEIGHTED_LAUNCHES: usize = RANKS;
 const ROUTED_COMBINE_LAUNCHES: usize = RANKS;
 /// Routed launches one layer performs: the router plus four rank kernels per rank.
+#[cfg(test)]
 const ROUTED_LAUNCHES_PER_LAYER: usize = ROUTED_ROUTER_LAUNCHES
     + ROUTED_GATE_UP_LAUNCHES
     + ROUTED_WEIGHTED_LAUNCHES
@@ -1267,15 +1268,16 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
                 ),
             ));
         }
-        if !inter.is_multiple_of(RANKS) {
+        let ranks = crate::plan::world().max(1);
+        if !inter.is_multiple_of(ranks) {
             let refs: Vec<&Deviceptr> = ptrs.iter().collect();
             self.cuda.free_buffers(&refs);
             return Err(err(
                 "device routed MoE",
-                format!("intermediate width {inter} is not four rank slices"),
+                format!("intermediate width {inter} is not {ranks} rank slices"),
             ));
         }
-        let width = inter / RANKS;
+        let width = inter / ranks;
         // The A8 staging row is the compiled instance's, not a released constant: a shape the
         // instance table does not prove is refused here, before any allocation.
         let Some(padded) = sparkflash_ops::parts::routed_padded(crate::plan::hidden(), width)
@@ -1393,12 +1395,12 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
         staged_bytes += (act_codes.len() + act_scales.len() + ids_local_bytes.len()) as u64;
 
         let out_values = rows * padded;
-        let mut gate_outs = Vec::with_capacity(RANKS);
-        let mut up_outs = Vec::with_capacity(RANKS);
-        let mut codes = Vec::with_capacity(RANKS);
-        let mut scales = Vec::with_capacity(RANKS);
-        let mut rank_gate = Vec::with_capacity(RANKS);
-        for rank in 0..RANKS {
+        let mut gate_outs = Vec::with_capacity(ranks);
+        let mut up_outs = Vec::with_capacity(ranks);
+        let mut codes = Vec::with_capacity(ranks);
+        let mut scales = Vec::with_capacity(ranks);
+        let mut rank_gate = Vec::with_capacity(ranks);
+        for rank in 0..ranks {
             let w_gate = rank_slice(&experts, |expert| &expert.w1, rank, width * (dim / 2));
             let s_gate = rank_slice(
                 &experts,
@@ -1478,7 +1480,7 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
                     &params,
                 )
                 .map_err(drv)?;
-            launched += ROUTED_WEIGHTED_LAUNCHES / RANKS;
+            launched += 1;
             if layer == 0 {
                 rank_gate.push((w_gate, s_gate, w_up, s_up));
             }
@@ -1488,9 +1490,9 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
             scales.push(scales_d);
         }
         let _ = (&gate_outs, &up_outs);
-        let mut device_operand = Vec::with_capacity(RANKS);
+        let mut device_operand = Vec::with_capacity(ranks);
         if layer == 0 {
-            for rank in 0..RANKS {
+            for rank in 0..ranks {
                 let mut rank_codes = vec![0u8; rows * padded];
                 let mut rank_scales = vec![0u8; rows * (padded / QUANT_BLOCK)];
                 self.cuda
@@ -1541,9 +1543,9 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
         self.cuda
             .copy_htod(&slot_acc_d, &vec![0u8; tokens * top_k * dim * 4])
             .map_err(drv)?;
-        let mut rank_w2 = Vec::with_capacity(RANKS);
-        let mut rank_s2 = Vec::with_capacity(RANKS);
-        for rank in 0..RANKS {
+        let mut rank_w2 = Vec::with_capacity(ranks);
+        let mut rank_s2 = Vec::with_capacity(ranks);
+        for rank in 0..ranks {
             let w2 = rank_slice_padded(
                 &experts,
                 |expert| &expert.w2,
@@ -1585,7 +1587,7 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
                 ),
             )
             .map_err(drv)?;
-            launched += ROUTED_COMBINE_LAUNCHES / RANKS;
+            launched += 1;
             if layer == 0 {
                 rank_w2.push(w2);
                 rank_s2.push(s2);
@@ -1617,11 +1619,12 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
         self.stats.routed_staging_us += routed_staging_us;
         // The plan is a constant but the count is measured: a launch that moved, appeared or did
         // not run fails here rather than being recorded as if the plan had run.
-        if launched != ROUTED_LAUNCHES_PER_LAYER {
+        let expected_launches = ROUTED_ROUTER_LAUNCHES + ranks * 4;
+        if launched != expected_launches {
             return Err(err(
                 "device routed MoE launches",
                 format!(
-                    "the layer launched {launched} kernels but the plan is {ROUTED_LAUNCHES_PER_LAYER}: one router, then per rank a gate GEMM, an up GEMM, the weighted SwiGLU quantiser and the combine add"
+                    "the layer launched {launched} kernels but the plan is {expected_launches}: one router, then per rank a gate GEMM, an up GEMM, the weighted SwiGLU quantiser and the combine add"
                 ),
             ));
         }
@@ -1644,7 +1647,7 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
             // bytes and the SAME rank weight slices, then the same routed epilogue over that twin
             // accumulator; any mismatch is a wiring defect, not FP4 spread.
             let mut twin_acc = vec![0.0f32; tokens * top_k * dim];
-            for rank in 0..RANKS {
+            for rank in 0..ranks {
                 let _cost = mxfp4_ref::moe_combine_rank(
                     &mut twin_acc,
                     &device_operand[rank].0,
@@ -1716,7 +1719,7 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
             }
 
             if self.diagnose_layer0 {
-                let width = inter / RANKS;
+                let width = inter / ranks;
                 let (device_gate, device_up) = diag_gate_up
                     .as_ref()
                     .expect("diagnose mode reads the rank-0 gate/up outputs");

@@ -775,6 +775,29 @@ fn the_qwen_fp8_expert_plan_splits_whole_128_tiles() {
 }
 
 #[test]
+fn packed_bf16_is_refused_by_serving_boot_check() {
+    let mut value: serde_json::Value = serde_json::from_str(include_str!(
+        "../../sparkflash-model-glm5-next/config/glm53_flash.hf.json"
+    ))
+    .expect("glm53 json");
+    value["quantization_config"] = serde_json::json!({
+        "quant_method": "packed-bf16",
+        "weight_block_size": [32, 32]
+    });
+    let arch = sparkflash_model::architecture::Architecture::from_json(&value.to_string())
+        .expect("packed-bf16 arch");
+    let plan = EnginePlan::for_architecture(arch, Target::Sm121, 4, 0).expect("packed-bf16 plan");
+    let resolver = KernelResolver::new(Target::Sm121, Availability::Catalogue);
+    let err = resolver
+        .boot_check_serving(
+            &plan,
+            &sparkflash_ops::parts::serving_language(Target::Sm121),
+        )
+        .expect_err("packed-bf16 has no packed device body and must be refused at boot check");
+    assert!(!err.is_empty());
+}
+
+#[test]
 fn the_catalogue_picks_the_image_by_shape_precision_and_pass() {
     let qwen = EnginePlan::from_json(QWEN_NVFP4, Target::Sm121, 4, 0).expect("Qwen");
     let resolver = KernelResolver::new(Target::Sm121, Availability::Catalogue);

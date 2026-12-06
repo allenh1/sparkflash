@@ -5072,14 +5072,15 @@ impl Layer0MoeRouted {
         let values = crate::plan::cached_values();
         let top_k = values.n_activated_experts;
         let local_inter = values.moe_inter_dim / crate::plan::world();
-        let padded_inter = sparkflash_kernels::moe_routed_device::WIDTH_PADDED;
+        let padded_inter = self.padded_inter;
+        let ranks = crate::plan::world();
         serde_json::json!({
             "schema": "sparkflash-moe-stage-evidence/1",
             "stage": "layer0-moe-routed",
             "rank": self.rank,
             "layer": 0,
             "tokens": 1,
-            "ranks": 4,
+            "ranks": ranks,
             "experts": values.n_routed_experts,
             "top_k": top_k,
             "hidden": crate::plan::hidden(),
@@ -5088,7 +5089,7 @@ impl Layer0MoeRouted {
             "hc_mult": crate::plan::hc_mult(),
             "selected_rows": top_k,
             "launches_per_rank": 5,
-            "launches_stage": 20,
+            "launches_stage": 5 * ranks,
             "all_reduce_calls_per_rank": if self.native_combine { 0 } else { 1 },
             "combine_arith": if self.native_combine { "native_f32_rank_gather" } else { "rank_bf16_reduce" },
             "combine_payload_bytes_per_rank": if self.native_combine { top_k * crate::plan::hidden() * 4 } else { self.payload.len() },
@@ -5192,7 +5193,7 @@ fn routed_slice_base(
         pair.weight
     } else if weight_shape.len() == 2
         && weight_shape[1] == slice_shape[1]
-        && weight_values == slice_shape[0] * slice_shape[1] * 4
+        && weight_values == slice_shape[0] * slice_shape[1] * crate::plan::world()
     {
         let offset = rank
             .checked_mul(slice_values)
@@ -5206,7 +5207,7 @@ fn routed_slice_base(
     let scale_values = scale_shape.iter().product::<usize>();
     let scales = if scale_values == scale_slice {
         pair.scales
-    } else if scale_values == scale_slice * 4 {
+    } else if scale_values == scale_slice * crate::plan::world() {
         let offset = rank
             .checked_mul(scale_slice)
             .ok_or_else(|| "MoE: scale slice offset overflows".to_string())?;
