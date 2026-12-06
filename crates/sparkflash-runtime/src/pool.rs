@@ -20,7 +20,7 @@
 //! spending without the runtime learning its address space.
 //!
 //! The pool is an ordinary free list and grows on demand: an engine asks for one lane per slot
-//! and gives it back on [LanePool::release]. It never hands the same index out twice while
+//! and gives it back on [crate::Runtime::release]. It never hands the same index out twice while
 //! the first holder still has it.
 
 /// One reservation of lane memory.
@@ -92,7 +92,7 @@ impl LanePool {
     }
 
     /// Gives `lane` back. Releasing a lane twice, or one this pool did not hand out, changes
-    /// nothing, so a double [LanePool::release] cannot corrupt the list.
+    /// nothing, so a double [crate::Runtime::release] cannot corrupt the list.
     pub fn release(&mut self, lane: LaneMemory) {
         if let Some(in_use) = self.in_use.get_mut(lane.index)
             && *in_use

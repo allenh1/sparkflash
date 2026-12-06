@@ -54,7 +54,7 @@ pub const WIDE_ROWS: usize = 128;
 /// Threads a wide-tile block runs (`OM_THREADS`).
 pub const WIDE_THREADS: u32 = 256;
 
-/// The wide tile's dynamic shared memory (`GLM_WIDE_SHARED`): three cp.async stages of a 128-row
+/// The wide tile's dynamic shared memory (`BLOCK_WIDE_SHARED`): three cp.async stages of a 128-row
 /// f32 activation tile and a 256-row BF16 weight tile, 32 K each. A kernel on it is loaded with
 /// this much.
 pub const WIDE_SHARED: u32 = 98_304;

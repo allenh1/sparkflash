@@ -297,8 +297,8 @@ limitations under the License.
               </label>
               <label class="field" id="prefill-chunk-field">
                 <span>Prefill chunk <em>rows</em></span>
-                <input id="prefill-chunk" type="number" min="1" max="65535" step="1" placeholder="4,096, widening to 8,192 on long prompts">
-                <small>Inkling's prompt chunk (<code>SPARKFLASH_INKLING_PREFILL_CHUNK</code>). At a 1M window, 4,096 leaves the memory 8,192 does not.</small>
+                <input id="prefill-chunk" type="number" min="1" max="65535" step="1" placeholder="the model's own (4,096)">
+                <small>The rows one prompt chunk walks (<code>SPARKFLASH_PREFILL_CHUNK</code>). Empty keeps the model profile's chunk; at a 1M window, 4,096 leaves the memory 8,192 does not.</small>
               </label>
             </div>
           </div>

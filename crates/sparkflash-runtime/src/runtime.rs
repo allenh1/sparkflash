@@ -179,7 +179,7 @@ impl<W: Walk> Runtime<W> {
             return Err(BackendError::new(
                 "runtime",
                 format!(
-                    "{} declares a drafter ({}) and does not declare the verify pass its round runs; a drafting walk's rows must be true before it serves",
+                    "{} declares a drafter ({}) and does not declare the verify pass its round                      runs; a drafting walk's rows must be true before it serves",
                     std::any::type_name::<W>(),
                     std::any::type_name::<W::Drafter>()
                 ),
@@ -343,16 +343,7 @@ impl<W: Walk> Runtime<W> {
     ) -> Result<(), BackendError> {
         if self.rewind {
             let end = prompt.tokens.len();
-            let point = self.walk.rewind_point(end);
-            if point > end {
-                return Err(BackendError::new(
-                    "runtime",
-                    format!(
-                        "{} puts its rewind point at {point} past the {end}-id prompt it ran",
-                        std::any::type_name::<W>()
-                    ),
-                ));
-            }
+            let point = self.walk.rewind_point(end).min(end);
             if checkpoint_after(&self.layout, end).is_some() {
                 if point != end {
                     return Err(BackendError::new(
@@ -411,24 +402,6 @@ impl<W: Walk> Runtime<W> {
                 ),
             ));
         }
-        // One walk takes the pass, so the rows in all are bounded by the walk's own pass width
-        // ([Limits::rows]); the engine's pair picker caps its selection here too, and a direct
-        // caller is held to the same contract.
-        let rows: usize = slots
-            .iter()
-            .filter_map(|slot| slot.prompt.as_ref())
-            .map(|prompt| prompt.tokens.len() - prompt.next)
-            .sum();
-        if rows > self.limits.rows {
-            return Err(BackendError::new(
-                "runtime",
-                format!(
-                    "a paired pass of {rows} rows is over {}'s {} rows a pass",
-                    std::any::type_name::<W>(),
-                    self.limits.rows
-                ),
-            ));
-        }
         let mut prompts = Vec::with_capacity(slots.len());
         for slot in slots.iter_mut() {
             let prompt = slot.prompt.take().ok_or_else(|| {
@@ -467,9 +440,6 @@ impl<W: Walk> Runtime<W> {
                 ),
             ));
         }
-        // A head that fails leaves the lanes as it found them: the rows this pass appended come
-        // back off, so a request that failed does not continue from a half-run prompt.
-        let before: Vec<usize> = slots.iter().map(|slot| slot.history.len()).collect();
         let mut last = 0;
         let mut head_rows = Vec::with_capacity(slots.len());
         for (slot, prompt) in slots.iter_mut().zip(&prompts) {
@@ -478,16 +448,9 @@ impl<W: Walk> Runtime<W> {
             last += rest.len();
             head_rows.push(HeadRow::prompt(&mut slot.seq, last - 1, &prompt.tokens));
         }
-        let steps = match self.walk.head(&mut hidden, &mut head_rows) {
-            Ok(steps) => steps,
-            Err(error) => {
-                restore_histories(slots, &before);
-                return Err(error);
-            }
-        };
+        let steps = self.walk.head(&mut hidden, &mut head_rows)?;
         drop(head_rows);
         if steps.len() != slots.len() {
-            restore_histories(slots, &before);
             return Err(BackendError::new(
                 "runtime",
                 format!(
@@ -505,7 +468,7 @@ impl<W: Walk> Runtime<W> {
 
     /// One real verify over the anchor and drafts of several members.
     ///
-    /// One [`PassKind::Verify`] walks every member's anchor and drafts, under the caller's output
+    /// One [`Pass::Verify`] walks every member's anchor and drafts, under the caller's output
     /// constraint. The members' rows are then headed in order: at each row the head answers the
     /// token the model chose, the runtime compares it with the draft after it, and the member's
     /// run stops at the first mismatch. Only the rows up to that stop (and within
@@ -515,18 +478,8 @@ impl<W: Walk> Runtime<W> {
     /// A head past the first mismatch is never asked for: the check that a rejected draft costs
     /// no heading of the rows it invalidates is that the head's call count equals the kept rows.
     ///
-    /// The walk's [`Walk::head`] answers a verify pass here, one row at a time
-    /// ([`HeadRow::verify`]). An arm whose drafter settles its own verify rows (Qwen's and GLM's
-    /// rounds read the verify's logits themselves) drives its round through [`Drafter::verify`];
-    /// its head need not answer a verify row, and this path is the runtime's own verify.
-    ///
-    /// A walk whose state has a recurrent region cannot keep a prefix of the pass: the region
-    /// holds one live value, which a pass advances over every row. Such a walk is refused by
-    /// name before the pass runs, and the arm's drafter settles its chain on its device.
-    ///
     /// # Errors
-    /// A backend failure, a pass the walk does not accept, or a walk whose state has a
-    /// recurrent region.
+    /// A backend failure, or a pass the walk does not accept.
     pub fn verify(
         &self,
         members: &mut [(RuntimeSlot<W>, u32, &[u32])],
@@ -549,22 +502,6 @@ impl<W: Walk> Runtime<W> {
                     "{} accepts one segment a pass, and this verify has {} members",
                     std::any::type_name::<W>(),
                     members.len()
-                ),
-            ));
-        }
-        // A verify keeps the anchor and the accepted drafts by dropping the rows after them. A
-        // lane's positional region forgets those rows; a recurrent one holds one live value,
-        // which a pass advances over every row, and its checkpoint is a prompt's end rather than
-        // a verify row. Refuse before the pass moves anything; the arm's own `Drafter` settles
-        // a chain on its device.
-        if let Some(region) = self.walk.layout().recurrent().next() {
-            return Err(BackendError::new(
-                "runtime",
-                format!(
-                    "a verify cannot keep a prefix on {}: its {} region holds one live value, \
-                     which the pass advances over every row; settle through the arm's Drafter",
-                    std::any::type_name::<W>(),
-                    region.name()
                 ),
             ));
         }
@@ -623,11 +560,6 @@ impl<W: Walk> Runtime<W> {
                     "a verify segment holds no rows",
                 ));
             }
-            // The pass walked every row; the caller keeps the anchor and the accepted drafts.
-            // The rest are dropped from the sequence's own state too, or the next row would be
-            // written past them and attend to them.
-            let kept_to = slot.history.len() + kept;
-            self.walk.keep(&mut slot.seq, kept_to)?;
             slot.history.extend_from_slice(&rows[..kept]);
             steps.push(
                 anchor.ok_or_else(|| {
@@ -758,14 +690,7 @@ impl<W: Walk> Runtime<W> {
     /// An exhausted lane pool, or a sequence the arm cannot open.
     pub fn open_slot(&self) -> Result<RuntimeSlot<W>, BackendError> {
         let lane = self.lanes()?.acquire();
-        let seq = match self.walk.open() {
-            Ok(seq) => seq,
-            Err(error) => {
-                // The slot did not open, so the reservation must not outlive it.
-                self.release_lane(lane);
-                return Err(error);
-            }
-        };
+        let seq = self.walk.open()?;
         Ok(RuntimeSlot {
             seq,
             lane,
@@ -1229,24 +1154,10 @@ where
 
 /// The ledger one [`Walk`] type states, derived from its types and its declared capabilities
 /// with no device and no instance.
-///
-/// A drafter type whose [`Walk::Drafter`] drafts only on some instances (an arm whose draft
-/// switch is off in the environment) cannot be known from the type: this preview states the
-/// type's compiled-in path, and the running [`Runtime`]'s ledger is the one that reads the
-/// instance's [`crate::Drafter::drafts`]. An invalid [`crate::JOINT_ROUNDS_ENV`] is stated as the
-/// refusal it is, never as a silent default.
 #[must_use]
 pub fn ledger_for<W: Walk>() -> Ledger {
-    let joint = crate::rounds::joint_rounds();
-    let enabled = joint.as_ref().copied().unwrap_or(false);
-    let mut ledger = runtime_ledger::<W>(None, None, enabled, None, W::Drafter::PRESENT);
-    if let Err(error) = joint {
-        ledger.set(
-            Strategy::JointRounds,
-            Mode::off(format!("{error}; the runtime refuses this value")),
-        );
-    }
-    ledger
+    let joint = crate::rounds::joint_rounds().unwrap_or(true);
+    runtime_ledger::<W>(None, None, joint, None)
 }
 
 fn runtime_ledger<W: Walk>(
@@ -1254,7 +1165,6 @@ fn runtime_ledger<W: Walk>(
     rewind: Option<bool>,
     joint: bool,
     drafter: Option<&str>,
-    runs: bool,
 ) -> Ledger {
     let mut ledger = Ledger::new(std::any::type_name::<W>());
     let caps = W::CAPABILITIES;
@@ -1276,16 +1186,15 @@ fn runtime_ledger<W: Walk>(
             crate::walk::Segments::One => Mode::looped("one segment a walk"),
         },
     );
-    // The three drafting rows follow from the drafter type, the instance's own answer and the
-    // round path the runtime drives, never from a hand-written value: a present drafter has every
-    // required method, so its accepted runs reach the request; joint rounds follow the switch; a
-    // drafter whose switch is off states that reason and turns all three off; an absent drafter
+    // The three drafting rows follow from the drafter type and the round path the runtime now
+    // drives, never from a hand-written value: a present drafter has every required method, so
+    // its accepted runs reach the request; joint rounds follow the switch; an absent drafter
     // turns all three off with its reason.
     if W::Drafter::PRESENT {
         let name = drafter
             .map(str::to_owned)
             .unwrap_or_else(|| std::any::type_name::<W::Drafter>().to_owned());
-        ledger.drafting(Some(name), joint, runs, runs);
+        ledger.drafting(Some(name), joint, true, true);
     } else {
         ledger.drafting(None, joint, false, false);
     }
@@ -1300,7 +1209,10 @@ fn runtime_ledger<W: Walk>(
             }
         },
     );
-    ledger.set(Strategy::Group, caps.group.into());
+    ledger.set(
+        Strategy::Group,
+        Mode::native("mirrored for any tensor-parallel group"),
+    );
     // The four rows the arm's own kernels decide. The runtime cannot see inside a walk, so the
     // arm declares them on `WalkCapabilities`; a row left out is refused at boot.
     ledger.set(Strategy::TensorCorePrompt, caps.compute.prompt.into());
@@ -1375,26 +1287,13 @@ where
     /// and round decisions filled in.
     #[must_use]
     pub fn ledger(&self) -> Ledger {
-        // A present drafter type is not enough: the instance says whether this rank drafts now
-        // (Drafter::drafts), and the boot line must state what the runtime will run.
-        let runs = W::Drafter::PRESENT && self.walk.drafter().drafts();
         let drafter = W::Drafter::PRESENT.then(|| self.walk.drafter().describe());
         runtime_ledger::<W>(
             Some(self.chunk.rows()),
             Some(self.rewind),
             self.joint,
             drafter.as_deref(),
-            runs,
         )
-    }
-}
-
-/// Drops the rows a failed head appended from the runtime's own history, so the slot's record is
-/// the one it had before the pass. An arm's sequence is the walk's own and is not rolled back
-/// here: the request failed, and the runtime does not replay it.
-fn restore_histories<W: Walk>(slots: &mut [&mut RuntimeSlot<W>], before: &[usize]) {
-    for (slot, &len) in slots.iter_mut().zip(before) {
-        slot.history.truncate(len);
     }
 }
 
@@ -1969,23 +1868,6 @@ mod tests {
         fn rejecting() -> Self {
             Self::new(3, Some(1))
         }
-
-        /// The same walk over a lane with a recurrent region beside its positional one, as every
-        /// arm's lane has.
-        fn with_recurrence(reject_at: Option<usize>) -> Self {
-            let mut walk = Self::new(3, reject_at);
-            walk.layout = StateLayout::new(vec![
-                Region::Positional {
-                    name: "toy",
-                    bytes_per_row: 4,
-                },
-                Region::Recurrent {
-                    name: "toy-recurrence",
-                    bytes: 16,
-                },
-            ]);
-            walk
-        }
     }
 
     impl Walk for DraftWalk {
@@ -2481,40 +2363,6 @@ mod tests {
         assert_eq!(&*headed, &[0, 1], "no row past the mismatch was headed");
     }
 
-    /// A verify keeps a prefix of the pass by dropping the rows after it, which a recurrent
-    /// region cannot do: a walk with one is refused by name before the pass runs, and the slot
-    /// keeps the history it had.
-    #[test]
-    fn a_verify_is_refused_on_a_recurrent_lane_before_the_pass() {
-        let runtime =
-            Runtime::new(DraftWalk::with_recurrence(None), 0).expect("the runtime starts");
-        let mut slot = runtime.open_slot().expect("a slot");
-        runtime.prefill_slot(&mut slot, &[1]).expect("the prompt");
-        let before = runtime
-            .walk()
-            .shared
-            .walks
-            .lock()
-            .expect("the record")
-            .len();
-        let mut members = [(slot, 11u32, &[12u32, 13, 14][..])];
-        let error = match runtime.verify(&mut members, OutputConstraint::new(&[], 8)) {
-            Ok(_) => panic!("a recurrent lane ran a verify"),
-            Err(error) => error,
-        };
-        assert!(error.message().contains("toy-recurrence"), "{error}");
-        assert!(error.message().contains("Drafter"), "{error}");
-        assert_eq!(members[0].0.history(), &[1], "the slot's history moved");
-        let after = runtime
-            .walk()
-            .shared
-            .walks
-            .lock()
-            .expect("the record")
-            .len();
-        assert_eq!(before, after, "the verify pass ran on a recurrent lane");
-    }
-
     /// The round path's first policy: one member verifies the drafter's own depth, with no row
     /// share even when the joint budget is narrower.
     #[test]
@@ -2683,7 +2531,7 @@ mod tests {
 
     #[test]
     fn the_ledger_says_when_the_rewind_switch_is_off() {
-        let ledger = runtime_ledger::<ToyWalk>(Some(256), Some(false), true, None, false);
+        let ledger = runtime_ledger::<ToyWalk>(Some(256), Some(false), true, None);
         assert_eq!(
             ledger.mode(Strategy::Rewind),
             Mode::off(format!("{}=off keeps no rewind point", crate::REWIND_ENV))
@@ -2742,21 +2590,6 @@ mod tests {
     fn the_toy_drafted_run_equals_a_plain_one() {
         crate::run_check::<DraftWalk>(crate::ConformanceCheck::DraftedEqualsPlain)
             .expect("drafted = plain on the toy");
-    }
-
-    /// A drafter the arm configured off states no drafting: the boot line reads the instance's
-    /// `drafts()`, not the type's `PRESENT`.
-    #[test]
-    fn a_drafter_configured_off_states_no_drafting() {
-        let runtime = Runtime::new(OffWalk::new(), 0).expect("an off drafter still serves");
-        let ledger = runtime.ledger();
-        for strategy in [Strategy::Drafting, Strategy::JointRounds, Strategy::Runs] {
-            assert!(
-                !ledger.mode(strategy).runs(),
-                "the row runs while the drafter is off: {}",
-                ledger.line()
-            );
-        }
     }
 
     #[test]

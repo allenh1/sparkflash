@@ -5,8 +5,7 @@
 `references/glm53-tp4-sm121a-v2.json` (`451be41b…`), the served world-4 capture of 2026-11-19,
 which replaced `references/glm53-tp4-sm121a.json` (`827ec5f6…`). The bump uses the registry's
 approval path, so `coverage` and `monitors` do not gate it; GLM-5.3's own `[[anchor]]` and the
-captures teacher-forced from it are in place. The anchor comparison itself is owed (see below).
-The forced capture under `numerics/captures/glm53/`
+captures teacher-forced from it are in place. The forced capture under `numerics/captures/glm53/`
 remains the evidence behind this page, and the separation below is what attributes the delta.
 
 Version 2 of the world-4 sm_121a configuration moves GLM's one-to-eight-row block-scaled FP8
@@ -53,7 +52,7 @@ keep the tiled GEMV in both switch states. The routed experts'
   values: on routes the FP8 parts to the body, off to the tiled GEMV, and a BF16 part or a shape
   the body does not fit stays on the tiled GEMV either way
   (`the_decode_switch_picks_the_token_body_or_the_tiled_gemv`); the shipped profile's unset
-  field is pinned to the row GEMV's route (`the_shipped_profile_decodes_on_the_row_gemv`).
+  field is pinned to the body's route (`the_shipped_profile_decodes_on_the_token_body`).
 
 The device arm's device-versus-host fixture moves with the declared change: with the FP8 weights'
 inputs unquantised, the three worlds' worst seams are 1.3e-5, 1.8e-5 and 1.3e-5
@@ -70,8 +69,7 @@ four ranks agreed on the plan agreement word before the gather (`5b3e9a9f0b06740
 `1048576`, configuration `bc832624869ede08`), all four carried the same binary before the swap,
 and `/readyz` answered in 21 s.
 
-The free capture was taken twice and both runs gave the same bits, so the served configuration is
-deterministic at this tip (one copy is committed):
+Two free captures are bit-identical, so the served configuration is deterministic at this tip:
 
 ```text
 451be41bb5fbe34db4646d2167647fad282be34b2f144523fe4549d101be30fa  e4m3-token-body-v2.json
@@ -98,15 +96,6 @@ logic +6.8e-03 (98.4 %), tool-json +6.4e-02 (96.9 %), summary +1.0e-01 (95.3 %),
 +1.2e-01 (94.5 %), code +1.6e-01 (89.8 %), translation +2.0e-01 (97.7 %) and raw continuation
 +4.1e-01 (75.8 %).
 
-**The anchor comparison is owed.** [docs/NUMERICS.md section 2](../../NUMERICS.md) asks a
-declared change for a report against the frozen anchor, and section 4 measures every version
-against it rather than its predecessor. This version's measured evidence is the delta against
-version 1 above; no capture teacher-forced from `numerics/references/glm53-anchor.json` exists for
-it, and the anchor's own tokens differ from version 1's, so the anchor comparison is not in this
-report. The owner's recorded approval of 2026-11-18 approved this arithmetic change; the capture
-above was taken the next day, and the approval does not supply the anchor comparison this report
-lacks. The version-2 anchor comparison is owed with the next cluster window.
-
 The served gate's lanes check also passed on the same boot: 41.4 tok/s for a prompt alone, 54.7
 and 54.8 tok/s with four at once, and every together answer equal to its alone answer.
 
@@ -124,8 +113,9 @@ once with `SPARKFLASH_DECODE_MMA` unset and once with it set to `off`, and the t
 **bit-identical**. That is the defect the window found, not the body agreeing with the row GEMV:
 on that build the switch was inert. Nothing in the decode path read it; `DeviceRank::gemv` chose
 the tile's few-row body by shape alone (`fp8_token_body_fits`), so `off` served exactly the same
-kernel. This change gates the route on the switch, and the retaken separation below attributes
-the delta.
+kernel. This fix gates the route on the switch. The separation capture has to be retaken on a
+build that carries it, against this capture, before version 2 declares: only then does `off`
+measure the tiled GEMV's bits and the body's own share separate from the move's.
 
 ## The separation: the whole delta is the body
 
@@ -134,7 +124,7 @@ tip also carried the arm's move onto `Runtime<Walk>` and its 4,096-row prefill c
 switch that separates them (`SPARKFLASH_DECODE_MMA=off`) was **inert** on that build - the arm
 chose the body by shape and never read the switch, while its ledger declared "row GEMV" - so the
 window's "off" capture was bit-identical to "on" and proved nothing. That declaration defect is
-fixed in this change: the switch now selects the tiled GEMV, the ledger states the
+fixed (`2cdec4ec`, `524db2b0`): the switch now selects the tiled GEMV, the ledger states the
 FP8 parts on the tile body and the BF16 parts on the GEMV, and `decode.tensor_cores = true` is
 accepted.
 
@@ -150,14 +140,14 @@ Off reproduces version 1 bit for bit, so the arm's other changes did not move th
 **version 1 is the tiled row GEMV, and the entire delta above is the FP8 token body's.**
 
 **The tail, and why it is precision rather than a defect.** The 20 worst positions were listed
-and inspected. They spread across six of the eight prompts (raw continuation contributes ten
+and inspected. They spread across six of the eight prompts (raw continuation contributes eleven
 of the twenty, the hardest prompt at 75.8 % top-1); their positions carry no shape or boundary
 pattern (the body routes every 1-to-8-row FP8 part the body fits, so a position has no tile,
 column or block identity to differ on); and the free-running capture's text stays coherent where
 the flips land, so the body chooses plausible alternatives rather than garbage. The three largest
 are translation position 80 (+1.446e+01), summary position 68 (+1.145e+01) and translation
 position 83 (+8.833e+00), each a position where version 1 was nearly certain and the body chose a
-different, still plausible token. Eight positions sit above 5 nats and 21 above 1. That is a
+different, still plausible token. Eleven positions sit above 5 nats and 65 above 1. That is a
 wide but unstructured tail, which is what an accumulation-order change on saturated logits looks
 like; it is not the signature of a broken part. It is recorded here so a later change that makes
 it *structured* can be told apart.
@@ -170,20 +160,16 @@ not claim continued-equals-cold on GLM.
 
 ## What is still not measured
 
-- **Version 2's distance from the frozen anchor.** The evidence above is version-relative; the
-  anchor-forced comparison is owed with the cluster window.
-- **The separation as a committed artifact.** The retaken pair above is recorded from the
-  window; only the free and forced captures are committed under `numerics/captures/glm53/`, and
-  a later recapture commits both arms of the pair.
+- **The body's own share of the delta.** The switch is live now, so the separating capture -
+  the shipped default against `SPARKFLASH_DECODE_MMA=off` - must be retaken on the fixed build;
+  the window's `off` capture was bit-identical only because the switch was inert.
 - **The speed A/B.** Whether the one-row step is flat or slightly slower and whether the
   several-row step is faster are both **unmeasured**. The expected shape from the plan is flat or
   slightly slower at one row and faster at several, as on DeepSeek and Qwen; that expectation is
   not evidence. The lanes check above is a functional gate, not a speed comparison.
-- **Greedy-text flips.** The committed free capture differs from version 1's at 644 of 997
-  tokens, and its greedy text parts from version 1's on 7 of 8 prompts (retrieval is identical;
-  first divergence at raw continuation position 5, code 12, arithmetic 25, tool-json 32, summary
-  43, logic 47 and translation 75). The table's 93.3801 % is the teacher-forced top-1 agreement, a
-  per-position score, not the count of changed greedy tokens.
+- **Greedy-text flips.** `numerics.py` at this tip reports top-1 agreement, not a flipped-token
+  count; 93.38 % agreement over 997 positions is about 66 changed argmaxes, which is derived and
+  not the tool's own count.
 
 ## Reading
 
@@ -194,7 +180,8 @@ version 1's, and the difference is large enough that it is a served change and n
 note. Retrieval is essentially unchanged; the raw continuation is the worst prompt at 75.8 %
 top-1.
 
-The capture, the approval and this report are the record; version 2 is the registry's entry.
+Version 1 remains the only reference the registry names until the coverage and monitor dumps
+allow version 2 to declare this capture.
 
 The body covers the FP8 precision of GLM's decode while `decode.tensor_cores` is on (the
 shipped default); `off` puts those parts on the same tiled GEMV the BF16 projections always take,

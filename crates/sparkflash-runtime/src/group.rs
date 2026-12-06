@@ -22,7 +22,7 @@
 //! [mirror_tick_lanes] over its own lanes and replays the frames in the order they came, so lane
 //! `n` is the same sequence on every rank and the collectives line up.
 //!
-//! This came from Inkling's group (`sparkflash-model-inkling2/src/group.rs`); what stays with an
+//! This came from the Inkling crate's group (deleted 2026-11-30); what stays with an
 //! arm is its [GroupWire]: what rank 0 refuses before it broadcasts, how a request's sampler
 //! crosses the wire, and how a worker reads a prompt's image spans.
 //!
@@ -93,6 +93,7 @@ pub fn image_frames(images: &[VisionImage]) -> Vec<Tp4DeviceImage> {
                 n_llm_w: narrow(span.grid.n_llm_w),
                 best_height: narrow(span.grid.best_height),
                 best_width: narrow(span.grid.best_width),
+                line_stride: narrow(span.grid.line_stride),
                 key: Tp4DeviceImage::hex_key(&span.key),
             }
         })
@@ -171,6 +172,13 @@ impl TextWire {
 impl GroupWire for TextWire {
     fn name(&self) -> &'static str {
         self.name
+    }
+
+    fn trace(&self) -> bool {
+        sparkflash_model::active_profile()
+            .diagnostics
+            .group_trace
+            .unwrap_or(false)
     }
 
     fn admit(&self, tokens: &[u32], images: &[VisionImage]) -> Result<(), BackendError> {

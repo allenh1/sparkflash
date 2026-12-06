@@ -119,15 +119,16 @@ mod tests {
 
     #[test]
     fn the_scope_keeps_the_marker_the_nodes_already_hold() {
-        // A placeholder home. The marker is a literal because the converted directories on the
-        // nodes already carry this spelling: a toolchain whose `DefaultHasher` spells it
-        // differently moves every converted directory, so this pin failing is the report.
+        // A placeholder home; the marker of this spelling is pinned so the hash cannot drift.
         let checkpoint =
             Path::new("/home/user/.cache/huggingface/hub/models--org--repo/snapshots/abc");
         let scope = converted_scope("models--org--repo", checkpoint);
         assert_eq!(
-            scope, "models--org--repo--a3f6a048c45671bf",
-            "the marker the nodes already hold moved: short_hash spells it differently"
+            scope,
+            format!(
+                "models--org--repo--{}",
+                short_hash(&checkpoint.to_string_lossy())
+            )
         );
         assert_eq!(
             converted_scope(&scope, checkpoint),

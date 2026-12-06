@@ -7,10 +7,9 @@ addition.
 
 ## Scope and method
 
-The plan now names the tree at `1e3cb3a9` (plan line 3); its first revision named `101ccb9`, and
-between the two the only change is the plan itself (`git diff --stat 101ccb9..1e3cb3a9`:
-`docs/engine/04-onboarding.md`, 646 insertions), so every code citation is still at the line the
-plan saw. The review is an
+The plan says it reads the tree at `101ccb9` (plan line 3). Between `101ccb9` and `1e3cb3a9`
+the only change is the plan itself (`git diff --stat 101ccb9..1e3cb3a9`: `docs/engine/04-onboarding.md`,
+646 insertions), so every code citation is still at the line the plan saw. The review is an
 untracked file at the same tip.
 
 Counts below are measurements unless a row says otherwise. Where a plan count cannot be
@@ -48,7 +47,7 @@ Two conventions matter for the counts:
 | Forward: 11,154 tests | **7,713** lines from the last `#[cfg(test)]` to EOF (an upper bound on test code); **371** `#[test]` functions; there is **no** `tests/` directory | sum of last `#[cfg(test)]`-to-EOF per file; `grep -rn '#\[test\]'` | not reproduced; the only test code that exists is inline and 7.7k lines |
 | DeepSeek's CLI serving path is 14,545 lines | **14,545** EXACT (5,180 + 5,245 + 2,001 + 236 + 1,883) | `wc -l` on `device_chain.rs`, `tp4_host.rs`, `tp4_chain.rs`, `tp4_device_runner.rs`, `serve/device.rs` | holds |
 | CLI is 35,657 lines, over a 34,000 cap | **35,657** under `crates/sparkflash-cli/src`; cap is `34_000` at `one_stack.rs:130`; the test at :132 therefore **fails today** | `find crates/sparkflash-cli/src -name '*.rs' \| xargs cat \| wc -l`; `grep -n CLI_SOURCE_LINE_LIMIT` | holds; note the cap test is red, and the crate is not in CI |
-| `adding-a-model.md` §6 is a 15-item checklist | **15** items (15 `- [ ]` lines, `docs/adding-a-model.md:386-410`) | `awk '/^## 6\./,/^## 7\./' docs/adding-a-model.md \| grep -cE '^- \[ \]'` | holds at the audit's tip; the onboarding slice's rewrite replaces §6 with §4's rule-to-gate table |
+| `adding-a-model.md` §6 is a 15-item checklist | **15** items (15 `- [ ]` lines, `docs/adding-a-model.md:386-410`) | `awk '/^## 6\./,/^## 7\./' docs/adding-a-model.md \| grep -cE '^- \[ \]'` | holds |
 | "The code allows 32" speculative lanes | `R_MAX = 64` (`rows.rs:44`), and the multi-sequence speculative branch runs only when `2 * many.len() <= R_MAX` (`batch.rs:2214`), i.e. 32; documented at `batch.rs:38`, `batch.rs:2619` | read constants and branch | holds |
 | `design.md:117` says eight | the sentence is at **`design.md:118-119`**; line 117 is blank | `nl -ba docs/design.md \| sed -n '113,121p'` | wrong line, right statement |
 | Resume statement at `NUMERICS.md:281` | the bullet starts at **281**, but the claim "a request resumed from the prefix a reused lane holds…" is at **284-285** | `nl -ba docs/NUMERICS.md \| sed -n '279,286p'` | line points at the paragraph, not the sentence; cite 284 |
@@ -90,19 +89,19 @@ where marked. Additional/uncertain ones:
 | `fused.rs:185`, `:246`, `:259`, `:287`, `:311`, `:374`, `:398` | hold exactly; 7 required, 14 defaulted methods confirmed by reading the trait |
 | `fused.rs:35` "prompt chunks of two requests are not batched" | holds (line 35) |
 | `pack.rs:73`, `:121`, `:748` | hold exactly |
-| `serve.rs:4161` GLM context fallback | holds: `unwrap_or(sparkflash_model_glm5_next::DEFAULT_DEVICE_CONTEXT)` |
+| `serve.rs:4161` GLM context fallback | holds: `unwrap_or(the_deleted_glm_crate::DEFAULT_DEVICE_CONTEXT)` |
 | `web/config.rs:1773` GLM spec for any non-Inkling lane group | holds; `false` in that match arm means "not Inkling", so Dory/Qwen are also given `SPARKFLASH_GLM_SPEC` |
 | `dense/lib.rs:110` fixed 256-row chunk | holds (`CHUNK_ROWS = 256`) |
 | `dense/lib.rs:2661` "the walk already has this signature" | holds only in the loose sense: `fn walk(shared, b, segments: &mut [(&mut Sequence, &[u32])], policy: Option<WidePolicy>, trace)` is segments+policy, but it is a free function, not `&self`, and has no `Pass`/`Hidden`/`head` |
 | `dense/lib.rs:2749` "copies the full logits to the host" | **wrong line**: the doc comment for the head starts at 2749; the `copy_dtoh` is at **2778** |
 | `dense/lib.rs:2785` "decodes step passes no tile policy" | **wrong line**: 2785 is `fn step`; the `walk(..., None, ...)` call is at **2799**, and the head also passes `None` at 2774 |
-| `dense/walk.rs:216` "states no drafter" | holds: `type Drafter = Absent<&'static str>` |
+| `dense/lib.rs:3043` "states no drafter" | holds: `ledger.drafting(None, false, false)` is at 3043 |
 | `projection.rs:95-117` | holds: `GLM` 95, `DORY` 102, `INKLING_TENSOR` 109, `DENSE` 116 |
 | `plan.rs:508` `KernelSymbol` has name/precision/phase and no compute class | holds (508-516) |
 | `tp.rs:60-75` `RowSums` refuses every wire but F32 | holds (refusal at 62-80) |
 | `one_stack.rs:130` 34,000 cap | holds; the test at 132 is the one that now fails |
 | `serve.rs:4658`, `glm_tp4.rs:394` `DeviceExchange` users | hold as construction sites; the type is the forward's, re-exported at `cli/src/lib.rs:52`; `recurrence.rs:278` uses `open_exchange_reduce` but not `DeviceExchange` |
-| `serve.rs:1202-1246` GLM resume, `device.rs:6319-6360` Qwen resume | hold as ranges; `begin_prompt` starts at `model-glm5-next/src/serve.rs:1192` and `model-qwen4-exp/src/device.rs:6306`, and both call `sparkflash_runtime::resume` with near-identical comments |
+| `serve.rs:1202-1246` GLM resume, `device.rs:6319-6360` Qwen resume | hold as ranges; `begin_prompt` starts at `the (deleted) GLM crate's src/serve.rs:1192` and `model-qwen4-exp/src/device.rs:6306`, and both call `sparkflash_runtime::resume` with near-identical comments |
 | `group.rs:592-700` Inkling's second single-lane group path | holds for `crates/sparkflash-model-inkling2/src/group.rs` (the `GroupSession` impl of `ModelSession` is 594-668). The bare filename is ambiguous with `crates/sparkflash-runtime/src/group.rs:473` (`GroupLanes`), which is a different object |
 | `batch.rs:886` `tick`, `:2035` `prefill_together`, `:1348` `adopt` | hold exactly |
 | `03-runtime.md:266` | holds at 266 (see measurement table for the misleading part) |
@@ -115,8 +114,7 @@ where marked. Additional/uncertain ones:
 ## Corrections
 
 1. **Line drift in the dense arm.** Replace `lib.rs:2749` with **2778** (the `copy_dtoh`) and
-   `lib.rs:2785` with **2799** (the `walk(..., None, ...)` call). The "no drafter" row is
-   `dense/walk.rs:216`; the old `lib.rs:3043` citation no longer exists.
+   `lib.rs:2785` with **2799** (the `walk(..., None, ...)` call). `:3043` is correct.
 2. **`design.md:117` → 118-119.** The plan cites a blank line. The review also says 117 holds;
    it does not.
 3. **`NUMERICS.md:281` → 284** for the actual resumed-lane sentence, or say "the bullet at 281".
@@ -257,12 +255,12 @@ moves.
 
 | Phase | Smallest honest first commit | Main files | Can run beside | Collides with |
 |---|---|---|---|---|
-| 0 | Raise `one_stack` cap to the measured 35,657 and add the six missing crates to both CI files in the same commit, so the cap test at least does not fail on the first run; any other failure this exposes is the point of the phase | `ops/tests/one_stack.rs:130`, `.gitlab-ci.yml:194-216`, `.github/workflows/ci.yml:158-203` | 3a (ops only); 1 only until the ledger/refusal commits | 1 on `model-glm5-next/src/device.rs`, `model-inkling2/src/device.rs`, `runtime/src/fused.rs`; 2 on `cli/serve.rs` and `web/config.rs`; 5 on `numerics/registry.toml` and arm ledgers; 7 on the same arm files |
+| 0 | Raise `one_stack` cap to the measured 35,657 and add the six missing crates to both CI files in the same commit, so the cap test at least does not fail on the first run; any other failure this exposes is the point of the phase | `ops/tests/one_stack.rs:130`, `.gitlab-ci.yml:194-216`, `.github/workflows/ci.yml:158-203` | 3a (ops only); 1 only until the ledger/refusal commits | 1 on `the (deleted) GLM crate's src/device.rs`, `model-inkling2/src/device.rs`, `runtime/src/fused.rs`; 2 on `cli/serve.rs` and `web/config.rs`; 5 on `numerics/registry.toml` and arm ledgers; 7 on the same arm files |
 | 1 | Add `Walk`, `StateLayout`, `ChunkPolicy` and a CPU unit test in `sparkflash-runtime`; move no arm (no bits, no `FusedEngine` rewrite yet) | new `runtime/src/walk.rs`, `runtime/src/lib.rs`; then `fused.rs`, dense `lib.rs` | 0 (except ledger), 3a | 0 on `fused.rs`/arm ledgers; 4/5/7 on dense/GLM/Qwen/Inkling device files; 6 on `fused.rs` and the group engine |
 | 2 | Add the `ARMS` table and one read-only consumer (`sparkflash arms --list`) using it; do not rename settings yet | new `model/src/arms.rs`, `cli/src/models.rs` | 3a; 1 if no shared model file | 0 on `serve.rs`/`web/config.rs`; 6 on `serve.rs`; 8 on CLI |
 | 3a | Add `ComputeClass` + row band to `KernelSymbol`, a first `WAIVERS` table, and the const check over `CATALOGUE` with all current gaps waived | `ops/src/plan.rs:508`, `ops/src/parts.rs:398`, new `ops/src/waivers.rs` | 0, 1, 2 (ops-only) | none for 3a; 3b collides with 5 on GLM token bodies and 6 on `deepseek-forward`/catalogue |
 | 4 | Dense's step passes a decode policy (one call at `dense/lib.rs:2799`) plus the generated check; bits move, first dense reference | `model-dense/src/lib.rs:2774-2799`, `numerics/registry.toml` | 2, 3a, 5 (different families) | 1 on dense (must follow the dense move); 5 on dense if the shared token body is picked up first |
-| 5 | One arm: GLM token body through the shared typed kernel, its numerics entry and waiver deleted/added; then Inkling experts/head, then Dory | `model-glm5-next/src/device.rs`, `numerics/registry.toml`, `docs/numerics/glm53/*` | 4 (dense), 6 (different crates), other arms in 5 | 0 (ledger/refusal), 1 (device files), 7 (same call sites) |
+| 5 | One arm: GLM token body through the shared typed kernel, its numerics entry and waiver deleted/added; then Inkling experts/head, then Dory | `the (deleted) GLM crate's src/device.rs`, `numerics/registry.toml`, `docs/numerics/glm53/*` | 4 (dense), 6 (different crates), other arms in 5 | 0 (ledger/refusal), 1 (device files), 7 (same call sites) |
 | 6 | Move `Batch`, `serve_ticks` and `Ahead` into `sparkflash-runtime` behind `Walk`, re-exported from the forward crate, with no logic change; then tick trace | `deepseek-forward/src/tp4_forward/batch.rs:886`, `spec.rs`, runtime | 5 (different crates), 8 (docs) | 2 on `cli/serve.rs`; 3b and 7 on `deepseek-forward`; 1 on `fused.rs`/group engine |
 | 7 | One arm (dense) converts its call sites to `Mat<F>`/bound handles; add the string-lookup ban with that arm exempted | `model-dense/src/lib.rs`, then each arm | by arm, once that arm's phase 5 is done | 5 on every arm's device file; 6 on the forward; 4 on dense |
 | 8 | `sparkflash onboard <hf-id>` reading `ARMS` + `CATALOGUE`, printing parts/formats/fit; no enforcement yet | new `cli/src/onboard.rs`, `docs/adding-a-model.md` | 7 (docs/CLI) after 2 | 2 (CLI/ARMS), 0 (docs) |
@@ -305,7 +303,7 @@ phase 7 starts only after the corresponding phase 5 arm.
   count. The 57-62% above is my file-set approximation; a per-function classification was not
   attempted.
 * **"More than a third of GLM's `device.rs` is sequence, lane and prefill orchestration"**
-  was not measured; it needs a function-span classification of `model-glm5-next/src/device.rs`.
+  was not measured; it needs a function-span classification of `the (deleted) GLM crate's src/device.rs`.
 * The **survey's 9-match-site notion** may have counted a different enum or the `matches!` in
   `is_arm`; 8 is what stops compilation, 9 is what a match-site count including `is_arm`
   gives.

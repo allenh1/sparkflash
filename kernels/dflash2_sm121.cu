@@ -16,7 +16,7 @@
 // its tensor-parallel world.
 //
 // The drafter is a five-layer bf16 transformer: its projections, norms, rotary and SwiGLU are the
-// token image's q4e_* kernels, launched on the drafter's own weights. This image holds only what
+// token image's token_* kernels, launched on the drafter's own weights. This image holds only what
 // DFlash 2 adds on top of them:
 //
 //   - q4d_capture: one target layer's completed rows, averaged over the hyper-connection
@@ -46,10 +46,10 @@
 
 #include <cuda_bf16.h>
 
-#include "q4e_common_sm121.cuh"
+#include "token_common_sm121.cuh"
 
 // The shared xor butterfly, under the name the drafter used.
-#define q4d_warp_sum q4e_warp_sum_all
+#define q4d_warp_sum token_warp_sum_all
 #include <math_constants.h>
 
 // The drafter's head width; q4d_attn holds one query head in a warp, four floats a lane.
@@ -328,8 +328,10 @@ __device__ __forceinline__ void q4d_attn_row(const float* __restrict__ queries,
 }
 
 // The draft block's attention: query row r sits at position base + r and attends to every
-// committed position p with base + r - p <= window_left and to all `block_rows` of the block's own
-// keys. Grid (heads, block_rows); see q4d_attn_row.
+// committed position p >= floor with base + r - p <= window_left and to all `block_rows` of the
+// block's own keys. `floor` is the first position the ring holds for this sequence (0 for one
+// committed from its start); a sequence resumed past a ring that held another one's positions
+// reads none of them. Grid (heads, block_rows); see q4d_attn_row.
 extern "C" __global__ void q4d_attn(const float* __restrict__ queries,
                                     const float* __restrict__ key_ring,
                                     const float* __restrict__ value_ring,
@@ -337,11 +339,11 @@ extern "C" __global__ void q4d_attn(const float* __restrict__ queries,
                                     const float* __restrict__ block_values,
                                     float* __restrict__ out, int heads, int kv_heads, int head_dim,
                                     int base, int window_left, int ring, int block_rows,
-                                    float scale) {
+                                    float scale, int floor) {
     const int row = blockIdx.y;
     q4d_attn_row(queries, key_ring, value_ring, block_keys, block_values, out, heads, kv_heads,
-                 head_dim, base, max(0, base + row - window_left), ring, block_rows, scale,
-                 blockIdx.x, row);
+                 head_dim, base, max(max(0, floor), base + row - window_left), ring, block_rows,
+                 scale, blockIdx.x, row);
 }
 
 // The floats one chunk of q4d_attn_span_chunk leaves: its acc (Q4D_HEAD_DIM), max and sum, padded

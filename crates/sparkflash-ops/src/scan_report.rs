@@ -575,6 +575,27 @@ pub fn scan(inputs: ScanInputs<'_>) -> ScanReport {
                 .to_owned(),
         );
     }
+    // A grouped-query block inside an MLA stack runs on the MLA stack's base, whose grouped-query
+    // part has no body for interleaved prompt chunks yet: the base takes the chunks one at a time.
+    if parts.contains(Part::GqaAttention) && parts.contains(Part::MlaAttention) {
+        report.coverage_notes.push(
+            "gqa_attention inside an MLA stack has no body for interleaved prompt chunks: the \
+             base runs this stack's prompt chunks one at a time (one prefill way)"
+                .to_owned(),
+        );
+    }
+    // A Gated DeltaNet block likewise; and its state is a recurrence, so the base runs every
+    // prompt row through it (the decoder skip stays off when the block sits in the decoder) and
+    // resumes a prefix only at a saved state.
+    if parts.contains(Part::GdnScan) && parts.contains(Part::MlaAttention) {
+        report.coverage_notes.push(
+            "gdn_scan inside an MLA stack has no body for interleaved prompt chunks: the base \
+             runs this stack's prompt chunks one at a time (one prefill way), every prompt row \
+             through the recurrent block (no decoder skip over it), and resumes a prefix only \
+             at a saved state"
+                .to_owned(),
+        );
+    }
     // The layout's claimed tensors are the row's evidence: their stored dtypes decide the
     // format and precision, their shapes decide the shape. The plan already resolved the
     // format per part; the stored shape comes from the shared tensor plan's claim for the first
@@ -771,7 +792,7 @@ fn stored_format(dtype: &str, architecture: &Architecture) -> Option<StoredForma
             format @ (WeightFormat::NvFp4 { .. } | WeightFormat::MxFp4 { .. }) => Some(format),
             _ => Some(WeightFormat::NvFp4 {
                 group_size: 16,
-                wide: sparkflash_model::format::NvFp4Wide::Qwen,
+                wide: sparkflash_model::format::NvFp4Wide::Folded,
             }),
         },
         _ => None,
@@ -785,7 +806,7 @@ fn stored_format(dtype: &str, architecture: &Architecture) -> Option<StoredForma
 /// stored weight. The projection's input width is the stored arithmetic: `in_channels * frames *
 /// patch * patch`. An index that does not carry the projection, or whose width is not a whole
 /// number of frames, leaves the config's statement in place.
-fn apply_patch_temporal(architecture: &mut Architecture, index: &TensorIndex) {
+pub(crate) fn apply_patch_temporal(architecture: &mut Architecture, index: &TensorIndex) {
     let Some(vision) = architecture.vision.as_mut() else {
         return;
     };

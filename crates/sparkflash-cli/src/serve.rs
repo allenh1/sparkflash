@@ -106,7 +106,7 @@
 //! in. Nothing here has been run against a real sharded checkpoint, so nothing here claims that it
 //! has.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 #[cfg(feature = "tp4-serve")]
 use std::net::IpAddr;
 use std::net::SocketAddr;
@@ -116,7 +116,11 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use sparkflash_serve::host::{StopBuffer, common_prefix_bytes};
+use sparkflash_serve::host::StopBuffer;
+pub(crate) use sparkflash_serve::logprobs::log_softmax;
+use sparkflash_serve::logprobs::{LogprobDecoder, collapse_entries, token_logprob};
+#[cfg(test)]
+pub(crate) use sparkflash_serve::logprobs::{competition_rank, top_k_indices};
 use std::time::{Duration, Instant};
 
 use clap::{Parser, ValueEnum};
@@ -146,6 +150,7 @@ use sparkflash_engine::forward::{
     InferenceEngine, SamplerOptions, Sampling, SequenceState, StepOutput,
 };
 use sparkflash_engine::linalg::{CHECKPOINT_TENSOR_LIMIT, REFERENCE_TENSOR_LIMIT, finite_argmax};
+#[cfg(test)]
 use sparkflash_engine::loader::ReferenceWeights;
 #[cfg(feature = "tp4-serve")]
 use sparkflash_engine::prompt_ranks::MergedPosition;
@@ -171,18 +176,12 @@ use sparkflash_scheduler::prefill::ChunkedPrefillPlan;
 
 #[cfg(feature = "tp4-serve")]
 use sparkflash_engine::parallel_tp::{BitGatherHandle, TpLayout, TpRuntime, Wire};
-#[cfg(feature = "tp4-serve")]
-use sparkflash_model_glm5_next::device::LatentCache;
-#[cfg(feature = "tp4-serve")]
-use sparkflash_model_inkling2::GroupOptions;
 
 #[cfg(feature = "tp4-serve")]
 use crate::run_header::{COMM_REDUCE_ENV, ReducePath};
 
 #[cfg(feature = "tp4-serve")]
 mod device;
-#[cfg(feature = "tp4-serve")]
-mod inkling_group;
 #[cfg(feature = "tp4-serve")]
 pub use device::DeviceServeOptions;
 #[cfg(feature = "tp4-serve")]
@@ -554,98 +553,6 @@ pub(crate) fn announce_numerics(key: ConfigKey) -> Result<NumericsIdentity, Stri
     Ok(identity)
 }
 
-/// The default control port of the device-arm group: rank 0 binds it at its own peer address,
-/// and every worker dials it. It sits above the 29600 + rank collective ports the converted run
-/// uses, so one process can hold both.
-pub const GROUP_DEFAULT_CONTROL_PORT: u16 = 29700;
-
-/// Parses the device-arm group's flags into the arm's [GroupOptions].
-///
-/// # Errors
-/// A flag without `--rank`, a world that is not the peer list's length, a rank outside the world,
-/// a peer that is not an address, or a group without a converted directory.
-fn group_from_cli(
-    rank: Option<usize>,
-    world: Option<usize>,
-    peers: Option<&str>,
-    control_port: Option<u16>,
-    converted: Option<PathBuf>,
-) -> Result<Option<GroupOptions>, String> {
-    if rank.is_none()
-        && world.is_none()
-        && peers.is_none()
-        && control_port.is_none()
-        && converted.is_none()
-    {
-        return Ok(None);
-    }
-    let rank = rank.ok_or_else(|| {
-        "--rank is required when any group flag is given: one process serves one rank of the device arm"
-            .to_owned()
-    })?;
-    let raw = peers.ok_or_else(|| {
-        "--peer is required with --rank: every rank's collective address in rank order, comma separated"
-            .to_owned()
-    })?;
-    let peers = parse_group_peers(raw)?;
-    let world = world.unwrap_or(peers.len());
-    if world == 0 {
-        return Err("--world needs at least one rank".to_owned());
-    }
-    if peers.len() != world {
-        return Err(format!(
-            "--peer lists {} address(es) but --world is {world}",
-            peers.len()
-        ));
-    }
-    if rank >= world {
-        return Err(format!("--rank {rank} is outside a world of {world}"));
-    }
-    let control = SocketAddr::new(
-        peers[0].ip(),
-        control_port.unwrap_or(GROUP_DEFAULT_CONTROL_PORT),
-    );
-    let converted = match converted {
-        Some(directory) => directory,
-        None => match std::env::var_os(pack::INKLING_CONVERTED_DIR_ENV) {
-            Some(value) if !value.is_empty() => PathBuf::from(value),
-            _ => {
-                return Err(format!(
-                    "--converted DIR is required with --rank: it holds the four rank files the group loads (or set {})",
-                    pack::INKLING_CONVERTED_DIR_ENV
-                ));
-            }
-        },
-    };
-    Ok(Some(GroupOptions {
-        rank,
-        world,
-        peers,
-        control,
-        converted,
-        lanes: 1,
-    }))
-}
-
-/// Parses the comma-separated address list a group flag names, in rank order.
-///
-/// Unlike [parse_peers], each entry carries its port: a device arm's ranks bind the addresses the
-/// group was given, so the port is part of the identity rather than derived from a base.
-fn parse_group_peers(raw: &str) -> Result<Vec<SocketAddr>, String> {
-    let mut peers = Vec::new();
-    for item in raw.split(',') {
-        let item = item.trim();
-        if item.is_empty() {
-            return Err("--peer contains an empty address".to_owned());
-        }
-        let address = item
-            .parse::<SocketAddr>()
-            .map_err(|error| format!("--peer: {item}: {error}"))?;
-        peers.push(address);
-    }
-    Ok(peers)
-}
-
 /// Parses the comma-separated peer list a group flag (`flag`) names, in rank order.
 fn parse_peers(flag: &str, raw: &str) -> Result<Vec<IpAddr>, String> {
     let mut peers = Vec::new();
@@ -709,8 +616,9 @@ pub struct ServeOptions {
     /// current directory (`reference/tokenizer.json` under either), so a binary copied to a node
     /// does not depend on the build host's checkout path. `--tokenizer` always overrides.
     pub tokenizer: Option<PathBuf>,
-    /// The ceiling on tokens generated for one request. A request asking for more is clamped to it.
-    pub max_tokens: usize,
+    /// The operator's ceiling on tokens generated for one request (`--max-tokens`). None leaves
+    /// the served model's own ceiling: another release's protocol bound is not this model's.
+    pub max_tokens: Option<usize>,
     /// The cap on requested logprobs, vLLM's `--max-logprobs`: 20 by default, `-1` for no cap.
     ///
     /// `usize::MAX` is how "no cap" is carried: the router compares each request against it.
@@ -771,13 +679,6 @@ pub struct ServeOptions {
     /// control channel. See [ServeEngine].
     #[cfg(feature = "tp4-serve")]
     pub tp4: Option<Tp4ServeOptions>,
-    /// The device-arm group this process is one rank of, when `--rank` was given.
-    ///
-    /// `None` is a single-process run. `Some` means this process is one rank of the Inkling-2-Small
-    /// device arm: rank 0 owns HTTP, the tokenizer and the control channel, and every rank holds
-    /// its own device state and mirrors the token ids rank 0 admits. The device arm's rank file
-    /// comes from [GroupOptions::converted].
-    pub group: Option<GroupOptions>,
     /// Dory's latent-recurrence group, when `--recurrence-rank` was given.
     ///
     /// `None` is one process serving the whole model. `Some` means this process runs its share
@@ -804,6 +705,13 @@ pub struct ServeOptions {
 }
 
 impl ServeOptions {
+    /// The output ceiling for a model whose own ceiling is `model`: the operator's
+    /// `--max-tokens` when named, never above the model's.
+    #[must_use]
+    pub fn output_ceiling(&self, model: usize) -> usize {
+        self.max_tokens.map_or(model, |named| named.min(model))
+    }
+
     /// Parses the arguments that follow the `serve` subcommand.
     ///
     /// # Errors
@@ -814,6 +722,11 @@ impl ServeOptions {
         let mut cli =
             ServeArgs::try_parse_from(std::iter::once("sparkflash serve".to_owned()).chain(args))
                 .map_err(|error| error.to_string())?;
+        if let Some(flag) = cli.retired_group_flag() {
+            return Err(format!(
+                "{flag} is retired: it formed the Inkling device group, and Inkling serves as a --tp4-rank group on the base; see scripts/serve-four-node.sh"
+            ));
+        }
         // A packed model's released config names its architecture. When the operator passed a
         // checkpoint and no --model, read that document before the flag checks below, so a
         // checkpoint whose parts this build carries is served by its own arm rather than being
@@ -828,7 +741,10 @@ impl ServeOptions {
                 // server launches no kernel, so the loadable-image check belongs to the boot
                 // plan check (`check_checkpoint_plan`) and not to detection: a DeepSeek
                 // checkpoint with no SPARKFLASH_CUBINS still serves on the host.
-                if pack.is_reference() {
+                if pack.is_reference()
+                    || pack.is_base()
+                    || sparkflash_model::peek_profile().runtime.on_base == Some(true)
+                {
                     // Keep `cli.model` unset so `run` takes the V4.1 reference/TP4 path.
                 } else {
                     let missing = pack::Pack::missing_parts(&directory);
@@ -857,25 +773,88 @@ impl ServeOptions {
                         config.display()
                     )
                 })?;
-                let plan = EnginePlan::from_path(&config, Target::Sm121, 1, 0)
-                    .map_err(|error| format!("--checkpoint {}: {error}", directory.display()))?;
-                let parts = crate::dynamic::unsupported_parts(&architecture);
-                if !parts.is_empty() {
-                    let names: Vec<String> = parts.iter().map(ToString::to_string).collect();
-                    return Err(format!(
-                        "--checkpoint {} (model_type {:?}) names parts the dynamic host path does not execute: {}",
-                        directory.display(),
-                        architecture.family,
-                        names.join(", ")
-                    ));
+                // A `--tp4-rank` group serves it on the base when its layout (derived from the
+                // shared naming when no file describes it) opens there (doc 09 D139): `cli.model`
+                // stays unset, as a base pack's does. Every rank parses these arguments, so each
+                // registers the same derived layout before it reads a weight.
+                #[cfg(feature = "tp4-serve")]
+                let on_base = match cli.tp4_rank {
+                    Some(rank) => match dynamic::base_route(
+                        &directory,
+                        &text,
+                        &architecture,
+                        cli.tp4_world_size.unwrap_or(4),
+                        rank,
+                    )? {
+                        None => true,
+                        Some(reason) => {
+                            eprintln!(
+                                "sparkflash serve: {} is not served on the base: {reason}",
+                                directory.display()
+                            );
+                            false
+                        }
+                    },
+                    None => false,
+                };
+                #[cfg(not(feature = "tp4-serve"))]
+                let on_base = false;
+                if !on_base {
+                    Self::novel_model(&mut cli, &directory, &config, &architecture)?;
                 }
-                let _ = plan;
-                cli.model = Some(dynamic::directory_id(&directory));
             }
         }
+        Self::with_model(cli)
+    }
+
+    /// A checkpoint no pack detects and the base does not serve: its plan, the host path's
+    /// parts, and the dynamic path's id.
+    fn novel_model(
+        cli: &mut ServeArgs,
+        directory: &Path,
+        config: &Path,
+        architecture: &Architecture,
+    ) -> Result<(), String> {
+        let plan = EnginePlan::from_path(config, Target::Sm121, 1, 0)
+            .map_err(|error| format!("--checkpoint {}: {error}", directory.display()))?;
+        let parts = crate::dynamic::unsupported_parts(architecture);
+        if !parts.is_empty() {
+            let names: Vec<String> = parts.iter().map(ToString::to_string).collect();
+            return Err(format!(
+                "--checkpoint {} (model_type {:?}) names parts the dynamic host path does not execute: {}",
+                directory.display(),
+                architecture.family,
+                names.join(", ")
+            ));
+        }
+        let _ = plan;
+        cli.model = Some(dynamic::directory_id(directory));
+        Ok(())
+    }
+
+    /// The options from parsed arguments whose model (a pack, the dynamic path's id, or the
+    /// base's `None`) is settled.
+    fn with_model(mut cli: ServeArgs) -> Result<Self, String> {
         // A registry model name selects a pack; the default DeepSeek arm is a pack identity but
         // not a PackArm, so the packed-model flag checks below are keyed on `is_arm`.
         let pack = cli.model.as_deref().and_then(pack::Pack::named);
+        // A family served by the base's engine is selected by its checkpoint, not by a pack:
+        // its name still resolves (so `--model` keeps working), and the run takes the base's
+        // path with the checkpoint's own description. Without a checkpoint there is nothing to
+        // describe, so the name is refused rather than served as the wrong family.
+        let pack = match pack {
+            Some(base) if base.is_base() => {
+                if cli.checkpoint.is_none() {
+                    return Err(format!(
+                        "--model {}: this family serves on the base from its own checkpoint; pass --checkpoint <dir>",
+                        cli.model.as_deref().unwrap_or_default()
+                    ));
+                }
+                cli.model = None;
+                None
+            }
+            other => other,
+        };
         // A `--tp4-rank` group whose arm opens its ranks as lanes steps the lanes its registration
         // states ([sparkflash_model::GroupDefaults::lanes]) unless the operator gives
         // --concurrency (1 serves one request at a time). A pack group's real width is its arm's
@@ -894,13 +873,6 @@ impl ServeOptions {
         // A model no pack names resolves through the dynamic path, whose shared dense device arm
         // steps lanes; the dynamic path refuses the lane knobs for every other family it serves.
         let dynamic_model = pack.is_none() && cli.model.is_some() && !cli.synthetic;
-        let group = group_from_cli(
-            cli.rank,
-            cli.world,
-            cli.peer.as_deref(),
-            cli.control_port,
-            cli.converted.clone(),
-        )?;
         let tokenizer = cli.tokenizer;
         let mut checkpoint = cli.checkpoint;
         // A model id names its snapshot through the hub cache. Resolve it before the
@@ -929,55 +901,6 @@ impl ServeOptions {
                         });
                     }
                 }
-            }
-        }
-        if let Some(group) = group.as_ref() {
-            if cli.synthetic {
-                return Err(
-                    "--rank cannot be combined with --synthetic: the device arm serves the converted ranks of a released checkpoint, and the synthetic tiny plan is a single-process path"
-                        .to_owned(),
-                );
-            }
-            if checkpoint.is_none() {
-                return Err(
-                    "--rank requires --checkpoint DIR: every rank reads the released checkpoint's configuration"
-                        .to_owned(),
-                );
-            }
-            if !pack.is_some_and(pack::Pack::is_inkling) {
-                return Err(format!(
-                    "--rank serves the Inkling-2-Small device arm; {} names another model. Its four-rank group reads converted rank files with --converted and its collective with --peer",
-                    cli.model.as_deref().unwrap_or("this checkpoint")
-                ));
-            }
-            if cli.recurrence_rank.is_some() {
-                return Err(
-                    "--rank and --recurrence-rank are different groups: choose one".to_owned(),
-                );
-            }
-            #[cfg(feature = "tp4-serve")]
-            if cli.tp4_rank.is_some() {
-                return Err(
-                    "--rank (the device arm's group) and --tp4-rank (the DeepSeek host group) are different groups: choose one"
-                        .to_owned(),
-                );
-            }
-            if cli.continuous_batching {
-                return Err(
-                    "--continuous-batching cannot be combined with --rank: the group runs one request at a time so every rank sees the same token sequence, and batching a different request into the group would desync it"
-                        .to_owned(),
-                );
-            }
-            // Fused lanes are the one way a group serves several requests: rank 0 sends each lane's
-            // prompt and every step's members, so the ranks step the same rows in the same order.
-            if concurrency != 1 && !fuse_batch {
-                return Err(
-                    "--concurrency cannot be combined with --rank unless --fuse-batch steps the requests as lanes: the group runs one sequence across every rank, so a second worker would interleave two different token sequences"
-                        .to_owned(),
-                );
-            }
-            if group.control.port() == 0 {
-                return Err("--control-port needs a non-zero port".to_owned());
             }
         }
         // An empty key would authenticate only an empty bearer token; refuse it at parse time
@@ -1078,10 +1001,7 @@ impl ServeOptions {
                 sparkflash_serve::host::DEFAULT_QUEUE
             ));
         }
-        // The Inkling device group fuses its own lanes: rank 0's engine steps every waiting
-        // request's row in one walk and broadcasts each step, so the group takes both knobs.
-        let fused_group = fuse_batch && group.is_some();
-        if fuse_batch && !packed && !fused_group && !dynamic_model {
+        if fuse_batch && !packed && !dynamic_model {
             return Err("--fuse-batch is the packed model\u{27}s knob; the V4.1 engine batches with --continuous-batching".to_owned());
         }
         if fuse_batch && concurrency < 2 {
@@ -1098,12 +1018,7 @@ impl ServeOptions {
         }
         // Dory's latent-recurrence group holds one sequence lane a concurrent request on every
         // rank; one Dory process stays serial.
-        if !packed
-            && concurrency != 1
-            && cli.recurrence_rank.is_none()
-            && !fused_group
-            && !dynamic_model
-        {
+        if !packed && concurrency != 1 && cli.recurrence_rank.is_none() && !dynamic_model {
             return Err(
                 "--concurrency is the packed-model host driver's knob; the V4.1 engine uses --continuous-batching/--max-batch"
                     .to_owned(),
@@ -1223,9 +1138,9 @@ impl ServeOptions {
             // shared dense device arm and refuses it by name for every other family.
             let pack = pack::Pack::named(model);
             #[cfg(feature = "tp4-serve")]
-            let in_group = cli.tp4_rank.is_some() || group.is_some();
+            let in_group = cli.tp4_rank.is_some();
             #[cfg(not(feature = "tp4-serve"))]
-            let in_group = group.is_some();
+            let in_group = false;
             if !unsupported.is_empty() {
                 return Err(format!(
                     "--model {model} serves its own pack: {} cannot be combined with it",
@@ -1236,7 +1151,6 @@ impl ServeOptions {
             if let Some(pack) = pack {
                 let unapplied = pack.unapplied(
                     in_group,
-                    group.is_some(),
                     concurrency,
                     fuse_batch,
                     cli.kv_budget_gib.is_some(),
@@ -1246,8 +1160,7 @@ impl ServeOptions {
                         "--model {model} {} does not apply {}; it is refused rather than ignored",
                         if in_group {
                             "in a tensor-parallel group, which serves one request at a time \
-                             unless it is the Inkling device group or the GLM group stepping \
-                             --fuse-batch lanes,"
+                             unless its arm steps --fuse-batch lanes,"
                         } else {
                             "at TP=1"
                         },
@@ -1256,13 +1169,6 @@ impl ServeOptions {
                 }
             }
         }
-        // A fused group opens one lane a concurrent request on every rank.
-        let group = group.map(|mut group| {
-            if fuse_batch {
-                group.lanes = concurrency;
-            }
-            group
-        });
         match (cli.synthetic, checkpoint) {
             (true, Some(_)) => Err(
                 "--synthetic and --checkpoint cannot both be given: --synthetic serves the tiny synthetic plan and --checkpoint serves a real sharded checkpoint, so choose one"
@@ -1291,7 +1197,6 @@ impl ServeOptions {
                 engram_dir: cli.engram_dir,
                 #[cfg(feature = "tp4-serve")]
                 tp4,
-                group,
                 recurrence,
                 api_key: cli.api_key,
                 cors,
@@ -1404,9 +1309,9 @@ struct ServeArgs {
     /// output.
     #[arg(long, value_name = "FILE")]
     tokenizer: Option<PathBuf>,
-    /// The ceiling on tokens generated for one request.
-    #[arg(long, value_name = "N", default_value_t = MODEL_MAX_OUTPUT_TOKENS)]
-    max_tokens: usize,
+    /// The ceiling on tokens generated for one request (default: the served model's own).
+    #[arg(long, value_name = "N")]
+    max_tokens: Option<usize>,
     /// The cap on requested logprobs, vLLM's `--max-logprobs`.
     ///
     /// A request asking for more, or for the whole vocabulary with `logprobs=-1`, is refused with
@@ -1598,24 +1503,22 @@ struct ServeArgs {
     #[cfg(feature = "tp4-serve")]
     #[arg(long, value_name = "DIR", requires = "tp4_device")]
     tp4_evidence_dir: Option<PathBuf>,
-    /// This process's rank in a device-arm group (the Inkling-2-Small four-rank server).
-    ///
-    /// One process serves one rank: rank 0 binds HTTP and the control channel, ranks 1-3 mirror
-    /// its prefill and decode on their own resident device state. --peer lists every rank's
-    /// collective address in rank order; --converted names the directory of converted rank files.
-    #[arg(long, value_name = "N")]
+    /// Retired with the Inkling device group: Inkling serves as a `--tp4-rank` group on the
+    /// base. Parsed only so its use is refused by name ([ServeArgs::retired_group_flag]) rather
+    /// than reported as an unknown flag with no pointer to its replacement.
+    #[arg(long, value_name = "N", hide = true)]
     rank: Option<usize>,
-    /// The number of ranks in the group; default the --peer list's length.
-    #[arg(long, value_name = "N")]
+    /// Retired with the Inkling device group (see `rank`).
+    #[arg(long, value_name = "N", hide = true)]
     world: Option<usize>,
-    /// Every rank's collective address, in rank order, comma separated (host:port each).
-    #[arg(long, value_name = "ADDR,ADDR")]
+    /// Retired with the Inkling device group (see `rank`).
+    #[arg(long, value_name = "ADDR,ADDR", hide = true)]
     peer: Option<String>,
-    /// The control port rank 0 binds at its own peer address; default 29700.
-    #[arg(long, value_name = "PORT")]
+    /// Retired with the Inkling device group (see `rank`).
+    #[arg(long, value_name = "PORT", hide = true)]
     control_port: Option<u16>,
-    /// The directory holding the converted rank files (rank-R-of-W.bin).
-    #[arg(long, value_name = "DIR")]
+    /// Retired with the Inkling device group (see `rank`).
+    #[arg(long, value_name = "DIR", hide = true)]
     converted: Option<PathBuf>,
     /// This process's rank in Dory's latent-recurrence group (Dory checkpoints only).
     ///
@@ -1640,6 +1543,23 @@ struct ServeArgs {
     /// drafts. Default 16 from three ranks, else 0.
     #[arg(long, value_name = "N")]
     recurrence_draft_lanes: Option<usize>,
+}
+
+impl ServeArgs {
+    /// The first retired Inkling device-group flag given, if any. Each is refused by name: the
+    /// group they formed went with the Inkling crate, and accepting one without forming it would
+    /// serve something other than what was asked.
+    fn retired_group_flag(&self) -> Option<&'static str> {
+        [
+            ("--rank", self.rank.is_some()),
+            ("--world", self.world.is_some()),
+            ("--peer", self.peer.is_some()),
+            ("--control-port", self.control_port.is_some()),
+            ("--converted", self.converted.is_some()),
+        ]
+        .into_iter()
+        .find_map(|(flag, given)| given.then_some(flag))
+    }
 }
 
 /// What the engine thread builds: a configuration, where its weights come from, and the tokenizer.
@@ -1674,6 +1594,8 @@ enum Weights {
         dir: PathBuf,
         /// The index file describing them.
         index: PathBuf,
+        /// A described config ([sparkflash_engine::described::checkpoint_config]): read by layout.
+        layout: bool,
     },
     /// Test-only: every weight byte is zero, so the forward's logits are finite (all-zero) and the
     /// acceptance rule has a genuinely measurable served path without a checkpoint.
@@ -1719,16 +1641,17 @@ fn checkpoint_recipe(path: &Path, tokenizer: &Path) -> Result<Recipe, String> {
             config_path.display()
         )
     })?;
-    let config = ModelConfig::from_json(&text).map_err(|error| {
-        format!(
-            "--checkpoint {}: {} is not a usable model configuration: {error}",
-            dir.display(),
-            config_path.display()
-        )
-    })?;
+    let (config, layout) =
+        sparkflash_engine::described::checkpoint_config(&text).map_err(|error| {
+            format!(
+                "--checkpoint {}: {} is not a usable model configuration: {error}",
+                dir.display(),
+                config_path.display()
+            )
+        })?;
     Ok(Recipe {
         config,
-        weights: Weights::Checkpoint { dir, index },
+        weights: Weights::Checkpoint { dir, index, layout },
         tokenizer: tokenizer.to_path_buf(),
         // The caller attaches --engram-dir after resolving the source; a checkpoint recipe
         // itself does not know where a packed store lives.
@@ -3307,21 +3230,15 @@ fn build_engine(recipe: &Recipe, element_limit: usize) -> Result<InferenceEngine
             &plan,
             SYNTHETIC_WEIGHT_SEED,
         ))),
-        Weights::Checkpoint { dir, index } => {
-            // The reference pass decodes the *stored* forms: `wo_a` is F8E4M3 plus its own scale
-            // grid, exactly as the plan names it. [ReferenceWeights] is the source that serves
-            // those bytes and verifies the checkpoint first; the loader's `get` instead converts
-            // `wo_a` to BF16 with the scale applied, which a F8E4M3 spec then reads as twice the
-            // bytes it expects (linalg::decode_by_name -> quant::check_len). Serving through the
-            // converted form failed on layer 0, and this is the seam that used to do it.
-            let reference = ReferenceWeights::open(dir, index, &plan).map_err(|error| {
-                format!(
-                    "--checkpoint {}: the shards do not match the planned model: {error}",
-                    dir.display()
-                )
-            })?;
-            Box::new(reference)
-        }
+        Weights::Checkpoint { dir, index, layout } => sparkflash_engine::loader::reference_source(
+            dir, index, &plan, *layout,
+        )
+        .map_err(|error| {
+            format!(
+                "--checkpoint {}: the shards do not match the planned model: {error}",
+                dir.display()
+            )
+        })?,
         #[cfg(all(test, panic = "unwind"))]
         Weights::Panicking { seed, name } => Box::new(PanickingSource {
             name,
@@ -3335,273 +3252,6 @@ fn build_engine(recipe: &Recipe, element_limit: usize) -> Result<InferenceEngine
     };
     InferenceEngine::new(recipe.config.clone(), source, element_limit)
         .map_err(|error| format!("cannot build the reference engine: {error}"))
-}
-
-// ---------------------------------------------------------------------------------------
-// Logprob arithmetic
-// ---------------------------------------------------------------------------------------
-//
-// vLLM's default `logprobs_mode` is "raw_logprobs": a reported logprob is the log-softmax of the
-// *raw* logits, before temperature and before any penalty. That is what this section computes from
-// the `StepOutput.logits` the reference pass already returns (the raw logits of the position it
-// just fed). The logits are f32; the softmax accumulates in f64 so a 129,280-entry row does not
-// lose the sum to f32 rounding, and every entry is `logit - max - ln(sum)`, which makes the row a
-// distribution even when the logits are large.
-//
-// Everything here is gated on the request: a request that asked for no logprobs runs the loop
-// below with `want_sample` and `want_prompt` false, so no row is normalised and no string is
-// decoded. A request for the whole vocabulary is O(vocabulary) per position by definition; a
-// prompt-logprobs request costs one pass over the prompt in bounded spans, not one re-forward per
-// position (see [`prompt_logprobs_pass`]).
-
-/// The log-softmax of one raw-logit row, in output-token-id order.
-pub(crate) fn log_softmax(logits: &[f32]) -> Vec<f32> {
-    let max = logits
-        .iter()
-        .copied()
-        .filter(|value| value.is_finite())
-        .fold(f32::NEG_INFINITY, f32::max);
-    // An all-masked row has no distribution; reporting the floor for every token is the only
-    // honest answer, and the API layer clamps `-inf` to -9999 on the wire.
-    if !max.is_finite() {
-        return vec![f32::NEG_INFINITY; logits.len()];
-    }
-    let sum: f64 = logits
-        .iter()
-        .map(|&value| ((value - max) as f64).exp())
-        .sum();
-    if !(sum.is_finite() && sum > 0.0) {
-        return vec![f32::NEG_INFINITY; logits.len()];
-    }
-    let log_sum = sum.ln();
-    logits
-        .iter()
-        .map(|&value| ((value - max) as f64 - log_sum) as f32)
-        .collect()
-}
-
-/// The 1-based competition rank of `token_logprob` in the row: one plus the number of tokens with a
-/// strictly greater logprob, so tied tokens share a rank. That is vLLM's rank.
-pub(crate) fn competition_rank(logprobs: &[f32], token_logprob: f32) -> u32 {
-    let greater = logprobs
-        .iter()
-        .filter(|&&value| value > token_logprob)
-        .count();
-    u32::try_from(greater).unwrap_or(u32::MAX).saturating_add(1)
-}
-
-/// Descending logprob, ties broken by ascending token id.
-///
-/// The tie-break is what makes a tie deterministic: two tokens with the same logprob are reported
-/// in token-id order, so the same request produces the same `top_logprobs` every time.
-pub(crate) fn compare_logprobs(logprobs: &[f32], left: usize, right: usize) -> std::cmp::Ordering {
-    logprobs[right]
-        .partial_cmp(&logprobs[left])
-        .unwrap_or(std::cmp::Ordering::Equal)
-        .then_with(|| left.cmp(&right))
-}
-
-/// The indices of the `k` largest logprobs, in descending order.
-pub(crate) fn top_k_indices(logprobs: &[f32], k: usize) -> Vec<usize> {
-    let k = k.min(logprobs.len());
-    if k == 0 {
-        return Vec::new();
-    }
-    let mut order: Vec<usize> = (0..logprobs.len()).collect();
-    if k < order.len() {
-        order.select_nth_unstable_by(k, |left, right| compare_logprobs(logprobs, *left, *right));
-        order.truncate(k);
-    }
-    order.sort_unstable_by(|left, right| compare_logprobs(logprobs, *left, *right));
-    order
-}
-
-/// Collapses duplicate token ids the way vLLM's logprob dict does: the first insertion position is
-/// kept and the later value overwrites it. Only the rank can differ for one id, so this is what
-/// gives the sampled token the top-k positional rank when it also appears in the top-k.
-fn collapse_entries(
-    entries: Vec<sparkflash_api::LogprobAlternative>,
-) -> Vec<sparkflash_api::LogprobAlternative> {
-    let mut collapsed: Vec<sparkflash_api::LogprobAlternative> = Vec::with_capacity(entries.len());
-    let mut positions: HashMap<u32, usize> = HashMap::with_capacity(entries.len());
-    for entry in entries {
-        match positions.get(&entry.token_id) {
-            Some(&index) => collapsed[index] = entry,
-            None => {
-                positions.insert(entry.token_id, collapsed.len());
-                collapsed.push(entry);
-            }
-        }
-    }
-    collapsed
-}
-
-/// Decodes token ids the way vLLM decodes a logprob token: one id at a time, with the preceding
-/// sequence ids as context, because a byte-fallback token that completes a multi-byte UTF-8
-/// character decodes to a replacement glyph on its own.
-///
-/// Single-token decodes that are already complete text are cached: they do not depend on the
-/// context, and a top-k's alternatives recur at every position.
-struct LogprobDecoder<'a> {
-    /// Decodes a token-id slice to text. A closure rather than the tokenizer itself so the
-    /// arithmetic and the correction are host-testable without a tokenizer file.
-    decode_ids: &'a dyn Fn(&[u32]) -> Result<String, String>,
-    /// The last (up to four) sequence ids before the position being decoded; vLLM's context depth.
-    context: Vec<u32>,
-    /// Complete single-token decodes, by token id.
-    clean: HashMap<u32, String>,
-}
-
-impl<'a> LogprobDecoder<'a> {
-    fn new(decode_ids: &'a dyn Fn(&[u32]) -> Result<String, String>) -> Self {
-        Self {
-            decode_ids,
-            context: Vec::new(),
-            clean: HashMap::new(),
-        }
-    }
-
-    /// Decodes one id against the current context, without advancing the context.
-    fn decode(&mut self, token_id: u32) -> Result<String, String> {
-        if let Some(text) = self.clean.get(&token_id) {
-            return Ok(text.clone());
-        }
-        let raw = (self.decode_ids)(&[token_id])?;
-        if raw.ends_with('\u{FFFD}') {
-            return self.corrected(token_id);
-        }
-        self.clean.insert(token_id, raw.clone());
-        Ok(raw)
-    }
-
-    /// Makes `token_id` the newest context id: the next position's tokens are decoded after it.
-    fn push(&mut self, token_id: u32) {
-        self.context.push(token_id);
-        if self.context.len() > 4 {
-            self.context.remove(0);
-        }
-    }
-
-    /// vLLM's byte-fallback correction: retry the decode with up to four preceding ids until the
-    /// text no longer ends in a replacement glyph, then report the part of that decode the clean
-    /// prefix did not already carry.
-    fn corrected(&self, token_id: u32) -> Result<String, String> {
-        let available = self.context.len().min(4);
-        for count in 1..=available {
-            let start = self.context.len() - count;
-            let mut ids: Vec<u32> = self.context[start..].to_vec();
-            ids.push(token_id);
-            let Ok(full) = (self.decode_ids)(&ids) else {
-                continue;
-            };
-            if full.ends_with('\u{FFFD}') {
-                continue;
-            }
-            // Byte-fallback context tokens decode to a replacement glyph; the clean prefix is the
-            // start of the trailing run that is not one of those.
-            let mut clean_end = count;
-            for index in (0..count).rev() {
-                match (self.decode_ids)(&[self.context[start + index]]) {
-                    Ok(text) if text.ends_with('\u{FFFD}') => clean_end = index,
-                    _ => break,
-                }
-            }
-            let clean_prefix = if clean_end == 0 {
-                String::new()
-            } else {
-                (self.decode_ids)(&self.context[start..start + clean_end]).unwrap_or_default()
-            };
-            return Ok(match full.strip_prefix(clean_prefix.as_str()) {
-                Some(rest) => rest.to_owned(),
-                None => {
-                    let common = common_prefix_bytes(&clean_prefix, &full);
-                    full[common..].to_owned()
-                }
-            });
-        }
-        Ok(String::new())
-    }
-}
-
-/// The length in bytes of the longest common prefix of two strings.
-/// Builds one position's [`TokenLogprob`] from its log-softmax row.
-fn token_logprob(
-    logprobs: &[f32],
-    token_id: u32,
-    token: String,
-    selection: Option<LogprobSelection>,
-    token_ids: &[u32],
-    decoder: &mut LogprobDecoder<'_>,
-) -> Result<TokenLogprob, String> {
-    let token_logprob = logprobs
-        .get(token_id as usize)
-        .copied()
-        .unwrap_or(f32::NEG_INFINITY);
-    let unranked = token_ids.is_empty() && matches!(selection, Some(LogprobSelection::All));
-    let rank = if unranked {
-        None
-    } else {
-        Some(competition_rank(logprobs, token_logprob))
-    };
-    let mut entries = vec![sparkflash_api::LogprobAlternative {
-        token_id,
-        token: token.clone(),
-        logprob: token_logprob,
-        rank,
-    }];
-    if !token_ids.is_empty() {
-        // vLLM's `logprob_token_ids`: the sampled token first, then the requested ids in request
-        // order, each with its positional rank.
-        for (index, &requested) in token_ids.iter().enumerate() {
-            let Some(&value) = logprobs.get(requested as usize) else {
-                continue;
-            };
-            entries.push(sparkflash_api::LogprobAlternative {
-                token_id: requested,
-                token: decoder.decode(requested)?,
-                logprob: value,
-                rank: Some(u32::try_from(index + 1).unwrap_or(u32::MAX)),
-            });
-        }
-    } else {
-        match selection {
-            // No alternatives: the position's own token is all that was asked for.
-            None => {}
-            Some(LogprobSelection::All) => {
-                // The whole vocabulary, id-ordered and unranked: -1's "unsorted and unranked".
-                entries.clear();
-                for (index, &value) in logprobs.iter().enumerate() {
-                    entries.push(sparkflash_api::LogprobAlternative {
-                        token_id: u32::try_from(index).unwrap_or(u32::MAX),
-                        token: decoder.decode(u32::try_from(index).unwrap_or(u32::MAX))?,
-                        logprob: value,
-                        rank: None,
-                    });
-                }
-            }
-            Some(LogprobSelection::Top(count)) => {
-                for (position, index) in top_k_indices(logprobs, count as usize)
-                    .into_iter()
-                    .enumerate()
-                {
-                    entries.push(sparkflash_api::LogprobAlternative {
-                        token_id: u32::try_from(index).unwrap_or(u32::MAX),
-                        token: decoder.decode(u32::try_from(index).unwrap_or(u32::MAX))?,
-                        logprob: logprobs[index],
-                        rank: Some(u32::try_from(position + 1).unwrap_or(u32::MAX)),
-                    });
-                }
-                entries = collapse_entries(entries);
-            }
-        }
-    }
-    Ok(TokenLogprob {
-        token_id,
-        token,
-        logprob: token_logprob,
-        rank,
-        top: entries,
-    })
 }
 
 /// The peak logits rows one prompt-logprobs span may hold: 1 << 22 f32 values (16 MiB).
@@ -4030,6 +3680,11 @@ fn tp4_rank_config(
         element_limit: options.element_limit,
         context: options.context.unwrap_or(default_context),
         timeout,
+        // The Engram n-grams hash over the tokenizer's compressed map on every rank.
+        tokenizer: options
+            .tokenizer
+            .clone()
+            .or_else(|| default_tokenizer().ok()),
     })
 }
 
@@ -4148,6 +3803,7 @@ fn open_tp4_rank(config: &Tp4RankConfig) -> Result<Box<dyn Tp4RankApi>, String> 
         element_limit: config.element_limit,
         resident_cache: true,
         timeout: config.timeout,
+        tokenizer: config.tokenizer.clone(),
     })
     .map_err(|error| format!("TP=4 rank {} open failed: {error}", config.rank))?;
     Ok(Box::new(HostTp4Rank { rank }))
@@ -4259,69 +3915,6 @@ fn with_group_doorbell(
             )),
         }
     }
-}
-
-/// The latent cache the GLM window needs: E4M3 by default (vLLM's `fp8_ds_mla` trade), or f32
-/// for the expansion's exact arithmetic at a smaller window.
-///
-/// `attention.latent_cache` is the file's setting and `SPARKFLASH_GLM_LATENT_CACHE` its alias
-/// (the typed profile raises the latter to one of the three modes). `auto` is the release's own
-/// choice, which is the E4M3 latent, and the older `SPARKFLASH_GLM_KV_CACHE` spelling still
-/// selects f32 when the profile leaves the arms of `auto` open. The mode is resolved here, in the
-/// process that reads the environment, and handed to the arm's rank opener.
-#[cfg(feature = "tp4-serve")]
-fn glm_latent_cache() -> Result<LatentCache, String> {
-    match sparkflash_model::active_profile().attention.latent_cache {
-        Some(sparkflash_model::profile::LatentCacheMode::F32) => Ok(LatentCache::F32),
-        Some(sparkflash_model::profile::LatentCacheMode::Fp8) => Ok(LatentCache::Fp8),
-        Some(sparkflash_model::profile::LatentCacheMode::Auto) | None => {
-            match std::env::var("SPARKFLASH_GLM_KV_CACHE").as_deref() {
-                Ok("f32") => Ok(LatentCache::F32),
-                Ok("fp8") | Err(_) => Ok(LatentCache::Fp8),
-                Ok(other) => Err(format!(
-                    "SPARKFLASH_GLM_KV_CACHE={other} is neither fp8 nor f32"
-                )),
-            }
-        }
-    }
-}
-
-/// Opens one GLM-5.3-Flash rank of the serve-owned group serving one request at a time.
-///
-/// The construction is the arm's ([sparkflash_model_glm5_next::rank::open_serve_rank]), which
-/// opens the rank and holds the step adapter that maps it onto the serve seam. The CLI supplies
-/// the collective's opener ([open_pack_collective]); the arithmetic and the step shape stay with
-/// the arm.
-#[cfg(feature = "tp4-serve")]
-fn open_glm_tp4_rank(config: &Tp4RankConfig) -> Result<Box<dyn Tp4RankApi>, String> {
-    let latent_cache = glm_latent_cache()?;
-    let open =
-        |cuda: &sparkflash_kernels::cuda_driver::Cuda, model: &str, hidden: usize, run: &str| {
-            open_pack_collective(config, cuda, model, hidden, run)
-        };
-    sparkflash_model_glm5_next::rank::open_serve_rank(config, latent_cache, open)
-}
-
-/// Opens one GLM-5.3-Flash rank of the serve-owned group stepping `lanes` fused lanes
-/// ([Glm5NextDeviceBackend::enable_group_fusion]).
-///
-/// The rank drafts as [open_glm_tp4_rank]'s does, so the two shapes serve the same tokens. Rank 0
-/// answers its backend, which broadcasts every lane's frames through the control hub before it
-/// runs them; a worker mirrors those frames over its own `lanes` lanes and answers `None` only if
-/// the channel's end is clean, which it never is: rank 0's exit ends it with an error.
-///
-/// [Glm5NextDeviceBackend::enable_group_fusion]: sparkflash_model_glm5_next::Glm5NextDeviceBackend::enable_group_fusion
-#[cfg(feature = "tp4-serve")]
-fn open_glm_lanes(
-    config: &Tp4RankConfig,
-    lanes: Option<usize>,
-) -> Result<(Option<Box<dyn sparkflash_model::ModelBackend>>, usize), String> {
-    let latent_cache = glm_latent_cache()?;
-    let open =
-        |cuda: &sparkflash_kernels::cuda_driver::Cuda, model: &str, hidden: usize, run: &str| {
-            open_pack_collective(config, cuda, model, hidden, run)
-        };
-    sparkflash_model_glm5_next::rank::open_lanes(config, lanes, latent_cache, open)
 }
 
 /// Opens one Qwen3.8-Flash-Next rank of a serve-owned tensor-parallel group of 2 or 4: its share
@@ -5448,7 +5041,11 @@ fn run_tp4(options: &ServeOptions, tp4: Tp4ServeOptions) -> ExitCode {
         tokenizer: recipe.tokenizer.clone(),
         open: open_tp4_rank,
     };
-    let driver = match Tp4Driver::start(spec, rank_config, options.max_tokens) {
+    let driver = match Tp4Driver::start(
+        spec,
+        rank_config,
+        options.max_tokens.unwrap_or(MODEL_MAX_OUTPUT_TOKENS),
+    ) {
         Ok(driver) => driver,
         Err(message) => {
             eprintln!("sparkflash serve: {message}");
@@ -5483,8 +5080,7 @@ fn run_tp4(options: &ServeOptions, tp4: Tp4ServeOptions) -> ExitCode {
         None
     };
     println!(
-        "sparkflash serve: TP={} rank 0/{} on {}; control {}; workers never detokenize",
-        tp4.world_size,
+        "sparkflash serve: TP=4 rank 0/{} on {}; control {}; workers never detokenize",
         tp4.world_size,
         tp4.peers
             .first()
@@ -5494,9 +5090,16 @@ fn run_tp4(options: &ServeOptions, tp4: Tp4ServeOptions) -> ExitCode {
     );
     // Same sharing rule as the reference path: the rank-0 engine thread feeds this exporter and
     // the router serves it.
+    // The card's id is the served weights', not the released default: this path builds its own
+    // state, and it served the released id for whatever it was handed until it asked the
+    // checkpoint. A family the base serves has no pack to select it, and a coverage sweep
+    // refuses to record a dump whose model disagrees with the card, so the id is load-bearing.
+    // The numerics key names the same model, so a finetune or another family never reports the
+    // released configuration's arithmetic.
+    let descriptor = served_descriptor(options.model.as_deref(), options.checkpoint.as_deref());
     // The host twin runs the reference arithmetic on every rank; no kernel is launched.
     let numerics = match announce_numerics(ConfigKey::tp(
-        sparkflash_model::DEFAULT_MODEL_ID,
+        descriptor.id.clone(),
         tp4.world_size,
         options.numerics,
         ARCH_HOST,
@@ -5510,7 +5113,7 @@ fn run_tp4(options: &ServeOptions, tp4: Tp4ServeOptions) -> ExitCode {
     let metrics = driver.metrics();
     let state = AppState::new(Arc::new(driver))
         .with_metrics(metrics)
-        .with_model_descriptor(Arc::new(sparkflash_model::default_model().clone()))
+        .with_model_descriptor(Arc::new(descriptor))
         .with_max_logprobs(options.max_logprobs)
         .with_tokenizer(seam)
         .with_api_key(options.api_key.clone())
@@ -5548,25 +5151,54 @@ fn run_tp4(options: &ServeOptions, tp4: Tp4ServeOptions) -> ExitCode {
 /// The reference and host-TP4 arms run no kernel, so `Catalogue` is the honest policy there;
 /// the device arm uses `Runtime`. A missing part is named with every reason before a weight is
 /// read, the same check the packed arms make.
-pub(super) fn check_checkpoint_plan(
-    checkpoint: &Path,
-    world: usize,
-    availability: Availability,
-) -> Result<(), String> {
+/// The checkpoint's plan at TP`world` (rank 0's), and the directory that holds it.
+fn checkpoint_plan(checkpoint: &Path, world: usize) -> Result<(EnginePlan, PathBuf), String> {
     let directory = if checkpoint.is_dir() {
         checkpoint.to_path_buf()
     } else {
         checkpoint.parent().unwrap_or(Path::new(".")).to_path_buf()
     };
     let config = directory.join(CHECKPOINT_CONFIG_NAME);
-    let plan = EnginePlan::from_path(&config, Target::Sm121, world, 0)
+    let plan = EnginePlan::walk_from_path(&config, Target::Sm121, world, 0)
         .map_err(|error| format!("--checkpoint {}: {error}", directory.display()))?;
+    Ok((plan, directory))
+}
+
+/// The model values of the checkpoint's plan at TP`world`, for a front that reads one before an
+/// epoch installs the plan.
+pub(super) fn checkpoint_values(
+    checkpoint: &Path,
+    world: usize,
+) -> Result<sparkflash_engine::config::ModelConfig, String> {
+    let (plan, directory) = checkpoint_plan(checkpoint, world)?;
+    sparkflash_deepseek_forward::plan::values_from_plan(&plan)
+        .map_err(|error| format!("--checkpoint {}: {error}", directory.display()))
+}
+
+pub(super) fn check_checkpoint_plan(
+    checkpoint: &Path,
+    world: usize,
+    availability: Availability,
+) -> Result<(), String> {
+    let (plan, directory) = checkpoint_plan(checkpoint, world)?;
     let resolver = KernelResolver::new(Target::Sm121, availability);
     // The DeepSeek device arm loads and runs the 14-patch tower, so its serving set keeps
     // Vision: a 16-patch document is still refused at boot. (The Qwen and GLM packs use
     // [serving_language] instead.) The catalogue's own boot_check still judges the whole plan.
+    // A tower the base cannot open (`tower_refusal`) is never bound: that serve refuses images
+    // by name, so its set is the language parts alone.
+    let towerless = sparkflash_deepseek_forward::plan::values_from_plan(&plan)
+        .ok()
+        .and_then(|values| crate::device_link::tower_refusal(&values));
+    let parts = match &towerless {
+        Some(refusal) => {
+            eprintln!("sparkflash serve: text only, images are refused: {refusal}");
+            sparkflash_ops::parts::serving_language(Target::Sm121)
+        }
+        None => serving(Target::Sm121),
+    };
     let failures = resolver
-        .boot_check_serving(&plan, &serving(Target::Sm121))
+        .boot_check_serving(&plan, &parts)
         .err()
         .unwrap_or_default();
     if failures.is_empty() {
@@ -5597,26 +5229,6 @@ fn check_serve_plan(engine: EngineChoice, checkpoint: Option<&Path>) -> Result<(
         return Ok(());
     };
     check_checkpoint_plan(checkpoint, 1, Availability::runtime_env())
-}
-
-/// The device arm's stored-combine limitation, named with the checkpoint it read.
-pub(super) fn check_device_arm_plan(checkpoint: &Path, world: usize) -> Result<(), String> {
-    let directory = if checkpoint.is_dir() {
-        checkpoint.to_path_buf()
-    } else {
-        checkpoint.parent().unwrap_or(Path::new(".")).to_path_buf()
-    };
-    let plan = EnginePlan::from_path(
-        &directory.join(CHECKPOINT_CONFIG_NAME),
-        Target::Sm121,
-        world,
-        0,
-    )
-    .map_err(|error| format!("--checkpoint {}: {error}", directory.display()))?;
-    if let Some(reason) = sparkflash_deepseek_forward::plan::device_arm_refusal(&plan) {
-        return Err(format!("--checkpoint {}: {reason}", directory.display()));
-    }
-    Ok(())
 }
 
 /// Load the default DeepSeek arm's typed profile and apply the declared environment overrides.
@@ -5760,7 +5372,11 @@ pub fn run(args: impl IntoIterator<Item = String>) -> ExitCode {
     );
     crate::bootlog::info(role, "serve.rs:5033", "Loading model from scratch...");
     let load_started = std::time::Instant::now();
-    let driver = match ReferenceDriver::start(&recipe, options.element_limit, options.max_tokens) {
+    let driver = match ReferenceDriver::start(
+        &recipe,
+        options.element_limit,
+        options.max_tokens.unwrap_or(MODEL_MAX_OUTPUT_TOKENS),
+    ) {
         Ok(driver) => driver,
         Err(message) => {
             eprintln!("sparkflash serve: {message}");
@@ -5844,9 +5460,49 @@ fn reference_descriptor(model: Option<&str>) -> sparkflash_model::ModelDescripto
             sparkflash_model::find_model(requested).map_or(requested, |known| known.id.as_str());
         if served != descriptor.id {
             descriptor.id = served.to_owned();
+            // The card's other widths come with the identity: a family's context is its own, and
+            // reporting the default arm's for another family's weights is the same mistake as
+            // reporting its id. A family this build has no card for keeps the default's, which is
+            // what a fine-tune of the default arm expects.
+            if let Some(known) = sparkflash_model::find_model(served) {
+                descriptor.context_tokens = known.context_tokens;
+                descriptor.max_output_tokens = known.max_output_tokens;
+            }
         }
     }
     descriptor
+}
+
+/// The descriptor for a serve: the operator's `--model` when given, else the family the
+/// checkpoint's own `config.json` names.
+///
+/// A family served by the base engine is selected by its checkpoint, and that path clears
+/// `--model` (there is no pack to select), so nothing would otherwise name the weights: the card
+/// answered as the default arm while serving GLM's checkpoint, and a client asking for GLM got a
+/// 404. The checkpoint's own configuration is the authority, which is the same detection
+/// `Pack::detect` uses to route a serve.
+fn served_descriptor(
+    model: Option<&str>,
+    checkpoint: Option<&std::path::Path>,
+) -> sparkflash_model::ModelDescriptor {
+    let detected = checkpoint.and_then(|directory| {
+        pack::Pack::detect(directory)
+            .map(|family| family.model_id().to_owned())
+            .or_else(|| family_of_checkpoint(directory))
+    });
+    reference_descriptor(model.or(detected.as_deref()))
+}
+
+/// The family a checkpoint's own `config.json` declares, whether or not this build carries a pack
+/// for it.
+///
+/// A family served by the base engine has no pack to select it (S1 deleted GLM's arm), and its
+/// document is then the only thing that names it: the registry's family lookup is the same one the
+/// pack route uses, minus the pack.
+fn family_of_checkpoint(directory: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(directory.join(CHECKPOINT_CONFIG_NAME)).ok()?;
+    let architecture = sparkflash_model::Architecture::from_json(&text).ok()?;
+    sparkflash_model::find_model_by_type(&architecture.family).map(|family| family.id.clone())
 }
 
 /// Loads the tokenizer seam, builds the app state and serves the router until stopped.
@@ -5877,7 +5533,7 @@ fn serve_with_engine(
             return ExitCode::from(EXIT_REFUSED);
         }
     };
-    let descriptor = reference_descriptor(options.model.as_deref());
+    let descriptor = served_descriptor(options.model.as_deref(), options.checkpoint.as_deref());
     // The reference engine and the M1 fake session run on the host; only the M2 session with a
     // cubin launches kernels.
     let arch = match (options.engine, options.device_cubin.is_some()) {
@@ -5898,12 +5554,13 @@ fn serve_with_engine(
 
 /// The output ceiling a serving process actually enforces and advertises.
 ///
-/// Three caps meet: the checkpoint's compiled bound, the operator's `--max-tokens`, and the
-/// allocated context (a generated token must still fit beside the prompt). The card used to
-/// publish the checkpoint bound even when `--max-tokens` was lower, so a client could request
+/// Three caps meet: the checkpoint's compiled bound, the operator's `--max-tokens` when named,
+/// and the allocated context (a generated token must still fit beside the prompt). The card used
+/// to publish the checkpoint bound even when `--max-tokens` was lower, so a client could request
 /// a budget the driver then silently clamped.
-fn output_ceiling(descriptor: usize, cli: usize, context: usize) -> usize {
-    descriptor.min(cli).min(context)
+fn output_ceiling(descriptor: usize, cli: Option<usize>, context: usize) -> usize {
+    cli.map_or(descriptor, |named| descriptor.min(named))
+        .min(context)
 }
 
 /// Builds the app state from an already chosen prompt seam and serves the router.
@@ -9012,36 +8669,18 @@ mod tests {
         .expect("the Qwen host arm applies both knobs");
         assert!(qwen.fuse_batch);
         assert_eq!(qwen.kv_budget_gib, Some(24));
-        // The GLM-5.3-Flash host arm applies both too: it fuses its sessions and sizes them
-        // against the budget.
-        let glm = parse(
-            sparkflash_model_glm5_next::MODEL_ID,
-            &[
-                "--concurrency",
-                "2",
-                "--fuse-batch",
-                "--kv-budget-gib",
-                "24",
-            ],
-        )
-        .expect("the GLM host arm applies both knobs");
-        assert!(glm.fuse_batch);
-        assert_eq!(glm.kv_budget_gib, Some(24));
-        // Concurrency itself is the host driver's, which every pack serves behind.
-        assert!(
-            parse(
-                sparkflash_model_glm5_next::MODEL_ID,
-                &["--concurrency", "2"]
-            )
-            .is_ok()
-        );
-        // A pack is named by its model id or its weights id, in any case.
+        // A family that serves on the base is named by its checkpoint, not by a pack: its model
+        // name still resolves to its registry entry, and naming it without a checkpoint is
+        // refused rather than served as the wrong family.
         let arm_id = |pack: pack::Pack| pack.arm().id();
         assert_eq!(
-            pack::Pack::named(&sparkflash_model_glm5_next::MODEL_ID.to_ascii_lowercase())
+            pack::Pack::named(&sparkflash_model::descriptor::GLM53_FLASH_ID.to_ascii_lowercase())
                 .map(arm_id),
             Some("GLM")
         );
+        let error = parse(sparkflash_model::descriptor::GLM53_FLASH_ID, &[])
+            .expect_err("a base-served family has no pack to serve");
+        assert!(error.contains("serves on the base"), "{error}");
         assert_eq!(
             pack::Pack::named(sparkflash_model_qwen4_exp::WEIGHTS_ID).map(arm_id),
             Some("Qwen")
@@ -9064,12 +8703,24 @@ mod tests {
     fn every_registry_model_id_and_weights_id_is_accepted_by_the_cli() {
         for model in sparkflash_model::MODELS.iter() {
             for id in [model.id.as_str(), model.weights_id.as_str()] {
-                let options = ServeOptions::parse(vec![
+                let parsed = ServeOptions::parse(vec![
                     "--model".to_owned(),
                     id.to_owned(),
                     "--synthetic".to_owned(),
-                ])
-                .unwrap_or_else(|error| panic!("--model {id}: {error}"));
+                ]);
+                // A family served on the base has no synthetic pack of its own: its name
+                // resolves, and the refusal says which path serves it.
+                if sparkflash_model::arm_for_weights(model.weights_id.as_str())
+                    .is_some_and(|arm| arm.source().route == sparkflash_model::Route::Base)
+                {
+                    let error = parsed.expect_err("a base-served family has no pack");
+                    assert!(
+                        error.contains("serves on the base"),
+                        "--model {id}: {error}"
+                    );
+                    continue;
+                }
+                let options = parsed.unwrap_or_else(|error| panic!("--model {id}: {error}"));
                 assert_eq!(options.model.as_deref(), Some(id));
             }
         }
@@ -9374,7 +9025,9 @@ mod tests {
     fn the_defaults_are_loopback_and_the_reference_caps() {
         let options = ServeOptions::parse(vec!["--synthetic".to_owned()]).expect("parses");
         assert_eq!(options.bind, SocketAddr::from(([127, 0, 0, 1], 8000)));
-        assert_eq!(options.max_tokens, MODEL_MAX_OUTPUT_TOKENS);
+        assert_eq!(options.max_tokens, None);
+        assert_eq!(options.output_ceiling(1_048_576), 1_048_576);
+        assert_eq!(options.output_ceiling(32_768), 32_768);
         assert_eq!(options.element_limit, REFERENCE_TENSOR_LIMIT);
         assert!(
             options.tokenizer.is_none(),
@@ -9781,8 +9434,6 @@ mod tests {
         assert_eq!(timing.decode_tok_per_s, 0.0, "no decode step ran");
     }
 
-    // ---- logprob arithmetic (host only, no tokenizer file) -------------------------------
-
     /// A decoder that spells one id per token: the arithmetic tests need no tokenizer file.
     fn spelling_decoder(ids: &[u32]) -> Result<String, String> {
         Ok(ids
@@ -9790,195 +9441,6 @@ mod tests {
             .map(|id| format!("t{id}"))
             .collect::<Vec<_>>()
             .join("|"))
-    }
-
-    #[test]
-    fn log_softmax_is_a_distribution_over_the_raw_logits() {
-        let row = log_softmax(&[0.0, 0.0, 0.0]);
-        let expected = -f64::from(3.0f32).ln() as f32;
-        for value in &row {
-            assert!((value - expected).abs() < 1e-6, "{value} != {expected}");
-        }
-        // A full-vocabulary row must still sum to one: the accumulation is f64, so the sum is not
-        // lost to the row's width.
-        let mut wide = vec![0.0f32; 129_280];
-        wide[7] = 40.0;
-        let total: f64 = log_softmax(&wide)
-            .iter()
-            .map(|value| f64::from(*value).exp())
-            .sum();
-        assert!(
-            (total - 1.0).abs() < 1e-6,
-            "a 129,280-entry row sums to {total}"
-        );
-        // An all-masked row has no distribution: every entry is the floor, never a NaN.
-        let masked = log_softmax(&[f32::NEG_INFINITY, f32::NEG_INFINITY]);
-        assert!(masked.iter().all(|value| *value == f32::NEG_INFINITY));
-    }
-
-    #[test]
-    fn ranks_are_vllms_competition_ranks() {
-        let row = [0.0f32, -0.1, -0.1, -2.0];
-        assert_eq!(competition_rank(&row, 0.0), 1);
-        assert_eq!(
-            competition_rank(&row, -0.1),
-            2,
-            "only the strictly greater token outranks it; the tie shares the rank"
-        );
-        assert_eq!(competition_rank(&row, -2.0), 4);
-    }
-
-    #[test]
-    fn top_k_ties_break_by_token_id_so_the_answer_is_deterministic() {
-        let row = [-1.0f32, -2.0, -2.0, -3.0];
-        assert_eq!(top_k_indices(&row, 2), vec![0, 1]);
-        for _ in 0..8 {
-            assert_eq!(
-                top_k_indices(&row, 2),
-                vec![0, 1],
-                "the tie-break is stable"
-            );
-        }
-        assert_eq!(top_k_indices(&row, 0), Vec::<usize>::new());
-        assert_eq!(
-            top_k_indices(&row, 99),
-            vec![0, 1, 2, 3],
-            "asking for more than the vocabulary reports the whole vocabulary in order"
-        );
-    }
-
-    #[test]
-    fn a_natural_top_k_reports_the_sampled_token_first_then_the_alternatives() {
-        let decode = spelling_decoder;
-        let mut decoder = LogprobDecoder::new(&decode);
-        let row = log_softmax(&[-1.0, -2.0, -3.0, -0.5]);
-        let entry = token_logprob(
-            &row,
-            3,
-            "t3".to_owned(),
-            Some(LogprobSelection::Top(2)),
-            &[],
-            &mut decoder,
-        )
-        .expect("the entry builds");
-        assert_eq!(entry.token_id, 3);
-        assert_eq!(entry.rank, Some(1), "the sampled token is the argmax here");
-        assert_eq!(entry.top[0].token_id, 3);
-        assert_eq!(
-            entry.top.len(),
-            2,
-            "the sampled token is also in the top-2, so it collapses to one entry and the map is \
-             sampled + one alternative"
-        );
-        assert_eq!(entry.top[0].rank, Some(1));
-        assert_eq!(entry.top[1].token_id, 0);
-        assert_eq!(entry.top[1].rank, Some(2));
-
-        let only_sampled = token_logprob(
-            &row,
-            1,
-            "t1".to_owned(),
-            Some(LogprobSelection::Top(0)),
-            &[],
-            &mut decoder,
-        )
-        .expect("the entry builds");
-        assert_eq!(
-            only_sampled.top.len(),
-            1,
-            "top_logprobs=0 is the token alone"
-        );
-        assert_eq!(only_sampled.top[0].token_id, 1);
-        assert_eq!(only_sampled.rank, Some(3), "one token outranks it");
-    }
-
-    #[test]
-    fn the_requested_token_ids_replace_the_natural_top_k() {
-        let decode = spelling_decoder;
-        let mut decoder = LogprobDecoder::new(&decode);
-        let row = log_softmax(&[-1.0, -2.0, -3.0, -0.5]);
-        let entry = token_logprob(
-            &row,
-            1,
-            "t1".to_owned(),
-            Some(LogprobSelection::Top(2)),
-            &[2, 3],
-            &mut decoder,
-        )
-        .expect("the entry builds");
-        let ids: Vec<u32> = entry
-            .top
-            .iter()
-            .map(|alternative| alternative.token_id)
-            .collect();
-        assert_eq!(
-            ids,
-            vec![1, 2, 3],
-            "sampled first, then the requested ids in order"
-        );
-        assert_eq!(entry.top[1].rank, Some(1));
-        assert_eq!(entry.top[2].rank, Some(2));
-    }
-
-    #[test]
-    fn whole_vocabulary_logprobs_are_id_ordered_and_unranked() {
-        let decode = spelling_decoder;
-        let mut decoder = LogprobDecoder::new(&decode);
-        let row = log_softmax(&[-1.0, -2.0, -3.0]);
-        let entry = token_logprob(
-            &row,
-            2,
-            "t2".to_owned(),
-            Some(LogprobSelection::All),
-            &[],
-            &mut decoder,
-        )
-        .expect("the entry builds");
-        assert_eq!(entry.top.len(), 3);
-        assert_eq!(entry.rank, None, "vLLM's -1 is unranked");
-        assert!(
-            entry
-                .top
-                .iter()
-                .all(|alternative| alternative.rank.is_none())
-        );
-        let ids: Vec<u32> = entry
-            .top
-            .iter()
-            .map(|alternative| alternative.token_id)
-            .collect();
-        assert_eq!(ids, vec![0, 1, 2], "id order, not logprob order");
-    }
-
-    #[test]
-    fn a_byte_fallback_token_gets_the_character_it_completes() {
-        let decode = |ids: &[u32]| -> Result<String, String> {
-            match ids {
-                [7] => Ok("\u{FFFD}".to_owned()),
-                [6] => Ok("\u{FFFD}".to_owned()),
-                [6, 7] => Ok("\u{e9}".to_owned()),
-                [8] => Ok("a".to_owned()),
-                other => spelling_decoder(other),
-            }
-        };
-        let mut decoder = LogprobDecoder::new(&decode);
-        assert_eq!(
-            decoder.decode(7).expect("decodes"),
-            "",
-            "a genuinely incomplete sequence has no text yet"
-        );
-        decoder.push(6);
-        assert_eq!(
-            decoder.decode(7).expect("decodes"),
-            "\u{e9}",
-            "with the preceding half in context the character is the correction, not a replacement"
-        );
-        assert_eq!(decoder.decode(8).expect("decodes"), "a");
-        assert_eq!(
-            decoder.decode(8).expect("decodes"),
-            "a",
-            "a clean decode is cached"
-        );
     }
 
     // ---- logprobs through the reference driver -------------------------------------------
@@ -10665,9 +10127,9 @@ mod engram_packed_store {
     }
 }
 
-#[cfg(all(test, feature = "tp4-serve"))]
-#[path = "../tests/unit/inkling_group_tests.rs"]
-mod inkling_group_tests;
+#[cfg(test)]
+#[path = "../tests/unit/retired_group_tests.rs"]
+mod retired_group_tests;
 
 #[cfg(all(test, feature = "tp4-serve"))]
 #[path = "../tests/unit/tp4_serve_tests.rs"]
@@ -10777,13 +10239,9 @@ mod device_token_serve_tests {
         // The resolver's TP1 refusal remains for the kernel path.
         let error = check_checkpoint_plan(dir.path(), 1, Availability::Catalogue)
             .expect_err("a kernel launch at TP1 is still refused");
-        // The routed rule is the set of rank-local shapes the instance list builds, so TP1's
-        // full 2,304-wide expert intermediate is refused against that set by name: the message
-        // carries the whole tuple.
-        assert!(
-            error.contains("(hidden, intermediate, experts, top-k) (5120, 2304, 384, 6)"),
-            "{error}"
-        );
+        // The routed rule is the set of rank-local widths the instance list builds, so TP1's
+        // full 2,304-wide expert intermediate is refused against that set by name.
+        assert!(error.contains("intermediate 2304"), "{error}");
         assert!(error.contains("576"), "{error}");
     }
 
@@ -10799,6 +10257,38 @@ mod device_token_serve_tests {
         .expect("the released configuration");
         check_checkpoint_plan(dir.path(), 4, Availability::Catalogue)
             .expect("the released DeepSeek config plans and resolves at TP4");
+    }
+
+    /// The base cannot open Qwen3.8's tower (its multimodal rotary), so the device boot check
+    /// judges the language parts alone and the serve refuses images by name; DeepSeek's tower is
+    /// still judged.
+    #[test]
+    fn the_qwen_nvfp4_checkpoint_boots_text_only_on_the_device_arm() {
+        let dir = tempfile::TempDir::new().expect("a temporary directory");
+        std::fs::write(
+            dir.path().join(CHECKPOINT_CONFIG_NAME),
+            include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json"),
+        )
+        .expect("the carried configuration");
+        let config = dir.path().join(CHECKPOINT_CONFIG_NAME);
+        let plan = EnginePlan::from_path(&config, Target::Sm121, 4, 0).expect("Qwen plans");
+        let values = sparkflash_deepseek_forward::plan::values_from_plan(&plan).expect("values");
+        let refusal = crate::device_link::tower_refusal(&values).expect("the tower is refused");
+        assert!(refusal.contains("multimodal rotary"), "{refusal}");
+        check_checkpoint_plan(dir.path(), 4, Availability::Catalogue)
+            .expect("Qwen3.8 NVFP4's language parts resolve at TP4");
+        let released = EnginePlan::from_json(
+            include_str!(
+                "../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
+            ),
+            Target::Sm121,
+            4,
+            0,
+        )
+        .expect("DeepSeek plans");
+        let values =
+            sparkflash_deepseek_forward::plan::values_from_plan(&released).expect("values");
+        assert_eq!(crate::device_link::tower_refusal(&values), None);
     }
 
     /// Rewrite every model_type in the document, including the nested text and vision configs.
@@ -10851,10 +10341,14 @@ mod device_token_serve_tests {
     fn the_advertised_output_ceiling_is_the_one_enforced() {
         // The card must not publish the checkpoint's 32K bound when --max-tokens is 8K, and a
         // context smaller than either bound still wins.
-        assert_eq!(output_ceiling(32_768, 8_192, 32_768), 8_192);
-        assert_eq!(output_ceiling(32_768, 65_536, 32_768), 32_768);
-        assert_eq!(output_ceiling(131_072, 65_536, 32_768), 32_768);
-        assert_eq!(output_ceiling(131_072, 65_536, 131_072), 65_536);
+        assert_eq!(output_ceiling(32_768, Some(8_192), 32_768), 8_192);
+        assert_eq!(output_ceiling(32_768, Some(65_536), 32_768), 32_768);
+        assert_eq!(output_ceiling(131_072, Some(65_536), 32_768), 32_768);
+        assert_eq!(output_ceiling(131_072, Some(65_536), 131_072), 65_536);
+        // No --max-tokens leaves the model's own ceiling, bounded by its window: another
+        // release's protocol bound (V4.1's 393,216) is not this model's.
+        assert_eq!(output_ceiling(1_048_576, None, 1_048_576), 1_048_576);
+        assert_eq!(output_ceiling(1_048_576, None, 262_144), 262_144);
     }
 
     #[test]

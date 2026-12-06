@@ -451,9 +451,6 @@ pub struct WalkCapabilities {
     pub segments: Segments,
     /// The broad shape of the arm's state, for the ledger's reuse and rewind rows.
     pub state: StateKind,
-    /// What the arm states about a tensor-parallel group: native for an arm the runtime can
-    /// mirror, off with the reason for one served as a single process only.
-    pub group: State,
     /// What the arm declares about the strategies the runtime does not decide itself: the
     /// tensor-core bodies, the stored-format arithmetic and the rewind. The runtime owns the
     /// lanes, the prompt parts and the group, and derives those rows from the fields above.
@@ -522,7 +519,6 @@ impl WalkCapabilities {
             passes: PassMask::ALL,
             segments: Segments::Many,
             state,
-            group: State::Native("mirrored for any tensor-parallel group"),
             compute: ComputeDeclaration::all_native(
                 "every prompt part on the tensor-core tile",
                 "the token rows on the tensor-core tile",
@@ -576,7 +572,7 @@ pub enum Draft {
 ///
 /// The three policies a moved arm used to decide in its fusion are stated here, once:
 ///
-/// * A lone member verifies the drafter's own depth with no row share (`Runtime::step`
+/// * A lone member verifies the drafter's own depth with no row share ([crate::Runtime::step]
 ///   does not call `share_rows` for one member), so a single request keeps exactly the chain it
 ///   drafted.
 /// * [`crate::JOINT_ROUNDS_ENV`] `=off` runs each lane's round alone, one after another; an
@@ -734,7 +730,7 @@ where
         &NO_WALL
     }
 
-    /// An absent drafter has no round: `Runtime::step` branches on
+    /// An absent drafter has no round: [`crate::Runtime::step`] branches on
     /// [`Drafter::PRESENT`] before calling any of these.
     fn open_round(&self, _seq: &mut W::Seq, _token: u32) -> Result<Draft, BackendError> {
         Err(BackendError::new(
@@ -900,21 +896,6 @@ pub trait Walk: 'static {
         hidden: &mut Self::Hidden,
         rows: &mut [HeadRow<'_, Self::Seq>],
     ) -> Result<Vec<StepOutput>, BackendError>;
-
-    /// Drops `seq`'s rows past `to`, the rows a pass kept: the walk took more than the caller
-    /// did, and the next row is written at `to`.
-    ///
-    /// The default rewinds the sequence's state. A walk whose device rows past `to` are
-    /// overwritten by its next pass only forgets them ([`crate::PlanWalk`]'s does): a verify
-    /// pass the runtime kept a prefix of leaves the rejected rows in the lane, and they must not
-    /// be attended to by the next row. Forgetting is a truncation of positional state only, so
-    /// [`crate::Runtime::verify`] refuses a walk whose layout has a recurrent region.
-    ///
-    /// # Errors
-    /// A walk that cannot drop the rows.
-    fn keep(&self, seq: &mut Self::Seq, to: usize) -> Result<(), BackendError> {
-        seq.rewind(to)
-    }
 
     /// What the arm declares, by value.
     #[must_use]

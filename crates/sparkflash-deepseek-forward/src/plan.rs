@@ -25,172 +25,31 @@
 //! instance's tensor claims are the only source of a tensor name, and a part's catalogue symbols
 //! are the only source of a kernel handle.
 
-pub use sparkflash_engine::ModelConfig;
-use sparkflash_model::{FactValue, Part, Target};
-use sparkflash_ops::engine_plan::EnginePlan;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::Path;
 #[cfg(any(test, feature = "test-support"))]
 use std::path::PathBuf;
+use std::sync::Mutex;
+
+pub use sparkflash_engine::ModelConfig;
+use sparkflash_model::{FactValue, Part, Target};
+use sparkflash_ops::engine_plan::EnginePlan;
 
 /// A plan-construction failure, as the forward's callers spell it.
 pub type ConfigError = String;
 
-fn int(facts: &BTreeMap<String, FactValue>, name: &str) -> Result<usize, ConfigError> {
-    facts
-        .get(name)
-        .and_then(FactValue::as_integer)
-        .and_then(|value| usize::try_from(value).ok())
-        .ok_or_else(|| format!("the plan carries no non-negative integer fact `{name}`"))
-}
-
-fn opt_int(facts: &BTreeMap<String, FactValue>, name: &str) -> Option<usize> {
-    facts
-        .get(name)
-        .and_then(FactValue::as_integer)
-        .and_then(|value| usize::try_from(value).ok())
-}
-
-fn float(facts: &BTreeMap<String, FactValue>, name: &str) -> Result<f64, ConfigError> {
-    facts
-        .get(name)
-        .and_then(FactValue::as_float)
-        .ok_or_else(|| format!("the plan carries no numeric fact `{name}`"))
-}
-
-fn opt_float(facts: &BTreeMap<String, FactValue>, name: &str) -> Option<f64> {
-    facts.get(name).and_then(FactValue::as_float)
-}
-
-fn text(facts: &BTreeMap<String, FactValue>, name: &str) -> Result<String, ConfigError> {
-    facts
-        .get(name)
-        .and_then(FactValue::as_text)
-        .map(str::to_owned)
-        .ok_or_else(|| format!("the plan carries no text fact `{name}`"))
-}
-
-fn integers(facts: &BTreeMap<String, FactValue>, name: &str) -> Result<Vec<usize>, ConfigError> {
-    match facts.get(name) {
-        Some(FactValue::Integers(values)) => values
-            .iter()
-            .map(|value| {
-                usize::try_from(*value)
-                    .map_err(|_| format!("the fact `{name}` carries a negative value"))
-            })
-            .collect(),
-        _ => Err(format!("the plan carries no integer-list fact `{name}`")),
-    }
-}
-
-fn boolean(facts: &BTreeMap<String, FactValue>, name: &str, default: bool) -> bool {
-    match facts.get(name) {
-        Some(FactValue::Bool(value)) => *value,
-        _ => default,
-    }
-}
-
-/// Fill the forward's model-wide value object from the plan's facts.
-///
-/// Every field is read from [EnginePlan::model_facts]; no literal model value survives here.
+/// Fill the forward's model-wide value object from the plan's facts
+/// ([sparkflash_engine::described::from_facts], the host reference's reading too).
 ///
 /// # Errors
-/// A required fact the plan does not carry, or one of the wrong type. The forward refuses to
-/// open rather than inventing a value for a field the description must state. A fact that
-/// describes an optional family (the sliding window, the DSpark stage, Engram) takes the
-/// family-absent value when the description leaves it unset or stores `null`: zero layers, zero
-/// taps, no Engram tables. Those defaults are the absence of the family, not a guessed model
-/// value.
+/// A fact the plan does not carry, or one of the wrong type. The forward refuses to open rather
+/// than inventing a value for a field the description left out.
 pub fn values_from_plan(plan: &EnginePlan) -> Result<ModelConfig, ConfigError> {
-    let facts = plan.model_facts();
-    let dense_format = plan
-        .stored_format(sparkflash_model::Part::DenseMlp, None)
-        .ok_or_else(|| "the plan does not state a dense MLP stored format".to_owned())?;
-    let compress_ratios = integers(facts, "compress_ratios")?;
-    let n_layers = int(facts, "n_layers")?;
-    let n_mtp_layers = opt_int(facts, "n_mtp_layers").unwrap_or(0);
-    if compress_ratios.len() != n_layers + n_mtp_layers {
-        return Err(format!(
-            "the plan's compress ratios have {} entries for {n_layers}+{n_mtp_layers} layers",
-            compress_ratios.len()
-        ));
-    }
-    Ok(ModelConfig {
-        vocab_size: int(facts, "vocab_size")?,
-        dim: int(facts, "dim")?,
-        moe_inter_dim: int(facts, "moe_inter_dim")?,
-        n_layers,
-        n_mtp_layers,
-        dspark_block_size: opt_int(facts, "dspark_block_size").unwrap_or(0),
-        dspark_noise_token_id: u32::try_from(opt_int(facts, "dspark_noise_token_id").unwrap_or(0))
-            .map_err(|_| "the plan's noise token does not fit u32".to_owned())?,
-        dspark_target_layer_ids: integers(facts, "dspark_target_layer_ids").unwrap_or_default(),
-        dspark_markov_rank: int(facts, "dspark_markov_rank")?,
-        dspark_n_routed_experts: opt_int(facts, "dspark_n_routed_experts").unwrap_or_default(),
-        dspark_n_activated_experts: opt_int(facts, "dspark_n_activated_experts")
-            .unwrap_or_default(),
-        n_heads: int(facts, "n_heads")?,
-        n_routed_experts: int(facts, "n_routed_experts")?,
-        n_shared_experts: int(facts, "n_shared_experts")?,
-        n_activated_experts: int(facts, "n_activated_experts")?,
-        score_func: text(facts, "score_func")?,
-        route_scale: float(facts, "route_scale")?,
-        swiglu_limit: float(facts, "swiglu_limit")?,
-        q_lora_rank: int(facts, "q_lora_rank")?,
-        head_dim: int(facts, "head_dim")?,
-        rope_head_dim: int(facts, "rope_head_dim")?,
-        norm_eps: float(facts, "norm_eps")?,
-        o_groups: int(facts, "o_groups")?,
-        o_lora_rank: int(facts, "o_lora_rank")?,
-        window_size: opt_int(facts, "window_size").unwrap_or(0),
-        kv_source_layers: integers(facts, "kv_source_layers")?,
-        index_source_layers: integers(facts, "index_source_layers")?,
-        original_seq_len: int(facts, "original_seq_len")?,
-        rope_theta: float(facts, "rope_theta")?,
-        rope_factor: float(facts, "rope_factor")?,
-        beta_fast: float(facts, "beta_fast")?,
-        beta_slow: float(facts, "beta_slow")?,
-        index_n_heads: int(facts, "index_n_heads")?,
-        index_head_dim: int(facts, "index_head_dim")?,
-        index_topk: int(facts, "index_topk")?,
-        candidate_source_layer: int(facts, "candidate_source_layer")?,
-        candidate_topk_blocks: int(facts, "candidate_topk_blocks")?,
-        candidate_block_size: int(facts, "candidate_block_size")?,
-        hc_mult: int(facts, "hc_mult")?,
-        hc_sinkhorn_iters: int(facts, "hc_sinkhorn_iters")?,
-        hc_eps: float(facts, "hc_eps")?,
-        engram_layer_ids: integers(facts, "engram_layer_ids")?,
-        engram_vocab_size: opt_int(facts, "engram_vocab_size").unwrap_or(0),
-        engram_num_embeddings: integers(facts, "engram_num_embeddings").unwrap_or_default(),
-        engram_max_ngram_size: opt_int(facts, "engram_max_ngram_size").unwrap_or(0),
-        engram_pad_id: u32::try_from(opt_int(facts, "engram_pad_id").unwrap_or(0))
-            .map_err(|_| "the plan's Engram pad id does not fit u32".to_owned())?,
-        engram_compressed_vocab_size: opt_int(facts, "engram_compressed_vocab_size").unwrap_or(0),
-        engram_n_heads: opt_int(facts, "engram_n_heads").unwrap_or(0),
-        engram_head_dim: opt_int(facts, "engram_head_dim").unwrap_or(0),
-        dtype: text(facts, "dtype")?,
-        expert_dtype: text(facts, "expert_dtype")?,
-        // The block and the scale values are the plan's own statement of its linear format, not
-        // facts the released manifest records: read them from the resolved format.
-        weight_block: dense_format.block(),
-        weight_scale: dense_format.scale_values().name().to_owned(),
-        compress_rope_theta: float(facts, "compress_rope_theta")?,
-        compress_ratios,
-        image_token_id: u32::try_from(opt_int(facts, "image_token_id").unwrap_or(0))
-            .map_err(|_| "the plan's image token does not fit u32".to_owned())?,
-        gate_temp: float(facts, "gate_temp")?,
-        norm_topk_prob: boolean(facts, "norm_topk_prob", true),
-        vision_n_layers: opt_int(facts, "vision_n_layers"),
-        vision_dim: opt_int(facts, "vision_dim"),
-        vision_n_heads: opt_int(facts, "vision_n_heads"),
-        vision_inter_dim: opt_int(facts, "vision_inter_dim"),
-        vision_patch_size: opt_int(facts, "vision_patch_size"),
-        vision_downsample_ratio: opt_int(facts, "vision_downsample_ratio"),
-        vision_max_n_token: opt_int(facts, "vision_max_n_token"),
-        vision_min_pixels: opt_int(facts, "vision_min_pixels"),
-        vision_max_wh_ratio: opt_float(facts, "vision_max_wh_ratio"),
-        vision_rope_theta: opt_float(facts, "vision_rope_theta"),
-    })
+    sparkflash_engine::described::from_facts(
+        plan.model_facts(),
+        plan.architecture(),
+        plan.stored_format(Part::DenseMlp, None),
+    )
 }
 
 /// The released checkpoint's directory, for the unit tests that pin the shipped values.
@@ -222,73 +81,8 @@ pub fn plan_from_checkpoint(world: usize, rank: usize) -> Result<EnginePlan, Con
 /// An unreadable `config.json`, or a checkpoint the plan refuses.
 pub fn plan_from_path(dir: &Path, world: usize, rank: usize) -> Result<EnginePlan, ConfigError> {
     let config = dir.join("config.json");
-    EnginePlan::from_path(&config, Target::Sm121, world, rank)
+    EnginePlan::walk_from_path(&config, Target::Sm121, world, rank)
         .map_err(|error| format!("the checkpoint plan {}: {error}", config.display()))
-}
-
-/// Why the device arm cannot run this plan's routed shape, if it cannot.
-///
-/// The device arm's stored combine (`b12x_mxfp4_moe_stored_sm121.cu`) derives its stored row and
-/// A-operand strides from the released 576/640 macros and asserts them, so a routed shape it was
-/// not built for has no device combine. The host arm serves the second shape; the serve gate turns
-/// this into a named boot refusal.
-///
-/// The other compiled-away shapes (the shared expert's width, the MTP routed triple and the
-/// drafter's six-key shape, the mHC stream count and the head/vocabulary pair) are catalogue
-/// rules the plan must already pass before this gate; [install] runs that boot check. The stored
-/// combine is the one body whose strides the catalogue cannot express, which is why this check
-/// is the routed tuple and not every geometry.
-#[must_use]
-pub fn device_arm_refusal(plan: &EnginePlan) -> Option<String> {
-    let moe = plan
-        .requirements()
-        .find(|requirement| requirement.part == Part::Moe)?;
-    let geometry = moe.geometry;
-    // The compiled geometry is the kernels crate's, not a second copy here.
-    let released = sparkflash_kernels::moe_routed_device::MoeRoutedGeometry::released();
-    let compiled = (
-        released.dim,
-        released.local_inter(),
-        released.experts,
-        released.top_k,
-    );
-    let planned = (
-        geometry.hidden,
-        geometry.intermediate,
-        geometry.experts,
-        geometry.top_k,
-    );
-    if planned != compiled {
-        return Some(format!(
-            "the device arm's stored combine still compiles the released ({}, {}, {}, {}) A8 row layout; the plan's routed shape is (hidden {}, intermediate {}, experts {}, top-k {}). Run this checkpoint on the host arm (scripts/second-shape.py without --device)",
-            compiled.0,
-            compiled.1,
-            compiled.2,
-            compiled.3,
-            planned.0,
-            planned.1,
-            planned.2,
-            planned.3
-        ));
-    }
-    // The served rows path launches the MXFP4 k3 gate/up and down/combine handles, whose
-    // symbols are fixed catalogue positions, so EVERY layer's routed experts must be the
-    // arithmetic those bodies decode. A joint declaration may differ per block range, so the
-    // check reads each requirement's own format from this plan: a row-scaled or 8-bit expert
-    // class resolves through the catalogue but has no launch here.
-    for requirement in plan
-        .requirements()
-        .filter(|requirement| requirement.part == Part::Moe)
-    {
-        let stored = requirement.format;
-        if !stored.same_arithmetic(sparkflash_model::format::StoredFormat::MXFP4_ROW_32) {
-            return Some(format!(
-                "the device rows path launches the MXFP4 k3 expert bodies; this plan stores routed experts as {} (run this checkpoint on the host arm)",
-                stored.describe()
-            ));
-        }
-    }
-    None
 }
 
 /// The released values, built from the checkpoint plan.
@@ -319,9 +113,10 @@ pub fn released_values() -> Result<ModelConfig, ConfigError> {
 /// No plan is installed (outside tests).
 #[must_use]
 pub fn cached_values() -> &'static ModelConfig {
+    // `install` published this description's geometry once. Publishing it again on a read would
+    // clear what open set after it - the stated drafter's block - so a read from a chunk's upload
+    // made every later draft block zero deep.
     if let Some(description) = installed() {
-        // install published the values once; a per-call republish would write thirteen atomics
-        // on a path a decode step can reach.
         return &description.values;
     }
     #[cfg(any(test, feature = "test-support"))]
@@ -353,6 +148,27 @@ pub fn tiny_values() -> ModelConfig {
         vocab_size: 128,
         dim: 64,
         moe_inter_dim: 32,
+        dense_ffn_layers: Vec::new(),
+        dense_inter_dim: 0,
+        gqa_layers: Vec::new(),
+        gqa: None,
+        gdn_layers: Vec::new(),
+        gdn: None,
+        kda_layers: Vec::new(),
+        kda: None,
+        ple: None,
+        block_residual: None,
+        relative_layers: Vec::new(),
+        relative_windowed: Vec::new(),
+        relative: None,
+        short_conv: None,
+        softcaps: None,
+        logit_softcap: None,
+        unpadded_vocab: 0,
+        no_image_routing_bias: false,
+        absorbed_latent: None,
+        index_key_norm_eps: 0.0,
+        wiring: None,
         n_layers: 2,
         n_mtp_layers: 1,
         dspark_block_size: 2,
@@ -405,7 +221,7 @@ pub fn tiny_values() -> ModelConfig {
         weight_scale: "ue8m0".to_owned(),
         compress_rope_theta: 160_000.0,
         compress_ratios: vec![2, 2, 0],
-        image_token_id: 127,
+        image_token_id: Some(127),
         gate_temp: 1.0,
         norm_topk_prob: true,
         vision_n_layers: None,
@@ -418,6 +234,7 @@ pub fn tiny_values() -> ModelConfig {
         vision_min_pixels: None,
         vision_max_wh_ratio: None,
         vision_rope_theta: None,
+        expert_activations: Vec::new(),
     }
 }
 
@@ -433,6 +250,11 @@ pub struct Description {
     operands: BTreeMap<(Option<usize>, Part), crate::operand::Operand>,
     /// The draft block's tap layers, read from its part facts once at open.
     tap_layers: Box<[usize]>,
+    /// Each language block's steps, decided once at open from its parts ([language_steps]).
+    steps: Vec<BlockSteps>,
+    /// The draft stack's stage, where it is a copy of a grouped-query language block
+    /// ([stated_stage]): its block index and the stated block it runs as.
+    stage: Option<(usize, StatedBlock)>,
 }
 
 impl std::fmt::Debug for Description {
@@ -451,28 +273,56 @@ impl Description {
     /// # Errors
     /// A plan whose facts do not fill the value object.
     pub fn new(plan: EnginePlan) -> Result<Self, ConfigError> {
-        std::sync::atomic::AtomicUsize::store(
-            &WORLD_VALUE,
-            plan.tp().world(),
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        Self::opened(plan, crate_arithmetic())
+    }
+
+    /// Index a plan as [Description::new] does under the named opt-out
+    /// `diagnostics.crate_arithmetic`, whatever the profile says: the stated facts its crate ran
+    /// its own way run the crate's way ([sparkflash_engine::described::CRATE_ARITHMETIC]).
+    ///
+    /// # Errors
+    /// As [Description::new].
+    pub fn at_crate_arithmetic(plan: EnginePlan) -> Result<Self, ConfigError> {
+        Self::opened(plan, true)
+    }
+
+    fn opened(plan: EnginePlan, crate_arithmetic: bool) -> Result<Self, ConfigError> {
+        // The per-rank widths read the plan's world while the index is built. Indexing a plan is
+        // not installing it: the world is this thread's while it indexes, so a description built
+        // beside the installed one (a test's second model) leaves every per-rank width another
+        // thread reads alone, even while it indexes.
+        let outer = INDEXING_WORLD.with(|world| world.replace(plan.tp().world()));
+        let opened = Self::indexed(plan, crate_arithmetic);
+        INDEXING_WORLD.with(|world| world.set(outer));
+        opened
+    }
+
+    fn indexed(plan: EnginePlan, crate_arithmetic: bool) -> Result<Self, ConfigError> {
         let values = values_from_plan(&plan)?;
         let mut tensors = BTreeMap::new();
+        // The forward reads every tensor by the base's name: a layout slot where the checkpoint
+        // spells it otherwise, which the checkpoint source answers to (layout::open_checkpoint).
         for (index, tensor) in plan.tensors().iter().enumerate() {
-            tensors.insert(tensor.name.clone(), index);
+            tensors.insert(tensor.base_name().to_owned(), index);
         }
         let mut claims: BTreeMap<(usize, Part), Vec<String>> = BTreeMap::new();
         for stack in plan.stacks() {
-            // Layer lookups are language-only. The draft and vision stacks reuse block indices,
-            // so a claim from one of them must never answer a language block's suffix.
-            if stack.kind != sparkflash_model::StackKind::Language {
-                continue;
-            }
             for block in &stack.blocks {
                 for instance in &block.parts {
                     let entry = claims.entry((block.index, instance.part)).or_default();
                     for claim in &instance.claims {
-                        entry.push(claim.name.clone());
+                        let name = claim.base_name();
+                        // A stacked expert tensor's slot keeps `{expert}`: the opener serves each
+                        // expert as a view of the one stored tensor, under the slot with the
+                        // expert's index (layout `SlotExperts::Stacked`). The forward asks for
+                        // those names, so the claim stands for every view.
+                        if name.contains("{expert}") {
+                            for expert in 0..values.n_routed_experts {
+                                entry.push(name.replace("{expert}", &expert.to_string()));
+                            }
+                        } else {
+                            entry.push(name.to_owned());
+                        }
                     }
                 }
             }
@@ -490,14 +340,10 @@ impl Description {
         let mut operands = BTreeMap::new();
         for stack in plan.stacks() {
             for block in &stack.blocks {
-                let stored_block =
-                    (stack.kind == sparkflash_model::StackKind::Language).then_some(block.index);
                 for instance in &block.parts {
-                    let Some(stored) = plan.stored_format(instance.part, stored_block) else {
+                    let Some(stored) = plan.stored_format(instance.part, Some(block.index)) else {
                         continue;
                     };
-                    // `part_symbols` groups a stack-level part under `None`, so a block's
-                    // claim list is that entry unless the part is per-block.
                     let claimed = symbols
                         .get(&(Some(block.index), instance.part))
                         .or_else(|| symbols.get(&(None, instance.part)))
@@ -505,9 +351,8 @@ impl Description {
                         .unwrap_or(&[]);
                     let operand = crate::operand::Operand {
                         stored,
-                        // A format whose seam form this tree does not name states none: the
-                        // operand carries no body either, rather than a substituted default.
-                        activation: crate::operand::ActivationForm::of(stored),
+                        activation: crate::operand::ActivationForm::of(stored)
+                            .unwrap_or(crate::operand::ActivationForm::Bf16Rows),
                         tensor_wide: stored.tensor_wide(),
                         body: crate::operand::choose(
                             instance.part,
@@ -541,6 +386,8 @@ impl Description {
                 })
             })
             .unwrap_or_default();
+        let steps = language_steps(&plan, &values, crate_arithmetic)?;
+        let stage = stated_stage(&plan, values.stated().is_release(), &steps, &claims);
         Ok(Self {
             plan,
             values,
@@ -549,6 +396,31 @@ impl Description {
             symbols,
             operands,
             tap_layers,
+            steps,
+            stage,
+        })
+    }
+
+    /// The draft stack's stage when it is a stated copy of a grouped-query language block: its
+    /// block index (past the language blocks) and the block it runs as ([stated_stage]). `None`
+    /// for a released stack, a stack with no draft stage, and a stage that copies no
+    /// grouped-query block (GLM's MTP, which keeps its own drafter).
+    #[must_use]
+    pub fn stage_block(&self) -> Option<(usize, StatedBlock)> {
+        self.stage
+    }
+
+    /// How the rows path runs language block `block`: the fused halves, or its parts one at a
+    /// time. A block the plan does not have is the fused one's refusal, not a default.
+    ///
+    /// # Errors
+    /// The plan has no language block `block`.
+    pub fn block_steps(&self, block: usize) -> Result<&BlockSteps, ConfigError> {
+        self.steps.get(block).ok_or_else(|| {
+            format!(
+                "forward: block {block} is past the plan's {} language blocks",
+                self.steps.len()
+            )
         })
     }
 
@@ -556,6 +428,17 @@ impl Description {
     #[must_use]
     pub fn plan(&self) -> &EnginePlan {
         &self.plan
+    }
+
+    /// The family this epoch serves (`glm5_next`, `deepseek_v41`, ...): the description's own
+    /// name for its weights.
+    ///
+    /// The numerics dumps are named by it. It is deliberately the *family*, not a Hub id: the
+    /// forward knows which description it installed and does not know, and must not guess, what a
+    /// serving layer chose to call it.
+    #[must_use]
+    pub fn identity(&self) -> &str {
+        self.plan.family()
     }
 
     /// The model-wide values.
@@ -579,6 +462,64 @@ impl Description {
             .get_key_value(name)
             .map(|(name, _)| name.as_str())
             .ok_or_else(|| format!("the plan claims no tensor `{name}`"))
+    }
+
+    /// Every tensor name the plan holds, claimed by a part or slotted by the layout.
+    pub fn tensor_names(&self) -> impl Iterator<Item = &str> {
+        self.tensors.keys().map(String::as_str)
+    }
+
+    /// Every part instance's claims, by (block, part).
+    pub fn claimed(&self) -> impl Iterator<Item = ((usize, Part), &[String])> {
+        self.claims
+            .iter()
+            .map(|(key, names)| (*key, names.as_slice()))
+    }
+
+    /// The tensor of block `block` whose name ends with `.{tail}`: a part's claim, else a tensor
+    /// the layout slots into the block that no part claims (window m5qs3: Inkling's block
+    /// residual banks are top-level checkpoint tensors, `model.llm.attn_res.attn_queries.0`,
+    /// slotted as `layers.1.attn_res_query`). The block's prefix is cut from one of its claims,
+    /// never spelled here.
+    #[must_use]
+    pub fn block_tensor(&self, block: usize, tail: &str) -> Option<&str> {
+        let suffix = format!(".{tail}");
+        let mut prefix = None;
+        let marker = format!(".{block}.");
+        for ((candidate, _), names) in &self.claims {
+            if *candidate != block {
+                continue;
+            }
+            if let Some(name) = names.iter().find(|name| name.ends_with(&suffix)) {
+                return Some(name.as_str());
+            }
+            prefix = prefix.or_else(|| {
+                names
+                    .iter()
+                    .find_map(|name| name.find(&marker).map(|at| &name[..at + marker.len()]))
+            });
+        }
+        let slot = format!("{}{tail}", prefix?);
+        self.tensors
+            .get_key_value(&slot)
+            .map(|(name, _)| name.as_str())
+    }
+
+    /// The stored format of block `block`'s routed experts: a language block's MoE part's, or
+    /// the stated draft stage's own (doc 09 D1), whose experts its draft part claims and stores
+    /// as that part states (window m5qs3: Qwen's MTP stage, E4M3 under a BF16 128-row tile scale
+    /// beside NVFP4 language experts).
+    #[must_use]
+    pub fn routed_expert_format(
+        &self,
+        block: usize,
+    ) -> Option<sparkflash_model::format::StoredFormat> {
+        let part = match self.stage {
+            Some((at, _)) if at == block => Part::Mtp,
+            _ => Part::Moe,
+        };
+        self.operand(Some(block), part)
+            .map(|operand| operand.stored)
     }
 
     /// One layer part's tensor, by the tail its checkpoint name carries.
@@ -628,10 +569,15 @@ impl Description {
     }
 
     /// The catalogue symbols of one part instance, in catalogue order.
+    ///
+    /// The plan groups the image's symbols by part, not by block: one entry serves every block
+    /// of that part. A block-keyed list, when the plan states one, answers for its block;
+    /// otherwise the part's list does.
     #[must_use]
     pub fn symbols(&self, block: Option<usize>, part: Part) -> &[&'static str] {
         self.symbols
             .get(&(block, part))
+            .or_else(|| self.symbols.get(&(None, part)))
             .map(Vec::as_slice)
             .unwrap_or(&[])
     }
@@ -661,6 +607,39 @@ impl Description {
         Err(format!(
             "the plan's {part:?} part instance at {block:?} claims none of {priority:?} (it claims {symbols:?})"
         ))
+    }
+
+    /// A part instance's symbol in the role `prefix` names whose build decodes `format`.
+    ///
+    /// The format key is the one the build recorded for the symbol
+    /// ([sparkflash_ops::parts::built_format]), so two entries of one role that read different
+    /// arithmetic (NVFP4's two conventions, FP8's two scale dtypes) are told apart by it, never
+    /// by their names.
+    ///
+    /// # Errors
+    /// The part instance claims no symbol of that role decoding the format.
+    pub fn symbol_decoding(
+        &self,
+        block: Option<usize>,
+        part: Part,
+        prefix: &str,
+        format: sparkflash_model::format::StoredFormat,
+    ) -> Result<&'static str, ConfigError> {
+        self.symbols(block, part)
+            .iter()
+            .copied()
+            .find(|symbol| {
+                symbol.starts_with(prefix)
+                    && sparkflash_ops::parts::built_format(symbol)
+                        .is_some_and(|built| built.same_arithmetic(format))
+            })
+            .ok_or_else(|| {
+                format!(
+                    "the plan's {part:?} part instance at {block:?} claims no `{prefix}*` symbol \
+                     decoding {}",
+                    format.describe()
+                )
+            })
     }
 
     /// A part's symbol that starts with `prefix`.
@@ -695,48 +674,16 @@ pub fn symbol_at(
     part: Part,
     position: usize,
 ) -> Result<&'static str, ConfigError> {
-    symbol_in(description(), block, part, position)
-}
-
-/// [symbol_at] over an explicit description, before it is installed.
-fn symbol_in(
-    description: &Description,
-    block: Option<usize>,
-    part: Part,
-    position: usize,
-) -> Result<&'static str, ConfigError> {
-    description
+    description()
         .symbols(block, part)
         .get(position)
         .copied()
         .ok_or_else(|| {
             format!(
                 "the plan's {part:?} part instance at {block:?} has no symbol {position} (it claims {:?})",
-                description.symbols(block, part)
+                description().symbols(block, part)
             )
         })
-}
-
-/// [symbol_at], refusing a position whose symbol is not the role this forward launches.
-///
-/// The catalogue entry's order is the layout's claim order, so a new symbol inserted ahead of one
-/// the forward uses would silently repoint a handle at another valid body. Each handle states the
-/// role token it expects; a reorder then fails at open by name instead of launching the wrong
-/// kernel. The lookup takes the description explicitly so the open can resolve every handle before
-/// the plan becomes visible.
-fn handle_in(
-    description: &Description,
-    part: Part,
-    position: usize,
-    role: &str,
-) -> Result<&'static str, ConfigError> {
-    let symbol = symbol_in(description, None, part, position)?;
-    if !symbol.contains(role) {
-        return Err(format!(
-            "the plan's {part:?} entry at position {position} is {symbol}, which is not the {role} handle this forward launches"
-        ));
-    }
-    Ok(symbol)
 }
 
 /// The kernel handles the forward opens, all read from the plan's catalogue entries.
@@ -812,7 +759,7 @@ pub struct KernelHandles {
 ///
 /// The catalogue names entry symbols, while the pinned loader addresses a cubin by its stem.
 /// Four staged cubins export a symbol of a different name; the table is the one place that
-/// records the difference, and the handle lookup still requires the plan to claim the symbol.
+/// records the difference, and [artifact_stem] still requires the plan to claim the symbol.
 const CUBIN_STEMS: &[(&str, &str)] = &[
     ("pool_group_f32", "pool_group_sm121"),
     ("engram_narrow_bf16", "engram_stream_convert_sm121"),
@@ -820,14 +767,9 @@ const CUBIN_STEMS: &[(&str, &str)] = &[
     ("moe_routed_combine_sm121", "moe_routed_device_sm121"),
 ];
 
-/// The cubin stem for a symbol the plan's catalogue claims under `part`, resolved against an
-/// explicit description so the open can fail before the plan is published.
-fn artifact_stem_in(
-    description: &Description,
-    part: Part,
-    name: &'static str,
-) -> Result<&'static str, ConfigError> {
-    let symbol = description
+/// The cubin stem for a symbol the plan's catalogue claims under `part`.
+fn artifact_stem(part: Part, name: &'static str) -> Result<&'static str, ConfigError> {
+    let symbol = description()
         .symbols(None, part)
         .iter()
         .copied()
@@ -835,7 +777,7 @@ fn artifact_stem_in(
         .ok_or_else(|| {
             format!(
                 "the plan's {part:?} catalogue entry does not claim {name} (it claims {:?})",
-                description.symbols(None, part)
+                description().symbols(None, part)
             )
         })?;
     Ok(CUBIN_STEMS
@@ -850,113 +792,44 @@ impl KernelHandles {
     /// # Errors
     /// A part whose catalogue entry is missing the position this forward launches.
     pub fn from_plan() -> Result<Self, ConfigError> {
-        Self::from_description(description())
-    }
-
-    /// Read every handle from `description`, before it is installed.
-    ///
-    /// # Errors
-    /// A part whose catalogue entry is missing the position this forward launches.
-    fn from_description(description: &Description) -> Result<Self, ConfigError> {
         Ok(Self {
-            moe_router: handle_in(description, Part::MoeRouter, 0, "moe_router")?,
-            routed_gate_up: handle_in(description, Part::Moe, 9, "routed_gate_up")?,
-            weighted_swiglu: handle_in(description, Part::Activation, 1, "weighted")?,
-            stored_combine: handle_in(description, Part::Moe, 0, "moe_stored")?,
-            swiglu: handle_in(description, Part::Activation, 0, "swiglu")?,
-            lm_head: handle_in(description, Part::LmHead, 0, "cert_lm_head")?,
-            rmsnorm: handle_in(description, Part::RmsNorm, 0, "rmsnorm")?,
-            wo_a_native: handle_in(description, Part::DenseGemm, 0, "wo_a")?,
-            flash_mla_seq: handle_in(description, Part::MlaAttention, 8, "flash_mla_csa2_seq")?,
-            engram_embed: handle_in(description, Part::Engram, 0, "engram_embed")?,
-            engram_gate_write: handle_in(description, Part::Engram, 1, "engram_gate_write")?,
-            engram_wkv: handle_in(description, Part::Engram, 2, "engram_wkv")?,
-            ref_select: handle_in(description, Part::SparseIndexer, 19, "ref_select")?,
-            mtp_router: handle_in(description, Part::MoeRouter, 3, "e128k3")?,
-            mtp_gate_up: handle_in(description, Part::Moe, 2, "gate_up_k3")?,
-            mtp_down_combine: handle_in(description, Part::Moe, 4, "down_combine_k3")?,
-            mtp_gate_up_dedup: handle_in(description, Part::Moe, 11, "gate_up_dedup_k3")?,
-            mtp_down_dedup: handle_in(description, Part::Moe, 8, "down_dedup")?,
-            mtp_combine: handle_in(description, Part::MoeCombine, 2, "combine_k3")?,
-            mtp_plan: handle_in(description, Part::MoePlan, 1, "opt_moe_plan")?,
-            router_opt: handle_in(description, Part::MoeRouter, 2, "opt_router")?,
-            gemv: handle_in(description, Part::DenseGemm, 1, "gemv_m1")?,
-            compressed_append: handle_in(
-                description,
-                Part::Csa2Compression,
-                0,
-                "compressed_append",
-            )?,
-            dense_fallback: artifact_stem_in(
-                description,
-                Part::DenseGemm,
-                "b12x_mxfp8_dense_sm121",
-            )?,
-            wo_a_fallback: artifact_stem_in(description, Part::DenseGemm, "b12x_mxfp8_wo_a_sm121")?,
-            flash_mla_fallback: artifact_stem_in(
-                description,
-                Part::MlaAttention,
-                "flash_mla_csa2_sm121",
-            )?,
-            moe_fallback: artifact_stem_in(description, Part::Moe, "b12x_mxfp4_moe_sm121")?,
-            head_reduce: artifact_stem_in(description, Part::LmHead, "lm_head_reduce_sm121")?,
-            pool_group: artifact_stem_in(description, Part::Csa2Compression, "pool_group_f32")?,
-            engram_stream_convert: artifact_stem_in(
-                description,
-                Part::Engram,
-                "engram_narrow_bf16",
-            )?,
-            engram_write: artifact_stem_in(description, Part::Engram, "engram_write_bf16")?,
-            moe_routed_device: artifact_stem_in(
-                description,
-                Part::MoeCombine,
-                "moe_routed_combine_sm121",
-            )?,
+            moe_router: symbol_at(None, Part::MoeRouter, 0)?,
+            routed_gate_up: symbol_at(None, Part::Moe, 9)?,
+            weighted_swiglu: symbol_at(None, Part::Activation, 1)?,
+            stored_combine: symbol_at(None, Part::Moe, 0)?,
+            swiglu: symbol_at(None, Part::Activation, 0)?,
+            lm_head: symbol_at(None, Part::LmHead, 0)?,
+            rmsnorm: symbol_at(None, Part::RmsNorm, 0)?,
+            wo_a_native: symbol_at(None, Part::DenseGemm, 0)?,
+            flash_mla_seq: symbol_at(None, Part::MlaAttention, 8)?,
+            engram_embed: symbol_at(None, Part::Engram, 0)?,
+            engram_gate_write: symbol_at(None, Part::Engram, 1)?,
+            engram_wkv: symbol_at(None, Part::Engram, 2)?,
+            ref_select: symbol_at(None, Part::SparseIndexer, 19)?,
+            mtp_router: symbol_at(None, Part::MoeRouter, 3)?,
+            mtp_gate_up: symbol_at(None, Part::Moe, 2)?,
+            mtp_down_combine: symbol_at(None, Part::Moe, 4)?,
+            mtp_gate_up_dedup: symbol_at(None, Part::Moe, 11)?,
+            mtp_down_dedup: symbol_at(None, Part::Moe, 8)?,
+            mtp_combine: symbol_at(None, Part::MoeCombine, 2)?,
+            mtp_plan: symbol_at(None, Part::MoePlan, 1)?,
+            router_opt: symbol_at(None, Part::MoeRouter, 2)?,
+            gemv: symbol_at(None, Part::DenseGemm, 1)?,
+            compressed_append: symbol_at(None, Part::Csa2Compression, 0)?,
+            dense_fallback: artifact_stem(Part::DenseGemm, "b12x_mxfp8_dense_sm121")?,
+            wo_a_fallback: artifact_stem(Part::DenseGemm, "b12x_mxfp8_wo_a_sm121")?,
+            flash_mla_fallback: artifact_stem(Part::MlaAttention, "flash_mla_csa2_sm121")?,
+            moe_fallback: artifact_stem(Part::Moe, "b12x_mxfp4_moe_sm121")?,
+            head_reduce: artifact_stem(Part::LmHead, "lm_head_reduce_sm121")?,
+            pool_group: artifact_stem(Part::Csa2Compression, "pool_group_f32")?,
+            engram_stream_convert: artifact_stem(Part::Engram, "engram_narrow_bf16")?,
+            engram_write: artifact_stem(Part::Engram, "engram_write_bf16")?,
+            moe_routed_device: artifact_stem(Part::MoeCombine, "moe_routed_combine_sm121")?,
         })
     }
-
-    /// Every handle this forward opens, in one list.
-    ///
-    /// The open manifest and the second-shape test check the whole set, so a handle added beside
-    /// the others is checked by them too.
-    #[must_use]
-    pub fn all(&self) -> [&'static str; 32] {
-        [
-            self.moe_router,
-            self.routed_gate_up,
-            self.weighted_swiglu,
-            self.stored_combine,
-            self.swiglu,
-            self.lm_head,
-            self.rmsnorm,
-            self.wo_a_native,
-            self.flash_mla_seq,
-            self.engram_embed,
-            self.engram_gate_write,
-            self.engram_wkv,
-            self.ref_select,
-            self.mtp_router,
-            self.mtp_gate_up,
-            self.mtp_down_combine,
-            self.mtp_gate_up_dedup,
-            self.mtp_down_dedup,
-            self.mtp_combine,
-            self.mtp_plan,
-            self.router_opt,
-            self.gemv,
-            self.compressed_append,
-            self.dense_fallback,
-            self.wo_a_fallback,
-            self.flash_mla_fallback,
-            self.moe_fallback,
-            self.head_reduce,
-            self.pool_group,
-            self.engram_stream_convert,
-            self.engram_write,
-            self.moe_routed_device,
-        ]
-    }
 }
+
+static HANDLES: Mutex<Option<KernelHandles>> = Mutex::new(None);
 
 /// The installed plan's kernel handles.
 ///
@@ -964,8 +837,11 @@ impl KernelHandles {
 /// No plan is installed, or a catalogue entry this forward launches is missing.
 #[must_use]
 pub fn handles() -> KernelHandles {
-    if let Some(environment) = environment() {
-        return environment.handles;
+    let installed = *HANDLES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(handles) = installed {
+        return handles;
     }
     // A unit test that exercises a refusal or a diagnostic does not open a checkpoint. The
     // released description is still the one whose symbols and catalogue positions it names, so
@@ -981,8 +857,11 @@ pub fn handles() -> KernelHandles {
             0,
         ) {
             let _ = install(plan);
-            if let Some(environment) = environment() {
-                return environment.handles;
+            if let Some(handles) = *HANDLES
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+            {
+                return handles;
             }
         }
     }
@@ -1003,6 +882,7 @@ static ENCODER_LAYERS_VALUE: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 static MOE_INTER_DIM_VALUE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static DSPARK_BLOCK_VALUE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static STATED_DRAFT_BLOCK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static N_MTP_VALUE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static DSPARK_EXPERTS_VALUE: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
@@ -1010,6 +890,12 @@ static DSPARK_TOP_K_VALUE: std::sync::atomic::AtomicUsize = std::sync::atomic::A
 static DSPARK_MARKOV_RANK_VALUE: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 static WORLD_VALUE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+std::thread_local! {
+    /// The world of the plan this thread is indexing ([Description::new]), 0 when it indexes
+    /// none: [world] reads it first, so indexing a second plan never moves the installed world.
+    static INDEXING_WORLD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 fn publish_geometry(values: &ModelConfig) {
     use std::sync::atomic::Ordering;
@@ -1033,6 +919,7 @@ fn publish_geometry(values: &ModelConfig) {
     ENCODER_LAYERS_VALUE.store(encoder_layers, Ordering::Relaxed);
     MOE_INTER_DIM_VALUE.store(values.moe_inter_dim, Ordering::Relaxed);
     DSPARK_BLOCK_VALUE.store(values.dspark_block_size, Ordering::Relaxed);
+    STATED_DRAFT_BLOCK.store(0, Ordering::Relaxed);
     N_MTP_VALUE.store(values.n_mtp_layers, Ordering::Relaxed);
     DSPARK_EXPERTS_VALUE.store(values.dspark_n_routed_experts, Ordering::Relaxed);
     DSPARK_TOP_K_VALUE.store(values.dspark_n_activated_experts, Ordering::Relaxed);
@@ -1045,6 +932,10 @@ fn publish_geometry(values: &ModelConfig) {
 /// scan resolves, and a world the kernels were not built for is a row the scan shows.
 #[must_use]
 pub fn world() -> usize {
+    let indexing = INDEXING_WORLD.with(std::cell::Cell::get);
+    if indexing > 0 {
+        return indexing;
+    }
     ensure_geometry();
     std::sync::atomic::AtomicUsize::load(&WORLD_VALUE, std::sync::atomic::Ordering::Relaxed).max(1)
 }
@@ -1150,6 +1041,59 @@ pub fn n_mtp_layers() -> usize {
     std::sync::atomic::AtomicUsize::load(&N_MTP_VALUE, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The DSpark draft block's depth: the profile's stated depth, or the plan's block.
+///
+/// The block is the plan's own fact (5 on the released model, 2 on the synthetic second shape).
+/// A default that fell back to a released literal would ask a second shape for a depth its plan
+/// never declared, which is the defect this is the one authority for.
+///
+/// # Errors
+/// The stated depth is zero or deeper than the plan's block.
+/// Sets the active draft block size for a stated stack's drafter (GLM MTP or DFlash 2).
+/// Cleared to 0 whenever a new model description is opened.
+pub fn set_stated_draft_block(block: usize) {
+    STATED_DRAFT_BLOCK.store(block, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The active drafter's block size: the stated drafter's block when one is attached, else the
+/// plan's `dspark_block_size`.
+#[must_use]
+pub fn active_draft_block() -> usize {
+    let stated = STATED_DRAFT_BLOCK.load(std::sync::atomic::Ordering::Relaxed);
+    if stated > 0 {
+        stated
+    } else {
+        dspark_block_size()
+    }
+}
+
+/// Whether the open description declares a stated draft stack with an MTP bridge (`mtp.0.*`,
+/// such as GLM-5.3-Flash's next-token layer).
+#[must_use]
+pub fn has_stated_mtp() -> bool {
+    stated_stack()
+        && description()
+            .plan()
+            .tensors()
+            .iter()
+            .any(|tensor| tensor.slot.as_deref() == Some(sparkflash_engine::tensor::MTP_ENTRY_NORM))
+}
+
+/// The draft depth a stated stack runs: the description's stated block when it states one, the
+/// run's `SPARKFLASH_DSPARK_K` block otherwise, refused by name when it is zero or past the
+/// block the draft bodies were compiled for.
+///
+/// # Errors
+/// A depth outside `1..=block`.
+pub fn draft_depth(stated: Option<usize>) -> Result<usize, String> {
+    let block = active_draft_block();
+    let depth = stated.unwrap_or(block);
+    if depth == 0 || depth > block {
+        return Err(format!("SPARKFLASH_DSPARK_K={depth}: needs 1..={block}"));
+    }
+    Ok(depth)
+}
+
 /// The DSpark drafter's routed expert count, read at open from the plan.
 #[must_use]
 pub fn dspark_n_routed_experts() -> usize {
@@ -1202,155 +1146,7 @@ fn ensure_geometry() {
     }
 }
 
-/// One open description and the indexes built from it once, at install.
-///
-/// Publication is one atomic pointer store, so a reader never pairs a new description with the
-/// previous plan's handles or names. Every value is a leaked box: an install in a test replaces
-/// the pointer and leaves the previous environment alive for references already handed out.
-struct Environment {
-    description: &'static Description,
-    names: Names,
-    handles: KernelHandles,
-}
-
-/// The by-name indexes the per-token stage reads.
-///
-/// They are built once from the leaked description. A claim, a prefix or a part lookup is then a
-/// hash probe instead of a mutex and a linear scan of every claim in the plan; no lookup on the
-/// token path allocates or synchronises.
-struct Names {
-    layers: HashMap<usize, LayerNames>,
-    mtp_claims: HashMap<usize, ClaimMap>,
-    mtp_prefixes: HashMap<usize, PrefixMap>,
-    mtp_names: Vec<(usize, &'static str)>,
-}
-
-/// A claim's tail to the plan's own name for it.
-type ClaimMap = HashMap<&'static str, &'static str>;
-
-/// A path prefix to the plan's own prefix string.
-type PrefixMap = HashMap<&'static str, &'static str>;
-
-struct LayerNames {
-    block: &'static sparkflash_model::Block,
-    claims: ClaimMap,
-    prefixes: PrefixMap,
-    facts: HashMap<&'static str, &'static FactValue>,
-    names: Vec<&'static str>,
-}
-
-static ENVIRONMENT: std::sync::atomic::AtomicPtr<Environment> =
-    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
-
-fn environment() -> Option<&'static Environment> {
-    // SAFETY: every pointer stored here names a leaked Box; install only ever replaces the
-    // pointer, and the previous environment stays alive for references already handed out.
-    let pointer = ENVIRONMENT.load(std::sync::atomic::Ordering::Acquire);
-    if pointer.is_null() {
-        None
-    } else {
-        Some(unsafe { &*pointer })
-    }
-}
-
-impl Names {
-    fn new(description: &'static Description) -> Self {
-        let mut layers = HashMap::new();
-        let mut mtp_claims: HashMap<usize, ClaimMap> = HashMap::new();
-        let mut mtp_prefixes: HashMap<usize, PrefixMap> = HashMap::new();
-        let mut mtp_names = Vec::new();
-        for stack in description.plan().stacks() {
-            match stack.kind {
-                sparkflash_model::StackKind::Language => {
-                    for block in &stack.blocks {
-                        let root = format!("layers.{}.", block.index);
-                        let mut claims = HashMap::new();
-                        let mut prefixes = HashMap::new();
-                        let mut facts = HashMap::new();
-                        let mut names = Vec::new();
-                        for part in &block.parts {
-                            for (name, value) in &part.facts {
-                                facts.entry(name.as_str()).or_insert(value);
-                            }
-                            for claim in &part.claims {
-                                let name = claim.name.as_str();
-                                names.push(name);
-                                if let Some(tail) = name.strip_prefix(&root) {
-                                    claims.insert(tail, name);
-                                    add_prefixes(&mut prefixes, tail, name);
-                                }
-                            }
-                        }
-                        layers.insert(
-                            block.index,
-                            LayerNames {
-                                block,
-                                claims,
-                                prefixes,
-                                facts,
-                                names,
-                            },
-                        );
-                    }
-                }
-                sparkflash_model::StackKind::Draft => {
-                    for block in &stack.blocks {
-                        for part in &block.parts {
-                            for claim in &part.claims {
-                                let name = claim.name.as_str();
-                                let Some(rest) = name.strip_prefix("mtp") else {
-                                    continue;
-                                };
-                                let Some(rest) = rest.strip_prefix('.') else {
-                                    continue;
-                                };
-                                let Some((stage, tail)) = rest.split_once('.') else {
-                                    continue;
-                                };
-                                let Ok(stage) = stage.parse::<usize>() else {
-                                    continue;
-                                };
-                                mtp_names.push((stage, name));
-                                mtp_claims.entry(stage).or_default().insert(tail, name);
-                                add_prefixes(mtp_prefixes.entry(stage).or_default(), tail, name);
-                            }
-                        }
-                    }
-                }
-                sparkflash_model::StackKind::Vision | sparkflash_model::StackKind::Audio => {}
-            }
-        }
-        Self {
-            layers,
-            mtp_claims,
-            mtp_prefixes,
-            mtp_names,
-        }
-    }
-}
-
-/// Index every dot-prefix of `tail` to the prefix of `name` that ends there.
-///
-/// Only prefixes anchored at the claim root are indexed: every `layer_prefix`/`mtp_prefix` caller
-/// asks for a path prefix, and a mid-path segment falls back to the scan in those functions.
-fn add_prefixes(prefixes: &mut PrefixMap, tail: &'static str, name: &'static str) {
-    let root = name.len() - tail.len();
-    for (at, _) in tail.match_indices('.') {
-        prefixes.entry(&tail[..at]).or_insert(&name[..root + at]);
-    }
-}
-
-/// The installed indexes, installing the released description first for a test that did not open
-/// a plan.
-fn names() -> &'static Names {
-    if let Some(environment) = environment() {
-        return &environment.names;
-    }
-    let _ = description();
-    &environment()
-        .expect("forward open: no plan installed")
-        .names
-}
+static DESCRIPTION: Mutex<Option<&'static Description>> = Mutex::new(None);
 
 /// Install the process's open description.
 ///
@@ -1359,80 +1155,31 @@ fn names() -> &'static Names {
 /// # Errors
 /// A plan whose facts do not fill the value object.
 pub fn install(plan: EnginePlan) -> Result<&'static Description, ConfigError> {
-    // The description and its environment are leaked by design: their references outlive every
-    // install, and a test that installs several ranks keeps the earlier ones alive.
+    let world = plan.tp().world();
     let description: &'static Description = Box::leak(Box::new(Description::new(plan)?));
-    check_parts(description)?;
-    // The catalogue's shape rules are the gate for every part whose compiled body the forward
-    // loads by name (the drafter's fifteen entries in particular, which the handle table does not
-    // address). Resolving the whole served set before publishing means a plan with a drafter
-    // tap count, Markov rank or MLA latent no cubin was built for fails the open rather than
-    // sizing a buffer from one build and launching another's kernel.
-    let served = sparkflash_ops::parts::serving(Target::Sm121);
-    let resolved =
-        sparkflash_ops::KernelResolver::new(Target::Sm121, sparkflash_ops::Availability::Catalogue)
-            .boot_check_serving(description.plan(), &served)
-            .map_err(|failures| {
-                let reasons: Vec<String> = failures.iter().map(ToString::to_string).collect();
-                format!(
-                    "forward open: the catalogue refuses this plan: {}",
-                    reasons.join("; ")
-                )
-            })?;
-    check_resolved(description, &resolved)?;
-    // Resolve every handle against the new description before anything becomes visible: a
-    // catalogue that does not answer for this plan must fail the open, not leave a half-installed
-    // process whose values are the new plan's and whose handles are the old one's.
-    let handles = KernelHandles::from_description(description)?;
-    let names = Names::new(description);
-    // Publish the values and the whole environment before a reader can see the description.
+    std::sync::atomic::AtomicUsize::store(
+        &WORLD_VALUE,
+        world,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    check_language_parts(description)?;
+    *DESCRIPTION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(description);
     publish_geometry(&description.values);
-    let environment = Box::into_raw(Box::new(Environment {
-        description,
-        names,
-        handles,
-    }));
-    ENVIRONMENT.store(environment, std::sync::atomic::Ordering::Release);
+    let handles = KernelHandles::from_plan()?;
+    *HANDLES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handles);
     Ok(description)
-}
-
-/// Prove the scan resolved a symbol the plan itself names.
-///
-/// The handle table is built from the plan's DeepSeek catalogue entries; the scan resolves each
-/// served part independently. A part the scan answered from another arm's shared image would
-/// pass a shape check while the forward launched this plan's body, so every resolved symbol must
-/// be one of the plan's own. Parts the handle table does not list (the vision tower) have no
-/// symbol list here; the resolver's arm guard keeps them out of another arm's image.
-fn check_resolved(
-    description: &Description,
-    resolved: &[sparkflash_ops::resolver::ResolvedKernel],
-) -> Result<(), ConfigError> {
-    let symbols = description.plan().symbols();
-    for kernel in resolved {
-        let declared: Vec<&'static str> = symbols
-            .iter()
-            .filter(|entry| entry.part == kernel.part)
-            .flat_map(|entry| entry.symbols.iter().copied())
-            .collect();
-        if declared.is_empty() {
-            continue;
-        }
-        if !declared.contains(&kernel.symbol.name) {
-            return Err(format!(
-                "forward open: the scan resolved {:?} to {} from {}, which is not a symbol this plan names (it names {declared:?}); a resolved kernel must be the one this forward launches",
-                kernel.part,
-                kernel.symbol.name,
-                kernel.image.name()
-            ));
-        }
-    }
-    Ok(())
 }
 
 /// The installed description, when one was installed.
 #[must_use]
 pub fn installed() -> Option<&'static Description> {
-    environment().map(|environment| environment.description)
+    *DESCRIPTION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// The installed description.
@@ -1441,8 +1188,8 @@ pub fn installed() -> Option<&'static Description> {
 /// Nothing was installed. The open path installs before any stage reads a name.
 #[must_use]
 pub fn description() -> &'static Description {
-    if let Some(environment) = environment() {
-        return environment.description;
+    if let Some(description) = installed() {
+        return description;
     }
     #[cfg(any(test, feature = "test-support"))]
     {
@@ -1461,31 +1208,8 @@ pub fn description() -> &'static Description {
     }
     #[cfg(not(any(test, feature = "test-support")))]
     panic!(
-        "forward open: no plan installed, so no description names the tensors or kernels this stage reads"
+        "forward open: no plan installed, so no description names the tensors or kernels this          stage reads"
     )
-}
-
-/// Whether this process serves the unpinned second shape.
-///
-/// The operator sets `SPARKFLASH_UNPINNED_SECOND_SHAPE`; it is parsed once by the profile into the
-/// typed `diagnostics.unpinned_second_shape` field, never read ad hoc at a launch site. The first
-/// read says in the log that the released cubin byte and sha256 pins are bypassed and that the
-/// open manifest is the run's integrity record.
-#[must_use]
-pub fn unpinned_second_shape() -> bool {
-    static ANNOUNCED: std::sync::Once = std::sync::Once::new();
-    let unpinned = sparkflash_model::active_profile()
-        .diagnostics
-        .unpinned_second_shape
-        == Some(true);
-    if unpinned {
-        ANNOUNCED.call_once(|| {
-            eprintln!(
-                "sparkflash: SPARKFLASH_UNPINNED_SECOND_SHAPE is set: the released cubin byte and sha256 pins are bypassed for the second-shape bodies; the open manifest records the staged hashes"
-            );
-        });
-    }
-    unpinned
 }
 
 /// The installed plan's operand for one part instance.
@@ -1524,56 +1248,108 @@ pub fn shared_expert_format(
         })
 }
 
+/// The gated MLP a layer's FFN runs on its dense projections: a MoE block's shared expert beside
+/// its routed experts, or a dense-FFN block's one MLP in their place.
+#[derive(Debug, Clone, Copy)]
+pub struct LayerMlp {
+    /// The claim segment its `w1`/`w2`/`w3` live under (`ffn.shared_experts`, or `ffn`).
+    pub segment: &'static str,
+    /// Its whole intermediate width, every rank's slice together.
+    pub inter: usize,
+    /// Its stored format.
+    pub format: sparkflash_model::format::StoredFormat,
+    /// Whether it is a dense-FFN block's MLP (no router and no routed experts beside it).
+    pub dense: bool,
+}
+
+/// Layer `block`'s gated MLP ([LayerMlp]).
+///
+/// # Errors
+/// The plan states no format for it, by layer.
+pub fn layer_mlp(block: usize) -> Result<LayerMlp, ConfigError> {
+    let values = description().config();
+    if block_has_part(block, Part::DenseMlp) {
+        let format = description()
+            .plan()
+            .stored_format(Part::DenseMlp, Some(block))
+            .ok_or_else(|| {
+                format!("the plan states no stored format for layer {block}'s dense MLP")
+            })?;
+        return Ok(LayerMlp {
+            segment: "ffn",
+            inter: values.dense_inter_dim,
+            format,
+            dense: true,
+        });
+    }
+    Ok(LayerMlp {
+        segment: "ffn.shared_experts",
+        inter: values.moe_inter_dim * values.n_shared_experts.max(1),
+        format: shared_expert_format(block)?,
+        dense: false,
+    })
+}
+
+/// The widest gated MLP of the stack ([layer_mlp]), whole: what a buffer every layer's MLP shares
+/// is sized by.
+#[must_use]
+pub fn widest_mlp() -> usize {
+    let values = description().config();
+    (values.moe_inter_dim * values.n_shared_experts.max(1)).max(values.dense_inter_dim)
+}
+
 /// The layer `block` claims a tensor whose name ends with `tail`.
 ///
 /// The name is the claim's own string; a plan that does not claim it is a refusal, never a
 /// guessed `format!`.
 ///
 /// # Panics
-/// The block claims no such tensor. The install path indexes every claim the plan carries and
-/// `every_name_the_open_uses_is_a_claim` checks the released plan's names when the checkpoint is
-/// present; a plan that does not claim a tail panics at this call site rather than guessing one.
+/// The block claims no such tensor. The open path validates the names it will ask for before the
+/// loop starts.
 #[must_use]
 pub fn layer_claim(block: usize, tail: &str) -> &'static str {
-    let names = names();
-    let Some(layer) = names.layers.get(&block) else {
-        panic!("forward open: block {block} claims no tensor ending .{tail}");
-    };
-    if let Some(name) = layer.claims.get(tail).copied() {
-        return name;
-    }
-    if let Some(name) = layer
-        .names
-        .iter()
-        .find(|name| ends_with_tail(name, tail))
-        .copied()
-    {
-        return name;
-    }
-    panic!("forward open: block {block} claims no tensor ending .{tail}");
+    layer_claim_any(block, tail)
+        .unwrap_or_else(|| panic!("forward open: block {block} claims no tensor ending .{tail}"))
 }
 
-/// Whether `name` ends with `tail` at a dot boundary.
-fn ends_with_tail(name: &str, tail: &str) -> bool {
-    name.len() > tail.len()
-        && name.ends_with(tail)
-        && name.as_bytes()[name.len() - tail.len() - 1] == b'.'
+/// The tensor the layer `block` claims whose name ends with `tail`, or `None` where its parts
+/// claim none (a grouped-query block claims no MLA norm).
+#[must_use]
+pub fn layer_claim_if(block: usize, tail: &str) -> Option<&'static str> {
+    layer_claim_any(block, tail)
 }
 
-/// The start of `segment` in `name` where a dot precedes and follows it.
-fn dot_segment(name: &str, segment: &str) -> Option<usize> {
-    let mut from = 0;
-    while let Some(at) = name[from..].find(segment) {
-        let at = from + at;
-        if at > 0
-            && name.as_bytes()[at - 1] == b'.'
-            && name.as_bytes().get(at + segment.len()) == Some(&b'.')
-        {
-            return Some(at);
-        }
-        from = at + 1;
+/// The scale plane of the weight the layer `block` claims under `weight_tail` (a `.weight`
+/// tail): the block's own `.scale` claim where its parts claim one, else the plan tensor beside
+/// the claimed weight under the base's `.scale` spelling. A layout claims a block-scaled weight
+/// alone and its checkpoint carries the inverse scale under that name
+/// (sparkflash_model::layout::checkpoint_names), so the scale is the weight's, never a guess.
+///
+/// # Panics
+/// The block claims no such weight, or the plan holds no scale beside it.
+#[must_use]
+pub fn layer_scale_claim(block: usize, weight_tail: &str) -> &'static str {
+    let stem = sparkflash_engine::tensor::matrix(weight_tail);
+    assert!(
+        stem.len() < weight_tail.len(),
+        "forward open: .{weight_tail} is not a weight tail"
+    );
+    if let Some(name) = layer_claim_any(block, &format!("{stem}.scale")) {
+        return name;
     }
-    None
+    let weight = layer_claim(block, weight_tail);
+    let scale = sparkflash_engine::tensor::scale_of(weight);
+    description()
+        .tensors
+        .get_key_value(&scale)
+        .map(|(name, _)| name.as_str())
+        .unwrap_or_else(|| {
+            panic!("forward open: block {block} claims {weight} but the plan holds no {scale}")
+        })
+}
+
+fn layer_claim_any(block: usize, tail: &str) -> Option<&'static str> {
+    description().block_tensor(block, tail)
 }
 
 /// The layer prefix a claim under `segment` lives at, e.g. `layers.7.attn`.
@@ -1584,32 +1360,39 @@ fn dot_segment(name: &str, segment: &str) -> Option<usize> {
 /// The block claims no tensor under that segment.
 #[must_use]
 pub fn layer_prefix(block: usize, segment: &str) -> &'static str {
-    let names = names();
-    let Some(layer) = names.layers.get(&block) else {
-        panic!("forward open: block {block} claims no tensor under .{segment}.");
-    };
-    if let Some(prefix) = layer.prefixes.get(segment).copied() {
-        return prefix;
-    }
-    if let Some(start) = layer
-        .names
-        .iter()
-        .find_map(|name| dot_segment(name, segment).map(|start| (name, start)))
-    {
-        return &start.0[..start.1 + segment.len()];
+    let description = description();
+    let needle = format!(".{segment}.");
+    for ((candidate, _), names) in &description.claims {
+        if *candidate != block {
+            continue;
+        }
+        if let Some(name) = names.iter().find(|name| name.contains(&needle)) {
+            let at = name.find(&needle).unwrap_or(0);
+            return &name[..at + 1 + segment.len()];
+        }
     }
     panic!("forward open: block {block} claims no tensor under .{segment}.");
 }
 
 /// The layer root a claim lives under, e.g. `layers.7`.
 ///
-/// The root is cut from a claimed name, never spelled here.
+/// The root is cut from a claimed name, never spelled here: any of the block's claims, since
+/// every claim of a block lives under its root and not every block claims the same tensors (a
+/// low-rank stack's sublayer norms are `hc_attn_norm`, and it claims no `attn_norm`).
 ///
 /// # Panics
 /// The block claims no tensor.
 #[must_use]
 pub fn layer_root(block: usize) -> &'static str {
-    let name = layer_claim(block, "attn_norm.weight");
+    let description = description();
+    let name = description
+        .claims
+        .iter()
+        .filter(|((candidate, _), _)| *candidate == block)
+        .flat_map(|(_, names)| names.iter())
+        .map(String::as_str)
+        .find(|name| name.match_indices('.').nth(1).is_some())
+        .unwrap_or_else(|| panic!("forward open: block {block} claims no tensor"));
     let at = name
         .match_indices('.')
         .nth(1)
@@ -1632,22 +1415,28 @@ pub fn named(name: &str) -> &'static str {
 /// The draft stack's blocks do not carry one stage each (the Markov head is claimed on the
 /// first draft block while its name says stage two), so the lookup is by name, not by block
 /// index. The name is the identifier the checkpoint and the plan share.
-fn mtp_name(stage: usize, tail: &str) -> &'static str {
-    let names = names();
-    if let Some(name) = names
-        .mtp_claims
-        .get(&stage)
-        .and_then(|map| map.get(tail))
-        .copied()
-    {
-        return name;
-    }
-    for (candidate, name) in &names.mtp_names {
-        if *candidate == stage && ends_with_tail(name, tail) {
-            return name;
+fn mtp_name(stage: usize, tail: &str) -> Result<&'static str, String> {
+    let description = description();
+    let prefix = format!("mtp.{stage}.");
+    let suffix = format!(".{tail}");
+    for stack in description.plan.stacks() {
+        if stack.kind != sparkflash_model::StackKind::Draft {
+            continue;
+        }
+        for block in &stack.blocks {
+            for part in &block.parts {
+                for claim in &part.claims {
+                    let name = claim.base_name();
+                    if name.starts_with(&prefix) && name.ends_with(&suffix) {
+                        return Ok(name);
+                    }
+                }
+            }
         }
     }
-    panic!("forward open: no MTP stage {stage} claims a tensor ending .{tail}");
+    Err(format!(
+        "forward open: no MTP stage {stage} claims a tensor ending .{tail}"
+    ))
 }
 
 /// The MTP stage prefix a claim under `segment` lives at, e.g. `mtp.1.attn`.
@@ -1656,30 +1445,64 @@ fn mtp_name(stage: usize, tail: &str) -> &'static str {
 /// them from this prefix rather than asking the plan for a name that does not exist.
 #[must_use]
 pub fn mtp_prefix(stage: usize, segment: &str) -> &'static str {
-    let names = names();
-    if let Some(prefix) = names
-        .mtp_prefixes
-        .get(&stage)
-        .and_then(|map| map.get(segment))
-        .copied()
-    {
-        return prefix;
-    }
-    for (candidate, name) in &names.mtp_names {
-        if *candidate != stage {
+    let description = description();
+    let prefix = format!("mtp.{stage}.");
+    let needle = format!(".{segment}.");
+    for stack in description.plan.stacks() {
+        if stack.kind != sparkflash_model::StackKind::Draft {
             continue;
         }
-        if let Some(start) = dot_segment(name, segment) {
-            return &name[..start + segment.len()];
+        for block in &stack.blocks {
+            for part in &block.parts {
+                for claim in &part.claims {
+                    let name = claim.base_name();
+                    if !name.starts_with(&prefix) {
+                        continue;
+                    }
+                    if let Some(at) = name.find(&needle) {
+                        return &name[..at + 1 + segment.len()];
+                    }
+                }
+            }
         }
     }
     panic!("forward open: MTP stage {stage} claims no tensor under .{segment}.");
 }
 
+/// One MTP stage's tensor, by the tail its checkpoint name carries, or the refusal.
+///
+/// This is the form a caller uses while it can still report: the refusal names the stage and the
+/// tail instead of panicking at open.
+///
+/// # Errors
+/// The stage claims no tensor whose name ends with `.{tail}`.
+pub fn mtp_claim_result(stage: usize, tail: &str) -> Result<&'static str, String> {
+    mtp_name(stage, tail)
+}
+
+/// The DSpark stage the draft block's last-stage tensors are claimed on.
+///
+/// The Markov head, the head norm and the Markov embedding belong to the last DSpark stage the
+/// plan states, exactly as the host reference derives them from `n_stages - 1`. The stage is a
+/// plan fact: the released model has three stages and the synthetic second shape has two, so a
+/// released literal would ask for a stage the checkpoint does not carry.
+///
+/// # Errors
+/// The plan states no DSpark stage.
+pub fn mtp_last_stage() -> Result<usize, String> {
+    n_mtp_layers()
+        .checked_sub(1)
+        .ok_or_else(|| "forward open: the plan states no DSpark stage".to_owned())
+}
+
 /// One MTP stage's tensor, by the tail its checkpoint name carries.
+///
+/// # Panics
+/// The stage claims no such tensor. The open path calls this only after it has validated the
+/// names it will ask for; a caller that can report uses [mtp_claim_result].
 #[must_use]
 pub fn mtp_claim(stage: usize, tail: &str) -> &'static str {
-    mtp_name(stage, tail)
+    mtp_name(stage, tail).unwrap_or_else(|error| panic!("{error}"))
 }
 
 /// Install the released checkpoint's plan for `rank` of `world`.
@@ -1694,7 +1517,15 @@ pub fn install_released(world: usize, rank: usize) -> Result<&'static Descriptio
 /// The description's language block for one layer.
 #[must_use]
 pub fn language_block(layer: usize) -> Option<&'static sparkflash_model::Block> {
-    names().layers.get(&layer).map(|layer| layer.block)
+    let description = description();
+    description
+        .plan
+        .stacks()
+        .iter()
+        .find(|stack| stack.kind == sparkflash_model::StackKind::Language)?
+        .blocks
+        .iter()
+        .find(|block| block.index == layer)
 }
 
 /// Whether a language block carries a part instance.
@@ -1703,10 +1534,29 @@ pub fn block_has_part(layer: usize, part: Part) -> bool {
     language_block(layer).is_some_and(|block| block.parts.iter().any(|p| p.part == part))
 }
 
+/// Whether the description states its producer's wiring beside the release's
+/// ([sparkflash_engine::config::StatedWiring]): every block of such a stack runs
+/// [BlockSteps::Stated].
+#[must_use]
+pub fn stated_stack() -> bool {
+    !description().config().stated().is_release()
+}
+
+/// Whether block `layer` runs the release's MLA (the V4 latent with its sink, window, compression
+/// and grouped output). A stated stack's MLA is the absorbed form ([StatedMixer::Absorbed]),
+/// which the stated walk runs and which claims none of those tensors.
+#[must_use]
+pub fn release_mla(layer: usize) -> bool {
+    block_has_part(layer, Part::MlaAttention) && !stated_stack()
+}
+
 /// One fact a language block's part instances carry.
 #[must_use]
 pub fn layer_fact(layer: usize, name: &str) -> Option<&'static FactValue> {
-    names().layers.get(&layer)?.facts.get(name).copied()
+    language_block(layer)?
+        .parts
+        .iter()
+        .find_map(|part| part.facts.get(name))
 }
 
 /// One boolean fact a language block's part instances carry.
@@ -1796,10 +1646,19 @@ pub const fn forward_has_body(part: Part) -> bool {
             | Part::HyperConnection
             | Part::ManifoldHyperConnection
             | Part::MlaAttention
+            | Part::GqaAttention
+            | Part::GdnScan
+            | Part::KdaScan
+            | Part::RelativeAttention
+            | Part::ShortConv
+            | Part::BlockAttentionResidual
+            | Part::SoftcappedActivation
             | Part::Csa2Compression
             | Part::SparseIndexer
             | Part::Moe
+            | Part::DenseMlp
             | Part::Engram
+            | Part::Ple
             | Part::Mtp
             | Part::Embedding
             | Part::LmHead
@@ -1813,54 +1672,520 @@ pub const fn forward_has_body(part: Part) -> bool {
     )
 }
 
-/// Refuse, at open, a language block part the forward has no body for.
+/// How the rows path runs one language block, decided at open from the block's parts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlockSteps {
+    /// The block's parts are the ones the base's four fused halves cover (the attention seam and
+    /// rest, the FFN seam and rest): the same launches and the same trace as a released block.
+    Fused,
+    /// Any other block: the pending residual lands, then each part runs on its own, in plan
+    /// order, its delta folded back before the next one reads the rows.
+    Parts(Vec<Part>),
+    /// A block of a stack whose description states its producer's value types beside the
+    /// release's ([sparkflash_engine::config::StatedWiring]): its token mixer and its FFN, each
+    /// between the manifold mix's entry and its leave on the stated stream.
+    Stated(StatedBlock),
+}
+
+/// The token mixer of a [BlockSteps::Stated] block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatedMixer {
+    /// Kimi Delta Attention, split by heads.
+    Kda,
+    /// A Gated DeltaNet, split by heads (its fused q/k/v as three runs, doc 09 G2).
+    Gdn,
+    /// Grouped-query attention, split by heads (doc 09 Q2); `indexed` when the layer carries
+    /// Qwen's sparse indexer and attends over the pools it picks (QSA, Q3).
+    Gqa {
+        /// The layer carries its sparse indexer.
+        indexed: bool,
+    },
+    /// The absorbed MLA over the positions the pooled indexer picks: this block's own indexer
+    /// (`own_indexer`), or the selection the block before it left.
+    Absorbed {
+        /// The block runs its own indexer.
+        own_indexer: bool,
+    },
+    /// Relative attention split by heads (doc 09 A), its keys and values through the short
+    /// convolutions; `windowed` on a sliding layer (one input, static convolutions, the last
+    /// `window` positions), otherwise a full layer (three inputs, dynamic convolutions, tau).
+    Relative {
+        /// The layer reads its last `window` positions only.
+        windowed: bool,
+    },
+}
+
+/// The FFN of a [BlockSteps::Stated] block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatedFfn {
+    /// One gated MLP.
+    Dense,
+    /// The routed experts and the shared expert.
+    Moe,
+}
+
+/// A [BlockSteps::Stated] block: its token mixer, then its FFN.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatedBlock {
+    /// The token mixer.
+    pub mixer: StatedMixer,
+    /// The FFN.
+    pub ffn: StatedFfn,
+}
+
+/// The parts a [BlockSteps::Stated] block may carry: the manifold mix (its tensors and its
+/// stated facts) or the block-attention residual (doc 09 R), and its norms, the per-layer n-gram
+/// embedding (PLE, added to the widened rows entering the block, doc 09 P1), one token mixer (KDA,
+/// GDN, grouped-query attention with its indexer, the MLA with its indexer, or relative attention
+/// with its short convolutions) and one FFN, its activation softcapped where the stack states it.
+const STATED_PARTS: [Part; 15] = [
+    Part::RmsNorm,
+    Part::Ple,
+    Part::HyperConnection,
+    Part::ManifoldHyperConnection,
+    Part::BlockAttentionResidual,
+    Part::KdaScan,
+    Part::GdnScan,
+    Part::GqaAttention,
+    Part::MlaAttention,
+    Part::RelativeAttention,
+    Part::ShortConv,
+    Part::SparseIndexer,
+    Part::DenseMlp,
+    Part::Moe,
+    Part::SoftcappedActivation,
+];
+
+/// The stated walk's reading of block `index`'s parts.
 ///
 /// # Errors
-/// A part in any stack (language, draft or vision) is not in [forward_has_body]; the message
-/// names the stack, the block and the part. The fused-seam checks below are language-only.
-pub fn check_parts(description: &Description) -> Result<(), ConfigError> {
-    for stack in description.plan().stacks() {
+/// A part outside [STATED_PARTS], a block without one token mixer and one FFN, an MLA without
+/// the absorbed latent, or a block that shares a selection no block before it made; each names
+/// the block.
+fn stated_block(
+    index: usize,
+    parts: &[Part],
+    (absorbed, windowed): (bool, bool),
+    own_indexer: bool,
+    selection_before: bool,
+) -> Result<StatedBlock, ConfigError> {
+    if let Some(part) = parts.iter().find(|part| !STATED_PARTS.contains(part)) {
+        return Err(format!(
+            "forward open: block {index} carries the {part:?} part, which the stated walk has no body for"
+        ));
+    }
+    let has = |part| parts.contains(&part);
+    let mixer = match (
+        has(Part::KdaScan),
+        has(Part::GdnScan),
+        has(Part::GqaAttention),
+        has(Part::MlaAttention),
+        has(Part::RelativeAttention),
+    ) {
+        (true, false, false, false, false) => StatedMixer::Kda,
+        (false, true, false, false, false) => StatedMixer::Gdn,
+        (false, false, true, false, false) => StatedMixer::Gqa {
+            indexed: has(Part::SparseIndexer),
+        },
+        (false, false, false, false, true) => {
+            if !has(Part::ShortConv) || !has(Part::BlockAttentionResidual) {
+                return Err(format!(
+                    "forward open: block {index}'s relative attention runs on its short \
+                     convolutions inside the block-attention residual, and the block carries \
+                     {}",
+                    if has(Part::ShortConv) {
+                        "no block residual"
+                    } else {
+                        "no short convolution"
+                    }
+                ));
+            }
+            StatedMixer::Relative { windowed }
+        }
+        (false, false, false, true, false) => {
+            if !absorbed {
+                return Err(format!(
+                    "forward open: block {index}'s MLA states no absorbed latent; the stated walk runs the absorbed form only"
+                ));
+            }
+            if !own_indexer && !selection_before {
+                return Err(format!(
+                    "forward open: block {index} shares an indexer, and the block before it makes no selection"
+                ));
+            }
+            StatedMixer::Absorbed { own_indexer }
+        }
+        _ => {
+            return Err(format!(
+                "forward open: block {index} carries no one token mixer the stated walk runs (KdaScan, GdnScan, GqaAttention, MlaAttention or RelativeAttention)"
+            ));
+        }
+    };
+    if has(Part::ShortConv) && !matches!(mixer, StatedMixer::Relative { .. }) {
+        return Err(format!(
+            "forward open: block {index}'s short convolutions belong to a relative attention the \
+             block does not carry"
+        ));
+    }
+    if has(Part::SparseIndexer)
+        && matches!(
+            mixer,
+            StatedMixer::Kda | StatedMixer::Gdn | StatedMixer::Relative { .. }
+        )
+    {
+        return Err(format!(
+            "forward open: block {index}'s indexer belongs to an MLA the block does not carry"
+        ));
+    }
+    let ffn = match (has(Part::DenseMlp), has(Part::Moe)) {
+        (true, false) => StatedFfn::Dense,
+        (false, true) => StatedFfn::Moe,
+        _ => {
+            return Err(format!(
+                "forward open: block {index} carries no one FFN the stated walk runs (DenseMlp or Moe)"
+            ));
+        }
+    };
+    Ok(StatedBlock { mixer, ffn })
+}
+
+/// The block prefix of a claimed name: its first two dot-separated segments (`layers.3.`,
+/// `mtp.0.`), the layout's base naming of a block's tensors.
+fn block_tail(name: &str) -> Option<&str> {
+    let (_, rest) = name.split_once('.')?;
+    let (_, tail) = rest.split_once('.')?;
+    Some(tail)
+}
+
+/// The draft stack's stage, read as a stated block: a single-stage draft stack whose claims
+/// carry every tensor tail of a stated grouped-query language block (the stage's own entry and
+/// head tensors beside them) runs as that block's copy, at the stage's own block index (doc 09
+/// D1). The first such language block decides the stage's parts.
+///
+/// Any other draft stack has no stated stage: a released stack's, one with several stages, and
+/// one whose stage copies no grouped-query block (GLM's MTP copies an absorbed MLA block and
+/// keeps its own drafter), so nothing changes for them.
+fn stated_stage(
+    plan: &EnginePlan,
+    release: bool,
+    steps: &[BlockSteps],
+    claims: &BTreeMap<(usize, Part), Vec<String>>,
+) -> Option<(usize, StatedBlock)> {
+    if release {
+        return None;
+    }
+    let draft = plan
+        .stacks()
+        .iter()
+        .find(|stack| stack.kind == sparkflash_model::StackKind::Draft)?;
+    let [stage] = draft.blocks.as_slice() else {
+        return None;
+    };
+    let tails = |block: usize| -> std::collections::BTreeSet<&str> {
+        claims
+            .iter()
+            .filter(|((index, _), _)| *index == block)
+            .flat_map(|(_, names)| names.iter().filter_map(|name| block_tail(name)))
+            .collect()
+    };
+    let stage_tails = tails(stage.index);
+    steps
+        .iter()
+        .enumerate()
+        .find_map(|(index, steps)| match steps {
+            BlockSteps::Stated(
+                block @ StatedBlock {
+                    mixer: StatedMixer::Gqa { .. },
+                    ..
+                },
+            ) => {
+                let own = tails(index);
+                (!own.is_empty() && own.is_subset(&stage_tails)).then_some((stage.index, *block))
+            }
+            _ => None,
+        })
+}
+
+/// The parts the fused halves cover. A block of only these, carrying both the attention and the
+/// MoE part, runs [BlockSteps::Fused].
+const FUSED_PARTS: [Part; 8] = [
+    Part::RmsNorm,
+    Part::HyperConnection,
+    Part::ManifoldHyperConnection,
+    Part::MlaAttention,
+    Part::Csa2Compression,
+    Part::SparseIndexer,
+    Part::Moe,
+    Part::Engram,
+];
+
+/// Whether the base runs `part` on its own, outside the fused halves: the MLA attention (its
+/// entry seam, its sublayers and its post), the grouped-query attention (the same entry seam, the
+/// shared [sparkflash_ops::roles::GqaLayer] body and the base's reduce), the Gated DeltaNet scan
+/// (the same seam, the shared [sparkflash_ops::roles::GdnLayer] body and the reduce), the dense
+/// gated MLP (its seam, the shared [sparkflash_ops::roles::GatedMlp] body and its post) and the
+/// MoE (the fused block's FFN half: its seam folds the attention part's post, so an attention
+/// part runs before it).
+#[must_use]
+pub const fn runs_alone(part: Part) -> bool {
+    matches!(
+        part,
+        Part::MlaAttention
+            | Part::GqaAttention
+            | Part::GdnScan
+            | Part::KdaScan
+            | Part::DenseMlp
+            | Part::Moe
+    )
+}
+
+/// Whether `part` is an attention part: the mixer an FFN part's seam folds the post of.
+#[must_use]
+pub const fn is_attention(part: Part) -> bool {
+    matches!(
+        part,
+        Part::MlaAttention | Part::GqaAttention | Part::GdnScan | Part::KdaScan
+    )
+}
+
+/// Whether `part` has a body for a pass that interleaves several prompt chunks
+/// ([crate::tp4_forward] `ways`): the base's own parts do; a foreign part runs one chunk at a time
+/// until its body takes interleaved chunks, and the scan says so.
+#[must_use]
+pub const fn interleaves(part: Part) -> bool {
+    !matches!(part, Part::GdnScan)
+}
+
+/// The first language block part with no body for interleaved prompt chunks ([interleaves]), and
+/// its block: the base then runs prompt chunks one at a time.
+#[must_use]
+pub fn first_non_interleaving() -> Option<(usize, Part)> {
+    description()
+        .plan
+        .stacks()
+        .iter()
+        .filter(|stack| stack.kind == sparkflash_model::StackKind::Language)
+        .flat_map(|stack| &stack.blocks)
+        .find_map(|block| {
+            block
+                .parts
+                .iter()
+                .find(|instance| !interleaves(instance.part))
+                .map(|instance| (block.index, instance.part))
+        })
+}
+
+/// The sublayers a part that runs alone carries inside its own body: the norms and the stream
+/// mixers (every part's seam and post), the compression and the indexer (the attention's), and
+/// the Engram write (the attention seam's).
+const fn absorbed(part: Part) -> bool {
+    matches!(
+        part,
+        Part::RmsNorm
+            | Part::HyperConnection
+            | Part::ManifoldHyperConnection
+            | Part::Csa2Compression
+            | Part::SparseIndexer
+            | Part::Engram
+    )
+}
+
+/// Whether the profile names the opt-out `diagnostics.crate_arithmetic`, as the description's
+/// values read it ([sparkflash_engine::described::crate_arithmetic]).
+fn crate_arithmetic() -> bool {
+    sparkflash_engine::described::crate_arithmetic()
+}
+
+/// Each language block's steps, in block order. With the opt-out `diagnostics.crate_arithmetic`
+/// ([crate_arithmetic]'s) a stated stack also runs
+/// [sparkflash_engine::described::CRATE_ARITHMETIC] the crate's way; the released stack's runs do
+/// not change.
+///
+/// # Errors
+/// A block carries a part the forward has no body for, or a block that is not fused carries a
+/// part that does not run on its own; the message names the block and the part.
+pub fn language_steps(
+    plan: &EnginePlan,
+    values: &ModelConfig,
+    crate_arithmetic: bool,
+) -> Result<Vec<BlockSteps>, ConfigError> {
+    use sparkflash_engine::described::{BASE_RUNS, CRATE_ARITHMETIC};
+    // A stack that states its producer's types runs the stated walk, whose forms are the
+    // host's; any other runs the base's own.
+    let stated = !values.stated().is_release();
+    // A stated stack runs its crate's arithmetic facts in the producer's types (doc 09 N3), or
+    // the crate's way under the opt-out; either way the device has a body for each.
+    let runs: Vec<(&str, &str)> = if stated {
+        sparkflash_engine::described::host_typed_runs()
+    } else {
+        BASE_RUNS.to_vec()
+    };
+    sparkflash_engine::described::refuse_unrun_wiring(
+        plan.model_facts(),
+        "forward open: the device forward",
+        &runs,
+    )?;
+    if stated && crate_arithmetic {
+        let facts = plan.model_facts();
+        let crate_run: Vec<&str> = CRATE_ARITHMETIC
+            .iter()
+            .filter(|(fact, _)| facts.contains_key(*fact))
+            .map(|(fact, _)| *fact)
+            .collect();
+        if !crate_run.is_empty() {
+            eprintln!(
+                "forward open: diagnostics.crate_arithmetic: the crate's arithmetic for {}",
+                crate_run.join(", ")
+            );
+        }
+    }
+    let mut steps = Vec::new();
+    for stack in plan.stacks() {
+        if stack.kind != sparkflash_model::StackKind::Language {
+            continue;
+        }
         for block in &stack.blocks {
             for instance in &block.parts {
                 if !forward_has_body(instance.part) {
                     return Err(format!(
-                        "forward open: the {:?} stack's block {} carries the part {:?}, which this forward has no body for",
-                        stack.kind, block.index, instance.part
+                        "forward open: block {} carries the part {:?}, which this forward has no body for",
+                        block.index, instance.part
                     ));
                 }
             }
-            if stack.kind != sparkflash_model::StackKind::Language {
+            if stated {
+                let parts: Vec<Part> = block.parts.iter().map(|instance| instance.part).collect();
+                let selection_before = matches!(
+                    steps.last(),
+                    Some(BlockSteps::Stated(StatedBlock {
+                        mixer: StatedMixer::Absorbed { .. },
+                        ..
+                    }))
+                );
+                let windowed = matches!(
+                    values.mixer(block.index),
+                    Ok(sparkflash_engine::config::Mixer::Relative { windowed: true, .. })
+                );
+                steps.push(BlockSteps::Stated(stated_block(
+                    block.index,
+                    &parts,
+                    (values.absorbed_latent.is_some(), windowed),
+                    values.index_source_layers.contains(&block.index),
+                    selection_before,
+                )?));
                 continue;
             }
             let has = |part| block.parts.iter().any(|instance| instance.part == part);
-            // The fused attention-post/FFN seam is one body that spans the attention part and
-            // the MoE part. It is chosen only when the block carries both; a block that carries
-            // the MoE part without the attention part is refused by name because the fused body
-            // would read an attention post that does not exist.
-            if has(Part::Moe) && !has(Part::MlaAttention) {
+            let fused = has(Part::MlaAttention)
+                && has(Part::Moe)
+                && block
+                    .parts
+                    .iter()
+                    .all(|instance| FUSED_PARTS.contains(&instance.part));
+            if fused {
+                steps.push(BlockSteps::Fused);
+                continue;
+            }
+            // The fused attention-post/FFN seam spans the attention part and the MoE part, and a
+            // compression or indexer sublayer belongs to the attention part; outside the halves
+            // each part must run alone, and the first one that cannot names the refusal.
+            let mut parts = Vec::new();
+            if has(Part::Moe)
+                && !block
+                    .parts
+                    .iter()
+                    .any(|instance| is_attention(instance.part))
+            {
                 return Err(format!(
-                    "forward open: block {} carries the MoE part but no MlaAttention part; the fused attention/FFN seam covers both, so the block is refused by name",
+                    "forward open: block {} carries the Moe part: its FFN half folds an attention part's post, and the block carries no attention part",
                     block.index
                 ));
             }
-            // A compression or indexer sublayer without the attention part it belongs to is
-            // refused for the same reason.
-            for sublayer in [Part::Csa2Compression, Part::SparseIndexer] {
-                if has(sublayer) && !has(Part::MlaAttention) {
+            for instance in &block.parts {
+                let sublayer = matches!(instance.part, Part::Csa2Compression | Part::SparseIndexer);
+                if absorbed(instance.part) && (!sublayer || has(Part::MlaAttention)) {
+                    continue;
+                }
+                if !runs_alone(instance.part) {
+                    let why = match instance.part {
+                        Part::Ple => {
+                            "the PLE branch runs on the stated walk only (a stack that states its producer's types)"
+                        }
+                        Part::Csa2Compression | Part::SparseIndexer if !has(Part::MlaAttention) => {
+                            "the sublayer belongs to an MlaAttention part the block does not carry"
+                        }
+                        _ => {
+                            "the base runs it only inside the fused halves, and this block is not one they cover"
+                        }
+                    };
                     return Err(format!(
-                        "forward open: block {} carries the {sublayer:?} part but no MlaAttention part",
-                        block.index
+                        "forward open: block {} carries the {:?} part: {why}",
+                        block.index, instance.part
                     ));
                 }
+                parts.push(instance.part);
             }
+            steps.push(BlockSteps::Parts(parts));
         }
     }
-    Ok(())
+    Ok(steps)
+}
+
+/// Refuse, at open, a language block part the forward has no body for.
+///
+/// # Errors
+/// As [language_steps].
+pub fn check_language_parts(description: &Description) -> Result<(), ConfigError> {
+    language_steps(description.plan(), description.values(), crate_arithmetic()).map(|_| ())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stated_block_runs_one_recurrent_or_attention_mixer() {
+        let block = |mixer: &[Part]| {
+            let mut parts = vec![Part::RmsNorm, Part::ManifoldHyperConnection];
+            parts.extend_from_slice(mixer);
+            parts.push(Part::Moe);
+            stated_block(3, &parts, (true, false), false, true)
+        };
+        assert_eq!(
+            block(&[Part::GdnScan]).map(|block| block.mixer),
+            Ok(StatedMixer::Gdn)
+        );
+        assert_eq!(
+            block(&[Part::KdaScan]).map(|block| block.mixer),
+            Ok(StatedMixer::Kda)
+        );
+        assert_eq!(
+            block(&[Part::GqaAttention]).map(|block| block.mixer),
+            Ok(StatedMixer::Gqa { indexed: false })
+        );
+        assert_eq!(
+            block(&[Part::GqaAttention, Part::SparseIndexer]).map(|block| block.mixer),
+            Ok(StatedMixer::Gqa { indexed: true })
+        );
+        for (mixer, refusal) in [
+            (&[Part::GdnScan, Part::KdaScan][..], "no one token mixer"),
+            (
+                &[Part::GqaAttention, Part::MlaAttention][..],
+                "no one token mixer",
+            ),
+            (
+                &[Part::GdnScan, Part::MlaAttention][..],
+                "no one token mixer",
+            ),
+            (
+                &[Part::GdnScan, Part::SparseIndexer][..],
+                "belongs to an MLA",
+            ),
+        ] {
+            let error = block(mixer).expect_err("refused");
+            assert!(error.contains(refusal), "{mixer:?}: {error}");
+        }
+    }
 
     fn released() -> Option<&'static Description> {
         if let Some(description) = installed() {
@@ -2125,101 +2450,270 @@ mod tests {
             eprintln!("skipping: the released checkpoint is not on this host");
             return;
         };
-        check_parts(description).expect("every DeepSeek part has a body");
+        check_language_parts(description).expect("every DeepSeek language part has a body");
     }
 
+    /// A coverage recorder is seeded a routed-expert count a layer, and a layer whose FFN is one
+    /// dense MLP routes none: its row must be empty rather than the stack's count, or a hit would
+    /// be attributed to a layer that never chooses an expert.
     #[test]
-    #[should_panic(expected = "claims no tensor ending .main_norm.weight")]
-    fn a_language_claim_does_not_see_a_draft_claim() {
-        let plan = EnginePlan::from_json(
-            include_str!(
-                "../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
-            ),
-            Target::Sm121,
-            4,
-            0,
-        )
-        .expect("the released configuration plans");
-        install(plan).expect("the released plan installs");
-        // mtp.0.main_norm.weight ends with the same suffix at the same block index; a language
-        // block's lookup must not answer with another stack's claim.
-        let _ = layer_claim(0, "main_norm.weight");
+    fn a_dense_layer_is_seeded_with_no_experts() {
+        let mut config = tiny_values();
+        assert_eq!(config.routed_experts_by_layer(), vec![4, 4]);
+        config.dense_ffn_layers = vec![0];
+        assert_eq!(config.routed_experts_by_layer(), vec![0, 4]);
     }
 
+    /// GLM-5.3-Flash's description fills the value table by part at every world: the KDA
+    /// geometry and schedule, the absorbed latent, and zeros for the rotary, grouped-output and
+    /// compressor facts it plans no part for. Its stated wiring opens every block on the stated
+    /// walk.
     #[test]
-    fn the_installed_index_answers_every_claim_the_plan_carries() {
-        let plan = EnginePlan::from_json(
-            include_str!(
-                "../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
-            ),
-            Target::Sm121,
-            4,
-            0,
-        )
-        .expect("the released configuration plans");
-        let description = install(plan).expect("the released plan installs");
-        let mut claims = 0;
-        let mut prefixes = 0;
-        for ((block, _), names) in &description.claims {
-            let root = format!("layers.{block}.");
-            for name in names {
-                let tail = name
-                    .strip_prefix(&root)
-                    .unwrap_or_else(|| panic!("a language claim outside {root}: {name}"));
+    fn the_glm_description_fills_the_value_table_by_part() {
+        const GLM: &str = include_str!("../../../models/configs/glm53_flash.hf.json");
+        for world in [1, 2, 4] {
+            for rank in 0..world {
+                let plan = EnginePlan::from_json(GLM, Target::Sm121, world, rank)
+                    .unwrap_or_else(|error| panic!("GLM TP{world}/{rank}: {error}"));
+                let values = values_from_plan(&plan)
+                    .unwrap_or_else(|error| panic!("GLM TP{world}/{rank}: {error}"));
+                assert_eq!(values.n_layers, 45);
+                assert_eq!(values.dim, 4096);
+                assert_eq!((values.n_heads, values.head_dim), (64, 256));
+                assert_eq!(values.kda_layers.len(), 34);
+                assert!(!values.kda_layers.contains(&3));
+                let kda = values.kda.expect("the KDA geometry");
+                assert_eq!((kda.heads, kda.head_dim, kda.conv), (64, 128, 4));
                 assert_eq!(
-                    layer_claim(*block, tail),
-                    name.as_str(),
-                    "block {block} tail {tail}"
+                    values.absorbed_latent,
+                    Some(sparkflash_engine::config::AbsorbedLatent {
+                        kv_lora_rank: 512,
+                        v_head_dim: 256,
+                        expanded: false,
+                    })
                 );
-                if let Some((segment, _)) = tail.split_once('.') {
-                    assert_eq!(
-                        layer_prefix(*block, segment),
-                        &name[..root.len() + segment.len()],
-                        "block {block} segment {segment}"
-                    );
-                    prefixes += 1;
-                }
-                claims += 1;
-            }
-        }
-        assert!(claims > 1_000, "the released plan carries {claims} claims");
-        assert!(prefixes > 0, "no claim exercised the prefix index");
-        let mut mtp_claims = 0;
-        for stack in description
-            .plan()
-            .stacks()
-            .iter()
-            .filter(|stack| stack.kind == sparkflash_model::StackKind::Draft)
-        {
-            for block in &stack.blocks {
-                for part in &block.parts {
-                    for claim in &part.claims {
-                        let name = claim.name.as_str();
-                        let Some(rest) = name.strip_prefix("mtp") else {
-                            continue;
-                        };
-                        let Some(rest) = rest.strip_prefix('.') else {
-                            continue;
-                        };
-                        let Some((stage, tail)) = rest.split_once('.') else {
-                            continue;
-                        };
-                        let Ok(stage) = stage.parse::<usize>() else {
-                            continue;
-                        };
-                        assert_eq!(mtp_claim(stage, tail), name);
-                        if let Some((segment, _)) = tail.split_once('.') {
-                            assert_eq!(
-                                mtp_prefix(stage, segment),
-                                &name[..name.len() - tail.len() + segment.len()],
-                                "stage {stage} segment {segment}"
-                            );
-                        }
-                        mtp_claims += 1;
+                assert_eq!(values.rope_head_dim, 0);
+                assert_eq!((values.o_groups, values.o_lora_rank), (0, 0));
+                assert_eq!(values.compress_rope_theta.to_bits(), 0f64.to_bits());
+                assert_eq!(values.index_topk, 2048);
+                assert_eq!(values.dense_ffn_layers, vec![0, 1, 2]);
+                // The stated stack opens on the stated walk: KDA blocks, the absorbed MLA with
+                // its own indexer or the selection before it, a dense prefix and the MoE.
+                let steps = language_steps(&plan, &values, false)
+                    .unwrap_or_else(|error| panic!("GLM TP{world}/{rank}: {error}"));
+                assert_eq!(steps.len(), 45);
+                for (block, step) in steps.iter().enumerate() {
+                    let BlockSteps::Stated(stated) = step else {
+                        panic!("block {block} is not on the stated walk: {step:?}");
+                    };
+                    let kda = values.kda_layers.contains(&block);
+                    assert_eq!(stated.mixer == StatedMixer::Kda, kda, "block {block}");
+                    if let StatedMixer::Absorbed { own_indexer } = stated.mixer {
+                        assert_eq!(own_indexer, values.index_source_layers.contains(&block));
                     }
+                    let dense = values.dense_ffn_layers.contains(&block);
+                    assert_eq!(stated.ffn == StatedFfn::Dense, dense, "block {block}");
                 }
             }
         }
-        assert!(mtp_claims > 0, "the released plan carries no MTP claim");
+    }
+
+    /// Inkling as its release is read: `config.json` and the parameter groups beside it, where its
+    /// experts' activation rules are written (doc 09 D127; a config-only parse is refused).
+    fn inkling_release() -> sparkflash_model::Architecture {
+        let mut architecture = sparkflash_model::Architecture::from_json(include_str!(
+            "../../../models/configs/inkling2_small.hf.json"
+        ))
+        .expect("Inkling");
+        let quant: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../models/configs/inkling2_small.hf_quant.json"
+        ))
+        .expect("the quant document");
+        architecture
+            .apply_quant_config(&quant)
+            .expect("the parameter groups");
+        architecture
+    }
+
+    /// A tensor no block claims (the final norm, the head mixer) is read by its layout slot, as
+    /// the checkpoint opener serves it: window m5qs2 refused Inkling on `head_res_query` and Qwen
+    /// on `hc_head_down.weight`, which the plan held under their stored names.
+    #[test]
+    fn a_top_level_tensor_is_named_by_its_slot() {
+        const INKLING: &str = include_str!("../../../models/configs/inkling2_small.hf.json");
+        const QWEN: &str = include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json");
+        const GLM: &str = include_str!("../../../models/configs/glm53_flash.hf.json");
+        for (model, config, slots) in [
+            (
+                "Inkling",
+                INKLING,
+                &["head_res_query", "norm.weight", "embed_norm.weight"][..],
+            ),
+            ("Qwen", QWEN, &["hc_head_down.weight", "head.weight"][..]),
+            (
+                "GLM",
+                GLM,
+                &["norm.weight", "head.weight", "embed.weight"][..],
+            ),
+        ] {
+            let architecture = sparkflash_model::layout::walked(if model == "Inkling" {
+                inkling_release()
+            } else {
+                sparkflash_model::Architecture::from_json(config).expect(model)
+            })
+            .expect("the layout");
+            let plan =
+                EnginePlan::for_architecture(architecture, Target::Sm121, 4, 0).expect("plan");
+            let description = Description::at_crate_arithmetic(plan).expect("the description");
+            for slot in slots {
+                assert_eq!(
+                    description
+                        .named_tensor(slot)
+                        .map_err(|error| error.to_string()),
+                    Ok(*slot),
+                    "{model}"
+                );
+            }
+        }
+    }
+
+    /// Inkling's block residual banks are top-level checkpoint tensors the layout slots into the
+    /// block after each (`layers.{b+1}.attn_res_query`), and no part claims them: a block names
+    /// its bank by the slot under its own prefix (window m5qs3 refused layer 1's).
+    #[test]
+    fn a_block_names_a_slotted_tensor_no_part_claims() {
+        let architecture = sparkflash_model::layout::walked(inkling_release()).expect("the layout");
+        for world in [1, 4] {
+            let plan = EnginePlan::for_architecture(architecture.clone(), Target::Sm121, world, 0)
+                .expect("plan");
+            let description = Description::at_crate_arithmetic(plan).expect("the description");
+            assert_eq!(
+                description.block_tensor(1, "attn_res_query"),
+                Some("layers.1.attn_res_query"),
+                "TP{world}"
+            );
+            // A tail neither claimed nor slotted stays unnamed.
+            assert_eq!(description.block_tensor(1, "no_such_tensor"), None);
+        }
+    }
+
+    /// Inkling stores each layer's experts stacked (`experts.w13_weight`), and its slot keeps
+    /// `{expert}`: the opener serves one view an expert. The description claims every view by the
+    /// name the forward asks for, and no claim keeps the placeholder (window m5dpab2: the second
+    /// shape panicked at the open on `experts.0.w13.weight`).
+    #[test]
+    fn a_stacked_expert_claim_stands_for_every_view() {
+        let architecture = sparkflash_model::layout::walked(inkling_release()).expect("the layout");
+        let plan = EnginePlan::for_architecture(architecture, Target::Sm121, 4, 0).expect("plan");
+        let description = Description::at_crate_arithmetic(plan).expect("the description");
+        let experts = description.values.n_routed_experts;
+        assert!(experts > 1);
+        let names = description
+            .claims
+            .iter()
+            .filter(|((block, part), _)| *block == 0 && *part == Part::Moe)
+            .flat_map(|(_, names)| names)
+            .collect::<Vec<_>>();
+        assert!(
+            names.iter().all(|name| !name.contains("{expert}")),
+            "{names:?}"
+        );
+        for expert in [0, experts - 1] {
+            for leaf in ["w13", "w2"] {
+                let tail = format!(".ffn.experts.{expert}.{leaf}.weight");
+                assert!(
+                    names.iter().any(|name| name.ends_with(&tail)),
+                    "block 0 claims no {tail}"
+                );
+            }
+        }
+    }
+
+    /// A stack of grouped-query layers with dense FFNs (a family no pack transcribes, doc 09
+    /// section 6.1 step 1) states its own geometry for every layer and needs no routed fact.
+    #[test]
+    fn a_grouped_query_stack_states_its_own_geometry() {
+        const DENSE: &str = r#"{"model_type":"acme_dense","architectures":["AcmeDenseForCausalLM"],
+            "hidden_size":256,"intermediate_size":512,"num_hidden_layers":2,
+            "num_attention_heads":4,"num_key_value_heads":2,"head_dim":64,"vocab_size":256,
+            "max_position_embeddings":512,"rms_norm_eps":1e-6,"rope_theta":10000.0,
+            "hidden_act":"silu","tie_word_embeddings":false}"#;
+        for world in [1, 4] {
+            let plan = EnginePlan::from_json(DENSE, Target::Sm121, world, 0).expect("the plan");
+            let description = Description::new(plan)
+                .unwrap_or_else(|refusal| panic!("dense TP{world}: {refusal}"));
+            let values = description.values();
+            assert_eq!(values.gqa_layers, [0, 1], "dense TP{world}");
+            assert_eq!(values.dense_ffn_layers, [0, 1], "dense TP{world}");
+            assert_eq!(
+                (values.n_heads, values.head_dim, values.q_lora_rank),
+                (4, 64, 0),
+                "dense TP{world}"
+            );
+        }
+    }
+
+    /// Qwen3.8's MTP stage copies a sparse grouped-query block with routed experts and runs as
+    /// it at the stage's own index; GLM's stage copies an absorbed MLA block and the released
+    /// stack is not stated, so neither has one (doc 09 D1).
+    #[test]
+    fn only_a_grouped_query_copy_is_a_stated_stage() {
+        const QWEN: &str = include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json");
+        const GLM: &str = include_str!("../../../models/configs/glm53_flash.hf.json");
+        const RELEASED: &str = include_str!(
+            "../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
+        );
+        for world in [1, 4] {
+            let plan = |json: &str| {
+                EnginePlan::from_json(json, Target::Sm121, world, 0).expect("the plan")
+            };
+            let open = |json: &str| Description::new(plan(json)).expect("the description");
+            // Qwen opens on the device in its producer's types (doc 09 N3) and at its crate's
+            // arithmetic under the opt-out.
+            let qwen = open(QWEN);
+            Description::at_crate_arithmetic(plan(QWEN)).unwrap_or_else(|refusal| {
+                panic!("Qwen TP{world} at the crate's arithmetic: {refusal}")
+            });
+            assert_eq!(
+                qwen.stage_block(),
+                Some((
+                    qwen.values().n_layers,
+                    StatedBlock {
+                        mixer: StatedMixer::Gqa { indexed: true },
+                        ffn: StatedFfn::Moe,
+                    }
+                )),
+                "Qwen TP{world}"
+            );
+            // The stage's experts are its own claims, E4M3 under a BF16 128-row tile scale,
+            // beside the language blocks' NVFP4 (window m5qs3 refused the stage's format).
+            use sparkflash_model::format::StoredFormat;
+            let stage = qwen.values().n_layers;
+            assert!(
+                qwen.routed_expert_format(stage).is_some_and(
+                    |format| format.same_arithmetic(StoredFormat::FP8_E4M3_TILE_128_BF16)
+                ),
+                "Qwen TP{world}: the stage stores {:?}",
+                qwen.routed_expert_format(stage)
+            );
+            assert!(
+                qwen.routed_expert_format(0)
+                    .is_some_and(|format| format.same_arithmetic(StoredFormat::NVFP4_FOLDED_16)),
+                "Qwen TP{world}: block 0 stores {:?}",
+                qwen.routed_expert_format(0)
+            );
+            assert_eq!(open(GLM).stage_block(), None, "GLM TP{world}");
+            assert_eq!(open(RELEASED).stage_block(), None, "released TP{world}");
+        }
+    }
+
+    /// The released description keeps its single-latent form and every V4 fact.
+    #[test]
+    fn the_released_values_keep_the_single_latent_form() {
+        let values = released_values().expect("the released values");
+        assert_eq!(values.absorbed_latent, None);
+        assert!(values.kda_layers.is_empty() && values.kda.is_none());
+        assert!(values.rope_head_dim > 0 && values.o_groups > 0);
+        assert!(values.compress_rope_theta > 0.0);
     }
 }

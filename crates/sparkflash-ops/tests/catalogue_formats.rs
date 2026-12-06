@@ -79,28 +79,23 @@ fn the_mxfp4_experts_are_not_nvfp4_or_mxfp8() {
             let Some(format) = symbol.format else {
                 continue;
             };
+            // The format route's NVFP4 bodies are E2M1 codes too, with a per-16 scale and a
+            // tensor scale: each 4-bit body accepts its own arithmetic and not the other's.
             if format.values() == sparkflash_model::format::FormatValues::Fp4E2M1 {
-                // A 4-bit body's arithmetic is its scale convention: the power-of-two row form
-                // is MXFP4, and the per-16-group plus tensor-wide form is NVFP4. The mask must
-                // name the arithmetic the format states, and an MXFP4 body must not also
-                // claim the NVFP4 one - that was the old table's position-filled bug.
-                let expected = precision_of_stored(format);
+                let own = precision_of_stored(format);
                 assert!(
-                    symbol.accepts(expected),
-                    "{} decodes {} but does not accept {expected:?}",
+                    symbol.accepts(own),
+                    "{} decodes {} but does not accept {own:?}",
                     symbol.name,
                     format.describe()
                 );
-                assert!(
-                    matches!(expected, Precision::MxFp4 | Precision::NvFp4),
-                    "{}: a 4-bit format is a 4-bit arithmetic, not {expected:?}",
-                    symbol.name
-                );
-                if expected == Precision::MxFp4 {
+                for other in [Precision::MxFp4, Precision::NvFp4] {
                     assert!(
-                        !symbol.accepts(Precision::NvFp4),
-                        "{} decodes MXFP4 but also claims NVFP4",
-                        symbol.name
+                        other == own || !symbol.accepts(other),
+                        "{} decodes {} but also accepts {other:?}: a 4-bit format is its own \
+                         arithmetic",
+                        symbol.name,
+                        format.describe()
                     );
                 }
             }
@@ -119,7 +114,7 @@ fn the_arithmetic_of_a_format_is_derived_not_folded() {
     assert_eq!(
         precision_of(WeightFormat::NvFp4 {
             group_size: 16,
-            wide: sparkflash_model::format::NvFp4Wide::Qwen
+            wide: sparkflash_model::format::NvFp4Wide::Folded
         }),
         Precision::NvFp4
     );

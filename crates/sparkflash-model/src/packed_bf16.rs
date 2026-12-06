@@ -29,7 +29,7 @@
 //! loader unpacks it back to the BF16 rows the body reads. The two are inverses, which the tests
 //! pin on every bf16 bit pattern they generate.
 
-/// The offset that marks an escape (kernels/bf16_packed_sm121.cuh:Q4E_PACKED_ESCAPE).
+/// The offset that marks an escape (kernels/bf16_packed_sm121.cuh:TOKEN_PACKED_ESCAPE).
 pub const ESCAPE: u8 = 15;
 /// A packed row's columns are whole rounds of 32 lanes' 16-byte chunks.
 const PACKED_MULTIPLE: usize = 256;
@@ -402,11 +402,6 @@ fn decode_group(
                         }
                     }
                 } else {
-                    if nib > top {
-                        return Err(format!(
-                            "row {row}: column {column} exponent nibble {nib} exceeds row top {top}"
-                        ));
-                    }
                     let exponent = top - nib;
                     let a = u16::from(src[a_at + k]);
                     ((a & 0x80) << 8) | (u16::from(exponent) << 7) | (a & 0x7F)

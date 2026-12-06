@@ -120,14 +120,10 @@ impl PlanLane for QwenLane {
     }
 
     fn restore(&mut self, to: usize) -> Result<(), BackendError> {
-        // A verify's settled step belongs to the rows the rewind takes back: a lane that goes
-        // back must not hand a stale answer to the next round.
-        self.settled = None;
         self.lock()?.rewind_state(to)
     }
 
     fn clear(&mut self) -> Result<(), BackendError> {
-        self.settled = None;
         self.lock()?.clear_state()
     }
 
@@ -967,18 +963,11 @@ impl PlanHost for QwenHost {
             .union(PassMask::VERIFY),
         segments: Segments::Many,
         state: StateKind::Both,
-        group: State::Native(
-            "a tensor-parallel group on the tick engine: rank 0 decides each tick and the workers replay its rows",
-        ),
         // The four rows the arm states in `sparkflash_model::ARM_LEDGERS`; a test holds them
-        // equal so the walk and the table cannot drift. The arm serves Qwen3.8's NVFP4 weights
-        // (the tile's decode, version 3), its FP8 release (the token kernels, version 2) and
-        // Qwen3.6 (its profile declares the tile's decode), so the row names both routes.
+        // equal so the walk and the table cannot drift.
         compute: ComputeDeclaration {
             prompt: State::Native("prompt chunks on the wide tile and the grouped expert MMAs"),
-            token: State::Native(
-                "few-row twins of the tile at every row count on Qwen3.8-Flash-Next's NVFP4 weights; Qwen3.8-Flash-Next-FP8 keeps the token kernels (decode.tensor_cores = false), and Qwen3.6-35B-A3B declares the tile's decode with its FP8 dense rows on the tiled GEMV",
-            ),
+            token: State::Native("few-row twins of the tile at every row count"),
             stored: State::Native("NVFP4 weights with BF16 activation pairs"),
             rewind: State::Native("a prompt that goes back to the last prompt's end"),
         },

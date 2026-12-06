@@ -182,12 +182,12 @@ impl TickConfig {
             share: DecodeShare::new(0.5, 200_000.0),
             prefix_reuse_min_rows: crate::tick::prefix_reuse().1,
             bulk_cap: Some(chunk),
-            // One chunk a tick. A paired pass holds several chunks of one budget inside the
-            // walk's pass width, and every arm's chunk is its pass width, so nothing would fit
-            // beside a chunk yet. The paired API is held to the row contract by
-            // `Runtime::run_parts_paired` and exercised by the runtime's tests; no serving
-            // config reaches it while every arm's chunk is its pass width.
-            ways: 1,
+            // Several chunks a tick need the paired pass; an arm without it runs one.
+            ways: if W::CAPABILITIES.passes.contains(PassMask::PAIRED) {
+                limits.chunks.max(1)
+            } else {
+                1
+            },
             reuse: crate::tick::prefix_reuse().0,
             // Dense (and every arm but DeepSeek) has no row exchange to pair chunks over.
             exchange: false,
@@ -243,9 +243,6 @@ enum Phase {
 struct Request {
     id: RequestId,
     /// The prompt, then every token the caller has fed since.
-    ///
-    /// A drafting run's held answers are not recorded here until the caller feeds them:
-    /// `emitted` counts feeds, not the lane's history.
     tokens: Vec<u32>,
     images: Vec<VisionImage>,
     prompt_len: usize,
@@ -519,9 +516,7 @@ impl<W: Walk> TogetherHost for Ticking<'_, W> {
                 budget,
                 self.engine.config.decoder_skip,
                 self.engine.config.decoder_warm,
-                // A rest no wider than one verify is better run as exact steps; the pass width
-                // above is not the pairing floor.
-                self.engine.config.members.max(1),
+                self.engine.config.rows_max,
             ))
         .then_some(left)
     }
@@ -565,10 +560,6 @@ impl<W: Walk> TickHost for Ticking<'_, W> {
 
     fn ways(&self) -> usize {
         self.engine.bulk_ways()
-    }
-
-    fn rows_max(&self) -> usize {
-        self.engine.runtime().limits().rows
     }
 
     fn prefill_together(&mut self, picked: &[usize]) -> Result<usize, Self::Error> {
@@ -776,13 +767,8 @@ impl<W: Walk> TickEngine<W> {
         ledger.set(
             Strategy::Lanes,
             Mode::native(format!(
-                "{} lanes, one row a sequence; {}",
-                self.config.lanes,
-                if self.config.ways > 1 {
-                    "a prompt a tick, its chunks paired"
-                } else {
-                    "a prompt one chunk a tick"
-                }
+                "{} lanes, one row a sequence; a prompt one chunk a tick",
+                self.config.lanes
             )),
         );
         if !ledger.states(Strategy::PromptParts) {
@@ -1515,16 +1501,13 @@ impl<W: Walk> TickEngine<W> {
                 crate::tick::skip_end_after(self.lanes[lane].skip_end, from, rows, decoder);
         }
         let mut ahead = self.ahead();
-        // The slots leave their lanes for the pass, in the picked order, and go straight back. A
-        // lane without a slot is a refusal rather than a shorter list: pairing the survivors with
-        // the chunks by position would hand each lane the next lane's sequence.
-        let mut held: Vec<(usize, RuntimeSlot<W>)> = chunks
+        // The slots leave their lanes for the pass, in the picked order, and go straight back.
+        let mut held: Vec<RuntimeSlot<W>> = chunks
             .iter()
-            .filter_map(|&(_, lane, ..)| self.slots[lane].take().map(|slot| (lane, slot)))
+            .filter_map(|&(_, lane, ..)| self.slots[lane].take())
             .collect();
         let ran = if held.len() == chunks.len() {
-            let mut slots: Vec<&mut RuntimeSlot<W>> =
-                held.iter_mut().map(|(_, slot)| slot).collect();
+            let mut slots: Vec<&mut RuntimeSlot<W>> = held.iter_mut().collect();
             self.runtime.run_parts_paired(&mut slots, Some(&mut ahead))
         } else {
             Err(BackendError::new(
@@ -1532,7 +1515,7 @@ impl<W: Walk> TickEngine<W> {
                 "a lane ending its prompt has no slot",
             ))
         };
-        for (lane, slot) in held.drain(..) {
+        for (slot, &(_, lane, ..)) in held.drain(..).zip(&chunks) {
             self.slots[lane] = Some(slot);
         }
         if let Some(plan) = ahead.plan {
@@ -1737,7 +1720,6 @@ impl<W: Walk> TickEngine<W> {
                         break;
                     };
                     let mut run = vec![step];
-                    let mut held_error = None;
                     // The answers the arm already holds: they cost no row and reach the caller
                     // in the same reply (the old fused engine's run).
                     while let Some(token) = run.last().and_then(|step| step.next_token) {
@@ -1768,21 +1750,13 @@ impl<W: Walk> TickEngine<W> {
                             })
                         }) {
                             Ok(step) => run.push(step),
-                            Err(error) => {
-                                held_error = Some(error);
-                                break;
-                            }
+                            Err(_) => break,
                         }
                     }
-                    // A held answer that failed fails the request: returning the steps before it
-                    // would hand the caller a run the lane cannot continue from.
-                    match held_error {
-                        Some(error) => self.fail_by_id(fed.id, error, events),
-                        None => events.push(TickEvent::Decode {
-                            id: fed.id,
-                            steps: run,
-                        }),
-                    }
+                    events.push(TickEvent::Decode {
+                        id: fed.id,
+                        steps: run,
+                    });
                 }
             }
             Err(error) => {
@@ -1996,18 +1970,14 @@ pub struct TickSession<W: Walk> {
 impl<W: Walk> TickSession<W> {
     /// Gives the unused rest of the last run back before the next job, and says whether there
     /// was any.
-    ///
-    /// # Errors
-    /// A give-back the engine refuses; the request is failed and its lane released, so the
-    /// caller must not use it again.
-    fn drop_run(&mut self) -> Result<bool, BackendError> {
+    fn drop_run(&mut self) -> bool {
         let count = self.run.len();
         self.run.clear();
         self.next = None;
         if count > 0 {
-            self.ask(Work::GiveBack { count })?;
+            self.post(Work::GiveBack { count });
         }
-        Ok(count > 0)
+        count > 0
     }
 
     fn ask(&mut self, work: Work) -> Result<Vec<StepOutput>, BackendError> {
@@ -2059,7 +2029,7 @@ impl<W: Walk> Drop for TickSession<W> {
     fn drop(&mut self) {
         // Parked before the handle goes back: the jobs run in order, so the next request's
         // prompt finds the lane free and its history kept.
-        let _ = self.drop_run();
+        self.drop_run();
         self.post(Work::Park);
         if let Ok(mut free) = self.serve.free.lock() {
             free.push(self.handle);
@@ -2090,7 +2060,7 @@ where
             return Err(BackendError::new("tick", "an empty prompt has no logits"));
         }
         self.fresh = false;
-        self.drop_run()?;
+        self.drop_run();
         let answer = self
             .ask(Work::Prefill {
                 tokens: tokens.to_vec(),
@@ -2114,7 +2084,7 @@ where
             self.next = step.next_token;
             return Ok(step);
         }
-        self.drop_run()?;
+        self.drop_run();
         let answer = self.ask(Work::Decode { token });
         match answer {
             Ok(steps) => {
@@ -2158,9 +2128,7 @@ where
     }
 
     fn park(&mut self) {
-        // A refused give-back already failed the request and released its lane; the park then
-        // finds no request and only answers.
-        if self.drop_run().unwrap_or(false) {
+        if self.drop_run() {
             let _ = self.ask(Work::Park);
         } else {
             self.post(Work::Park);
@@ -2259,14 +2227,7 @@ fn serve<W>(
                 }
                 Work::GiveBack { count } => {
                     if let Some(id) = requests[job.handle] {
-                        if let Err(error) = engine.give_back(id, count) {
-                            // The lane cannot go back: fail and release it rather than park a
-                            // history holding answers the caller never used.
-                            engine.fail_by_id(id, error.clone(), &mut Vec::new());
-                            requests[job.handle] = None;
-                            let _ = job.reply.send(Err(error));
-                            continue;
-                        }
+                        let _ = engine.give_back(id, count);
                         refresh(&engine, id, Some(job.handle), &stats);
                     }
                     let _ = job.reply.send(Ok(Vec::new()));

@@ -36,7 +36,7 @@ use sparkflash_ops::moe::Launch;
 use sparkflash_ops::naming::{LayerNames, TensorNames};
 use sparkflash_ops::projection::WidePolicy;
 pub use sparkflash_ops::roles::SegmentRows;
-use sparkflash_ops::roles::{DeviceCx, Launcher};
+use sparkflash_ops::roles::{DeviceCx, GdnLayer, GdnRows, GqaLayer, GqaRows, Launcher};
 use sparkflash_ops::widen::LedgerRow;
 use sparkflash_runtime::{PartExec, PartHost, PartRegistry, RankSplit, Region};
 use sparkflash_weights::WeightSource;
@@ -63,13 +63,9 @@ pub type DensePart = Box<dyn PartExec<Dense> + Send + Sync>;
 /// The executors a dense backend builds its walk from, by part kind.
 pub type DenseParts = PartRegistry<Dense>;
 
-/// A family the dense arm serves with parts of its own: its `config.json` `model_type`, the
-/// crate that carries its registry, and that registry (the catalogue plus the family's parts).
-///
-/// The crate's name is the row's answer to the workspace: every crate that builds on the dense
-/// host is held to a row by `sparkflash-cli`'s `every_family_crate_has_a_dense_row`, which
-/// reads the manifests, so a family that replaces a catalogue part cannot be served without it.
-pub type DenseFamily = (&'static str, &'static str, fn() -> DenseParts);
+/// A family the dense arm serves with parts of its own: its `config.json` `model_type`, and its
+/// crate's registry (the catalogue plus the family's parts).
+pub type DenseFamily = (&'static str, fn() -> DenseParts);
 
 impl Dense {
     /// The catalogue parts' executors: every part the arm runs without a model crate.
@@ -83,7 +79,7 @@ impl Dense {
             parts.register(Part::DenseMlp, |open: &mut OpenCx<'_>| open.dense_mlp()),
             parts.register(Part::Moe, |open: &mut OpenCx<'_>| open.routed_experts()),
         ];
-        assert!(
+        debug_assert!(
             registered.iter().all(Result::is_ok),
             "the catalogue names each part once"
         );
@@ -171,6 +167,7 @@ impl PassCx<'_> {
                 rows: tokens.len(),
                 position: sequence.position(),
                 regions: &sequence.lane.regions[self.slot],
+                snapshots: &[],
             };
             first += tokens.len();
             segment
@@ -481,14 +478,30 @@ impl PartExec<Dense> for Gqa {
 
     fn rows(&self, pass: &mut PassCx<'_>) -> Result<(), BackendError> {
         let (shared, b) = (pass.shared, pass.b);
-        shared.attend(self, pass)?;
-        shared.project(
-            &self.o,
-            b,
-            b.attended.0,
-            b.projected.0,
-            pass.rows,
-            pass.policy,
+        let layer = GqaLayer {
+            q: &self.q,
+            k: &self.k,
+            v: &self.v,
+            o: &self.o,
+            norms: (self.q_norm, self.k_norm),
+            index: None,
+        };
+        let rows = GqaRows {
+            interleaved: b.interleaved,
+            query: b.query,
+            gate: b.gate,
+            key: b.key,
+            value: b.value,
+            partials: b.partials,
+            attended: b.attended,
+        };
+        layer.run(
+            &*pass,
+            (&shared.kernels.gqa, &shared.kernels.norm),
+            self.shape.gqa(),
+            &rows,
+            (b.normed, b.projected),
+            (shared.eps, shared.zero_centred),
         )
     }
 
@@ -510,16 +523,43 @@ impl PartExec<Dense> for Gdn {
         RankSplit::Summed
     }
 
+    /// The shared Gated DeltaNet body ([GdnLayer]) on the arm's projections, each segment's
+    /// conv history and state in its lane, no snapshot kept.
     fn rows(&self, pass: &mut PassCx<'_>) -> Result<(), BackendError> {
         let (shared, b) = (pass.shared, pass.b);
-        shared.linear(self, pass)?;
-        shared.project(
-            &self.o,
-            b,
-            b.attended.0,
-            b.projected.0,
-            pass.rows,
-            pass.policy,
+        let index = pass.index;
+        let refuse = |message: String| Err(BackendError::new(DEVICE, message));
+        let (Some(kernels), Some(linear)) = (shared.kernels.gdn, self.shape.linear) else {
+            return refuse(format!("layer {index} has no Gated DeltaNet kernels"));
+        };
+        let weights = &self.weights;
+        let layer = GdnLayer {
+            qkv: &weights.qkv,
+            z: &weights.z,
+            b: &weights.b,
+            a: &weights.a,
+            out: &self.o,
+            conv: weights.conv,
+            decay: (weights.a_log, weights.dt_bias),
+            norm: weights.norm,
+        };
+        let rows = GdnRows {
+            raw: b.gdn_raw,
+            z: b.gdn_z,
+            b: b.gdn_b,
+            a: b.gdn_a,
+            mixed: b.gdn_mixed,
+            qk: b.gdn_qk,
+            decay: b.gdn_decay,
+            attended: b.attended,
+        };
+        layer.run(
+            &*pass,
+            (&kernels.chunk, (kernels.scan, kernels.scan_launch)),
+            &linear.geometry,
+            &rows,
+            (b.normed, b.projected),
+            (shared.eps, linear.sigmoid),
         )
     }
 
@@ -541,15 +581,7 @@ impl PartExec<Dense> for DenseMlp {
     }
 
     fn rows(&self, pass: &mut PassCx<'_>) -> Result<(), BackendError> {
-        let b = pass.b;
-        pass.shared.mlp(
-            &self.mlp,
-            self.clamp,
-            b,
-            b.projected,
-            pass.rows,
-            pass.policy,
-        )
+        self.mlp.run(pass, self.clamp, pass.b.projected)
     }
 
     // The token body is the prompt body: the pass's policy and its row count pick each

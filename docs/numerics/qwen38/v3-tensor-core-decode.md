@@ -65,7 +65,7 @@ the route version 2 served, not a reason to keep it. The tensor-core route stays
 
 - `crates/sparkflash-model-qwen4-exp/config/qwen38_flash_next_nvfp4.toml`: `[decode]
   tensor_cores = true`, and the code default follows it (`unwrap_or(true)`).
-- The arm's ledger row and the walk's declaration state the few-row twins of the tile again, with the FP8 checkpoints' tiled GEMV and token kernels named beside them.
+- The arm's ledger row and the walk's declaration state the few-row twins of the tile again.
 - Qwen leaves the shared `decode.tensor_cores = true` refusal; the refusal still holds for
   Inkling, GLM and Dory, whose token kernels are not the tile's twins.
 - The registry moves world 1 to version 3 on version 1's card, retires version 2 with its card,

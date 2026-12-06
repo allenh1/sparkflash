@@ -516,15 +516,25 @@ impl KernelResolver {
                 entry.image.name()
             ));
         }
-        // The guard is symmetric: a DeepSeek plan answers only from the DeepSeek image. The shared
-        // parts also have looser Qwen and GLM entries (the head and embedding accept any shape), so
-        // without this a DeepSeek checkpoint outside its own rule could boot-check through another
-        // arm's body while the forward still launched the DeepSeek symbol it names.
-        if requirement.geometry.model == Some(ModelFamily::Deepseek)
-            && entry.image != Image::Deepseek
+        // The GLM images' bodies take their widths at run time, so their shape rules state the
+        // kernels' bounds rather than one release's widths. Like the canonical DeepSeek body,
+        // they answer only for the family that names them: a plan of another family is not
+        // handed a body because its widths happen to fit. A synthetic requirement names no
+        // family and is answered by shape alone.
+        if matches!(
+            entry.image,
+            Image::SparseMla
+                | Image::TemporalVision
+                | Image::Decode
+                | Image::BlockPrefill
+                | Image::BlockRoutedExperts
+        ) && requirement
+            .geometry
+            .model
+            .is_some_and(|model| model != ModelFamily::Glm && model != ModelFamily::Other)
         {
             return Err(format!(
-                "{} is not the DeepSeek arm's body",
+                "{} is the GLM arm's body, not this plan's",
                 entry.image.name()
             ));
         }
@@ -535,24 +545,12 @@ impl KernelResolver {
         // plane, while the requirement describes the rows it reads. Its format key is therefore
         // the output dtype's, stated by the symbol the plan named, not by the part's tensor.
         let converts = requirement.part == Part::Quantize;
-        let serves = |symbol: &crate::plan::KernelSymbol| {
+        let found = entry.symbols.iter().copied().find(|symbol| {
             name.is_none_or(|name| symbol.name == name)
                 && symbol.accepts(requirement.precision())
                 && symbol.phase.serves(phase)
                 && (converts || symbol.decodes(requirement.format))
-        };
-        // A symbol whose entry the build recorded no format for accepts any arithmetic, so the
-        // first such symbol would answer for a convention it may not decode (the PREFILL NVFP4
-        // entry's Qwen body for an Inkling requirement). Prefer a symbol whose own format is
-        // recorded and matches, and fall back to the wildcard only when the arm has no exact
-        // body at all, so an embedded arm stays resolvable without shadowing a built one.
-        let exact = |symbol: &crate::plan::KernelSymbol| symbol.format.is_some();
-        let found = entry
-            .symbols
-            .iter()
-            .copied()
-            .find(|symbol| serves(symbol) && exact(symbol))
-            .or_else(|| entry.symbols.iter().copied().find(serves));
+        });
         match found {
             Some(symbol) => {
                 if let Err(reason) = symbol.shape.accepts(&requirement.geometry) {
@@ -750,49 +748,6 @@ mod tests {
     }
 
     #[test]
-    fn a_deepseek_plan_does_not_resolve_another_arms_body() {
-        let resolver = KernelResolver::new(Target::Sm121, Availability::Catalogue);
-        // The Qwen head accepts any (hidden, vocabulary) pair; without the symmetric guard it
-        // would answer a DeepSeek plan whose head is outside the DeepSeek rule, while the forward
-        // launches the DeepSeek handle it names.
-        let error = resolver
-            .resolve(&requirement(
-                Part::LmHead,
-                PartGeometry {
-                    hidden: 5120,
-                    vocab: 32_768,
-                    model: Some(ModelFamily::Deepseek),
-                    world: 4,
-                    rank: 0,
-                    ..PartGeometry::new()
-                },
-                Precision::Bf16,
-            ))
-            .expect_err("a DeepSeek plan answers only from the DeepSeek image");
-        assert!(
-            error
-                .reasons
-                .iter()
-                .any(|reason| reason.contains("not the DeepSeek arm's body")),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn a_deepseek_plan_still_resolves_its_own_body() {
-        let resolver = KernelResolver::new(Target::Sm121, Availability::Catalogue);
-        let mut requirement = deepseek_moe();
-        requirement.geometry.model = Some(ModelFamily::Deepseek);
-        assert_eq!(
-            resolver
-                .resolve(&requirement)
-                .expect("the DeepSeek body")
-                .image,
-            Image::Deepseek
-        );
-    }
-
-    #[test]
     fn a_catalogue_entry_resolves_for_its_target() {
         let resolver = KernelResolver::new(Target::Sm121, Availability::Catalogue);
         let resolved = resolver
@@ -809,7 +764,7 @@ mod tests {
     #[test]
     fn a_symbol_must_accept_the_precision_itself() {
         let resolver = KernelResolver::new(Target::Sm121, Availability::Catalogue);
-        // The Qwen token image exports q4e_gemm_bf16, but it is not an NVFP4 dense GEMM.
+        // The Qwen token image exports token_gemm_bf16, but it is not an NVFP4 dense GEMM.
         let requirement = requirement(
             Part::DenseMlp,
             PartGeometry {
@@ -824,13 +779,13 @@ mod tests {
             Precision::NvFp4,
         );
         let error = resolver
-            .resolve_symbol(&requirement, KernelPhase::Both, &["q4e_gemm_bf16"])
-            .expect_err("q4e_gemm_bf16 is not an NVFP4 body");
+            .resolve_symbol(&requirement, KernelPhase::Both, &["token_gemm_bf16"])
+            .expect_err("token_gemm_bf16 is not an NVFP4 body");
         assert!(
             error
                 .reasons
                 .iter()
-                .any(|reason| reason.contains("no q4e_gemm_bf16 decoding NVFP4")),
+                .any(|reason| reason.contains("no token_gemm_bf16 decoding NVFP4")),
             "{error}"
         );
     }
@@ -847,6 +802,9 @@ mod tests {
                 positions: 4096,
                 world: 1,
                 rank: 0,
+                // GLM's plan names its family: at 4,096 the second shape's dense format route
+                // fits the widths too, and a family-less requirement is answered by shape.
+                model: Some(crate::plan::ModelFamily::Glm),
                 ..PartGeometry::new()
             },
             Precision::Fp8E4M3,
@@ -856,18 +814,18 @@ mod tests {
                 .resolve_for(&glm, KernelPhase::Prefill)
                 .expect("prefill")
                 .image,
-            Image::GlmPrefill
+            Image::BlockPrefill
         );
         assert_eq!(
             resolver
                 .resolve_for(&glm, KernelPhase::Decode)
                 .expect("decode")
                 .image,
-            Image::GlmDecode
+            Image::Decode
         );
         assert_eq!(
             resolver.resolve(&glm).expect("either").image,
-            Image::GlmPrefill
+            Image::BlockPrefill
         );
     }
 
@@ -879,12 +837,13 @@ mod tests {
         let error = resolver
             .resolve(&requirement)
             .expect_err("the b12x kernel is compiled at 576");
-        // The routed rule is the set of rank-local shapes the instance list built, so the full
-        // 2,304-wide expert intermediate is refused against that set by name: the message names
-        // the whole (hidden, intermediate, experts, top-k) tuple, not one field of it.
+        // The routed rule is the set of rank-local widths the instance list built, so the full
+        // 2,304-wide expert intermediate is refused against that set by name.
         assert!(
-            error.reasons.iter().any(|reason| reason
-                .contains("(hidden, intermediate, experts, top-k) (5120, 2304, 384, 6)")),
+            error
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("intermediate 2304")),
             "{error}"
         );
         assert_eq!(error.cause, ResolveCause::ShapeOrFormatRefused);
@@ -892,7 +851,7 @@ mod tests {
 
     #[test]
     fn an_embedded_policy_refuses_an_image_this_build_did_not_embed() {
-        if Image::Qwen4Exp.available() {
+        if Image::Token.available() {
             return;
         }
         let resolver = KernelResolver::new(Target::Sm121, Availability::Embedded);

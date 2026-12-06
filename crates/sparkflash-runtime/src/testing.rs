@@ -309,11 +309,9 @@ impl Walk for ShapeWalk {
             .iter_mut()
             .map(|row| {
                 let token = match &row.input {
-                    HeadInput::Verify { rows, row: index } => pick(
-                        rows.get(*index)
-                            .copied()
-                            .expect("a verify row is inside the rows it verifies"),
-                    ),
+                    HeadInput::Verify { rows, row: index } => {
+                        pick(rows.get(*index).copied().unwrap_or_default())
+                    }
                     HeadInput::Prompt(_) | HeadInput::Token(_) => {
                         row.seq.rows.last().copied().map_or(0, pick)
                     }
@@ -771,10 +769,6 @@ fn prompt_chunks(profile: &ArmProfile, limits: Limits, tokens: usize) -> [Vec<us
 /// Every prompt the arm states runs in the chunks the arm states, on the tick engine's exact
 /// path, on a group's bulk path and in the runtime's own prompt loop: the three are one split,
 /// and it is the split the arm ran before the runtime drove it.
-///
-/// The prompts run on a [ShapeWalk] built from each stated [Limits]: the arm's own walk needs a
-/// device to open, while the chunk policy the split comes from is the runtime's and reads only
-/// those limits. The device paths are the arm's own tests' to cover.
 ///
 /// # Panics
 /// If the profile states no prompt, or a path runs a stated prompt in other chunks.

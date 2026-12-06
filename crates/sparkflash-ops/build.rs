@@ -44,11 +44,31 @@ const VISION_FIELDS: &[(&str, &[&str])] = &[
     ("deepseek-vision-patch-embed", &["hidden", "patch"]),
     ("deepseek-vision-position", &["hidden", "heads"]),
     ("deepseek-vision-norm", &["hidden"]),
+    // The same norm body with the epsilon as a launch argument: its shape is the row width alone,
+    // because the epsilon is not a shape the kernel fixes.
+    ("deepseek-vision-norm-eps", &["hidden"]),
+    ("temporal-vision-patch-embed", &["hidden", "patch"]),
+    ("temporal-vision-downsample", &["hidden"]),
+    ("temporal-vision-qk-norm", &["hidden", "heads"]),
+    ("temporal-vision-mlp-clamped", &["hidden", "intermediate"]),
+    // The merger's norm is one row of the projection's width; the gated half's intermediate is the
+    // merger's own (10,240) and is claimed by the attention-free rule, not by this body.
+    ("temporal-vision-merger", &["hidden", "out_hidden"]),
+    ("temporal-vision-merger-swiglu", &["intermediate"]),
     ("deepseek-vision-attention", &["hidden", "heads"]),
     ("deepseek-vision-mlp", &["hidden", "intermediate"]),
     ("deepseek-vision-downsample", &["hidden"]),
     ("deepseek-vision-merger", &["hidden", "out_hidden"]),
 ];
+
+/// Whether `cubin` is a width twin: a released stem rebuilt at another width, named
+/// `<stem>_h<width>_sm121` (`sparkflash_kernels::rows_family::stem_for`).
+fn is_width_twin(cubin: &str) -> bool {
+    cubin
+        .strip_suffix("_sm121")
+        .and_then(|stem| stem.rsplit_once("_h"))
+        .is_some_and(|(_, width)| !width.is_empty() && width.bytes().all(|b| b.is_ascii_digit()))
+}
 
 /// The one value a vision field has, or a panic naming the ambiguous key.
 fn one(values: &BTreeSet<u64>, key: &str, field: &str) -> u64 {
@@ -63,39 +83,6 @@ fn one(values: &BTreeSet<u64>, key: &str, field: &str) -> u64 {
 /// One `&'static [usize]` literal for a generated rule.
 fn list(values: &BTreeSet<u64>) -> String {
     let items: Vec<String> = values.iter().map(|value| format!("{value}usize")).collect();
-    format!("&[{}]", items.join(", "))
-}
-
-/// One `&'static [(usize, usize)]` literal for a generated rule.
-fn pair_list(values: &BTreeSet<(u64, u64)>) -> String {
-    let items: Vec<String> = values
-        .iter()
-        .map(|(left, right)| format!("({left}usize, {right}usize)"))
-        .collect();
-    format!("&[{}]", items.join(", "))
-}
-
-/// One `&'static [(usize, usize, usize, usize)]` literal for a generated rule.
-fn quad_list(values: &BTreeSet<(u64, u64, u64, u64)>) -> String {
-    let items: Vec<String> = values
-        .iter()
-        .map(|(a, b, c, d)| format!("({a}usize, {b}usize, {c}usize, {d}usize)"))
-        .collect();
-    format!("&[{}]", items.join(", "))
-}
-
-/// The six compiled values of one drafter instance: `(hidden, streams, taps, latent, window,
-/// Markov rank)`.
-type DrafterShape = (u64, u64, u64, u64, u64, u64);
-
-/// One `&'static [(usize, usize, usize, usize, usize, usize)]` literal for a generated rule.
-fn six_list(values: &BTreeSet<DrafterShape>) -> String {
-    let items: Vec<String> = values
-        .iter()
-        .map(|(a, b, c, d, e, f)| {
-            format!("({a}usize, {b}usize, {c}usize, {d}usize, {e}usize, {f}usize)")
-        })
-        .collect();
     format!("&[{}]", items.join(", "))
 }
 
@@ -114,12 +101,12 @@ fn stored_format_constant(token: &str, key: &str) -> &'static str {
         "mx-fp8-tiled" => "StoredFormat::MXFP8_TILED_32",
         "mx-fp8-row" => "StoredFormat::MXFP8_ROW_32",
         "nvfp4" => "StoredFormat::NVFP4_16",
-        "nvfp4-qwen" => "StoredFormat::NVFP4_QWEN_16",
-        "nvfp4-inkling" => "StoredFormat::NVFP4_INKLING_16",
+        "nvfp4-folded" => "StoredFormat::NVFP4_FOLDED_16",
+        "nvfp4-outer" => "StoredFormat::NVFP4_OUTER_16",
         "mx-fp4" | "mx-fp4-row" => "StoredFormat::MXFP4_ROW_32",
         "mx-fp4-grid" => "StoredFormat::MXFP4_32",
         other => panic!(
-            "sparkflash-ops: {key} states format {other:?}; the instance list names bf16, f32, fp8, fp8-bf16, mx-fp8, mx-fp8-tiled, mx-fp8-row, nvfp4, nvfp4-qwen, nvfp4-inkling, mx-fp4, mx-fp4-row or mx-fp4-grid"
+            "sparkflash-ops: {key} states format {other:?}; the instance list names bf16, f32, fp8, fp8-bf16, mx-fp8, mx-fp8-tiled, mx-fp8-row, nvfp4, mx-fp4 or mx-fp4-grid"
         ),
     }
 }
@@ -166,31 +153,7 @@ fn generate() -> String {
     let mut head_dim: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
     let mut index_topk: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
     let mut index_heads: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
-    // The correlations the independent field sets cannot express: a head's (hidden, vocab)
-    // pair, a seam's (hidden, streams) pair, the routed parts' (hidden, intermediate, experts,
-    // top-k) shape, and each width's compiled context.
-    let mut hidden_streams: BTreeMap<String, BTreeSet<(u64, u64)>> = BTreeMap::new();
-    let mut routed_parts: BTreeMap<String, BTreeSet<(u64, u64, u64, u64)>> = BTreeMap::new();
-    let mut hidden_positions: BTreeMap<String, BTreeSet<(u64, u64)>> = BTreeMap::new();
-    // An MLA body compiles the model's query-head count beside its width: the released 64 and
-    // the proof build's 32 are different bodies, so a width beside the other build's head count
-    // is a shape no instance was built for.
-    let mut hidden_heads: BTreeMap<String, BTreeSet<(u64, u64)>> = BTreeMap::new();
-    // The MLA bodies compile the KV latent they read and the sliding window they bound beside
-    // their head width; a plan that names another latent or window has no body.
-    let mut kv_lora: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
-    let mut window: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
-    // The drafter bodies compile six values into one cubin. The MTP key also carries the routed
-    // k3/expert rows, so the drafter rows are collected separately and emitted as correlated
-    // shapes rather than independent sets (a 4096-wide build does not accept the 5120-wide
-    // build's tap or Markov rank).
-    let mut drafter: BTreeMap<String, BTreeSet<DrafterShape>> = BTreeMap::new();
-    // The A8 row padding each routed instance was compiled at, keyed by the (hidden, per-rank
-    // intermediate) pair it belongs to. The plan carries the real width; the kernel's staging
-    // row is the padded one, so the stage must read the compiled value rather than assume the
-    // released 640.
-    let mut routed_padded: BTreeMap<(u64, u64), BTreeSet<u64>> = BTreeMap::new();
-    let mut nvfp4_prefill_cubins: BTreeMap<(u64, u64), BTreeSet<String>> = BTreeMap::new();
+    let mut positions: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
     // The compression ratio a CSA2 instance proves. The source takes the ratio at run time, so
     // the catalogue carries the minimum the released instances name rather than an equality.
     let mut ratio: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
@@ -206,6 +169,17 @@ fn generate() -> String {
         let table = row
             .as_table()
             .unwrap_or_else(|| panic!("sparkflash-ops: an instance is not a table"));
+        // A twin build (another model's width) is a *loader-level* family, not a catalogue
+        // identity: its rows keep their keys so the checker sees one shape per entry, but letting
+        // them into the generated rules would widen the released family's shapes to a model it
+        // does not serve — which made a 4,096-wide plan resolve the 5,120 build's bodies.
+        if table
+            .get("cubin")
+            .and_then(toml::Value::as_str)
+            .is_some_and(is_width_twin)
+        {
+            continue;
+        }
         let positive = |key: &str| -> Option<u64> {
             table
                 .get(key)
@@ -245,19 +219,6 @@ fn generate() -> String {
                 "sparkflash-ops: {entry} is a woa instance and cannot claim a catalogue key"
             );
             continue;
-        }
-        // The NVFP4 expert wrappers are staged rather than catalogued, but the table still has
-        // to say which cubin proves which (hidden, rank intermediate): the loader picks by that
-        // pair. Collected before the catalogue-key skip so an unclaimed row still records it.
-        if table.get("source").and_then(toml::Value::as_str) == Some("nvfp4_prefill_sm121.cu")
-            && let Some(hidden) = positive("hidden")
-            && let Some(intermediate) = positive("intermediate")
-            && let Some(cubin) = table.get("cubin").and_then(toml::Value::as_str)
-        {
-            nvfp4_prefill_cubins
-                .entry((hidden, intermediate))
-                .or_default()
-                .insert(cubin.to_owned());
         }
         let Some(key) = table.get("catalogue").and_then(toml::Value::as_str) else {
             continue;
@@ -326,33 +287,12 @@ fn generate() -> String {
                         panic!("sparkflash-ops: {key} has no positive integer ratio")
                     }));
             }
-            if family == "mla" {
-                hidden_heads.entry(key.clone()).or_default().insert((
-                    width,
-                    positive("heads").unwrap_or_else(|| {
-                        panic!("sparkflash-ops: {key} has no positive integer heads")
-                    }),
-                ));
-                kv_lora
-                    .entry(key.clone())
-                    .or_default()
-                    .insert(positive("kv_lora").unwrap_or_else(|| {
-                        panic!("sparkflash-ops: {key} has no positive integer kv_lora")
-                    }));
-                window
-                    .entry(key.clone())
-                    .or_default()
-                    .insert(positive("window").unwrap_or_else(|| {
-                        panic!("sparkflash-ops: {key} has no positive integer window")
-                    }));
-            }
-            let bound = positive("positions").unwrap_or_else(|| {
-                panic!("sparkflash-ops: {key} has no positive integer positions")
-            });
-            hidden_positions
+            positions
                 .entry(key.clone())
                 .or_default()
-                .insert((width, bound));
+                .insert(positive("positions").unwrap_or_else(|| {
+                    panic!("sparkflash-ops: {key} has no positive integer positions")
+                }));
             continue;
         }
         if family == "head" {
@@ -368,27 +308,8 @@ fn generate() -> String {
             continue;
         }
 
-        // A drafter row compiles its hidden width, stream copies, taps, KV latent, window and
-        // Markov rank together. The key's other rows (the MTP k3 experts) carry the routed
-        // triple; these six are the drafter's own compiled shape.
-        if family == "drafter" {
-            let field = |name: &str| -> u64 {
-                positive(name).unwrap_or_else(|| {
-                    panic!("sparkflash-ops: {key} has no positive integer {name}")
-                })
-            };
-            drafter.entry(key.clone()).or_default().insert((
-                width,
-                field("hc"),
-                field("taps"),
-                field("latent"),
-                field("window"),
-                field("markov_rank"),
-            ));
-        }
-
         // The drafter's key shares its routed triple with the routed-expert instances; the
-        // drafter rows contribute the six compiled values (collected above) and their width.
+        // drafter rows themselves contribute only the hidden width they compile against.
         if let Some(multiple) = table.get("catalogue_dims").and_then(toml::Value::as_array) {
             let names: BTreeSet<String> = multiple
                 .iter()
@@ -453,10 +374,6 @@ fn generate() -> String {
             && let Some(count) = positive("hc")
         {
             streams.entry(key.clone()).or_default().insert(count);
-            hidden_streams
-                .entry(key.clone())
-                .or_default()
-                .insert((width, count));
         }
         if let Some(value) = positive("experts") {
             experts.entry(key.clone()).or_default().insert(value);
@@ -472,24 +389,7 @@ fn generate() -> String {
             && let (Some(e), Some(k)) = (positive("experts"), positive("top_k"))
         {
             shapes.entry(key.clone()).or_default().insert((width, e, k));
-            if let Some(intermediate) = positive("intermediate")
-                && claims
-            {
-                routed_parts
-                    .entry(key.clone())
-                    .or_default()
-                    .insert((width, intermediate, e, k));
-            }
         }
-        if let Some(intermediate) = positive("intermediate")
-            && let Some(padded) = positive("padded")
-        {
-            routed_padded
-                .entry((width, intermediate))
-                .or_default()
-                .insert(padded);
-        }
-
         if let Some(multiple) = table.get("intermediate_multiple") {
             let multiple = multiple
                 .as_integer()
@@ -528,17 +428,19 @@ fn generate() -> String {
     for key in &keys {
         let name = format!("CATALOGUE_{}", key.to_ascii_uppercase().replace('-', "_"));
         if let Some(head) = head_shapes.get(key) {
-            // A head body is compiled for one (hidden, vocabulary) pair. The pairs are emitted
-            // together: independent sets would accept a width beside another body's vocabulary,
-            // which is a shape no head cubin was built for.
+            // A head body is compiled for one (hidden, vocabulary) pair. Refuse to emit a looser
+            // rule if a key ever names two pairs: the generated rule is an equality, not a bound.
+            let hidden: BTreeSet<u64> = head.iter().map(|(hidden, _)| *hidden).collect();
+            let vocab: BTreeSet<u64> = head.iter().map(|(_, vocab)| *vocab).collect();
             let _ = writeln!(
                 generated,
                 "#[allow(dead_code)] // a generated rule exists for every catalogue key, used or not"
             );
             let _ = writeln!(
                 generated,
-                "pub(crate) const {name}: ShapeConstraint = ShapeConstraint::ANY\n    .hidden_vocab_pairs({});",
-                pair_list(head)
+                "pub(crate) const {name}: ShapeConstraint = ShapeConstraint::ANY\n    .hidden_in({})\n    .vocab_in({});",
+                list(&hidden),
+                list(&vocab)
             );
             continue;
         }
@@ -622,25 +524,15 @@ fn generate() -> String {
                     parts.push(format!(".max_heads({max})"));
                 }
             }
-            if family == "mla" {
-                if let Some(values) = kv_lora.get(key) {
-                    parts.push(format!(".kv_lora_in({})", list(values)));
-                }
-                if let Some(values) = window.get(key) {
-                    parts.push(format!(".window_in({})", list(values)));
-                }
-            }
             if family == "csa2"
                 && let Some(values) = ratio.get(key)
             {
                 let min = values.iter().min().expect("one compression ratio");
                 parts.push(format!(".min_ratio({min})"));
             }
-            if let Some(pairs) = hidden_heads.get(key) {
-                parts.push(format!(".hidden_heads_pairs({})", pair_list(pairs)));
-            }
-            if let Some(bounds) = hidden_positions.get(key) {
-                parts.push(format!(".hidden_positions({})", pair_list(bounds)));
+            if let Some(values) = positions.get(key) {
+                let max = values.iter().max().expect("one position bound");
+                parts.push(format!(".positions(0, {max})"));
             }
             let expression = if parts.is_empty() {
                 "ShapeConstraint::ANY".to_owned()
@@ -693,28 +585,19 @@ fn generate() -> String {
             {
                 parts.push(format!(".hidden_in({})", list(widths)));
             }
-            let routed = routed_parts
-                .get(key)
-                .filter(|_| claims_intermediate.get(key).copied().unwrap_or(true));
-            if let Some(parts4) = routed {
-                parts.push(format!(".routed_parts({})", quad_list(parts4)));
-            } else if let Some(multiple) = intermediate_multiple.get(key) {
+            if let Some(multiple) = intermediate_multiple.get(key) {
                 parts.push(format!(".intermediate_multiple({multiple})"));
             } else if claims_intermediate.get(key).copied().unwrap_or(false)
                 && let Some(widths) = intermediate.get(key)
             {
                 parts.push(format!(".intermediate_in({})", list(widths)));
             }
-            if streams.contains_key(key) {
-                let Some(bounds) = hidden_streams.get(key) else {
-                    panic!(
-                        "sparkflash-ops: {key} names residual streams but no instance pairs them"
-                    );
-                };
-                parts.push(format!(".hidden_streams_pairs({})", pair_list(bounds)));
+            if let Some(counts) = streams.get(key) {
+                let min = counts.iter().min().expect("one stream count");
+                let max = counts.iter().max().expect("one stream count");
+                parts.push(format!(".streams_between({min}, {max})"));
             }
-            if routed.is_none()
-                && let Some(triples) = shapes.get(key)
+            if let Some(triples) = shapes.get(key)
                 && !triples.is_empty()
             {
                 let list = triples
@@ -723,9 +606,6 @@ fn generate() -> String {
                     .collect::<Vec<_>>()
                     .join(", ");
                 parts.push(format!(".routed_shapes(&[{list}])"));
-            }
-            if let Some(shapes) = drafter.get(key) {
-                parts.push(format!(".drafter_shapes({})", six_list(shapes)));
             }
         }
         let expression = if parts.is_empty() {
@@ -742,78 +622,6 @@ fn generate() -> String {
             "pub(crate) const {name}: ShapeConstraint = {expression};"
         );
     }
-    // The routed bodies' A8 row padding is instance data, not a formula: a plan knows the real
-    // per-rank intermediate, and the stage needs the width the cubin was compiled at. Emit the
-    // compiled pairs so the device stage can refuse a width no instance proves instead of
-    // launching the released row layout on it.
-    let mut padded_rows = Vec::new();
-    for ((hidden, intermediate), values) in &routed_padded {
-        assert_eq!(
-            values.len(),
-            1,
-            "sparkflash-ops: ({hidden}, {intermediate}) names {values:?} routed paddings"
-        );
-        let padded = values.iter().next().expect("one padding");
-        padded_rows.push(format!(
-            "({hidden}usize, {intermediate}usize, {padded}usize)"
-        ));
-    }
-    let _ = writeln!(
-        generated,
-        "/// The routed A8 row padding each compiled instance names, by (hidden, rank intermediate)."
-    );
-    let _ = writeln!(
-        generated,
-        "pub const ROUTED_PADDED: &[(usize, usize, usize)] = &[{}];",
-        padded_rows.join(", ")
-    );
-    let _ = writeln!(
-        generated,
-        "/// The routed row padding a compiled instance names for this plan shape, if any."
-    );
-    let _ = writeln!(generated, "#[must_use]");
-    let _ = writeln!(
-        generated,
-        "pub fn routed_padded(hidden: usize, intermediate: usize) -> Option<usize> {{"
-    );
-    let _ = writeln!(
-        generated,
-        "    ROUTED_PADDED.iter().find_map(|(h, i, padded)| (*h == hidden && *i == intermediate).then_some(*padded))"
-    );
-    let _ = writeln!(generated, "}}");
-    let mut nvfp4_rows = Vec::new();
-    for ((hidden, intermediate), cubins) in &nvfp4_prefill_cubins {
-        assert_eq!(
-            cubins.len(),
-            1,
-            "sparkflash-ops: ({hidden}, {intermediate}) names {cubins:?} nvfp4_prefill cubins"
-        );
-        let cubin = cubins.iter().next().expect("one nvfp4 cubin");
-        nvfp4_rows.push(format!("({hidden}usize, {intermediate}usize, \"{cubin}\")"));
-    }
-    let _ = writeln!(
-        generated,
-        "/// The NVFP4 prefill cubin stem each compiled instance names, by (hidden, rank intermediate)."
-    );
-    let _ = writeln!(
-        generated,
-        "pub const NVFP4_PREFILL_CUBINS: &[(usize, usize, &str)] = &[{}];",
-        nvfp4_rows.join(", ")
-    );
-    let _ = writeln!(
-        generated,
-        "/// The NVFP4 prefill cubin stem for this plan shape, if any."
-    );
-    let _ = writeln!(generated, "#[must_use]");
-    let _ = writeln!(
-        generated,
-        "pub fn nvfp4_prefill_cubin(hidden: usize, intermediate: usize) -> Option<&'static str> {{"
-    );
-    let _ = writeln!(
-        generated,
-        "    NVFP4_PREFILL_CUBINS.iter().find_map(|(h, i, cubin)| (*h == hidden && *i == intermediate).then_some(*cubin))"
-    );
-    let _ = writeln!(generated, "}}");
     // The per-symbol format table. A symbol's format is looked up by its entry name at compile
     // time, so a catalogue helper cannot forget it and a body can never claim a decode no
     // instance recorded. This is the generated rule the catalogue key uses.

@@ -57,11 +57,34 @@ mod batch;
 #[cfg(feature = "cuda")]
 mod bulk;
 #[cfg(feature = "cuda")]
+mod dfly2;
+#[cfg(feature = "cuda")]
 mod draft;
 #[cfg(feature = "cuda")]
 mod lanes;
 #[cfg(feature = "cuda")]
 pub(crate) mod rows;
+#[cfg(feature = "cuda")]
+mod stated;
+#[cfg(feature = "cuda")]
+mod stated_block;
+#[cfg(feature = "cuda")]
+mod stated_dflare;
+#[cfg(feature = "cuda")]
+mod stated_dfly2;
+#[cfg(feature = "cuda")]
+mod stated_draft;
+
+/// The number of hidden streams the row kernels are built for (kernels/opt_rows_sm121.cu's
+/// `OR_S_HC`). A plan that states another count is refused before a row is written: the gather
+/// writes this many streams per row, and the checkpoint's own stream count has to be the same one.
+pub const ROWS_STREAMS: usize = 4;
+
+/// The streams per row the device path is built for.
+#[must_use]
+pub fn rows_streams() -> usize {
+    ROWS_STREAMS
+}
 // Pure host code, built (and tested) without the device too; only the device path uses it.
 #[cfg(test)]
 mod live_trace;
@@ -71,6 +94,18 @@ mod sample;
 mod spec;
 #[cfg(feature = "cuda")]
 mod vision;
+
+/// The most rows one verify step of the base holds, its anchors included.
+#[cfg(feature = "cuda")]
+pub const VERIFY_ROWS: usize = rows::R_MAX;
+
+/// What the base's shared verify step costs, as the runtime's row share reads it: the profile's
+/// band model ([spec::batch_step_cost]).
+#[cfg(feature = "cuda")]
+#[must_use]
+pub fn step_wall() -> sparkflash_runtime::BandWall {
+    sparkflash_runtime::tick::band(spec::batch_step_cost())
+}
 
 /// The safety interlock flag: without it, `--forward` produces a refusal envelope naming it.
 pub const PREFLIGHT_FLAG: &str = "--forward-preflight";
@@ -143,9 +178,12 @@ pub enum ReduceSwitch {
     Tcp,
     /// The host arm's canonical RoCE one-shot: the same schedule driver and the same reduction rule.
     Roce,
-    /// The device arm: both per-layer collectives enqueue on the run's NCCL communicator. This host
-    /// slot then counts zero calls, except under the `SPARKFLASH_DEVICE_DIFF` debug twin, whose host
-    /// stages reduce over the reference TCP exchange and are counted in `tcp_calls`.
+    /// The device arm: the per-layer collectives `SPARK_COMM_REDUCE` governs enqueue on the run's
+    /// NCCL communicator. This host slot then counts zero calls, except under the
+    /// `SPARKFLASH_DEVICE_DIFF` debug twin, whose host stages reduce over the reference TCP
+    /// exchange and are counted in `tcp_calls`. It does not describe the direct-RDMA exchange:
+    /// with `SPARKFLASH_EXCHANGE=rdma` the exchange carries the per-layer one-shot reduce and the
+    /// step's slot exchanges, and the report says so.
     Nccl,
 }
 
@@ -275,6 +313,14 @@ impl sparkflash_comm::transport::Transport for SingleRankTransport {
 static SINGLE_RANK_TRANSPORT: SingleRankTransport = SingleRankTransport::new();
 
 #[cfg(feature = "cuda")]
+/// The world-1 transport the forward's slots fall back to, for a caller that opens the run's
+/// communicator at one rank (its rendezvous gathers only its own words).
+#[must_use]
+pub fn single_rank_transport() -> &'static SingleRankTransport {
+    &SINGLE_RANK_TRANSPORT
+}
+
+#[cfg(feature = "cuda")]
 /// The forward's reduce transport slot for the two per-layer collectives (attention output and the
 /// routed MoE combine).
 ///
@@ -320,9 +366,22 @@ impl<'a> ForwardReduce<'a> {
                 None
             }
             ReduceSwitch::Nccl => {
+                // The switch governs the reduce path this report names, and says nothing about
+                // the direct-RDMA exchange: an open exchange still carries the per-layer
+                // one-shot reduce and the step's slot exchanges (tp4_forward.rs, the one-shot
+                // arm's `reduce_rows_through_exchange`). Saying "both per-layer collectives"
+                // unconditionally made a run with the exchange open report an arm it had not
+                // taken, so the line states which one it did.
                 report.push_str(
-                    "path=nccl (device arm: both per-layer collectives enqueue on the run's NCCL communicator; this host slot makes no reduce call outside the SPARKFLASH_DEVICE_DIFF debug twin, whose host stages use the tcp exchange)",
+                    "path=nccl (device arm: the per-layer collectives SPARK_COMM_REDUCE governs stay on the run's NCCL communicator; this host slot makes no reduce call outside the SPARKFLASH_DEVICE_DIFF debug twin, whose host stages use the tcp exchange",
                 );
+                #[cfg(all(feature = "cuda", feature = "rdma"))]
+                if crate::rdma_exchange::is_open() {
+                    report.push_str(
+                        "; the direct-RDMA exchange is open, so the per-layer one-shot reduce and the step's slot exchanges go over it instead",
+                    );
+                }
+                report.push(')');
                 None
             }
             ReduceSwitch::Roce => {
@@ -776,19 +835,6 @@ pub fn attention_plan_from_plan(
                     weight_bytes: Some(weight_bytes),
                     scale_bytes: Some(scale_bytes),
                 },
-                Some(OperandLayout::B12xBf16 {
-                    cols,
-                    inner,
-                    weight_bytes,
-                }) => AttentionOperandPlan {
-                    name: (*name).to_string(),
-                    dtype,
-                    layout: "b12x-bf16",
-                    launchable: false,
-                    b12x_geometry: Some((cols, inner)),
-                    weight_bytes: Some(weight_bytes),
-                    scale_bytes: Some(0),
-                },
                 Some(OperandLayout::Stored { .. }) | None => AttentionOperandPlan {
                     name: (*name).to_string(),
                     dtype,
@@ -865,13 +911,6 @@ pub fn attention_operand_census(
                 entry.3 += scale_bytes;
                 if projection {
                     projection_b12x += 1;
-                }
-            }
-            OperandLayout::B12xBf16 { weight_bytes, .. } => {
-                entry.1 += 1;
-                entry.2 += weight_bytes;
-                if projection {
-                    projection_stored += 1;
                 }
             }
             OperandLayout::Stored { .. } => {
@@ -953,17 +992,12 @@ pub fn native_wo_a_kernel() -> &'static str {
 /// launch today because it has no per-layer repack staging.
 pub fn layer0_attention_operands() -> [(&'static str, &'static str, bool); 5] {
     let dense = native_dense_kernel();
-    // The names are the plan's claims for block 0, not a second copy of the released spelling.
     [
-        (crate::plan::layer_claim(0, "attn.wq_a.weight"), dense, true),
-        (crate::plan::layer_claim(0, "attn.wkv.weight"), dense, true),
-        (crate::plan::layer_claim(0, "attn.wq_b.weight"), dense, true),
-        (
-            crate::plan::layer_claim(0, "attn.wo_a.weight"),
-            native_wo_a_kernel(),
-            true,
-        ),
-        (crate::plan::layer_claim(0, "attn.wo_b.weight"), dense, true),
+        ("layers.0.attn.wq_a.weight", dense, true),
+        ("layers.0.attn.wkv.weight", dense, true),
+        ("layers.0.attn.wq_b.weight", dense, true),
+        ("layers.0.attn.wo_a.weight", native_wo_a_kernel(), true),
+        ("layers.0.attn.wo_b.weight", dense, true),
     ]
 }
 
@@ -2903,6 +2937,21 @@ pub fn token_stage(request: &TokenStageRequest<'_>) -> TokenStageOutcome {
     }
 }
 
+/// Whether the run was asked for its setup milestone lines (SPARKFLASH_SETUP_TRACE=1).
+///
+/// A second shape spends its first minutes in setup phases a released run never shows at this
+/// width, and a stuck run prints nothing after the run header. The lines are opt-in, go to stderr,
+/// and change no arithmetic, launch, allocation or ordering.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn setup_trace_on() -> bool {
+    // A switch is a typed profile field with an ENV_OVERRIDES alias, never a direct environment
+    // read at its point of use (docs/arm-reference.md).
+    sparkflash_model::active_profile()
+        .diagnostics
+        .setup_trace
+        .unwrap_or(false)
+}
+
 /// Runs the forward loop with the live arena and bind: the only place the arena pointers are used.
 ///
 /// The caller must hold the arena epoch open; [crate::tp4_resident::bind_device_sets_in_arena_with]
@@ -3003,8 +3052,6 @@ impl Layer0Projections {
     /// The evidence block for the refused run.
     #[must_use]
     pub fn to_json(&self) -> serde_json::Value {
-        // The projection widths are the description's, not the released arm's.
-        let values = crate::plan::cached_values();
         serde_json::json!({
             "stage": "layer0-attention-projections",
             "kernel": sparkflash_kernels::mxfp8_gemv_launch::KERNEL,
@@ -3013,16 +3060,16 @@ impl Layer0Projections {
             "launches": self.launches,
             "rows": 1,
             "wq_a": {
-                "cols": values.q_lora_rank,
+                "cols": 1280,
                 "inner": crate::plan::hidden(),
-                "out_bytes": values.q_lora_rank * 2,
+                "out_bytes": 1280 * 2,
                 "latent_bf16_sha256": self.wq_a_latent_sha256,
                 "latent_l2": self.wq_a_l2,
             },
             "wkv": {
-                "cols": values.head_dim,
+                "cols": 512,
                 "inner": crate::plan::hidden(),
-                "out_bytes": values.head_dim * 2,
+                "out_bytes": 512 * 2,
                 "latent_bf16_sha256": self.wkv_latent_sha256,
                 "latent_l2": self.wkv_l2,
             },
@@ -3093,7 +3140,6 @@ impl Layer0QueryPath {
     /// The evidence block for the refused run.
     #[must_use]
     pub fn to_json(&self) -> serde_json::Value {
-        let values = crate::plan::cached_values();
         serde_json::json!({
             "stage": "layer0-query-path-q-norm-wq-b-rope",
             "kernel": sparkflash_kernels::mxfp8_gemv_launch::KERNEL,
@@ -3108,7 +3154,7 @@ impl Layer0QueryPath {
             },
             "wq_b": {
                 "cols_per_rank": self.heads_per_rank * self.q_head_width,
-                "inner": values.q_lora_rank,
+                "inner": 1280,
                 "pre_rope_sha256": self.q_pre_rope_sha256,
                 "activation_quant": {
                     "rule": "the BF16 q_norm output quantised to E4M3 codes with one ue8m0 scale per 32 contiguous values (the released W8A8 rule, D39 rule 1)",
@@ -3122,8 +3168,8 @@ impl Layer0QueryPath {
             "q_geometry": {
                 "heads_per_rank": self.heads_per_rank,
                 "q_head_width": self.q_head_width,
-                "mla_latent_width": values.head_dim,
-                "note": "config.head_dim is the MLA latent width the wkv/kv_norm rows use; the q head width is the whole stored wq_b output over n_heads, not a small per-rank slice",
+                "mla_latent_width": 512,
+                "note": "config.head_dim is 512, the MLA latent width the wkv/kv_norm rows use; the q head width is the whole stored wq_b output over n_heads ((8192 per-rank Column rows x world 4)/64 = 512), not a small per-rank slice",
             },
             "rope": {
                 "position": self.position,
@@ -3540,6 +3586,12 @@ impl AttentionBody {
             store_zero: std::cell::Cell::new(true),
         };
         for layer in 0..config.n_layers {
+            // A block without the MLA part (a grouped-query one) has no sink row; its slot stays
+            // empty and the MLA body never runs it.
+            if !crate::plan::release_mla(layer) {
+                body.sinks.push(Vec::new());
+                continue;
+            }
             let sink = read_arena_bytes(
                 cuda,
                 arena,
@@ -3974,8 +4026,7 @@ fn run_layer_query_path(
             layer as u32,
             0,
         );
-        let max_inner = u32::try_from(crate::plan::hidden()).unwrap_or(u32::MAX);
-        mxfp8_gemv_launch::launch_within(cuda, kernel, &params, max_inner)?;
+        mxfp8_gemv_launch::launch(cuda, kernel, &params)?;
         let mut raw = vec![0u8; wq_b_cols * 2];
         cuda.copy_dtoh(&mut raw, &out)
             .map_err(|error| format!("layer-0 query path: wq_b dtoh: {error}"))?;
@@ -4449,8 +4500,7 @@ fn run_layer_attention_output(
             layer as u32,
             0,
         );
-        let max_inner = u32::try_from(crate::plan::hidden()).unwrap_or(u32::MAX);
-        mxfp8_gemv_launch::launch_within(cuda, wo_b_kernel, &wo_b_params, max_inner)?;
+        mxfp8_gemv_launch::launch(cuda, wo_b_kernel, &wo_b_params)?;
         partial_raw.clear();
         partial_raw.resize(crate::plan::hidden() * 2, 0);
         cuda.copy_dtoh(&mut partial_raw, &partial)
@@ -4998,8 +5048,6 @@ fn run_layer_ffn_seams(
 pub struct Layer0MoeRouted {
     /// This rank.
     pub rank: usize,
-    /// The compiled A8 row width the routed bodies staged (the rank intermediate, padded).
-    pub padded_inter: usize,
     /// The five cubin pins (name, bytes, sha256), for the evidence record.
     pub pins: Vec<(String, usize, String)>,
     /// Router ids in row order (slot indices into the sorted unique selection).
@@ -5072,15 +5120,14 @@ impl Layer0MoeRouted {
         let values = crate::plan::cached_values();
         let top_k = values.n_activated_experts;
         let local_inter = values.moe_inter_dim / crate::plan::world();
-        let padded_inter = self.padded_inter;
-        let ranks = crate::plan::world();
+        let padded_inter = sparkflash_kernels::moe_routed_device::WIDTH_PADDED;
         serde_json::json!({
             "schema": "sparkflash-moe-stage-evidence/1",
             "stage": "layer0-moe-routed",
             "rank": self.rank,
             "layer": 0,
             "tokens": 1,
-            "ranks": ranks,
+            "ranks": 4,
             "experts": values.n_routed_experts,
             "top_k": top_k,
             "hidden": crate::plan::hidden(),
@@ -5089,7 +5136,7 @@ impl Layer0MoeRouted {
             "hc_mult": crate::plan::hc_mult(),
             "selected_rows": top_k,
             "launches_per_rank": 5,
-            "launches_stage": 5 * ranks,
+            "launches_stage": 20,
             "all_reduce_calls_per_rank": if self.native_combine { 0 } else { 1 },
             "combine_arith": if self.native_combine { "native_f32_rank_gather" } else { "rank_bf16_reduce" },
             "combine_payload_bytes_per_rank": if self.native_combine { top_k * crate::plan::hidden() * 4 } else { self.payload.len() },
@@ -5160,8 +5207,120 @@ impl Layer0MoeRouted {
     }
 }
 
+/// The tokens one format-route piece holds; a longer step runs in pieces of this many.
+#[cfg(feature = "cuda")]
+const ROUTED_FORMAT_TOKENS: usize = 256;
+
+/// The stored format the plan states for one decoder block's routed experts.
+#[cfg(feature = "cuda")]
+fn routed_expert_format(layer: usize) -> Result<sparkflash_model::format::StoredFormat, String> {
+    crate::plan::description()
+        .routed_expert_format(layer)
+        .ok_or_else(|| {
+            format!("layer device routed MoE: the plan states no expert format for layer {layer}")
+        })
+}
+
+/// A routed expert's rows on this rank as the launches read them. A stated stack whose layout
+/// gives its experts a split tile holds each share rounded up to that tile, zero filled (doc 09
+/// M5, the FP4 expert body's tile); the plan's own rank-local width is that share. A 128-tile FP8
+/// expert's share is its run of whole tiles, which the plan also states. Every other stack reads
+/// the even share, as before.
+#[cfg(feature = "cuda")]
+fn routed_launch_inter(geometry: &RoutedGeometry, layer: usize) -> Result<usize, String> {
+    // One rank's share is the whole width, which the plan states unpadded.
+    if !crate::plan::stated_stack() {
+        return Ok(geometry.local_inter);
+    }
+    let plan = crate::plan::description().plan();
+    let tile = sparkflash_model::layout::expert_tile(plan.architecture())
+        .map_err(|error| format!("layer device routed MoE: {error}"))?;
+    // A share of whole 128-wide FP8 tiles is the rank's own run (five tiles over four ranks are
+    // 2/1/1/1), which the plan states and the even width is not.
+    let run = {
+        use sparkflash_model::format::StoredFormat;
+        let format = routed_expert_format(layer)?;
+        format.same_arithmetic(StoredFormat::FP8_E4M3_TILE_128)
+            || format.same_arithmetic(StoredFormat::FP8_E4M3_TILE_128_BF16)
+    };
+    if tile.is_none() && !run {
+        return Ok(geometry.local_inter);
+    }
+    plan.layers()
+        .iter()
+        .find(|execution| execution.index == layer)
+        .and_then(|execution| {
+            execution
+                .requirements
+                .iter()
+                .find(|requirement| requirement.part == sparkflash_model::Part::Moe)
+        })
+        .map(|requirement| requirement.geometry.intermediate)
+        .ok_or_else(|| {
+            format!("layer device routed MoE: the plan states no expert width for layer {layer}")
+        })
+}
+
+/// One routed expert matrix's tensor-wide factor under `wide` ([NvFp4Wide::factor] over its two
+/// bound leaves), or `None` for a convention that stores none. The format route's table and the
+/// stated walk's NVFP4 experts read it here, so the leaves are read by one rule.
+///
+/// [NvFp4Wide::factor]: sparkflash_model::format::NvFp4Wide::factor
+#[cfg(feature = "cuda")]
+fn routed_wide_factor(
+    cuda: &Cuda,
+    moe: &crate::resident_weights::MoeBind,
+    (layer, expert, matrix): (usize, usize, crate::resident_weights::Matrix),
+    wide: sparkflash_model::format::NvFp4Wide,
+) -> Result<Option<f32>, String> {
+    Ok(routed_wide_pair(cuda, moe, (layer, expert, matrix), wide)?
+        .map(|(values, _)| wide.factor(values[0], values[1])))
+}
+
+/// A routed matrix's two stored factor values and their device pointers ([routed_wide_pair]).
+#[cfg(feature = "cuda")]
+type WidePair = ([f32; 2], [Deviceptr; 2]);
+
+/// One routed matrix's two stored factor values under `wide` ([NvFp4Wide::leaves]' order) and
+/// their device pointers; `None` for no convention. The folded convention's second value is the
+/// activation's calibrated input scale, which a static activation rule reads.
+///
+/// [NvFp4Wide::leaves]: sparkflash_model::format::NvFp4Wide::leaves
+#[cfg(feature = "cuda")]
+fn routed_wide_pair(
+    cuda: &Cuda,
+    moe: &crate::resident_weights::MoeBind,
+    (layer, expert, matrix): (usize, usize, crate::resident_weights::Matrix),
+    wide: sparkflash_model::format::NvFp4Wide,
+) -> Result<Option<WidePair>, String> {
+    if wide.leaves().is_none() {
+        return Ok(None);
+    }
+    let pair = moe
+        .routed_wide
+        .get(&(layer, expert, matrix))
+        .ok_or_else(|| {
+            format!(
+                "expert {expert} {matrix:?} has no bound {} factor pair",
+                wide.name()
+            )
+        })?;
+    let mut values = [0f32; 2];
+    for (value, ptr) in values.iter_mut().zip(pair) {
+        let mut word = [0u8; 4];
+        cuda.copy_dtoh(&mut word, ptr)
+            .map_err(|error| format!("layer device routed format: factor read: {error}"))?;
+        *value = f32::from_le_bytes(word);
+    }
+    Ok(Some((values, *pair)))
+}
+
 /// The per-rank slice base pointers of one routed-expert matrix, accepting either the plan's sharded
 /// slice shape or the released full shape (in which case the rank's slice offset is added).
+///
+/// `values` is the slice's logical `[rows, cols]`; the stored shape and the scale plane's length
+/// follow from `format` (two E2M1 codes a byte, one E4M3 code a byte, the format's own scale
+/// arrangement), so one rule serves every expert format.
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
 fn routed_slice_base(
@@ -5172,16 +5331,19 @@ fn routed_slice_base(
     matrix: crate::resident_weights::Matrix,
     leaf: &str,
     rank: usize,
-    slice_shape: [usize; 2],
+    format: sparkflash_model::format::StoredFormat,
+    values: [usize; 2],
 ) -> Result<(Deviceptr, Deviceptr), String> {
+    let slice_shape = [values[0], values[1] / format.values().values_per_byte()];
     let pair = bind.routed.get(&(layer, expert, matrix)).ok_or_else(|| {
         format!("MoE: the bind has no routed expert {expert} {leaf} (layer {layer})")
     })?;
     let weight_name =
         crate::plan::layer_claim(layer, &format!("ffn.experts.{expert}.{leaf}.weight"));
-    let scale_name = crate::plan::layer_claim(layer, &format!("ffn.experts.{expert}.{leaf}.scale"));
+    let scale_name =
+        crate::plan::layer_scale_claim(layer, &format!("ffn.experts.{expert}.{leaf}.weight"));
     let slice_values = slice_shape[0] * slice_shape[1];
-    let scale_slice = slice_shape[0] * (slice_shape[1] / 16);
+    let scale_slice = format.scale_count(values[0], values[1]);
     let weight_shape = plan_index
         .shard_shape(weight_name)
         .ok_or_else(|| format!("MoE: the rank plan does not carry {weight_name}"))?;
@@ -5193,7 +5355,7 @@ fn routed_slice_base(
         pair.weight
     } else if weight_shape.len() == 2
         && weight_shape[1] == slice_shape[1]
-        && weight_values == slice_shape[0] * slice_shape[1] * crate::plan::world()
+        && weight_values == slice_shape[0] * slice_shape[1] * 4
     {
         let offset = rank
             .checked_mul(slice_values)
@@ -5207,7 +5369,7 @@ fn routed_slice_base(
     let scale_values = scale_shape.iter().product::<usize>();
     let scales = if scale_values == scale_slice {
         pair.scales
-    } else if scale_values == scale_slice * crate::plan::world() {
+    } else if scale_values == scale_slice * 4 {
         let offset = rank
             .checked_mul(scale_slice)
             .ok_or_else(|| "MoE: scale slice offset overflows".to_string())?;
@@ -5218,22 +5380,6 @@ fn routed_slice_base(
         ));
     };
     Ok((weight, scales))
-}
-
-/// The A8 row padding the routed bodies were compiled at for this plan shape.
-///
-/// The plan carries the real per-rank intermediate width; the kernels stage a padded row whose
-/// width is an instance argument in `kernels/instances.toml` (640 released, 128 in the proof
-/// build). The generated table is the authority, so a shape no instance proves is refused instead
-/// of launching the released row layout on it.
-#[cfg(feature = "cuda")]
-fn routed_padded_for_plan(local_inter: usize) -> Result<usize, String> {
-    let hidden = crate::plan::hidden();
-    sparkflash_ops::parts::routed_padded(hidden, local_inter).ok_or_else(|| {
-        format!(
-            "MoE: no routed instance was compiled at hidden {hidden} with a {local_inter}-wide rank intermediate"
-        )
-    })
 }
 
 /// Runs the layer-0 MoE routed chain on the four-rank arena: the router, the two gate/up launches,
@@ -5274,15 +5420,11 @@ fn run_layer_moe_routed(
     let kernel_dir = request
         .kernel_cubin_dir
         .ok_or_else(|| "MoE: the loop has no kernel cubin directory".to_string())?;
-    // The baseline pins the released shape's bytes. A second-shape run stages cubins built from
-    // the same sources with another shape's macros under the released names; its integrity record
-    // is the open manifest's sha256, the same explicit escape the other cubin loads honor.
-    let unpinned_second_shape = crate::plan::unpinned_second_shape();
     type CubinPin = (std::sync::Arc<[u8]>, (String, usize, String));
     let read_pin = |name: &str, want: usize| -> Result<CubinPin, String> {
         let (bytes, digest) = cached_cubin(&kernel_dir.join(name))
             .map_err(|error| format!("MoE: read {name}: {error}"))?;
-        if !unpinned_second_shape && bytes.len() != want {
+        if bytes.len() != want {
             return Err(format!(
                 "MoE: {name} is {} bytes, the pin is {want}",
                 bytes.len()
@@ -5325,7 +5467,7 @@ fn run_layer_moe_routed(
             .map_err(|error| format!("MoE: {what}: {error}"))
     };
     let local_inter = inter / world;
-    let padded_inter = routed_padded_for_plan(local_inter)?;
+    let padded_inter = sparkflash_kernels::moe_routed_device::WIDTH_PADDED;
     let x_bf16 = alloc(tokens * dim * 2, "router x bf16")?;
     let ids = alloc(routed_rows * 4, "router ids")?;
     let weights = alloc(routed_rows * 4, "router weights")?;
@@ -5339,10 +5481,7 @@ fn run_layer_moe_routed(
     let gate_out = alloc(routed_rows * padded_inter * 2, "gate out")?;
     let up_out = alloc(routed_rows * padded_inter * 2, "up out")?;
     let codes = alloc(routed_rows * padded_inter, "swiglu codes")?;
-    // One ue8m0 scale a 32-wide block of the padded intermediate row; the readback below uses
-    // the same derivation, so a wider row cannot copy fewer bytes than the buffer holds.
-    let swiglu_scales_bytes = routed_rows * padded_inter / 32;
-    let swiglu_scales = alloc(swiglu_scales_bytes, "swiglu scales")?;
+    let swiglu_scales = alloc(routed_rows * padded_inter / 32, "swiglu scales")?;
     let w2_stage = alloc(top_k * dim * (inter / 2 / world), "w2 stage")?;
     let w2_scale_stage = alloc(top_k * dim * (inter / 32 / world), "s2 stage")?;
     let slot_ids = alloc(routed_rows * 4, "slot ids")?;
@@ -5418,7 +5557,8 @@ fn run_layer_moe_routed(
                 crate::resident_weights::Matrix::Gate,
                 "w1",
                 rank,
-                [local_inter, dim / 2],
+                sparkflash_model::format::StoredFormat::MXFP4_ROW_32,
+                [local_inter, dim],
             )?;
             let (w3, s3) = routed_slice_base(
                 &bind.moe,
@@ -5428,7 +5568,8 @@ fn run_layer_moe_routed(
                 crate::resident_weights::Matrix::Up,
                 "w3",
                 rank,
-                [local_inter, dim / 2],
+                sparkflash_model::format::StoredFormat::MXFP4_ROW_32,
+                [local_inter, dim],
             )?;
             let (w2, s2) = routed_slice_base(
                 &bind.moe,
@@ -5438,7 +5579,8 @@ fn run_layer_moe_routed(
                 crate::resident_weights::Matrix::Down,
                 "w2",
                 rank,
-                [dim, inter / 2 / world],
+                sparkflash_model::format::StoredFormat::MXFP4_ROW_32,
+                [dim, inter / world],
             )?;
             cuda.copy_dtod(&gate_stage.offset(slot * w_slice), &w1, w_slice)
                 .map_err(|error| format!("MoE: w1 stage copy: {error}"))?;
@@ -5587,7 +5729,7 @@ fn run_layer_moe_routed(
             let mut gate_raw = vec![0u8; routed_rows * padded_inter * 2];
             let mut up_raw = vec![0u8; routed_rows * padded_inter * 2];
             let mut codes_raw = vec![0u8; routed_rows * padded_inter];
-            let mut scales_raw = vec![0u8; swiglu_scales_bytes];
+            let mut scales_raw = vec![0u8; routed_rows * 20];
             cuda.copy_dtoh(&mut gate_raw, &gate_out)
                 .map_err(|error| format!("MoE: gate dtoh: {error}"))?;
             cuda.copy_dtoh(&mut up_raw, &up_out)
@@ -5602,7 +5744,6 @@ fn run_layer_moe_routed(
         };
         Ok(Layer0MoeRouted {
             rank,
-            padded_inter,
             pins,
             router_ids,
             router_weights,
@@ -6375,8 +6516,6 @@ struct SeamDevice<'a> {
     cols: usize,
     /// The reduction width (`q_lora_rank`).
     inner: usize,
-    /// The plan's hidden width: the host-weight GEMV's compiled shared-row bound.
-    dim: usize,
     /// Every device allocation this arm owns, freed when the run scope drops it.
     allocations: Vec<Deviceptr>,
     /// The host arm, for the projections this arm does not serve.
@@ -6577,7 +6716,6 @@ impl<'a> SeamDevice<'a> {
             out,
             cols,
             inner,
-            dim: crate::plan::hidden(),
             allocations,
             host: sparkflash_engine::forward::attention::HostAttentionProjectionBackend,
             hostw,
@@ -6792,6 +6930,17 @@ impl<'a> SeamDevice<'a> {
         };
         let name = crate::plan::layer_claim(layer, "attn.indexer.wq_b.weight");
         let scale_name = crate::plan::layer_claim(layer, "attn.indexer.wq_b.scale");
+        // A class the released bodies do not read is staged as stored for the dense format route:
+        // its row-major values and, when it has one, its scale plane, checked against the plan's
+        // format rather than declined into the host rule.
+        let format = crate::plan::description()
+            .operand(Some(layer), sparkflash_model::Part::SparseIndexer)
+            .map(|operand| operand.stored);
+        if let Some(format) = format.filter(|format| !released_dense(*format)) {
+            return self
+                .stage_as_stored(layer, src, name, scale_name, format)
+                .map(Some);
+        }
         let spec = src
             .spec(name)
             .map_err(|error| shape(format!("{name}: {error}")))?;
@@ -6864,6 +7013,102 @@ impl<'a> SeamDevice<'a> {
             .map_err(failure("scale upload"))?;
         self.weights.insert(layer, (weight, grid));
         Ok(Some((weight, grid)))
+    }
+
+    /// Stages layer `layer`'s indexer wq_b in a class the dense format route reads: the stored
+    /// row-major values and, for a scaled class, its plane of one scale a `block x block` tile.
+    ///
+    /// # Errors
+    /// The source serves the weight or its plane in a dtype or shape that is not the plan's
+    /// format, plus any allocation or upload failure.
+    fn stage_as_stored(
+        &mut self,
+        layer: usize,
+        src: &dyn sparkflash_engine::weights::WeightSource,
+        name: &str,
+        scale_name: &str,
+        format: sparkflash_model::format::StoredFormat,
+    ) -> Result<(Deviceptr, Deviceptr), sparkflash_engine::linalg::EngineError> {
+        use sparkflash_engine::dtype::DType;
+        use sparkflash_model::format::{FormatValues, ScaleValues};
+        let shape = |detail: String| sparkflash_engine::linalg::EngineError::Shape {
+            what: "ref seam indexer wq_b".to_owned(),
+            detail,
+        };
+        let (cols, inner) = (self.cols, self.inner);
+        let want = match format.values() {
+            FormatValues::Fp8E4M3 => DType::F8E4M3,
+            FormatValues::Bf16 => DType::BF16,
+            other => {
+                return Err(shape(format!(
+                    "{name}: the dense format route reads no {} weight",
+                    other.name()
+                )));
+            }
+        };
+        // A packed weight is read as the BF16 rows it stands for, so the check below is on the
+        // values the route reads.
+        let stated = sparkflash_device::shard::PackedWeight::read_stated(
+            src,
+            name,
+            format.layout() == sparkflash_model::format::FormatLayout::Packed,
+        )
+        .map_err(|error| shape(error.to_string()))?;
+        if stated.dtype != want || stated.shape.as_slice() != [cols, inner] {
+            return Err(shape(format!(
+                "{name}: declared {:?} {:?}, the plan's {} indexer wq_b is {want:?} [{cols}, {inner}]",
+                stated.dtype,
+                stated.shape,
+                format.describe()
+            )));
+        }
+        let raw = stated.bytes;
+        let scales = if format.is_unscaled() {
+            Vec::new()
+        } else {
+            let block = format.block().max(1);
+            let want_scale = match format.scale_values() {
+                ScaleValues::F32 => DType::F32,
+                ScaleValues::Bf16 => DType::BF16,
+                ScaleValues::Ue8m0 => DType::F8E8M0,
+                ScaleValues::E4M3 => DType::U8,
+            };
+            let grid = [cols.div_ceil(block), inner.div_ceil(block)];
+            let scale_spec = src
+                .spec(scale_name)
+                .map_err(|error| shape(format!("{scale_name}: {error}")))?;
+            if scale_spec.dtype != want_scale || scale_spec.shape.as_slice() != grid {
+                return Err(shape(format!(
+                    "{scale_name}: declared {:?} {:?}, the plan's {} plane is {want_scale:?} {grid:?}",
+                    scale_spec.dtype,
+                    scale_spec.shape,
+                    format.describe()
+                )));
+            }
+            src.read(scale_name)
+                .map_err(|error| shape(format!("{scale_name}: {error}")))?
+        };
+        let mut allocated = 0usize;
+        let mut upload = |bytes: &[u8],
+                          what: &str|
+         -> Result<Deviceptr, sparkflash_engine::linalg::EngineError> {
+            if bytes.is_empty() {
+                return Ok(Deviceptr(0));
+            }
+            let pointer = self
+                .cuda
+                .alloc(bytes.len(), &mut allocated)
+                .map_err(|error| shape(format!("{what} buffer: {error}")))?;
+            self.allocations.push(pointer);
+            self.cuda
+                .copy_htod(&pointer, bytes)
+                .map_err(|error| shape(format!("{what} upload: {error}")))?;
+            Ok(pointer)
+        };
+        let weight = upload(&raw, name)?;
+        let grid = upload(&scales, scale_name)?;
+        self.weights.insert(layer, (weight, grid));
+        Ok((weight, grid))
     }
 
     /// Stages one host-weight projection: the checkpoint's own values in the kernel's B12x order.
@@ -6982,15 +7227,8 @@ impl<'a> SeamDevice<'a> {
             layer as u32,
             0,
         );
-        let max_inner = u32::try_from(self.dim).unwrap_or(u32::MAX);
-        sparkflash_kernels::hostw_gemv_launch::launch_mode_within(
-            self.cuda,
-            kernel,
-            staged.mode,
-            &params,
-            max_inner,
-        )
-        .map_err(|error| shape(format!("launch: {error}")))?;
+        sparkflash_kernels::hostw_gemv_launch::launch_mode(self.cuda, kernel, staged.mode, &params)
+            .map_err(|error| shape(format!("launch: {error}")))?;
         let mut raw = vec![0u8; cols * staged.mode.out_element_bytes()];
         self.cuda
             .copy_dtoh(&mut raw, &self.wide_out)
@@ -7017,16 +7255,13 @@ fn launch_hostw_row(
     out: Deviceptr,
     cols: u32,
     inner: u32,
-    max_inner: u32,
     layer: u32,
 ) -> Result<(), String> {
     let params = sparkflash_kernels::hostw_gemv_launch::HostwGemvParams::new(
         a_row, weight, out, 1, cols, inner, 0, layer, 0,
     );
-    sparkflash_kernels::hostw_gemv_launch::launch_mode_within(
-        cuda, kernel, mode, &params, max_inner,
-    )
-    .map_err(|error| format!("layer device: the seam's host-weight GEMV: {error}"))
+    sparkflash_kernels::hostw_gemv_launch::launch_mode(cuda, kernel, mode, &params)
+        .map_err(|error| format!("layer device: the seam's host-weight GEMV: {error}"))
 }
 
 /// Whether one host-weight statement's kernel stores its accumulator as f32 or as one bf16 round.
@@ -7436,10 +7671,9 @@ fn gather_shared_expert_source(
     })?;
     let dim = config.dim;
     let world = request.world;
-    let inter = config
-        .moe_inter_dim
-        .checked_mul(config.n_shared_experts.max(1))
-        .ok_or_else(|| "shared expert gather: the intermediate width overflows".to_string())?;
+    // A MoE block's shared expert, or a dense-FFN block's one MLP: the same gated MLP split.
+    let mlp = crate::plan::layer_mlp(layer)?;
+    let inter = mlp.inter;
     if world == 0 || !inter.is_multiple_of(world) {
         return Err(format!(
             "shared expert gather: intermediate width {inter} does not split over {world} ranks"
@@ -7454,7 +7688,7 @@ fn gather_shared_expert_source(
     let dim_blocks = dim / 32;
     let inter_blocks = inter / 32;
     let shard_blocks = local_inter / 32;
-    let prefix = crate::plan::layer_prefix(layer, "ffn.shared_experts");
+    let prefix = crate::plan::layer_prefix(layer, mlp.segment);
     let mut local_reads = 0usize;
     let mut gather_calls = 0usize;
     let mut tensors = std::collections::BTreeMap::new();
@@ -7464,7 +7698,7 @@ fn gather_shared_expert_source(
     // operand the layer does not carry and not from the routed experts' class beside them. The
     // gather checks the plan's format, not the checkpoint's dtype word; a plan that states none
     // refuses here by name.
-    let shared_format = crate::plan::shared_expert_format(layer)?;
+    let shared_format = mlp.format;
     let want_values = match shared_format.values() {
         sparkflash_model::format::FormatValues::Fp8E4M3 => "F8_E4M3",
         sparkflash_model::format::FormatValues::Bf16 => "BF16",
@@ -7521,6 +7755,14 @@ fn gather_shared_expert_source(
                 .saturating_mul(8)
                 .saturating_add(index as u64),
         );
+        if setup_trace_on() {
+            eprintln!(
+                "setup trace r{} shared layer {layer} {what}: gather start, {} words",
+                request.rank,
+                words.len()
+            );
+        }
+        let started = std::time::Instant::now();
         transport
             .all_gather_bf16(&words, &mut gathered, sequence)
             .map_err(|error| {
@@ -7529,6 +7771,13 @@ fn gather_shared_expert_source(
                 )
             })?;
         gather_calls += 1;
+        if setup_trace_on() {
+            eprintln!(
+                "setup trace r{} shared layer {layer} {what}: done in {} ms",
+                request.rank,
+                started.elapsed().as_millis()
+            );
+        }
         let mut shards = Vec::with_capacity(world);
         for rank in 0..world {
             let start = rank * words.len();
@@ -7554,29 +7803,51 @@ fn gather_shared_expert_source(
                 format!("shared expert gather: {what} is not B12x-untileable: {error}")
             })
         };
-    let w1_weight = read_shard("w1", "weight", local_inter * dim)?;
-    let w1_scale = read_shard("w1", "scale", shard_blocks * dim_blocks)?;
-    let w3_weight = read_shard("w3", "weight", local_inter * dim)?;
-    let w3_scale = read_shard("w3", "scale", shard_blocks * dim_blocks)?;
-    let w2_weight = read_shard("w2", "weight", dim * local_inter)?;
-    let w2_scale = read_shard("w2", "scale", dim_blocks * shard_blocks)?;
+    // The released class is B12x-tiled in the arena on the 32 x 32 grid; any other class the plan
+    // states keeps its stored bytes, row-major, with its own value width and scale plane (none for
+    // BF16, one f32 or BF16 inverse scale a 128 x 128 tile for the FP8 tile class). The shard
+    // split must stay on whole scale blocks so each rank's plane is its rows' own.
+    let released = released_dense(shared_format);
+    let value_bytes = shared_format.values().bytes_per_value();
+    let scaled = !shared_format.is_unscaled();
+    let block = if scaled { shared_format.block() } else { 1 };
+    let scale_bytes = shared_format.scale_values().bytes();
+    if scaled && (!dim.is_multiple_of(block) || !local_inter.is_multiple_of(block)) {
+        return Err(format!(
+            "shared expert gather: dim {dim} and shard {local_inter} must be whole {block}-value scale blocks of the plan's {} shared expert",
+            shared_format.describe()
+        ));
+    }
+    let (dim_scales, inter_scales, shard_scales) =
+        (dim / block, inter / block, local_inter / block);
+    let w1_weight = read_shard("w1", "weight", local_inter * dim * value_bytes)?;
+    let w3_weight = read_shard("w3", "weight", local_inter * dim * value_bytes)?;
+    let w2_weight = read_shard("w2", "weight", dim * local_inter * value_bytes)?;
+    let mut scale_shard = |leaf: &str, elements: usize| -> Result<Vec<u8>, String> {
+        if scaled {
+            read_shard(leaf, "scale", elements * scale_bytes)
+        } else {
+            Ok(Vec::new())
+        }
+    };
+    let w1_scale = scale_shard("w1", shard_scales * dim_scales)?;
+    let w3_scale = scale_shard("w3", shard_scales * dim_scales)?;
+    let w2_scale = scale_shard("w2", dim_scales * shard_scales)?;
+    let _ = (dim_blocks, inter_blocks, shard_blocks);
 
-    // The plan itself is the proof the shards are B12x and of the geometry to untile them with:
-    // b12x_layout is what the arena upload used, so a plan that reports B12x here is the same
-    // predicate that tiled the bytes. Refuse a plan whose geometry is not the released shard's.
-    let b12x_geometry = |leaf: &str| -> Result<(usize, usize), String> {
+    // The plan itself is the proof of the arena's arrangement: b12x_layout is what the arena upload
+    // used, so a plan that reports B12x here is the same predicate that tiled the bytes, and a
+    // released shard planned any other way (or another class planned B12x) is refused by name.
+    let planned_layout = |leaf: &str| -> Result<Option<(usize, usize)>, String> {
         let name = format!("{prefix}.{leaf}");
         let plan = request.resident_plan.ok_or_else(|| {
             "shared expert gather: the loop was built without the rank plan".to_string()
         })?;
         match plan.operand_layout(&name) {
             Some(sparkflash_device::resident::OperandLayout::B12x { cols, inner, .. }) => {
-                Ok((cols, inner))
+                Ok(Some((cols, inner)))
             }
-            Some(other) => Err(format!(
-                "shared expert gather: {name} is planned as {}; the shared-expert weight shards are B12x",
-                other.as_str()
-            )),
+            Some(_) => Ok(None),
             None => Err(format!(
                 "shared expert gather: the rank plan does not carry {name}"
             )),
@@ -7587,58 +7858,94 @@ fn gather_shared_expert_source(
         ("w3.weight", (local_inter, dim)),
         ("w2.weight", (dim, local_inter)),
     ] {
-        let got = b12x_geometry(leaf)?;
-        if got != want {
-            return Err(format!(
-                "shared expert gather: {leaf} is planned B12x {got:?}, the released shard is {want:?}"
-            ));
+        match (planned_layout(leaf)?, released) {
+            (Some(got), true) if got == want => {}
+            (None, false) => {}
+            (Some(got), true) => {
+                return Err(format!(
+                    "shared expert gather: {leaf} is planned B12x {got:?}, the released shard is {want:?}"
+                ));
+            }
+            (None, true) => {
+                return Err(format!(
+                    "shared expert gather: {leaf} is not planned B12x; the released shared-expert weight shards are"
+                ));
+            }
+            (Some(_), false) => {
+                return Err(format!(
+                    "shared expert gather: {leaf} is planned B12x, but the plan's {} shared expert is read as stored",
+                    shared_format.describe()
+                ));
+            }
         }
     }
-    let w1_weight = untile_shard(&w1_weight, local_inter, dim, "w1.weight")?;
-    let w3_weight = untile_shard(&w3_weight, local_inter, dim, "w3.weight")?;
-    let w2_weight = untile_shard(&w2_weight, dim, local_inter, "w2.weight")?;
+    let (w1_weight, w3_weight, w2_weight) = if released {
+        (
+            untile_shard(&w1_weight, local_inter, dim, "w1.weight")?,
+            untile_shard(&w3_weight, local_inter, dim, "w3.weight")?,
+            untile_shard(&w2_weight, dim, local_inter, "w2.weight")?,
+        )
+    } else {
+        (w1_weight, w3_weight, w2_weight)
+    };
 
     let full_w1 = join_column_shards(&gather_one(&w1_weight, 0, "w1.weight")?);
-    let full_w1_scale = join_column_shards(&gather_one(&w1_scale, 1, "w1.scale")?);
     let full_w3 = join_column_shards(&gather_one(&w3_weight, 2, "w3.weight")?);
-    let full_w3_scale = join_column_shards(&gather_one(&w3_scale, 3, "w3.scale")?);
-    let full_w2 = join_row_shards(&gather_one(&w2_weight, 4, "w2.weight")?, dim, local_inter)?;
-    let full_w2_scale = join_row_shards(
-        &gather_one(&w2_scale, 5, "w2.scale")?,
-        dim_blocks,
-        shard_blocks,
+    let full_w2 = join_row_shards(
+        &gather_one(&w2_weight, 4, "w2.weight")?,
+        dim,
+        local_inter * value_bytes,
     )?;
 
+    let value_dtype = match shared_format.values() {
+        sparkflash_model::format::FormatValues::Bf16 => DType::BF16,
+        sparkflash_model::format::FormatValues::F32 => DType::F32,
+        _ => DType::F8E4M3,
+    };
+    let scale_dtype = match shared_format.scale_values() {
+        sparkflash_model::format::ScaleValues::Bf16 => DType::BF16,
+        sparkflash_model::format::ScaleValues::F32 => DType::F32,
+        _ => DType::F8E8M0,
+    };
     let mut full_bytes = 0usize;
     let mut insert = |leaf: &str, suffix: &str, dtype: DType, shape: Vec<usize>, bytes: Vec<u8>| {
         let name = format!("{prefix}.{leaf}.{suffix}");
         full_bytes += bytes.len();
         tensors.insert(name.clone(), (TensorSpec { name, dtype, shape }, bytes));
     };
-    insert("w1", "weight", DType::F8E4M3, vec![inter, dim], full_w1);
-    insert(
-        "w1",
-        "scale",
-        DType::F8E8M0,
-        vec![inter_blocks, dim_blocks],
-        full_w1_scale,
-    );
-    insert("w3", "weight", DType::F8E4M3, vec![inter, dim], full_w3);
-    insert(
-        "w3",
-        "scale",
-        DType::F8E8M0,
-        vec![inter_blocks, dim_blocks],
-        full_w3_scale,
-    );
-    insert("w2", "weight", DType::F8E4M3, vec![dim, inter], full_w2);
-    insert(
-        "w2",
-        "scale",
-        DType::F8E8M0,
-        vec![dim_blocks, inter_blocks],
-        full_w2_scale,
-    );
+    insert("w1", "weight", value_dtype, vec![inter, dim], full_w1);
+    insert("w3", "weight", value_dtype, vec![inter, dim], full_w3);
+    insert("w2", "weight", value_dtype, vec![dim, inter], full_w2);
+    if scaled {
+        let full_w1_scale = join_column_shards(&gather_one(&w1_scale, 1, "w1.scale")?);
+        let full_w3_scale = join_column_shards(&gather_one(&w3_scale, 3, "w3.scale")?);
+        let full_w2_scale = join_row_shards(
+            &gather_one(&w2_scale, 5, "w2.scale")?,
+            dim_scales,
+            shard_scales * scale_bytes,
+        )?;
+        insert(
+            "w1",
+            "scale",
+            scale_dtype,
+            vec![inter_scales, dim_scales],
+            full_w1_scale,
+        );
+        insert(
+            "w3",
+            "scale",
+            scale_dtype,
+            vec![inter_scales, dim_scales],
+            full_w3_scale,
+        );
+        insert(
+            "w2",
+            "scale",
+            scale_dtype,
+            vec![dim_scales, inter_scales],
+            full_w2_scale,
+        );
+    }
 
     Ok(SharedExpertGather {
         source: ArenaHostSource { tensors },
@@ -7696,6 +8003,9 @@ struct SharedExpertDevice {
 #[cfg(feature = "cuda")]
 #[derive(Clone, Copy)]
 struct SharedExpertDeviceLayer {
+    /// The MLP's whole intermediate width, every rank's slice together (a dense-FFN block's may
+    /// differ from the shared experts').
+    inter: usize,
     w1: sparkflash_kernels::cuda_driver::Deviceptr,
     s1: sparkflash_kernels::cuda_driver::Deviceptr,
     w3: sparkflash_kernels::cuda_driver::Deviceptr,
@@ -7706,10 +8016,12 @@ struct SharedExpertDeviceLayer {
 
 /// The routed MoE geometry the arm asserts at open.
 ///
-/// The released four-rank shape is the only one the routed kernels are launched for (world 4, 384
-/// experts, top-6, 576 rows per rank), so a config that disagrees refuses at open rather than stage
-/// a weight whose slice shape is wrong. The routed expert slices are arena pointers, not copies:
-/// the arm holds them and every token's six experts index into them.
+/// This is the config's split of `moe_inter_dim` over the world; whether a kernel build exists for
+/// the resulting shape is the instance question `MoeRoutedGeometry::new` answers, not this one.
+/// The released shape (world 4, 384 experts, top-6, 576 rows per rank) and the second shape (worlds
+/// 1, 2 and 4, 64 experts, top-4, 128/256/512 rows per rank) both pass here, and any other shape
+/// refuses at open naming how it fails to split. The routed expert slices are arena pointers, not
+/// copies: the arm holds them and every routed row indexes into them.
 #[cfg(feature = "cuda")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RoutedGeometry {
@@ -7729,11 +8041,12 @@ struct RoutedGeometry {
 
 #[cfg(feature = "cuda")]
 impl RoutedGeometry {
-    /// The released routed shape, refused by name for any other config.
+    /// The config's routed split, refused by name when it cannot be staged at all.
     ///
     /// # Errors
-    /// A world other than four, a routed/activated expert count or width that is not the released
-    /// one, or an intermediate width that does not split into whole 32-value blocks.
+    /// A zero world, an intermediate width that does not split over the world, a dim/inter/local
+    /// width that is not a whole number of 32-value blocks, or a top-k that does not fit the routed
+    /// expert count.
     fn new(config: &crate::plan::ModelConfig, world: usize) -> Result<Self, String> {
         let dim = config.dim;
         let inter = config.moe_inter_dim;
@@ -7806,6 +8119,114 @@ struct SharedExpertWorkspace {
     out_f32: sparkflash_kernels::cuda_driver::Deviceptr,
 }
 
+/// Whether the base's released dense bodies read `format`: E4M3 on the 32 x 32 power-of-two
+/// grid, whichever arrangement it is stored in (the arena tiles it for them).
+#[cfg(feature = "cuda")]
+#[must_use]
+pub(crate) fn released_dense(format: sparkflash_model::format::StoredFormat) -> bool {
+    format.same_arithmetic(sparkflash_model::format::StoredFormat::MXFP8_32)
+}
+
+/// One layer's dense format routes: the attention projections (wq_a, wkv, wq_b, wo_a, wo_b), the
+/// indexer's wq_b and the shared expert, each `None` where the released bodies read it, and a
+/// grouped-query block's four projections (wq, wk, wv, wo), which only this route reads.
+#[cfg(feature = "cuda")]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct LayerDense {
+    pub(crate) attention: Option<sparkflash_kernels::dense_format::DenseFormat>,
+    pub(crate) indexer: Option<sparkflash_kernels::dense_format::DenseFormat>,
+    pub(crate) shared: Option<sparkflash_kernels::dense_format::DenseFormat>,
+    pub(crate) grouped: Option<sparkflash_kernels::dense_format::DenseFormat>,
+    /// A Gated DeltaNet block's projections (`in_proj_qkv`, `in_proj_z`, `in_proj_b`,
+    /// `in_proj_a`, `out_proj`): like a grouped-query block's, no released body reads them.
+    pub(crate) recurrent: Option<sparkflash_kernels::dense_format::DenseFormat>,
+}
+
+#[cfg(feature = "cuda")]
+impl LayerDense {
+    fn any(&self) -> bool {
+        self.attention.is_some()
+            || self.indexer.is_some()
+            || self.shared.is_some()
+            || self.grouped.is_some()
+            || self.recurrent.is_some()
+    }
+}
+
+/// The dense format route's four row-form entries for one stored class, by the catalogue symbols
+/// the plan's `part` instance at `block` claims for it.
+///
+/// The packed word form is the BF16 arithmetic in another arrangement; the arena unpacks it to
+/// the row-major rows these entries read, so it opens the BF16 entries.
+///
+/// # Errors
+/// The staged directory lacks `dense_format_sm121.cubin`, or the plan claims no entry decoding
+/// the class.
+#[cfg(feature = "cuda")]
+pub(crate) fn open_dense_format(
+    cuda: &sparkflash_kernels::cuda_driver::Cuda,
+    kernel_dir: &std::path::Path,
+    block: Option<usize>,
+    part: sparkflash_model::Part,
+    format: sparkflash_model::format::StoredFormat,
+    what: &str,
+) -> Result<sparkflash_kernels::dense_format::DenseFormat, String> {
+    use sparkflash_kernels::dense_format::{DenseFormat, DenseIo};
+    let what = format!(
+        "dense format: {what} stores its projections as {}",
+        format.describe()
+    );
+    let (cubin, _sha) = cached_cubin(&kernel_dir.join(DenseFormat::CUBIN))
+        .map_err(|error| format!("{what}, which only the dense format route reads: {error}"))?;
+    let description = crate::plan::description();
+    let mut symbols = [""; 4];
+    for (symbol, io) in symbols.iter_mut().zip(DenseIo::ALL) {
+        *symbol = description
+            .symbol_decoding(block, part, io.prefix(), format)
+            .map_err(|error| format!("{what}: {error}"))?;
+    }
+    // The entries index one fixed square scale grid; a scaled class stored on another is
+    // refused here, not read off the wrong scales.
+    let scale_block = (!format.is_unscaled()).then(|| format.block());
+    if let Some(block) = scale_block
+        && block != DenseFormat::SCALE_BLOCK
+    {
+        return Err(format!(
+            "{what}: its scales cover {block}-wide blocks and the route's entries read {}-wide ones",
+            DenseFormat::SCALE_BLOCK
+        ));
+    }
+    DenseFormat::load(cuda, &cubin, symbols, scale_block)
+        .map_err(|error| format!("{what}: {error}"))
+}
+
+/// The rows one bulk prefill chunk takes, SPARKFLASH_PREFILL_CHUNK (8 or less keeps every prompt
+/// on the exact rows step). 4096 by sweep: a 32K prompt takes 15.2 s at 2048, 13.6 s at 4096 (the
+/// MoE weights read once for twice the rows) and 13.8 s at 8192. A scheduling default chosen by
+/// that sweep, not model geometry.
+#[must_use]
+pub fn prefill_chunk() -> usize {
+    sparkflash_model::active_profile()
+        .prefill
+        .chunk
+        .unwrap_or(4096)
+}
+
+#[cfg(feature = "cuda")]
+/// A row-major `[rows][cols]` grid of `unit`-byte values laid out rank-major: rank r's
+/// `[rows][cols / world]` column slice, then rank r + 1's.
+fn rank_major(bytes: &[u8], rows: usize, cols: usize, world: usize, unit: usize) -> Vec<u8> {
+    let slice = cols / world * unit;
+    let mut out = Vec::with_capacity(bytes.len());
+    for rank in 0..world {
+        for row in 0..rows {
+            let at = row * cols * unit + rank * slice;
+            out.extend_from_slice(&bytes[at..at + slice]);
+        }
+    }
+    out
+}
+
 /// Stages the shared expert on the device for every layer: B12x repack, upload, budget admission.
 ///
 /// Warmup only. The repack is permutation-only ([sparkflash_device::arena::tile_b12x]) and the
@@ -7832,10 +8253,14 @@ fn build_shared_expert_device(
         "shared expert (device): the loop was built without the model config".to_string()
     })?;
     let dim = config.dim;
+    // The shared experts' width (the token arms' scratch and the released bodies' strides); a
+    // dense-FFN block's MLP is staged at its own width ([crate::plan::layer_mlp]) and the budget
+    // takes the widest.
     let inter = config
         .moe_inter_dim
         .checked_mul(config.n_shared_experts.max(1))
         .ok_or_else(|| "shared expert (device): the intermediate width overflows".to_string())?;
+    let widest = crate::plan::widest_mlp().max(inter);
     if shared.len() != request.n_layers {
         return Err(format!(
             "shared expert (device): {} gathered layers for {} layers in the loop",
@@ -7857,8 +8282,8 @@ fn build_shared_expert_device(
         load_pinned_addition(kernel_dir, crate::plan::handles().swiglu, "shared expert")?;
     let (swiglu_module, swiglu) = cuda.load_swiglu_quant(&swiglu_cubin)?;
     // One B12x weight buffer and one scale grid per tensor, plus the per-token scratch.
-    let weight_bytes = (2 * inter * dim + dim * inter) as u64;
-    let scale_bytes = (2 * (inter / 32) * (dim / 32) + (dim / 32) * (inter / 32)) as u64;
+    let weight_bytes = (2 * widest * dim + dim * widest) as u64;
+    let scale_bytes = (2 * (widest / 32) * (dim / 32) + (dim / 32) * (widest / 32)) as u64;
     // The per-token scratch of both arms: the coded arm's row plus the f32 arm's five f32 buffers
     // (a_f32 20 KB, gate/up/swiglu 9.2 KB each, out_f32 20 KB).
     let workspace_bytes =
@@ -7879,34 +8304,53 @@ fn build_shared_expert_device(
     let mut layers = Vec::with_capacity(shared.len());
     for (layer, gather) in shared.iter().enumerate() {
         let source: &dyn WeightSource = &gather.source;
-        let base = crate::plan::layer_prefix(layer, "ffn.shared_experts");
-        let shared_format = crate::plan::shared_expert_format(layer)
-            .map_err(|error| format!("shared expert (device): layer {layer}: {error}"))?;
-        // The shared expert is tiled into B12x order here, so the gate asks the arithmetic the
-        // body decodes, not the layout the checkpoint stored it in.
-        if !sparkflash_device::arena::reads_b12x_arithmetic(Some(shared_format)) {
+        let mlp = crate::plan::layer_mlp(layer)?;
+        let base = crate::plan::layer_prefix(layer, mlp.segment);
+        let shared_format = mlp.format;
+        let inter = mlp.inter;
+        let released = released_dense(shared_format);
+        if mlp.dense && released {
             return Err(format!(
-                "shared expert (device): layer {layer} is {}, which has no B12x device body yet",
+                "shared expert (device): layer {layer} is a dense-FFN block stored as {}, which only the released shared-expert bodies read; its MLP runs on the dense format route",
                 shared_format.describe()
             ));
         }
-        let (s1, s3, s2) =
+        // The released class is tiled for the B12x bodies; any other is uploaded as stored for
+        // the dense format route, its scale plane (if it has one) beside it.
+        let (s1, s3, s2) = if shared_format.is_unscaled() {
+            (Vec::new(), Vec::new(), Vec::new())
+        } else {
             crate::moe_device::read_shared_scale_grids(source, base, inter, dim, shared_format)
-                .map_err(|error| {
-                    format!("shared expert (device): layer {layer} scales: {error}")
-                })?;
+                .map_err(|error| format!("shared expert (device): layer {layer} scales: {error}"))?
+        };
         let mut stage = |leaf: &str,
                          cols: usize,
                          inner: usize|
          -> Result<sparkflash_kernels::cuda_driver::Deviceptr, String> {
             let name = format!("{base}.{leaf}.weight");
-            let codes = source.read(&name).map_err(|error| {
-                format!("shared expert (device): layer {layer} {name}: {error}")
-            })?;
-            let tiled =
+            let what =
+                |error: String| format!("shared expert (device): layer {layer} {name}: {error}");
+            // The gathered source is the arena's rows, which already hold a packed weight as the
+            // BF16 rows it stands for (the arena unpacks it with its escape list at load), and the
+            // gather checked each shard against the plan's dtype: the values are read as they are.
+            let codes = source
+                .read(&name)
+                .map_err(|error| what(error.to_string()))?;
+            let tiled = if released {
                 sparkflash_device::arena::tile_b12x(&codes, cols, inner).map_err(|error| {
                     format!("shared expert (device): layer {layer} {name}: {error}")
-                })?;
+                })?
+            } else if leaf == "w2" && request.world > 1 {
+                rank_major(
+                    &codes,
+                    cols,
+                    inner,
+                    request.world,
+                    shared_format.values().bytes_per_value(),
+                )
+            } else {
+                codes.to_vec()
+            };
             let pointer = cuda.alloc(tiled.len(), &mut allocated).map_err(|error| {
                 format!("shared expert (device): layer {layer} {name} allocation: {error}")
             })?;
@@ -7918,9 +8362,28 @@ fn build_shared_expert_device(
         let w1 = stage("w1", inter, dim)?;
         let w3 = stage("w3", inter, dim)?;
         let w2 = stage("w2", dim, inter)?;
+        // The dense format route reads whole weight rows: the down's reduction is split over
+        // the ranks, so its stored [dim][inter] goes up rank-major ([world][dim][inter/world],
+        // its scale grid alike), each rank's slice one contiguous matrix (the identity at one
+        // rank).
+        let s2 = if s2.is_empty() || released {
+            s2
+        } else {
+            let block = shared_format.block().max(1);
+            rank_major(
+                &s2,
+                dim.div_ceil(block),
+                inter.div_ceil(block),
+                request.world,
+                shared_format.scale_bytes(),
+            )
+        };
         let mut upload = |bytes: &[u8],
                           what: &str|
          -> Result<sparkflash_kernels::cuda_driver::Deviceptr, String> {
+            if bytes.is_empty() {
+                return Ok(sparkflash_kernels::cuda_driver::Deviceptr(0));
+            }
             let pointer = cuda.alloc(bytes.len(), &mut allocated).map_err(|error| {
                 format!("shared expert (device): layer {layer} {what} allocation: {error}")
             })?;
@@ -7933,6 +8396,7 @@ fn build_shared_expert_device(
         let s3 = upload(&s3, "w3.scale")?;
         let s2 = upload(&s2, "w2.scale")?;
         layers.push(SharedExpertDeviceLayer {
+            inter,
             w1,
             s1,
             w3,
@@ -8553,21 +9017,36 @@ fn planned_b12x_geometry(
     }
 }
 
+/// One planned attention matrix's (cols, inner) geometry: a B12x operand's tile geometry, or,
+/// where the layer's attention is a class the dense format route reads, the stored shard's
+/// `[cols][inner]` shape.
+///
+/// # Errors
+/// As [planned_b12x_geometry] for a released class; a stored shard that is not two-dimensional.
 #[cfg(feature = "cuda")]
-fn planned_attention_geometry(
+fn planned_matrix_geometry(
     plan: &sparkflash_device::resident::ResidentPlan,
+    layer: usize,
     name: &str,
 ) -> Result<(usize, usize), String> {
+    let routed = crate::plan::description()
+        .operand(Some(layer), sparkflash_model::Part::MlaAttention)
+        .is_some_and(|operand| !released_dense(operand.stored));
     match plan.operand_layout(name) {
-        Some(
-            sparkflash_device::resident::OperandLayout::B12x { cols, inner, .. }
-            | sparkflash_device::resident::OperandLayout::B12xBf16 { cols, inner, .. },
-        ) => Ok((cols, inner)),
-        Some(other) => Err(format!(
-            "layer device: {name} is planned as {}; a B12x or B12x-BF16 operand is required",
-            other.as_str()
-        )),
-        None => Err(format!("layer device: the rank plan does not carry {name}")),
+        Some(sparkflash_device::resident::OperandLayout::Stored { .. }) if routed => {
+            let shard = plan
+                .shards()
+                .iter()
+                .find(|shard| shard.name == name)
+                .ok_or_else(|| format!("the rank plan does not carry {name}"))?;
+            match shard.shard_shape.as_slice() {
+                &[cols, inner] => Ok((cols, inner)),
+                other => Err(format!(
+                    "{name} is a {other:?} shard; the dense format route reads a matrix"
+                )),
+            }
+        }
+        _ => planned_b12x_geometry(plan, name),
     }
 }
 
@@ -8612,7 +9091,7 @@ fn load_pinned_addition(
     // The baseline pins the released shape's bytes. A second-shape run compiles the same entry
     // for another shape and stages it under the released name; the open manifest records its
     // sha256, which is the integrity record for that run. The escape is explicit, never implied.
-    if crate::plan::unpinned_second_shape() {
+    if std::env::var_os("SPARKFLASH_UNPINNED_SECOND_SHAPE").is_some() {
         return Ok((cubin, cubin_sha256));
     }
     let pinned = sparkflash_kernels::baseline::pin(kernel)
@@ -8650,20 +9129,8 @@ fn run_layer_attention_projections(
     use sparkflash_kernels::mxfp8_dense_launch;
     use sparkflash_kernels::mxfp8_gemv_launch;
 
-    let wq_a_name = crate::plan::layer_claim(layer, "attn.wq_a.weight");
-    let wkv_name = crate::plan::layer_claim(layer, "attn.wkv.weight");
-    // The projections' output widths are the plan's (q_lora_rank and kv_lora_rank), not the
-    // released build's: the second shape writes 512-wide latents into the same row.
-    let (wq_a_cols, wq_a_inner) = bind.plan_index.b12x_geometry(wq_a_name)?;
-    let (wkv_cols, wkv_inner) = bind.plan_index.b12x_geometry(wkv_name)?;
-    for (name, inner) in [(wq_a_name, wq_a_inner), (wkv_name, wkv_inner)] {
-        if inner != crate::plan::hidden() {
-            return Err(format!(
-                "layer-0 projections: {name} reduces over {inner}, the plan's hidden is {}",
-                crate::plan::hidden()
-            ));
-        }
-    }
+    let wq_a_cols: usize = 1280;
+    let wkv_cols: usize = 512;
     if normed.len() != crate::plan::hidden() {
         return Err(format!(
             "layer-0 projections: the normed attention input is {} values, one row is {}",
@@ -8708,8 +9175,27 @@ fn run_layer_attention_projections(
         }
         Ok(*pair)
     };
-    let (wq_a_weight, wq_a_scales) = pair_for(wq_a_name)?;
-    let (wkv_weight, wkv_scales) = pair_for(wkv_name)?;
+    let (wq_a_weight, wq_a_scales) = pair_for(crate::plan::layer_claim(layer, "attn.wq_a.weight"))?;
+    let (wkv_weight, wkv_scales) = pair_for(crate::plan::layer_claim(layer, "attn.wkv.weight"))?;
+    for (name, cols, inner) in [
+        (
+            &crate::plan::layer_claim(layer, "attn.wq_a.weight"),
+            wq_a_cols,
+            crate::plan::hidden(),
+        ),
+        (
+            &crate::plan::layer_claim(layer, "attn.wkv.weight"),
+            wkv_cols,
+            crate::plan::hidden(),
+        ),
+    ] {
+        let (planned_cols, planned_inner) = bind.plan_index.b12x_geometry(name)?;
+        if (planned_cols, planned_inner) != (cols, inner) {
+            return Err(format!(
+                "layer-0 projections: {name} is planned {planned_cols}x{planned_inner}, the launch expects {cols}x{inner}"
+            ));
+        }
+    }
 
     let mut allocated = 0usize;
     let a_codes = cuda
@@ -8813,7 +9299,7 @@ fn run_layer_attention_projections(
         position,
         "layer0-attention-projections",
         "wq_a",
-        wq_a_name,
+        crate::plan::layer_claim(layer, "attn.wq_a.weight"),
         (wq_a_cols, crate::plan::hidden()),
         normed,
         &activation_codes,
@@ -8829,7 +9315,7 @@ fn run_layer_attention_projections(
         position,
         "layer0-attention-projections",
         "wkv",
-        wkv_name,
+        crate::plan::layer_claim(layer, "attn.wkv.weight"),
         (wkv_cols, crate::plan::hidden()),
         normed,
         &activation_codes,
@@ -11281,6 +11767,17 @@ struct DeviceLayer<'a> {
     sink_pool_bytes: usize,
     /// The three projection shapes, asserted against config at open (not at launch).
     projections: [ProjectionShape; 3],
+    /// The numerics recorder: the dumps' switches, read once, and the forward in flight.
+    ///
+    /// A step opens it ([Self::begin_numerics]), each routed layer hands it the router's chosen
+    /// ids ([crate::tp4_forward::rows], beside the existing read-back), and the step's caller
+    /// finishes it once the logits are out ([Self::finish_numerics]). With both switches unset
+    /// this is one `Option` check a step and a layer.
+    numerics: sparkflash_model::numerics_recorder::State,
+    /// The per-layer routed-expert counts the coverage recorder is seeded with, built once at
+    /// open: a recorder seeded a step would allocate its layer table on a build nobody asked to
+    /// record.
+    numerics_experts: Vec<usize>,
     /// The attention-path bind: the slab owns no weights (rule 2), so stages resolve the names
     /// they need once here rather than looking them up per position.
     #[allow(dead_code)]
@@ -11472,6 +11969,14 @@ struct DeviceLayer<'a> {
     /// The routed stage's run-scope state: the expert pointer table and the staging buffers.
     /// `attach_moe_routed` builds it once, after `attach_routed` has resolved the arena pointers.
     moe_routed_device: Option<sparkflash_kernels::moe_routed_device::MoeRoutedDevice>,
+    /// The routed experts of the blocks whose stored format the released MXFP4 bodies do not
+    /// read, on the format route ([Self::attach_routed_format]); `None` when every block is the
+    /// released format.
+    routed_format: Option<sparkflash_kernels::routed_format::RoutedFormatDevice>,
+    /// Each layer's dense projections whose stored class the released MXFP8 bodies do not read,
+    /// on the dense format route ([Self::attach_dense_format]); empty when every layer's dense
+    /// class is the released one.
+    dense_format: Vec<LayerDense>,
     /// The `moe_router` probe count the last `moe_routed` call consumed, so a stale id row is
     /// refused instead of combined.
     moe_router_seen: u64,
@@ -11479,6 +11984,9 @@ struct DeviceLayer<'a> {
     /// uploaded once at open by `attach_engram`. `None` on a run with no Engram layer, and
     /// `engram_write` then no-ops for every layer (there is no row to write).
     engram: Option<EngramDevice>,
+    /// A stated stack's device state (shared bodies and block tensors), set by `attach_stated`;
+    /// `None` for the release.
+    stated: Option<stated::StatedDevice>,
     /// This layer's staged ratio>0 seam weights, set by the loop before `run_layer` (the run scope's
     /// `SeamDevice` owns them; the device arm only borrows the pointers). `None` on ratio-0 layers and
     /// on layers the source did not serve. Distinct from `seam_weights` above, which is the host
@@ -11582,6 +12090,14 @@ struct DeviceLayer<'a> {
     /// The rows step's segments when it serves several lanes at once (empty: one sequence).
     #[cfg(feature = "cuda")]
     segs: Vec<lanes::Seg>,
+    /// A verify pass is running: the rows step's recurrent blocks leave each row's state in the
+    /// snapshot slab, for the kept row's commit (`commit_recurrent`). False outside a verify.
+    keep_recurrent: bool,
+    /// A prefill pass is running: its rows are one prompt's positions, so a body may take its
+    /// chunk form (GLM's bulk attention). A decode or verify step leaves it false, and its rows
+    /// take the token bodies whatever their count, so a row's bits do not depend on how many
+    /// lanes share the step.
+    prompt_rows: bool,
 }
 
 /// One position's attention window metadata, produced by `reference_seam` and `ref_select`.
@@ -11846,6 +12362,14 @@ impl<'a> DeviceLayer<'a> {
         // variable at all, and a typo would leave a run measuring the arm it meant to replace.
         #[cfg(all(feature = "cuda", feature = "rdma"))]
         crate::rdma_exchange::validate()?;
+        // A stated stack runs the stated bodies in every block, and none of the release walk's
+        // optional images: asking for one is refused by name here, not accepted and ignored.
+        if crate::plan::stated_stack() {
+            let profile = sparkflash_model::active_profile();
+            let model = profile.model.as_deref().unwrap_or("this stated stack");
+            sparkflash_model::profile::refuse_stated_unreached_images(model, profile)
+                .map_err(|error| format!("layer device: {error}"))?;
+        }
         // A single-rank device run opens no communicator: its collectives are the identity, so
         // the layer opens like any other world.
         let dim = crate::plan::hidden();
@@ -11861,7 +12385,10 @@ impl<'a> DeviceLayer<'a> {
         // reference seam hands it `min(position + 1, window_size)` rows. A config whose window is
         // not the pinned 128 is refused here, at open, rather than producing a launch whose window
         // the kernel would truncate silently.
-        if config.window_size != sparkflash_kernels::flash_mla_csa2_seq_launch::SWA_WINDOW {
+        // A stated stack runs no CSA2 attention (its absorbed MLA has no window).
+        if !crate::plan::stated_stack()
+            && config.window_size != sparkflash_kernels::flash_mla_csa2_seq_launch::SWA_WINDOW
+        {
             return Err(format!(
                 "layer device: the config's window is {} rows but the pinned CSA2 sequence entry attends the released {}",
                 config.window_size,
@@ -11889,9 +12416,17 @@ impl<'a> DeviceLayer<'a> {
         // an F32 row would stride it as BF16 - half the row read, garbage after - and say nothing,
         // so the dtype is refused here the way the host seam refuses it before position 0
         // (read_layer_seam_raw). Every layer is checked, and the refusal names the tensor and both
-        // encodings.
+        // encodings. A stated stack runs no seam kernel over a block norm: the stated walk reads
+        // each sublayer's norm under its own claim (a low-rank stack's `hc_attn_norm`, which
+        // claims no `attn_norm`) and refuses one that is not BF16 (`stated_vector`), as the seam
+        // cache below decodes no layer for it.
         let norm_dtype = if SEAM_NORM_BF16 == 1 { "BF16" } else { "F32" };
-        for layer in 0..config.n_layers {
+        let seam_norm_layers = if crate::plan::stated_stack() {
+            0
+        } else {
+            config.n_layers
+        };
+        for layer in 0..seam_norm_layers {
             for name in [
                 crate::plan::layer_claim(layer, "attn_norm.weight"),
                 crate::plan::layer_claim(layer, "ffn_norm.weight"),
@@ -12064,8 +12599,9 @@ impl<'a> DeviceLayer<'a> {
                 .opt_gemv
                 .unwrap_or(true)
         {
-            let (cubin, _sha) = cached_cubin(&dir.join("opt_gemv_sm121.cubin"))
-                .map_err(|error| format!("layer device opt gemv: {error}"))?;
+            let (cubin, _sha) =
+                cached_cubin(&crate::rows_family::path(dir, crate::rows_family::GEMV))
+                    .map_err(|error| format!("layer device opt gemv: {error}"))?;
             let _ = sparkflash_kernels::mxfp8_gemv_launch::install_opt(cuda, &cubin)?;
             let _ = sparkflash_kernels::bf16a_mxfp8w_wo_a_launch::install_opt(cuda, &cubin)?;
             if decode_mma != Some(false) {
@@ -12085,8 +12621,9 @@ impl<'a> DeviceLayer<'a> {
                     .opt_misc
                     .unwrap_or(true) =>
             {
-                let (cubin, _sha) = cached_cubin(&dir.join("opt_misc_sm121.cubin"))
-                    .map_err(|error| format!("layer device opt misc: {error}"))?;
+                let (cubin, _sha) =
+                    cached_cubin(&crate::rows_family::path(dir, crate::rows_family::MISC))
+                        .map_err(|error| format!("layer device opt misc: {error}"))?;
                 let _ = sparkflash_kernels::rmsnorm_launch::install_opt(cuda, &cubin)?;
                 let _ = sparkflash_kernels::engram_wkv_launch::install_opt(cuda, &cubin)?;
                 let _ = sparkflash_kernels::kv_path_launch::install_opt(cuda, &cubin)?;
@@ -12151,8 +12688,9 @@ impl<'a> DeviceLayer<'a> {
                     .oneshot
                     .unwrap_or(true) =>
             {
-                let (cubin, _sha) = cached_cubin(&dir.join("opt_misc_sm121.cubin"))
-                    .map_err(|error| format!("layer device opt oneshot: {error}"))?;
+                let (cubin, _sha) =
+                    cached_cubin(&crate::rows_family::path(dir, crate::rows_family::MISC))
+                        .map_err(|error| format!("layer device opt oneshot: {error}"))?;
                 let (module, kernel) = cuda.load_named(&cubin, "opt_sum_ranks_bf16")?;
                 let mut total = 0usize;
                 // Eight ranks' rows, for up to R_MAX rows a step (the multi-row verify step).
@@ -12320,13 +12858,14 @@ impl<'a> DeviceLayer<'a> {
             max_positions
         };
         let capacity_rows = sequence_rows;
+        let n_layers = config.n_layers;
         let row_values = 2 * config.head_dim;
         let kv_cache_bytes =
-            crate::layer_device::DeviceKvCache::bytes(config.n_layers, capacity_rows, row_values);
+            crate::layer_device::DeviceKvCache::bytes(n_layers, capacity_rows, row_values);
         let kv_cache_ptr = cuda.alloc(kv_cache_bytes, &mut total)?;
         let kv_cache = crate::layer_device::DeviceKvCache::new(
             kv_cache_ptr.0,
-            config.n_layers,
+            n_layers,
             capacity_rows,
             row_values,
         )?;
@@ -12374,18 +12913,25 @@ impl<'a> DeviceLayer<'a> {
             })?;
         let swiglu_limit = config.swiglu_limit as f32;
         let ring_bytes = sparkflash_kernels::kv_path_ref::WindowRingLayout::new(sequence_rows)?
-            .total_bytes(config.n_layers)?;
+            .total_bytes(n_layers)?;
         let kv_ring_ptr = cuda.alloc(ring_bytes, &mut total)?;
         let mut representatives: [Option<usize>; crate::layer_device::ROPE_TABLE_CLASSES] =
             [None; crate::layer_device::ROPE_TABLE_CLASSES];
-        for layer in 0..config.n_layers {
+        for layer in 0..n_layers {
             let class = sparkflash_kernels::kv_path_ref::rope_table_class(config, layer)?;
             representatives
                 .get_mut(class)
                 .and_then(|slot| slot.get_or_insert(layer).into());
         }
         let mut rope_pairs = 0usize;
-        for (class, representative) in representatives.iter().enumerate() {
+        // A stated stack rotates nothing (its absorbed MLA states no rotated dimensions), so it
+        // builds no table.
+        let rope_classes = if crate::plan::stated_stack() {
+            &representatives[..0]
+        } else {
+            &representatives[..]
+        };
+        for (class, representative) in rope_classes.iter().enumerate() {
             let span = match class {
                 0 => buffers.workspace.rope_tables_plain,
                 _ => buffers.workspace.rope_tables_compressed,
@@ -12435,12 +12981,17 @@ impl<'a> DeviceLayer<'a> {
             .map_err(|_| format!("layer device: head_dim {} does not fit", config.head_dim))?;
         let q_cols_u32 = u32::try_from(q_cols)
             .map_err(|_| format!("layer device: q cols {q_cols} do not fit"))?;
+        // These are the release walk's MLA projections. A stated stack runs its own attention,
+        // and grouped-query or relative attention states no low-rank query (q_lora_rank is zero);
+        // it never launches the first, and a zero shape that reached `launch_projection` is still
+        // refused by its launcher. The head widths size the stated walk too, so they stay refused.
+        let no_low_rank_query = crate::plan::stated_stack();
         for (name, cols) in [
             ("q_lora_rank", q_lora_cols),
             ("head_dim", kv_cols),
             ("q cols", q_cols_u32),
         ] {
-            if cols == 0 {
+            if cols == 0 && !(no_low_rank_query && name == "q_lora_rank") {
                 return Err(format!(
                     "layer device: {name} is zero, so the GEMV has no output"
                 ));
@@ -12510,19 +13061,36 @@ impl<'a> DeviceLayer<'a> {
         // The per-rank wo_a/wo_b geometry: config-derived, then checked against every layer's plan
         // B12x shard, so a transposed or world-mismatched plan is an open refusal and not a launch
         // that reads the wrong bytes.
-        let out_geometry = sparkflash_kernels::attention_operands::OutputGeometry::new(
-            config.o_groups,
-            world,
-            usize::try_from(q_cols_u32 / kv_cols).map_err(|_| {
-                "layer device: the per-rank head count does not fit a usize".to_owned()
-            })?,
-            config.head_dim,
-            config.o_lora_rank,
-            dim,
-        )
-        .map_err(|error| format!("layer device: attention output geometry: {error}"))?;
+        let heads_per_rank = usize::try_from(q_cols_u32 / kv_cols)
+            .map_err(|_| "layer device: the per-rank head count does not fit a usize".to_owned())?;
+        // A stated stack's absorbed MLA has a plain output projection and no groups: a geometry
+        // with no group sizes no grouped-output span, and no release launch reads it.
+        let head_width = config.head_dim;
+        let out_geometry = if crate::plan::stated_stack() {
+            sparkflash_kernels::attention_operands::OutputGeometry {
+                o_groups: 0,
+                world,
+                groups: 0,
+                heads_per_rank,
+                head_width,
+                heads_per_group: 0,
+                group_inner: 0,
+                o_lora_rank: 0,
+                hidden: dim,
+            }
+        } else {
+            sparkflash_kernels::attention_operands::OutputGeometry::new(
+                config.o_groups,
+                world,
+                heads_per_rank,
+                head_width,
+                config.o_lora_rank,
+                dim,
+            )
+            .map_err(|error| format!("layer device: attention output geometry: {error}"))?
+        };
         if let Some(plan) = plan {
-            for layer in 0..config.n_layers {
+            for layer in (0..n_layers).filter(|&layer| crate::plan::release_mla(layer)) {
                 for (name, want) in [
                     (
                         crate::plan::layer_claim(layer, "attn.wo_a.weight"),
@@ -12533,7 +13101,8 @@ impl<'a> DeviceLayer<'a> {
                         out_geometry.wo_b_shape(),
                     ),
                 ] {
-                    let got = planned_attention_geometry(plan, name)?;
+                    let got = planned_matrix_geometry(plan, layer, name)
+                        .map_err(|error| format!("layer device: {error}"))?;
                     if got != want {
                         return Err(format!(
                             "layer device: {name} is planned {got:?}, the per-rank geometry is {want:?}"
@@ -12561,10 +13130,15 @@ impl<'a> DeviceLayer<'a> {
             .checked_mul(4)
             .ok_or_else(|| "layer device: the sink row width overflows".to_owned())?;
         let sink_pool_bytes = sink_stride
-            .checked_mul(config.n_layers)
+            .checked_mul(n_layers)
             .ok_or_else(|| "layer device: the sink pool width overflows".to_owned())?;
         let mut sink_bytes = Vec::with_capacity(sink_pool_bytes);
-        for layer in 0..config.n_layers {
+        for layer in 0..n_layers {
+            // A block without the MLA part keeps a zero row: the pool is indexed by layer.
+            if !crate::plan::release_mla(layer) {
+                sink_bytes.resize(sink_bytes.len() + sink_stride, 0);
+                continue;
+            }
             let sink = read_arena_bytes(
                 cuda,
                 arena,
@@ -12577,7 +13151,16 @@ impl<'a> DeviceLayer<'a> {
         cuda.copy_htod(&sink_pool, &sink_bytes)
             .map_err(|error| format!("layer device: sink pool upload: {error}"))?;
         let weights = LayerWeights::resolve(attention, mhc_seam)?;
-        let seam_weights = SeamLayerWeights::resolve(&weights, config.n_layers)?;
+        // The release seam's per-layer mix weights. A stated stack's walk reads its residual's
+        // tensors under its own claims (a plain or low-rank stack claims no `hc_attn_fn`), so it
+        // resolves none here, as the seam cache resolves none, and a release stage that reached
+        // one refuses by name (`seam_layer`).
+        let seam_layers = if crate::plan::stated_stack() {
+            0
+        } else {
+            n_layers
+        };
+        let seam_weights = SeamLayerWeights::resolve(&weights, seam_layers)?;
         let hc_eps = config.hc_eps as f32;
         // The stage timing ring: one host-mapped allocation the seam kernels write their 32-byte
         // trace events into. Host-mapped because the host reads it later with no copy and no
@@ -12661,6 +13244,8 @@ impl<'a> DeviceLayer<'a> {
             sink_pool,
             sink_pool_bytes,
             projections,
+            numerics: sparkflash_model::numerics_recorder::State::off(),
+            numerics_experts: config.routed_experts_by_layer(),
             weights,
             seam_weights,
             attention,
@@ -12682,7 +13267,7 @@ impl<'a> DeviceLayer<'a> {
             })?,
             heads_per_rank: (q_cols_u32 / kv_cols),
             head_width: kv_cols,
-            compress_ratio: (0..config.n_layers)
+            compress_ratio: (0..n_layers)
                 .map(|layer| config.compress_ratio(layer).unwrap_or(0))
                 .collect(),
             kv_cache,
@@ -12715,8 +13300,11 @@ impl<'a> DeviceLayer<'a> {
             cubin_dir: kernel_cubin_dir.map(std::path::Path::to_path_buf),
             opt_select,
             moe_routed_device: None,
+            routed_format: None,
+            dense_format: Vec::new(),
             moe_router_seen: 0,
             engram: None,
+            stated: None,
             seam_staged: None,
             seam_ring: None,
             index_verify_last: std::cell::Cell::new(None),
@@ -12747,7 +13335,7 @@ impl<'a> DeviceLayer<'a> {
             ffn_seams_seen: 0,
             runs: crate::layer_device::StageRuns::default(),
             positions_begun: 0,
-            appended_rows: vec![0; config.n_layers],
+            appended_rows: vec![0; n_layers],
             kv_norm_rope: Some((norm_rope_module, norm_rope_kernel)),
             kv_ring_bytes: ring_bytes,
             seam_trace,
@@ -12761,6 +13349,8 @@ impl<'a> DeviceLayer<'a> {
             kv_cache_off: false,
             #[cfg(feature = "cuda")]
             segs: Vec::new(),
+            keep_recurrent: false,
+            prompt_rows: false,
         })
     }
 
@@ -13056,9 +13646,12 @@ impl<'a> DeviceLayer<'a> {
             return Ok(false);
         }
         let base = opt.scratch.0;
+        // One block a 256 / hc column slice (OPT_S_COLS): 80 at the released 5120 and hc 4, 64
+        // at 4096. A wider grid has the blocks past the hidden size write past the partials.
+        let blocks = self.dim / (256 / self.hc_mult);
         self.cuda.launch(
             opt.seam,
-            (80, 1, 1),
+            (blocks as u32, 1, 1),
             (256, 1, 1),
             &[
                 stream,
@@ -13658,8 +14251,31 @@ impl<'a> DeviceLayer<'a> {
             .try_borrow()
             .map_err(|_| "layer device: the run's reduce handle is already borrowed".to_owned())?
             .has_bulk();
+        // A split chunk's rows live on their own rank between the fused halves; a block that
+        // runs its parts one at a time reads every row, so such a stack keeps chunks whole. A
+        // stated block splits when its residual does ([Self::stated_splits_rows]).
+        let stated_splits = self.stated_splits_rows();
+        let parts = (0..crate::plan::description().values().n_layers).find(|&layer| {
+            !Self::block_fused(layer)
+                && !(stated_splits
+                    && matches!(
+                        crate::plan::description().block_steps(layer),
+                        Ok(crate::plan::BlockSteps::Stated(_))
+                    ))
+        });
+        if let Some(layer) = parts.filter(|_| bulk && world > 1) {
+            eprintln!(
+                "layer device: bulk chunks stay whole over the {world} ranks: block {layer} runs its parts one at a time, which reads every row"
+            );
+            return Ok(());
+        }
         if bulk && world > 1 {
             self.prefill_sp = Some(world);
+            if stated_splits {
+                eprintln!(
+                    "layer device: a stated stack's bulk chunks split by rows over the {world} ranks (SPARKFLASH_PREFILL_SP=0 keeps them whole)"
+                );
+            }
         }
         Ok(())
     }
@@ -13794,9 +14410,16 @@ impl<'a> DeviceLayer<'a> {
         if self.router.is_some() {
             return Err("layer device router: attached twice".to_owned());
         }
+        let unbiased = crate::plan::description().values().stated().unbiased_router;
         let mut layers = Vec::with_capacity(self.compress_ratio.len());
         let mut biases_vl = Vec::with_capacity(self.compress_ratio.len());
         for layer in 0..self.compress_ratio.len() {
+            // A dense-FFN block has no router: its entry is null and nothing routes on it.
+            if !crate::plan::block_has_part(layer, sparkflash_model::Part::Moe) {
+                layers.push((Deviceptr(0), Deviceptr(0)));
+                biases_vl.push(Deviceptr(0));
+                continue;
+            }
             let gate = bind
                 .moe
                 .router
@@ -13805,23 +14428,40 @@ impl<'a> DeviceLayer<'a> {
                 .ok_or_else(|| {
                     format!("layer device router: the bind has no gate weight for layer {layer}")
                 })?;
-            let bias = bind
+            // A router that selects on its scores alone stores no bias: a null entry, which a
+            // biased route refuses by name.
+            let bias = match bind
                 .moe
                 .router
                 .get(&(layer, crate::resident_weights::RouterPart::Bias))
                 .copied()
-                .ok_or_else(|| {
-                    format!("layer device router: the bind has no gate bias for layer {layer}")
-                })?;
-            let bias_vl = bind
+            {
+                Some(pointer) => pointer,
+                None if unbiased => Deviceptr(0),
+                None => {
+                    return Err(format!(
+                        "layer device router: the bind has no gate bias for layer {layer}"
+                    ));
+                }
+            };
+            // The image-span bias where the layer claims one; a stack without it keeps a null
+            // entry, which the vision route refuses by name.
+            let claims_vl = crate::plan::layer_claim_if(layer, "ffn.gate.bias_vl").is_some();
+            let bias_vl = match bind
                 .moe
                 .router
                 .get(&(layer, crate::resident_weights::RouterPart::BiasVl))
                 .copied()
-                .ok_or_else(|| {
-                    format!("layer device router: the bind has no gate bias_vl for layer {layer}")
-                })?;
-            if gate.0 == 0 || bias.0 == 0 || bias_vl.0 == 0 {
+            {
+                Some(pointer) => pointer,
+                None if !claims_vl => Deviceptr(0),
+                None => {
+                    return Err(format!(
+                        "layer device router: the bind has no gate bias_vl for layer {layer}"
+                    ));
+                }
+            };
+            if gate.0 == 0 || (!unbiased && bias.0 == 0) || (claims_vl && bias_vl.0 == 0) {
                 return Err(format!(
                     "layer device router: layer {layer} bound a null router pointer; refusing to launch"
                 ));
@@ -13879,11 +14519,15 @@ impl<'a> DeviceLayer<'a> {
                 self.compress_ratio.len()
             ));
         }
-        let table =
-            ExpertPointerTable::build(n_layers, geometry.experts, |layer, matrix, expert| {
+        let table = ExpertPointerTable::build_with_absent(
+            n_layers,
+            geometry.experts,
+            |layer| !crate::plan::block_has_part(layer, sparkflash_model::Part::Moe),
+            |layer, matrix, expert| {
                 let bind = routed[layer][expert][matrix.index()];
                 (bind.weight.0, bind.scales.0)
-            })?;
+            },
+        )?;
         // Capacity for a verify step's rows (`rows::R_MAX`); the M=1 step runs one token.
         let plan = MoeRoutedPlan::new(
             moe_geometry,
@@ -13902,6 +14546,243 @@ impl<'a> DeviceLayer<'a> {
         device.set_opt(self.moe_opt_kernels);
         self.moe_routed_device = Some(device);
         Ok(())
+    }
+
+    /// Opens the dense format route for every layer whose attention, indexer or shared-expert
+    /// projections are stored in a class the released MXFP8 bodies do not read, and for every
+    /// grouped-query block: the four row-form entries the plan's catalogue claims for the class,
+    /// loaded once here.
+    ///
+    /// # Errors
+    /// The staged directory lacks `dense_format_sm121.cubin`, or the plan claims no entry decoding
+    /// a layer's class.
+    fn attach_dense_format(&mut self, kernel_dir: &std::path::Path) -> Result<(), String> {
+        use sparkflash_model::Part;
+        if !self.dense_format.is_empty() {
+            return Err("layer device dense format: attached twice".to_owned());
+        }
+        let description = crate::plan::description();
+        let layers = description.values().n_layers;
+        let mut routes = Vec::with_capacity(layers);
+        for layer in 0..layers {
+            let attention = description
+                .operand(Some(layer), Part::MlaAttention)
+                .map(|operand| operand.stored);
+            let indexer = description
+                .operand(Some(layer), Part::SparseIndexer)
+                .map(|operand| operand.stored);
+            // The layer's gated MLP: a MoE block's shared expert, claimed by the MoE part, or a
+            // dense-FFN block's one MLP, claimed by its own part. `build_shared_expert_device`
+            // refuses a layer that states no format.
+            let mlp = crate::plan::layer_mlp(layer).ok();
+            let mlp_part = if mlp.is_some_and(|mlp| mlp.dense) {
+                Part::DenseMlp
+            } else {
+                Part::Moe
+            };
+            let open =
+                |part: Part, format: Option<sparkflash_model::format::StoredFormat>| match format {
+                    Some(format) if !released_dense(format) => open_dense_format(
+                        self.cuda,
+                        kernel_dir,
+                        Some(layer),
+                        part,
+                        format,
+                        &format!("layer {layer} {part:?}"),
+                    )
+                    .map(Some),
+                    _ => Ok(None),
+                };
+            // A grouped-query or recurrent block's projections have no released body: the
+            // route opens for whatever class they are stored in, and refuses by name one it has
+            // no entry for.
+            let foreign = |part: Part| match description.operand(Some(layer), part) {
+                Some(operand) => open_dense_format(
+                    self.cuda,
+                    kernel_dir,
+                    Some(layer),
+                    part,
+                    operand.stored,
+                    &format!("layer {layer} {part:?}"),
+                )
+                .map(Some),
+                None => Ok(None),
+            };
+            let grouped = foreign(Part::GqaAttention)?;
+            // A recurrent block is a Gated DeltaNet or Kimi Delta Attention; a stack holds one.
+            let recurrent = match foreign(Part::GdnScan)? {
+                Some(route) => Some(route),
+                None => foreign(Part::KdaScan)?,
+            };
+            routes.push(LayerDense {
+                attention: open(Part::MlaAttention, attention)?,
+                indexer: open(Part::SparseIndexer, indexer)?,
+                shared: open(mlp_part, mlp.map(|mlp| mlp.format))?,
+                grouped,
+                recurrent,
+            });
+        }
+        if routes.iter().any(LayerDense::any) {
+            self.dense_format = routes;
+        }
+        Ok(())
+    }
+
+    /// Layer `layer`'s dense format route, or `None` where the released bodies read it.
+    pub(super) fn layer_dense(&self, layer: usize) -> LayerDense {
+        self.dense_format.get(layer).copied().unwrap_or_default()
+    }
+
+    /// Opens the format route for the blocks whose expert format the released MXFP4 bodies do not
+    /// read: the catalogue entries that decode each such block's format, its expert table (with
+    /// each matrix's NVFP4 factor, read once from the arena) and the route's planes.
+    ///
+    /// Called once, after `attach_moe_routed`. A run whose every block is the released format
+    /// opens nothing and needs no new cubin; one that has such a block refuses by name if the
+    /// staged directory lacks `routed_format_sm121.cubin` or the plan claims no entry decoding
+    /// the block's format.
+    fn attach_routed_format(
+        &mut self,
+        bind: &crate::tp4_resident::DeviceBind,
+        kernel_dir: &std::path::Path,
+    ) -> Result<(), String> {
+        use sparkflash_kernels::routed_format::{
+            FormatEntries, RoutedFormatDevice, RoutedFormatGeometry, SharedKernels, TABLE_STRIDE,
+            matrix_words,
+        };
+        use sparkflash_model::format::StoredFormat;
+        if self.routed_format.is_some() {
+            return Err("layer device routed format: attached twice".to_owned());
+        }
+        let Some(routed) = self.routed.as_ref() else {
+            return Err("layer device routed format: no routed shard was attached".to_owned());
+        };
+        // A dense-FFN block has no experts (`None`): like a released layer, the route never
+        // reads its rows.
+        let formats = (0..routed.len())
+            .map(|layer| {
+                if crate::plan::block_has_part(layer, sparkflash_model::Part::Moe) {
+                    routed_expert_format(layer).map(Some)
+                } else {
+                    Ok(None)
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let released = |format: &Option<StoredFormat>| {
+            format.is_none_or(|format| format.same_arithmetic(StoredFormat::MXFP4_ROW_32))
+        };
+        if formats.iter().all(released) {
+            return Ok(());
+        }
+        let what = |layer: usize| {
+            format!(
+                "layer device routed format: layer {layer} stores its experts as {}",
+                formats[layer].map_or_else(|| "nothing".to_owned(), |format| format.describe())
+            )
+        };
+        let first = formats
+            .iter()
+            .position(|format| !released(format))
+            .unwrap_or(0);
+        let (cubin, _sha) = cached_cubin(
+            &kernel_dir.join(sparkflash_kernels::routed_format::CUBIN),
+        )
+        .map_err(|error| {
+            format!(
+                "{}, which only the format route reads: {error}",
+                what(first)
+            )
+        })?;
+        let description = crate::plan::description();
+        let mut layers = Vec::with_capacity(formats.len());
+        for (layer, format) in formats.iter().enumerate() {
+            let Some(format) = format.filter(|_| !released(format)) else {
+                layers.push(None);
+                continue;
+            };
+            let entry = |prefix: &str| {
+                description
+                    .symbol_decoding(Some(layer), sparkflash_model::Part::Moe, prefix, format)
+                    .map_err(|error| format!("{}: {error}", what(layer)))
+            };
+            layers.push(Some(
+                FormatEntries::load(
+                    self.cuda,
+                    &cubin,
+                    entry("routed_format_gate_up_")?,
+                    entry("routed_format_down_")?,
+                )
+                .map_err(|error| format!("{}: {error}", what(layer)))?,
+            ));
+        }
+        let opt = self.moe_opt_kernels.as_ref().ok_or_else(|| {
+            format!(
+                "{}: the format route sums its slots with the opt MoE combine, and the run loaded                  no opt_moe_sm121 (diagnostics.opt_moe is off)",
+                what(first)
+            )
+        })?;
+        let (rows_cubin, _sha) =
+            cached_cubin(&kernel_dir.join(sparkflash_kernels::routed_format::SWIGLU_CUBIN))
+                .map_err(|error| format!("layer device routed format: {error}"))?;
+        let shared = SharedKernels::load(
+            self.cuda,
+            &cubin,
+            &rows_cubin,
+            opt.dedup[2].1,
+            sparkflash_model::active_profile().plan.block_threads(),
+        )
+        .map_err(|error| format!("{}: {error}", what(first)))?;
+        // The table: every layer's rows, the released layers' too (the route never reads them),
+        // so a layer's base is its index times the layer stride.
+        let geometry = self.routed_geometry;
+        let mut table = Vec::with_capacity(routed.len() * geometry.experts * TABLE_STRIDE);
+        let factor = |layer: usize, expert: usize, matrix| -> Result<f32, String> {
+            let Some(wide) = formats[layer].map(|format| format.tensor_wide()) else {
+                return Ok(0.0);
+            };
+            routed_wide_factor(self.cuda, &bind.moe, (layer, expert, matrix), wide)
+                .map(|factor| factor.unwrap_or(0.0))
+                .map_err(|error| format!("{}: {error}", what(layer)))
+        };
+        for (layer, experts) in routed.iter().enumerate() {
+            for (expert, matrices) in experts.iter().enumerate() {
+                for (bound, matrix) in matrices.iter().zip([
+                    crate::resident_weights::Matrix::Gate,
+                    crate::resident_weights::Matrix::Up,
+                    crate::resident_weights::Matrix::Down,
+                ]) {
+                    let wide = if released(&formats[layer]) {
+                        0.0
+                    } else {
+                        factor(layer, expert, matrix)?
+                    };
+                    table.extend(matrix_words(bound.weight, bound.scales, wide));
+                }
+            }
+        }
+        let device = RoutedFormatDevice::open(
+            self.cuda,
+            RoutedFormatGeometry {
+                dim: geometry.dim,
+                local_inter: geometry.local_inter,
+                experts: geometry.experts,
+                top_k: geometry.top_k,
+            },
+            shared,
+            layers,
+            &table,
+            ROUTED_FORMAT_TOKENS,
+            self.swiglu_limit,
+        )?;
+        self.routed_format = Some(device);
+        Ok(())
+    }
+
+    /// Whether the format route serves `layer`'s routed experts.
+    pub(crate) fn routed_format_serves(&self, layer: usize) -> bool {
+        self.routed_format
+            .as_ref()
+            .is_some_and(|route| route.serves(layer))
     }
 
     /// The routed data path's device bytes, as `attach_moe_routed` allocated them.
@@ -14555,30 +15436,64 @@ impl<'a> DeviceLayer<'a> {
         let n_layers = self.compress_ratio.len();
         let mut layers = Vec::with_capacity(n_layers);
         for layer in 0..n_layers {
+            // A dense-FFN block binds no routed experts (null slices, never launched).
+            if !crate::plan::block_has_part(layer, sparkflash_model::Part::Moe) {
+                layers.push(vec![
+                    [crate::resident_weights::MatrixBind {
+                        weight: Deviceptr(0),
+                        scales: Deviceptr(0),
+                    }; 3];
+                    geometry.experts
+                ]);
+                continue;
+            }
+            let format = routed_expert_format(layer)?;
+            let (rows, inner) = match routed_launch_inter(&geometry, layer)? {
+                padded if padded != geometry.local_inter => (padded, padded),
+                _ => (geometry.local_inter, geometry.inter / geometry.world),
+            };
             let mut experts = Vec::with_capacity(geometry.experts);
             for expert in 0..geometry.experts {
                 let mut pair = [crate::resident_weights::MatrixBind {
                     weight: Deviceptr(0),
                     scales: Deviceptr(0),
                 }; 3];
-                let wanted = [
-                    (
-                        crate::resident_weights::Matrix::Gate,
-                        "w1",
-                        [geometry.local_inter, geometry.dim / 2],
-                    ),
-                    (
-                        crate::resident_weights::Matrix::Up,
-                        "w3",
-                        [geometry.local_inter, geometry.dim / 2],
-                    ),
-                    (
-                        crate::resident_weights::Matrix::Down,
-                        "w2",
-                        [geometry.dim, geometry.inter / 2 / geometry.world],
-                    ),
-                ];
-                for (index, (matrix, leaf, shape)) in wanted.into_iter().enumerate() {
+                // A stack that interleaves its gate and up rows binds the one `w13` in the gate's
+                // slot and leaves the up's empty; its bodies read the pair from the one matrix.
+                let interleaved = crate::plan::description()
+                    .values()
+                    .stated()
+                    .interleaved_gate_up;
+                let gate_up: &[_] = if interleaved {
+                    &[(
+                        0,
+                        crate::resident_weights::Matrix::GateUp,
+                        "w13",
+                        [2 * rows, geometry.dim],
+                    )]
+                } else {
+                    &[
+                        (
+                            0,
+                            crate::resident_weights::Matrix::Gate,
+                            "w1",
+                            [rows, geometry.dim],
+                        ),
+                        (
+                            1,
+                            crate::resident_weights::Matrix::Up,
+                            "w3",
+                            [rows, geometry.dim],
+                        ),
+                    ]
+                };
+                let down = (
+                    2,
+                    crate::resident_weights::Matrix::Down,
+                    "w2",
+                    [geometry.dim, inner],
+                );
+                for &(index, matrix, leaf, shape) in gate_up.iter().chain([&down]) {
                     let (weight, scales) = routed_slice_base(
                         &bind.moe,
                         &bind.plan_index,
@@ -14587,6 +15502,7 @@ impl<'a> DeviceLayer<'a> {
                         matrix,
                         leaf,
                         rank,
+                        format,
                         shape,
                     )
                     .map_err(|error| format!("layer device routed MoE: {error}"))?;
@@ -14826,9 +15742,15 @@ impl Drop for DeviceLayer<'_> {
         if let Some(routed) = self.moe_routed_device.take() {
             routed.release(self.cuda);
         }
+        if let Some(route) = self.routed_format.take() {
+            route.release(self.cuda);
+        }
         // The Engram stage's arena, constant matrices, scratch and six module handles.
         if let Some(engram) = self.engram.take() {
             engram.release(self.cuda);
+        }
+        if let Some(stated) = self.stated.take() {
+            stated.release(self.cuda);
         }
         if let Some(mut ring) = self.seam_ring.take() {
             // With lanes the rings, stores and keys are the selected lane's, inside the lanes'
@@ -14906,6 +15828,37 @@ impl crate::layer_device::LayerStages for DeviceLayer<'_> {
         let has_attention =
             crate::plan::block_has_part(layer, sparkflash_model::Part::MlaAttention);
         let has_ffn = crate::plan::block_has_part(layer, sparkflash_model::Part::Moe);
+        // The one-token loop has no grouped-query stage: such a block runs on the rows path.
+        if crate::plan::block_has_part(layer, sparkflash_model::Part::GqaAttention) {
+            return Err(format!(
+                "layer device: layer {layer} is a grouped-query attention block, which the one-token stage loop has no stage for; it runs on the rows path"
+            ));
+        }
+        // Nor a recurrent stage: a Gated DeltaNet or Kimi Delta Attention block runs on the rows
+        // path.
+        if crate::plan::block_has_part(layer, sparkflash_model::Part::GdnScan) {
+            return Err(format!(
+                "layer device: layer {layer} is a Gated DeltaNet block, which the one-token stage loop has no stage for; it runs on the rows path"
+            ));
+        }
+        if crate::plan::block_has_part(layer, sparkflash_model::Part::KdaScan) {
+            return Err(format!(
+                "layer device: layer {layer} is a Kimi Delta Attention block, which the one-token stage loop has no stage for; it runs on the rows path"
+            ));
+        }
+        // The one-token loop has no dense MLP stage: a dense-FFN block runs on the rows path.
+        if crate::plan::block_has_part(layer, sparkflash_model::Part::DenseMlp) {
+            return Err(format!(
+                "layer device: layer {layer} is a dense-FFN block, which the one-token stage loop has no stage for; it runs on the rows path"
+            ));
+        }
+        // Its projection stages read only the released forms; a dense class those bodies do not
+        // read runs the dense format route, which only the rows path takes.
+        if self.layer_dense(layer).any() {
+            return Err(format!(
+                "layer device: layer {layer} holds a dense class the released bodies do not read, which the one-token stage loop has no route for; it runs on the rows path"
+            ));
+        }
         let outcome = (|| {
             if has_engram {
                 run_stage!("engram_write", self.engram_write(layer, position));
@@ -15583,7 +16536,6 @@ impl crate::layer_device::LayerStages for DeviceLayer<'_> {
                     Deviceptr(owner_wkv_base + offset),
                     u32::try_from(ring.head_dim).unwrap_or(u32::MAX),
                     u32::try_from(self.dim).unwrap_or(u32::MAX),
-                    u32::try_from(self.dim).unwrap_or(u32::MAX),
                     u32::try_from(layer).unwrap_or(u32::MAX),
                 )?;
             }
@@ -15596,7 +16548,6 @@ impl crate::layer_device::LayerStages for DeviceLayer<'_> {
                     weight,
                     Deviceptr(owner_wgate_base + offset),
                     u32::try_from(ring.head_dim).unwrap_or(u32::MAX),
-                    u32::try_from(self.dim).unwrap_or(u32::MAX),
                     u32::try_from(self.dim).unwrap_or(u32::MAX),
                     u32::try_from(layer).unwrap_or(u32::MAX),
                 )?;
@@ -15689,7 +16640,6 @@ impl crate::layer_device::LayerStages for DeviceLayer<'_> {
                     ring.wk_f32,
                     u32::try_from(self.index_head_dim).unwrap_or(u32::MAX),
                     self.head_width,
-                    u32::try_from(self.dim).unwrap_or(u32::MAX),
                     u32::try_from(layer).unwrap_or(u32::MAX),
                 )?;
                 sparkflash_kernels::pool_group_launch::launch_k_norm(
@@ -15823,7 +16773,6 @@ impl crate::layer_device::LayerStages for DeviceLayer<'_> {
                 ring.weights_bf16,
                 u32::try_from(self.index_n_heads).unwrap_or(u32::MAX),
                 u32::try_from(self.dim).unwrap_or(u32::MAX),
-                u32::try_from(self.dim).unwrap_or(u32::MAX),
                 u32::try_from(layer).unwrap_or(u32::MAX),
             )?;
             let factor = ((self.index_head_dim as f64).powf(-0.5)
@@ -15839,35 +16788,54 @@ impl crate::layer_device::LayerStages for DeviceLayer<'_> {
 
             // 2. Indexer query: quantise q_normed -> indexer.wq_b -> forward RoPE across 32 heads -> FP4 round-trip.
             let q_lora_cols = self.projections[0].cols;
-            {
-                use sparkflash_kernels::layer_seams_launch as seams;
-                let row = self.buffers.workspace.q_normed;
-                let params = seams::PrologueBf16Params {
-                    normed: Deviceptr(row.device),
-                    codes: Deviceptr(self.buffers.workspace.act_codes.device),
-                    scales: Deviceptr(self.buffers.workspace.act_scales.device),
-                    cols: q_lora_cols,
-                    rows: 1,
-                    trace_ring: self.seam_trace_ring(),
-                    layer_id: u32::try_from(layer).unwrap_or(u32::MAX),
-                    step_seq: u64::try_from(position).unwrap_or(0),
-                };
-                seams::launch_prologue_bf16(self.cuda, self.kernels.prologue_bf16, &params)?;
+            if let Some(route) = self.layer_dense(layer).indexer {
+                // A dense class the released GEMV does not read: the same route the rows path
+                // takes, from the unquantised q_normed row.
+                self.index_query_dense(
+                    route,
+                    wq_b_weight,
+                    wq_b_scales,
+                    self.buffers.workspace.q_normed.device,
+                    self.buffers.workspace.index_query.device,
+                    q_index_cols,
+                    q_lora_cols as usize,
+                    1,
+                )?;
+            } else {
+                {
+                    use sparkflash_kernels::layer_seams_launch as seams;
+                    let row = self.buffers.workspace.q_normed;
+                    let params = seams::PrologueBf16Params {
+                        normed: Deviceptr(row.device),
+                        codes: Deviceptr(self.buffers.workspace.act_codes.device),
+                        scales: Deviceptr(self.buffers.workspace.act_scales.device),
+                        cols: q_lora_cols,
+                        rows: 1,
+                        trace_ring: self.seam_trace_ring(),
+                        layer_id: u32::try_from(layer).unwrap_or(u32::MAX),
+                        step_seq: u64::try_from(position).unwrap_or(0),
+                    };
+                    seams::launch_prologue_bf16(self.cuda, self.kernels.prologue_bf16, &params)?;
+                }
+                let wq_b_params = sparkflash_kernels::mxfp8_dense_launch::Mxfp8DenseParams::new(
+                    Deviceptr(self.buffers.workspace.act_codes.device),
+                    Deviceptr(self.buffers.workspace.act_scales.device),
+                    wq_b_weight,
+                    wq_b_scales,
+                    Deviceptr(self.buffers.workspace.index_query.device),
+                    1,
+                    u32::try_from(q_index_cols).unwrap_or(u32::MAX),
+                    q_lora_cols,
+                    self.seam_trace_ring(),
+                    u32::try_from(layer).unwrap_or(u32::MAX),
+                    u64::try_from(position).unwrap_or(0),
+                );
+                sparkflash_kernels::mxfp8_gemv_launch::launch(
+                    self.cuda,
+                    self.gemv.1,
+                    &wq_b_params,
+                )?;
             }
-            let wq_b_params = sparkflash_kernels::mxfp8_dense_launch::Mxfp8DenseParams::new(
-                Deviceptr(self.buffers.workspace.act_codes.device),
-                Deviceptr(self.buffers.workspace.act_scales.device),
-                wq_b_weight,
-                wq_b_scales,
-                Deviceptr(self.buffers.workspace.index_query.device),
-                1,
-                u32::try_from(q_index_cols).unwrap_or(u32::MAX),
-                q_lora_cols,
-                self.seam_trace_ring(),
-                u32::try_from(layer).unwrap_or(u32::MAX),
-                u64::try_from(position).unwrap_or(0),
-            );
-            sparkflash_kernels::mxfp8_gemv_launch::launch(self.cuda, self.gemv.1, &wq_b_params)?;
             let pairs = usize::try_from(self.rope_pairs).unwrap_or(0);
             let table_bytes = self.max_positions * pairs * 4;
             let rope_offset = position * pairs * 4;
@@ -16536,9 +17504,31 @@ impl crate::layer_device::LayerStages for DeviceLayer<'_> {
             step_seq,
         };
         if let Some((_, kernel, ticket)) = self.opt_router {
+            // One block a group of OPT_ROUTER_EXPERTS_PER_BLOCK experts: 48 blocks at the released
+            // 384, eight at the second shape's 64. A released grid here would have every block past
+            // the expert count score a gate row that is not in the expert's weight and write a
+            // score column past the row.
+            // A count that is not whole blocks would leave the tail experts unscored and a count
+            // below one block would launch zero blocks, so it is refused rather than truncated.
+            if !experts
+                .is_multiple_of(sparkflash_kernels::moe_routed_device::OPT_ROUTER_EXPERTS_PER_BLOCK)
+            {
+                return Err(format!(
+                    "layer device stage moe_router: {experts} experts are not whole blocks of {}",
+                    sparkflash_kernels::moe_routed_device::OPT_ROUTER_EXPERTS_PER_BLOCK
+                ));
+            }
+            let blocks = u32::try_from(
+                experts / sparkflash_kernels::moe_routed_device::OPT_ROUTER_EXPERTS_PER_BLOCK,
+            )
+            .map_err(|_| {
+                format!(
+                    "layer device stage moe_router: {experts} experts do not fit the router grid"
+                )
+            })?;
             self.cuda.launch(
                 kernel,
-                (48, 1, 1),
+                (blocks, 1, 1),
                 (256, 1, 1),
                 &[
                     x.device,
@@ -16552,7 +17542,12 @@ impl crate::layer_device::LayerStages for DeviceLayer<'_> {
                 ],
             )?;
         } else {
-            sparkflash_kernels::router_launch::launch(self.cuda, kernels.1, kernels.3, &params)?;
+            let n_routed = u32::try_from(experts).map_err(|_| {
+                format!("layer device stage moe_router: {experts} experts do not fit a launch word")
+            })?;
+            sparkflash_kernels::router_launch::launch_at(
+                self.cuda, kernels.1, kernels.3, &params, n_routed,
+            )?;
         }
         // Measurement only (SPARKFLASH_ROUTE_DUMP=<file>, rank 0): one line per (position, layer)
         // with the routed ids, for the expert-overlap estimate of a multi-row verify.
@@ -16631,6 +17626,28 @@ impl crate::layer_device::LayerStages for DeviceLayer<'_> {
         } else {
             0
         };
+        if let Some(route) = self
+            .routed_format
+            .as_ref()
+            .filter(|route| route.serves(layer))
+        {
+            // The format route reads the f32 normed row `ffn_seams` wrote at seam_row's base.
+            route.run(
+                self.cuda,
+                layer,
+                1,
+                &sparkflash_kernels::routed_format::RoutedFormatRows {
+                    x: workspace.seam_row.device,
+                    ids: workspace.moe_ids.device,
+                    weights: workspace.moe_weights.device,
+                    delta_f32: workspace.moe_delta.device,
+                    delta_bf16: workspace.moe_delta_bf16.device,
+                    addend,
+                },
+            )?;
+            probe::count("moe_routed");
+            return Ok(());
+        }
         device.set_addend(addend);
         device.run(self.cuda, layer, position, 1, &operands)?;
         probe::count("moe_routed");
@@ -17063,6 +18080,19 @@ fn run_forward_loop(
         },
         if evidence { "recording" } else { "off" }
     );
+    // Cumulative setup milestones, default off: the next line names the phase the run is in, so a
+    // window that never reaches the serving loop still says where its minutes went.
+    let setup_started = std::time::Instant::now();
+    let setup_trace = |stage: &str| {
+        if setup_trace_on() {
+            eprintln!(
+                "setup trace r{} {stage}: {} ms",
+                request.rank,
+                setup_started.elapsed().as_millis()
+            );
+        }
+    };
+    setup_trace("begin");
     if request.forward_perf.probe_nosync && !async_launches {
         // The no-sync meter queues its launches to keep the device wait off the host wall, so a row
         // that opted back into the pre-M2 drain would still measure a host-only wall for launches
@@ -17099,7 +18129,13 @@ fn run_forward_loop(
         .speculation
         .enabled
         .unwrap_or(false);
-    let lanes_planned = dspark && planned_lanes(crate::device_link::installed())? > 0;
+    // A served epoch (a link or a walk installed) runs whether or not it drafts: with
+    // `speculation.enabled = false` it opens no drafter and every decode step is plain. Before,
+    // drafting off left a serve on the teacher-forced loop, which gathered an embedding for each
+    // of the 1M placeholder positions and never bound.
+    let serving = crate::device_link::serving();
+    let epoch = dspark || serving;
+    let lanes_planned = epoch && planned_lanes(serving)? > 0;
     let gathered_positions = if lanes_planned {
         prompt_len.clamp(1, full_positions)
     } else {
@@ -17154,6 +18190,13 @@ fn run_forward_loop(
             .map_err(|error| {
                 format!("embedding all-gather (position {position}, token {prompt_token}): {error}")
             })?;
+        if setup_trace_on() {
+            eprintln!(
+                "setup trace r{} embedding position {position}/{gathered_positions}: {} ms",
+                request.rank,
+                setup_started.elapsed().as_millis()
+            );
+        }
         let hidden_row: Vec<u8> = gathered
             [owner * crate::plan::hidden()..(owner + 1) * crate::plan::hidden()]
             .iter()
@@ -17173,6 +18216,7 @@ fn run_forward_loop(
         }
     }
     probe::run(&cuda, "embedding_gathers", timer);
+    setup_trace("embeddings");
     let prompt_hidden_sha256 = sha256_hex(&prefill_hidden[..prompt_len * row_bytes]);
     let forward_hidden_sha256 = sha256_hex(&prefill_hidden);
     let hidden_sha256 = prompt_hidden_sha256.clone();
@@ -17275,10 +18319,13 @@ fn run_forward_loop(
     // on the host (the A/B arm). A decline at call time - a layer whose source does not serve the
     // released F8-E4M3 + E8-E8M0 pair - falls back to the engine's host native rule for that layer,
     // never to a third arithmetic.
-    let mut seam_wq_b: Option<SeamDevice<'_>> = if sparkflash_model::active_profile()
-        .diagnostics
-        .seam_ref_host
-        .unwrap_or(false)
+    // A stated stack runs no release seam: its absorbed MLA and pooled indexer are the stated
+    // walk's device operands.
+    let mut seam_wq_b: Option<SeamDevice<'_>> = if crate::plan::stated_stack()
+        || sparkflash_model::active_profile()
+            .diagnostics
+            .seam_ref_host
+            .unwrap_or(false)
     {
         None
     } else {
@@ -17310,13 +18357,19 @@ fn run_forward_loop(
             warm_engram_rows(config, request.prompt_tokens, engram_positions, source)?;
         }
     }
-    let body = AttentionBody::open(
-        &cuda,
-        request,
-        arena,
-        config.n_heads / request.world.max(1),
-        config.head_dim,
-    )?;
+    // The release's attention body (the V4 latent with its window and sink); a stated stack's
+    // absorbed MLA runs on the stated walk and opens none.
+    let body = (!crate::plan::stated_stack())
+        .then(|| {
+            AttentionBody::open(
+                &cuda,
+                request,
+                arena,
+                config.n_heads / request.world.max(1),
+                config.head_dim,
+            )
+        })
+        .transpose()?;
     let mut kv_cache: Vec<Vec<(Vec<u8>, Vec<u8>)>> = (0..n_layers)
         .map(|_| Vec::with_capacity(total_positions))
         .collect();
@@ -17353,14 +18406,19 @@ fn run_forward_loop(
     // replicated. A prefill reads the same replicated views for every position, so the six
     // all-gathers are paid once per layer here and every position of the layer borrows them: the
     // bytes are identical to the per-position gathers the earlier single-position loop issued.
+    setup_trace("attention body and kv");
     let shared_started = std::time::Instant::now();
     // Same rule as head_total: the counters must be read before the prewarm moves them.
     let shared_prewarm_timer = BlockTimer::start(probe_on);
+    // A stack with no shared expert (Inkling's) gathers none, as the device staging below stages
+    // none; the release seam's per-layer read refuses such a layer by name.
     let mut shared_gathers: Vec<SharedExpertGather> = Vec::with_capacity(n_layers);
-    for layer in 0..n_layers {
-        shared_gathers.push(gather_shared_expert_source(
-            &cuda, arena, request, layer, transport,
-        )?);
+    if config.n_shared_experts >= 1 {
+        for layer in 0..n_layers {
+            shared_gathers.push(gather_shared_expert_source(
+                &cuda, arena, request, layer, transport,
+            )?);
+        }
     }
     // WS-D: the same full-width bytes stay on the device from here on. The B12x repack of w1/w3/w2
     // and their scale grids is warmup work inside shared_prewarm, so it is outside the step timer;
@@ -17385,6 +18443,7 @@ fn run_forward_loop(
         .iter()
         .map(|gather| gather.gather_calls)
         .sum();
+    setup_trace("shared expert");
 
     // M3/C1: the boundary projection pair re-reads and re-loads the same two cubins on every layer.
     // One cache, warmed here before the step timer and freed after the loop, keeps those modules
@@ -17407,13 +18466,26 @@ fn run_forward_loop(
     // are read, decoded and hashed ONCE here and borrowed by every position. The seam arithmetic
     // and the recorded predictor/base/norm digests are the same bytes the per-call read path
     // produced; only the per-layer mhc_entry.arena_reads drops from 4 to 0.
-    let layer_seams = build_layer_seam_cache(&cuda, arena, request, n_layers)?;
+    // The release seam's host-decoded mix tensors; a stated stack's mix runs on the device from
+    // its own types (the stated walk), so it decodes none and a host seam that reached it refuses.
+    let seam_layers = if crate::plan::stated_stack() {
+        0
+    } else {
+        n_layers
+    };
+    let layer_seams = build_layer_seam_cache(&cuda, arena, request, seam_layers)?;
+    setup_trace("layer seams");
     // M2 Phase 2A: the tail stage and the final-norm weight are position-independent, so they are
     // opened/read ONCE at run scope and borrowed by every head position. Bytes are identical (same
     // cubins; w_block_max and head_shard_sha256 derived once from the same arena head shard; same
     // norm encoding), so the default row's head record shas and logits bin sha stay unchanged.
     let timer = BlockTimer::start(probe_on);
-    let final_norm: Option<Vec<f32>> = if head_count == 0 {
+    // A low-rank stack folds its streams through hc_head and states no final norm (the tail binds
+    // none, `bind_rank_tail`); its head runs on the stated walk, and the release seam's head refuses
+    // below when it finds no norm cached.
+    let final_norm: Option<Vec<f32>> = if head_count == 0
+        || crate::plan::description().values().stated().low_rank
+    {
         None
     } else {
         let final_norm_name = "norm.weight";
@@ -17454,6 +18526,7 @@ fn run_forward_loop(
     // The run-scope tail open: the final-norm weight DTOH is inside this block (the arena_reads
     // counter carries its bytes/time); the head path no longer repeats it.
     probe::run(&cuda, "tail_open", timer);
+    setup_trace("tail");
     // Debug hook for the phase1-boundary v1 cross-check: when SPARKFLASH_BOUNDARY_TRACE names a
     // directory (relative names live under the evidence dir), rank 0 writes the same per-layer
     // tensor set the engine capture holds for every position listed in SPARKFLASH_TRACE_POSITIONS
@@ -17594,6 +18667,7 @@ fn run_forward_loop(
     } else {
         None
     };
+    setup_trace("layer device open");
     // The run's single shared-expert gather is attached here, before the first position: prewarm
     // work, one per run, and `moe_shared` refuses by name if it is missing.
     if let Some(device) = layer_device.as_mut() {
@@ -17618,7 +18692,18 @@ fn run_forward_loop(
             // The routed data path needs both: `attach_routed` for the arena pointers and the
             // kernels for the launches. It allocates its 9.8 MiB staging state once, here, before
             // the first clock.
-            device.attach_moe_routed()?;
+            let format_dir = request.kernel_cubin_dir.ok_or_else(|| {
+                "layer device: the routed format route needs the staged cubin directory".to_owned()
+            })?;
+            // A stated stack runs every linear on the stated walk's tiled projection (BF16 rows
+            // and block-scaled E4M3, its experts on the block-scaled expert GEMV), never the
+            // released routed device, whose launches are compiled per released shape, nor the
+            // dense format route.
+            if !crate::plan::stated_stack() {
+                device.attach_moe_routed()?;
+                device.attach_routed_format(bind, format_dir)?;
+                device.attach_dense_format(format_dir)?;
+            }
             device.attach_seam_ring()?;
             if let Some(seam) = seam_wq_b.as_ref() {
                 device.set_seam_kernels(seam.hostw_symbols());
@@ -17627,6 +18712,14 @@ fn run_forward_loop(
                 "layer device: the pool kernel needs the staged cubin directory".to_owned()
             })?;
             device.attach_seam_pool(pool_dir)?;
+        }
+        // A stated stack's walk reads its tensors from the arena and the routed slices just
+        // attached.
+        if crate::plan::stated_stack() {
+            let (arena, bind) = bound
+                .as_ref()
+                .ok_or("layer device: a stated stack's walk needs the bound arena")?;
+            device.attach_stated(arena, bind)?;
         }
         // The Engram write stage's run-scope state: the arena, the constant matrices and the six
         // symbols, all uploaded/loaded here so the first position's clock sees no setup work.
@@ -17637,6 +18730,7 @@ fn run_forward_loop(
             device.attach_engram(kernel_dir, host)?;
         }
     }
+    setup_trace("attachments");
     // The multi-row verify step, teacher-forced (SPARKFLASH_ROWS=n): from SPARKFLASH_ROWS_FROM
     // (default the prompt length) every n positions run as one rows step, rank 0 prints each
     // row's argmax and the step's wall, and the run ends after the last row.
@@ -17650,7 +18744,7 @@ fn run_forward_loop(
     // the run ends inside spec::run_spec.
     let mut rows_state = match (
         rows_n,
-        dspark,
+        epoch,
         layer_device.as_ref(),
         request.kernel_cubin_dir,
     ) {
@@ -17708,18 +18802,43 @@ fn run_forward_loop(
     let mut position_taps: Vec<f32> = Vec::new();
     // The runtime Engram gather of a generated position (its entry is a function of tokens the
     // fixture does not hold): concurrent reads of the paged tables.
-    let engram_reader = match engram_read_source {
-        Some(source) if generate || dspark => {
-            let tokenizer = match (request.engram_tokenizer, request.checkpoint_dir) {
-                (Some(path), _) => path.to_path_buf(),
-                (None, Some(dir)) => dir.join("tokenizer.json"),
-                (None, None) => {
-                    return Err(
-                        "engram reader: no tokenizer.json for the compressed token map".to_owned(),
-                    );
-                }
+    // A PLE stack's table pages on the same reader as Engram's (doc 09 P2): its shards are the
+    // checkpoint's, read a pass's rows at a time.
+    let ple_source: Option<&dyn sparkflash_engine::weights::WeightSource> = match (
+        &config.ple,
+        request.weights,
+    ) {
+        (None, _) => None,
+        (Some(_), Some(source)) => Some(source as &dyn sparkflash_engine::weights::WeightSource),
+        (Some(stack), None) => {
+            return Err(format!(
+                "forward loop: the model carries a PLE at layers {:?} but the loop was built without a checkpoint source; its table is paged, not bound into the arena",
+                stack.layers
+            ));
+        }
+    };
+    let engram_reader = match engram_read_source.or(ple_source) {
+        Some(source) if generate || epoch => {
+            // Only Engram's hash reads the compressed token map.
+            let tokenizer = if config.engram_layer_ids.is_empty() {
+                None
+            } else {
+                Some(match (request.engram_tokenizer, request.checkpoint_dir) {
+                    (Some(path), _) => path.to_path_buf(),
+                    (None, Some(dir)) => dir.join("tokenizer.json"),
+                    (None, None) => {
+                        return Err(
+                            "engram reader: no tokenizer.json for the compressed token map"
+                                .to_owned(),
+                        );
+                    }
+                })
             };
-            Some(spec::EngramReader::open(config, source, &tokenizer)?)
+            Some(spec::EngramReader::open(
+                config,
+                source,
+                tokenizer.as_deref(),
+            )?)
         }
         _ => None,
     };
@@ -17755,7 +18874,8 @@ fn run_forward_loop(
                 .collect(),
         )
     };
-    if dspark {
+    setup_trace("setup done");
+    if epoch {
         let (Some(device), Some(rows), Some(dir)) = (
             layer_device.as_mut(),
             rows_state.as_mut(),
@@ -17763,16 +18883,60 @@ fn run_forward_loop(
         ) else {
             return Err("SPARKFLASH_DSPARK: needs the device arm and the cubins".to_owned());
         };
-        let k: usize = sparkflash_model::active_profile()
+        // An unset depth is the plan's draft block, never a released literal: the block is the
+        // plan's own fact (5 on the released model, 2 on the synthetic second shape), and a
+        // second shape that declares no depth used to inherit the released 5 and be refused by
+        // its own plan.
+        // A release whose plan declares no draft block (GLM-5.3-Flash) serves with no drafter:
+        // every decode step is plain, and a profile that asks for a draft depth is refused.
+        let chunk = prefill_chunk();
+        let stated_k = sparkflash_model::active_profile().speculation.dspark_k;
+        // A stated stack's checkpoint may hold a DFlare drafter (doc 09 Inkling D): its
+        // `mtp.safetensors` beside the config's `mtp_config`.
+        let dflare = match request.checkpoint_dir {
+            Some(checkpoint) if dspark && crate::plan::stated_stack() => {
+                stated_dflare::checkpoint_drafter(checkpoint)?.map(|config| (checkpoint, config))
+            }
+            _ => None,
+        };
+        let stated_drafter = dspark
+            && crate::plan::stated_stack()
+            && stated_k != Some(0)
+            && (sparkflash_model::active_profile()
+                .speculation
+                .drafter
+                .is_some()
+                || dflare.is_some()
+                || (crate::plan::has_stated_mtp()
+                    && arena
+                        .slice(sparkflash_engine::tensor::MTP_ENTRY_NORM)
+                        .is_some()));
+        let dspark_drafter = dspark && crate::plan::dspark_block_size() > 0;
+        // A drafter directory on a release that drafts with its own DSpark block is a DFly2
+        // release (docs/models/ds41-dfly2-b6.md), which then drafts in DSpark's place. Any other
+        // directory is refused by name: the run would otherwise draft with DSpark while the caller
+        // believed it drafted with what they named.
+        let dfly2 = match sparkflash_model::active_profile()
             .speculation
-            .dspark_k
-            .unwrap_or(5);
-        if k == 0 || k > draft::draft_block() || k + 1 > rows::R_MAX {
-            return Err(format!(
-                "SPARKFLASH_DSPARK_K={k}: needs 1..={}",
-                draft::draft_block()
-            ));
-        }
+            .drafter
+            .as_deref()
+        {
+            Some(dir) if dspark_drafter => {
+                let document =
+                    std::fs::read_to_string(std::path::Path::new(dir).join("config.json"))
+                        .map_err(|error| format!("speculation.drafter {dir}: {error}"))?;
+                match sparkflash_model::dfly2::Dfly2Config::from_json(&document) {
+                    Ok(config) => Some((std::path::PathBuf::from(dir), config)),
+                    Err(error) => {
+                        return Err(format!(
+                            "speculation.drafter names {dir}, but this release's plan drafts with its own DSpark block (block {}) and the directory is not a DFly2 drafter ({error}), the one other drafter this release runs. Unset SPARKFLASH_DRAFTER to draft with DSpark.",
+                            crate::plan::dspark_block_size()
+                        ));
+                    }
+                }
+            }
+            _ => None,
+        };
         let staged: Vec<Option<SeamStagedWeights>> = (0..n_layers)
             .map(|layer| seam_wq_b.as_ref().and_then(|seam| seam.staged_for(layer)))
             .collect();
@@ -17792,33 +18956,124 @@ fn run_forward_loop(
             bulk_more: &[],
         };
         let counter = Cell::new(0u64);
-        let noise = spec::gather_rows(&cuda, &inputs, &counter, &[config.dspark_noise_token_id])?;
-        let drafter = draft::DraftState::open(device, arena, dir, noise)?;
-        let (tap_kernel, sink) = drafter.tap_sink();
-        rows.taps = Some((tap_kernel, sink, config.dspark_target_layer_ids.clone()));
-        // The bulk prefill's rows state, SPARKFLASH_PREFILL_CHUNK rows per chunk (8 or less keeps
-        // every prompt on the exact rows step). 4096 by sweep: a 32K prompt takes 15.2 s at 2048,
-        // 13.6 s at 4096 (the MoE weights read once for twice the rows) and 13.8 s at 8192.
-        // Rows per bulk chunk: a scheduling default chosen by the sweep above, not model geometry.
-        let chunk: usize = sparkflash_model::active_profile()
-            .prefill
-            .chunk
-            .unwrap_or(4096);
+        let drafter = if let Some((release, dfly2)) = dfly2.as_ref() {
+            crate::plan::set_stated_draft_block(dfly2.drafts());
+            device.replicate_embedding(bind.tail.embed.0)?;
+            let tail = inputs.tail;
+            let norm = tail
+                .norm_weight
+                .ok_or("dfly2: the target has no final norm for the drafter's context rows")?;
+            let target_config = request
+                .checkpoint_dir
+                .map(|checkpoint| checkpoint.join("config.json"))
+                .filter(|path| path.is_file());
+            Some(draft::DraftState::open_dfly2(
+                device,
+                dir,
+                release,
+                target_config.as_deref(),
+                (norm.0, tail.eps),
+            )?)
+        } else if dspark_drafter {
+            let noise =
+                spec::gather_rows(&cuda, &inputs, &counter, &[config.dspark_noise_token_id])?;
+            Some(draft::DraftState::open(device, arena, dir, noise)?)
+        } else if stated_drafter {
+            device.replicate_embedding(bind.tail.embed.0)?;
+            Some(draft::DraftState::open_stated(
+                device,
+                (arena, &*rows),
+                dflare
+                    .as_ref()
+                    .map(|(checkpoint, config)| (*checkpoint, config)),
+                chunk.max(rows::R_MAX),
+                dir,
+            )?)
+        } else {
+            None
+        };
+        let k = match (drafter.is_some(), stated_k) {
+            (true, _) => crate::plan::draft_depth(stated_k)?,
+            (false, None | Some(0)) => 0,
+            (false, Some(asked)) if !dspark => {
+                return Err(format!(
+                    "SPARKFLASH_DSPARK_K={asked}: drafting is off (speculation.enabled = false); \
+                     leave the depth unset or turn drafting on"
+                ));
+            }
+            (false, Some(asked)) => {
+                return Err(format!(
+                    "SPARKFLASH_DSPARK_K={asked}: this release declares no drafter"
+                ));
+            }
+        };
+        if k + 1 > rows::R_MAX {
+            return Err(format!(
+                "SPARKFLASH_DSPARK_K={k}: a pass holds {rows} rows",
+                rows = rows::R_MAX
+            ));
+        }
+        let tap_kernel = drafter.as_ref().and_then(|drafter| {
+            let (tap_kernel, sink) = drafter.tap_sink()?;
+            rows.taps = Some((tap_kernel, sink, config.dspark_target_layer_ids.clone()));
+            Some(tap_kernel)
+        });
+        rows.dfly2_sel = drafter.as_ref().and_then(draft::DraftState::dfly2_sel_tap);
+        let dflash_tap = drafter.as_ref().and_then(draft::DraftState::dflash_tap);
+        if let Some(ref tap) = dflash_tap {
+            rows.dflash_tap = Some(tap.clone());
+        }
+        let dflare_tap = drafter.as_ref().and_then(draft::DraftState::dflare_tap);
+        rows.dflare_tap = dflare_tap;
         // `sparkflash serve --tp4-device` installs a link before the epoch: serve its requests
         // instead of the one-shot generation.
         let link = crate::device_link::take();
+        // The conformance fixture's walk ([crate::base_walk]): its commands run on this epoch's
+        // thread. Its sequences are this process's, so a group (whose workers would need every
+        // command mirrored) and a serving link beside it are refused by name.
+        let walk = crate::device_link::take_walk();
+        if walk.is_some() && (link.is_some() || request.world > 1) {
+            return Err(format!(
+                "the walk server runs one rank with no serving link (world {}, link {})",
+                request.world,
+                link.is_some()
+            ));
+        }
         // Serving with the vision cubin staged takes images (DECISIONS.md D59): every rank opens the
         // routing kernel, the tower rank the tower too.
-        if link.is_some() && crate::device_link::vision_enabled(dir) {
+        if link.is_some()
+            && crate::device_link::vision_enabled(dir, crate::plan::description().values())
+        {
             device.open_vision(dir, request.weights, chunk.max(rows::R_MAX))?;
         }
-        device.replicate_embedding(bind.tail.embed.0)?;
-        let lane_count = planned_lanes(link.is_some())?;
+        if device.embed_table.is_none() {
+            device.replicate_embedding(bind.tail.embed.0)?;
+        }
+        // The rows engine's bodies index a row with a compiled-in stride (OR_ROWS_HIDDEN, which
+        // the instance list compiles at 5,120), so a plan of another width cannot run on them:
+        // the first launch reads past its tensors and the driver reports an illegal address.
+        // Refuse by name instead, before a weight is read. A second width needs its own
+        // instances, not a wider catalogue rule. Past the refusal, every cubin this epoch loads
+        // resolves at the plan's width. A stated stack is the exception: its only width-bound
+        // launches are the head and the embedding gather, which run width-free at a width the
+        // family has no build for (stated::WidthFree); its cubins load at the released width and
+        // no width-bound body of theirs launches.
+        if crate::plan::stated_stack() && !crate::rows_family::is_built(config.dim) {
+            eprintln!(
+                "rows family: no build at hidden {}; the stated stack's head and embedding run \
+                 width-free (its tiled projection, the shared logit scores, the token body)",
+                config.dim
+            );
+        } else {
+            crate::rows_family::try_install(config.dim)?;
+        }
+        let lane_count = planned_lanes(link.is_some() || walk.is_some())?;
         if lane_count > 0 {
             device.attach_lanes(&lanes::LaneGeometry {
                 count: lane_count,
-                draft_ring_rows: drafter.ring_rows(),
+                draft_ring_rows: drafter.as_ref().map_or(0, draft::DraftState::ring_rows),
                 engram_rows: chunk.max(rows::R_MAX),
+                dflare: drafter.as_ref().and_then(draft::DraftState::dflare_lane),
             })?;
         }
         // More bulk states, so SPARKFLASH_PREFILL_WAYS chunks of a long prompt (default 3) run
@@ -17826,12 +19081,42 @@ fn run_forward_loop(
         // WAYS=1: one chunk at a time). Their seams split over the ranks by rows unless
         // SPARKFLASH_PREFILL_SP=0, and they share the routed experts' rows, so the chunks' routed
         // experts read each expert's weights once (DeviceLayer::rows_moe_merged).
-        let ways: usize = match sparkflash_model::active_profile().prefill.pair {
-            Some(0) => 1,
-            _ => sparkflash_model::active_profile().prefill.ways.unwrap_or(3),
+        // A part with no body for interleaved chunks (a grouped-query block) takes them one at a
+        // time; a profile that asks for more ways is refused rather than quietly narrowed.
+        let prefill = &sparkflash_model::active_profile().prefill;
+        // A stated stack's absorbed attention walks one chunk at a time (its chunk runs every row
+        // at once on its own rows state): the paired walk is the part walk's.
+        let stated_alone = device
+            .stated
+            .as_ref()
+            .is_some_and(|stated| stated.absorbed.is_some());
+        let ways: usize = match (crate::plan::first_non_interleaving(), prefill.pair) {
+            _ if stated_alone => match prefill.ways {
+                Some(asked) if asked > 1 && prefill.pair != Some(0) => {
+                    return Err(format!(
+                        "prefill: the profile asks for {asked} interleaved prompt chunks and the stated stack's absorbed attention has no body for them; set prefill ways to 1"
+                    ));
+                }
+                _ => 1,
+            },
+            (Some((block, part)), _) => match prefill.ways {
+                Some(asked) if asked > 1 && prefill.pair != Some(0) => {
+                    return Err(format!(
+                        "prefill: the profile asks for {asked} interleaved prompt chunks and block {block}'s {part:?} part has no body for them; set prefill ways to 1"
+                    ));
+                }
+                _ => 1,
+            },
+            (None, Some(0)) => 1,
+            (None, _) => prefill.ways.unwrap_or(3),
         };
+        // A stated stack's chunks never pair (its rows states hold no bulk chunk state,
+        // Batch::states_pair): the other ways' rows states and the shared routed rows would be
+        // allocated and never read, so only the one chunk's state opens.
+        let stated_stack = device.stated.is_some();
         let moe_share = if chunk > rows::R_MAX
             && ways > 1
+            && !stated_stack
             && ways <= sparkflash_kernels::moe_routed_device::MAX_BULK_SEGMENTS
         {
             // A way holds a bulk state's rows (the drafter's floor included).
@@ -17856,7 +19141,7 @@ fn run_forward_loop(
             {
                 device.enable_prefill_sp(request.world)?;
             }
-            for way in 1..ways {
+            for way in (1..ways).filter(|_| !stated_stack) {
                 more_rows.push(rows::RowsState::open_shared(
                     device,
                     dir,
@@ -17864,15 +19149,58 @@ fn run_forward_loop(
                     way_of(way),
                 )?);
             }
-            let pair = &more_rows[0];
+            let warm = more_rows
+                .first()
+                .or(bulk_rows.as_ref())
+                .ok_or("prefill: no bulk rows state to warm the bulk communicator on")?;
+            let span = crate::layer_device::DeviceSpan {
+                device: warm.b.attn_out,
+                len: warm.cap * crate::plan::hidden() * 2,
+            };
+            device.warm_bulk_comm(span)?;
+        }
+        if request.rank == 0 {
+            eprintln!(
+                "memory: {} prefill rows state(s) of {chunk} rows{}; MemAvailable {} MiB",
+                usize::from(bulk_rows.is_some()) + more_rows.len(),
+                if moe_share.is_some() {
+                    " sharing routed rows"
+                } else {
+                    ""
+                },
+                sparkflash_kernels::cuda_driver::mem_available_kb().map_or(0, |kb| kb >> 10)
+            );
+        }
+        // A stated stack walking one chunk at a time (its absorbed attention's, or a part with
+        // no interleaved body, such as a recurrent scan) still splits its chunk over the ranks by
+        // rows when its residual does, as the crates' GLM and Qwen did (SPARKFLASH_PREFILL_SP=0
+        // keeps it whole).
+        if let Some(whole) = bulk_rows.as_ref().filter(|_| {
+            stated_stack
+                && ways == 1
+                && request.world > 1
+                && device.stated_splits_rows()
+                && sparkflash_model::active_profile()
+                    .diagnostics
+                    .prefill_sp
+                    .unwrap_or(true)
+        }) {
+            device.open_bulk_comm()?;
+            device.enable_prefill_sp(request.world)?;
             device.warm_bulk_comm(crate::layer_device::DeviceSpan {
-                device: pair.b.attn_out,
-                len: pair.cap * crate::plan::hidden() * 2,
+                device: whole.b.attn_out,
+                len: whole.cap * crate::plan::hidden() * 2,
             })?;
         }
         for state in bulk_rows.iter_mut().chain(more_rows.iter_mut()) {
-            let taps = state.bulk.as_ref().map_or(0, |bulk| bulk.taps);
-            state.taps = Some((tap_kernel, taps, config.dspark_target_layer_ids.clone()));
+            if let Some(tap_kernel) = tap_kernel {
+                let taps = state.bulk.as_ref().map_or(0, |bulk| bulk.taps);
+                state.taps = Some((tap_kernel, taps, config.dspark_target_layer_ids.clone()));
+            }
+            if let Some(ref tap) = dflash_tap {
+                state.dflash_tap = Some(tap.clone());
+            }
+            state.dflare_tap = dflare_tap;
         }
         let inputs = spec::SpecInputs {
             bulk: bulk_rows.as_ref(),
@@ -17883,15 +19211,22 @@ fn run_forward_loop(
             .speculation
             .dspark_steps
             .unwrap_or(usize::MAX);
-        match link {
-            Some(mut link) => spec::serve(device, rows, &drafter, &inputs, k, link.as_mut())?,
-            None => spec::run_spec(device, rows, &drafter, &inputs, k, max_new)?,
+        match (link, walk) {
+            (Some(mut link), _) => {
+                spec::serve(device, rows, drafter.as_ref(), &inputs, k, link.as_mut())?;
+            }
+            (None, Some(walk)) => {
+                spec::serve_walk(device, rows, drafter.as_ref(), &inputs, k, &walk)?;
+            }
+            (None, None) => spec::run_spec(device, rows, drafter.as_ref(), &inputs, k, max_new)?,
         }
         device.release_vision();
         if let Some(table) = device.embed_table.take() {
             cuda.free_buffers(&[&Deviceptr(table)]);
         }
-        drafter.release(&cuda);
+        if let Some(drafter) = drafter {
+            drafter.release(&cuda);
+        }
         if let Some(state) = bulk_rows.take() {
             state.release(&cuda);
         }
@@ -18347,7 +19682,14 @@ fn run_forward_loop(
                 let staged = attention_staging.stage(layer, &window_rows, &seam)?;
                 probe::count("stage_attention");
                 let twin_requested = request.forward_perf.twin_requested(is_head, position);
-                let attention_step = body.run(
+                let attention_step = body
+                    .as_ref()
+                    .ok_or_else(|| {
+                        format!(
+                            "forward loop: layer {layer}: a stated stack has no release attention body; its blocks run on the rows path"
+                        )
+                    })?
+                    .run(
                     &cuda,
                     request,
                     layer,
@@ -18382,6 +19724,11 @@ fn run_forward_loop(
                     request.native_rounding.mhc,
                 )?;
                 probe::count("attention_residual");
+                if crate::plan::block_has_part(layer, sparkflash_model::Part::DenseMlp) {
+                    return Err(format!(
+                        "layer {layer} is a dense-FFN block, which the host-seam loop has no stage for; it runs on the rows path"
+                    ));
+                }
                 let ffn_seams =
                     run_layer_ffn_seams(cached_seams, request, &attention_residual, &entry.pre)?;
                 probe::count("ffn_seams");
@@ -18940,7 +20287,7 @@ fn run_forward_loop(
                 transport,
                 config,
                 final_norm.as_deref().ok_or_else(|| {
-                    "forward loop: head position but the final norm is not cached".to_string()
+                    "forward loop: head position but the final norm is not cached (a low-rank stack states none; its head runs on the stated walk)".to_string()
                 })?,
                 &stream,
                 &attn_pre_mix,

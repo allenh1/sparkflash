@@ -50,8 +50,8 @@ Attribution:
   kernels/opt_mma_sm121.cu, kernels/opt_mma_common_sm121.cuh and
   kernels/opt_mma_bf16_sm121.cuh draws on prior art from b12x's SM120/SM121
   block-scaled GEMM kernels.
-- In crates/sparkflash-model-qwen4-exp (kernels/qwen4_exp_sm121.cu,
-  kernels/qwen4_prefill_sm121.cu, src/ple.rs, src/checkpoint.rs, src/device.rs,
+- In crates/sparkflash-model-qwen4-exp (kernels/token_sm121.cu,
+  kernels/bulk_prefill_sm121.cu, src/ple.rs, src/checkpoint.rs, src/device.rs,
   src/device/prefill.rs, src/device/blocks.rs) and kernels/quant_decode_sm121.cuh,
   the SM120/SM121 NVFP4/FP8 decode kernels, asynchronous CUDA driver dispatch,
   and out-of-core safetensors Per-Layer Embedding (PLE) shard paging with
@@ -59,8 +59,10 @@ Attribution:
   (b12x/loader/_ple_reader.c and SM120/SM121 MoE/attention kernels).
 - The pre-converted per-rank weight files (the shared container,
   crates/sparkflash-weights/src/rank_file.rs; DeepSeek-V4.1-Flash's index and
-  arena loader, crates/sparkflash-device/src/converted.rs; GLM-5.3-Flash's,
-  crates/sparkflash-model-glm5-next/src/convert.rs) and their bounded parallel
+  arena loader, crates/sparkflash-device/src/converted.rs, which has also
+  converted GLM-5.3-Flash's ranks since that model's own converter,
+  crates/sparkflash-model-glm5-next/src/convert.rs, was deleted with its
+  crate on 2026-11-26) and their bounded parallel
   O_DIRECT reads into host and device memory (read_file_parallel_into_slice and
   Cuda::upload_file_parallel in crates/sparkflash-kernels/src/cuda_driver.rs)
   draw on prior art from b12x's direct-I/O loader (b12x/loader/_direct.c).
@@ -191,14 +193,18 @@ Attribution:
   dilated depthwise causal convolution and EOS segment reset) follows the
   Qwen3.8-Flash-Next model release by the Qwen team and its reference
   implementation in vLLM.
+- The Per-Layer Embedding's bucket layout, hash multipliers, EOS-segment
+  rolling hash and gated, convolved branch shared by the base's host walk and
+  the crate's oracle (crates/sparkflash-weights/src/ple.rs) follow the same
+  release.
 - The Gated DeltaNet linear-attention recurrence (the host oracle in
   src/forward.rs with its convolution and state step in
-  crates/sparkflash-weights/src/linear_attention.rs, the q4e_gdn_* decode
-  kernels in kernels/qwen4_exp_sm121.cu and the q4p_gdn_* prefill kernels in
-  kernels/qwen4_prefill_sm121.cu) is the gated delta rule of Yang, Kautz and
+  crates/sparkflash-weights/src/linear_attention.rs, the token_gdn_* decode
+  kernels in kernels/token_sm121.cu and the bulk_gdn_* prefill kernels in
+  kernels/bulk_prefill_sm121.cu) is the gated delta rule of Yang, Kautz and
   Hatamizadeh as the Qwen release uses it. The shared state step, the
-  q4e_gdn_recur decode kernel (with q4e_kda_decay's factors) and the
-  q4p_kda_prep / q4p_kda_scan prefill kernels also take Kimi Delta Attention's
+  token_gdn_recur decode kernel (with token_kda_decay's factors) and the
+  bulk_kda_prep / bulk_kda_scan prefill kernels also take Kimi Delta Attention's
   per-channel decay (section 9).
 - The NVFP4 W4A4 routed-expert quantization layout (packed E2M1 nibbles,
   per-16-column FP8 E4M3 block scales, FP32 weight_scale_2, and 128-shard FP8
@@ -239,8 +245,11 @@ Attribution:
   redistributed.
 - Inco AI's GLM-5.3-Flash drafter is the same architecture at GLM-5.3-Flash's
   geometry (4,096 wide, target layers 5/14/24/33/42), served by the same drafter
-  code on crates/sparkflash-model-glm5-next's tensor-parallel ranks
-  (src/device.rs): every rank runs it whole, scores its blocks with its own
+  code (crates/sparkflash-ops/src/dflash.rs) on the tensor-parallel ranks of
+  DeepSeek-V4.1-Flash's base forward
+  (crates/sparkflash-deepseek-forward/src/tp4_forward/stated_draft.rs; before
+  2026-11-26, on the ranks of crates/sparkflash-model-glm5-next, deleted that
+  day): every rank runs it whole, scores its blocks with its own
   slice of the target head, and the ranks merge their candidates. Its target
   rows are the mean of the four hyper-connection streams of each target
   layer's finished rows, as SGLang's GLM-5.3-Flash DFlash capture
@@ -282,14 +291,18 @@ Papers:
   Attention via Cross-Layer Index Reuse." arXiv:2603.12201, 2026.
 
 Attribution:
-- The Glm5NextForConditionalGeneration architecture planned in
-  crates/sparkflash-model-glm5-next (45-layer 3:1 hybrid of Kimi Delta
-  Attention linear attention and DeepSeek Sparse Attention with a 4-token
-  k-pool indexer, 4-stream manifold-constrained hyper-connections, 288-expert
-  top-8 sigmoid MoE with one shared expert, and one MTP layer) follows Z.ai's
+- The Glm5NextForConditionalGeneration architecture (45-layer 3:1 hybrid of
+  Kimi Delta Attention linear attention and DeepSeek Sparse Attention with a
+  4-token k-pool indexer, 4-stream manifold-constrained hyper-connections,
+  288-expert top-8 sigmoid MoE with one shared expert, and one MTP layer), planned from
+  the checkpoint's description (crates/sparkflash-model/src/architecture.rs and
+  models/layouts/glm5-next.toml) and run on DeepSeek-V4.1-Flash's base forward
+  (the host reference in crates/sparkflash-model-deepseek-v41/src/forward/, the
+  device forward in crates/sparkflash-deepseek-forward), follows Z.ai's
   GLM-5.3-Flash release and its reference implementation in Transformers
   (src/transformers/models/glm5_next), which was read for the arithmetic; no
-  Transformers source is copied.
+  Transformers source is copied. Until 2026-11-26 it was planned and run in
+  crates/sparkflash-model-glm5-next, deleted that day.
 - Kimi Delta Attention (the per-channel forget gate and the delta-rule state
   update) is the method of the Kimi Linear paper, whose kernels the Transformers
   implementation takes from FLA. DeepSeek Sparse Attention and its lightning
@@ -302,29 +315,35 @@ Attribution:
   without hyper-connections, the head norm and the shared LM head) is
   DeepSeek-V3's multi-token prediction module as Z.ai's release ships it. The
   speculative decoding that drafts with it and verifies the drafts in one step
-  (crates/sparkflash-model-glm5-next/src/device.rs) is an independent
-  implementation.
+  (crates/sparkflash-deepseek-forward/src/tp4_forward/stated_draft.rs, which
+  runs the MTP layer as a stated draft stack on the base's own bodies;
+  formerly crates/sparkflash-model-glm5-next/src/device.rs, deleted
+  2026-11-26) is an independent implementation.
 - The block-scaled FP8 layout of the official release (FP8 E4M3 codes with one
   FP32 weight_scale_inv per 128x128 tile, quant_method fp8 with dynamic
   activations) is the format the Transformers fine-grained FP8 integration
   reads; its planner (TensorPlan::push_fp8_block) and scale grid
   (linalg::ScaleGrid::Tile) in crates/sparkflash-weights are an independent
   implementation, shared with the Qwen3.8 pack's MTP experts, as is the decode
-  GEMV that multiplies it (q4e_gemv_tiled_e4m3_block, in the Qwen3.8 pack's
+  GEMV that multiplies it (token_gemv_tiled_e4m3_block, in the Qwen3.8 pack's
   tiled GEMV, with the activations quantised per 128 columns as the host's
   quant::quantize_activation_fp8_tiles does, which takes vLLM's
   per-token-group quantiser's answer for an all-zero tile: zero codes and a
   zero scale). The tensor plan's byte totals are pinned to both Z.ai releases' model.safetensors.index.json
   files.
-- The device arm (crates/sparkflash-model-glm5-next/src/device.rs) decodes
-  through the Qwen3.8 pack's token cubin, whose GLM-5.3-Flash section (the mHC
-  mixers, the clamped SwiGLU, the noaux router, the k-pool indexer's key norm,
-  pooling, scores and pick, and the routed experts' FP8 GEMV) is an independent
-  implementation of the arithmetic of the host reference above; no Transformers
-  or FLA source is copied.
-- The released configuration carried under
-  crates/sparkflash-model-glm5-next/config/ is Z.ai's config.json from
-  zai-org/GLM-5.3-Flash, MIT License.
+- The device forward
+  (crates/sparkflash-deepseek-forward/src/tp4_forward/stated.rs, on the role
+  bodies in crates/sparkflash-ops; formerly the device arm
+  crates/sparkflash-model-glm5-next/src/device.rs, deleted 2026-11-26) decodes
+  through the decode cubin (kernels/decode_sm121.cu, once the GLM-5.3-Flash
+  section of the Qwen3.8 pack's token cubin) beside the shared token cubin
+  (kernels/token_sm121.cu). Its kernels (the mHC mixers, the clamped
+  SwiGLU, the noaux router, the k-pool indexer's key norm, pooling, scores and
+  pick, and the routed experts' FP8 GEMV) are an independent implementation of
+  the arithmetic of the host reference above; no Transformers or FLA source is
+  copied.
+- The released configuration carried as models/configs/glm53_flash.hf.json is
+  Z.ai's config.json from zai-org/GLM-5.3-Flash, MIT License.
 
 --------------------------------------------------------------------------------
 10. Thinking Machines Inkling-2 and Hugging Face Transformers (Inkling-2-Small)
@@ -346,36 +365,88 @@ Papers:
   draft block. arXiv:2607.05147.
 
 Attribution:
-- The Inkling-2 vision path in crates/sparkflash-model-inkling2/src/vision.rs
-  (the image processor's padding to 40-pixel cells with the -1 sample and its
-  fused normalisation, the 8-pixel checkerboard an image with transparency is
-  composited onto, the merge-block patch order, the half-pixel bilinear
-  resampling of the 32x32 learned position grid, the interleaved axial RoPE
-  that turns the first half of a head by the patch's column and the second by
-  its row from position one with the class token at the origin, the layer-scaled
-  pre-norm blocks with an erf GELU, and the bias-free two-linear merger) follows
-  Transformers' Inkling-2 implementation (src/transformers/models/inkling2/
-  modeling_inkling2.py and image_processing_inkling2.py, and
-  src/transformers/vision_utils.py), which was read for the arithmetic; no
-  Transformers source is copied. The checkerboard policy lives in the shared
-  decoder (crates/sparkflash-vision/src/decode.rs, AlphaPolicy::Checkerboard).
-- The device tower and its kernels (kernels/inkling_vision_sm121.cu and
-  crates/sparkflash-model-inkling2/src/device/tower.rs) are an independent
-  implementation of that arithmetic, held to the host reference above; they
-  reuse this repository's DeepSeek vision GEMM and attention kernels
+- The Inkling-2 vision path (the image processor's padding to 40-pixel cells
+  with the -1 sample and its fused normalisation, the 8-pixel checkerboard an
+  image with transparency is composited onto, the merge-block patch order, the
+  half-pixel bilinear resampling of the 32x32 learned position grid, the
+  interleaved axial RoPE that turns the first half of a head by the patch's
+  column and the second by its row from position one with the class token at the
+  origin, the layer-scaled pre-norm blocks with an erf GELU, and the bias-free
+  two-linear merger) follows Transformers' Inkling-2 implementation
+  (src/transformers/models/inkling2/modeling_inkling2.py and
+  image_processing_inkling2.py, and src/transformers/vision_utils.py), which was
+  read for the arithmetic; no Transformers source is copied. The processor's
+  arithmetic, the patch order, the position resampling and the rope tables are
+  the shared image plan (crates/sparkflash-vision/src/plan/inkling.rs), and the
+  image front end is crates/sparkflash-api/src/inkling_vision.rs. The f32 host
+  tower was formerly crates/sparkflash-model-inkling2/src/vision.rs, deleted
+  2026-11-30 with its crate. The checkerboard policy lives in the shared decoder
+  (crates/sparkflash-vision/src/decode.rs, AlphaPolicy::Checkerboard).
+- The device tower and its kernels (the opt_vision_patchify_padded,
+  opt_vision_layernorm_bias, opt_vision_rope_axial and
+  opt_vision_layer_scale_add entries of kernels/opt_vision_sm121.cu, and the
+  driver crates/sparkflash-kernels/src/inkling_tower.rs, which the base runs
+  from crates/sparkflash-deepseek-forward/src/tp4_forward/vision.rs; formerly
+  also crates/sparkflash-model-inkling2/src/device/tower.rs, deleted 2026-11-30)
+  are an independent implementation of that arithmetic; they reuse this
+  repository's DeepSeek vision GEMM and attention kernels
   (kernels/opt_vision_sm121.cu).
-- The DSpark drafter in crates/sparkflash-model-inkling2/src/device/draft.rs and
-  kernels/inkling_draft_sm121.cu (the checkpoint's mtp.safetensors: the eight
-  target taps, the softmax fusion rows, the per-layer fused context keys and
-  values, five bidirectional block layers over a 1,024-position window and the
-  whole context, and the rnn_hidden Markov head folded through the target head)
-  follows SGLang's Inkling-2 drafter (python/sglang/srt/models/inkling2_mtp.py
-  and python/sglang/srt/speculative/dspark_components/), which was read for the
+- The DSpark drafter in crates/sparkflash-ops/src/dflare.rs,
+  crates/sparkflash-deepseek-forward/src/tp4_forward/stated_dflare.rs and
+  kernels/draft_round_sm121.cu (formerly
+  crates/sparkflash-model-inkling2/src/device/draft.rs, deleted 2026-11-30; the
+  checkpoint's mtp.safetensors: the eight target taps, the softmax fusion rows,
+  the per-layer fused context keys and values, five bidirectional block layers
+  over a 1,024-position window and the whole context, and the rnn_hidden Markov
+  head folded through the target head) follows SGLang's Inkling-2 drafter
+  (python/sglang/srt/models/inkling2_mtp.py and
+  python/sglang/srt/speculative/dspark_components/), which was read for the
   arithmetic, with the methods of DFlash (block drafting), DFlare (the layer
   fusion and context projections) and DSpark (the Markov head) above. No SGLang
   or DFlash source is copied; the Rust and CUDA code is an independent
   implementation. The block attention is this repository's DFlash 2 kernel
   (q4d_attn_span_part and q4d_attn_span_merge in kernels/dflash2_sm121.cu,
-  section 8). The drafter weights
-  are Thinking Machines' and are loaded from the operator's copy, not
-  redistributed.
+  section 8). The drafter weights are Thinking Machines' and are loaded from the
+  operator's copy, not redistributed.
+
+--------------------------------------------------------------------------------
+11. Tencent AngelSpec (the DFly2 drafters for DeepSeek-V4.1-Flash and GLM-5.3-Flash)
+--------------------------------------------------------------------------------
+Repositories & Models:
+- https://github.com/Tencent/AngelSpec at
+  9f11dd0450c44ec5a0a7c18eb35f8a8565fb52ee (Copyright (C) 2026 Tencent,
+  Apache License, Version 2.0)
+- The AngelSlim/DS-V4.1-Flash-DFly2-B6 and AngelSlim/GLM-5.3-Flash-DFly2-B6
+  drafter checkpoints (read from the operator's own copy; no weights or
+  configuration are redistributed in this repository, and no license for them
+  is claimed here)
+
+Attribution:
+- The DFly2 drafter in crates/sparkflash-deepseek-forward/src/tp4_forward/dfly2.rs
+  and kernels/dfly2_sm121.cu (three block layers that attend the paired target
+  layers' window and selected compressed keys at the anchor's previous row with
+  the block's own keys, the gated embedding-and-hidden fusion into the block's
+  first row, and the attentive hidden correction: a SwiGLU and a gated causal
+  block read over the normed hidden and the previous token's embedding with
+  relative and gate biases) follows AngelSpec's DFly2 implementation
+  (angelspec/models/dflash.py, angelspec/models/draft/dflash.py,
+  angelspec/models/draft/dsv41_mla.py and
+  angelspec/models/draft/dsv41_attentive_correction.py), which was read for the
+  arithmetic; no AngelSpec source is copied. The Rust and CUDA code is an
+  independent implementation on this repository's DSpark drafter stages
+  (tp4_forward/draft.rs). Running the correction as a Jacobi iteration over the
+  block, rather than one slot after another, is this repository's.
+- The GLM-5.3-Flash DFly2 drafter in
+  crates/sparkflash-deepseek-forward/src/tp4_forward/stated_dfly2.rs and the
+  dfly2_* kernels in kernels/dfly2_sm121.cu (three MLA and routed-expert
+  layers under staggered manifold hyper-connections that attend the paired
+  target layers' latent cache at the indexer's picks of the anchor's previous
+  row with the block's own latents, the gated fusion into the block's first
+  row, and the attentive correction with its gated causal block read) follows
+  AngelSpec's DFly2 implementation for GLM-5.3-Flash
+  (angelspec/models/dflash.py, angelspec/models/draft/dflash.py,
+  angelspec/models/draft/glm53_mla.py and
+  angelspec/models/draft/attentive_correction.py), which was read for the
+  arithmetic; no AngelSpec source is copied. The layers run on this
+  repository's own stated-stack bodies (tp4_forward/stated.rs); quantising the
+  released BF16 projections to E4M3 tiles at load is this repository's.

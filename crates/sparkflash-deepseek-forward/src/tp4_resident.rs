@@ -28,7 +28,7 @@
 //! \`device_execution: false\`, \`token_produced: false\` and the RDMA shim mode unconditionally, and
 //! it names the window measurement it does not perform instead of implying one.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -43,7 +43,7 @@ use sparkflash_device::resident::{
     CHAIN_LAYERS, HeaderEntry, MTP_LAYERS, ReadEvidence, ResidentPlan,
 };
 use sparkflash_device::shard::StoredShard;
-use sparkflash_engine::safetensors::{CheckpointIndex, SafeTensorsSource};
+use sparkflash_engine::safetensors::SafeTensorsSource;
 
 /// The evidence schema version this stage writes (S5.1 conventions).
 pub const SCHEMA_VERSION: u32 = 1;
@@ -198,9 +198,6 @@ impl PlanIndex {
     pub fn b12x_geometry(&self, name: &str) -> Result<(usize, usize), String> {
         match self.operand_layout(name) {
             Some(OperandLayout::B12x { cols, inner, .. }) => Ok((cols, inner)),
-            Some(OperandLayout::B12xBf16 { .. }) => Err(format!(
-                "layer-0 query path: {name} is planned as b12x-bf16; an FP8 B12x operand is required for the M=1 FP8 path"
-            )),
             Some(other) => Err(format!(
                 "layer-0 query path: {name} is planned as {}; a B12x operand is required",
                 other.as_str()
@@ -307,7 +304,13 @@ fn bind_evidence(
         .unwrap_or(0);
     let device_bound = attention_bound + moe_bound + tail_bound + mhc_seam_bound;
     let tail_pointers_nonzero = tail
-        .map(|(tail, _)| [tail.embed.0, tail.head.0, tail.norm.0])
+        .map(|(tail, _)| {
+            [
+                tail.embed.0,
+                tail.head.0,
+                tail.norm.map_or(u64::MAX, |norm| norm.0),
+            ]
+        })
         .is_some_and(|pointers| pointers.iter().all(|pointer| *pointer != 0));
     let complete = error.is_none()
         && attention.coverage.complete()
@@ -812,7 +815,7 @@ fn peak_host_rss_bytes() -> Option<u64> {
 
 /// Plan-only arithmetic: per-category stored and payload bytes plus the streaming order, no driver.
 fn plan_only_evidence(plan: &ResidentPlan) -> (Value, Vec<String>) {
-    use sparkflash_device::arena::{b12x_hostw_layout, b12x_layout};
+    use sparkflash_device::arena::b12x_layout;
     use sparkflash_device::resident::Placement;
     let mut by_group: BTreeMap<&str, (u64, u64, usize, usize)> = BTreeMap::new();
     let mut tensors = 0usize;
@@ -827,18 +830,13 @@ fn plan_only_evidence(plan: &ResidentPlan) -> (Value, Vec<String>) {
             Some((cols, inner, _block)) => {
                 sparkflash_kernels::mxfp8_ref::b12x_buffer_bytes(cols, inner) as u64
             }
-            None => match b12x_hostw_layout(planned) {
-                Some((cols, inner)) => {
-                    (sparkflash_kernels::mxfp8_ref::b12x_buffer_bytes(cols, inner) * 2) as u64
-                }
-                None => planned.shard_bytes,
-            },
+            None => planned.shard_bytes,
         };
         let entry = by_group.entry(planned.group.as_str()).or_default();
         entry.0 = entry.0.saturating_add(planned.shard_bytes);
         entry.1 = entry.1.saturating_add(payload);
         entry.2 += 1;
-        if b12x_layout(planned).is_some() || b12x_hostw_layout(planned).is_some() {
+        if b12x_layout(planned).is_some() {
             entry.3 += 1;
         }
         tensors += 1;
@@ -1146,8 +1144,7 @@ fn upload_arena(
     slices: &[StoredShard],
 ) -> Result<(Value, Vec<String>), String> {
     use sparkflash_device::arena::{
-        AllocationMode, CudaArenaAllocator, ResidentArena, b12x_hostw_layout, b12x_layout,
-        tile_b12x, tile_b12x_bf16,
+        AllocationMode, CudaArenaAllocator, ResidentArena, b12x_layout, tile_b12x,
     };
     use sparkflash_device::resident::Placement;
 
@@ -1175,10 +1172,7 @@ fn upload_arena(
         })?;
         let payload = match b12x_layout(planned) {
             Some((cols, inner, _block)) => tile_b12x(&slice.bytes, cols, inner)?,
-            None => match b12x_hostw_layout(planned) {
-                Some((cols, inner)) => tile_b12x_bf16(&slice.bytes, cols, inner)?,
-                None => slice.bytes.clone(),
-            },
+            None => slice.bytes.clone(),
         };
         arena.verify_slice(&planned.name, &payload)?;
         verified += 1;
@@ -1367,7 +1361,7 @@ impl ResidentArgs {
         let (source, source_path, kind) = match checkpoint {
             Some(dir) => {
                 let index_path = dir.join("model.safetensors.index.json");
-                let source = SafeTensorsSource::open(dir.clone(), &index_path)
+                let source = sparkflash_model::layout::open_checkpoint(dir.clone(), &index_path)
                     .map_err(|error| format!("open the checkpoint {}: {error}", dir.display()))?;
                 (Some(source), Some(dir), Kind::Checkpoint)
             }
@@ -1389,103 +1383,67 @@ impl ResidentArgs {
 
 /// The stored format a checkpoint header states, as the plan resolved it for that tensor's class.
 ///
-/// Resolves the stored format for one tensor by asking the [EnginePlan] for that tensor's own
-/// part/block claim (or shared-expert / dense-GEMM catalogue format for B12x projections).
-/// Scale planes, index streams, and non-weight U8 auxiliary streams state no arithmetic format.
+/// The file's dtype word selects which class format to ask the plan for, and the plan answers it:
+/// a routed expert's weight is read in its own block's expert format (two blocks of one stack
+/// may store different ones, and an E4M3 expert is not the dense class), any other E4M3 tensor
+/// in the dense class's arrangement ([EnginePlan::dense_stored_format]), an E2M1 tensor (and
+/// ModelOpt's `U8` codes of a routed E2M1 expert) in its block's expert format, and a bf16 or f32
+/// tensor in the one unscaled format its word names
+/// ([sparkflash_device::converted::stored_format], which the converted reader shares). A
+/// scale plane's dtype carries no arithmetic of its own (its weight's format sizes it), so it
+/// states none.
 ///
+/// Nothing here compares a dtype word against an expected one: the bind's authority is the format
+/// the plan resolved, and a release stored another way changes that format, not this match.
 #[must_use]
 pub fn tensor_format(
     plan: &sparkflash_ops::engine_plan::EnginePlan,
     name: &str,
     dtype: &str,
 ) -> Option<sparkflash_model::format::StoredFormat> {
-    let tensor = plan.tensors().iter().find(|tensor| tensor.name == name);
-    tensor_format_of(plan, tensor, name, dtype)
+    sparkflash_device::converted::stored_format(
+        dtype,
+        routed_expert_format(plan, name),
+        plan.dense_stored_format(),
+    )
 }
 
-/// The stored format the plan states for one tensor, from a name map the caller built once.
-#[must_use]
-pub fn tensor_format_of(
+/// The rank split the layout states for each tensor the plan claims, by the name the base reads
+/// it by ([sparkflash_ops::engine_plan::PlanTensor::base_name]). A split no single shard rule
+/// states (a tiled or expert run, shared key/value rows) is left out: those tensors keep the rule
+/// of their name. A `rows` or `conv` split carries the runs its first axis stacks (the layout's
+/// `sections`), a rank reading its share of each.
+pub fn tensor_splits(
     plan: &sparkflash_ops::engine_plan::EnginePlan,
-    tensor: Option<&sparkflash_ops::engine_plan::PlanTensor>,
+) -> BTreeMap<String, (sparkflash_device::shard::ShardRule, Vec<usize>)> {
+    use sparkflash_device::shard::ShardRule;
+    plan.tensors()
+        .iter()
+        .filter_map(|tensor| {
+            let rule = match tensor.split.as_str() {
+                "whole" => ShardRule::Replicated,
+                "rows" | "conv" | "vector" => ShardRule::Column,
+                "columns" => ShardRule::Row,
+                _ => return None,
+            };
+            Some((
+                tensor.base_name().to_owned(),
+                (rule, tensor.sections.clone()),
+            ))
+        })
+        .collect()
+}
+
+/// The expert format of the block that claims a routed expert's weight, or `None` for a tensor
+/// that is not one (a scale plane, the shared expert, a dense projection).
+fn routed_expert_format(
+    plan: &sparkflash_ops::engine_plan::EnginePlan,
     name: &str,
-    dtype: &str,
 ) -> Option<sparkflash_model::format::StoredFormat> {
-    use sparkflash_device::arena::{is_b12x_projection_weight, is_scale_or_auxiliary};
-    use sparkflash_model::Part;
-    use sparkflash_model::format::{FormatValues, StoredFormat};
-    use sparkflash_ops::engine_plan::PartRequirement;
-    use sparkflash_ops::plan::{KernelPhase, PartGeometry};
-    use sparkflash_ops::resolver::{Availability, KernelResolver};
-
-    if is_scale_or_auxiliary(name, dtype) {
-        return None;
-    }
-
-    let is_b12x_projection = is_b12x_projection_weight(name);
-
-    let base = if name.contains(".shared_experts.") {
-        tensor
-            .and_then(|tensor| tensor.block)
-            .and_then(|block| plan.shared_expert_format(block))
-            .or_else(|| plan.stored_format(Part::DenseMlp, None))
-    } else if let Some(tensor) = tensor {
-        plan.stored_format(tensor.part, tensor.block)
-    } else {
-        match dtype {
-            "F8_E4M3" => plan.stored_format(Part::DenseMlp, None),
-            "F4_E2M1" | "I8" => plan.stored_format(Part::Moe, None),
-            "BF16" => Some(StoredFormat::BF16),
-            "F32" => Some(StoredFormat::F32),
-            _ => None,
-        }
-    };
-
-    let resolved = match dtype {
-        "BF16" => Some(match base {
-            Some(fmt) if fmt.values() == FormatValues::Bf16 => fmt,
-            _ => StoredFormat::BF16,
-        }),
-        "F32" => Some(match base {
-            Some(fmt) if fmt.values() == FormatValues::F32 => fmt,
-            _ => StoredFormat::F32,
-        }),
-        "F8_E4M3" => base
-            .filter(|fmt| fmt.values() == FormatValues::Fp8E4M3)
-            .or_else(|| {
-                plan.stored_format(Part::DenseMlp, None)
-                    .filter(|fmt| fmt.values() == FormatValues::Fp8E4M3)
-            }),
-        "F4_E2M1" | "I8" => base
-            .filter(|fmt| fmt.values() == FormatValues::Fp4E2M1)
-            .or_else(|| {
-                plan.stored_format(Part::Moe, None)
-                    .filter(|fmt| fmt.values() == FormatValues::Fp4E2M1)
-            }),
-        _ => base,
-    }?;
-
-    if is_b12x_projection && resolved.values() == FormatValues::Fp8E4M3 {
-        let resolver = KernelResolver::new(plan.target(), Availability::Catalogue);
-        let requirement = PartRequirement {
-            part: Part::DenseGemm,
-            geometry: PartGeometry {
-                hidden: plan.architecture().hidden_size,
-                rows: 1,
-                world: plan.tp().world(),
-                rank: plan.tp().rank(),
-                ..PartGeometry::new()
-            },
-            format: resolved,
-        };
-        if let Ok(kernel) = resolver.resolve_for(&requirement, KernelPhase::Decode)
-            && kernel.format.same_arithmetic(resolved)
-        {
-            return Some(kernel.format);
-        }
-    }
-
-    Some(resolved)
+    // A decoder block's experts take that block's format (a joint declaration states it per
+    // range); a draft stage's are no decoder block and take the part's own aggregate.
+    let block = sparkflash_engine::tensor::routed_weight(name)?.block;
+    plan.stored_format(sparkflash_model::Part::Moe, block)
 }
 /// Reads the headers the plan needs, from whichever source was given.
 fn load_entries(args: &ResidentArgs) -> Result<(Vec<HeaderEntry>, String, usize), String> {
@@ -1520,31 +1478,42 @@ fn load_entries(args: &ResidentArgs) -> Result<(Vec<HeaderEntry>, String, usize)
                         args.rank
                     )
                 })?;
-            let index_path = path.join("model.safetensors.index.json");
-            let index = CheckpointIndex::load(&index_path)
-                .map_err(|error| format!("read the checkpoint index: {error}"))?;
-            let tensor_by_name: HashMap<&str, &sparkflash_ops::engine_plan::PlanTensor> = plan
-                .tensors()
-                .iter()
-                .map(|tensor| (tensor.name.as_str(), tensor))
-                .collect();
+            // The source's index, not the file's: it answers to the layout's slots.
+            let index = source.index();
+            let splits = tensor_splits(&plan);
+            // The shares the converter wrote: a tensor the plan claims no split for takes the
+            // layout's stated one (the converter's), not its name's rule, and a padded expert
+            // share or a tile run is its own geometry. Without them a stage the plan does not
+            // run yet (Qwen's MTP, stated whole) split by name, and the NVFP4 experts planned
+            // the even share the conversion did not write.
+            let described = sparkflash_device::converted::described_shares(path)?;
             let mut entries = Vec::with_capacity(index.weight_map.len());
-            for name in index.names() {
+            // A stacked expert tensor is planned by its views' per-expert names.
+            for name in source.planned_names() {
                 let header = source
                     .header(name)
                     .map_err(|error| format!("{name}: {error}"))?;
                 let tensor = header
                     .tensor(name)
                     .map_err(|error| format!("{name}: {error}"))?;
-                let format = tensor_format_of(
-                    &plan,
-                    tensor_by_name.get(name).copied(),
-                    name,
-                    &tensor.dtype,
-                );
+                let format = tensor_format(&plan, name, &tensor.dtype);
+                let (split, sections) = splits
+                    .get(name)
+                    .or_else(|| described.splits.get(name))
+                    .map_or((None, Vec::new()), |(rule, sections)| {
+                        (Some(*rule), sections.clone())
+                    });
                 entries.push(
                     HeaderEntry::new(name.to_string(), tensor.dtype.clone(), tensor.shape.clone())
-                        .with_format(format),
+                        .with_format(format)
+                        .with_split(split)
+                        .with_sections(sections)
+                        .with_tile(described.tiles.get(name).copied())
+                        .with_stacked(
+                            source
+                                .stacked_run(name)
+                                .map(|(stored, run)| (stored.to_owned(), run)),
+                        ),
                 );
             }
             let seen = entries.len();
@@ -1582,9 +1551,25 @@ pub fn entries_from_tensor_index(path: &Path) -> Result<Vec<HeaderEntry>, String
             path.display()
         )
     })?;
+    let installed = crate::plan::installed();
+    let splits = installed
+        .map(|description| tensor_splits(description.plan()))
+        .unwrap_or_default();
     Ok(map
         .into_iter()
-        .map(|(name, tensor)| HeaderEntry::new(name, tensor.dtype, tensor.shape))
+        .map(|(name, tensor)| {
+            let format = installed
+                .and_then(|description| tensor_format(description.plan(), &name, &tensor.dtype));
+            let (split, sections) = splits
+                .get(&name)
+                .map_or((None, Vec::new()), |(rule, sections)| {
+                    (Some(*rule), sections.clone())
+                });
+            HeaderEntry::new(name, tensor.dtype, tensor.shape)
+                .with_format(format)
+                .with_split(split)
+                .with_sections(sections)
+        })
         .collect())
 }
 
@@ -2207,49 +2192,6 @@ mod tests {
         assert_ne!(
             other.shard_shape("layers.0.attn.wq_a.weight"),
             index.shard_shape("layers.0.attn.wq_a.weight")
-        );
-    }
-
-    #[test]
-    fn tensor_format_resolves_per_tensor_roles_without_b12x_bleed() {
-        use sparkflash_model::Target;
-        use sparkflash_model::format::StoredFormat;
-        use sparkflash_ops::engine_plan::EnginePlan;
-
-        let plan = EnginePlan::from_json(
-            include_str!("../tests/fixtures/second-shape/config.json"),
-            Target::Sm121,
-            4,
-            0,
-        )
-        .expect("second-shape plan");
-        assert_eq!(
-            tensor_format(&plan, "layers.0.attn.wq_a.weight", "F8_E4M3"),
-            Some(StoredFormat::MXFP8_TILED_32)
-        );
-        assert_eq!(
-            tensor_format(&plan, "layers.0.ffn.shared_experts.w1.weight", "F8_E4M3"),
-            Some(StoredFormat::MXFP8_TILED_32)
-        );
-        assert_eq!(
-            tensor_format(&plan, "layers.0.ffn.experts.0.w1.weight", "I8"),
-            Some(StoredFormat::MXFP4_ROW_32)
-        );
-        assert_eq!(
-            tensor_format(&plan, "layers.1.engram.wkv.weight", "F8_E4M3"),
-            Some(StoredFormat::MXFP8_32)
-        );
-        assert_eq!(
-            tensor_format(&plan, "mtp.0.main_proj.weight", "F8_E4M3"),
-            Some(StoredFormat::MXFP8_32)
-        );
-        assert_eq!(
-            tensor_format(&plan, "layers.0.attn.q_norm.weight", "BF16"),
-            Some(StoredFormat::BF16)
-        );
-        assert_eq!(
-            tensor_format(&plan, "layers.0.attn.wq_a.scale", "F8_E8M0"),
-            None
         );
     }
 }

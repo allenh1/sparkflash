@@ -29,30 +29,42 @@ pub const CUDA_ARCH: &str = env!("SPARKFLASH_BUILT_CUDA_ARCH");
 /// One image the shared stack builds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Image {
-    /// The Qwen3.8 token, norm, dense and hyper kernels.
-    Qwen4Exp,
-    /// The Qwen3.8 attention, sparse-indexer and KV-cache token kernels.
-    Qwen4Attn,
-    /// The Qwen3.8 decode/token routed-expert (MoE) kernels.
-    Qwen4Moe,
-    /// The Qwen3.8 tensor-core bulk prefill.
-    Qwen4Prefill,
-    /// The Qwen3.8 Gated DeltaNet / Kimi Delta Attention scan.
-    Qwen4Scan,
+    /// The token-path norm, dense, hyper and stream kernels (first served by Qwen3.8).
+    Token,
+    /// The token-path attention, pooled-indexer and KV-cache kernels.
+    TokenAttention,
+    /// The token-path router and routed-expert (MoE) kernels.
+    TokenExperts,
+    /// The tensor-core bulk prefill (dense, hyper and routed-expert rows).
+    BulkPrefill,
+    /// The Gated DeltaNet / Kimi Delta Attention chunked scan.
+    BulkScan,
     /// The DFlash 2 block-drafter kernels.
     Dflash2,
-    /// The GLM-5.3 block-scaled FP8 bulk prefill.
-    GlmPrefill,
-    /// The GLM-5.3 sparse MLA attention and its per-head projections.
-    GlmAttention,
-    /// The GLM-5.3 bulk routed-expert (MoE) kernels.
-    GlmMoe,
-    /// The GLM-5.3 decode/token kernels: hyper-connection mixers, router, indexer and absorbed MLA.
-    GlmDecode,
+    /// The block-scaled FP8 bulk prefill (first served by GLM-5.3).
+    BlockPrefill,
+    /// The sparse MLA attention and its per-head projections.
+    SparseMla,
+    /// The block-scaled bulk routed-expert (MoE) kernels.
+    BlockRoutedExperts,
+    /// The decode/token kernels: hyper-connection mixers, router, indexer and absorbed MLA.
+    Decode,
+    /// The two-frame patch vision tower (GLM-5.3's): its patch embed, per-head norm, clamped
+    /// SwiGLU and 2 x 2 merge,
+    /// with the shared gemm, rope, attention and norm bodies exported from the same image.
+    TemporalVision,
+    /// The axial-rope vision tower (Inkling-2's ViT): its zero-padded patchify, biased LayerNorm,
+    /// axial rotary and layer-scaled residual add, with the shared gemm and attention bodies and
+    /// the span-row copy at its language model's width exported from the same image. Built
+    /// beside `opt_vision_sm121` and loaded from the run-time cubin directory, as
+    /// [`Image::TemporalVision`] is.
+    AxialVision,
     /// The routed-expert plan every arm shares.
     MoePlan,
-    /// The Inkling-2 relative attention, short convolution and softcapped epilogues.
-    Inkling,
+    /// The relative-attention stack (first served by Inkling-2): relative attention, short
+    /// convolution, block-attention residual, softcapped epilogues, per-expert-scaled routed
+    /// experts and the block drafter's own stages.
+    RelativeStack,
     /// The Dory1.0-4B nGPT token kernels.
     Dory,
     /// The DeepSeek kernels loaded from the shared PTX set.
@@ -62,54 +74,54 @@ pub enum Image {
 }
 
 #[cfg(sparkflash_model_cubin)]
-const QWEN4_EXP: &[u8] = include_bytes!(env!("SPARKFLASH_QWEN4_CUBIN"));
+const TOKEN_IMAGE: &[u8] = include_bytes!(env!("SPARKFLASH_TOKEN_CUBIN"));
 #[cfg(not(sparkflash_model_cubin))]
-const QWEN4_EXP: &[u8] = &[];
+const TOKEN_IMAGE: &[u8] = &[];
 
 #[cfg(sparkflash_model_cubin)]
-const QWEN4_ATTN: &[u8] = include_bytes!(env!("SPARKFLASH_QWEN4_ATTN_CUBIN"));
+const TOKEN_ATTENTION_IMAGE: &[u8] = include_bytes!(env!("SPARKFLASH_TOKEN_ATTENTION_CUBIN"));
 #[cfg(not(sparkflash_model_cubin))]
-const QWEN4_ATTN: &[u8] = &[];
+const TOKEN_ATTENTION_IMAGE: &[u8] = &[];
 
 #[cfg(sparkflash_model_cubin)]
-const QWEN4_MOE: &[u8] = include_bytes!(env!("SPARKFLASH_QWEN4_MOE_CUBIN"));
+const TOKEN_EXPERTS_IMAGE: &[u8] = include_bytes!(env!("SPARKFLASH_TOKEN_EXPERTS_CUBIN"));
 #[cfg(not(sparkflash_model_cubin))]
-const QWEN4_MOE: &[u8] = &[];
+const TOKEN_EXPERTS_IMAGE: &[u8] = &[];
 
 #[cfg(sparkflash_model_cubin)]
-const QWEN4_PREFILL: &[u8] = include_bytes!(env!("SPARKFLASH_QWEN4_PREFILL_CUBIN"));
+const BULK_PREFILL_IMAGE: &[u8] = include_bytes!(env!("SPARKFLASH_BULK_PREFILL_CUBIN"));
 #[cfg(not(sparkflash_model_cubin))]
-const QWEN4_PREFILL: &[u8] = &[];
+const BULK_PREFILL_IMAGE: &[u8] = &[];
 
 #[cfg(sparkflash_model_cubin)]
-const QWEN4_SCAN: &[u8] = include_bytes!(env!("SPARKFLASH_QWEN4_SCAN_CUBIN"));
+const BULK_SCAN_IMAGE: &[u8] = include_bytes!(env!("SPARKFLASH_BULK_SCAN_CUBIN"));
 #[cfg(not(sparkflash_model_cubin))]
-const QWEN4_SCAN: &[u8] = &[];
+const BULK_SCAN_IMAGE: &[u8] = &[];
 
 #[cfg(sparkflash_model_cubin)]
-const DFLASH2: &[u8] = include_bytes!(env!("SPARKFLASH_QWEN4_DFLASH2_CUBIN"));
+const DFLASH2: &[u8] = include_bytes!(env!("SPARKFLASH_DFLASH2_CUBIN"));
 #[cfg(not(sparkflash_model_cubin))]
 const DFLASH2: &[u8] = &[];
 
 #[cfg(sparkflash_model_cubin)]
-const GLM_PREFILL: &[u8] = include_bytes!(env!("SPARKFLASH_GLM_PREFILL_CUBIN"));
+const BLOCK_PREFILL: &[u8] = include_bytes!(env!("SPARKFLASH_BLOCK_PREFILL_CUBIN"));
 #[cfg(not(sparkflash_model_cubin))]
-const GLM_PREFILL: &[u8] = &[];
+const BLOCK_PREFILL: &[u8] = &[];
 
 #[cfg(sparkflash_model_cubin)]
-const GLM_ATTENTION: &[u8] = include_bytes!(env!("SPARKFLASH_GLM_ATTENTION_CUBIN"));
+const SPARSE_MLA: &[u8] = include_bytes!(env!("SPARKFLASH_SPARSE_MLA_CUBIN"));
 #[cfg(not(sparkflash_model_cubin))]
-const GLM_ATTENTION: &[u8] = &[];
+const SPARSE_MLA: &[u8] = &[];
 
 #[cfg(sparkflash_model_cubin)]
-const GLM_MOE: &[u8] = include_bytes!(env!("SPARKFLASH_GLM_MOE_CUBIN"));
+const BLOCK_ROUTED_EXPERTS: &[u8] = include_bytes!(env!("SPARKFLASH_BLOCK_ROUTED_EXPERTS_CUBIN"));
 #[cfg(not(sparkflash_model_cubin))]
-const GLM_MOE: &[u8] = &[];
+const BLOCK_ROUTED_EXPERTS: &[u8] = &[];
 
 #[cfg(sparkflash_model_cubin)]
-const GLM_DECODE: &[u8] = include_bytes!(env!("SPARKFLASH_GLM_DECODE_CUBIN"));
+const DECODE: &[u8] = include_bytes!(env!("SPARKFLASH_DECODE_CUBIN"));
 #[cfg(not(sparkflash_model_cubin))]
-const GLM_DECODE: &[u8] = &[];
+const DECODE: &[u8] = &[];
 
 #[cfg(sparkflash_model_cubin)]
 const MOE_PLAN: &[u8] = include_bytes!(env!("SPARKFLASH_MOE_PLAN_CUBIN"));
@@ -117,43 +129,43 @@ const MOE_PLAN: &[u8] = include_bytes!(env!("SPARKFLASH_MOE_PLAN_CUBIN"));
 const MOE_PLAN: &[u8] = &[];
 
 #[cfg(sparkflash_model_cubin)]
-const INKLING: &[u8] = include_bytes!(env!("SPARKFLASH_INKLING_CUBIN"));
+const RELATIVE_STACK: &[u8] = include_bytes!(env!("SPARKFLASH_RELATIVE_STACK_CUBIN"));
 #[cfg(not(sparkflash_model_cubin))]
-const INKLING: &[u8] = &[];
+const RELATIVE_STACK: &[u8] = &[];
 
 #[cfg(sparkflash_model_cubin)]
 const DORY: &[u8] = include_bytes!(env!("SPARKFLASH_DORY_CUBIN"));
 #[cfg(not(sparkflash_model_cubin))]
 const DORY: &[u8] = &[];
 
-/// The Qwen3.8 token image, empty on a CPU-only build.
+/// The token image, empty on a CPU-only build.
 #[must_use]
-pub fn qwen4_exp_cubin() -> &'static [u8] {
-    QWEN4_EXP
+pub fn token_cubin() -> &'static [u8] {
+    TOKEN_IMAGE
 }
 
-/// The Qwen3.8 attention image, empty on a CPU-only build.
+/// The token attention image, empty on a CPU-only build.
 #[must_use]
-pub fn qwen4_attn_cubin() -> &'static [u8] {
-    QWEN4_ATTN
+pub fn token_attention_cubin() -> &'static [u8] {
+    TOKEN_ATTENTION_IMAGE
 }
 
-/// The Qwen3.8 MoE image, empty on a CPU-only build.
+/// The token routed-expert image, empty on a CPU-only build.
 #[must_use]
-pub fn qwen4_moe_cubin() -> &'static [u8] {
-    QWEN4_MOE
+pub fn token_experts_cubin() -> &'static [u8] {
+    TOKEN_EXPERTS_IMAGE
 }
 
-/// The Qwen3.8 tensor-core prefill image, empty on a CPU-only build.
+/// The tensor-core bulk prefill image, empty on a CPU-only build.
 #[must_use]
-pub fn qwen4_prefill_cubin() -> &'static [u8] {
-    QWEN4_PREFILL
+pub fn bulk_prefill_cubin() -> &'static [u8] {
+    BULK_PREFILL_IMAGE
 }
 
-/// The Qwen3.8 scan image, empty on a CPU-only build.
+/// The bulk scan image, empty on a CPU-only build.
 #[must_use]
-pub fn qwen4_scan_cubin() -> &'static [u8] {
-    QWEN4_SCAN
+pub fn bulk_scan_cubin() -> &'static [u8] {
+    BULK_SCAN_IMAGE
 }
 
 /// The DFlash 2 drafter image, empty on a CPU-only build.
@@ -162,28 +174,28 @@ pub fn dflash2_cubin() -> &'static [u8] {
     DFLASH2
 }
 
-/// The GLM-5.3 bulk-prefill image, empty on a CPU-only build.
+/// The block-scaled bulk-prefill image, empty on a CPU-only build.
 #[must_use]
-pub fn glm_prefill_cubin() -> &'static [u8] {
-    GLM_PREFILL
+pub fn block_prefill_cubin() -> &'static [u8] {
+    BLOCK_PREFILL
 }
 
-/// The GLM-5.3 sparse MLA attention image, empty on a CPU-only build.
+/// The sparse MLA attention image, empty on a CPU-only build.
 #[must_use]
-pub fn glm_attention_cubin() -> &'static [u8] {
-    GLM_ATTENTION
+pub fn sparse_mla_cubin() -> &'static [u8] {
+    SPARSE_MLA
 }
 
-/// The GLM-5.3 routed-expert image, empty on a CPU-only build.
+/// The block-scaled routed-expert image, empty on a CPU-only build.
 #[must_use]
-pub fn glm_moe_cubin() -> &'static [u8] {
-    GLM_MOE
+pub fn block_routed_experts_cubin() -> &'static [u8] {
+    BLOCK_ROUTED_EXPERTS
 }
 
-/// The GLM-5.3 decode/token image, empty on a CPU-only build.
+/// The sparse-MLA decode/token image, empty on a CPU-only build.
 #[must_use]
-pub fn glm_decode_cubin() -> &'static [u8] {
-    GLM_DECODE
+pub fn decode_cubin() -> &'static [u8] {
+    DECODE
 }
 
 /// The routed-expert plan image every arm shares, empty on a CPU-only build.
@@ -192,11 +204,10 @@ pub fn moe_plan_cubin() -> &'static [u8] {
     MOE_PLAN
 }
 
-/// The Inkling-2 relative-attention, short-convolution and epilogue image, empty on a CPU-only
-/// build.
+/// The relative-attention, short-convolution and epilogue image, empty on a CPU-only build.
 #[must_use]
-pub fn inkling_cubin() -> &'static [u8] {
-    INKLING
+pub fn relative_stack_cubin() -> &'static [u8] {
+    RELATIVE_STACK
 }
 
 /// The Dory1.0-4B token image, empty on a CPU-only build.
@@ -214,121 +225,155 @@ impl Image {
     #[must_use]
     pub const fn exported_symbols(self) -> &'static [&'static str] {
         match self {
-            Self::Qwen4Exp => &[
-                "q4e_add",
-                "q4e_argmax_prob_slices",
-                "q4e_argmax_slices",
-                "q4e_copy_flat",
-                "q4e_decode_f8e4m3",
-                "q4e_deinterleave",
-                "q4e_embed",
-                "q4e_fold_streams",
-                "q4e_gdn_conv",
-                "q4e_gdn_recur",
-                "q4e_gdn_recur_columns",
-                "q4e_gemm_bf16",
-                "q4e_gemm_reduce",
-                "q4e_gemv4_bf16",
-                "q4e_gemv4_packed",
-                "q4e_gemv_bf16",
-                "q4e_gemv_packed",
-                "q4e_gemv_tiled_bf16",
-                "q4e_gemv_tiled_e4m3",
-                "q4e_gemv_tiled_e4m3_tile",
-                "q4e_hyper_down",
-                "q4e_hyper_down_tiled",
-                "q4e_hyper_inject",
-                "q4e_hyper_mix",
-                "q4e_hyper_up",
-                "q4e_hyper_up_tiled",
-                "q4e_inject",
-                "q4e_kda_decay",
-                "q4e_pack_bf16",
-                "q4e_ple_conv",
-                "q4e_ple_gate",
-                "q4e_quantize_e4m3_rows",
-                "q4e_rmsnorm",
-                "q4e_rmsnorm_rows",
-                "q4e_rope",
-                "q4e_shared_gate_up",
-                "q4e_sum_slots",
-                "q4e_swiglu",
-                "q4e_swiglu_clamped",
-                "q4e_unpack_bf16",
-                "q4e_widen_streams",
-                "q4e_zero",
+            Self::Token => &[
+                "token_add",
+                "token_add_held",
+                "token_argmax_prob_slices",
+                "token_argmax_slices",
+                "token_copy_flat",
+                "token_narrow_bf16",
+                "token_copy_rows",
+                "token_swiglu_held",
+                "token_combine_held",
+                "token_decode_f8e4m3",
+                "token_deinterleave",
+                "token_embed",
+                "token_fold_streams",
+                "token_gdn_conv",
+                "token_gdn_recur",
+                "token_gdn_recur_columns",
+                "token_gemm_bf16",
+                "token_gemm_reduce",
+                "token_gemv4_bf16",
+                "token_gemv4_packed",
+                "token_gemv_bf16",
+                "token_gemv_packed",
+                "token_gemv_tiled_bf16",
+                "token_gemv_tiled_e4m3",
+                "token_gemv_tiled_e4m3_tile",
+                "token_hyper_down",
+                "token_hyper_down_tiled",
+                "token_hyper_gates",
+                "token_hyper_inject",
+                "token_hyper_mix",
+                "token_hyper_up",
+                "token_hyper_up_tiled",
+                "token_inject",
+                "token_kda_decay",
+                "token_pack_bf16",
+                "token_ple_conv",
+                "token_ple_gate",
+                "token_quantize_e4m3_rows",
+                "token_rmsnorm",
+                "token_rmsnorm_rows",
+                "token_rope",
+                "token_shared_gate_up",
+                "token_sum_slots",
+                "token_swiglu",
+                "token_swiglu_clamped",
+                "token_unpack_bf16",
+                "token_widen_streams",
+                "token_zero",
                 // kernels/opt_exchange_sm121.cuh: the direct-RDMA exchange's device side, every
                 // TP group's doorbell leg (sparkflash_ops::doorbell).
                 "opt_exchange_collect",
                 "opt_exchange_stage_bf16",
             ],
-            Self::Qwen4Attn => &[
-                "q4e_attn",
-                "q4e_attn_full",
-                "q4e_attn_full_combine",
-                "q4e_attn_group",
-                "q4e_attn_group6",
-                "q4e_cache_bf16",
-                "q4e_cache_rows_bf16",
-                "q4e_qsa_pick",
-                "q4e_qsa_pool",
-                "q4e_qsa_scores",
+            Self::TokenAttention => &[
+                "token_attn",
+                "token_attn_full",
+                "token_attn_full_combine",
+                "token_attn_full_stats",
+                "token_attn_full_typed",
+                "token_attn_full_typed_combine",
+                "token_attn_group",
+                "token_attn_group6",
+                "token_cache_bf16",
+                "token_cache_rows_bf16",
+                "token_qsa_pick",
+                "token_qsa_pool",
+                "token_qsa_scores",
             ],
-            Self::Qwen4Moe => &[
-                "q4e_expert_down",
-                "q4e_expert_down_bf16",
-                "q4e_expert_down_fp8",
-                "q4e_expert_gate_up",
-                "q4e_expert_gate_up_bf16",
-                "q4e_expert_gate_up_bf16_clamped",
-                "q4e_expert_gate_up_fp8",
-                "q4e_expert_gate_up_fp8_clamped",
-                "q4e_moe_combine",
-                "q4e_route",
-                "q4e_router",
+            Self::TokenExperts => &[
+                "token_expert_down",
+                "token_expert_down_bf16",
+                "token_expert_down_fp8",
+                "token_expert_down_fp8_held",
+                "token_expert_down_held",
+                "token_expert_gate_up",
+                "token_expert_gate_up_bf16",
+                "token_expert_gate_up_bf16_clamped",
+                "token_expert_gate_up_fp8",
+                "token_expert_gate_up_fp8_clamped",
+                "token_expert_gate_up_fp8_held",
+                "token_expert_gate_up_held",
+                "token_moe_combine",
+                "token_route",
+                "token_router",
             ],
-            Self::Qwen4Prefill => &[
-                "q4p_dense_fp8",
-                "q4p_dense_fp8_rows",
-                "q4p_dense_mma",
-                "q4p_dense_packed_rows",
-                "q4p_dense_rows",
-                "q4p_epilogue",
-                "q4p_gemm_rows",
-                "q4p_hyper_up_rows",
-                "q4p_moe_down",
-                "q4p_moe_down_fp8",
-                "q4p_moe_down_head",
-                "q4p_moe_down_mx8",
-                "q4p_moe_down_mx8_head",
-                "q4p_moe_down_runs",
-                "q4p_moe_down_runs_head",
-                "q4p_moe_down_runs_mx8",
-                "q4p_moe_down_runs_mx8_head",
-                "q4p_moe_gate_up",
-                "q4p_moe_gate_up_capped",
-                "q4p_moe_gate_up_capped_head",
-                "q4p_moe_gate_up_capped_mx8",
-                "q4p_moe_gate_up_capped_mx8_head",
-                "q4p_moe_gate_up_fp8",
-                "q4p_moe_rows_down",
-                "q4p_moe_rows_gate_up",
-                "q4p_moe_rows_gate_up_capped",
-                "q4p_moe_swiglu_fp8",
-                "q4p_split_bf16",
+            Self::BulkPrefill => &[
+                "bulk_dense_fp8",
+                "bulk_dense_fp8_rows",
+                "bulk_dense_mma",
+                "bulk_dense_packed_rows",
+                "bulk_dense_rows",
+                "bulk_epilogue",
+                "bulk_gemm_rows",
+                "bulk_hyper_up_rows",
+                "bulk_moe_down",
+                "bulk_moe_down_fp8",
+                "bulk_moe_down_head",
+                "bulk_moe_down_head_tail",
+                "bulk_moe_down_mx8",
+                "bulk_moe_down_mx8_head",
+                "bulk_moe_down_mxf8",
+                "bulk_moe_down_nvf4",
+                "bulk_moe_down_runs",
+                "bulk_moe_down_runs_head",
+                "bulk_moe_down_runs_mx8",
+                "bulk_moe_down_runs_mx8_head",
+                "bulk_moe_gate_up",
+                "bulk_moe_gate_up_capped",
+                "bulk_moe_gate_up_capped_head",
+                "bulk_moe_gate_up_capped_mx8",
+                "bulk_moe_gate_up_capped_mx8_head",
+                "bulk_moe_gate_up_capped_mx8_typed",
+                "bulk_moe_gate_up_capped_mxf8",
+                "bulk_moe_gate_up_capped_nvf4",
+                "bulk_moe_gate_up_capped_typed",
+                "bulk_moe_gate_up_capped_typed_mxf8",
+                "bulk_moe_gate_up_capped_typed_nvf4",
+                "bulk_moe_gate_up_fp8",
+                "bulk_moe_gate_up_held_head",
+                "bulk_moe_rows_down",
+                "bulk_moe_rows_gate_up",
+                "bulk_moe_rows_gate_up_capped",
+                "bulk_moe_swiglu_fp8",
+                "bulk_split_bf16",
             ],
-            Self::Qwen4Scan => &[
-                "q4p_gdn_conv",
-                "q4p_gdn_conv_state",
-                "q4p_gdn_gate",
-                "q4p_gdn_prep",
-                "q4p_gdn_scan",
-                "q4p_gdn_scan_128_256",
-                "q4p_gdn_scan_64_64",
-                "q4p_kda_prep",
-                "q4p_kda_scan",
-                "q4p_kda_scan_128_256",
-                "q4p_kda_scan_64_64",
+            Self::BulkScan => &[
+                "bulk_gdn_conv",
+                "bulk_gdn_conv_held",
+                "bulk_gdn_conv_state",
+                "bulk_gdn_conv_typed",
+                "bulk_gdn_gate",
+                "bulk_gdn_gate_held",
+                "bulk_gdn_gate_typed",
+                "bulk_gdn_prep",
+                "bulk_gdn_prep_held",
+                "bulk_gdn_scan",
+                "bulk_gdn_scan_128_256",
+                "bulk_gdn_scan_64_64",
+                "bulk_kda_prep",
+                "bulk_kda_prep_held",
+                "bulk_kda_scan",
+                "bulk_kda_scan_128_256",
+                "bulk_kda_scan_64_64",
+                "bulk_residual_conv",
+                "bulk_residual_conv_dynamic",
+                "bulk_residual_conv_held",
+                "bulk_residual_conv_state_bf16",
+                "bulk_residual_conv_stream",
             ],
             Self::Dflash2 => &[
                 "q4d_attn",
@@ -342,134 +387,179 @@ impl Image {
                 "q4d_topk_final",
                 "q4d_topk_partial",
             ],
-            Self::GlmPrefill => &[
-                "glm_prefill_bf16_mma",
-                "glm_prefill_bf16_mma_bf16a",
-                "glm_prefill_bf16_wide",
-                "glm_prefill_bf16_wide_bf16a",
-                "glm_prefill_fp8b128_mma",
-                "glm_prefill_fp8b128_mma_bf16a",
-                "glm_prefill_exact_bf16",
-                "glm_prefill_skinny_bf16_1",
-                "glm_prefill_skinny_bf16_2",
-                "glm_prefill_skinny_bf16_3",
-                "glm_prefill_skinny_bf16_4",
-                "glm_prefill_q8_mma",
-                "glm_quantise_rows",
+            Self::BlockPrefill => &[
+                "block_prefill_bf16_mma",
+                "block_prefill_bf16_mma_bf16a",
+                "block_prefill_bf16_wide",
+                "block_prefill_bf16_wide_bf16a",
+                "block_prefill_bf16_wide_held",
+                "block_prefill_bf16_wide_bf16a_held",
+                "block_prefill_fp8b128_mma",
+                "block_prefill_fp8b128_mma_bf16a",
+                "block_prefill_fp8b128_mma_held",
+                "block_prefill_fp8b128_mma_bf16a_held",
+                "block_prefill_exact_bf16",
+                "block_prefill_skinny_bf16_1",
+                "block_prefill_skinny_bf16_2",
+                "block_prefill_skinny_bf16_3",
+                "block_prefill_skinny_bf16_4",
+                "block_prefill_q8_mma",
+                "block_prefill_q8_mma_held",
+                "block_quantise_rows",
             ],
-            Self::GlmAttention => &[
-                "glm_prefill_heads_bf16_mma",
-                "glm_prefill_heads_fp8b128_mma",
-                "glm_prefill_index_scores",
-                "glm_prefill_mla_attend",
-                "glm_prefill_mla_attend_bf16a",
+            Self::SparseMla => &[
+                "sparse_mla_heads_bf16_mma",
+                "sparse_mla_heads_fp8b128_mma",
+                "sparse_mla_index_scores",
+                "sparse_mla_attend",
+                "sparse_mla_attend_bf16a",
             ],
-            Self::GlmMoe => &[
-                "glm_moe_fp8b128_mma",
-                "glm_moe_fp8b128_mma_bf16a",
-                "glm_moe_q8_mma",
-                "glm_moe_swiglu",
-                "glm_moe_swiglu_q8",
+            Self::BlockRoutedExperts => &[
+                "block_experts_fp8b128_mma",
+                "block_experts_fp8b128_mma_bf16a",
+                "block_experts_q8_mma",
+                "block_experts_swiglu",
+                "block_experts_swiglu_q8",
             ],
-            Self::GlmDecode => &[
-                "glm_decode_fp8b128_rows",
-                "q4e_expert_gemv_e4m3_block",
-                "q4e_gemv_tiled_bf16_parts",
-                "q4e_gemv_tiled_e4m3_block",
-                "q4e_gemv_tiled_packed_parts",
-                "q4e_glm_index_scores",
-                "q4e_glm_mla_absorb",
-                "q4e_glm_mla_attend",
-                "q4e_glm_mla_cache",
-                "q4e_glm_mla_cache_fp8",
-                "q4e_glm_mla_mix",
-                "q4e_glm_mla_project",
-                "q4e_glm_mla_scores",
-                "q4e_glm_mla_softmax",
-                "q4e_glm_pick",
-                "q4e_glm_pool",
-                "q4e_layer_norm",
-                "q4e_mhc_in",
-                "q4e_mhc_post",
-                "q4e_noaux_router",
-                "q4e_prefetch_l2",
-                "q4e_swiglu_limited",
+            Self::TemporalVision => &[
+                "opt_vision_attn",
+                "opt_vision_gemm",
+                "opt_vision_head_rmsnorm",
+                "opt_vision_layernorm_gelu",
+                "opt_vision_swiglu_merger",
+                "opt_vision_merge_2x2",
+                "opt_vision_patchify_temporal",
+                "opt_vision_rmsnorm_eps",
+                "opt_vision_rope",
+                "opt_vision_swiglu_clamped",
+            ],
+            Self::AxialVision => &[
+                "opt_vision_attn",
+                "opt_vision_gemm",
+                "opt_vision_layer_scale_add",
+                "opt_vision_layernorm_bias",
+                "opt_vision_patchify_padded",
+                "opt_vision_rope_axial",
+                "opt_vision_span_rows",
+            ],
+            Self::Decode => &[
+                "decode_fp8b128_rows",
+                "token_expert_gemv_e4m3_block",
+                "token_gemv_tiled_bf16_parts",
+                "token_gemv_tiled_e4m3_block",
+                "token_gemv_tiled_packed_parts",
+                "token_sparse_index_scores",
+                "token_sparse_mla_absorb",
+                "token_sparse_mla_attend",
+                "token_sparse_mla_cache",
+                "token_sparse_mla_cache_fp8",
+                "token_sparse_mla_mix",
+                "token_sparse_mla_project",
+                "token_sparse_mla_scores",
+                "token_sparse_mla_softmax",
+                "token_sparse_pick",
+                "token_sparse_pool",
+                "token_layer_norm",
+                "token_mhc_head",
+                "token_mhc_in",
+                "token_mhc_post",
+                "token_noaux_router",
+                "token_prefetch_l2",
+                "token_swiglu_limited",
             ],
             Self::MoePlan => &["moe_plan"],
-            Self::Inkling => &[
-                "inkling_attn_decode",
-                "inkling_attn_key_scales",
-                "inkling_attn_merge",
-                "inkling_attn_mix",
-                "inkling_attn_mma",
-                "inkling_attn_part",
-                "inkling_attn_prefill",
-                "inkling_attn_prepare",
-                "inkling_attn_scored_part",
-                "inkling_attn_scores",
-                "inkling_attn_window",
-                "inkling_band_shares",
-                "inkling_block_residual",
-                "inkling_block_residual_chain_q1_n0",
-                "inkling_block_residual_chain_q1_n1",
-                "inkling_block_residual_chain_q1_n3",
-                "inkling_block_residual_chain_q3_n0",
-                "inkling_block_residual_chain_q3_n1",
-                "inkling_block_residual_chain_q3_n3",
-                "inkling_block_residual_mix",
-                "inkling_block_residual_stats",
-                "inkling_conv_history_copy",
-                "inkling_conv_history_restore",
-                "inkling_expert_mix",
-                "inkling_join_pieces",
-                "inkling_kv_store",
-                "inkling_logit_softcap",
-                "inkling_nvfp4_quantize_4_6",
-                "inkling_residual_add",
-                "inkling_short_conv",
-                "inkling_short_conv_decode",
-                "inkling_short_conv_dynamic",
-                "inkling_short_conv_dynamic_decode",
-                "inkling_mxfp8_expert_band",
-                "inkling_mxfp8_expert_items",
-                "inkling_mxfp8_expert_matvec",
-                "inkling_mxfp8_expert_pairs",
-                "inkling_nvfp4_expert_band",
-                "inkling_nvfp4_expert_items",
-                "inkling_nvfp4_expert_matvec",
-                "inkling_nvfp4_expert_pairs",
-                "inkling_router_topk",
-                "inkling_softcapped_swiglu",
-                "inkling_sum_slots",
-                "inkling_summary_push",
-                "inkling_widen_f32",
-                // kernels/inkling_vision_sm121.cu: the vision tower's own stages.
-                "inkling_vision_layernorm",
-                "inkling_vision_patchify",
-                "inkling_vision_rope",
-                "inkling_vision_scale_add",
-                // kernels/inkling_draft_sm121.cu: the DSpark drafter's own stages.
-                "inkling_draft_add_round",
-                "inkling_draft_capture",
-                "inkling_draft_context",
-                "inkling_draft_markov_gates",
-                "inkling_draft_markov_input",
-                "inkling_draft_markov_last",
-                "inkling_draft_markov_local",
-                "inkling_draft_markov_logits",
-                "inkling_draft_masks",
-                "inkling_draft_mix_norm",
-                "inkling_draft_norm",
-                "inkling_draft_rope",
-                "inkling_draft_round",
-                "inkling_draft_swiglu",
+            Self::RelativeStack => &[
+                // kernels/relative_attention_sm121.cu: the relative attention.
+                "relative_attn_decode",
+                "relative_attn_key_scales",
+                "relative_attn_merge",
+                "relative_attn_mix",
+                "relative_attn_mma",
+                "relative_attn_mma_bf16",
+                "relative_attn_part",
+                "relative_attn_prefill",
+                "relative_attn_prepare",
+                "relative_attn_scored_part",
+                "relative_attn_scores",
+                "relative_attn_window",
+                "relative_gate_rows",
+                "relative_typed_rows",
+                // kernels/short_conv_sm121.cu: the short convolutions and the block-attention
+                // residual.
+                "block_residual",
+                "block_residual_chain_q1_n0",
+                "block_residual_chain_q1_n1",
+                "block_residual_chain_q1_n3",
+                "block_residual_chain_q3_n0",
+                "block_residual_chain_q3_n1",
+                "block_residual_chain_q3_n3",
+                "block_residual_mix",
+                "block_residual_retire",
+                "block_residual_stats",
+                "short_conv",
+                "short_conv_decode",
+                "short_conv_dynamic",
+                "short_conv_dynamic_decode",
+                "short_conv_history_copy",
+                "short_conv_history_restore",
+                // kernels/softcap_epilogue_sm121.cu: the softcapped epilogues and the seam kernels.
+                "epilogue_amax_fold",
+                "epilogue_expert_mix",
+                "epilogue_expert_mix_wire",
+                "epilogue_join_pieces",
+                "epilogue_kv_store",
+                "epilogue_logit_softcap",
+                "epilogue_logit_softcap_scores",
+                "epilogue_pack_mxfp8_rows",
+                "epilogue_pack_nvfp4_rows",
+                "epilogue_position_taus",
+                "epilogue_quantize_mxfp8_rows",
+                "epilogue_quantize_nvfp4_rows",
+                "epilogue_quantize_nvfp4_static_rows",
+                "epilogue_residual_add",
+                "epilogue_residual_add_held",
+                "epilogue_row_amax",
+                "epilogue_softcapped_swiglu",
+                "epilogue_summary_push",
+                "epilogue_widen_f32",
+                // kernels/scaled_experts_sm121.cu: the routed experts' own formats and the sigmoid
+                // router.
+                "expert_band_shares",
+                "expert_mxfp8_band",
+                "expert_mxfp8_items",
+                "expert_mxfp8_matvec",
+                "expert_mxfp8_pairs",
+                "expert_nvfp4_band",
+                "expert_nvfp4_items",
+                "expert_nvfp4_matvec",
+                "expert_nvfp4_pairs",
+                "expert_router_topk",
+                // kernels/draft_round_sm121.cu: the DSpark drafter's own stages.
+                "draft_add_round",
+                "draft_capture",
+                "draft_context",
+                "draft_markov_gates",
+                "draft_markov_input",
+                "draft_markov_last",
+                "draft_markov_local",
+                "draft_markov_logits",
+                "draft_masks",
+                "draft_mix_norm",
+                "draft_norm",
+                "draft_rope",
+                "draft_round",
+                "draft_swiglu",
                 // kernels/opt_exchange_sm121.cuh: the direct-RDMA exchange's device side.
                 "opt_exchange_collect",
                 "opt_exchange_stage_bf16",
-                // kernels/opt_vision_sm121.cu, which the vision stages bring: DeepSeek's vision
-                // GEMM and attention, reused unchanged by the Inkling tower.
+                // kernels/opt_vision_sm121.cu: the vision tower's bodies, the GEMM and attention
+                // DeepSeek's tower runs and the four stages Inkling-2's ViT adds.
                 "opt_vision_attn",
                 "opt_vision_gemm",
+                "opt_vision_layer_scale_add",
+                "opt_vision_layernorm_bias",
+                "opt_vision_patchify_padded",
+                "opt_vision_rope_axial",
             ],
             Self::Dory => &[
                 "dory_attn_combine",
@@ -547,6 +637,20 @@ impl Image {
                 "moe_router_sm121",
                 "moe_router_topk_sm121",
                 "mxfp8_quantize_activations_sm121",
+                // kernels/routed_format_sm121.cu: the stored-format routed-expert route, one
+                // gate/up and down pair a stored format and tensor-wide convention, plus the
+                // row widener the BF16-activation arms read.
+                "routed_format_down_fp8_bf16_sm121",
+                "routed_format_down_fp8_sm121",
+                "routed_format_down_mxfp8_row_sm121",
+                "routed_format_down_nvfp4_outer_sm121",
+                "routed_format_down_nvfp4_folded_sm121",
+                "routed_format_gate_up_fp8_bf16_sm121",
+                "routed_format_gate_up_fp8_sm121",
+                "routed_format_gate_up_mxfp8_row_sm121",
+                "routed_format_gate_up_nvfp4_outer_sm121",
+                "routed_format_gate_up_nvfp4_folded_sm121",
+                "routed_format_widen_sm121",
                 "opt_bulk_attn",
                 "opt_bulk_engram_embed",
                 "opt_bulk_engram_post",
@@ -567,6 +671,7 @@ impl Image {
                 "opt_draft_markov_seqs",
                 "opt_draft_markov_seqs_mma",
                 "opt_draft_norm_quant",
+                "opt_draft_norm_quant_normed",
                 "opt_draft_pick_prob",
                 "opt_draft_pick_seqs",
                 "opt_draft_taps",
@@ -719,27 +824,32 @@ impl Image {
                 "w8a8_prologue_bf16_e4m3",
                 "w8a8_prologue_e4m3",
                 "window_quant_fp8_bf16",
+                "dense_format_bf16a_bf16o_bf16_sm121",
+                "dense_format_bf16a_bf16o_fp8_bf16_sm121",
+                "dense_format_bf16a_bf16o_fp8_sm121",
+                "dense_format_bf16a_f32o_bf16_sm121",
+                "dense_format_bf16a_f32o_fp8_bf16_sm121",
+                "dense_format_bf16a_f32o_fp8_sm121",
+                "dense_format_f32a_bf16o_bf16_sm121",
+                "dense_format_f32a_bf16o_fp8_bf16_sm121",
+                "dense_format_f32a_bf16o_fp8_sm121",
+                "dense_format_f32a_f32o_bf16_sm121",
+                "dense_format_f32a_f32o_fp8_bf16_sm121",
+                "dense_format_f32a_f32o_fp8_sm121",
+                "routed_format_down_fp8_bf16_sm121",
+                "routed_format_down_fp8_sm121",
+                "routed_format_down_mxfp8_row_sm121",
+                "routed_format_down_nvfp4_outer_sm121",
+                "routed_format_down_nvfp4_folded_sm121",
+                "routed_format_gate_up_fp8_bf16_sm121",
+                "routed_format_gate_up_fp8_sm121",
+                "routed_format_gate_up_mxfp8_row_sm121",
+                "routed_format_gate_up_nvfp4_outer_sm121",
+                "routed_format_gate_up_nvfp4_folded_sm121",
+                "routed_format_widen_sm121",
             ],
         }
     }
-    /// The shared token/norm/dense domain image (`Qwen4Exp`).
-    pub const TOKEN: Self = Self::Qwen4Exp;
-    /// The shared attention, sparse-indexer and KV-cache domain image (`Qwen4Attn`).
-    pub const ATTENTION: Self = Self::Qwen4Attn;
-    /// The shared routed-expert decode domain image (`Qwen4Moe`).
-    pub const ROUTED_EXPERTS: Self = Self::Qwen4Moe;
-    /// The shared tensor-core bulk-prefill domain image (`Qwen4Prefill`).
-    pub const PREFILL: Self = Self::Qwen4Prefill;
-    /// The shared linear-attention scan domain image (`Qwen4Scan`).
-    pub const SCAN: Self = Self::Qwen4Scan;
-    /// The block-scaled bulk-prefill domain image (`GlmPrefill`).
-    pub const BLOCK_PREFILL: Self = Self::GlmPrefill;
-    /// The sparse latent-attention domain image (`GlmAttention`).
-    pub const SPARSE_MLA: Self = Self::GlmAttention;
-    /// The block-scaled routed-expert domain image (`GlmMoe`).
-    pub const BLOCK_ROUTED_EXPERTS: Self = Self::GlmMoe;
-    /// The token/decode domain image (`GlmDecode`).
-    pub const DECODE: Self = Self::GlmDecode;
     /// The block-drafter domain image (`Dflash2`).
     pub const DRAFTER: Self = Self::Dflash2;
 
@@ -747,22 +857,24 @@ impl Image {
     #[must_use]
     pub fn bytes(self) -> &'static [u8] {
         match self {
-            Self::Qwen4Exp => qwen4_exp_cubin(),
-            Self::Qwen4Attn => qwen4_attn_cubin(),
-            Self::Qwen4Moe => qwen4_moe_cubin(),
-            Self::Qwen4Prefill => qwen4_prefill_cubin(),
-            Self::Qwen4Scan => qwen4_scan_cubin(),
+            Self::Token => token_cubin(),
+            Self::TokenAttention => token_attention_cubin(),
+            Self::TokenExperts => token_experts_cubin(),
+            Self::BulkPrefill => bulk_prefill_cubin(),
+            Self::BulkScan => bulk_scan_cubin(),
             Self::Dflash2 => dflash2_cubin(),
-            Self::GlmPrefill => glm_prefill_cubin(),
-            Self::GlmAttention => glm_attention_cubin(),
-            Self::GlmMoe => glm_moe_cubin(),
-            Self::GlmDecode => glm_decode_cubin(),
+            Self::BlockPrefill => block_prefill_cubin(),
+            Self::SparseMla => sparse_mla_cubin(),
+            Self::BlockRoutedExperts => block_routed_experts_cubin(),
+            Self::Decode => decode_cubin(),
             Self::MoePlan => moe_plan_cubin(),
-            Self::Inkling => inkling_cubin(),
+            Self::RelativeStack => relative_stack_cubin(),
             Self::Dory => dory_cubin(),
-            // DeepSeek loads its kernels through the shared driver from the PTX set, and the
-            // RoCEnante path compiles its own image at run time.
-            Self::Deepseek | Self::Rocenante => &[],
+            // DeepSeek loads its kernels through the shared driver from the PTX set; the GLM
+            // and axial vision towers' images are built beside it by scripts/build-cubins.sh and
+            // loaded from the same run-time directory; the RoCEnante path compiles its own image
+            // at run time.
+            Self::Deepseek | Self::TemporalVision | Self::AxialVision | Self::Rocenante => &[],
         }
     }
 
@@ -776,18 +888,20 @@ impl Image {
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
-            Self::Qwen4Exp => "qwen4_exp_sm121",
-            Self::Qwen4Attn => "qwen4_attn_sm121",
-            Self::Qwen4Moe => "qwen4_moe_sm121",
-            Self::Qwen4Prefill => "qwen4_prefill_sm121",
-            Self::Qwen4Scan => "qwen4_scan_sm121",
+            Self::Token => "token_sm121",
+            Self::TokenAttention => "token_attention_sm121",
+            Self::TokenExperts => "token_experts_sm121",
+            Self::BulkPrefill => "bulk_prefill_sm121",
+            Self::BulkScan => "bulk_scan_sm121",
             Self::Dflash2 => "dflash2_sm121",
-            Self::GlmPrefill => "glm_prefill_sm121",
-            Self::GlmAttention => "glm_attention_sm121",
-            Self::GlmMoe => "glm_moe_sm121",
-            Self::GlmDecode => "glm_decode_sm121",
+            Self::BlockPrefill => "block_prefill_sm121",
+            Self::SparseMla => "sparse_mla_sm121",
+            Self::BlockRoutedExperts => "block_routed_experts_sm121",
+            Self::Decode => "decode_sm121",
+            Self::TemporalVision => "temporal_vision_sm121",
+            Self::AxialVision => "axial_vision_sm121",
             Self::MoePlan => "moe_plan_sm121",
-            Self::Inkling => "inkling_sm121",
+            Self::RelativeStack => "relative_stack_sm121",
             Self::Dory => "dory_sm121",
             Self::Deepseek => "deepseek_ptx",
             Self::Rocenante => "rocenante_oneshot_sm121",
@@ -802,33 +916,26 @@ mod tests {
     #[test]
     fn every_image_has_a_stable_name_and_a_consistent_availability_bit() {
         for image in [
-            Image::Qwen4Exp,
-            Image::Qwen4Attn,
-            Image::Qwen4Moe,
-            Image::Qwen4Prefill,
-            Image::Qwen4Scan,
+            Image::Token,
+            Image::TokenAttention,
+            Image::TokenExperts,
+            Image::BulkPrefill,
+            Image::BulkScan,
             Image::Dflash2,
-            Image::GlmPrefill,
-            Image::GlmAttention,
-            Image::GlmMoe,
-            Image::GlmDecode,
+            Image::BlockPrefill,
+            Image::SparseMla,
+            Image::BlockRoutedExperts,
+            Image::Decode,
             Image::Deepseek,
             Image::Dory,
-            Image::Inkling,
+            Image::RelativeStack,
             Image::Rocenante,
+            Image::TemporalVision,
+            Image::AxialVision,
         ] {
             assert!(!image.name().is_empty());
             assert_eq!(image.available(), !image.bytes().is_empty());
         }
-        assert_eq!(Image::TOKEN, Image::Qwen4Exp);
-        assert_eq!(Image::ATTENTION, Image::Qwen4Attn);
-        assert_eq!(Image::ROUTED_EXPERTS, Image::Qwen4Moe);
-        assert_eq!(Image::PREFILL, Image::Qwen4Prefill);
-        assert_eq!(Image::SCAN, Image::Qwen4Scan);
-        assert_eq!(Image::BLOCK_PREFILL, Image::GlmPrefill);
-        assert_eq!(Image::SPARSE_MLA, Image::GlmAttention);
-        assert_eq!(Image::BLOCK_ROUTED_EXPERTS, Image::GlmMoe);
-        assert_eq!(Image::DECODE, Image::GlmDecode);
         assert_eq!(Image::DRAFTER, Image::Dflash2);
     }
 }

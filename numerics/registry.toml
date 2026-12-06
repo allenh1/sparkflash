@@ -62,16 +62,15 @@ declaration_check = true
 # bar of 1.0 would still mean every slot. It must be in (0, 1]; `scripts/numerics.py coverage`
 # prints the achieved fraction and the per-layer missing experts and fails below this value.
 coverage_slots = 0.93
-# Per model. The aggregate is false because the registry holds two [[coverage]] rows (Qwen3.8
-# world 1, GLM-5.3 world 4) and two captured logprobs models (Inkling-2, Dory1.0) without one; a
-# model with no row has coverage missing, so an unapproved bump on it is refused with the model
-# named.
+# Per model. The aggregate is false because the registry holds two [[coverage]] rows (Qwen3.8 world
+# 1 and GLM-5.3 world 4) and two captured logprobs models (Inkling-2, Dory1.0) without one; a model
+# with no row has coverage missing, so an unapproved bump on it is refused with the model named.
 coverage = false
 # Per model. The aggregate is false because the registry holds one [[monitors]] row (GLM-5.3's
 # pair) and three captured logprobs models (Qwen3.8, Inkling-2, Dory1.0) without one; a model with
-# no pair row has monitors missing. GLM-5.3 has both rows, so its unapproved bump passes both; an
-# unapproved bump on any other model is refused; an approved bump needs neither (docs/NUMERICS.md
-# §5).
+# no pair row has monitors missing. GLM-5.3 is the one model holding both rows; an unapproved bump
+# elsewhere is refused with the missing item named, and an approved bump needs neither
+# (docs/NUMERICS.md §5).
 monitors = false
 
 # The per-model coverage evidence: one row a model, the dump committed under numerics/coverage/ and
@@ -89,8 +88,9 @@ dump = "numerics/coverage/glm53-world4.json"
 min_inputs = 8
 
 # The per-model monitor evidence: one row a model, the committed reference/candidate pair and the
-# relative-error bars it is judged at. The pair below is GLM-5.3 at world 4: the tiled row GEMV
-# (the shipped default since version 3) against the retired FP8 few-row body (version 2). It passes at its bars (maxima 3.158e-01 per layer, 3.511e-01 per shared expert, 7 of 42
+# relative-error bars it is judged at. The pair below is GLM-5.3 at world 4: the reference build
+# (SPARKFLASH_DECODE_MMA=off, the tiled row GEMV) against the shipped default (the FP8 few-row
+# body). It passes at its bars (maxima 3.158e-01 per layer, 3.511e-01 per shared expert, 7 of 42
 # layers routing one row to a different expert and 14 experts unshared of 343); the bars are a
 # regression guard sitting just above those maxima, not a quality claim.
 [[monitors]]
@@ -171,24 +171,27 @@ note = "Production's launch (debug build, NCCL reduce, prefix reuse on), 128 gre
 
 # GLM-5.3-Flash serves only at world 4. Its shipped default keeps the attention window's latent
 # cache in E4M3 and prefills in bulk with FP8 operands; v1-e4m3-window.md measures that trade
-# against the f32-cache anchor below. Version 2 decodes one-to-eight-row FP8 projections on the
-# shared tile's few-row body (glm_decode_fp8b128_rows), the first change to move this model's
-# bits; v2-fp8-token-body.md declares it, with the served capture measured and the separation
-# recorded.
+# against the f32-cache anchor below. Version 2 decoded on the shared tile's few-row body and
+# version 3 returned to the row GEMV in the GLM crate. Version 4 is milestone 4's move: the crate
+# is deleted and GLM runs on the base engine from its description, on the producer's types (D124)
+# with the absorbed MLA and the stated bodies' sum orders (D125); v4-producer-types.md measures it
+# and records the drift bar it misses (D126).
+# Version 5 moves its prompt chunks onto the bulk bodies and splits them by rows, as the crate's
+# prefill did (rule 4 of milestone 4); v5-bulk-prefill.md measures the reorder (D132).
 [[config]]
 model = "zai-org/GLM-5.3-Flash"
 world = 4
 profile = "reference"
 plan = "tp"
 arch = "sm_121a"
-version = 3
+version = 5
 evidence = "logprobs"
-reference = "references/glm53-tp4-sm121a.json"
-fingerprint = "827ec5f682d512ccc73f10e6145a1ada548fbc027710d09330b34da61c3bafd6"
-report = "docs/numerics/glm53/v3-gemv.md"
-captured = "2026-11-05"
-approved = { decision = "The FP8 tile body is slower in both measured pairs; GLM returns to the row GEMV as version 3", date = "2026-11-19", report = "docs/numerics/glm53/v3-gemv.md" }
-note = "Version 3 returns the one-to-eight-row FP8 projections to the tiled row GEMV, which are version 1's bits; the reference is version 1's own card and the v2 report's separation capture showed SPARKFLASH_DECODE_MMA=off reproduces it exactly. The speed rule decided it: one build (18a76075) alternating the switch across four fresh boots gave ON 42.06/56.22 and 41.78/47.93 tok/s against OFF 46.20/61.50 and 46.35/61.42 (single/four-lane); the body is 9.0-9.9% worse single and 8.6% worse at four lanes in the clean pair (-22% in the loaded one), against a +2% four-lane bar and a -3% single guard. The code default for decode.tensor_cores is now off and the serving check refuses =true; the body stays in the catalogue and in the committed monitor pair (glm53-tp4-v2-candidate.json), which still passes at its bars."
+reference = "references/glm53-tp4-sm121a-v5.json"
+fingerprint = "b01c4c97cf1e5efd74247fc4ccf1c6cb1a1cf6d782b2413778e56f0a21a106a6"
+report = "docs/numerics/glm53/v5-bulk-prefill.md"
+captured = "2026-11-29"
+approved = { decision = "The owner's 2026-12-02 'Merge as it stands' (D159) accepts version 5 as recorded: prompt chunks on the bulk bodies splitting by rows (rule 4), with the drift bar recorded as missed and not raised; D132 took the change overnight, to be reviewed, and this is the review", date = "2026-12-02", report = "docs/numerics/glm53/v5-bulk-prefill.md" }
+note = "Version 5 is rule 4 of milestone 4: a prompt chunk takes the bulk tiles for its projections, the run body for its pool scores and the chunk attention body, and splits by rows over the ranks; a decode row keeps the row GEMV. Each is a summation reorder over version 4's types (no type changes, D124). Clean build c12e6785, binary 364813c4; two free captures and the card's own check are bit-identical. Teacher-forced over 998 positions it is 97.495% top-1 and 3.140e-02 mean abs NLL from version 4 (rule 2's drift bar, 98% and 0.02 nat, missed and not raised, as D126 did for version 4), and 97.010% / 4.524e-02 from the anchor, against version 4's 96.598% / 5.244e-02. Known answers 3 of 3, own NLL 0.1231 nat a token (version 4: 0.1276). Decided overnight for the owner (D132). The committed monitor pair is unchanged."
 
 # Inkling-2-Small and Dory1.0-4B were registered before their first capture: both entries named
 # the configuration, version and evidence and left `reference` and `fingerprint` out. That is the
@@ -197,20 +200,25 @@ note = "Version 3 returns the one-to-eight-row FP8 projections to the tiled row 
 # one. Phase 5 of docs/engine/04-onboarding.md takes their first reference after tensor-core
 # decode, so each entry was registered at the arithmetic it will be measured on. Both were taken
 # on 2026-11-19; the registry has no uncaptured configuration left.
+# Version 3 is milestone 5's move and the prefill work after it: the crate is deleted and Inkling
+# runs on the base engine (D147), with its prompt chunks on one BF16 plane (D155, the owner's), the
+# experts on the block-scaled tensor cores (D156) and 4096-row prompt chunks (D157, the owner's);
+# v3-base-prefill.md measures it against version 2 and records the resume drift it shares with
+# DeepSeek: the card is the cold bits (a resumed long prompt's first token differs).
 [[config]]
 model = "thinkingmachines/Inkling-2-Small"
 world = 4
 profile = "reference"
 plan = "tp"
 arch = "sm_121a"
-version = 2
+version = 3
 evidence = "logprobs"
-reference = "references/inkling2-tp4-sm121a-v2.json"
-fingerprint = "acd86d46e35be58a11556252278219e3f3171de278f9af74588ae61c9c277652"
-captured = "2026-11-19"
-report = "docs/numerics/inkling2/v2-clean-head.md"
-approved = { decision = "The head layout defect fix (6dd347c9, 158f5723) restores Inkling's clean arithmetic; version 1 pinned token soup", date = "2026-11-19", report = "docs/numerics/inkling2/v2-clean-head.md" }
-note = "Version 2 is the fixed build b62e2fcb (binary 23666b8d), captured after 6dd347c9 and 158f5723 put the head back on the row GEMV: two free captures are bit-identical and the card names its commit. The correctness floor (docs/NUMERICS.md section 5) records the forced comparison against 7850cffc, the pre-change row-GEMV build: 970 positions, top-1 agreement 100.00%, mean |delta NLL| 1.691e-04, max 7.307e-02 nat, 0 of the worst 20 positions at position 0 and the worst 20 spread over 7 of the 8 prompts, so the remaining expert few-row and MXFP8 change is a precision tail, not a defect. Known answers: 'The capital of France is' decodes ' Paris...' and 'Hello, who are you?' decodes a coherent English opener; '2+2=' decodes '5', identically on the pre-change build, recorded in the floor as the model's own answer rather than a regression. The reference's own mean NLL is 0.1806 a token. The anchor is replaced because the version-1 anchor pinned the soup. The head remains the row GEMV (tensor-core head restoration is docs/numerics/inkling2/v2-clean-head.md's open item); the model's coverage and monitors rows are still missing, so this bump carries the owner's approval."
+reference = "references/inkling2-tp4-sm121a-v3.json"
+fingerprint = "906a24459935031b411751be2f02123aa6db67a0aa7338e4a2ee3555e6488ec1"
+captured = "2026-12-01"
+report = "docs/numerics/inkling2/v3-base-prefill.md"
+approved = { decision = "The owner's 2026-12-02 'Merge as it stands' (D159) accepts version 3 as recorded: Inkling serves on the base with one-plane BF16 prompt activations (D155, the owner's), 4096-row prompt chunks (D157, the owner's) and the block-scaled expert MMA (D156); D147 took the move overnight, to be reviewed, and this is the review", date = "2026-12-02", report = "docs/numerics/inkling2/v3-base-prefill.md" }
+note = "Version 3 is the base build 2e09432a (binary 39b2fff9), captured with SPARKFLASH_PREFIX_CACHE=0 (a neutral field) so every capture is a cold prefill: two free captures, the card and its check are bit-identical, and a freshly booted server with prefix reuse on matches the card on its first pass. Teacher-forced over 970 positions against version 2 (the crate build b62e2fcb): 97.938% top-1, mean abs NLL 2.604e-02, mean KL lower bound 4.441e-03 (Inkling's bar, doc 09 section 5: inside the recorded 1.2-1.55e-2 nats); against the anchor's 128 positions 98.438% and 3.572e-03 (the anchor is version 2's build, so it scores version 2 at zero). No producer capture exists for Inkling, so the producer comparison is not available. Known answers as version 2's: Paris, the opener, and '2+2=' decodes '5' as on version 2. Own NLL 0.1655 nat a token (version 2: 0.1806)."
 
 # Dory1.0-4B's world-4 registration could not be served from the released checkpoint: it carries
 # two recurrent loops, and `DoryStage::of_rank` refuses a world that does not divide them, so the
@@ -233,10 +241,6 @@ report = "docs/numerics/dory10/v2-gemv.md"
 approved = { decision = "The few-row body is 33% slower at one lane; Dory returns to the row GEMV as version 2", date = "2026-11-19", report = "docs/numerics/dory10/v2-gemv.md" }
 note = "Version 2 returns Dory's one-to-eight-row projections to the row GEMV, on the pre-change build 84f07db7 (binary 4de25a5e still). The speed rule decided it: body 17.77 and 17.55 tok/s against GEMV 26.19 and 26.15 at world 1, one process, context 8192 (ratios 0.679 and 0.671), and one-process Dory serves one lane (its profile's concurrency = 1), so the rule's concurrency half is the single number. The floor's forced comparison against version 1's reference over 1024 positions is a precision tail: mean delta -3.062e-05, mean absolute 4.962e-04, max 1.006e-02, top-1 100%; the capital known answer is Paris, and the two empty probes are a 128-token reasoning-budget artifact recorded in the report. The reference's own mean NLL is 0.1616 a token. The committed world-2 ring capture's token ids and logprobs are version 1's reference's (numerics/captures/dory10/world2-ring.json; its top-k lists are 20 wide against the reference's 8, so the fingerprints differ). The ring shares version 2's decode change, so a version-2 ring capture is owed and the ring keeps no entry of its own until one lands."
 
-# Qwen3.8's worlds 2 and 4 are still served (docs/models/qwen38-flash-next-nvfp4.md, "Tensor
-# parallel"), but version 2's decode profile changes their arithmetic and the change was measured at
-# world 1 only, so their version-1 entries are retired with the tensor-core captures they name: a
-# world-2 or world-4 boot reports `unregistered` until a version-2 capture lands.
 [[retired]]
 model = "nvidia/Qwen3.8-Flash-Next-NVFP4"
 world = 1
@@ -246,7 +250,7 @@ arch = "sm_121a"
 version = 1
 reference = "references/qwen38-tp1-sm121a.json"
 fingerprint = "37578a09102537e51b3ff5ba0d5bef2becbf1c7578459e5fbe9c5e53c872901b"
-reason = "version 2 took the token kernels for the speed rule's 2.45% at one lane; version 3 restores this capture, because the token kernels are a tolerance off the tile, not its bits"
+reason = "the tensor-core decode is 2.45% behind the token kernels at one lane; version 2 returns to the token kernels"
 
 [[retired]]
 model = "nvidia/Qwen3.8-Flash-Next-NVFP4"
@@ -282,6 +286,28 @@ fingerprint = "451be41bb5fbe34db4646d2167647fad282be34b2f144523fe4549d101be30fa"
 reason = "the FP8 few-row body is slower in both measured pairs; version 3 returns to the row GEMV"
 
 [[retired]]
+model = "zai-org/GLM-5.3-Flash"
+world = 4
+profile = "reference"
+plan = "tp"
+arch = "sm_121a"
+version = 3
+reference = "references/glm53-tp4-sm121a.json"
+fingerprint = "827ec5f682d512ccc73f10e6145a1ada548fbc027710d09330b34da61c3bafd6"
+reason = "the GLM crate is deleted; version 4 serves GLM on the base engine, on the producer's types"
+
+[[retired]]
+model = "zai-org/GLM-5.3-Flash"
+world = 4
+profile = "reference"
+plan = "tp"
+arch = "sm_121a"
+version = 4
+reference = "references/glm53-tp4-sm121a-v4.json"
+fingerprint = "a903ff5e2651c5eb5a500180ca2d420a75aed5a8c33e94419e6d9279acb0baba"
+reason = "the base's prompt chunks run on the bulk bodies and split by rows; version 5 is rule 4's reorder"
+
+[[retired]]
 model = "thinkingmachines/Inkling-2-Small"
 world = 4
 profile = "reference"
@@ -291,6 +317,17 @@ version = 1
 reference = "references/inkling2-tp4-sm121a.json"
 fingerprint = "387647bcc3268572b2c4023978692fad7b150bcf63a0cfc12c7d5dfaaab23f16"
 reason = "pinned degenerate output from the head layout defect (6dd347c9)"
+
+[[retired]]
+model = "thinkingmachines/Inkling-2-Small"
+world = 4
+profile = "reference"
+plan = "tp"
+arch = "sm_121a"
+version = 2
+reference = "references/inkling2-tp4-sm121a-v2.json"
+fingerprint = "acd86d46e35be58a11556252278219e3f3171de278f9af74588ae61c9c277652"
+reason = "the Inkling crate is deleted; version 3 serves Inkling on the base with BF16 prompt activations, block-scaled expert MMA and 4096-row prompt chunks"
 
 [[retired]]
 model = "nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16"
