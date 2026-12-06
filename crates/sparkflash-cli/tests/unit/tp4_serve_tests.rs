@@ -197,9 +197,8 @@ fn a_checkpoint_names_its_release_from_its_own_config() {
     const QWEN_FP8: &str = include_str!("../../../../models/configs/qwen38_flash_next_fp8.hf.json");
     const QWEN36_FP8: &str =
         include_str!("../../../sparkflash-model/config/qwen36_flash_35b_a3b_fp8.hf.json");
-    const DEEPSEEK: &str = include_str!(
-        "../../../sparkflash-engine/config/deepseek_v41_flash.released.json"
-    );
+    const DEEPSEEK: &str =
+        include_str!("../../../sparkflash-engine/config/deepseek_v41_flash.released.json");
 
     let glm = tempfile::tempdir().expect("tempdir");
     std::fs::write(glm.path().join(CHECKPOINT_CONFIG_NAME), GLM).expect("write");
@@ -573,9 +572,8 @@ impl Tp4RankApi for FakeTp4Rank {
 #[test]
 fn the_prompt_logprob_request_frame_carries_the_selection_and_the_events_lead_with_the_payload() {
     let prompt = vec![100u32, 200, 300, 400];
-    let tokenizer =
-        load_hf_tokenizer(&sparkflash_engine::encoding::reference_tokenizer_path())
-            .expect("tokenizer");
+    let tokenizer = load_hf_tokenizer(&sparkflash_engine::encoding::reference_tokenizer_path())
+        .expect("tokenizer");
     // Bind a free loopback port, release it, and let the hub take it: the hub does not expose
     // its bound address, and the race window is a test-only detail.
     let probe = TcpListener::bind("127.0.0.1:0").expect("probe listener");
@@ -736,9 +734,8 @@ impl Tp4RankApi for SpeculativeFakeRank {
 
 #[test]
 fn a_speculative_steps_kept_drafts_are_emitted_and_only_its_pick_is_fed() {
-    let tokenizer =
-        load_hf_tokenizer(&sparkflash_engine::encoding::reference_tokenizer_path())
-            .expect("tokenizer");
+    let tokenizer = load_hf_tokenizer(&sparkflash_engine::encoding::reference_tokenizer_path())
+        .expect("tokenizer");
     let probe = TcpListener::bind("127.0.0.1:0").expect("probe listener");
     let address = probe.local_addr().expect("probe address");
     drop(probe);
@@ -860,9 +857,8 @@ impl Tp4RankApi for StubbornFakeRank {
 
 #[test]
 fn a_forced_tp4_request_emits_scores_and_broadcasts_the_forced_tokens() {
-    let tokenizer =
-        load_hf_tokenizer(&sparkflash_engine::encoding::reference_tokenizer_path())
-            .expect("tokenizer");
+    let tokenizer = load_hf_tokenizer(&sparkflash_engine::encoding::reference_tokenizer_path())
+        .expect("tokenizer");
     let probe = TcpListener::bind("127.0.0.1:0").expect("probe listener");
     let address = probe.local_addr().expect("probe address");
     drop(probe);
@@ -1219,9 +1215,8 @@ fn the_checkpoint_gate_serves_language_parts_and_deepseek_vision() {
         "{error}"
     );
     assert!(!error.contains("vision"), "{error}");
-    let released = include_str!(
-        "../../../sparkflash-engine/config/deepseek_v41_flash.released.json"
-    );
+    let released =
+        include_str!("../../../sparkflash-engine/config/deepseek_v41_flash.released.json");
     let dir = tempfile::tempdir().expect("a temporary checkpoint");
     std::fs::write(
         dir.path().join(CHECKPOINT_CONFIG_NAME),

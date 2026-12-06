@@ -25,11 +25,11 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sparkflash_api::reply::Reply;
 use sparkflash_api::template_codec::{TemplateCodec, TemplateOptions};
-use sparkflash_model::chat_files::ChatTemplates;
-use sparkflash_model::prompt::PromptCodec;
 use sparkflash_engine::encoding::{
     Release, TokenizerSeam, load_hf_tokenizer, reference_tokenizer_path,
 };
+use sparkflash_model::chat_files::ChatTemplates;
+use sparkflash_model::prompt::PromptCodec;
 
 fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))

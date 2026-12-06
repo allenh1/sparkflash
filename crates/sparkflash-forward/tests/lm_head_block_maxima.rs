@@ -22,10 +22,10 @@
 
 use std::path::PathBuf;
 
+use sparkflash_engine::config::ModelConfig;
 use sparkflash_forward::{plan, tp4_tail};
 use sparkflash_kernels::lm_head_ref;
 use sparkflash_kernels::m4_quant::bf16_bits_to_f32;
-use sparkflash_engine::config::ModelConfig;
 
 fn second_shape() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/second-shape")

@@ -38,8 +38,8 @@ use sparkflash_api::{
     CompletionTokensDetails, DSparkStepStats, DeepSeekSparkRequestStats, OpenAiUsageWithCache,
     PromptTokensDetails, RequestTimingStats, RoceTransportStats,
 };
-use sparkflash_model::telemetry::EngramTelemetrySnapshot;
 use sparkflash_engine::encoding::{TokenizerSeam, reference_tokenizer_path};
+use sparkflash_model::telemetry::EngramTelemetrySnapshot;
 use tower::ServiceExt as _;
 
 /// The release these tests serve: its tokenizer and template encode every prompt.

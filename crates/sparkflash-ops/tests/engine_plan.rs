@@ -1547,10 +1547,10 @@ fn the_qwen_nvfp4_scale_planes_take_the_base_names() {
 /// PLE layer with the release's geometry. Qwen3.6 has none.
 #[test]
 fn the_qwen_ple_tensors_are_planned_under_their_slots() {
-    use sparkflash_model::layout::LayoutDtype;
     use sparkflash_engine::described;
     use sparkflash_engine::dtype::DType;
     use sparkflash_engine::tensor::TensorPlan;
+    use sparkflash_model::layout::LayoutDtype;
     for (name, text) in [("Qwen NVFP4", QWEN_NVFP4), ("Qwen FP8", QWEN_FP8)] {
         let config = described::from_config(text).expect(name);
         let ple = config.ple.clone().expect("the PLE stack");

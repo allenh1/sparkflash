@@ -145,8 +145,7 @@ fn one_ranks_shapes_come_from_the_plans_world() {
             "heads at world {world}"
         );
         assert_eq!(
-            sparkflash_forward::plan::moe_inter_dim()
-                / sparkflash_forward::plan::world(),
+            sparkflash_forward::plan::moe_inter_dim() / sparkflash_forward::plan::world(),
             config.moe_inter_dim / world,
             "expert width at world {world}"
         );
@@ -216,8 +215,7 @@ fn the_draft_blocks_last_stage_is_the_plans() {
             );
         }
         assert!(
-            sparkflash_forward::plan::mtp_claim_result(2, "markov_head.head.weight")
-                .is_err(),
+            sparkflash_forward::plan::mtp_claim_result(2, "markov_head.head.weight").is_err(),
             "world {world}: a {stages}-stage plan answered for the released stage two"
         );
     }

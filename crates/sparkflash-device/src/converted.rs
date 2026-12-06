@@ -1368,9 +1368,7 @@ mod tests {
     fn write_released_deepseek_config(dir: &Path) {
         fs::write(
             dir.join("config.json"),
-            include_str!(
-                "../../sparkflash-engine/config/deepseek_v41_flash.released.json"
-            ),
+            include_str!("../../sparkflash-engine/config/deepseek_v41_flash.released.json"),
         )
         .expect("write config.json");
     }

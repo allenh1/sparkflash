@@ -171,9 +171,7 @@ fn the_vision_stack_parts_match_the_plan_and_the_declared_set() {
     for (name, config) in [
         (
             "deepseek",
-            include_str!(
-                "../../sparkflash-engine/config/deepseek_v41_flash.released.json"
-            ),
+            include_str!("../../sparkflash-engine/config/deepseek_v41_flash.released.json"),
         ),
         (
             "glm",
@@ -1311,14 +1309,8 @@ fn no_token_spelling_outside_a_dialect() {
         // The reasoning block's open and close, stated once.
         ("crates/sparkflash-model/src/prompt.rs", 2),
         // DeepSeek's encoder, until N.
-        (
-            "crates/sparkflash-engine/src/encoding/case.rs",
-            1,
-        ),
-        (
-            "crates/sparkflash-engine/src/encoding/render.rs",
-            7,
-        ),
+        ("crates/sparkflash-engine/src/encoding/case.rs", 1),
+        ("crates/sparkflash-engine/src/encoding/render.rs", 7),
         // Dory renders its own template (D172).
         ("crates/sparkflash-model-dory/src/prompt.rs", 4),
         ("crates/sparkflash-api/src/chatml_segments.rs", 0),

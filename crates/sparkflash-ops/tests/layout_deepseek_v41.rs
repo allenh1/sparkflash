@@ -27,8 +27,8 @@
 
 use std::collections::BTreeSet;
 
-use sparkflash_model::{Architecture, TpPlan};
 use sparkflash_engine::{ModelConfig, TensorPlan};
+use sparkflash_model::{Architecture, TpPlan};
 use sparkflash_ops::ArchitectureTensorPlan;
 use sparkflash_ops::tensor_plan::TensorClaims;
 

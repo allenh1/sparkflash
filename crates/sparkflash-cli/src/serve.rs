@@ -146,6 +146,9 @@ use sparkflash_api::{AppState, Metrics, build_id};
 use sparkflash_device::CudaSession;
 use sparkflash_device::{DeviceEngine, DeviceSession, FakeSession};
 use sparkflash_engine::config::ModelConfig;
+use sparkflash_engine::encoding::{
+    HfTokenizerEncoder, TokenizerSeam, load_hf_tokenizer, resolve_reference_tokenizer,
+};
 use sparkflash_engine::forward::{
     InferenceEngine, SamplerOptions, Sampling, SequenceState, StepOutput,
 };
@@ -165,9 +168,6 @@ use sparkflash_kernels::images::CUDA_ARCH;
 use sparkflash_kv::PrefixMatchPlan;
 use sparkflash_model::Target;
 use sparkflash_model::numerics::{ARCH_HOST, ConfigKey, NumericsIdentity, NumericsProfile};
-use sparkflash_engine::encoding::{
-    HfTokenizerEncoder, TokenizerSeam, load_hf_tokenizer, resolve_reference_tokenizer,
-};
 use sparkflash_ops::engine_plan::EnginePlan;
 use sparkflash_ops::parts::serving;
 use sparkflash_ops::resolver::{Availability, KernelResolver};
@@ -9580,11 +9580,11 @@ mod engram_packed_store {
 
     use std::sync::atomic::AtomicU64;
 
+    use sparkflash_engine::encoding::reference_tokenizer_path;
     use sparkflash_engine::forward::SequenceState;
     use sparkflash_engram::layout::{ENGRAM_HEAD_DIM, ENGRAM_ROW_BYTES};
     use sparkflash_engram::packer::align_up;
     use sparkflash_engram::store::{TableSpec, TailFill};
-    use sparkflash_engine::encoding::reference_tokenizer_path;
 
     use super::*;
 
@@ -9925,9 +9925,7 @@ mod device_token_serve_tests {
         let dir = tempfile::TempDir::new().expect("a temporary directory");
         std::fs::write(
             dir.path().join(CHECKPOINT_CONFIG_NAME),
-            include_str!(
-                "../../sparkflash-engine/config/deepseek_v41_flash.released.json"
-            ),
+            include_str!("../../sparkflash-engine/config/deepseek_v41_flash.released.json"),
         )
         .expect("the released configuration");
         let checkpoint = dir.path().to_string_lossy().to_string();
@@ -9941,9 +9939,7 @@ mod device_token_serve_tests {
         let dir = tempfile::TempDir::new().expect("a temporary directory");
         std::fs::write(
             dir.path().join(CHECKPOINT_CONFIG_NAME),
-            include_str!(
-                "../../sparkflash-engine/config/deepseek_v41_flash.released.json"
-            ),
+            include_str!("../../sparkflash-engine/config/deepseek_v41_flash.released.json"),
         )
         .expect("the released configuration");
         // The production argv: `sparkflash serve --checkpoint <released>`, default engine.
@@ -9976,9 +9972,7 @@ mod device_token_serve_tests {
         let dir = tempfile::TempDir::new().expect("a temporary directory");
         std::fs::write(
             dir.path().join(CHECKPOINT_CONFIG_NAME),
-            include_str!(
-                "../../sparkflash-engine/config/deepseek_v41_flash.released.json"
-            ),
+            include_str!("../../sparkflash-engine/config/deepseek_v41_flash.released.json"),
         )
         .expect("the released configuration");
         check_checkpoint_plan(dir.path(), 4, Availability::Catalogue)
@@ -10007,9 +10001,7 @@ mod device_token_serve_tests {
         check_checkpoint_plan(dir.path(), 4, Availability::Catalogue)
             .expect("Qwen3.8 NVFP4's language parts resolve at TP4");
         let released = EnginePlan::from_json(
-            include_str!(
-                "../../sparkflash-engine/config/deepseek_v41_flash.released.json"
-            ),
+            include_str!("../../sparkflash-engine/config/deepseek_v41_flash.released.json"),
             Target::Sm121,
             4,
             0,
@@ -10065,9 +10057,8 @@ mod device_token_serve_tests {
 
     #[test]
     fn the_serve_plan_check_never_reads_the_model_type() {
-        let released = include_str!(
-            "../../sparkflash-engine/config/deepseek_v41_flash.released.json"
-        );
+        let released =
+            include_str!("../../sparkflash-engine/config/deepseek_v41_flash.released.json");
         for (label, text) in [
             ("released", released.to_owned()),
             ("unregistered model_type", unregister_model_type(released)),
@@ -10179,9 +10170,7 @@ mod device_token_serve_tests {
         std::fs::create_dir_all(&snapshot).expect("the snapshot directory");
         std::fs::write(
             snapshot.join(CHECKPOINT_CONFIG_NAME),
-            include_str!(
-                "../../sparkflash-engine/config/deepseek_v41_flash.released.json"
-            ),
+            include_str!("../../sparkflash-engine/config/deepseek_v41_flash.released.json"),
         )
         .expect("the config");
         let id = dynamic::directory_id(&snapshot);

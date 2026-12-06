@@ -1007,6 +1007,8 @@ Serving cannot lose its model dispatch while a released model still serves from 
       as version 6 (D234; [report](../numerics/glm53/v6-tc-gemv.md)).
     * Qwen4 has no registry row yet, and the DeepSeek tokenizer default is still a model name in
       the build. Both are on S7's list.
+    * S7 (D238): the device serve reads every checkpoint's own tokenizer first, DeepSeek's
+      included; the staged file is the fallback. DeepSeek's checkpoints ship the staged bytes.
     * The official DeepSeek and Inkling checkpoints are no longer in the cluster's cache.
       `bin10` serves the fine-tunes under the official ids. Whether to fetch the originals again
       for their registered rows is the owner's call.

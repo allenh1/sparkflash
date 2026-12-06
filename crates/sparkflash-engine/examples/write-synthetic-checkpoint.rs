@@ -21,9 +21,7 @@
 
 use std::path::Path;
 
-use sparkflash_engine::checkpoint::{
-    write_described_checkpoint, write_synthetic_checkpoint,
-};
+use sparkflash_engine::checkpoint::{write_described_checkpoint, write_synthetic_checkpoint};
 use sparkflash_engine::config::ModelConfig;
 
 fn main() -> Result<(), String> {

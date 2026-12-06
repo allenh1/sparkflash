@@ -33,9 +33,9 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use sparkflash_forward::plan;
 use sparkflash_device::converted::load_checkpoint_headers_once;
 use sparkflash_device::resident::{Placement, ResidentPlan};
+use sparkflash_forward::plan;
 use sparkflash_kernels::dense_format::DenseIo;
 use sparkflash_model::layout::TensorSplit;
 use sparkflash_model::{Architecture, Part, TpPlan};

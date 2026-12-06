@@ -26,11 +26,11 @@
 
 use std::path::PathBuf;
 
-use sparkflash_model::Architecture;
-use sparkflash_model::format::{NvFp4Wide, StoredFormat};
 use sparkflash_engine::checkpoint::write_described_checkpoint;
 use sparkflash_engine::described;
 use sparkflash_engine::forward::{InferenceEngine, SequenceState};
+use sparkflash_model::Architecture;
+use sparkflash_model::format::{NvFp4Wide, StoredFormat};
 
 const CONFIG: &str = include_str!("fixtures/inkling-tiny/config.json");
 /// The release's own quantization groups: the tiny keeps its 48 layers, so every group names a

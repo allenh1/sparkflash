@@ -16,8 +16,8 @@
 
 use std::collections::BTreeSet;
 
-use sparkflash_forward::open_manifest::record_tensors;
 use sparkflash_device::resident::{HeaderEntry, ResidentPlan};
+use sparkflash_forward::open_manifest::record_tensors;
 
 #[test]
 fn a_bound_tensor_records_its_stored_shape_format_and_rank_slice() {
