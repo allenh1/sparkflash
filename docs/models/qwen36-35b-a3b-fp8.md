@@ -48,7 +48,7 @@ Every gap is a refusal at load, never a silent fallback:
 - **Speculation.** The release's MTP stage (`mtp.fc` over a plain residual) drafts on the
   base, and the profile ships `speculation.enabled = true`. No separate draft head is
   published for this model. A cached Qwen3.8 DFlash 2 snapshot is never picked up for
-  this family; a drafter named in the profile or `SPARKFLASH_QWEN4_DFLASH2` is still loaded, and
+  this family; a drafter named in the profile or `SPARKFLASH_DRAFTER` is still loaded, and
   its width is checked against the target's.
 - **TP > 1.** The family's profile runs at one rank. The Qwen3.8 TP=2/TP=4 group is not wired
   for the plain residual or full attention yet.

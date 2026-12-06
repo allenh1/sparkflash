@@ -4325,9 +4325,15 @@ model_types = ["synthetic"]
         let text = SOURCE.replace("id = \"one\"\n", "id = \"one\"\nprofile = \"nope\"\n");
         let error = Layout::parse("one", &text).expect_err("an unknown profile is refused");
         assert!(error.to_string().contains("\"nope\""), "{error}");
-        let text = SOURCE.replace("id = \"one\"\n", "id = \"one\"\nprofile = \"glm53_flash\"\n");
+        let text = SOURCE.replace(
+            "id = \"one\"\n",
+            "id = \"one\"\nprofile = \"glm53_flash\"\n",
+        );
         assert_eq!(
-            Layout::parse("one", &text).expect("it parses").profile.as_deref(),
+            Layout::parse("one", &text)
+                .expect("it parses")
+                .profile
+                .as_deref(),
             Some("glm53_flash")
         );
     }

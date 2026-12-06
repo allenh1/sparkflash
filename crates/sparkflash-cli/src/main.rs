@@ -65,6 +65,8 @@ fn main() -> ExitCode {
         Some("prompt") => prompt::run(args),
         Some("serve") => serve::run(args),
         Some("device-chain") => device_chain::run(args),
+        // Not in the usage line: the group launcher's pre-launch check (scripts/serve-four-node.sh).
+        Some("check-env") => serve::check_env(),
         // The Inkling device seam's command went with its crate: Inkling serves on the base. The
         // name is refused rather than shown the usage line, which would exit as a success.
         Some("inkling-tp4") => {

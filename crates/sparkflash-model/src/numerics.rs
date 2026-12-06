@@ -228,11 +228,6 @@ pub const NEUTRAL_FIELDS: &[&str] = &[
 /// its default.
 pub const ARITHMETIC_ENV: &[(&str, &str, &[&str])] = &[
     (
-        "SPARKFLASH_GLM_KV_CACHE",
-        "the GLM attention-cache representation",
-        &["fp8"],
-    ),
-    (
         "SPARKFLASH_ENABLE_MOE_SPLITK",
         "the split-K routed-expert kernel",
         &["0"],
@@ -1309,14 +1304,14 @@ mod tests {
         let registry = Registry::from_toml(&registry_with(&entry(1, ""))).unwrap();
         let key = ConfigKey::tp(QWEN, 4, NumericsProfile::Reference, "sm_121a");
         let identity = NumericsIdentity::resolve(&registry, key, |name| {
-            (name == "SPARKFLASH_QWEN4_PREFILL_MMA").then(|| "0".to_owned())
+            (name == "SPARKFLASH_PREFILL_MMA").then(|| "0".to_owned())
         });
         assert_eq!(identity.status(), NumericsStatus::Overridden);
         assert_eq!(identity.version(), None);
         let card = identity.card();
         assert_eq!(card["version"], Value::Null);
         assert_eq!(card["registered_version"], 1);
-        assert_eq!(card["overrides"][0], "SPARKFLASH_QWEN4_PREFILL_MMA=0");
+        assert_eq!(card["overrides"][0], "SPARKFLASH_PREFILL_MMA=0");
     }
 
     #[test]
@@ -1334,7 +1329,7 @@ mod tests {
         assert_eq!(tcp.status(), NumericsStatus::Overridden);
         assert_eq!(tcp.card()["overrides"][0], "SPARK_COMM_REDUCE=tcp");
         // A profile override's default is the model's, so any value withdraws the claim.
-        assert!(withdraws_claim("SPARKFLASH_QWEN4_PREFILL_MMA", "1"));
+        assert!(withdraws_claim("SPARKFLASH_PREFILL_MMA", "1"));
     }
 
     #[test]
@@ -1356,7 +1351,7 @@ mod tests {
                 "{name} has a typed field now; classify the field instead"
             );
         }
-        assert!(arithmetic_switches().any(|name| name == "SPARKFLASH_QWEN4_PREFILL_MMA"));
+        assert!(arithmetic_switches().any(|name| name == "SPARKFLASH_PREFILL_MMA"));
         assert!(!arithmetic_switches().any(|name| name == "SPARKFLASH_LANES"));
     }
 

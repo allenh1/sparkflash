@@ -156,6 +156,21 @@ pub(super) fn scan(cli: &mut ServeArgs) -> Result<Deployment, String> {
     scan_with(cli, &sparkflash_weights::hub::cached_model_dir)
 }
 
+/// Checks the process environment's settings without loading anything: every override the
+/// profile reads, every name it refuses (a per-model alias, a retired name, a name under a
+/// deleted crate's prefix), and the packed-weights form. `sparkflash check-env` runs this on the
+/// launch host before any rank starts, and every serve runs it first.
+///
+/// # Errors
+/// The first setting refused, by name, with its replacement where it has one.
+pub fn check_environment() -> Result<(), String> {
+    sparkflash_model::ModelProfile::default()
+        .apply_process_env()
+        .map_err(|error| format!("the process environment's profile overrides: {error}"))?;
+    sparkflash_ops::packed::Form::from_env()?;
+    Ok(())
+}
+
 /// [scan], with the hub cache read through `hub`.
 fn scan_with(
     cli: &mut ServeArgs,
@@ -163,9 +178,7 @@ fn scan_with(
 ) -> Result<Deployment, String> {
     // An environment override the profile refuses stops the boot here, by message, before any
     // read of the uninstalled profile would have to stop it.
-    sparkflash_model::ModelProfile::default()
-        .apply_process_env()
-        .map_err(|error| format!("the process environment's profile overrides: {error}"))?;
+    check_environment()?;
     if cli.synthetic {
         if let Some(model) = cli.model.as_deref()
             && !pack::Pack::named(model).is_some_and(pack::Pack::is_reference)

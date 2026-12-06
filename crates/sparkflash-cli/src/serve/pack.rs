@@ -356,7 +356,7 @@ mod tests {
         let mut overridden = carried.clone();
         overridden
             .apply_env(|name| match name {
-                "SPARKFLASH_QWEN4_PREFILL_CHUNK" => Some("2048".to_owned()),
+                "SPARKFLASH_PREFILL_CHUNK" => Some("2048".to_owned()),
                 "SPARKFLASH_DRAFT_DEPTH" => Some("5".to_owned()),
                 _ => None,
             })

@@ -163,8 +163,8 @@ use sparkflash_engram::paged::{EngramTensor, PagedTable};
 use sparkflash_engram::store::{BackendPreference, DirectTable, RowTable, specs_from_manifest};
 use sparkflash_kernels::images::CUDA_ARCH;
 use sparkflash_kv::PrefixMatchPlan;
-use sparkflash_model::numerics::{ARCH_HOST, ConfigKey, NumericsIdentity, NumericsProfile};
 use sparkflash_model::Target;
+use sparkflash_model::numerics::{ARCH_HOST, ConfigKey, NumericsIdentity, NumericsProfile};
 use sparkflash_model_deepseek_v41::encoding::{
     HfTokenizerEncoder, TokenizerSeam, load_hf_tokenizer, resolve_reference_tokenizer,
 };
@@ -5010,6 +5010,19 @@ fn check_serve_plan(engine: EngineChoice, checkpoint: Option<&Path>) -> Result<(
         return Ok(());
     };
     check_checkpoint_plan(checkpoint, 1, Availability::runtime_env())
+}
+
+/// `sparkflash check-env`: refuses, by name and exit status, a process environment no serve
+/// would boot with, so a group launcher can stop before it starts any rank.
+#[must_use]
+pub fn check_env() -> ExitCode {
+    match deployment::check_environment() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("sparkflash check-env: {error}");
+            ExitCode::from(2)
+        }
+    }
 }
 
 /// Entry point main.rs calls: parses arguments, starts the engine, binds the router.

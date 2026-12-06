@@ -40,7 +40,7 @@ and [models/qwen38-flash-next-nvfp4.md](models/qwen38-flash-next-nvfp4.md) (the 
 Every probe is an environment variable, off by default and free when off (a `OnceLock` check),
 so the serving binary is the profiling binary.
 
-### 1.1 Stage timing: `SPARKFLASH_QWEN4_PROF`
+### 1.1 Stage timing: `SPARKFLASH_PROF`
 
 `DeviceForward::prof_mark(name)` synchronises the stream and charges the host time since the
 previous mark to `name`. At the end of each forward the accumulator prints, sorted by cost:
@@ -100,7 +100,7 @@ pick and attention into separate marks (`sparse_score`, `sparse_pick`, `sparse_a
 showed, in a 6.9 s forward of 4,096 rows, 1.0 s in the score and pick and 2.6 s in the attention,
 where one undivided mark had only said the sparse attention layers were large.
 
-### 1.2 Exactness: `SPARKFLASH_QWEN4_PROBE`
+### 1.2 Exactness: `SPARKFLASH_PROBE`
 
 `probe_finite(layer, label, buffer, elements)` sits after each interesting buffer of each layer.
 
@@ -139,10 +139,9 @@ correctness tool, never a timing one.
 
 | variable | use |
 | :-- | :-- |
-| `SPARKFLASH_QWEN4_TRACE=1` | synchronise after every launch and print it, so a fault the driver reports late is pinned to one kernel |
-| `SPARKFLASH_QWEN4_SPEC_TRACE=1` | each draft's confidence, its rank in the target's row, and whether it was kept: the input for tuning the drafter and the depth policy |
-| `SPARKFLASH_QWEN4_PREFILL_PARTS=dense,experts,gdn` | which tensor-core prefill paths a chunk may take: bisects a difference against the token kernels |
-| `SPARKFLASH_QWEN4_PREFILL_MMA=0`, `SPARKFLASH_QWEN4_PREFILL_CHUNK=N` | the token-kernel prefill, and the chunk width |
+| `SPARKFLASH_TRACE=1` | synchronise after every launch and print it, so a fault the driver reports late is pinned to one kernel |
+| `SPARKFLASH_SPEC_TRACE=1` | each draft's confidence, its rank in the target's row, and whether it was kept: the input for tuning the drafter and the depth policy |
+| `SPARKFLASH_PREFILL_MMA=0`, `SPARKFLASH_PREFILL_CHUNK=N` | the token-kernel prefill, and the chunk width |
 | `SPARKFLASH_DECODE_MMA=off` | decode steps and verifies on the token kernels: bisects a decode difference against the tensor-core image's few-row forms |
 
 ### 1.4 The DeepSeek probes

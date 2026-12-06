@@ -867,7 +867,7 @@ const DENSE_COPY_WEIGHTS: usize = 1 << 23;
 /// verify, the BF16 rows' bits from three quarters of their bytes, where the step is bound by
 /// those bytes. Every other body (the bulk tiles, a host read) keeps the BF16 rows.
 ///
-/// A one-rank group takes the copies unless `SPARKFLASH_DENSE_WEIGHTS=checkpoint` says not to.
+/// A one-rank group takes the copies unless `SPARKFLASH_WEIGHT_FORM=checkpoint` says not to.
 /// A tensor-parallel group never does, whatever the switch says to the arms that pack their own
 /// rows: the copies are bytes on top (77% of the copied BF16 bytes a rank), a group's ranks were
 /// sized without them, and no group was measured with them (D166). Nor does a run with the

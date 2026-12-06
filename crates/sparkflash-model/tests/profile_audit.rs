@@ -119,7 +119,10 @@ fn each_profile_departs_from_the_served_defaults_only_where_listed() {
         // neutral fields (numerics::NEUTRAL_FIELDS), so they move no served bit.
         (
             "inkling2_small",
-            &["runtime.lane_memory_mb = 10240", "speculation.draft_window = 65536"],
+            &[
+                "runtime.lane_memory_mb = 10240",
+                "speculation.draft_window = 65536",
+            ],
         ),
         ("qwen36_35b_a3b_fp8", &[]),
         ("qwen38_flash_next_fp8", &[]),
@@ -138,7 +141,10 @@ fn each_profile_departs_from_the_served_defaults_only_where_listed() {
             wrong.push(*name);
         }
     }
-    assert!(wrong.is_empty(), "departures moved for {wrong:?}:\n{report}");
+    assert!(
+        wrong.is_empty(),
+        "departures moved for {wrong:?}:\n{report}"
+    );
 }
 
 /// A profile's window is its release's: the descriptor the weights select serves that context.
@@ -146,7 +152,10 @@ fn each_profile_departs_from_the_served_defaults_only_where_listed() {
 fn the_stated_context_is_the_releases_window() {
     for (name, toml, _) in PROFILES {
         let profile = ModelProfile::from_toml(toml).expect("the profile parses");
-        let weights = profile.weights.as_deref().expect("a profile names its weights");
+        let weights = profile
+            .weights
+            .as_deref()
+            .expect("a profile names its weights");
         assert_eq!(
             profile.runtime.context_tokens,
             sparkflash_model::descriptor::model_context_tokens(weights),

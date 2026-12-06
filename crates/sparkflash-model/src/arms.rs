@@ -157,8 +157,8 @@ pub struct Source {
     pub crate_name: &'static str,
     /// The serving code that boots the arm.
     pub route: Route,
-    /// The prefixes of the environment switches that are the arm's own. Every rank of a group
-    /// must see the same values, so a group launcher forwards each one.
+    /// The environment switches (or prefixes of them) that are the arm's own. Every rank of a
+    /// group must see the same values, so a group launcher forwards each one.
     pub switches: &'static [&'static str],
 }
 
@@ -372,8 +372,8 @@ impl Arm for Qwen {
             // The base carries the family (doc 09 S1-S5, doc 11 C1 and C2a).
             crate_name: "sparkflash-model-deepseek-v41",
             route: Route::Base,
-            // The family's SPARKFLASH_QWEN4_ names map onto the shared switches through
-            // profile.rs's ENV_OVERRIDES, which the launcher forwards.
+            // The family's settings are the shared switches (profile.rs's ENV_OVERRIDES); its
+            // old SPARKFLASH_QWEN4_ names are refused with their shared names (D229).
             switches: &[],
         }
     }
@@ -851,7 +851,7 @@ impl Arm for Dense {
             // headers (doc 11 C3); the host reference it is judged against is the CLI's.
             crate_name: "sparkflash-model-deepseek-v41",
             route: Route::Base,
-            switches: &["SPARKFLASH_DENSE_"],
+            switches: &["SPARKFLASH_DENSE_DEVICE"],
         }
     }
 }
