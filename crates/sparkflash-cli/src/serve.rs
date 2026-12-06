@@ -133,8 +133,8 @@ use sparkflash_api::device_token::{
 use sparkflash_api::engine::InferenceEngine as ApiInferenceEngine;
 use sparkflash_api::engine::{
     Capabilities, ClusterStatsSnapshot, EngineEvent, EngineRequest, FinishReason, LogprobSelection,
-    LogprobsRequest, MODEL_ID, MissingCapability, PromptLogprobs, TokenLogprob, TokenString,
-    default_engram_layers, empty_kv_snapshot, max_seq_len,
+    LogprobsRequest, MissingCapability, PromptLogprobs, TokenLogprob, TokenString,
+    default_engram_layers, empty_kv_snapshot,
 };
 use sparkflash_api::state::CorsConfig;
 use sparkflash_api::telemetry_types::{
@@ -1983,7 +1983,12 @@ impl ReferenceDriver {
     /// # Errors
     ///
     /// A message naming what could not be built or loaded.
-    fn start(recipe: &Recipe, element_limit: usize, max_tokens: usize) -> Result<Self, String> {
+    fn start(
+        model: &str,
+        recipe: &Recipe,
+        element_limit: usize,
+        max_tokens: usize,
+    ) -> Result<Self, String> {
         let (jobs, queued) = tokio::sync::mpsc::channel(JOB_QUEUE);
         let (ready, reported) = std::sync::mpsc::channel();
         let owned = recipe.clone();
@@ -1998,7 +2003,7 @@ impl ReferenceDriver {
             .map_err(|error| format!("cannot start the engine thread: {error}"))?;
         match reported.recv() {
             Ok(Ok(())) => Ok(Self {
-                model: MODEL_ID.to_owned(),
+                model: model.to_owned(),
                 jobs,
                 max_tokens,
                 vocab_size: recipe.config.vocab_size,
@@ -2290,10 +2295,10 @@ fn request_stats_with_fabric(
 ///
 /// A reference serve is one process with one engine thread. It has no rank, no peer and no way to
 /// read another node's memory, clocks or rails, so the node list is empty rather than holding this
-/// host pretending to be a cluster.
+/// host pretending to be a cluster. The router stamps the served id and window.
 fn cluster_snapshot() -> ClusterStatsSnapshot {
     ClusterStatsSnapshot {
-        model: MODEL_ID.to_owned(),
+        model: String::new(),
         fabric_mode: NO_FABRIC.to_owned(),
         nodes: Vec::new(),
         kv: empty_kv_snapshot(),
@@ -2304,7 +2309,7 @@ fn cluster_snapshot() -> ClusterStatsSnapshot {
         },
         dspark: DSparkStepStats::default(),
         timing: RequestTimingStats::default(),
-        max_seq_len: max_seq_len(),
+        max_seq_len: 0,
     }
 }
 
@@ -3859,7 +3864,7 @@ impl Tp4Driver {
     #[cfg(test)]
     fn for_test(jobs: tokio::sync::mpsc::Sender<Job>, max_tokens: usize) -> Self {
         Self {
-            model: MODEL_ID.to_owned(),
+            model: TEST_MODEL_ID.to_owned(),
             jobs,
             max_tokens,
             vocab_size: 8,
@@ -4710,10 +4715,11 @@ fn tp4_worker_loop(
 }
 
 /// The cluster telemetry a TP=4 process can state: its fabric mode, not a node list or a rail.
+/// The router stamps the served id and window.
 #[cfg(feature = "tp4-serve")]
 fn tp4_cluster_snapshot() -> ClusterStatsSnapshot {
     ClusterStatsSnapshot {
-        model: MODEL_ID.to_owned(),
+        model: String::new(),
         fabric_mode: TP4_FABRIC.to_owned(),
         nodes: Vec::new(),
         kv: empty_kv_snapshot(),
@@ -4724,7 +4730,7 @@ fn tp4_cluster_snapshot() -> ClusterStatsSnapshot {
         },
         dspark: DSparkStepStats::default(),
         timing: RequestTimingStats::default(),
-        max_seq_len: max_seq_len(),
+        max_seq_len: 0,
     }
 }
 
@@ -4841,18 +4847,18 @@ fn run_tp4(options: &ServeOptions, tp4: Tp4ServeOptions) -> ExitCode {
         ),
     );
     let load_started = std::time::Instant::now();
+    // The card's id is the served weights', not the released default, and its ceiling is the
+    // driver's: the numerics key names the same model, so a finetune or another family never
+    // reports the released configuration's arithmetic.
+    let descriptor = served_descriptor(options);
     let spec = Tp4EngineSpec {
-        model: MODEL_ID.to_owned(),
+        model: descriptor.id.clone(),
         vocab_size: recipe.config.vocab_size,
         capabilities: Capabilities::default(),
         cluster: tp4_cluster_snapshot(),
         tokenizer: recipe.tokenizer.clone(),
         open: open_tp4_rank,
     };
-    // The card's id is the served weights', not the released default, and its ceiling is the
-    // driver's: the numerics key names the same model, so a finetune or another family never
-    // reports the released configuration's arithmetic.
-    let descriptor = served_descriptor(options);
     let driver = match Tp4Driver::start(
         spec,
         rank_config,
@@ -5140,12 +5146,14 @@ pub fn run(args: impl IntoIterator<Item = String>) -> ExitCode {
             selection.label()
         ),
     );
+    // The card the router answers with names the id, the window and the output ceiling.
+    let descriptor = served_descriptor(&options);
     crate::bootlog::info(
         role,
         "serve.rs:5024",
         format!(
             "Using max model len {}",
-            sparkflash_api::engine::max_seq_len()
+            sparkflash_api::engine::max_seq_len_for(descriptor.context_tokens)
         ),
     );
     crate::bootlog::info(
@@ -5159,14 +5167,15 @@ pub fn run(args: impl IntoIterator<Item = String>) -> ExitCode {
     crate::bootlog::info(role, "serve.rs:5033", "Loading model from scratch...");
     let load_started = std::time::Instant::now();
     // The driver's ceiling is the card's (serve_with_engine names the same descriptor).
-    let ceiling = options.output_ceiling(served_descriptor(&options).max_output_tokens);
-    let driver = match ReferenceDriver::start(&recipe, options.element_limit, ceiling) {
-        Ok(driver) => driver,
-        Err(message) => {
-            eprintln!("sparkflash serve: {message}");
-            return ExitCode::from(EXIT_REFUSED);
-        }
-    };
+    let ceiling = options.output_ceiling(descriptor.max_output_tokens);
+    let driver =
+        match ReferenceDriver::start(&descriptor.id, &recipe, options.element_limit, ceiling) {
+            Ok(driver) => driver,
+            Err(message) => {
+                eprintln!("sparkflash serve: {message}");
+                return ExitCode::from(EXIT_REFUSED);
+            }
+        };
     // The host path audits the checkpoint's headers and opens the shard index; the weight bytes
     // themselves are read per layer on first use, so this is the open cost, not a full load.
     crate::bootlog::info(
@@ -5604,7 +5613,7 @@ fn run_scripted(
 ) -> ExitCode {
     use sparkflash_api::engine::MockEngine;
     let pieces: Vec<&str> = scripted.pieces.iter().map(String::as_str).collect();
-    let mut engine = MockEngine::new(MODEL_ID)
+    let mut engine = MockEngine::new(served_descriptor(&options).id)
         .with_cluster_stats(ClusterStatsSnapshot::default())
         .with_capabilities(Capabilities::ALL)
         .content(&pieces)
@@ -7543,6 +7552,10 @@ pub(crate) mod continuous {
     }
 }
 
+/// The id a test driver serves under; no release is meant.
+#[cfg(test)]
+const TEST_MODEL_ID: &str = "test/reference-model";
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -7617,7 +7630,7 @@ mod tests {
             engram_dir: None,
             batch: None,
         };
-        ReferenceDriver::start(&recipe, REFERENCE_TENSOR_LIMIT, max_tokens)
+        ReferenceDriver::start(TEST_MODEL_ID, &recipe, REFERENCE_TENSOR_LIMIT, max_tokens)
             .expect("the synthetic driver starts")
     }
 
@@ -7632,7 +7645,7 @@ mod tests {
             engram_dir: None,
             batch: None,
         };
-        ReferenceDriver::start(&recipe, REFERENCE_TENSOR_LIMIT, max_tokens)
+        ReferenceDriver::start(TEST_MODEL_ID, &recipe, REFERENCE_TENSOR_LIMIT, max_tokens)
             .expect("the zero-weight driver starts")
     }
 
@@ -7647,7 +7660,7 @@ mod tests {
             engram_dir: None,
             batch: Some(max_batch),
         };
-        ReferenceDriver::start(&recipe, REFERENCE_TENSOR_LIMIT, max_tokens)
+        ReferenceDriver::start(TEST_MODEL_ID, &recipe, REFERENCE_TENSOR_LIMIT, max_tokens)
             .expect("the batched synthetic driver starts")
     }
 
@@ -7813,7 +7826,7 @@ mod tests {
             engram_dir: None,
             batch: None,
         };
-        ReferenceDriver::start(&recipe, REFERENCE_TENSOR_LIMIT, max_tokens)
+        ReferenceDriver::start(TEST_MODEL_ID, &recipe, REFERENCE_TENSOR_LIMIT, max_tokens)
             .expect("the panicking driver starts")
     }
 
@@ -7823,7 +7836,7 @@ mod tests {
             tools_offered: false,
             reply_prefix: None,
             request_id: "test-request".to_owned(),
-            model: MODEL_ID.to_owned(),
+            model: TEST_MODEL_ID.to_owned(),
             prompt_tokens: prompt.to_vec(),
             logprobs: LogprobsRequest::default(),
             vision: Vec::new(),
@@ -8476,14 +8489,15 @@ mod tests {
     async fn cluster_stats_report_only_what_this_process_can_see() {
         let driver = synthetic_driver(1);
         let snapshot = driver.cluster_stats();
-        assert_eq!(snapshot.model, MODEL_ID);
+        // The router stamps the served id and window (AppState::cluster_stats).
+        assert_eq!(snapshot.model, "");
         assert!(
             snapshot.nodes.is_empty(),
             "one process has no ranks to report: {:?}",
             snapshot.nodes
         );
         assert_eq!(snapshot.kv, empty_kv_snapshot());
-        assert_eq!(snapshot.max_seq_len, max_seq_len());
+        assert_eq!(snapshot.max_seq_len, 0);
         assert_eq!(snapshot.dspark, DSparkStepStats::default());
         assert_eq!(
             snapshot.transport,
@@ -8495,9 +8509,9 @@ mod tests {
     }
 
     #[test]
-    fn the_driver_reports_the_canonical_model_id() {
+    fn the_driver_reports_the_id_it_serves() {
         let driver = synthetic_driver(1);
-        assert_eq!(driver.model_id(), MODEL_ID);
+        assert_eq!(driver.model_id(), TEST_MODEL_ID);
     }
 
     /// No release carries a tiny fixture any more (doc 11 C2b): `--synthetic` is the V4.1
@@ -10224,7 +10238,9 @@ mod device_token_serve_tests {
             |_| None,
         );
         let state = served_state(
-            Arc::new(sparkflash_api::engine::MockEngine::new(MODEL_ID)),
+            Arc::new(sparkflash_api::engine::MockEngine::new(
+                descriptor.id.clone(),
+            )),
             Served {
                 codec: Arc::new(sparkflash_api::mock_codec::MockCodec),
                 descriptor,

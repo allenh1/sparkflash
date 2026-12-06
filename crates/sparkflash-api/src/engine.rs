@@ -37,17 +37,6 @@ use crate::telemetry_types::{
 };
 use crate::vision::VisionImage;
 
-/// Canonical Hugging Face model id served by this cluster.
-///
-/// Kept as a compatibility constant for the V4.1 default. A selected model's descriptor is the
-/// source of truth on the HTTP path; see [`crate::state::AppState::descriptor`].
-pub const MODEL_ID: &str = sparkflash_model::DEFAULT_MODEL_ID;
-/// Maximum context window of the V4.1 model, in tokens.
-///
-/// A selected model's [`sparkflash_model::ModelDescriptor::context_tokens`] is the source of
-/// truth; this constant is the default used by weight-free tests and the legacy helpers below.
-pub const MODEL_CONTEXT_TOKENS: usize = sparkflash_model::V41_CONTEXT_TOKENS;
-
 /// Environment variable that overrides the sequence length the server actually serves.
 pub const MAX_SEQ_LEN_ENV: &str = "SPARK_MAX_SEQ_LEN";
 
@@ -58,15 +47,6 @@ pub const MAX_SEQ_LEN_ENV: &str = "SPARK_MAX_SEQ_LEN";
 /// or one wider than the model's), rather than second-guessing an operator who really
 /// wants a deliberately tiny window.
 pub const MIN_SEQ_LEN: usize = 1;
-
-/// Parses a SPARK_MAX_SEQ_LEN value against the V4.1 window.
-///
-/// This is the compatibility wrapper; a model-aware caller uses [`parse_max_seq_len_within`]
-/// with its descriptor's `context_tokens`.
-#[must_use]
-pub fn parse_max_seq_len(raw: &str) -> Option<usize> {
-    parse_max_seq_len_within(raw, MODEL_CONTEXT_TOKENS)
-}
 
 /// Parses a SPARK_MAX_SEQ_LEN value, returning None when it must be ignored.
 ///
@@ -84,12 +64,6 @@ pub fn parse_max_seq_len_within(raw: &str, max_context: usize) -> Option<usize> 
         .parse::<usize>()
         .ok()
         .filter(|value| (MIN_SEQ_LEN..=max_context).contains(value))
-}
-
-/// The maximum sequence length in use for the V4.1 default, per DECISIONS.md D5.
-#[must_use]
-pub fn max_seq_len() -> usize {
-    max_seq_len_for(MODEL_CONTEXT_TOKENS)
 }
 
 /// The maximum sequence length in use for a model with `max_context` tokens.
@@ -113,15 +87,6 @@ pub fn max_seq_len_for(max_context: usize) -> usize {
         }
     }
 }
-/// The recipe-contract upper bound on a requested `max_tokens`.
-///
-/// The recipe uses 393,216 as its protocol upper bound; the actual generation is
-/// still lowered to the context left after the prompt by the router. The CLI's
-/// `--max-tokens` default uses the same ceiling so the serve cap cannot silently
-/// truncate a request the API advertises as legal.
-///
-/// A selected model's descriptor may narrow this; the HTTP path asks the descriptor.
-pub const MODEL_MAX_OUTPUT_TOKENS: usize = sparkflash_model::V41_MAX_OUTPUT_TOKENS;
 /// Value reported in the OpenAI `owned_by` field.
 pub const MODEL_OWNED_BY: &str = "sparkflash";
 
@@ -435,7 +400,8 @@ pub struct NodeStats {
 /// Cluster-wide telemetry snapshot returned by `GET /v1/cluster/stats`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ClusterStatsSnapshot {
-    /// Model id.
+    /// The served model id. The router stamps it from the served card
+    /// ([`crate::state::AppState::cluster_stats`]); an engine need not know it.
     pub model: String,
     /// Active fabric description.
     pub fabric_mode: String,
@@ -451,8 +417,9 @@ pub struct ClusterStatsSnapshot {
     pub dspark: DSparkStepStats,
     /// Timing snapshot.
     pub timing: RequestTimingStats,
-    /// Maximum sequence length in use: SPARK_MAX_SEQ_LEN, defaulting to
-    /// [`MODEL_CONTEXT_TOKENS`] when it is unset or unusable (DECISIONS.md D5).
+    /// Maximum sequence length in use: SPARK_MAX_SEQ_LEN within the served model's window,
+    /// else that window (DECISIONS.md D5). The router stamps it from the served card
+    /// ([`crate::state::AppState::cluster_stats`]); an engine leaves it 0.
     pub max_seq_len: usize,
 }
 
@@ -507,7 +474,7 @@ impl Default for ClusterStatsSnapshot {
             transport: RoceTransportStats::default(),
             dspark: DSparkStepStats::default(),
             timing: RequestTimingStats::default(),
-            max_seq_len: max_seq_len(),
+            max_seq_len: 0,
         }
     }
 }
@@ -528,7 +495,7 @@ impl ClusterStatsSnapshot {
             rail1_speed_mbps: 200_000,
         };
         Self {
-            model: MODEL_ID.to_owned(),
+            model: String::new(),
             fabric_mode: "Switched200G_DualRail_RoCEnante".to_owned(),
             nodes: vec![
                 node(0, "spark-0", 9.42),
@@ -587,7 +554,7 @@ impl ClusterStatsSnapshot {
                 decode_tok_per_s: 134.2,
                 min_rank_uma_free_gib: 9.42,
             },
-            max_seq_len: max_seq_len(),
+            max_seq_len: 0,
         }
     }
 }
@@ -1198,8 +1165,6 @@ impl InferenceEngine for MockEngine {
         let mut snapshot = self.cluster.clone();
         snapshot.model = self.model.clone();
         snapshot.kv = self.kv.snapshot();
-        // Refresh the configured window so the endpoint reports the value in use now.
-        snapshot.max_seq_len = max_seq_len();
         snapshot
     }
 
@@ -1265,6 +1230,9 @@ pub fn test_request(model: &str, thinking: bool) -> EngineRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The id a mock engine serves under in these tests; no release is meant.
+    const MODEL_ID: &str = "test/mock-model";
     use futures::StreamExt;
 
     fn request() -> EngineRequest {

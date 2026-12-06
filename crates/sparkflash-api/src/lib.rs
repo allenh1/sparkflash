@@ -51,8 +51,8 @@ pub mod vocab;
 pub use build::id as build_id;
 pub use engine::{
     Capabilities, Capability, ClusterStatsSnapshot, EngineEvent, EngineRequest, FinishReason,
-    InferenceEngine, LogprobAlternative, LogprobSelection, LogprobsRequest, MODEL_ID,
-    MissingCapability, MockEngine, NodeStats, PromptLogprobs, TokenLogprob, TokenString,
+    InferenceEngine, LogprobAlternative, LogprobSelection, LogprobsRequest, MissingCapability,
+    MockEngine, NodeStats, PromptLogprobs, TokenLogprob, TokenString,
 };
 pub use error::ApiError;
 pub use loop_abort::{LoopAbort, LoopAbortConfig, LoopAbortDetector};

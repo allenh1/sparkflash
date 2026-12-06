@@ -1199,10 +1199,8 @@ async fn models_round_trip() {
     let body = body_json(&bytes);
     assert_eq!(body["object"], "list");
     assert_eq!(body["data"][0]["id"], MODEL);
-    assert_eq!(
-        body["data"][0]["context_length"],
-        sparkflash_api::engine::max_seq_len()
-    );
+    let state = AppState::new(Arc::new(MockEngine::new(MODEL)), Arc::new(MockCodec));
+    assert_eq!(body["data"][0]["context_length"], state.max_seq_len());
     assert_eq!(
         body["data"][0]["capabilities"]["reasoning_effort"]["max"],
         100

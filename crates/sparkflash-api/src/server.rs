@@ -48,7 +48,7 @@ use crate::device_token::{
 };
 use crate::engine::{
     EngineEvent, EngineRequest, FinishReason, InferenceEngine, LogprobSelection, LogprobsRequest,
-    MODEL_MAX_OUTPUT_TOKENS, MODEL_OWNED_BY, PromptLogprobs, TokenLogprob,
+    MODEL_OWNED_BY, PromptLogprobs, TokenLogprob,
 };
 use crate::error::ApiError;
 use crate::image_carrier::find_image_carrier;
@@ -1151,32 +1151,6 @@ fn model_matches(requested: &str, engine_id: &str, aliases: &[String]) -> bool {
             .any(|alias| alias.eq_ignore_ascii_case(requested))
 }
 
-/// Resolves the requested output-token budget against the V4.1 ceiling.
-///
-/// This is the compatibility wrapper for tests and callers that have not selected a model. A
-/// serving path uses [`resolve_max_tokens_with_ceiling`] with the descriptor's ceiling.
-#[allow(dead_code)]
-fn resolve_max_tokens(
-    primary: Option<usize>,
-    primary_name: &'static str,
-    secondary: Option<usize>,
-    secondary_name: &'static str,
-    spec: ReasoningSpec,
-    prompt_tokens: usize,
-    context_limit: usize,
-) -> Result<usize, ApiError> {
-    resolve_max_tokens_with_ceiling(
-        primary,
-        primary_name,
-        secondary,
-        secondary_name,
-        spec,
-        prompt_tokens,
-        context_limit,
-        MODEL_MAX_OUTPUT_TOKENS,
-    )
-}
-
 /// Resolves the requested output-token budget.
 ///
 /// An absent budget means [`DEFAULT_NON_THINKING_MAX_TOKENS`],
@@ -1230,29 +1204,6 @@ fn resolve_max_tokens_for_messages_with_ceiling(
         context_limit,
         max_output_tokens,
         false,
-    )
-}
-
-/// Anthropic Messages with the V4.1 ceiling: the compatibility wrapper.
-#[allow(dead_code)]
-fn resolve_max_tokens_for_messages(
-    primary: Option<usize>,
-    primary_name: &'static str,
-    secondary: Option<usize>,
-    secondary_name: &'static str,
-    spec: ReasoningSpec,
-    prompt_tokens: usize,
-    context_limit: usize,
-) -> Result<usize, ApiError> {
-    resolve_max_tokens_for_messages_with_ceiling(
-        primary,
-        primary_name,
-        secondary,
-        secondary_name,
-        spec,
-        prompt_tokens,
-        context_limit,
-        MODEL_MAX_OUTPUT_TOKENS,
     )
 }
 
@@ -7052,7 +7003,7 @@ fn model_card(state: &AppState, created: u64) -> Value {
 }
 
 async fn cluster_stats(State(state): State<AppState>) -> Response {
-    Json(state.engine.cluster_stats()).into_response()
+    Json(state.cluster_stats()).into_response()
 }
 
 /// `POST /tokenize`: the checkpoint tokenizer's ids for a prompt or a rendered chat request.
@@ -7228,7 +7179,7 @@ async fn trace_dump() -> Result<Response, ApiError> {
 }
 
 async fn metrics(State(state): State<AppState>) -> Response {
-    let snapshot = state.engine.cluster_stats();
+    let snapshot = state.cluster_stats();
     state.metrics.observe_cluster(&snapshot, active_mask());
     let text = state.metrics.render();
     let mut response = Response::new(Body::from(text));
@@ -7351,6 +7302,53 @@ mod tests {
             policy.forced_prefix.as_deref(),
             Some("<|message_model|>a<|content_invoke_tool_json|>{\"name\":\"a\",\"args\":{")
         );
+    }
+
+    /// The output ceiling these tests resolve against (a 384K-token protocol bound).
+    const CEILING: usize = 393_216;
+
+    /// [resolve_max_tokens_with_ceiling] under [CEILING].
+    fn resolve_max_tokens(
+        primary: Option<usize>,
+        primary_name: &'static str,
+        secondary: Option<usize>,
+        secondary_name: &'static str,
+        spec: ReasoningSpec,
+        prompt_tokens: usize,
+        context_limit: usize,
+    ) -> Result<usize, ApiError> {
+        resolve_max_tokens_with_ceiling(
+            primary,
+            primary_name,
+            secondary,
+            secondary_name,
+            spec,
+            prompt_tokens,
+            context_limit,
+            CEILING,
+        )
+    }
+
+    /// [resolve_max_tokens_for_messages_with_ceiling] under [CEILING].
+    fn resolve_max_tokens_for_messages(
+        primary: Option<usize>,
+        primary_name: &'static str,
+        secondary: Option<usize>,
+        secondary_name: &'static str,
+        spec: ReasoningSpec,
+        prompt_tokens: usize,
+        context_limit: usize,
+    ) -> Result<usize, ApiError> {
+        resolve_max_tokens_for_messages_with_ceiling(
+            primary,
+            primary_name,
+            secondary,
+            secondary_name,
+            spec,
+            prompt_tokens,
+            context_limit,
+            CEILING,
+        )
     }
 
     fn spec(thinking: bool, effort: Option<u8>) -> ReasoningSpec {
@@ -7478,7 +7476,7 @@ mod tests {
             resolve_max_tokens(
                 None,
                 "max_tokens",
-                Some(MODEL_MAX_OUTPUT_TOKENS + 1),
+                Some(CEILING + 1),
                 "max_tokens",
                 spec(true, Some(50)),
                 1,
@@ -7506,14 +7504,14 @@ mod tests {
             resolve_max_tokens_for_messages(
                 None,
                 "max_tokens",
-                Some(MODEL_MAX_OUTPUT_TOKENS + 1),
+                Some(CEILING + 1),
                 "max_tokens",
                 spec(true, Some(50)),
                 10,
                 1_048_576,
             )
             .unwrap(),
-            MODEL_MAX_OUTPUT_TOKENS
+            CEILING
         );
         assert_eq!(
             resolve_max_tokens_for_messages(

@@ -1899,12 +1899,20 @@ fn boot_config(
             }
         ),
     );
+    // The rank holds no card: the window it logs is its configuration's (the trained length
+    // scaled by the RoPE factor), as SPARK_MAX_SEQ_LEN narrows it.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss
+    )]
+    let window = (config.original_seq_len as f64 * config.rope_factor) as usize;
     crate::bootlog::info(
         &role,
         "tp4_host.rs:984",
         format!(
             "Using max model len {} (trained {}, rope factor {})",
-            sparkflash_api::engine::max_seq_len(),
+            sparkflash_api::engine::max_seq_len_for(window),
             config.original_seq_len,
             config.rope_factor
         ),

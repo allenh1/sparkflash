@@ -254,7 +254,7 @@ fn engine_request(prompt: &[u32], max_tokens: usize) -> EngineRequest {
         tools_offered: false,
         reply_prefix: None,
         request_id: "tp4-test".to_owned(),
-        model: MODEL_ID.to_owned(),
+        model: TEST_MODEL_ID.to_owned(),
         prompt_tokens: prompt.to_vec(),
         logprobs: LogprobsRequest::default(),
         vision: Vec::new(),

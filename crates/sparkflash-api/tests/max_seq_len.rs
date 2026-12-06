@@ -26,17 +26,25 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt as _;
 use serde_json::{Value, json};
 use sparkflash_api::MockCodec;
-use sparkflash_api::engine::{MODEL_CONTEXT_TOKENS, MockEngine, max_seq_len, parse_max_seq_len};
+use sparkflash_api::engine::{MockEngine, max_seq_len_for, parse_max_seq_len_within};
 use sparkflash_api::server::router;
 use sparkflash_api::state::AppState;
+use sparkflash_model::ModelDescriptor;
 use tower::ServiceExt as _;
 
-const MODEL: &str = "deepseek-ai/DeepSeek-V4.1-Flash";
+const MODEL: &str = "test/windowed-model";
 const ENV: &str = "SPARK_MAX_SEQ_LEN";
+/// The served card's window: the override is honoured only within it.
+const WINDOW: usize = 65_536;
 
 fn app() -> Router {
+    let descriptor = ModelDescriptor {
+        context_tokens: WINDOW,
+        ..ModelDescriptor::for_id(MODEL)
+    };
     router(
         AppState::new(Arc::new(MockEngine::new(MODEL)), Arc::new(MockCodec))
+            .with_model_descriptor(Arc::new(descriptor))
             .with_fixed_time(1_700_000_000),
     )
 }
@@ -80,81 +88,73 @@ fn clear_env() {
 
 #[test]
 fn boundary_values_are_accepted_or_rejected_explicitly() {
-    assert_eq!(
-        MODEL_CONTEXT_TOKENS, 1_048_576,
-        "D5 sets the default window"
-    );
+    let parse = |raw: &str| parse_max_seq_len_within(raw, WINDOW);
     // Exactly the model window is legal; one token more is not a window we have.
-    assert_eq!(parse_max_seq_len("1048576"), Some(1_048_576));
-    assert_eq!(parse_max_seq_len("1048577"), None);
-    assert_eq!(parse_max_seq_len(&usize::MAX.to_string()), None);
+    assert_eq!(parse("65536"), Some(65_536));
+    assert_eq!(parse("65537"), None);
+    assert_eq!(parse(&usize::MAX.to_string()), None);
     // usize::from_str accepts a leading sign, so the digits are checked first.
-    assert_eq!(parse_max_seq_len("+131072"), None);
-    assert_eq!(parse_max_seq_len("-1"), None);
+    assert_eq!(parse("+32768"), None);
+    assert_eq!(parse("-1"), None);
     // Underscore separators are not decimal digits.
-    assert_eq!(parse_max_seq_len("1_048_576"), None);
-    assert_eq!(parse_max_seq_len("0"), None);
-    assert_eq!(parse_max_seq_len(""), None);
-    assert_eq!(parse_max_seq_len("not-a-number"), None);
+    assert_eq!(parse("65_536"), None);
+    assert_eq!(parse("0"), None);
+    assert_eq!(parse(""), None);
+    assert_eq!(parse("not-a-number"), None);
     // Surrounding whitespace survives shell quoting, so it is tolerated.
-    assert_eq!(parse_max_seq_len("131072\n"), Some(131_072));
-    assert_eq!(parse_max_seq_len("  131072  "), Some(131_072));
+    assert_eq!(parse("32768\n"), Some(32_768));
+    assert_eq!(parse("  32768  "), Some(32_768));
 }
 
 #[tokio::test]
 async fn spark_max_seq_len_overrides_the_served_window() {
     clear_env();
-    assert_eq!(max_seq_len(), MODEL_CONTEXT_TOKENS);
-    assert_eq!(served_context_length().await, json!(MODEL_CONTEXT_TOKENS));
-    assert_eq!(
-        served_cluster_max_seq_len().await,
-        json!(MODEL_CONTEXT_TOKENS)
-    );
+    assert_eq!(max_seq_len_for(WINDOW), WINDOW);
+    assert_eq!(served_context_length().await, json!(WINDOW));
+    assert_eq!(served_cluster_max_seq_len().await, json!(WINDOW));
 
     // A usable override reaches both endpoints.
-    set_env("262144");
-    assert_eq!(max_seq_len(), 262_144);
-    assert_eq!(served_context_length().await, json!(262_144));
-    assert_eq!(served_cluster_max_seq_len().await, json!(262_144));
+    set_env("16384");
+    assert_eq!(max_seq_len_for(WINDOW), 16_384);
+    assert_eq!(served_context_length().await, json!(16_384));
+    assert_eq!(served_cluster_max_seq_len().await, json!(16_384));
 
     // Exactly the model window is accepted.
-    set_env("1048576");
-    assert_eq!(max_seq_len(), 1_048_576);
-    assert_eq!(served_context_length().await, json!(1_048_576));
-    assert_eq!(served_cluster_max_seq_len().await, json!(1_048_576));
+    set_env("65536");
+    assert_eq!(served_context_length().await, json!(WINDOW));
+    assert_eq!(served_cluster_max_seq_len().await, json!(WINDOW));
 
-    // Everything unusable falls back to the default instead of being advertised.
+    // Everything unusable falls back to the window instead of being advertised.
     let oversized = usize::MAX.to_string();
     for rejected in [
-        "1048577",
+        "65537",
         oversized.as_str(),
-        "+131072",
+        "+32768",
         "-1",
-        "1_048_576",
+        "65_536",
         "0",
         "",
         "not-a-number",
     ] {
         set_env(rejected);
-        assert_eq!(max_seq_len(), MODEL_CONTEXT_TOKENS, "rejected {rejected:?}");
+        assert_eq!(max_seq_len_for(WINDOW), WINDOW, "rejected {rejected:?}");
         assert_eq!(
             served_context_length().await,
-            json!(MODEL_CONTEXT_TOKENS),
+            json!(WINDOW),
             "rejected {rejected:?}"
         );
         assert_eq!(
             served_cluster_max_seq_len().await,
-            json!(MODEL_CONTEXT_TOKENS),
+            json!(WINDOW),
             "rejected {rejected:?}"
         );
     }
 
     // A trailing newline or space is tolerated.
-    set_env("131072\n");
-    assert_eq!(max_seq_len(), 131_072);
-    assert_eq!(served_context_length().await, json!(131_072));
-    assert_eq!(served_cluster_max_seq_len().await, json!(131_072));
+    set_env("32768\n");
+    assert_eq!(served_context_length().await, json!(32_768));
+    assert_eq!(served_cluster_max_seq_len().await, json!(32_768));
 
     clear_env();
-    assert_eq!(max_seq_len(), MODEL_CONTEXT_TOKENS);
+    assert_eq!(served_context_length().await, json!(WINDOW));
 }
