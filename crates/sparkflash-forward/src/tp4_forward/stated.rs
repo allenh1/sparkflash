@@ -5548,9 +5548,8 @@ mod tests {
 
     #[test]
     fn a2_shared_indexer_layer_allocates_no_indexer_regions() {
-        const TINY: &str = include_str!(
-            "../../../sparkflash-engine/tests/fixtures/glm-tiny/config.json"
-        );
+        const TINY: &str =
+            include_str!("../../../sparkflash-engine/tests/fixtures/glm-tiny/config.json");
         let plan = sparkflash_ops::engine_plan::EnginePlan::from_json(
             TINY,
             sparkflash_model::Target::Sm121,

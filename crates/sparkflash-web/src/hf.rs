@@ -882,10 +882,10 @@ pub(crate) mod tests {
     /// the real geometry; any other `model_type` gets a bare document.
     fn released_document(model_type: &str) -> String {
         match model_type {
-            "deepseek_v41" => include_str!(
-                "../../sparkflash-engine/config/deepseek_v41_flash.released.json"
-            )
-            .to_owned(),
+            "deepseek_v41" => {
+                include_str!("../../sparkflash-engine/config/deepseek_v41_flash.released.json")
+                    .to_owned()
+            }
             "glm5_next" => include_str!("../../../models/configs/glm53_flash.hf.json").to_owned(),
             "qwen4_exp" => {
                 include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json").to_owned()
@@ -1118,9 +1118,7 @@ pub(crate) mod tests {
             ),
             (
                 "deepseek",
-                include_str!(
-                    "../../sparkflash-engine/config/deepseek_v41_flash.released.json"
-                ),
+                include_str!("../../sparkflash-engine/config/deepseek_v41_flash.released.json"),
             ),
         ] {
             let check = fit::launch_check(text);

@@ -5269,9 +5269,7 @@ mod tests {
         for text in [
             include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json"),
             include_str!("../../../models/configs/glm53_flash.hf.json"),
-            include_str!(
-                "../../sparkflash-engine/config/deepseek_v41_flash.released.json"
-            ),
+            include_str!("../../sparkflash-engine/config/deepseek_v41_flash.released.json"),
         ] {
             let root: Value = serde_json::from_str(text).expect("released JSON");
             assert!(
@@ -5286,9 +5284,7 @@ mod tests {
     const RELEASED: [(&str, &str); 7] = [
         (
             "deepseek",
-            include_str!(
-                "../../sparkflash-engine/config/deepseek_v41_flash.released.json"
-            ),
+            include_str!("../../sparkflash-engine/config/deepseek_v41_flash.released.json"),
         ),
         (
             "dory",
@@ -5384,9 +5380,7 @@ mod tests {
         use crate::image_processor::{Delimiter, ImagePlan, SpanShape};
         for (config, plan, patch, merge, enclosed) in [
             (
-                include_str!(
-                    "../../sparkflash-engine/config/deepseek_v41_flash.released.json"
-                ),
+                include_str!("../../sparkflash-engine/config/deepseek_v41_flash.released.json"),
                 "pad_to_grid",
                 14,
                 3,

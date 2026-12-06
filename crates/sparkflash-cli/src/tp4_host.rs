@@ -1843,9 +1843,7 @@ fn checkpoint_config(directory: &std::path::Path) -> Result<ModelConfig, String>
 }
 
 /// Writes the deterministic 40-layer twin fixture and its index.
-fn write_twin_fixture(
-    dir: &Path,
-) -> Result<sparkflash_engine::checkpoint::FixtureSummary, String> {
+fn write_twin_fixture(dir: &Path) -> Result<sparkflash_engine::checkpoint::FixtureSummary, String> {
     sparkflash_engine::checkpoint::write_twin_fixture(dir, &twin_config())
 }
 

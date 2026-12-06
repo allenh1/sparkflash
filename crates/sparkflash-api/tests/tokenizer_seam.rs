@@ -30,9 +30,7 @@ use serde_json::{Value, json};
 use sparkflash_api::engine::{Capabilities, ClusterStatsSnapshot, MockEngine};
 use sparkflash_api::server::router;
 use sparkflash_api::state::AppState;
-use sparkflash_engine::encoding::{
-    TokenizerSeam, TokenizerSeamError, reference_tokenizer_path,
-};
+use sparkflash_engine::encoding::{TokenizerSeam, TokenizerSeamError, reference_tokenizer_path};
 use tower::ServiceExt as _;
 
 const MODEL: &str = "deepseek-ai/DeepSeek-V4.1-Flash";

@@ -486,9 +486,7 @@ mod tests {
     const CARRIED: &[(&str, &str)] = &[
         (
             "DeepSeek-V4.1-Flash",
-            include_str!(
-                "../../sparkflash-engine/config/deepseek_v41_flash.released.json"
-            ),
+            include_str!("../../sparkflash-engine/config/deepseek_v41_flash.released.json"),
         ),
         (
             "GLM-5.3-Flash",

@@ -875,9 +875,7 @@ pub fn handles() -> KernelHandles {
     #[cfg(any(test, feature = "test-support"))]
     {
         if let Ok(plan) = EnginePlan::from_json(
-            include_str!(
-                "../../sparkflash-engine/config/deepseek_v41_flash.released.json"
-            ),
+            include_str!("../../sparkflash-engine/config/deepseek_v41_flash.released.json"),
             Target::Sm121,
             4,
             0,
@@ -1222,9 +1220,7 @@ pub fn description() -> &'static Description {
         // The vendored released document is the plan's own input, so a dependent crate's unit
         // test resolves the released description without the 510 GB checkpoint on disk.
         let plan = EnginePlan::from_json(
-            include_str!(
-                "../../sparkflash-engine/config/deepseek_v41_flash.released.json"
-            ),
+            include_str!("../../sparkflash-engine/config/deepseek_v41_flash.released.json"),
             Target::Sm121,
             4,
             0,
@@ -2686,9 +2682,8 @@ mod tests {
     fn only_a_grouped_query_copy_is_a_stated_stage() {
         const QWEN: &str = include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json");
         const GLM: &str = include_str!("../../../models/configs/glm53_flash.hf.json");
-        const RELEASED: &str = include_str!(
-            "../../sparkflash-engine/config/deepseek_v41_flash.released.json"
-        );
+        const RELEASED: &str =
+            include_str!("../../sparkflash-engine/config/deepseek_v41_flash.released.json");
         for world in [1, 4] {
             let plan = |json: &str| {
                 EnginePlan::from_json(json, Target::Sm121, world, 0).expect("the plan")

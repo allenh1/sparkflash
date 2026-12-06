@@ -312,8 +312,7 @@ fn open_dsml(path: &Path, _: &Architecture) -> Result<Arc<dyn PromptCodec>, Stri
         .map_err(|error| format!("{}: {error}", path.display()))?;
     eprintln!("sparkflash serve: {line}");
     Ok(Arc::new(
-        sparkflash_engine::encoding::TokenizerSeam::new(tokenizer)
-            .with_release(release),
+        sparkflash_engine::encoding::TokenizerSeam::new(tokenizer).with_release(release),
     ))
 }
 
@@ -970,9 +969,7 @@ mod tests {
             ),
             (
                 "deepseek",
-                include_str!(
-                    "../../../sparkflash-engine/config/deepseek_v41_flash.released.json"
-                ),
+                include_str!("../../../sparkflash-engine/config/deepseek_v41_flash.released.json"),
             ),
         ] {
             let architecture = sparkflash_model::Architecture::from_json(config).expect(name);

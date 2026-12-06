@@ -30,8 +30,8 @@ use sparkflash_api::engine::{
 };
 use sparkflash_api::server::router;
 use sparkflash_api::state::AppState;
-use sparkflash_model::vision::{PreparedImage, VisionCodec as _, VisionOptions};
 use sparkflash_engine::encoding::{TokenizerSeam, reference_tokenizer_path};
+use sparkflash_model::vision::{PreparedImage, VisionCodec as _, VisionOptions};
 use sparkflash_vision::DecodeLimits;
 use tower::ServiceExt as _;
 

@@ -378,9 +378,8 @@ mod tests {
     /// configurations: the base writes their tensors from the layout).
     const QWEN_TINY: &str =
         include_str!("../../sparkflash-engine/tests/fixtures/qwen38-tiny/config.json");
-    const QWEN_TINY_FP8: &str = include_str!(
-        "../../sparkflash-engine/tests/fixtures/qwen38-tiny-fp8/config.json"
-    );
+    const QWEN_TINY_FP8: &str =
+        include_str!("../../sparkflash-engine/tests/fixtures/qwen38-tiny-fp8/config.json");
 
     /// Write a tiny Qwen3.8 checkpoint into `directory`: `document` with its `text_config`
     /// fields overridden, every tensor its layout plans (`write_described_checkpoint`).
@@ -393,13 +392,8 @@ mod tests {
         fs::write(directory.join("config.json"), config.to_string()).expect("the config writes");
         let architecture = sparkflash_model::Architecture::from_checkpoint_dir(directory)
             .expect("the tiny Qwen parses");
-        sparkflash_engine::checkpoint::write_described_checkpoint(
-            directory,
-            &architecture,
-            7,
-            1,
-        )
-        .expect("the tiny writes");
+        sparkflash_engine::checkpoint::write_described_checkpoint(directory, &architecture, 7, 1)
+            .expect("the tiny writes");
     }
 
     fn write_tiny_safetensors(dir: &Path) {
@@ -461,9 +455,7 @@ mod tests {
         // states (doc 11 W2b): a checkpoint with no description has no rows.
         fs::write(
             dir.join("config.json"),
-            include_str!(
-                "../../sparkflash-engine/config/deepseek_v41_flash.released.json"
-            ),
+            include_str!("../../sparkflash-engine/config/deepseek_v41_flash.released.json"),
         )
         .expect("write config.json");
     }
@@ -554,9 +546,8 @@ mod tests {
     /// rank-file layout, is refused by name rather than accepted and dropped.
     #[test]
     fn an_inkling_checkpoint_converts_through_the_base_converter() {
-        const CONFIG: &str = include_str!(
-            "../../sparkflash-engine/tests/fixtures/inkling-tiny/config.json"
-        );
+        const CONFIG: &str =
+            include_str!("../../sparkflash-engine/tests/fixtures/inkling-tiny/config.json");
         const QUANT: &str = include_str!("../../../models/configs/inkling2_small.hf_quant.json");
         let directory = tempfile::tempdir().expect("a temporary directory");
         // The tiny's 32-wide experts hold one MXFP8 scale column a down row, which no split

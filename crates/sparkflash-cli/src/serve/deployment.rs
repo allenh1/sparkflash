@@ -466,9 +466,8 @@ mod tests {
     const DORY: &str = include_str!(
         "../../../sparkflash-model-dory/config/nvidia_nemotron_labs_dory1_0_4b_bf16.hf.json"
     );
-    const DEEPSEEK: &str = include_str!(
-        "../../../sparkflash-engine/config/deepseek_v41_flash.released.json"
-    );
+    const DEEPSEEK: &str =
+        include_str!("../../../sparkflash-engine/config/deepseek_v41_flash.released.json");
 
     fn args(extra: &[&str]) -> ServeArgs {
         ServeArgs::try_parse_from(std::iter::once("sparkflash serve").chain(extra.iter().copied()))

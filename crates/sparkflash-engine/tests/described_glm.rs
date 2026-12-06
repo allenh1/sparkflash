@@ -181,9 +181,7 @@ fn the_expanded_mla_form_meets_the_absorbed_form_as_a_reorder() {
         let tensor = row
             .tensors()
             .iter()
-            .find(|tensor| {
-                tensor.name() == sparkflash_engine::forward::boundary::ATTENTION_OUT
-            })
+            .find(|tensor| tensor.name() == sparkflash_engine::forward::boundary::ATTENTION_OUT)
             .expect("the block's attention output");
         attention.push(tensor.data().as_f32().expect("f32 rows").to_vec());
         drop(scratch);

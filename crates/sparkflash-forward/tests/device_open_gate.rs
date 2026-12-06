@@ -28,13 +28,13 @@
 
 use std::path::{Path, PathBuf};
 
-use sparkflash_forward::{plan, tp4_resident, tp4_tail};
 use sparkflash_device::resident::{HeaderEntry, OperandLayout, ResidentPlan};
+use sparkflash_engine::config::ModelConfig;
+use sparkflash_engine::tensor::TensorPlan;
+use sparkflash_forward::{plan, tp4_resident, tp4_tail};
 use sparkflash_kernels::moe_routed_device::MoeRoutedGeometry;
 use sparkflash_kernels::{baseline, head_screen_ref, lm_head_ref};
 use sparkflash_model::{Part, Target};
-use sparkflash_engine::config::ModelConfig;
-use sparkflash_engine::tensor::TensorPlan;
 use sparkflash_ops::engine_plan::EnginePlan;
 
 /// The worlds the device arm is measured at.

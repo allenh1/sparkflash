@@ -203,9 +203,7 @@ mod tests {
         assert_eq!(get("speculation.band_rows").value, DefaultValue::Count(16));
         for default in DEFAULTS {
             assert!(
-                default
-                    .site
-                    .starts_with("crates/sparkflash-forward/"),
+                default.site.starts_with("crates/sparkflash-forward/"),
                 "{} cites {}",
                 default.key,
                 default.site

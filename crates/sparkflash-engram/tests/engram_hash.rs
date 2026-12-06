@@ -722,9 +722,7 @@ fn released_config() -> sparkflash_engine::config::ModelConfig {
 /// tables, and it checks the NumPy multiplier port against the reference's own output.
 #[test]
 fn the_configuration_hash_matches_the_reference_for_the_released_model() {
-    use sparkflash_engine::forward::engram::{
-        HASH_SENTINEL, check_token_map, ngram_hashes_mapped,
-    };
+    use sparkflash_engine::forward::engram::{HASH_SENTINEL, check_token_map, ngram_hashes_mapped};
     let config = released_config();
     let token_map = sparkflash_engram::compress::compressed_token_map_json(tokenizer_path())
         .expect("the map builds");

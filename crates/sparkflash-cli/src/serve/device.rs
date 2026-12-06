@@ -56,8 +56,8 @@ use sparkflash_api::engine::{
 };
 use sparkflash_api::reply::ReasoningIds;
 use sparkflash_api::telemetry_types::DSparkStepStats;
-use sparkflash_model::numerics::ConfigKey;
 use sparkflash_engine::encoding::{HfTokenizerEncoder, TokenizerSeam};
+use sparkflash_model::numerics::ConfigKey;
 
 use super::{
     ENGINE_ERROR_CODE, ENGINE_GONE_CODE, EXIT_REFUSED, REFUSED_CODE, RequestTiming, RunSummary,
@@ -1501,15 +1501,14 @@ fn epoch_args(
     chain_args(checkpoint, options.tokenizer.clone(), tp4, device)
 }
 
-/// The tokenizer a device serve reads: `--tokenizer` when given; else, for a checkpoint whose
-/// layout does not name DeepSeek's `dsml` prompt format, the file the checkpoint ships (`tokenizer.json`, or the
-/// `tokenizer-compat/tokenizer.json` a release whose own tokenizer is not a HuggingFace file
-/// puts beside it); else the staged reference tokenizer ([`default_tokenizer`]).
+/// The tokenizer a device serve reads: `--tokenizer` when given; else the file the checkpoint
+/// ships (`tokenizer.json`, or the `tokenizer-compat/tokenizer.json` a release whose own tokenizer
+/// is not a HuggingFace file puts beside it); else the staged reference tokenizer
+/// ([`default_tokenizer`]) for a checkpoint directory that carries none.
 ///
-/// DeepSeek keeps the staged file first because its deployments stage it and its checkpoint
-/// directories need not carry one. Every other family used to need the flag on every launch,
-/// and a launch without it either failed or, beside a staged DeepSeek file, read the wrong
-/// vocabulary until the codec refused it.
+/// Every layout reads its checkpoint's own file first (S7, D238). DeepSeek's used to take the
+/// staged file first, which named a model's prompt format in the build; its checkpoints ship the
+/// same bytes as the staged file, so its serves read the same vocabulary either way.
 fn serve_tokenizer(
     configured: Option<PathBuf>,
     checkpoint: Option<&std::path::Path>,
@@ -1518,18 +1517,6 @@ fn serve_tokenizer(
         return Ok(path);
     }
     let own = checkpoint.and_then(|checkpoint| {
-        let architecture = sparkflash_model::Architecture::from_checkpoint_dir(checkpoint).ok()?;
-        let layout = sparkflash_model::layout::matching(&architecture)
-            .ok()
-            .flatten();
-        let staged_first = layout
-            .as_ref()
-            .and_then(|layout| layout.prompt.as_ref())
-            .and_then(|prompt| prompt.dialect.as_deref())
-            == Some("dsml");
-        if staged_first {
-            return None;
-        }
         ["tokenizer.json", "tokenizer-compat/tokenizer.json"]
             .iter()
             .map(|name| checkpoint.join(name))
@@ -1908,6 +1895,29 @@ mod tests {
     use super::*;
     use sparkflash_engine::encoding::{load_hf_tokenizer, reference_tokenizer_path};
     use std::net::TcpStream;
+
+    #[test]
+    fn a_checkpoint_serves_its_own_tokenizer_whatever_its_layout() {
+        // S7 (D238): no prompt format takes the staged file first; the flag still wins.
+        let dir = tempfile::tempdir().expect("a temporary checkpoint");
+        let compat = dir.path().join("tokenizer-compat");
+        std::fs::create_dir(&compat).expect("the compat directory");
+        std::fs::write(compat.join("tokenizer.json"), "{}").expect("the compat tokenizer");
+        assert_eq!(
+            serve_tokenizer(None, Some(dir.path())),
+            Ok(compat.join("tokenizer.json"))
+        );
+        std::fs::write(dir.path().join("tokenizer.json"), "{}").expect("the own tokenizer");
+        assert_eq!(
+            serve_tokenizer(None, Some(dir.path())),
+            Ok(dir.path().join("tokenizer.json"))
+        );
+        let flag = PathBuf::from("/models/elsewhere/tokenizer.json");
+        assert_eq!(
+            serve_tokenizer(Some(flag.clone()), Some(dir.path())),
+            Ok(flag)
+        );
+    }
 
     #[test]
     fn a_control_frame_the_sockets_cannot_hold_does_not_wait_for_the_worker() {
@@ -2415,9 +2425,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("a temporary checkpoint");
         std::fs::write(
             dir.path().join(crate::serve::CHECKPOINT_CONFIG_NAME),
-            include_str!(
-                "../../../sparkflash-forward/tests/fixtures/second-shape/config.json"
-            ),
+            include_str!("../../../sparkflash-forward/tests/fixtures/second-shape/config.json"),
         )
         .expect("the second-shape configuration");
         let device = DeviceServeOptions {

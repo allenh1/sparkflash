@@ -35,9 +35,9 @@
 
 use std::path::{Path, PathBuf};
 
-use sparkflash_forward::tp4_operands::RELEASED_PLAN_HASH;
 use sparkflash_device::converted::{load_checkpoint_headers_once, plan_rank_file};
 use sparkflash_device::resident::ResidentPlan;
+use sparkflash_forward::tp4_operands::RELEASED_PLAN_HASH;
 
 const WORLDS: [usize; 3] = [1, 2, 4];
 
@@ -217,8 +217,7 @@ fn every_release_keeps_its_pinned_plans() {
                     "--evidence-dir",
                     evidence.path().to_str().expect("a UTF-8 path"),
                 ];
-                let loader = match sparkflash_forward::tp4_resident::setup_for_chain(&argv)
-                {
+                let loader = match sparkflash_forward::tp4_resident::setup_for_chain(&argv) {
                     Ok((setup, _source)) => setup.plan,
                     Err(error) => {
                         failures.push(format!("{at}: the loader's plan: {error}"));
