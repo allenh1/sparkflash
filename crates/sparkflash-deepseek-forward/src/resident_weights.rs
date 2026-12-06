@@ -923,6 +923,24 @@ pub fn bind_rank_attention(
                 bound.insert(shard.name.clone(), (weight.ptr, scales.ptr));
             }
             None => {
+                if let Some((cols, inner)) = sparkflash_device::arena::b12x_hostw_layout(shard) {
+                    let expected = b12x_buffer_bytes(cols, inner) * 2;
+                    if weight.layout != TensorLayout::B12xBf16 {
+                        return Err(format!(
+                            "{}: arena slice has layout {}, expected B12xBf16 for BF16 attention",
+                            shard.name,
+                            weight.layout.as_str()
+                        ));
+                    }
+                    if weight.bytes != expected {
+                        return Err(format!(
+                            "{}: arena slice is {} bytes but the {cols}x{inner} B12x BF16 payload is {expected}",
+                            shard.name, weight.bytes
+                        ));
+                    }
+                    bound.insert(shard.name.clone(), (weight.ptr, weight.ptr));
+                    continue;
+                }
                 let expected = shard.stored_bytes as usize;
                 if weight.bytes != expected {
                     return Err(format!(
@@ -1275,6 +1293,15 @@ fn bind_plan_pair(
             sparkflash_device::arena::moe_padded_640_layout(shard)
     {
         rows * padded_row
+    } else if let Some((cols, inner)) = sparkflash_device::arena::b12x_hostw_layout(shard) {
+        if weight.layout != TensorLayout::B12xBf16 {
+            return Err(format!(
+                "{}: arena slice has layout {}, expected B12xBf16 for BF16 attention",
+                shard.name,
+                weight.layout.as_str()
+            ));
+        }
+        b12x_buffer_bytes(cols, inner) * 2
     } else {
         match sparkflash_device::arena::b12x_layout(shard) {
             Some((cols, inner, _block)) => b12x_buffer_bytes(cols, inner),

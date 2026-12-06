@@ -707,6 +707,21 @@ fn stored_formats(
             scale_shapes.insert(scale_name, tensor.shape.clone());
         }
     }
+    let packed = architecture
+        .quantization
+        .method
+        .as_deref()
+        .is_some_and(|method| method.eq_ignore_ascii_case("packed-bf16"));
+    let arranged = |dtype: LayoutDtype, stored: StoredFormat| {
+        if packed
+            && dtype == LayoutDtype::Dense
+            && stored.values() == sparkflash_model::format::FormatValues::Bf16
+        {
+            stored.with_layout(sparkflash_model::format::FormatLayout::Packed)
+        } else {
+            stored
+        }
+    };
     for tensor in tensors {
         let block = match tensor.stack {
             StackKind::Draft | StackKind::Vision | StackKind::Audio => None,
@@ -769,13 +784,14 @@ fn stored_formats(
         {
             add_format(
                 shared_expert_totals.entry(block).or_default(),
-                format,
+                arranged(tensor.dtype, format),
                 elements,
             );
         }
         let Some(format) = format else {
             continue;
         };
+        let format = arranged(tensor.dtype, format);
         add_format(
             totals.entry((tensor.part, block)).or_default(),
             format,
@@ -792,37 +808,17 @@ fn stored_formats(
     // A part's format is the one its claimed bytes mostly use: a router's bf16 row beside 256
     // NVFP4 experts does not make the block bf16. An exact tie keeps the later declaration, so a
     // part that states two same-sized classes is reported by the last one the layout names.
-    //
-    // The packed word form is the one arrangement the release's format word cannot express: the
-    // configuration says `packed-bf16`, and every BF16 format the layout resolved is that same
-    // arithmetic in the packed layout. The device loader must arrange it before a body reads it.
-    let packed = architecture
-        .quantization
-        .method
-        .as_deref()
-        .is_some_and(|method| method.eq_ignore_ascii_case("packed-bf16"));
-    let arranged = |stored: StoredFormat| {
-        if packed && stored.values() == sparkflash_model::format::FormatValues::Bf16 {
-            stored.with_layout(sparkflash_model::format::FormatLayout::Packed)
-        } else {
-            stored
-        }
-    };
     let formats = totals
         .into_iter()
-        .filter_map(|(key, entries)| winning_format(entries).map(|format| (key, arranged(format))))
+        .filter_map(|(key, entries)| winning_format(entries).map(|format| (key, format)))
         .collect();
     let shared = shared_totals
         .into_iter()
-        .filter_map(|(part, entries)| {
-            winning_format(entries).map(|format| (part, arranged(format)))
-        })
+        .filter_map(|(part, entries)| winning_format(entries).map(|format| (part, format)))
         .collect();
     let shared_expert = shared_expert_totals
         .into_iter()
-        .filter_map(|(block, entries)| {
-            winning_format(entries).map(|format| (block, arranged(format)))
-        })
+        .filter_map(|(block, entries)| winning_format(entries).map(|format| (block, format)))
         .collect();
     Ok((formats, shared, shared_expert))
 }
@@ -1515,13 +1511,17 @@ fn format_for(
     resolve_stored_format(architecture, formats, shared, part, block)
 }
 
-fn arranged_format(architecture: &Architecture, stored: StoredFormat) -> StoredFormat {
+fn arranged_format(architecture: &Architecture, part: Part, stored: StoredFormat) -> StoredFormat {
     let packed = architecture
         .quantization
         .method
         .as_deref()
         .is_some_and(|method| method.eq_ignore_ascii_case("packed-bf16"));
-    if packed && stored.values() == sparkflash_model::format::FormatValues::Bf16 {
+    let dense_part = matches!(
+        part,
+        Part::MlaAttention | Part::DenseMlp | Part::DenseGemm | Part::SparseIndexer | Part::Mtp
+    );
+    if packed && dense_part && stored.values() == sparkflash_model::format::FormatValues::Bf16 {
         stored.with_layout(sparkflash_model::format::FormatLayout::Packed)
     } else {
         stored
@@ -1554,11 +1554,11 @@ fn resolve_stored_format(
                     .iter()
                     .find(|range| range.covers(layer))
             {
-                return Some(arranged_format(architecture, range.format));
+                return Some(arranged_format(architecture, part, range.format));
             }
             architecture
                 .stored_format(part)
-                .map(|fmt| arranged_format(architecture, fmt.stored_format()))
+                .map(|fmt| arranged_format(architecture, part, fmt.stored_format()))
         })
 }
 
@@ -2131,6 +2131,44 @@ mod tests {
             resolve_stored_format(&arch, &formats, &shared, Part::Csa2Compression, Some(1)),
             Some(StoredFormat::MXFP8_32),
             "CSA2 compression still shares its compressor format across blocks"
+        );
+    }
+
+    #[test]
+    fn packed_bf16_only_marks_dense_parts_as_packed() {
+        let mut value: serde_json::Value = serde_json::from_str(include_str!(
+            "../../sparkflash-model-glm5-next/config/glm53_flash.hf.json"
+        ))
+        .expect("glm53 json");
+        value["quantization_config"] = serde_json::json!({
+            "quant_method": "packed-bf16",
+            "weight_block_size": [32, 32]
+        });
+        let arch = Architecture::from_json(&value.to_string()).expect("packed-bf16 config");
+        let (formats, shared, _) = stored_formats(&arch).expect("stored_formats");
+        assert_eq!(
+            resolve_stored_format(&arch, &formats, &shared, Part::MlaAttention, Some(3)),
+            Some(StoredFormat::PACKED_BF16)
+        );
+        assert_eq!(
+            resolve_stored_format(&arch, &formats, &shared, Part::DenseMlp, Some(0)),
+            Some(StoredFormat::PACKED_BF16)
+        );
+        assert_eq!(
+            resolve_stored_format(&arch, &formats, &shared, Part::Embedding, None),
+            Some(StoredFormat::BF16)
+        );
+        assert_eq!(
+            resolve_stored_format(&arch, &formats, &shared, Part::LmHead, None),
+            Some(StoredFormat::BF16)
+        );
+        assert_eq!(
+            resolve_stored_format(&arch, &formats, &shared, Part::RmsNorm, None),
+            Some(StoredFormat::BF16)
+        );
+        assert_eq!(
+            resolve_stored_format(&arch, &formats, &shared, Part::HyperConnection, Some(0)),
+            Some(StoredFormat::BF16)
         );
     }
 }

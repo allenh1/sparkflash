@@ -7859,7 +7859,14 @@ fn build_shared_expert_device(
     for (layer, gather) in shared.iter().enumerate() {
         let source: &dyn WeightSource = &gather.source;
         let base = crate::plan::layer_prefix(layer, "ffn.shared_experts");
-        let shared_format = crate::plan::description().values().dense_format();
+        let shared_format = crate::plan::shared_expert_format(layer)
+            .map_err(|error| format!("shared expert (device): layer {layer}: {error}"))?;
+        if !sparkflash_device::arena::reads_b12x(Some(shared_format)) {
+            return Err(format!(
+                "shared expert (device): layer {layer} is {}, which has no B12x device body yet",
+                shared_format.describe()
+            ));
+        }
         let (s1, s3, s2) =
             crate::moe_device::read_shared_scale_grids(source, base, inter, dim, shared_format)
                 .map_err(|error| {

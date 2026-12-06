@@ -136,7 +136,7 @@ def variant_config(name: str, out: Path) -> Path:
             # unquantized BF16 class has no scale plane at all, so it keeps the fixture's
             # 32 x 32 declaration.
             if block is None:
-                block = 32 if declared["quant_method"] in ("bf16", "packed-bf16") else TILE_BLOCK
+                block = 32 if declared["quant_method"] in ("bf16", "packed-bf16") else 128
             quantization["weight_block_size"] = [block, block]
     path = out / f"config-{name}.json"
     path.write_text(json.dumps(document, indent=2))

@@ -197,7 +197,7 @@ const BUDGET: &[(&str, Counts)] = &[
             tensor_names: 2,
             // Eight at the milestone-2 tip. The stored-format slice adds
             // `opt_mma_hostw_bf16a_bf16w` (a BF16-stored projection over BF16 activation rows)
-            // and `opt_rows_hostw_bf16w` (f32 activation rows against row-major BF16 weights):
+            // and `opt_rows_hostw_bf16w` (f32 activation rows against B12x-tiled BF16 weights):
             // two bodies the row band selects that the released path never launched.
             kernel_symbols: 10,
         },

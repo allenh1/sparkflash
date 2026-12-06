@@ -402,6 +402,11 @@ fn decode_group(
                         }
                     }
                 } else {
+                    if nib > top {
+                        return Err(format!(
+                            "row {row}: column {column} exponent nibble {nib} exceeds row top {top}"
+                        ));
+                    }
                     let exponent = top - nib;
                     let a = u16::from(src[a_at + k]);
                     ((a & 0x80) << 8) | (u16::from(exponent) << 7) | (a & 0x7F)

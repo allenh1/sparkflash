@@ -62,8 +62,9 @@ use sparkflash_weights::tp::TpLayout;
 
 use crate::arena::{
     AllocationMode, ArenaAllocator, ArenaEvidence, ArenaSlice, DIRECT_CHUNK_BYTES,
-    DIRECT_CONCURRENCY, GroupArena, ResidentArena, TensorLayout, align_up, b12x_layout, elapsed_ms,
-    moe_padded_640_layout, order_scales_next_to_weights, pad_moe_rows_640, tile_b12x,
+    DIRECT_CONCURRENCY, GroupArena, ResidentArena, TensorLayout, align_up, b12x_hostw_layout,
+    b12x_layout, elapsed_ms, moe_padded_640_layout, order_scales_next_to_weights, pad_moe_rows_640,
+    tile_b12x, tile_b12x_bf16,
 };
 use crate::resident::{HeaderEntry, Placement, ResidentGroup, ResidentPlan};
 
@@ -382,6 +383,11 @@ pub fn convert_rank_with_source(
             continue;
         }
         let b12x = b12x_layout(planned).map(|(cols, inner, _block)| (cols, inner));
+        let b12x_bf16 = if b12x.is_none() {
+            b12x_hostw_layout(planned)
+        } else {
+            None
+        };
         let moe_pad = if pad_moe_640 {
             moe_padded_640_layout(planned)
         } else {
@@ -391,6 +397,12 @@ pub fn convert_rank_with_source(
             (
                 TensorLayout::B12x,
                 b12x_buffer_bytes(cols, inner),
+                planned.shard_shape.clone(),
+            )
+        } else if let Some((cols, inner)) = b12x_bf16 {
+            (
+                TensorLayout::B12xBf16,
+                b12x_buffer_bytes(cols, inner) * 2,
                 planned.shard_shape.clone(),
             )
         } else if let Some((rows, _unpadded, padded_row)) = moe_pad {
@@ -410,7 +422,7 @@ pub fn convert_rank_with_source(
             group: planned.group,
             stored_bytes: planned.shard_bytes,
             layout,
-            b12x,
+            b12x: b12x.or(b12x_bf16),
             moe_pad,
             payload_bytes,
             dtype: planned.dtype.clone(),
@@ -447,7 +459,7 @@ pub fn convert_rank_with_source(
         let mut group_tiled = 0usize;
         for &slot_idx in indices {
             let slot = &raw_slots[slot_idx];
-            if slot.layout == TensorLayout::B12x {
+            if matches!(slot.layout, TensorLayout::B12x | TensorLayout::B12xBf16) {
                 group_tiled += 1;
                 tiled_tensors += 1;
             } else if slot.layout == TensorLayout::MoePadded640 {
@@ -540,9 +552,18 @@ pub fn convert_rank_with_source(
                 .read_into(source, &slot.name, &mut scratch[..stored_len])
                 .map_err(|error| format!("convert read {}: {error}", slot.name))?;
             let raw = &scratch[..stored_len];
-            let transformed: Option<Vec<u8>> = if let Some((cols, inner)) = slot.b12x {
+            let transformed: Option<Vec<u8>> = if entry.layout == TensorLayout::B12x
+                && let Some((cols, inner)) = slot.b12x
+            {
                 Some(
                     tile_b12x(raw, cols, inner)
+                        .map_err(|error| format!("convert tile {}: {error}", slot.name))?,
+                )
+            } else if entry.layout == TensorLayout::B12xBf16
+                && let Some((cols, inner)) = slot.b12x
+            {
+                Some(
+                    tile_b12x_bf16(raw, cols, inner)
                         .map_err(|error| format!("convert tile {}: {error}", slot.name))?,
                 )
             } else if let Some((rows, unpadded_row, padded_row)) = slot.moe_pad {

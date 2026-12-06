@@ -432,6 +432,12 @@ impl MoeDeviceBackendImpl {
                 "the checkpoint stores NVFP4 experts, but no NVFP4 cubin is staged".to_owned(),
             ));
         };
+        if dim == 0 || !dim.is_multiple_of(16) || inter == 0 || !inter.is_multiple_of(16) {
+            return Err(err(
+                "device routed NVFP4 experts",
+                format!("dim {dim} and intermediate {inter} must be positive multiples of 16"),
+            ));
+        }
         let qwen = format.tensor_wide() == NvFp4Wide::Qwen;
         let mut allocated = 0usize;
         let mut ptrs = Vec::new();
@@ -666,14 +672,26 @@ impl MoeDeviceBackendImpl {
             ));
         };
         let ranks = crate::plan::world().max(1);
-        if inter == 0 || !inter.is_multiple_of(ranks) || dim == 0 {
+        let scale_block = 32usize;
+        if inter == 0
+            || !inter.is_multiple_of(ranks)
+            || dim == 0
+            || !dim.is_multiple_of(scale_block)
+        {
             return Err(err(
                 "device routed MXFP8 experts",
-                format!("intermediate {inter} does not divide into {ranks} ranks"),
+                format!(
+                    "dim {dim} and intermediate {inter} must divide into {ranks} ranks and 32-element blocks"
+                ),
             ));
         }
         let width = inter / ranks;
-        let scale_block = 32usize;
+        if !width.is_multiple_of(scale_block) {
+            return Err(err(
+                "device routed MXFP8 experts",
+                format!("per-rank intermediate width {width} must be a multiple of {scale_block}"),
+            ));
+        }
         let limit = config.swiglu_limit as f32;
         let started = std::time::Instant::now();
         let mut allocated = 0usize;
@@ -712,7 +730,8 @@ impl MoeDeviceBackendImpl {
             self.cuda.copy_htod(&a_scales_d, &a_scales).map_err(drv)?;
             for rank in 0..ranks {
                 let row_start = rank * width;
-                let scale_start = rank * (width / scale_block);
+                // s1 and s3 are [inter, dim / 32], one scale per output row every 32 columns.
+                let scale_start = row_start;
                 let mut branches: Vec<Vec<f32>> = Vec::with_capacity(2);
                 for (values, scales) in [(&expert.w1, &expert.s1), (&expert.w3, &expert.s3)] {
                     let w_start = row_start * dim;
@@ -1178,6 +1197,8 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
             .operand(Some(layer), sparkflash_model::Part::Moe)
             .map(|operand| operand.stored)
         else {
+            let refs: Vec<&Deviceptr> = ptrs.iter().collect();
+            self.cuda.free_buffers(&refs);
             return Err(err(
                 "device routed MoE bind",
                 format!("the plan states no expert format for block {layer}"),
@@ -1188,6 +1209,8 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
             self.cuda
                 .copy_dtoh(&mut weight_bytes, &weights_d)
                 .map_err(drv)?;
+            let refs: Vec<&Deviceptr> = ptrs.iter().collect();
+            self.cuda.free_buffers(&refs);
             let weights: Vec<f32> = weight_bytes
                 .as_chunks::<4>()
                 .0
@@ -1214,12 +1237,21 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
             return Ok(true);
         }
 
-        let experts = read_experts(source, layer, &table, dim, inter, routed_format)?;
+        let experts = match read_experts(source, layer, &table, dim, inter, routed_format) {
+            Ok(experts) => experts,
+            Err(error) => {
+                let refs: Vec<&Deviceptr> = ptrs.iter().collect();
+                self.cuda.free_buffers(&refs);
+                return Err(error);
+            }
+        };
         if routed_format.same_arithmetic(StoredFormat::MXFP8_ROW_32) {
             let mut weight_bytes = vec![0u8; rows * 4];
             self.cuda
                 .copy_dtoh(&mut weight_bytes, &weights_d)
                 .map_err(drv)?;
+            let refs: Vec<&Deviceptr> = ptrs.iter().collect();
+            self.cuda.free_buffers(&refs);
             let routing: Vec<f32> = weight_bytes
                 .as_chunks::<4>()
                 .0
@@ -1247,6 +1279,8 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
         // The staged operand below is packed E2M1; another arithmetic is refused by name rather
         // than sliced at an FP4 row width.
         if routed_format.values() != sparkflash_model::format::FormatValues::Fp4E2M1 {
+            let refs: Vec<&Deviceptr> = ptrs.iter().collect();
+            self.cuda.free_buffers(&refs);
             return Err(err(
                 "device routed MoE launch",
                 format!(
@@ -1799,7 +1833,16 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
         let tokens = x.len() / dim;
         let staging_started = std::time::Instant::now();
         let base = crate::plan::layer_prefix(layer, "ffn.shared_experts");
-        let format = shared_format()?;
+        let format = shared_format(layer)?;
+        if !sparkflash_device::arena::reads_b12x(Some(format)) {
+            return Err(err(
+                "device shared expert",
+                format!(
+                    "{} is bound and arranged, but the device shared expert body reads 32x32 B12x E4M3 only",
+                    format.describe()
+                ),
+            ));
+        }
         let w1 = read_spec(source, &format!("{base}.w1.weight"), format, &[inter, dim])?;
         let (s1, s3, s2) = read_shared_scale_grids(source, base, inter, dim, format)?;
         let w3 = read_spec(source, &format!("{base}.w3.weight"), format, &[inter, dim])?;
@@ -2626,10 +2669,9 @@ fn read_scale_spec(
     read_len(source, name, dtype.storage_bytes(elements))
 }
 
-/// The dense class's format, from the open description: the shared expert and the projections
-/// are read in it, and a release that stores the class another way states it there.
-fn shared_format() -> Result<StoredFormat, EngineError> {
-    Ok(crate::plan::description().values().dense_format())
+/// The shared expert's stored format for `layer`, from the open engine plan.
+fn shared_format(layer: usize) -> Result<StoredFormat, EngineError> {
+    crate::plan::shared_expert_format(layer).map_err(|detail| err("device shared expert", detail))
 }
 
 /// The one f32 an NVFP4 convention multiplies a matrix by.
@@ -3242,6 +3284,24 @@ mod tests {
         assert_eq!(experts[0].w1.len(), inter * dim / 2);
         assert_eq!(experts[0].w2.len(), dim * inter / 2);
         assert_eq!(experts[0].s1.len(), inter * (dim / 32));
+    }
+
+    #[test]
+    fn mxfp8_row_scale_slice_indexes_by_row_not_row_over_block() {
+        let (inter, dim, ranks, scale_block) = (256usize, 128usize, 4usize, 32usize);
+        let width = inter / ranks;
+        let scales_per_row = dim / scale_block;
+        let s1: Vec<u8> = (0..(inter * scales_per_row))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        for rank in 0..ranks {
+            let row_start = rank * width;
+            let s_start = row_start * scales_per_row;
+            let s_end = s_start + width * scales_per_row;
+            assert_eq!(s_end - s_start, width * scales_per_row);
+            assert_eq!(s_start, (rank * width) * scales_per_row);
+            assert_eq!(s1[s_start], (s_start % 251) as u8);
+        }
     }
 }
 

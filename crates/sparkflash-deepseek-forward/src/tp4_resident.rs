@@ -809,7 +809,7 @@ fn peak_host_rss_bytes() -> Option<u64> {
 
 /// Plan-only arithmetic: per-category stored and payload bytes plus the streaming order, no driver.
 fn plan_only_evidence(plan: &ResidentPlan) -> (Value, Vec<String>) {
-    use sparkflash_device::arena::b12x_layout;
+    use sparkflash_device::arena::{b12x_hostw_layout, b12x_layout};
     use sparkflash_device::resident::Placement;
     let mut by_group: BTreeMap<&str, (u64, u64, usize, usize)> = BTreeMap::new();
     let mut tensors = 0usize;
@@ -824,13 +824,18 @@ fn plan_only_evidence(plan: &ResidentPlan) -> (Value, Vec<String>) {
             Some((cols, inner, _block)) => {
                 sparkflash_kernels::mxfp8_ref::b12x_buffer_bytes(cols, inner) as u64
             }
-            None => planned.shard_bytes,
+            None => match b12x_hostw_layout(planned) {
+                Some((cols, inner)) => {
+                    (sparkflash_kernels::mxfp8_ref::b12x_buffer_bytes(cols, inner) * 2) as u64
+                }
+                None => planned.shard_bytes,
+            },
         };
         let entry = by_group.entry(planned.group.as_str()).or_default();
         entry.0 = entry.0.saturating_add(planned.shard_bytes);
         entry.1 = entry.1.saturating_add(payload);
         entry.2 += 1;
-        if b12x_layout(planned).is_some() {
+        if b12x_layout(planned).is_some() || b12x_hostw_layout(planned).is_some() {
             entry.3 += 1;
         }
         tensors += 1;
@@ -1138,7 +1143,8 @@ fn upload_arena(
     slices: &[StoredShard],
 ) -> Result<(Value, Vec<String>), String> {
     use sparkflash_device::arena::{
-        AllocationMode, CudaArenaAllocator, ResidentArena, b12x_layout, tile_b12x,
+        AllocationMode, CudaArenaAllocator, ResidentArena, b12x_hostw_layout, b12x_layout,
+        tile_b12x, tile_b12x_bf16,
     };
     use sparkflash_device::resident::Placement;
 
@@ -1166,7 +1172,10 @@ fn upload_arena(
         })?;
         let payload = match b12x_layout(planned) {
             Some((cols, inner, _block)) => tile_b12x(&slice.bytes, cols, inner)?,
-            None => slice.bytes.clone(),
+            None => match b12x_hostw_layout(planned) {
+                Some((cols, inner)) => tile_b12x_bf16(&slice.bytes, cols, inner)?,
+                None => slice.bytes.clone(),
+            },
         };
         arena.verify_slice(&planned.name, &payload)?;
         verified += 1;

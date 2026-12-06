@@ -84,7 +84,7 @@ impl ModelConfig {
     pub fn expert_format(&self) -> StoredFormat {
         let block = if self.expert_dtype.contains("nvfp4") {
             16
-        } else if self.expert_dtype.contains("fp4") {
+        } else if self.expert_dtype.contains("fp4") || self.expert_dtype.contains("mx-fp8-row") {
             32
         } else {
             self.weight_block
@@ -1076,7 +1076,7 @@ mod released {
         }
         let expert_block = if quant.expert_dtype.contains("nvfp4") {
             16
-        } else if quant.expert_dtype.contains("fp4") {
+        } else if quant.expert_dtype.contains("fp4") || quant.expert_dtype.contains("mx-fp8-row") {
             32
         } else {
             block_n
@@ -1230,5 +1230,35 @@ mod released {
                 ),
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mx_fp8_row_experts_use_block_32_even_when_dense_is_fp8_128() {
+        let mut value: serde_json::Value = serde_json::from_str(include_str!(
+            "../../sparkflash-deepseek-forward/tests/fixtures/second-shape/config.json"
+        ))
+        .expect("second-shape json");
+        let quant = value["quantization_config"]
+            .as_object_mut()
+            .expect("quantization_config");
+        quant.insert("quant_method".to_owned(), serde_json::json!("fp8"));
+        quant.insert("scale_fmt".to_owned(), serde_json::json!("bf16"));
+        quant.insert(
+            "weight_block_size".to_owned(),
+            serde_json::json!([128, 128]),
+        );
+        quant.insert("expert_dtype".to_owned(), serde_json::json!("mx-fp8-row"));
+        let config =
+            ModelConfig::from_json(&value.to_string()).expect("fp8-128 dense + mx-fp8-row experts");
+        assert_eq!(
+            config.expert_format(),
+            StoredFormat::MXFP8_ROW_32,
+            "row-scaled MXFP8 experts always use block 32 even when dense uses 128-tile FP8"
+        );
     }
 }

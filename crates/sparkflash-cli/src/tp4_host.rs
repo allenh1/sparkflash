@@ -2082,19 +2082,12 @@ impl SharedSource {
 
     fn bound_refusal(&self, name: &str) -> Option<WeightError> {
         let category = category_of(name)?;
-        if self.bound.contains(&category) {
-            Some(WeightError::Malformed {
-                name: name.to_owned(),
-                detail: format!(
-                    "rank {} of {} host weight read of an arena-owned category: ",
-                    self.rank, self.world
-                ) + &format!(
-                    "{name}: {category} is bound in the device arena; the host path must not materialise it (weight H2D must stay zero)"
-                ),
-            })
-        } else {
-            None
-        }
+        self.bound.contains(&category).then(|| {
+            malformed_weight(
+                name,
+                format!("rank {} of {} host weight read of an arena-owned category: {name}: {category} is bound in the device arena; the host path must not materialise it (weight H2D must stay zero)", self.rank, self.world),
+            )
+        })
     }
 }
 
@@ -2192,19 +2185,17 @@ impl RankWeights {
             name: format!("{name} ({error})"),
         })?;
         let [rows, stride] = descriptor.shape.as_slice() else {
-            return Err(WeightError::Malformed {
-                name: name.to_owned(),
-                detail: "a packed BF16 weight is two-dimensional".to_owned(),
-            });
+            return Err(malformed_weight(
+                name,
+                "a packed BF16 weight is two-dimensional",
+            ));
         };
         let columns =
             sparkflash_model::packed_bf16::columns_of_row_bytes(*stride).ok_or_else(|| {
-                WeightError::Malformed {
-                    name: name.to_owned(),
-                    detail: format!(
-                        "a packed row of {stride} bytes is not one of the form's strides"
-                    ),
-                }
+                malformed_weight(
+                    name,
+                    format!("a packed row of {stride} bytes is not one of the form's strides"),
+                )
             })?;
         Ok(Some((*rows, columns)))
     }
@@ -2227,23 +2218,27 @@ impl RankWeights {
     ) -> Result<Vec<u8>, WeightError> {
         let packed = self.source.read(name)?;
         let escapes = self.source.read(escape)?;
-        let (rows, columns) = self
-            .packed_shape(name)?
-            .expect("the escape names a packed weight");
-        let entries: Vec<u32> = escapes
-            .chunks(4)
-            .map(|entry| u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]))
-            .collect();
+        let (rows, columns) = self.packed_shape(name)?.ok_or_else(|| {
+            malformed_weight(name, "missing escape descriptor for packed BF16 weight")
+        })?;
+        let (chunks, rem) = escapes.as_chunks::<4>();
+        if !rem.is_empty() {
+            return Err(malformed_weight(
+                escape,
+                format!(
+                    "escape stream length {} is not a multiple of 4",
+                    escapes.len()
+                ),
+            ));
+        }
+        let entries: Vec<u32> = chunks.iter().map(|e| u32::from_le_bytes(*e)).collect();
         let logical = sparkflash_model::packed_bf16::unpack(rows, columns, &packed, &entries)
-            .map_err(|detail| WeightError::Malformed {
-                name: name.to_owned(),
-                detail,
-            })?;
+            .map_err(|d| malformed_weight(name, d))?;
         let (local_rows, local_columns) = self.local_packed(rule, (rows, columns));
         let rank = self.plan.tp_rank();
         let mut out = Vec::with_capacity(local_rows * local_columns * 2);
         match rule {
-            ShardRule::Replicated => out = logical,
+            ShardRule::Replicated => return Ok(logical),
             ShardRule::Column => {
                 let first = rank * local_rows;
                 out.extend_from_slice(
@@ -2262,13 +2257,17 @@ impl RankWeights {
     }
 }
 
+fn malformed_weight(name: &str, detail: impl Into<String>) -> WeightError {
+    WeightError::Malformed {
+        name: name.to_owned(),
+        detail: detail.into(),
+    }
+}
+
 fn shard_error_to_weight(name: &str, error: ShardError) -> WeightError {
     match error {
         ShardError::Weights(inner) => inner,
-        ShardError::Plan(detail) => WeightError::Malformed {
-            name: name.to_owned(),
-            detail,
-        },
+        ShardError::Plan(detail) => malformed_weight(name, detail),
     }
 }
 
@@ -2293,12 +2292,8 @@ impl WeightSource for RankWeights {
                 let descriptor = header.tensor(name).map_err(|error| WeightError::Missing {
                     name: format!("{name} ({error})"),
                 })?;
-                shard_spec(name, descriptor, rule, self.world).map_err(|detail| {
-                    WeightError::Malformed {
-                        name: name.to_owned(),
-                        detail,
-                    }
-                })
+                shard_spec(name, descriptor, rule, self.world)
+                    .map_err(|detail| malformed_weight(name, detail))
             }
         }
     }

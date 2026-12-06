@@ -2405,9 +2405,9 @@ impl DeviceLayer<'_> {
         let b = rows.b;
         let dim = self.dim;
         let tokens = n as u32;
-        // A BF16-stored attention projection is read by the host-weight bodies from the arena's
-        // row-major bytes. The packed arrangement has no device loader yet, so it is refused by
-        // name rather than read as row-major BF16 words.
+        // A BF16-stored attention projection is tiled into 32x32 B12x host-weight order at arena
+        // upload (`OB_W_BF16`) and read by the host-weight bodies. The packed arrangement has no
+        // device loader yet, so it is refused by name rather than read as unpacked BF16 words.
         let stored = crate::plan::operand(Some(layer), sparkflash_model::Part::MlaAttention).stored;
         let bf16_weight =
             stored.values() == sparkflash_model::format::FormatValues::Bf16 && stored.is_unscaled();
@@ -2428,7 +2428,12 @@ impl DeviceLayer<'_> {
                 .pair(layer, name)
                 .map_err(|error| format!("rows {name}: {error}"))?;
             if bf16_weight {
-                // opt_rows_hostw_bf16w: f32 activation rows against row-major BF16 weights.
+                if !cols.is_multiple_of(32) || !inner.is_multiple_of(32) {
+                    return Err(format!(
+                        "rows {name}: BF16 host-weight GEMV requires 32-aligned ({cols} x {inner})"
+                    ));
+                }
+                // opt_rows_hostw_bf16w: f32 activation rows against B12x-tiled BF16 weights.
                 return self.cuda.launch(
                     rows.kernels.hostw[0],
                     ((cols / 32) as u32, tokens, 1),
@@ -2495,7 +2500,13 @@ impl DeviceLayer<'_> {
                 .weights
                 .pair(layer, "wq_b")
                 .map_err(|error| format!("rows wq_b: {error}"))?;
-            // opt_mma_hostw_bf16a_bf16w: BF16 activation rows (q_normed) against row-major BF16.
+            if !rows.q_cols.is_multiple_of(32) || !lora.is_multiple_of(32) {
+                return Err(format!(
+                    "rows wq_b: BF16 host-weight MMA requires 32-aligned ({} x {lora})",
+                    rows.q_cols
+                ));
+            }
+            // opt_mma_hostw_bf16a_bf16w: BF16 activation rows (q_normed) against B12x-tiled BF16.
             self.cuda.launch(
                 rows.kernels.hostw_bf16a,
                 (
@@ -3564,6 +3575,16 @@ impl DeviceLayer<'_> {
             ));
         }
         if bf16_weight {
+            if !cols.is_multiple_of(32)
+                || !inner.is_multiple_of(32)
+                || !geometry.hidden.is_multiple_of(32)
+                || !rows.lo_cols.is_multiple_of(32)
+            {
+                return Err(format!(
+                    "rows output: BF16 host-weight MMA requires 32-aligned dims (cols {cols}, inner {inner}, hidden {}, lo {})",
+                    geometry.hidden, rows.lo_cols
+                ));
+            }
             // wo_a groups its reduction; the host-weight body has no group stride, so one launch
             // a group over the same BF16 rows. wo_b then reads the BF16 latent the body wrote.
             let hostw = |a: u64,
@@ -3698,6 +3719,14 @@ impl DeviceLayer<'_> {
             self.vision_route(layer, b.scores, false, b.moe_ids, b.moe_weights)?;
         }
         // The shared expert's rank slice: gate/up as [group][row][local], SwiGLU, down.
+        let shared_format = crate::plan::shared_expert_format(layer)
+            .map_err(|error| format!("rows shared: layer {layer}: {error}"))?;
+        if !sparkflash_device::arena::reads_b12x(Some(shared_format)) {
+            return Err(format!(
+                "rows shared: layer {layer} is {}, which has no B12x device body yet",
+                shared_format.describe()
+            ));
+        }
         let shared = self
             .shared
             .as_ref()
