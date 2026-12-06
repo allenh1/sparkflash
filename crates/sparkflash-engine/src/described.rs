@@ -246,6 +246,27 @@ pub fn host_typed_runs() -> Vec<(&'static str, &'static str)> {
     HOST_RUNS.iter().chain(&CRATE_ARITHMETIC).copied().collect()
 }
 
+/// Wiring the host forward runs ahead of the device (doc 12 L2): Laguna's own-projection
+/// softplus gate in both forms, and its BF16 MoE steps (logits rounded before the score function,
+/// a BF16 combine, the route scale on the routed sum). The device's stated walk reads
+/// [host_typed_runs] alone, so it refuses these by name until its kernels run them (doc 12 L3).
+pub const HOST_AHEAD: [(&str, &str); 6] = [
+    ("language.gqa_attention.gate_activation", "softplus"),
+    ("language.gqa_attention.gate_form", "own_heads"),
+    ("language.gqa_attention.gate_form", "own_channels"),
+    ("language.moe.router_logits", "bfloat16"),
+    ("language.moe.combine", "bfloat16"),
+    ("language.moe.route_scale", "routed_sum"),
+];
+
+/// What the host forward runs: [host_typed_runs] and [HOST_AHEAD].
+#[must_use]
+pub fn host_forward_runs() -> Vec<(&'static str, &'static str)> {
+    let mut runs = host_typed_runs();
+    runs.extend(HOST_AHEAD);
+    runs
+}
+
 /// The host runs [CRATE_ARITHMETIC] in the producer's types, which are a BF16 stream's: a stack
 /// that states them and no stream type (`config` has none) would have them accepted and run
 /// wide, so it is refused by name, unless the opt-out `diagnostics.crate_arithmetic` asks for the
@@ -384,6 +405,163 @@ pub fn refuse_unrun_wiring(
     }
 }
 
+/// A stack's grouped-query geometries: its full layers' and its windowed layers' (doc 12 G3),
+/// which share the key/value heads, head width, gate and q/k norm and differ in their heads,
+/// window and rotary.
+struct GqaGeometries {
+    full: Option<crate::config::GqaGeometry>,
+    windowed: Option<crate::config::GqaGeometry>,
+}
+
+/// The YaRN scaling a grouped-query geometry states (`scaled`, doc 12 G4), from the stack-wide
+/// YaRN facts. A stated scaling without its attention factor is refused by name: the factor
+/// multiplies the cosine and sine, and the producer's default for it depends on fields the
+/// description does not carry.
+///
+/// # Errors
+/// A missing YaRN fact.
+fn gqa_yarn(
+    facts: &BTreeMap<String, FactValue>,
+    scaled: &str,
+) -> Result<Option<crate::config::GqaYarn>, ConfigError> {
+    if !boolean(facts, scaled, false) {
+        return Ok(None);
+    }
+    let attention_factor = opt_float(facts, "rope_attention_factor").ok_or_else(|| {
+        format!(
+            "the description states a YaRN-scaled grouped-query rotary (`{scaled}`) and no \
+             attention factor (`rope_attention_factor`)"
+        )
+    })?;
+    Ok(Some(crate::config::GqaYarn {
+        factor: float(facts, "rope_factor")?,
+        original: int(facts, "original_seq_len")?,
+        beta_fast: float(facts, "beta_fast")?,
+        beta_slow: float(facts, "beta_slow")?,
+        attention_factor,
+    }))
+}
+
+/// The grouped-query geometries from the facts: the full layers' (`gqa_*`) and, when the stack
+/// slides some, the windowed layers' (`gqa_windowed_*`), each with its own heads, window, rotary
+/// and scaling. The output gate is Qwen's query-carried sigmoid (`gated`) or a projection of its
+/// own (`gqa_gate_form`), and a stated activation must be that form's.
+///
+/// # Errors
+/// A missing fact, a q/k norm or gate the base does not know, or a gate whose stated activation
+/// is not its form's.
+fn gqa_geometries(
+    facts: &BTreeMap<String, FactValue>,
+    architecture: &Architecture,
+) -> Result<GqaGeometries, ConfigError> {
+    if facts.get("gqa_layers").is_none() {
+        if facts.contains_key("gqa_windowed_layers") {
+            return Err("the description states windowed grouped-query layers and no grouped-query geometry (`gqa_layers`)".to_owned());
+        }
+        return Ok(GqaGeometries {
+            full: None,
+            windowed: None,
+        });
+    }
+    let gated = boolean(facts, "gqa_output_gate", false);
+    let own_gate = match facts.get("gqa_gate_form").and_then(FactValue::as_text) {
+        None => None,
+        Some("own_heads") => Some(crate::config::OwnGate::Heads),
+        Some("own_channels") => Some(crate::config::OwnGate::Channels),
+        Some(other) => {
+            return Err(format!(
+                "the description states the grouped-query gate form `{other}`; the base knows \
+                 the query-carried gate and `own_heads` and `own_channels`"
+            ));
+        }
+    };
+    if own_gate.is_some() && !gated {
+        return Err("the description states a grouped-query gate form (`gqa_gate_form`) and no output gate (`gqa_output_gate`)".to_owned());
+    }
+    let activation = facts
+        .get("language.gqa_attention.gate_activation")
+        .and_then(FactValue::as_text);
+    let wanted = if own_gate.is_some() { "softplus" } else { "sigmoid" };
+    if gated
+        && let Some(activation) = activation
+        && activation != wanted
+    {
+        return Err(format!(
+            "the layout states the grouped-query gate activation `{activation}`; the \
+             description's {} gate takes `{wanted}`",
+            if own_gate.is_some() {
+                "own-projection"
+            } else {
+                "query-carried"
+            }
+        ));
+    }
+    let full = crate::config::GqaGeometry {
+        heads: int(facts, "gqa_heads")?,
+        kv_heads: int(facts, "gqa_kv_heads")?,
+        head_dim: int(facts, "gqa_head_dim")?,
+        rotary: int(facts, "gqa_rotary")?,
+        theta: float(facts, "gqa_rope_theta")?,
+        gated: gated && own_gate.is_none(),
+        // The typed accessor holds the family rule for the checkpoints no layout matches
+        // yet (doc 09 N1); a layout that states the fact agrees with it.
+        zero_centred: architecture.zero_centered_norms()
+            || facts
+                .get("language.rms_norm.weight")
+                .and_then(FactValue::as_text)
+                == Some("zero_centred"),
+        mrope_section: match facts.get("gqa_mrope_section") {
+            Some(_) => {
+                let section = integers(facts, "gqa_mrope_section")?;
+                Some(<[usize; 3]>::try_from(section.as_slice()).map_err(|_| {
+                    format!(
+                        "the fact `gqa_mrope_section` carries {} sections; the multimodal rotary has three",
+                        section.len()
+                    )
+                })?)
+            }
+            None => None,
+        },
+        mrope_interleaved: boolean(facts, "gqa_mrope_interleaved", false),
+        qk_norm: match facts
+            .get("language.gqa_attention.qk_norm")
+            .and_then(FactValue::as_text)
+        {
+            Some("rms") => Some(true),
+            Some("none") => Some(false),
+            None => None,
+            Some(other) => {
+                return Err(format!(
+                    "the layout states the grouped-query q/k norm `{other}`; the base knows `rms` (an RMSNorm over each head) and `none`"
+                ));
+            }
+        },
+        window: None,
+        yarn: gqa_yarn(facts, "gqa_rope_scaled")?,
+        own_gate,
+    };
+    let windowed = match facts.get("gqa_windowed_layers") {
+        None => None,
+        Some(_) => Some(crate::config::GqaGeometry {
+            heads: int(facts, "gqa_windowed_heads")?,
+            rotary: int(facts, "gqa_windowed_rotary")?,
+            theta: float(facts, "gqa_windowed_rope_theta")?,
+            window: Some(int(facts, "gqa_window")?),
+            yarn: gqa_yarn(facts, "gqa_windowed_rope_scaled")?,
+            ..full
+        }),
+    };
+    // A stack whose grouped-query layers all slide states them as its one geometry too.
+    let full = if windowed.is_some()
+        && facts.get("gqa_layers") == facts.get("gqa_windowed_layers")
+    {
+        windowed
+    } else {
+        Some(full)
+    };
+    Ok(GqaGeometries { full, windowed })
+}
+
 /// Fill the model-wide value object from a description's facts
 /// ([Architecture::model_facts]) and its dense class's stored format.
 ///
@@ -404,16 +582,7 @@ pub fn from_facts(
     // the compressor's base for a compressed layer, the indexer's for an indexed one. A stack
     // without the part carries zero, as the open manifest records an absent width.
     let rotated = int(facts, "rope_head_dim")? > 0;
-    // Grouped-query geometry the base does not build yet (doc 12, G3 and G4): refused by name,
-    // never served as the stack's one unscaled, unwindowed geometry.
-    for (fact, what) in [
-        ("gqa_windowed_layers", "grouped-query layers that slide over a window"),
-        ("gqa_rope_scaled", "a YaRN-scaled rotary on grouped-query layers"),
-    ] {
-        if facts.contains_key(fact) {
-            return Err(format!("the description states {what} (`{fact}`); the base does not run it"));
-        }
-    }
+    let gqa = gqa_geometries(facts, architecture)?;
     let grouped = architecture.layers.iter().any(|layer| {
         matches!(
             layer.attention.kind,
@@ -634,50 +803,12 @@ pub fn from_facts(
             Some(_) => integers(facts, "gqa_layers")?,
             None => Vec::new(),
         },
-        gqa: match facts.get("gqa_layers") {
-            Some(_) => Some(crate::config::GqaGeometry {
-                heads: int(facts, "gqa_heads")?,
-                kv_heads: int(facts, "gqa_kv_heads")?,
-                head_dim: int(facts, "gqa_head_dim")?,
-                rotary: int(facts, "gqa_rotary")?,
-                theta: float(facts, "gqa_rope_theta")?,
-                gated: boolean(facts, "gqa_output_gate", false),
-                // The typed accessor holds the family rule for the checkpoints no layout matches
-                // yet (doc 09 N1); a layout that states the fact agrees with it.
-                zero_centred: architecture.zero_centered_norms()
-                    || facts
-                        .get("language.rms_norm.weight")
-                        .and_then(FactValue::as_text)
-                        == Some("zero_centred"),
-                mrope_section: match facts.get("gqa_mrope_section") {
-                    Some(_) => {
-                        let section = integers(facts, "gqa_mrope_section")?;
-                        Some(<[usize; 3]>::try_from(section.as_slice()).map_err(|_| {
-                            format!(
-                                "the fact `gqa_mrope_section` carries {} sections; the multimodal rotary has three",
-                                section.len()
-                            )
-                        })?)
-                    }
-                    None => None,
-                },
-                mrope_interleaved: boolean(facts, "gqa_mrope_interleaved", false),
-                qk_norm: match facts
-                    .get("language.gqa_attention.qk_norm")
-                    .and_then(FactValue::as_text)
-                {
-                    Some("rms") => Some(true),
-                    Some("none") => Some(false),
-                    None => None,
-                    Some(other) => {
-                        return Err(format!(
-                            "the layout states the grouped-query q/k norm `{other}`; the base knows `rms` (an RMSNorm over each head) and `none`"
-                        ));
-                    }
-                },
-            }),
-            None => None,
+        gqa: gqa.full,
+        gqa_windowed_layers: match facts.get("gqa_windowed_layers") {
+            Some(_) => integers(facts, "gqa_windowed_layers")?,
+            None => Vec::new(),
         },
+        gqa_windowed: gqa.windowed,
         kda_layers: match facts.get("kda_layers") {
             Some(_) => integers(facts, "kda_layers")?,
             None => Vec::new(),
@@ -1149,6 +1280,29 @@ fn stated_wiring(
     // On a BF16 stream a router whose weights take its logits' type runs its linear in BF16
     // (`moe.router_weights = logits`, N3); on the f32 reference the logits are f32 already.
     let typed_router = bf16_stream && fact("language.moe.router_weights") == Some("logits");
+    // The producer's BF16 MoE steps past the router's typed linear (doc 12 L2): its logits
+    // rounded to BF16 before the score function (`moe.router_logits = bfloat16`), each expert's
+    // weighted output added into a BF16 row (`moe.combine = bfloat16`), and the route scale on
+    // the routed sum rather than on each weight (`moe.route_scale = routed_sum`). Each is a BF16
+    // stream's, so a stack that states one beside no stream type is refused by name.
+    let mut typed_moe = Vec::new();
+    let mut typed = |name: &'static str, off: &str, on: &str| -> Result<bool, ConfigError> {
+        let stated = choose(name, off, on)?;
+        if stated {
+            typed_moe.push(format!("{name} = {on}"));
+        }
+        Ok(stated)
+    };
+    let bf16_router_logits = typed("language.moe.router_logits", "f32", "bfloat16")?;
+    let bf16_combine = typed("language.moe.combine", "f32", "bfloat16")?;
+    let scale_routed_sum = typed("language.moe.route_scale", "weights", "routed_sum")?;
+    if !typed_moe.is_empty() && !bf16_stream && !crate::described::crate_arithmetic() {
+        return Err(format!(
+            "the host forward runs the producer's BF16 MoE steps ({}) on a BF16 stream, and the \
+             layout states no stream type for them (language.hyper_connection.stream_update)",
+            typed_moe.join(", ")
+        ));
+    }
     let bf16_logits = match fact("language.lm_head.logits") {
         None => false,
         Some("bfloat16" | "bf16") => bf16_stream,
@@ -1172,6 +1326,9 @@ fn stated_wiring(
         zero_centred,
         shared_gate,
         typed_router,
+        bf16_router_logits: bf16_router_logits && bf16_stream,
+        bf16_combine: bf16_combine && bf16_stream,
+        scale_routed_sum: scale_routed_sum && bf16_stream,
         bf16_logits,
         unbiased_router,
         gdn_sigmoid_gate,
@@ -1496,7 +1653,7 @@ pub fn checkpoint_config(text: &str) -> Result<(ModelConfig, bool), ConfigError>
 pub fn host_config(text: &str) -> Result<ModelConfig, ConfigError> {
     let architecture = Architecture::from_json(text).map_err(|error| error.to_string())?;
     let facts = architecture.model_facts();
-    refuse_unrun_wiring(&facts, "the host forward", &host_typed_runs())?;
+    refuse_unrun_wiring(&facts, "the host forward", &host_forward_runs())?;
     let config = from_config(text)?;
     refuse_unstreamed_types(&facts, &config)?;
     Ok(config)
@@ -1518,7 +1675,7 @@ pub fn host_config_dir(dir: &std::path::Path) -> Result<ModelConfig, ConfigError
     let architecture =
         sparkflash_model::layout::walked(architecture).map_err(|error| error.to_string())?;
     let facts = architecture.model_facts();
-    refuse_unrun_wiring(&facts, "the host forward", &host_typed_runs())?;
+    refuse_unrun_wiring(&facts, "the host forward", &host_forward_runs())?;
     let config = from_facts(
         &facts,
         &architecture,

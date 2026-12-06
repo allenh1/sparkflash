@@ -267,6 +267,10 @@ fn model_facts(architecture: &Architecture) -> BTreeMap<String, FactValue> {
             "gqa_windowed_rope_theta",
             FactValue::Float(slide.attention.rope.theta),
         );
+        // Stated only when on: the stack-wide YaRN facts are this geometry's scaling too.
+        if slide.attention.rope.scaling.is_some() {
+            put("gqa_windowed_rope_scaled", FactValue::Bool(true));
+        }
     }
     let gqa_layers = if gqa_layers.is_empty() {
         // A stack whose grouped-query layers all slide states them as its one geometry too.

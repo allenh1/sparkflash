@@ -240,6 +240,58 @@ pub struct GqaGeometry {
     /// (the layout's `gqa_attention.qk_norm`); `None` where the layout states nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qk_norm: Option<bool>,
+    /// The positions a row attends to, itself and the ones before it (`sliding_window` on a
+    /// sliding layer); `None` attends to every cached position (doc 12 G3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<usize>,
+    /// The rotary's YaRN scaling: its frequencies and the attention factor on its cosine and
+    /// sine (doc 12 G4); `None` turns at the plain frequencies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yarn: Option<GqaYarn>,
+    /// An output gate from a projection of its own (`g_proj`, Laguna's `gating`): the softplus of
+    /// one value a head, or one a channel, multiplied into the attended heads before `wo`
+    /// (doc 12 G2). Qwen's query-carried sigmoid gate is [Self::gated].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_gate: Option<OwnGate>,
+}
+
+/// A grouped-query rotary's YaRN scaling ([sparkflash_weights::gqa::Yarn], here so the geometry
+/// serialises).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct GqaYarn {
+    /// `factor`.
+    pub factor: f64,
+    /// `original_max_position_embeddings`.
+    pub original: usize,
+    /// `beta_fast`.
+    pub beta_fast: f64,
+    /// `beta_slow`.
+    pub beta_slow: f64,
+    /// `attention_factor`, on the cosine and sine.
+    pub attention_factor: f64,
+}
+
+impl GqaYarn {
+    /// The weights crate's spelling of the same scaling.
+    #[must_use]
+    pub fn rule(&self) -> sparkflash_weights::gqa::Yarn {
+        sparkflash_weights::gqa::Yarn {
+            factor: self.factor,
+            original: self.original,
+            beta_fast: self.beta_fast,
+            beta_slow: self.beta_slow,
+            attention_factor: self.attention_factor,
+        }
+    }
+}
+
+/// What an output gate of its own projection gates: one value a head, or one a channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OwnGate {
+    /// `g_proj` gives one value a head, multiplied into each of the head's floats.
+    Heads,
+    /// `g_proj` gives one value a channel of the attended heads.
+    Channels,
 }
 
 impl GqaGeometry {
@@ -559,6 +611,21 @@ pub struct StatedWiring {
     /// sets it.
     #[serde(default, skip_serializing_if = "is_false")]
     pub wide_norm_product: bool,
+    /// On a stated BF16 stream, the router's linear returns BF16 logits and its f32 score reads
+    /// them (`moe.router_logits = bfloat16`, Laguna's `F.linear(...).float()`); the selected
+    /// shares are cast to BF16 and each routed output multiplied by its weight in BF16, as
+    /// [Self::typed_router]'s are, while the score stays the stated rule's (doc 12 G5).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bf16_router_logits: bool,
+    /// On a stated BF16 stream, a token's weighted expert rows are summed in BF16, in ascending
+    /// expert order, each add rounded (`moe.combine = bfloat16`, Laguna's `index_add_` into a
+    /// BF16 row), not summed in f32 and cast once.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bf16_combine: bool,
+    /// The route scale multiplies a token's routed sum, in its type, before the shared expert is
+    /// added (`moe.route_scale = routed_sum`, Laguna's), not each selected weight.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub scale_routed_sum: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -633,6 +700,13 @@ pub struct ModelConfig {
     /// The grouped-query layers' geometry (`gqa_attn_config`); `None` without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gqa: Option<GqaGeometry>,
+    /// The grouped-query blocks that slide over a window, ascending, beside [Self::gqa_layers]
+    /// (Laguna's `sliding_attention` layers, doc 12 G3). Empty on every other stack.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gqa_windowed_layers: Vec<usize>,
+    /// Their geometry: their own heads, window and rotary; `None` without them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gqa_windowed: Option<GqaGeometry>,
     /// The backbone blocks whose token mixer is a Gated DeltaNet instead of MLA (`layer_types`
     /// naming `linear_attention`), ascending. The released stack has none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -949,6 +1023,8 @@ impl ModelConfig {
             dense_inter_dim: 0,
             gqa_layers: Vec::new(),
             gqa: None,
+            gqa_windowed_layers: Vec::new(),
+            gqa_windowed: None,
             gdn_layers: Vec::new(),
             gdn: None,
             kda_layers: Vec::new(),
@@ -1221,11 +1297,13 @@ impl ModelConfig {
             }
         }
         // The window is the single-latent MLA's ring; the absorbed form keeps every position. A
-        // block residual mixes the stream in place of the manifold, so it states no Sinkhorn
-        // passes.
+        // block residual mixes the stream in place of the manifold, and a plain residual adds
+        // each branch to its one stream, so neither states Sinkhorn passes.
         if (runs_mla && grouped_output && self.window_size == 0)
             || self.hc_mult == 0
-            || (self.hc_sinkhorn_iters == 0 && self.block_residual.is_none())
+            || (self.hc_sinkhorn_iters == 0
+                && self.block_residual.is_none()
+                && !self.stated().plain_residual)
         {
             return bad(
                 "window_size",
@@ -1309,12 +1387,38 @@ impl ModelConfig {
                 format!("block {layer} is Kimi Delta Attention and the stack has no geometry")
             });
         }
+        if self.gqa_windowed_layers.contains(&layer) {
+            return self.gqa_windowed.map(Mixer::Gqa).ok_or_else(|| {
+                format!(
+                    "block {layer} is windowed grouped-query attention and the stack has no geometry for it"
+                )
+            });
+        }
         if self.gqa_layers.contains(&layer) {
             return self.gqa.map(Mixer::Gqa).ok_or_else(|| {
                 format!("block {layer} is grouped-query attention and the stack has no geometry")
             });
         }
         Ok(Mixer::Mla)
+    }
+
+    /// The grouped-query forms the host reference runs and the device does not build yet
+    /// (doc 12 L2): windowed layers, a YaRN-scaled rotary and a gate of its own projection. The
+    /// device's open refuses a stack that states any of them, by name, until L3 builds them.
+    #[must_use]
+    pub fn host_only_forms(&self) -> Vec<&'static str> {
+        let mut forms = Vec::new();
+        if !self.gqa_windowed_layers.is_empty() {
+            forms.push("grouped-query layers that slide over a window (gqa_windowed_layers)");
+        }
+        let geometries = || self.gqa.iter().chain(self.gqa_windowed.iter());
+        if geometries().any(|geometry| geometry.yarn.is_some()) {
+            forms.push("a YaRN-scaled grouped-query rotary (gqa_rope_scaled)");
+        }
+        if geometries().any(|geometry| geometry.own_gate.is_some()) {
+            forms.push("a grouped-query output gate of its own projection (gqa_gate_form)");
+        }
+        forms
     }
 
     /// Whether a layer index addresses an MTP stage rather than a backbone block.
@@ -1878,6 +1982,9 @@ mod released {
                 mrope_section: None,
                 mrope_interleaved: false,
                 qk_norm: None,
+                window: None,
+                yarn: None,
+                own_gate: None,
             }),
             (None, false) => {
                 return Err(ConfigError::Invalid {
@@ -2040,6 +2147,8 @@ mod released {
             },
             gqa_layers: gqa_layers.clone(),
             gqa,
+            gqa_windowed_layers: Vec::new(),
+            gqa_windowed: None,
             gdn_layers,
             gdn,
             kda_layers,

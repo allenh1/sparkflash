@@ -75,12 +75,22 @@ fn main() -> Result<(), String> {
         });
     std::fs::create_dir_all(&out).map_err(|error| format!("{out}: {error}"))?;
     // The writer does not write config.json (the checkpoint's own document); copy it beside the
-    // weights so the loader reads the same document the tensors were planned from.
-    std::fs::copy(&config_path, Path::new(&out).join("config.json"))
-        .map_err(|error| format!("config.json: {error}"))?;
+    // weights so the loader reads the same document the tensors were planned from. A document
+    // already in place is left alone: a copy onto itself truncates it.
+    let place = |from: &Path, name: &str| -> Result<(), String> {
+        let to = Path::new(&out).join(name);
+        let same = match (from.canonicalize(), to.canonicalize()) {
+            (Ok(from), Ok(to)) => from == to,
+            _ => false,
+        };
+        if !same {
+            std::fs::copy(from, &to).map_err(|error| format!("{name}: {error}"))?;
+        }
+        Ok(())
+    };
+    place(&config_path, "config.json")?;
     if quant.is_file() {
-        std::fs::copy(&quant, Path::new(&out).join("hf_quant_config.json"))
-            .map_err(|error| format!("hf_quant_config.json: {error}"))?;
+        place(&quant, "hf_quant_config.json")?;
     }
     if own_spelling {
         write_described_checkpoint(Path::new(&out), &architecture, seed, shards)?;
