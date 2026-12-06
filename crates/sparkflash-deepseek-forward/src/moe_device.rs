@@ -2529,8 +2529,7 @@ fn read_experts(
         let values = read_len(
             source,
             &format!("{base}.weight"),
-            rows.saturating_mul(cols)
-                .div_ceil(format.values().values_per_byte()),
+            format.values().matrix_bytes(rows, cols),
         )?;
         // The loader's one arrangement: as stored for a row-major format, the 32 x 32 B12x
         // permutation for a tiled one. The body reads what this returns, never the file order.
@@ -3221,6 +3220,28 @@ mod tests {
             vec![1, 2, 0, 5, 6, 0],
             "columns 0..2 and a zero pad column"
         );
+    }
+
+    #[test]
+    fn read_experts_accepts_packed_mxfp4_experts() {
+        let (dim, inter) = (64usize, 32usize);
+        let format = StoredFormat::MXFP4_ROW_32;
+        let mut source = GridSource::default();
+        for (proj, rows, cols) in [("w1", inter, dim), ("w3", inter, dim), ("w2", dim, inter)] {
+            let wname = format!("layers.0.ffn.experts.0.{proj}.weight");
+            let sname = format!("layers.0.ffn.experts.0.{proj}.scale");
+            let wbytes = format.values().matrix_bytes(rows, cols);
+            let planes = crate::operand::ScalePlanes::of(format, rows, cols);
+            let sbytes = (planes.row_bytes + planes.grid_bytes + planes.group_bytes) as usize;
+            source.bytes.insert(wname, vec![0x5Au8; wbytes]);
+            source.bytes.insert(sname, vec![127u8; sbytes]);
+        }
+        let experts = read_experts(&source, 0, &[(0, 0)], dim, inter, format)
+            .expect("MXFP4 routed experts must arrange cleanly");
+        assert_eq!(experts.len(), 1);
+        assert_eq!(experts[0].w1.len(), inter * dim / 2);
+        assert_eq!(experts[0].w2.len(), dim * inter / 2);
+        assert_eq!(experts[0].s1.len(), inter * (dim / 32));
     }
 }
 

@@ -103,6 +103,9 @@ fn boolean(facts: &BTreeMap<String, FactValue>, name: &str, default: bool) -> bo
 /// value.
 pub fn values_from_plan(plan: &EnginePlan) -> Result<ModelConfig, ConfigError> {
     let facts = plan.model_facts();
+    let dense_format = plan
+        .stored_format(sparkflash_model::Part::DenseMlp, None)
+        .ok_or_else(|| "the plan does not state a dense MLP stored format".to_owned())?;
     let compress_ratios = integers(facts, "compress_ratios")?;
     let n_layers = int(facts, "n_layers")?;
     let n_mtp_layers = opt_int(facts, "n_mtp_layers").unwrap_or(0);
@@ -169,15 +172,8 @@ pub fn values_from_plan(plan: &EnginePlan) -> Result<ModelConfig, ConfigError> {
         expert_dtype: text(facts, "expert_dtype")?,
         // The block and the scale values are the plan's own statement of its linear format, not
         // facts the released manifest records: read them from the resolved format.
-        weight_block: plan
-            .stored_format(sparkflash_model::Part::DenseMlp, None)
-            .map_or(32, |format| format.block()),
-        weight_scale: plan
-            .stored_format(sparkflash_model::Part::DenseMlp, None)
-            .map_or_else(
-                || "ue8m0".to_owned(),
-                |format| format.scale_values().name().to_owned(),
-            ),
+        weight_block: dense_format.block(),
+        weight_scale: dense_format.scale_values().name().to_owned(),
         compress_rope_theta: float(facts, "compress_rope_theta")?,
         compress_ratios,
         image_token_id: u32::try_from(opt_int(facts, "image_token_id").unwrap_or(0))
@@ -470,8 +466,10 @@ impl Description {
         let mut operands = BTreeMap::new();
         for stack in plan.stacks() {
             for block in &stack.blocks {
+                let stored_block =
+                    (stack.kind == sparkflash_model::StackKind::Language).then_some(block.index);
                 for instance in &block.parts {
-                    let Some(stored) = plan.stored_format(instance.part, Some(block.index)) else {
+                    let Some(stored) = plan.stored_format(instance.part, stored_block) else {
                         continue;
                     };
                     let claimed = symbols

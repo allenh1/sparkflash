@@ -523,19 +523,19 @@ impl EnginePlan {
     /// `block` is the layout block the part belongs to, or `None` for a global part (including
     /// the draft stage and the vision tower, whose tensors are not decoder blocks). The value is
     /// the format the layout's stored dtypes agree on; it is never inferred from the part kind.
-    /// A block that claims no tensor of its own takes the format the layout states for the same
-    /// part elsewhere (a tensor shared from another block), then the architecture's class.
+    /// Only global queries (`block == None`) and [Part::Csa2Compression] (whose compressor is
+    /// shared across blocks) fall back to the layout-wide aggregate; a decoder block's own part
+    /// does not inherit another block's majority, checking `expert_formats` for [Part::Moe] and
+    /// otherwise falling back to the architecture's class.
     #[must_use]
     pub fn stored_format(&self, part: Part, block: Option<usize>) -> Option<StoredFormat> {
-        self.formats
-            .get(&(part, block))
-            .copied()
-            .or_else(|| self.shared_formats.get(&part).copied())
-            .or_else(|| {
-                self.architecture
-                    .stored_format(part)
-                    .map(WeightFormat::stored_format)
-            })
+        resolve_stored_format(
+            &self.architecture,
+            &self.formats,
+            &self.shared_formats,
+            part,
+            block,
+        )
     }
 
     /// The stored format of one layer's shared expert, when the plan has one and states it.
@@ -1290,11 +1290,12 @@ fn plan_tensors(
     let mut claims = BTreeMap::new();
     for stack in stacks {
         for block in &stack.blocks {
+            let block_index = (stack.kind == StackKind::Language).then_some(block.index);
             for instance in &block.parts {
                 for claim in &instance.claims {
                     claims.insert(
                         claim.name.clone(),
-                        (instance.part, Some(block.index), claim.split.clone()),
+                        (instance.part, block_index, claim.split.clone()),
                     );
                 }
             }
@@ -1511,14 +1512,53 @@ fn format_for(
     part: Part,
     block: Option<usize>,
 ) -> Option<StoredFormat> {
+    resolve_stored_format(architecture, formats, shared, part, block)
+}
+
+fn arranged_format(architecture: &Architecture, stored: StoredFormat) -> StoredFormat {
+    let packed = architecture
+        .quantization
+        .method
+        .as_deref()
+        .is_some_and(|method| method.eq_ignore_ascii_case("packed-bf16"));
+    if packed && stored.values() == sparkflash_model::format::FormatValues::Bf16 {
+        stored.with_layout(sparkflash_model::format::FormatLayout::Packed)
+    } else {
+        stored
+    }
+}
+
+fn resolve_stored_format(
+    architecture: &Architecture,
+    formats: &PartFormats,
+    shared: &SharedFormats,
+    part: Part,
+    block: Option<usize>,
+) -> Option<StoredFormat> {
     formats
         .get(&(part, block))
         .copied()
-        .or_else(|| shared.get(&part).copied())
         .or_else(|| {
+            if block.is_none() || part == Part::Csa2Compression {
+                shared.get(&part).copied()
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            if part == Part::Moe
+                && let Some(layer) = block
+                && let Some(range) = architecture
+                    .quantization
+                    .expert_formats
+                    .iter()
+                    .find(|range| range.covers(layer))
+            {
+                return Some(arranged_format(architecture, range.format));
+            }
             architecture
                 .stored_format(part)
-                .map(WeightFormat::stored_format)
+                .map(|fmt| arranged_format(architecture, fmt.stored_format()))
         })
 }
 
@@ -2047,4 +2087,50 @@ fn split(
     alignment: usize,
 ) -> Result<sparkflash_model::Split, PlanError> {
     Ok(tp.split(total, axis, alignment)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sparkflash_model::format::BlockPartFormat;
+
+    #[test]
+    fn block_scoped_moe_format_does_not_leak_another_blocks_majority() {
+        let mut formats = BTreeMap::new();
+        formats.insert((Part::Moe, Some(0)), StoredFormat::MXFP4_ROW_32);
+        let mut shared = BTreeMap::new();
+        shared.insert(Part::Moe, StoredFormat::MXFP4_ROW_32);
+        let mut arch = Architecture::from_json(include_str!(
+            "../../sparkflash-deepseek-forward/tests/fixtures/second-shape/config.json"
+        ))
+        .expect("second-shape config");
+        arch.quantization.expert_formats = vec![
+            BlockPartFormat {
+                first: 0,
+                last: 0,
+                format: StoredFormat::MXFP4_ROW_32,
+            },
+            BlockPartFormat {
+                first: 1,
+                last: 1,
+                format: StoredFormat::MXFP8_ROW_32,
+            },
+        ];
+        assert_eq!(
+            resolve_stored_format(&arch, &formats, &shared, Part::Moe, Some(1)),
+            Some(StoredFormat::MXFP8_ROW_32),
+            "block 1 must resolve its own expert_formats range instead of block 0's shared majority"
+        );
+        assert_eq!(
+            resolve_stored_format(&arch, &formats, &shared, Part::Csa2Compression, Some(1)),
+            arch.stored_format(Part::Csa2Compression)
+                .map(WeightFormat::stored_format)
+        );
+        shared.insert(Part::Csa2Compression, StoredFormat::MXFP8_32);
+        assert_eq!(
+            resolve_stored_format(&arch, &formats, &shared, Part::Csa2Compression, Some(1)),
+            Some(StoredFormat::MXFP8_32),
+            "CSA2 compression still shares its compressor format across blocks"
+        );
+    }
 }

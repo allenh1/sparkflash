@@ -51,7 +51,8 @@ quantiser, and the decode image exports a decode body beside a prefill projectio
 
 * `name` - the exported symbol the driver loads;
 * `precisions` - a `PrecisionMask` of the operand classes that symbol accepts;
-* `phase` - `Both`, `Prefill` or `Decode`.
+* `phase` - `Both`, `Prefill` or `Decode`;
+* `format` - the `StoredFormat` this body decodes when it reads a stored tensor (derived from `kernels/instances.toml` or stated explicitly).
 
 The resolver selects a symbol only when that symbol's own mask contains the requested precision
 and its own phase serves the requested pass. `q4e_gemm_bf16` cannot satisfy an NVFP4 request
@@ -73,7 +74,7 @@ implement names its own canonical image.
 
 `sparkflash_ops::KernelResolver` maps a `PartRequirement` to one catalogue entry and one
 of its symbols as a pure function of `Part`, `Target`, `PartGeometry`,
-`Precision`, `KernelPhase` and the availability policy. A request may name the symbols its
+`StoredFormat` (`Precision`), `KernelPhase` and the availability policy. A request may name the symbols its
 arithmetic needs; those are a priority list, and the selected symbol is always one of them. The
 resolver reads no checkpoint string. The plan carries its declared model family on the
 requirement's geometry (`PartGeometry.model`, set from the checkpoint's `model_type`/`architectures`

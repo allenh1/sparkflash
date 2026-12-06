@@ -231,7 +231,11 @@ impl DeviceServeOptions {
     /// should not also have to repeat it in the environment. The launcher exports
     /// `SPARKFLASH_CUBINS` for the same reason, so both routes now answer alike.
     fn availability(&self) -> sparkflash_ops::resolver::Availability {
-        sparkflash_ops::resolver::Availability::runtime(true)
+        let has_cubins = self.cubins.is_dir()
+            && std::fs::read_dir(&self.cubins)
+                .ok()
+                .is_some_and(|mut entries| entries.next().is_some());
+        sparkflash_ops::resolver::Availability::runtime(has_cubins)
     }
 
     /// The pre-boot plan gate for this device run: resolve the checkpoint at this group's
@@ -1894,17 +1898,48 @@ mod tests {
         )
         .expect("the second-shape configuration");
         let device = DeviceServeOptions {
-            cubins: PathBuf::from("/nonexistent/cubins-w1"),
+            cubins: dir.path().join("missing-cubins"),
             max_model_len: DEFAULT_MAX_MODEL_LEN,
             evidence_dir: dir.path().join("evidence"),
         };
         assert!(
-            device
+            !device
+                .availability()
+                .loadable(sparkflash_kernels::images::Image::Deepseek),
+            "a nonexistent cubin directory does not make the DeepSeek image loadable"
+        );
+        assert!(
+            device.boot_check(Some(dir.path()), 1).is_err(),
+            "a nonexistent cubin directory must be refused by the boot gate"
+        );
+        let empty_cubins = dir.path().join("empty-cubins");
+        std::fs::create_dir_all(&empty_cubins).expect("empty cubin dir");
+        let empty_device = DeviceServeOptions {
+            cubins: empty_cubins,
+            max_model_len: DEFAULT_MAX_MODEL_LEN,
+            evidence_dir: dir.path().join("evidence"),
+        };
+        assert!(
+            !empty_device
+                .availability()
+                .loadable(sparkflash_kernels::images::Image::Deepseek),
+            "an empty cubin directory does not make the DeepSeek image loadable"
+        );
+        let cubins = dir.path().join("cubins-w1");
+        std::fs::create_dir_all(&cubins).expect("cubin dir");
+        std::fs::write(cubins.join("deepseek_v41_sm121.cubin"), b"cubin").expect("cubin");
+        let ready = DeviceServeOptions {
+            cubins,
+            max_model_len: DEFAULT_MAX_MODEL_LEN,
+            evidence_dir: dir.path().join("evidence"),
+        };
+        assert!(
+            ready
                 .availability()
                 .loadable(sparkflash_kernels::images::Image::Deepseek),
             "the flag's directory makes the DeepSeek image loadable without the environment"
         );
-        device.boot_check(Some(dir.path()), 1).expect(
+        ready.boot_check(Some(dir.path()), 1).expect(
             "the second shape's TP1 plan resolves against the cubins the device flag names",
         );
     }

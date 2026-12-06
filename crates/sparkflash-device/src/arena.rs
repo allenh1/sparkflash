@@ -53,7 +53,7 @@ use sparkflash_kernels::mxfp4_ref::{
 };
 use sparkflash_kernels::mxfp8_ref::b12x_buffer_bytes;
 
-use crate::resident::{Placement, ResidentGroup, ResidentPlan, ResidentShard};
+use crate::resident::{Placement, ResidentGroup, ResidentPlan, ResidentShard, classify};
 use crate::shard::StoredShard;
 
 /// Every tensor pointer in an arena is aligned to this many bytes.
@@ -805,6 +805,38 @@ impl ResidentArena {
     }
 }
 
+const fn is_b12x_group(group: ResidentGroup) -> bool {
+    matches!(
+        group,
+        ResidentGroup::AttentionReplicated
+            | ResidentGroup::AttentionColumn
+            | ResidentGroup::AttentionRow
+            | ResidentGroup::SharedColumn
+            | ResidentGroup::SharedRow
+    )
+}
+
+/// Whether a tensor name and dtype represent a scale or non-weight auxiliary stream rather than
+/// a matrix weight payload.
+#[must_use]
+pub fn is_scale_or_auxiliary(name: &str, dtype: &str) -> bool {
+    matches!(dtype, "F8_E8M0" | "I64")
+        || name.ends_with(".scale")
+        || name.ends_with(".scale_inv")
+        || name.ends_with(".escapes")
+        || (dtype == "U8" && !name.ends_with(".weight"))
+}
+
+/// Whether `name` is a `.weight` tensor in one of the five B12x projection groups.
+#[must_use]
+pub fn is_b12x_projection_weight(name: &str) -> bool {
+    name.ends_with(".weight")
+        && classify(name)
+            .ok()
+            .flatten()
+            .is_some_and(|entry| is_b12x_group(entry.group))
+}
+
 /// Whether a resident tensor is consumed in B12x order, and the (cols, inner) geometry to tile.
 ///
 /// The B12x kernels walk dense FP8 weights as a micro-tile over the output rows (cols) and the
@@ -816,7 +848,7 @@ impl ResidentArena {
 /// group cannot be tiled blindly: its name must be a .weight and its dtype must be F8_E4M3.
 #[must_use]
 pub fn b12x_layout(planned: &ResidentShard) -> Option<(usize, usize, usize)> {
-    if !planned.name.ends_with(".weight") {
+    if !planned.name.ends_with(".weight") || !is_b12x_group(planned.group) {
         return None;
     }
     // The plan's format decides the arrangement. A tensor the plan states no format for (a
@@ -849,15 +881,7 @@ pub fn b12x_layout(planned: &ResidentShard) -> Option<(usize, usize, usize)> {
 /// carrying path above cannot fall back to it by accident.
 #[must_use]
 pub fn released_tiled_operand(dtype: &str, group: ResidentGroup) -> bool {
-    dtype == "F8_E4M3"
-        && matches!(
-            group,
-            ResidentGroup::AttentionReplicated
-                | ResidentGroup::AttentionColumn
-                | ResidentGroup::AttentionRow
-                | ResidentGroup::SharedColumn
-                | ResidentGroup::SharedRow
-        )
+    dtype == "F8_E4M3" && is_b12x_group(group)
 }
 
 /// Whether a stored format is read as the 32 x 32 B12x tiling: E4M3 codes with one power-of-two
@@ -1623,6 +1647,26 @@ mod tests {
             )),
             None,
             "the routed experts are FP4, not B12x"
+        );
+        assert_eq!(
+            b12x_layout(&planned(
+                "mtp.0.main_proj.weight",
+                "F8_E4M3",
+                ResidentGroup::MtpHeads,
+                &[32, 64]
+            )),
+            None,
+            "MTP main_proj is row-major replicated, not B12x"
+        );
+        assert_eq!(
+            b12x_layout(&planned(
+                "layers.1.engram.wkv.weight",
+                "F8_E4M3",
+                ResidentGroup::EngramOther,
+                &[32, 64]
+            )),
+            None,
+            "Engram wkv is row-major, not B12x"
         );
     }
 }

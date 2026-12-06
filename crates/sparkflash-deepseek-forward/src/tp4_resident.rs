@@ -1377,31 +1377,92 @@ impl ResidentArgs {
 
 /// The stored format a checkpoint header states, as the plan resolved it for that tensor's class.
 ///
-/// The file's dtype word selects which class format to ask the plan for, and the plan answers it:
-/// an E4M3 tensor is read in the dense class's format, an E2M1 tensor in the experts' class
-/// format, and a bf16 or f32 tensor in the one unscaled format its word names. A scale plane's
-/// dtype carries no arithmetic of its own (its weight's format sizes it), so it states none.
+/// Resolves the stored format for one tensor by asking the [EnginePlan] for that tensor's own
+/// part/block claim (or shared-expert / dense-GEMM catalogue format for B12x projections).
+/// Scale planes, index streams, and non-weight U8 auxiliary streams state no arithmetic format.
 ///
-/// Nothing here compares a dtype word against an expected one: the bind's authority is the format
-/// the plan resolved, and a release stored another way changes that format, not this match.
 #[must_use]
 pub fn tensor_format(
     plan: &sparkflash_ops::engine_plan::EnginePlan,
+    name: &str,
     dtype: &str,
 ) -> Option<sparkflash_model::format::StoredFormat> {
+    use sparkflash_device::arena::{is_b12x_projection_weight, is_scale_or_auxiliary};
     use sparkflash_model::Part;
-    use sparkflash_model::format::StoredFormat;
-    match dtype {
-        "F8_E4M3" => plan
-            .stored_format(Part::DenseMlp, None)
-            .or(Some(StoredFormat::MXFP8_32)),
-        "F4_E2M1" | "I8" => plan
-            .stored_format(Part::Moe, None)
-            .or(Some(StoredFormat::MXFP4_ROW_32)),
-        "BF16" => Some(StoredFormat::BF16),
-        "F32" => Some(StoredFormat::F32),
-        _ => None,
+    use sparkflash_model::format::{FormatValues, StoredFormat};
+    use sparkflash_ops::engine_plan::PartRequirement;
+    use sparkflash_ops::plan::{KernelPhase, PartGeometry};
+    use sparkflash_ops::resolver::{Availability, KernelResolver};
+
+    if is_scale_or_auxiliary(name, dtype) {
+        return None;
     }
+
+    let tensor = plan.tensors().iter().find(|tensor| tensor.name == name);
+    let is_b12x_projection = is_b12x_projection_weight(name);
+
+    let base = if name.contains(".shared_experts.") {
+        tensor
+            .and_then(|tensor| tensor.block)
+            .and_then(|block| plan.shared_expert_format(block))
+            .or_else(|| plan.stored_format(Part::DenseMlp, None))
+    } else if let Some(tensor) = tensor {
+        plan.stored_format(tensor.part, tensor.block)
+    } else {
+        match dtype {
+            "F8_E4M3" => plan.stored_format(Part::DenseMlp, None),
+            "F4_E2M1" | "I8" => plan.stored_format(Part::Moe, None),
+            "BF16" => Some(StoredFormat::BF16),
+            "F32" => Some(StoredFormat::F32),
+            _ => None,
+        }
+    };
+
+    let resolved = match dtype {
+        "BF16" => Some(match base {
+            Some(fmt) if fmt.values() == FormatValues::Bf16 => fmt,
+            _ => StoredFormat::BF16,
+        }),
+        "F32" => Some(match base {
+            Some(fmt) if fmt.values() == FormatValues::F32 => fmt,
+            _ => StoredFormat::F32,
+        }),
+        "F8_E4M3" => base
+            .filter(|fmt| fmt.values() == FormatValues::Fp8E4M3)
+            .or_else(|| {
+                plan.stored_format(Part::DenseMlp, None)
+                    .filter(|fmt| fmt.values() == FormatValues::Fp8E4M3)
+            }),
+        "F4_E2M1" | "I8" => base
+            .filter(|fmt| fmt.values() == FormatValues::Fp4E2M1)
+            .or_else(|| {
+                plan.stored_format(Part::Moe, None)
+                    .filter(|fmt| fmt.values() == FormatValues::Fp4E2M1)
+            }),
+        _ => base,
+    }?;
+
+    if is_b12x_projection && resolved.values() == FormatValues::Fp8E4M3 {
+        let resolver = KernelResolver::new(plan.target(), Availability::Catalogue);
+        let requirement = PartRequirement {
+            part: Part::DenseGemm,
+            geometry: PartGeometry {
+                hidden: plan.architecture().hidden_size,
+                rows: 1,
+                world: plan.tp().world(),
+                rank: plan.tp().rank(),
+                ..PartGeometry::new()
+            },
+            format: resolved,
+        };
+        if let Ok(kernel) = resolver.resolve_for(&requirement, KernelPhase::Decode)
+            && kernel.format.same_arithmetic(resolved)
+        {
+            return Some(kernel.format);
+        }
+    }
+
+    Some(resolved)
 }
 /// Reads the headers the plan needs, from whichever source was given.
 fn load_entries(args: &ResidentArgs) -> Result<(Vec<HeaderEntry>, String, usize), String> {
@@ -1447,7 +1508,7 @@ fn load_entries(args: &ResidentArgs) -> Result<(Vec<HeaderEntry>, String, usize)
                 let tensor = header
                     .tensor(name)
                     .map_err(|error| format!("{name}: {error}"))?;
-                let format = tensor_format(&plan, &tensor.dtype);
+                let format = tensor_format(&plan, name, &tensor.dtype);
                 entries.push(
                     HeaderEntry::new(name.to_string(), tensor.dtype.clone(), tensor.shape.clone())
                         .with_format(format),
@@ -1490,11 +1551,7 @@ pub fn entries_from_tensor_index(path: &Path) -> Result<Vec<HeaderEntry>, String
     })?;
     Ok(map
         .into_iter()
-        .map(|(name, tensor)| {
-            let format = crate::plan::installed()
-                .and_then(|description| tensor_format(description.plan(), &tensor.dtype));
-            HeaderEntry::new(name, tensor.dtype, tensor.shape).with_format(format)
-        })
+        .map(|(name, tensor)| HeaderEntry::new(name, tensor.dtype, tensor.shape))
         .collect())
 }
 
@@ -2117,6 +2174,49 @@ mod tests {
         assert_ne!(
             other.shard_shape("layers.0.attn.wq_a.weight"),
             index.shard_shape("layers.0.attn.wq_a.weight")
+        );
+    }
+
+    #[test]
+    fn tensor_format_resolves_per_tensor_roles_without_b12x_bleed() {
+        use sparkflash_model::Target;
+        use sparkflash_model::format::StoredFormat;
+        use sparkflash_ops::engine_plan::EnginePlan;
+
+        let plan = EnginePlan::from_json(
+            include_str!("../tests/fixtures/second-shape/config.json"),
+            Target::Sm121,
+            4,
+            0,
+        )
+        .expect("second-shape plan");
+        assert_eq!(
+            tensor_format(&plan, "layers.0.attn.wq_a.weight", "F8_E4M3"),
+            Some(StoredFormat::MXFP8_TILED_32)
+        );
+        assert_eq!(
+            tensor_format(&plan, "layers.0.ffn.shared_experts.w1.weight", "F8_E4M3"),
+            Some(StoredFormat::MXFP8_TILED_32)
+        );
+        assert_eq!(
+            tensor_format(&plan, "layers.0.ffn.experts.0.w1.weight", "I8"),
+            Some(StoredFormat::MXFP4_ROW_32)
+        );
+        assert_eq!(
+            tensor_format(&plan, "layers.1.engram.wkv.weight", "F8_E4M3"),
+            Some(StoredFormat::MXFP8_32)
+        );
+        assert_eq!(
+            tensor_format(&plan, "mtp.0.main_proj.weight", "F8_E4M3"),
+            Some(StoredFormat::MXFP8_32)
+        );
+        assert_eq!(
+            tensor_format(&plan, "layers.0.attn.q_norm.weight", "BF16"),
+            Some(StoredFormat::BF16)
+        );
+        assert_eq!(
+            tensor_format(&plan, "layers.0.attn.wq_a.scale", "F8_E8M0"),
+            None
         );
     }
 }

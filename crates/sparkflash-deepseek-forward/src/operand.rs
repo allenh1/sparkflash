@@ -65,8 +65,7 @@ impl ActivationForm {
     ///
     /// The weight decode decides it: a power-of-two block grid is DeepSeek's coded block input; a
     /// 128-tile weight is read by the bodies whose activation rows are BF16 (the decode) or
-    /// quantised per 128 columns (the prompt tile). The choice between those two is the caller's
-    /// ([ActivationForm::for_pass]); the format fixes what is possible.
+    /// quantised per 128 columns (the prompt tile); the format fixes what is possible.
     #[must_use]
     pub const fn of(format: StoredFormat) -> Option<Self> {
         if format.has_scale(ScaleKind::PowerOfTwoGrid) && !format.has_scale(ScaleKind::Tile) {
@@ -79,15 +78,6 @@ impl ActivationForm {
             return Some(Self::Bf16Rows);
         }
         None
-    }
-
-    /// This form, or the per-128-column form when the pass is a prompt and the part has it.
-    #[must_use]
-    pub const fn for_pass(self, prompt_rows: bool, has_q8_body: bool) -> Self {
-        if prompt_rows && has_q8_body && matches!(self as u8, _) {
-            return Self::Fp8Per128;
-        }
-        self
     }
 }
 
@@ -231,9 +221,7 @@ pub fn arrange(
             })
         }
         FormatLayout::RowMajor => {
-            let expected = rows
-                .saturating_mul(cols)
-                .saturating_mul(format.values().bytes_per_value());
+            let expected = format.values().matrix_bytes(rows, cols);
             if stored.len() != expected {
                 return Err(format!(
                     "a {rows} x {cols} {} tensor is {expected} bytes, the store holds {}",
@@ -643,5 +631,18 @@ mod tests {
         );
         assert!(!is_b12x(Some(StoredFormat::FP8_E4M3_TILE_128)));
         assert!(!is_b12x(None));
+    }
+
+    #[test]
+    fn arrange_accepts_packed_4bit_row_major_stores() {
+        let packed = vec![0xABu8; 4 * 64 / 2];
+        let mxfp4 = arrange(StoredFormat::MXFP4_ROW_32, &packed, 4, 64, &[])
+            .expect("packed MXFP4 row-major store matches rows * cols / 2");
+        assert_eq!(mxfp4.bytes, packed);
+        assert_eq!(mxfp4.layout, FormatLayout::RowMajor);
+        let nvfp4 = arrange(StoredFormat::NVFP4_16, &packed, 4, 64, &[])
+            .expect("packed NVFP4 row-major store matches rows * cols / 2");
+        assert_eq!(nvfp4.bytes, packed);
+        assert!(arrange(StoredFormat::MXFP4_ROW_32, &vec![0u8; 4 * 64], 4, 64, &[]).is_err());
     }
 }

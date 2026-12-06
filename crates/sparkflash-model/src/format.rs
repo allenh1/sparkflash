@@ -69,14 +69,24 @@ impl FormatValues {
         }
     }
 
-    /// The bytes one value occupies in a stored tensor.
+    /// The storage bytes `elements` values occupy in a row-major store.
+    ///
+    /// Sub-byte formats pack two E2M1 codes into one byte, so callers must size buffers from
+    /// this method (or [`Self::matrix_bytes`]) rather than multiplying by a whole-byte width.
     #[must_use]
-    pub const fn bytes_per_value(self) -> usize {
+    pub const fn storage_bytes(self, elements: usize) -> usize {
         match self {
-            Self::Bf16 => 2,
-            Self::F32 => 4,
-            Self::Fp8E4M3 | Self::Fp4E2M1 => 1,
+            Self::Bf16 => elements.saturating_mul(2),
+            Self::F32 => elements.saturating_mul(4),
+            Self::Fp8E4M3 => elements,
+            Self::Fp4E2M1 => elements.div_ceil(2),
         }
+    }
+
+    /// The storage bytes a `rows` x `cols` row-major matrix of these values occupies.
+    #[must_use]
+    pub const fn matrix_bytes(self, rows: usize, cols: usize) -> usize {
+        self.storage_bytes(rows.saturating_mul(cols))
     }
 }
 
@@ -812,6 +822,15 @@ mod tests {
         assert!(tiled.describe().contains("32-tile"));
         assert!(StoredFormat::PACKED_BF16.same_arithmetic(StoredFormat::BF16));
         assert_eq!(StoredFormat::PACKED_BF16.layout(), FormatLayout::Packed);
+    }
+
+    #[test]
+    fn format_values_storage_bytes_accounts_for_packed_fp4() {
+        assert_eq!(FormatValues::Bf16.matrix_bytes(4, 8), 64);
+        assert_eq!(FormatValues::F32.matrix_bytes(4, 8), 128);
+        assert_eq!(FormatValues::Fp8E4M3.matrix_bytes(4, 8), 32);
+        assert_eq!(FormatValues::Fp4E2M1.matrix_bytes(4, 8), 16);
+        assert_eq!(FormatValues::Fp4E2M1.storage_bytes(3), 2);
     }
 
     #[test]
