@@ -16,8 +16,10 @@ limitations under the License.
 
 # GLM-5.3-Flash, numerics version 5: prompt chunks on the bulk bodies
 
-**Registry state: version 5** (`numerics/references/glm53-tp4-sm121a-v5.json`, `b01c4c97…`, captured
-2026-11-29 on build `c12e6785`, binary `364813c4`). Version 4 is retired with "the base's prompt
+**Registry state: retired by version 6** ([v6-tc-gemv.md](v6-tc-gemv.md), 2026-12-06: "GLM's plain
+BF16 matrices decode on the tensor cores"). Registered as version 5
+(`numerics/references/glm53-tp4-sm121a-v5.json`, `b01c4c97…`, captured 2026-11-29 on build
+`c12e6785`, binary `364813c4`). Version 4 is retired with "the base's prompt
 chunks run on the bulk bodies and split by rows". Its reference stays committed as the card this
 report measures against.
 

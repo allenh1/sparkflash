@@ -1329,9 +1329,16 @@ def declaration_findings(
             if reference is None:
                 findings.append(f"{table} {key_text(key)}: {path} does not exist")
                 continue
-            if reference.get("key") != key:
+            # A reference captured since D232 records the description it was served on, which must
+            # be the one its row states; an older one records none and matches on the key alone.
+            captured = dict(reference.get("key") or {})
+            captured_description = captured.pop("description", None)
+            if captured != key or (
+                captured_description is not None and captured_description != entry.get("description")
+            ):
                 captured_from = key_text(reference["key"]) if reference.get("key") else "no recorded configuration"
-                findings.append(f"{path}: captured from {captured_from}, but the {table} entry naming it is {key_text(key)}")
+                stated = dict(key, description=entry.get("description"))
+                findings.append(f"{path}: captured from {captured_from}, but the {table} entry naming it is {key_text(stated)}")
             actual = fingerprint(reference)
             if actual != entry["fingerprint"]:
                 findings.append(
@@ -3653,6 +3660,8 @@ def self_test() -> int:
     flipped = synthetic_reference([5, 6], nudged)
     longer = synthetic_reference([5, 6, 7], -0.25)
     stopped = synthetic_reference([5, 6], -0.25, finish="stop")
+    described = dict(old, key=dict(old["key"], description="00112233aabbccdd"))
+    elsewhere = dict(old, key=dict(old["key"], description="b" * 16))
     report = "docs/numerics/m/2.md"
     path = f"{NUMERICS}/references/q.json"
     moved = f"{NUMERICS}/references/moved.json"
@@ -3707,6 +3716,25 @@ def self_test() -> int:
             False,
             synthetic_entry(1, dict(old, key=dict(old["key"], world=2))),
             dict(old, key=dict(old["key"], world=2)),
+            {path: "M"},
+            None,
+            True,
+        ),
+        # Since D232 a capture records the description it was served on; its row must state it.
+        (
+            "a reference captured on the description its row states",
+            False,
+            synthetic_entry(1, described),
+            described,
+            {path: "M"},
+            None,
+            False,
+        ),
+        (
+            "a reference captured on another description",
+            False,
+            synthetic_entry(1, elsewhere),
+            elsewhere,
             {path: "M"},
             None,
             True,

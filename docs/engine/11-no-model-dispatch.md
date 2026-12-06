@@ -997,6 +997,19 @@ Serving cannot lose its model dispatch while a released model still serves from 
     under the card's id, and the router stamps the served id and window onto the cluster
     statistics (`AppState::cluster_stats`), so an engine never states what it is called or how
     long a sequence it serves.
+  * **S4e, 2026-12-06: the recapture windows (s4w to s4z).** Each release was served at m6's head
+    under the final key (description fingerprint, served id) and compared against production's
+    `bin10`:
+    * Qwen4 and the Inkling fine-tune are bit-equal to `bin10`.
+    * DeepSeek differs only by D179's effort line.
+    * GLM is not version 5 on either build. Two bisected changes moved it: `27ca11ea` (the tiled
+      BF16 MMA GEMV) and `214a56bc` (a recurrent lane's one-forward prompts). It is registered
+      as version 6 (D234; [report](../numerics/glm53/v6-tc-gemv.md)).
+    * Qwen4 has no registry row yet, and the DeepSeek tokenizer default is still a model name in
+      the build. Both are on S7's list.
+    * The official DeepSeek and Inkling checkpoints are no longer in the cluster's cache.
+      `bin10` serves the fine-tunes under the official ids. Whether to fetch the originals again
+      for their registered rows is the owner's call.
 * **S5. The console asks the scan.**
   * The model list, the fit, the launch command and the solo defaults come from the scan of the HF
     cache and the deployment of S1.
