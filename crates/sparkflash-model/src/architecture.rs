@@ -5723,8 +5723,10 @@ mod tests {
             0xb454_ed3d_93ad_9c10,
             // GLM's layout states its vision tower's wiring (RMSNorm at rms_norm_eps, q/k norm,
             // attention bias, SwiGLU MLP and merger, conv downsample; d9029a63), moving its digest
-            // from 0x25a3_8b8d_51cf_6d38.
-            0x8715_0865_a2d3_5b58,
+            // from 0x25a3_8b8d_51cf_6d38. It moved again (2026-12-05, d8cfd671, D225) by its
+            // layout's image alpha alone (`drop` -> `blend` onto white): with `alpha = "drop"` and
+            // no background it hashes to 0x8715_0865_a2d3_5b58.
+            0xa2e1_d08a_f786_5fd9,
             // Inkling's layout learns the tower's rotary-plus-grid position, LayerNorm and
             // erf-GELU wiring, its relative-attention switches, and its [vars] resolve the MTP
             // and convolution shape facts. It moved (2026-11-28, doc 09 Inkling V) from
@@ -5760,9 +5762,12 @@ mod tests {
             // Both moved again (2026-11-30, doc 09 N3) by the two stated facts
             // `hyper_connection.stream_update` and `lm_head.logits` (the model dtype) and nothing
             // else (from 0x1f70_c893_5745_e096, 0xc6ec_82da_2e53_7df4).
-            0x626b_ea1d_4d4a_60b9,
-            0x6e7c_b8cf_cc0f_95af,
-            0x2302_ae4b_0a61_26fd,
+            // All three moved again (2026-12-05, d8cfd671, D225) by their layouts' image alpha
+            // alone (`drop` -> `blend` onto white): with `alpha = "drop"` and no background they
+            // hash to 0x626b_ea1d_4d4a_60b9, 0x6e7c_b8cf_cc0f_95af and 0x2302_ae4b_0a61_26fd.
+            0x8813_96a7_f58b_0342,
+            0x3170_a8dd_9681_9098,
+            0xe1ad_ff17_19e2_51ce,
         ];
         let mut moved = Vec::new();
         for ((name, text), pin) in RELEASED.iter().zip(pinned) {
