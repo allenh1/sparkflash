@@ -556,13 +556,10 @@ __device__ __forceinline__ void shared_prefill_mma_body(
 // `rows[2 m + h]` is row g + 8 h + 16 m's activation (from its first column, plus 2 q), or null
 // for a row the walk leaves zero. A row's sums never read another row, so they are the tile's
 // bits for the same row whatever rows stand beside it.
-template <bool kScaled, bool kLow, uint32_t MT, class Stage, uint32_t kRing = 1u>
+template <bool kScaled, bool kLow, uint32_t MT, class Stage>
 __device__ __forceinline__ void shared_prefill_mma_rows_walk(
     Stage &stage, const float *const (&rows)[2 * MT], uint32_t kb_begin, uint32_t kb_end,
     bool live, uint32_t n0, unsigned char *tile, float (&acc)[MT][4]) {
-    static_assert(kRing >= 1u, "a ring holds at least one block");
-    static_assert(kRing == 1u || !kScaled, "the ring stages unscaled weights only");
-    constexpr uint32_t kSlot = 8u * SPM_ROWS_STRIDE;
     const uint32_t lane = threadIdx.x & 31u;
     // ldmatrix's row addresses: lane l points its matrix l / 8 - the 16-byte part (l / 8) of a
     // row - at staged row l % 8, the layout bulk_rows_tile fills.
@@ -575,93 +572,53 @@ __device__ __forceinline__ void shared_prefill_mma_rows_walk(
             acc[m][r] = 0.0f;
             part[m][r] = 0.0f;
         }
-    // The rows' activation words for block kb: [m][ks][r], r as the m16 x k16 A fragment.
-    const auto load = [&](uint32_t kb, float2 (&v)[MT][2][4]) {
-        const float2 zero = make_float2(0.0f, 0.0f);
+    for (uint32_t kb = kb_begin; kb < kb_end; ++kb) {
+        __syncwarp();
+        const float scale = stage(kb, n0, tile, live);
+        (void)scale;
+        __syncwarp();
+        uint32_t b[4];
+        om_ldsm4(parts, b[0], b[1], b[2], b[3]);
 #pragma unroll
         for (uint32_t ks = 0; ks < 2u; ++ks) {
             const uint32_t k = kb * 32u + ks * 16u;
+            const float2 zero = make_float2(0.0f, 0.0f);
 #pragma unroll
             for (uint32_t m = 0; m < MT; ++m) {
                 const float *low = rows[2u * m];
                 const float *high = rows[2u * m + 1u];
-                v[m][ks][0] = low != nullptr ? __ldg(reinterpret_cast<const float2 *>(low + k)) : zero;
-                v[m][ks][1] = high != nullptr ? __ldg(reinterpret_cast<const float2 *>(high + k)) : zero;
-                v[m][ks][2] = low != nullptr ? __ldg(reinterpret_cast<const float2 *>(low + k + 8u)) : zero;
-                v[m][ks][3] = high != nullptr ? __ldg(reinterpret_cast<const float2 *>(high + k + 8u)) : zero;
-            }
-        }
-    };
-    // Block kb's chain over the staged words b: the bf16 head, then (kLow) the remainder.
-    const auto chain = [&](const float2 (&v)[MT][2][4], const uint32_t (&b)[4]) {
-#pragma unroll
-        for (uint32_t ks = 0; ks < 2u; ++ks) {
-#pragma unroll
-            for (uint32_t m = 0; m < MT; ++m) {
+                const float2 v[4] = {
+                    low != nullptr ? __ldg(reinterpret_cast<const float2 *>(low + k)) : zero,
+                    high != nullptr ? __ldg(reinterpret_cast<const float2 *>(high + k)) : zero,
+                    low != nullptr ? __ldg(reinterpret_cast<const float2 *>(low + k + 8u)) : zero,
+                    high != nullptr ? __ldg(reinterpret_cast<const float2 *>(high + k + 8u))
+                                    : zero,
+                };
                 uint32_t head[4];
                 uint32_t rest[4];
 #pragma unroll
                 for (uint32_t r = 0; r < 4u; ++r) {
-                    const __nv_bfloat16 h0 = __float2bfloat16_rn(v[m][ks][r].x);
-                    const __nv_bfloat16 h1 = __float2bfloat16_rn(v[m][ks][r].y);
+                    const __nv_bfloat16 h0 = __float2bfloat16_rn(v[r].x);
+                    const __nv_bfloat16 h1 = __float2bfloat16_rn(v[r].y);
                     head[r] = ob_pack(h0, h1);
-                    rest[r] = ob_pack(__float2bfloat16_rn(v[m][ks][r].x - __bfloat162float(h0)),
-                                      __float2bfloat16_rn(v[m][ks][r].y - __bfloat162float(h1)));
+                    rest[r] = ob_pack(__float2bfloat16_rn(v[r].x - __bfloat162float(h0)),
+                                      __float2bfloat16_rn(v[r].y - __bfloat162float(h1)));
                 }
                 float *dst = kScaled ? part[m] : acc[m];
                 ob_mma(dst, head, b[2u * ks], b[2u * ks + 1u]);
                 if constexpr (kLow) ob_mma(dst, rest, b[2u * ks], b[2u * ks + 1u]);
             }
         }
-    };
-    if constexpr (kRing == 1u) {
-        for (uint32_t kb = kb_begin; kb < kb_end; ++kb) {
-            __syncwarp();
-            const float scale = stage(kb, n0, tile, live);
-            (void)scale;
-            __syncwarp();
-            uint32_t b[4];
-            om_ldsm4(parts, b[0], b[1], b[2], b[3]);
-            float2 v[MT][2][4];
-            load(kb, v);
-            chain(v, b);
-            if constexpr (kScaled) {
-                if ((kb & 3u) == 3u || kb + 1u == kb_end) {
+        if constexpr (kScaled) {
+            if ((kb & 3u) == 3u || kb + 1u == kb_end) {
 #pragma unroll
-                    for (uint32_t m = 0; m < MT; ++m)
+                for (uint32_t m = 0; m < MT; ++m)
 #pragma unroll
-                        for (uint32_t r = 0; r < 4u; ++r) {
-                            acc[m][r] += part[m][r] * scale;
-                            part[m][r] = 0.0f;
-                        }
-                }
+                    for (uint32_t r = 0; r < 4u; ++r) {
+                        acc[m][r] += part[m][r] * scale;
+                        part[m][r] = 0.0f;
+                    }
             }
-        }
-    } else {
-        // A ring of kRing staged blocks (tile holds kRing slots of kSlot bytes): the stage's
-        // `issue` starts block kb's cp.async into its slot, kRing - 1 blocks ahead of the block
-        // the chain reads, so a warp keeps several weight loads in flight. Only the load timing
-        // differs from the single slot: each block's words and chain are the same.
-#pragma unroll
-        for (uint32_t p = 0; p + 1u < kRing; ++p) {
-            if (kb_begin + p < kb_end) stage.issue(kb_begin + p, n0, tile + p * kSlot, live);
-            om_commit();
-        }
-        uint32_t at = 0;
-        for (uint32_t kb = kb_begin; kb < kb_end; ++kb) {
-            float2 v[MT][2][4];
-            load(kb, v);
-            // Every lane has read the slot refilled next (the previous block's).
-            __syncwarp();
-            const uint32_t fill = at == 0u ? kRing - 1u : at - 1u;
-            if (kb + kRing - 1u < kb_end) stage.issue(kb + kRing - 1u, n0, tile + fill * kSlot, live);
-            om_commit();
-            om_wait<(int)kRing - 1>();
-            __syncwarp();
-            uint32_t b[4];
-            om_ldsm4(parts + at * kSlot, b[0], b[1], b[2], b[3]);
-            chain(v, b);
-            at = at + 1u == kRing ? 0u : at + 1u;
         }
     }
 }

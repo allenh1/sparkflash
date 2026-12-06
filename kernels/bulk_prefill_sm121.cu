@@ -2464,21 +2464,7 @@ struct BulkMoeRowsBf16 {
         *reinterpret_cast<uint4 *>(tile + r * SPM_ROWS_STRIDE + 16u * part) = value;
         return 1.0f;
     }
-    // The ring's form: the same 16 bytes a lane stages, by cp.async into `slot`.
-    __device__ __forceinline__ void issue(uint32_t kb, uint32_t n0, unsigned char *slot,
-                                          bool live) const {
-        const uint32_t lane = threadIdx.x & 31u;
-        const uint32_t r = lane >> 2;
-        const uint32_t part = lane & 3u;
-        om_cp16(om_smem(slot + r * SPM_ROWS_STRIDE + 16u * part),
-                w + (unsigned long long)(n0 + r) * inner + kb * 32u + 8u * part, live);
-    }
 };
-
-// The blocks a few-row warp keeps in flight (shared_prefill_mma_rows_walk's ring): a decode
-// step's grid is about one and a third waves, and a warp that waits on one 512-byte block at a
-// time leaves the last wave far under the memory's bandwidth.
-#define SPM_ROWS_RING 4u
 
 // One item's rows of one matrix over K slice `slice` of `slices`: kSlotIn reads each slot's own
 // row (down's activation), else the slot's token row; kHeld rounds the sums to BF16 on the store
@@ -2489,7 +2475,7 @@ __device__ __forceinline__ void bulk_moe_rows_bf16(
     const float *__restrict__ a, unsigned long long a_stride, float *__restrict__ out,
     uint32_t cols, uint32_t inner, const int *__restrict__ sorted, uint32_t topk,
     uint32_t slice, uint32_t slices, unsigned long long plane) {
-    __shared__ __align__(16) unsigned char tile[4][SPM_ROWS_RING * 8u * SPM_ROWS_STRIDE];
+    __shared__ __align__(16) unsigned char tile[4][8u * SPM_ROWS_STRIDE];
     const int4 item = items[blockIdx.z];
     if (item.z <= 0) return;
     if ((uint32_t)item.z > 16u * MT) __trap();
@@ -2516,9 +2502,9 @@ __device__ __forceinline__ void bulk_moe_rows_bf16(
         reinterpret_cast<const __nv_bfloat16 *>(table[(unsigned long long)item.x * 6u + offset]),
         inner};
     float acc[MT][4];
-    shared_prefill_mma_rows_walk<false, kLow, MT, BulkMoeRowsBf16, SPM_ROWS_RING>(
-        stage, rows, slice * k_blocks / slices, (slice + 1u) * k_blocks / slices, live, n0,
-        tile[warp], acc);
+    shared_prefill_mma_rows_walk<false, kLow, MT>(stage, rows, slice * k_blocks / slices,
+                                                  (slice + 1u) * k_blocks / slices, live, n0,
+                                                  tile[warp], acc);
     if (!live) return;
 #pragma unroll
     for (uint32_t r = 0; r < 2u * MT; ++r) {
