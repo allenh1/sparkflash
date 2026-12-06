@@ -1,0 +1,400 @@
+# Laguna-S-2.1 layout (doc 12, milestone 7 L1).
+#
+# Sources, in the order the layout spec gives them:
+#   * the checkpoint's config.json (a config key is named beside the fact it sets);
+#   * the tensor index (a tensor's presence and stored shape prove the component);
+#   * the producer, transformers models/laguna (5.24): modeling_laguna.py and
+#     configuration_laguna.py. Line references below are to that modeling file.
+#
+# A plain pre-norm decoder of 48 layers: layer 0 a dense SwiGLU, layers 1-47 routed (256 experts,
+# top 10, one ungated shared expert). Grouped-query attention with per-head q/k RMSNorm and a
+# per-head softplus output gate from its own projection; every fourth layer is full attention with
+# 48 query heads, the others slide over 512 positions with 72. Everything is stored BF16.
+# The drafts in this file began as `sparkflash onboard --emit`'s derivation from the release's
+# headers (with the router rule, which the config does not state, supplied), then were checked
+# against the producer line by line.
+
+schema = 1
+id = "laguna-s-2.1"
+# The carried profile the serve installs whole (doc 11 S3b, D228).
+profile = "laguna_s_2_1"
+
+# The release this layout describes: what its checkpoint's config.json does not say.
+[release]
+id = "poolside/Laguna-S-2.1"
+weights = "laguna-s-2.1-bf16"
+family = "laguna"
+label = "Laguna"
+# config.json max_position_embeddings and the model card: a 1,048,576-token window.
+context_tokens = 1_048_576
+# The release states no output limit; the window bounds one reply (Inkling's precedent).
+max_output_tokens = 1_048_576
+# 219 GB of BF16 weights: world 4 is the fewest Sparks that hold them with a window (doc 12).
+world = 4
+vision = false
+
+[match]
+# config.json architectures and model_type. This is the only family-string comparison.
+architectures = ["LagunaForCausalLM"]
+model_types = ["laguna"]
+
+# Config keys this family ignores. Each is a training or loader switch, never a shape fact.
+[[keys]]
+# config.json auto_map: the remote-code classes a Hugging Face loader would import.
+path = "auto_map"
+ignore = "the remote-code classes a Hugging Face loader imports; the description is read from the config's own keys and this layout, and no remote code runs"
+
+[[keys]]
+path = "auto_map.AutoConfig"
+ignore = "the remote-code configuration class a Hugging Face loader imports; no remote code runs"
+
+[[keys]]
+path = "auto_map.AutoModelForCausalLM"
+ignore = "the remote-code model class a Hugging Face loader imports; no remote code runs"
+
+[[keys]]
+# config.json attention_dropout: 0.0; modeling_laguna.py passes it only while training.
+path = "attention_dropout"
+ignore = "the producer's training-time attention dropout; inference runs dropout off, and no tensor shape depends on it"
+
+[[keys]]
+# config.json router_aux_loss_coef: 0.0.
+path = "router_aux_loss_coef"
+ignore = "the producer's training-time load-balancing loss coefficient; inference computes no loss"
+
+[[keys]]
+# config.json use_cache: true.
+path = "use_cache"
+ignore = "a producer output switch for returning the KV cache; serving always keeps the cache"
+
+[stacks.language]
+order = ["embedding", "rms_norm", "gqa_attention", "dense_mlp", "moe", "lm_head"]
+
+# LagunaRMSNorm (l.56-61): the row squared and averaged in f32, rounded back to the input type,
+# then multiplied by the plain gain.
+[[stacks.language.parts]]
+part = "rms_norm"
+[[stacks.language.parts.facts]]
+name = "accumulate"
+value = "f32"
+[[stacks.language.parts.facts]]
+name = "weight"
+value = "plain"
+[[stacks.language.parts.facts]]
+name = "weight_multiply"
+value = "input"
+
+# LagunaAttention.forward (l.359-411): per-head q/k RMSNorm before the rotation; cos and sin are
+# scaled by the rotary's attention factor and cast to the query's type (l.118-127), so the
+# rotation runs in BF16; eager_attention_forward's softmax is f32, its probabilities cast to the
+# query's type. The gate is `softplus(g_proj(x).float())` cast to the attention output's type,
+# one value a head (`gating = "per-head"`), multiplied into each head's output before o_proj.
+# The window, the per-layer head count and each layer type's rotary are the config's
+# (sliding_window, layer_types, num_attention_heads_per_layer, rope_parameters).
+[[stacks.language.parts]]
+part = "gqa_attention"
+[[stacks.language.parts.facts]]
+name = "rotation"
+value = "query"
+[[stacks.language.parts.facts]]
+name = "softmax"
+value = "f32"
+[[stacks.language.parts.facts]]
+name = "probabilities"
+value = "query"
+[[stacks.language.parts.facts]]
+name = "gate_activation"
+value = "softplus"
+[[stacks.language.parts.facts]]
+name = "gate_form"
+value = "own_heads"
+[[stacks.language.parts.facts]]
+name = "qk_norm"
+value = "rms"
+
+# LagunaTopKRouter.forward (l.157-176): the router's linear in BF16 (`F.linear` on the BF16 row,
+# then `.float()`, so the logits are BF16 values), a sigmoid in f32, the BF16 selection bias added
+# for the choice only, the top 10 chosen scores divided by their sum and cast to BF16. The config
+# states no softcapping (moe_router_logit_softcapping 0.0, which the reader refuses otherwise).
+# LagunaSparseMoeBlock.forward (l.226-238): the routed sum times moe_routed_scaling_factor (2.5),
+# then the shared expert's output added, ungated. LagunaExperts (l.191-215) sums the weighted rows
+# in BF16, in ascending expert order.
+[[stacks.language.parts]]
+part = "moe"
+[[stacks.language.parts.facts]]
+name = "router"
+value = "sigmoid"
+[[stacks.language.parts.facts]]
+name = "selection_bias"
+value = "learned"
+[[stacks.language.parts.facts]]
+name = "router_weights"
+value = "selected_share"
+[[stacks.language.parts.facts]]
+name = "router_logits"
+value = "bfloat16"
+[[stacks.language.parts.facts]]
+name = "shared_gated"
+value = false
+
+# The decoder layer's residual adds and module outputs are BF16 (the released torch_dtype).
+[[stacks.language.parts]]
+part = "hyper_connection"
+[[stacks.language.parts.facts]]
+name = "stream_update"
+value = { key = "torch_dtype" }
+
+[[stacks.language.parts]]
+part = "lm_head"
+[[stacks.language.parts.facts]]
+name = "logits"
+value = { key = "torch_dtype" }
+
+[prompt]
+# chat_template.jinja l.4: `enable_thinking | default(true)`.
+thinking = "enable_thinking"
+
+[[tensor]]
+name = "model.embed_tokens.weight"
+slot = "embed.weight"
+part = "embedding"
+role = "embedding"
+dtype = "bf16"
+shape = ["vocab", "hidden"]
+split = "whole"
+
+[[tensor]]
+name = "model.norm.weight"
+slot = "norm.weight"
+part = "rms_norm"
+role = "norm"
+dtype = "bf16"
+shape = ["hidden"]
+split = "whole"
+
+[[tensor]]
+name = "model.layers.{layer}.input_layernorm.weight"
+slot = "layers.{layer}.attn_norm.weight"
+part = "rms_norm"
+role = "norm"
+dtype = "bf16"
+shape = ["hidden"]
+split = "whole"
+repeat = "layers"
+
+[[tensor]]
+name = "model.layers.{layer}.post_attention_layernorm.weight"
+slot = "layers.{layer}.ffn_norm.weight"
+part = "rms_norm"
+role = "norm"
+dtype = "bf16"
+shape = ["hidden"]
+split = "whole"
+repeat = "layers"
+
+[[tensor]]
+name = "model.layers.{layer}.self_attn.q_proj.weight"
+slot = "layers.{layer}.attn.wq.weight"
+part = "gqa_attention"
+role = "attention"
+dtype = "bf16"
+shape = ["heads * head_dim", "hidden"]
+split = "rows"
+repeat = "layers"
+when = { attention = "gqa" }
+
+[[tensor]]
+name = "model.layers.{layer}.self_attn.k_proj.weight"
+slot = "layers.{layer}.attn.wk.weight"
+part = "gqa_attention"
+role = "attention"
+dtype = "bf16"
+shape = ["kv_heads * head_dim", "hidden"]
+split = "kv_rows"
+repeat = "layers"
+when = { attention = "gqa" }
+
+[[tensor]]
+name = "model.layers.{layer}.self_attn.v_proj.weight"
+slot = "layers.{layer}.attn.wv.weight"
+part = "gqa_attention"
+role = "attention"
+dtype = "bf16"
+shape = ["kv_heads * head_dim", "hidden"]
+split = "kv_rows"
+repeat = "layers"
+when = { attention = "gqa" }
+
+[[tensor]]
+name = "model.layers.{layer}.self_attn.o_proj.weight"
+slot = "layers.{layer}.attn.wo.weight"
+part = "gqa_attention"
+role = "attention"
+dtype = "bf16"
+shape = ["hidden", "heads * head_dim"]
+split = "columns"
+repeat = "layers"
+when = { attention = "gqa" }
+
+[[tensor]]
+name = "model.layers.{layer}.self_attn.g_proj.weight"
+slot = "layers.{layer}.attn.wg.weight"
+part = "gqa_attention"
+role = "attention"
+dtype = "bf16"
+shape = ["heads", "hidden"]
+split = "rows"
+repeat = "layers"
+when = { attention = "gqa" }
+
+[[tensor]]
+name = "model.layers.{layer}.self_attn.q_norm.weight"
+slot = "layers.{layer}.attn.q_head_norm.weight"
+part = "gqa_attention"
+role = "attention"
+dtype = "bf16"
+shape = ["head_dim"]
+split = "whole"
+repeat = "layers"
+when = { attention = "gqa" }
+
+[[tensor]]
+name = "model.layers.{layer}.self_attn.k_norm.weight"
+slot = "layers.{layer}.attn.k_head_norm.weight"
+part = "gqa_attention"
+role = "attention"
+dtype = "bf16"
+shape = ["head_dim"]
+split = "whole"
+repeat = "layers"
+when = { attention = "gqa" }
+
+[[tensor]]
+name = "model.layers.{layer}.mlp.gate_proj.weight"
+slot = "layers.{layer}.ffn.w1.weight"
+part = "dense_mlp"
+role = "dense_mlp"
+dtype = "bf16"
+shape = ["intermediate", "hidden"]
+split = "rows"
+repeat = "layers"
+when = { ffn = "dense" }
+
+[[tensor]]
+name = "model.layers.{layer}.mlp.up_proj.weight"
+slot = "layers.{layer}.ffn.w3.weight"
+part = "dense_mlp"
+role = "dense_mlp"
+dtype = "bf16"
+shape = ["intermediate", "hidden"]
+split = "rows"
+repeat = "layers"
+when = { ffn = "dense" }
+
+[[tensor]]
+name = "model.layers.{layer}.mlp.down_proj.weight"
+slot = "layers.{layer}.ffn.w2.weight"
+part = "dense_mlp"
+role = "dense_mlp"
+dtype = "bf16"
+shape = ["hidden", "intermediate"]
+split = "columns"
+repeat = "layers"
+when = { ffn = "dense" }
+
+[[tensor]]
+name = "model.layers.{layer}.mlp.gate.weight"
+slot = "layers.{layer}.ffn.gate.weight"
+part = "moe"
+role = "router"
+dtype = "bf16"
+shape = ["routed", "hidden"]
+split = "whole"
+repeat = "layers"
+when = { ffn = "moe" }
+
+[[tensor]]
+name = "model.layers.{layer}.mlp.experts.e_score_correction_bias"
+slot = "layers.{layer}.ffn.gate.bias"
+part = "moe"
+role = "router"
+dtype = "bf16"
+shape = ["routed"]
+split = "whole"
+repeat = "layers"
+when = { ffn = "moe" }
+
+[[tensor]]
+name = "model.layers.{layer}.mlp.experts.{expert}.gate_proj.weight"
+slot = "layers.{layer}.ffn.experts.{expert}.w1.weight"
+part = "moe"
+role = "experts"
+dtype = "bf16"
+shape = ["moe_intermediate", "hidden"]
+split = "rows"
+repeat = "experts"
+when = { ffn = "moe" }
+
+[[tensor]]
+name = "model.layers.{layer}.mlp.experts.{expert}.up_proj.weight"
+slot = "layers.{layer}.ffn.experts.{expert}.w3.weight"
+part = "moe"
+role = "experts"
+dtype = "bf16"
+shape = ["moe_intermediate", "hidden"]
+split = "rows"
+repeat = "experts"
+when = { ffn = "moe" }
+
+[[tensor]]
+name = "model.layers.{layer}.mlp.experts.{expert}.down_proj.weight"
+slot = "layers.{layer}.ffn.experts.{expert}.w2.weight"
+part = "moe"
+role = "experts"
+dtype = "bf16"
+shape = ["hidden", "moe_intermediate"]
+split = "columns"
+repeat = "experts"
+when = { ffn = "moe" }
+
+[[tensor]]
+name = "model.layers.{layer}.mlp.shared_expert.gate_proj.weight"
+slot = "layers.{layer}.ffn.shared_experts.w1.weight"
+part = "moe"
+role = "shared_expert"
+dtype = "bf16"
+shape = ["shared_width", "hidden"]
+split = "rows"
+repeat = "layers"
+when = { ffn = "moe" }
+
+[[tensor]]
+name = "model.layers.{layer}.mlp.shared_expert.up_proj.weight"
+slot = "layers.{layer}.ffn.shared_experts.w3.weight"
+part = "moe"
+role = "shared_expert"
+dtype = "bf16"
+shape = ["shared_width", "hidden"]
+split = "rows"
+repeat = "layers"
+when = { ffn = "moe" }
+
+[[tensor]]
+name = "model.layers.{layer}.mlp.shared_expert.down_proj.weight"
+slot = "layers.{layer}.ffn.shared_experts.w2.weight"
+part = "moe"
+role = "shared_expert"
+dtype = "bf16"
+shape = ["hidden", "shared_width"]
+split = "columns"
+repeat = "layers"
+when = { ffn = "moe" }
+
+[[tensor]]
+name = "lm_head.weight"
+slot = "head.weight"
+part = "lm_head"
+role = "lm_head"
+dtype = "bf16"
+shape = ["vocab", "hidden"]
+split = "whole"

@@ -48,6 +48,11 @@ const RELEASES: &[(&str, &str, &str)] = &[
         include_str!("../../../models/configs/qwen4_35b_a3b_fp8.hf.json"),
     ),
     (
+        "poolside/Laguna-S-2.1",
+        "laguna_s_2_1",
+        include_str!("../../../models/configs/laguna_s_2_1.hf.json"),
+    ),
+    (
         "nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16",
         "dory1_0_4b_bf16",
         include_str!(

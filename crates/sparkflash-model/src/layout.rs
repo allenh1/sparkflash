@@ -44,7 +44,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::architecture::{
-    Architecture, AttentionKind, Ffn, Layer, Residual, Side, Vision, WeightFormat,
+    Architecture, AttentionKind, Ffn, Layer, Residual, Score, Side, Vision, WeightFormat,
 };
 use crate::coverage::{ConfigCoverage, read_key};
 use crate::parts::Part;
@@ -1870,7 +1870,7 @@ impl Layout {
             }
         }
         let mut applied = BTreeSet::new();
-        self.apply_facts(architecture, &facts, &mut applied)?;
+        self.apply_facts(architecture, root, &facts, &mut applied)?;
         let carried: Vec<String> = facts
             .keys()
             .filter(|name| !applied.contains(*name))
@@ -2076,7 +2076,7 @@ impl Layout {
         architecture: &mut Architecture,
         layout: &str,
         name: &str,
-        apply: impl Fn(&mut crate::architecture::Moe),
+        mut apply: impl FnMut(&mut crate::architecture::Moe),
     ) -> Result<(), LayoutError> {
         let mut applied = false;
         for layer in &mut architecture.layers {
@@ -2095,6 +2095,29 @@ impl Layout {
         }
     }
 
+    /// Applies a router rule to every routed layer, refusing the layout by name when `apply`
+    /// reports a disagreement with the config.
+    fn apply_router_rule(
+        architecture: &mut Architecture,
+        layout: &str,
+        name: &str,
+        apply: impl Fn(&mut crate::architecture::Moe) -> Result<(), String>,
+    ) -> Result<(), LayoutError> {
+        let mut disagreement = None;
+        Self::apply_routed(architecture, layout, name, |moe| {
+            if let Err(error) = apply(moe) {
+                disagreement.get_or_insert(error);
+            }
+        })?;
+        match disagreement {
+            None => Ok(()),
+            Some(error) => Err(LayoutError::refused(
+                layout,
+                format!("fact {name} disagrees with the checkpoint: {error}"),
+            )),
+        }
+    }
+
     fn unknown_value(layout: &str, name: &str, value: &str, expected: &str) -> LayoutError {
         LayoutError::refused(layout, format!("fact {name} is {value:?}, not {expected}"))
     }
@@ -2102,6 +2125,7 @@ impl Layout {
     fn apply_facts(
         &self,
         architecture: &mut Architecture,
+        root: &Value,
         facts: &BTreeMap<String, LayoutValue>,
         applied: &mut BTreeSet<String>,
     ) -> Result<(), LayoutError> {
@@ -2396,6 +2420,64 @@ impl Layout {
                     let active = Self::fact_usize(value, &self.id, name)?;
                     Self::apply_routed(architecture, &self.id, name, |moe| {
                         moe.active_experts = active;
+                    })?;
+                }
+                // Whether the shared expert's row is multiplied by a learned sigmoid gate
+                // (Qwen2-MoE's `shared_expert_gate`). A configuration that names its shared
+                // expert by width alone does not say; the reader's guess is Qwen's, and a release
+                // whose producer adds the row ungated (Laguna) states it here.
+                // The router's rule, where the checkpoint's config does not say it (Laguna's
+                // states neither `scoring_func` nor `topk_method`; its producer always routes by a
+                // sigmoid with a learned selection bias). A config that states a rule keeps it,
+                // and a layout that disagrees with it is refused. Both stay carried facts too.
+                "language.moe.router" => {
+                    let stated = Self::fact_string(value, &self.id, name)?;
+                    let score = match stated {
+                        "softmax" => Score::Softmax,
+                        "sigmoid" => Score::Sigmoid,
+                        "sqrtsoftplus" => Score::SqrtSoftPlus,
+                        other => {
+                            return Err(Self::unknown_value(
+                                &self.id,
+                                name,
+                                other,
+                                "softmax, sigmoid or sqrtsoftplus",
+                            ));
+                        }
+                    };
+                    let silent = !config_states(root, "scoring_func");
+                    Self::apply_router_rule(architecture, &self.id, name, |moe| {
+                        if moe.score == score {
+                            Ok(())
+                        } else if silent {
+                            moe.score = score;
+                            Ok(())
+                        } else {
+                            Err(format!("the config's scoring_func routes {:?}", moe.score))
+                        }
+                    })?;
+                    applied.remove(name);
+                }
+                "language.moe.selection_bias" => {
+                    if Self::fact_string(value, &self.id, name)? == "learned" {
+                        let silent = !config_states(root, "topk_method");
+                        Self::apply_router_rule(architecture, &self.id, name, |moe| {
+                            if moe.selection_bias {
+                                Ok(())
+                            } else if silent {
+                                moe.selection_bias = true;
+                                Ok(())
+                            } else {
+                                Err("the config's topk_method selects with no bias".to_owned())
+                            }
+                        })?;
+                    }
+                    applied.remove(name);
+                }
+                "language.moe.shared_gated" => {
+                    let gated = Self::fact_bool(value, &self.id, name)?;
+                    Self::apply_routed(architecture, &self.id, name, |moe| {
+                        moe.shared_gated = gated;
                     })?;
                 }
                 _ => {
@@ -4676,6 +4758,16 @@ fn cache_paths() -> Result<Vec<PathBuf>, LayoutError> {
     }
     paths.sort();
     Ok(paths)
+}
+
+/// Whether the checkpoint's config states `key`, at its root or in its text stack, without
+/// claiming it (the reader claims what it reads).
+fn config_states(root: &Value, key: &str) -> bool {
+    root.get(key).is_some_and(|value| !value.is_null())
+        || root
+            .get("text_config")
+            .and_then(|text| text.get(key))
+            .is_some_and(|value| !value.is_null())
 }
 
 #[cfg(test)]

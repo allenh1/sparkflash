@@ -514,3 +514,30 @@ Attribution:
   variables passed to the template, and continue_final_message's trimming.
   scripts/producer-render.py renders with Jinja2 itself to stand in for the
   checkpoint producer's tooling in proof/prompt.
+
+--------------------------------------------------------------------------------
+13. Poolside Laguna-S-2.1 and Hugging Face Transformers (milestone 7)
+--------------------------------------------------------------------------------
+Repositories & Models:
+- Poolside's Laguna-S-2.1 checkpoint and its DFlash drafter (read from the
+  operator's own copy; no weights are redistributed in this repository)
+- https://github.com/huggingface/transformers, release 5.24 (Copyright 2026
+  Poolside and the HuggingFace Inc. team, Apache License, Version 2.0)
+
+Attribution:
+- models/layouts/laguna.toml and the reader's Laguna spellings in
+  crates/sparkflash-model/src/architecture.rs and
+  crates/sparkflash-model/src/layout.rs (per-layer query heads, the per-head
+  softplus output gate, each layer type's rotary with YaRN's attention factor on
+  cos and sin, the BF16 router logits with a sigmoid score and a BF16 selection
+  bias, the routed scale before the ungated shared expert, and Qwen2-MoE's
+  mlp_only_layers and decoder_sparse_step) follow Transformers' Laguna
+  implementation (src/transformers/models/laguna/modeling_laguna.py and
+  configuration_laguna.py), which was read for the arithmetic and the
+  configuration's meaning; no Transformers source is copied. The Rust is an
+  independent implementation.
+- The released configuration carried as models/configs/laguna_s_2_1.hf.json is
+  the config.json of poolside/Laguna-S-2.1 at revision 00af5a51 (Poolside,
+  OpenMDW License, version 1.1). The license requires a copy of itself in any
+  distribution of the release's materials; it is carried verbatim, from the same
+  revision, as models/configs/laguna_s_2_1.LICENSE.md.

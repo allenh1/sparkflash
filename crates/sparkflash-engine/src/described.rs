@@ -404,6 +404,16 @@ pub fn from_facts(
     // the compressor's base for a compressed layer, the indexer's for an indexed one. A stack
     // without the part carries zero, as the open manifest records an absent width.
     let rotated = int(facts, "rope_head_dim")? > 0;
+    // Grouped-query geometry the base does not build yet (doc 12, G3 and G4): refused by name,
+    // never served as the stack's one unscaled, unwindowed geometry.
+    for (fact, what) in [
+        ("gqa_windowed_layers", "grouped-query layers that slide over a window"),
+        ("gqa_rope_scaled", "a YaRN-scaled rotary on grouped-query layers"),
+    ] {
+        if facts.contains_key(fact) {
+            return Err(format!("the description states {what} (`{fact}`); the base does not run it"));
+        }
+    }
     let grouped = architecture.layers.iter().any(|layer| {
         matches!(
             layer.attention.kind,
