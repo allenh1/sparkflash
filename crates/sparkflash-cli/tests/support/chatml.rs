@@ -25,6 +25,19 @@ pub const TEMPLATE: &str = "{% for message in messages %}<|im_start|>{{ message.
 
 /// Writes [TEMPLATE] as the checkpoint's `chat_template.jinja`.
 pub fn write(directory: &Path) {
-    std::fs::write(directory.join("chat_template.jinja"), TEMPLATE)
+    write_reading(directory, None);
+}
+
+/// Writes [TEMPLATE] as the checkpoint's `chat_template.jinja`, reading `switch` too when given:
+/// a layout that names its template's thinking switch is refused beside a template that never
+/// reads it, so a fixture under such a layout ships one that does. The read renders nothing, so
+/// the turns are [TEMPLATE]'s either way.
+#[allow(dead_code)]
+pub fn write_reading(directory: &Path, switch: Option<&str>) {
+    let template = match switch {
+        Some(switch) => format!("{TEMPLATE}{{% if {switch} is defined %}}{{% endif %}}"),
+        None => TEMPLATE.to_owned(),
+    };
+    std::fs::write(directory.join("chat_template.jinja"), template)
         .expect("the chat template writes");
 }

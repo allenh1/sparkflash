@@ -1402,23 +1402,31 @@ impl ModelConfig {
         Ok(Mixer::Mla)
     }
 
-    /// The grouped-query forms the host reference runs and the device does not build yet
-    /// (doc 12 L2): windowed layers, a YaRN-scaled rotary and a gate of its own projection. The
-    /// device's open refuses a stack that states any of them, by name, until L3 builds them.
+    /// Every grouped-query block, full and sliding, in layer order.
     #[must_use]
-    pub fn host_only_forms(&self) -> Vec<&'static str> {
-        let mut forms = Vec::new();
-        if !self.gqa_windowed_layers.is_empty() {
-            forms.push("grouped-query layers that slide over a window (gqa_windowed_layers)");
+    pub fn grouped_layers(&self) -> Vec<usize> {
+        let mut layers: Vec<usize> = self
+            .gqa_layers
+            .iter()
+            .chain(&self.gqa_windowed_layers)
+            .copied()
+            .collect();
+        layers.sort_unstable();
+        layers.dedup();
+        layers
+    }
+
+    /// A grouped-query block's geometry: a sliding layer's own (`gqa_windowed`), else the
+    /// stack's (`gqa`), as [Self::mixer] chooses; `None` for another block.
+    #[must_use]
+    pub fn grouped_geometry(&self, layer: usize) -> Option<GqaGeometry> {
+        if self.gqa_windowed_layers.contains(&layer) {
+            self.gqa_windowed
+        } else if self.gqa_layers.contains(&layer) {
+            self.gqa
+        } else {
+            None
         }
-        let geometries = || self.gqa.iter().chain(self.gqa_windowed.iter());
-        if geometries().any(|geometry| geometry.yarn.is_some()) {
-            forms.push("a YaRN-scaled grouped-query rotary (gqa_rope_scaled)");
-        }
-        if geometries().any(|geometry| geometry.own_gate.is_some()) {
-            forms.push("a grouped-query output gate of its own projection (gqa_gate_form)");
-        }
-        forms
     }
 
     /// Whether a layer index addresses an MTP stage rather than a backbone block.

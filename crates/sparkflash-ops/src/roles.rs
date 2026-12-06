@@ -3215,9 +3215,19 @@ impl FusedSwiGlu {
     }
 }
 
+/// Which channels one value of an own-projection output gate multiplies ([GqaShape::own_gate]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnGate {
+    /// One value a query head (`attn.wg` is hidden to heads; Laguna's).
+    Heads,
+    /// One value a channel (`attn.wg` is hidden to the query width).
+    Channels,
+}
+
 /// A grouped-query attention layer's shape on this rank: its query and key/value heads, a head's
-/// floats, whether the query projection interleaves a sigmoid output gate with each head, and the
-/// rotary's rotated floats and base.
+/// floats, whether the query projection interleaves a sigmoid output gate with each head, the
+/// rotary's rotated floats and base, and a layer's own window, frequency table and output gate
+/// (doc 12 L3).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GqaShape {
     /// The query heads.
@@ -3232,9 +3242,34 @@ pub struct GqaShape {
     pub rotary: usize,
     /// The rotary base.
     pub theta: f32,
+    /// The keys a row sees through its own, 0 for every causal key: a sliding layer's window.
+    pub window: usize,
+    /// A rotary whose pairs turn at a table's frequencies with the cosine and sine scaled
+    /// (YaRN's), in place of `theta`'s.
+    pub table: Option<calls::RopeTable>,
+    /// An output gate from its own projection: the softplus of its value multiplies the
+    /// attended head or channel.
+    pub own_gate: Option<OwnGate>,
 }
 
 impl GqaShape {
+    /// The floats a row of the own gate's projection holds (0 without one).
+    #[must_use]
+    pub const fn gate_width(&self) -> usize {
+        match self.own_gate {
+            None => 0,
+            Some(OwnGate::Heads) => self.heads,
+            Some(OwnGate::Channels) => self.query_width(),
+        }
+    }
+
+    /// Whether the layer needs the tensor-core body ([GqaAttention::with_tensor_cores]): a
+    /// window or an own gate, which the split bodies do not take.
+    #[must_use]
+    pub const fn needs_tensor_cores(&self) -> bool {
+        self.window > 0 || self.own_gate.is_some()
+    }
+
     /// A query row's floats.
     #[must_use]
     pub const fn query_width(&self) -> usize {
@@ -3255,7 +3290,8 @@ pub struct GqaRows {
     pub interleaved: Deviceptr,
     /// The queries, `[rows][query_width]`.
     pub query: Deviceptr,
-    /// A gated layer's gates, `[rows][query_width]`.
+    /// A gated layer's gates, `[rows][query_width]`, or an own gate's projection,
+    /// `[rows][gate_width]`.
     pub gate: Deviceptr,
     /// The keys, `[rows][kv_width]`.
     pub key: Deviceptr,
@@ -3291,6 +3327,10 @@ pub struct GqaAttention {
     norm_typed_input: bool,
     /// The multimodal rotary's kernel and sections ([Self::with_mrope]).
     mrope: Option<(Bound, calls::MropeSections)>,
+    /// The frequency-table rotary ([Self::with_rope_table]).
+    rope_table: Option<Bound>,
+    /// The tensor-core causal attention ([Self::with_tensor_cores]).
+    tensor_cores: Option<Bound>,
 }
 
 impl GqaAttention {
@@ -3333,6 +3373,60 @@ impl GqaAttention {
             typed_full: None,
             norm_typed_input: false,
             mrope: None,
+            rope_table: None,
+            tensor_cores: None,
+        })
+    }
+
+    /// The frequency-table rotary's kernel ([Self::with_rope_table]).
+    pub const ROPE_TABLE_SYMBOL: &'static str = "token_rope_table";
+
+    /// The same body turning a layer whose shape carries a frequency table ([GqaShape::table])
+    /// through the loaded [Self::ROPE_TABLE_SYMBOL].
+    ///
+    /// # Errors
+    /// Another kernel in its place, by name.
+    pub fn with_rope_table(self, kernel: Bound) -> Result<Self, String> {
+        runs(
+            kernel,
+            Self::ROPE_TABLE_SYMBOL,
+            "the frequency-table rotary",
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(Self {
+            rope_table: Some(kernel),
+            ..self
+        })
+    }
+
+    /// The same body attending on the tensor cores in a BF16 producer's types through the loaded
+    /// `gqa_attn_mma` for the layers' head width ([calls::grouped_mma_symbol]), loaded with the
+    /// shared memory of the widest group it runs ([calls::grouped_mma_shared_bytes]): every
+    /// pass's rows, with a layer's window and its own gate (doc 12 L3, DECISIONS.md D242). A
+    /// [Self::typed] body only: its weights and queries are one BF16 plane.
+    ///
+    /// # Errors
+    /// An untyped body, or a kernel that is no `gqa_attn_mma`, by name.
+    pub fn with_tensor_cores(self, kernel: Bound) -> Result<Self, String> {
+        if !self.typed {
+            return Err(
+                "the tensor-core grouped-query attention runs a BF16 producer's types, and this \
+                 body is not typed"
+                    .to_owned(),
+            );
+        }
+        if ![16, 64, 128, 256]
+            .iter()
+            .filter_map(|&width| calls::grouped_mma_symbol(width))
+            .any(|symbol| runs(kernel, symbol, "tensor-core attention").is_ok())
+        {
+            return Err(
+                "the tensor-core grouped-query attention takes a gqa_attn_mma kernel".to_owned(),
+            );
+        }
+        Ok(Self {
+            tensor_cores: Some(kernel),
+            ..self
         })
     }
 
@@ -3371,6 +3465,40 @@ impl GqaAttention {
         rope: &calls::Rope,
         rotary: Option<calls::MropeTable>,
     ) -> Result<(), BackendError> {
+        self.turn_at(cx, rope, rotary, None)
+    }
+
+    /// [Self::turn] for a layer whose shape carries a frequency table: `token_rope_table` at
+    /// `table`'s frequencies and factor.
+    ///
+    /// # Errors
+    /// A table on a body opened without the table kernel, a frequency table with a multimodal
+    /// one, by name, or the driver's refusal.
+    pub fn turn_at<L: Launcher + ?Sized>(
+        &self,
+        cx: &L,
+        rope: &calls::Rope,
+        rotary: Option<calls::MropeTable>,
+        table: Option<calls::RopeTable>,
+    ) -> Result<(), BackendError> {
+        if let Some(table) = table {
+            return match (rotary, self.rope_table) {
+                (None, Some(kernel)) => cx.call(kernel, rope.table_call(self.typed, table)),
+                (Some(_), _) => Err(BackendError::new(
+                    ROLE,
+                    "a layer whose rotary turns at a frequency table (YaRN's) does not also turn \
+                     at an image grid's positions",
+                )),
+                (None, None) => Err(BackendError::new(
+                    ROLE,
+                    format!(
+                        "a layer's rotary turns at a frequency table (YaRN's), and this \
+                         grouped-query body was not opened with its kernel ({})",
+                        Self::ROPE_TABLE_SYMBOL
+                    ),
+                )),
+            };
+        }
         match (rotary, self.mrope) {
             (None, _) => cx.call(self.rope, rope.typed_call(self.typed)),
             (Some(table), Some((kernel, sections))) => {
@@ -3521,7 +3649,7 @@ impl GqaAttention {
                     row_stride: width,
                     tokens: count,
                 };
-                self.turn(cx, &rope, rotary)?;
+                self.turn_at(cx, &rope, rotary, shape.table)?;
             }
         }
         let at = (position * kv_width * 2) as u64;
@@ -3553,6 +3681,32 @@ impl GqaAttention {
         (first, count): (usize, usize),
         mut each: impl FnMut() -> Result<(), BackendError>,
     ) -> Result<(), BackendError> {
+        if let Some(kernel) = self.tensor_cores {
+            return self.attend_tensor_cores(
+                cx,
+                kernel,
+                shape,
+                rows,
+                (keys, values),
+                position,
+                (first, count),
+                each,
+            );
+        }
+        if shape.needs_tensor_cores() {
+            return Err(BackendError::new(
+                ROLE,
+                format!(
+                    "a grouped-query layer with {} attends on the tensor cores, and this body was \
+                     not opened with them (with_tensor_cores)",
+                    match (shape.window, shape.own_gate) {
+                        (0, _) => "an own output gate".to_owned(),
+                        (window, None) => format!("a window of {window}"),
+                        (window, Some(_)) => format!("a window of {window} and an own output gate"),
+                    }
+                ),
+            ));
+        }
         let typed_full = match (self.typed, self.typed_full) {
             (false, _) => None,
             (true, Some(kernels)) => Some(kernels),
@@ -3611,6 +3765,83 @@ impl GqaAttention {
     }
 }
 
+impl GqaAttention {
+    /// [Self::attend] on the tensor cores: one launch over the segment's rows, each row seeing
+    /// its window, the own gate's softplus applied in the store.
+    #[allow(clippy::too_many_arguments)]
+    fn attend_tensor_cores<L: Launcher + ?Sized>(
+        &self,
+        cx: &L,
+        kernel: Bound,
+        shape: GqaShape,
+        rows: &GqaRows,
+        (keys, values): (Deviceptr, Deviceptr),
+        position: usize,
+        (first, count): (usize, usize),
+        mut each: impl FnMut() -> Result<(), BackendError>,
+    ) -> Result<(), BackendError> {
+        let group = shape.heads.checked_div(shape.kv_heads).unwrap_or(0);
+        if calls::grouped_mma_symbol(shape.head_dim) != Some(kernel.kernel().name())
+            || group == 0
+            || group > calls::GROUPED_MMA_GROUPS
+            || !shape.heads.is_multiple_of(shape.kv_heads)
+            || calls::grouped_mma_shared_bytes(group, shape.head_dim) > kernel.shared_bytes()
+        {
+            return Err(BackendError::new(
+                ROLE,
+                format!(
+                    "the tensor-core grouped-query attention was opened as {} ({} bytes of shared \
+                     memory), and a layer of {} query heads over {} key/value heads of {} needs \
+                     {} with {} bytes, at most {} heads a group",
+                    kernel.kernel().name(),
+                    kernel.shared_bytes(),
+                    shape.heads,
+                    shape.kv_heads,
+                    shape.head_dim,
+                    calls::grouped_mma_symbol(shape.head_dim).unwrap_or("no gqa_attn_mma"),
+                    calls::grouped_mma_shared_bytes(group, shape.head_dim),
+                    calls::GROUPED_MMA_GROUPS
+                ),
+            ));
+        }
+        if shape.gated {
+            return Err(BackendError::new(
+                ROLE,
+                "the tensor-core grouped-query attention takes an own output gate, not the \
+                 sigmoid gate a query projection carries",
+            ));
+        }
+        let (width, gate_width) = (shape.query_width(), shape.gate_width());
+        let gate = match shape.own_gate {
+            Some(OwnGate::Heads) => (
+                rows.gate.0 + (first * gate_width * 4) as u64,
+                shape.head_dim,
+            ),
+            Some(OwnGate::Channels) => (rows.gate.0 + (first * gate_width * 4) as u64, 1),
+            None => (0, 1),
+        };
+        let at = |base: Deviceptr| base.0 + (first * width * 4) as u64;
+        let attention = calls::GroupedMma {
+            query: at(rows.query),
+            keys: keys.0,
+            values: values.0,
+            gate: gate.0,
+            out: at(rows.attended),
+            position,
+            tokens: count,
+            heads: shape.heads,
+            kv_heads: shape.kv_heads,
+            window: shape.window,
+            q_stride: width,
+            out_stride: width,
+            gate_stride: gate_width.max(1),
+            gate_span: gate.1,
+        };
+        cx.call(kernel, attention.call())?;
+        each()
+    }
+}
+
 /// A grouped-query attention layer's four projections in the arm's own format and its q/k
 /// RMSNorm gains (each where the layer has them): the query, key and value projections of the
 /// normed rows, [GqaAttention]'s heads over every row, then a segment at a time the rotary, the
@@ -3630,6 +3861,8 @@ pub struct GqaLayer<'a, L: ?Sized> {
     pub v: &'a L,
     /// The output projection.
     pub o: &'a L,
+    /// An own output gate's projection ([GqaShape::own_gate]), into the rows' gates.
+    pub g: Option<&'a L>,
     /// The query heads' and the key heads' RMSNorm gains.
     pub norms: (Option<Deviceptr>, Option<Deviceptr>),
     /// A sparse layer's mean-pooled indexer: its projection runs with the others, and its pick
@@ -3676,6 +3909,24 @@ impl<L: ?Sized> GqaLayer<'_, L> {
         cx.project(self.q, input, projected, count)?;
         cx.project(self.k, input, rows.key, count)?;
         cx.project(self.v, input, rows.value, count)?;
+        match (self.g, shape.own_gate) {
+            (Some(g), Some(_)) => cx.project(g, input, rows.gate, count)?,
+            (None, None) => {}
+            (g, own) => {
+                return Err(BackendError::new(
+                    ROLE,
+                    format!(
+                        "a grouped-query layer {} an own output gate and {} its projection",
+                        if own.is_some() { "has" } else { "has no" },
+                        if g.is_some() {
+                            "carries"
+                        } else {
+                            "does not carry"
+                        }
+                    ),
+                ));
+            }
+        }
         if let Some(index) = &self.index {
             cx.project(index.weights.projection, input, index.rows.row, count)?;
         }

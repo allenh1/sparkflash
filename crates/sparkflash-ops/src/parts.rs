@@ -1129,6 +1129,12 @@ pub const CATALOGUE: &[PartKernel] = &[
             sym("token_attn_full_stats", &[Precision::Bf16]),
             sym("token_attn_full_typed", &[Precision::Bf16]),
             sym("token_attn_full_typed_combine", &[Precision::Bf16]),
+            // Causal attention on the tensor cores in a BF16 producer's types, with a sliding
+            // window and an own-projection softplus gate, by head width (doc 12 L3).
+            sym("gqa_attn_mma16", &[Precision::Bf16]),
+            sym("gqa_attn_mma64", &[Precision::Bf16]),
+            sym("gqa_attn_mma128", &[Precision::Bf16]),
+            sym("gqa_attn_mma256", &[Precision::Bf16]),
             // The BF16 cache a boundary row appends to its lane, and the row-at-a-time form
             // the sparse indexer writes its keys through.
             sym("token_cache_bf16", &[Precision::Bf16]),
@@ -1689,6 +1695,7 @@ pub const CATALOGUE: &[PartKernel] = &[
             sym("token_swiglu_held", &[Precision::Bf16]),
             sym("token_combine_held", &[Precision::Bf16]),
             sym("token_combine_held_bf16y", &[Precision::Bf16]),
+            sym("token_combine_held_summed", &[Precision::Bf16]),
             sym("token_combine_held_wide", &[Precision::Bf16]),
         ],
         false,
@@ -1747,6 +1754,9 @@ pub const CATALOGUE: &[PartKernel] = &[
             // A sequence whose prompt holds images turns its rows at their grid's positions,
             // the frequencies interleaved among the axes (Qwen's mRoPE).
             sym("token_rope_mrope", &[Precision::Bf16]),
+            // A YaRN-scaled rotary: the pairs' frequencies from a table, the cosine and sine
+            // times the attention factor (doc 12 G4).
+            sym("token_rope_table", &[Precision::Bf16]),
         ],
         false,
     ),

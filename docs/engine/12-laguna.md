@@ -1,6 +1,6 @@
 # Milestone 7: Laguna-S-2.1 and its DFlash drafter on the base
 
-Status: **L1 and L2 done 2026-12-06 (D240, D241); L3 next.** The owner picked the release: Laguna-S-2.1 with its DFlash drafter,
+Status: **L1-L3 done 2026-12-06 (D240-D242); L4 next.** The owner picked the release: Laguna-S-2.1 with its DFlash drafter,
 served on the KV pool. The owner gave autonomous authority for milestones 6 and 7 on 2026-12-05.
 Each decision below is recorded in `docs/DECISIONS.md`, to be reviewed.
 
@@ -75,7 +75,7 @@ already served:
 | G2 | **The per-head softplus output gate** from its own projection. Today's grouped-query gate is Qwen's: sigmoid, one value per channel, folded into `q_proj` | description fact, host body, device kernels |
 | G3 | **A sliding window on the grouped-query body**, with each layer type's own rotary. The per-type rotary already parses (Dory's looped release keys it the same way); the base's host and device run one rotary for the stack. The sliding layers also need a **query group of 9** (72 query heads over 8 key/value heads, 18 over 2 at world 4): `token_attention_sm121` serves groups 1, 2, 3, 4, 6, 8 and 12, so the scan's only unresolved rows at sm121 are those layers' attention | host body, device attention (decode, verify, prefill) and its group-9 tiles, cache sizing |
 | G4 | **YaRN's attention factor on the rotated dimensions only.** DeepSeek's YaRN scales the softmax. Laguna's multiplies cos and sin, so only the first 64 dimensions of each query and key are scaled | rotary fact, host and device rotary |
-| G5 | **The routed scale, the ungated shared expert and BF16 router logits.** The token route has a route scale (Inkling's). Laguna applies it to the routed sum before the shared row is added. Its router rounds the logits to BF16 before the f32 sigmoid (`F.linear` in BF16, then `.float()`); the layout states that as the new fact `language.moe.router_logits = "bfloat16"`, which the host runs since L2 and the device refuses by name until L3. Softcapping and weights-on-input are refused by name unless they are 0 and false | description facts, token route, combine |
+| G5 | **The routed scale, the ungated shared expert and BF16 router logits.** The token route has a route scale (Inkling's). Laguna applies it to the routed sum before the shared row is added. Its router rounds the logits to BF16 before the f32 sigmoid (`F.linear` in BF16, then `.float()`); the layout states that as the new fact `language.moe.router_logits = "bfloat16"`, which the host runs since L2 and the device since L3. Softcapping and weights-on-input are refused by name unless they are 0 and false | description facts, token route, combine |
 | G6 | **BF16 routed experts on the tensor cores**, for prefill chunks and for decode and verify rows. D214 and D216 owe this: the BF16 token route runs row passes | kernels, the stated route |
 | G7 | **Laguna's DFlash drafter**: a block drafter over tapped target rows, with Laguna's own layers | drafter kind, device drafter |
 | G8 | **The KV pool for sliding layers.** A sliding layer needs only its last 512 rows, but a pool page must still give a resumed lane exactly what a cold prefill would have built | KV layout, the pool leg |
@@ -129,9 +129,9 @@ bits, in one window.
     row in ascending expert order. `moe.route_scale = routed_sum` scales the combined row in BF16
     rather than each weight. Each needs a BF16 stream, so a stack that states one without a stream
     type is refused by name.
-  * The device refuses what the host runs ahead of it, by name. The wiring sits on its own list
-    (`described::HOST_AHEAD`), which the host's open reads and the device's stated walk does not.
-    The geometry is named by `ModelConfig::host_only_forms`, which the stated walk refuses.
+  * Until L3 the device refused what the host ran ahead of it, by name: the wiring sat on its own
+    list (`described::HOST_AHEAD`), which the device's stated walk did not read, and
+    `ModelConfig::host_only_forms` named the geometry. L3 folded both away.
   * The host engine's validation required Sinkhorn passes of every stack without a block residual.
     A plain residual has none, so no plain-residual stack could open the host engine. It is exempt
     now.
@@ -152,10 +152,50 @@ bits, in one window.
   per-layer rotary come from the stated walk's layer rows. Tensor cores everywhere: the MMA decode
   and prefill bodies take the window. Done when the tiny Laguna serves on the device and agrees with
   the host.
-* **L4. The device's experts.** G5 and G6: a BF16 grouped MMA body for chunks, and BF16 MMA expert
-  passes for decode and verify rows. The combine stays D216's held combine. Done when the tiny
-  Laguna agrees with the host at 1, 8 and 64 rows, and the BF16 passes beat the row passes on the
-  real shapes.
+  * Every pass attends on the tensor cores through the shared prompt body that Dory and Inkling
+    use (`shared_attn_mma_body`), under Laguna's own policy (`gqa_attn_mma16/64/128/256`):
+    each head's value is narrowed, then multiplied by the narrowed softplus of its own gate, as
+    the host does. The body already takes a window and a group up to 16, so the sliding layers'
+    group of 9 needs no new tile. Qwen's split bodies keep their records: a layer with a window
+    or an own gate is refused by name there, so nothing is served on a body that ignores either.
+  * Each grouped-query layer opens with its own shape (12 query heads on a full layer and 18 on a
+    sliding one at world 4), its own rotary and its window. The rows carve the widest. A YaRN
+    layer's frequencies are computed on the host by the same function the host forward uses and
+    uploaded once (`token_rope_table`), and the attention factor multiplies cos and sin before
+    they narrow, as on the host.
+  * The own gate is projected beside the query (`attn.wg`), one value a head or a channel.
+  * G5 moved here from L4, since the tiny cannot serve on the device without it. The router's
+    projection rounds its logits when `moe.router_logits = bfloat16`. The weights take the typed
+    router's rounding. A new combine (`token_combine_held_summed`) rounds the routed sum after
+    every add in ascending expert order and multiplies the rounded sum by the route scale in BF16
+    before the shared row is added. The router then scales each weight by one. A stack that
+    rounds or scales its sum over f32 weights is refused by name.
+  * The cache stays linear until L6 gives the sliding layers rings: the window masks keys, and
+    nothing is evicted.
+  * Decode over a long context launches one block per key/value head and has no split over keys,
+    so a 1M-position decode would be slow. L5 adds the split before it measures the real release.
+  * The tiny Laguna joins the base parity gate (`DESCRIBED`), written by the described writer at
+    the host reference's seed, with the gate's lanes and pool legs. The device's dense kernels
+    take a hidden width in steps of 128, so the gate writes the tiny at device widths (hidden
+    256, intermediate 512, expert and shared widths 64, head 64). The serve opens its host
+    reference only for a layout that states one, so the gate takes Laguna's host answers from the
+    host engine in the test's own process: greedy, until the tokenizer's turn ends. Its template
+    reads the thinking switch the layout names, as the serve requires. All 12 fixtures pass on a
+    GB10, the tiny Laguna with its lanes and pool legs.
+  * The tensor-core body runs the FlashAttention-2 recurrence: it narrows each tile's unnormalised
+    weights to BF16 and divides by the f32 denominator at the end. The host engine runs the eager
+    arithmetic: it narrows the normalised weights. Both are BF16 attention as the producer runs
+    it (the fixture's SDPA and eager attention gave the same spread). They part on about half the
+    values, every row within two BF16 ulps. So the device test holds the body against its own
+    arithmetic on the host (`attend_tiles`): 99.4% to 100% of the values are bit-equal over every
+    shape. The rest come from the MMA's own order in a score's sum: an f32 ulp that tips one large
+    weight across a BF16 step moves its head row by up to that step. So rows are held within two
+    ulps, against both the tiled and the eager arithmetic. The host engine stays eager, as L2
+    checked it against the producer (D242).
+* **L4. The device's experts.** G6 (G5 went with L3): a BF16 grouped MMA body for chunks, and BF16
+  MMA expert passes for decode and verify rows. The combine stays L3's summed held combine. Done
+  when the tiny Laguna agrees with the host at 1, 8 and 64 rows, and the BF16 passes beat the row
+  passes on the real shapes.
 * **L5. The real release.** Convert at world 4 and serve on 8011.
   * Known answers.
   * Teacher-forced agreement with the producer over the numerics corpus. The producer runs

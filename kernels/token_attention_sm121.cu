@@ -25,6 +25,9 @@
 //     keys with the sigmoid output gate.
 //   - token_attn_full / token_attn_full_combine: the same gated attention over every causal
 //     position, split over the context (the Qwen3.5/3.6 layers that have no indexer).
+//   - gqa_attn_mma{16,64,128,256}: causal grouped-query attention on the tensor cores in a BF16
+//     producer's types, with a sliding window and an own-projection softplus gate (Laguna's,
+//     doc 12 L3), on the shared prompt body (shared_attn_mma_sm121.cuh).
 //
 // The reductions and the indexer's block selection are the shared headers' (token_common and
 // token_gemv); none of them is an exported symbol, so the cubins do not disagree over a global.
@@ -54,6 +57,7 @@
 #include "opt_pdl_sm121.cuh"
 #include "token_common_sm121.cuh"
 #include "token_gemv_sm121.cuh"
+#include "shared_attn_mma_sm121.cuh"
 
 #define TOKEN_BLOCK 256
 
@@ -1319,3 +1323,71 @@ extern "C" __global__ void __launch_bounds__(TOKEN_QSA_MMA_THREADS) token_qsa_sc
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Causal grouped-query attention on the tensor cores in a BF16 producer's types (doc 12 L3,
+// DECISIONS.md D242): the shared prompt body (shared_attn_mma_sm121.cuh) with q and the softmax
+// weights on one BF16 plane, the producer's bfloat16 attention compute. Every pass takes it: a
+// decode or verify row is a block's first query row. The window is the body's (0: every causal
+// position). The policy's part is the store: the attended value narrows to BF16, and where `gate`
+// is not null it is multiplied by the BF16 of the softplus (threshold 20, as torch's) of the
+// gate projection's value for its head (`gate_span` = D) or channel (`gate_span` = 1), the
+// product narrowed again (sparkflash_engine's grouped forward, the own-projection gate).
+// Grid (ceil(tokens / SHARED_ATTN_Q), kv_heads), group x 32 threads (group <= GQA_ATTN_MMA_GROUPS),
+// dynamic shared memory (group SHARED_ATTN_Q + 2 SHARED_ATTN_KEYS) x D x 2 bytes.
+// ---------------------------------------------------------------------------------------------
+#define GQA_ATTN_MMA_GROUPS 16
+#define GQA_SOFTPLUS_THRESHOLD 20.0f
+
+template <int D>
+struct GqaAttnPolicy {
+    const float* __restrict__ gate;
+    float* __restrict__ out;
+    int out_stride;
+    int gate_stride;
+    int gate_span;
+
+    __device__ __forceinline__ void keys(uint32_t, int, int, int) const {}
+    __device__ __forceinline__ void values(uint32_t, int, int, int) const {}
+    __device__ __forceinline__ void start(int, int, int, int, int, int) const {}
+    __device__ __forceinline__ float open_max(int, int, int, int) const { return -INFINITY; }
+    __device__ __forceinline__ float open_sum(int, int, int, int, int) const { return 0.0f; }
+    __device__ __forceinline__ void tile(uint32_t, int, int, int, int, int) const {}
+    __device__ __forceinline__ void rows(uint32_t, int, int, int, int) const {}
+    __device__ __forceinline__ float score(float scaled, uint32_t, int, int, int, int,
+                                           int) const {
+        return scaled;
+    }
+    __device__ __forceinline__ float weight(float p, uint32_t, int, int, int) const { return p; }
+    __device__ __forceinline__ void store(unsigned long long token, int head, int n, int t4,
+                                          float v0, float v1, float denominator) const {
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+            const int local = head * D + 8 * n + 2 * t4 + e;
+            float value = token_bf16_round((e == 0 ? v0 : v1) / denominator);
+            if (gate != nullptr) {
+                const float g = gate[token * gate_stride + local / gate_span];
+                const float softplus = g > GQA_SOFTPLUS_THRESHOLD ? g : log1pf(expf(g));
+                value = token_bf16_round(value * token_bf16_round(softplus));
+            }
+            out[token * out_stride + local] = value;
+        }
+    }
+};
+
+#define GQA_ATTN_MMA(D)                                                                           \
+    extern "C" __global__ void __launch_bounds__(GQA_ATTN_MMA_GROUPS * 32, 1) gqa_attn_mma##D(    \
+        const float* __restrict__ q, const __nv_bfloat16* __restrict__ keys,                      \
+        const __nv_bfloat16* __restrict__ values, const float* __restrict__ gate,                 \
+        float* __restrict__ out, int position, int tokens, int heads, int kv_heads, int window,   \
+        int q_stride, int out_stride, int gate_stride, int gate_span, int cache_rows) {           \
+        OPT_PDL_ENTRY();                                                                          \
+        GqaAttnPolicy<D> policy{gate, out, out_stride, gate_stride, gate_span};                   \
+        shared_attn_mma_body<D, GqaAttnPolicy<D>, 1>(q, keys, values, position, tokens, heads,    \
+                                                     kv_heads, window, q_stride, cache_rows,      \
+                                                     policy);                                     \
+    }
+GQA_ATTN_MMA(16)
+GQA_ATTN_MMA(64)
+GQA_ATTN_MMA(128)
+GQA_ATTN_MMA(256)

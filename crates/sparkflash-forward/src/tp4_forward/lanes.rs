@@ -1138,7 +1138,9 @@ impl<'a> DeviceLayer<'a> {
         let mut grouped = vec![None; layers];
         if let Some(shape) = self.grouped_shape()? {
             let row_bytes = shape.kv_width() * 2;
-            for &layer in &crate::plan::description().values().gqa_layers {
+            // Full and sliding blocks alike: a sliding block keeps every position until its ring
+            // (doc 12 L6).
+            for layer in crate::plan::description().values().grouped_layers() {
                 let slot = grouped.get_mut(layer).ok_or_else(|| {
                     format!("lanes: grouped-query block {layer} of {layers} layers")
                 })?;
