@@ -525,21 +525,6 @@ impl Server {
         false
     }
 
-    /// Whether `count` log lines containing `needle` have arrived within `limit`.
-    fn awaits_count(&self, needle: &str, count: usize, limit: Duration) -> bool {
-        let deadline = Instant::now() + limit;
-        while Instant::now() < deadline {
-            let seen = (self.log.lock().expect("log").iter())
-                .filter(|line| line.contains(needle))
-                .count();
-            if seen >= count {
-                return true;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        false
-    }
-
     fn log_text(&self) -> String {
         self.log.lock().expect("log").join("\n")
     }
@@ -749,17 +734,21 @@ fn every_derived_fixture_serves_on_the_base_as_the_host_reference_answers() {
                 let extended: Vec<u32> = (prompts[0].iter().copied())
                     .chain(prompt_of(suffix, salt))
                     .collect();
-                let part = fresh.answer(&extended, true);
-                if !fresh.awaits_count("sparkflash pool: resumed", 2, Duration::from_secs(5)) {
+                // Another fresh process, as the resumed prompt's own lane in this one would
+                // stand in for the pool.
+                drop(fresh);
+                let again = Server::base(&directory, &cubins, Some((pool, family.as_str())));
+                let part = again.answer(&extended, true);
+                if !again.awaits("sparkflash pool: resumed", Duration::from_secs(5)) {
                     failures.push(format!(
                         "{family}, a {}-id prompt: a fresh base did not resume its {length}-id \
                          prefix from the pool; log:\n{}",
                         extended.len(),
-                        fresh.log_text()
+                        again.log_text()
                     ));
                     return;
                 }
-                drop(fresh);
+                drop(again);
                 let whole = Server::base(&directory, &cubins, None).answer(&extended, true);
                 if part != whole {
                     failures.push(format!(
