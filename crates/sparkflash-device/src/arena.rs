@@ -934,7 +934,10 @@ pub fn reads_b12x_arithmetic(format: Option<sparkflash_model::format::StoredForm
     matches!(format, Some(format)
         if format.values() == FormatValues::Fp8E4M3
             && format.block() == 32
-            && format.has_scale(ScaleKind::PowerOfTwoGrid))
+            && format.has_scale(ScaleKind::PowerOfTwoGrid)
+            // A row-scaled store is a different plane: its scale rides each row, not the
+            // 32-value block grid a B12x tile carries.
+            && !format.has_scale(ScaleKind::Row))
 }
 
 /// Whether a resident BF16 attention projection weight is tiled into 32x32 B12x host-weight order

@@ -547,17 +547,6 @@ impl Image {
                 "moe_router_sm121",
                 "moe_router_topk_sm121",
                 "mxfp8_quantize_activations_sm121",
-                // kernels/nvfp4_prefill_sm121.cu: the NVFP4 expert wrappers over the shared
-                // tile body, one gate/up and down pair a tensor-wide convention, in the prompt
-                // and token-row forms.
-                "nvfp4_prefill_inkling_down_sm121",
-                "nvfp4_prefill_inkling_gate_up_sm121",
-                "nvfp4_prefill_qwen_down_sm121",
-                "nvfp4_prefill_qwen_gate_up_sm121",
-                "nvfp4_rows_inkling_down_sm121",
-                "nvfp4_rows_inkling_gate_up_sm121",
-                "nvfp4_rows_qwen_down_sm121",
-                "nvfp4_rows_qwen_gate_up_sm121",
                 "opt_bulk_attn",
                 "opt_bulk_engram_embed",
                 "opt_bulk_engram_post",

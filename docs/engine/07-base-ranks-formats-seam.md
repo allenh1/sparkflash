@@ -315,7 +315,7 @@ tensor-wide scale) and the layout (row-major, 32-tile, packed) — converted onc
 declaration at the layout boundary and carried by the plan (`PartRequirement::format`) to the
 resolver (`ResolvedKernel::format`). `Precision` gains `MxFp4` and no longer folds it into
 `NvFP4`. Every catalogue symbol carries the format its build recorded, from the instance list
-(all 408 entries state one), and the resolver refuses a symbol of another arithmetic; DeepSeek's
+(all 730 instance entries state one), and the resolver refuses a symbol of another arithmetic; DeepSeek's
 masks were corrected from what each source reads, and a part whose compressor tensors are shared
 across blocks takes the format of the tensor rather than the block's class. The scan row prints
 the format and names a format with no body as "not built". The forward's own dtype checks are
@@ -485,7 +485,12 @@ intermediate, 64 experts, top-4) at intermediate 512 and the per-world 256 (TP2)
 
 The verdict is pending the lead's window: no device run, no tok/s and no accuracy gap against the
 arms that serve Qwen3.8 and Inkling today exist for this change, and the scan row for an NVFP4
-expert part still says `not built` because no catalogue key claims the new symbols. R3's
+expert part still says `not built`: `kernels/nvfp4_prefill_sm121.cu` is staged and shape-instanced
+but not yet on the kernel baseline, so no catalogue key may claim its symbols and a normal serve
+still refuses an NVFP4 release at open. The bodies enter the catalogue when `scripts/build-cubins.sh`
+pins their bytes with a baseline entry. Until then the window below proves the bodies only through
+the explicit `SPARKFLASH_UNPINNED_SECOND_SHAPE` escape, which the synthetic harness sets; a released
+NVFP4 checkpoint needs the pin, not the escape. R3's
 rank-count instances are still unmerged, so the base device arm at TP2 has its own gate independent
 of this body. The command for the window, after `scripts/build-cubins.sh`, is:
 

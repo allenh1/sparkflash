@@ -96,6 +96,12 @@ fn the_kernels_still_compile_to_the_recorded_baseline() {
 /// Probed sources in `build.rs` that have no single stem cubin because every compiled cubin is a
 /// shape-instanced variant (`instances.toml`); they are probed per instance group and checked by
 /// `tests/kernel_instances.rs` rather than `check-kernel-baseline.sh`.
+///
+/// An entry here is a *debt*, not an exemption: CONTRIBUTING section 2 requires a new device source
+/// to enter `baseline/kernel_baseline.txt` with pinned cubin bytes, the recorded sha256 and its M4
+/// ABI counts, and until that pin exists no catalogue key may claim the source's symbols. A source
+/// is listed here only while its cubins cannot be pinned on this host; removing the entry is part of
+/// pinning it.
 const STEMLESS_PROBED: &[&str] = &["nvfp4_prefill_sm121.cu"];
 
 /// The kernel list in `check-kernel-baseline.sh`, the manifest, the kernels on disk and the build

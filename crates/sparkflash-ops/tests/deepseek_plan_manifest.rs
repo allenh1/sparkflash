@@ -200,17 +200,6 @@ fn the_plan_reproduces_the_deepseek_baseline_manifest() {
         // The row-scaled MXFP8 expert body the plan chooses for a checkpoint that stores its
         // routed experts one ue8m0 scale a row every 32 columns (F4).
         ("opt_mma_fp8_rowscale_f32o", Part::Moe),
-        // The NVFP4 expert wrappers: the two tensor-wide conventions, one pair a pass. The
-        // four-rank baseline loaded none of them, and the catalogue carries them so a release
-        // that stores its experts per-16-group resolves the body its instance table built.
-        ("nvfp4_prefill_qwen_gate_up_sm121", Part::Moe),
-        ("nvfp4_prefill_qwen_down_sm121", Part::Moe),
-        ("nvfp4_prefill_inkling_gate_up_sm121", Part::Moe),
-        ("nvfp4_prefill_inkling_down_sm121", Part::Moe),
-        ("nvfp4_rows_qwen_gate_up_sm121", Part::Moe),
-        ("nvfp4_rows_qwen_down_sm121", Part::Moe),
-        ("nvfp4_rows_inkling_gate_up_sm121", Part::Moe),
-        ("nvfp4_rows_inkling_down_sm121", Part::Moe),
     ]
     .into_iter()
     .map(|(symbol, _part)| symbol)
@@ -237,14 +226,6 @@ fn the_plan_reproduces_the_deepseek_baseline_manifest() {
         ("flash_mla_csa2_sm121", Part::MlaAttention),
         ("lm_head_reduce_sm121", Part::LmHead),
         ("opt_mma_fp8_rowscale_f32o", Part::Moe),
-        ("nvfp4_prefill_qwen_gate_up_sm121", Part::Moe),
-        ("nvfp4_prefill_qwen_down_sm121", Part::Moe),
-        ("nvfp4_prefill_inkling_gate_up_sm121", Part::Moe),
-        ("nvfp4_prefill_inkling_down_sm121", Part::Moe),
-        ("nvfp4_rows_qwen_gate_up_sm121", Part::Moe),
-        ("nvfp4_rows_qwen_down_sm121", Part::Moe),
-        ("nvfp4_rows_inkling_gate_up_sm121", Part::Moe),
-        ("nvfp4_rows_inkling_down_sm121", Part::Moe),
     ] {
         assert!(
             baseline_symbols.contains(symbol) || plan_symbols.contains(symbol),
