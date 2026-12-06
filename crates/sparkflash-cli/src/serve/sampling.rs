@@ -217,6 +217,75 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
     }
 
+    fn releases(root: &Path, found: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if path.join("config.json").is_file() {
+                    found.push(path.clone());
+                }
+                releases(&path, found);
+            }
+        }
+    }
+
+    /// The serve's sampling boot check over every release in the text set whose layout names a
+    /// profile, under that profile (window L5-2 of doc 12 spent a launch on Laguna's
+    /// generation_config keys here).
+    #[test]
+    #[ignore = "needs SPARKFLASH_RELEASE_TEXTS"]
+    fn every_profiled_release_in_the_text_set_passes_the_sampling_check() {
+        let root = std::env::var_os("SPARKFLASH_RELEASE_TEXTS")
+            .map(std::path::PathBuf::from)
+            .expect("SPARKFLASH_RELEASE_TEXTS names the release text set");
+        let mut found = Vec::new();
+        releases(&root, &mut found);
+        found.sort();
+        let (mut failures, mut checked) = (Vec::new(), 0);
+        for directory in &found {
+            let name = directory.strip_prefix(&root).unwrap_or(directory).display();
+            let Ok(architecture) = sparkflash_model::Architecture::from_checkpoint_dir(directory)
+            else {
+                continue;
+            };
+            let Some(stem) = sparkflash_model::layout::matching(&architecture)
+                .expect("layouts load")
+                .and_then(|layout| layout.profile)
+            else {
+                continue;
+            };
+            let profile = sparkflash_model::profiles::named(&stem).expect("the named profile");
+            checked += 1;
+            match policy(Some(directory), &profile.sampling) {
+                Ok(served) => println!("{name} ({stem}): {}", served.describe()),
+                Err(error) => {
+                    println!("{name} ({stem}): REFUSED {error}");
+                    failures.push(format!("{name}: {error}"));
+                }
+            }
+        }
+        assert!(checked > 0, "no profiled release under {}", root.display());
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn an_ignored_key_takes_its_members_and_no_namesake() {
+        let directory = checkpoint(
+            r#"{"speculative_config": {"method": "dflash", "num_speculative_tokens": 15}, "speculative_config_note": 1}"#,
+        );
+        let section = SamplingProfile {
+            ignore_generation_keys: Some(vec!["speculative_config".to_owned()]),
+            ..SamplingProfile::default()
+        };
+        let error = policy(Some(&directory), &section).expect_err("the namesake is no member");
+        assert!(error.contains("speculative_config_note"), "{error}");
+        assert!(!error.contains("speculative_config.method"), "{error}");
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
     #[test]
     fn a_stated_penalty_refuses_the_boot() {
         let directory = checkpoint(r#"{"repetition_penalty": 1.05}"#);

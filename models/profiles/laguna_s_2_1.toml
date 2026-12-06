@@ -15,3 +15,12 @@ context_tokens = 1048576
 
 [speculation]
 enabled = false
+
+# generation_config.json states four keys only vLLM reads (D244). `tool_call_parser` and
+# `reasoning_parser` name vLLM's parsers: the serve finds the reply format by probing the template
+# (tool_call_arg_key) and the reasoning by its think tags. `default_chat_template_kwargs` sets
+# `enable_thinking = true`, which is the template's own default (`enable_thinking | default(true)`),
+# so the prompt is the same without it. `speculative_config` names the DFlash drafter, which L7
+# reads; until then the stack does not draft.
+[sampling]
+ignore_generation_keys = ["tool_call_parser", "reasoning_parser", "default_chat_template_kwargs", "speculative_config"]

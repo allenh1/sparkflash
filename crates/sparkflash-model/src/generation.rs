@@ -208,10 +208,16 @@ impl GenerationConfig {
 
     /// Every key this checkpoint states that no reader applies, one sentence each: an unknown
     /// key, or an identity-only key holding another value. `ignored` names keys the model's
-    /// profile has chosen to serve without (`sampling.ignore_generation_keys`).
+    /// profile has chosen to serve without (`sampling.ignore_generation_keys`); a named key's
+    /// members go with it (`speculative_config` covers `speculative_config.model`).
     #[must_use]
     pub fn refusals(&self, ignored: &[String]) -> Vec<String> {
-        let waived = |path: &str| ignored.iter().any(|name| name == path);
+        let waived = |path: &str| {
+            ignored.iter().any(|name| {
+                path.strip_prefix(name.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+            })
+        };
         let mut refusals: Vec<String> = self
             .departures
             .iter()

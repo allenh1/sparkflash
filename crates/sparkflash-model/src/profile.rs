@@ -705,7 +705,7 @@ pub struct SamplingProfile {
     /// default) or takes the recipe too (`recipe`).
     pub thinking_greedy: Option<ThinkingGreedy>,
     /// `generation_config.json` keys this model serves without, each a measured or ruled
-    /// departure; any other key no reader applies refuses the boot.
+    /// departure (a key's members go with it); any other key no reader applies refuses the boot.
     pub ignore_generation_keys: Option<Vec<String>>,
 }
 
