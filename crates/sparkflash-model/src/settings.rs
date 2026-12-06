@@ -108,18 +108,6 @@ pub fn resolve(profile: &ModelProfile) -> Vec<Resolved> {
         .collect()
 }
 
-/// The knobs with the values this process's environment resolves, for a card built without the
-/// arm's parsed profile: the environment is the one the arm read, so the answer is the same.
-///
-/// A value the arm refused still answers with the documented default rather than panicking; the
-/// arm is what reports the refusal to the operator.
-#[must_use]
-pub fn resolve_process_env() -> Vec<Resolved> {
-    let mut profile = ModelProfile::default();
-    let _ = profile.apply_process_env();
-    resolve(&profile)
-}
-
 /// The resolved value of `key` under `profile`, or the default for a key this table does not
 /// own: a caller that asks about a knob no arm has still gets the documented answer.
 #[must_use]

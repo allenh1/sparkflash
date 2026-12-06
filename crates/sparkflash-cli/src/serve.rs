@@ -133,8 +133,8 @@ use sparkflash_api::device_token::{
 use sparkflash_api::engine::InferenceEngine as ApiInferenceEngine;
 use sparkflash_api::engine::{
     Capabilities, ClusterStatsSnapshot, EngineEvent, EngineRequest, FinishReason, LogprobSelection,
-    LogprobsRequest, MODEL_ID, MODEL_MAX_OUTPUT_TOKENS, MissingCapability, PromptLogprobs,
-    TokenLogprob, TokenString, default_engram_layers, empty_kv_snapshot, max_seq_len,
+    LogprobsRequest, MODEL_ID, MissingCapability, PromptLogprobs, TokenLogprob, TokenString,
+    default_engram_layers, empty_kv_snapshot, max_seq_len,
 };
 use sparkflash_api::state::CorsConfig;
 use sparkflash_api::telemetry_types::{
@@ -1097,6 +1097,26 @@ impl ServeOptions {
                     cli.model.as_deref().unwrap_or_default()
                 ));
             }
+        }
+        // A recorded window replays through the host twin's engine; the device group answers
+        // with its own tokens, so the flags would be accepted and ignored there.
+        #[cfg(feature = "tp4-serve")]
+        if tp4.as_ref().is_some_and(|tp4| tp4.device.is_some())
+            && let Some(flag) = [
+                (cli.device_token_dir.is_some(), "--device-token-dir"),
+                (
+                    cli.device_token_derived_claim,
+                    "--device-token-derived-claim",
+                ),
+                (cli.device_token_live, "--device-token-live"),
+            ]
+            .into_iter()
+            .find_map(|(given, flag)| given.then_some(flag))
+        {
+            return Err(format!(
+                "{flag} replays a recorded device window through the host twin; a --tp4-device \
+                 group serves its own tokens, so drop {flag} or --tp4-device"
+            ));
         }
         if cli.device_token_derived_claim && cli.device_token_dir.is_none() {
             return Err(
@@ -5016,10 +5036,14 @@ fn run_tp4(options: &ServeOptions, tp4: Tp4ServeOptions) -> ExitCode {
         tokenizer: recipe.tokenizer.clone(),
         open: open_tp4_rank,
     };
+    // The card's id is the served weights', not the released default, and its ceiling is the
+    // driver's: the numerics key names the same model, so a finetune or another family never
+    // reports the released configuration's arithmetic.
+    let descriptor = served_descriptor(options.model.as_deref(), options.checkpoint.as_deref());
     let driver = match Tp4Driver::start(
         spec,
         rank_config,
-        options.max_tokens.unwrap_or(MODEL_MAX_OUTPUT_TOKENS),
+        options.output_ceiling(descriptor.max_output_tokens),
     ) {
         Ok(driver) => driver,
         Err(message) => {
@@ -5063,15 +5087,6 @@ fn run_tp4(options: &ServeOptions, tp4: Tp4ServeOptions) -> ExitCode {
             .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
         tp4.control_port
     );
-    // Same sharing rule as the reference path: the rank-0 engine thread feeds this exporter and
-    // the router serves it.
-    // The card's id is the served weights', not the released default: this path builds its own
-    // state, and it served the released id for whatever it was handed until it asked the
-    // checkpoint. A family the base serves has no pack to select it, and a coverage sweep
-    // refuses to record a dump whose model disagrees with the card, so the id is load-bearing.
-    // The numerics key names the same model, so a finetune or another family never reports the
-    // released configuration's arithmetic.
-    let descriptor = served_descriptor(options.model.as_deref(), options.checkpoint.as_deref());
     // The host twin runs the reference arithmetic on every rank; no kernel is launched.
     let numerics = match announce_numerics(ConfigKey::tp(
         descriptor.id.clone(),
@@ -5092,44 +5107,30 @@ fn run_tp4(options: &ServeOptions, tp4: Tp4ServeOptions) -> ExitCode {
             return ExitCode::from(EXIT_REFUSED);
         }
     };
-    if let Err(message) = sampling::engine(&sampling, &driver) {
-        eprintln!("sparkflash serve: {message}");
-        return ExitCode::from(EXIT_REFUSED);
-    }
     let metrics = driver.metrics();
-    let state = AppState::new(Arc::new(driver), seam)
-        .with_sampling(sampling)
-        .with_metrics(metrics)
-        .with_model_descriptor(Arc::new(descriptor))
-        .with_max_logprobs(options.max_logprobs)
-        .with_api_key(options.api_key.clone())
-        .with_cors(options.cors.clone())
-        .with_model_aliases(model_aliases())
-        // The TP=4 path builds its own state; the card must name the served weights here too,
-        // or a device launch reports the released id for a finetune (DECISIONS.md D38, D61).
-        .with_served_checkpoint(
-            options
-                .checkpoint
-                .as_ref()
-                .map(|path| path.display().to_string()),
-        )
-        .with_build_id(std::env::var("SPARKFLASH_BUILD_ID").ok())
-        .with_numerics(numerics)
-        .with_settings(sparkflash_model::settings::resolve_process_env())
-        .with_device_token_source(device_token_source);
-    let drain_state = state.clone();
-    let router = sparkflash_api::server::router(state);
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            eprintln!("sparkflash serve: cannot start the async runtime: {error}");
-            return ExitCode::FAILURE;
+    let state = served_state(
+        Arc::new(driver),
+        Served {
+            codec: seam,
+            descriptor,
+            numerics,
+            reply: (
+                sparkflash_api::reply::Reply::router_default(),
+                sparkflash_api::reply::Layer::Full,
+            ),
+            sampling,
+            metrics,
+            device_tokens: device_token_source,
+        },
+        options,
+    );
+    match state {
+        Ok(state) => serve_router(state, options.bind),
+        Err(message) => {
+            eprintln!("sparkflash serve: {message}");
+            ExitCode::from(EXIT_REFUSED)
         }
-    };
-    runtime.block_on(bind_and_serve(router, drain_state, options.bind))
+    }
 }
 
 /// Resolve a DeepSeek checkpoint's execution plan and kernel catalogue before boot.
@@ -5355,11 +5356,12 @@ pub fn run(args: impl IntoIterator<Item = String>) -> ExitCode {
     );
     crate::bootlog::info(role, "serve.rs:5033", "Loading model from scratch...");
     let load_started = std::time::Instant::now();
-    let driver = match ReferenceDriver::start(
-        &recipe,
-        options.element_limit,
-        options.max_tokens.unwrap_or(MODEL_MAX_OUTPUT_TOKENS),
-    ) {
+    // The driver's ceiling is the card's (serve_with_engine names the same descriptor).
+    let ceiling = options.output_ceiling(
+        served_descriptor(options.model.as_deref(), options.checkpoint.as_deref())
+            .max_output_tokens,
+    );
+    let driver = match ReferenceDriver::start(&recipe, options.element_limit, ceiling) {
         Ok(driver) => driver,
         Err(message) => {
             eprintln!("sparkflash serve: {message}");
@@ -5582,60 +5584,80 @@ fn output_ceiling(descriptor: usize, cli: Option<usize>, context: usize) -> usiz
         .min(context)
 }
 
-/// Builds the app state from an already chosen prompt seam and serves the router.
+/// Everything a served state is built from besides the engine and the operator's options: what
+/// the path chose for the served checkpoint.
+pub(crate) struct Served {
+    /// The prompt codec the checkpoint names.
+    pub(crate) codec: Arc<dyn sparkflash_model::PromptCodec>,
+    /// The served checkpoint's card, before the output ceiling is applied.
+    pub(crate) descriptor: sparkflash_model::ModelDescriptor,
+    /// The announced numerics identity.
+    pub(crate) numerics: NumericsIdentity,
+    /// The format replies are read in, and which of its layers the router runs.
+    pub(crate) reply: (sparkflash_api::reply::Reply, sparkflash_api::reply::Layer),
+    /// The sampling the checkpoint serves by.
+    pub(crate) sampling: Arc<sparkflash_model::SamplingPolicy>,
+    /// The exporter the engine feeds; the router serves the same registry.
+    pub(crate) metrics: Arc<Metrics>,
+    /// The recorded device token window, when the path replays one.
+    pub(crate) device_tokens: Option<Arc<dyn DeviceTokenSource>>,
+}
+
+/// The one app state every serve path builds (doc 11 S1a).
 ///
-/// A model pack brings its own seam (its own chat template and special ids) and its own
-/// descriptor; the V4.1 path arrives here with the seam built from `tokenizer.json` and the
-/// catalogue's default descriptor. Everything below this point is model-agnostic, which is what
-/// keeps the wire contract from drifting between the engines.
-fn serve_with_seam(
+/// The card's output ceiling ([output_ceiling]), the settings, the aliases, the checkpoint and
+/// build identity, the media policy and the debug keep-alive are applied here and nowhere else,
+/// so the paths cannot drift: the device path used to serve no settings, and the host twin
+/// advertised the checkpoint's bound above the operator's `--max-tokens`.
+///
+/// # Errors
+/// The engine does not apply the sampling the checkpoint states ([sampling::engine]).
+pub(crate) fn served_state(
     engine: Arc<dyn ApiInferenceEngine>,
-    metrics: Arc<Metrics>,
-    seam: Arc<dyn sparkflash_model::PromptCodec>,
-    device_token_source: Option<Arc<dyn DeviceTokenSource>>,
+    served: Served,
     options: &ServeOptions,
-    mut descriptor: sparkflash_model::ModelDescriptor,
-    numerics: ConfigKey,
-    reply: sparkflash_api::reply::Reply,
-    sampling: Arc<sparkflash_model::SamplingPolicy>,
-) -> ExitCode {
-    let numerics = match announce_numerics(numerics) {
-        Ok(identity) => identity,
-        Err(message) => {
-            eprintln!("sparkflash serve: {message}");
-            return ExitCode::from(EXIT_REFUSED);
-        }
-    };
-    // The card reports the weights that actually answered: a finetune served under the released
-    // model's id is otherwise indistinguishable from the released weights (DECISIONS.md D38).
-    let served_checkpoint = options
-        .checkpoint
-        .as_ref()
-        .map(|path| path.display().to_string());
+) -> Result<AppState, String> {
+    let Served {
+        codec,
+        mut descriptor,
+        numerics,
+        reply: (reply, layer),
+        sampling,
+        metrics,
+        device_tokens,
+    } = served;
+    sampling::engine(&sampling, engine.as_ref())?;
     descriptor.max_output_tokens = output_ceiling(
         descriptor.max_output_tokens,
         options.max_tokens,
         descriptor.context_tokens,
     );
-    if let Err(message) = sampling::engine(&sampling, engine.as_ref()) {
-        eprintln!("sparkflash serve: {message}");
-        return ExitCode::from(EXIT_REFUSED);
-    }
-    let state = AppState::new(engine, seam)
-        .with_reply(reply, sparkflash_api::reply::Layer::Full)
+    let state = AppState::new(engine, codec)
+        .with_reply(reply, layer)
         .with_sampling(sampling)
         .with_media(dynamic::media_policy())
         .with_metrics(metrics)
+        // The card reports the weights that actually answered: a finetune served under the
+        // released model's id is otherwise indistinguishable from the released weights (D38).
         .with_model_descriptor(Arc::new(descriptor))
         .with_max_logprobs(options.max_logprobs)
         .with_api_key(options.api_key.clone())
         .with_cors(options.cors.clone())
         .with_model_aliases(model_aliases())
-        .with_served_checkpoint(served_checkpoint)
+        .with_served_checkpoint(
+            options
+                .checkpoint
+                .as_ref()
+                .map(|path| path.display().to_string()),
+        )
         .with_build_id(std::env::var("SPARKFLASH_BUILD_ID").ok())
         .with_numerics(numerics)
-        .with_settings(sparkflash_model::settings::resolve_process_env())
-        .with_device_token_source(device_token_source);
+        // The profile this process serves: the one its boot installed, else the default with
+        // the environment's overrides (read without freezing it, as the epoch may set more).
+        .with_settings(sparkflash_model::settings::resolve(
+            &sparkflash_model::profile::peek(),
+        ))
+        .with_device_token_source(device_tokens);
     // A debug-build test seam: a wire test can shorten the keep-alive interval so an idle engine
     // gap produces observable comment frames without waiting the production 15 s. Debug-only, so
     // a release binary has no such switch.
@@ -5644,6 +5666,11 @@ fn serve_with_seam(
         Some(milliseconds) => state.with_sse_keep_alive(Some(Duration::from_millis(milliseconds))),
         None => state,
     };
+    Ok(state)
+}
+
+/// Serves `state`'s router on `bind` until the process is stopped or drained.
+pub(crate) fn serve_router(state: AppState, bind: SocketAddr) -> ExitCode {
     let drain_state = state.clone();
     let router = sparkflash_api::server::router(state);
     let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -5656,7 +5683,47 @@ fn serve_with_seam(
             return ExitCode::FAILURE;
         }
     };
-    runtime.block_on(bind_and_serve(router, drain_state, options.bind))
+    runtime.block_on(bind_and_serve(router, drain_state, bind))
+}
+
+/// Builds the app state from an already chosen prompt codec and serves the router.
+///
+/// Every path that serves on this thread ends here: the reference engine, the debug-build
+/// scripted engine and the generic host driver.
+#[allow(clippy::too_many_arguments)]
+fn serve_with_seam(
+    engine: Arc<dyn ApiInferenceEngine>,
+    metrics: Arc<Metrics>,
+    seam: Arc<dyn sparkflash_model::PromptCodec>,
+    device_token_source: Option<Arc<dyn DeviceTokenSource>>,
+    options: &ServeOptions,
+    descriptor: sparkflash_model::ModelDescriptor,
+    numerics: ConfigKey,
+    reply: sparkflash_api::reply::Reply,
+    sampling: Arc<sparkflash_model::SamplingPolicy>,
+) -> ExitCode {
+    let state = announce_numerics(numerics).and_then(|numerics| {
+        served_state(
+            engine,
+            Served {
+                codec: seam,
+                descriptor,
+                numerics,
+                reply: (reply, sparkflash_api::reply::Layer::Full),
+                sampling,
+                metrics,
+                device_tokens: device_token_source,
+            },
+            options,
+        )
+    });
+    match state {
+        Ok(state) => serve_router(state, options.bind),
+        Err(message) => {
+            eprintln!("sparkflash serve: {message}");
+            ExitCode::from(EXIT_REFUSED)
+        }
+    }
 }
 
 /// A scripted completion for the debug-build wire seed, read from SPARKFLASH_SERVE_SCRIPT.
@@ -10419,6 +10486,49 @@ mod device_token_serve_tests {
         // release's protocol bound (V4.1's 393,216) is not this model's.
         assert_eq!(output_ceiling(1_048_576, None, 1_048_576), 1_048_576);
         assert_eq!(output_ceiling(1_048_576, None, 262_144), 262_144);
+    }
+
+    /// The one builder (doc 11 S1a) publishes the ceiling the operator and the window allow,
+    /// carries the served profile's settings and the replay source it is handed.
+    #[test]
+    fn served_state_clamps_the_card_and_carries_the_settings() {
+        let options = ServeOptions::parse(vec![
+            "--synthetic".to_owned(),
+            "--max-tokens".to_owned(),
+            "1000".to_owned(),
+        ])
+        .expect("a synthetic serve parses");
+        let mut descriptor = sparkflash_model::default_model().clone();
+        descriptor.context_tokens = 4096;
+        descriptor.max_output_tokens = 8192;
+        let numerics = NumericsIdentity::resolve(
+            &sparkflash_model::numerics::Registry::embedded().expect("the registry parses"),
+            ConfigKey::tp(descriptor.id.clone(), 1, options.numerics, ARCH_HOST),
+            |_| None,
+        );
+        let state = served_state(
+            Arc::new(sparkflash_api::engine::MockEngine::new(MODEL_ID)),
+            Served {
+                codec: Arc::new(sparkflash_api::mock_codec::MockCodec),
+                descriptor,
+                numerics,
+                reply: (
+                    sparkflash_api::reply::Reply::router_default(),
+                    sparkflash_api::reply::Layer::Full,
+                ),
+                sampling: Arc::default(),
+                metrics: Arc::new(Metrics::new()),
+                device_tokens: None,
+            },
+            &options,
+        )
+        .expect("the mock engine applies the default sampling");
+        assert_eq!(state.descriptor().max_output_tokens, 1000);
+        assert!(
+            !state.settings().is_empty(),
+            "the card names no settings: the device path served none before S1a"
+        );
+        assert!(state.device_token_source().is_none());
     }
 
     #[test]
