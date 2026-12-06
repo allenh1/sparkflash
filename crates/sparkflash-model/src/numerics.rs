@@ -431,10 +431,14 @@ pub struct ConfigKey {
     pub plan: String,
     /// The CUDA architecture the kernels were built for, or [ARCH_HOST].
     pub arch: String,
+    /// The fingerprint of the description the served checkpoint's layout reads (doc 11 S4,
+    /// D232), or None when no layout describes it. A registered entry states one, so a serve
+    /// claims a version only for the description it was captured on.
+    pub description: Option<String>,
 }
 
 impl ConfigKey {
-    /// A tensor-parallel configuration.
+    /// A tensor-parallel configuration, with no description until [Self::describing] names one.
     #[must_use]
     pub fn tp(
         model: impl Into<String>,
@@ -448,7 +452,26 @@ impl ConfigKey {
             profile,
             plan: PLAN_TP.to_owned(),
             arch: arch.into(),
+            description: None,
         }
+    }
+
+    /// This configuration over the checkpoint whose description fingerprint is `description`.
+    #[must_use]
+    pub fn describing(mut self, description: Option<String>) -> Self {
+        self.description = description;
+        self
+    }
+
+    /// Whether `other` is the same configuration whatever the description: the registry holds
+    /// one row a configuration, and a retired row names none.
+    #[must_use]
+    pub fn same_configuration(&self, other: &Self) -> bool {
+        self.model == other.model
+            && self.world == other.world
+            && self.profile == other.profile
+            && self.plan == other.plan
+            && self.arch == other.arch
     }
 }
 
@@ -458,7 +481,11 @@ impl fmt::Display for ConfigKey {
             formatter,
             "{} world={} profile={} plan={} arch={}",
             self.model, self.world, self.profile, self.plan, self.arch
-        )
+        )?;
+        if let Some(description) = &self.description {
+            write!(formatter, " description={description}")?;
+        }
+        Ok(())
     }
 }
 
@@ -492,6 +519,9 @@ pub struct ConfigEntry {
     pub plan: String,
     /// The CUDA architecture.
     pub arch: String,
+    /// The fingerprint of the description its references were captured on
+    /// ([crate::layout::Layout::description_fingerprint], D232): 16 lowercase hex digits.
+    pub description: String,
     /// The numerics version, starting at 1 and bumped by each declared arithmetic change.
     pub version: u32,
     /// What the reference fingerprints.
@@ -537,6 +567,7 @@ impl ConfigEntry {
             profile: self.profile,
             plan: self.plan.clone(),
             arch: self.arch.clone(),
+            description: Some(self.description.clone()),
         }
     }
 }
@@ -614,7 +645,7 @@ pub struct RetiredEntry {
 }
 
 impl RetiredEntry {
-    /// The retired configuration's key.
+    /// The retired configuration's key; it names no description.
     #[must_use]
     pub fn key(&self) -> ConfigKey {
         ConfigKey {
@@ -623,6 +654,7 @@ impl RetiredEntry {
             profile: self.profile,
             plan: self.plan.clone(),
             arch: self.arch.clone(),
+            description: None,
         }
     }
 }
@@ -720,6 +752,7 @@ impl Registry {
         for entry in &self.config {
             let key = entry.key();
             check_key(&key)?;
+            check_description(&key, &entry.description)?;
             if entry.version == 0 {
                 return Err(NumericsError::Invalid(format!(
                     "{key}: version 0; versions start at 1"
@@ -747,7 +780,10 @@ impl Registry {
             if let Some(approved) = &entry.approved {
                 check_approval(&key, approved)?;
             }
-            if let Some(retired) = self.retired.iter().find(|retired| retired.key() == key)
+            if let Some(retired) = self
+                .retired
+                .iter()
+                .find(|retired| retired.key().same_configuration(&key))
                 && entry.version <= retired.version
             {
                 return Err(NumericsError::Invalid(format!(
@@ -755,7 +791,9 @@ impl Registry {
                     entry.version, retired.version
                 )));
             }
-            if !seen.insert(key.clone()) {
+            // One row a configuration: a second description under the same id is another
+            // checkpoint, which serves under its own id.
+            if !seen.insert(key.clone().describing(None)) {
                 return Err(NumericsError::Invalid(format!(
                     "{key} has more than one entry"
                 )));
@@ -769,6 +807,7 @@ impl Registry {
                 profile: anchor.profile,
                 plan: anchor.plan.clone(),
                 arch: anchor.arch.clone(),
+                description: None,
             };
             check_key(&key)?;
             check_reference(
@@ -899,6 +938,20 @@ fn check_model(model: &str) -> Result<(), NumericsError> {
     {
         return Err(NumericsError::Invalid(format!(
             "{model:?} is not a model id this build serves"
+        )));
+    }
+    Ok(())
+}
+
+fn check_description(key: &ConfigKey, description: &str) -> Result<(), NumericsError> {
+    if description.len() != 16
+        || !description
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(NumericsError::Invalid(format!(
+            "{key}: description {description:?} is not 16 lowercase hex digits; it is the \
+             `numerics.description` a server reports for the checkpoint"
         )));
     }
     Ok(())
@@ -1151,6 +1204,7 @@ impl NumericsIdentity {
             "world": self.key.world,
             "plan": self.key.plan,
             "arch": self.key.arch,
+            "description": self.key.description,
             "overrides": self.overrides,
             "policy": "docs/NUMERICS.md",
         })
@@ -1172,6 +1226,7 @@ mod tests {
     const GLM: &str = "zai-org/GLM-5.3-Flash";
     const INKLING: &str = "thinkingmachines/Inkling-2-Small";
     const FINGERPRINT: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const DESCRIPTION: &str = "00112233aabbccdd";
     const COVERAGE_ROW: &str = concat!(
         "[[coverage]]\n",
         "model = \"nvidia/Qwen3.8-Flash-Next-NVFP4\"\n",
@@ -1193,11 +1248,17 @@ mod tests {
         )
     }
 
+    /// The fixture entry's configuration, over the fixture's description.
+    fn qwen_key() -> ConfigKey {
+        ConfigKey::tp(QWEN, 4, NumericsProfile::Reference, "sm_121a")
+            .describing(Some(DESCRIPTION.to_owned()))
+    }
+
     fn entry(version: u32, extra: &str) -> String {
         format!(
             "[[config]]\nmodel = \"{QWEN}\"\nworld = 4\nprofile = \"reference\"\nplan = \"tp\"\n\
-             arch = \"sm_121a\"\nversion = {version}\nevidence = \"logprobs\"\n\
-             reference = \"references/qwen/tp4-v{version}.json\"\n\
+             arch = \"sm_121a\"\ndescription = \"{DESCRIPTION}\"\nversion = {version}\n\
+             evidence = \"logprobs\"\nreference = \"references/qwen/tp4-v{version}.json\"\n\
              fingerprint = \"{FINGERPRINT}\"\ncaptured = \"2026-11-03\"\n{extra}"
         )
     }
@@ -1211,7 +1272,7 @@ mod tests {
     #[test]
     fn a_registered_configuration_reports_its_version() {
         let registry = Registry::from_toml(&registry_with(&entry(1, ""))).unwrap();
-        let key = ConfigKey::tp(QWEN, 4, NumericsProfile::Reference, "sm_121a");
+        let key = qwen_key();
         let identity = NumericsIdentity::resolve(&registry, key, |_| None);
         assert_eq!(identity.status(), NumericsStatus::Registered);
         assert_eq!(identity.version(), Some(1));
@@ -1233,7 +1294,7 @@ mod tests {
             &format!("report = \"docs/numerics/qwen/v2.md\"\n{approved}"),
         )))
         .expect("an entry may carry its owner's approval");
-        let key = ConfigKey::tp(QWEN, 4, NumericsProfile::Reference, "sm_121a");
+        let key = qwen_key();
         let identity = NumericsIdentity::resolve(&registry, key, |_| None);
         let card = identity.card();
         assert_eq!(card["approved"]["date"], "2026-11-18");
@@ -1255,7 +1316,7 @@ mod tests {
 
     #[test]
     fn a_malformed_approval_is_refused() {
-        let key = ConfigKey::tp(QWEN, 4, NumericsProfile::Reference, "sm_121a");
+        let key = qwen_key();
         let refusal = |decision: &str, date: &str, report: &str| {
             format!(
                 "report = \"docs/numerics/qwen/v2.md\"\n\
@@ -1302,7 +1363,7 @@ mod tests {
     #[test]
     fn an_arithmetic_override_withdraws_the_claim() {
         let registry = Registry::from_toml(&registry_with(&entry(1, ""))).unwrap();
-        let key = ConfigKey::tp(QWEN, 4, NumericsProfile::Reference, "sm_121a");
+        let key = qwen_key();
         let identity = NumericsIdentity::resolve(&registry, key, |name| {
             (name == "SPARKFLASH_PREFILL_MMA").then(|| "0".to_owned())
         });
@@ -1317,7 +1378,7 @@ mod tests {
     #[test]
     fn a_direct_switch_spelling_its_default_keeps_the_claim() {
         let registry = Registry::from_toml(&registry_with(&entry(1, ""))).unwrap();
-        let key = ConfigKey::tp(QWEN, 4, NumericsProfile::Reference, "sm_121a");
+        let key = qwen_key();
         let with = |value: &'static str| {
             NumericsIdentity::resolve(&registry, key.clone(), move |name| {
                 (name == "SPARK_COMM_REDUCE").then(|| value.to_owned())
@@ -1356,14 +1417,54 @@ mod tests {
     }
 
     #[test]
+    fn another_description_under_a_registered_id_claims_no_version() {
+        // A checkpoint another layout reads, or the same layout reads differently, is another
+        // model whatever id it serves under (D232): it claims none of the entry's versions.
+        let registry = Registry::from_toml(&registry_with(&entry(1, ""))).expect("parses");
+        for description in [Some("ffeeddccbbaa9988".to_owned()), None] {
+            let key = qwen_key().describing(description);
+            let identity = NumericsIdentity::resolve(&registry, key, |_| None);
+            assert_eq!(identity.status(), NumericsStatus::Unregistered);
+            assert_eq!(identity.version(), None);
+        }
+        let identity = NumericsIdentity::resolve(&registry, qwen_key(), |_| None);
+        assert_eq!(identity.status(), NumericsStatus::Registered);
+        assert_eq!(identity.card()["description"], DESCRIPTION);
+        assert!(
+            identity
+                .boot_line()
+                .contains(&format!("description={DESCRIPTION}")),
+            "{}",
+            identity.boot_line()
+        );
+    }
+
+    #[test]
+    fn a_malformed_or_second_description_is_refused() {
+        for bad in ["0011", "00112233AABBCCDD", "00112233aabbccdg"] {
+            let row = entry(1, "").replace(DESCRIPTION, bad);
+            let error = Registry::from_toml(&registry_with(&row))
+                .expect_err("a description is 16 lowercase hex digits")
+                .to_string();
+            assert!(error.contains("16 lowercase hex"), "{bad}: {error}");
+        }
+        let second = entry(1, "").replace(DESCRIPTION, "ffeeddccbbaa9988");
+        let error = Registry::from_toml(&registry_with(&(entry(1, "") + &second)))
+            .expect_err("one row a configuration")
+            .to_string();
+        assert!(error.contains("more than one entry"), "{error}");
+    }
+
+    #[test]
     fn an_uncaptured_configuration_parses_and_claims_no_version() {
         let uncaptured = "[[config]]\nmodel = \"nvidia/Qwen3.8-Flash-Next-NVFP4\"\nworld = 4\n\
-             profile = \"reference\"\nplan = \"tp\"\narch = \"sm_121a\"\nversion = 1\n\
+             profile = \"reference\"\nplan = \"tp\"\narch = \"sm_121a\"\n\
+             description = \"00112233aabbccdd\"\nversion = 1\n\
              evidence = \"logprobs\"\ncaptured = \"2026-11-03\"\n\
              note = \"registered, not yet captured\"\n";
         let registry =
             Registry::from_toml(&registry_with(uncaptured)).expect("no capture is legal");
-        let key = ConfigKey::tp(QWEN, 4, NumericsProfile::Reference, "sm_121a");
+        let key = qwen_key();
         let identity = NumericsIdentity::resolve(&registry, key, |_| None);
         assert_eq!(identity.status(), NumericsStatus::Unregistered);
         assert_eq!(identity.version(), None);

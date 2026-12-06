@@ -66,6 +66,14 @@ pub(crate) struct Deployment {
     /// layout names (doc 11 S3b). None installs the default profile, and a synthetic serve
     /// installs none.
     pub(crate) profile: Option<String>,
+    /// The id this serve answers as (doc 11 S4, D231): the operator's `--served-model-name`,
+    /// else the checkpoint's hub id (the repository folder a cache snapshot sits in), else the
+    /// checkpoint directory's name. A synthetic serve answers as the reference release.
+    pub(crate) served_id: String,
+    /// The fingerprint of the description its layout reads from `config.json` (doc 11 S4,
+    /// D232), which the numerics registry holds the served id to. None for a synthetic serve, a
+    /// checkpoint with no configuration, and one no layout describes.
+    pub(crate) description: Option<String>,
 }
 
 impl Deployment {
@@ -94,11 +102,21 @@ impl Deployment {
     }
 }
 
-/// The profile the layout matching `architecture` names.
-fn layout_profile(architecture: &Architecture) -> Result<Option<String>, String> {
-    Ok(sparkflash_model::layout::matching(architecture)
-        .map_err(|error| error.to_string())?
-        .and_then(|layout| layout.profile))
+/// The profile the layout matching `architecture` names, and the fingerprint of the
+/// description it reads from `root` (D232).
+fn layout_facts(
+    architecture: &Architecture,
+    root: &serde_json::Value,
+) -> Result<(Option<String>, Option<String>), String> {
+    let Some(layout) =
+        sparkflash_model::layout::matching(architecture).map_err(|error| error.to_string())?
+    else {
+        return Ok((None, None));
+    };
+    let description = layout
+        .description_fingerprint(root)
+        .map_err(|error| error.to_string())?;
+    Ok((layout.profile, Some(description)))
 }
 
 /// Whether `architecture`'s layout states the recurrence schedule: the one check that hands a
@@ -179,6 +197,20 @@ fn scan_with(
     // An environment override the profile refuses stops the boot here, by message, before any
     // read of the uninstalled profile would have to stop it.
     check_environment()?;
+    if let Some(name) = cli.served_model_name.as_deref()
+        && name.trim().is_empty()
+    {
+        return Err(
+            "--served-model-name must not be empty: a client names the model by it".to_owned(),
+        );
+    }
+    if let (Some(model), Some(checkpoint)) = (cli.model.as_deref(), cli.checkpoint.as_deref()) {
+        return Err(format!(
+            "--model {model} and --checkpoint {} both name the weights: give one, and \
+             --served-model-name NAME for the id it serves as (doc 11 S4)",
+            checkpoint.display()
+        ));
+    }
     if cli.synthetic {
         if let Some(model) = cli.model.as_deref()
             && !pack::Pack::named(model).is_some_and(pack::Pack::is_reference)
@@ -192,6 +224,11 @@ fn scan_with(
             directory: None,
             walk: Walk::Synthetic,
             profile: None,
+            served_id: cli
+                .served_model_name
+                .clone()
+                .unwrap_or_else(|| sparkflash_model::descriptor::DEFAULT_MODEL_ID.to_owned()),
+            description: None,
         });
     }
     let directory = match cli.checkpoint.as_deref() {
@@ -208,16 +245,26 @@ fn scan_with(
             directory
         }
     };
-    let (walk, profile) = walk(cli, &directory)?;
+    let (walk, profile, description) = walk(cli, &directory)?;
+    let served_id = cli
+        .served_model_name
+        .clone()
+        .unwrap_or_else(|| dynamic::directory_id(&directory));
     Ok(Deployment {
         directory: Some(directory),
         walk,
         profile,
+        served_id,
+        description,
     })
 }
 
-/// The walk of the checkpoint at `directory`, read from its own documents.
-fn walk(cli: &mut ServeArgs, directory: &Path) -> Result<(Walk, Option<String>), String> {
+/// The walk of the checkpoint at `directory`, read from its own documents, with its layout's
+/// profile and description fingerprint.
+fn walk(
+    cli: &mut ServeArgs,
+    directory: &Path,
+) -> Result<(Walk, Option<String>, Option<String>), String> {
     let config = directory.join(CHECKPOINT_CONFIG_NAME);
     let Ok(text) = std::fs::read_to_string(&config) else {
         // No configuration: the base's own engine reads what it can and names what it lacks.
@@ -226,6 +273,7 @@ fn walk(cli: &mut ServeArgs, directory: &Path) -> Result<(Walk, Option<String>),
                 host_reference: true,
             },
             Some(sparkflash_model::profiles::REFERENCE.to_owned()),
+            None,
         ));
     };
     let architecture = Architecture::from_json(&text).map_err(|error| {
@@ -236,8 +284,16 @@ fn walk(cli: &mut ServeArgs, directory: &Path) -> Result<(Walk, Option<String>),
         )
     })?;
     let walk = route(cli, directory, &config, &text, &architecture)?;
+    let root: serde_json::Value = serde_json::from_str(&text).map_err(|error| {
+        format!(
+            "--checkpoint {}: {}: {error}",
+            directory.display(),
+            config.display()
+        )
+    })?;
     // Read after the route: a checkpoint the base takes by a derived layout has registered it.
-    Ok((walk, layout_profile(&architecture)?))
+    let (profile, description) = layout_facts(&architecture, &root)?;
+    Ok((walk, profile, description))
 }
 
 /// How a checkpoint with a parsed `config.json` is served.
@@ -438,5 +494,51 @@ mod tests {
         );
         let error = scan_with(&mut args(&[]), &|_| None).expect_err("no weights at all is refused");
         assert_eq!(error, no_weights_message());
+    }
+
+    /// The served id is the operator's `--served-model-name`, else the checkpoint's hub id
+    /// (doc 11 S4, D231); an empty name and a second name for the weights are refused by name.
+    #[test]
+    fn the_served_id_is_the_operators_name_else_the_hub_id() {
+        let (_cache, directory) = snapshot(DORY);
+        let shown = directory.display().to_string();
+        let hub = |_: &str| None;
+        let by_hub = scan_with(&mut args(&["--checkpoint", shown.as_str()]), &hub)
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(by_hub.served_id, "org/name");
+        let named = scan_with(
+            &mut args(&[
+                "--checkpoint",
+                shown.as_str(),
+                "--served-model-name",
+                "acme/tuned",
+            ]),
+            &hub,
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(named.served_id, "acme/tuned");
+        // The name changes the id, never the weights or how they are served.
+        assert_eq!(named.walk, by_hub.walk);
+        assert_eq!(named.profile, by_hub.profile);
+
+        let error = scan_with(
+            &mut args(&["--checkpoint", shown.as_str(), "--served-model-name", " "]),
+            &hub,
+        )
+        .expect_err("an empty name is refused");
+        assert!(error.contains("--served-model-name"), "{error}");
+        let error = scan_with(
+            &mut args(&["--checkpoint", shown.as_str(), "--model", "org/name"]),
+            &hub,
+        )
+        .expect_err("two names for the weights are refused");
+        assert!(error.contains("--served-model-name NAME"), "{error}");
+
+        let synthetic =
+            scan_with(&mut args(&["--synthetic"]), &hub).unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(
+            synthetic.served_id,
+            sparkflash_model::descriptor::DEFAULT_MODEL_ID
+        );
     }
 }

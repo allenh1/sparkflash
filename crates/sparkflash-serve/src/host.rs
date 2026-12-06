@@ -457,7 +457,7 @@ impl InferenceEngine for HostDriver {
     }
 
     fn vocab_size(&self) -> Option<usize> {
-        Some(self.descriptor.vocab_size)
+        self.descriptor.vocab_size
     }
 }
 

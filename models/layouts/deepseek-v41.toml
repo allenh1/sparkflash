@@ -24,6 +24,18 @@ id = "deepseek-v41-flash"
 # The carried profile the serve installs whole (doc 11 S3b, D228).
 profile = "deepseek_v41_flash"
 
+# The release this layout describes (doc 11 S4, D231): what its checkpoint's config.json does
+# not say. The served card reads the model_type and vocabulary from the checkpoint, and serves
+# under the operator's --served-model-name, else the checkpoint's own hub id.
+[release]
+id = "deepseek-ai/DeepSeek-V4.1-Flash"
+weights = "deepseek-v4.1-flash"
+family = "deepseek-v4.1"
+label = "DeepSeek"
+context_tokens = 1_048_576
+max_output_tokens = 393_216
+vision = true
+
 [match]
 architectures = ["DeepseekV41ForCausalLM"]
 model_types = ["deepseek_v41"]

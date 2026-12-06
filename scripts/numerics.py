@@ -142,6 +142,10 @@ PREREQUISITES = ("anchor", "declaration_check", "coverage", "monitors")
 GATING_PREREQUISITES = ("declaration_check",)
 
 KEY_FIELDS = ("model", "world", "profile", "plan", "arch")
+# The fingerprint of the description the served checkpoint's layout reads (doc 11 S4, D232). A
+# row states the one its references were captured on, and a serve claims the row only over that
+# description; one row a configuration, so the rows still match by KEY_FIELDS across a change.
+DESCRIPTION_DIGITS = 16
 # An owner's recorded approval of one declared change (docs/NUMERICS.md §5): a one-line decision,
 # the day it was taken, and the report that justifies the change. It sits beside the version it
 # lets land and is part of the record, like a version.
@@ -517,13 +521,17 @@ def fetch_card(url: str, timeout: float) -> dict:
 
 def card_key(card: dict) -> dict:
     numerics = card["numerics"]
-    return {
+    key = {
         "model": card["id"],
         "world": numerics["world"],
         "profile": numerics["profile"],
         "plan": numerics["plan"],
         "arch": numerics["arch"],
     }
+    # A server before D232 states none; its key is the configuration alone.
+    if numerics.get("description") is not None:
+        key["description"] = numerics["description"]
+    return key
 
 
 def checkpoint_identity(path: str | None) -> str | None:
@@ -632,7 +640,10 @@ def build_identity(binary: Path | None, repo: Path | None, card: dict | None = N
 
 
 def key_text(key: dict) -> str:
-    return " ".join([str(key["model"])] + [f"{field}={key[field]}" for field in KEY_FIELDS[1:]])
+    text = " ".join([str(key["model"])] + [f"{field}={key[field]}" for field in KEY_FIELDS[1:]])
+    if key.get("description") is not None:
+        text += f" description={key['description']}"
+    return text
 
 
 def parse_token_id(text: str, origin: str) -> int:
@@ -1018,8 +1029,31 @@ def entry_key(entry: dict) -> tuple:
 
 
 def lookup(registry: dict, key: dict) -> dict | None:
+    """The row for a configuration; over a key that states a description, only the row stating
+    the same one (D232)."""
     wanted = tuple(key[field] for field in KEY_FIELDS)
-    return next((entry for entry in registry["config"] if entry_key(entry) == wanted), None)
+    entry = next((entry for entry in registry["config"] if entry_key(entry) == wanted), None)
+    if entry is not None and key.get("description") is not None:
+        if entry.get("description") != key["description"]:
+            return None
+    return entry
+
+
+def description_problem(entry: dict) -> str | None:
+    """Why a row's stated description is malformed, or None."""
+    if "description" not in entry:
+        return None
+    value = entry["description"]
+    if (
+        not isinstance(value, str)
+        or len(value) != DESCRIPTION_DIGITS
+        or any(char not in "0123456789abcdef" for char in value)
+    ):
+        return (
+            f"description {value!r} is not {DESCRIPTION_DIGITS} lowercase hex digits; it is the "
+            "numerics.description a server reports for the checkpoint"
+        )
+    return None
 
 
 def missing_prerequisites(registry: dict) -> list[str]:
@@ -1178,6 +1212,9 @@ def entry_snippet(reference: dict, reference_path: str, registered: dict | None 
     for field in KEY_FIELDS:
         value = key[field]
         lines.append(f"{field} = {json.dumps(value)}")
+    description = key.get("description") or (registered or {}).get("description")
+    if description is not None:
+        lines.append(f"description = {json.dumps(description)}")
     lines += [
         f"version = {registered['version'] if registered else 1}",
         f"evidence = {json.dumps(reference['evidence'])}",
@@ -1431,9 +1468,19 @@ def declaration_findings(
     for key, entry in head_configs.items():
         name = key_text(dict(zip(KEY_FIELDS, key)))
         old = base_configs.get(key)
+        problem = description_problem(entry)
+        if problem:
+            findings.append(f"{name}: {problem}")
         if old is None:
             continue
         bumped = entry["version"] > old["version"]
+        # A row's description is the checkpoint its bits were captured on: another description
+        # is another checkpoint, served under its own id, never an edit of this row (D232).
+        if "description" in old and entry.get("description") != old["description"]:
+            findings.append(
+                f"{name}: description {old['description']} -> {entry.get('description')}; another "
+                "description is another checkpoint: serve it under its own id, or retire this row"
+            )
         if entry["version"] < old["version"]:
             findings.append(f"{name}: version {old['version']} -> {entry['version']}; versions never go down")
             continue
@@ -3573,6 +3620,7 @@ def synthetic_entry(
         "profile": "reference",
         "plan": "tp",
         "arch": "sm_121a",
+        "description": "00112233aabbccdd",
         "version": version,
         "evidence": "logprobs",
         "reference": path,

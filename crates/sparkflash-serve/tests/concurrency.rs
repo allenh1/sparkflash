@@ -65,7 +65,7 @@ fn descriptor() -> ModelDescriptor {
         weights_id: "toy".to_owned(),
         context_tokens: 8,
         max_output_tokens: 1,
-        vocab_size: 2,
+        vocab_size: Some(2),
         capabilities: Capabilities::default(),
     }
 }

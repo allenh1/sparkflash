@@ -6,18 +6,14 @@ use futures::StreamExt;
 
 use super::*;
 
-#[test]
-fn a_base_family_takes_the_group_flags_by_its_checkpoint() {
-    // Qwen3.6 FP8 serves on the base (doc 11 C2b), as GLM and both Qwen3.8 releases do: its
-    // checkpoint's own description routes it (D227), so the group flags are taken, the name the
-    // operator gave is not the card (the checkpoint's description names what is served), and the
-    // deployment is the base's lanes.
+/// The group flags over a Qwen3.6 FP8 checkpoint (its released config.json in a temporary
+/// directory), with `extra` after them.
+fn qwen36_group_args(extra: &[&str]) -> (tempfile::TempDir, Vec<String>) {
     const QWEN36: &str = include_str!("../../../../models/configs/qwen36_35b_a3b_fp8.hf.json");
     let directory = tempfile::tempdir().expect("a temporary checkpoint");
     std::fs::write(directory.path().join(CHECKPOINT_CONFIG_NAME), QWEN36).expect("write");
     let shown = directory.path().display().to_string();
-    let model = sparkflash_model::descriptor::QWEN36_FLASH_35B_A3B_FP8_ID;
-    let args: Vec<String> = tp4_args(&["--model", model])
+    let args = tp4_args(extra)
         .into_iter()
         .map(|arg| {
             if arg == "/tmp/tp4-checkpoint" {
@@ -27,6 +23,15 @@ fn a_base_family_takes_the_group_flags_by_its_checkpoint() {
             }
         })
         .collect();
+    (directory, args)
+}
+
+#[test]
+fn a_base_family_takes_the_group_flags_by_its_checkpoint() {
+    // Qwen3.6 FP8 serves on the base (doc 11 C2b), as GLM and both Qwen3.8 releases do: its
+    // checkpoint's own description routes it (D227), so the group flags are taken and the
+    // deployment is the base's lanes.
+    let (_directory, args) = qwen36_group_args(&[]);
     let options = ServeOptions::parse(args).expect("the base takes the group flags");
     assert_eq!(options.model, None);
     assert!(options.tp4.is_some());
@@ -38,33 +43,22 @@ fn a_base_family_takes_the_group_flags_by_its_checkpoint() {
     );
 }
 
-/// A family served by the base engine is selected by its checkpoint, so nothing names it: the
-/// card must take its identity from the checkpoint's own `config.json`, or it answers as the
-/// default arm while serving another family's weights (and a client asking for that family gets a
-/// 404). This is the defect the first bench of the released GLM found.
 #[test]
 fn a_checkpoints_family_names_the_card_it_serves() {
     const GLM: &str = include_str!("../../../../models/configs/glm53_flash.hf.json");
     let directory = tempfile::tempdir().expect("a temporary checkpoint");
     std::fs::write(directory.path().join(CHECKPOINT_CONFIG_NAME), GLM).expect("write");
-    let descriptor = served_descriptor(None, Some(directory.path()));
-    assert_eq!(descriptor.id, sparkflash_model::descriptor::GLM53_FLASH_ID);
+    let descriptor = served_card("example/glm-copy".to_owned(), Some(directory.path()));
+    assert_eq!(descriptor.id, "example/glm-copy");
+    assert_eq!(
+        descriptor.weights_id,
+        sparkflash_model::descriptor::GLM53_FLASH_WEIGHTS_ID
+    );
     assert_eq!(
         descriptor.context_tokens,
         sparkflash_model::descriptor::GLM53_CONTEXT_TOKENS
     );
-    // An operator's own id still wins over the checkpoint's family.
-    let named = served_descriptor(Some("example/finetune"), Some(directory.path()));
-    assert_eq!(named.id, "example/finetune");
-    // And the family is named from the document alone, without asking the pack registry: a family
-    // the base serves has no pack, and the four-rank serve builds its own state from this.
-    assert_eq!(
-        family_of_checkpoint(directory.path()).as_deref(),
-        Some(sparkflash_model::descriptor::GLM53_FLASH_ID)
-    );
-    // A directory with no config.json names nothing rather than guessing the default.
-    let empty = tempfile::tempdir().expect("a temporary directory");
-    assert_eq!(family_of_checkpoint(empty.path()), None);
+    assert_eq!(descriptor.vocab_size, Some(154_880));
 }
 
 /// One place builds the state a card is served from (doc 11 S1a), and it names the served weights'
@@ -154,22 +148,22 @@ fn the_device_group_refuses_a_recorded_token_window() {
 }
 
 #[test]
-fn a_model_without_a_pack_takes_the_group_flags_to_the_dynamic_route() {
-    // The dynamic route resolves the checkpoint first: it serves the group on the shared dense
-    // device arm and refuses --tp4-rank by name for every other family (dynamic::serve).
-    let options = ServeOptions::parse(tp4_args(&["--model", "example/no-group-arm"]))
-        .expect("the dynamic route decides the group");
-    assert_eq!(options.model.as_deref(), Some("example/no-group-arm"));
-    assert!(options.tp4.is_some());
+fn a_model_beside_a_checkpoint_is_refused_by_name() {
+    // The checkpoint names the weights and the layout it matches names the model; `--model`
+    // beside it could only disagree, so it is refused with the flag that names the id instead
+    // (doc 11 S4, D231).
+    let (_directory, args) = qwen36_group_args(&["--model", "example/other"]);
+    let error = ServeOptions::parse(args).expect_err("two names for the weights");
+    assert!(error.contains("--model example/other"), "{error}");
+    assert!(error.contains("--served-model-name"), "{error}");
 }
 
 #[test]
 fn a_base_group_refuses_the_host_drivers_knobs() {
     // The base batches with its own scheduler (SPARKFLASH_LANES); --concurrency steps Dory's
     // recurrence group alone, so a base group refuses it by name rather than ignoring it.
-    let model = sparkflash_model::descriptor::QWEN36_FLASH_35B_A3B_FP8_ID;
-    let error = ServeOptions::parse(tp4_args(&["--model", model, "--concurrency", "2"]))
-        .expect_err("the base has no host-driver lanes");
+    let (_directory, args) = qwen36_group_args(&["--concurrency", "2"]);
+    let error = ServeOptions::parse(args).expect_err("the base has no host-driver lanes");
     assert!(error.contains("--concurrency"), "{error}");
 }
 

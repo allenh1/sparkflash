@@ -52,8 +52,21 @@ pub use tensor::{DoryTensorPlan, Role};
 
 use sparkflash_model::ModelDescriptor;
 
-/// The descriptor this pack serves.
+/// The descriptor this pack serves: its shipped layout's release card, with the carried
+/// checkpoint's vocabulary (doc 11 S4, D231).
+///
+/// # Panics
+/// Only if the build ships no layout stating Dory's release, or its carried configuration does
+/// not parse; both are build-time facts tests hold.
 #[must_use]
 pub fn descriptor() -> ModelDescriptor {
-    ModelDescriptor::dory1_0_4b_bf16()
+    let mut descriptor = sparkflash_model::find_model(MODEL_ID)
+        .expect("a shipped layout states Dory's release")
+        .clone();
+    descriptor.vocab_size = Some(
+        architecture::architecture_from_carried()
+            .expect("the carried configuration parses")
+            .vocab_size,
+    );
+    descriptor
 }

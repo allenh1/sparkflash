@@ -16,8 +16,9 @@
 # DECISIONS.md D67).
 #
 # Nothing changes unless someone declared it. Each [[config]] names one configuration - model,
-# world size, numerics profile, parallel plan and CUDA architecture - and the numerics version it
-# serves, with the fingerprint of the reference that version produced. `scripts/numerics.py check`
+# world size, numerics profile, parallel plan and CUDA architecture - the description fingerprint
+# of the checkpoint it serves (D232), and the numerics version it serves, with the fingerprint of
+# the reference that version produced. `scripts/numerics.py check`
 # captures a running server and fails when its bits differ from the fingerprint here;
 # `scripts/numerics.py ci` fails a commit whose reference or fingerprint changed without a version
 # bump, or whose version bumped without a change. The binary embeds this file and reports the
@@ -111,6 +112,7 @@ world = 4
 profile = "reference"
 plan = "tp"
 arch = "sm_121a"
+description = "208cf182015aeb6c"
 version = 2
 evidence = "logprobs"
 reference = "references/qwen38-tp4-sm121a-v2.json"
@@ -129,6 +131,7 @@ world = 4
 profile = "reference"
 plan = "tp"
 arch = "sm_121a"
+description = "502ab9dc70b4d728"
 version = 1
 evidence = "logprobs"
 reference = "references/qwen38-fp8-tp4-sm121a.json"
@@ -146,6 +149,7 @@ world = 1
 profile = "reference"
 plan = "tp"
 arch = "sm_121a"
+description = "1d7e74a3e1bf2f83"
 version = 1
 evidence = "logprobs"
 reference = "references/qwen36-fp8-tp1-sm121a.json"
@@ -165,6 +169,7 @@ world = 4
 profile = "reference"
 plan = "tp"
 arch = "sm_121a"
+description = "334e40220c4a49d9"
 version = 1
 evidence = "text"
 reference = "references/deepseek-v41-tp4-sm121a.json"
@@ -187,6 +192,7 @@ world = 4
 profile = "reference"
 plan = "tp"
 arch = "sm_121a"
+description = "4d2c3b9dfc176e5a"
 version = 5
 evidence = "logprobs"
 reference = "references/glm53-tp4-sm121a-v5.json"
@@ -214,6 +220,7 @@ world = 4
 profile = "reference"
 plan = "tp"
 arch = "sm_121a"
+description = "207785f7f35d0061"
 version = 3
 evidence = "logprobs"
 reference = "references/inkling2-tp4-sm121a-v3.json"
@@ -235,6 +242,7 @@ world = 1
 profile = "reference"
 plan = "tp"
 arch = "sm_121a"
+description = "4dbb3d6a0ce3fc3d"
 version = 2
 evidence = "logprobs"
 reference = "references/dory10-tp1-sm121a-v2.json"

@@ -20,9 +20,19 @@ schema = 1
 id = "qwen38-flash-next-nvfp4"
 # The carried profile the serve installs whole (doc 11 S3b, D228).
 profile = "qwen38_flash_next_nvfp4"
-# The release this layout describes: Qwen3.8 has two releases of one architecture, and the
-# checkpoint's matched layout names which it serves as (D199).
-served_id = "nvidia/Qwen3.8-Flash-Next-NVFP4"
+
+# The release this layout describes (doc 11 S4, D231): what its checkpoint's config.json does
+# not say. The served card reads the model_type and vocabulary from the checkpoint, and serves
+# under the operator's --served-model-name, else the checkpoint's own hub id.
+# The base serves the text model; the vision tower and MTP are in the checkpoint and not loaded.
+[release]
+id = "nvidia/Qwen3.8-Flash-Next-NVFP4"
+weights = "qwen3.8-flash-next-nvfp4"
+family = "qwen4-exp"
+label = "Qwen"
+context_tokens = 262_144
+max_output_tokens = 32_768
+vision = false
 
 [match]
 architectures = ["Qwen4ExpForConditionalGeneration"]
