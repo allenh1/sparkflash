@@ -3834,7 +3834,15 @@ impl DeviceLayer<'_> {
             None => Ok(()),
         };
         let sublayers = if mixer_only { 1 } else { tensors.mixes.len() };
+        // `SPARKFLASH_ROWS_DUMP` (a whole chunk, not a split one): each sublayer's stream in, its
+        // mix's coefficients and normed branch input, and its reduced output, as every rank
+        // holds them; the per-layer dump cannot, because the sublayers reuse the same buffers.
+        let dump = sp.is_none().then(super::spec::sublayer_dump_dir).flatten();
         for (sublayer, mix) in tensors.mixes.iter().enumerate().take(sublayers) {
+            let name = format!("L{layer:02}-s{sublayer}");
+            if let Some(dir) = dump.as_deref() {
+                self.rows_dump(dir, &name, &[("in", b.stream, n * hc * dim * 4)], 0, n)?;
+            }
             match (&stated.residual, *mix, state.mix) {
                 (
                     StatedResidual::Manifold(mixer),
@@ -3894,6 +3902,15 @@ impl DeviceLayer<'_> {
                 }
             }
             .map_err(what)?;
+            if let Some(dir) = dump.as_deref() {
+                let mut buffers = vec![("normed", b.normed, n * dim * 4)];
+                if let (StatedResidual::Manifold(mixer), RowsMix::Manifold(rows_mix)) =
+                    (&stated.residual, state.mix)
+                {
+                    buffers.push(("coeffs", rows_mix.coeffs.0, n * mixer.mixes() * 4));
+                }
+                self.rows_dump(dir, &name, &buffers, 0, n)?;
+            }
             if sublayer == 0 {
                 self.stated_mixer(rows, (stated, state), &tensors, layer, segs, n)?;
                 // The GLM DFly2 drafter's selection tap (super::stated_dfly2): after a paired
@@ -3959,6 +3976,9 @@ impl DeviceLayer<'_> {
                     span(b.reduced, n * dim * 2),
                     n,
                 )?,
+            }
+            if let Some(dir) = dump.as_deref() {
+                self.rows_dump(dir, &name, &[("out", b.reduced, n * dim * 2)], 0, n)?;
             }
             // The sum arrives on the BF16 wire: the manifold leave rounds the stream to the
             // producer's BF16, the low-rank one keeps its f32 stream (D128's wire half).

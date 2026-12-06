@@ -1244,16 +1244,16 @@ impl DeviceLayer<'_> {
             // reduce, as every rank holds it (the host's `pre_attention_hidden`/`pre_ffn_hidden`
             // and `attention_out`/`ffn_out`); a rank's partial sum is not comparable.
             if let Some(dir) = dump.as_deref() {
-                self.rows_dump(
-                    dir,
-                    &format!("L{layer:02}-s{sublayer}"),
-                    &[
-                        ("normed", b.normed, n * dim * 4),
-                        ("out", b.reduced, n * dim * 2),
-                    ],
-                    0,
-                    n,
-                )?;
+                // A full layer's key and value inputs are normed into their own rows.
+                let mut buffers = vec![
+                    ("normed", b.normed, n * dim * 4),
+                    ("out", b.reduced, n * dim * 2),
+                ];
+                if entry.nq == 3 {
+                    buffers.push(("normed_k", block_rows.inputs[0].0, n * dim * 4));
+                    buffers.push(("normed_v", block_rows.inputs[1].0, n * dim * 4));
+                }
+                self.rows_dump(dir, &format!("L{layer:02}-s{sublayer}"), &buffers, 0, n)?;
             }
             // The sublayer's output convolution over each sequence's rows, from its lane's
             // history.
