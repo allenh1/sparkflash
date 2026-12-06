@@ -52,7 +52,7 @@ use sparkflash_api::Metrics;
 use sparkflash_api::engine::InferenceEngine as ApiInferenceEngine;
 use sparkflash_api::engine::{
     Capabilities, ClusterStatsSnapshot, EngineEvent, EngineRequest, FinishReason, MAX_SEQ_LEN_ENV,
-    MODEL_ID, MissingCapability,
+    MissingCapability,
 };
 use sparkflash_api::reply::ReasoningIds;
 use sparkflash_api::telemetry_types::DSparkStepStats;
@@ -275,6 +275,8 @@ struct Pending {
 
 /// The HTTP side of the device path: validates and queues requests for rank 0's device loop.
 pub struct DeviceDriver {
+    /// The served card's id (the deployment's served id, doc 11 S4).
+    model: String,
     jobs: mpsc::SyncSender<Pending>,
     max_tokens: usize,
     max_model_len: usize,
@@ -400,7 +402,7 @@ fn bad_spans(prompt: &[u32], images: &[VisionImage], image_token: Option<u32>) -
 
 impl ApiInferenceEngine for DeviceDriver {
     fn model_id(&self) -> &str {
-        MODEL_ID
+        &self.model
     }
 
     /// Each generate call is its own request with its own seed (a fresh draw when the request
@@ -1833,6 +1835,7 @@ fn start_leader(
     cluster.fabric_mode = DEVICE_FABRIC.to_owned();
     cluster.transport.fabric_mode = DEVICE_FABRIC.to_owned();
     let driver = DeviceDriver {
+        model: descriptor.id.clone(),
         jobs,
         // The card's ceiling: the served checkpoint's, not another release's protocol bound.
         max_tokens: options.output_ceiling(descriptor.max_output_tokens),

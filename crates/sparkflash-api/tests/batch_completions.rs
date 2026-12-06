@@ -35,13 +35,15 @@ use sparkflash_api::engine::{
 use sparkflash_api::server::router;
 use sparkflash_api::state::AppState;
 use sparkflash_api::{
-    CompletionTokensDetails, DSparkStepStats, DeepSeekSparkRequestStats, MODEL_ID,
-    OpenAiUsageWithCache, PromptTokensDetails, RequestTimingStats, RoceTransportStats,
+    CompletionTokensDetails, DSparkStepStats, DeepSeekSparkRequestStats, OpenAiUsageWithCache,
+    PromptTokensDetails, RequestTimingStats, RoceTransportStats,
 };
 use sparkflash_model::telemetry::EngramTelemetrySnapshot;
 use sparkflash_model_deepseek_v41::encoding::{TokenizerSeam, reference_tokenizer_path};
 use tower::ServiceExt as _;
 
+/// The release these tests serve: its tokenizer and template encode every prompt.
+const MODEL_ID: &str = "deepseek-ai/DeepSeek-V4.1-Flash";
 const FIXED_TIME: u64 = 1_700_000_000;
 
 fn seam() -> Arc<TokenizerSeam> {

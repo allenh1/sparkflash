@@ -20,7 +20,7 @@
 //! buffers, reads everything back, audits it, corrupts one stored byte and proves the audit
 //! fails, then frees the store and reports the free-memory delta again.
 //!
-//! Usage: dev_store_probe [tokens]   (default 1048576 = MODEL_CONTEXT_TOKENS, D5)
+//! Usage: dev_store_probe [tokens]   (default 1048576, the V4.1 window, D5)
 //!
 //! Build (aarch64, dev host, from the worktree root):
 //!   scripts/build-aarch64.sh --print-env   # once, to install the pinned cross toolchain

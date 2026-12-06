@@ -549,6 +549,16 @@ impl AppState {
         &self.model.id
     }
 
+    /// The engine's cluster telemetry under the served card's id and window: the router, not
+    /// the engine, owns what the model is called and how long a sequence it serves (doc 11 S4).
+    #[must_use]
+    pub fn cluster_stats(&self) -> crate::engine::ClusterStatsSnapshot {
+        let mut snapshot = self.engine.cluster_stats();
+        snapshot.model.clone_from(&self.model.id);
+        snapshot.max_seq_len = self.max_seq_len();
+        snapshot
+    }
+
     /// The maximum sequence length this process serves.
     ///
     /// SPARK_MAX_SEQ_LEN still overrides the descriptor's context, but only within that model's

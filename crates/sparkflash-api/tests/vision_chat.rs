@@ -25,7 +25,6 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt as _;
 use serde_json::{Value, json};
-use sparkflash_api::MODEL_ID;
 use sparkflash_api::engine::{
     Capabilities, ClusterStatsSnapshot, EngineEvent, EngineRequest, InferenceEngine, MockEngine,
 };
@@ -35,6 +34,9 @@ use sparkflash_model::vision::{PreparedImage, VisionCodec as _, VisionOptions};
 use sparkflash_model_deepseek_v41::encoding::{TokenizerSeam, reference_tokenizer_path};
 use sparkflash_vision::DecodeLimits;
 use tower::ServiceExt as _;
+
+/// The release these tests serve: its tokenizer and template encode every prompt.
+const MODEL_ID: &str = "deepseek-ai/DeepSeek-V4.1-Flash";
 
 /// A 1x1 PNG, base64: planned up to the minimum pixel count, a 13x13 grid of 184 positions.
 const DOT: &str =

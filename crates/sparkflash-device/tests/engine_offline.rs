@@ -23,7 +23,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures::stream::{BoxStream, StreamExt};
-use sparkflash_api::MODEL_ID;
 use sparkflash_api::engine::{
     Capabilities, ClusterStatsSnapshot, EngineEvent, EngineRequest, FinishReason, InferenceEngine,
     MissingCapability, MockEngine, MockResponse,
@@ -32,6 +31,9 @@ use sparkflash_device::{
     DeviceEngine, DeviceRefusal, DeviceSession, ExecutionEvidence, FakeSession, NON_GREEDY_CODE,
     SessionError,
 };
+
+/// The id the mock engine serves under; these tests name no release.
+const MODEL_ID: &str = "test/mock-model";
 
 /// A reference engine that counts how often it was entered, so a refusal can prove it did not
 /// delegate and a greedy request can prove it did.

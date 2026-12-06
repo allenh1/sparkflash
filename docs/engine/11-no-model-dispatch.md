@@ -977,6 +977,12 @@ Serving cannot lose its model dispatch while a released model still serves from 
   * **S4c, 2026-12-06 (D232).** The registry key gains the description's fingerprint
     (`Layout::description_fingerprint`); every `[[config]]` row states its release's, pinned by
     `tests/registry_descriptions.rs`, and `numerics.py` reports, looks up and guards it.
+  * **S4d, 2026-12-06.** The API's `MODEL_ID`, `MODEL_CONTEXT_TOKENS` and
+    `MODEL_MAX_OUTPUT_TOKENS` go, with the V4.1 wrappers that read them (`max_seq_len()`,
+    `parse_max_seq_len`, and the router's ceiling-free `resolve_max_tokens`). Every driver answers
+    under the card's id, and the router stamps the served id and window onto the cluster
+    statistics (`AppState::cluster_stats`), so an engine never states what it is called or how
+    long a sequence it serves.
 * **S5. The console asks the scan.**
   * The model list, the fit, the launch command and the solo defaults come from the scan of the HF
     cache and the deployment of S1.
