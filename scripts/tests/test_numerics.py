@@ -658,6 +658,40 @@ class DeclarationTests(unittest.TestCase):
         findings = NUMERICS.declaration_findings(base, head, self.store(self.old), self.store(self.old), {})
         self.assertEqual(findings, [])
 
+    def test_a_rows_description_is_never_edited_and_is_well_formed(self):
+        """Another description is another checkpoint, served under its own id (D232)."""
+        base = NUMERICS.synthetic_registry([NUMERICS.synthetic_entry(1, self.old)], False)
+        read = self.store(self.old)
+        head = json.loads(json.dumps(base))
+        head["config"][0]["description"] = "ffeeddccbbaa9988"
+        findings = NUMERICS.declaration_findings(base, head, read, read, {})
+        self.assertTrue(any("another description is another checkpoint" in finding for finding in findings), findings)
+        del head["config"][0]["description"]
+        findings = NUMERICS.declaration_findings(base, head, read, read, {})
+        self.assertTrue(any("-> None" in finding for finding in findings), findings)
+        # A row that stated none may state one: the migration that introduced the key.
+        older = json.loads(json.dumps(base))
+        del older["config"][0]["description"]
+        self.assertEqual(NUMERICS.declaration_findings(older, base, read, read, {}), [])
+        bad = json.loads(json.dumps(base))
+        bad["config"][0]["description"] = "00112233AABBCCDD"
+        findings = NUMERICS.declaration_findings(older, bad, read, read, {})
+        self.assertTrue(any("16 lowercase hex digits" in finding for finding in findings), findings)
+
+    def test_a_served_description_finds_only_its_own_row(self):
+        registry = NUMERICS.synthetic_registry([NUMERICS.synthetic_entry(1, self.old)], False)
+        key = {"model": "m", "world": 4, "profile": "reference", "plan": "tp", "arch": "sm_121a"}
+        self.assertIsNotNone(NUMERICS.lookup(registry, key))
+        self.assertIsNotNone(NUMERICS.lookup(registry, {**key, "description": "00112233aabbccdd"}))
+        self.assertIsNone(NUMERICS.lookup(registry, {**key, "description": "ffeeddccbbaa9988"}))
+        card = {"id": "m", "numerics": {"world": 4, "profile": "reference", "plan": "tp", "arch": "sm_121a", "description": "00112233aabbccdd"}}
+        described = NUMERICS.card_key(card)
+        self.assertEqual(described["description"], "00112233aabbccdd")
+        self.assertIn("description=00112233aabbccdd", NUMERICS.key_text(described))
+        capture = {**self.old, "key": described, "captured": "2026-12-06"}
+        snippet = NUMERICS.entry_snippet(capture, "references/q.json")
+        self.assertIn('arch = "sm_121a"\ndescription = "00112233aabbccdd"\n', snippet)
+
     def test_an_anchor_is_frozen(self):
         base = NUMERICS.synthetic_registry([], True)
         anchor_path = NUMERICS.ANCHOR_PATH

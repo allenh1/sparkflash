@@ -251,7 +251,8 @@ pub(super) fn serve_backend(
     let metrics = driver.metrics();
     println!("{banner}");
     let driver: Arc<dyn ApiInferenceEngine> = Arc::new(driver);
-    let numerics = ConfigKey::tp(descriptor.id.clone(), world, options.numerics, CUDA_ARCH);
+    let numerics = ConfigKey::tp(descriptor.id.clone(), world, options.numerics, CUDA_ARCH)
+        .describing(options.deployment.description.clone());
     Ok(serve_with_seam(
         driver, metrics, seam, None, options, descriptor, numerics, reply, sampling,
     ))
@@ -450,10 +451,9 @@ mod tests {
                 .map(Pack::model_id),
             Some(sparkflash_model::descriptor::QWEN38_FLASH_NEXT_ID)
         );
-        assert_eq!(
-            Pack::named("qwen4_exp_text").map(Pack::model_id),
-            Some(sparkflash_model::descriptor::QWEN38_FLASH_NEXT_ID)
-        );
+        // The family names neither of its two releases (doc 11 defect 6): only the checkpoint's
+        // layout tells them apart.
+        assert_eq!(Pack::named("qwen4_exp_text").map(Pack::model_id), None);
     }
 
     #[test]

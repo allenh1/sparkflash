@@ -171,8 +171,10 @@ pub fn sanitize_scope(value: &str) -> String {
 /// exact spelling, so the hash must not change: SipHash-1-3 with keys (0, 0) over the path's bytes
 /// then 0xff, the stream std's `DefaultHasher` hashed a `str` with when those directories were
 /// named. It is spelled out here, pinned by the tests, so a toolchain that changes
-/// `DefaultHasher` cannot move it.
-fn short_hash(value: &str) -> String {
+/// `DefaultHasher` cannot move it. A description's fingerprint is the same hash over its text
+/// (doc 11 S4, `sparkflash_model::layout::Layout::description_fingerprint`).
+#[must_use]
+pub fn short_hash(value: &str) -> String {
     let mut bytes = value.as_bytes().to_vec();
     bytes.push(0xff);
     format!("{:016x}", sip13_zero_keys(&bytes))

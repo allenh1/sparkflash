@@ -124,6 +124,7 @@ architecture (or `host`):
 
 | Field | Meaning |
 | :-- | :-- |
+| `description` | the fingerprint of the description the release's checkpoint presents (16 hex digits, the card's `numerics.description`, DECISIONS.md D232). A serve claims the row only over that description, so a checkpoint read otherwise under the same id is unregistered; a stated description is never edited |
 | `version` | starts at 1; each declared change bumps it by one |
 | `evidence` | `logprobs` (every token's id, logprob and top-k) or `text` (greedy text, for a path that serves neither logprobs nor ids) |
 | `reference` | the capture under `numerics/references/` |
@@ -514,7 +515,6 @@ W=/home/allenh1/cluster-tests/$(date +%Y%m%dT%H%M)-coverage-sweep
 mkdir -p "$W"
 cp "$QWEN_COVERAGE_DUMP" "$W/qwen38-coverage.json"
 
-SPARKFLASH_MODEL=qwen3.8-flash-next-nvfp4 \
 SPARKFLASH_CHECKPOINT="$QWEN_CHECKPOINT" \
 SPARKFLASH_TOKENIZER="$QWEN_TOKENIZER" \
 SPARKFLASH_CONTEXT=65536 \
@@ -645,7 +645,6 @@ cat > "$W/one.json" <<'JSON'
 JSON
 
 # Reference build, into reference.json.
-SPARKFLASH_MODEL=qwen3.8-flash-next-nvfp4 \
 SPARKFLASH_CHECKPOINT="$QWEN_CHECKPOINT" \
 SPARKFLASH_TOKENIZER="$QWEN_TOKENIZER" \
 SPARKFLASH_CONTEXT=65536 \
@@ -660,7 +659,6 @@ python3 scripts/numerics.py capture --url http://127.0.0.1:8002 \
 scripts/serve-single-node.sh stop
 
 # Candidate build, into candidate.json. Same checkpoint, tokenizer, context and probe.
-SPARKFLASH_MODEL=qwen3.8-flash-next-nvfp4 \
 SPARKFLASH_CHECKPOINT="$QWEN_CHECKPOINT" \
 SPARKFLASH_TOKENIZER="$QWEN_TOKENIZER" \
 SPARKFLASH_CONTEXT=65536 \
@@ -777,7 +775,6 @@ first decode step is the probe, then the two judges):
 ```bash
 W=/home/allenh1/cluster-tests/$(date +%Y%m%dT%H%M)-numerics
 mkdir -p "$W"
-SPARKFLASH_MODEL=qwen3.8-flash-next-nvfp4 \
 SPARKFLASH_CHECKPOINT="$QWEN_CHECKPOINT" \
 SPARKFLASH_TOKENIZER="$QWEN_TOKENIZER" \
 SPARKFLASH_CONTEXT=65536 \
@@ -819,7 +816,7 @@ JSON
 # Reference build: the tip with SPARKFLASH_DECODE_MMA=off, the tiled row GEMV (version 1's
 # arithmetic).
 SPARK_NODES="$GLM_NODES" SPARK_LOCAL_RANKS=0 \
-SPARKFLASH_MODEL=zai-org/GLM-5.3-Flash \
+SPARKFLASH_SERVED_MODEL_NAME=zai-org/GLM-5.3-Flash \
 SPARKFLASH_CHECKPOINT="$GLM_CHECKPOINT" \
 SPARKFLASH_TOKENIZER="$GLM_TOKENIZER" \
 SPARKFLASH_CONVERTED_DIR="$GLM_CONVERTED_DIR" \
@@ -840,7 +837,7 @@ scripts/serve-four-node.sh stop
 # regenerate this pair on a build before the flip (18a76075) or one that states the body. Same nodes,
 # checkpoint, tokenizer, context and probe.
 SPARK_NODES="$GLM_NODES" SPARK_LOCAL_RANKS=0 \
-SPARKFLASH_MODEL=zai-org/GLM-5.3-Flash \
+SPARKFLASH_SERVED_MODEL_NAME=zai-org/GLM-5.3-Flash \
 SPARKFLASH_CHECKPOINT="$GLM_CHECKPOINT" \
 SPARKFLASH_TOKENIZER="$GLM_TOKENIZER" \
 SPARKFLASH_CONVERTED_DIR="$GLM_CONVERTED_DIR" \
@@ -884,7 +881,7 @@ W=/home/allenh1/cluster-tests/$(date +%Y%m%dT%H%M)-glm53-coverage
 mkdir -p "$W"
 
 SPARK_NODES="$GLM_NODES" SPARK_LOCAL_RANKS=0 \
-SPARKFLASH_MODEL=zai-org/GLM-5.3-Flash \
+SPARKFLASH_SERVED_MODEL_NAME=zai-org/GLM-5.3-Flash \
 SPARKFLASH_CHECKPOINT="$GLM_CHECKPOINT" \
 SPARKFLASH_TOKENIZER="$GLM_TOKENIZER" \
 SPARKFLASH_CONVERTED_DIR="$GLM_CONVERTED_DIR" \

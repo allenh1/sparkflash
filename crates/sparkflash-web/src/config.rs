@@ -1654,10 +1654,12 @@ impl SparkConfig {
             "SPARKFLASH_LANES".to_owned(),
             self.runtime.max_concurrency.to_string(),
         );
-        // A packed four-rank model is selected by --model and sizes its window with --context;
-        // the V4.1 engine is the launcher's default and reads SPARK_MAX_SEQ_LEN instead.
-        if let Some(model) = self.packed_model() {
-            env.insert("SPARKFLASH_MODEL".to_owned(), model.to_owned());
+        // The checkpoint names the weights; the launch states the id the group answers as
+        // (doc 11 S4, D231), so the served name never depends on where the weights sit.
+        self.insert_served_name(&mut env);
+        // A packed four-rank model sizes its window with --context; the V4.1 engine reads
+        // SPARK_MAX_SEQ_LEN instead.
+        if self.packed_model().is_some() {
             env.insert(
                 "SPARKFLASH_CONTEXT".to_owned(),
                 self.runtime.max_context_tokens.to_string(),
@@ -1740,6 +1742,15 @@ impl SparkConfig {
         }
     }
 
+    /// States the id the server answers as: the configured model id (doc 11 S4, D231). An empty
+    /// id states none, and the server answers as its checkpoint's hub id.
+    fn insert_served_name(&self, env: &mut BTreeMap<String, String>) {
+        let id = self.model.id.trim();
+        if !id.is_empty() {
+            env.insert("SPARKFLASH_SERVED_MODEL_NAME".to_owned(), id.to_owned());
+        }
+    }
+
     /// The environment the single-node launcher receives.
     ///
     /// A TP=1 pack runs in this process's place: no SSH, no collective, and no converted weights.
@@ -1752,7 +1763,7 @@ impl SparkConfig {
             .resolve_checkpoint()
             .map(|path| path.display().to_string())
             .unwrap_or_default();
-        env.insert("SPARKFLASH_MODEL".to_owned(), self.model.weights.clone());
+        self.insert_served_name(&mut env);
         env.insert("SPARKFLASH_CHECKPOINT".to_owned(), checkpoint);
         env.insert(
             "SPARKFLASH_TOKENIZER".to_owned(),
@@ -2038,7 +2049,8 @@ mod tests {
         assert_eq!(env["SPARK_WORLD"], "1");
         assert_eq!(env["SPARK_NODES"], "this-spark.local");
         assert_eq!(env["SPARK_LOCAL_RANKS"], "0");
-        assert_eq!(env["SPARKFLASH_MODEL"], QWEN36_WEIGHTS_ID);
+        assert_eq!(env["SPARKFLASH_SERVED_MODEL_NAME"], config.model.id);
+        assert!(!env.contains_key("SPARKFLASH_MODEL"));
         assert!(!env.contains_key("SPARKFLASH_QWEN_CONVERTED_DIR"));
 
         // The tensor-parallel sizes are not interchangeable.
@@ -2070,7 +2082,8 @@ mod tests {
         assert!(!config.requires_conversion());
         assert!(!config.requires_cubins());
         let env = config.local_launch_env();
-        assert_eq!(env["SPARKFLASH_MODEL"], DORY_WEIGHTS_ID);
+        assert_eq!(env["SPARKFLASH_SERVED_MODEL_NAME"], config.model.id);
+        assert!(!env.contains_key("SPARKFLASH_MODEL"));
         assert_eq!(env["SPARKFLASH_CHECKPOINT"], "/data/Dory1.0-4B");
         assert!(!env.contains_key("SPARK_NODES"));
     }
@@ -2131,7 +2144,8 @@ mod tests {
         assert!(!config.requires_conversion_manifest());
         assert_eq!(config.max_context_tokens(), GLM_CONTEXT_TOKENS);
         let env = config.launch_env();
-        assert_eq!(env["SPARKFLASH_MODEL"], GLM_WEIGHTS_ID);
+        assert_eq!(env["SPARKFLASH_SERVED_MODEL_NAME"], config.model.id);
+        assert!(!env.contains_key("SPARKFLASH_MODEL"));
         assert_eq!(env["SPARKFLASH_CONTEXT"], GLM_CONTEXT_TOKENS.to_string());
         assert_eq!(env["SPARK_MAX_SEQ_LEN"], GLM_CONTEXT_TOKENS.to_string());
         assert_eq!(
@@ -2175,7 +2189,8 @@ mod tests {
         assert!(config.requires_cubins());
         assert!(config.requires_conversion_manifest());
         let env = config.launch_env();
-        assert_eq!(env["SPARKFLASH_MODEL"], INKLING_WEIGHTS_ID);
+        assert_eq!(env["SPARKFLASH_SERVED_MODEL_NAME"], config.model.id);
+        assert!(!env.contains_key("SPARKFLASH_MODEL"));
         assert_eq!(
             env["SPARKFLASH_CONTEXT"],
             sparkflash_model::descriptor::INKLING2_CONTEXT_TOKENS.to_string()
@@ -2764,7 +2779,7 @@ mod tests {
             .expect_err("the checkpoint window caps the runtime");
         assert!(error.message.contains("max_context_tokens"), "{error}");
         assert_eq!(
-            selected.resolved().expect("resolves").local_launch_env()["SPARKFLASH_MODEL"],
+            selected.resolved().expect("resolves").local_launch_env()["SPARKFLASH_SERVED_MODEL_NAME"],
             "acme/Custom-Flash-Test"
         );
 

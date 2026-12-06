@@ -23,6 +23,22 @@ profile = "dory1_0_4b_bf16"
 # from its own crate (D172). Every other layout runs as the base's lanes, the default.
 schedule = "recurrence"
 
+# The release this layout describes (doc 11 S4, D231): what its checkpoint's config.json does
+# not say. The served card reads the model_type and vocabulary from the checkpoint, and serves
+# under the operator's --served-model-name, else the checkpoint's own hub id.
+# The model card gives one 256K window for prompt and output together, so the output ceiling is
+# the window. The released template has no reasoning-effort instruction (its only effort control
+# is the optional medium_effort template flag).
+[release]
+id = "nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16"
+weights = "dory1.0-4b-bf16"
+family = "dory"
+label = "Dory"
+context_tokens = 262_144
+max_output_tokens = 262_144
+vision = false
+reasoning_effort = false
+
 [match]
 architectures = ["DoryForCausalLM"]
 model_types = ["dory"]

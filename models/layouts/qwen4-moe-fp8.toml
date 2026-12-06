@@ -25,6 +25,21 @@ id = "qwen4-moe-fp8"
 # The carried profile the serve installs whole (doc 11 S3b, D228).
 profile = "qwen4_35b_a3b_fp8"
 
+# The release this layout describes (doc 11 S4, D231): what its checkpoint's config.json does
+# not say. The served card reads the model_type and vocabulary from the checkpoint, and serves
+# under the operator's --served-model-name, else the checkpoint's own hub id.
+# The window is the checkpoint's max_position_embeddings. The output ceiling is the model card's
+# recommended reasoning length (262,144) plus its final-response length (131,072): one max_tokens
+# budget covers both, and the router still lowers it to the context the prompt leaves.
+[release]
+id = "Qwen/Qwen4-35B-A3B-FP8"
+weights = "qwen4-35b-a3b-fp8"
+family = "qwen4-moe"
+label = "Qwen"
+context_tokens = 1_048_576
+max_output_tokens = 393_216
+vision = false
+
 [match]
 architectures = ["Qwen4MoeForConditionalGeneration"]
 model_types = ["qwen4_moe"]

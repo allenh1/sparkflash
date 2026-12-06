@@ -93,44 +93,26 @@ fn serving_world(options: &ServeOptions) -> Result<usize, String> {
     Ok(1)
 }
 
-/// The directory and served id an operator asked for.
+/// The checkpoint directory the scan settled and the id it is served as (doc 11 S4, D231).
 ///
-/// `--checkpoint` wins when both are given: it names the weights unambiguously, and `--model`
-/// then only sets the advertised identity. With `--model` alone the id is resolved through the
-/// one hub resolver, after mapping a canonical weight selector to its registry id.
+/// The scan resolves `--model` through the one hub resolver and sets the checkpoint, so a
+/// dynamic serve always has one.
 ///
 /// # Errors
-/// The id is not cached, or is neither a model id nor a readable checkpoint.
+/// No checkpoint, which only a synthetic serve has and which never reaches the dynamic path.
 pub(crate) fn resolve_directory(options: &ServeOptions) -> Result<(PathBuf, String), String> {
-    if let Some(checkpoint) = options.checkpoint.as_deref() {
-        let directory = super::pack::checkpoint_directory(checkpoint);
-        let model_id = options
-            .model
-            .as_deref()
-            .map(served_id_for)
-            .unwrap_or_else(|| directory_id(&directory));
-        return Ok((directory, model_id));
-    }
-    let model = options
-        .model
+    let checkpoint = options
+        .checkpoint
         .as_deref()
         .ok_or_else(|| "no --model or --checkpoint to resolve".to_owned())?;
-    let id = served_id_for(model);
-    let cache = sparkflash_weights::hub::default_cache_dir();
-    let directory = sparkflash_weights::hub::cached_model_dir(&id).ok_or_else(|| {
-        match cache {
-            Some(cache) => format!(
-                "{id} is not in the Hugging Face cache at {}; run hf download {id} or pass --checkpoint DIR",
-                cache.display()
-            ),
-            None => format!(
-                "{id} is not in the Hugging Face cache (HF_HUB_CACHE is unset); run hf download {id} or pass --checkpoint DIR"
-            ),
-        }
-    })?;
-    Ok((directory, model.to_owned()))
+    Ok((
+        super::pack::checkpoint_directory(checkpoint),
+        options.deployment.served_id.clone(),
+    ))
 }
 
+/// The hub id `model` names: a release's weight selector or id maps to the release's id, and
+/// anything else is taken as a hub id.
 pub(crate) fn served_id_for(model: &str) -> String {
     sparkflash_model::find_model(model)
         .map_or_else(|| model.to_owned(), |descriptor| descriptor.id.clone())

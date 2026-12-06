@@ -14,8 +14,9 @@
 
 //! `sparkflash models`: what this binary can serve.
 //!
-//! The command reads the compile-time registry rather than a second table, so the list is the
-//! same fact the web control plane and the HTTP surface use.
+//! The command reads the shipped layouts' releases rather than a second table, so the list is the
+//! same fact the web control plane and the HTTP surface use. A release's vocabulary is its
+//! checkpoint's, which this list does not read (D231).
 
 use std::process::ExitCode;
 
@@ -24,8 +25,8 @@ use std::process::ExitCode;
 pub fn render() -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "{:<38} {:<24} {:>10} {:>10} {:>10}  capabilities\n",
-        "id", "weights", "context", "max out", "vocab"
+        "{:<38} {:<24} {:>10} {:>10}  capabilities\n",
+        "id", "weights", "context", "max out"
     ));
     for model in sparkflash_model::MODELS.iter() {
         let capabilities = format!(
@@ -52,12 +53,11 @@ pub fn render() -> String {
             }
         );
         out.push_str(&format!(
-            "{:<38} {:<24} {:>10} {:>10} {:>10}  {}\n",
+            "{:<38} {:<24} {:>10} {:>10}  {}\n",
             model.id,
             model.weights_id,
             model.context_tokens,
             model.max_output_tokens,
-            model.vocab_size,
             capabilities.trim_end()
         ));
     }

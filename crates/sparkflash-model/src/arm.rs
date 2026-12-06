@@ -77,7 +77,7 @@ impl PackIdentity {
             weights_id: self.weights_id.to_owned(),
             context_tokens: context.min(architecture.max_position_embeddings),
             max_output_tokens: self.max_output_tokens,
-            vocab_size: architecture.vocab_size,
+            vocab_size: Some(architecture.vocab_size),
             capabilities,
         }
     }
@@ -249,7 +249,7 @@ mod tests {
         let descriptor = IDENTITY.descriptor(&architecture, 2048, Capabilities::ALL);
         assert_eq!(descriptor.id, "example/toy");
         assert_eq!(descriptor.context_tokens, 2048);
-        assert_eq!(descriptor.vocab_size, architecture.vocab_size);
+        assert_eq!(descriptor.vocab_size, Some(architecture.vocab_size));
         assert_eq!(descriptor.max_output_tokens, 128);
         assert_eq!(descriptor.capabilities, Capabilities::ALL);
     }

@@ -19,6 +19,18 @@ id = "qwen36-35b-a3b-fp8"
 # The carried profile the serve installs whole (doc 11 S3b, D228).
 profile = "qwen36_35b_a3b_fp8"
 
+# The release this layout describes (doc 11 S4, D231): what its checkpoint's config.json does
+# not say. The served card reads the model_type and vocabulary from the checkpoint, and serves
+# under the operator's --served-model-name, else the checkpoint's own hub id.
+[release]
+id = "Qwen/Qwen3.6-35B-A3B-FP8"
+weights = "qwen3.6-35b-a3b-fp8"
+family = "qwen3.6"
+label = "Qwen"
+context_tokens = 262_144
+max_output_tokens = 32_768
+vision = false
+
 [match]
 architectures = ["Qwen3_5MoeForConditionalGeneration"]
 model_types = ["qwen3_5_moe"]

@@ -964,6 +964,19 @@ Serving cannot lose its model dispatch while a released model still serves from 
   * The numerics registry keys on the description's fingerprint and the id the operator serves.
   * The registry ids, the Qwen crate's identity tables and the API's `MODEL_ID` constants go
     (defect 6).
+  * **S4a, 2026-12-06 (D231).** Each shipped layout states its release (`[release]`: id, console
+    selector, family, label, window, output ceiling, vision, reasoning effort); `MODELS` is built
+    from them, the per-model descriptor constructors and vocab constants are gone, a catalogue
+    card states no vocabulary, and a family or `model_type` names a release only when one release
+    has it (`qwen4_exp` names neither Qwen3.8 release).
+  * **S4b, 2026-12-06 (D231).** The deployment carries the served id: `--served-model-name`, else
+    the checkpoint's hub id, else its directory's name. `--model` beside `--checkpoint` is refused
+    by name. `served_descriptor` is the one card builder (`reference_descriptor`,
+    `novel_descriptor` and `family_of_checkpoint` are gone). Both launchers refuse
+    `SPARKFLASH_MODEL` and pass `SPARKFLASH_SERVED_MODEL_NAME`; the console states `model.id`.
+  * **S4c, 2026-12-06 (D232).** The registry key gains the description's fingerprint
+    (`Layout::description_fingerprint`); every `[[config]]` row states its release's, pinned by
+    `tests/registry_descriptions.rs`, and `numerics.py` reports, looks up and guards it.
 * **S5. The console asks the scan.**
   * The model list, the fit, the launch command and the solo defaults come from the scan of the HF
     cache and the deployment of S1.

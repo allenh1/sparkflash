@@ -120,7 +120,7 @@ fn toy_descriptor() -> ModelDescriptor {
         weights_id: "toy-dense".to_owned(),
         context_tokens: 128,
         max_output_tokens: 16,
-        vocab_size: 258,
+        vocab_size: Some(258),
         capabilities: Capabilities::default(),
     }
 }
@@ -136,7 +136,7 @@ fn the_toy_descriptor_is_not_the_v41_shape() {
     let descriptor = toy_descriptor();
     assert!(!descriptor.is_v41_flash());
     assert_eq!(descriptor.context_tokens, 128);
-    assert_eq!(descriptor.vocab_size, 258);
+    assert_eq!(descriptor.vocab_size, Some(258));
     assert_eq!(descriptor.capabilities, Capabilities::default());
     assert_ne!(descriptor.family, "deepseek-v4.1");
 }

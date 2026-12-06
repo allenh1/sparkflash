@@ -86,10 +86,10 @@ pub struct Layout {
     pub id: String,
     /// The shipped layout this cache file replaces, if any.
     pub replaces: Option<String>,
-    /// The served id of the release this layout describes, where a family has more than one
-    /// release (D199): the checkpoint's matched layout, not the first descriptor of its family,
-    /// names what it serves as.
-    pub served_id: Option<String>,
+    /// `[release]`: the release this layout describes (doc 11 S4, D231): its hub id, window,
+    /// output ceiling and what it can do. A family with more than one release (Qwen3.8's NVFP4
+    /// and FP8) is told apart by the checkpoint's matched layout (D199). None on a derived layout.
+    pub release: Option<Release>,
     /// The architectures values this layout describes.
     pub architectures: Vec<String>,
     /// The root model_type values this layout describes.
@@ -702,7 +702,7 @@ struct RawLayout {
     #[serde(default)]
     replaces: Option<String>,
     #[serde(default)]
-    served_id: Option<String>,
+    release: Option<RawRelease>,
     #[serde(rename = "match")]
     matcher: RawMatch,
     #[serde(default)]
@@ -873,6 +873,90 @@ fn read_image(
 #[serde(deny_unknown_fields)]
 struct RawReply {
     format: String,
+}
+
+/// `[release]`, as the file spells it.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRelease {
+    id: String,
+    weights: String,
+    family: String,
+    label: String,
+    context_tokens: usize,
+    max_output_tokens: usize,
+    vision: bool,
+    #[serde(default = "stated_true")]
+    reasoning_effort: bool,
+}
+
+const fn stated_true() -> bool {
+    true
+}
+
+/// What a shipped layout states about the release it describes (doc 11 S4, D231).
+///
+/// These are the facts a checkpoint's `config.json` does not carry: the id the release is
+/// published under, the window and output ceiling it ships with, and what its prompt and tower
+/// can do. Everything else a served card says (the `model_type`, the vocabulary) is read from
+/// the checkpoint, and the id it serves under is the operator's or the checkpoint's own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Release {
+    /// The hub id the release is published under, e.g. `deepseek-ai/DeepSeek-V4.1-Flash`.
+    pub id: String,
+    /// The control plane's weight selector, e.g. `deepseek-v4.1-flash`.
+    pub weights: String,
+    /// The control plane's family spelling, e.g. `deepseek-v4.1`.
+    pub family: String,
+    /// The short label a control surface shows beside the model.
+    pub label: String,
+    /// The largest context the release serves.
+    pub context_tokens: usize,
+    /// The protocol upper bound on one request's generated tokens.
+    pub max_output_tokens: usize,
+    /// Whether the release serves images.
+    pub vision: bool,
+    /// Whether the release's prompt takes a reasoning effort.
+    pub reasoning_effort: bool,
+}
+
+impl Release {
+    fn read(origin: &str, raw: RawRelease) -> Result<Self, LayoutError> {
+        if raw.id.split('/').count() != 2 || raw.id.split('/').any(str::is_empty) {
+            return Err(LayoutError::invalid(
+                origin,
+                format!(
+                    "[release] id {:?} is not a hub id (ORGANIZATION/NAME)",
+                    raw.id
+                ),
+            ));
+        }
+        if raw.context_tokens == 0 || raw.max_output_tokens == 0 {
+            return Err(LayoutError::invalid(
+                origin,
+                "[release] context_tokens and max_output_tokens are positive",
+            ));
+        }
+        if raw.max_output_tokens > raw.context_tokens {
+            return Err(LayoutError::invalid(
+                origin,
+                format!(
+                    "[release] max_output_tokens {} exceeds context_tokens {}",
+                    raw.max_output_tokens, raw.context_tokens
+                ),
+            ));
+        }
+        Ok(Self {
+            id: raw.id,
+            weights: raw.weights,
+            family: raw.family,
+            label: raw.label,
+            context_tokens: raw.context_tokens,
+            max_output_tokens: raw.max_output_tokens,
+            vision: raw.vision,
+            reasoning_effort: raw.reasoning_effort,
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1457,7 +1541,10 @@ impl Layout {
         Ok(Self {
             id: raw.id,
             replaces: raw.replaces,
-            served_id: raw.served_id,
+            release: raw
+                .release
+                .map(|release| Release::read(origin, release))
+                .transpose()?,
             architectures: raw.matcher.architectures,
             model_types: raw.matcher.model_types,
             quantizations: raw.matcher.quantization,
@@ -1553,6 +1640,78 @@ impl Layout {
     pub fn stacks(&self, architecture: &Architecture) -> Result<Vec<Stack>, LayoutError> {
         let tensors = self.tensors(architecture)?;
         self.describe_stacks(architecture, &tensors)
+    }
+
+    /// The description's fingerprint (doc 11 S4, D232): 16 hex digits of SipHash-1-3 over this
+    /// layout's id and the value of every config key it reads (its keys that are not ignored,
+    /// its vars' keys and its parts' fact keys), in path order, objects with their keys sorted.
+    ///
+    /// Two checkpoints share a fingerprint exactly when this layout reads them alike, so the
+    /// numerics registry can hold a served id to the description its bits were captured on: a
+    /// fine-tune served under a release's id with another shape claims none of its versions.
+    ///
+    /// # Errors
+    /// A key path with an empty segment.
+    pub fn description_fingerprint(&self, root: &Value) -> Result<String, LayoutError> {
+        fn fact_key(value: &FactValue) -> Option<&str> {
+            match value {
+                FactValue::Literal(_) => None,
+                FactValue::Key { key, .. }
+                | FactValue::Array { key, .. }
+                | FactValue::Length { key, .. } => Some(key),
+            }
+        }
+        fn canonical(value: &Value, out: &mut String) {
+            match value {
+                Value::Object(map) => {
+                    let sorted: BTreeMap<&String, &Value> = map.iter().collect();
+                    out.push('{');
+                    for (index, (key, value)) in sorted.into_iter().enumerate() {
+                        if index > 0 {
+                            out.push(',');
+                        }
+                        out.push_str(&Value::String(key.clone()).to_string());
+                        out.push(':');
+                        canonical(value, out);
+                    }
+                    out.push('}');
+                }
+                Value::Array(items) => {
+                    out.push('[');
+                    for (index, item) in items.iter().enumerate() {
+                        if index > 0 {
+                            out.push(',');
+                        }
+                        canonical(item, out);
+                    }
+                    out.push(']');
+                }
+                scalar => out.push_str(&scalar.to_string()),
+            }
+        }
+        let mut paths = BTreeSet::new();
+        for key in &self.keys {
+            if key.ignore.is_none() {
+                paths.insert(key.path.as_str());
+            }
+        }
+        paths.extend(self.vars.values().filter_map(fact_key));
+        for stack in self.stacks.values() {
+            for part in &stack.parts {
+                paths.extend(part.facts.iter().filter_map(|fact| fact_key(&fact.value)));
+            }
+        }
+        let mut text = format!("{}\n", self.id);
+        for path in paths {
+            text.push_str(path);
+            text.push('=');
+            match read_path(root, path, self)? {
+                Some(value) => canonical(value, &mut text),
+                None => text.push_str("absent"),
+            }
+            text.push('\n');
+        }
+        Ok(sparkflash_weights::home::short_hash(&text))
     }
 
     /// Read the layout's keys and wiring facts, without building its tensors.
@@ -3793,19 +3952,8 @@ impl LayoutSet {
     /// A malformed shipped or cache file; a cache file that replaces an unknown shipped id; a
     /// duplicate id.
     pub fn load() -> Result<Self, LayoutError> {
-        let mut layouts = Vec::new();
-        let mut ids = BTreeSet::new();
-        for (name, text) in SHIPPED {
-            let origin = format!("models/layouts/{name}");
-            let layout = Layout::parse(&origin, text)?;
-            if !ids.insert(layout.id.clone()) {
-                return Err(LayoutError::invalid(
-                    &origin,
-                    format!("duplicate layout id {:?}", layout.id),
-                ));
-            }
-            layouts.push(layout);
-        }
+        let Self { mut layouts } = Self::shipped()?;
+        let mut ids: BTreeSet<String> = layouts.iter().map(|layout| layout.id.clone()).collect();
         for path in cache_paths()? {
             let origin = path.display().to_string();
             let text = std::fs::read_to_string(&path)
@@ -3830,6 +3978,20 @@ impl LayoutSet {
             layouts.push(layout);
         }
         Ok(Self { layouts })
+    }
+
+    /// The layouts this build ships (`models/layouts/`), without this node's cache or derived
+    /// files: what the build itself knows how to serve.
+    ///
+    /// # Errors
+    /// A malformed shipped file, or a duplicate id.
+    pub fn shipped() -> Result<Self, LayoutError> {
+        Self::from_sources(
+            &SHIPPED
+                .iter()
+                .map(|(name, text)| (format!("models/layouts/{name}"), (*text).to_owned()))
+                .collect::<Vec<_>>(),
+        )
     }
 
     /// A set from explicit sources, for tests.

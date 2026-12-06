@@ -1121,6 +1121,12 @@ struct ServeArgs {
     /// checkpoint's own config.json names the model.
     #[arg(long, value_name = "ID")]
     model: Option<String>,
+    /// The id this serve answers as on `/v1/models` and in a reply's `model` (vLLM's flag).
+    ///
+    /// Without it the id is the checkpoint's hub id (the repository a Hugging Face cache
+    /// snapshot sits in), else the checkpoint directory's name.
+    #[arg(long, value_name = "NAME")]
+    served_model_name: Option<String>,
     /// The context window a packed model allocates, in tokens.
     ///
     /// Only meaningful with --model. Absent means the pack's own default (65,536 for Qwen4-Exp);
@@ -4847,7 +4853,7 @@ fn run_tp4(options: &ServeOptions, tp4: Tp4ServeOptions) -> ExitCode {
     // The card's id is the served weights', not the released default, and its ceiling is the
     // driver's: the numerics key names the same model, so a finetune or another family never
     // reports the released configuration's arithmetic.
-    let descriptor = served_descriptor(options.model.as_deref(), options.checkpoint.as_deref());
+    let descriptor = served_descriptor(options);
     let driver = match Tp4Driver::start(
         spec,
         rank_config,
@@ -4896,12 +4902,15 @@ fn run_tp4(options: &ServeOptions, tp4: Tp4ServeOptions) -> ExitCode {
         tp4.control_port
     );
     // The host twin runs the reference arithmetic on every rank; no kernel is launched.
-    let numerics = match announce_numerics(ConfigKey::tp(
-        descriptor.id.clone(),
-        tp4.world_size,
-        options.numerics,
-        ARCH_HOST,
-    )) {
+    let numerics = match announce_numerics(
+        ConfigKey::tp(
+            descriptor.id.clone(),
+            tp4.world_size,
+            options.numerics,
+            ARCH_HOST,
+        )
+        .describing(options.deployment.description.clone()),
+    ) {
         Ok(identity) => identity,
         Err(message) => {
             eprintln!("sparkflash serve: {message}");
@@ -5151,10 +5160,7 @@ pub fn run(args: impl IntoIterator<Item = String>) -> ExitCode {
     crate::bootlog::info(role, "serve.rs:5033", "Loading model from scratch...");
     let load_started = std::time::Instant::now();
     // The driver's ceiling is the card's (serve_with_engine names the same descriptor).
-    let ceiling = options.output_ceiling(
-        served_descriptor(options.model.as_deref(), options.checkpoint.as_deref())
-            .max_output_tokens,
-    );
+    let ceiling = options.output_ceiling(served_descriptor(&options).max_output_tokens);
     let driver = match ReferenceDriver::start(&recipe, options.element_limit, ceiling) {
         Ok(driver) => driver,
         Err(message) => {
@@ -5219,95 +5225,61 @@ fn serve_dynamic(options: &ServeOptions) -> ExitCode {
     }
 }
 
-/// The descriptor the reference engine advertises.
+/// The card a serve answers with (doc 11 S4, D231): the checkpoint's matched layout's release,
+/// with the vocabulary its own `config.json` states, under the deployment's served id.
 ///
-/// The arithmetic is the released V4.1 forward whichever fine-tune is loaded, but the identity is
-/// the checkpoint's: a DeepSeek-family fine-tune served through `--model ORG/FineTune` reports
-/// that id, not the canonical release's. A registry selector still maps to the canonical id, so
-/// `--model deepseek-v4.1-flash` is unchanged.
-fn reference_descriptor(model: Option<&str>) -> sparkflash_model::ModelDescriptor {
-    let mut descriptor = sparkflash_model::default_model().clone();
-    if let Some(requested) = model {
-        let served =
-            sparkflash_model::find_model(requested).map_or(requested, |known| known.id.as_str());
-        if served != descriptor.id {
-            descriptor.id = served.to_owned();
-            // The card's other widths come with the identity: a family's context is its own, and
-            // reporting the default arm's for another family's weights is the same mistake as
-            // reporting its id. A family this build has no card for keeps the default's, which is
-            // what a fine-tune of the default arm expects.
-            if let Some(known) = sparkflash_model::find_model(served) {
-                descriptor.context_tokens = known.context_tokens;
-                descriptor.max_output_tokens = known.max_output_tokens;
+/// A checkpoint no shipped release describes (doc 11 C3a) answers with what its own document
+/// states: the family, `model_type` and vocabulary, and its position window as both the context
+/// and the output ceiling. Nothing is read from the reference release's card but the
+/// capabilities, which the engine narrows. A checkpoint with no configuration, and a synthetic
+/// serve, answer with the reference release's card under the served id.
+pub(crate) fn served_descriptor(options: &ServeOptions) -> sparkflash_model::ModelDescriptor {
+    served_card(
+        options.deployment.served_id.clone(),
+        options.checkpoint.as_deref(),
+    )
+}
+
+/// [served_descriptor] for the checkpoint at `checkpoint` served as `id`.
+fn served_card(
+    id: String,
+    checkpoint: Option<&std::path::Path>,
+) -> sparkflash_model::ModelDescriptor {
+    let reference = sparkflash_model::default_model();
+    let Some(architecture) = checkpoint.and_then(checkpoint_architecture) else {
+        return sparkflash_model::ModelDescriptor {
+            id,
+            ..reference.clone()
+        };
+    };
+    let release = sparkflash_model::find_model_for(&architecture)
+        .ok()
+        .flatten();
+    let mut descriptor = match release {
+        Some(release) => release.clone(),
+        None => {
+            let mut descriptor = reference.clone();
+            descriptor.family.clone_from(&architecture.family);
+            descriptor.model_type.clone_from(&architecture.family);
+            descriptor.label.clone_from(&architecture.family);
+            descriptor.weights_id.clone_from(&id);
+            if architecture.max_position_embeddings > 0 {
+                descriptor.context_tokens = architecture.max_position_embeddings;
+                descriptor.max_output_tokens = architecture.max_position_embeddings;
             }
+            descriptor
         }
-    }
+    };
+    descriptor.id = id;
+    descriptor.vocab_size = Some(architecture.vocab_size);
     descriptor
 }
 
-/// The descriptor for a serve: the operator's `--model` when given, else the family the
-/// checkpoint's own `config.json` names.
-///
-/// A family served by the base engine is selected by its checkpoint, and that path clears
-/// `--model` (there is no pack to select), so nothing would otherwise name the weights: the card
-/// answered as the default arm while serving GLM's checkpoint, and a client asking for GLM got a
-/// 404. The checkpoint's own configuration is the authority, which is the same detection
-/// `Pack::detect` uses to route a serve.
-fn served_descriptor(
-    model: Option<&str>,
-    checkpoint: Option<&std::path::Path>,
-) -> sparkflash_model::ModelDescriptor {
-    let detected = checkpoint.and_then(|directory| {
-        pack::Pack::detect(directory)
-            .map(|family| family.model_id().to_owned())
-            .or_else(|| family_of_checkpoint(directory))
-    });
-    if model.is_none()
-        && detected.is_none()
-        && let Some(novel) = checkpoint.and_then(novel_descriptor)
-    {
-        return novel;
-    }
-    reference_descriptor(model.or(detected.as_deref()))
-}
-
-/// The descriptor of a checkpoint no registry family names (doc 11 C3a): its own id (the hub
-/// repository a cache snapshot sits in, else the directory's name), the family, `model_type` and
-/// vocabulary its `config.json` states, and its own position window as both the context and the
-/// output ceiling. Nothing is read from the default arm's card but the capabilities, which the
-/// engine narrows: answering as DeepSeek, or under DeepSeek's window, would misname the weights
-/// and the numerics key. `None` when the directory has no usable configuration.
-fn novel_descriptor(checkpoint: &std::path::Path) -> Option<sparkflash_model::ModelDescriptor> {
+/// The shared architecture a checkpoint's own `config.json` states, when it has a usable one.
+fn checkpoint_architecture(checkpoint: &std::path::Path) -> Option<sparkflash_model::Architecture> {
     let directory = pack::checkpoint_directory(checkpoint);
     let text = std::fs::read_to_string(directory.join(CHECKPOINT_CONFIG_NAME)).ok()?;
-    let architecture = sparkflash_model::Architecture::from_json(&text).ok()?;
-    let mut descriptor = sparkflash_model::default_model().clone();
-    descriptor.id = dynamic::directory_id(&directory);
-    descriptor.family.clone_from(&architecture.family);
-    descriptor.model_type.clone_from(&architecture.family);
-    descriptor.label.clone_from(&architecture.family);
-    descriptor.weights_id.clone_from(&descriptor.id);
-    descriptor.vocab_size = architecture.vocab_size;
-    if architecture.max_position_embeddings > 0 {
-        descriptor.context_tokens = architecture.max_position_embeddings;
-        descriptor.max_output_tokens = architecture.max_position_embeddings;
-    }
-    Some(descriptor)
-}
-
-/// The family a checkpoint's own `config.json` declares, whether or not this build carries a pack
-/// for it.
-///
-/// A family served by the base engine has no pack to select it (S1 deleted GLM's arm), and its
-/// document is then the only thing that names it: the registry's family lookup is the same one the
-/// pack route uses, minus the pack.
-fn family_of_checkpoint(directory: &std::path::Path) -> Option<String> {
-    let text = std::fs::read_to_string(directory.join(CHECKPOINT_CONFIG_NAME)).ok()?;
-    let architecture = sparkflash_model::Architecture::from_json(&text).ok()?;
-    sparkflash_model::find_model_for(&architecture)
-        .ok()
-        .flatten()
-        .map(|family| family.id.clone())
+    sparkflash_model::Architecture::from_json(&text).ok()
 }
 
 /// Loads the tokenizer seam, builds the app state and serves the router until stopped.
@@ -5338,14 +5310,15 @@ fn serve_with_engine(
             return ExitCode::from(EXIT_REFUSED);
         }
     };
-    let descriptor = served_descriptor(options.model.as_deref(), options.checkpoint.as_deref());
+    let descriptor = served_descriptor(options);
     // The reference engine and the M1 fake session run on the host; only the M2 session with a
     // cubin launches kernels.
     let arch = match (options.engine, options.device_cubin.is_some()) {
         (EngineChoice::Device, true) => CUDA_ARCH,
         _ => ARCH_HOST,
     };
-    let numerics = ConfigKey::tp(descriptor.id.clone(), 1, options.numerics, arch);
+    let numerics = ConfigKey::tp(descriptor.id.clone(), 1, options.numerics, arch)
+        .describing(options.deployment.description.clone());
     let sampling = match sampling::reference(options.checkpoint.as_deref()) {
         Ok(sampling) => sampling,
         Err(message) => {
@@ -7583,20 +7556,22 @@ mod tests {
     #[cfg(feature = "tp4-serve")]
     #[test]
     fn a_tp4_group_takes_the_context_from_the_arm_it_serves() {
-        // A family served on the base is named by its checkpoint (`--model` is cleared once its
-        // name resolves), so the Qwen3.8 NVFP4 group's window comes from the release its
-        // checkpoint's own config describes.
-        let qwen = tempfile::tempdir().expect("a temporary Qwen checkpoint");
-        std::fs::write(
-            qwen.path().join(CHECKPOINT_CONFIG_NAME),
-            include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json"),
-        )
-        .expect("the released config writes");
-        let empty = tempfile::tempdir().expect("a temporary checkpoint");
+        // A family served on the base is named by its checkpoint (doc 11 S4, D231), so each
+        // group's window comes from the release its checkpoint's own config describes.
+        let checkpoint = |config: &str| {
+            let directory = tempfile::tempdir().expect("a temporary checkpoint");
+            std::fs::write(directory.path().join(CHECKPOINT_CONFIG_NAME), config)
+                .expect("the released config writes");
+            directory
+        };
+        let glm = checkpoint(include_str!("../../../models/configs/glm53_flash.hf.json"));
+        let qwen = checkpoint(include_str!(
+            "../../../models/configs/qwen38_flash_next_nvfp4.hf.json"
+        ));
         for (model, directory, expected) in [
             (
                 sparkflash_model::descriptor::GLM53_FLASH_ID,
-                &empty,
+                &glm,
                 sparkflash_model::descriptor::GLM53_CONTEXT_TOKENS,
             ),
             (
@@ -7607,8 +7582,6 @@ mod tests {
         ] {
             let options = ServeOptions::parse(
                 [
-                    "--model",
-                    model,
                     "--checkpoint",
                     directory.path().to_str().expect("a UTF-8 path"),
                     "--tp4-rank",
@@ -8653,8 +8626,6 @@ mod tests {
         // A novel checkpoint serves on the base or the host reference (doc 11 C3a, D205):
         // neither reads --concurrency, so it is refused rather than ignored.
         let novel = ServeOptions::parse(vec![
-            "--model".to_owned(),
-            "example/novel-dense".to_owned(),
             "--checkpoint".to_owned(),
             "/tmp/novel-dense".to_owned(),
             "--concurrency".to_owned(),
@@ -10294,33 +10265,48 @@ mod device_token_serve_tests {
             .join("models--acme--Dense-27B/snapshots/0123abcd");
         std::fs::create_dir_all(&snapshot).expect("the snapshot directory");
         std::fs::write(snapshot.join(CHECKPOINT_CONFIG_NAME), &text).expect("the config");
-        let descriptor = served_descriptor(None, Some(&snapshot));
+        let id = dynamic::directory_id(&snapshot);
+        assert_eq!(id, "acme/Dense-27B");
+        let descriptor = served_card(id, Some(&snapshot));
         assert_eq!(descriptor.id, "acme/Dense-27B");
         assert_eq!(descriptor.family, "qwen3_5");
+        assert_eq!(descriptor.vocab_size, Some(248_320));
         assert_eq!(descriptor.context_tokens, window);
         assert_eq!(descriptor.max_output_tokens, window);
-        // The operator's --model still names it.
-        assert_eq!(
-            served_descriptor(Some("acme/Other"), Some(&snapshot)).id,
-            "acme/Other"
-        );
     }
 
+    /// The served id is the checkpoint's own (doc 11 S4, D231): a fine-tune of a release in the
+    /// hub cache answers under its repository's id with the release's card, and a checkpoint
+    /// with no configuration answers with the reference release's card under the id it is
+    /// served as.
     #[test]
-    fn a_deepseek_fine_tune_advertises_its_own_id() {
-        let fine_tune = "acme/DeepSeek-V4.1-Flash-heretic";
-        let descriptor = reference_descriptor(Some(fine_tune));
-        assert_eq!(descriptor.id, fine_tune);
+    fn a_fine_tune_in_the_hub_cache_answers_under_its_own_id() {
+        let root = tempfile::tempdir().expect("a scratch directory");
+        let snapshot = root
+            .path()
+            .join("models--acme--DeepSeek-V4.1-Flash-heretic/snapshots/0123abcd");
+        std::fs::create_dir_all(&snapshot).expect("the snapshot directory");
+        std::fs::write(
+            snapshot.join(CHECKPOINT_CONFIG_NAME),
+            include_str!(
+                "../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
+            ),
+        )
+        .expect("the config");
+        let id = dynamic::directory_id(&snapshot);
+        assert_eq!(id, "acme/DeepSeek-V4.1-Flash-heretic");
+        let descriptor = served_card(id.clone(), Some(&snapshot));
+        assert_eq!(descriptor.id, id);
         assert_eq!(descriptor.weights_id, sparkflash_model::DEFAULT_WEIGHTS_ID);
-        // A registry selector still reports the canonical id.
         assert_eq!(
-            reference_descriptor(Some(sparkflash_model::DEFAULT_WEIGHTS_ID)).id,
-            sparkflash_model::DEFAULT_MODEL_ID
+            descriptor.context_tokens,
+            sparkflash_model::default_model().context_tokens
         );
-        assert_eq!(
-            reference_descriptor(None).id,
-            sparkflash_model::DEFAULT_MODEL_ID
-        );
+        assert!(descriptor.vocab_size.is_some());
+        let empty = tempfile::tempdir().expect("a directory with no configuration");
+        let bare = served_card("local/weights".to_owned(), Some(empty.path()));
+        assert_eq!(bare.id, "local/weights");
+        assert_eq!(bare.weights_id, sparkflash_model::DEFAULT_WEIGHTS_ID);
     }
 
     #[test]

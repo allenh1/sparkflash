@@ -615,10 +615,8 @@ mod tests {
         assert!(convert.args.iter().any(|arg| arg == "4"));
 
         let launch = serve_action_command(&config, ServeAction::Launch);
-        assert_eq!(
-            launch.env["SPARKFLASH_MODEL"],
-            crate::config::GLM_WEIGHTS_ID
-        );
+        assert_eq!(launch.env["SPARKFLASH_SERVED_MODEL_NAME"], config.model.id);
+        assert!(!launch.env.contains_key("SPARKFLASH_MODEL"));
         assert_eq!(
             launch.env["SPARKFLASH_CONTEXT"],
             config.runtime.max_context_tokens.to_string()
@@ -745,10 +743,8 @@ mod tests {
         assert!(command.args[0].ends_with("scripts/serve-four-node.sh"));
         assert_eq!(command.env["SPARK_WORLD"], "1");
         assert_eq!(command.env["SPARK_LOCAL_RANKS"], "0");
-        assert_eq!(
-            command.env["SPARKFLASH_MODEL"],
-            crate::config::QWEN36_WEIGHTS_ID
-        );
+        assert_eq!(command.env["SPARKFLASH_SERVED_MODEL_NAME"], config.model.id);
+        assert!(!command.env.contains_key("SPARKFLASH_MODEL"));
         assert!(!command.env.contains_key("SPARKFLASH_QWEN_CONVERTED_DIR"));
     }
 
@@ -766,10 +762,8 @@ mod tests {
         assert_eq!(command.program, "bash");
         assert!(command.args[0].ends_with("scripts/serve-single-node.sh"));
         assert_eq!(command.args[1], "launch");
-        assert_eq!(
-            command.env["SPARKFLASH_MODEL"],
-            crate::config::DORY_WEIGHTS_ID
-        );
+        assert_eq!(command.env["SPARKFLASH_SERVED_MODEL_NAME"], config.model.id);
+        assert!(!command.env.contains_key("SPARKFLASH_MODEL"));
         assert_eq!(command.env["SPARKFLASH_CONTEXT"], "4096");
         assert!(!command.args.iter().any(|arg| arg == "ssh"));
         assert_eq!(command.label, "Start server");

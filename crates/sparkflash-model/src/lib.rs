@@ -90,15 +90,12 @@ pub use coverage::{ConfigCoverage, IgnoredKey, KeyCoverageState, UnknownKey};
 pub use defaults::{DEFAULTS, DefaultValue, Defaults, check_profile};
 pub use descriptor::{
     DEFAULT_MODEL_ID, DEFAULT_WEIGHTS_ID, DORY1_0_4B_BF16_ID, DORY1_0_4B_BF16_WEIGHTS_ID,
-    DORY1_0_4B_CONTEXT_TOKENS, DORY1_0_4B_MAX_OUTPUT_TOKENS, DORY1_0_4B_VOCAB_SIZE,
-    INKLING2_CONTEXT_TOKENS, INKLING2_MAX_OUTPUT_TOKENS, INKLING2_SMALL_ID,
-    INKLING2_SMALL_WEIGHTS_ID, INKLING2_UNPADDED_VOCAB_SIZE, INKLING2_VOCAB_SIZE, MODELS,
-    ModelDescriptor, QWEN4_35B_A3B_FP8_ID, QWEN4_35B_A3B_FP8_WEIGHTS_ID, QWEN4_35B_CONTEXT_TOKENS,
-    QWEN4_35B_MAX_OUTPUT_TOKENS, QWEN4_35B_VOCAB_SIZE, QWEN36_CONTEXT_TOKENS,
-    QWEN36_FLASH_35B_A3B_FP8_ID, QWEN36_FLASH_35B_A3B_FP8_WEIGHTS_ID, QWEN36_MAX_OUTPUT_TOKENS,
-    QWEN36_VOCAB_SIZE, V41_CONTEXT_TOKENS, V41_MAX_OUTPUT_TOKENS, V41_VOCAB_SIZE, WEIGHT_IDS,
-    canonical_model_type, default_model, find_model, find_model_by_type, find_model_by_weights,
-    find_model_for, model_context_tokens, model_max_output_tokens,
+    DORY1_0_4B_CONTEXT_TOKENS, INKLING2_CONTEXT_TOKENS, INKLING2_SMALL_ID,
+    INKLING2_SMALL_WEIGHTS_ID, MODELS, ModelDescriptor, QWEN4_35B_A3B_FP8_ID,
+    QWEN4_35B_A3B_FP8_WEIGHTS_ID, QWEN4_35B_CONTEXT_TOKENS, QWEN36_CONTEXT_TOKENS,
+    QWEN36_FLASH_35B_A3B_FP8_ID, QWEN36_FLASH_35B_A3B_FP8_WEIGHTS_ID, V41_CONTEXT_TOKENS,
+    V41_MAX_OUTPUT_TOKENS, WEIGHT_IDS, canonical_model_type, default_model, find_model,
+    find_model_by_weights, find_model_for, model_context_tokens, model_max_output_tokens,
 };
 pub use engine::{DEFAULT_ENGINE_KIND, ENGINE_NAMES, EngineKind, parse_engine_kind};
 pub use format::{FormatLayout, FormatValues, ScaleKind, StoredFormat};
@@ -108,7 +105,7 @@ pub use generation::{
 };
 pub use layout::{
     Layout, LayoutDescription, LayoutDtype, LayoutError, LayoutSet, LayoutTensor, LayoutValue,
-    Schedule, TensorSplit,
+    Release, Schedule, TensorSplit,
 };
 pub use ledger::{ARM_LEDGERS, ArmLedger, State, Strategy, ledger_for_arm, ledger_for_weights};
 pub use numerics::{ConfigKey, NumericsIdentity, NumericsProfile, NumericsStatus};

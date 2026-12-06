@@ -50,7 +50,11 @@
 #                          each rank's file. Unset, each rank looks in the checkpoint's own home
 #                          under ~/.cache/sparkflash/converted, where `sparkflash convert` writes by
 #                          default, and streams the checkpoint when that holds none
-#   SPARKFLASH_MODEL       packed model selector, e.g. glm5.3-flash-fp8: adds --model
+#   SPARKFLASH_SERVED_MODEL_NAME  the id the group answers as: adds --served-model-name. Unset,
+#                          the group answers as the checkpoint's hub id (its directory's name
+#                          outside the hub cache). The checkpoint alone names the weights
+#                          (doc 11 S4, D231); SPARKFLASH_MODEL, which named them a second way,
+#                          is refused by name
 #   SPARKFLASH_CONTEXT     packed model context window: adds --context
 #   SPARKFLASH_CONCURRENCY retired with the packs' fused lanes: every group is the base's, whose
 #                          lanes are SPARKFLASH_LANES; naming it is refused
@@ -93,7 +97,7 @@ SSH_OPTS="${SSH_OPTS:--o BatchMode=yes -o ConnectTimeout=8}"
 NODES_RAW="${SPARK_NODES:-}"
 CHECKPOINT="${SPARKFLASH_CHECKPOINT:-}"
 TOKENIZER="${SPARKFLASH_TOKENIZER:-}"
-MODEL="${SPARKFLASH_MODEL:-}"
+SERVED_NAME="${SPARKFLASH_SERVED_MODEL_NAME:-}"
 CONTEXT="${SPARKFLASH_CONTEXT:-}"
 BIN="${SPARKFLASH_BIN:-$REPO_ROOT/target/release/sparkflash}"
 HTTP_BIND="${SPARKFLASH_HTTP_BIND:-0.0.0.0:8000}"
@@ -137,6 +141,9 @@ case "${SPARKFLASH_GROUP_FORM:-tp4}" in
 esac
 # The packs' fused lanes (--concurrency N --fuse-batch) are gone (doc 11 C3a): every group is the
 # base's, which steps SPARKFLASH_LANES, so the old knob is refused rather than dropped.
+# The checkpoint names the weights and the layout it matches names the model; a selector beside it
+# could only disagree (doc 11 S4, D231), so the old one is refused rather than dropped.
+[ -z "${SPARKFLASH_MODEL:-}" ] || die "SPARKFLASH_MODEL is retired: SPARKFLASH_CHECKPOINT names the weights and SPARKFLASH_SERVED_MODEL_NAME the id they answer as; unset it"
 [ -z "${SPARKFLASH_CONCURRENCY:-}" ] || die "SPARKFLASH_CONCURRENCY is retired: every group serves on the base, whose lanes are SPARKFLASH_LANES; set that instead"
 # Only a start reads the weights; collect, stop and status work without them.
 if [ "$MODE" = print ] || [ "$MODE" = launch ]; then
@@ -197,13 +204,13 @@ rank_env() {
         # operator's choice was the one thing this launcher silently dropped.
         printf ' SPARK_COMM_REDUCE=%s' "$SPARK_COMM_REDUCE"
     fi
-    if [ -n "$CUBINS" ] || [ -n "$MODEL" ]; then
-        [ -n "$NCCL_LIB" ] && printf ' LD_LIBRARY_PATH=%s${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}' "$NCCL_LIB"
-        local var
-        for var in $(compgen -e | grep '^NCCL_' || true); do
-            printf ' %s=%s' "$var" "${!var}"
-        done
-    fi
+    # Every group runs on device over NCCL (doc 11 C2b), so the library and fabric values go to
+    # every rank whatever the model.
+    [ -n "$NCCL_LIB" ] && printf ' LD_LIBRARY_PATH=%s${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}' "$NCCL_LIB"
+    local var
+    for var in $(compgen -e | grep '^NCCL_' || true); do
+        printf ' %s=%s' "$var" "${!var}"
+    done
     # The collective's own knobs. A rank started over ssh inherits only what this function
     # prints, so an exchange configured on the launching shell and not here reaches rank 0 alone -
     # which is exactly what happened: rank 0 opened the exchange and waited for three peers that
@@ -281,9 +288,8 @@ rank_env() {
 rank_command() {
     local rank="$1"
     printf '%s serve --checkpoint %s --tokenizer %s' "$BIN" "$CHECKPOINT" "$TOKENIZER"
-    # The V4.1 engine is the default; another four-rank family (GLM, Inkling) is selected by
-    # --model with its checkpoint.
-    [ -n "$MODEL" ] && printf ' --model %s' "$MODEL"
+    # The checkpoint's layout selects the model; the operator may name the id it answers as.
+    [ -n "$SERVED_NAME" ] && printf ' --served-model-name %q' "$SERVED_NAME"
     [ -n "$CONTEXT" ] && printf ' --context %s' "$CONTEXT"
     printf ' --tp4-rank %s --tp4-world-size %s --tp4-peers %s' "$rank" "$WORLD" "$PEERS"
     printf ' --tp4-base-port %s --tp4-control-port %s' "$BASE_PORT" "$CONTROL_PORT"

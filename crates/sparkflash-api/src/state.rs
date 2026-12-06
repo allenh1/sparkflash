@@ -652,7 +652,7 @@ mod tests {
             weights_id: "tiny-dense".to_owned(),
             context_tokens: 4096,
             max_output_tokens: 1024,
-            vocab_size: 32_000,
+            vocab_size: Some(32_000),
             capabilities: Default::default(),
         };
         let state = AppState::new(Arc::new(MockEngine::new("m")), Arc::new(crate::MockCodec))
@@ -660,6 +660,6 @@ mod tests {
         assert_eq!(state.model_id(), "tiny-dense");
         assert_eq!(state.max_seq_len(), 4096);
         assert_eq!(state.max_output_tokens(), 1024);
-        assert_eq!(state.descriptor().vocab_size, 32_000);
+        assert_eq!(state.descriptor().vocab_size, Some(32_000));
     }
 }

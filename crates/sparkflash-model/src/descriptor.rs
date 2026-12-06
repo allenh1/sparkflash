@@ -18,11 +18,15 @@ use std::sync::LazyLock;
 
 use crate::capabilities::Capabilities;
 
-/// The canonical id of the released V4.1-Flash checkpoint.
+/// The canonical id of the released V4.1-Flash checkpoint: the reference engine's release.
 pub const DEFAULT_MODEL_ID: &str = "deepseek-ai/DeepSeek-V4.1-Flash";
 
 /// The control-plane weight selector for the released V4.1-Flash checkpoint.
 pub const DEFAULT_WEIGHTS_ID: &str = "deepseek-v4.1-flash";
+
+// The release constants below are read by the control plane's tables and the arm ledger, which
+// S2b and S5 delete (doc 11); each equals its shipped layout's `[release]` value
+// (`every_release_constant_is_its_layouts_value`), and goes with its last reader.
 
 /// The served id of the NVIDIA NVFP4 Qwen3.8-Flash-Next checkpoint.
 pub const QWEN38_FLASH_NEXT_ID: &str = "nvidia/Qwen3.8-Flash-Next-NVFP4";
@@ -39,17 +43,7 @@ pub const QWEN38_FLASH_NEXT_FP8_WEIGHTS_ID: &str = "qwen3.8-flash-next-fp8";
 /// The context window of the released Qwen3.8-Flash-Next checkpoint.
 pub const QWEN38_CONTEXT_TOKENS: usize = 262_144;
 
-/// The output ceiling this build serves for Qwen3.8-Flash-Next.
-pub const QWEN38_MAX_OUTPUT_TOKENS: usize = 32_768;
-
-/// The vocabulary of the released Qwen3.8-Flash-Next checkpoint (padded).
-pub const QWEN38_VOCAB_SIZE: usize = 248_320;
-
 /// The served id of the official Qwen3.6-35B-A3B FP8 checkpoint.
-///
-/// This is the Qwen3.5-MoE family: hybrid Gated DeltaNet/full attention, 256 routed experts with
-/// a shared expert, no hyper-connections, no PLE and no indexer. Its parts are all in the shared
-/// catalogue; it has no device arm, so it is served by the dynamic host reference.
 pub const QWEN36_FLASH_35B_A3B_FP8_ID: &str = "Qwen/Qwen3.6-35B-A3B-FP8";
 
 /// The control-plane weight selector for Qwen3.6-35B-A3B (FP8).
@@ -58,18 +52,7 @@ pub const QWEN36_FLASH_35B_A3B_FP8_WEIGHTS_ID: &str = "qwen3.6-35b-a3b-fp8";
 /// The context window of Qwen3.6-35B-A3B.
 pub const QWEN36_CONTEXT_TOKENS: usize = 262_144;
 
-/// The output ceiling this build serves for Qwen3.6-35B-A3B.
-pub const QWEN36_MAX_OUTPUT_TOKENS: usize = 32_768;
-
-/// The vocabulary of Qwen3.6-35B-A3B (padded).
-pub const QWEN36_VOCAB_SIZE: usize = 248_320;
-
 /// The served id of the official Qwen4-35B-A3B FP8 checkpoint.
-///
-/// The Qwen4 family Qwen3.8-Flash-Next introduced (hybrid Gated DeltaNet/sparse attention,
-/// low-rank hyper-connections, the n-gram PLE table, an MTP stage), released under the
-/// `qwen4_moe` name: 40 layers at hidden 2048, 256 routed experts of 512 with 8 chosen. It has no
-/// arm crate: the base serves it from the checkpoint's own description.
 pub const QWEN4_35B_A3B_FP8_ID: &str = "Qwen/Qwen4-35B-A3B-FP8";
 
 /// The control-plane weight selector for Qwen4-35B-A3B (FP8).
@@ -77,15 +60,6 @@ pub const QWEN4_35B_A3B_FP8_WEIGHTS_ID: &str = "qwen4-35b-a3b-fp8";
 
 /// The context window of Qwen4-35B-A3B (its `max_position_embeddings`).
 pub const QWEN4_35B_CONTEXT_TOKENS: usize = 1_048_576;
-
-/// The output ceiling this build serves for Qwen4-35B-A3B: the model card's recommended
-/// reasoning length (262,144 tokens) plus its final-response length (131,072). A request's one
-/// `max_tokens` budget covers both, so the ceiling is their sum; the router still lowers it to
-/// the context left after the prompt.
-pub const QWEN4_35B_MAX_OUTPUT_TOKENS: usize = 262_144 + 131_072;
-
-/// The vocabulary of Qwen4-35B-A3B (padded).
-pub const QWEN4_35B_VOCAB_SIZE: usize = 248_320;
 
 /// The served id of the Z.ai GLM-5.3-Flash checkpoint.
 pub const GLM53_FLASH_ID: &str = "zai-org/GLM-5.3-Flash";
@@ -96,15 +70,6 @@ pub const GLM53_FLASH_WEIGHTS_ID: &str = "glm5.3-flash-fp8";
 /// The context window of the released GLM-5.3-Flash checkpoint.
 pub const GLM53_CONTEXT_TOKENS: usize = 1_048_576;
 
-/// The per-request output ceiling this build serves for GLM-5.3-Flash.
-///
-/// The same 32,768 the other packed arm caps a request at; the context window and the dense KV
-/// allocation, not this number, are what refuse a longer request.
-pub const GLM53_MAX_OUTPUT_TOKENS: usize = 32_768;
-
-/// The vocabulary of the released GLM-5.3-Flash checkpoint.
-pub const GLM53_VOCAB_SIZE: usize = 154_880;
-
 /// The served id of the NVIDIA Nemotron Labs Dory1.0-4B checkpoint.
 pub const DORY1_0_4B_BF16_ID: &str = "nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16";
 
@@ -113,16 +78,6 @@ pub const DORY1_0_4B_BF16_WEIGHTS_ID: &str = "dory1.0-4b-bf16";
 
 /// The context window of the released Dory1.0-4B checkpoint.
 pub const DORY1_0_4B_CONTEXT_TOKENS: usize = 262_144;
-
-/// The output ceiling this build serves for Dory1.0-4B.
-///
-/// Dory's model card gives one 256K window for prompt and output together; there is no smaller
-/// separate generation cap. A request's prompt consumes from the same window, so the API lowers
-/// `max_tokens` to what remains after the prompt.
-pub const DORY1_0_4B_MAX_OUTPUT_TOKENS: usize = DORY1_0_4B_CONTEXT_TOKENS;
-
-/// The vocabulary of the released Dory1.0-4B checkpoint.
-pub const DORY1_0_4B_VOCAB_SIZE: usize = 131_072;
 
 /// The served id of the Inkling-2-Small NVFP4 checkpoint.
 pub const INKLING2_SMALL_ID: &str = "thinkingmachines/Inkling-2-Small";
@@ -133,20 +88,11 @@ pub const INKLING2_SMALL_WEIGHTS_ID: &str = "inkling2-small-nvfp4";
 /// The context window of the released Inkling-2-Small checkpoint.
 pub const INKLING2_CONTEXT_TOKENS: usize = 1_048_576;
 
-/// The output ceiling this build serves for Inkling-2-Small: the release states none of its
-/// own, so a reply is bounded by the window (and, per request, by what the prompt leaves).
-pub const INKLING2_MAX_OUTPUT_TOKENS: usize = INKLING2_CONTEXT_TOKENS;
-
-/// The padded vocabulary of the released Inkling-2-Small checkpoint.
-pub const INKLING2_VOCAB_SIZE: usize = 201_024;
-
-/// The real (unpadded) vocabulary the released head scores.
-pub const INKLING2_UNPADDED_VOCAB_SIZE: usize = 200_058;
-
 /// The model ids this build knows how to serve, in selector order.
 ///
 /// Kept as a separate slice so the web control plane can expose it without constructing the
-/// registry. A new pack adds its selector here and its descriptor below.
+/// registry; it lists every shipped layout's `[release] weights`
+/// (`registry_has_the_released_model_and_unique_selectors`).
 pub const WEIGHT_IDS: &[&str] = &[
     DEFAULT_WEIGHTS_ID,
     QWEN38_FLASH_NEXT_WEIGHTS_ID,
@@ -164,14 +110,12 @@ pub const V41_CONTEXT_TOKENS: usize = 1_048_576;
 /// The protocol upper bound on one request's generated tokens for the released model.
 pub const V41_MAX_OUTPUT_TOKENS: usize = 393_216;
 
-/// The vocabulary size of the released checkpoint.
-pub const V41_VOCAB_SIZE: usize = 129_280;
-
 /// What one model is and what it can serve.
 ///
-/// This is data, not a trait: a model pack can expose a different descriptor without changing
-/// the server. The descriptor deliberately does not carry weights or paths; those belong to the
-/// deployment configuration.
+/// This is data, not a trait: every field is the checkpoint's matched layout's `[release]`, the
+/// checkpoint's own `config.json`, or the id the operator serves it under (doc 11 S4, D231). The
+/// descriptor deliberately does not carry weights or paths; those belong to the deployment
+/// configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelDescriptor {
     /// The served model id, e.g. `deepseek-ai/DeepSeek-V4.1-Flash`.
@@ -189,182 +133,60 @@ pub struct ModelDescriptor {
     pub context_tokens: usize,
     /// The protocol upper bound on one request's generated tokens.
     pub max_output_tokens: usize,
-    /// The vocabulary the model scores against.
-    pub vocab_size: usize,
+    /// The vocabulary the model scores against, as the checkpoint's `config.json` states it; None
+    /// on a release's catalogue entry, which reads no checkpoint.
+    pub vocab_size: Option<usize>,
     /// What the model family can do when fully loaded. An engine may narrow this (for example,
     /// a reference build without the vision tower), so the model card still asks the engine.
     pub capabilities: Capabilities,
 }
 
 impl ModelDescriptor {
-    /// The released DeepSeek-V4.1-Flash descriptor.
+    /// The card of `release`, read from the layout that states it: `model_type` is the layout's
+    /// matched type, and `vocab_size` the checkpoint's when one was read.
+    #[must_use]
+    pub fn of_release(
+        release: &crate::layout::Release,
+        model_type: &str,
+        vocab_size: Option<usize>,
+    ) -> Self {
+        let mut capabilities = if release.vision {
+            Capabilities::ALL_WITH_VISION
+        } else {
+            Capabilities::ALL
+        };
+        capabilities.reasoning_effort = release.reasoning_effort;
+        Self {
+            id: release.id.clone(),
+            family: release.family.clone(),
+            model_type: model_type.to_owned(),
+            label: release.label.clone(),
+            weights_id: release.weights.clone(),
+            context_tokens: release.context_tokens,
+            max_output_tokens: release.max_output_tokens,
+            vocab_size,
+            capabilities,
+        }
+    }
+
+    /// The released DeepSeek-V4.1-Flash descriptor: the reference engine's release.
     #[must_use]
     pub fn v41_flash() -> Self {
-        Self {
-            id: DEFAULT_MODEL_ID.to_owned(),
-            family: "deepseek-v4.1".to_owned(),
-            model_type: "deepseek_v41".to_owned(),
-            label: "DeepSeek".to_owned(),
-            weights_id: DEFAULT_WEIGHTS_ID.to_owned(),
-            context_tokens: V41_CONTEXT_TOKENS,
-            max_output_tokens: V41_MAX_OUTPUT_TOKENS,
-            vocab_size: V41_VOCAB_SIZE,
-            capabilities: Capabilities::ALL_WITH_VISION,
-        }
-    }
-
-    /// The released nvidia/Qwen3.8-Flash-Next-NVFP4 descriptor.
-    ///
-    /// The device arm serves the text language model at TP=1; the vision tower and MTP are in the
-    /// checkpoint but are not loaded, so vision is not declared.
-    #[must_use]
-    pub fn qwen38_flash_next_nvfp4() -> Self {
-        Self {
-            id: QWEN38_FLASH_NEXT_ID.to_owned(),
-            family: "qwen4-exp".to_owned(),
-            model_type: "qwen4_exp".to_owned(),
-            label: "Qwen".to_owned(),
-            weights_id: QWEN38_FLASH_NEXT_WEIGHTS_ID.to_owned(),
-            context_tokens: QWEN38_CONTEXT_TOKENS,
-            max_output_tokens: QWEN38_MAX_OUTPUT_TOKENS,
-            vocab_size: QWEN38_VOCAB_SIZE,
-            capabilities: Capabilities::ALL,
-        }
-    }
-
-    /// The official Qwen3.8-Flash-Next FP8 descriptor.
-    ///
-    /// The architecture is the NVFP4 arm's; only the routed experts' storage differs, so the
-    /// geometry, window and vocabulary are the same and only the identity changes.
-    #[must_use]
-    pub fn qwen38_flash_next_fp8() -> Self {
-        Self {
-            id: QWEN38_FLASH_NEXT_FP8_ID.to_owned(),
-            weights_id: QWEN38_FLASH_NEXT_FP8_WEIGHTS_ID.to_owned(),
-            ..Self::qwen38_flash_next_nvfp4()
-        }
-    }
-
-    /// The official Qwen3.6-35B-A3B FP8 descriptor.
-    ///
-    /// The Qwen pack's device arm serves this release at TP=1 (plain residual, full attention,
-    /// 128x128-tile E4M3 experts and dense projections); the dynamic engine launches it, and a
-    /// BF16 checkpoint of the family stays on the host reference. The registry entry makes the
-    /// family selectable and gives the browser its identity.
-    #[must_use]
-    pub fn qwen36_flash_35b_a3b_fp8() -> Self {
-        Self {
-            id: QWEN36_FLASH_35B_A3B_FP8_ID.to_owned(),
-            family: "qwen3.6".to_owned(),
-            model_type: "qwen3_5_moe".to_owned(),
-            label: "Qwen".to_owned(),
-            weights_id: QWEN36_FLASH_35B_A3B_FP8_WEIGHTS_ID.to_owned(),
-            context_tokens: QWEN36_CONTEXT_TOKENS,
-            max_output_tokens: QWEN36_MAX_OUTPUT_TOKENS,
-            vocab_size: QWEN36_VOCAB_SIZE,
-            capabilities: Capabilities::ALL,
-        }
-    }
-
-    /// The official Qwen4-35B-A3B FP8 descriptor.
-    ///
-    /// The base serves the text language model and its MTP stage from the checkpoint's own
-    /// description; the vision tower is in the checkpoint and is not loaded, so vision is not
-    /// served.
-    #[must_use]
-    pub fn qwen4_35b_a3b_fp8() -> Self {
-        Self {
-            id: QWEN4_35B_A3B_FP8_ID.to_owned(),
-            family: "qwen4-moe".to_owned(),
-            model_type: "qwen4_moe".to_owned(),
-            label: "Qwen".to_owned(),
-            weights_id: QWEN4_35B_A3B_FP8_WEIGHTS_ID.to_owned(),
-            context_tokens: QWEN4_35B_CONTEXT_TOKENS,
-            max_output_tokens: QWEN4_35B_MAX_OUTPUT_TOKENS,
-            vocab_size: QWEN4_35B_VOCAB_SIZE,
-            capabilities: Capabilities::ALL,
-        }
-    }
-
-    /// The released nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16 descriptor.
-    ///
-    /// Dory is a looped normalized-GPT with a single text stack: an input prefix, a shared
-    /// recurrent block applied twice by default, and an output suffix. Its device arm executes it
-    /// at TP=1 when the Dory/Qwen cubins are built, and its host reference otherwise.
-    #[must_use]
-    pub fn dory1_0_4b_bf16() -> Self {
-        Self {
-            id: DORY1_0_4B_BF16_ID.to_owned(),
-            family: "dory".to_owned(),
-            model_type: "dory".to_owned(),
-            label: "Dory".to_owned(),
-            weights_id: DORY1_0_4B_BF16_WEIGHTS_ID.to_owned(),
-            context_tokens: DORY1_0_4B_CONTEXT_TOKENS,
-            max_output_tokens: DORY1_0_4B_MAX_OUTPUT_TOKENS,
-            vocab_size: DORY1_0_4B_VOCAB_SIZE,
-            // Dory's released template has no reasoning-effort instruction; its only effort
-            // control is the optional medium_effort template flag.
-            capabilities: Capabilities {
-                reasoning_effort: false,
-                ..Capabilities::ALL
-            },
-        }
-    }
-
-    /// The released thinkingmachines/Inkling-2-Small descriptor.
-    ///
-    /// The backbone is the served model. The checkpoint also carries a 23-layer vision tower
-    /// and a five-layer DSpark drafter; the descriptor declares both because the release does,
-    /// and an engine narrows what it actually loaded.
-    #[must_use]
-    pub fn inkling2_small() -> Self {
-        Self {
-            id: INKLING2_SMALL_ID.to_owned(),
-            family: "inkling2".to_owned(),
-            model_type: "inkling2".to_owned(),
-            label: "Inkling".to_owned(),
-            weights_id: INKLING2_SMALL_WEIGHTS_ID.to_owned(),
-            context_tokens: INKLING2_CONTEXT_TOKENS,
-            max_output_tokens: INKLING2_MAX_OUTPUT_TOKENS,
-            vocab_size: INKLING2_VOCAB_SIZE,
-            capabilities: Capabilities::ALL_WITH_VISION,
-        }
-    }
-
-    /// The released zai-org/GLM-5.3-Flash descriptor.
-    ///
-    /// The vision tower is in the checkpoint but is not loaded, so vision is not declared. The
-    /// context is the model's window; an endpoint reports the context it actually allocated in its
-    /// own descriptor.
-    #[must_use]
-    pub fn glm53_flash() -> Self {
-        Self {
-            id: GLM53_FLASH_ID.to_owned(),
-            family: "glm5-next".to_owned(),
-            model_type: "glm5_next".to_owned(),
-            label: "GLM".to_owned(),
-            weights_id: GLM53_FLASH_WEIGHTS_ID.to_owned(),
-            context_tokens: GLM53_CONTEXT_TOKENS,
-            max_output_tokens: GLM53_MAX_OUTPUT_TOKENS,
-            vocab_size: GLM53_VOCAB_SIZE,
-            capabilities: Capabilities::ALL,
-        }
+        default_model().clone()
     }
 
     /// A descriptor for any checkpoint whose shared architecture parsed, under the id it is
     /// served as.
     ///
-    /// This is the dynamic path's constructor: every identity field the released presets hard-code
-    /// (family, model type, window, vocabulary) comes from the checkpoint's own document, so a
-    /// fine-tune or a previously unknown hybrid advertises what it actually is on `/v1/models`
-    /// without an entry in this registry. `context` is the window the run allocated, capped by the
-    /// checkpoint's own `max_position_embeddings`; zero means the document declares no window
-    /// and the allocated context stands.
+    /// This is the dynamic path's constructor: every identity field comes from the checkpoint's
+    /// own document or its matched layout's `[release]`, so a fine-tune or a previously unknown
+    /// hybrid advertises what it actually is on `/v1/models`. `context` is the window the run
+    /// allocated, capped by the release's window and the checkpoint's own
+    /// `max_position_embeddings`; zero means neither caps it and the allocated context stands.
     ///
-    /// The registry (`MODELS`) stays the list of canonical presets, not a closed gate: a descriptor
-    /// built here carries the canonical `weights_id` when the id names one, and otherwise the id
-    /// itself, which is what keeps a novel model honestly `unregistered` in the numerics registry
-    /// (D67).
+    /// A descriptor built here carries the release's `weights_id` when its layout states a
+    /// release, and otherwise the id itself, which is what keeps a novel model honestly
+    /// `unregistered` in the numerics registry (D67).
     #[must_use]
     pub fn from_architecture(
         id: impl Into<String>,
@@ -373,22 +195,34 @@ impl ModelDescriptor {
         capabilities: Capabilities,
     ) -> Self {
         let id = id.into();
-        let canonical = find_model(&id);
+        let release = crate::layout::matching(architecture)
+            .ok()
+            .flatten()
+            .and_then(|layout| layout.release);
         let declared = architecture.max_position_embeddings;
-        let context_tokens = match (context, declared) {
-            (0, 0) => 0,
+        let window = match (
+            release.as_ref().map(|release| release.context_tokens),
+            declared,
+        ) {
+            (None, declared) => declared,
+            (Some(release), 0) => release,
+            (Some(release), declared) => release.min(declared),
+        };
+        let context_tokens = match (context, window) {
             (0, window) => window,
             (context, 0) => context,
             (context, window) => context.min(window),
         };
         let family = architecture.family.clone();
-        // A registry preset's family spelling is the control plane's; a novel architecture's is
-        // its own `model_type`. Both are data from the checkpoint, never a match on this list.
+        // A release's family spelling is the control plane's; a novel architecture's is its own
+        // `model_type`. Both are data, never a match on a list in Rust.
         Self {
             id: id.clone(),
-            family: canonical.map_or_else(|| family.clone(), |model| model.family.clone()),
-            model_type: canonical.map_or_else(|| family.clone(), |model| model.model_type.clone()),
-            label: canonical.map_or_else(
+            family: release
+                .as_ref()
+                .map_or_else(|| family.clone(), |release| release.family.clone()),
+            model_type: canonical_model_type(&family).to_owned(),
+            label: release.as_ref().map_or_else(
                 || {
                     id.rsplit('/')
                         .next()
@@ -398,13 +232,16 @@ impl ModelDescriptor {
                         .unwrap_or(&id)
                         .to_owned()
                 },
-                |model| model.label.clone(),
+                |release| release.label.clone(),
             ),
-            weights_id: canonical.map_or_else(|| id.clone(), |model| model.weights_id.clone()),
+            weights_id: release
+                .as_ref()
+                .map_or_else(|| id.clone(), |release| release.weights.clone()),
             context_tokens,
-            max_output_tokens: canonical
-                .map_or(V41_MAX_OUTPUT_TOKENS, |model| model.max_output_tokens),
-            vocab_size: architecture.vocab_size,
+            max_output_tokens: release
+                .as_ref()
+                .map_or(V41_MAX_OUTPUT_TOKENS, |release| release.max_output_tokens),
+            vocab_size: Some(architecture.vocab_size),
             capabilities,
         }
     }
@@ -429,31 +266,35 @@ impl ModelDescriptor {
     }
 }
 
-/// Every model descriptor compiled into this build.
+/// Every release a shipped layout states, as its catalogue card (no checkpoint read).
 ///
-/// The registry is a `LazyLock` rather than a `const` slice because descriptors carry owned
-/// strings and may later be built from a pack's registration function. Lookup is cheap and only
-/// happens at startup or on a control-plane request.
+/// The reference engine's release is first; the rest are in layout-file order. S2b deletes the
+/// catalogue with the arm tables that read it (doc 11).
 pub static MODELS: LazyLock<Vec<ModelDescriptor>> = LazyLock::new(|| {
-    vec![
-        ModelDescriptor::v41_flash(),
-        ModelDescriptor::qwen38_flash_next_nvfp4(),
-        ModelDescriptor::qwen38_flash_next_fp8(),
-        ModelDescriptor::qwen36_flash_35b_a3b_fp8(),
-        ModelDescriptor::qwen4_35b_a3b_fp8(),
-        ModelDescriptor::glm53_flash(),
-        ModelDescriptor::dory1_0_4b_bf16(),
-        ModelDescriptor::inkling2_small(),
-    ]
+    let set = crate::layout::LayoutSet::shipped().expect("the shipped layouts parse");
+    let mut models: Vec<ModelDescriptor> = set
+        .layouts()
+        .iter()
+        .filter_map(|layout| {
+            let release = layout.release.as_ref()?;
+            let model_type = layout.model_types.first()?;
+            Some(ModelDescriptor::of_release(release, model_type, None))
+        })
+        .collect();
+    models.sort_by_key(|model| model.id != DEFAULT_MODEL_ID);
+    models
 });
 
 /// The default descriptor: the released V4.1-Flash.
 ///
 /// # Panics
-/// Panics only if the registry is empty, which is a build-time error in this crate.
+/// Panics only if no shipped layout states the reference release, which a test refuses.
 #[must_use]
 pub fn default_model() -> &'static ModelDescriptor {
-    MODELS.first().expect("the model registry is not empty")
+    MODELS
+        .iter()
+        .find(|model| model.id == DEFAULT_MODEL_ID)
+        .expect("a shipped layout states the reference release")
 }
 
 /// The canonical family spelling of a checkpoint's `model_type`.
@@ -476,42 +317,43 @@ pub fn canonical_model_type(model_type: &str) -> &str {
     }
 }
 
-/// Look up a descriptor by served id, weight selector, family, `model_type`, or the leaf of a
-/// Hugging Face id.
+/// Look up a descriptor by served id, weight selector, or the leaf of a Hugging Face id; or by
+/// family or `model_type` when exactly one release has it.
 ///
-/// Ids are matched case-insensitively, mirroring the HTTP router's `model_matches`.
+/// Ids are matched case-insensitively, mirroring the HTTP router's `model_matches`. A family
+/// with two releases (Qwen3.8's NVFP4 and FP8) names neither: the checkpoint's layout tells them
+/// apart ([find_model_for]), and the first release in a list is never a guess for the other's
+/// weights (doc 11 defect 6).
 #[must_use]
 pub fn find_model(query: &str) -> Option<&'static ModelDescriptor> {
     let query = query.trim();
     if query.is_empty() {
         return None;
     }
-    let canonical = canonical_model_type(query);
     let query_leaf = query.rsplit('/').next().unwrap_or(query);
-    MODELS.iter().find(|model| {
+    let named = MODELS.iter().find(|model| {
         query.eq_ignore_ascii_case(&model.id)
             || query.eq_ignore_ascii_case(&model.weights_id)
-            || query.eq_ignore_ascii_case(&model.family)
-            || canonical.eq_ignore_ascii_case(&model.model_type)
             || query_leaf.eq_ignore_ascii_case(model.id.rsplit('/').next().unwrap_or(&model.id))
-    })
-}
-
-/// Look up a descriptor by the checkpoint's `model_type`, with the text-only alias folded.
-#[must_use]
-pub fn find_model_by_type(model_type: &str) -> Option<&'static ModelDescriptor> {
-    let canonical = canonical_model_type(model_type);
-    MODELS
-        .iter()
-        .find(|model| canonical.eq_ignore_ascii_case(&model.model_type))
+    });
+    if named.is_some() {
+        return named;
+    }
+    let canonical = canonical_model_type(query);
+    let mut kin = MODELS.iter().filter(|model| {
+        query.eq_ignore_ascii_case(&model.family)
+            || canonical.eq_ignore_ascii_case(&model.model_type)
+    });
+    let first = kin.next()?;
+    kin.next().is_none().then_some(first)
 }
 
 /// The descriptor a checkpoint serves as, from its own `config.json` (D199).
 ///
 /// A family with one release is that release. A family with more than one (Qwen3.8's NVFP4 and
 /// FP8 releases share an architecture and a `model_type`) is told apart by the layout the
-/// checkpoint matches, which names the release it describes (`served_id`); the first descriptor
-/// of the family is never a guess for another release's weights.
+/// checkpoint matches, which states the release it describes (`[release] id`); the first
+/// descriptor of the family is never a guess for another release's weights.
 ///
 /// # Errors
 /// A family with more than one release whose checkpoint matches no layout, a layout that names
@@ -543,14 +385,18 @@ pub fn find_model_for(
                 ids()
             )
         })?;
-    let served = layout.served_id.as_deref().ok_or_else(|| {
-        format!(
-            "{canonical} has more than one release ({}) and layout {} names none of them \
-             (served_id)",
-            ids(),
-            layout.id
-        )
-    })?;
+    let served = layout
+        .release
+        .as_ref()
+        .map(|release| release.id.as_str())
+        .ok_or_else(|| {
+            format!(
+                "{canonical} has more than one release ({}) and layout {} names none of them \
+             ([release])",
+                ids(),
+                layout.id
+            )
+        })?;
     candidates
         .iter()
         .find(|model| model.id == served)
@@ -558,7 +404,7 @@ pub fn find_model_for(
         .map(Some)
         .ok_or_else(|| {
             format!(
-                "layout {} names served_id {served}, which is not a release of {canonical} ({})",
+                "layout {} states release {served}, which is not a release of {canonical} ({})",
                 layout.id,
                 ids()
             )
@@ -644,23 +490,193 @@ mod tests {
 
     #[test]
     fn every_release_of_a_family_with_two_is_named_by_one_shipped_layout() {
-        let set = crate::layout::LayoutSet::load().expect("the shipped layouts");
+        let set = crate::layout::LayoutSet::shipped().expect("the shipped layouts");
         for model in MODELS.iter() {
-            let siblings = MODELS
-                .iter()
-                .filter(|other| other.model_type.eq_ignore_ascii_case(&model.model_type))
-                .count();
-            if siblings < 2 {
-                continue;
-            }
             let naming: Vec<&str> = set
                 .layouts()
                 .iter()
-                .filter(|layout| layout.served_id.as_deref() == Some(model.id.as_str()))
+                .filter(|layout| {
+                    layout.release.as_ref().map(|release| release.id.as_str())
+                        == Some(model.id.as_str())
+                })
                 .map(|layout| layout.id.as_str())
                 .collect();
             assert_eq!(naming.len(), 1, "{} is named by {naming:?}", model.id);
         }
+    }
+
+    /// The catalogue as the per-release constructors stated it before S4 moved the facts into
+    /// the layouts (D231): each release's card, field for field.
+    #[test]
+    fn the_catalogue_states_each_releases_card() {
+        let expected: &[(&str, &str, &str, &str, &str, usize, usize, bool, bool)] = &[
+            (
+                "deepseek-ai/DeepSeek-V4.1-Flash",
+                "deepseek-v4.1-flash",
+                "deepseek-v4.1",
+                "deepseek_v41",
+                "DeepSeek",
+                1_048_576,
+                393_216,
+                true,
+                true,
+            ),
+            (
+                "nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16",
+                "dory1.0-4b-bf16",
+                "dory",
+                "dory",
+                "Dory",
+                262_144,
+                262_144,
+                false,
+                false,
+            ),
+            (
+                "zai-org/GLM-5.3-Flash",
+                "glm5.3-flash-fp8",
+                "glm5-next",
+                "glm5_next",
+                "GLM",
+                1_048_576,
+                32_768,
+                false,
+                true,
+            ),
+            (
+                "thinkingmachines/Inkling-2-Small",
+                "inkling2-small-nvfp4",
+                "inkling2",
+                "inkling2",
+                "Inkling",
+                1_048_576,
+                1_048_576,
+                true,
+                true,
+            ),
+            (
+                "Qwen/Qwen3.6-35B-A3B-FP8",
+                "qwen3.6-35b-a3b-fp8",
+                "qwen3.6",
+                "qwen3_5_moe",
+                "Qwen",
+                262_144,
+                32_768,
+                false,
+                true,
+            ),
+            (
+                "Qwen/Qwen3.8-Flash-Next-FP8",
+                "qwen3.8-flash-next-fp8",
+                "qwen4-exp",
+                "qwen4_exp",
+                "Qwen",
+                262_144,
+                32_768,
+                false,
+                true,
+            ),
+            (
+                "nvidia/Qwen3.8-Flash-Next-NVFP4",
+                "qwen3.8-flash-next-nvfp4",
+                "qwen4-exp",
+                "qwen4_exp",
+                "Qwen",
+                262_144,
+                32_768,
+                false,
+                true,
+            ),
+            (
+                "Qwen/Qwen4-35B-A3B-FP8",
+                "qwen4-35b-a3b-fp8",
+                "qwen4-moe",
+                "qwen4_moe",
+                "Qwen",
+                1_048_576,
+                262_144 + 131_072,
+                false,
+                true,
+            ),
+        ];
+        let found: Vec<_> = MODELS
+            .iter()
+            .map(|model| {
+                (
+                    model.id.as_str(),
+                    model.weights_id.as_str(),
+                    model.family.as_str(),
+                    model.model_type.as_str(),
+                    model.label.as_str(),
+                    model.context_tokens,
+                    model.max_output_tokens,
+                    model.capabilities.vision,
+                    model.capabilities.reasoning_effort,
+                )
+            })
+            .collect();
+        assert_eq!(found, expected);
+        for model in MODELS.iter() {
+            assert_eq!(
+                model.vocab_size, None,
+                "{}: a catalogue card reads no checkpoint",
+                model.id
+            );
+        }
+    }
+
+    /// The constants the control plane and the arm ledger still read until S2b and S5 equal the
+    /// layouts' values, so the two cannot drift while both exist.
+    #[test]
+    fn every_release_constant_is_its_layouts_value() {
+        let card = |id: &str| {
+            MODELS
+                .iter()
+                .find(|model| model.id == id)
+                .unwrap_or_else(|| panic!("{id} is a shipped release"))
+        };
+        for (id, weights, context) in [
+            (DEFAULT_MODEL_ID, DEFAULT_WEIGHTS_ID, V41_CONTEXT_TOKENS),
+            (
+                QWEN38_FLASH_NEXT_ID,
+                QWEN38_FLASH_NEXT_WEIGHTS_ID,
+                QWEN38_CONTEXT_TOKENS,
+            ),
+            (
+                QWEN38_FLASH_NEXT_FP8_ID,
+                QWEN38_FLASH_NEXT_FP8_WEIGHTS_ID,
+                QWEN38_CONTEXT_TOKENS,
+            ),
+            (
+                QWEN36_FLASH_35B_A3B_FP8_ID,
+                QWEN36_FLASH_35B_A3B_FP8_WEIGHTS_ID,
+                QWEN36_CONTEXT_TOKENS,
+            ),
+            (
+                QWEN4_35B_A3B_FP8_ID,
+                QWEN4_35B_A3B_FP8_WEIGHTS_ID,
+                QWEN4_35B_CONTEXT_TOKENS,
+            ),
+            (GLM53_FLASH_ID, GLM53_FLASH_WEIGHTS_ID, GLM53_CONTEXT_TOKENS),
+            (
+                DORY1_0_4B_BF16_ID,
+                DORY1_0_4B_BF16_WEIGHTS_ID,
+                DORY1_0_4B_CONTEXT_TOKENS,
+            ),
+            (
+                INKLING2_SMALL_ID,
+                INKLING2_SMALL_WEIGHTS_ID,
+                INKLING2_CONTEXT_TOKENS,
+            ),
+        ] {
+            let model = card(id);
+            assert_eq!(model.weights_id, weights, "{id}");
+            assert_eq!(model.context_tokens, context, "{id}");
+        }
+        assert_eq!(
+            card(DEFAULT_MODEL_ID).max_output_tokens,
+            V41_MAX_OUTPUT_TOKENS
+        );
     }
 
     #[test]
@@ -698,6 +714,7 @@ mod tests {
             "DeepSeek-V4.1-Flash",
             DEFAULT_WEIGHTS_ID,
             "deepseek-v4.1",
+            "deepseek_v41",
         ] {
             let found = find_model(query).unwrap_or_else(|| panic!("{query} should resolve"));
             assert_eq!(found.weights_id, DEFAULT_WEIGHTS_ID);
@@ -706,69 +723,43 @@ mod tests {
         assert!(find_model("   ").is_none());
     }
 
+    /// Qwen3.8's two releases share a family and a `model_type`; neither names one release.
+    /// The text-only spelling folds to the same family (a checkpoint's text_config carries it).
     #[test]
-    fn the_text_only_qwen_model_type_resolves_to_its_multimodal_family() {
+    fn a_family_with_two_releases_names_neither_by_family() {
         assert_eq!(canonical_model_type("qwen4_exp_text"), "qwen4_exp");
         assert_eq!(canonical_model_type("QWEN4_EXP_TEXT"), "qwen4_exp");
         assert_eq!(canonical_model_type("glm5_next"), "glm5_next");
-        for query in ["qwen4_exp", "qwen4_exp_text", "QWEN4_EXP_TEXT"] {
-            let found = find_model(query).unwrap_or_else(|| panic!("{query} should resolve"));
-            assert_eq!(found.weights_id, QWEN38_FLASH_NEXT_WEIGHTS_ID);
+        for query in ["qwen4_exp", "qwen4_exp_text", "QWEN4_EXP_TEXT", "qwen4-exp"] {
+            assert_eq!(find_model(query), None, "{query}");
         }
-        assert_eq!(
-            find_model_by_type("qwen4_exp_text").map(|model| model.weights_id.as_str()),
-            Some(QWEN38_FLASH_NEXT_WEIGHTS_ID)
-        );
+        for (query, id) in [
+            (QWEN38_FLASH_NEXT_WEIGHTS_ID, QWEN38_FLASH_NEXT_ID),
+            ("Qwen3.8-Flash-Next-FP8", QWEN38_FLASH_NEXT_FP8_ID),
+        ] {
+            assert_eq!(find_model(query).map(|model| model.id.as_str()), Some(id));
+        }
     }
 
     #[test]
-    fn qwen36_is_registered_by_its_own_model_type() {
-        let model = find_model_by_type("qwen3_5_moe").expect("the Qwen3.6 family");
-        assert_eq!(model.id, QWEN36_FLASH_35B_A3B_FP8_ID);
-        assert_eq!(model.weights_id, QWEN36_FLASH_35B_A3B_FP8_WEIGHTS_ID);
-        assert_eq!(model.family, "qwen3.6");
-        assert_eq!(model.label, "Qwen");
-        // The text-only spelling folds to the same family; a checkpoint's text_config carries it.
-        assert_eq!(canonical_model_type("qwen3_5_moe_text"), "qwen3_5_moe");
-        assert_eq!(
-            find_model_by_type("qwen3_5_moe_text").map(|model| model.weights_id.as_str()),
-            Some(QWEN36_FLASH_35B_A3B_FP8_WEIGHTS_ID)
-        );
-        assert_eq!(WEIGHT_IDS.len(), MODELS.len());
-    }
-
-    #[test]
-    fn qwen4_moe_is_registered_by_its_own_model_type() {
-        let model = find_model_by_type("qwen4_moe").expect("the Qwen4-MoE family");
-        assert_eq!(model.id, QWEN4_35B_A3B_FP8_ID);
-        assert_eq!(model.weights_id, QWEN4_35B_A3B_FP8_WEIGHTS_ID);
-        assert_eq!(model.context_tokens, QWEN4_35B_CONTEXT_TOKENS);
-        // The nested text stack's spelling folds to the family, and the release name is not
-        // Qwen3.8-Flash-Next's: the two are served by different arms.
-        assert_eq!(canonical_model_type("qwen4_moe_text"), "qwen4_moe");
-        assert_eq!(
-            find_model("Qwen4-35B-A3B-FP8").map(|model| model.weights_id.as_str()),
-            Some(QWEN4_35B_A3B_FP8_WEIGHTS_ID)
-        );
-        assert_ne!(
-            find_model_by_type("qwen4_exp").map(|model| model.weights_id.as_str()),
-            Some(QWEN4_35B_A3B_FP8_WEIGHTS_ID)
-        );
-    }
-
-    #[test]
-    fn dory_is_registered_by_its_own_model_type_and_weights() {
-        let model = find_model_by_type("dory").expect("the Dory family");
-        assert_eq!(model.id, DORY1_0_4B_BF16_ID);
-        assert_eq!(model.weights_id, DORY1_0_4B_BF16_WEIGHTS_ID);
-        assert_eq!(model.family, "dory");
-        assert_eq!(model.label, "Dory");
-        assert_eq!(model.vocab_size, DORY1_0_4B_VOCAB_SIZE);
-        assert_eq!(model.context_tokens, DORY1_0_4B_CONTEXT_TOKENS);
-        assert_eq!(
-            find_model("dory1.0-4b-bf16").map(|model| model.id.as_str()),
-            Some(DORY1_0_4B_BF16_ID)
-        );
+    fn a_family_with_one_release_is_found_by_its_model_type() {
+        for (query, id) in [
+            ("qwen3_5_moe", QWEN36_FLASH_35B_A3B_FP8_ID),
+            ("qwen3_5_moe_text", QWEN36_FLASH_35B_A3B_FP8_ID),
+            ("qwen4_moe", QWEN4_35B_A3B_FP8_ID),
+            ("qwen4_moe_text", QWEN4_35B_A3B_FP8_ID),
+            ("Qwen4-35B-A3B-FP8", QWEN4_35B_A3B_FP8_ID),
+            ("dory", DORY1_0_4B_BF16_ID),
+            ("dory1.0-4b-bf16", DORY1_0_4B_BF16_ID),
+            ("glm5_next", GLM53_FLASH_ID),
+            ("inkling2", INKLING2_SMALL_ID),
+        ] {
+            assert_eq!(
+                find_model(query).map(|model| model.id.as_str()),
+                Some(id),
+                "{query}"
+            );
+        }
     }
 
     #[test]
@@ -788,29 +779,32 @@ mod tests {
         assert_eq!(descriptor.model_type, "acme_custom_flash");
         assert_eq!(descriptor.weights_id, "acme/Custom-Flash-Test");
         assert_eq!(descriptor.context_tokens, 64);
-        assert_eq!(descriptor.vocab_size, 256);
+        assert_eq!(descriptor.vocab_size, Some(256));
         // A novel id is not in the canonical registry, which is what keeps the numerics key
         // unregistered (D67) rather than borrowing a released model's claim.
         assert!(find_model(&descriptor.weights_id).is_none());
     }
 
+    /// A checkpoint its layout states a release for takes the release's card under the id it is
+    /// served as, with the window capped by the release, and the vocabulary its own.
     #[test]
-    fn from_architecture_keeps_a_canonical_presets_identity_and_caps_its_window() {
-        let architecture = crate::Architecture::from_json(
-            r#"{"model_type":"qwen4_exp","hidden_size":2560,"intermediate_size":16,"vocab_size":248320,"max_position_embeddings":262144,"num_hidden_layers":1,"num_attention_heads":1,"head_dim":256,"layer_types":["full_attention"]}"#,
-        )
-        .expect("a canonical-shaped architecture");
+    fn from_architecture_takes_the_matched_layouts_release() {
+        let architecture = crate::Architecture::from_json(include_str!(
+            "../../../models/configs/qwen38_flash_next_fp8.hf.json"
+        ))
+        .expect("a carried config");
         let descriptor = ModelDescriptor::from_architecture(
-            QWEN38_FLASH_NEXT_FP8_ID,
+            "example/Qwen3.8-FineTune",
             &architecture,
             1_000_000,
             Capabilities::ALL,
         );
+        assert_eq!(descriptor.id, "example/Qwen3.8-FineTune");
         assert_eq!(descriptor.weights_id, QWEN38_FLASH_NEXT_FP8_WEIGHTS_ID);
         assert_eq!(descriptor.family, "qwen4-exp");
         assert_eq!(descriptor.model_type, "qwen4_exp");
         assert_eq!(descriptor.context_tokens, QWEN38_CONTEXT_TOKENS);
-        assert_eq!(descriptor.vocab_size, QWEN38_VOCAB_SIZE);
+        assert_eq!(descriptor.vocab_size, Some(architecture.vocab_size));
         assert!(find_model_by_weights(&descriptor.weights_id).is_some());
     }
 
@@ -819,15 +813,6 @@ mod tests {
         let model = ModelDescriptor::for_id("test-model");
         assert_eq!(model.id, "test-model");
         assert_eq!(model.context_tokens, V41_CONTEXT_TOKENS);
-        assert_eq!(model.vocab_size, V41_VOCAB_SIZE);
-    }
-
-    #[test]
-    fn qwen4_serves_the_model_cards_reasoning_and_answer_lengths() {
-        // The card recommends 262,144 tokens of reasoning and 131,072 of final response; one
-        // request budget carries both, inside the 1M window.
-        let model = find_model(QWEN4_35B_A3B_FP8_ID).expect("Qwen4 is registered");
-        assert_eq!(model.max_output_tokens, 393_216);
-        assert!(model.max_output_tokens <= model.context_tokens);
+        assert_eq!(model.weights_id, DEFAULT_WEIGHTS_ID);
     }
 }

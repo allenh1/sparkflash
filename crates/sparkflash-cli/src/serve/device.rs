@@ -1734,14 +1734,16 @@ fn start_leader(
     // The served weights' id, not the released default: the numerics key and the model card name
     // the same checkpoint. A GLM serve here used to announce DeepSeek's registered arithmetic
     // (`deepseek-ai/DeepSeek-V4.1-Flash world=4 ... status=registered`) while answering as GLM.
-    let descriptor =
-        crate::serve::served_descriptor(options.model.as_deref(), options.checkpoint.as_deref());
-    let numerics = crate::serve::announce_numerics(ConfigKey::tp(
-        descriptor.id.clone(),
-        tp4.world_size,
-        options.numerics,
-        sparkflash_kernels::images::CUDA_ARCH,
-    ))?;
+    let descriptor = crate::serve::served_descriptor(options);
+    let numerics = crate::serve::announce_numerics(
+        ConfigKey::tp(
+            descriptor.id.clone(),
+            tp4.world_size,
+            options.numerics,
+            sparkflash_kernels::images::CUDA_ARCH,
+        )
+        .describing(options.deployment.description.clone()),
+    )?;
     let tokenizer_path = serve_tokenizer(options.tokenizer.clone(), options.checkpoint.as_deref())?;
     let tokenizer = load_tokenizer(&tokenizer_path)?;
     // The prompt codec the served checkpoint names, not this path's own: it is the checkpoint's
