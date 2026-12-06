@@ -154,10 +154,12 @@ class StreamedProducer:
         return position_ids, masks, rotary
 
     @torch.no_grad()
-    def logits(self, sequences: list[list[int]], keep, log=print):
+    def logits(self, sequences: list[list[int]], keep, log=print, tap=None, tap_layers=()):
         """`keep(index, logits)` for each sequence's [T, V] logits (the head's dtype), in order.
 
         `keep` reduces the rows to what the caller stores, so no [T, V] block outlives its call.
+        With `tap`, `tap(index, layer, rows)` takes each sequence's [T, hidden] output of every
+        decoder layer in `tap_layers` (0-based), as the next layer would read it.
         """
         inner = self.model.model
         hidden = [inner.embed_tokens(torch.tensor([ids], dtype=torch.long, device=self.device)) for ids in sequences]
@@ -178,6 +180,8 @@ class StreamedProducer:
                     position_ids=position_ids,
                     cache=None,
                 )
+                if tap is not None and index in tap_layers:
+                    tap(at, index, hidden[at][0])
             release(layer)
             if self.device.type == "cuda":
                 torch.cuda.empty_cache()
