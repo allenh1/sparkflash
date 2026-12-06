@@ -24,7 +24,7 @@ served, and it names each group after the profiler mark that times it.
     python3 scripts/decode_floor.py --checkpoint ~/.cache/huggingface/hub/.../snapshot
     python3 scripts/decode_floor.py --checkpoint DIR --profile serve.log --rows 1
 
-A profiled log (SPARKFLASH_QWEN4_PROF=1) is read with --profile, which reports the
+A profiled log (SPARKFLASH_PROF=1) is read with --profile, which reports the
 measured mean of each stage at the requested row count beside its floor. A mark
 costs about 4.5 us and serialises the stream, so a profile total is an upper bound
 and wall clock is what compares builds.
@@ -158,7 +158,7 @@ def profile(path, rows):
 def main():
     parser = argparse.ArgumentParser(description="Tally a decode step against the DRAM floor.")
     parser.add_argument("--checkpoint", required=True)
-    parser.add_argument("--profile", help="a SPARKFLASH_QWEN4_PROF=1 log to compare with")
+    parser.add_argument("--profile", help="a SPARKFLASH_PROF=1 log to compare with")
     parser.add_argument("--rows", type=int, default=1)
     parser.add_argument("--rate", type=float, default=PEAK_GB_S)
     options = parser.parse_args()

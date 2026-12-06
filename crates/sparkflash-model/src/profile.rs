@@ -63,6 +63,17 @@ pub enum ProfileError {
         /// The neutral name that replaces it.
         replacement: &'static str,
     },
+    /// A name under a deleted crate's prefix ([RETIRED_PREFIXES]) that no switch reads.
+    #[error(
+        "{name}={value:?} is a per-model setting name no switch reads (its crate is gone); unset \
+         it, or use the shared name for the setting"
+    )]
+    Unread {
+        /// The environment variable.
+        name: String,
+        /// The value found.
+        value: String,
+    },
     /// The file could not be read.
     #[error("profile {path}: {source}")]
     Io {
@@ -787,6 +798,21 @@ pub fn install_active(profile: ModelProfile) {
     let _ = ACTIVE.set(profile);
 }
 
+/// Refuses the first of `vars` under a [RETIRED_PREFIXES] prefix that [REFUSED_ENV] does not
+/// list (those it lists are refused with their replacement by [ModelProfile::apply_env]).
+fn refuse_unread(vars: impl Iterator<Item = (String, String)>) -> Result<(), ProfileError> {
+    for (name, value) in vars {
+        if RETIRED_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+            && !REFUSED_ENV.iter().any(|(refused, _)| *refused == name)
+        {
+            return Err(ProfileError::Unread { name, value });
+        }
+    }
+    Ok(())
+}
+
 /// The installed profile, or the environment-resolved default when no boot installed one.
 ///
 /// # Panics
@@ -858,8 +884,7 @@ pub const ENV_OVERRIDES: &[(&str, &str)] = &[
     ("SPARKFLASH_WARMUP", "prefill.warmup"),
     ("SPARKFLASH_WARMUP_STEPS", "prefill.warmup_steps"),
     ("SPARKFLASH_TICK_AHEAD", "prefill.tick_ahead"),
-    ("SPARKFLASH_QWEN4_PREFILL_CHUNK", "prefill.chunk"),
-    ("SPARKFLASH_QWEN4_PREFILL_MMA", "prefill.tensor_cores"),
+    ("SPARKFLASH_PREFILL_MMA", "prefill.tensor_cores"),
     ("SPARKFLASH_PREFILL_DRAFTING", "prefill.drafting_prompt"),
     ("SPARKFLASH_PREFILL_ACTIVATION", "prefill.activation"),
     ("SPARKFLASH_THINKING_SAMPLING", "sampling.thinking_greedy"),
@@ -880,8 +905,7 @@ pub const ENV_OVERRIDES: &[(&str, &str)] = &[
         "SPARKFLASH_BATCH_SPEC_FLOOR",
         "speculation.batch_spec_floor",
     ),
-    ("SPARKFLASH_QWEN4_MTP_FOLD", "speculation.mtp_fold_scale"),
-    ("SPARKFLASH_QWEN4_DFLASH2", "speculation.drafter"),
+    ("SPARKFLASH_MTP_FOLD", "speculation.mtp_fold_scale"),
     ("SPARKFLASH_DRAFT", "speculation.enabled"),
     ("SPARKFLASH_DRAFTER", "speculation.drafter"),
     ("SPARKFLASH_DRAFT_WINDOW", "speculation.draft_window"),
@@ -890,7 +914,6 @@ pub const ENV_OVERRIDES: &[(&str, &str)] = &[
     ("SPARKFLASH_SEQUENCE_PARALLEL", "sequence.parallel"),
     ("SPARKFLASH_PLAN_THREADS", "plan.threads"),
     ("SPARKFLASH_SEQUENCE_OVERLAP", "sequence.overlap"),
-    ("SPARKFLASH_QWEN4_PROF", "diagnostics.profile"),
     ("SPARKFLASH_LAYER_DEVICE", "diagnostics.layer_device"),
     ("SPARKFLASH_CUDA_GRAPH", "diagnostics.cuda_graph"),
     ("SPARKFLASH_PREFILL_SP", "diagnostics.prefill_sp"),
@@ -1011,9 +1034,8 @@ pub const ENV_OVERRIDES: &[(&str, &str)] = &[
     ("SPARKFLASH_DEVICE_DIFF", "diagnostics.device_diff"),
     ("SPARKFLASH_SEAM_WARM", "diagnostics.seam_warm"),
     ("SPARKFLASH_LEAN_HEAD", "diagnostics.lean_head"),
-    ("SPARKFLASH_QWEN4_PROBE", "diagnostics.probe"),
-    ("SPARKFLASH_QWEN4_TRACE", "diagnostics.trace"),
-    ("SPARKFLASH_QWEN4_SPEC_TRACE", "diagnostics.spec_trace"),
+    ("SPARKFLASH_PROBE", "diagnostics.probe"),
+    ("SPARKFLASH_TRACE", "diagnostics.trace"),
     ("SPARKFLASH_DRAFT_LOGITS_MMA", "drafter.logits"),
     ("SPARKFLASH_DRAFT_HEAD_TILED", "drafter.head_tiled"),
     ("SPARKFLASH_DRAFT_MARKOV_MMA", "drafter.markov_mma"),
@@ -1065,6 +1087,7 @@ pub const REFUSED_ENV: &[(&str, &str)] = &[
     ("SPARKFLASH_GLM_KV_CACHE", "SPARKFLASH_LATENT_CACHE"),
     ("SPARKFLASH_GLM_DFLASH2", "SPARKFLASH_DRAFTER"),
     ("SPARKFLASH_GLM_PROF", "SPARKFLASH_PROF"),
+    ("SPARKFLASH_GLM_KV_CACHE", "SPARKFLASH_LATENT_CACHE"),
     ("SPARKFLASH_QWEN4_SPEC", "SPARKFLASH_DRAFT"),
     ("SPARKFLASH_QWEN4_SPEC_DEPTH", "SPARKFLASH_DRAFT_DEPTH"),
     ("SPARKFLASH_QWEN4_DFLASH2_DEPTH", "SPARKFLASH_DRAFT_POLICY"),
@@ -1072,6 +1095,19 @@ pub const REFUSED_ENV: &[(&str, &str)] = &[
         "SPARKFLASH_QWEN4_DFLASH2_MIN_DEPTH",
         "SPARKFLASH_DRAFT_MIN_DEPTH",
     ),
+    // The rest of the deleted Qwen crate's `SPARKFLASH_QWEN4_*` names: every Qwen release serves
+    // on the base, so each setting has its shared name (doc 11 S3c, D229).
+    ("SPARKFLASH_QWEN4_PREFILL_CHUNK", "SPARKFLASH_PREFILL_CHUNK"),
+    ("SPARKFLASH_QWEN4_PREFILL_MMA", "SPARKFLASH_PREFILL_MMA"),
+    ("SPARKFLASH_QWEN4_MTP_FOLD", "SPARKFLASH_MTP_FOLD"),
+    ("SPARKFLASH_QWEN4_DFLASH2", "SPARKFLASH_DRAFTER"),
+    ("SPARKFLASH_QWEN4_PROF", "SPARKFLASH_PROF"),
+    ("SPARKFLASH_QWEN4_PROBE", "SPARKFLASH_PROBE"),
+    ("SPARKFLASH_QWEN4_TRACE", "SPARKFLASH_TRACE"),
+    ("SPARKFLASH_QWEN4_SPEC_TRACE", "SPARKFLASH_SPEC_TRACE"),
+    // The packed-weights switch is every packing arm's, not the dense route's (D229).
+    ("SPARKFLASH_DENSE_WEIGHTS", "SPARKFLASH_WEIGHT_FORM"),
+    ("SPARKFLASH_INKLING_DENSE", "SPARKFLASH_WEIGHT_FORM"),
     // Every `SPARKFLASH_INKLING_*` name the deleted crate read: Inkling serves on the base, so
     // its settings are the shared ones and its per-model spelling is refused wherever the profile
     // is read.
@@ -1117,6 +1153,17 @@ pub const REFUSED_ENV: &[(&str, &str)] = &[
     ), // The Qwen typed pack's rank-file directory: every Qwen release serves on the base (doc 11
     // C1, C2a, C2b), which reads its rank files from the shared name.
     ("SPARKFLASH_QWEN_CONVERTED_DIR", "SPARKFLASH_CONVERTED_DIR"),
+];
+
+/// The per-model prefixes of the crates that are gone (GLM, Qwen and Inkling serve on the base).
+/// Every name under them that a crate read is in [REFUSED_ENV] with its shared name; any other
+/// name under them names no switch at all, and a process environment holding one is refused
+/// rather than ignored (doc 11 S3c, D229): the launcher forwards none of them.
+pub const RETIRED_PREFIXES: &[&str] = &[
+    "SPARKFLASH_GLM_",
+    "SPARKFLASH_QWEN4_",
+    "SPARKFLASH_QWEN_",
+    "SPARKFLASH_INKLING_",
 ];
 
 /// Reads and writes one `Option<bool>` field of a [ModelProfile].
@@ -1667,7 +1714,13 @@ impl ModelProfile {
     /// # Errors
     /// As [Self::apply_env].
     pub fn apply_process_env(&mut self) -> Result<(), ProfileError> {
-        self.apply_env(|name| std::env::var(name).ok())
+        self.apply_env(|name| std::env::var(name).ok())?;
+        refuse_unread(std::env::vars_os().filter_map(|(name, value)| {
+            Some((
+                name.into_string().ok()?,
+                value.to_string_lossy().into_owned(),
+            ))
+        }))
     }
 
     fn apply_one(&mut self, name: &'static str, value: &str) -> Result<(), ProfileError> {
@@ -2075,8 +2128,8 @@ probe = "hash"
         let mut profile = ModelProfile::from_toml(PROFILE).expect("the profile parses");
         profile
             .apply_env(|name| match name {
-                "SPARKFLASH_QWEN4_PREFILL_CHUNK" => Some("2048".to_owned()),
-                "SPARKFLASH_QWEN4_PROBE" => Some("dump".to_owned()),
+                "SPARKFLASH_PREFILL_CHUNK" => Some("2048".to_owned()),
+                "SPARKFLASH_PROBE" => Some("dump".to_owned()),
                 "SPARKFLASH_DRAFT" => Some("0".to_owned()),
                 _ => None,
             })
@@ -2090,7 +2143,7 @@ probe = "hash"
     fn an_environment_value_outside_the_domain_is_refused() {
         let mut profile = ModelProfile::default();
         let error = profile
-            .apply_env(|name| (name == "SPARKFLASH_QWEN4_PREFILL_MMA").then(|| "yes".to_owned()))
+            .apply_env(|name| (name == "SPARKFLASH_PREFILL_MMA").then(|| "yes".to_owned()))
             .expect_err("yes is not a bool");
         assert!(matches!(error, ProfileError::Env { .. }));
     }
@@ -2276,6 +2329,69 @@ probe = "hash"
         }
     }
 
+    #[test]
+    fn a_per_model_name_no_switch_reads_is_refused() {
+        let vars = |name: &str| std::iter::once((name.to_owned(), "1".to_owned()));
+        let error = refuse_unread(vars("SPARKFLASH_GLM_SOMETHING")).expect_err("unread");
+        assert!(
+            error.to_string().contains("SPARKFLASH_GLM_SOMETHING"),
+            "{error}"
+        );
+        assert!(refuse_unread(vars("SPARKFLASH_INKLING_NEW")).is_err());
+        // A listed name is refused by apply_env with its replacement; a shared name passes.
+        assert!(refuse_unread(vars("SPARKFLASH_GLM_PROF")).is_ok());
+        assert!(refuse_unread(vars("SPARKFLASH_PREFILL_MMA")).is_ok());
+        assert!(refuse_unread(vars("SPARKFLASH_QWEN_CONVERTED_DIR")).is_ok());
+    }
+
+    /// Every name the deleted Qwen crate read is refused with its shared name, and the shared name
+    /// sets the field the alias did (doc 11 S3c, D229).
+    #[test]
+    fn every_qwen4_alias_is_refused_with_its_shared_name() {
+        let shared: Vec<(&str, &str)> = REFUSED_ENV
+            .iter()
+            .filter(|(name, _)| name.starts_with("SPARKFLASH_QWEN4_"))
+            .map(|(name, replacement)| (*name, *replacement))
+            .collect();
+        assert_eq!(shared.len(), 12, "{shared:?}");
+        assert!(
+            ENV_OVERRIDES
+                .iter()
+                .all(|(name, _)| !name.starts_with("SPARKFLASH_QWEN4_")),
+            "a SPARKFLASH_QWEN4_ name is still an override"
+        );
+        for (name, replacement) in shared {
+            assert!(
+                ENV_OVERRIDES
+                    .iter()
+                    .any(|(shared, _)| *shared == replacement),
+                "{name}'s replacement {replacement} is not a shared override"
+            );
+        }
+    }
+
+    #[test]
+    fn the_shared_names_set_the_same_fields_the_aliases_did() {
+        let field = |name: &str| {
+            ENV_OVERRIDES
+                .iter()
+                .find(|(candidate, _)| *candidate == name)
+                .map(|(_, field)| *field)
+        };
+        for (name, expected) in [
+            ("SPARKFLASH_PREFILL_MMA", "prefill.tensor_cores"),
+            ("SPARKFLASH_MTP_FOLD", "speculation.mtp_fold_scale"),
+            ("SPARKFLASH_PROBE", "diagnostics.probe"),
+            ("SPARKFLASH_TRACE", "diagnostics.trace"),
+            ("SPARKFLASH_PREFILL_CHUNK", "prefill.chunk"),
+            ("SPARKFLASH_DRAFTER", "speculation.drafter"),
+            ("SPARKFLASH_PROF", "diagnostics.profile"),
+            ("SPARKFLASH_SPEC_TRACE", "diagnostics.spec_trace"),
+        ] {
+            assert_eq!(field(name), Some(expected), "{name}");
+        }
+    }
+
     /// The Inkling vision switch's per-model name is refused with the neutral switch named: the
     /// replacement is already the [ENV_OVERRIDES] alias for `diagnostics.vision`, which the
     /// base's device path reads.
@@ -2330,19 +2446,19 @@ probe = "hash"
 
     /// The one spelling the Qwen arm accepts for its fold switch reaches the typed field.
     ///
-    /// `SPARKFLASH_QWEN4_MTP_FOLD=sum` is what the arm documents, and the field is typed as the
+    /// `SPARKFLASH_MTP_FOLD=sum` is what the arm documents, and the field is typed as the
     /// scale itself. Until this was handled, the only value the arm acts on was the one the typed
     /// path refused: it parsed as a float and failed with "a positive number".
     #[test]
     fn the_fold_switch_accepts_the_spelling_the_arm_documents() {
         let mut profile = ModelProfile::default();
         profile
-            .apply_env(|name| (name == "SPARKFLASH_QWEN4_MTP_FOLD").then(|| "sum".to_owned()))
+            .apply_env(|name| (name == "SPARKFLASH_MTP_FOLD").then(|| "sum".to_owned()))
             .expect("sum is the arm's own spelling");
         assert_eq!(profile.speculation.mtp_fold_scale, Some(1.0));
         let mut numeric = ModelProfile::default();
         numeric
-            .apply_env(|name| (name == "SPARKFLASH_QWEN4_MTP_FOLD").then(|| "0.5".to_owned()))
+            .apply_env(|name| (name == "SPARKFLASH_MTP_FOLD").then(|| "0.5".to_owned()))
             .expect("a scale is a number");
         assert_eq!(numeric.speculation.mtp_fold_scale, Some(0.5));
     }

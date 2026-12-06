@@ -256,14 +256,14 @@ fn the_onboard_gate_reads_an_arms_crate_from_the_registration() {
     }
 }
 
-/// Every rank of a group must see the same value of an arm's own switches, so the group
-/// launcher forwards each prefix an arm states; a switch that reached rank 0 alone would make it
-/// a different program from its peers.
-#[test]
-fn the_group_launcher_forwards_every_arms_switches() {
-    let script = fs::read_to_string(root().join("scripts/serve-four-node.sh"))
-        .expect("the four-node launcher");
-    let pattern = script
+/// The four-node launcher's text.
+fn launcher() -> String {
+    fs::read_to_string(root().join("scripts/serve-four-node.sh")).expect("the four-node launcher")
+}
+
+/// The alternatives of the launcher's one forwarding pattern (`SPARKFLASH_` stripped).
+fn forwarded(script: &str) -> Vec<&str> {
+    script
         .lines()
         .find_map(|line| {
             line.split_once("grep -E '^SPARKFLASH_(")?
@@ -271,7 +271,16 @@ fn the_group_launcher_forwards_every_arms_switches() {
                 .split_once(")'")
         })
         .map(|(alternatives, _)| alternatives.split('|').collect::<Vec<_>>())
-        .expect("the launcher forwards SPARKFLASH_ knobs by one pattern");
+        .expect("the launcher forwards SPARKFLASH_ knobs by one pattern")
+}
+
+/// Every rank of a group must see the same value of an arm's own switches, so the group
+/// launcher forwards each prefix an arm states; a switch that reached rank 0 alone would make it
+/// a different program from its peers.
+#[test]
+fn the_group_launcher_forwards_every_arms_switches() {
+    let script = launcher();
+    let pattern = forwarded(&script);
     for arm in ARMS {
         for switch in arm.source().switches {
             let name = switch.strip_prefix("SPARKFLASH_").unwrap_or_else(|| {
@@ -284,4 +293,50 @@ fn the_group_launcher_forwards_every_arms_switches() {
             );
         }
     }
+}
+
+/// No per-model name reaches a rank: every family serves on the base, whose settings have shared
+/// names, and a name under a deleted crate's prefix is refused before launch (D229). A pattern
+/// that forwarded one (or a shorter prefix that covers one) would carry a name no rank reads.
+#[test]
+fn the_group_launcher_forwards_no_per_model_prefix() {
+    let script = launcher();
+    for alternative in forwarded(&script) {
+        let forwarded = format!("SPARKFLASH_{alternative}");
+        for retired in sparkflash_model::profile::RETIRED_PREFIXES {
+            assert!(
+                !forwarded.starts_with(retired) && !retired.starts_with(&forwarded),
+                "scripts/serve-four-node.sh forwards {forwarded}*, which covers the retired \
+                 {retired}*"
+            );
+        }
+        for (refused, _) in sparkflash_model::profile::REFUSED_ENV {
+            assert!(
+                !refused.starts_with(&forwarded),
+                "scripts/serve-four-node.sh forwards {forwarded}*, which covers the refused \
+                 {refused}"
+            );
+        }
+    }
+}
+
+/// A refused environment stops the launch on the launch host, before any rank starts: a rank
+/// that refused at boot while its peers did not left them waiting at the first collective.
+#[test]
+fn the_group_launcher_checks_the_environment_before_launch() {
+    let script = launcher();
+    let launch = script
+        .split_once("\n    launch)\n")
+        .expect("the launcher has a launch mode")
+        .1;
+    let check = launch
+        .find("\"$BIN\" check-env || die")
+        .expect("the launch mode runs `sparkflash check-env` and stops on a refusal");
+    let first_start = launch
+        .find("start_line")
+        .expect("the launch mode starts the ranks");
+    assert!(
+        check < first_start,
+        "scripts/serve-four-node.sh checks the environment after starting a rank"
+    );
 }

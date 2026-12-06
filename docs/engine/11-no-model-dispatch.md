@@ -950,8 +950,13 @@ Serving cannot lose its model dispatch while a released model still serves from 
     `profile_toml` answers from the same table until S2b. An environment override the profile
     refuses now stops the serve when it parses its arguments; before, a read of the uninstalled
     profile dropped it.
-  * Per-model `ENV_OVERRIDES` aliases are refused by name with their shared keys, and
-    `serve-four-node.sh` forwards no per-model prefix.
+  * **S3c, 2026-12-06 (D229).** Every per-model `ENV_OVERRIDES` alias is refused by name with its
+    shared key (the last eight Qwen names; `SPARKFLASH_PREFILL_MMA`, `_MTP_FOLD`, `_PROBE` and
+    `_TRACE` are new shared names), and a name under a deleted crate's prefix that no table lists
+    is refused as unread. `SPARKFLASH_DENSE_WEIGHTS` is renamed `SPARKFLASH_WEIGHT_FORM`.
+    `serve-four-node.sh` runs `sparkflash check-env` before it starts a rank and forwards no
+    per-model prefix (`tests/arms.rs` pins both). The numerics recaptures S3b asks for (DeepSeek's
+    profile path, GLM, Inkling) run in S4's window, under S4's key (D230).
 * **S4. Served ids come from the checkpoint.**
   * The id is the checkpoint's hub id, unless the operator names one (`--served-model-name`, or the
     console's config).

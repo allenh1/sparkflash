@@ -218,8 +218,7 @@ rank_env() {
         printf ' %s=%q' "$var" "${!var}"
     done
     [ -n "${SPARKFLASH_EXCHANGE:-}" ] && printf ' SPARKFLASH_EXCHANGE=%q' "$SPARKFLASH_EXCHANGE"
-    # V4.1 reads the generic name; GLM reads its own. Setting both lets the same plan start
-    # either model without the launcher having to guess which arm will read it.
+    # Every family serves on the base, which reads the one shared name.
     [ -n "$CONVERTED_DIR" ] && printf ' SPARKFLASH_CONVERTED_DIR=%s' "$CONVERTED_DIR"
     # The scheduler's knobs: every rank runs the same ticks, so a prefill or batching setting
     # that only a local rank 0 inherited would split the group's collectives. Every rank reads
@@ -229,8 +228,10 @@ rank_env() {
     # drafter one rank loads and its peers do not makes every rank a different program, and the
     # group's first collective blocks with no error instead of disagreeing out loud
     # (a per-model drafter switch was set for rank 0 only, and a request never produced a step).
-    # GLM's and Inkling's per-model names are refused now: each has a shared name (profile.rs's
-    # REFUSED_ENV).
+    # The per-model names (GLM_, QWEN4_, QWEN_, INKLING_) are not forwarded: every family serves on
+    # the base, each such name is refused with its shared name or as a name no switch reads
+    # (profile.rs's REFUSED_ENV and RETIRED_PREFIXES), and `sparkflash check-env` refuses it on
+    # this host before any rank starts, so no rank can stop alone on one (doc 11 S3c, D229).
     local knob
     #
     # The collective topology belongs here too: SPARKFLASH_RAIL_DEVICES picks the devices the
@@ -246,19 +247,15 @@ rank_env() {
     # chain expands it before opening, so all four ranks can share one environment value without
     # sharing one file. The tick trace stays rank 0's file, as it always was.
     #
-    # The arms' own prefixes (QWEN4, DENSE) are the ones their registrations state
+    # An arm's own switches (the dense route's DENSE_DEVICE) are the ones its registration states
     # (sparkflash_model::ARMS, Source::switches); a test in crates/sparkflash-model/tests/arms.rs
-    # fails when an arm states a prefix this pattern does not forward. GLM and INKLING stay on the
-    # list after their families moved to the base: their names are refused at boot, and a refused
-    # name that reached rank 0 alone would stop rank 0 while its peers waited at the first
-    # collective.
+    # fails when an arm states a switch this pattern does not forward. The shared names the Qwen
+    # crate's aliases became (MTP_FOLD, PROF, PROBE, TRACE) and the packed-weights form
+    # (WEIGHT_FORM) were forwarded under QWEN4 and DENSE before, and still are.
     #
     # SPARKFLASH_NUMERICS_* are diagnostics too (the coverage and monitor dumps): a rank that
     # wrote its dump while its peers did not is a suite with missing inputs, and leaving them out
     # made a GLM coverage sweep produce no file at all (the recorders are constructed per rank).
-    # SPARKFLASH_ON_BASE selects nothing now (a family the base serves is served there by its
-    # registration) and is refused by name; it is still forwarded so every rank refuses together
-    # rather than rank 0 alone.
     # SPARKFLASH_UNPINNED_SECOND_SHAPE is the one escape a synthetic second-shape run needs: its
     # cubins are compiled for the fixture's shapes and staged under the released names, so they are
     # not the bytes the baseline pins. It must reach every rank (a rank that refused the staged
@@ -272,7 +269,7 @@ rank_env() {
     # SPARKFLASH_VISION decides whether an epoch opens the vision path, and the tower rank binds
     # the tower's weights when it does: a value that reached rank 0 alone left the tower rank
     # binding a tower the synthetic second-shape checkpoint does not store.
-    for knob in $(compgen -e | grep -E '^SPARKFLASH_(PREFILL|BATCH|DECODE|ENGRAM|GLM|QWEN4|INKLING|DENSE|SPEC|DRAFT|RAIL_DEVICES|DEVICE_GATHER|TWO_SHOT_ROWS|ONESHOT|HEAD_SCREEN|MOE|INDEX|LANE_MEMORY_MB|JOINT_ROUNDS|REUSE_BY_TEXT|TICK_TRACE|GROUP_TRACE|LAUNCH_TRACE|OPEN_MANIFEST|SETUP_TRACE|NUMERICS|UNPINNED_SECOND_SHAPE|ON_BASE|ACTIVATIONS|ROWS_DUMP|WARMUP|VISION)' || true) $(compgen -e | grep -x RUST_BACKTRACE || true); do
+    for knob in $(compgen -e | grep -E '^SPARKFLASH_(PREFILL|BATCH|DECODE|ENGRAM|DENSE_DEVICE|WEIGHT_FORM|MTP_FOLD|PROF|PROBE|TRACE|SPEC|DRAFT|RAIL_DEVICES|DEVICE_GATHER|TWO_SHOT_ROWS|ONESHOT|HEAD_SCREEN|MOE|INDEX|LANE_MEMORY_MB|JOINT_ROUNDS|REUSE_BY_TEXT|TICK_TRACE|GROUP_TRACE|LAUNCH_TRACE|OPEN_MANIFEST|SETUP_TRACE|NUMERICS|UNPINNED_SECOND_SHAPE|ACTIVATIONS|ROWS_DUMP|WARMUP|VISION)' || true) $(compgen -e | grep -x RUST_BACKTRACE || true); do
         printf ' %s=%q' "$knob" "${!knob}"
     done
     return 0
@@ -364,6 +361,10 @@ case "$MODE" in
             *--tp4-rank*) ;;
             *) die "$BIN was built without the tp4-serve feature" ;;
         esac
+        # Every rank refuses the same environment at boot, but a refusal one rank met before its
+        # peers left them waiting at the first collective. Check this host's environment, which
+        # is what every rank is given, before any rank starts.
+        "$BIN" check-env || die "the environment above is refused; no rank was started"
         local_plan="$LOG_ROOT/$RUN_ID/local-commands.txt"
         mkdir -p "$LOG_ROOT/$RUN_ID"
         print_plan > "$local_plan"

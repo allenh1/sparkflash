@@ -39,7 +39,7 @@ The experts run GLM's block-scaled bodies, the dense projections the tiled BF16 
 Gated DeltaNet and attention layers the bodies Qwen3.8 runs on the base. At one rank the
 projections of 16 MiB or more and the LM head are also held in the lossless packed form, beside
 their rows, and a decode step reads those copies on the tensor cores (D166, 2.8 GB;
-`SPARKFLASH_DENSE_WEIGHTS=checkpoint` serves without them, to the same bits). The indexed
+`SPARKFLASH_WEIGHT_FORM=checkpoint` serves without them, to the same bits). The indexed
 attention layers attend over their picked positions on tensor cores (D167,
 `token_attn_group_mma`; `SPARKFLASH_TYPED_ATTENTION=scalar` restores the scalar bodies' bits). The prompt projections take one BF16 plane of their inputs,
 which are BF16 values already, so the split's second chain is skipped to the same bits (D168,

@@ -40,10 +40,16 @@ use crate::calls::{BLOCK, Call};
 /// How every arm that packs stores its dense BF16 projections: `packed` (the default, the
 /// lossless packed form) or `checkpoint` (the checkpoint's BF16 rows as they are). Anything else
 /// is refused.
-pub const FORM_ENV: &str = "SPARKFLASH_DENSE_WEIGHTS";
-/// The switch's earlier names (Inkling's own, then the shared `=packed|bf16` one); refused with a
-/// pointer to [FORM_ENV] rather than read, so an old script cannot think it chose a form.
-const RETIRED_ENVS: [&str; 2] = ["SPARKFLASH_INKLING_DENSE", "SPARKFLASH_BF16_FORM"];
+pub const FORM_ENV: &str = "SPARKFLASH_WEIGHT_FORM";
+/// The switch's earlier names (Inkling's own, the shared `=packed|bf16` one, then
+/// `SPARKFLASH_DENSE_WEIGHTS`, renamed so no shared switch sits under the per-arm `DENSE_` names
+/// the group launcher stops forwarding, D229); refused with a pointer to [FORM_ENV] rather than
+/// read, so an old script cannot think it chose a form.
+const RETIRED_ENVS: [&str; 3] = [
+    "SPARKFLASH_INKLING_DENSE",
+    "SPARKFLASH_BF16_FORM",
+    "SPARKFLASH_DENSE_WEIGHTS",
+];
 
 /// How the dense projections are stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
