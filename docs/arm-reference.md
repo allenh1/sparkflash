@@ -210,15 +210,17 @@ Every arm has one typed TOML profile:
 
 | model | profile |
 | :-- | :-- |
-| Qwen3.8-Flash-Next (NVFP4 and FP8) | `models/profiles/qwen38_flash_next_nvfp4.toml` |
+| Qwen3.8-Flash-Next (NVFP4) | `models/profiles/qwen38_flash_next_nvfp4.toml` |
+| Qwen3.8-Flash-Next (FP8) | `models/profiles/qwen38_flash_next_fp8.toml` |
+| Qwen3.6-35B-A3B (FP8) | `models/profiles/qwen36_35b_a3b_fp8.toml` |
+| Qwen4-35B-A3B (FP8) | `models/profiles/qwen4_35b_a3b_fp8.toml` |
 | GLM-5.3-Flash | `models/profiles/glm53_flash.toml` |
-| DeepSeek-V4.1-Flash | `crates/sparkflash-model-deepseek-v41/config/deepseek_v41_flash.toml` |
+| DeepSeek-V4.1-Flash | `models/profiles/deepseek_v41_flash.toml` |
 | NVIDIA Nemotron Labs Dory1.0-4B (BF16) | `crates/sparkflash-model-dory/config/dory1_0_4b_bf16.toml` |
 | thinkingmachines/Inkling-2-Small (NVFP4) | `models/profiles/inkling2_small.toml` |
 
-The FP8 release shares that profile: the switches select arithmetic, and the one difference
-between the two Qwen checkpoints is the routed experts' storage (`ExpertQuant`), which the
-checkpoint's own `quantization_config` declares. A profile opens with the registry model it
+Each layout names its profile (`profile = "<file stem>"` in `models/layouts/*.toml`), and the
+serve installs that profile whole (doc 11 S3, D228). A profile opens with the registry model it
 configures, beside its family and weights:
 
 ```toml

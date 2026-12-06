@@ -20,34 +20,18 @@ use std::path::Path;
 use std::sync::Arc;
 
 use sparkflash_model::{
-    GenerationConfig, ModelProfile, SamplingPolicy, SamplingProfile, StatedSampling, ThinkingRecipe,
+    GenerationConfig, SamplingPolicy, SamplingProfile, StatedSampling, ThinkingRecipe,
 };
 
-/// The `[sampling]` section of the carried profile of the release `architecture` describes, with
-/// the environment applied; the default section (no recipe) for a release that carries none.
-pub(super) fn release_section(
-    architecture: &sparkflash_model::Architecture,
-) -> Result<SamplingProfile, String> {
-    let toml = super::pack::profile_toml_for(architecture)?;
-    section_of(toml, &architecture.family)
-}
-
-fn section_of(toml: Option<&str>, name: &str) -> Result<SamplingProfile, String> {
-    let mut profile = match toml {
-        Some(toml) => {
-            ModelProfile::from_toml(toml).map_err(|error| format!("the {name} profile: {error}"))?
-        }
-        None => ModelProfile::default(),
-    };
+/// DeepSeek V4.1's `[sampling]` section with the environment applied, which the reference engine
+/// serves (a synthetic serve installs no profile, so this reads the carried file itself).
+pub(super) fn deepseek_section() -> Result<SamplingProfile, String> {
+    let name = sparkflash_model::profiles::REFERENCE;
+    let mut profile = sparkflash_model::profiles::named(name)?;
     profile
         .apply_process_env()
         .map_err(|error| format!("the {name} profile: {error}"))?;
     Ok(profile.sampling)
-}
-
-/// DeepSeek V4.1's section, which the reference engine serves.
-pub(super) fn deepseek_section() -> Result<SamplingProfile, String> {
-    section_of(Some(super::pack::DEEPSEEK_PROFILE_TOML), "deepseek_v41")
 }
 
 /// The DeepSeek reference engine's policy (the reference path and its host twin): DeepSeek's

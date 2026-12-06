@@ -366,32 +366,13 @@ pub(super) fn prompt_source(
     Ok(source.codec)
 }
 
-/// The typed profile a family serves: its carried preset when one exists, else the default with
-/// the process environment's declared overrides.
-fn profile(architecture: &Architecture) -> Result<ModelProfile, String> {
-    profile_with(architecture, |name| std::env::var(name).ok())
-}
-
-/// [profile], with the environment read through `lookup` so a test can set one switch.
-fn profile_with(
-    architecture: &Architecture,
-    lookup: impl Fn(&str) -> Option<String>,
-) -> Result<ModelProfile, String> {
-    let arm = sparkflash_model::arm_for(architecture)?;
-    let mut profile = match arm.and_then(|arm| arm.profile_toml()) {
-        Some(toml) => ModelProfile::from_toml(toml)
-            .map_err(|error| format!("the {} profile: {error}", architecture.family))?,
-        None => ModelProfile::default(),
-    };
-    profile
-        .apply_env(lookup)
-        .map_err(|error| format!("the {} profile: {error}", architecture.family))?;
-    // An arm whose decode is the row GEMV refuses the tensor-core switch where its profile is
-    // read, in the one message every such arm gives.
-    if let Some(arm) = arm {
-        sparkflash_model::arms::check_profile(arm, &profile)?;
+/// Refuses a profile `architecture`'s arm cannot honour: an arm whose decode is the row GEMV
+/// refuses the tensor-core switch, in the one message every such arm gives.
+fn check_arm(architecture: &Architecture, profile: &ModelProfile) -> Result<(), String> {
+    if let Some(arm) = sparkflash_model::arm_for(architecture)? {
+        sparkflash_model::arms::check_profile(arm, profile)?;
     }
-    Ok(profile)
+    Ok(())
 }
 
 /// Serves a dynamically resolved checkpoint.
@@ -522,15 +503,9 @@ pub(crate) fn serve(options: &ServeOptions) -> Result<ExitCode, String> {
         context,
         capabilities,
     );
-    let profile = profile(&checkpoint.architecture)?;
-    sparkflash_model::install_active(profile.clone());
-    eprintln!(
-        "sparkflash serve: {} profile model={} family={} weights={}",
-        checkpoint.model_id,
-        profile.model.as_deref().unwrap_or("-"),
-        profile.family.as_deref().unwrap_or("-"),
-        profile.weights.as_deref().unwrap_or("-")
-    );
+    // The layout's whole profile (doc 11 S3b); a synthetic serve never reaches here.
+    let profile = options.deployment.install_profile()?.unwrap_or_default();
+    check_arm(&checkpoint.architecture, &profile)?;
     eprintln!(
         "sparkflash serve: dynamic plan {}",
         checkpoint.plan.boot_summary()
@@ -874,7 +849,7 @@ fn serve_dory_host(
 
 #[cfg(test)]
 mod tests {
-    use super::{DenseDevice, NovelRoute, dense_device, fused_lanes, profile_with, route_as};
+    use super::{DenseDevice, NovelRoute, check_arm, dense_device, fused_lanes, route_as};
     use sparkflash_model::Target;
     use sparkflash_ops::engine_plan::EnginePlan;
 
@@ -884,14 +859,19 @@ mod tests {
             "../../../../models/configs/inkling2_small.hf.json"
         ))
         .expect("the carried Inkling config parses");
+        let carried = sparkflash_model::profiles::named("inkling2_small").expect("the profile");
         for value in ["on", "off"] {
-            profile_with(&architecture, |name| match name {
-                "SPARKFLASH_DECODE_MMA" => Some(value.to_owned()),
-                _ => None,
-            })
-            .unwrap_or_else(|error| panic!("SPARKFLASH_DECODE_MMA={value}: {error}"));
+            let mut profile = carried.clone();
+            profile
+                .apply_env(|name| match name {
+                    "SPARKFLASH_DECODE_MMA" => Some(value.to_owned()),
+                    _ => None,
+                })
+                .expect("the switch parses");
+            check_arm(&architecture, &profile)
+                .unwrap_or_else(|error| panic!("SPARKFLASH_DECODE_MMA={value}: {error}"));
         }
-        profile_with(&architecture, |_| None).expect("the carried Inkling profile boots");
+        check_arm(&architecture, &carried).expect("the carried Inkling profile boots");
     }
 
     #[test]
@@ -1042,10 +1022,11 @@ mod tests {
         assert_eq!(plan.architecture().layers.len(), 36);
         assert!(plan.architecture().looped.is_some());
         assert_eq!(
-            super::super::pack::profile_toml_for(plan.architecture())
-                .expect("Dory is one release")
-                .map(str::len),
-            Some(include_str!("../../../sparkflash-model-dory/config/dory1_0_4b_bf16.toml").len())
+            sparkflash_model::layout::matching(plan.architecture())
+                .expect("the layouts load")
+                .and_then(|layout| layout.profile)
+                .as_deref(),
+            Some("dory1_0_4b_bf16")
         );
     }
 }

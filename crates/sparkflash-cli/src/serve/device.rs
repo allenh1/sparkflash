@@ -1624,77 +1624,6 @@ unsafe fn epoch_env(device: &DeviceServeOptions) {
     }
 }
 
-/// The releases (by arm id) whose carried profile's `prefill` section the device arm installs at
-/// boot.
-///
-/// Every other release's device epoch keeps reading the default profile with the environment's
-/// overrides, as it always has: its carried profile was written for its own crate's arm and has
-/// not been checked against this one, so installing it would change what that model serves.
-/// Qwen4 was written for the base (it never had a crate arm); its prefill section names the
-/// base's own chunk and the one-plane BF16 activation (D168). Qwen3.8 NVFP4's section holds only
-/// the 8192-row chunk the base measured (D152, m5qs34), which its m5 runs set by environment. The
-/// FP8 release of the same family is not listed: its chunk was never measured on the base.
-const CARRIED_PREFILL_ARMS: &[&str] = &["Inkling", "Qwen4 (FP8)", "Qwen"];
-
-/// Installs the default profile with the checkpoint's carried `prefill` section (and its
-/// identity) on this rank when its release is in [CARRIED_PREFILL_ARMS], the environment's
-/// overrides applied last, before the epoch reads it. Without it the epoch read
-/// [sparkflash_model::ModelProfile::default] wherever it asked `active_profile()`, so the
-/// profile's prefill settings (Inkling's `prefill.activation`, D155) were inert and only an
-/// environment override took effect.
-///
-/// Only the prefill section is taken: the rest of the carried file (Inkling's
-/// `decode.tensor_cores = false`) still describes its deleted crate arm, and the base has served
-/// without it, so taking it would change the served decode.
-///
-/// # Errors
-/// A profile that does not parse or whose environment override is refused, or a profile read
-/// before this boot installed one.
-fn install_carried_prefill(
-    checkpoint: Option<&std::path::Path>,
-    world: usize,
-) -> Result<(), String> {
-    let Some(checkpoint) = checkpoint else {
-        return Ok(());
-    };
-    let (plan, _) = super::checkpoint_plan(checkpoint, world)?;
-    let family = plan.family();
-    let Some(arm) = sparkflash_model::arm_for(plan.architecture())? else {
-        return Ok(());
-    };
-    if !CARRIED_PREFILL_ARMS.contains(&arm.id()) {
-        return Ok(());
-    }
-    let Some(toml) = arm.profile_toml() else {
-        return Ok(());
-    };
-    let carried = sparkflash_model::ModelProfile::from_toml(toml)
-        .map_err(|error| format!("the {family} profile: {error}"))?;
-    let mut profile = sparkflash_model::ModelProfile {
-        model: carried.model,
-        family: carried.family,
-        weights: carried.weights,
-        prefill: carried.prefill,
-        ..sparkflash_model::ModelProfile::default()
-    };
-    profile
-        .apply_process_env()
-        .map_err(|error| format!("the {family} profile: {error}"))?;
-    sparkflash_model::install_active(profile.clone());
-    if sparkflash_model::active_profile() != &profile {
-        return Err(format!(
-            "the {family} profile was read before the device boot installed it; its prefill \
-             settings would not apply"
-        ));
-    }
-    eprintln!(
-        "sparkflash serve: {family} carried prefill model={} prefill.activation={:?}",
-        profile.model.as_deref().unwrap_or("-"),
-        profile.prefill.activation
-    );
-    Ok(())
-}
-
 /// Runs one rank of the device serving group until its epoch ends.
 pub(super) fn run(
     options: &ServeOptions,
@@ -1707,7 +1636,8 @@ pub(super) fn run(
         eprintln!("sparkflash serve: {message}");
         return ExitCode::from(EXIT_REFUSED);
     }
-    if let Err(message) = install_carried_prefill(options.checkpoint.as_deref(), tp4.world_size) {
+    // The layout's whole profile, after the epoch's environment (doc 11 S3b, D228).
+    if let Err(message) = options.deployment.install_profile() {
         eprintln!("sparkflash serve: {message}");
         return ExitCode::from(EXIT_REFUSED);
     }
@@ -1924,10 +1854,11 @@ fn start_leader(
     };
     // The driver splits the `</think>` channel itself, so a format's layer lifts only the calls
     // (D184); DSML is parsed at the router.
-    // The checkpoint's stated defaults and its family profile's thinking recipe (D174, D192).
+    // The checkpoint's stated defaults and the installed profile's thinking recipe (D174, D192,
+    // doc 11 S3b).
     let sampling = super::sampling::served(
         Some(checkpoint),
-        &super::sampling::release_section(&architecture)?,
+        &sparkflash_model::active_profile().sampling,
     )?;
     let state = crate::serve::served_state(
         Arc::new(driver),

@@ -16,6 +16,8 @@
 
 schema = 1
 id = "qwen36-35b-a3b-fp8"
+# The carried profile the serve installs whole (doc 11 S3b, D228).
+profile = "qwen36_35b_a3b_fp8"
 
 [match]
 architectures = ["Qwen3_5MoeForConditionalGeneration"]

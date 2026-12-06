@@ -19,6 +19,8 @@
 
 schema = 1
 id = "glm5-next-fp8"
+# The carried profile the serve installs whole (doc 11 S3b, D228).
+profile = "glm53_flash"
 
 [match]
 architectures = ["Glm5NextForConditionalGeneration"]

@@ -58,6 +58,7 @@ pub mod packed_bf16;
 pub mod parts;
 pub mod prof;
 pub mod profile;
+pub mod profiles;
 pub mod prompt;
 pub mod prompt_ranks;
 pub mod sampler;

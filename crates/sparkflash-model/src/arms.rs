@@ -258,9 +258,7 @@ impl Arm for DeepSeek {
         &["deepseek_v41"]
     }
     fn profile_toml(&self) -> Option<&'static str> {
-        Some(include_str!(
-            "../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.toml"
-        ))
+        crate::profiles::text("deepseek_v41_flash")
     }
     fn default_context(&self) -> usize {
         V41_CONTEXT_TOKENS
@@ -326,9 +324,7 @@ impl Arm for Qwen {
         &["qwen4_exp", "qwen4_exp_text"]
     }
     fn profile_toml(&self) -> Option<&'static str> {
-        Some(include_str!(
-            "../../../models/profiles/qwen38_flash_next_nvfp4.toml"
-        ))
+        crate::profiles::text("qwen38_flash_next_nvfp4")
     }
     fn default_context(&self) -> usize {
         QWEN38_CONTEXT_TOKENS
@@ -399,12 +395,7 @@ impl Arm for QwenFp8 {
         &["qwen4_exp", "qwen4_exp_text"]
     }
     fn profile_toml(&self) -> Option<&'static str> {
-        // The FP8 release carries its own profile: it keeps version 2's token-kernel decode
-        // while the NVFP4 checkpoint declares version 3's tensor-core decode, and it has no
-        // [[config]] row to declare a movement of its own.
-        Some(include_str!(
-            "../../sparkflash-model-qwen4-exp/config/qwen38_flash_next_fp8.toml"
-        ))
+        crate::profiles::text("qwen38_flash_next_fp8")
     }
     fn default_context(&self) -> usize {
         QWEN38_CONTEXT_TOKENS
@@ -474,9 +465,7 @@ impl Arm for Qwen36 {
         &["qwen3_5_moe", "qwen3_5_moe_text"]
     }
     fn profile_toml(&self) -> Option<&'static str> {
-        Some(include_str!(
-            "../../../models/profiles/qwen36_35b_a3b_fp8.toml"
-        ))
+        crate::profiles::text("qwen36_35b_a3b_fp8")
     }
     fn default_context(&self) -> usize {
         QWEN36_CONTEXT_TOKENS
@@ -547,9 +536,7 @@ impl Arm for Qwen4Moe {
         &["qwen4_moe", "qwen4_moe_text"]
     }
     fn profile_toml(&self) -> Option<&'static str> {
-        Some(include_str!(
-            "../../../models/profiles/qwen4_35b_a3b_fp8.toml"
-        ))
+        crate::profiles::text("qwen4_35b_a3b_fp8")
     }
     fn default_context(&self) -> usize {
         QWEN4_35B_CONTEXT_TOKENS
@@ -609,7 +596,7 @@ impl Arm for Glm {
         &["glm5_next"]
     }
     fn profile_toml(&self) -> Option<&'static str> {
-        Some(include_str!("../../../models/profiles/glm53_flash.toml"))
+        crate::profiles::text("glm53_flash")
     }
     fn default_context(&self) -> usize {
         GLM53_CONTEXT_TOKENS
@@ -680,9 +667,7 @@ impl Arm for Dory {
         &["dory"]
     }
     fn profile_toml(&self) -> Option<&'static str> {
-        Some(include_str!(
-            "../../sparkflash-model-dory/config/dory1_0_4b_bf16.toml"
-        ))
+        crate::profiles::text("dory1_0_4b_bf16")
     }
     fn default_context(&self) -> usize {
         DORY1_0_4B_CONTEXT_TOKENS
@@ -751,7 +736,7 @@ impl Arm for Inkling {
         &["inkling2"]
     }
     fn profile_toml(&self) -> Option<&'static str> {
-        Some(include_str!("../../../models/profiles/inkling2_small.toml"))
+        crate::profiles::text("inkling2_small")
     }
     fn default_context(&self) -> usize {
         INKLING2_CONTEXT_TOKENS

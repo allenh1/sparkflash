@@ -22,6 +22,8 @@
 
 schema = 1
 id = "qwen4-moe-fp8"
+# The carried profile the serve installs whole (doc 11 S3b, D228).
+profile = "qwen4_35b_a3b_fp8"
 
 [match]
 architectures = ["Qwen4MoeForConditionalGeneration"]

@@ -788,31 +788,35 @@ pub fn install_active(profile: ModelProfile) {
 }
 
 /// The installed profile, or the environment-resolved default when no boot installed one.
+///
+/// # Panics
+/// No boot installed a profile and the process environment holds an override the profile
+/// refuses: the override is refused rather than ignored. A serve checks the environment when it
+/// parses its arguments, so it refuses by message before any read reaches here.
 #[must_use]
 pub fn active() -> &'static ModelProfile {
-    ACTIVE.get_or_init(|| {
-        let mut profile = ModelProfile::default();
-        if let Err(error) = profile.apply_process_env() {
-            // A process that did not install a profile still reads this one.  The refusal is
-            // loud here instead of being dropped: the overrides were applied before the error
-            // was returned, so the process keeps the operator's settings and sees the name it
-            // must change.
-            eprintln!("sparkflash: {error}");
-        }
-        profile
-    })
+    ACTIVE.get_or_init(environment_default)
 }
 
 /// The installed profile, or the environment-resolved default, without installing it: a read
 /// made before a boot has set its own environment (the serve's flag checks, ahead of the device
 /// epoch's speculation switch) must not freeze the process's profile without that switch.
 #[must_use]
+///
+/// # Panics
+/// As [active].
 pub fn peek() -> ModelProfile {
-    ACTIVE.get().cloned().unwrap_or_else(|| {
-        let mut profile = ModelProfile::default();
-        let _ = profile.apply_process_env();
-        profile
-    })
+    ACTIVE.get().cloned().unwrap_or_else(environment_default)
+}
+
+/// The default profile with the process environment's overrides; an override the profile
+/// refuses stops the process by name instead of being dropped.
+fn environment_default() -> ModelProfile {
+    let mut profile = ModelProfile::default();
+    if let Err(error) = profile.apply_process_env() {
+        panic!("the process environment's profile overrides: {error}");
+    }
+    profile
 }
 
 /// The environment overrides this module owns, with the typed field each sets.
@@ -2113,7 +2117,7 @@ probe = "hash"
     #[test]
     fn the_deepseek_profile_states_the_recipe() {
         let profile = ModelProfile::from_toml(include_str!(
-            "../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.toml"
+            "../../../models/profiles/deepseek_v41_flash.toml"
         ))
         .expect("DeepSeek's profile");
         assert_eq!(profile.sampling.thinking_temperature, Some(1.0));

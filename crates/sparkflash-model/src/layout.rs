@@ -115,6 +115,9 @@ pub struct Layout {
     pub image: Option<crate::image_processor::LayoutImage>,
     /// `schedule`: how the release's forward is scheduled across ranks (doc 11 S1b, D227).
     pub schedule: Schedule,
+    /// `profile`: the carried profile the serve installs whole, by file stem (doc 11 S3b,
+    /// [crate::profiles]). None serves the default profile.
+    pub profile: Option<String>,
 }
 
 /// How a release's forward is scheduled, as its layout states it (doc 11 S1b, D227).
@@ -718,6 +721,8 @@ struct RawLayout {
     image: Option<RawImage>,
     #[serde(default)]
     schedule: Option<String>,
+    #[serde(default)]
+    profile: Option<String>,
 }
 
 /// `[image]`, as the file spells it.
@@ -1471,6 +1476,18 @@ impl Layout {
                 .map(|image| read_image(origin, image))
                 .transpose()?,
             schedule: Schedule::read(origin, raw.schedule.as_deref())?,
+            profile: match raw.profile {
+                Some(stem) if crate::profiles::text(&stem).is_none() => {
+                    return Err(LayoutError::invalid(
+                        origin,
+                        format!(
+                            "profile {stem:?} names no carried profile (models/profiles/*.toml: {})",
+                            crate::profiles::stems().collect::<Vec<_>>().join(", ")
+                        ),
+                    ));
+                }
+                profile => profile,
+            },
         })
     }
 
@@ -4292,6 +4309,32 @@ model_types = ["synthetic"]
         assert_eq!(recurrent, ["dory1-4b.toml"]);
         let plain = Layout::parse("one", SOURCE).expect("the small layout parses");
         assert_eq!(plain.schedule, Schedule::Lanes, "lanes is the default");
+    }
+
+    /// Every shipped layout names a carried profile that parses (doc 11 S3b, D228).
+    #[test]
+    fn every_layout_names_a_profile_that_parses() {
+        for (name, text) in SHIPPED {
+            let layout = Layout::parse(name, text).expect("a shipped layout parses");
+            let stem = layout
+                .profile
+                .as_deref()
+                .unwrap_or_else(|| panic!("{} names no profile", layout.id));
+            crate::profiles::named(stem).unwrap_or_else(|error| panic!("{}: {error}", layout.id));
+        }
+    }
+
+    /// A profile no file carries is refused by name where the layout is read.
+    #[test]
+    fn an_unknown_profile_is_refused_by_name() {
+        let text = SOURCE.replace("id = \"one\"\n", "id = \"one\"\nprofile = \"nope\"\n");
+        let error = Layout::parse("one", &text).expect_err("an unknown profile is refused");
+        assert!(error.to_string().contains("\"nope\""), "{error}");
+        let text = SOURCE.replace("id = \"one\"\n", "id = \"one\"\nprofile = \"glm53_flash\"\n");
+        assert_eq!(
+            Layout::parse("one", &text).expect("it parses").profile.as_deref(),
+            Some("glm53_flash")
+        );
     }
 
     /// A schedule the reader does not know is refused by name, never read as the lanes.
