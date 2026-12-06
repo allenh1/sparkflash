@@ -427,7 +427,7 @@ fn evaluate(
                 inner: planned_inner,
                 ..
             }) if (planned_cols, planned_inner) == (*cols, *inner) => chain_b12x += 1,
-            Some(OperandLayout::B12x { .. }) => {
+            Some(OperandLayout::B12x { .. } | OperandLayout::B12xBf16 { .. }) => {
                 return Err(format!(
                     "{name}: the plan tiles a different geometry than the rank's {cols}x{inner}"
                 ));
@@ -488,7 +488,7 @@ fn evaluate(
                                 .map_or("stored", |format| format.scale_values().name())
                         ));
                     }
-                    Some(OperandLayout::B12x { .. }) => {
+                    Some(OperandLayout::B12x { .. } | OperandLayout::B12xBf16 { .. }) => {
                         return Err(format!(
                             "{scale_name}: a scale grid must be stored, not tiled"
                         ));
@@ -509,6 +509,21 @@ fn evaluate(
                     weight_bytes,
                     scale_bytes,
                 });
+            }
+            OperandLayout::B12xBf16 {
+                cols,
+                inner,
+                weight_bytes,
+            } => {
+                blocked.push(json!({
+                    "name": shard.name,
+                    "leaf": leaf,
+                    "reason": "BF16 host-weight attention projection has no FP8 B12x scale grid on the M=1 FP8 census",
+                    "layout": "b12x-bf16",
+                    "cols": cols,
+                    "inner": inner,
+                    "bytes": weight_bytes,
+                }));
             }
             OperandLayout::Stored { dtype, bytes } => {
                 blocked.push(json!({

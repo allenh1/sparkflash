@@ -1254,10 +1254,14 @@ impl DeviceLayer<'_> {
     ) -> Result<(), String> {
         let b = rows.b;
         let dim = self.dim;
+        let stored = crate::plan::operand(Some(layer), sparkflash_model::Part::MlaAttention).stored;
+        let bf16_weight =
+            stored.values() == sparkflash_model::format::FormatValues::Bf16 && stored.is_unscaled();
         let sp = self.sp_rows(rows, n);
         if sp.is_some() {
             self.rows_ar_wait(rows, n)?;
-            self.sp_derive(rows, b.ffn_x, 0, b.act_codes, b.act_scales, n)?;
+            let sp_normed = if bf16_weight { b.normed } else { 0 };
+            self.sp_derive(rows, b.ffn_x, sp_normed, b.act_codes, b.act_scales, n)?;
         }
         let weights = self.seam_layer(layer, "rows entry")?;
         self.rows_query_kv(rows, layer, p0, n)?;
@@ -2526,6 +2530,9 @@ impl DeviceLayer<'_> {
                     rows.q_cols as u64,
                 ],
             )?;
+            if self.is_index_source(layer) {
+                rows.quantise_bf16(self.cuda, b.q_normed, b.q_codes, b.q_scales, lora, n)?;
+            }
         } else {
             rows.quantise_bf16(self.cuda, b.q_normed, b.q_codes, b.q_scales, lora, n)?;
             gemv("wq_b", b.q_codes, b.q_scales, b.q, rows.q_cols, lora)?;

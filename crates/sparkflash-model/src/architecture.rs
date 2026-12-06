@@ -3161,10 +3161,16 @@ fn quantization(root: &Value) -> Result<Quantization, ConfigError> {
         })
         .map(DeclaredFormat::named)
         .or_else(|| modelopt_expert(config));
-    let expert_formats = expert_text
-        .as_deref()
-        .and_then(crate::format::block_part_formats)
-        .unwrap_or_default();
+    let expert_formats = match expert_text.as_deref() {
+        Some(text) if text.contains('@') || text.contains(',') => {
+            crate::format::block_part_formats(text).ok_or_else(|| {
+                ConfigError::Invalid(format!(
+                    "quantization_config.expert_dtype: malformed per-block range {text:?}"
+                ))
+            })?
+        }
+        _ => Vec::new(),
+    };
     // A producer name is not the arithmetic; ModelOpt records that in quant_algo.
     let method = match optional_string(config, "quant_method") {
         Some(name) if !names_the_producer(&name) => Some(name),

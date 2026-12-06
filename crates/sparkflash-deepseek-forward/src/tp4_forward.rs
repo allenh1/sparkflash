@@ -776,6 +776,19 @@ pub fn attention_plan_from_plan(
                     weight_bytes: Some(weight_bytes),
                     scale_bytes: Some(scale_bytes),
                 },
+                Some(OperandLayout::B12xBf16 {
+                    cols,
+                    inner,
+                    weight_bytes,
+                }) => AttentionOperandPlan {
+                    name: (*name).to_string(),
+                    dtype,
+                    layout: "b12x-bf16",
+                    launchable: false,
+                    b12x_geometry: Some((cols, inner)),
+                    weight_bytes: Some(weight_bytes),
+                    scale_bytes: Some(0),
+                },
                 Some(OperandLayout::Stored { .. }) | None => AttentionOperandPlan {
                     name: (*name).to_string(),
                     dtype,
@@ -852,6 +865,13 @@ pub fn attention_operand_census(
                 entry.3 += scale_bytes;
                 if projection {
                     projection_b12x += 1;
+                }
+            }
+            OperandLayout::B12xBf16 { weight_bytes, .. } => {
+                entry.1 += 1;
+                entry.2 += weight_bytes;
+                if projection {
+                    projection_stored += 1;
                 }
             }
             OperandLayout::Stored { .. } => {
@@ -8530,6 +8550,24 @@ fn planned_b12x_geometry(
     }
 }
 
+#[cfg(feature = "cuda")]
+fn planned_attention_geometry(
+    plan: &sparkflash_device::resident::ResidentPlan,
+    name: &str,
+) -> Result<(usize, usize), String> {
+    match plan.operand_layout(name) {
+        Some(
+            sparkflash_device::resident::OperandLayout::B12x { cols, inner, .. }
+            | sparkflash_device::resident::OperandLayout::B12xBf16 { cols, inner, .. },
+        ) => Ok((cols, inner)),
+        Some(other) => Err(format!(
+            "layer device: {name} is planned as {}; a B12x or B12x-BF16 operand is required",
+            other.as_str()
+        )),
+        None => Err(format!("layer device: the rank plan does not carry {name}")),
+    }
+}
+
 /// Runs the layer-0 wq_a and wkv dense B12x projections from the B12x arena weights.
 ///
 /// Loads a WS-D addition's cubin from the window's staged directory and fails closed unless the
@@ -12492,8 +12530,7 @@ impl<'a> DeviceLayer<'a> {
                         out_geometry.wo_b_shape(),
                     ),
                 ] {
-                    let got = planned_b12x_geometry(plan, name)
-                        .map_err(|error| format!("layer device: {error}"))?;
+                    let got = planned_attention_geometry(plan, name)?;
                     if got != want {
                         return Err(format!(
                             "layer device: {name} is planned {got:?}, the per-rank geometry is {want:?}"

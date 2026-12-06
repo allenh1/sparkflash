@@ -1104,11 +1104,15 @@ mod released {
             sparkflash_model::format::FormatValues::Bf16 => format.is_unscaled(),
             _ => false,
         };
+        let has_range = quant.expert_dtype.contains('@') || quant.expert_dtype.contains(',');
         let ranges = sparkflash_model::format::block_part_formats(&quant.expert_dtype);
-        let expert_ok = acceptable(expert)
-            && ranges
+        let expert_ok = if has_range {
+            ranges
                 .as_ref()
-                .is_none_or(|ranges| ranges.iter().all(|range| acceptable(range.format)));
+                .is_some_and(|ranges| ranges.iter().all(|range| acceptable(range.format)))
+        } else {
+            acceptable(expert)
+        };
         if !expert_ok {
             return Err(ConfigError::Invalid {
                 field: "quantization_config.expert_dtype",
@@ -1260,5 +1264,24 @@ mod tests {
             StoredFormat::MXFP8_ROW_32,
             "row-scaled MXFP8 experts always use block 32 even when dense uses 128-tile FP8"
         );
+    }
+
+    #[test]
+    fn malformed_expert_dtype_range_is_refused() {
+        for bad in [
+            "nvfp4-qwen@0-3,invalid@4-7",
+            "nvfp4-qwen@0-3,mx-fp8-row@4-",
+            "nvfp4-qwen@0-3,",
+        ] {
+            let mut value: serde_json::Value = serde_json::from_str(include_str!(
+                "../../sparkflash-deepseek-forward/tests/fixtures/second-shape/config.json"
+            ))
+            .expect("second-shape json");
+            value["quantization_config"]["expert_dtype"] = serde_json::json!(bad);
+            assert!(
+                ModelConfig::from_json(&value.to_string()).is_err(),
+                "malformed range {bad:?} must be refused"
+            );
+        }
     }
 }

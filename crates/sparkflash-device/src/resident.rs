@@ -401,6 +401,15 @@ pub enum OperandLayout {
         /// The scale-grid bytes (`ceil(cols/32) * ceil(inner/32)`).
         scale_bytes: u64,
     },
+    /// Unscaled BF16 weights in 32x32 B12x host-weight order (`OB_W_BF16`), with no scale grid.
+    B12xBf16 {
+        /// Output rows (the kernel's `cols`; the checkpoint's first stored dimension).
+        cols: usize,
+        /// Reduction width (the kernel's `inner`; the checkpoint's second stored dimension).
+        inner: usize,
+        /// The tiled BF16 weight bytes (`mxfp8_ref::b12x_buffer_bytes(cols, inner) * 2`).
+        weight_bytes: u64,
+    },
     /// Bytes read as stored: no B12x tiling and no scale grid (a host seam, an FP4 expert matrix,
     /// or a stored-dtype weight that only a stored kernel may read).
     Stored {
@@ -415,7 +424,7 @@ impl ResidentShard {
     /// The device operand layout this planned tensor offers, from the plan record only.
     #[must_use]
     pub fn operand_layout(&self) -> OperandLayout {
-        use crate::arena::b12x_layout;
+        use crate::arena::{b12x_hostw_layout, b12x_layout};
         match b12x_layout(self) {
             Some((cols, inner, block)) => OperandLayout::B12x {
                 cols,
@@ -424,9 +433,17 @@ impl ResidentShard {
                 weight_bytes: sparkflash_kernels::mxfp8_ref::b12x_buffer_bytes(cols, inner) as u64,
                 scale_bytes: (cols.div_ceil(block) * inner.div_ceil(block)) as u64,
             },
-            None => OperandLayout::Stored {
-                dtype: self.dtype.clone(),
-                bytes: self.shard_bytes,
+            None => match b12x_hostw_layout(self) {
+                Some((cols, inner)) => OperandLayout::B12xBf16 {
+                    cols,
+                    inner,
+                    weight_bytes: (sparkflash_kernels::mxfp8_ref::b12x_buffer_bytes(cols, inner)
+                        * 2) as u64,
+                },
+                None => OperandLayout::Stored {
+                    dtype: self.dtype.clone(),
+                    bytes: self.shard_bytes,
+                },
             },
         }
     }
@@ -444,6 +461,7 @@ impl OperandLayout {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::B12x { .. } => "b12x",
+            Self::B12xBf16 { .. } => "b12x-bf16",
             Self::Stored { .. } => "stored",
         }
     }
@@ -503,7 +521,7 @@ pub fn check_operand_bind(
                 ));
             }
         }
-        OperandLayout::Stored { .. } => {
+        OperandLayout::B12xBf16 { .. } | OperandLayout::Stored { .. } => {
             if weight_pointer == 0 {
                 return Err(format!(
                     "{}: plan says {} but the bind left a null weight pointer; refusing to launch",
@@ -1411,5 +1429,30 @@ mod tests {
         assert!(refusal.contains("stored"), "{refusal}");
         assert!(refusal.contains("distinct scale pointer"), "{refusal}");
         assert!(refusal.contains("refusing to launch"), "{refusal}");
+    }
+
+    #[test]
+    fn bf16_attention_weight_with_format_is_b12x_bf16_operand() {
+        let mut shard = shard_named(
+            &ResidentPlan::plan(
+                0,
+                4,
+                vec![entry("layers.0.attn.wq_a.weight", "BF16", &[128, 64])],
+            )
+            .expect("plan"),
+            "layers.0.attn.wq_a.weight",
+        )
+        .clone();
+        shard.format = Some(sparkflash_model::format::StoredFormat::BF16);
+        assert_eq!(
+            shard.operand_layout(),
+            OperandLayout::B12xBf16 {
+                cols: 128,
+                inner: 64,
+                weight_bytes: (128 * 64 * 2) as u64,
+            }
+        );
+        assert!(check_operand_bind(&shard, 0x1000, 0x1000).is_ok());
+        assert!(check_operand_bind(&shard, 0x1000, 0x2000).is_err());
     }
 }

@@ -198,6 +198,9 @@ impl PlanIndex {
     pub fn b12x_geometry(&self, name: &str) -> Result<(usize, usize), String> {
         match self.operand_layout(name) {
             Some(OperandLayout::B12x { cols, inner, .. }) => Ok((cols, inner)),
+            Some(OperandLayout::B12xBf16 { .. }) => Err(format!(
+                "layer-0 query path: {name} is planned as b12x-bf16; an FP8 B12x operand is required for the M=1 FP8 path"
+            )),
             Some(other) => Err(format!(
                 "layer-0 query path: {name} is planned as {}; a B12x operand is required",
                 other.as_str()

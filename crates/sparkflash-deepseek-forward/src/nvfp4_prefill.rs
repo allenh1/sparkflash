@@ -85,7 +85,7 @@ impl Nvfp4Kernels {
     /// # Errors
     /// A staged cubin that cannot be read, verified or resolved, or one missing a symbol.
     pub fn load(dir: &Path, cuda: &Cuda) -> Result<Option<Self>, String> {
-        let Some((_name, bytes)) = staged(dir)? else {
+        let Some(bytes) = staged(dir)? else {
             return Ok(None);
         };
         let mut modules = Vec::with_capacity(8);
@@ -167,28 +167,24 @@ impl Nvfp4Kernels {
 }
 
 /// The cubin name candidates, in the order a staged directory is asked.
-const CANDIDATES: [&str; 4] = [
-    "nvfp4_prefill_sm121_qwen",
-    "nvfp4_prefill_sm121_i512",
-    "nvfp4_prefill_sm121_i256",
-    "nvfp4_prefill_sm121_i128",
-];
+const SHAPE_STEMS: [&str; 5] = ["qwen", "inkling", "i512", "i256", "i128"];
 
-fn staged(dir: &Path) -> Result<Option<(&'static str, Vec<u8>)>, String> {
-    for name in CANDIDATES {
-        let path = sparkflash_device::cubins::cubin_path(dir, name);
+fn staged(dir: &Path) -> Result<Option<Vec<u8>>, String> {
+    for stem in SHAPE_STEMS {
+        let name = format!("nvfp4_prefill_sm121_{stem}");
+        let path = sparkflash_device::cubins::cubin_path(dir, &name);
         if !path.is_file() {
             continue;
         }
         let bytes = std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-        if let Some(pin) = sparkflash_kernels::baseline::pin(name)? {
+        if let Some(pin) = sparkflash_kernels::baseline::pin(&name)? {
             sparkflash_device::cubins::verify_bytes(&bytes, &pin)?;
         } else if !crate::plan::unpinned_second_shape() {
             // An unpinned NVFP4 cubin is a second-shape or development build. A released run
             // leaves it unloaded and the format branch refuses by name if the checkpoint needs it.
             continue;
         }
-        return Ok(Some((name, bytes)));
+        return Ok(Some(bytes));
     }
     Ok(None)
 }

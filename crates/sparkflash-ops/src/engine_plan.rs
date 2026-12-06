@@ -787,6 +787,7 @@ fn stored_formats(
                 arranged(tensor.dtype, format),
                 elements,
             );
+            continue;
         }
         let Some(format) = format else {
             continue;

@@ -336,7 +336,7 @@ impl MoeDeviceBackendImpl {
             if path.is_file() {
                 let bytes =
                     std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-                if std::env::var_os("SPARKFLASH_UNPINNED_SECOND_SHAPE").is_none()
+                if !crate::plan::unpinned_second_shape()
                     && let Some(pin) = sparkflash_kernels::baseline::pin("opt_mma_sm121")?
                 {
                     sparkflash_device::cubins::verify_bytes(&bytes, &pin)?;
@@ -1052,26 +1052,6 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
             ));
         }
         let tokens = x.len() / dim;
-        if !inter.is_multiple_of(RANKS) {
-            return Err(err(
-                "device routed MoE",
-                format!("intermediate width {inter} is not four rank slices"),
-            ));
-        }
-        let width = inter / RANKS;
-        // The A8 staging row is the compiled instance's, not a released constant: a shape the
-        // instance table does not prove is refused here, before any allocation.
-        let padded = sparkflash_ops::parts::routed_padded(crate::plan::hidden(), width).ok_or_else(
-            || {
-                err(
-                    "device routed MoE",
-                    format!(
-                        "no routed instance was compiled at hidden {} with a {width}-wide rank intermediate",
-                        crate::plan::hidden()
-                    ),
-                )
-            },
-        )?;
         let rows = tokens * top_k;
         let staging = std::time::Instant::now();
         let mut ptrs: Vec<Deviceptr> = Vec::new();
@@ -1206,11 +1186,10 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
         };
         if routed_format.has_scale(sparkflash_model::format::ScaleKind::Group) {
             let mut weight_bytes = vec![0u8; rows * 4];
-            self.cuda
-                .copy_dtoh(&mut weight_bytes, &weights_d)
-                .map_err(drv)?;
+            let copy_res = self.cuda.copy_dtoh(&mut weight_bytes, &weights_d);
             let refs: Vec<&Deviceptr> = ptrs.iter().collect();
             self.cuda.free_buffers(&refs);
+            copy_res.map_err(drv)?;
             let weights: Vec<f32> = weight_bytes
                 .as_chunks::<4>()
                 .0
@@ -1247,11 +1226,10 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
         };
         if routed_format.same_arithmetic(StoredFormat::MXFP8_ROW_32) {
             let mut weight_bytes = vec![0u8; rows * 4];
-            self.cuda
-                .copy_dtoh(&mut weight_bytes, &weights_d)
-                .map_err(drv)?;
+            let copy_res = self.cuda.copy_dtoh(&mut weight_bytes, &weights_d);
             let refs: Vec<&Deviceptr> = ptrs.iter().collect();
             self.cuda.free_buffers(&refs);
+            copy_res.map_err(drv)?;
             let routing: Vec<f32> = weight_bytes
                 .as_chunks::<4>()
                 .0
@@ -1289,6 +1267,29 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
                 ),
             ));
         }
+        if !inter.is_multiple_of(RANKS) {
+            let refs: Vec<&Deviceptr> = ptrs.iter().collect();
+            self.cuda.free_buffers(&refs);
+            return Err(err(
+                "device routed MoE",
+                format!("intermediate width {inter} is not four rank slices"),
+            ));
+        }
+        let width = inter / RANKS;
+        // The A8 staging row is the compiled instance's, not a released constant: a shape the
+        // instance table does not prove is refused here, before any allocation.
+        let Some(padded) = sparkflash_ops::parts::routed_padded(crate::plan::hidden(), width)
+        else {
+            let refs: Vec<&Deviceptr> = ptrs.iter().collect();
+            self.cuda.free_buffers(&refs);
+            return Err(err(
+                "device routed MoE",
+                format!(
+                    "no routed instance was compiled at hidden {} with a {width}-wide rank intermediate",
+                    crate::plan::hidden()
+                ),
+            ));
+        };
         let expert_bytes: usize = experts.iter().map(Expert::bytes).sum();
         staged_bytes += expert_bytes as u64;
         host_bytes += expert_bytes as u64;
