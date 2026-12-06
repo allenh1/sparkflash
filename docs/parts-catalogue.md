@@ -52,7 +52,7 @@ quantiser, and the decode image exports a decode body beside a prefill projectio
 * `name` - the exported symbol the driver loads;
 * `precisions` - a `PrecisionMask` of the operand classes that symbol accepts;
 * `phase` - `Both`, `Prefill` or `Decode`;
-* `format` - the `StoredFormat` this body decodes when it reads a stored tensor (derived from `kernels/instances.toml` or stated explicitly).
+* `format` - the `StoredFormat` this body decodes when it reads a stored tensor (derived from `kernels/instances.toml` or stated explicitly). A symbol the build gives no row has `None`, which the resolver accepts only after every exactly-keyed symbol of that part has been tried.
 
 The resolver selects a symbol only when that symbol's own mask contains the requested precision
 and its own phase serves the requested pass. `q4e_gemm_bf16` cannot satisfy an NVFP4 request

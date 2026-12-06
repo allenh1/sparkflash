@@ -314,8 +314,10 @@ the block one scale covers, the scale kinds (power-of-two grid, tile scale, row 
 tensor-wide scale) and the layout (row-major, 32-tile, packed) — converted once from the release's
 declaration at the layout boundary and carried by the plan (`PartRequirement::format`) to the
 resolver (`ResolvedKernel::format`). `Precision` gains `MxFp4` and no longer folds it into
-`NvFP4`. Every catalogue symbol carries the format its build recorded, from the instance list
-(all 730 instance entries state one), and the resolver refuses a symbol of another arithmetic; DeepSeek's
+`NvFP4`. Every catalogue symbol an instance row builds carries the format that row recorded (all
+730 entries state one) and the resolver prefers an exactly-keyed symbol; the embedded Qwen/GLM/
+Inkling bodies have no instance row and are keyed only by precision and pass, so they answer as a
+fallback and never ahead of a built body of the same part; DeepSeek's
 masks were corrected from what each source reads, and a part whose compressor tensors are shared
 across blocks takes the format of the tensor rather than the block's class. The scan row prints
 the format and names a format with no body as "not built". The forward's own dtype checks are
