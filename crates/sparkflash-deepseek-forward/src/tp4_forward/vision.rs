@@ -695,6 +695,14 @@ impl DeviceLayer<'_> {
             .is_some_and(|vision| vision.current.is_some())
     }
 
+    /// Whether the chunk's span rows reached the stream through the exchanged gather (the tower
+    /// rank's [Self::vision_inject]) rather than as runs every rank widens itself.
+    pub(super) fn vision_rows_exchanged(&self) -> bool {
+        self.vision.as_ref().is_some_and(|vision| {
+            vision.current.is_some_and(|count| count > 0) && vision.runs.is_empty()
+        })
+    }
+
     /// When every rank runs the tower: the chunk's image rows to widen after the embedding, as
     /// runs over the encoded images' rows, and the device ids they index by. Empty when the chunk
     /// has none.

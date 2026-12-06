@@ -1050,6 +1050,25 @@ impl DeviceLayer<'_> {
                     n,
                 )
                 .map_err(what)?;
+            // The producer scatters an image's rows into the normed embedding, so a prefill
+            // chunk's image rows overwrite their placeholders' normed rows: the norm is the
+            // text's alone. The runs are offsets into the walk's own stream.
+            if self.vision_rows_exchanged() {
+                return Err(format!(
+                    "rows layer {layer}: this stack norms its embedding and the chunk's image \
+                     rows came through the exchanged gather, before the norm; the producer \
+                     writes them after it"
+                ));
+            }
+            if stream.0 == rows.b.stream {
+                self.widen_image_rows(&cx, block_rows.wide.0, n)
+                    .map_err(|error| format!("rows layer {layer}: {error}"))?;
+            } else if !self.vision_image_runs()?.1.is_empty() {
+                return Err(format!(
+                    "rows layer {layer}: a chunk with image rows embedded into a stream other \
+                     than the walk's"
+                ));
+            }
             self.cuda
                 .copy_dtod_async(&stream, &block_rows.wide, n * dim * 4)?;
         }
