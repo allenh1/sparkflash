@@ -1,6 +1,6 @@
 # Milestone 7: Laguna-S-2.1 and its DFlash drafter on the base
 
-Status: **L1-L4 done 2026-12-06 (D240-D243); L5 next.** The owner picked the release: Laguna-S-2.1 with its DFlash drafter,
+Status: **L1-L7 done 2026-12-06 (D240-D253); L8, the battery, next.** The owner picked the release: Laguna-S-2.1 with its DFlash drafter,
 served on the KV pool. The owner gave autonomous authority for milestones 6 and 7 on 2026-12-05.
 Each decision below is recorded in `docs/DECISIONS.md`, to be reviewed.
 
@@ -231,6 +231,10 @@ bits, in one window.
     arithmetic (the release's model class streamed one decoder layer at a time) at 98.94% top-1
     and 1.69e-02 mean absolute NLL over 941 positions. Plain decode on build `d01d2850`, 256
     tokens a stream: 30.0-31.2 tok/s alone, 66.8-66.9 four at once, 73.1-76.0 eight at once.
+    Eight at once is six: beside production the window's lanes get 2,572 MiB a rank (0.82 of
+    the tightest node), and each running sequence is promised a 4,096-row reply in 2 MiB chunks
+    over 48 layers, so the seventh and eighth wait for a stream to end (about 19 s to first
+    token). A serve with the node to itself has several times the budget.
 * **L6. The pool.** G8, and the pool leg of the parity gate (D221) on the tiny Laguna and the real
   release. The cache sizes each layer by its own reach: a sliding layer holds a ring of 512 rows
   (plus the verify block), a full layer the whole window. At 1M positions the 12 full layers'
@@ -238,6 +242,18 @@ bits, in one window.
   sliding layers' rings are what keep the window inside memory. A pool page keeps the full layers'
   rows and the sliding layers' last 512, which is everything a resumed lane's cold prefill would
   have left in its rings.
+  * Done 2026-12-06 (D253). The sliding grouped-query layers' keys and values are window rings,
+    as a relative block's windowed layer's are, and a resume point carries their window (the
+    window plus the first key tile's rows). A sequence now adds 12,576 bytes a position past its
+    windows, against 49,440 with every position kept: one of 262,160 positions holds up to
+    4,106 MiB on its way instead of 12,290, and a 2,572 MiB lane budget backs one of 126,976
+    positions instead of 51,200.
+  * The base parity gate passes 12/12 with lanes, the pool and the partial-resume leg, the tiny
+    Laguna included (window w11).
+  * On the release (window w11c), a 30,063-id prompt whose rings slid past 16,384 rows answers
+    bit for bit as the build that keeps every position. A 30,093-id prompt that resumes 30,062
+    positions from the pool (1,486 MiB in 0.91 s) answers bit for bit as the same prompt whole,
+    in 2.8 s against 19.8 s.
 * **L7. The drafter.** Read vLLM's `laguna_dflash` and write the drafter's facts into
   `models/drafters/`. Run its forward on the host against a transformers-style reference of the
   drafter, then on the device. Done when it serves losslessly: greedy output equals the undrafted
