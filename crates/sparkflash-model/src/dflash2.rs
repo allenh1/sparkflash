@@ -938,8 +938,8 @@ mod tests {
     };
 
     /// The release runs as Laguna's form: its causal block cut to the rows the GEMVs take, its
-    /// sliding layers on Laguna's sliding rotary (the class file's default, not the top-level
-    /// base), and one candidate a row.
+    /// sliding layers on the top-level rotary base (as vLLM serves it, D252), and one candidate
+    /// a row.
     #[test]
     fn the_laguna_drafter_parses_in_its_own_form() {
         let config = Dflash2Config::from_json(LAGUNA).expect("the Laguna drafter parses");
@@ -948,7 +948,7 @@ mod tests {
         assert!(config.causal);
         assert_eq!(config.window_left, 511);
         assert_eq!(config.ring_positions(), 520);
-        assert!((config.rope_theta - 10_000.0).abs() < f64::EPSILON);
+        assert!((config.rope_theta - 500_000.0).abs() < f64::EPSILON);
         assert_eq!(config.feature_width(), 6 * 3072);
         assert_eq!((config.q_width(), config.kv_width()), (9216, 1024));
         assert_eq!(config.conv_taps_width(), 0);
@@ -975,7 +975,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stated_sliding_rotary_wins_over_the_class_default() {
+    fn a_stated_sliding_rotary_wins_over_the_top_level_base() {
         let stated = LAGUNA.replace(
             "\"rope_theta\": 500000.0,",
             "\"rope_theta\": 500000.0, \"rope_parameters\": {\"sliding_attention\": \
