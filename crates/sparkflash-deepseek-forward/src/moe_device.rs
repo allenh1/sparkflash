@@ -444,6 +444,19 @@ impl MoeDeviceBackendImpl {
                 format!("dim {dim} and intermediate {inter} must be positive multiples of 32"),
             ));
         }
+        // This proof path gathers an expert's whole matrix from the checkpoint; it has no
+        // per-rank slice, so on a split plan every rank would add the global expert and the
+        // layer sum would be a multiple of the right answer. Refusing by name is the honest
+        // gate until the rows are sliced like `ffn_mxfp8_row` does.
+        if crate::plan::world() > 1 {
+            return Err(err(
+                "device routed NVFP4 experts",
+                format!(
+                    "this NVFP4 proof path reads one rank's whole expert; the {}-rank split is not implemented, so the layer refuses instead of summing the global expert on every rank",
+                    crate::plan::world()
+                ),
+            ));
+        }
         let qwen = format.tensor_wide() == NvFp4Wide::Qwen;
         let mut allocated = 0usize;
         let mut ptrs = Vec::new();

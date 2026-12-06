@@ -246,6 +246,19 @@ fn generate() -> String {
             );
             continue;
         }
+        // The NVFP4 expert wrappers are staged rather than catalogued, but the table still has
+        // to say which cubin proves which (hidden, rank intermediate): the loader picks by that
+        // pair. Collected before the catalogue-key skip so an unclaimed row still records it.
+        if table.get("source").and_then(toml::Value::as_str) == Some("nvfp4_prefill_sm121.cu")
+            && let Some(hidden) = positive("hidden")
+            && let Some(intermediate) = positive("intermediate")
+            && let Some(cubin) = table.get("cubin").and_then(toml::Value::as_str)
+        {
+            nvfp4_prefill_cubins
+                .entry((hidden, intermediate))
+                .or_default()
+                .insert(cubin.to_owned());
+        }
         let Some(key) = table.get("catalogue").and_then(toml::Value::as_str) else {
             continue;
         };
@@ -476,15 +489,7 @@ fn generate() -> String {
                 .or_default()
                 .insert(padded);
         }
-        if table.get("source").and_then(toml::Value::as_str) == Some("nvfp4_prefill_sm121.cu")
-            && let Some(intermediate) = positive("intermediate")
-            && let Some(cubin) = table.get("cubin").and_then(toml::Value::as_str)
-        {
-            nvfp4_prefill_cubins
-                .entry((width, intermediate))
-                .or_default()
-                .insert(cubin.to_owned());
-        }
+
         if let Some(multiple) = table.get("intermediate_multiple") {
             let multiple = multiple
                 .as_integer()
