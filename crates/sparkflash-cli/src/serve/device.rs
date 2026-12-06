@@ -1888,7 +1888,7 @@ mod tests {
         // A direct `--tp4-device DIR` launch (the world-1 command) need not also export
         // SPARKFLASH_CUBINS. The gate must take the directory from the flag, or the DeepSeek
         // run-time image is judged unloadable and the run refuses before it opens a cubin.
-        // SAFETY: this test is the only reader of the variable in this process.
+        // SAFETY: every test in this binary tolerates the variable being unset.
         unsafe { std::env::remove_var(sparkflash_ops::parts::CUBIN_DIR_ENV) };
         let dir = tempfile::tempdir().expect("a temporary checkpoint");
         std::fs::write(

@@ -2834,12 +2834,16 @@ pub const CATALOGUE: &[PartKernel] = &[
         Part::Engram,
         Image::Deepseek,
         &[
+            // Each Engram body reads its own stored form: the embedding table is row-scaled and
+            // the key/value projection is a 32 x 32 grid. Naming them keeps the format key total
+            // for this entry, so a requirement cannot resolve the other arrangement's body.
             KernelSymbol::both(
                 "engram_embed_sm121",
                 &[Precision::MxFp8, Precision::Bf16, Precision::Fp8E4M3],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
-            ),
+            )
+            .decoding(StoredFormat::MXFP8_ROW_32),
             KernelSymbol::both(
                 "engram_gate_write_sm121",
                 &[Precision::MxFp8, Precision::Bf16, Precision::Fp8E4M3],
@@ -2851,7 +2855,8 @@ pub const CATALOGUE: &[PartKernel] = &[
                 &[Precision::MxFp8, Precision::Bf16, Precision::Fp8E4M3],
                 ComputeClass::Elementwise,
                 RowBand::ALL,
-            ),
+            )
+            .decoding(StoredFormat::MXFP8_32),
             KernelSymbol::both(
                 "engram_write_bf16",
                 &[Precision::Bf16],
