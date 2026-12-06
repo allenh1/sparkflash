@@ -41,9 +41,10 @@
 //! test.
 //!
 //! The released document carries no `first_k_dense_replace`, `n_group` or `topk_group`, and neither
-//! does the runtime one: they are DeepSeek-V3-era fields, every V4.1 block is a MoE block
-//! (model.py:929) and the gate is an ungrouped top-k over all routed experts (model.py:808-823), so
-//! nothing in this crate needs them. `gate.bias_vl` is absent for a different reason: it is a tensor
+//! does the runtime one: they are DeepSeek-V3-era fields, every released V4.1 block is a MoE block
+//! (model.py:929) and the gate is an ungrouped top-k over all routed experts (model.py:808-823). A
+//! document that does carry `first_k_dense_replace` (with the dense `intermediate_size`) gets that
+//! many leading blocks whose FFN is one dense gated MLP; the grouped gate stays unread. `gate.bias_vl` is absent for a different reason: it is a tensor
 //! rather than a config field, present only where the vision tower exists (model.py:807), and the
 //! text path never reads it (forward/moe.rs:461).
 
@@ -61,6 +62,16 @@ fn default_weight_scale() -> String {
     "ue8m0".to_owned()
 }
 
+/// Whether `block` is the released grid's, which the open manifest leaves out as it always did.
+fn is_default_weight_block(block: &usize) -> bool {
+    *block == default_weight_block()
+}
+
+/// Whether `scale` is the released grid's, which the open manifest leaves out as it always did.
+fn is_default_weight_scale(scale: &str) -> bool {
+    scale == default_weight_scale()
+}
+
 use sparkflash_model::format::{FormatLayout, StoredFormat};
 use sparkflash_weights::linalg::ScaleGrid;
 
@@ -76,23 +87,15 @@ impl ModelConfig {
 
     /// The routed experts' stored format, as the checkpoint declares it.
     ///
-    /// A 4-bit release names its own convention: `nvfp4-qwen` is one E4M3 scale a 16-value
-    /// group with a weight global and an activation global, `nvfp4-inkling` is the same group
+    /// A 4-bit release names its own convention: `nvfp4-folded` is one E4M3 scale a 16-value
+    /// group with a weight global and an activation global, `nvfp4-outer` is the same group
     /// scale with a per-expert amax and outer denominator, and `fp4` is the released row-scaled
     /// MXFP4.
     #[must_use]
     pub fn expert_format(&self) -> StoredFormat {
-        // A joint declaration's scalar is its first range's arithmetic, never the first
-        // substring that names a 4-bit one: `bf16@0-3,nvfp4-qwen@4-7` is one bf16 range first.
-        if let Some(first) = self
-            .expert_formats()
-            .and_then(|formats| formats.first().copied())
-        {
-            return first.format;
-        }
         let block = if self.expert_dtype.contains("nvfp4") {
             16
-        } else if self.expert_dtype.contains("fp4") || self.expert_dtype.contains("mx-fp8-row") {
+        } else if self.expert_dtype.contains("fp4") {
             32
         } else {
             self.weight_block
@@ -102,7 +105,7 @@ impl ModelConfig {
 
     /// The per-layer expert formats a joint declaration states, when it states ranges.
     ///
-    /// `expert_dtype: "nvfp4-qwen@0-3,mx-fp8-row@4-7"` is one format a range; a plain
+    /// `expert_dtype: "nvfp4-folded@0-3,mx-fp8-row@4-7"` is one format a range; a plain
     /// `expert_dtype` is no list and every layer takes [Self::expert_format].
     #[must_use]
     pub fn expert_formats(&self) -> Option<Vec<sparkflash_model::format::BlockPartFormat>> {
@@ -115,6 +118,19 @@ impl ModelConfig {
     /// rather than reading the nearest arithmetic.
     #[must_use]
     pub fn expert_format_at(&self, layer: usize) -> Option<StoredFormat> {
+        self.expert_format_at_layer(layer)
+    }
+
+    /// The activation rule `layer`'s routed experts apply to their inputs, `None` for wide ones.
+    #[must_use]
+    pub fn expert_activation_at(
+        &self,
+        layer: usize,
+    ) -> Option<sparkflash_model::format::ActivationRule> {
+        self.expert_activations.get(layer).copied().flatten()
+    }
+
+    fn expert_format_at_layer(&self, layer: usize) -> Option<StoredFormat> {
         match self.expert_formats() {
             Some(formats) => formats
                 .into_iter()
@@ -192,6 +208,388 @@ pub const V41_FLASH_RUNTIME_CONFIG: &str =
 
 pub use sparkflash_weights::ConfigError;
 
+/// A grouped-query layer's geometry in a DeepSeek-shaped stack (`gqa_attn_config`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct GqaGeometry {
+    /// Query heads.
+    pub heads: usize,
+    /// Key/value heads.
+    pub kv_heads: usize,
+    /// One head's width.
+    pub head_dim: usize,
+    /// The floats of a head that rotate: every one (the stack's `partial_rotary_factor` is MLA's).
+    pub rotary: usize,
+    /// The rotary base: the stack's `rope_theta`, unscaled (the stack's YaRN is MLA's).
+    pub theta: f64,
+    /// The attention output is multiplied by an activation of the query projection's gate half
+    /// (`attn_output_gate`; the activation is the layout's `gqa_attention.gate_activation`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gated: bool,
+    /// The q/k norm weights are zero-centred, `norm(x) * (1 + weight)` (the layout's
+    /// `rms_norm.weight = zero_centred`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub zero_centred: bool,
+    /// The multimodal rotary's sections over the rotated half-width (`mrope_section`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mrope_section: Option<[usize; 3]>,
+    /// Whether the query and key heads each take an RMSNorm over `head_dim` before the rotary
+    /// (the layout's `gqa_attention.qk_norm`); `None` where the layout states nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qk_norm: Option<bool>,
+}
+
+impl GqaGeometry {
+    /// Refuse, by name, a stated form the base's grouped body cannot run faithfully: a gated
+    /// attention whose layout states no q/k norm (the producer's gated attention normalises both,
+    /// and running without would drop it silently), and the multimodal rotary over positions that
+    /// are not a text token's. A text token's three positions are equal, so its sections turn as
+    /// the plain rotary does; `text_only` says the caller feeds text positions alone.
+    ///
+    /// # Errors
+    /// The unrunnable forms, joined into one refusal that names `site`.
+    pub fn refuse_unbuilt(&self, site: &str, text_only: bool) -> Result<(), String> {
+        let mut unbuilt = Vec::new();
+        if self.gated && self.qk_norm.is_none() {
+            unbuilt.push(
+                "an output-gated attention whose layout states no q/k norm (gqa_attention.qk_norm)",
+            );
+        }
+        if self.mrope_section.is_some() && !text_only {
+            unbuilt.push("the multimodal rotary over image positions (gqa_mrope_section)");
+        }
+        if unbuilt.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "{site}: the base's grouped-query body does not run {}",
+                unbuilt.join(", ")
+            ))
+        }
+    }
+}
+
+/// A Gated DeltaNet layer's geometry in a DeepSeek-shaped stack (`text_config.linear_*`, the
+/// Qwen3-Next spelling).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GdnGeometry {
+    /// Key heads (`linear_num_key_heads`).
+    pub key_heads: usize,
+    /// Value heads, a whole multiple of the key heads (`linear_num_value_heads`).
+    pub value_heads: usize,
+    /// A key head's width (`linear_key_head_dim`).
+    pub key_dim: usize,
+    /// A value head's width (`linear_value_head_dim`).
+    pub value_dim: usize,
+    /// The conv's taps (`linear_conv_kernel_dim`).
+    pub conv: usize,
+}
+
+/// Relative attention (doc 09 A): learned relative-position logits in place of a rotary, a
+/// per-head sink logit projected from the query input, L2 clips on the queries, keys and
+/// relative state at learned per-head gains, log scaling on the full layers, per-head value
+/// RMS norms and a sigmoid output gate; the arithmetic is
+/// [sparkflash_weights::relative_attention]. A windowed layer reads the last `window` cached
+/// positions; the relative bank covers `rel_extent` distances back.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RelativeGeometry {
+    /// Query heads.
+    pub heads: usize,
+    /// Key/value heads.
+    pub kv_heads: usize,
+    /// One head's width.
+    pub head_dim: usize,
+    /// One head's relative-state width.
+    pub d_rel: usize,
+    /// The distances back the relative bank scores.
+    pub rel_extent: usize,
+    /// The windowed layers' window; zero for a stack of full layers only.
+    pub window: usize,
+    /// The query and key L2 clip, zero for none.
+    pub qk_clip: f64,
+    /// The relative state's L2 clip, zero for none.
+    pub rel_clip: f64,
+    /// The full layers' log scaling `(n_floor, alpha)`: `tau = 1 + alpha ln(max(1, (p + 1) /
+    /// n_floor))`; `None` for a stack whose full layers scale by one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_scaling: Option<(usize, f64)>,
+    /// Whether every head's values are RMS-normed (no gain) before the mix.
+    pub value_norm: bool,
+}
+
+/// Inkling's short convolutions (doc 09 C), each a residual depthwise causal convolution
+/// ([sparkflash_weights::short_conv]): every sublayer's output passes a static one
+/// (`layers.{l}.attn_out_conv`, `layers.{l}.ffn_out_conv`); a relative layer's keys and values
+/// pass a static one on a windowed layer and a dynamic one on a full layer, whose per-token taps
+/// are projected from the key or value input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShortConvStack {
+    /// The taps a convolution reads, the current row's among them.
+    pub kernel: usize,
+}
+
+/// The routed experts' softcapped SwiGLU (doc 09 M): `cap_g(gate) * sigmoid(gate) * cap_u(up)`,
+/// `cap(x) = c * tanh(x / c)` (no cap where `c` is zero), the sigmoid over the uncapped gate
+/// (`softcapped_activation.sigmoid_input = uncapped_gate`), in f32.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ActivationSoftcaps {
+    /// The gate's cap.
+    pub gate: f64,
+    /// The up projection's cap.
+    pub up: f64,
+}
+
+/// The block-attention residual (doc 09 R): the stream is one row a position, and each sublayer
+/// reads its input as a softmax mix over the position's block summaries and its partial stream;
+/// the arithmetic is [sparkflash_weights::block_residual].
+///
+/// Layer `l`'s attention entry reads the bank `layers.{l}.attn_res_query`, its FFN entry
+/// `layers.{l}.ffn_res_query`, and the head `head_res_query` before the final norm. Layer 0's
+/// attention entry reads the stream itself (the producer holds no bank for it). The attention
+/// sublayer at a block start (`layer % layers_per_block == 0`) pushes the partial onto the
+/// summaries and its output becomes the new partial; every other leave adds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockResidualStack {
+    /// Decoder layers a summary block spans.
+    pub layers_per_block: usize,
+    /// Whether every stacked entry is RMS-normed (no gain) before the queries score it.
+    pub normalize: bool,
+    /// The query rows each layer's attention entry reads, one input a row; zero at layer 0.
+    pub attention_queries: Vec<usize>,
+}
+
+/// The per-layer n-gram embedding (PLE) a stack's listed layers add to the widened residual
+/// before their token mixer (Qwen3.8's `ple_layer_ids`); the arithmetic is
+/// [sparkflash_weights::ple].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PleStack {
+    /// The backbone blocks that carry the branch, ascending (zero-indexed).
+    pub layers: Vec<usize>,
+    /// The looked-up embedding's width: every head's row, concatenated.
+    pub embed_dim: usize,
+    /// The depthwise convolution's taps.
+    pub conv_kernel: usize,
+    /// The longest n-gram the hash reads (also the convolution's dilation).
+    pub ngram_size: usize,
+    /// Hashed heads per n-gram order.
+    pub heads_per_ngram: usize,
+    /// The lower bound of every head's bucket count.
+    pub vocab_base: u64,
+    /// The table's padded row count is a multiple of this.
+    pub vocab_multiple: u64,
+    /// The checkpoint shards the table is stored in.
+    pub shards: usize,
+    /// The hash multipliers' seed.
+    pub seed: u64,
+    /// The id that ends a segment and stands in for a shift outside it.
+    pub eos: u32,
+}
+
+impl PleStack {
+    /// The hashed heads: one set per n-gram order above the unigram.
+    #[must_use]
+    pub const fn heads(&self) -> usize {
+        self.ngram_size.saturating_sub(1) * self.heads_per_ngram
+    }
+
+    /// One head's row width.
+    #[must_use]
+    pub const fn head_dim(&self) -> usize {
+        self.embed_dim / if self.heads() == 0 { 1 } else { self.heads() }
+    }
+
+    /// The table's bucket layout.
+    #[must_use]
+    pub fn layout(&self) -> sparkflash_weights::ple::PleLayout {
+        sparkflash_weights::ple::PleLayout::new(
+            self.heads(),
+            self.vocab_base,
+            self.vocab_multiple,
+            self.shards,
+        )
+    }
+
+    /// The rows each shard of the table stores.
+    #[must_use]
+    pub fn shard_rows(&self) -> usize {
+        (self.layout().padded_rows / self.shards.max(1) as u64) as usize
+    }
+}
+
+/// A Kimi Delta Attention layer's geometry in a DeepSeek-shaped stack
+/// (`text_config.linear_attn_config`, the GLM-5.3-Flash spelling).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct KdaGeometry {
+    /// Heads (`num_heads`); the query, key and value share them.
+    pub heads: usize,
+    /// One head's width (`head_dim`).
+    pub head_dim: usize,
+    /// The short convolution's taps (`short_conv_kernel_size`).
+    pub conv: usize,
+    /// The forget gate's lower bound (`gate_lower_bound`).
+    pub lower_bound: f64,
+}
+
+/// The absorbed (V3-form) MLA's latent: the queries read the key/value latent through `kv_b`'s
+/// key rows, and the mixed latent leaves through its value rows. A stack whose layout states
+/// the single-latent form has none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AbsorbedLatent {
+    /// The key/value latent's width (`kv_lora_rank`).
+    pub kv_lora_rank: usize,
+    /// One head's value width (`v_head_dim`).
+    pub v_head_dim: usize,
+    /// The producer's own order, for parity checks (D125): expand every cached position through
+    /// `wkv_b` into per-head keys and values, round both to BF16 where the producer's module
+    /// output is, and score and mix them. The absorbed form (`false`) is the same linear map
+    /// evaluated in another order and is what a rank serves; this is the host reference's second
+    /// mode, so the absorbed form's distance from it can be measured on the same inputs.
+    pub expanded: bool,
+}
+
+/// The wiring a description states beside the release's, each from a layout fact cited to the
+/// producer's line (`models/layouts/*.toml`). The release states its own schedule (the previous
+/// sublayer's mix, the last pre-mix at the head, f32 values, no pooled keys) and carries `None`,
+/// so its open manifest records no field for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct StatedWiring {
+    /// Each sublayer collapses the copies with the pre-mix its own connection computed
+    /// (`manifold_hyper_connection.collapse = own_mix`), not the sublayer's before it.
+    pub own_mix: bool,
+    /// The head folds the copies by their unweighted mean (`head_fold = mean`), not through the
+    /// last pre-mix.
+    pub mean_fold: bool,
+    /// The producer's type map (`manifold_hyper_connection.stream_update = bfloat16`): the
+    /// streams, every module output and every norm's output are BF16, and the values stay f32
+    /// only where the producer casts them (the norms' mean square, the mix coefficients and
+    /// Sinkhorn, the router, the indexer's scores and pool softmax, the attention's softmax and
+    /// the KDA decay, recurrence and state).
+    pub bf16_stream: bool,
+    /// An FP8 linear's input is quantised at run time on tiles this wide, E4M3 codes at
+    /// `amax / 448` in f32 (`quantization_config.activation_scheme = dynamic`); zero when the
+    /// stored format reads its input unquantised.
+    pub activation_tile: usize,
+    /// The indexer's keys are pooled by this many positions (`index_kpool` under
+    /// `indexer.pool_compress`); zero for an indexer over single keys.
+    pub index_pool: usize,
+    /// The selection appends the incomplete pool's visible positions
+    /// (`index_kpool_always_select_tail`).
+    pub index_tail: bool,
+    /// The widened residual is the low-rank gated one (`hyper_connection.form = low_rank`):
+    /// each sublayer reads the streams through its connection's bottleneck mix and adds its
+    /// output back to each stream under that stream's injection weight, and the head folds the
+    /// streams through the stack's mixer with no injection and no final norm
+    /// ([sparkflash_weights::lowrank_hyper]). Every sublayer collapses with its own mix.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub low_rank: bool,
+    /// The residual is one plain stream (every layer's `Residual::Plain` on a stated stack,
+    /// Qwen3.6): the low-rank mixer's degenerate case ([sparkflash_weights::lowrank_hyper]), one
+    /// stream with no bottleneck. Each sublayer reads the stream through its own norm
+    /// (`attn_norm`, `ffn_norm`) and adds its output back with weight one, and the head is the
+    /// final norm (`norm.weight`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub plain_residual: bool,
+    /// Every RMSNorm's stored gain is zero-centred (`rms_norm.weight = zero_centred`): the
+    /// norm multiplies by `1 + w`, widened to f32 (`rms_norm.weight_multiply = f32`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub zero_centred: bool,
+    /// The shared expert's output is scaled per token by `sigmoid(shared_gate . x)` before the
+    /// sum (`moe.shared_gate = sigmoid`), the gate one `[1, dim]` row (`ffn.shared_gate`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub shared_gate: bool,
+    /// On a stated BF16 stream, the router's weights take its logits' type
+    /// (`moe.router_weights = logits`): the gate's linear returns BF16 logits, the softmax and
+    /// shares run in f32 over them, the selected weights are cast back to BF16 and each routed
+    /// output is multiplied by its weight in BF16 (doc 09 N3).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub typed_router: bool,
+    /// On a stated BF16 stream, the head's linear returns BF16 logits (`lm_head.logits`, N3).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bf16_logits: bool,
+    /// The router selects on its scores alone: the architecture states no selection bias, so
+    /// the checkpoint holds no `ffn.gate.bias` and the noaux selection runs over a zero bias,
+    /// which is the plain top-k of the scores.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unbiased_router: bool,
+    /// The Gated DeltaNet's output norm gates by a sigmoid (`text_config.output_gate_type =
+    /// sigmoid`, the architecture's), not the SiLU the Qwen3-Next form takes.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub gdn_sigmoid_gate: bool,
+    /// The grouped-query layers' indexer pools its raw keys by their mean (`sparse_indexer.pool
+    /// = mean`, Qwen's QSA): each complete `index_pool`-key block's f32 mean is RMS-normed by the
+    /// indexer's key norm and turned at the block's first position, each pool scores the sum over
+    /// index heads of `relu(q . k)` over `sqrt(index_head_dim)`, and the attention reads the best
+    /// `index_topk / index_pool` pools and the incomplete pool's positions.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub index_mean_pool: bool,
+    /// A routed expert stores its gate and up projections as one `w13`, `[2 * inter, dim]`, row
+    /// `2c` the gate of column `c` and `2c + 1` its up (`moe.gate_up = interleaved`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub interleaved_gate_up: bool,
+    /// The embedding row passes an RMSNorm with the stored `embed_norm.weight` gain before the
+    /// first block (`embedding.norm = rms`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub embedding_norm: bool,
+    /// A draft stage's entry folds the streams of the row it reads by their sum
+    /// (`hyper_connection.draft_fold = sum`), not their mean.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub draft_sum_fold: bool,
+    /// On a BF16 stream, an RMSNorm multiplies the normalised f32 row by its gain widened to f32
+    /// and rounds the product once (`rms_norm.weight_multiply = f32`, Inkling's RMSNorm), not
+    /// GLM's normalise-round-multiply-round. The f32 stream multiplies in f32 already and never
+    /// sets it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub wide_norm_product: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+impl StatedWiring {
+    /// Whether every field is the release's, so a description states nothing beside it.
+    #[must_use]
+    pub fn is_release(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Whether the residual runs on the low-rank mixer: the gated low-rank form, or its one-stream
+    /// plain case.
+    #[must_use]
+    pub const fn low_rank_mixer(&self) -> bool {
+        self.low_rank || self.plain_residual
+    }
+}
+
+/// Whether a width is zero: a stack without the block it sizes, whose field the open manifest
+/// leaves out so the released configuration records the fields it always has.
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+fn is_unset(value: &f64) -> bool {
+    *value == 0.0
+}
+
+/// A backbone block's token mixer, as [ModelConfig::mixer] answers it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Mixer {
+    /// The released multi-head latent attention.
+    Mla,
+    /// Grouped-query attention, with the stack's geometry.
+    Gqa(GqaGeometry),
+    /// A Gated DeltaNet, with the stack's geometry.
+    Gdn(GdnGeometry),
+    /// Kimi Delta Attention, with the stack's geometry.
+    Kda(KdaGeometry),
+    /// Relative attention, with the stack's geometry; `windowed` on a sliding layer.
+    Relative {
+        /// The stack's geometry.
+        geometry: RelativeGeometry,
+        /// Whether the layer reads the last `window` positions only.
+        windowed: bool,
+    },
+}
+
 /// The hyperparameters of one DeepSeek-V4.1-Flash-shaped model.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelConfig {
@@ -201,6 +599,83 @@ pub struct ModelConfig {
     pub dim: usize,
     /// Intermediate width of one routed expert.
     pub moe_inter_dim: usize,
+    /// The backbone blocks whose FFN is one dense gated MLP instead of the MoE block
+    /// (`first_k_dense_replace`), ascending. The released stack has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dense_ffn_layers: Vec<usize>,
+    /// The dense gated MLP's intermediate width (`intermediate_size`); zero without one.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub dense_inter_dim: usize,
+    /// The backbone blocks whose token mixer is grouped-query attention instead of MLA
+    /// (`layer_types` naming `gqa_attention`), ascending. The released stack has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gqa_layers: Vec<usize>,
+    /// The grouped-query layers' geometry (`gqa_attn_config`); `None` without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gqa: Option<GqaGeometry>,
+    /// The backbone blocks whose token mixer is a Gated DeltaNet instead of MLA (`layer_types`
+    /// naming `linear_attention`), ascending. The released stack has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gdn_layers: Vec<usize>,
+    /// The Gated DeltaNet layers' geometry; `None` without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gdn: Option<GdnGeometry>,
+    /// The backbone blocks whose token mixer is Kimi Delta Attention instead of MLA
+    /// (`linear_attn_config.kda_layers`), ascending. The released stack has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kda_layers: Vec<usize>,
+    /// The Kimi Delta Attention layers' geometry; `None` without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kda: Option<KdaGeometry>,
+    /// The per-layer n-gram embedding; `None` without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ple: Option<PleStack>,
+    /// The block-attention residual in place of the widened one; `None` without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_residual: Option<BlockResidualStack>,
+    /// The backbone blocks whose token mixer is relative attention, ascending.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relative_layers: Vec<usize>,
+    /// The relative layers that read a window, ascending (a subset of `relative_layers`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relative_windowed: Vec<usize>,
+    /// The relative layers' geometry; `None` without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relative: Option<RelativeGeometry>,
+    /// The short convolutions; `None` without them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_conv: Option<ShortConvStack>,
+    /// The routed experts' softcapped SwiGLU; `None` for the plain (or clamped) one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub softcaps: Option<ActivationSoftcaps>,
+    /// Each backbone layer's expert activation rule (doc 09 D127): the release's
+    /// `required_activation_quantization` under the profile's `numerics.activations`; empty when
+    /// the release states none or the profile runs them wide.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expert_activations: Vec<Option<sparkflash_model::format::ActivationRule>>,
+    /// The head's logit softcap `c * tanh(x / c)`; `None` for uncapped logits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logit_softcap: Option<f64>,
+    /// The ids past this one score nothing (the vocabulary's padding); zero when every id the
+    /// head computes is a token.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unpadded_vocab: usize,
+    /// The router holds no image-span bias (`ffn.gate.bias_vl`) beside a vision tower: a
+    /// described stack whose layout declares none (Inkling's, GLM's). The release's own tower
+    /// makes the bias exist (model.py:807), so false keeps that reading.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_image_routing_bias: bool,
+    /// The absorbed MLA's latent, when the layout states that form; `None` for the released
+    /// single-latent form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub absorbed_latent: Option<AbsorbedLatent>,
+    /// The pooled indexer's key LayerNorm epsilon (`sparse_indexer.key_norm_eps`), zero for a
+    /// stack whose indexer has no key norm of its own.
+    #[serde(default, skip_serializing_if = "is_unset")]
+    pub index_key_norm_eps: f64,
+    /// The wiring the description states beside the release's; `None` for the release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wiring: Option<StatedWiring>,
     /// Backbone blocks.
     pub n_layers: usize,
     /// DSpark MTP stages, which the checkpoint names `mtp.{0..n_mtp_layers-1}`.
@@ -298,17 +773,25 @@ pub struct ModelConfig {
     /// The expert weight format (`fp4`, or `fp8` for a release that stores the experts as tiles).
     pub expert_dtype: String,
     /// The block one weight scale covers: 32 for a power-of-two grid, 128 for a tile.
-    #[serde(default = "default_weight_block")]
+    #[serde(
+        default = "default_weight_block",
+        skip_serializing_if = "is_default_weight_block"
+    )]
     pub weight_block: usize,
     /// The scale plane's values, as the config spells them (`ue8m0`, `f32` or `bf16`).
-    #[serde(default = "default_weight_scale")]
+    #[serde(
+        default = "default_weight_scale",
+        skip_serializing_if = "is_default_weight_scale"
+    )]
     pub weight_scale: String,
     /// RoPE base for the compressor.
     pub compress_rope_theta: f64,
     /// Per-layer compression ratio, over `n_layers + n_mtp_layers` entries.
     pub compress_ratios: Vec<usize>,
-    /// The image placeholder token.
-    pub image_token_id: u32,
+    /// The image placeholder token, or None when the checkpoint names none: then no id is a
+    /// placeholder, and a prompt may hold any of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_token_id: Option<u32>,
     /// Routing temperature. Absent from the released config; the reference default is 1.0.
     #[serde(default = "default_gate_temp")]
     pub gate_temp: f64,
@@ -442,6 +925,28 @@ impl ModelConfig {
             vocab_size: 128,
             dim: 64,
             moe_inter_dim: 32,
+            dense_ffn_layers: Vec::new(),
+            dense_inter_dim: 0,
+            gqa_layers: Vec::new(),
+            gqa: None,
+            gdn_layers: Vec::new(),
+            gdn: None,
+            kda_layers: Vec::new(),
+            kda: None,
+            ple: None,
+            block_residual: None,
+            relative_layers: Vec::new(),
+            relative_windowed: Vec::new(),
+            relative: None,
+            short_conv: None,
+            softcaps: None,
+            expert_activations: Vec::new(),
+            logit_softcap: None,
+            unpadded_vocab: 0,
+            no_image_routing_bias: false,
+            absorbed_latent: None,
+            index_key_norm_eps: 0.0,
+            wiring: None,
             n_layers: 2,
             n_mtp_layers: 1,
             dspark_block_size: 2,
@@ -499,7 +1004,7 @@ impl ModelConfig {
             weight_scale: "ue8m0".to_string(),
             compress_rope_theta: 160_000.0,
             compress_ratios: vec![2, 2, 0],
-            image_token_id: 127,
+            image_token_id: Some(127),
             gate_temp: 1.0,
             norm_topk_prob: true,
             vision_n_layers: None,
@@ -539,17 +1044,27 @@ impl ModelConfig {
                 "RoPE rotates pairs, so this must be even".into(),
             );
         }
-        if self.o_groups == 0 || self.o_lora_rank == 0 || self.q_lora_rank == 0 {
+        // The absorbed form leaves through `wo` whole; only the grouped output has groups. The
+        // latent's projections are the MLA's: a stack with no MLA block (Inkling's relative
+        // layers) states none.
+        let grouped_output = self.absorbed_latent.is_none();
+        let runs_mla = (0..self.n_layers + self.n_mtp_layers)
+            .any(|layer| matches!(self.mixer(layer), Ok(Mixer::Mla)));
+        if runs_mla
+            && ((grouped_output && (self.o_groups == 0 || self.o_lora_rank == 0))
+                || self.q_lora_rank == 0)
+        {
             return bad(
                 "o_groups",
                 "the attention projections must be non-zero".into(),
             );
         }
-        if self.n_shared_experts != 1 {
+        // A stack states one shared expert (the reference asserts exactly one) or none.
+        if self.n_shared_experts > 1 {
             return bad(
                 "n_shared_experts",
                 format!(
-                    "the reference asserts exactly 1 shared expert, this config has {}",
+                    "the base runs one shared expert or none, this config has {}",
                     self.n_shared_experts
                 ),
             );
@@ -560,8 +1075,12 @@ impl ModelConfig {
                 "top-k must be in 1..=n_routed_experts".into(),
             );
         }
-        if self.dspark_n_activated_experts == 0
-            || self.dspark_n_activated_experts > self.dspark_n_routed_experts
+        // A stack whose draft taps no target layers runs no DSpark stage, so it routes no
+        // draft experts.
+        let drafts = !self.dspark_target_layer_ids.is_empty();
+        if drafts
+            && (self.dspark_n_activated_experts == 0
+                || self.dspark_n_activated_experts > self.dspark_n_routed_experts)
         {
             return bad(
                 "dspark_n_activated_experts",
@@ -575,6 +1094,20 @@ impl ModelConfig {
                 format!(
                     "expected one ratio per backbone layer and MTP stage ({expected}), found {}",
                     self.compress_ratios.len()
+                ),
+            );
+        }
+        // A retired convention spelling is refused by name: the lenient reader would take any
+        // `nvfp4` name as the folded convention.
+        if let Some((retired, current)) =
+            sparkflash_model::format::retired_format_name(&self.expert_dtype)
+        {
+            return bad(
+                "quantization_config.expert_dtype",
+                format!(
+                    "{:?}: the format name {retired:?} is retired, the convention is now spelled \
+                     {current:?}",
+                    self.expert_dtype
                 ),
             );
         }
@@ -634,13 +1167,15 @@ impl ModelConfig {
                 format!("layer {id} is not a backbone layer"),
             );
         }
-        if self.engram_n_heads == 0 || self.engram_head_dim == 0 {
+        if !self.engram_layer_ids.is_empty()
+            && (self.engram_n_heads == 0 || self.engram_head_dim == 0)
+        {
             return bad(
                 "engram_head_dim",
                 "the Engram heads must be non-zero".into(),
             );
         }
-        if self.dspark_target_layer_ids.len() != self.n_mtp_layers {
+        if drafts && self.dspark_target_layer_ids.len() != self.n_mtp_layers {
             return bad(
                 "dspark_target_layer_ids",
                 format!(
@@ -665,7 +1200,13 @@ impl ModelConfig {
                 );
             }
         }
-        if self.window_size == 0 || self.hc_mult == 0 || self.hc_sinkhorn_iters == 0 {
+        // The window is the single-latent MLA's ring; the absorbed form keeps every position. A
+        // block residual mixes the stream in place of the manifold, so it states no Sinkhorn
+        // passes.
+        if (runs_mla && grouped_output && self.window_size == 0)
+            || self.hc_mult == 0
+            || (self.hc_sinkhorn_iters == 0 && self.block_residual.is_none())
+        {
             return bad(
                 "window_size",
                 "the attention and mHC widths must be non-zero".into(),
@@ -686,6 +1227,74 @@ impl ModelConfig {
     /// vision-disabled checkpoint cannot contain.
     pub fn vision_enabled(&self) -> bool {
         self.vision_n_layers.is_some_and(|layers| layers > 0)
+    }
+
+    /// Whether the router holds the image-span bias `ffn.gate.bias_vl`: a vision tower's,
+    /// unless the description states the router has none ([Self::no_image_routing_bias]).
+    pub fn image_routing_bias(&self) -> bool {
+        self.vision_enabled() && !self.no_image_routing_bias
+    }
+
+    /// The per-layer routed-expert counts a coverage recorder is seeded with.
+    ///
+    /// A block whose FFN is one dense MLP is listed with none, which is how the committed layout
+    /// states it: the dump's layer rows then carry an empty hit vector rather than the stack's
+    /// expert count, so an expert hit is never attributed to a layer that routes none.
+    #[must_use]
+    pub fn routed_experts_by_layer(&self) -> Vec<usize> {
+        (0..self.n_layers)
+            .map(|layer| {
+                if self.dense_ffn_layers.contains(&layer) {
+                    0
+                } else {
+                    self.n_routed_experts
+                }
+            })
+            .collect()
+    }
+
+    /// The wiring the description states beside the release's (the release's own when none).
+    #[must_use]
+    pub fn stated(&self) -> StatedWiring {
+        self.wiring.unwrap_or_default()
+    }
+
+    /// The token mixer of backbone block `layer`: grouped-query attention, a Gated DeltaNet or
+    /// Kimi Delta Attention where [Self::gqa_layers], [Self::gdn_layers] or [Self::kda_layers]
+    /// lists it, with the stack's geometry, and MLA
+    /// otherwise. Every reader of a block's mixer asks here, so a stacked block has one answer.
+    ///
+    /// # Errors
+    /// A block listed without its stack's geometry: the document parser refuses that, so only a
+    /// configuration put together by hand reaches it.
+    pub fn mixer(&self, layer: usize) -> Result<Mixer, String> {
+        if self.relative_layers.contains(&layer) {
+            return self
+                .relative
+                .map(|geometry| Mixer::Relative {
+                    geometry,
+                    windowed: self.relative_windowed.contains(&layer),
+                })
+                .ok_or_else(|| {
+                    format!("block {layer} is relative attention and the stack has no geometry")
+                });
+        }
+        if self.gdn_layers.contains(&layer) {
+            return self.gdn.map(Mixer::Gdn).ok_or_else(|| {
+                format!("block {layer} is a Gated DeltaNet and the stack has no geometry")
+            });
+        }
+        if self.kda_layers.contains(&layer) {
+            return self.kda.map(Mixer::Kda).ok_or_else(|| {
+                format!("block {layer} is Kimi Delta Attention and the stack has no geometry")
+            });
+        }
+        if self.gqa_layers.contains(&layer) {
+            return self.gqa.map(Mixer::Gqa).ok_or_else(|| {
+                format!("block {layer} is grouped-query attention and the stack has no geometry")
+            });
+        }
+        Ok(Mixer::Mla)
     }
 
     /// Whether a layer index addresses an MTP stage rather than a backbone block.
@@ -741,7 +1350,11 @@ impl ModelConfig {
 mod released {
     use serde::Deserialize;
 
-    use super::{ConfigError, ModelConfig, default_gate_temp};
+    use super::{
+        ConfigError, GdnGeometry, GqaGeometry, KdaGeometry, ModelConfig, default_gate_temp,
+    };
+
+    use sparkflash_model::architecture::GDN_LAYER_TYPE;
 
     /// The released document's top-level object.
     #[derive(Deserialize)]
@@ -805,6 +1418,43 @@ mod released {
         hidden_size: usize,
         /// One routed expert's intermediate width.
         moe_intermediate_size: usize,
+        /// The leading blocks whose FFN is one dense gated MLP; absent in the release.
+        #[serde(default)]
+        first_k_dense_replace: Option<usize>,
+        /// The dense gated MLP's intermediate width; read only beside `first_k_dense_replace`.
+        #[serde(default)]
+        intermediate_size: Option<usize>,
+        /// Each block's token mixer: `compressed_attention` (MLA), `gqa_attention` or
+        /// `linear_attention` (Gated DeltaNet); absent in the release, where every block is MLA.
+        #[serde(default)]
+        layer_types: Option<Vec<String>>,
+        /// The `gqa_attention` blocks' geometry; required beside one.
+        #[serde(default)]
+        gqa_attn_config: Option<GqaAttnConfig>,
+        /// The `linear_attention` (Gated DeltaNet) blocks' key heads; required beside one, with
+        /// the four widths below.
+        #[serde(default)]
+        linear_num_key_heads: Option<usize>,
+        /// Their value heads.
+        #[serde(default)]
+        linear_num_value_heads: Option<usize>,
+        /// A key head's width.
+        #[serde(default)]
+        linear_key_head_dim: Option<usize>,
+        /// A value head's width.
+        #[serde(default)]
+        linear_value_head_dim: Option<usize>,
+        /// The conv's taps.
+        #[serde(default)]
+        linear_conv_kernel_dim: Option<usize>,
+        /// The Kimi Delta Attention geometry (the GLM-5.3-Flash spelling). Beside it the
+        /// `linear_attention` blocks are KDA, not a Gated DeltaNet.
+        #[serde(default)]
+        linear_attn_config: Option<LinearAttnConfig>,
+        /// The Gated DeltaNet's output gate; SiLU, the Qwen3-Next default, is the only one a
+        /// DeepSeek-shaped stack runs.
+        #[serde(default)]
+        output_gate_type: Option<String>,
         /// Backbone blocks.
         num_hidden_layers: usize,
         /// DSpark stages; the runtime name is `n_mtp_layers`.
@@ -922,6 +1572,30 @@ mod released {
         topk_method: String,
         /// RoPE scaling.
         rope_scaling: Scaling,
+    }
+
+    /// `text_config.gqa_attn_config`.
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct GqaAttnConfig {
+        num_attention_heads: usize,
+        num_key_value_heads: usize,
+        head_dim: usize,
+    }
+
+    /// `text_config.linear_attn_config`: the Kimi Delta Attention blocks' geometry. Every width
+    /// is required; the block lists, when stated, must name the `layer_types` blocks.
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct LinearAttnConfig {
+        num_heads: usize,
+        head_dim: usize,
+        short_conv_kernel_size: usize,
+        gate_lower_bound: f64,
+        #[serde(default)]
+        kda_layers: Option<Vec<usize>>,
+        #[serde(default)]
+        full_attn_layers: Option<Vec<usize>>,
     }
 
     /// `vision_config`: the tower the released checkpoint carries.
@@ -1084,7 +1758,7 @@ mod released {
         }
         let expert_block = if quant.expert_dtype.contains("nvfp4") {
             16
-        } else if quant.expert_dtype.contains("fp4") || quant.expert_dtype.contains("mx-fp8-row") {
+        } else if quant.expert_dtype.contains("fp4") {
             32
         } else {
             block_n
@@ -1112,15 +1786,11 @@ mod released {
             sparkflash_model::format::FormatValues::Bf16 => format.is_unscaled(),
             _ => false,
         };
-        let has_range = quant.expert_dtype.contains('@') || quant.expert_dtype.contains(',');
         let ranges = sparkflash_model::format::block_part_formats(&quant.expert_dtype);
-        let expert_ok = if has_range {
-            ranges
+        let expert_ok = acceptable(expert)
+            && ranges
                 .as_ref()
-                .is_some_and(|ranges| ranges.iter().all(|range| acceptable(range.format)))
-        } else {
-            acceptable(expert)
-        };
+                .is_none_or(|ranges| ranges.iter().all(|range| acceptable(range.format)));
         if !expert_ok {
             return Err(ConfigError::Invalid {
                 field: "quantization_config.expert_dtype",
@@ -1142,10 +1812,231 @@ mod released {
             });
         }
 
+        let mut gqa_layers = Vec::new();
+        let mut gdn_layers = Vec::new();
+        let mut kda_layers = Vec::new();
+        if let Some(types) = text.layer_types.as_ref() {
+            if types.len() != text.num_hidden_layers {
+                return Err(ConfigError::Invalid {
+                    field: "text_config.layer_types",
+                    detail: format!(
+                        "names {} blocks and the document has {}",
+                        types.len(),
+                        text.num_hidden_layers
+                    ),
+                });
+            }
+            for (layer, kind) in types.iter().enumerate() {
+                match kind.as_str() {
+                    "compressed_attention" => {}
+                    sparkflash_model::architecture::GQA_LAYER_TYPE => gqa_layers.push(layer),
+                    GDN_LAYER_TYPE if text.linear_attn_config.is_some() => {
+                        kda_layers.push(layer);
+                    }
+                    GDN_LAYER_TYPE => gdn_layers.push(layer),
+                    other => {
+                        return Err(ConfigError::Invalid {
+                            field: "text_config.layer_types",
+                            detail: format!(
+                                "block {layer} is {other:?}; a block is compressed_attention, {:?} or {GDN_LAYER_TYPE:?}",
+                                sparkflash_model::architecture::GQA_LAYER_TYPE
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+        let gqa = match (&text.gqa_attn_config, gqa_layers.is_empty()) {
+            (Some(nested), false) => Some(GqaGeometry {
+                heads: nested.num_attention_heads,
+                kv_heads: nested.num_key_value_heads,
+                head_dim: nested.head_dim,
+                rotary: nested.head_dim,
+                theta: text.rope_theta,
+                gated: false,
+                zero_centred: false,
+                mrope_section: None,
+                qk_norm: None,
+            }),
+            (None, false) => {
+                return Err(ConfigError::Invalid {
+                    field: "text_config.gqa_attn_config",
+                    detail: format!(
+                        "blocks {gqa_layers:?} are grouped-query attention and the document states no geometry for them"
+                    ),
+                });
+            }
+            (Some(_), true) => {
+                return Err(ConfigError::Invalid {
+                    field: "text_config.gqa_attn_config",
+                    detail:
+                        "the document states grouped-query geometry and no block is gqa_attention"
+                            .to_owned(),
+                });
+            }
+            (None, true) => None,
+        };
+        let kda = match (&text.linear_attn_config, kda_layers.is_empty()) {
+            (Some(linear), false) => {
+                if let Some(stated) = linear.kda_layers.as_ref().filter(|s| **s != kda_layers) {
+                    return Err(ConfigError::Invalid {
+                        field: "text_config.linear_attn_config.kda_layers",
+                        detail: format!(
+                            "names {stated:?} and layer_types makes {kda_layers:?} linear_attention"
+                        ),
+                    });
+                }
+                if let Some(full) = linear.full_attn_layers.as_ref() {
+                    let others: Vec<usize> = (0..text.num_hidden_layers)
+                        .filter(|layer| !kda_layers.contains(layer))
+                        .collect();
+                    if *full != others {
+                        return Err(ConfigError::Invalid {
+                            field: "text_config.linear_attn_config.full_attn_layers",
+                            detail: format!(
+                                "names {full:?} and layer_types leaves {others:?} as attention"
+                            ),
+                        });
+                    }
+                }
+                if linear.num_heads == 0
+                    || linear.head_dim == 0
+                    || linear.short_conv_kernel_size == 0
+                    || !linear.gate_lower_bound.is_finite()
+                {
+                    return Err(ConfigError::Invalid {
+                        field: "text_config.linear_attn_config",
+                        detail: format!(
+                            "{} heads of {} with a {}-tap conv and lower bound {}; Kimi Delta Attention needs nonzero widths, one tap or more and a finite bound",
+                            linear.num_heads,
+                            linear.head_dim,
+                            linear.short_conv_kernel_size,
+                            linear.gate_lower_bound
+                        ),
+                    });
+                }
+                Some(KdaGeometry {
+                    heads: linear.num_heads,
+                    head_dim: linear.head_dim,
+                    conv: linear.short_conv_kernel_size,
+                    lower_bound: linear.gate_lower_bound,
+                })
+            }
+            (Some(_), true) => {
+                return Err(ConfigError::Invalid {
+                    field: "text_config.linear_attn_config",
+                    detail: "the document states Kimi Delta Attention geometry and no block is linear_attention".to_owned(),
+                });
+            }
+            (None, _) => None,
+        };
+        let linear = [
+            text.linear_num_key_heads,
+            text.linear_num_value_heads,
+            text.linear_key_head_dim,
+            text.linear_value_head_dim,
+            text.linear_conv_kernel_dim,
+        ];
+        if let Some(gate) = text
+            .output_gate_type
+            .as_deref()
+            .filter(|gate| *gate != "silu")
+        {
+            return Err(ConfigError::Invalid {
+                field: "text_config.output_gate_type",
+                detail: format!(
+                    "the Gated DeltaNet output gate is {gate:?}; this stack's recurrent blocks take silu"
+                ),
+            });
+        }
+        let gdn = match (linear, gdn_layers.is_empty()) {
+            (
+                [
+                    Some(key_heads),
+                    Some(value_heads),
+                    Some(key_dim),
+                    Some(value_dim),
+                    Some(conv),
+                ],
+                false,
+            ) => {
+                if key_heads == 0
+                    || key_dim == 0
+                    || value_dim == 0
+                    || value_heads % key_heads != 0
+                    || conv == 0
+                {
+                    return Err(ConfigError::Invalid {
+                        field: "text_config.linear_num_value_heads",
+                        detail: format!(
+                            "{value_heads} value heads over {key_heads} key heads with a {conv}-tap conv; a Gated DeltaNet needs nonzero head widths, a whole number of value heads a key head and one tap or more"
+                        ),
+                    });
+                }
+                Some(GdnGeometry {
+                    key_heads,
+                    value_heads,
+                    key_dim,
+                    value_dim,
+                    conv,
+                })
+            }
+            (_, false) => {
+                return Err(ConfigError::Invalid {
+                    field: "text_config.linear_num_key_heads",
+                    detail: format!(
+                        "blocks {gdn_layers:?} are Gated DeltaNet and the document does not state all of linear_num_key_heads, linear_num_value_heads, linear_key_head_dim, linear_value_head_dim and linear_conv_kernel_dim"
+                    ),
+                });
+            }
+            (linear, true) if linear.iter().any(Option::is_some) => {
+                return Err(ConfigError::Invalid {
+                    field: "text_config.linear_num_key_heads",
+                    detail: format!(
+                        "the document states Gated DeltaNet geometry and no block is {GDN_LAYER_TYPE}"
+                    ),
+                });
+            }
+            (_, true) => None,
+        };
         Ok(ModelConfig {
             vocab_size: text.vocab_size,
             dim: text.hidden_size,
             moe_inter_dim: text.moe_intermediate_size,
+            dense_ffn_layers: (0..text.first_k_dense_replace.unwrap_or(0)).collect(),
+            dense_inter_dim: match (text.first_k_dense_replace, text.intermediate_size) {
+                (Some(dense), Some(width)) if dense > 0 => width,
+                (Some(dense), None) if dense > 0 => {
+                    return Err(ConfigError::Invalid {
+                        field: "text_config.intermediate_size",
+                        detail: format!(
+                            "first_k_dense_replace names {dense} dense blocks but the document \
+                             states no dense intermediate_size"
+                        ),
+                    });
+                }
+                _ => 0,
+            },
+            gqa_layers: gqa_layers.clone(),
+            gqa,
+            gdn_layers,
+            gdn,
+            kda_layers,
+            kda,
+            ple: None,
+            block_residual: None,
+            relative_layers: Vec::new(),
+            relative_windowed: Vec::new(),
+            relative: None,
+            short_conv: None,
+            softcaps: None,
+            expert_activations: Vec::new(),
+            logit_softcap: None,
+            unpadded_vocab: 0,
+            no_image_routing_bias: false,
+            absorbed_latent: None,
+            index_key_norm_eps: 0.0,
+            wiring: None,
             n_layers: text.num_hidden_layers,
             n_mtp_layers: text.num_nextn_predict_layers,
             dspark_block_size: text.dspark_block_size,
@@ -1200,7 +2091,7 @@ mod released {
             weight_scale: quant.scale_fmt.clone(),
             compress_rope_theta: text.compress_rope_theta,
             compress_ratios: text.compress_ratios,
-            image_token_id,
+            image_token_id: Some(image_token_id),
             gate_temp: default_gate_temp(),
             norm_topk_prob: text.norm_topk_prob,
             vision_n_layers: Some(vision.num_hidden_layers),
@@ -1241,55 +2132,6 @@ mod released {
                     "the released document says {actual}, but the engine assumes {expected}"
                 ),
             })
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn mx_fp8_row_experts_use_block_32_even_when_dense_is_fp8_128() {
-        let mut value: serde_json::Value = serde_json::from_str(include_str!(
-            "../../sparkflash-deepseek-forward/tests/fixtures/second-shape/config.json"
-        ))
-        .expect("second-shape json");
-        let quant = value["quantization_config"]
-            .as_object_mut()
-            .expect("quantization_config");
-        quant.insert("quant_method".to_owned(), serde_json::json!("fp8"));
-        quant.insert("scale_fmt".to_owned(), serde_json::json!("bf16"));
-        quant.insert(
-            "weight_block_size".to_owned(),
-            serde_json::json!([128, 128]),
-        );
-        quant.insert("expert_dtype".to_owned(), serde_json::json!("mx-fp8-row"));
-        let config =
-            ModelConfig::from_json(&value.to_string()).expect("fp8-128 dense + mx-fp8-row experts");
-        assert_eq!(
-            config.expert_format(),
-            StoredFormat::MXFP8_ROW_32,
-            "row-scaled MXFP8 experts always use block 32 even when dense uses 128-tile FP8"
-        );
-    }
-
-    #[test]
-    fn malformed_expert_dtype_range_is_refused() {
-        for bad in [
-            "nvfp4-qwen@0-3,invalid@4-7",
-            "nvfp4-qwen@0-3,mx-fp8-row@4-",
-            "nvfp4-qwen@0-3,",
-        ] {
-            let mut value: serde_json::Value = serde_json::from_str(include_str!(
-                "../../sparkflash-deepseek-forward/tests/fixtures/second-shape/config.json"
-            ))
-            .expect("second-shape json");
-            value["quantization_config"]["expert_dtype"] = serde_json::json!(bad);
-            assert!(
-                ModelConfig::from_json(&value.to_string()).is_err(),
-                "malformed range {bad:?} must be refused"
-            );
         }
     }
 }

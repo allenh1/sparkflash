@@ -1,0 +1,80 @@
+# The Hugging Face decoder's arithmetic, for a checkpoint no shipped layout matches (doc 09 D138).
+#
+# This file is a template, not a layout: it matches no checkpoint and is not embedded with the
+# shipped layouts (models/layouts). A layout derived from a checkpoint's own headers
+# (sparkflash_ops::derived_layout, D137) takes its [stacks.language] parts from here and adds the
+# facts its tensors prove (per-head q/k norms, a gated query, the router's score function).
+#
+# Source: transformers' modeling_llama.py, which the grouped-query decoders the shared naming
+# spells copy (Qwen2/Qwen3, Mistral, Qwen2-MoE and Qwen3-MoE among them):
+#   * LlamaRMSNorm.forward: the input is widened to f32, its mean square taken and the row
+#     scaled in f32, then cast back to the input dtype; the plain (ones-initialised) weight
+#     multiplies that input-typed row.
+#   * LlamaRotaryEmbedding.forward: cos and sin are computed in f32 and cast to the input's
+#     dtype; apply_rotary_pos_emb rotates the query and key in their own dtype.
+#   * eager_attention_forward: the scores are softmaxed in f32 (`dtype=torch.float32`) and the
+#     probabilities cast back to the query's dtype before the value product.
+#   * LlamaMLP: down(act(gate(x)) * up(x)) in the module's dtype.
+# A family whose producer computes otherwise needs a layout of its own: `sparkflash onboard`
+# writes the derived one to ~/.cache/sparkflash/layouts/ for editing, never a branch in Rust.
+
+[[stacks.language.parts]]
+part = "rms_norm"
+[[stacks.language.parts.facts]]
+name = "accumulate"
+value = "f32"
+[[stacks.language.parts.facts]]
+name = "weight"
+value = "plain"
+[[stacks.language.parts.facts]]
+name = "weight_multiply"
+value = "input"
+
+[[stacks.language.parts]]
+part = "gqa_attention"
+[[stacks.language.parts.facts]]
+name = "rotation"
+value = "query"
+[[stacks.language.parts.facts]]
+name = "softmax"
+value = "f32"
+[[stacks.language.parts.facts]]
+name = "probabilities"
+value = "query"
+
+# A Gated DeltaNet layer's scan, from the one producer that ships the block (transformers'
+# modeling_qwen3_next.py): beta = sigmoid(b) in the input type; the decay g = -exp(A_log) *
+# softplus(a + dt_bias) in f32; torch_chunk_gated_delta_rule and
+# torch_recurrent_gated_delta_rule widen q, k, v, beta and g to f32, L2-norm q and k in f32 at
+# eps 1e-6, keep the state f32 and cast the output back; Qwen3NextRMSNormGated takes its mean
+# square in f32, multiplies the plain weight by the normed value cast back to the input type,
+# and multiplies by silu(gate) in f32.
+[[stacks.language.parts]]
+part = "gdn_scan"
+[[stacks.language.parts.facts]]
+name = "decay"
+value = "f32"
+[[stacks.language.parts.facts]]
+name = "recurrence"
+value = "f32"
+[[stacks.language.parts.facts]]
+name = "state"
+value = "f32"
+[[stacks.language.parts.facts]]
+name = "beta"
+value = "input"
+[[stacks.language.parts.facts]]
+name = "qk_norm"
+value = "l2"
+[[stacks.language.parts.facts]]
+name = "qk_norm_eps"
+value = 1e-6
+[[stacks.language.parts.facts]]
+name = "output_norm_weight"
+value = "plain"
+[[stacks.language.parts.facts]]
+name = "output_norm_weight_multiply"
+value = "input"
+[[stacks.language.parts.facts]]
+name = "output_norm_gate"
+value = "f32"

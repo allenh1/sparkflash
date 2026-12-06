@@ -14,7 +14,7 @@
 
 //! What each serving arm states of the runtime's strategies: the gap table.
 //!
-//! The runtime prints a ledger when an engine starts (`sparkflash_runtime::Ledger`) and refuses
+//! The runtime prints a ledger when an engine starts ([sparkflash_runtime::Ledger]) and refuses
 //! an arm that leaves a strategy unstated. The facts come from here, beside [MODELS](crate::MODELS),
 //! so the boot path and `sparkflash arms --ledger` read one declaration and a missing row is a
 //! boot error rather than a log line.
@@ -221,9 +221,7 @@ pub static ARM_LEDGERS: &[ArmLedger] = &[
             ),
             (
                 Strategy::TensorCoreDecode,
-                State::Native(
-                    "few-row twins of the tile at every row count on Qwen3.8-Flash-Next's NVFP4 weights; Qwen3.8-Flash-Next-FP8 keeps the token kernels (decode.tensor_cores = false), and Qwen3.6-35B-A3B declares the tile's decode with its FP8 dense rows on the tiled GEMV",
-                ),
+                State::Native("few-row twins of the tile at every row count"),
             ),
             (Strategy::Drafting, State::Native("DFlash 2 or MTP")),
             (
@@ -344,7 +342,7 @@ pub static ARM_LEDGERS: &[ArmLedger] = &[
             (
                 Strategy::Group,
                 State::Native(
-                    "a four-rank group on the tick engine: rank 0 decides each tick and the workers replay its rows; a rank 0 that holds the vision tower sends its request frame before its own prompt start, whose image encode is a collective every rank joins, and names that start in the frame after it",
+                    "a four-rank group on the tick engine: rank 0 decides each tick and the workers replay its rows; a rank 0 that holds the vision tower keeps the fused group, whose request frame is ordered before its image encode",
                 ),
             ),
         ],
@@ -352,10 +350,13 @@ pub static ARM_LEDGERS: &[ArmLedger] = &[
     ArmLedger {
         arm: "Dory",
         rows: &[
-            (Strategy::Lanes, State::Native("several segments a walk")),
+            (
+                Strategy::Lanes,
+                State::Native("eight lanes, up to 32 rows a pass, a batch on every rank"),
+            ),
             (
                 Strategy::PromptParts,
-                State::Native("chunks from ChunkPolicy"),
+                State::Native("chunks of up to 4096 rows between the other lanes' steps"),
             ),
             (
                 Strategy::TensorCorePrompt,
@@ -367,18 +368,25 @@ pub static ARM_LEDGERS: &[ArmLedger] = &[
                 Strategy::TensorCoreDecode,
                 State::Off("warp-dot row kernels; decode.tensor_cores=true is refused"),
             ),
-            (Strategy::Drafting, State::Off("no drafter configured")),
-            (Strategy::JointRounds, State::Off("no drafter configured")),
-            (Strategy::Runs, State::Off("no drafter configured")),
+            (
+                Strategy::Drafting,
+                State::Native("loop-1 exit on the drafter rank while at most its lanes run"),
+            ),
+            (
+                Strategy::JointRounds,
+                State::Native("one verify walk over the ring's lanes"),
+            ),
+            (
+                Strategy::Runs,
+                State::Off("the ring hands back one token a lane"),
+            ),
             (
                 Strategy::PrefixReuse,
-                State::Native("positional state, truncated to the prefix"),
+                State::Native("a prompt that extends a lane's sequence"),
             ),
             (
                 Strategy::Rewind,
-                State::Native(
-                    "a prompt that goes back to its last prompt's end, all but its last id",
-                ),
+                State::Native("a prompt that goes back to the last prompt's end"),
             ),
             (
                 Strategy::StoredArithmetic,
@@ -386,7 +394,7 @@ pub static ARM_LEDGERS: &[ArmLedger] = &[
             ),
             (
                 Strategy::Group,
-                State::Off("a single process; the ring is its multi-rank shape"),
+                State::Native("a rank ring: each rank runs its loops, rank 0 schedules"),
             ),
         ],
     },

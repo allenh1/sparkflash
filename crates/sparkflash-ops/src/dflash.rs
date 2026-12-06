@@ -145,7 +145,7 @@ unsafe impl Sync for Dflash2Kernels {}
 
 impl Dflash2Kernels {
     fn load(cuda: &Cuda) -> Result<Self, String> {
-        let token = sparkflash_kernels::images::qwen4_exp_cubin();
+        let token = sparkflash_kernels::images::token_cubin();
         if embedded_dflash2_cubin().is_empty() || token.is_empty() {
             return Err(
                 "this build has no Qwen4-Exp DFlash 2 cubin: rebuild on a host with nvcc so \
@@ -166,13 +166,13 @@ impl Dflash2Kernels {
             topk_partial: named(embedded_dflash2_cubin(), "q4d_topk_partial")?,
             topk_final: named(embedded_dflash2_cubin(), "q4d_topk_final")?,
             select: named(embedded_dflash2_cubin(), "q4d_select")?,
-            quantize: named(token, "q4e_quantize_e4m3_rows")?,
-            gemv_e4m3: named(token, "q4e_gemv_tiled_e4m3")?,
-            rmsnorm: named(token, "q4e_rmsnorm")?,
-            rope: named(token, "q4e_rope")?,
-            swiglu: named(token, "q4e_swiglu")?,
-            add: named(token, "q4e_add")?,
-            copy_flat: named(token, "q4e_copy_flat")?,
+            quantize: named(token, "token_quantize_e4m3_rows")?,
+            gemv_e4m3: named(token, "token_gemv_tiled_e4m3")?,
+            rmsnorm: named(token, "token_rmsnorm")?,
+            rope: named(token, "token_rope")?,
+            swiglu: named(token, "token_swiglu")?,
+            add: named(token, "token_add")?,
+            copy_flat: named(token, "token_copy_flat")?,
         })
     }
 }
@@ -865,6 +865,10 @@ pub struct DraftScratch {
     candidate_ids: Deviceptr,
     /// [block] The selected chain, then [block] each draft's confidence (f32).
     drafts: Deviceptr,
+    /// The first position the rings hold for the sequence this scratch drafts: 0 for one committed
+    /// from its start, later for one resumed past positions the rings hold for another
+    /// ([Self::with_floor]); the block's attention reads none before it.
+    floor: usize,
 }
 
 impl DraftScratch {
@@ -910,7 +914,15 @@ impl DraftScratch {
             candidate_values: floats(block * config.selector_top_k)?,
             candidate_ids: floats(block * config.selector_top_k)?,
             drafts: floats(2 * block)?,
+            floor: 0,
         })
+    }
+
+    /// This scratch with its block's attention reading the rings from position `floor` on: a
+    /// sequence resumed where the rings do not hold its earlier positions.
+    #[must_use]
+    pub fn with_floor(&self, floor: usize) -> Self {
+        Self { floor, ..*self }
     }
 
     /// This scratch with its captured target rows at `features` instead: a prompt chunk's, which
@@ -1003,7 +1015,7 @@ fn topk_threads(candidates: usize) -> Result<u32, BackendError> {
 }
 
 /// `output = matrix input` over an E4M3 matrix ([GpuMatE4m3]) for up to GEMV_MAX_BATCH rows, by
-/// `kernel` (`q4e_gemv_tiled_e4m3`) on `device`'s stream: the tiled kernel at every width. The
+/// `kernel` (`token_gemv_tiled_e4m3`) on `device`'s stream: the tiled kernel at every width. The
 /// drafter's projections and the head copy drafts score with, the block drafter's and an MTP
 /// layer's alike.
 ///
@@ -1092,7 +1104,8 @@ impl GpuDflash2 {
     }
 
     /// Commit `rows` captured rows of the last forward, from row `first_row` on, which sit at
-    /// `position` onward: the drafter's context path, then every layer's ring.
+    /// `position` onward: the drafter's context path, then every layer's ring. A pass longer than
+    /// the rings commits only what they keep ([`Dflash2Config::ring_commit`]).
     ///
     /// # Errors
     /// When a GEMV has no kernel for the rows or the device refuses a launch.
@@ -1108,6 +1121,7 @@ impl GpuDflash2 {
             return Ok(());
         }
         let config = &self.config;
+        let (first_row, rows, position) = config.ring_commit(first_row, rows, position);
         let hidden = config.hidden_size;
         let kv_width = config.kv_width();
         let features = scratch
@@ -1437,6 +1451,7 @@ impl GpuDflash2 {
                 config.ring_positions() as u64,
                 block as u64,
                 u64::from(scale.to_bits()),
+                scratch.floor as u64,
             ],
         )?;
         self.gemv_e4m3(

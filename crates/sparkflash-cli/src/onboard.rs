@@ -70,17 +70,11 @@ struct Input {
 /// `sparkflash onboard ORG/REPO [--config FILE] [--emit DIR]`; with `--config` the id is optional
 /// and names only the output's title. `--emit` writes the family's crate into the new directory
 /// `DIR` ([sparkflash_model_dense::onboard]), or says no crate is needed.
-///
-/// `--own PART` names a part the family writes itself (`dense_mlp`, `gqa_attention`, ...);
-/// repeat it for each. A family that replaces a part the catalogue also carries states it here,
-/// because the checkpoint's shape cannot tell the two apart.
 pub fn run(args: impl Iterator<Item = String>) -> ExitCode {
-    const USAGE: &str =
-        "usage: sparkflash onboard <hf-id> [--config FILE] [--emit DIR] [--own PART]";
+    const USAGE: &str = "usage: sparkflash onboard <hf-id> [--config FILE] [--emit DIR]";
     let mut id: Option<String> = None;
     let mut config: Option<String> = None;
     let mut emit: Option<String> = None;
-    let mut own: Vec<sparkflash_model::Part> = Vec::new();
     let mut args = args.peekable();
     while let Some(argument) = args.next() {
         match argument.as_str() {
@@ -89,20 +83,6 @@ pub fn run(args: impl Iterator<Item = String>) -> ExitCode {
                 Some(path) => emit = Some(path),
                 None => {
                     eprintln!("sparkflash onboard: {flag} needs a path; {USAGE}");
-                    return ExitCode::FAILURE;
-                }
-            },
-            "--own" => match args
-                .next()
-                .as_deref()
-                .and_then(sparkflash_model_dense::onboard::part_named)
-            {
-                Some(part) => own.push(part),
-                None => {
-                    eprintln!(
-                        "sparkflash onboard: --own takes a part name (the catalogue's spelling, \
-                         such as dense_mlp); {USAGE}"
-                    );
                     return ExitCode::FAILURE;
                 }
             },
@@ -134,39 +114,12 @@ pub fn run(args: impl Iterator<Item = String>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // A part the shared walk opens as a layer's token mixer or feed-forward can be the family's;
-    // anything else is a step the walk does not run (an indexer, a side lookup, a residual
-    // mixer) or no step at all (the head), and `--emit` would write no stub for it.
-    let survey = sparkflash_model_dense::onboard::survey_with(
-        &input.architecture,
-        input.unmodelled.clone(),
-        &own,
-    );
-    for part in &own {
-        if survey.own.contains(part) {
-            continue;
-        }
-        let unhosted = survey
-            .unhosted
-            .iter()
-            .find(|(_, unhosted)| unhosted == part)
-            .map(|(role, _)| {
-                format!("runs as the {role:?} step, which the shared walk does not run yet")
-            });
-        eprintln!(
-            "sparkflash onboard: --own {} {}; the emitted crate writes no stub for the part",
-            part.name(),
-            unhosted.as_deref().unwrap_or(
-                "is not a layer's token mixer or feed-forward, so the shared walk never opens it"
-            )
-        );
-        return ExitCode::FAILURE;
-    }
-    print!("{}", render(&input, &own));
+    print!("{}", render(&input));
     let Some(dir) = emit else {
         return ExitCode::SUCCESS;
     };
     let architecture = &input.architecture;
+    let survey = sparkflash_model_dense::onboard::survey(architecture, input.unmodelled.clone());
     let title = input.id.as_deref().unwrap_or(architecture.family.as_str());
     match sparkflash_model_dense::onboard::emit(
         title,
@@ -177,6 +130,10 @@ pub fn run(args: impl Iterator<Item = String>) -> ExitCode {
     ) {
         Ok(report) => {
             print!("{report}");
+            ExitCode::SUCCESS
+        }
+        Err(answer) if survey.catalogue_only() => {
+            print!("{answer}");
             ExitCode::SUCCESS
         }
         Err(error) => {
@@ -212,30 +169,26 @@ fn load(id: Option<&str>, config: Option<&Path>) -> Result<Input, String> {
     }
     if let Some(directory) = sparkflash_weights::hub::cached_model_dir(id) {
         let path = directory.join("config.json");
-        // A snapshot the cache holds without its document (a partial download) is not the
-        // cache's answer: fall through to the Hub, as the cache-then-Hub order says.
-        if path.is_file() {
-            let text = std::fs::read_to_string(&path)
-                .map_err(|error| format!("{}: {error}", path.display()))?;
-            let architecture = Architecture::from_checkpoint_dir(&directory)
-                .map_err(|error| format!("{}: {error}", path.display()))?;
-            let unmodelled = unmodelled(&text);
-            let tensors = match sparkflash_weights::tensor_index::read_local(&directory) {
-                Ok(index) => Some(sparkflash_ops::TensorIndex::from_reader(&index)),
-                Err(error) => {
-                    eprintln!("sparkflash onboard: tensor index: {error}");
-                    None
-                }
-            };
-            return Ok(Input {
-                id: Some(id.to_owned()),
-                source: format!("hub cache {}", directory.display()),
-                architecture,
-                unmodelled,
-                text,
-                tensors,
-            });
-        }
+        let text = std::fs::read_to_string(&path)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        let architecture = Architecture::from_checkpoint_dir(&directory)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        let unmodelled = unmodelled(&text);
+        let tensors = match sparkflash_weights::tensor_index::read_local(&directory) {
+            Ok(index) => Some(sparkflash_ops::TensorIndex::from_reader(&index)),
+            Err(error) => {
+                eprintln!("sparkflash onboard: tensor index: {error}");
+                None
+            }
+        };
+        return Ok(Input {
+            id: Some(id.to_owned()),
+            source: format!("hub cache {}", directory.display()),
+            architecture,
+            unmodelled,
+            text,
+            tensors,
+        });
     }
     let text = fetch(id)?;
     let mut input = from_text(Some(id), &text, format!("the Hub ({id})"))?;
@@ -297,8 +250,8 @@ fn fetch(id: &str) -> Result<String, String> {
     }
 }
 
-/// Render the preview for one parsed checkpoint, with the parts `--own` names the family's.
-fn render(input: &Input, own: &[Part]) -> String {
+/// Render the preview for one parsed checkpoint.
+fn render(input: &Input) -> String {
     let architecture = &input.architecture;
     let mut out = String::new();
     let title = input.id.as_deref().unwrap_or(architecture.family.as_str());
@@ -379,18 +332,6 @@ fn render(input: &Input, own: &[Part]) -> String {
     let _ = writeln!(out, "serving defaults (DEFAULTS): {defaults}");
 
     render_formats(&mut out, architecture, input, arm.is_some());
-    // The parts the family writes itself, before the shared report and scan sections that
-    // judge the catalogue's coverage.
-    if !own.is_empty() {
-        let _ = writeln!(
-            out,
-            "parts the family writes itself (--own):\n  {}",
-            own.iter()
-                .map(|part| part.name())
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-    }
     render_tensor_core(&mut out, architecture);
     render_scan(&mut out, input);
     render_fit(&mut out, architecture, arm.map(|arm| arm.default_context()));
@@ -573,25 +514,7 @@ mod tests {
     }
 
     fn preview() -> String {
-        render(&dory(), &[])
-    }
-
-    /// A catalogue-shaped document, one layer: no part of its own, and no routed experts.
-    const CRATE_TOY: &str = r#"{
-        "model_type": "toy_family", "architectures": ["ToyForCausalLM"],
-        "hidden_size": 256, "intermediate_size": 512, "num_hidden_layers": 1,
-        "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 64,
-        "vocab_size": 512, "max_position_embeddings": 512,
-        "torch_dtype": "bfloat16"
-    }"#;
-
-    /// A temporary directory holding CRATE_TOY as its config.json.
-    fn crate_toy(name: &str) -> std::path::PathBuf {
-        let root = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("a temp directory");
-        std::fs::write(root.join("config.json"), CRATE_TOY).expect("the config writes");
-        root
+        render(&dory())
     }
 
     #[test]
@@ -623,7 +546,7 @@ mod tests {
     #[test]
     fn onboard_and_the_console_plain_view_render_identical_text() {
         let input = dory();
-        let text = render(&input, &[]);
+        let text = render(&input);
         let console = sparkflash_web::fit::scan_plain(
             &input.text,
             None,
@@ -637,31 +560,10 @@ mod tests {
         );
     }
 
-    /// The preview reads `--own` the way a family states it: a part the family writes is
-    /// listed as its own, before the shared coverage report, because the checkpoint's shape
-    /// cannot tell the family's body from the catalogue's copy.
-    #[test]
-    fn the_preview_lists_a_part_the_family_writes_apart_from_the_catalogues() {
-        let input = from_text(None, DORY, "test fixture".to_owned())
-            .expect("the released Dory document parses");
-        let plain = render(&input, &[]);
-        let own = render(&input, &[Part::DenseMlp]);
-        assert!(!plain.contains("parts the family writes itself"));
-        assert!(
-            own.contains("parts the family writes itself (--own):\n  dense_mlp"),
-            "the family's part is not listed apart:\n{own}"
-        );
-    }
-
     #[test]
     fn the_preview_names_a_stored_format_and_a_bytes_per_token_floor() {
         let text = preview();
         assert!(text.contains("stored formats: dense BF16"));
-        assert_eq!(
-            text.matches("stored formats: dense").count(),
-            1,
-            "the preview prints the stored-format block once:\n{text}"
-        );
         assert!(text.contains("bytes/token floor"), "no floor in:\n{text}");
         let floor_line = text
             .lines()
@@ -678,88 +580,5 @@ mod tests {
         assert!(text.contains("fit at 262144 tokens"));
         assert!(text.contains("TP2:"));
         assert!(text.contains("TP4:"));
-    }
-
-    /// A family that replaces a catalogue part tells `--own`, and `--emit` writes the crate
-    /// that takes the executor over; without it the checkpoint reads as the catalogue's.
-    #[test]
-    fn the_own_flag_emits_the_crate_a_replaced_part_needs() {
-        let root = crate_toy("sparkflash-onboard-own");
-        let config = root.join("config.json");
-        let args = |emit: &std::path::Path, own: bool| {
-            let mut args = vec![
-                "--config".to_owned(),
-                config.display().to_string(),
-                "--emit".to_owned(),
-                emit.display().to_string(),
-            ];
-            if own {
-                args.extend(["--own".to_owned(), "dense_mlp".to_owned()]);
-            }
-            args.into_iter()
-        };
-        // Without `--own` the checkpoint's shape is the catalogue's: no crate is written.
-        let plain = root.join("plain");
-        assert_eq!(run(args(&plain, false)), ExitCode::SUCCESS);
-        assert!(!plain.exists(), "a catalogue checkpoint wrote a crate");
-        // With it, the crate is written and takes the catalogue's executor over.
-        let emitted = root.join("emitted");
-        assert_eq!(run(args(&emitted, true)), ExitCode::SUCCESS);
-        let lib = std::fs::read_to_string(emitted.join("src/lib.rs")).expect("the crate");
-        assert!(
-            lib.contains(".replace(Part::DenseMlp, DenseMlpPart::open)"),
-            "the emitted crate does not take the part over:\n{lib}"
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// `--own` names a part the checkpoint runs: one it does not would be listed and never
-    /// stubbed, so the flag is refused rather than silently doing nothing.
-    #[test]
-    fn the_own_flag_refuses_a_part_the_checkpoint_does_not_run() {
-        let root = crate_toy("sparkflash-onboard-unrun");
-        let dir = root.join("crate");
-        let args = [
-            "--config".to_owned(),
-            root.join("config.json").display().to_string(),
-            "--emit".to_owned(),
-            dir.display().to_string(),
-            "--own".to_owned(),
-            "moe".to_owned(),
-        ];
-        assert_eq!(
-            run(args.into_iter()),
-            ExitCode::FAILURE,
-            "a part the checkpoint does not run is accepted"
-        );
-        assert!(!dir.exists(), "a refused emit wrote a crate");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// A part the layer walk never opens (the head) is refused too, with or without `--emit`:
-    /// the preview would list it as the family's own and the crate would carry no stub.
-    #[test]
-    fn the_own_flag_refuses_a_part_the_layer_walk_never_opens() {
-        let root = crate_toy("sparkflash-onboard-head");
-        let dir = root.join("crate");
-        let config = root.join("config.json").display().to_string();
-        let emit = [
-            "--config".to_owned(),
-            config.clone(),
-            "--emit".to_owned(),
-            dir.display().to_string(),
-            "--own".to_owned(),
-            "lm_head".to_owned(),
-        ];
-        assert_eq!(run(emit.into_iter()), ExitCode::FAILURE);
-        assert!(!dir.exists(), "a refused emit wrote a crate");
-        let preview = [
-            "--config".to_owned(),
-            config,
-            "--own".to_owned(),
-            "lm_head".to_owned(),
-        ];
-        assert_eq!(run(preview.into_iter()), ExitCode::FAILURE);
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -182,15 +182,15 @@ fn the_vision_stack_parts_match_the_plan_and_the_declared_set() {
         ),
         (
             "glm",
-            include_str!("../../sparkflash-model-glm5-next/config/glm53_flash.hf.json"),
+            include_str!("../../../models/configs/glm53_flash.hf.json"),
         ),
         (
             "inkling",
-            include_str!("../../sparkflash-model-inkling2/config/inkling2_small.hf.json"),
+            include_str!("../../../models/configs/inkling2_small.hf.json"),
         ),
         (
             "qwen",
-            include_str!("../../sparkflash-model-qwen4-exp/config/qwen38_flash_next_nvfp4.hf.json"),
+            include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json"),
         ),
     ] {
         let architecture = Architecture::from_json(config).expect("the config parses");
@@ -266,7 +266,8 @@ fn the_scan_agrees_with_the_plan_on_every_released_config() {
     use sparkflash_ops::{Availability, EnginePlan, KernelPhase, KernelResolver, ScanInputs, scan};
 
     let crates = workspace_root().join("crates");
-    let mut configs = Vec::new();
+    // The configs a model crate still carries, and the ones that left their crates for `models/`.
+    let mut directories = vec![workspace_root().join("models").join("configs")];
     for entry in std::fs::read_dir(&crates).expect("the crates directory") {
         let directory = entry.expect("a crate entry").path();
         let Some(name) = directory
@@ -276,10 +277,13 @@ fn the_scan_agrees_with_the_plan_on_every_released_config() {
         else {
             continue;
         };
-        if !name.starts_with("sparkflash-model-") {
-            continue;
+        if name.starts_with("sparkflash-model-") {
+            directories.push(directory.join("config"));
         }
-        let Ok(files) = std::fs::read_dir(directory.join("config")) else {
+    }
+    let mut configs = Vec::new();
+    for directory in directories {
+        let Ok(files) = std::fs::read_dir(directory) else {
             continue;
         };
         for file in files {
@@ -293,6 +297,12 @@ fn the_scan_agrees_with_the_plan_on_every_released_config() {
         }
     }
     configs.sort();
+    // A drafter is not a servable checkpoint: its config is vendored so the drafter's own tests
+    // read the release's numbers, and the plan refuses it by name ("serve its target and name
+    // this directory in SPARKFLASH_DRAFTER", docs/models/ds41-dfly2-b6.md).
+    configs.retain(|path| {
+        path.file_name().and_then(|name| name.to_str()) != Some("dfly2_dsv41_flash.hf.json")
+    });
     assert!(configs.len() >= 6, "{configs:?}");
 
     for path in configs {
@@ -407,7 +417,7 @@ fn an_inkling_row_uses_the_format_and_shape_its_claimed_tensors_state() {
     use sparkflash_model::{Architecture, Part, Target};
     use sparkflash_ops::{ScanInputs, ScanStatus, scan};
 
-    let config = include_str!("../../sparkflash-model-inkling2/config/inkling2_small.hf.json");
+    let config = include_str!("../../../models/configs/inkling2_small.hf.json");
     let report = scan(ScanInputs {
         config,
         tensors: None,
@@ -456,16 +466,19 @@ fn an_inkling_row_uses_the_format_and_shape_its_claimed_tensors_state() {
             .find(|row| row.part == Part::Moe && row.block == Some(block))
             .unwrap_or_else(|| panic!("no moe row for layer {block}\n{report}"))
     };
+    // The layout states the experts' format a range (doc 09 V): NVFP4 with the per-expert amax
+    // convention in layers 0-39 and row-scaled MXFP8 above, the release's own groups. The
+    // config-only scan read folded NVFP4 and the MXFP8 grid before the statement.
     assert_eq!(
         moe(0).format,
-        Some(sparkflash_model::format::StoredFormat::NVFP4_16)
+        Some(sparkflash_model::format::StoredFormat::NVFP4_OUTER_16)
     );
-    // The upper stack's scale is one entry a row of 32 values, so the row says the row-scaled
-    // arrangement rather than the 32 x 32 grid.
     assert_eq!(
         moe(40).format,
         Some(sparkflash_model::format::StoredFormat::MXFP8_ROW_32)
     );
+    assert!(matches!(moe(0).status, ScanStatus::Resolved));
+    assert!(matches!(moe(40).status, ScanStatus::Resolved));
 
     let mtp = report
         .rows
@@ -507,14 +520,10 @@ fn the_scan_vocabulary_names_no_model_family_or_crate() {
         ),
         ("scan_report.rs", include_str!("../src/scan_report.rs")),
     ] {
-        // A stored-format name records a convention, not a model family: `nvfp4-qwen` says whose
-        // scale factors the words follow, and the scan must be able to name it. The family search
-        // therefore runs on the source with those spellings removed.
-        let lower = source
-            .to_lowercase()
-            .replace("nvfp4_qwen_16", "")
-            .replace("nvfp4-qwen", "")
-            .replace("nvfp4wide::qwen", "");
+        // A stored-format name records a convention, not a model family: both NVFP4 conventions
+        // are named by what they do (`nvfp4-folded`, `nvfp4-outer`), so the family search runs on
+        // the source as written, with no exception.
+        let lower = source.to_lowercase();
         for family in &families {
             assert!(!lower.contains(family.as_str()), "{file} names {family}");
         }
@@ -533,48 +542,59 @@ fn the_ops_crate_is_a_workspace_member() {
 
 /// The CLI source-line ratchet.
 ///
-/// The owner suspended the historical bar for this stack (issue #101): the debt was already 36,016
-/// when the stack opened, so the gate could not be enforced at 34,000. It re-arms at the stack's
-/// measured count and only falls from there; 34,000 stays the target the debt has to reach.
-///
 /// Phase 4 moved DeepSeek's device forward out of the CLI and set the gate at 30k. Phase 5's
 /// zero-code dynamic HF seam (`serve/dynamic_host.rs`, `serve/dynamic.rs` and `dynamic.rs`,
 /// about 2.4k lines) landed inside `sparkflash-cli/src` because it reads `ServeOptions`, the
 /// pack registry and the shared architecture directly. Phase 6's first fold moved the packed
-/// arms' group-rank openers into the arm crates (`sparkflash-model-glm5-next/src/rank.rs`,
-/// `sparkflash-model-qwen4-exp/src/rank.rs`) and the rank seam into `sparkflash-serve::tp4`:
+/// arms' group-rank openers into the arm crates (the GLM and Qwen arm crates at the time;
+/// GLM's has since been deleted, its family serving on the base) and the rank seam into
+/// `sparkflash-serve::tp4`:
 /// 36,987 -> 36,566 measured. The second fold moved the seam's step contract (`Tp4RankApi` and
 /// the step shapes) into `sparkflash-serve::tp4` and the GLM and Qwen step adapters into their
-/// arms: 36,566 -> 35,972 measured. The one-serve-entry fold moved the arms' serving glue into
-/// `sparkflash_runtime::WalkArm` and the registration's remaining serving sites onto
-/// `sparkflash_model::ARMS`. Dory's serve on its tick engine and the one HTTP driver for the
-/// typed and the dynamic route left 35,904 measured; the lane-default fix that followed (the
-/// shared lane function now reads the arm it serves, so Dory gets its own one lane rather than
-/// dense's four) added 16 lines and the import it orphaned took one back, so the gate sat one
-/// above 35,919. The typed-family route's one-request guard and its test added 24, so it sits
-/// one above 35,943; the FP8 release's own profile, its format-based release selection and the
-/// pack test added 33, so it sat one above 35,976. The part registry and the plan dispatch took
-/// the arms' onboarding glue out of the CLI (-29); the onboard `--own` flag, its CLI test and
-/// the duplicate `crate_for`'s removal then settled at 35,997. The preview reads `--own` as
-/// the family states it, which with its test added 54, so the gate sat one above 36,051. The
-/// dense route's family row (its crate, so a workspace test can hold it) and its two tests
-/// added 94, so the gate sat one above 36,145. The `--own` check that the checkpoint runs the
-/// part, and its test, added 36; the survey-based check (a part the shared walk never opens is
-/// refused too) and the head test added 43, so the gate sits one above 36,224. Still owed:
-/// The `--tp4-device` boot-gate availability check (`serve/device.rs`) and its missing/empty/ready
-/// cubin-directory tests added 205, so the gate sits one above 36,429. Still owed:
-/// DeepSeek's
-/// 14,545-line serving path (`device_chain.rs`, `tp4_host.rs`, `tp4_chain.rs`,
-/// `tp4_device_runner.rs`, `serve/device.rs`) folds into the common entry. The gate is lowered
-/// as those land; a change that adds CLI lines states why above and re-arms one above its measured
-/// count, so the debt never grows unstated.
-const CLI_SOURCE_LINE_LIMIT: usize = 36_430;
+/// arms: 36,566 -> 35,972 measured, so the gate is one above it. The one-serve-entry fold moved
+/// the arms' serving glue into `sparkflash_runtime::WalkArm` and the registration's remaining
+/// serving sites onto `sparkflash_model::ARMS`: 35,905 -> 35,855 measured, so the gate is one
+/// above it. Dory's serve on its tick engine and the one HTTP driver for the typed and the
+/// dynamic route leave 35,864. Still owed: DeepSeek's 14,545-line serving path (`device_chain.rs`, `tp4_host.rs`,
+/// `tp4_chain.rs`, `tp4_device_runner.rs`, `serve/device.rs`) folds into the common entry. The
+/// gate is lowered as those land.
+///
+/// It rose once, by 123 lines: the packed-BF16 host read (the escape plane, and the unpack before
+/// sharding in `tp4_host.rs`) has to live beside the shard it rearranges. That read is part of the
+/// debt the DeepSeek fold owes: it moves into `sparkflash-model::packed_bf16` with the rest of the
+/// packed form, and the gate falls back to the fold it was lowered by.
+/// Milestone 3 (2026-11-25) left 35,939 measured, formatted, with the DeepSeek base's conformance
+/// fixture beside the serving chain it boots (`serve/device.rs`) reading the architecture's one
+/// first-MoE lookup, so the gate is one above it.
+/// Milestone 4 (2026-11-26) took 1,220 lines out with GLM's move onto the base: `glm_tp4.rs`
+/// (782), the GLM pack arm and its tests (352), and the two GLM rank openers (63). The tree
+/// measured 34,719 after the crate was deleted, so the gate is one above that. It rose by 25 with
+/// the stop token: the device path now takes the tokenizer's own stop token when the engine's name
+/// is absent, and the refusal that used to be a list of candidates became the choice between them.
+/// The tree measured 34,725 then, so the gate is one above that. The device path's logprobs,
+/// identity and teacher forcing then took it to 35,003, over the gate; the vLLM logprob
+/// arithmetic those paths share moved to `sparkflash_serve::logprobs` (doc 09), where the generic
+/// host driver reads the same functions, and the tree measured 34,547, so the gate is one above.
+/// The tree stood at 35,027, over the gate, at the head milestone 5's Inkling move started from.
+/// Milestone 5 (2026-11-30) took 563 lines out with Inkling's move
+/// onto the base: the `inkling-tp4` subcommand (`inkling_tp4.rs`, 173), the device group's serve
+/// (`serve/inkling_group.rs`, 76) and the group options, the group branches of the dynamic route,
+/// and the plan-ordered converter's branches. The tree measured 34,464 after the crate was
+/// deleted, so the gate is one above that.
+/// The Qwen and Inkling dense and device arms then added 282 lines back: their group openers,
+/// the dense route's plan selection and the drafting switch live in the CLI. The tree measured
+/// 34,747, so the gate is one above that. The move owed is the group openers into
+/// `sparkflash-serve`, where the four-rank host driver already lives; the gate falls with it.
+/// The logprobs request from #87 that the collapsed tree had dropped took one more: the tree
+/// measured 34,748. The FP8 release's own profile took two more (the pack test now checks a pack
+/// against its weights' arm, which is what admits a two-release family): the tree measured
+/// 34,750, so the gate is one above that.
+const CLI_SOURCE_LINE_LIMIT: usize = 34_751;
 
 #[test]
-fn the_deepseek_forward_is_out_of_the_cli() {
+fn the_deepseek_forward_is_out_of_the_cli_and_the_cli_is_below_34k_lines() {
     let root = workspace_root();
     let cli = root.join("crates/sparkflash-cli/src");
-
     let mut total = 0usize;
     let mut stack = vec![cli.clone()];
     while let Some(directory) = stack.pop() {
@@ -616,11 +636,9 @@ fn each_released_vision_tower_is_a_stack_of_named_components() {
 
     const DEEPSEEK: &str =
         include_str!("../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json");
-    const INKLING: &str =
-        include_str!("../../sparkflash-model-inkling2/config/inkling2_small.hf.json");
-    const GLM: &str = include_str!("../../sparkflash-model-glm5-next/config/glm53_flash.hf.json");
-    const QWEN: &str =
-        include_str!("../../sparkflash-model-qwen4-exp/config/qwen38_flash_next_nvfp4.hf.json");
+    const INKLING: &str = include_str!("../../../models/configs/inkling2_small.hf.json");
+    const GLM: &str = include_str!("../../../models/configs/glm53_flash.hf.json");
+    const QWEN: &str = include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json");
 
     for (name, config, rows, resolved) in [
         ("deepseek", DEEPSEEK, 7, false),
@@ -681,4 +699,128 @@ fn each_released_vision_tower_is_a_stack_of_named_components() {
         0
     );
     assert!(sparkflash_ops::parts::kernels(Part::VisionPatchEmbed, Target::Sm121).count() > 0);
+}
+
+/// How many kernel files, `__global__` symbols, instance cubins, entries and catalogue keys, and
+/// image names still name each model family. A kernel is named by what it computes, so these only
+/// go down: a change that renames one lowers its family's count here in the same commit, and a new
+/// name that carries a family fails. GLM's reached zero when its images were renamed by operation
+/// (block prefill, sparse MLA, block routed experts, decode, the two-frame vision tower) and its
+/// 4,096-wide twins took their width as their suffix.
+///
+/// Qwen's reached zero when its images took their roles (token, token attention, token experts,
+/// bulk prefill, bulk scan), its `q4e_`/`q4p_` symbols became `token_`/`bulk_`, and its NVFP4
+/// convention was named by what it does (`nvfp4-folded`). A family's abbreviations count as its
+/// name ([FAMILY_ABBREVIATIONS]).
+///
+/// Inkling's reached zero when its image and sources took their operations (the relative stack:
+/// relative attention, short convolution, softcap epilogue, scaled experts, draft round), its
+/// `inkling_` symbols became `relative_attn_`, `short_conv`, `block_residual`, `draft_`,
+/// `epilogue_` and `expert_`, and its NVFP4 convention was named by what it does (`nvfp4-outer`,
+/// the per-expert amax over an outer denominator applied to the output).
+const MODEL_NAMED_KERNELS: &[(&str, usize)] = &[
+    ("deepseek", 23),
+    ("dory", 14),
+    ("glm", 0),
+    ("inkling", 0),
+    ("qwen", 0),
+];
+
+/// The abbreviations that stand for a family in a kernel name: Qwen's `q4e` (token) and `q4p`
+/// (prefill) prefixes.
+const FAMILY_ABBREVIATIONS: &[(&str, &[&str])] = &[("qwen", &["q4e", "q4p"])];
+
+/// The `__global__` entry names a kernel source defines.
+fn global_symbols(source: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for (start, _) in source.match_indices("__global__") {
+        let rest = &source[start + "__global__".len()..];
+        let Some(open) = rest.find('(') else { continue };
+        let mut head = &rest[..open];
+        // `__launch_bounds__(n)` opens a parenthesis before the name does.
+        if head.trim_end().ends_with("__launch_bounds__") {
+            let after = &rest[open..];
+            let Some(close) = after.find(')') else {
+                continue;
+            };
+            let tail = &after[close + 1..];
+            let Some(next) = tail.find('(') else { continue };
+            head = &tail[..next];
+        }
+        if let Some(name) = head.split_whitespace().last() {
+            out.push(name.to_owned());
+        }
+    }
+    out
+}
+
+#[test]
+fn kernel_files_symbols_and_images_name_no_more_model_families_than_before() {
+    let root = workspace_root();
+    let mut names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let kernels = root.join("kernels");
+    for entry in std::fs::read_dir(&kernels).expect("the kernels directory") {
+        let path = entry.expect("a kernels entry").path();
+        let Some(file) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !(file.ends_with(".cu") || file.ends_with(".cuh")) {
+            continue;
+        }
+        names.insert(format!("file {file}"));
+        let source = std::fs::read_to_string(&path).expect("a kernel source");
+        for symbol in global_symbols(&source) {
+            names.insert(format!("symbol {symbol}"));
+        }
+    }
+    let instances: toml::Value = std::fs::read_to_string(kernels.join("instances.toml"))
+        .expect("kernels/instances.toml")
+        .parse()
+        .expect("the instance list parses");
+    for row in instances["instance"].as_array().expect("[[instance]] rows") {
+        for key in ["cubin", "entry", "catalogue"] {
+            if let Some(value) = row.get(key).and_then(toml::Value::as_str) {
+                names.insert(format!("{key} {value}"));
+            }
+        }
+    }
+    let images = include_str!("../../sparkflash-kernels/src/images.rs");
+    for line in images.lines() {
+        let Some((_, quoted)) = line.split_once("=> \"") else {
+            continue;
+        };
+        if let Some(name) = quoted.strip_suffix("\",")
+            && name.ends_with("_sm121")
+        {
+            names.insert(format!("image {name}"));
+        }
+    }
+    let families = model_families();
+    for (family, ceiling) in MODEL_NAMED_KERNELS {
+        let named: Vec<&String> = names
+            .iter()
+            .filter(|name| {
+                let lower = name.to_lowercase();
+                lower.contains(family)
+                    || FAMILY_ABBREVIATIONS
+                        .iter()
+                        .filter(|(owner, _)| owner == family)
+                        .flat_map(|(_, short)| short.iter())
+                        .any(|short| lower.contains(short))
+            })
+            .collect();
+        assert_eq!(
+            named.len(),
+            *ceiling,
+            "{family}: {} kernel names carry the family (ceiling {ceiling}); a rename lowers the \
+             ceiling with it, and a new name is named by its operation: {named:?}",
+            named.len()
+        );
+    }
+    for family in &families {
+        assert!(
+            MODEL_NAMED_KERNELS.iter().any(|(name, _)| name == family),
+            "{family} has no row in MODEL_NAMED_KERNELS"
+        );
+    }
 }

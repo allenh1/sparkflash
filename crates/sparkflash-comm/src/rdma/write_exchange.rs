@@ -804,7 +804,8 @@ impl WriteExchange {
             world: config.world_size,
             peers: config.peers.clone(),
             port: config.control_port,
-            timeout: config.timeout,
+            // The meeting, not a round: see [RdmaConfig::rendezvous].
+            timeout: config.rendezvous,
         };
         let (table, star) = open_star(&control, own)?;
         if table.frame_cap() != u32::try_from(layout.row_cap()).unwrap_or(u32::MAX)

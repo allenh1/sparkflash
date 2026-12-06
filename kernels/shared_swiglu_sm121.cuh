@@ -15,8 +15,8 @@
 // kernels/shared_swiglu_sm121.cuh
 //
 // One SwiGLU epilogue: silu(gate) * up, with an optional clamp and an optional dynamic-q8
-// output. The token image (q4e_swiglu), GLM's decode epilogue (q4e_swiglu_limited) and GLM's
-// bulk prefill epilogues (glm_moe_swiglu and glm_moe_swiglu_q8) used to state the same
+// output. The token image (token_swiglu), GLM's decode epilogue (token_swiglu_limited) and GLM's
+// bulk prefill epilogues (block_experts_swiglu and block_experts_swiglu_q8) used to state the same
 // expression four times. They keep their own indexing and quantisation, and call this once.
 //
 // Two activation spellings are preserved because they round differently: the single division
@@ -30,7 +30,7 @@
 
 #include <cuda_runtime.h>
 
-#include "q4e_common_sm121.cuh"
+#include "token_common_sm121.cuh"
 
 // The epilogue's value: clamp when the caller's form does, then the gate's silu times up.
 // `kSigmoidRef` selects gate * sigmoid_ref(gate); otherwise gate / (1 + e^-gate).
@@ -41,7 +41,7 @@ __device__ __forceinline__ float shared_swiglu_value(float gate, float up, float
         up = fminf(fmaxf(up, -limit), limit);
     }
     const float activated =
-        kSigmoidRef ? __fmul_rn(gate, q4e_sigmoid_ref(gate))
+        kSigmoidRef ? __fmul_rn(gate, token_sigmoid_ref(gate))
                     : gate / (1.0f + __expf(-gate));
     return __fmul_rn(activated, up);
 }

@@ -99,7 +99,9 @@
 //! The returned RunReduce is owned by the run, used for BOTH per-layer collectives, and closed once
 //! at teardown (dropping it; close(handle) must not be called on the value returned here).
 
-use sparkflash_comm::device_reduce::{BootstrapConfig, RunReduce, open_run_reduce_over};
+use sparkflash_comm::device_reduce::{
+    BootstrapConfig, RunReduce, WordGather, open_run_reduce_over,
+};
 use sparkflash_comm::nccl::NcclError;
 use sparkflash_comm::tcp::TcpTransport;
 use sparkflash_engine::linalg::EngineError;
@@ -119,7 +121,7 @@ use sparkflash_engine::parallel_tp::{TpCollective, TpLayout, Wire};
 /// barrier refuses; the library/init errors of RunReduce::open and RunReduce::warm_up
 /// (LibraryAbsent, ArmUnavailable, Call) otherwise.
 pub fn open_run_reduce(
-    transport: &TcpTransport,
+    transport: &dyn WordGather,
     world: usize,
     rank: usize,
     stream: u64,

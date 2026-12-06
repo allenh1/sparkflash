@@ -7,15 +7,69 @@ use futures::StreamExt;
 use super::*;
 
 #[test]
-fn the_glm_and_qwen_packs_may_take_the_group_flags() {
-    for model in [
-        sparkflash_model_glm5_next::MODEL_ID,
-        sparkflash_model_qwen4_exp::MODEL_ID,
+fn the_qwen_pack_may_take_the_group_flags() {
+    // GLM used to be in this loop. It serves on the base now, so its name resolves to the base's
+    // path: with a checkpoint it takes the group flags with no model set (serve.rs's parse test
+    // holds that), and without one it is refused by name.
+    let model = sparkflash_model_qwen4_exp::MODEL_ID;
+    let options =
+        ServeOptions::parse(tp4_args(&["--model", model])).expect("the pack takes the group flags");
+    assert_eq!(options.model.as_deref(), Some(model));
+    assert!(options.tp4.is_some());
+}
+
+/// A family served by the base engine is selected by its checkpoint, so nothing names it: the
+/// card must take its identity from the checkpoint's own `config.json`, or it answers as the
+/// default arm while serving another family's weights (and a client asking for that family gets a
+/// 404). This is the defect the first bench of the released GLM found.
+#[test]
+fn a_checkpoints_family_names_the_card_it_serves() {
+    const GLM: &str = include_str!("../../../../models/configs/glm53_flash.hf.json");
+    let directory = tempfile::tempdir().expect("a temporary checkpoint");
+    std::fs::write(directory.path().join(CHECKPOINT_CONFIG_NAME), GLM).expect("write");
+    let descriptor = served_descriptor(None, Some(directory.path()));
+    assert_eq!(descriptor.id, sparkflash_model::descriptor::GLM53_FLASH_ID);
+    assert_eq!(
+        descriptor.context_tokens,
+        sparkflash_model::descriptor::GLM53_CONTEXT_TOKENS
+    );
+    // An operator's own id still wins over the checkpoint's family.
+    let named = served_descriptor(Some("example/finetune"), Some(directory.path()));
+    assert_eq!(named.id, "example/finetune");
+    // And the family is named from the document alone, without asking the pack registry: a family
+    // the base serves has no pack, and the four-rank serve builds its own state from this.
+    assert_eq!(
+        family_of_checkpoint(directory.path()).as_deref(),
+        Some(sparkflash_model::descriptor::GLM53_FLASH_ID)
+    );
+    // A directory with no config.json names nothing rather than guessing the default.
+    let empty = tempfile::tempdir().expect("a temporary directory");
+    assert_eq!(family_of_checkpoint(empty.path()), None);
+}
+
+/// The card's id comes from the weights, and more than one place builds the state a card is served
+/// from. Three windows in a row served GLM's checkpoint and answered with the released id because a
+/// state kept `AppState::new`'s default descriptor; this is the guard that a fourth cannot: every
+/// `AppState::new` in the serve module must name a descriptor before its builder chain ends.
+#[test]
+fn every_served_state_names_the_descriptor_of_its_weights() {
+    for (name, source) in [
+        ("serve.rs", include_str!("../../src/serve.rs")),
+        ("serve/device.rs", include_str!("../../src/serve/device.rs")),
     ] {
-        let options = ServeOptions::parse(tp4_args(&["--model", model]))
-            .expect("the pack takes the group flags");
-        assert_eq!(options.model.as_deref(), Some(model));
-        assert!(options.tp4.is_some());
+        let mut from = 0usize;
+        while let Some(found) = source[from..].find("AppState::new(") {
+            let at = from + found;
+            let line = source[..at].matches('\n').count() + 1;
+            let rest = &source[at..];
+            let end = rest.find(";\n").unwrap_or(rest.len());
+            assert!(
+                rest[..end].contains("with_model_descriptor("),
+                "{name}:{line} builds an AppState without naming the served weights' descriptor: \
+                 the card would answer the released id whatever the checkpoint is"
+            );
+            from = at + 1;
+        }
     }
 }
 
@@ -31,10 +85,7 @@ fn a_model_without_a_pack_takes_the_group_flags_to_the_dynamic_route() {
 
 #[test]
 fn a_group_refuses_the_host_drivers_knobs() {
-    for model in [
-        sparkflash_model_glm5_next::MODEL_ID,
-        sparkflash_model_qwen4_exp::MODEL_ID,
-    ] {
+    for model in [sparkflash_model_qwen4_exp::MODEL_ID] {
         for (extra, flags) in [
             (&["--concurrency", "2"][..], &["--concurrency"][..]),
             (
@@ -64,10 +115,8 @@ fn a_group_refuses_the_host_drivers_knobs() {
 
 #[test]
 fn a_group_steps_fused_lanes_unless_told_one_at_a_time() {
-    for model in [
-        sparkflash_model_glm5_next::MODEL_ID,
-        sparkflash_model_qwen4_exp::MODEL_ID,
-    ] {
+    let model = sparkflash_model_qwen4_exp::MODEL_ID;
+    {
         // No flags: the group's arm opens lanes, so it steps four of them.
         let options = ServeOptions::parse(tp4_args(&["--model", model])).expect("parses");
         assert!(options.fuse_batch, "{model}: the group fuses by default");
@@ -95,7 +144,7 @@ fn a_group_steps_fused_lanes_unless_told_one_at_a_time() {
 #[test]
 fn every_rank_of_a_group_derives_the_same_window() {
     use pack::{PackArm, QwenArm, Release};
-    use sparkflash_model::{Glm, Qwen};
+    use sparkflash_model::Qwen;
     let dir = tempfile::tempdir().expect("tempdir");
     let config = Qwen::tiny();
     QwenArm::write_fixture(dir.path(), &config).expect("fixture");
@@ -127,9 +176,9 @@ fn every_rank_of_a_group_derives_the_same_window() {
     let error = pack::pack_context::<Qwen>(&wide, &read).expect_err("past the window");
     assert!(error.contains("outside 1..="), "{error}");
     // A checkpoint without a config.json is refused rather than served from a carried release.
+    // (GLM's single-node arm had the same refusal; it serves on the base now, where the plan's
+    // own config check answers.)
     let empty = tempfile::tempdir().expect("tempdir");
-    let error = pack::read_config::<Glm>(empty.path()).expect_err("no config");
-    assert!(error.contains("has no config.json"), "{error}");
     let error = pack::read_config::<Qwen>(empty.path()).expect_err("no config");
     assert!(
         error.contains("cannot read the Qwen3.8-Flash-Next configuration"),
@@ -139,10 +188,8 @@ fn every_rank_of_a_group_derives_the_same_window() {
 
 #[test]
 fn a_checkpoint_names_its_pack_from_its_own_config() {
-    const GLM: &str =
-        include_str!("../../../sparkflash-model-glm5-next/config/glm53_flash.hf.json");
-    const QWEN: &str =
-        include_str!("../../../sparkflash-model-qwen4-exp/config/qwen38_flash_next_nvfp4.hf.json");
+    const GLM: &str = include_str!("../../../../models/configs/glm53_flash.hf.json");
+    const QWEN: &str = include_str!("../../../../models/configs/qwen38_flash_next_nvfp4.hf.json");
     const DEEPSEEK: &str = include_str!(
         "../../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
     );
@@ -151,7 +198,7 @@ fn a_checkpoint_names_its_pack_from_its_own_config() {
     std::fs::write(glm.path().join(CHECKPOINT_CONFIG_NAME), GLM).expect("write");
     assert_eq!(
         pack::Pack::detect(glm.path()).map(pack::Pack::model_id),
-        Some(sparkflash_model_glm5_next::MODEL_ID)
+        Some(sparkflash_model::descriptor::GLM53_FLASH_ID)
     );
 
     let qwen = tempfile::tempdir().expect("tempdir");
@@ -219,8 +266,8 @@ fn only_a_read_timeout_counts_as_an_idle_control_wait() {
 
 #[test]
 fn the_glm_cluster_snapshot_names_the_model_the_fabric_and_the_served_context() {
-    let snapshot = pack::pack_cluster_snapshot(sparkflash_model_glm5_next::MODEL_ID, 4_096);
-    assert_eq!(snapshot.model, sparkflash_model_glm5_next::MODEL_ID);
+    let snapshot = pack::pack_cluster_snapshot(sparkflash_model::descriptor::GLM53_FLASH_ID, 4_096);
+    assert_eq!(snapshot.model, sparkflash_model::descriptor::GLM53_FLASH_ID);
     assert_eq!(snapshot.fabric_mode, "tp4-tcp");
     assert_eq!(snapshot.max_seq_len, 4_096);
     assert!(snapshot.nodes.is_empty());
@@ -386,6 +433,7 @@ fn control_frames_round_trip_on_a_loopback_socket() {
                 n_llm_w: 2,
                 best_height: 40,
                 best_width: 80,
+                line_stride: 3,
                 key: sparkflash_comm::control::Tp4DeviceImage::hex_key(&[0xab; 32]),
             }],
             keep: false,
@@ -1164,19 +1212,15 @@ fn tp4_stats_keep_the_reference_shape_and_name_the_fabric() {
 
 #[test]
 fn the_checkpoint_gate_serves_language_parts_and_deepseek_vision() {
-    // Qwen and GLM stage no vision tower; DeepSeek's device arm runs the 14-patch one.
+    // Qwen stages no vision tower; DeepSeek's device arm runs the 14-patch one.
     let cubins = std::env::var_os(sparkflash_ops::parts::CUBIN_DIR_ENV);
     for (name, text) in [
         (
             "Qwen",
-            include_str!(
-                "../../../sparkflash-model-qwen4-exp/config/qwen38_flash_next_fp8.hf.json"
-            ),
+            include_str!("../../../../models/configs/qwen38_flash_next_fp8.hf.json"),
         ),
-        (
-            "GLM",
-            include_str!("../../../sparkflash-model-glm5-next/config/glm53_flash.hf.json"),
-        ),
+        // GLM is not a pack any more: its checkpoint takes the base's path, whose gate is the
+        // plan check (`check_checkpoint_plan`), not the pack catalogue.
     ] {
         let dir = tempfile::tempdir().expect("a temporary checkpoint");
         std::fs::write(dir.path().join(CHECKPOINT_CONFIG_NAME), text).expect("the config");
@@ -1226,51 +1270,6 @@ fn the_checkpoint_gate_serves_language_parts_and_deepseek_vision() {
 }
 
 #[test]
-fn glm_drafting_reads_the_carried_profile_and_refuses_a_count_it_cannot_draft() {
-    use pack::Release;
-    use sparkflash_model::Glm;
-    use sparkflash_model::profile::{DepthMode, SpeculationProfile};
-    use sparkflash_model_glm5_next::glm_drafting;
-    let drafts = |spec: &SpeculationProfile, block, most| {
-        glm_drafting(spec, block, most).map(|drafting| {
-            drafting.map(|drafting| (drafting.drafts, drafting.policy.is_adaptive()))
-        })
-    };
-    // The carried profile: the MTP layer's chain of three, adaptive as DeepSeek's is, and a block
-    // drafter's whole block.
-    let carried = Glm::profile_from(|_| None)
-        .expect("the carried profile")
-        .speculation;
-    assert_eq!(drafts(&carried, false, 15), Ok(Some((3, true))));
-    assert_eq!(drafts(&carried, true, 7), Ok(Some((7, true))));
-    // The environment picks the chain and the rule.
-    let env = Glm::profile_from(|name| match name {
-        "SPARKFLASH_DRAFT_DRAFTS" => Some("2".to_owned()),
-        "SPARKFLASH_DRAFT_POLICY" => Some("fixed".to_owned()),
-        _ => None,
-    })
-    .expect("the profile under the environment")
-    .speculation;
-    assert_eq!(env.depth_policy, Some(DepthMode::Fixed));
-    assert_eq!(drafts(&env, false, 15), Ok(Some((2, false))));
-    let spec = |enabled, drafts| SpeculationProfile {
-        enabled,
-        drafts,
-        ..SpeculationProfile::default()
-    };
-    assert_eq!(drafts(&spec(None, None), false, 15), Ok(Some((2, true))));
-    // SPARKFLASH_DRAFT=off decodes a token a step, as drafts=0 does.
-    assert_eq!(drafts(&spec(Some(false), None), true, 7), Ok(None));
-    assert_eq!(drafts(&spec(Some(false), Some(0)), true, 7), Ok(None));
-    assert_eq!(drafts(&spec(None, Some(0)), false, 15), Ok(None));
-    assert!(
-        drafts(&spec(Some(false), Some(2)), true, 7)
-            .is_err_and(|error| error.contains("speculation.enabled=false"))
-    );
-    assert!(drafts(&spec(None, Some(8)), true, 7).is_err_and(|error| error.contains("past the 7")));
-}
-
-#[test]
 fn a_one_request_rank_gets_the_whole_sampler_and_a_penalized_request_does_not_draft() {
     let (replies, _answers) = tokio::sync::mpsc::channel(REPLY_BUFFER);
     let job = |temperature: f32, repetition_penalty: f32, replies| Job {
@@ -1315,12 +1314,4 @@ fn a_one_request_rank_gets_the_whole_sampler_and_a_penalized_request_does_not_dr
     let mut plain = job(0.0, 1.0, replies);
     plain.frequency_penalty = 0.0;
     assert!(tp4_sampling(&plain).speculative);
-    // A logprob request reads each step's row, so it neither drafts nor leaves the row on the
-    // device even though its sampler is greedy.
-    let mut reading = job(0.0, 1.0, plain.replies.clone());
-    reading.frequency_penalty = 0.0;
-    reading.logprobs.sample = Some(LogprobSelection::Top(1));
-    let sampled = tp4_sampling(&reading);
-    assert!(sampled.sampling.logprobs);
-    assert!(!sampled.speculative);
 }

@@ -66,6 +66,8 @@ use sparkflash_api::telemetry_types::{
     PromptTokensDetails, RequestTimingStats, RoceTransportStats, finite_or_zero,
 };
 use sparkflash_model::telemetry::PrefixMatchPlan;
+
+use crate::logprobs::{competition_rank, log_softmax};
 use sparkflash_model::vision::{ImageSpan, VisionImage};
 use sparkflash_model::{
     ModelBackend, ModelDescriptor, ModelSession, PromptCodec, Sampling, Speculation, StepOutput,
@@ -1389,37 +1391,6 @@ fn token_logprob(
         rank: (!unranked).then_some(own_rank),
         top,
     })
-}
-
-fn log_softmax(logits: &[f32]) -> Vec<f32> {
-    let max = logits
-        .iter()
-        .copied()
-        .filter(|value| value.is_finite())
-        .fold(f32::NEG_INFINITY, f32::max);
-    if !max.is_finite() {
-        return vec![f32::NEG_INFINITY; logits.len()];
-    }
-    let sum: f64 = logits
-        .iter()
-        .map(|&value| ((value - max) as f64).exp())
-        .sum();
-    if !(sum.is_finite() && sum > 0.0) {
-        return vec![f32::NEG_INFINITY; logits.len()];
-    }
-    let log_sum = sum.ln();
-    logits
-        .iter()
-        .map(|&value| ((value - max) as f64 - log_sum) as f32)
-        .collect()
-}
-
-fn competition_rank(logprobs: &[f32], token_logprob: f32) -> u32 {
-    let greater = logprobs
-        .iter()
-        .filter(|&&value| value > token_logprob)
-        .count();
-    u32::try_from(greater).unwrap_or(u32::MAX).saturating_add(1)
 }
 
 fn top_k(logprobs: &[f32], count: usize) -> Vec<usize> {

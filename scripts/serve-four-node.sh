@@ -51,11 +51,10 @@
 #   SPARKFLASH_MODEL       packed model selector, e.g. glm5.3-flash-fp8: adds --model
 #   SPARKFLASH_CONTEXT     packed model context window: adds --context
 #   SPARKFLASH_CONCURRENCY a packed group's fused lanes: N > 1 adds --concurrency N --fuse-batch,
-#                          1 serves one request at a time (unset: the arm's default, four lanes for
-#                          GLM and one request for Inkling)
-#   SPARKFLASH_GROUP_FORM  tp4 or rank: which group flags the ranks take (default: rank for an
-#                          Inkling-2 model, whose device group is `--rank/--peer/--world`, tp4 for
-#                          every other model, whose group is `--tp4-rank`)
+#                          1 serves one request at a time (unset: the arm's default)
+#   SPARKFLASH_GROUP_FORM  tp4, the only form: every group, GLM's and Inkling's on the base
+#                          included, is a `--tp4-rank` group. `rank` formed the retired Inkling
+#                          device group and is refused by name
 #   NCCL_*                 every NCCL_ variable set here is passed to every rank (NCCL_IB_HCA,
 #                          NCCL_SOCKET_IFNAME, NCCL_IB_GID_INDEX, ...)
 # Options:
@@ -127,24 +126,13 @@ esac
 RANKS=()
 for ((_rank = 0; _rank < WORLD; _rank++)); do RANKS+=("$_rank"); done
 unset _rank
-# The Inkling-2 device group takes its own flags (`--rank R --peer host:port,... --world 4
-# --converted DIR`); every other group is a `--tp4-rank` group.
-case "$MODEL" in
-    *inkling2*|*Inkling-2*) DEFAULT_FORM=rank ;;
-    *) DEFAULT_FORM=tp4 ;;
-esac
-GROUP_FORM="${SPARKFLASH_GROUP_FORM:-$DEFAULT_FORM}"
-case "$GROUP_FORM" in
+# Every group is a `--tp4-rank` group: Inkling-2 serves on the base, as GLM does. The Inkling
+# device group's form (`--rank R --peer host:port,... --world 4 --converted DIR`) went with its
+# crate, and naming it is refused rather than launched as something else.
+case "${SPARKFLASH_GROUP_FORM:-tp4}" in
     tp4) ;;
-    rank)
-        [ -n "$MODEL" ] || die "SPARKFLASH_GROUP_FORM=rank needs SPARKFLASH_MODEL: the default V4.1 engine is a --tp4-rank group"
-        # The Inkling arm carries its kernels in the binary; a cubin directory here would be
-        # accepted and never read.
-        [ -z "$CUBINS" ] || die "SPARKFLASH_CUBINS is the V4.1 kernel directory; the --rank group's kernels are built into the binary, so unset it"
-        [ -n "$CONVERTED_DIR" ] || [ "$MODE" = stop ] || [ "$MODE" = status ] || [ "$MODE" = collect ] \
-            || die "SPARKFLASH_GROUP_FORM=rank needs SPARKFLASH_CONVERTED_DIR: the --rank group boots from its converted rank files"
-        ;;
-    *) die "SPARKFLASH_GROUP_FORM must be tp4 or rank, got '$GROUP_FORM'" ;;
+    rank) die "SPARKFLASH_GROUP_FORM=rank is retired: it formed the Inkling device group, and Inkling serves as a --tp4-rank group on the base; unset it" ;;
+    *) die "SPARKFLASH_GROUP_FORM must be tp4, got '$SPARKFLASH_GROUP_FORM'" ;;
 esac
 if [ -n "$CONCURRENCY" ]; then
     case "$CONCURRENCY" in ''|*[!0-9]*|0) die "SPARKFLASH_CONCURRENCY must be a positive lane count, got '$CONCURRENCY'" ;; esac
@@ -229,7 +217,7 @@ rank_env() {
     [ -n "${SPARKFLASH_EXCHANGE:-}" ] && printf ' SPARKFLASH_EXCHANGE=%q' "$SPARKFLASH_EXCHANGE"
     # V4.1 reads the generic name; GLM reads its own. Setting both lets the same plan start
     # either model without the launcher having to guess which arm will read it.
-    [ -n "$CONVERTED_DIR" ] && printf ' SPARKFLASH_CONVERTED_DIR=%s SPARKFLASH_GLM_CONVERTED_DIR=%s' "$CONVERTED_DIR" "$CONVERTED_DIR"
+    [ -n "$CONVERTED_DIR" ] && printf ' SPARKFLASH_CONVERTED_DIR=%s' "$CONVERTED_DIR"
     # The scheduler's knobs: every rank runs the same ticks, so a prefill or batching setting
     # that only a local rank 0 inherited would split the group's collectives. Every rank reads
     # its own Engram tables, so their knobs go to every rank too.
@@ -237,15 +225,17 @@ rank_env() {
     # The model's own knobs belong here for the same reason, and their absence was a real hang: a
     # drafter one rank loads and its peers do not makes every rank a different program, and the
     # group's first collective blocks with no error instead of disagreeing out loud
-    # (`SPARKFLASH_GLM_DFLASH2` was set for rank 0 only, and a request never produced a step).
+    # (a per-model drafter switch was set for rank 0 only, and a request never produced a step).
+    # GLM's and Inkling's per-model names are refused now: each has a shared name (profile.rs's
+    # REFUSED_ENV).
     local knob
     #
     # The collective topology belongs here too: SPARKFLASH_RAIL_DEVICES picks the devices the
     # exchange opens, and SPARKFLASH_DEVICE_GATHER and SPARKFLASH_TWO_SHOT_ROWS choose whether a
     # rank takes the exchange's slot path at all. A value that reaches rank 0 alone makes one rank
     # a different program from its peers, which is the same split as a rank that stood down.
-    # The lanes' shared cache pool and joint drafting rounds (GLM and Inkling) and Inkling's own
-    # arm switches are the same kind of knob: a rank that walked a different schedule from its
+    # The lanes' shared cache pool and joint drafting rounds (GLM and Inkling) are the same kind
+    # of knob: a rank that walked a different schedule from its
     # peers would meet them at the wrong collective. SPARKFLASH_TICK_TRACE is the one diagnostic
     # here: every rank may carry it, and only rank 0 writes the file.
     #
@@ -253,18 +243,32 @@ rank_env() {
     # chain expands it before opening, so all four ranks can share one environment value without
     # sharing one file. The tick trace stays rank 0's file, as it always was.
     #
-    # The arms' own prefixes (GLM, QWEN4, INKLING, DENSE) are the ones their registrations state
+    # The arms' own prefixes (QWEN4, DENSE) are the ones their registrations state
     # (sparkflash_model::ARMS, Source::switches); a test in crates/sparkflash-model/tests/arms.rs
-    # fails when an arm states a prefix this pattern does not forward.
+    # fails when an arm states a prefix this pattern does not forward. GLM and INKLING stay on the
+    # list after their families moved to the base: their names are refused at boot, and a refused
+    # name that reached rank 0 alone would stop rank 0 while its peers waited at the first
+    # collective.
     #
     # SPARKFLASH_NUMERICS_* are diagnostics too (the coverage and monitor dumps): a rank that
     # wrote its dump while its peers did not is a suite with missing inputs, and leaving them out
     # made a GLM coverage sweep produce no file at all (the recorders are constructed per rank).
+    # SPARKFLASH_ON_BASE (a family with a typed pack served on the base) picks the arm, so every
+    # rank must take the same one.
     # SPARKFLASH_UNPINNED_SECOND_SHAPE is the one escape a synthetic second-shape run needs: its
     # cubins are compiled for the fixture's shapes and staged under the released names, so they are
     # not the bytes the baseline pins. It must reach every rank (a rank that refused the staged
     # cubin while its peers loaded it is the same split as a rank that stood down).
-    for knob in $(compgen -e | grep -E '^SPARKFLASH_(PREFILL|BATCH|DECODE|ENGRAM|GLM|QWEN4|INKLING|DENSE|SPEC|DRAFT|RAIL_DEVICES|DEVICE_GATHER|TWO_SHOT_ROWS|ONESHOT|HEAD_SCREEN|MOE|INDEX|LANE_MEMORY_MB|JOINT_ROUNDS|REUSE_BY_TEXT|TICK_TRACE|LAUNCH_TRACE|OPEN_MANIFEST|NUMERICS|UNPINNED_SECOND_SHAPE)' || true); do
+    # RUST_BACKTRACE is a diagnostic: a rank's open refusal that panics names its frames.
+    # SPARKFLASH_ACTIVATIONS (the experts' activation rule, doc 09 D127) changes a rank's bits, so a
+    # value one rank alone took would split the group's sums.
+    # SPARKFLASH_ROWS_DUMP (the first prefill pass's per-layer rows) and SPARKFLASH_WARMUP are a
+    # seam check's pair: warm-up is a collective walk, so a rank that skipped it while its peers
+    # ran it would hang the group, and the dump is only the client's pass with warm-up off.
+    # SPARKFLASH_VISION decides whether an epoch opens the vision path, and the tower rank binds
+    # the tower's weights when it does: a value that reached rank 0 alone left the tower rank
+    # binding a tower the synthetic second-shape checkpoint does not store.
+    for knob in $(compgen -e | grep -E '^SPARKFLASH_(PREFILL|BATCH|DECODE|ENGRAM|GLM|QWEN4|INKLING|DENSE|SPEC|DRAFT|RAIL_DEVICES|DEVICE_GATHER|TWO_SHOT_ROWS|ONESHOT|HEAD_SCREEN|MOE|INDEX|LANE_MEMORY_MB|JOINT_ROUNDS|REUSE_BY_TEXT|TICK_TRACE|GROUP_TRACE|LAUNCH_TRACE|OPEN_MANIFEST|SETUP_TRACE|NUMERICS|UNPINNED_SECOND_SHAPE|ON_BASE|ACTIVATIONS|ROWS_DUMP|WARMUP|VISION)' || true) $(compgen -e | grep -x RUST_BACKTRACE || true); do
         printf ' %s=%q' "$knob" "${!knob}"
     done
     return 0
@@ -276,29 +280,18 @@ rank_env() {
 rank_command() {
     local rank="$1"
     printf '%s serve --checkpoint %s --tokenizer %s' "$BIN" "$CHECKPOINT" "$TOKENIZER"
-    # The V4.1 engine is the default; a packed four-rank arm (GLM) is selected by --model.
+    # The V4.1 engine is the default; another four-rank family (GLM, Inkling) is selected by
+    # --model with its checkpoint.
     [ -n "$MODEL" ] && printf ' --model %s' "$MODEL"
     [ -n "$CONTEXT" ] && printf ' --context %s' "$CONTEXT"
-    if [ "$GROUP_FORM" = rank ]; then
-        # Every rank's collective listens on the base port of its own address, as the Inkling
-        # site launcher (scripts/inkling-serve-group.sh) runs it.
-        local peer_ports="" peer
-        for peer in ${PEERS//,/ }; do
-            peer_ports+="${peer_ports:+,}$peer:$BASE_PORT"
-        done
-        printf ' --converted %s --peer %s --world %s --rank %s --control-port %s' \
-            "$CONVERTED_DIR" "$peer_ports" "$WORLD" "$rank" "$CONTROL_PORT"
-    else
-        printf ' --tp4-rank %s --tp4-world-size %s --tp4-peers %s' "$rank" "$WORLD" "$PEERS"
-        printf ' --tp4-base-port %s --tp4-control-port %s' "$BASE_PORT" "$CONTROL_PORT"
-        [ -n "$CUBINS" ] && printf ' --tp4-device %s' "$CUBINS"
-    fi
+    printf ' --tp4-rank %s --tp4-world-size %s --tp4-peers %s' "$rank" "$WORLD" "$PEERS"
+    printf ' --tp4-base-port %s --tp4-control-port %s' "$BASE_PORT" "$CONTROL_PORT"
+    [ -n "$CUBINS" ] && printf ' --tp4-device %s' "$CUBINS"
     if [ -n "$CONCURRENCY" ]; then
         if [ "$CONCURRENCY" -gt 1 ]; then
             printf ' --concurrency %s --fuse-batch' "$CONCURRENCY"
-        elif [ "$GROUP_FORM" = tp4 ]; then
-            # A --tp4-rank group that opens lanes steps four of them unless told otherwise;
-            # Inkling's --rank group serves one request at a time by default.
+        else
+            # A --tp4-rank group that opens lanes steps four of them unless told otherwise.
             printf ' --concurrency 1'
         fi
     fi
@@ -334,12 +327,15 @@ remote() {
 
 # The detached start for one rank. `exec` replaces the backgrounded shell with the rank, so
 # nothing keeps the caller's stdout open: without it ssh (and a web job) waits until the rank
-# exits, and `$!` is the rank's own pid.
+# exits, and `$!` is the rank's own pid. A rank starts in this checkout where its node has one and
+# in its log directory where it does not: a worker needs only the binary and the files its
+# arguments name, and a checkout under /tmp (a window's worktree) is gone from every worker after
+# a reboot (window m5qs22: ranks 1-3 exited on the cd).
 start_line() {
     local rank="$1"
-    printf "mkdir -p '%s/%s' && cd '%s' && exec nohup env %s %s > '%s/%s/rank%s.log' 2>&1 &" \
-        "$LOG_ROOT" "$RUN_ID" "$REPO_ROOT" "$(rank_env)" "$(rank_command "$rank")" \
-        "$LOG_ROOT" "$RUN_ID" "$rank"
+    printf "mkdir -p '%s/%s' && { cd '%s' 2>/dev/null || cd '%s/%s'; } && exec nohup env %s %s > '%s/%s/rank%s.log' 2>&1 &" \
+        "$LOG_ROOT" "$RUN_ID" "$REPO_ROOT" "$LOG_ROOT" "$RUN_ID" "$(rank_env)" \
+        "$(rank_command "$rank")" "$LOG_ROOT" "$RUN_ID" "$rank"
 }
 
 print_plan() {
@@ -368,17 +364,10 @@ case "$MODE" in
         # A binary built without the serving feature accepts no --tp4-rank and exits in the
         # background, which used to look like a successful launch. Refuse before starting.
         help_text=$("$BIN" serve --help 2>&1 || true)
-        if [ "$GROUP_FORM" = tp4 ]; then
-            case "$help_text" in
-                *--tp4-rank*) ;;
-                *) die "$BIN was built without the tp4-serve feature" ;;
-            esac
-        else
-            case "$help_text" in
-                *--rank*) ;;
-                *) die "$BIN serves no --rank group" ;;
-            esac
-        fi
+        case "$help_text" in
+            *--tp4-rank*) ;;
+            *) die "$BIN was built without the tp4-serve feature" ;;
+        esac
         local_plan="$LOG_ROOT/$RUN_ID/local-commands.txt"
         mkdir -p "$LOG_ROOT/$RUN_ID"
         print_plan > "$local_plan"
@@ -418,9 +407,24 @@ case "$MODE" in
         printf 'serve-four-node: in-flight requests drain for up to %s ms\n' "$DRAIN_TIMEOUT_MS"
         ;;
     status)
+        # Name the order this report is read in. Two operators have now read a status from the
+        # wrong SPARK_NODES order and concluded a live rank was down: the ranks are positional, so
+        # the order is part of the answer.
+        printf 'serve-four-node: ranks in this order: %s\n' "$NODES_RAW"
         for rank in "${RANKS[@]}"; do
-            if remote "$rank" "pgrep -f '[s]parkflash[^ ]* serve --checkpoint .*-rank $rank ' >/dev/null" >/dev/null 2>&1; then
-                printf 'serve-four-node: rank %s running on %s\n' "$rank" "${NODES[$rank]}"
+            # Ask the host which rank its process actually holds rather than whether it holds the
+            # rank this slot names. A status read with the wrong order used to report a live rank
+            # down; now it says where that rank really runs, so the mismatch is visible instead of
+            # being mistaken for a dead worker. The running/not-running phrases are unchanged
+            # because scripts count them.
+            held="$(remote "$rank" "pgrep -af '[s]parkflash[^ ]* serve' | sed -n 's/.*--tp4-rank \\([0-9][0-9]*\\) .*/\\1/p;s/.*--rank \\([0-9][0-9]*\\) .*/\\1/p' | head -1" 2>/dev/null || true)"
+            held="$(printf '%s' "${held:-}" | tr -d '[:space:]')"
+            if [ -n "$held" ]; then
+                if [ "$held" = "$rank" ]; then
+                    printf 'serve-four-node: rank %s running on %s\n' "$rank" "${NODES[$rank]}"
+                else
+                    printf 'serve-four-node: rank %s running on %s, and that host holds --tp4-rank %s (the configured order is not the served one)\n' "$rank" "${NODES[$rank]}" "$held"
+                fi
             else
                 printf 'serve-four-node: rank %s not running on %s\n' "$rank" "${NODES[$rank]}"
             fi

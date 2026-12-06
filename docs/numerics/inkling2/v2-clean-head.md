@@ -75,9 +75,8 @@ Greedy, temperature 0, 32 tokens:
 - `2+2=` decodes `"5\n\nA\n\nAnonymous\n\nGuest\nI have a 2+2=5 problem. …"`. This is
   recorded in the floor as a *failed* known answer with an explanation: the pre-change build
   decodes the identical text, and all 970 forced tokens agree, so it is the small model's own
-  answer rather than a regression. The explanation keeps the number beside the evidence; it does
-  not make the answer a pass, and a later capture uses the policy's templated probe rather than
-  the bare continuation.
+  answer rather than a regression. The explanation is what lets the pin keep the number beside
+  it instead of dropping the evidence.
 
 ## What was measured on the cluster
 

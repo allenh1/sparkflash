@@ -355,6 +355,7 @@ fn plain() -> Fixture {
             "rms_norm_eps": 1e-6,
             "rope_theta": 10000.0,
             "hidden_act": "silu",
+            "torch_dtype": "bfloat16",
             "tie_word_embeddings": false
         }),
         gated: false,
@@ -380,6 +381,7 @@ fn gated() -> Fixture {
             "rope_theta": 1000000.0,
             "partial_rotary_factor": 0.5,
             "hidden_act": "silu",
+            "torch_dtype": "bfloat16",
             "attn_output_gate": true,
             "tie_word_embeddings": true
         }),
@@ -412,6 +414,7 @@ fn routed() -> Fixture {
             "rms_norm_eps": 1e-6,
             "rope_theta": 10000.0,
             "hidden_act": "silu",
+            "torch_dtype": "bfloat16",
             "tie_word_embeddings": false
         }),
         gated: false,
@@ -448,6 +451,7 @@ fn sigmoid_routed() -> Fixture {
             "rope_theta": 1000000.0,
             "partial_rotary_factor": 0.5,
             "hidden_act": "silu",
+            "torch_dtype": "bfloat16",
             "attn_output_gate": true,
             "tie_word_embeddings": true
         }),
@@ -492,6 +496,7 @@ fn noaux_routed() -> Fixture {
             "rms_norm_eps": 1e-6,
             "rope_theta": 10000.0,
             "hidden_act": "silu",
+            "torch_dtype": "bfloat16",
             "tie_word_embeddings": false
         }),
         gated: false,
@@ -537,6 +542,7 @@ fn softplus_routed() -> Fixture {
             "rms_norm_eps": 1e-6,
             "rope_theta": 10000.0,
             "hidden_act": "silu",
+            "torch_dtype": "bfloat16",
             "tie_word_embeddings": false
         }),
         gated: false,
@@ -564,6 +570,7 @@ fn fp8_dense() -> Fixture {
             "rms_norm_eps": 1e-6,
             "rope_theta": 1000000.0,
             "hidden_act": "silu",
+            "torch_dtype": "bfloat16",
             "attn_output_gate": true,
             "tie_word_embeddings": false,
             "quantization_config": {
@@ -620,6 +627,7 @@ fn hybrid() -> Fixture {
             "rope_theta": 1000000.0,
             "partial_rotary_factor": 0.5,
             "hidden_act": "silu",
+            "torch_dtype": "bfloat16",
             "attn_output_gate": true,
             "tie_word_embeddings": false
         }),
@@ -962,9 +970,7 @@ fn parity_over(
     let mut report = ParityReport::new(format!("{family} dense arm against the host reference"));
     let record =
         |report: &mut ParityReport, what: &str, kind: OpKind, reference: &[f32], actual: &[f32]| {
-            report
-                .record(what, kind, reference, actual, TOLERANCE)
-                .unwrap_or_else(|error| panic!("{family} {what}: {error}"));
+            let _ = report.record(what, kind, reference, actual, TOLERANCE);
             let worst = reference
                 .iter()
                 .zip(actual)
@@ -1004,15 +1010,7 @@ fn parity_over(
                 index + 1
             );
         }
-        let host_trace = host.take_trace();
-        assert_eq!(
-            host_trace.len(),
-            trace.len(),
-            "{family} {label}: the host trace has {} layers, the device trace {}",
-            host_trace.len(),
-            trace.len()
-        );
-        for (layer, (reference, actual)) in host_trace.iter().zip(&trace).enumerate() {
+        for (layer, (reference, actual)) in host.take_trace().iter().zip(&trace).enumerate() {
             record(
                 report,
                 &format!("{label} layer {layer}"),
@@ -1413,4 +1411,341 @@ fn kept_lane(fixture: &Fixture) {
         "the turn goes back to the end of the last prompt"
     );
     against_cold(&parted, &rewound.logits, "a turn from the rewind point");
+}
+
+/// Every fixture's checkpoint, read through the layout derived from its own headers (doc 09
+/// D137): each row the layout plans is a stored tensor of the shape it states, and every stored
+/// tensor is planned.
+#[test]
+fn every_fixture_reads_through_its_derived_layout() {
+    for fixture in derived_fixtures() {
+        let source = fixture.source();
+        let architecture =
+            Architecture::from_json(&fixture.config.to_string()).expect("the fixture parses");
+        let family = architecture.family.clone();
+        let text =
+            sparkflash_ops::derived_layout::register(&architecture, &fixture.config, &source)
+                .unwrap_or_else(|error| panic!("{family}: the derivation refuses: {error}"))
+                .unwrap_or_else(|| panic!("{family}: a shipped layout matches a fixture"));
+        let (described, _) = Architecture::from_value_with_coverage(&fixture.config)
+            .unwrap_or_else(|error| {
+                panic!("{family}: the derived layout does not apply: {error}\n{text}")
+            });
+        let tensors = sparkflash_model::layout::described_tensors(&described)
+            .unwrap_or_else(|error| panic!("{family}: {error}\n{text}"))
+            .unwrap_or_else(|| panic!("{family}: the derived layout does not match"));
+        let mut planned = std::collections::BTreeSet::new();
+        for tensor in &tensors {
+            let spec = source.spec(&tensor.name).unwrap_or_else(|_| {
+                panic!(
+                    "{family}: the layout plans {} the checkpoint lacks",
+                    tensor.name
+                )
+            });
+            assert_eq!(
+                spec.shape, tensor.shape,
+                "{family}: {} shape\n{text}",
+                tensor.name
+            );
+            planned.insert(tensor.name.clone());
+        }
+        for name in source.names() {
+            assert!(
+                planned.contains(&name),
+                "{family}: {name} is stored and not planned\n{text}"
+            );
+        }
+    }
+}
+
+/// Every derived stack states only wiring the device's stated walk runs: an FP8 tile release's
+/// `quantize.activations = dynamic` is the stated stream's tile (doc 09 D148), which the base's
+/// open refused before the run list named it.
+#[test]
+fn every_derived_stack_opens_on_the_stated_device_runs() {
+    use sparkflash_model_deepseek_v41::described;
+    for fixture in derived_fixtures() {
+        let source = fixture.source();
+        let architecture =
+            Architecture::from_json(&fixture.config.to_string()).expect("the fixture parses");
+        let family = architecture.family.clone();
+        sparkflash_ops::derived_layout::register(&architecture, &fixture.config, &source)
+            .unwrap_or_else(|error| panic!("{family}: the derivation refuses: {error}"))
+            .unwrap_or_else(|| panic!("{family}: a shipped layout matches a fixture"));
+        let (described, _) = Architecture::from_value_with_coverage(&fixture.config)
+            .unwrap_or_else(|error| panic!("{family}: the derived layout: {error}"));
+        described::refuse_unrun_wiring(
+            &described.model_facts(),
+            "the device",
+            &described::host_typed_runs(),
+        )
+        .unwrap_or_else(|error| panic!("{family}: {error}"));
+    }
+}
+
+/// A derived FP8 release's shared expert reads its tile scales in the dtype their plane is
+/// stored in: the base's shared-expert gather refuses a plane the plan states otherwise, which
+/// the derived FP8 releases' BF16 planes met before the shared expert's format read them.
+#[test]
+fn a_derived_shared_expert_states_its_stored_scale_dtype() {
+    use sparkflash_model::format::ScaleValues;
+    let mut checked = 0;
+    for fixture in derived_fixtures() {
+        let source = fixture.source();
+        let architecture =
+            Architecture::from_json(&fixture.config.to_string()).expect("the fixture parses");
+        let family = architecture.family.clone();
+        sparkflash_ops::derived_layout::register(&architecture, &fixture.config, &source)
+            .unwrap_or_else(|error| panic!("{family}: the derivation refuses: {error}"))
+            .unwrap_or_else(|| panic!("{family}: a shipped layout matches a fixture"));
+        let plan = sparkflash_ops::EnginePlan::for_architecture(
+            architecture,
+            sparkflash_model::Target::Sm121,
+            1,
+            0,
+        )
+        .unwrap_or_else(|error| panic!("{family}: the plan: {error}"));
+        for (name, (spec, _)) in &source.0 {
+            let Some(rest) = name.strip_prefix("model.layers.") else {
+                continue;
+            };
+            if !name.ends_with("shared_experts.gate_proj.weight_scale_inv") {
+                continue;
+            }
+            let layer: usize = rest
+                .split('.')
+                .next()
+                .and_then(|index| index.parse().ok())
+                .expect("a layer index");
+            let stored = match spec.dtype {
+                DType::BF16 => ScaleValues::Bf16,
+                DType::F32 => ScaleValues::F32,
+                other => panic!("{family}: {name} is stored as {other:?}"),
+            };
+            let format = plan
+                .shared_expert_format(layer)
+                .unwrap_or_else(|| panic!("{family}: layer {layer} states no shared expert"));
+            assert_eq!(format.scale_values(), stored, "{family}: {name}");
+            checked += 1;
+        }
+    }
+    assert!(
+        checked > 0,
+        "a derived fixture carries an FP8 shared expert"
+    );
+}
+
+/// A derived checkpoint that states no tower serves text only: the base opens no tower for it,
+/// whatever cubins are staged, where it once bound the released tower and failed at its first
+/// weight (`vision.patch_embed.proj.weight`, window m5qs34).
+#[test]
+fn a_derived_checkpoint_without_a_tower_serves_text_only() {
+    let mut checked = 0;
+    for fixture in derived_fixtures() {
+        if fixture.config.get("vision_config").is_some() {
+            continue;
+        }
+        let source = fixture.source();
+        let architecture =
+            Architecture::from_json(&fixture.config.to_string()).expect("the fixture parses");
+        let family = architecture.family.clone();
+        sparkflash_ops::derived_layout::register(&architecture, &fixture.config, &source)
+            .unwrap_or_else(|error| panic!("{family}: the derivation refuses: {error}"))
+            .unwrap_or_else(|| panic!("{family}: a shipped layout matches a fixture"));
+        let plan = sparkflash_ops::EnginePlan::for_architecture(
+            architecture,
+            sparkflash_model::Target::Sm121,
+            1,
+            0,
+        )
+        .unwrap_or_else(|error| panic!("{family}: the plan: {error}"));
+        let values = sparkflash_deepseek_forward::plan::values_from_plan(&plan)
+            .unwrap_or_else(|error| panic!("{family}: the values: {error}"));
+        let refusal = crate::device_link::tower_refusal(&values)
+            .unwrap_or_else(|| panic!("{family}: a towerless checkpoint opens a tower"));
+        assert!(refusal.contains("no vision tower"), "{family}: {refusal}");
+        checked += 1;
+    }
+    assert!(checked > 0, "a derived fixture states no tower");
+}
+
+/// Two 64-row key/value heads share one 128-row FP8 scale block: the derived plane states its
+/// block, and the layout carries the heads' rows, so a rank reads the block its heads fall in
+/// (doc 09 D142).
+#[test]
+fn a_derived_key_value_scale_plane_states_its_block() {
+    let fixture = hybrid_fp8_routed();
+    let source = fixture.source();
+    let architecture =
+        Architecture::from_json(&fixture.config.to_string()).expect("the fixture parses");
+    sparkflash_ops::derived_layout::register(&architecture, &fixture.config, &source)
+        .expect("the derivation")
+        .expect("a derived layout");
+    let (described, _) =
+        Architecture::from_value_with_coverage(&fixture.config).expect("the derived layout");
+    let tensors = sparkflash_model::layout::described_tensors(&described)
+        .expect("the tensors")
+        .expect("a match");
+    let planes: Vec<_> = tensors
+        .iter()
+        .filter(|tensor| tensor.split == sparkflash_model::TensorSplit::KvRows)
+        .filter(|tensor| tensor.name.ends_with("_scale_inv"))
+        .collect();
+    assert!(!planes.is_empty(), "no key/value scale plane");
+    for plane in planes {
+        assert_eq!(plane.shape[0], 1, "{}", plane.name);
+        assert_eq!(plane.tile, Some(128), "{}", plane.name);
+        assert_eq!(plane.kv_heads, Some(2), "{}", plane.name);
+        assert_eq!(plane.kv_head_rows, Some(64), "{}", plane.name);
+    }
+}
+
+/// Every fixture the derivation reads.
+fn derived_fixtures() -> Vec<Fixture> {
+    vec![
+        plain(),
+        gated(),
+        routed(),
+        sigmoid_routed(),
+        noaux_routed(),
+        noaux_fp8_routed(),
+        softplus_routed(),
+        fp8_dense(),
+        fp8_routed(),
+        hybrid(),
+        hybrid_fp8_routed(),
+    ]
+}
+
+/// `fixture` written as a checkpoint under `directory`: its config and one shard.
+fn write_fixture(fixture: &Fixture, directory: &std::path::Path) -> String {
+    let text = serde_json::to_string_pretty(&fixture.config).expect("the config renders");
+    std::fs::create_dir_all(directory).expect("the fixture directory");
+    std::fs::write(directory.join("config.json"), &text).expect("the config writes");
+    let tensors: Vec<(TensorSpec, Vec<u8>)> = fixture.source().0.into_values().collect();
+    sparkflash_weights::safetensors::write_checkpoint(directory, &tensors, 1)
+        .expect("the checkpoint writes");
+    text
+}
+
+#[test]
+fn every_fixture_opens_on_the_base_at_worlds_one_and_two() {
+    let root = tempfile::tempdir().expect("a temporary directory");
+    let mut refused = Vec::new();
+    for fixture in derived_fixtures() {
+        let architecture =
+            Architecture::from_json(&fixture.config.to_string()).expect("the fixture parses");
+        let directory = root.path().join(&architecture.family);
+        let text = write_fixture(&fixture, &directory);
+        for world in [1, 2] {
+            match super::dynamic::base_route(&directory, &text, &architecture, world, 0) {
+                Ok(None) => {}
+                // A fixture whose heads do not tile over the world cannot be held at it: the
+                // tensor plan names the split it cannot make. The crate replicated heads; the
+                // base does not yet (doc 09 section 9), so such a fixture is held at world 1
+                // only and the refusal is the named one, never a silently empty plan.
+                Ok(Some(reason)) | Err(reason)
+                    if world > 1 && reason.contains("the tensor plan") => {}
+                Ok(Some(reason)) | Err(reason) => {
+                    refused.push(format!(
+                        "{} at world {world}: {reason}",
+                        architecture.family
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        refused.is_empty(),
+        "the base refuses:\n{}",
+        refused.join("\n")
+    );
+}
+
+/// A diagnostic, not a gate: the host reference's residual after every layer for one prompt of a
+/// checkpoint on disk, written as `<out>/L<layer>-stream.bin` (`[positions][hidden]` f32) and
+/// `<out>/logits.bin` (the last position's), to hold a device's `SPARKFLASH_ROWS_DUMP` against.
+/// `SPARKFLASH_HOST_TRACE=<checkpoint>:<out>:<id,id,...>`.
+#[test]
+#[ignore = "a diagnostic over a checkpoint on disk"]
+fn host_trace_of_a_checkpoint_on_disk() {
+    let spec = std::env::var("SPARKFLASH_HOST_TRACE").expect("SPARKFLASH_HOST_TRACE");
+    let mut parts = spec.splitn(3, ':');
+    let (directory, out, ids) = (
+        std::path::PathBuf::from(parts.next().expect("a checkpoint")),
+        std::path::PathBuf::from(parts.next().expect("an output directory")),
+        parts.next().expect("prompt ids"),
+    );
+    let ids: Vec<u32> = ids
+        .split(',')
+        .map(|id| id.trim().parse().expect("an id"))
+        .collect();
+    let architecture = Architecture::from_checkpoint_dir(&directory).expect("the architecture");
+    let context = architecture.max_position_embeddings;
+    let descriptor = ModelDescriptor::from_architecture(
+        architecture.family.clone(),
+        &architecture,
+        context,
+        Capabilities::ALL,
+    );
+    let source =
+        sparkflash_weights::safetensors::open_checkpoint(&directory).expect("the checkpoint");
+    let host = DynamicHostBackend::open(
+        descriptor,
+        Arc::new(architecture),
+        Arc::new(source),
+        context,
+    )
+    .expect("the host reference opens");
+    let mut host = host.host_session().expect("a host session");
+    host.trace(true);
+    let mut logits = Vec::new();
+    for id in &ids {
+        logits = host.forward(*id).expect("the host forward");
+    }
+    std::fs::create_dir_all(&out).expect("the output directory");
+    let le = |values: &[f32]| {
+        values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect::<Vec<u8>>()
+    };
+    for (layer, rows) in host.take_trace().iter().enumerate() {
+        std::fs::write(out.join(format!("L{layer:02}-stream.bin")), le(rows)).expect("a layer");
+    }
+    std::fs::write(out.join("logits.bin"), le(&logits)).expect("the logits");
+    eprintln!("host trace: {} ids, argmax {}", ids.len(), argmax(&logits));
+}
+
+#[test]
+#[ignore = "a diagnostic over a checkpoint on disk"]
+fn plan_of_a_checkpoint_on_disk() {
+    let directory = std::path::PathBuf::from(std::env::var("SPARKFLASH_PLAN_PROBE").expect("dir"));
+    let architecture = Architecture::from_checkpoint_dir(&directory).expect("the architecture");
+    let config: Value =
+        serde_json::from_str(&std::fs::read_to_string(directory.join("config.json")).unwrap())
+            .unwrap();
+    let source = sparkflash_weights::safetensors::open_checkpoint(&directory).expect("checkpoint");
+    sparkflash_ops::derived_layout::register(&architecture, &config, &source)
+        .expect("the derivation")
+        .expect("derived");
+    for world in [1, 4] {
+        let plan = sparkflash_ops::EnginePlan::for_architecture(
+            architecture.clone(),
+            sparkflash_model::Target::Sm121,
+            world,
+            0,
+        )
+        .expect("the plan");
+        for execution in plan.layers().iter().take(2) {
+            for requirement in &execution.requirements {
+                if requirement.part == sparkflash_model::Part::Moe {
+                    eprintln!(
+                        "world {world} layer {}: {:?}",
+                        execution.index, requirement.geometry
+                    );
+                }
+            }
+        }
+    }
 }

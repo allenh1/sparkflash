@@ -1,0 +1,58 @@
+# GLM-5.3-Flash (FP8, TP=4) runtime profile.
+
+model = "zai-org/GLM-5.3-Flash"
+family = "glm5-next"
+weights = "glm5.3-flash-fp8"
+
+[runtime]
+context_tokens = 1048576
+concurrency = 1
+
+[prefill]
+enabled = true
+# The arm has always run the code default, `DEFAULT_PREFILL_ROWS` = 4096: this file was created
+# as a description of the settings and nothing on the four-rank path installed it until now, so
+# the 2048 here never applied. Measured at TP=4 on a 3740-token prompt, 1M window:
+#
+#   chunk 2048   4.9 GiB scratch   686 tok/s
+#   chunk 4096   9.6 GiB scratch   851 tok/s
+#
+# 4096 is also the documented cap (8,192 does not load), so the file now names it.
+chunk = 4096
+tensor_cores = true
+# `activation` is left unset on purpose: this release has dynamic activations, so the arm's
+# default is the FP8 quantiser, and the `split` this file used to name was the other arithmetic.
+# It never applied while the profile was inert, which is why the reference was captured against
+# the default; naming `split` here would change the served prefill with no recapture.
+#
+# `exact` is off: on the base it means "no bulk chunk" (every prompt row takes the exact rows
+# step, 104 tok/s), which is not what the crate's `exact = true` meant. The crate ran its bulk
+# chunk with the router's and the indexer's projections on the row GEMV's bits, so a chunk routes
+# and selects as its tokens would. The stated walk's chunk always does that (doc 08, section 4's
+# M note), so the release's prefill is the crate's again.
+exact = false
+
+[attention]
+latent_cache = "auto"
+selected_tokens = 2304
+
+[speculation]
+enabled = true
+# The MTP layer's chain: up to three drafts a step, each one MTP pass, stopped early once the
+# adaptive depth would verify no more.
+depth = 3
+# The depth rule's cost of a draft (ms): its MTP pass and its verify row together, from the
+# crate's fit of one stream's 34.0, 43.5, 52 and 61 ms rounds at 0 to 3 drafts (TP=4, NCCL leg).
+# The fit is recorded in docs/engine/08-glm-on-the-base.md; the gate in
+# sparkflash_model::defaults demands a written measurement for a departure from DeepSeek's.
+measured = "docs/engine/08-glm-on-the-base.md"
+row_ms = "9.0"
+
+[sequence]
+parallel = true
+overlap = true
+
+[diagnostics]
+profile = false
+trace = false
+spec_trace = false

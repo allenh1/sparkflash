@@ -48,13 +48,12 @@ use serde::{Deserialize, Serialize};
 use sparkflash_kernels::cuda_driver::{
     Cuda, Deviceptr, DirectReadReport, HostMapped, RegisteredMmap, read_file_parallel_into_slice,
 };
-use sparkflash_kernels::hostw_gemv_ref::b12x_hostw_weight_index;
 use sparkflash_kernels::mxfp4_ref::{
     MOE_SCALE_BYTES_PER_ROW, MOE_STORED_CODE_ROW, MOE_STORED_SCALE_ROW, MOE_WEIGHT_BYTES_PER_ROW,
 };
 use sparkflash_kernels::mxfp8_ref::b12x_buffer_bytes;
 
-use crate::resident::{Placement, ResidentGroup, ResidentPlan, ResidentShard, classify};
+use crate::resident::{Placement, ResidentGroup, ResidentPlan, ResidentShard};
 use crate::shard::StoredShard;
 
 /// Every tensor pointer in an arena is aligned to this many bytes.
@@ -108,11 +107,11 @@ pub enum TensorLayout {
     Stored,
     /// The B12x micro-tile order the dense FP8 kernels walk, applied once at load.
     B12x,
-    /// The 32x32 B12x micro-tile order of 2-byte BF16 elements (`OB_W_BF16` / `b12x_hostw_gemv`).
-    B12xBf16,
     /// Routed MoE down-projection (`w2`) padded to the 640-wide K layout (`320` packed weight
     /// bytes or `20` E8M0 scale bytes per output row).
     MoePadded640,
+    /// A tiled share's read rows with the zero fill past them ([crate::resident::ShareFill]).
+    PaddedShare,
 }
 
 impl TensorLayout {
@@ -122,8 +121,8 @@ impl TensorLayout {
         match self {
             Self::Stored => "stored",
             Self::B12x => "b12x",
-            Self::B12xBf16 => "b12x-bf16",
             Self::MoePadded640 => "moe-padded-640",
+            Self::PaddedShare => "padded-share",
         }
     }
 }
@@ -341,22 +340,24 @@ impl ResidentArena {
                 return Err(format!("arena tensor {} appears twice", tensor.name));
             }
             let payload = match (tensor.layout, tensor.b12x) {
-                (TensorLayout::Stored | TensorLayout::MoePadded640, None) => tensor.bytes.to_vec(),
+                (
+                    TensorLayout::Stored | TensorLayout::MoePadded640 | TensorLayout::PaddedShare,
+                    None,
+                ) => tensor.bytes.to_vec(),
                 (TensorLayout::B12x, Some((cols, inner))) => {
                     tile_b12x(tensor.bytes, cols, inner)
                         .map_err(|error| format!("arena tensor {}: {error}", tensor.name))?
                 }
-                (TensorLayout::B12xBf16, Some((cols, inner))) => {
-                    tile_b12x_bf16(tensor.bytes, cols, inner)
-                        .map_err(|error| format!("arena tensor {}: {error}", tensor.name))?
-                }
-                (TensorLayout::B12x | TensorLayout::B12xBf16, None) => {
+                (TensorLayout::B12x, None) => {
                     return Err(format!(
                         "arena tensor {} is B12x but has no (cols, inner) geometry",
                         tensor.name
                     ));
                 }
-                (TensorLayout::Stored | TensorLayout::MoePadded640, Some(_)) => {
+                (
+                    TensorLayout::Stored | TensorLayout::MoePadded640 | TensorLayout::PaddedShare,
+                    Some(_),
+                ) => {
                     return Err(format!(
                         "arena tensor {} is stored/moe-padded but has B12x geometry",
                         tensor.name
@@ -379,10 +380,7 @@ impl ResidentArena {
             for index in entries {
                 offsets.push(offset);
                 offset = align_up(offset + payloads[*index].len());
-                if matches!(
-                    tensors[*index].layout,
-                    TensorLayout::B12x | TensorLayout::B12xBf16
-                ) {
+                if tensors[*index].layout == TensorLayout::B12x {
                     tiled += 1;
                 }
             }
@@ -431,7 +429,7 @@ impl ResidentArena {
                 let slice_digest = fnv1a(payload);
                 stored_bytes = stored_bytes.saturating_add(tensor.bytes.len() as u64);
                 payload_bytes = payload_bytes.saturating_add(payload.len() as u64);
-                if matches!(tensor.layout, TensorLayout::B12x | TensorLayout::B12xBf16) {
+                if tensor.layout == TensorLayout::B12x {
                     tiled_tensors += 1;
                 }
                 digest ^= slice_digest;
@@ -513,10 +511,7 @@ impl ResidentArena {
             }
             let (layout, b12x) = match b12x_layout(planned) {
                 Some((cols, inner, _block)) => (TensorLayout::B12x, Some((cols, inner))),
-                None => match b12x_hostw_layout(planned) {
-                    Some((cols, inner)) => (TensorLayout::B12xBf16, Some((cols, inner))),
-                    None => (TensorLayout::Stored, None),
-                },
+                None => (TensorLayout::Stored, None),
             };
             tensors.push(ArenaTensor {
                 name: planned.name.as_str(),
@@ -552,6 +547,7 @@ impl ResidentArena {
             stored: u64,
             layout: TensorLayout,
             b12x: Option<(usize, usize)>,
+            fill: Option<crate::resident::ShareFill>,
             payload: usize,
         }
         let planned_shards = plan.shards();
@@ -560,17 +556,21 @@ impl ResidentArena {
             if planned.placement != Placement::Resident {
                 continue;
             }
-            let (layout, b12x) = match b12x_layout(planned) {
-                Some((cols, inner, _block)) => (TensorLayout::B12x, Some((cols, inner))),
-                None => match b12x_hostw_layout(planned) {
-                    Some((cols, inner)) => (TensorLayout::B12xBf16, Some((cols, inner))),
-                    None => (TensorLayout::Stored, None),
-                },
+            let (layout, b12x) = match (b12x_layout(planned), planned.fill) {
+                (Some(_), Some(_)) => {
+                    return Err(format!(
+                        "{}: a padded share is held in its stored order, and the plan tiles it",
+                        planned.name
+                    ));
+                }
+                (Some((cols, inner, _block)), None) => (TensorLayout::B12x, Some((cols, inner))),
+                (None, Some(_)) => (TensorLayout::PaddedShare, None),
+                (None, None) => (TensorLayout::Stored, None),
             };
-            let payload = match (layout, b12x) {
-                (TensorLayout::B12x, Some((cols, inner))) => b12x_buffer_bytes(cols, inner),
-                (TensorLayout::B12xBf16, Some((cols, inner))) => b12x_buffer_bytes(cols, inner) * 2,
-                _ => usize::try_from(planned.shard_bytes)
+            let payload = match (b12x, planned.fill) {
+                (Some((cols, inner)), _) => b12x_buffer_bytes(cols, inner),
+                (None, Some(fill)) => fill.bytes(),
+                (None, None) => usize::try_from(planned.shard_bytes)
                     .map_err(|_| format!("{}: shard bytes do not fit usize", planned.name))?,
             };
             slots.push(Slot {
@@ -580,6 +580,7 @@ impl ResidentArena {
                 stored: planned.shard_bytes,
                 layout,
                 b12x,
+                fill: planned.fill,
                 payload,
             });
         }
@@ -601,10 +602,7 @@ impl ResidentArena {
             for index in entries {
                 offsets.push(offset);
                 offset = align_up(offset + slots[*index].payload);
-                if matches!(
-                    slots[*index].layout,
-                    TensorLayout::B12x | TensorLayout::B12xBf16
-                ) {
+                if slots[*index].layout == TensorLayout::B12x {
                     tiled += 1;
                 }
             }
@@ -687,16 +685,16 @@ impl ResidentArena {
                     .map_err(|_| format!("{}: stored bytes do not fit usize", slot.name))?;
                 reader.read_shard_into(planned, &mut scratch[..stored_len])?;
                 let raw = &scratch[..stored_len];
-                let tiled_buf: Option<Vec<u8>> = match (slot.layout, slot.b12x) {
-                    (TensorLayout::B12x, Some((cols, inner))) => Some(
+                let tiled_buf: Option<Vec<u8>> = match (slot.b12x, slot.fill) {
+                    (Some((cols, inner)), _) => Some(
                         tile_b12x(raw, cols, inner)
                             .map_err(|error| format!("{}: {error}", slot.name))?,
                     ),
-                    (TensorLayout::B12xBf16, Some((cols, inner))) => Some(
-                        tile_b12x_bf16(raw, cols, inner)
+                    (None, Some(fill)) => Some(
+                        fill.pad(raw)
                             .map_err(|error| format!("{}: {error}", slot.name))?,
                     ),
-                    _ => None,
+                    (None, None) => None,
                 };
                 let payload: &[u8] = tiled_buf.as_deref().unwrap_or(raw);
                 if payload.len() != slot.payload {
@@ -715,7 +713,7 @@ impl ResidentArena {
                 let slice_digest = fnv1a(payload);
                 stored_bytes = stored_bytes.saturating_add(slot.stored);
                 payload_bytes = payload_bytes.saturating_add(payload.len() as u64);
-                if matches!(slot.layout, TensorLayout::B12x | TensorLayout::B12xBf16) {
+                if slot.layout == TensorLayout::B12x {
                     tiled_tensors += 1;
                 }
                 digest ^= slice_digest;
@@ -830,38 +828,6 @@ impl ResidentArena {
     }
 }
 
-const fn is_b12x_group(group: ResidentGroup) -> bool {
-    matches!(
-        group,
-        ResidentGroup::AttentionReplicated
-            | ResidentGroup::AttentionColumn
-            | ResidentGroup::AttentionRow
-            | ResidentGroup::SharedColumn
-            | ResidentGroup::SharedRow
-    )
-}
-
-/// Whether a tensor name and dtype represent a scale or non-weight auxiliary stream rather than
-/// a matrix weight payload.
-#[must_use]
-pub fn is_scale_or_auxiliary(name: &str, dtype: &str) -> bool {
-    matches!(dtype, "F8_E8M0" | "I64")
-        || name.ends_with(".scale")
-        || name.ends_with(".scale_inv")
-        || name.ends_with(".escapes")
-        || (dtype == "U8" && !name.ends_with(".weight"))
-}
-
-/// Whether `name` is a `.weight` tensor in one of the five B12x projection groups.
-#[must_use]
-pub fn is_b12x_projection_weight(name: &str) -> bool {
-    name.ends_with(".weight")
-        && classify(name)
-            .ok()
-            .flatten()
-            .is_some_and(|entry| is_b12x_group(entry.group))
-}
-
 /// Whether a resident tensor is consumed in B12x order, and the (cols, inner) geometry to tile.
 ///
 /// The B12x kernels walk dense FP8 weights as a micro-tile over the output rows (cols) and the
@@ -873,7 +839,14 @@ pub fn is_b12x_projection_weight(name: &str) -> bool {
 /// group cannot be tiled blindly: its name must be a .weight and its dtype must be F8_E4M3.
 #[must_use]
 pub fn b12x_layout(planned: &ResidentShard) -> Option<(usize, usize, usize)> {
-    if !planned.name.ends_with(".weight") || !is_b12x_group(planned.group) {
+    if !planned.name.ends_with(".weight") {
+        return None;
+    }
+    // Only the groups whose device kernels walk B12x are tiled, whatever the format says: the
+    // indexer wq_b (AttentionAux), the Engram wkv (EngramOther) and the MTP main_proj (MtpHeads)
+    // carry the same tiled-MXFP8 format, but their kernels read the stored rows. Tiling them
+    // scrambled the drafter and the indexer of the released DeepSeek (2026-11-28).
+    if !b12x_group(planned.group) {
         return None;
     }
     // The plan's format decides the arrangement. A tensor the plan states no format for (a
@@ -906,7 +879,21 @@ pub fn b12x_layout(planned: &ResidentShard) -> Option<(usize, usize, usize)> {
 /// carrying path above cannot fall back to it by accident.
 #[must_use]
 pub fn released_tiled_operand(dtype: &str, group: ResidentGroup) -> bool {
-    dtype == "F8_E4M3" && is_b12x_group(group)
+    dtype == "F8_E4M3" && b12x_group(group)
+}
+
+/// The resident groups whose device kernels walk B12x tiles: the attention projections and the
+/// shared expert. Every other group keeps its stored rows, whatever its format.
+#[must_use]
+pub fn b12x_group(group: ResidentGroup) -> bool {
+    matches!(
+        group,
+        ResidentGroup::AttentionReplicated
+            | ResidentGroup::AttentionColumn
+            | ResidentGroup::AttentionRow
+            | ResidentGroup::SharedColumn
+            | ResidentGroup::SharedRow
+    )
 }
 
 /// Whether a stored format is read as the 32 x 32 B12x tiling: E4M3 codes with one power-of-two
@@ -917,91 +904,12 @@ pub fn released_tiled_operand(dtype: &str, group: ResidentGroup) -> bool {
 /// same arithmetic row-major is not a B12x operand, and one stored tiled is, whatever it is called.
 #[must_use]
 pub fn reads_b12x(format: Option<sparkflash_model::format::StoredFormat>) -> bool {
-    use sparkflash_model::format::FormatLayout;
-    reads_b12x_arithmetic(format)
-        && format.is_some_and(|format| format.layout() == FormatLayout::Tile32)
-}
-
-/// Whether a stored format is the B12x weight arithmetic, whatever layout it is stored in.
-///
-/// A checkpoint keeps the same arithmetic row-major and the forward tiles it itself (the shared
-/// expert's `tile_b12x` staging), so the gate that asks "is there a B12x body for this operand?"
-/// must read the values, the block and the scale, not the file's arrangement. [reads_b12x] is
-/// the narrower question the arena's own upload answers.
-#[must_use]
-pub fn reads_b12x_arithmetic(format: Option<sparkflash_model::format::StoredFormat>) -> bool {
-    use sparkflash_model::format::{FormatValues, ScaleKind};
+    use sparkflash_model::format::{FormatLayout, FormatValues, ScaleKind};
     matches!(format, Some(format)
         if format.values() == FormatValues::Fp8E4M3
             && format.block() == 32
-            && format.has_scale(ScaleKind::PowerOfTwoGrid)
-            // A row-scaled store is a different plane: its scale rides each row, not the
-            // 32-value block grid a B12x tile carries.
-            && !format.has_scale(ScaleKind::Row))
-}
-
-/// Whether a resident BF16 attention projection weight is tiled into 32x32 B12x host-weight order
-/// (`OB_W_BF16`), returning `(cols, inner)`. Only explicit `StoredFormat::BF16` attention `.weight`
-/// shards with 32-aligned inner width are tiled here; formatless header dumps and FP8 weights
-/// keep their own paths.
-#[must_use]
-pub fn b12x_hostw_layout(planned: &ResidentShard) -> Option<(usize, usize)> {
-    use sparkflash_model::format::{FormatLayout, FormatValues};
-    let attention_group = matches!(
-        planned.group,
-        ResidentGroup::AttentionReplicated
-            | ResidentGroup::AttentionColumn
-            | ResidentGroup::AttentionRow
-    );
-    if !planned.name.ends_with(".weight") || !attention_group || planned.dtype != "BF16" {
-        return None;
-    }
-    let format = planned.format?;
-    if format.values() != FormatValues::Bf16
-        || !format.is_unscaled()
-        || format.layout() != FormatLayout::RowMajor
-    {
-        return None;
-    }
-    match planned.shard_shape.as_slice() {
-        [cols, inner] if *cols > 0 && *inner > 0 && *inner % 32 == 0 => Some((*cols, *inner)),
-        _ => None,
-    }
-}
-
-/// Repacks one stored BF16 weight (`cols * inner * 2` bytes) into 32x32 B12x host-weight order.
-///
-/// # Errors
-/// The bytes are not `cols * inner * 2` or `inner` is not a multiple of 32.
-pub fn tile_b12x_bf16(weights: &[u8], cols: usize, inner: usize) -> Result<Vec<u8>, String> {
-    let expected = cols
-        .checked_mul(inner)
-        .and_then(|n| n.checked_mul(2))
-        .ok_or_else(|| format!("tile_b12x_bf16({cols}, {inner}): size overflow"))?;
-    if weights.len() != expected {
-        return Err(format!(
-            "expected {expected} BF16 bytes for {cols} x {inner}, got {}",
-            weights.len()
-        ));
-    }
-    if !inner.is_multiple_of(32) {
-        return Err(format!(
-            "tile_b12x_bf16({cols}, {inner}): inner is not whole 32-value blocks"
-        ));
-    }
-    let out_bytes = b12x_buffer_bytes(cols, inner)
-        .checked_mul(2)
-        .ok_or_else(|| format!("tile_b12x_bf16({cols}, {inner}): buffer overflow"))?;
-    let mut out = vec![0u8; out_bytes];
-    for col in 0..cols {
-        for k in 0..inner {
-            let dst = b12x_hostw_weight_index(col, k, inner) * 2;
-            let src = (col * inner + k) * 2;
-            out[dst] = weights[src];
-            out[dst + 1] = weights[src + 1];
-        }
-    }
-    Ok(out)
+            && format.layout() == FormatLayout::Tile32
+            && format.has_scale(ScaleKind::PowerOfTwoGrid))
 }
 
 /// Repacks one stored FP8 weight into the B12x micro-tile order the dense kernel walks.
@@ -1713,6 +1621,9 @@ mod tests {
                 shard_bytes: 0,
                 shard_shape: shape.to_vec(),
                 ranges: 0,
+                sections: Vec::new(),
+                fill: None,
+                run: None,
             };
         assert_eq!(
             b12x_layout(&planned(
@@ -1752,58 +1663,20 @@ mod tests {
             None,
             "the routed experts are FP4, not B12x"
         );
-        assert_eq!(
-            b12x_layout(&planned(
-                "mtp.0.main_proj.weight",
-                "F8_E4M3",
-                ResidentGroup::MtpHeads,
-                &[32, 64]
-            )),
-            None,
-            "MTP main_proj is row-major replicated, not B12x"
-        );
-        assert_eq!(
-            b12x_layout(&planned(
-                "layers.1.engram.wkv.weight",
-                "F8_E4M3",
-                ResidentGroup::EngramOther,
-                &[32, 64]
-            )),
-            None,
-            "Engram wkv is row-major, not B12x"
-        );
-    }
-
-    #[test]
-    fn b12x_hostw_layout_tiles_bf16_attention_weights() {
-        let shard = ResidentShard {
-            name: "layers.0.attn.wq_b.weight".to_string(),
-            group: ResidentGroup::AttentionColumn,
-            placement: Placement::Resident,
-            rule: Some(crate::shard::ShardRule::Column),
-            dtype: "BF16".to_string(),
-            format: Some(sparkflash_model::format::StoredFormat::BF16),
-            stored_shape: vec![64, 32],
-            stored_bytes: (64 * 32 * 2) as u64,
-            shard_bytes: (64 * 32 * 2) as u64,
-            shard_shape: vec![64, 32],
-            ranges: 0,
-        };
-        assert_eq!(b12x_hostw_layout(&shard), Some((64, 32)));
-        let mut raw = vec![0u8; 64 * 32 * 2];
-        for (i, chunk) in raw.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-            let bits = (i as u16).wrapping_add(0x3f80);
-            chunk.copy_from_slice(&bits.to_le_bytes());
-        }
-        let tiled = tile_b12x_bf16(&raw, 64, 32).expect("tile bf16");
-        assert_eq!(tiled.len(), raw.len());
-        for col in 0..64 {
-            for k in 0..32 {
-                let dst =
-                    sparkflash_kernels::hostw_gemv_ref::b12x_hostw_weight_index(col, k, 32) * 2;
-                let src = (col * 32 + k) * 2;
-                assert_eq!(&tiled[dst..dst + 2], &raw[src..src + 2]);
-            }
+        // The release's kernels read these tiled-MXFP8 tensors in their stored rows.
+        for (name, group) in [
+            (
+                "layers.2.attn.indexer.wq_b.weight",
+                ResidentGroup::AttentionAux,
+            ),
+            ("layers.1.engram.wkv.weight", ResidentGroup::EngramOther),
+            ("mtp.0.main_proj.weight", ResidentGroup::MtpHeads),
+        ] {
+            assert_eq!(
+                b12x_layout(&planned(name, "F8_E4M3", group, &[64, 32])),
+                None,
+                "{name} carries the tiled-MXFP8 format but its kernel reads stored rows"
+            );
         }
     }
 }

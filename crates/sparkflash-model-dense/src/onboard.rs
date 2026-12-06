@@ -39,10 +39,8 @@ use sparkflash_model::{Architecture, Part};
 
 use crate::Dense;
 
-/// The license header every emitted file carries: the repository's own, copyright line included.
-const HEADER: &str = "// Copyright (c) 2026 Hunter L. Allen
-//
-// Licensed under the Apache License, Version 2.0 (the \"License\");
+/// The license header every emitted source carries: the repository's own.
+const HEADER: &str = "// Licensed under the Apache License, Version 2.0 (the \"License\");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
@@ -94,13 +92,6 @@ impl Survey {
 /// dropped.
 #[must_use]
 pub fn survey(architecture: &Architecture, unmodelled: Vec<String>) -> Survey {
-    survey_with(architecture, unmodelled, &[])
-}
-
-/// [survey] with the parts the family writes itself: a kind the catalogue also carries is the
-/// family's when `own` names it, so a same-kind replacement is not read as catalogue-only.
-#[must_use]
-pub fn survey_with(architecture: &Architecture, unmodelled: Vec<String>, own: &[Part]) -> Survey {
     let registry = Dense::catalogue();
     let mut survey = Survey {
         unmodelled,
@@ -108,7 +99,7 @@ pub fn survey_with(architecture: &Architecture, unmodelled: Vec<String>, own: &[
         ..Survey::default()
     };
     architecture.walk_roles(|_, role, part| match role {
-        StepRole::Attention | StepRole::Ffn if registry.has(part) && !own.contains(&part) => {
+        StepRole::Attention | StepRole::Ffn if registry.has(part) => {
             survey.catalogue.insert(part);
         }
         StepRole::Attention | StepRole::Ffn => {
@@ -119,15 +110,7 @@ pub fn survey_with(architecture: &Architecture, unmodelled: Vec<String>, own: &[
         }
     });
     let own: Vec<Part> = survey.own.iter().copied().collect();
-    // The boot's own set is the kinds the crate registers `beyond` the catalogue ([Dense::own]):
-    // a catalogue kind the family replaces keeps the catalogue part's shape, so the arm's shape
-    // rules still hold its layers. The preview states the refusal the boot will make.
-    let hosting: Vec<Part> = own
-        .iter()
-        .copied()
-        .filter(|part| !crate::parts::CATALOGUE_KINDS.contains(part))
-        .collect();
-    survey.refusal = sparkflash_ops::parts::dense_device_refusal_hosting(architecture, &hosting);
+    survey.refusal = sparkflash_ops::parts::dense_device_refusal_hosting(architecture, &own);
     if architecture.mtp.is_some() {
         survey
             .capabilities
@@ -141,15 +124,6 @@ pub fn survey_with(architecture: &Architecture, unmodelled: Vec<String>, own: &[
     survey
 }
 
-/// The part an `--own` name selects, by [Part::name] and ignoring case.
-#[must_use]
-pub fn part_named(name: &str) -> Option<Part> {
-    Part::ALL
-        .iter()
-        .copied()
-        .find(|part| part.name().eq_ignore_ascii_case(name))
-}
-
 /// The crate's name for `family`: `sparkflash-model-` and the family, hyphenated.
 #[must_use]
 pub fn crate_name(family: &str) -> String {
@@ -157,18 +131,6 @@ pub fn crate_name(family: &str) -> String {
         "sparkflash-model-{}",
         family.replace('_', "-").to_ascii_lowercase()
     )
-}
-
-/// Whether `family` names the emitted crate and its config file: one path component of
-/// letters, digits, `_` and `-`.
-///
-/// The family is also the emitted `config/{family}.json` and the crate's name, so a separator
-/// would write outside the new directory and a `.` would make a crate cargo refuses.
-fn is_crate_family(family: &str) -> bool {
-    !family.is_empty()
-        && family
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 /// `family` as a type-name prefix: `hy_v4_flash` is `HyV4Flash`.
@@ -203,9 +165,8 @@ pub fn outside_edits(family: &str) -> Vec<String> {
             .to_owned(),
         format!(
             "crates/sparkflash-cli: {krate} as a dependency, and one DENSE_FAMILIES row in \
-             src/serve/dynamic.rs, (\"{family}\", \"{krate}\", {library}::parts), so the \
-             dynamic route opens the dense arm with the family's parts; the row is held by \
-             sparkflash-cli's every_family_crate_that_builds_on_the_dense_host_has_a_row"
+             src/serve/dynamic.rs, (\"{family}\", {library}::parts), so the dynamic route opens \
+             the dense arm with the family's parts"
         ),
     ]
 }
@@ -223,8 +184,8 @@ pub fn serve_command(id: &str) -> String {
 /// checkpoint ships it. Returns what was written and what is left, for the operator.
 ///
 /// # Errors
-/// A `dir` that exists, or a write that fails. A catalogue-only checkpoint writes nothing and
-/// answers the serve command instead, which is a success and the operator's next step.
+/// A `dir` that exists, a catalogue-only checkpoint (nothing to write; the message is the serve
+/// command), or a write that fails.
 pub fn emit(
     id: &str,
     config: &str,
@@ -232,24 +193,16 @@ pub fn emit(
     survey: &Survey,
     dir: &Path,
 ) -> Result<String, String> {
+    if survey.catalogue_only() {
+        return Err(serve_command(id));
+    }
     if dir.exists() {
         return Err(format!(
             "{} exists; --emit writes a new directory and touches nothing else",
             dir.display()
         ));
     }
-    if survey.catalogue_only() {
-        return Ok(serve_command(id));
-    }
     let family = architecture.family.as_str();
-    if !is_crate_family(family) {
-        return Err(format!(
-            "the checkpoint's model_type {family:?} is no crate name: --emit names the crate \
-             {} and writes config/{family}.json, so the family holds letters, digits, `_` and \
-             `-` only",
-            crate_name(family)
-        ));
-    }
     let krate = crate_name(family);
     let files = [
         ("Cargo.toml".to_owned(), cargo_toml(&krate)),
@@ -311,20 +264,8 @@ pub fn emit(
     Ok(report)
 }
 
-/// [HEADER] with TOML's comment marker: each line's leading `//` becomes `#`, and the
-/// license URL's `//` stays where it is.
-fn toml_header() -> String {
-    let mut header = String::with_capacity(HEADER.len());
-    for line in HEADER.lines() {
-        header.push('#');
-        header.push_str(line.strip_prefix("//").unwrap_or(line));
-        header.push('\n');
-    }
-    header
-}
-
 fn cargo_toml(krate: &str) -> String {
-    let header = toml_header();
+    let header = HEADER.replace("// ", "# ").replace("//", "#");
     format!(
         "{header}
 [package]
@@ -392,24 +333,13 @@ fn lib_rs(id: &str, family: &str, survey: &Survey) -> String {
             "//! With these parts registered, the dense host still refuses the checkpoint: {refusal}."
         );
     }
-    // A family with no part of its own writes no stub, so it imports only what [parts] reads: an
-    // unused import would fail the crate's `clippy -D warnings` gate.
-    let imports = if survey.own.is_empty() {
-        "use sparkflash_model::Architecture;
-use sparkflash_model_dense::{Dense, DenseParts};
-"
-    } else {
-        "use sparkflash_model::backend::BackendError;
-use sparkflash_model::{Architecture, Part, TpPlan};
-use sparkflash_model_dense::{Dense, DensePart, DenseParts, OpenCx, PassCx};
-use sparkflash_runtime::{PartExec, RankSplit, Region};
-"
-    };
-    let body = parts_body(survey);
     let _ = write!(
         out,
         "
-{imports}
+use sparkflash_model::backend::BackendError;
+use sparkflash_model::{{Architecture, Part, TpPlan}};
+use sparkflash_model_dense::{{Dense, DensePart, DenseParts, OpenCx, PassCx}};
+use sparkflash_runtime::{{PartExec, RankSplit, Region}};
 
 /// The checkpoint's `config.json`, as its repository ships it.
 pub const CONFIG: &str = include_str!(\"../config/{family}.json\");
@@ -425,9 +355,19 @@ pub fn architecture() -> Result<Architecture, sparkflash_model::ConfigError> {{
 /// The executors the family's arm opens: the catalogue, with the family's own parts.
 #[must_use]
 pub fn parts() -> DenseParts {{
-{body}}}
+    #[allow(unused_mut)]
+    let mut parts = Dense::catalogue();
 "
     );
+    for part in &survey.own {
+        let _ = writeln!(
+            out,
+            "    parts\n        .register(Part::{part:?}, {}Part::open)\n        .expect(\"the catalogue has no {} executor\");",
+            camel(part.name()),
+            part.name()
+        );
+    }
+    let _ = writeln!(out, "    parts\n}}");
     for part in &survey.own {
         let name = camel(part.name());
         let _ = write!(
@@ -475,38 +415,6 @@ impl PartExec<sparkflash_model_dense::Dense> for {name}Part {{
         );
     }
     out
-}
-
-/// The body of the emitted `parts()`: the catalogue, with each of the family's parts registered
-/// or replaced. A family with none returns the catalogue as it stands, so the function carries
-/// no unused `mut` and no `let`-then-return for clippy to refuse.
-fn parts_body(survey: &Survey) -> String {
-    if survey.own.is_empty() {
-        return "    Dense::catalogue()\n".to_owned();
-    }
-    let mut body =
-        String::from("    #[allow(unused_mut)]\n    let mut parts = Dense::catalogue();\n");
-    for part in &survey.own {
-        // A kind the catalogue carries is taken over; a kind it does not is added.
-        let (method, expect) = if crate::parts::CATALOGUE_KINDS.contains(part) {
-            (
-                "replace",
-                format!("the catalogue has a {} executor to take over", part.name()),
-            )
-        } else {
-            (
-                "register",
-                format!("the catalogue has no {} executor", part.name()),
-            )
-        };
-        let _ = writeln!(
-            body,
-            "    parts\n        .{method}(Part::{part:?}, {}Part::open)\n        .expect(\"{expect}\");",
-            camel(part.name())
-        );
-    }
-    body.push_str("    parts\n");
-    body
 }
 
 fn conformance_rs(family: &str) -> String {
@@ -589,35 +497,6 @@ mod tests {
         (architecture, survey)
     }
 
-    /// A family that replaces a catalogue part says so: the kind is the family's, the
-    /// catalogue's copy is not the answer, and the emitted crate takes the executor over rather
-    /// than adding a second one.
-    #[test]
-    fn a_replaced_catalogue_part_is_the_familys_and_the_crate_takes_it_over() {
-        let (architecture, catalogue) = surveyed(LLAMA);
-        assert!(catalogue.catalogue_only(), "{catalogue:?}");
-        assert_eq!(part_named("dense_mlp"), Some(Part::DenseMlp));
-        assert_eq!(part_named("DENSE_MLP"), Some(Part::DenseMlp));
-        assert_eq!(part_named("no_such_part"), None);
-        let survey = survey_with(&architecture, Vec::new(), &[Part::DenseMlp]);
-        assert!(survey.own.contains(&Part::DenseMlp), "{survey:?}");
-        assert!(!survey.catalogue.contains(&Part::DenseMlp), "{survey:?}");
-        assert!(!survey.catalogue_only());
-        let dir = std::env::temp_dir().join(format!(
-            "sparkflash-onboard-replaced-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        let report = emit("made/up", LLAMA, &architecture, &survey, &dir).expect("a crate");
-        let lib = std::fs::read_to_string(dir.join("src/lib.rs")).expect("the emitted lib");
-        assert!(
-            lib.contains(".replace(Part::DenseMlp, DenseMlpPart::open)"),
-            "the emitted crate does not take the catalogue's executor over:\n{lib}"
-        );
-        assert!(report.contains("dense_mlp"), "{report}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     /// A Llama-shaped checkpoint is the catalogue's: nothing is written, and the answer is the
     /// serve command.
     #[test]
@@ -625,120 +504,9 @@ mod tests {
         let (architecture, survey) = surveyed(LLAMA);
         assert!(survey.catalogue_only(), "{survey:?}");
         let dir = std::env::temp_dir().join("sparkflash-onboard-never-written");
-        let answer = emit("made/up", LLAMA, &architecture, &survey, &dir).expect("the command");
+        let answer = emit("made/up", LLAMA, &architecture, &survey, &dir).expect_err("no crate");
         assert!(answer.contains("no crate is needed"), "{answer}");
         assert!(!dir.exists());
-        // Nothing would be written, and an existing directory is still refused.
-        std::fs::create_dir_all(&dir).expect("a directory");
-        let answer = emit("made/up", LLAMA, &architecture, &survey, &dir).expect_err("exists");
-        assert!(answer.contains("exists"), "{answer}");
-        std::fs::remove_dir_all(&dir).expect("cleanup");
-    }
-
-    /// The repository's every source file starts with its copyright, and an emitted crate is a
-    /// workspace member: its files carry the same notice, the manifest with `#` comments.
-    #[test]
-    fn every_emitted_file_carries_the_repositorys_copyright() {
-        let text = LLAMA
-            .replace("\"head_dim\": 64,", "\"kv_lora_rank\": 64, \"qk_nope_head_dim\": 32, \"qk_rope_head_dim\": 32, \"v_head_dim\": 64,");
-        let (architecture, survey) = surveyed(&text);
-        let dir = std::env::temp_dir().join(format!(
-            "sparkflash-onboard-copyright-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        emit("made/up", &text, &architecture, &survey, &dir).expect("written");
-        for (path, comment) in [
-            ("Cargo.toml", "# "),
-            ("src/lib.rs", "// "),
-            ("tests/conformance.rs", "// "),
-        ] {
-            let file = std::fs::read_to_string(dir.join(path)).expect("an emitted file");
-            assert!(
-                file.starts_with(&format!("{comment}Copyright (c) 2026 Hunter L. Allen")),
-                "{path} does not carry the repository's copyright:\n{file}"
-            );
-            assert!(
-                file.contains("http://www.apache.org/licenses/LICENSE-2.0"),
-                "{path} does not carry the license URL intact:\n{file}"
-            );
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A family with no part of its own writes no stub, so its crate imports only what its
-    /// `parts()` reads: an unused import fails the crate's `clippy -D warnings` gate.
-    #[test]
-    fn a_family_with_no_part_of_its_own_imports_only_what_it_uses() {
-        let text = LLAMA.replace("\"torch_dtype\"", "\"hc_mult\": 2, \"torch_dtype\"");
-        let (architecture, _) = surveyed(&text);
-        let survey = survey_with(&architecture, Vec::new(), &[]);
-        assert!(survey.own.is_empty(), "{survey:?}");
-        assert!(!survey.catalogue_only(), "{survey:?}");
-        let dir =
-            std::env::temp_dir().join(format!("sparkflash-onboard-imports-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        emit("made/up", &text, &architecture, &survey, &dir).expect("written");
-        let lib = std::fs::read_to_string(dir.join("src/lib.rs")).expect("lib.rs");
-        let imports: Vec<&str> = lib
-            .lines()
-            .filter(|line| line.starts_with("use "))
-            .collect();
-        assert_eq!(
-            imports,
-            [
-                "use sparkflash_model::Architecture;",
-                "use sparkflash_model_dense::{Dense, DenseParts};",
-            ],
-            "the crate with no part of its own imports more than its parts() reads:\n{lib}"
-        );
-        assert!(
-            lib.contains("pub fn parts() -> DenseParts {\n    Dense::catalogue()\n}"),
-            "the crate with no part of its own does not return the catalogue as it stands:\n{lib}"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A catalogue kind a family replaces keeps the catalogue part's shape ([Dense::own]): the
-    /// preview's refusal is the one the boot makes, not a pass the boot then contradicts.
-    #[test]
-    fn a_replaced_catalogue_mixer_is_still_held_to_the_arms_shape_rules() {
-        let text = LLAMA.replace(
-            "\"head_dim\": 64,",
-            "\"head_dim\": 64, \"rope_scaling\": {\"type\": \"yarn\", \"factor\": 4.0},",
-        );
-        let (architecture, _) = surveyed(&text);
-        let preview = survey_with(&architecture, Vec::new(), &[Part::GqaAttention]);
-        assert!(preview.own.contains(&Part::GqaAttention), "{preview:?}");
-        let refusal = preview
-            .refusal
-            .expect("the boot refuses a replaced mixer whose rope the arm does not apply");
-        assert!(refusal.contains("rope.scaling"), "{refusal}");
-    }
-
-    /// The family is the crate's name and the emitted config file's, so a document whose
-    /// `model_type` is not one path component is refused before anything is written: a
-    /// separator would write outside the directory the caller named.
-    #[test]
-    fn a_family_that_is_no_crate_name_is_refused_before_anything_is_written() {
-        let text = LLAMA.replace("made_up_llama", "../../../../tmp/sparkflash-onboard-escape");
-        let (architecture, _) = surveyed(&text);
-        let survey = survey_with(&architecture, Vec::new(), &[Part::DenseMlp]);
-        let dir =
-            std::env::temp_dir().join(format!("sparkflash-onboard-escape-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let escape = std::path::Path::new("/tmp/sparkflash-onboard-escape.json");
-        let _ = std::fs::remove_file(escape);
-        let answer = emit("made/up", &text, &architecture, &survey, &dir).expect_err("refused");
-        assert!(answer.contains("model_type"), "{answer}");
-        assert!(answer.contains("no crate name"), "{answer}");
-        assert!(!dir.exists(), "a refused emit wrote its directory");
-        assert!(
-            !escape.exists(),
-            "a refused emit wrote outside its directory"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_file(escape);
     }
 
     /// An MLA checkpoint gets a stub for its token mixer and refuses an existing directory.

@@ -847,7 +847,7 @@ impl AttentionDeviceBackend {
 
 fn verified_cubin(dir: &Path, name: &str) -> Result<Vec<u8>, String> {
     let path = sparkflash_device::cubins::cubin_path(dir, name);
-    if crate::plan::unpinned_second_shape() {
+    if std::env::var_os("SPARKFLASH_UNPINNED_SECOND_SHAPE").is_some() {
         return std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()));
     }
     let pin = sparkflash_kernels::baseline::pin(name)?

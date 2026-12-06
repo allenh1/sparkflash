@@ -863,7 +863,8 @@ pub fn quantize_activation_fp8_narrowed(values: &[f32]) -> Result<QuantisedFp8, 
 /// `act_quant` of transformers' fine-grained FP8 integration and vLLM's per-token-group quantiser.
 /// It differs from [quantize_activation_fp8] in the scale, not the encoder. Per tile:
 ///
-/// 1. the scale is `amax / 448` in f32, with no floor and no rounding to a power of two;
+/// 1. the scale is `amax * (1/448)` in f32 (the producer's folded constant, not the IEEE
+///    quotient), with no floor and no rounding to a power of two;
 /// 2. each element is divided by it, clamped to +/-448 (the division can land a rounding step
 ///    past it), and rounded to the nearest E4M3 code, ties to the even mantissa.
 ///
@@ -893,7 +894,9 @@ pub fn quantize_activation_fp8_tiles(
         let amax = block
             .iter()
             .fold(0.0f32, |amax, value| amax.max(value.abs()));
-        let scale = amax / FP8_E4M3_MAX;
+        // Match Triton/CUDA constant-division folding (`amax * (1.0 / 448.0)`), which shifts
+        // exact E4M3 midpoints (e.g. 3/4 * amax -> 336) by 1 f32 ULP relative to IEEE `amax / 448`.
+        let scale = amax * (1.0f32 / FP8_E4M3_MAX);
         scales.push(scale);
         for &value in block {
             codes.push(if scale == 0.0 {
@@ -901,6 +904,73 @@ pub fn quantize_activation_fp8_tiles(
             } else {
                 e4m3_encode_bits((value / scale).clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX))
             });
+        }
+    }
+    Ok((codes, scales))
+}
+
+/// Quantises a row-major `[rows, columns]` weight to E4M3 over 128 x 128 tiles, the form of
+/// GLM-5.3-Flash's FP8 projections (`weight` E4M3, `weight_scale_inv` f32
+/// `[ceil(rows / 128)][columns / 128]`): per tile the scale is `amax * (1/448)` in f32, as
+/// [quantize_activation_fp8_tiles] takes it, and each element `e4m3(clamp(value / scale))`, ties to
+/// the even mantissa. A short last band of rows is scaled over the rows it holds; an all-zero tile
+/// gets zero codes and a zero scale. `code * scale` is the value a W8A8 projection multiplies.
+///
+/// This is for weights released only in a wider type (a BF16 drafter beside an FP8 target): the
+/// codes and scales are a quantisation of the release, not values it stored.
+///
+/// # Errors
+///
+/// [QuantError::TileWidth] when the columns are not whole 128-wide tiles, and
+/// [QuantError::Width] when `values` does not hold `rows * columns` values.
+pub fn quantize_weight_fp8_tiles(
+    values: &[f32],
+    rows: usize,
+    columns: usize,
+) -> Result<(Vec<u8>, Vec<f32>), QuantError> {
+    const TILE: usize = 128;
+    if columns == 0 || !columns.is_multiple_of(TILE) {
+        return Err(QuantError::TileWidth {
+            elements: columns,
+            tile: TILE,
+        });
+    }
+    if values.len() != rows * columns {
+        return Err(QuantError::Width {
+            expected: rows * columns,
+            actual: values.len(),
+        });
+    }
+    let across = columns / TILE;
+    let mut codes = vec![0u8; values.len()];
+    let mut scales = vec![0.0f32; rows.div_ceil(TILE) * across];
+    for (band, (band_values, band_codes)) in values
+        .chunks(TILE * columns)
+        .zip(codes.chunks_mut(TILE * columns))
+        .enumerate()
+    {
+        let band_rows = band_values.len() / columns;
+        for tile in 0..across {
+            let span = tile * TILE..(tile + 1) * TILE;
+            let amax = (0..band_rows).fold(0.0f32, |amax, row| {
+                band_values[row * columns..][span.clone()]
+                    .iter()
+                    .fold(amax, |amax, value| amax.max(value.abs()))
+            });
+            let scale = amax * (1.0f32 / FP8_E4M3_MAX);
+            scales[band * across + tile] = scale;
+            if scale == 0.0 {
+                continue;
+            }
+            for row in 0..band_rows {
+                let at = row * columns + tile * TILE;
+                for (code, &value) in band_codes[at..at + TILE]
+                    .iter_mut()
+                    .zip(&band_values[at..at + TILE])
+                {
+                    *code = e4m3_encode_bits((value / scale).clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX));
+                }
+            }
         }
     }
     Ok((codes, scales))
@@ -965,8 +1035,231 @@ pub fn quantize_activation_fp4(values: &[f32]) -> Result<QuantisedFp4, QuantErro
     })
 }
 
+/// The per-row global of the four-over-six NVFP4 activation rule, `6 * 256`: the `fouroversix`
+/// package's per-tensor global (`amax / (6 * 256)`), which the release takes per row.
+pub const FOUR_OVER_SIX_GLOBAL: f32 = 1536.0;
+/// The block the four-over-six rule chooses one scale for.
+pub const FOUR_OVER_SIX_BLOCK: usize = 16;
+/// The block of the MXFP8 activation rule.
+pub const MXFP8_ACTIVATION_BLOCK: usize = 32;
+
+/// The largest magnitude in `row`, the per-row amax of [four_over_six_row]. NaN is ignored, as the
+/// device's `fmaxf` chain ignores it.
+#[must_use]
+pub fn row_amax(row: &[f32]) -> f32 {
+    row.iter().fold(0.0f32, |amax, value| amax.max(value.abs()))
+}
+
+/// Replaces `row` with its four-over-six NVFP4 fake quantization (Inkling-2-Small's released
+/// `required_activation_quantization` for its NVFP4 experts: `amax_type = per_token`,
+/// `block_size = 16`, `scale_dtype = float8_e4m3fn`, `scale_selection_rule = fouroversix_mae`), the
+/// rule SGLang's `inkling2` experts apply (`fake_quantize`), step for step in f32:
+///
+/// * the row's encode scale `enc = min(1536 / amax, FLT_MAX)`, its decode `dec = 1 / enc` and the
+///   output's outer scale `outer = amax * (1 / 1536)`;
+/// * per 16-element block of maximum `bmax`, the two candidate E4M3 scales
+///   `s6 = e4m3(min(bmax * (enc * (1 / 6)), 448))` and `s4 = e4m3(min(bmax * (enc / 4), 448))`;
+/// * each element's E2M1 code `r = e2m1(x * min(1 / (s * dec), FLT_MAX))` (nearest, ties even,
+///   saturating at 6), its reconstruction `r * s` and its error `|r * s * outer - x|`;
+/// * the /4 candidate when its summed error is strictly below the /6 one's (ties keep /6). The
+///   sum is the adjacent pairwise tree over the block, the order the device's butterfly takes.
+///
+/// The written value is `r * s * outer`: the release applies `outer` to the GEMM's output row, and
+/// the base applies it to the GEMM's input instead (a reassociation of a per-row scale). `amax` is
+/// the row's full maximum, which a rank holding a run of the row takes from the whole group.
+///
+/// # Errors
+/// [QuantError::TileWidth] when the row is not whole blocks.
+pub fn four_over_six_row(row: &mut [f32], amax: f32) -> Result<(), QuantError> {
+    if !row.len().is_multiple_of(FOUR_OVER_SIX_BLOCK) {
+        return Err(QuantError::TileWidth {
+            elements: row.len(),
+            tile: FOUR_OVER_SIX_BLOCK,
+        });
+    }
+    let enc = (FOUR_OVER_SIX_GLOBAL / amax).min(f32::MAX);
+    let dec = 1.0 / enc;
+    let outer = amax * (1.0 / FOUR_OVER_SIX_GLOBAL);
+    let candidate = |bmax: f32, factor: f32| -> f32 {
+        f8e4m3_to_f32(e4m3_encode((bmax * (enc * factor)).min(FP8_E4M3_MAX)))
+    };
+    let mut block_values = [[0.0f32; FOUR_OVER_SIX_BLOCK]; 2];
+    let mut errors = [[0.0f32; FOUR_OVER_SIX_BLOCK]; 2];
+    for block in row.as_chunks_mut::<FOUR_OVER_SIX_BLOCK>().0 {
+        let bmax = row_amax(block);
+        let scales = [candidate(bmax, 1.0 / 6.0), candidate(bmax, 0.25)];
+        for (choice, &scale) in scales.iter().enumerate() {
+            let inverse = (1.0 / (scale * dec)).min(f32::MAX);
+            for (lane, &value) in block.iter().enumerate() {
+                let reconstructed = f4e2m1_to_f32(f4e2m1_encode(value * inverse)) * scale;
+                let output = reconstructed * outer;
+                block_values[choice][lane] = output;
+                errors[choice][lane] = (output - value).abs();
+            }
+        }
+        let [six, four] = errors.map(|mut lanes| {
+            let mut stride = 1;
+            while stride < FOUR_OVER_SIX_BLOCK {
+                for lane in (0..FOUR_OVER_SIX_BLOCK).step_by(2 * stride) {
+                    lanes[lane] += lanes[lane + stride];
+                }
+                stride *= 2;
+            }
+            lanes[0]
+        });
+        block.copy_from_slice(&block_values[usize::from(four < six)]);
+    }
+    Ok(())
+}
+
+/// Replaces `row` with its MXFP8 fake quantization (Inkling-2-Small's released
+/// `required_activation_quantization` for its MXFP8 experts: `block_size = 32`,
+/// `format = mxfp8_e4m3`, `scale_dtype = ue8m0`, `rounding = nearest`), SGLang's `_mxfp8_block`:
+/// per 32-element block of maximum `amax`, the ue8m0 exponent is the ceiling of `amax / 448`'s
+/// (`(bits + 0x7FFFFF) & 0x7F800000`, at most 254), each element `e4m3(clamp(x / scale, +-448))`
+/// and the written value that code times the scale, exact in BF16.
+///
+/// # Errors
+/// [QuantError::TileWidth] when the row is not whole blocks.
+pub fn mxfp8_activation_row(row: &mut [f32]) -> Result<(), QuantError> {
+    if !row.len().is_multiple_of(MXFP8_ACTIVATION_BLOCK) {
+        return Err(QuantError::TileWidth {
+            elements: row.len(),
+            tile: MXFP8_ACTIVATION_BLOCK,
+        });
+    }
+    for block in row.as_chunks_mut::<MXFP8_ACTIVATION_BLOCK>().0 {
+        let raw = row_amax(block) / FP8_E4M3_MAX;
+        let exponent = ((raw.to_bits().wrapping_add(0x007F_FFFF) & 0x7F80_0000) >> 23).min(254);
+        let scale = mxfp8_activation_scale(exponent);
+        for value in block.iter_mut() {
+            let code = e4m3_encode((*value / scale).clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX));
+            *value = f8e4m3_to_f32(code) * scale;
+        }
+    }
+    Ok(())
+}
+
+/// Replaces `row` with ModelOpt's static NVFP4 activation fake quantization (the W4A4 recipe of
+/// the Qwen3.8 NVFP4 release: `input_activations` `num_bits = 4`, `type = float`, `group_size =
+/// 16`, `dynamic = false`) under one projection's calibrated `input_scale`, step for step in f32:
+/// per 16-element block of maximum `amax`, the block scale `s = e4m3(min(amax / (6 *
+/// input_scale), 448))` and the step `s * input_scale`; each element is `e2m1(x / step) * step`
+/// (nearest, ties even, saturating at 6), and a block whose step is zero reads zero
+/// (scripts/modelopt_stream.py `fake_quant_nvfp4_activation`).
+///
+/// # Errors
+/// [QuantError::TileWidth] when the row is not whole blocks.
+pub fn nvfp4_static_row(row: &mut [f32], input_scale: f32) -> Result<(), QuantError> {
+    if !row.len().is_multiple_of(FOUR_OVER_SIX_BLOCK) {
+        return Err(QuantError::TileWidth {
+            elements: row.len(),
+            tile: FOUR_OVER_SIX_BLOCK,
+        });
+    }
+    for block in row.as_chunks_mut::<FOUR_OVER_SIX_BLOCK>().0 {
+        let wanted = row_amax(block) / (6.0 * input_scale);
+        let step = f8e4m3_to_f32(e4m3_encode(wanted.min(FP8_E4M3_MAX))) * input_scale;
+        for value in block.iter_mut() {
+            *value = if step > 0.0 {
+                f4e2m1_to_f32(f4e2m1_encode(*value / step)) * step
+            } else {
+                0.0
+            };
+        }
+    }
+    Ok(())
+}
+
+/// `2^(exponent - 127)` as an f32, the subnormal `2^-127` at exponent 0.
+fn mxfp8_activation_scale(exponent: u32) -> f32 {
+    if exponent == 0 {
+        f32::from_bits(0x0040_0000)
+    } else {
+        f32::from_bits(exponent << 23)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// The four-over-six rule takes /4 when its summed error is smaller and /6 on a tie: a block
+    /// of maximum 3 under a row maximum of 3 has the candidates 256 and 384 (exact in E4M3), so
+    /// 2.5 reads 4 (2 after the outer scale, error 0.5) under /6 and 3 (2.25, error 0.25) under /4.
+    #[test]
+    fn four_over_six_takes_the_smaller_summed_error_and_six_on_a_tie() {
+        let mut row = [0.0f32; 16];
+        row[0] = 3.0;
+        row[1] = 2.5;
+        four_over_six_row(&mut row, 3.0).expect("one block");
+        assert_eq!(&row[..3], &[3.0, 2.25, 0.0]);
+        let mut tied = [0.0f32; 16];
+        tied[0] = 3.0;
+        four_over_six_row(&mut tied, 3.0).expect("one block");
+        assert_eq!(tied[0], 3.0);
+        // Every output is an E2M1 value times an E4M3 scale times the row's outer scale.
+        let mut wide: Vec<f32> = (0..64)
+            .map(|i| ((i * 37 % 61) as f32 - 30.0) * 0.173)
+            .collect();
+        let amax = row_amax(&wide);
+        let outer = amax * (1.0 / FOUR_OVER_SIX_GLOBAL);
+        let before = wide.clone();
+        four_over_six_row(&mut wide, amax).expect("whole blocks");
+        for (value, input) in wide.iter().zip(&before) {
+            let unscaled = value / outer;
+            assert_eq!(bf16_round(unscaled), unscaled, "{input} -> {value}");
+            assert!((value - input).abs() <= amax / 6.0, "{input} -> {value}");
+        }
+        assert!(four_over_six_row(&mut [0.0; 8], 1.0).is_err());
+    }
+
+    /// The static NVFP4 rule divides each block by its E4M3 scale times the calibrated input
+    /// scale: under input scale 1/6 a block of maximum 3 takes scale 3 and step 0.5, so 1.3 reads
+    /// 1.5 (code 3), -0.1 reads zero (-0.2 is under the 0.25 tie), 0.2 reads 0.25 (code 0.5), and
+    /// a zero block stays zero.
+    #[test]
+    fn nvfp4_static_steps_by_the_block_scale_times_the_input_scale() {
+        let mut row = [0.0f32; 32];
+        row[0] = 3.0;
+        row[1] = 1.3;
+        row[2] = -0.1;
+        row[3] = 0.2;
+        nvfp4_static_row(&mut row, 1.0 / 6.0).expect("two blocks");
+        let step = f8e4m3_to_f32(e4m3_encode(3.0 / (6.0 * (1.0 / 6.0)))) * (1.0 / 6.0);
+        assert_eq!(step, 0.5);
+        assert_eq!(&row[..4], &[3.0, 1.5, 0.0, 0.25]);
+        assert!(row[16..].iter().all(|value| *value == 0.0));
+        assert!(nvfp4_static_row(&mut [0.0; 8], 1.0).is_err());
+    }
+
+    /// The MXFP8 rule's scale is the ceiled power of two over amax / 448: a block whose maximum
+    /// is 448 keeps scale 1 and reads each element's E4M3 code, and every output is exact in BF16.
+    #[test]
+    fn mxfp8_activations_ceil_the_scale_and_round_each_element_to_e4m3() {
+        let mut block: Vec<f32> = (0..32).map(|i| i as f32 * 13.3 - 9.7).collect();
+        block[5] = 448.0;
+        let expected: Vec<f32> = block
+            .iter()
+            .map(|value| f8e4m3_to_f32(e4m3_encode(*value)))
+            .collect();
+        mxfp8_activation_row(&mut block).expect("one block");
+        assert_eq!(block, expected);
+        let mut small: Vec<f32> = (0..32).map(|i| (i as f32 - 15.0) * 1.0e-3).collect();
+        let before = small.clone();
+        mxfp8_activation_row(&mut small).expect("one block");
+        // amax 0.016 / 448 ceils to 2^-14, so the codes step by at most 2^-14 * 32 near the top.
+        for (value, input) in small.iter().zip(&before) {
+            assert_eq!(bf16_round(*value), *value);
+            assert!(
+                (value - input).abs() <= 2.0f32.powi(-14) * 16.0,
+                "{input} -> {value}"
+            );
+        }
+        let mut zeros = [0.0f32; 32];
+        mxfp8_activation_row(&mut zeros).expect("one block");
+        assert_eq!(zeros, [0.0; 32]);
+        assert!(mxfp8_activation_row(&mut [0.0; 16]).is_err());
+    }
+
     use super::*;
 
     #[test]
@@ -1193,6 +1486,44 @@ mod tests {
             })
         ));
         assert!(quantize_activation_fp8_tiles(&values, 0).is_err());
+    }
+
+    /// The weight tile quantiser scales each 128 x 128 tile over every row it holds, a short last
+    /// band over the rows left, and leaves an all-zero tile at zero codes and a zero scale.
+    #[test]
+    fn weight_tiles_scale_over_their_rows_and_columns() {
+        let (rows, columns) = (130usize, 256usize);
+        let mut values: Vec<f32> = (0..rows * columns)
+            .map(|index| ((index * 7919) % 2003) as f32 / 1001.0 - 1.0)
+            .collect();
+        values[5 * columns + 3] = -9.0;
+        values[129 * columns + 200] = 2.5;
+        for row in 128..rows {
+            values[row * columns..row * columns + 128].fill(0.0);
+        }
+        let (codes, scales) = quantize_weight_fp8_tiles(&values, rows, columns).expect("quantise");
+        assert_eq!(scales.len(), 4);
+        assert_eq!(scales[0], 9.0 * (1.0 / FP8_E4M3_MAX));
+        assert_eq!(scales[2], 0.0);
+        assert_eq!(scales[3], 2.5 * (1.0 / FP8_E4M3_MAX));
+        assert_eq!(f8e4m3_to_f32(codes[5 * columns + 3]), -448.0);
+        for (index, &value) in values.iter().enumerate() {
+            let scale = scales[(index / columns / 128) * 2 + (index % columns) / 128];
+            let expected = if scale == 0.0 {
+                0
+            } else {
+                e4m3_encode((value / scale).clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX))
+            };
+            assert_eq!(codes[index], expected, "element {index}");
+        }
+        assert!(matches!(
+            quantize_weight_fp8_tiles(&values[..rows * 100], rows, 100),
+            Err(QuantError::TileWidth { .. })
+        ));
+        assert!(matches!(
+            quantize_weight_fp8_tiles(&values[1..], rows, columns),
+            Err(QuantError::Width { .. })
+        ));
     }
 
     /// Every f32 bit pattern, against the bisection. The encoder is a pure function of the bits, so

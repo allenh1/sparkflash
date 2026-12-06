@@ -20,19 +20,13 @@
 //! with mean and standard deviation 0.5, and emits the patches in 2x2-merge-block order, with the
 //! two temporal frames of a still image being the same frame.
 //!
-//! This module owns the host side of that path: the image preparation, the prompt span, and a
-//! reference vision tower. The device arm can use [Qwen4Vision::encode] to turn a canvas into the
-//! rows it writes over the image-placeholder embeddings. The tower runs in f32 on the host, so it
+//! This module owns the host reference vision tower; the image preparation and the prompt span
+//! are the request surface's (`sparkflash_api::qwen_vision`). The device arm can use
+//! [Qwen4Vision::encode] to turn a canvas into the rows it writes over the image-placeholder
+//! embeddings. The tower runs in f32 on the host, so it
 //! is a correctness path first; the device kernels are the throughput path.
 
-use std::sync::Arc;
-
 use half::bf16;
-use sha2::{Digest, Sha256};
-use sparkflash_model::vision::{
-    ImageGrid, ImageSpan, PreparedImage, VisionCodec, VisionError, VisionOptions,
-};
-use sparkflash_vision::decode::AlphaPolicy;
 use sparkflash_weights::WeightSource;
 use sparkflash_weights::linalg::layer_norm;
 use sparkflash_weights::safetensors::SafeTensorsSource;
@@ -106,47 +100,6 @@ impl VisionTowerConfig {
             rope_theta: self.rope_theta,
             min_pixels: self.min_pixels,
             max_pixels: self.max_pixels,
-        }
-    }
-
-    /// The shared architecture's structural tower geometry, or None without a tower.
-    ///
-    /// This reads the checkpoint rather than the carried configuration: a fine-tune that changes
-    /// the patch grid or the merge factor keeps the same codec arithmetic.
-    #[must_use]
-    pub fn from_architecture(architecture: &sparkflash_model::Architecture) -> Option<Self> {
-        let geometry = architecture.vision_geometry()?;
-        // A geometry the kernels cannot run is not a tower: refuse it here rather than build a
-        // codec with a zero merge cell or a zero-width merger.
-        geometry.validate().ok()?;
-        Some(Self::from_geometry(&geometry))
-    }
-
-    /// The arm's defaults over one validated structural geometry.
-    #[must_use]
-    fn from_geometry(geometry: &sparkflash_model::VisionGeometry) -> Self {
-        let cell = geometry.patch_size * geometry.spatial_merge_size;
-        Self {
-            depth: geometry.depth,
-            hidden_size: geometry.hidden_size,
-            num_heads: geometry.num_heads,
-            intermediate_size: geometry.intermediate_size,
-            out_hidden_size: geometry.out_hidden_size,
-            patch_size: geometry.patch_size,
-            temporal_patch_size: geometry.temporal_patch_size,
-            spatial_merge_size: geometry.spatial_merge_size,
-            num_position_embeddings: geometry.num_position_embeddings,
-            rope_theta: geometry.rope_theta,
-            min_pixels: if geometry.min_pixels > 0 {
-                geometry.min_pixels
-            } else {
-                65_536
-            },
-            max_pixels: if geometry.max_pixels > 0 {
-                geometry.max_pixels
-            } else {
-                MAX_MERGED_TOKENS.saturating_mul(cell).saturating_mul(cell)
-            },
         }
     }
 
@@ -713,54 +666,6 @@ fn axis_taps(index: usize, size: usize, side: usize) -> ([usize; 2], [f32; 2]) {
     (taps, weights)
 }
 
-/// "smart_resize" from the released Qwen2-VL image processor.
-///
-/// # Errors
-/// When the image has a zero side or an aspect ratio over 200.
-pub fn smart_resize(
-    height: usize,
-    width: usize,
-    factor: usize,
-    min_pixels: usize,
-    max_pixels: usize,
-) -> Result<(usize, usize), String> {
-    if height == 0 || width == 0 {
-        return Err("the image has a zero width or height".to_owned());
-    }
-    let ratio = height.max(width) as f64 / height.min(width) as f64;
-    if ratio > 200.0 {
-        return Err(format!(
-            "absolute aspect ratio must be smaller than 200, got {ratio}"
-        ));
-    }
-    let mut h_bar = round_half_even(height as f64 / factor as f64) as usize * factor;
-    let mut w_bar = round_half_even(width as f64 / factor as f64) as usize * factor;
-    if h_bar * w_bar > max_pixels {
-        let beta = ((height * width) as f64 / max_pixels as f64).sqrt();
-        h_bar = factor.max((height as f64 / beta / factor as f64).floor() as usize * factor);
-        w_bar = factor.max((width as f64 / beta / factor as f64).floor() as usize * factor);
-    } else if h_bar * w_bar < min_pixels {
-        let beta = (min_pixels as f64 / (height * width) as f64).sqrt();
-        h_bar = (height as f64 * beta / factor as f64).ceil() as usize * factor;
-        w_bar = (width as f64 * beta / factor as f64).ceil() as usize * factor;
-    }
-    Ok((h_bar, w_bar))
-}
-
-fn round_half_even(value: f64) -> f64 {
-    let floor = value.floor();
-    let fraction = value - floor;
-    if (fraction - 0.5).abs() < f64::EPSILON {
-        if (floor as i64) % 2 == 0 {
-            floor
-        } else {
-            floor + 1.0
-        }
-    } else {
-        value.round()
-    }
-}
-
 /// Turn a prepared canvas into the normalised patch rows the tower reads.
 #[must_use]
 pub fn patchify(
@@ -801,245 +706,9 @@ pub fn patchify(
     out
 }
 
-/// The prompt span and image preparation for the Qwen vision path.
-#[derive(Debug, Clone)]
-pub struct QwenVisionCodec {
-    config: VisionTowerConfig,
-    image_token_id: u32,
-    vision_start_token_id: u32,
-    vision_end_token_id: u32,
-}
-
-impl QwenVisionCodec {
-    /// A codec over the released geometry and token ids.
-    #[must_use]
-    pub fn new(
-        config: VisionTowerConfig,
-        image_token_id: u32,
-        vision_start_token_id: u32,
-        vision_end_token_id: u32,
-    ) -> Self {
-        Self {
-            config,
-            image_token_id,
-            vision_start_token_id,
-            vision_end_token_id,
-        }
-    }
-
-    /// The codec a checkpoint's shared architecture names, or None without a vision tower.
-    ///
-    /// # Errors
-    /// When the checkpoint carries a tower but omits any of the three token ids the template
-    /// inserts; a defaulted id would decode to a different token than the one the model expects.
-    pub fn from_architecture(
-        architecture: &sparkflash_model::Architecture,
-    ) -> Result<Option<Self>, String> {
-        let Some(geometry) = architecture.vision_geometry() else {
-            return Ok(None);
-        };
-        // A tower whose geometry the kernels cannot run is a refusal, not a text-only model.
-        geometry.validate().map_err(|error| error.to_string())?;
-        let tower = VisionTowerConfig::from_geometry(&geometry);
-        let tokens = &architecture.tokens;
-        let image_token_id = tokens
-            .image_token_id
-            .ok_or("the checkpoint carries a vision tower but names no image_token_id")?;
-        let vision_start_token_id = tokens
-            .vision_start_token_id
-            .ok_or("the checkpoint carries a vision tower but names no vision_start_token_id")?;
-        let vision_end_token_id = tokens
-            .vision_end_token_id
-            .ok_or("the checkpoint carries a vision tower but names no vision_end_token_id")?;
-        Ok(Some(Self::new(
-            tower,
-            image_token_id,
-            vision_start_token_id,
-            vision_end_token_id,
-        )))
-    }
-
-    /// The codec a checkpoint configuration names, or None without a vision tower.
-    ///
-    /// # Errors
-    /// A vision geometry the kernels cannot run.
-    pub fn from_config(config: &Qwen4ExpConfig) -> Result<Option<Self>, String> {
-        let Some(tower) = VisionTowerConfig::from_config(config) else {
-            return Ok(None);
-        };
-        tower
-            .geometry()
-            .validate()
-            .map_err(|error| error.to_string())?;
-        Ok(Some(Self::new(
-            tower,
-            config.image_token_id,
-            config.vision_start_token_id,
-            config.vision_end_token_id,
-        )))
-    }
-
-    /// A codec for tests: the same span rules at a small pixel budget.
-    #[must_use]
-    pub fn tiny(patch_size: usize, merge: usize, min_pixels: usize, max_pixels: usize) -> Self {
-        Self {
-            config: VisionTowerConfig {
-                depth: 1,
-                hidden_size: 8,
-                num_heads: 2,
-                intermediate_size: 16,
-                out_hidden_size: 8,
-                patch_size,
-                temporal_patch_size: 2,
-                spatial_merge_size: merge,
-                num_position_embeddings: 16,
-                rope_theta: 10_000.0,
-                min_pixels,
-                max_pixels,
-            },
-            image_token_id: 248_056,
-            vision_start_token_id: 248_053,
-            vision_end_token_id: 248_054,
-        }
-    }
-
-    /// The tower's geometry.
-    #[must_use]
-    pub fn config(&self) -> &VisionTowerConfig {
-        &self.config
-    }
-}
-
-/// The content key for one prepared canvas.
-///
-/// The key names the model family, the canvas geometry and the pixels. Hashing only the pixel
-/// bytes lets two canvases with the same samples but different widths collide, and leaves Qwen and
-/// V4.1 keys in one namespace. The prefix cache compares keys across requests, so both separations
-/// matter.
-fn image_key(
-    pixels: &[u8],
-    width: usize,
-    height: usize,
-    n_llm_h: usize,
-    n_llm_w: usize,
-    cell: usize,
-) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(b"qwen3.8-flash-next-nvfp4/vision/v1\0");
-    for value in [width, height, n_llm_h, n_llm_w, cell] {
-        hasher.update(u64::try_from(value).unwrap_or(u64::MAX).to_le_bytes());
-    }
-    hasher.update(pixels);
-    hasher.finalize().into()
-}
-
-impl VisionCodec for QwenVisionCodec {
-    fn image_token_id(&self) -> u32 {
-        self.image_token_id
-    }
-
-    fn prepare(&self, bytes: &[u8], options: &VisionOptions) -> Result<PreparedImage, VisionError> {
-        let limits = sparkflash_vision::DecodeLimits {
-            max_bytes: options.max_bytes,
-            max_dimension: options.max_dimension,
-        };
-        // Qwen's processor uses Pillow's `convert("RGB")`, which drops an alpha channel rather
-        // than compositing it onto a background. The shared decoder's default is the serving
-        // recipe's blend, so ask for the Qwen policy explicitly.
-        let mut image =
-            sparkflash_vision::decode::decode_with_alpha(bytes, &limits, AlphaPolicy::Drop)
-                .map_err(|error| VisionError::new(error.to_string()))?;
-        if let Some(long_side) = options.max_long_side {
-            image = sparkflash_vision::shrink_long_side(&image, long_side as usize);
-        }
-        let (height, width) = smart_resize(
-            image.height,
-            image.width,
-            self.config.cell(),
-            self.config.min_pixels,
-            self.config.max_pixels,
-        )
-        .map_err(VisionError::new)?;
-        let resized = sparkflash_vision::resize_bicubic(&image, width, height);
-        let cell = self.config.cell();
-        let key = image_key(
-            &resized.data,
-            width,
-            height,
-            height / cell,
-            width / cell,
-            cell,
-        );
-        let grid = ImageGrid {
-            n_llm_h: height / cell,
-            n_llm_w: width / cell,
-            best_height: height,
-            best_width: width,
-            line_stride: width / cell,
-        };
-        Ok(PreparedImage {
-            grid,
-            pixels: Arc::from(resized.data),
-            key,
-        })
-    }
-
-    fn expand(
-        &self,
-        prompt: &[u32],
-        images: &[PreparedImage],
-    ) -> Result<(Vec<u32>, Vec<ImageSpan>), VisionError> {
-        let placeholders = prompt
-            .iter()
-            .filter(|id| **id == self.image_token_id())
-            .count();
-        if placeholders != images.len() {
-            return Err(VisionError::new(format!(
-                "the prompt has {placeholders} image placeholders but the request has {} images",
-                images.len()
-            )));
-        }
-        let mut ids = Vec::with_capacity(prompt.len());
-        let mut spans = Vec::with_capacity(images.len());
-        let mut next = 0usize;
-        for &token in prompt {
-            if token != self.image_token_id() {
-                ids.push(token);
-                continue;
-            }
-            let image = &images[next];
-            let grid = image.grid;
-            let start = ids.len();
-            ids.push(self.vision_start_token_id);
-            ids.extend(std::iter::repeat_n(self.image_token_id, grid.image_rows()));
-            ids.push(self.vision_end_token_id);
-            spans.push(ImageSpan {
-                start,
-                grid,
-                key: image.key,
-            });
-            next += 1;
-        }
-        Ok((ids, spans))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn smart_resize_matches_the_released_processor() {
-        assert_eq!(
-            smart_resize(100, 100, 32, 65_536, 16_777_216).unwrap(),
-            (256, 256)
-        );
-        assert_eq!(
-            smart_resize(1000, 500, 32, 65_536, 16_777_216).unwrap(),
-            (992, 512)
-        );
-        assert!(smart_resize(1, 1000, 32, 65_536, 16_777_216).is_err());
-    }
 
     #[test]
     fn the_bilinear_taps_hit_the_endpoints() {
@@ -1108,45 +777,5 @@ mod tests {
             .expect_err("the cap must refuse the grid");
         assert!(error.contains("cap"), "{error}");
         assert_eq!(MAX_MERGED_TOKENS, 576);
-    }
-
-    #[test]
-    fn the_image_key_separates_geometry_and_family() {
-        let pixels = b"same pixels";
-        let first = image_key(pixels, 8, 4, 2, 4, 2);
-        let second = image_key(pixels, 4, 8, 4, 2, 2);
-        assert_ne!(first, second, "the same bytes at another geometry collide");
-        let third = image_key(pixels, 8, 4, 2, 4, 4);
-        assert_ne!(first, third, "the merge cell is part of the key");
-    }
-
-    #[test]
-    fn a_span_has_no_newlines_and_counts_the_image_rows() {
-        let codec = QwenVisionCodec::tiny(2, 2, 64, 1024);
-        let image = PreparedImage {
-            grid: ImageGrid {
-                n_llm_h: 2,
-                n_llm_w: 3,
-                best_height: 12,
-                best_width: 12,
-                line_stride: 3,
-            },
-            pixels: vec![0; 12 * 12 * 3].into(),
-            key: [0; 32],
-        };
-        let (ids, spans) = codec.expand(&[1, 248_056, 2], &[image]).unwrap();
-        assert_eq!(spans[0].len(), 2 * 3 + 2);
-        assert_eq!(ids.len(), 2 + 8);
-        assert_eq!(ids[1], 248_053);
-        assert_eq!(ids[ids.len() - 2], 248_054);
-        assert_eq!(*ids.last().unwrap(), 2);
-        assert_eq!(
-            spans[0].row(spans[0].start + 1),
-            sparkflash_model::vision::SpanRow::Image(0)
-        );
-        assert_eq!(
-            spans[0].row(spans[0].start + 4),
-            sparkflash_model::vision::SpanRow::Image(3)
-        );
     }
 }

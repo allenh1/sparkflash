@@ -29,9 +29,10 @@
 //! kilobytes without touching a weight; each payload's own digest, and the digest of those digests
 //! in file order, are there for a full verify.
 //!
-//! The index is the model pack's: the V4.1 arm records resident groups and tiled layouts. The
-//! Qwen and GLM arms write in walk order and share one index, a [SlotIndex]: every upload of the
-//! rank's weight walk is a [Slot], planned by a first pass ([SlotPlan]), streamed by a second
+//! The index is the model pack's: the V4.1 arm records resident groups and tiled layouts, and so
+//! do GLM's ranks since its crate was deleted on 2026-11-26. The Qwen arm writes in walk order
+//! into one shared index, a [SlotIndex] (Inkling's plan-ordered files take it too): every upload of
+//! the rank's weight walk is a [Slot], planned by a first pass ([SlotPlan]), streamed by a second
 //! ([SlotFileWriter]) and found again by the load's own walk ([SlotCursor]). This module owns what
 //! every rank file shares - the preamble, the index hash, the payload digests, the page alignment,
 //! the streaming writer and the payload verify - and the slot index the walk-ordered packs share.
@@ -57,6 +58,10 @@ pub const PREAMBLE_BYTES: usize = 64;
 pub const DATA_ALIGN_BYTES: usize = 4096;
 /// Manifest filename written in the converted output directory.
 pub const CONVERTED_MANIFEST_NAME: &str = "sparkflash-converted-manifest.json";
+/// The subdirectory of a converted directory that holds the checkpoint shards a rank pages at
+/// serve time (the Engram and PLE tables). The serve reads those shards from here, so the
+/// checkpoint itself can live on a shared mount while the paged reads stay on local NVMe.
+pub const TABLES_DIR: &str = "tables";
 
 /// The FNV-1a 64 offset basis.
 pub const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -84,6 +89,82 @@ pub fn fold_digest(running: u64, digest: u64) -> u64 {
 #[must_use]
 pub fn rank_file_name(rank: usize, world: usize) -> String {
     format!("rank-{rank}-of-{world}.bin")
+}
+
+/// How [place_shard] put a checkpoint shard into a converted directory's [TABLES_DIR].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placed {
+    /// A file of the same length was already there.
+    Present,
+    /// Hard-linked to the checkpoint's own file (same filesystem): no bytes copied.
+    Linked,
+    /// Copied byte for byte (the checkpoint is on another filesystem, such as a shared mount).
+    Copied,
+}
+
+impl Placed {
+    /// A one-word name for the convert report.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Present => "present",
+            Self::Linked => "linked",
+            Self::Copied => "copied",
+        }
+    }
+}
+
+/// Places the checkpoint shard `source` into `dir` under its own file name: kept when a file of
+/// the same length is already there, else hard-linked when both sit on one filesystem, else
+/// copied through a `.partial` name that is renamed only once the copy is whole, so a reader
+/// never opens a short file. `source` may be a link (a Hugging Face snapshot's are); the link's
+/// target is what gets linked or copied.
+///
+/// # Errors
+/// The source cannot be read, or the link, copy or rename fails (a full disk among them).
+pub fn place_shard(source: &Path, dir: &Path) -> Result<(PathBuf, Placed), String> {
+    let name = source
+        .file_name()
+        .ok_or_else(|| format!("{} names no file", source.display()))?;
+    let target = dir.join(name);
+    let real = fs::canonicalize(source)
+        .map_err(|error| format!("resolve {}: {error}", source.display()))?;
+    let length = fs::metadata(&real)
+        .map_err(|error| format!("stat {}: {error}", real.display()))?
+        .len();
+    match fs::metadata(&target) {
+        Ok(existing) if existing.len() == length => return Ok((target, Placed::Present)),
+        Ok(_) => fs::remove_file(&target)
+            .map_err(|error| format!("remove the stale {}: {error}", target.display()))?,
+        Err(_) => {}
+    }
+    fs::create_dir_all(dir).map_err(|error| format!("create {}: {error}", dir.display()))?;
+    if fs::hard_link(&real, &target).is_ok() {
+        return Ok((target, Placed::Linked));
+    }
+    let mut partial = target.clone().into_os_string();
+    partial.push(".partial");
+    let partial = PathBuf::from(partial);
+    let copied = fs::copy(&real, &partial).map_err(|error| {
+        let _ = fs::remove_file(&partial);
+        format!("copy {} to {}: {error}", real.display(), partial.display())
+    })?;
+    if copied != length {
+        let _ = fs::remove_file(&partial);
+        return Err(format!(
+            "copy {} to {}: {copied} of {length} bytes",
+            real.display(),
+            partial.display()
+        ));
+    }
+    fs::rename(&partial, &target).map_err(|error| {
+        format!(
+            "rename {} to {}: {error}",
+            partial.display(),
+            target.display()
+        )
+    })?;
+    Ok((target, Placed::Copied))
 }
 
 /// Returns the path to a rank's converted file inside `dir` if it exists on disk.
@@ -1069,5 +1150,45 @@ mod tests {
             error.contains("the slots end at byte 259, but the index holds 515 data bytes"),
             "{error}"
         );
+    }
+}
+
+#[cfg(test)]
+mod place_tests {
+    use super::{Placed, place_shard};
+    use std::fs;
+
+    /// A shard links in on one filesystem, stays put when the same length is already there, and
+    /// a stale copy of another length is replaced.
+    #[test]
+    fn place_shard_links_keeps_and_replaces() {
+        let ckpt = tempfile::tempdir().expect("ckpt");
+        let out = tempfile::tempdir().expect("out");
+        let shard = ckpt.path().join("model-00002-of-00002.safetensors");
+        fs::write(&shard, vec![7u8; 4096]).expect("shard");
+        let tables = out.path().join("tables");
+
+        let (placed, how) = place_shard(&shard, &tables).expect("place");
+        assert_eq!(how, Placed::Linked);
+        assert_eq!(placed, tables.join("model-00002-of-00002.safetensors"));
+        assert_eq!(fs::read(&placed).expect("read"), vec![7u8; 4096]);
+
+        assert_eq!(
+            place_shard(&shard, &tables).expect("again").1,
+            Placed::Present
+        );
+
+        fs::remove_file(&placed).expect("remove");
+        fs::write(&placed, b"stale").expect("stale");
+        let (_, how) = place_shard(&shard, &tables).expect("replace");
+        assert_eq!(how, Placed::Linked);
+        assert_eq!(fs::metadata(&placed).expect("meta").len(), 4096);
+    }
+
+    #[test]
+    fn place_shard_refuses_a_missing_source() {
+        let out = tempfile::tempdir().expect("out");
+        let missing = out.path().join("nope.safetensors");
+        assert!(place_shard(&missing, &out.path().join("tables")).is_err());
     }
 }

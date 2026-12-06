@@ -13,8 +13,8 @@
 // limitations under the License.
 
 //! Dense BF16 projections in the packed form (kernels/bf16_packed_sm121.cuh), for every arm whose
-//! decode GEMVs walk `q4e_gemv_bf16` / `q4e_gemv4_bf16` (Inkling, Dory, the dense arm), in the
-//! row walk's [Layout], or a tiled reader (GLM's `q4e_gemv_tiled_packed_parts`, Qwen's few-row
+//! decode GEMVs walk `token_gemv_bf16` / `token_gemv4_bf16` (Inkling, Dory, the dense arm), in the
+//! row walk's [Layout], or a tiled reader (GLM's `token_gemv_tiled_packed_parts`, Qwen's few-row
 //! tensor-core tile), in the tiled one: the same bytes and bits, ordered for the reader.
 //!
 //! A decode step's dense GEMVs run at the DRAM floor. The packed form holds the same BF16 words
@@ -33,7 +33,7 @@ use std::collections::HashMap;
 use std::marker::PhantomData;
 
 use sparkflash_kernels::cuda_driver::{Cuda, Deviceptr, Kernel};
-use sparkflash_kernels::images::qwen4_exp_cubin;
+use sparkflash_kernels::images::token_cubin;
 
 use crate::calls::{BLOCK, Call};
 
@@ -95,11 +95,11 @@ pub enum Placement {
 }
 
 /// How a packed matrix orders a step's plane bytes (kernels/bf16_packed_sm121.cuh): for the row
-/// walk (`q4e_gemv_packed`, `q4e_gemv4_packed`) or for a tiled reader. The two hold the same bytes
+/// walk (`token_gemv_packed`, `token_gemv4_packed`) or for a tiled reader. The two hold the same bytes
 /// and bits; a matrix is in one, and a reader of the other kind refuses it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Layout {
-    /// A lane's chunks of a step together, as q4e_row_dot_bf16 reads them.
+    /// A lane's chunks of a step together, as token_row_dot_bf16 reads them.
     Walk,
     /// A step's chunks in order, 32 lanes' a round, as the tiled readers take them.
     Tiled,
@@ -130,16 +130,16 @@ impl MatrixLayout for Tiled {
     const LAYOUT: Layout = Layout::Tiled;
 }
 
-/// The form's four kernels, all in the Qwen4Exp image beside `q4e_gemv_bf16`.
+/// The form's four kernels, all in the Token image beside `token_gemv_bf16`.
 #[derive(Debug, Clone, Copy)]
 pub struct Kernels {
-    /// The row-walk packer.
+    /// The tile packer.
     pub pack: Kernel,
-    /// The row-walk unpacker.
+    /// The tile unpacker.
     pub unpack: Kernel,
-    /// The one-row packed GEMV.
+    /// The single-row GEMV.
     pub gemv: Kernel,
-    /// The four-row packed GEMV.
+    /// The four-row GEMV.
     pub gemv4: Kernel,
 }
 
@@ -149,16 +149,16 @@ impl Kernels {
     /// # Errors
     /// A build without the image, or a missing symbol.
     pub fn load(cuda: &Cuda) -> Result<Self, String> {
-        let image = qwen4_exp_cubin();
+        let image = token_cubin();
         if image.is_empty() {
-            return Err("this build has no Qwen4Exp cubin for the packed BF16 kernels".to_owned());
+            return Err("this build has no Token cubin for the packed BF16 kernels".to_owned());
         }
         let named = |name| cuda.load_named(image, name).map(|(_, kernel)| kernel);
         Ok(Self {
-            pack: named("q4e_pack_bf16")?,
-            unpack: named("q4e_unpack_bf16")?,
-            gemv: named("q4e_gemv_packed")?,
-            gemv4: named("q4e_gemv4_packed")?,
+            pack: named("token_pack_bf16")?,
+            unpack: named("token_unpack_bf16")?,
+            gemv: named("token_gemv_packed")?,
+            gemv4: named("token_gemv4_packed")?,
         })
     }
 }
@@ -172,10 +172,10 @@ const PACKED_COLUMNS: usize = 1 << 16;
 const ALIGN: usize = 16;
 /// The smallest scratch an in-place set packs through, when the widest matrix is smaller.
 const MIN_SCRATCH: usize = 1 << 20;
-/// The matrices one `q4e_gemv4_packed` launch stacks.
+/// The matrices one `token_gemv4_packed` launch stacks.
 pub const FUSED: usize = 4;
 
-/// The steps q4e_row_dot_bf16 walks a lane through over a row of `columns`: quads, then perhaps
+/// The steps token_row_dot_bf16 walks a lane through over a row of `columns`: quads, then perhaps
 /// a pair, then single chunks.
 fn walk_steps(columns: usize) -> usize {
     let chunks = columns / 8;
@@ -302,7 +302,7 @@ impl Packed<Tiled> {
     }
 }
 
-/// `q4e_gemv_packed`: `q4e_gemv_bf16`'s walk and bits over a packed matrix, for `groups` groups
+/// `token_gemv_packed`: `token_gemv_bf16`'s walk and bits over a packed matrix, for `groups` groups
 /// of `batch` rows along the grid's y.
 ///
 /// Only the walk layout's matrix is the row walk's; a tiled copy is a type error:
@@ -342,8 +342,8 @@ pub fn gemv(
     })
 }
 
-/// `q4e_gemv4_packed`: up to [FUSED] packed matrices over one input as one launch,
-/// `q4e_gemv4_bf16`'s walk and bits. `parts` holds (matrix, output, rows).
+/// `token_gemv4_packed`: up to [FUSED] packed matrices over one input as one launch,
+/// `token_gemv4_bf16`'s walk and bits. `parts` holds (matrix, output, rows).
 ///
 /// # Errors
 /// No parts or more than [FUSED], or a launch a matrix does not admit.
@@ -381,7 +381,7 @@ pub fn gemv4(
     })
 }
 
-/// `q4e_unpack_bf16` of a packed matrix's first `rows` rows into `output`, or, with `output`
+/// `token_unpack_bf16` of a packed matrix's first `rows` rows into `output`, or, with `output`
 /// null, compared with `source`, every differing word counted at `differ`.
 fn unpack<L: MatrixLayout>(
     packed: &Packed<L>,
@@ -507,7 +507,7 @@ impl<L: MatrixLayout> PackedSet<L> {
     /// Packs `matrices`, (rows, row count, columns) BF16 slots, and adds them: the ones the form
     /// takes, none under [Form::Checkpoint]. In place, the slots must be ones only the GEMV walks and
     /// [Self::bf16_rows] read; the first call allocates the scratch at `scratch_bytes` (at least
-    /// `MIN_SCRATCH`) and later ones pack through it. Beside the rows, `scratch_bytes` is unused.
+    /// [MIN_SCRATCH]) and later ones pack through it. Beside the rows, `scratch_bytes` is unused.
     /// On an error this call's allocations are freed and the set is as it was.
     ///
     /// Returns the BF16 bytes the matrices packed here stand for and their packed bytes.
@@ -696,7 +696,7 @@ fn pack_matrices<L: MatrixLayout>(
         cuda.launch(kernel, grid, (BLOCK, 1, 1), args)
             .map_err(|error| format!("{}: {error}", kernel.name()))
     };
-    // q4e_pack_bf16: counts with `packed` null, else the packed rows and escapes.
+    // token_pack_bf16: counts with `packed` null, else the packed rows and escapes.
     let pack = |source: Deviceptr, packed: &Packed<L>, counts: Deviceptr, rows: usize| {
         let args = [
             source.0,

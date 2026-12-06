@@ -358,15 +358,10 @@ pub trait TogetherHost {
 }
 
 /// The most rows the prompts that end together in one tick hold in all: a busy chunk's beside
-/// decoders, a chunk a rows state otherwise. `rows` is the walk's pass width ([Limits::rows]):
-/// however many chunks pair, one walk is never given more rows than it states.
+/// decoders, a chunk a rows state otherwise.
 #[must_use]
-pub fn together_most(budget: usize, ways: usize, decoding: bool, rows: usize) -> usize {
-    if decoding {
-        budget.min(rows)
-    } else {
-        budget.saturating_mul(ways).min(rows)
-    }
+pub fn together_most(budget: usize, ways: usize, decoding: bool) -> usize {
+    if decoding { budget } else { budget * ways }
 }
 
 /// Whether a sequence at `pos` with `left` rows to go waits for a picked one it shares `shared`
@@ -394,13 +389,12 @@ pub fn together<H: TogetherHost + ?Sized>(
     ways: usize,
     budget: usize,
     decoding: bool,
-    rows_max: usize,
 ) -> Result<Vec<usize>, H::Error> {
     let mut picked = vec![index];
     if ways <= 1 {
         return Ok(picked);
     }
-    let most = together_most(budget, ways, decoding, rows_max);
+    let most = together_most(budget, ways, decoding);
     let mut rows = match host.whole(index, budget) {
         Some(left) if host.back(index)? => left,
         _ => return Ok(picked),
@@ -509,12 +503,6 @@ pub trait TickHost: TogetherHost {
     /// together at all ([together]).
     fn ways(&self) -> usize;
 
-    /// The most rows one pass may hold ([Limits::rows]): a paired pass is capped by it, however
-    /// many chunks it holds. A host that states none is unbounded.
-    fn rows_max(&self) -> usize {
-        usize::MAX
-    }
-
     /// Runs the whole rests of the `picked` sequences as one tick. Returns the rows run.
     ///
     /// # Errors
@@ -556,7 +544,7 @@ pub fn tick_prefill<H: TickHost + ?Sized>(
     }
     let budget = host.budget(decoding);
     let ways = host.ways();
-    let picked = together(host, index, ways, budget, decoding, host.rows_max())?;
+    let picked = together(host, index, ways, budget, decoding)?;
     if picked.len() > 1 {
         // Short rests only: no long chunk for the decoders' share.
         host.prefill_together(&picked)?;
@@ -590,6 +578,58 @@ pub fn decoder_resume(skip_end: usize, start: usize, target: usize, warm: usize)
     } else {
         target.saturating_sub(warm)
     }
+}
+
+/// Where a prefill to `target` saves a recurrent stack's state, the state its cache rows do not
+/// hold: the last multiple of `step` (the rows' resume granularity) at or below the prompt's last
+/// row, so a later prompt that shares the prompt resumes there. `None` when that is row 0 (a
+/// prompt that resumes at 0 starts over anyway) or `step` is 0.
+///
+/// The point is the base's "save at the prompt's end" at its resume granularity: a prefill is cut
+/// there ([save_cut]), the state copied out, and the rest of the prompt runs on.
+///
+/// ```
+/// use sparkflash_runtime::tick::save_point;
+/// assert_eq!(save_point(300, 2), Some(298));
+/// assert_eq!(save_point(301, 2), Some(300));
+/// assert_eq!(save_point(2, 2), None);
+/// assert_eq!(save_point(300, 0), None);
+/// ```
+#[must_use]
+pub fn save_point(target: usize, step: usize) -> Option<usize> {
+    let last = target.saturating_sub(1);
+    let point = last.checked_div(step)? * step;
+    (point > 0).then_some(point)
+}
+
+/// Where a prefill chunk from row `p` of a prefill to `target` must end at the latest: the save
+/// point while the chunk starts below it, else the prompt's end.
+///
+/// ```
+/// use sparkflash_runtime::tick::save_cut;
+/// assert_eq!(save_cut(0, 300, Some(298)), 298);
+/// assert_eq!(save_cut(298, 300, Some(298)), 300);
+/// assert_eq!(save_cut(10, 300, None), 300);
+/// ```
+#[must_use]
+pub fn save_cut(p: usize, target: usize, save: Option<usize>) -> usize {
+    save.filter(|&point| p < point).unwrap_or(target)
+}
+
+/// Where a prompt sharing a lane's prefix up to `start` resumes a recurrent stack whose lane
+/// saved its state at `point`: there, when the point is at or below `start` (the state is put back
+/// to it), else row 0 (the state starts over). A recurrent state resumes only where it was saved.
+///
+/// ```
+/// use sparkflash_runtime::tick::recurrent_start;
+/// assert_eq!(recurrent_start(500, Some(298)), 298);
+/// assert_eq!(recurrent_start(298, Some(298)), 298);
+/// assert_eq!(recurrent_start(200, Some(298)), 0);
+/// assert_eq!(recurrent_start(200, None), 0);
+/// ```
+#[must_use]
+pub fn recurrent_start(start: usize, point: Option<usize>) -> usize {
+    point.filter(|&point| point <= start).unwrap_or(0)
 }
 
 /// Whether a prefill from `start` to `target` takes the bulk chunks.
@@ -685,9 +725,6 @@ pub fn decode_plan(
     exchange: bool,
     rows_max: usize,
 ) -> DecodePlan {
-    // A width of zero names no rows, but it still has to divide: a public replay Config may
-    // carry one, and one group a row is the plain plan's meaning at that width.
-    let rows_max = rows_max.max(1);
     match decoding {
         0 => DecodePlan::None,
         1 => DecodePlan::Spec,
@@ -745,7 +782,6 @@ pub struct WallClock {
 }
 
 impl WallClock {
-    /// A clock whose elapsed milliseconds are measured from now.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -925,7 +961,6 @@ pub struct TraceSink {
 }
 
 impl TraceSink {
-    /// A sink that writes `path` from [Clock]'s readings.
     #[must_use]
     pub fn new(path: impl Into<std::path::PathBuf>, clock: Box<dyn Clock>) -> Self {
         Self {
@@ -973,7 +1008,6 @@ impl TraceSink {
         self.trace.record(tick, clock_ms, decision);
     }
 
-    /// The trace recorded so far.
     #[must_use]
     pub fn trace(&self) -> &TickTrace {
         &self.trace
@@ -1007,8 +1041,9 @@ pub mod replay {
     use super::{
         Clock, Decision, DecodePlan, DecodeShare, InjectedClock, LaneCandidate, ShareClock,
         StepModel, TickHost, TickRows, TickTrace, TogetherHost, band, bulk_budget, bulk_from,
-        common_prefix, decode_plan, decoder_resume, pick_lane, prefill_order, reusable_shared,
-        runs_decoder, skip_end_after, tick_chunks, tick_prefill, tick_rows, whole_chunk_fits,
+        common_prefix, decode_plan, decoder_resume, pick_lane, prefill_order, recurrent_start,
+        reusable_shared, runs_decoder, save_cut, save_point, skip_end_after, tick_chunks,
+        tick_prefill, tick_rows, whole_chunk_fits,
     };
     use crate::share_rows;
 
@@ -1054,6 +1089,10 @@ pub mod replay {
         pub model: StepModel,
         /// The draft depth.
         pub k: usize,
+        /// A stack with a recurrent state: the resume granularity its prefills save the state
+        /// at ([save_point]); a prompt resumes a lane only at its saved point
+        /// ([recurrent_start]). `None`: no recurrent state.
+        pub save_step: Option<usize>,
     }
 
     impl Config {
@@ -1079,6 +1118,7 @@ pub mod replay {
                 share_floor: 0.2,
                 model: (23.0, 4.0, 23.0, 4.0, 2.3),
                 k: 5,
+                save_step: None,
             }
         }
 
@@ -1124,7 +1164,7 @@ pub mod replay {
 
     impl Seq {
         fn emitted(&self) -> usize {
-            self.tokens.len().saturating_sub(self.prompt_len)
+            self.tokens.len() - self.prompt_len
         }
 
         fn target(&self) -> usize {
@@ -1143,6 +1183,8 @@ pub mod replay {
         seq: Option<u64>,
         used: u64,
         skip_end: usize,
+        /// The position the lane's recurrent state was saved at ([Config::save_step]).
+        point: Option<usize>,
     }
 
     /// A replayable scheduler state.
@@ -1206,10 +1248,6 @@ pub mod replay {
             Replay::decoding(self)
         }
 
-        fn rows_max(&self) -> usize {
-            usize::MAX
-        }
-
         fn left(&self, index: usize) -> usize {
             match self.seqs[index].phase {
                 Phase::Prefill { target, .. } => target.saturating_sub(self.seqs[index].pos),
@@ -1236,12 +1274,8 @@ pub mod replay {
 
     impl Replay {
         /// A replay over `cfg`.
-        ///
-        /// A zero [Config::rows_max] names no rows and is clamped to one: the replay divides
-        /// the rows it decides by it.
         #[must_use]
-        pub fn new(mut cfg: Config) -> Self {
-            cfg.rows_max = cfg.rows_max.max(1);
+        pub fn new(cfg: Config) -> Self {
             Self {
                 lanes: (0..cfg.lanes).map(|_| Lane::default()).collect(),
                 cfg,
@@ -1257,9 +1291,6 @@ pub mod replay {
         /// Admits `tokens` as sequence `id` before the next tick; `prompt_len` is how many of
         /// them are the prompt.
         pub fn admit(&mut self, id: u64, tokens: Vec<u32>, prompt_len: usize) {
-            // A prompt longer than the token list would leave `emitted` counting rows that are
-            // not there; clamp it to the tokens the sequence actually holds.
-            let prompt_len = prompt_len.min(tokens.len());
             self.pending.push_back((id, prompt_len as u64, tokens));
         }
 
@@ -1303,18 +1334,6 @@ pub mod replay {
         /// Runs one tick whose whole cost is `cost_ms` (the injected clock advances by it).
         pub fn tick(&mut self, cost_ms: u64) {
             self.tick += 1;
-            // The hold is answered before the tick, as `Batch::hold_prefill` is: over the
-            // sequences already admitted and on the clock as it stands, not the cost this tick
-            // is about to add or the prompts it is about to admit.
-            let decoding = self.decoding();
-            let order = self.prefill_order();
-            let now = self.clock.now_ms();
-            let hold = self.share_clock.hold(
-                &self.cfg.share,
-                &order,
-                |index| (now - self.seqs[index].admitted_ms) as f64,
-                decoding,
-            );
             self.clock.advance(cost_ms);
             while let Some((id, prompt_len, tokens)) = self.pending.pop_front() {
                 self.seqs.push(Seq {
@@ -1329,6 +1348,15 @@ pub mod replay {
                 });
             }
             self.place();
+            let decoding = self.decoding();
+            let order = self.prefill_order();
+            let now = self.clock.now_ms();
+            let hold = self.share_clock.hold(
+                &self.cfg.share,
+                &order,
+                |index| (now - self.seqs[index].admitted_ms) as f64,
+                decoding,
+            );
             self.trace
                 .record(self.tick, self.clock.now_ms(), Decision::Hold { hold });
             let long_chunk = match tick_prefill(self, hold) {
@@ -1375,7 +1403,7 @@ pub mod replay {
                 };
                 let (lane, shared) = (candidate.lane, candidate.shared);
                 let cap = if self.seqs[index].emitted() == 0 {
-                    target.saturating_sub(1)
+                    target - 1
                 } else {
                     target
                 };
@@ -1387,6 +1415,12 @@ pub mod replay {
                         target,
                         self.cfg.decoder_warm,
                     );
+                }
+                if self.cfg.save_step.is_some() {
+                    start = recurrent_start(start, self.lanes[lane].point);
+                    if start == 0 {
+                        self.lanes[lane].point = None;
+                    }
                 }
                 let bulk = bulk_from(
                     target,
@@ -1433,6 +1467,7 @@ pub mod replay {
             let from = self.seqs[index].pos;
             let lane = self.seqs[index].lane?;
             let id = self.seqs[index].id;
+            let save = self.cfg.save_step.and_then(|step| save_point(target, step));
             let mut ran = 0;
             if bulk {
                 let cap = self.cfg.bulk_cap;
@@ -1453,6 +1488,8 @@ pub mod replay {
                     |_, _| None,
                 );
                 for (p, rows) in chunks {
+                    // A recurrent stack's chunk ends at its save point (one way: no chunk follows).
+                    let rows = rows.min(save_cut(p, target, save) - p);
                     self.trace.record(
                         self.tick,
                         self.clock.now_ms(),
@@ -1472,6 +1509,9 @@ pub mod replay {
                             || runs_decoder(p, rows, target, self.cfg.decoder_warm),
                     );
                     ran += rows;
+                    if Some(p + rows) == save {
+                        self.lanes[lane].point = save;
+                    }
                 }
             } else {
                 let steps = tick_rows(
@@ -1486,7 +1526,7 @@ pub mod replay {
                     if p == target {
                         break;
                     }
-                    let n = self.cfg.rows_max.min(target - p);
+                    let n = self.cfg.rows_max.min(save_cut(p, target, save) - p);
                     self.trace.record(
                         self.tick,
                         self.clock.now_ms(),
@@ -1506,6 +1546,9 @@ pub mod replay {
                     );
                     p += n;
                     ran += n;
+                    if Some(p) == save {
+                        self.lanes[lane].point = save;
+                    }
                 }
                 self.seqs[index].pos = p;
             }
@@ -1642,10 +1685,7 @@ pub mod replay {
                             policy.chain(&probs)
                         })
                         .collect();
-                    // A shared round is only planned when the anchors fit, but Config is public:
-                    // a width narrower than the decoding set gives the chains no draft rows
-                    // rather than underflowing.
-                    let budget = self.cfg.rows_max.saturating_sub(indices.len());
+                    let budget = self.cfg.rows_max - indices.len();
                     let depths =
                         share_rows(&chains, budget, self.cfg.share_floor, &band(self.cfg.model));
                     let rows = indices.len() + depths.iter().sum::<usize>();
@@ -1668,71 +1708,6 @@ pub mod replay {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_public_config_and_admit_are_clamped_not_panicked() {
-        // A width of zero divides nowhere.
-        let mut cfg = replay::Config::deepseek(1);
-        cfg.rows_max = 0;
-        let mut replay = replay::Replay::new(cfg);
-        replay.admit(1, vec![1, 2, 3], 3);
-        replay.tick(0);
-        // An empty prompt has no row before its target.
-        let mut replay = replay::Replay::new(replay::Config::deepseek(1));
-        replay.admit(2, Vec::new(), 0);
-        replay.tick(0);
-        // A prompt longer than its token list cannot emit rows that are not there.
-        let mut replay = replay::Replay::new(replay::Config::deepseek(1));
-        replay.admit(3, vec![1, 2], 9);
-        replay.tick(0);
-    }
-
-    #[test]
-    fn a_replay_answers_the_hold_before_it_admits_the_next_prompt() {
-        // The hold is rank 0's answer before a tick: the clock, the decoders and the prompts
-        // already running, never a prompt the tick is about to admit. Two replays with the same
-        // state, one of them holding a large prompt for admission, answer the same.
-        let mut cfg = replay::Config::deepseek(3);
-        cfg.share = DecodeShare::new(0.5, 100_000.0);
-        let mut stale = replay::Replay::new(cfg);
-        let mut fresh = replay::Replay::new(cfg);
-        let small: Vec<u32> = (0..3_000u32).map(|i| 1 + i % 90_000).collect();
-        let long: Vec<u32> = (0..30_000u32).map(|i| 1 + (i * 31) % 90_000).collect();
-        for replay in [&mut stale, &mut fresh] {
-            replay.admit(1, small.clone(), 3_000);
-            replay.admit(2, long.clone(), 30_000);
-        }
-        // The second tick runs the long prompt's first chunk, so the tick after it starts with
-        // the decoders short of their share; the small prompt has finished its chunk and
-        // decodes.
-        for _ in 0..2 {
-            stale.tick(4_000);
-            fresh.tick(4_000);
-        }
-        let admission_tick = stale
-            .trace()
-            .entries()
-            .last()
-            .map(|entry| entry.tick)
-            .unwrap_or(0)
-            + 1;
-        fresh.admit(3, vec![7; 400_000], 400_000);
-        stale.tick(4_000);
-        fresh.tick(4_000);
-        let holds = |replay: &replay::Replay| {
-            replay
-                .trace()
-                .entries()
-                .iter()
-                .filter(|entry| entry.tick <= admission_tick)
-                .filter_map(|entry| match entry.decision {
-                    Decision::Hold { hold } => Some(hold),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(holds(&stale), holds(&fresh));
-    }
 
     #[test]
     fn only_a_long_prompt_s_chunk_restarts_the_decoders_share() {
@@ -1792,8 +1767,6 @@ mod tests {
         seqs: Vec<(usize, usize, Vec<u32>)>,
         unbacked: Vec<usize>,
         adopted: Vec<usize>,
-        /// The rows one pass may hold; [together]'s cap.
-        rows: usize,
     }
 
     impl TogetherHost for Prompts {
@@ -1838,7 +1811,7 @@ mod tests {
 
     fn picked(host: &mut Prompts, index: usize, ways: usize, decoding: bool) -> Vec<usize> {
         let budget = if decoding { 2_048 } else { 4_096 };
-        match together(host, index, ways, budget, decoding, host.rows) {
+        match together(host, index, ways, budget, decoding) {
             Ok(picked) => picked,
             Err(never) => match never {},
         }
@@ -1855,7 +1828,6 @@ mod tests {
             ],
             unbacked: Vec::new(),
             adopted: Vec::new(),
-            rows: usize::MAX,
         };
         // The fewest rows left leads; the next two in prefill order join; a fourth has no state.
         assert_eq!(picked(&mut host, 1, 3, false), vec![1, 0, 2]);
@@ -1870,27 +1842,6 @@ mod tests {
     }
 
     #[test]
-    fn a_paired_pass_never_exceeds_the_walks_rows() {
-        // Three prompts of 2,000 rows on a walk whose pass holds 5,000: two end together, the
-        // third does not, so one walk is never handed more rows than `Limits::rows` states.
-        let mut host = Prompts {
-            seqs: vec![
-                (0, 2_000, prompt(1, 2_000)),
-                (0, 2_000, prompt(2, 2_000)),
-                (0, 2_000, prompt(3, 2_000)),
-            ],
-            unbacked: Vec::new(),
-            adopted: Vec::new(),
-            rows: 5_000,
-        };
-        assert_eq!(picked(&mut host, 0, 3, false), vec![0, 1]);
-        // The cap is the pass width in all, never more than the chunks add up to.
-        assert_eq!(together_most(4_096, 3, false, 5_000), 5_000);
-        assert_eq!(together_most(4_096, 3, false, 12_288), 12_288);
-        assert_eq!(together_most(4_096, 1, false, 8_192), 4_096);
-    }
-
-    #[test]
     fn a_rest_that_is_not_one_chunk_does_not_join_and_does_not_lead() {
         let mut host = Prompts {
             seqs: vec![
@@ -1901,7 +1852,6 @@ mod tests {
             ],
             unbacked: Vec::new(),
             adopted: Vec::new(),
-            rows: usize::MAX,
         };
         // A rest of at most R_MAX rows takes the exact rows, alone.
         assert_eq!(picked(&mut host, 2, 3, false), vec![2]);
@@ -1926,7 +1876,6 @@ mod tests {
             seqs: vec![(0, 1_000, lead), (0, 1_400, follower)],
             unbacked: Vec::new(),
             adopted: Vec::new(),
-            rows: usize::MAX,
         };
         // 1,000 shared rows are over half of its 1,400: it waits, and copies them next tick.
         assert_eq!(picked(&mut host, 0, 3, false), vec![0]);

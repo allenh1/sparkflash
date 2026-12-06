@@ -1,0 +1,373 @@
+// Copyright (c) 2026 Hunter L. Allen
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The typed GQA parts on the device (doc 09 N3: a BF16 producer's types, Qwen's
+//! modeling_qwen4_exp.py) against the host's typed GQA (sparkflash-model-deepseek-v41
+//! forward/grouped.rs) on the same rows: the rounded head norm (`token_rmsnorm`'s rounded bit
+//! against `lowrank_hyper::grouped_norm_rounded`), the typed turn (`token_rope` against
+//! `gqa::rotate_half_rounded`), the typed mean pool (`token_qsa_pool`: the rounded mean, the
+//! rounded normed key and the typed turn at the block's first position) and the typed attention
+//! (`token_attn` and the grouped bodies against `gqa::attend_rounded` and the rounded sigmoid
+//! gate).
+//!
+//! The bar, written before the first run: every value the device writes is a BF16 value (a part
+//! that forgot its last rounding fails here); at least [EQUAL_SHARE] of the values equal the
+//! host's bit for bit (a part that forgot an inner rounding moves most of them); and the worst
+//! row is within one BF16 ulp, [ROW_BAR] relative L2, of the host's. The two sides differ only
+//! where an accurate f32 function (powf, sincosf, expf, rsqrtf) or a sum's order lands an ulp
+//! apart and a rounding turns it into a BF16 step.
+
+use half::bf16;
+use sparkflash_kernels::cuda_driver::{Cuda, Deviceptr};
+use sparkflash_kernels::images::Image;
+use sparkflash_kernels::test_io::{self, download, upload};
+use sparkflash_ops::attention::{GQA_GROUP_KERNELS, GQA_GROUP_SELECTED, gqa_group_shared_bytes};
+use sparkflash_ops::calls::{Call, RmsNorm, Rope};
+use sparkflash_ops::indexer::MAX_SELECTED_TOKENS;
+use sparkflash_weights::{gqa, lowrank_hyper};
+
+/// The share of values that must equal the host's bit for bit.
+const EQUAL_SHARE: f64 = 0.95;
+/// One BF16 ulp, relative.
+const ROW_BAR: f64 = 1.0 / 256.0;
+/// Qwen3.8's head (256 floats, the first 64 turn) and rotary base.
+const HEAD_DIM: usize = 256;
+const ROTARY: usize = 64;
+const THETA: f32 = 10_000_000.0;
+const EPS: f32 = 1e-6;
+
+fn open() -> Option<Cuda> {
+    test_io::cuda_or_skip(
+        (Image::Token.bytes().is_empty() || Image::TokenAttention.bytes().is_empty())
+            .then_some("token images"),
+    )
+}
+
+struct Lcg(u64);
+impl Lcg {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        self.0 >> 33
+    }
+    fn next(&mut self) -> f32 {
+        ((self.next_u64() >> 7) as f32) / ((1u64 << 24) as f32) * 2.0 - 1.0
+    }
+    /// A BF16 value in [-scale, scale): what a typed producer's tensors hold.
+    fn bf16(&mut self, scale: f32) -> f32 {
+        round(scale * self.next())
+    }
+}
+
+fn round(value: f32) -> f32 {
+    bf16::from_f32(value).to_f32()
+}
+
+fn launch<const N: usize>(cuda: &Cuda, image: Image, name: &'static str, call: &Call<N>) {
+    let (_module, kernel) = cuda
+        .load_named(image.bytes(), name)
+        .unwrap_or_else(|error| panic!("{name}: {error}"));
+    cuda.launch(kernel, call.grid, call.block, &call.args)
+        .unwrap_or_else(|error| panic!("{name}: {error}"));
+}
+
+fn relative_l2(got: &[f32], want: &[f32]) -> f64 {
+    let (mut error, mut norm) = (0.0f64, 0.0f64);
+    for (&g, &w) in got.iter().zip(want) {
+        error += f64::from(g - w).powi(2);
+        norm += f64::from(w).powi(2);
+    }
+    (error / norm.max(f64::MIN_POSITIVE)).sqrt()
+}
+
+/// The bar over `device` against `host`, `width` floats a row.
+fn assert_bar(what: &str, host: &[f32], device: &[f32], width: usize) {
+    assert_eq!(host.len(), device.len(), "{what}: lengths");
+    if let Some(at) = device
+        .iter()
+        .position(|&value| round(value).to_bits() != value.to_bits())
+    {
+        panic!("{what}: value {at} ({}) is not a BF16 value", device[at]);
+    }
+    let equal = host
+        .iter()
+        .zip(device)
+        .filter(|(a, b)| a.to_bits() == b.to_bits())
+        .count();
+    let share = equal as f64 / host.len() as f64;
+    let (row, worst) = host
+        .chunks(width)
+        .zip(device.chunks(width))
+        .map(|(h, d)| relative_l2(d, h))
+        .enumerate()
+        .fold((0, 0.0f64), |best, (row, distance)| {
+            if distance > best.1 {
+                (row, distance)
+            } else {
+                best
+            }
+        });
+    println!(
+        "{what}: {equal} of {} values equal ({:.4}), worst row {row} at {worst:.3e} ({:.2} of the bar)",
+        host.len(),
+        share,
+        worst / ROW_BAR
+    );
+    assert!(
+        share >= EQUAL_SHARE,
+        "{what}: {:.4} of the values equal the host's, under {EQUAL_SHARE}",
+        share
+    );
+    assert!(
+        worst <= ROW_BAR,
+        "{what}: row {row} is {worst:.3e} from the host's, past {ROW_BAR:.3e}"
+    );
+}
+
+/// A per-head norm with the head's own gains, rounded: Qwen's q and k norms.
+#[test]
+fn the_rounded_head_norm_holds_the_bar() {
+    let Some(cuda) = open() else { return };
+    let (rows, heads) = (5usize, 8usize);
+    let width = heads * HEAD_DIM;
+    let mut rng = Lcg(0x6e6f_726d);
+    let x: Vec<f32> = (0..rows * width).map(|_| rng.bf16(3.0)).collect();
+    let gains: Vec<f32> = (0..HEAD_DIM).map(|_| rng.bf16(0.5)).collect();
+    let weight: Vec<bf16> = gains.iter().map(|&w| bf16::from_f32(w)).collect();
+    let host: Vec<f32> = x
+        .chunks(width)
+        .flat_map(|row| {
+            let tiled: Vec<f32> = gains.iter().copied().cycle().take(width).collect();
+            lowrank_hyper::grouped_norm_rounded(row, &tiled, HEAD_DIM, EPS, round)
+        })
+        .collect();
+    let x_d = upload(&cuda, &x);
+    let w_d = upload(&cuda, &weight);
+    let y_d: Deviceptr = upload(&cuda, &vec![f32::NAN; x.len()]);
+    let norm = RmsNorm::new(x_d.0, w_d.0, y_d.0, width, EPS)
+        .groups(HEAD_DIM, true)
+        .zero_centred(true)
+        .rounded(true);
+    launch(&cuda, Image::Token, "token_rmsnorm", &norm.call(rows));
+    let device: Vec<f32> = download(&cuda, &y_d, x.len());
+    assert_bar("rounded head norm", &host, &device, HEAD_DIM);
+}
+
+/// The typed turn over rows near the start and deep into a context.
+#[test]
+fn the_typed_turn_holds_the_bar() {
+    let Some(cuda) = open() else { return };
+    let (tokens, heads) = (4usize, 8usize);
+    let width = heads * HEAD_DIM;
+    let mut rng = Lcg(0x726f_7065);
+    for position in [0usize, 37, 8190] {
+        let x: Vec<f32> = (0..tokens * width).map(|_| rng.bf16(2.0)).collect();
+        let mut host = x.clone();
+        for (token, row) in host.chunks_mut(width).enumerate() {
+            gqa::rotate_half_rounded(
+                row,
+                (heads, HEAD_DIM),
+                ROTARY,
+                (THETA, 1.0),
+                position + token,
+                round,
+            );
+        }
+        let x_d = upload(&cuda, &x);
+        let rope = Rope {
+            rows: x_d.0,
+            heads,
+            head_dim: HEAD_DIM,
+            rotary: ROTARY,
+            position,
+            theta: THETA,
+            row_stride: width,
+            tokens,
+        };
+        launch(&cuda, Image::Token, "token_rope", &rope.typed_call(true));
+        let device: Vec<f32> = download(&cuda, &x_d, x.len());
+        assert_bar(
+            &format!("typed turn at {position}"),
+            &host,
+            &device,
+            HEAD_DIM,
+        );
+    }
+}
+
+/// The typed mean pool: the f32 mean of the block's BF16 keys rounded, normed and rounded, then
+/// turned in types at the block's first position.
+#[test]
+fn the_typed_mean_pool_holds_the_bar() {
+    let Some(cuda) = open() else { return };
+    let (dim, ratio, blocks) = (128usize, 16usize, 600usize);
+    let mut rng = Lcg(0x706f_6f6c);
+    let keys: Vec<f32> = (0..blocks * ratio * dim).map(|_| rng.bf16(2.0)).collect();
+    let gains: Vec<f32> = (0..dim).map(|_| rng.bf16(0.5)).collect();
+    let mut host = Vec::with_capacity(blocks * dim);
+    for block in 0..blocks {
+        let mean: Vec<f32> = (0..dim)
+            .map(|channel| {
+                let sum = (0..ratio)
+                    .map(|token| keys[(block * ratio + token) * dim + channel])
+                    .fold(0.0f32, |sum, key| sum + key);
+                round(sum / ratio as f32)
+            })
+            .collect();
+        let mut pooled = lowrank_hyper::grouped_norm_rounded(&mean, &gains, dim, EPS, round);
+        gqa::rotate_half_rounded(
+            &mut pooled,
+            (1, dim),
+            ROTARY,
+            (THETA, 1.0),
+            block * ratio,
+            round,
+        );
+        host.extend(pooled);
+    }
+    let keys_d = upload(
+        &cuda,
+        &keys.iter().map(|&k| bf16::from_f32(k)).collect::<Vec<_>>(),
+    );
+    let w_d = upload(
+        &cuda,
+        &gains.iter().map(|&w| bf16::from_f32(w)).collect::<Vec<_>>(),
+    );
+    let pooled_d = upload(&cuda, &vec![f32::NAN; blocks * dim]);
+    let call = Call {
+        grid: (blocks as u32, 1, 1),
+        block: (128, 1, 1),
+        args: [
+            keys_d.0,
+            w_d.0,
+            pooled_d.0,
+            dim as u64,
+            ratio as u64,
+            ROTARY as u64,
+            u64::from(THETA.to_bits()),
+            u64::from(EPS.to_bits()),
+            1,
+        ],
+    };
+    launch(&cuda, Image::TokenAttention, "token_qsa_pool", &call);
+    let device: Vec<f32> = download(&cuda, &pooled_d, blocks * dim);
+    assert_bar("typed mean pool", &host, &device, dim);
+}
+
+/// The typed attention over selected positions, gated: the per-head kernel and each grouped body
+/// that divides the query groups, at a full head's share and a four-rank one.
+#[test]
+fn the_typed_attention_holds_the_bar() {
+    let Some(cuda) = open() else { return };
+    for (heads, kv_heads) in [(24usize, 2usize), (6, 1)] {
+        let (context, groups) = (9000usize, heads / kv_heads);
+        let counts = [1usize, 33, 700, 2047, GQA_GROUP_SELECTED];
+        let tokens = counts.len();
+        let width = heads * HEAD_DIM;
+        let mut rng = Lcg(0x6174_746e ^ heads as u64);
+        let q: Vec<f32> = (0..tokens * width).map(|_| rng.bf16(4.0)).collect();
+        let gate: Vec<f32> = (0..tokens * width).map(|_| rng.bf16(3.0)).collect();
+        let keys: Vec<f32> = (0..context * kv_heads * HEAD_DIM)
+            .map(|_| rng.bf16(1.0))
+            .collect();
+        let values: Vec<f32> = (0..context * kv_heads * HEAD_DIM)
+            .map(|_| rng.bf16(1.0))
+            .collect();
+        let mut selected = vec![0i32; tokens * MAX_SELECTED_TOKENS];
+        let mut host = Vec::with_capacity(tokens * width);
+        for (token, &count) in counts.iter().enumerate() {
+            let picks: Vec<usize> = (0..count)
+                .map(|_| (rng.next_u64() % context as u64) as usize)
+                .collect();
+            for (slot, &pick) in picks.iter().enumerate() {
+                selected[token * MAX_SELECTED_TOKENS + slot] = pick as i32;
+            }
+            let attended = gqa::attend_rounded(
+                &q[token * width..(token + 1) * width],
+                (&keys, &values),
+                (heads, kv_heads, HEAD_DIM),
+                Some(&picks),
+                round,
+            );
+            host.extend(
+                attended
+                    .iter()
+                    .zip(&gate[token * width..(token + 1) * width])
+                    .map(|(&out, &g)| round(out * round(1.0 / (1.0 + (-g).exp())))),
+            );
+        }
+        let count: Vec<i32> = counts.iter().map(|&count| count as i32).collect();
+        let to_bf16 = |v: &[f32]| v.iter().map(|&x| bf16::from_f32(x)).collect::<Vec<_>>();
+        let (q_d, gate_d) = (upload(&cuda, &q), upload(&cuda, &gate));
+        let (keys_d, values_d) = (
+            upload(&cuda, &to_bf16(&keys)),
+            upload(&cuda, &to_bf16(&values)),
+        );
+        let (selected_d, count_d) = (upload(&cuda, &selected), upload(&cuda, &count));
+        let run = |name: &'static str, group: usize, shared: Option<u32>| {
+            let out = upload(&cuda, &vec![f32::NAN; tokens * width]);
+            let (_module, kernel) = match shared {
+                Some(bytes) => cuda.load_named_shared(Image::TokenAttention.bytes(), name, bytes),
+                None => cuda.load_named(Image::TokenAttention.bytes(), name),
+            }
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+            cuda.launch(
+                kernel,
+                ((heads / group) as u32, tokens as u32, 1),
+                (256, 1, 1),
+                &[
+                    q_d.0,
+                    gate_d.0,
+                    keys_d.0,
+                    values_d.0,
+                    selected_d.0,
+                    count_d.0,
+                    out.0,
+                    heads as u64,
+                    kv_heads as u64,
+                    HEAD_DIM as u64,
+                    groups as u64,
+                    MAX_SELECTED_TOKENS as u64,
+                    1,
+                ],
+            )
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+            download::<f32>(&cuda, &out, tokens * width)
+        };
+        let device = run("token_attn", 1, None);
+        assert_bar(
+            &format!("typed token_attn, {heads}/{kv_heads} heads"),
+            &host,
+            &device,
+            HEAD_DIM,
+        );
+        let mut checked = 0;
+        for (group, name) in GQA_GROUP_KERNELS {
+            if !groups.is_multiple_of(group) {
+                continue;
+            }
+            checked += 1;
+            let grouped = run(name, group, Some(gqa_group_shared_bytes(group)));
+            assert_bar(
+                &format!("typed {name}, {heads}/{kv_heads} heads"),
+                &host,
+                &grouped,
+                HEAD_DIM,
+            );
+        }
+        assert!(checked > 0, "no grouped body divides {groups} query groups");
+    }
+}

@@ -60,16 +60,6 @@
 //!         1,
 //!     )
 //!     .expect("a valid GEMM");
-//!     let split = DenseGemmPlan::new(
-//!         context,
-//!         &requirement,
-//!         Matrix::new(128, 4096),
-//!         5120,
-//!         Layout::BlockScaled { block: 32 },
-//!         StreamId(7),
-//!         4,
-//!     )
-//!     .expect("a valid split-K GEMM");
 //!     // The b12x MXFP8 body is generic over the hidden width, so a 2560-wide arm resolves too.
 //!     let generic = DenseGemmPlan::new(
 //!         context,
@@ -82,15 +72,16 @@
 //!     )
 //!     .expect("a valid 2560-wide GEMM");
 //!     assert!(!plain.is_split_k());
-//!     assert!(split.is_split_k());
-//!     assert_eq!(split.workspace_floats(), 4 * 128 * 4096);
 //!     assert_eq!(generic.geometry.hidden, 2560);
 
 pub mod attention;
 pub mod calls;
 pub mod codec;
 pub mod collective;
+pub mod derived_layout;
+pub mod dflare;
 pub mod dflash;
+pub mod dfly2;
 #[cfg(feature = "rdma")]
 pub mod doorbell;
 pub mod engine_plan;
@@ -108,6 +99,7 @@ pub mod parts;
 pub mod parts_backend;
 pub mod plan;
 pub mod projection;
+pub mod relative_walk;
 pub mod resolver;
 pub mod roles;
 pub mod sampler;
@@ -115,6 +107,7 @@ pub mod scan;
 pub mod scan_report;
 pub mod slot_pack;
 pub mod tensor_plan;
+pub mod tiled;
 
 pub mod gdn;
 pub mod gemv;

@@ -175,6 +175,15 @@ impl RankRun {
     }
 }
 
+/// How a routed expert's projection is cut over the ranks: on its output rows (gate and up) or
+/// its input columns (down), and the tile its layout rounds a rank's share up to, when it
+/// states one (doc 09 M5).
+#[derive(Debug, Clone, Copy)]
+struct ExpertCut {
+    rows: bool,
+    tile: Option<usize>,
+}
+
 /// An architecture's tensors, logically and at one rank.
 #[derive(Debug, Clone)]
 pub struct ArchitectureTensorPlan {
@@ -199,6 +208,16 @@ impl ArchitectureTensorPlan {
     /// As [Self::served].
     pub fn served_and_mtp(architecture: &Architecture, tp: TpPlan) -> Result<Self, PlanError> {
         Self::build(architecture, tp, true, false, false)
+    }
+
+    /// Plan the served set plus the MTP stage at every world: the base runs a release's stage
+    /// on every rank of a group, split as the layout states, where a crate that serves only one
+    /// rank's stage leaves a non-replicated one out ([Self::served_and_mtp]; doc 09 D129).
+    ///
+    /// # Errors
+    /// As [Self::served].
+    pub fn served_and_stages(architecture: &Architecture, tp: TpPlan) -> Result<Self, PlanError> {
+        Self::build(architecture, tp, true, false, true)
     }
 
     /// Plan the whole checkpoint, including the vision tower.
@@ -283,7 +302,9 @@ impl ArchitectureTensorPlan {
     /// The rank-local run at `index`, when the tensor is sharded along an axis.
     ///
     /// A replicated tensor returns `None`: every rank holds the whole axis, so there is no
-    /// slice to drive. The run is in elements of the tensor's sharded axis, not bytes.
+    /// slice to drive. A sectioned one (the layout's `sections`) returns `None` too: a rank holds
+    /// its share of each section, which no single run states (the device's shard plan reads it
+    /// section by section). The run is in elements of the tensor's sharded axis, not bytes.
     #[must_use]
     pub fn rank_run_at(&self, index: usize) -> Option<RankRun> {
         self.runs[index]
@@ -469,6 +490,19 @@ impl Builder {
             ))
         })?;
         match tensor.dtype {
+            LayoutDtype::Dense if matches!(self.dense_format, WeightFormat::MxFp8 { .. }) => {
+                // An MXFP8 dense class is E4M3 codes beside an E8M0 block scale the layout
+                // names as a tensor of its own (DeepSeek's `.scale`), so the weight is the codes
+                // alone, split as the layout states.
+                self.layout_split(
+                    &tensor.name,
+                    DType::F8E4M3,
+                    &tensor.shape,
+                    tensor.split,
+                    tensor.tile,
+                    role,
+                )?;
+            }
             LayoutDtype::Dense => {
                 let [rows, columns] = two(&tensor.name, &tensor.shape)?;
                 let split = match tensor.split {
@@ -515,7 +549,11 @@ impl Builder {
                         tensor.name
                     ))
                 })?;
-                self.expert(prefix, width, hidden, format, rows, role)?;
+                let cut = ExpertCut {
+                    rows,
+                    tile: tensor.tile,
+                };
+                self.expert(prefix, width, hidden, format, cut, role)?;
             }
             LayoutDtype::Bf16
             | LayoutDtype::F32
@@ -534,6 +572,15 @@ impl Builder {
                     LayoutDtype::I64 => DType::I64,
                     LayoutDtype::Dense | LayoutDtype::Expert => unreachable!(),
                 };
+                // A sectioned split takes its share of each run: every run must split evenly.
+                let world = self.tp.world();
+                if let Some(run) = tensor.sections.iter().find(|run| *run % world != 0) {
+                    return Err(PlanError::Invalid(format!(
+                        "tensor {} stacks a run of {run} rows that {world} ranks do not split \
+                         evenly",
+                        tensor.name
+                    )));
+                }
                 self.layout_split(
                     &tensor.name,
                     dtype,
@@ -542,6 +589,10 @@ impl Builder {
                     tensor.tile,
                     role,
                 )?;
+                // A rank holds one run of each section, which no single run states.
+                if !tensor.sections.is_empty() {
+                    self.sectioned(self.runs.len() - 1);
+                }
             }
         }
         Ok(())
@@ -643,6 +694,44 @@ impl Builder {
                 );
                 Ok(())
             }
+            TensorSplit::StackedRows | TensorSplit::StackedColumns => {
+                // Every rank holds every expert's even run of the intermediate axis: axis 1
+                // for the rows, the last axis for the columns (doc 09 V, D131).
+                let axis = if matches!(split, TensorSplit::StackedRows) {
+                    1
+                } else {
+                    shape.len().saturating_sub(1)
+                };
+                if shape.len() < 2 || axis == 0 {
+                    return Err(PlanError::Invalid(format!(
+                        "tensor {name} has a stacked split but shape {shape:?}, not [experts, ..]"
+                    )));
+                }
+                let split = self
+                    .tp
+                    .split(shape[axis], TpAxis::Intermediate, 1)
+                    .map_err(|error| PlanError::Invalid(error.to_string()))?;
+                if let Some(tile) = tile
+                    && !split.per_rank.is_multiple_of(tile)
+                {
+                    return Err(PlanError::Invalid(format!(
+                        "tensor {name}: a rank's {} of axis {axis} are not whole {tile}-wide \
+                         blocks, so a block would sit on two ranks",
+                        split.per_rank
+                    )));
+                }
+                let mut rank = shape.to_vec();
+                rank[axis] = split.padded;
+                self.push(
+                    name.to_owned(),
+                    dtype,
+                    shape.to_vec(),
+                    rank,
+                    Some(RankRun::even(split)),
+                    role,
+                );
+                Ok(())
+            }
             TensorSplit::ExpertRows | TensorSplit::ExpertColumns => Err(PlanError::Invalid(
                 format!("tensor {name} has an expert split but no expert dtype"),
             )),
@@ -665,6 +754,14 @@ impl Builder {
             shape: rank,
         });
         self.runs.push(run);
+    }
+
+    /// The tensors pushed from `from` on stack runs a rank takes its share of each of (a Gated
+    /// DeltaNet's fused q/k/v and its conv, the layout's `sections`): no single run states them.
+    fn sectioned(&mut self, from: usize) {
+        for run in &mut self.runs[from..] {
+            *run = None;
+        }
     }
 
     fn whole(&mut self, name: String, dtype: DType, shape: Vec<usize>, role: Role) {
@@ -776,10 +873,11 @@ impl Builder {
         width: usize,
         hidden: usize,
         format: ExpertFormat,
-        rows: bool,
+        cut: ExpertCut,
         role: Role,
     ) -> Result<(), PlanError> {
-        let (local, run) = self.expert_width(width, format)?;
+        let ExpertCut { rows, tile } = cut;
+        let (local, run) = self.expert_width(width, format, tile)?;
         let shape = if rows {
             vec![width, hidden]
         } else {
@@ -899,14 +997,25 @@ impl Builder {
     /// The rank-local width of an expert with logical `total` intermediate columns, and the
     /// whole-tile run that width is when the split is one.
     ///
-    /// An NVFP4 expert at TP>1 is padded to the 64-column MMA tile above an even width, which is
-    /// not a run of whole stored tiles, so it reports no run rather than a misleading one. FP8
-    /// experts and even splits are exact runs.
+    /// An FP4 expert at TP>1 takes an even share rounded up to the layout's split `tile` (the
+    /// FP4 expert body's MMA tile, zero filled; doc 09 M5), which is not a run of whole stored
+    /// tiles, so it reports no run rather than a misleading one; a layout that states no tile is
+    /// refused there, since the width is the layout's fact. FP8 experts split on their scale
+    /// block and the rest evenly, both exact runs, and refuse a stated tile.
     fn expert_width(
         &self,
         total: usize,
         format: ExpertFormat,
+        tile: Option<usize>,
     ) -> Result<(usize, Option<RankRun>), PlanError> {
+        if let Some(tile) = tile
+            && !matches!(format, ExpertFormat::Fp4 { .. })
+        {
+            return Err(PlanError::Invalid(format!(
+                "an expert split states a {tile}-wide tile, but only an FP4 expert's share \
+                 rounds up to one; this format splits on its own blocks ({format:?})"
+            )));
+        }
         Ok(match format {
             ExpertFormat::Fp4 { .. } => {
                 if self.tp.world() == 1 {
@@ -919,7 +1028,17 @@ impl Builder {
                         )?)),
                     )
                 } else {
-                    ((total / self.tp.world()).next_multiple_of(64), None)
+                    let tile = tile.ok_or_else(|| {
+                        PlanError::Invalid(format!(
+                            "an FP4 expert {total} columns wide over {} ranks needs its layout's \
+                             split tile, the width a rank's share rounds up to",
+                            self.tp.world()
+                        ))
+                    })?;
+                    (
+                        self.tp.split(total, TpAxis::Intermediate, tile)?.padded,
+                        None,
+                    )
                 }
             }
             ExpertFormat::Fp8 { block, .. } | ExpertFormat::Fp8Row { block } if block > 1 => {
@@ -1117,6 +1236,7 @@ impl Builder {
                     let value_width = gdn.value_heads * gdn.value_dim;
                     let conv_width = 2 * key_width + value_width;
                     let attention = Role::Attention;
+                    let fused = self.runs.len();
                     self.dense_linear(
                         stem(&named.qkv)?,
                         conv_width,
@@ -1125,6 +1245,7 @@ impl Builder {
                         attention,
                         LinearSplit::Rows,
                     )?;
+                    self.sectioned(fused);
                     self.dense_linear(
                         stem(&named.z)?,
                         value_width,
@@ -1149,6 +1270,7 @@ impl Builder {
                         attention,
                         LinearSplit::Columns,
                     )?;
+                    let fused = self.runs.len();
                     self.conv_rows(
                         named.conv.clone(),
                         DType::BF16,
@@ -1156,6 +1278,7 @@ impl Builder {
                         gdn.conv_kernel,
                         attention,
                     )?;
+                    self.sectioned(fused);
                     for name in [&named.a_log, &named.dt_bias] {
                         self.row_vector(name.clone(), DType::BF16, gdn.value_heads, attention)?;
                     }
@@ -1226,7 +1349,7 @@ impl Builder {
                                 moe.intermediate,
                                 hidden,
                                 experts,
-                                rows,
+                                ExpertCut { rows, tile: None },
                                 Role::Experts,
                             )?;
                         }
@@ -1535,6 +1658,9 @@ impl Builder {
         if experts == ExpertFormat::Bf16 {
             return self.qwen_fused_experts(prefix, moe, hidden, routed);
         }
+        // The reference planner states the crate's own FP4 pad (`device/tp.rs` EXPERT_TILE, 64
+        // columns), which the layout's `tile = 64` must reproduce; the other formats state none.
+        let tile = matches!(experts, ExpertFormat::Fp4 { .. }).then_some(64);
         for expert in 0..moe.routed_experts {
             for (name, rows) in [("gate_proj", true), ("up_proj", true), ("down_proj", false)] {
                 self.expert(
@@ -1542,7 +1668,7 @@ impl Builder {
                     moe.intermediate,
                     hidden,
                     experts,
-                    rows,
+                    ExpertCut { rows, tile },
                     routed,
                 )?;
             }
@@ -1564,7 +1690,7 @@ impl Builder {
         hidden: usize,
         role: Role,
     ) -> Result<(), PlanError> {
-        let (local, run) = self.expert_width(moe.intermediate, ExpertFormat::Bf16)?;
+        let (local, run) = self.expert_width(moe.intermediate, ExpertFormat::Bf16, None)?;
         let experts = moe.routed_experts;
         self.push(
             format!("{prefix}.experts.gate_up_proj"),
@@ -1598,6 +1724,7 @@ impl Builder {
         let key_width = gdn.key_heads * gdn.key_dim;
         let value_width = gdn.value_heads * gdn.value_dim;
         let conv_width = 2 * key_width + value_width;
+        let fused = self.runs.len();
         self.dense_linear(
             &format!("{p}.in_proj_qkv"),
             conv_width,
@@ -1606,6 +1733,7 @@ impl Builder {
             Role::Attention,
             LinearSplit::Rows,
         )?;
+        self.sectioned(fused);
         self.dense_linear(
             &format!("{p}.in_proj_z"),
             value_width,
@@ -1630,6 +1758,7 @@ impl Builder {
             Role::Attention,
             LinearSplit::Columns,
         )?;
+        let fused = self.runs.len();
         self.conv_rows(
             format!("{p}.conv1d.weight"),
             DType::BF16,
@@ -1637,6 +1766,7 @@ impl Builder {
             gdn.conv_kernel,
             Role::Attention,
         )?;
+        self.sectioned(fused);
         for name in ["A_log", "dt_bias"] {
             self.row_vector(
                 format!("{p}.{name}"),
@@ -1792,10 +1922,7 @@ impl Builder {
                 "the Qwen MTP stage needs a full- or sparse-attention layer".to_owned(),
             ));
         };
-        let Some(moe) = arch.layers.iter().find_map(|layer| match &layer.ffn {
-            Ffn::Moe(moe) => Some(moe),
-            Ffn::Dense(_) => None,
-        }) else {
+        let Some(moe) = arch.first_moe() else {
             return Err(PlanError::Invalid(
                 "the Qwen MTP stage needs a MoE layer".to_owned(),
             ));
@@ -2453,7 +2580,7 @@ impl Builder {
                     moe.intermediate,
                     hidden,
                     expert_format,
-                    rows,
+                    ExpertCut { rows, tile: None },
                     experts,
                 )?;
             }
@@ -2505,10 +2632,7 @@ impl Builder {
             Role::Mtp,
             Role::Mtp,
         )?;
-        let Some(moe) = arch.layers.iter().find_map(|layer| match &layer.ffn {
-            Ffn::Moe(moe) => Some(moe),
-            Ffn::Dense(_) => None,
-        }) else {
+        let Some(moe) = arch.first_moe() else {
             return Err(PlanError::Invalid(
                 "the GLM MTP stage needs a MoE layer".to_owned(),
             ));
@@ -3126,17 +3250,13 @@ mod layout_equality {
         let cases = [
             (
                 "nvfp4",
-                include_str!(
-                    "../../sparkflash-model-qwen4-exp/config/qwen38_flash_next_nvfp4.hf.json"
-                ),
+                include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json"),
                 false,
                 false,
             ),
             (
                 "fp8",
-                include_str!(
-                    "../../sparkflash-model-qwen4-exp/config/qwen38_flash_next_fp8.hf.json"
-                ),
+                include_str!("../../../models/configs/qwen38_flash_next_fp8.hf.json"),
                 true,
                 false,
             ),
@@ -3191,16 +3311,24 @@ mod layout_equality {
                         "{label} TP{world}: {name} logical shape differs"
                     );
                     assert_eq!(
+                        expected.4, actual.4,
+                        "{label} TP{world}: {name} role differs"
+                    );
+                    // The MTP stage is where the layout departs from the crate's planner on
+                    // purpose: the base runs the stage on every rank, split as the language
+                    // layer it mirrors (doc 09 D1's shape), and the crate never ran it sharded.
+                    // Its rank split is pinned against that layer instead
+                    // (tests/engine_plan.rs the_base_plans_a_non_replicated_stage_on_every_rank).
+                    if expected.4 == format!("{:?}", Role::Mtp) {
+                        continue;
+                    }
+                    assert_eq!(
                         expected.2, actual.2,
                         "{label} TP{world}: {name} rank shape differs"
                     );
                     assert_eq!(
                         expected.3, actual.3,
                         "{label} TP{world}: {name} rank run differs"
-                    );
-                    assert_eq!(
-                        expected.4, actual.4,
-                        "{label} TP{world}: {name} role differs"
                     );
                 }
             }
@@ -3209,7 +3337,7 @@ mod layout_equality {
 
     #[test]
     fn the_worked_layout_reproduces_the_family_planner() {
-        let text = include_str!("../../sparkflash-model-glm5-next/config/glm53_flash.hf.json");
+        let text = include_str!("../../../models/configs/glm53_flash.hf.json");
         let architecture = Architecture::from_json(text).expect("the carried config");
         for world in [1usize, 2, 4] {
             let tp = TpPlan::for_architecture(&architecture, world, 0).expect("a TP plan");

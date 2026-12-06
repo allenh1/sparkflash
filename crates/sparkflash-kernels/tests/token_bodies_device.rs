@@ -13,13 +13,13 @@
 // limitations under the License.
 
 //! The two shared token bodies on a device: the FP8 E4M3 few-row body
-//! (`q4p_dense_fp8_rows`, Qwen's bf16 block scales; `glm_decode_fp8b128_rows`, GLM's f32
-//! ones) and the packed BF16 body (`q4p_dense_packed_rows`), against the bulk tile each has to
+//! (`bulk_dense_fp8_rows`, Qwen's bf16 block scales; `decode_fp8b128_rows`, GLM's f32
+//! ones) and the packed BF16 body (`bulk_dense_packed_rows`), against the bulk tile each has to
 //! reproduce.
 //!
 //! One arithmetic image per precision, and it is the tile's. For every token count in 1, 2, 4
-//! and 8, this test launches the prompt tile - `q4p_dense_fp8` / `glm_prefill_fp8b128_mma`
-//! for FP8, `q4p_dense_mma` for BF16 - and the token body over the same operands, and holds
+//! and 8, this test launches the prompt tile - `bulk_dense_fp8` / `block_prefill_fp8b128_mma`
+//! for FP8, `bulk_dense_mma` for BF16 - and the token body over the same operands, and holds
 //! the token body's row to the tile's row **bit for bit**: the same E4M3 -> bf16 words, the
 //! same head-then-remainder MMA chain over K, and the same 128 x 128 block scales folded in
 //! ascending block order.
@@ -29,7 +29,7 @@
 //! tile on a 64-column copy and compares the first 40 columns.
 //!
 //! The packed body reads the tiled layout of kernels/bf16_packed_sm121.cuh, escapes and offsets
-//! included. The test builds that copy with the image's own `q4e_pack_bf16`, checks it unpacks
+//! included. The test builds that copy with the image's own `token_pack_bf16`, checks it unpacks
 //! to the BF16 rows word for word, and then gives it to the packed body.
 //!
 //! Ignored by default (it needs a CUDA device); run on the CUDA host:
@@ -38,7 +38,7 @@
 
 use sparkflash_kernels::cuda_driver::{Cuda, Deviceptr, Kernel};
 use sparkflash_kernels::images::{
-    dory_cubin, glm_decode_cubin, glm_prefill_cubin, qwen4_exp_cubin, qwen4_prefill_cubin,
+    block_prefill_cubin, bulk_prefill_cubin, decode_cubin, dory_cubin, token_cubin,
 };
 use sparkflash_kernels::m4_quant::{bf16_bits, fp8_e4m3_encode};
 use sparkflash_kernels::test_io::{self, download, upload};
@@ -48,10 +48,10 @@ const TOKENS: [usize; 4] = [1, 2, 4, 8];
 
 fn open() -> Option<Cuda> {
     test_io::cuda_or_skip(
-        (qwen4_prefill_cubin().is_empty()
-            || qwen4_exp_cubin().is_empty()
-            || glm_prefill_cubin().is_empty()
-            || glm_decode_cubin().is_empty())
+        (bulk_prefill_cubin().is_empty()
+            || token_cubin().is_empty()
+            || block_prefill_cubin().is_empty()
+            || decode_cubin().is_empty())
         .then_some("a shared model image"),
     )
 }
@@ -220,17 +220,17 @@ fn check_fp8(
 fn the_fp8_token_bodies_are_the_tiles_rows() {
     let Some(cuda) = open() else { return };
     let (_qwen_tile_module, qwen_tile) = cuda
-        .load_named(qwen4_prefill_cubin(), "q4p_dense_fp8")
-        .expect("q4p_dense_fp8");
+        .load_named(bulk_prefill_cubin(), "bulk_dense_fp8")
+        .expect("bulk_dense_fp8");
     let (_qwen_rows_module, qwen_rows) = cuda
-        .load_named(qwen4_prefill_cubin(), "q4p_dense_fp8_rows")
-        .expect("q4p_dense_fp8_rows");
+        .load_named(bulk_prefill_cubin(), "bulk_dense_fp8_rows")
+        .expect("bulk_dense_fp8_rows");
     let (_glm_tile_module, glm_tile) = cuda
-        .load_named(glm_prefill_cubin(), "glm_prefill_fp8b128_mma")
-        .expect("glm_prefill_fp8b128_mma");
+        .load_named(block_prefill_cubin(), "block_prefill_fp8b128_mma")
+        .expect("block_prefill_fp8b128_mma");
     let (_glm_rows_module, glm_rows) = cuda
-        .load_named(glm_decode_cubin(), "glm_decode_fp8b128_rows")
-        .expect("glm_decode_fp8b128_rows");
+        .load_named(decode_cubin(), "decode_fp8b128_rows")
+        .expect("decode_fp8b128_rows");
 
     for (cols, inner) in [(256usize, 512usize), (96, 384)] {
         check_fp8(
@@ -412,17 +412,17 @@ fn pack(
 fn the_packed_token_body_is_the_bf16_tiles_rows() {
     let Some(cuda) = open() else { return };
     let (_tile_module, bf16_tile) = cuda
-        .load_named(qwen4_prefill_cubin(), "q4p_dense_mma")
-        .expect("q4p_dense_mma");
+        .load_named(bulk_prefill_cubin(), "bulk_dense_mma")
+        .expect("bulk_dense_mma");
     let (_rows_module, packed_rows) = cuda
-        .load_named(qwen4_prefill_cubin(), "q4p_dense_packed_rows")
-        .expect("q4p_dense_packed_rows");
+        .load_named(bulk_prefill_cubin(), "bulk_dense_packed_rows")
+        .expect("bulk_dense_packed_rows");
     let (_pack_module, pack_kernel) = cuda
-        .load_named(qwen4_exp_cubin(), "q4e_pack_bf16")
-        .expect("q4e_pack_bf16");
+        .load_named(token_cubin(), "token_pack_bf16")
+        .expect("token_pack_bf16");
     let (_unpack_module, unpack_kernel) = cuda
-        .load_named(qwen4_exp_cubin(), "q4e_unpack_bf16")
-        .expect("q4e_unpack_bf16");
+        .load_named(token_cubin(), "token_unpack_bf16")
+        .expect("token_unpack_bf16");
 
     let inner = 512usize;
     let mut stream = Lcg(0x5eed);
@@ -508,11 +508,11 @@ fn the_packed_token_body_is_the_bf16_tiles_rows() {
     }
 }
 
-/// The wide tile's dynamic shared memory (`GLM_WIDE_SHARED`, `sparkflash_ops::projection`):
+/// The wide tile's dynamic shared memory (`BLOCK_WIDE_SHARED`, `sparkflash_ops::projection`):
 /// three cp.async stages of a 128-row activation tile and a 256-column weight tile.
 const WIDE_SHARED: u32 = 98_304;
 
-/// One matrix of a `q4p_dense_rows` launch over `count` rows: the launch the arm's decode path
+/// One matrix of a `bulk_dense_rows` launch over `count` rows: the launch the arm's decode path
 /// makes, the matrix a part, the sum itself (no epilogue, no split).
 fn dense_rows_call(
     input: Deviceptr,
@@ -541,18 +541,22 @@ fn dense_rows_call(
 
 /// The BF16 few-row body is the wide tile's row, which is the prompt tile Dory and Inkling run
 /// their dense projections on: `dory_mma_wide` is `shared_prefill_wide_body` and
-/// `glm_prefill_bf16_wide` is the same body, so a decode row on `q4p_dense_rows` is a cold
+/// `block_prefill_bf16_wide` is the same body, so a decode row on `bulk_dense_rows` is a cold
 /// prompt's row at every row count.
 #[test]
 #[ignore = "needs a CUDA device and the shared model images"]
 fn the_bf16_rows_body_is_the_wide_tiles_row() {
     let Some(cuda) = open() else { return };
     let (_rows_module, rows_kernel) = cuda
-        .load_named(qwen4_prefill_cubin(), "q4p_dense_rows")
-        .expect("q4p_dense_rows");
+        .load_named(bulk_prefill_cubin(), "bulk_dense_rows")
+        .expect("bulk_dense_rows");
     let (_glm_module, glm_wide) = cuda
-        .load_named_shared(glm_prefill_cubin(), "glm_prefill_bf16_wide", WIDE_SHARED)
-        .expect("glm_prefill_bf16_wide");
+        .load_named_shared(
+            block_prefill_cubin(),
+            "block_prefill_bf16_wide",
+            WIDE_SHARED,
+        )
+        .expect("block_prefill_bf16_wide");
     let (_dory_module, dory_wide) = cuda
         .load_named_shared(dory_cubin(), "dory_mma_wide", WIDE_SHARED)
         .expect("dory_mma_wide");
@@ -574,7 +578,7 @@ fn the_bf16_rows_body_is_the_wide_tiles_row() {
     let tile_out = upload::<u8>(&cuda, &vec![0u8; TOKENS[3] * COLS * 4]);
     let rows_out = upload::<u8>(&cuda, &vec![0u8; TOKENS[3] * COLS * 4]);
     for (label, tile_kernel) in [
-        ("glm_prefill_bf16_wide", glm_wide),
+        ("block_prefill_bf16_wide", glm_wide),
         ("dory_mma_wide", dory_wide),
     ] {
         for count in TOKENS {

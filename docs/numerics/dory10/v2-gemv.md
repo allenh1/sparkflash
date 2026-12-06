@@ -40,19 +40,18 @@ Two builds, fresh boots, one process on the head at world 1, context 8,192, no d
 The ratios are **0.679** and **0.671** against a rule that needs 1.02 at the served concurrency
 and 0.97 at one request. The causes are visible in the logs: the GEMV build packs 289 dense
 projections beside the BF16 rows (23.1% fewer bytes a pass), while the body build reads the BF16
-rows. One-process Dory serves **one lane** (its profile's `concurrency = 1`; `--concurrency` and
-`--fuse-batch` are the packed-model host driver's knobs and the recurrence group path needs at
-least two ranks), so the rule's concurrency half is the single-request number here; that is
-recorded rather than worked around.
+rows. One-process Dory accepts **one lane only** - `--concurrency` and `--fuse-batch` are the
+packed-model host driver's knobs and the recurrence group path needs at least two ranks - so the
+16-lane half of the rule degenerates to the single-request number here; that is recorded rather
+than worked around.
 
 ## What changed
 
 The per-arm glue that sent one-to-eight-row steps to `q4p_dense_rows` is gone from
 `crates/sparkflash-model-dory/src/device.rs`: `gemv_batch` and `gemv_group` always take the
-packed or BF16 row GEMV. The typed operand (`Bf16Rows`) and its admission (`dense_rows_fits`)
-stay, reached only by the tests that pin them, and the body launch (`dense_rows`) stays as dead
-code with no caller, so the next route adopts a checked operand rather than a shape; the shared
-kernel binding stays as well.
+packed or BF16 row GEMV. The typed operand (`Bf16Rows`), its admission (`dense_rows_fits`) and
+the body launch (`dense_rows`) stay, marked test-only, so the next route adopts a checked operand
+rather than a shape; the shared kernel binding stays as well.
 
 ## The floor
 
@@ -71,9 +70,7 @@ through; the probes' reasoning text is in the window report.
 ## Reading
 
 Dory is back on the arithmetic its ring captures and version 1's *device tests* described, at 33%
-more tokens a second, with the body's typed admission kept for a later route. The committed
-world-2 ring capture is version 1's bits, because the ring shares this decode path: version 2
-changes it too, so a version-2 ring capture is owed and the ring keeps no entry of its own until
-one lands.
+more tokens a second, with the body's typed admission kept for a later route. The world-2
+recurrence ring remains bit-identical to version 1's reference, so it needs no entry of its own.
 Open: the ring's speed against a single process, and the coverage/monitor rows the registry still
 names as missing.

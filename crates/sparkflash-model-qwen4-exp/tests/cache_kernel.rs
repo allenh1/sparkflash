@@ -49,8 +49,8 @@ fn the_flat_cache_store_narrows_every_value_with_rne() {
         .alloc(values.len() * 2, &mut total)
         .expect("cache alloc");
     let (_, kernel) = cuda
-        .load_named(embedded_attn_cubin(), "q4e_cache_bf16")
-        .expect("the cubin carries q4e_cache_bf16");
+        .load_named(embedded_attn_cubin(), "token_cache_bf16")
+        .expect("the cubin carries token_cache_bf16");
     cuda.launch(
         kernel,
         (1, 1, 1),
@@ -91,8 +91,8 @@ fn the_strided_cache_store_honours_the_destination_stride() {
     cuda.copy_htod(&destination, &[0xFFu8; ROWS * DEST_STRIDE * 2])
         .expect("destination sentinel");
     let (_, kernel) = cuda
-        .load_named(embedded_attn_cubin(), "q4e_cache_rows_bf16")
-        .expect("the cubin carries q4e_cache_rows_bf16");
+        .load_named(embedded_attn_cubin(), "token_cache_rows_bf16")
+        .expect("the cubin carries token_cache_rows_bf16");
     cuda.launch(
         kernel,
         (1, ROWS as u32, 1),
