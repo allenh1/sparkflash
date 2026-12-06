@@ -523,8 +523,18 @@ Repositories & Models:
   operator's own copy; no weights are redistributed in this repository)
 - https://github.com/huggingface/transformers, release 5.24 (Copyright 2026
   Poolside and the HuggingFace Inc. team, Apache License, Version 2.0)
+- https://github.com/vllm-project/vllm (Copyright contributors to the vLLM
+  project, Apache License, Version 2.0)
 
 Attribution:
+- The Laguna DFlash drafter: models/drafters/laguna-dflash.toml, the Laguna form
+  in crates/sparkflash-model/src/dflash2.rs and crates/sparkflash-ops/src/dflash.rs,
+  the q4d_head_gate kernel in kernels/dflash2_sm121.cu, and the host reference
+  scripts/laguna-dflash-reference.py follow vLLM's laguna_dflash model
+  (vllm/model_executor/models/laguna_dflash.py: the per-tap aux norms before fc,
+  the per-layer input norm of the context before its keys and values, the fused
+  qkv rows, the per-head softplus gate) and Transformers' LagunaConfig, which
+  were read for the arithmetic; no vLLM or Transformers source is copied.
 - models/layouts/laguna.toml and the reader's Laguna spellings in
   crates/sparkflash-model/src/architecture.rs and
   crates/sparkflash-model/src/layout.rs (per-layer query heads, the per-head

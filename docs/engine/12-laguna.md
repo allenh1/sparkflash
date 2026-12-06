@@ -226,6 +226,11 @@ bits, in one window.
     decode step splits its keys with a chunk's bits (D247), the few-row expert form at 1-32 rows
     (D248), rank files on every node's own disk (D249), and prompt chunks at an exact step's bits
     so a resumed prompt answers as the whole one does (D250).
+  * Done 2026-12-06. Version 1 is registered (D251, `docs/numerics/laguna/v1-base.md`): two free
+    captures bit-identical, known answers 3 of 3, and teacher-forced on the producer's own
+    arithmetic (the release's model class streamed one decoder layer at a time) at 98.94% top-1
+    and 1.69e-02 mean absolute NLL over 941 positions. Plain decode on build `d01d2850`, 256
+    tokens a stream: 30.0-31.2 tok/s alone, 66.8-66.9 four at once, 73.1-76.0 eight at once.
 * **L6. The pool.** G8, and the pool leg of the parity gate (D221) on the tiny Laguna and the real
   release. The cache sizes each layer by its own reach: a sliding layer holds a ring of 512 rows
   (plus the verify block), a full layer the whole window. At 1M positions the 12 full layers'
