@@ -13,6 +13,11 @@ weights = "laguna-s-2.1-bf16"
 [runtime]
 context_tokens = 1048576
 
+# A bulk chunk keeps an exact step's bits, so a prompt resumed from the KV pool or a kept prefix
+# (whose suffix may run as exact steps) matches the same prompt prefilled whole (D250).
+[prefill]
+row_invariant = true
+
 [speculation]
 enabled = false
 

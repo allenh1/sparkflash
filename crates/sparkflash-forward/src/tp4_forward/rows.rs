@@ -49,6 +49,20 @@ pub(crate) const R_MAX: usize = 64;
 // The Engram post takes a step's live rows as one 64-bit launch word.
 const _: () = assert!(R_MAX <= 64);
 
+/// Whether a bulk prompt chunk computes each row to an exact step's bits (`prefill.row_invariant`,
+/// D250): its projections keep the row GEMV's and its all-reduce sums in a step's rank order, a
+/// step's rows at a time, so a prompt resumed from a kept prefix (whose suffix may run as exact
+/// steps) and the same prompt prefilled whole agree to the bit (NUMERICS §1 item 2). The chunk's
+/// other bodies (the grouped experts, the attention) compute a row the same at every row count
+/// already. Only a stated stack whose chunks stay whole honours it; the rows state refuses it
+/// elsewhere ([RowsState::open_with]).
+pub(crate) fn row_invariant_chunks() -> bool {
+    sparkflash_model::active_profile()
+        .prefill
+        .row_invariant
+        .unwrap_or(false)
+}
+
 /// The layer whose routed experts to dump for issue #20 WS4, read from
 /// `SPARKFLASH_MOE_IDS_DUMP=<layer>` (a layer number, e.g. `20`; unset dumps nothing).
 ///
@@ -1250,6 +1264,14 @@ impl RowsState {
         // A stated stack walks its own bodies (super::stated): the release's routed router, opt
         // seams and rank-split shared expert are never opened for it.
         let stated = crate::plan::stated_stack();
+        if row_invariant_chunks() && !stated {
+            return Err(
+                "rows: prefill.row_invariant keeps a chunk's rows at an exact step's bits on a \
+                 stated stack's walk, and the release walk's bulk chunk has no form of that; \
+                 unset it for this stack"
+                    .to_owned(),
+            );
+        }
         if !device.dim.is_multiple_of(128)
             || (!stated
                 && !device.routed_geometry.experts.is_multiple_of(
@@ -4010,7 +4032,7 @@ impl DeviceLayer<'_> {
         match rows
             .ar_done
             .as_ref()
-            .filter(|_| rows.overlap.get() && n > R_MAX)
+            .filter(|_| rows.overlap.get() && n > R_MAX && !row_invariant_chunks())
         {
             Some(done) => {
                 self.reduce_rows_overlapped(stage, input, output, n, done)?;

@@ -14053,6 +14053,22 @@ impl<'a> DeviceLayer<'a> {
         rows: usize,
     ) -> Result<(), String> {
         let count = self.dim;
+        if rows > rows::R_MAX && rows::row_invariant_chunks() {
+            // A chunk whose rows keep a step's bits (D250): a step's rows at a time, each piece
+            // summed per element in the step's order.
+            let piece_bytes = |rows: usize| count * 2 * rows;
+            for first in (0..rows).step_by(rows::R_MAX) {
+                let piece = rows::R_MAX.min(rows - first);
+                let at = piece_bytes(first);
+                let span =
+                    |whole: crate::layer_device::DeviceSpan| crate::layer_device::DeviceSpan {
+                        device: whole.device + at as u64,
+                        len: whole.len.saturating_sub(at),
+                    };
+                self.reduce_rows(stage, span(input), span(output), piece)?;
+            }
+            return Ok(());
+        }
         let Some(reduce) = self.reduce else {
             return Err(format!(
                 "layer device stage {stage}: the run carries no device reduce handle - the chain's bootstrap did not open one (the host arm) or its open was refused; the host arm's collectives stay host-side"

@@ -64,6 +64,7 @@ pub const ARITHMETIC_FIELDS: &[&str] = &[
     "prefill.drafting_prompt",
     "prefill.tensor_cores",
     "prefill.exact",
+    "prefill.row_invariant",
     "prefill.activation",
     // BF16 slot rows round each slot's down row once before the mix (D160).
     "prefill.expert_slot_rows",

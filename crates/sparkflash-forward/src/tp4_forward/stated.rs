@@ -2871,6 +2871,42 @@ impl DeviceLayer<'_> {
                 .with_copy(cuda, TiledMatrix::whole(head.ptr, None, rows, self.dim))?;
         }
         eprintln!("[stated] {}", self.dense.borrow().summary());
+        // A chunk that keeps a step's bits (`prefill.row_invariant`, D250) is honoured where
+        // every body a chunk runs computes a row the same at every row count: chunks kept whole
+        // (the plain residual), grouped-query mixers without an indexer, no PLE branch, and
+        // experts on the token route's held passes. Anything else is refused by name rather than
+        // left with another chunk arithmetic beside the switch.
+        if super::rows::row_invariant_chunks() {
+            let plain = matches!(&residual, StatedResidual::LowRank { mixer, .. } if mixer.plain());
+            let other = layers.iter().enumerate().find_map(|(layer, tensors)| {
+                if !matches!(tensors.block.mixer, StatedMixer::Gqa { indexed: false }) {
+                    Some(format!("layer {layer}'s {:?} mixer", tensors.block.mixer))
+                } else if tensors.ple.is_some() {
+                    Some(format!("layer {layer}'s PLE branch"))
+                } else if let FfnTensors::Moe { route, .. } = &tensors.ffn
+                    && !matches!(route, StatedRoute::Token { .. })
+                {
+                    Some(format!(
+                        "layer {layer}'s routed experts off the token route"
+                    ))
+                } else {
+                    None
+                }
+            });
+            let refused = if block_stack || !plain {
+                Some("a residual whose chunks split over the ranks or read every row".to_owned())
+            } else if quantise {
+                Some("a chunk that quantises its activations".to_owned())
+            } else {
+                other
+            };
+            if let Some(what) = refused {
+                return Err(format!(
+                    "stated: prefill.row_invariant keeps a chunk's rows at an exact step's bits, \
+                     and {what} has no form of that here; unset it for this stack"
+                ));
+            }
+        }
         self.stated = Some(StatedDevice {
             residual,
             tiled,
@@ -3257,6 +3293,13 @@ impl DeviceLayer<'_> {
     /// (the crate's `prefill.exact`). A decode or verify step never does, at any lane count.
     pub(super) fn stated_bulk(&self, state: &StatedRows, n: usize) -> bool {
         self.prompt_rows && state.whole && n > super::rows::R_MAX
+    }
+
+    /// Whether an `n`-row pass's projections take the bulk tiles: a chunk's ([Self::stated_bulk])
+    /// unless its rows keep an exact step's bits (`prefill.row_invariant`, D250), where each
+    /// projection keeps the row GEMV's, so a resumed prompt's rows are a whole one's.
+    pub(super) fn stated_tiles(&self, state: &StatedRows, n: usize) -> bool {
+        self.stated_bulk(state, n) && !super::rows::row_invariant_chunks()
     }
 
     /// Whether a stated stack's prompt chunks split over the ranks by rows
@@ -3735,15 +3778,15 @@ impl DeviceLayer<'_> {
         let eps = crate::plan::description().values().norm_eps as f32;
         // The low-rank mix's projections take the bulk tiles on a prompt chunk, as the crate's
         // mixer did (its GEMM past the row GEMV's batch), and keep the row GEMV's bits on a
-        // decode or verify pass at any row count ([Self::stated_bulk], D144). The manifold mix's
+        // decode or verify pass at any row count ([Self::stated_tiles], D144). The manifold mix's
         // takes the bulk route past the row GEMV's batch, as the crate's mixer did (`gemv`,
         // which is the bulk GEMM past eight rows): the skinny kernel over its few outputs.
-        let bulk = self.stated_bulk(state, n);
+        let tiles = self.stated_tiles(state, n);
         let linear = |matrix: TiledMatrix| TiledLinear {
             body: &stated.tiled,
             scratch: &state.scratch,
             matrix,
-            exact: !bulk,
+            exact: !tiles,
             held: true,
             stage: None,
         };
@@ -4047,12 +4090,12 @@ impl DeviceLayer<'_> {
         // tiles; a decode or verify step keeps the row GEMV's bits at any row count, so a lane's
         // rows do not change with the lanes stepped beside it (doc 09 D143).
         let typed = values.stated().bf16_stream;
-        let bulk = self.stated_bulk(state, n);
+        let tiles = self.stated_tiles(state, n);
         let linear = |matrix: TiledMatrix| TiledLinear {
             body: &stated.tiled,
             scratch: &state.scratch,
             matrix,
-            exact: !bulk,
+            exact: !tiles,
             held: typed,
             stage: None,
         };
@@ -4119,13 +4162,14 @@ impl DeviceLayer<'_> {
         let eps = crate::plan::description().values().norm_eps as f32;
         // A prompt chunk's mixer projections take the bulk tiles, as both crates' prefill did
         // (`gemv`, the bulk GEMM past the row tile); an indexer's keep the row GEMV's bits, so a
-        // chunk selects as its tokens would. A decode or verify step keeps the row GEMV's.
-        let bulk = self.stated_bulk(state, n);
+        // chunk selects as its tokens would. A decode or verify step keeps the row GEMV's, and so
+        // does a chunk whose rows keep a step's bits ([Self::stated_tiles]).
+        let tiles = self.stated_tiles(state, n);
         let linear = |matrix: TiledMatrix| TiledLinear {
             body: &stated.tiled,
             scratch: &state.scratch,
             matrix,
-            exact: !bulk,
+            exact: !tiles,
             held: true,
             stage: None,
         };
@@ -4568,11 +4612,12 @@ impl DeviceLayer<'_> {
         let limit = crate::plan::description().values().swiglu_limit as f32;
         let [_, swiglu, combine, narrow, combine_bf16] = stated.token;
         let bulk = self.stated_bulk(state, n);
+        let tiles = self.stated_tiles(state, n);
         let linear = |matrix: TiledMatrix, held: bool| TiledLinear::<'s> {
             body: &stated.tiled,
             scratch: &state.scratch,
             matrix,
-            exact: !bulk,
+            exact: !tiles,
             held,
             stage: None,
         };

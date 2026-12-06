@@ -34,7 +34,9 @@
 //! base records the longest prompt in the pool named by [POOL_ENV], a fresh process resumes it
 //! (`--kv-pool-resume always`, under a namespace of this run's own) and answers as the first did,
 //! parting from it only at a near tie as above. [POOL_ENV]`=off` skips this leg by name;
-//! unset, the gate refuses rather than pass a checkpoint the pool was never shown.
+//! unset, the gate refuses rather than pass a checkpoint the pool was never shown. On a described
+//! release, the same process then answers that prompt and [SUFFIX] ids more, resumed from its
+//! prefix, and a base that keeps no state answers it whole: the two agree to the bit (D250).
 //!
 //! The gate needs a CUDA device and the base's cubins (`SPARKFLASH_CUBINS`), so it is ignored by
 //! default and run by a window: `SPARKFLASH_CUBINS=<dir> SPARKFLASH_GATE_KV_POOL=<host:port>
@@ -116,6 +118,10 @@ const STEPS: usize = 3;
 /// `(prompt length, salt)` of each prompt: two chunks of the bulk tile's rows, a short prompt,
 /// and one of decode rows only.
 const PROMPTS: [(usize, usize); 3] = [(300, 1), (40, 2), (6, 3)];
+
+/// The ids the partial-resume leg adds to the longest prompt: fewer than the bulk prefill's
+/// shortest prompt, so the resumed suffix runs as exact steps while the whole prompt is a chunk.
+const SUFFIX: (usize, usize) = (20, 4);
 
 fn binary() -> Command {
     Command::new(env!("CARGO_BIN_EXE_sparkflash"))
@@ -519,6 +525,21 @@ impl Server {
         false
     }
 
+    /// Whether `count` log lines containing `needle` have arrived within `limit`.
+    fn awaits_count(&self, needle: &str, count: usize, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        while Instant::now() < deadline {
+            let seen = (self.log.lock().expect("log").iter())
+                .filter(|line| line.contains(needle))
+                .count();
+            if seen >= count {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        false
+    }
+
     fn log_text(&self) -> String {
         self.log.lock().expect("log").join("\n")
     }
@@ -698,6 +719,7 @@ fn every_derived_fixture_serves_on_the_base_as_the_host_reference_answers() {
                         "{family}, a {length}-id prompt: a fresh base did not resume it from the pool; log:\n{}",
                         fresh.log_text()
                     ));
+                    return;
                 } else if let Some(reason) = parting(
                     &resumed,
                     &Answer {
@@ -707,6 +729,43 @@ fn every_derived_fixture_serves_on_the_base_as_the_host_reference_answers() {
                 ) {
                     failures.push(format!(
                         "{family}, a {length}-id prompt resumed from the pool: {reason}"
+                    ));
+                }
+                // A kept prefix and a fresh suffix (NUMERICS §1 item 2): the longest prompt and a
+                // few ids more, resumed from its state, answer as the same ids prefilled whole by
+                // a base that keeps none, to the bit (ids and top candidates). The suffix runs as
+                // exact steps and the whole prompt as a bulk chunk, so this is where a chunk's
+                // arithmetic would part from a step's. A described release's profile keeps its
+                // chunks row-invariant (D250); a derived fixture's walk has no such form yet, so
+                // the leg is named and skipped for it.
+                if !described {
+                    eprintln!(
+                        "conformance: base parity {family}: the partial-resume bit leg runs on \
+                         row-invariant walks only (D250); skipped"
+                    );
+                    return;
+                }
+                let (suffix, salt) = SUFFIX;
+                let extended: Vec<u32> = (prompts[0].iter().copied())
+                    .chain(prompt_of(suffix, salt))
+                    .collect();
+                let part = fresh.answer(&extended, true);
+                if !fresh.awaits_count("sparkflash pool: resumed", 2, Duration::from_secs(5)) {
+                    failures.push(format!(
+                        "{family}, a {}-id prompt: a fresh base did not resume its {length}-id \
+                         prefix from the pool; log:\n{}",
+                        extended.len(),
+                        fresh.log_text()
+                    ));
+                    return;
+                }
+                drop(fresh);
+                let whole = Server::base(&directory, &cubins, None).answer(&extended, true);
+                if part != whole {
+                    failures.push(format!(
+                        "{family}, a {}-id prompt resumed from its {length}-id prefix: {part:?}, \
+                         prefilled whole {whole:?}",
+                        extended.len()
                     ));
                 }
             }

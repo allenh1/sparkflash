@@ -179,6 +179,11 @@ pub struct PrefillProfile {
     pub activation: Option<ActivationMode>,
     /// Whether prefill is exact against the token path.
     pub exact: Option<bool>,
+    /// Whether a bulk chunk computes each row to an exact step's bits: its projections keep the
+    /// row GEMV's and its all-reduce sums in a step's rank order, so a prompt resumed from a kept
+    /// prefix matches the same prompt prefilled whole (NUMERICS §1 item 2, D250). Unset is off; a
+    /// walk with no such form refuses it at boot.
+    pub row_invariant: Option<bool>,
     /// Whether a request that drafts a block runs its prompt through the bulk chunk. The drafter
     /// keeps one step's target rows, so a chunk runs with it detached and its context starts at
     /// the generation; off, the drafter sees the prompt and the prompt costs a step a token.
@@ -869,6 +874,7 @@ pub const ENV_OVERRIDES: &[(&str, &str)] = &[
     ("SPARKFLASH_PREFILL", "prefill.enabled"),
     ("SPARKFLASH_PREFILL_CHUNK", "prefill.chunk"),
     ("SPARKFLASH_PREFILL_EXACT", "prefill.exact"),
+    ("SPARKFLASH_PREFILL_ROW_INVARIANT", "prefill.row_invariant"),
     ("SPARKFLASH_PREFILL_CHUNK_BUSY", "prefill.chunk_busy"),
     ("SPARKFLASH_EXPERT_DOWN_BANDS", "prefill.expert_down_bands"),
     ("SPARKFLASH_EXPERT_SLOT_ROWS", "prefill.expert_slot_rows"),
@@ -1184,6 +1190,7 @@ const BOOL_FIELDS: &[(&str, BoolField)] = &[
     }),
     ("prefill.enabled", |p| &mut p.prefill.enabled),
     ("prefill.exact", |p| &mut p.prefill.exact),
+    ("prefill.row_invariant", |p| &mut p.prefill.row_invariant),
     ("prefill.moe_merge", |p| &mut p.prefill.moe_merge),
     ("prefill.warmup", |p| &mut p.prefill.warmup),
     ("prefill.tick_ahead", |p| &mut p.prefill.tick_ahead),
@@ -1886,6 +1893,7 @@ impl ModelProfile {
         );
         row!("prefill.expert_slot_rows", self.prefill.expert_slot_rows);
         row!("prefill.exact", self.prefill.exact);
+        row!("prefill.row_invariant", self.prefill.row_invariant);
         row!("prefill.drafting_prompt", self.prefill.drafting_prompt);
         row!("decode.tensor_cores", self.decode.tensor_cores);
         row!("attention.latent_cache", self.attention.latent_cache);
