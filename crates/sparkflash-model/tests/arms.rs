@@ -12,17 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The workspace checks that make the model registration one table.
+//! The workspace checks that make the model registration the shipped layouts.
 //!
 //! These are CPU-only and read the tree, so they run in the same per-commit CI as the model
 //! crate: a model crate missing from a CI shard, a direct environment read in a model crate, or
-//! an arm with no ledger row fails here rather than in review.
+//! a release with no ledger row fails here rather than in review.
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use sparkflash_model::{ARMS, Arm as _, ModelProfile, Strategy, arm_for_weights};
+use sparkflash_model::Strategy;
+use sparkflash_model::layout::{BASE_CRATE, Serving};
 
 /// The model crates whose arms still read the environment at the point of use, with their
 /// measured counts, asserted exactly so a new read cannot hide behind the exception. Empty since
@@ -79,88 +80,31 @@ fn count_env_reads(directory: &Path) -> usize {
 }
 
 #[test]
-fn every_weight_selector_resolves_in_the_registry() {
-    for arm in ARMS {
-        for weights in arm.weights() {
-            assert!(
-                sparkflash_model::find_model_by_weights(weights).is_some(),
-                "{} names {weights}, which MODELS does not describe",
-                arm.id()
-            );
-        }
-    }
-}
-
-#[test]
-fn every_registered_model_has_an_arm() {
-    for model in sparkflash_model::MODELS.iter() {
-        assert!(
-            arm_for_weights(&model.weights_id).is_some(),
-            "{} ({}) has no ARMS entry",
-            model.id,
-            model.weights_id
-        );
-    }
-}
-
-#[test]
-fn every_arm_has_all_eleven_ledger_rows_and_a_numerics_status() {
-    for arm in ARMS {
+fn every_release_has_all_eleven_ledger_rows_and_a_numerics_status() {
+    for serving in Serving::releases() {
+        let ledger = serving
+            .ledger()
+            .unwrap_or_else(|error| panic!("{}: {error}", serving.layout));
         assert_eq!(
-            arm.ledger().rows.len(),
+            ledger.rows.len(),
             Strategy::ALL.len(),
             "{} states a strategy twice",
-            arm.id()
+            serving.layout
         );
         assert!(
-            arm.ledger().unstated().is_empty(),
+            ledger.unstated().is_empty(),
             "{} leaves a strategy out",
-            arm.id()
+            serving.layout
         );
-        let status = sparkflash_model::numerics_status(*arm);
+        let status = serving.numerics_status();
         assert!(
             status == "captured"
                 || status == "none (registered, uncaptured)"
                 || status == "none (no entry)",
             "{} has no numerics status: {status}",
-            arm.id()
+            serving.layout
         );
     }
-}
-
-#[test]
-fn every_carried_profile_parses() {
-    for arm in ARMS {
-        if let Some(text) = arm.profile_toml() {
-            ModelProfile::from_toml(text)
-                .unwrap_or_else(|error| panic!("{}'s carried profile: {error}", arm.id()));
-        }
-    }
-}
-
-#[test]
-fn the_fp8_release_keeps_its_own_decode_switch() {
-    // The two Qwen3.8 releases share the arm's code, not the profile: version 3's tensor-core
-    // decode is the NVFP4 checkpoint's declared change, and the FP8 release has no [[config]]
-    // row, so it keeps version 2's token kernels rather than moving uncaptured.
-    let nvfp4 = ModelProfile::from_toml(
-        sparkflash_model::Qwen
-            .profile_toml()
-            .expect("the NVFP4 release carries a profile"),
-    )
-    .expect("the NVFP4 profile parses");
-    let fp8 = ModelProfile::from_toml(
-        sparkflash_model::QwenFp8
-            .profile_toml()
-            .expect("the FP8 release carries a profile"),
-    )
-    .expect("the FP8 profile parses");
-    assert_eq!(nvfp4.decode.tensor_cores, Some(true));
-    assert_eq!(fp8.decode.tensor_cores, Some(false));
-    assert_eq!(
-        fp8.weights.as_deref(),
-        Some(sparkflash_model::descriptor::QWEN38_FLASH_NEXT_FP8_WEIGHTS_ID)
-    );
 }
 
 #[test]
@@ -212,12 +156,19 @@ fn a_model_crate_reads_no_environment_beyond_the_recorded_table() {
     }
 }
 
-#[test]
-fn every_model_crate_is_an_arms_crate() {
-    let named = ARMS
+/// The crates the registration serves from: each release's, and the base's, which serves a
+/// checkpoint no layout releases.
+fn release_crates() -> BTreeSet<&'static str> {
+    Serving::releases()
         .iter()
-        .map(|arm| arm.source().crate_name)
-        .collect::<BTreeSet<_>>();
+        .map(Serving::crate_name)
+        .chain([BASE_CRATE])
+        .collect()
+}
+
+#[test]
+fn every_model_crate_is_a_release_crate() {
+    let named = release_crates();
     for name in &named {
         assert!(
             root()
@@ -225,7 +176,7 @@ fn every_model_crate_is_an_arms_crate() {
                 .join(name)
                 .join("Cargo.toml")
                 .is_file(),
-            "an arm names the crate {name}, which the workspace does not hold"
+            "a release serves from the crate {name}, which the workspace does not hold"
         );
     }
     for path in model_crates() {
@@ -233,25 +184,24 @@ fn every_model_crate_is_an_arms_crate() {
             .file_name()
             .and_then(|name| name.to_str())
             .expect("a crate name");
-        assert!(named.contains(name), "{name} is no ARMS entry's crate");
+        assert!(named.contains(name), "{name} is no release's crate");
     }
 }
 
-/// The onboarding gate reads an arm's conformance crate from the registration
-/// (`sparkflash arms --crate`), so it keeps no list of arm crates that could fall behind `ARMS`.
+/// The onboarding gate reads a release's conformance crate from the registration
+/// (`sparkflash arms --crate`), so it keeps no list of crates that could fall behind the layouts.
 #[test]
-fn the_onboard_gate_reads_an_arms_crate_from_the_registration() {
+fn the_onboard_gate_reads_a_releases_crate_from_the_registration() {
     let script =
         fs::read_to_string(root().join("scripts/onboard-gate.sh")).expect("the onboarding gate");
     assert!(
         script.contains("arms --crate"),
         "scripts/onboard-gate.sh reads the crate through `sparkflash arms --crate`"
     );
-    for arm in ARMS {
-        let name = arm.source().crate_name;
+    for name in release_crates() {
         assert!(
             !script.contains(&format!("CRATE=\"{name}\"")),
-            "scripts/onboard-gate.sh names {name} by hand; ARMS states it"
+            "scripts/onboard-gate.sh names {name} by hand; the layouts state it"
         );
     }
 }
@@ -274,24 +224,23 @@ fn forwarded(script: &str) -> Vec<&str> {
         .expect("the launcher forwards SPARKFLASH_ knobs by one pattern")
 }
 
-/// Every rank of a group must see the same value of an arm's own switches, so the group
-/// launcher forwards each prefix an arm states; a switch that reached rank 0 alone would make it
-/// a different program from its peers.
+/// The operator's switches between the base and the host reference (`SPARKFLASH_DENSE_DEVICE`):
+/// every rank of a group must see the same value, so the group launcher forwards each; a switch
+/// that reached rank 0 alone would make it a different program from its peers.
+const GROUP_SWITCHES: &[&str] = &["SPARKFLASH_DENSE_DEVICE"];
+
 #[test]
-fn the_group_launcher_forwards_every_arms_switches() {
+fn the_group_launcher_forwards_every_group_switch() {
     let script = launcher();
     let pattern = forwarded(&script);
-    for arm in ARMS {
-        for switch in arm.source().switches {
-            let name = switch.strip_prefix("SPARKFLASH_").unwrap_or_else(|| {
-                panic!("{}'s switch {switch} is not a SPARKFLASH_ name", arm.id())
-            });
-            assert!(
-                pattern.iter().any(|forwarded| name.starts_with(forwarded)),
-                "scripts/serve-four-node.sh does not forward {switch}* ({}) to every rank",
-                arm.id()
-            );
-        }
+    for switch in GROUP_SWITCHES {
+        let name = switch
+            .strip_prefix("SPARKFLASH_")
+            .unwrap_or_else(|| panic!("the switch {switch} is not a SPARKFLASH_ name"));
+        assert!(
+            pattern.iter().any(|forwarded| name.starts_with(forwarded)),
+            "scripts/serve-four-node.sh does not forward {switch}* to every rank"
+        );
     }
 }
 

@@ -26,56 +26,37 @@ use crate::profile::{self, ModelProfile};
 /// the reference path's sampling serve.
 pub const REFERENCE: &str = "deepseek_v41_flash";
 
-/// Every carried profile, by file stem.
-///
-/// Dory's stays in its crate (D172); the table reads it from there.
-const CARRIED: &[(&str, &str)] = &[
-    (
-        "deepseek_v41_flash",
-        include_str!("../../../models/profiles/deepseek_v41_flash.toml"),
-    ),
-    (
-        "glm53_flash",
-        include_str!("../../../models/profiles/glm53_flash.toml"),
-    ),
-    (
-        "inkling2_small",
-        include_str!("../../../models/profiles/inkling2_small.toml"),
-    ),
-    (
-        "qwen36_35b_a3b_fp8",
-        include_str!("../../../models/profiles/qwen36_35b_a3b_fp8.toml"),
-    ),
-    (
-        "qwen38_flash_next_fp8",
-        include_str!("../../../models/profiles/qwen38_flash_next_fp8.toml"),
-    ),
-    (
-        "qwen38_flash_next_nvfp4",
-        include_str!("../../../models/profiles/qwen38_flash_next_nvfp4.toml"),
-    ),
-    (
-        "qwen4_35b_a3b_fp8",
-        include_str!("../../../models/profiles/qwen4_35b_a3b_fp8.toml"),
-    ),
-    (
-        "dory1_0_4b_bf16",
-        include_str!("../../sparkflash-model-dory/config/dory1_0_4b_bf16.toml"),
-    ),
-];
+include!(concat!(env!("OUT_DIR"), "/profiles.rs"));
 
-/// Every carried profile's stem, in table order.
+/// The profile that stays in the recurrence crate (D172), by file stem and text.
+const RECURRENCE: (&str, &str) = (
+    "dory1_0_4b_bf16",
+    include_str!("../../sparkflash-model-dory/config/dory1_0_4b_bf16.toml"),
+);
+
+/// Every carried profile (`models/profiles/*.toml`, then the recurrence crate's), by file stem
+/// and text.
+fn carried() -> impl Iterator<Item = (&'static str, &'static str)> {
+    SHIPPED_PROFILES
+        .iter()
+        .map(|(file, text)| {
+            let stem: &'static str = file.strip_suffix(".toml").unwrap_or(file);
+            (stem, *text)
+        })
+        .chain([RECURRENCE])
+}
+
+/// Every carried profile's stem, in file-name order, the recurrence crate's last.
 pub fn stems() -> impl Iterator<Item = &'static str> {
-    CARRIED.iter().map(|(stem, _)| *stem)
+    carried().map(|(stem, _)| stem)
 }
 
 /// The text of the carried profile `stem`, or None when no profile has that name.
 #[must_use]
 pub fn text(stem: &str) -> Option<&'static str> {
-    CARRIED
-        .iter()
+    carried()
         .find(|(name, _)| *name == stem)
-        .map(|(_, text)| *text)
+        .map(|(_, text)| text)
 }
 
 /// The profile `layout` names, as its file states it (no environment applied); the default
@@ -84,10 +65,15 @@ pub fn text(stem: &str) -> Option<&'static str> {
 /// # Errors
 /// The layout names a profile no file carries, or the file does not parse.
 pub fn of_layout(layout: Option<&Layout>) -> Result<ModelProfile, String> {
-    let Some(stem) = layout.and_then(|layout| layout.profile.as_deref()) else {
-        return Ok(ModelProfile::default());
-    };
-    named(stem)
+    of_layout_profile(layout.and_then(|layout| layout.profile.as_deref()))
+}
+
+/// The profile a layout's `profile` field names, as its file states it; the default for none.
+///
+/// # Errors
+/// As [named].
+pub fn of_layout_profile(stem: Option<&str>) -> Result<ModelProfile, String> {
+    stem.map_or_else(|| Ok(ModelProfile::default()), named)
 }
 
 /// The carried profile `stem`, parsed.

@@ -251,14 +251,9 @@ limitations under the License.
               </div>
             </div>
             <label class="field">
-              <span>Architecture</span>
-              <select id="model-weights" disabled></select>
-              <small>Set from the selected model; not a separate choice.</small>
-            </label>
-            <label class="field">
-              <span>Engine</span>
-              <select id="engine-kind" disabled></select>
-              <small>Set from the selected model, with the number of Sparks it runs on.</small>
+              <span>Serves as</span>
+              <input id="model-release" type="text" readonly>
+              <small>The release whose layout describes the selected checkpoint: it sets the number of Sparks and the runtime knobs.</small>
             </label>
             <label class="field">
               <span>Max context <em>tokens</em></span>

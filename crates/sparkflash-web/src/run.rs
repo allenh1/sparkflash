@@ -24,7 +24,7 @@ use clap::Parser;
 
 use crate::api::{WebState, WebStateInit, router};
 use crate::commands::local_hostname;
-use crate::config::{DEFAULT_MODEL_ID, LEGACY_CONFIG_PATH, SparkConfig};
+use crate::config::{LEGACY_CONFIG_PATH, SparkConfig, default_release};
 use crate::discovery::{CommandSshProbe, DiscoveredNode, MdnsDiscovery, NodeDiscovery};
 use crate::jobs::JobManager;
 use crate::stats::{StatsStore, TelemetrySource, now_ms};
@@ -105,7 +105,7 @@ pub fn run(args: impl IntoIterator<Item = String>) -> ExitCode {
     // offering to download the canonical id again (for example an existing `...-1017` snapshot).
     // A saved file that still names only the built-in canonical default is migrated the same way;
     // an operator who deliberately chose another uncached id is left alone.
-    let default_model = config.model.id == DEFAULT_MODEL_ID;
+    let default_model = config.model.id == default_release().release.id;
     if (!exists || default_model)
         && let Some(model) = config.prefer_cached_model()
     {

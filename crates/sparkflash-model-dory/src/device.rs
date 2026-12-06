@@ -507,7 +507,7 @@ fn profile_refusal(profile: &sparkflash_model::profile::ModelProfile) -> Result<
     }
     sparkflash_model::profile::refuse_tensor_core_decode(
         "Dory",
-        sparkflash_model::descriptor::DORY1_0_4B_BF16_ID,
+        crate::config::MODEL_ID,
         "docs/numerics/dory10/v2-gemv.md",
         profile,
     )?;

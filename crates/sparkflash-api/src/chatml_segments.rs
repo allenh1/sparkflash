@@ -41,10 +41,8 @@ use sparkflash_model::PromptError;
 use crate::qwen_codec::{IM_END, IM_START, IMAGE_PAD, VISION_END, VISION_START, push_python_json};
 use crate::reply::tool_block::{CALL_CLOSE, CALL_OPEN};
 
-/// The reasoning block's open, a control token of the release.
-pub const THINK_OPEN: &str = "<think>";
-/// The reasoning block's close.
-pub const THINK_CLOSE: &str = "</think>";
+/// The reasoning block's open and close, control tokens of the release.
+pub use sparkflash_model::prompt::{THINK_CLOSE, THINK_OPEN};
 
 /// One contiguous chunk of the rendered conversation.
 #[derive(Debug, Clone, PartialEq, Eq)]

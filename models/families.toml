@@ -1,0 +1,9 @@
+# Facts a family's released documents do not spell out, by `model_type`, for a checkpoint no
+# shipped layout describes (doc 09 N1). A layout that states the same fact must agree with it
+# (milestone 5 V1). A `<family>_text` root reads as its family (`canonical_model_type`).
+
+# RMSNorm weights stored around zero and applied as `norm(x) * (1 + weight)`: the Transformers
+# classes Qwen3_5RMSNorm, Qwen3_5MoeRMSNorm, Qwen4ExpRMSNorm and Qwen4MoeRMSNorm hard-code it with
+# a zero-initialised weight (the dense Qwen3.5/3.6 releases, `qwen3_5`, share it).
+[norms]
+zero_centred = ["qwen3_5", "qwen3_5_moe", "qwen4_exp", "qwen4_moe"]

@@ -628,14 +628,8 @@ mod tests {
         let state = AppState::new(Arc::new(MockEngine::new("m")), Arc::new(crate::MockCodec));
         assert_eq!(state.model_id(), "m");
         assert_eq!(state.descriptor().id, "m");
-        assert_eq!(
-            state.descriptor().context_tokens,
-            sparkflash_model::V41_CONTEXT_TOKENS
-        );
-        assert_eq!(
-            state.max_output_tokens(),
-            sparkflash_model::V41_MAX_OUTPUT_TOKENS
-        );
+        assert_eq!(state.descriptor().context_tokens, 1_048_576);
+        assert_eq!(state.max_output_tokens(), 393_216);
     }
 
     #[test]

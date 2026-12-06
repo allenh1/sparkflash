@@ -109,7 +109,10 @@ pub struct SourceInputs<'a> {
 
 /// The reasoning block's spelling a template's thinking is closed with, when the tokenizer
 /// holds both as single tokens.
-const THINK: (&str, &str) = ("<think>", "</think>");
+const THINK: (&str, &str) = (
+    sparkflash_model::prompt::THINK_OPEN,
+    sparkflash_model::prompt::THINK_CLOSE,
+);
 
 /// Opens a checkpoint's prompt (D173, doc 11 P6): the template the checkpoint ships builds it,
 /// unless its layout ignores the template for a named format; otherwise the layout's named

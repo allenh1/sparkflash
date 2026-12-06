@@ -167,9 +167,10 @@ if [ -z "$BIN" ]; then
 fi
 
 # The arm's conformance crate, read from the registration (`sparkflash arms --crate`, which
-# matches an arm's id, its model id or its crate's name). --crate names one directly, for an arm
-# not registered yet; `runtime` is the runtime's own toy walk. The dense arm is a checkpoint no
-# arm names, whose layout the base derives: its conformance is the base parity gate.
+# matches a release's layout id, its served id or weight selector, or a crate's name). --crate
+# names one directly, for a release no layout states yet; `runtime` is the runtime's own toy
+# walk. The dense arm is a checkpoint no layout releases, whose layout the base derives: its
+# conformance is the base parity gate.
 RUNTIME_WALK=0
 DERIVED=0
 lower="$(printf '%s' "$ARM" | tr '[:upper:]' '[:lower:]')"

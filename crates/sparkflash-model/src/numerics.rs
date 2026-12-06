@@ -932,7 +932,7 @@ fn check_monitors_entry(row: &MonitorsEntry) -> Result<(), NumericsError> {
 }
 
 fn check_model(model: &str) -> Result<(), NumericsError> {
-    if !crate::descriptor::MODELS
+    if !crate::descriptor::release_cards()
         .iter()
         .any(|known| known.id == model)
     {

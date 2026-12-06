@@ -5102,8 +5102,9 @@ pub fn run(args: impl IntoIterator<Item = String>) -> ExitCode {
 
 /// Serves a `--model` the reference path does not: Dory's release or a checkpoint resolved
 /// through the hub, planned and served from its own configuration. This is the zero-code path;
-/// `MODELS` stays the canonical preset list, not a gate a cached model has to pass. A family the
-/// base serves never reaches here: [ServeOptions::parse] settles it to the base's path.
+/// the release cards stay the canonical preset list, not a gate a cached model has to pass. A
+/// family the base serves never reaches here: [ServeOptions::parse] settles it to the base's
+/// path.
 fn serve_dynamic(options: &ServeOptions) -> ExitCode {
     match dynamic::serve(options) {
         Ok(code) => code,
@@ -7462,16 +7463,8 @@ mod tests {
             "../../../models/configs/qwen38_flash_next_nvfp4.hf.json"
         ));
         for (model, directory, expected) in [
-            (
-                sparkflash_model::descriptor::GLM53_FLASH_ID,
-                &glm,
-                sparkflash_model::descriptor::GLM53_CONTEXT_TOKENS,
-            ),
-            (
-                sparkflash_model::descriptor::QWEN38_FLASH_NEXT_ID,
-                &qwen,
-                sparkflash_model::descriptor::QWEN38_CONTEXT_TOKENS,
-            ),
+            ("zai-org/GLM-5.3-Flash", &glm, 1_048_576),
+            ("nvidia/Qwen3.8-Flash-Next-NVFP4", &qwen, 262_144),
         ] {
             let options = ServeOptions::parse(
                 [
@@ -8404,7 +8397,7 @@ mod tests {
     fn a_named_model_with_the_synthetic_plan_is_refused() {
         let error = ServeOptions::parse(vec![
             "--model".to_owned(),
-            sparkflash_model::descriptor::DORY1_0_4B_BF16_ID.to_owned(),
+            "nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16".to_owned(),
             "--synthetic".to_owned(),
         ])
         .expect_err("Dory has no synthetic plan of its own");
@@ -8449,7 +8442,7 @@ mod tests {
     /// every other release serves its own checkpoint, which the refusal names.
     #[test]
     fn every_registry_model_id_and_weights_id_is_accepted_by_the_cli() {
-        for model in sparkflash_model::MODELS.iter() {
+        for model in sparkflash_model::release_cards().iter() {
             for id in [model.id.as_str(), model.weights_id.as_str()] {
                 let parsed = ServeOptions::parse(vec![
                     "--model".to_owned(),
@@ -8477,10 +8470,7 @@ mod tests {
 
     #[test]
     fn the_default_deepseek_id_routes_to_the_default_serve_path() {
-        for id in [
-            sparkflash_model::DEFAULT_MODEL_ID,
-            sparkflash_model::DEFAULT_WEIGHTS_ID,
-        ] {
+        for id in ["deepseek-ai/DeepSeek-V4.1-Flash", "deepseek-v4.1-flash"] {
             let options = ServeOptions::parse(vec![
                 "--model".to_owned(),
                 id.to_owned(),
@@ -10198,7 +10188,7 @@ mod device_token_serve_tests {
         assert_eq!(id, "acme/DeepSeek-V4.1-Flash-heretic");
         let descriptor = served_card(id.clone(), Some(&snapshot));
         assert_eq!(descriptor.id, id);
-        assert_eq!(descriptor.weights_id, sparkflash_model::DEFAULT_WEIGHTS_ID);
+        assert_eq!(descriptor.weights_id, "deepseek-v4.1-flash");
         assert_eq!(
             descriptor.context_tokens,
             sparkflash_model::default_model().context_tokens
@@ -10207,7 +10197,7 @@ mod device_token_serve_tests {
         let empty = tempfile::tempdir().expect("a directory with no configuration");
         let bare = served_card("local/weights".to_owned(), Some(empty.path()));
         assert_eq!(bare.id, "local/weights");
-        assert_eq!(bare.weights_id, sparkflash_model::DEFAULT_WEIGHTS_ID);
+        assert_eq!(bare.weights_id, "deepseek-v4.1-flash");
     }
 
     #[test]

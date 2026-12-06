@@ -1115,8 +1115,8 @@ impl Architecture {
         let embedding_tied_to_head = optional_bool(text, "tie_word_embeddings")?.unwrap_or(false);
         let attention_bias = optional_bool(text, "attention_bias")?.unwrap_or(false);
 
-        let layers = layers(text, &family)?;
-        let looped = loop_schedule(text, &family)?;
+        let layers = layers(text)?;
+        let looped = loop_schedule(text)?;
         let quantization = quantization(root)?;
         let vision = vision(root, hidden_size, tensors)?;
         let mtp = mtp(root, text, hidden_size)?;
@@ -2065,25 +2065,19 @@ impl Architecture {
     /// a plain `weight` multiply would scale the residual stream to near zero. The Gated
     /// DeltaNet's gated norm is a separate, conventionally centred tensor and is not covered.
     ///
-    /// This is a family fact the released document does not spell out: the Transformers config
-    /// classes hard-code `Qwen3_5RMSNorm`/`Qwen3_5MoeRMSNorm`/`Qwen4ExpRMSNorm`/`Qwen4MoeRMSNorm`
-    /// with a zero-initialised weight (the dense Qwen3.5/3.6 releases, `qwen3_5`, share it).
+    /// This is a family fact the released document does not spell out, so `models/families.toml`
+    /// states which families have it.
     /// The released layouts state it as `rms_norm.weight = zero_centred` (milestone 5 V1); the
     /// family rule stays until the BF16 checkpoints, which match no layout yet, have theirs
     /// (doc 09 N1), and a layout that states the fact must agree with it.
     #[must_use]
     pub fn zero_centered_norms(&self) -> bool {
-        matches!(
-            self.family.as_str(),
-            "qwen3_5"
-                | "qwen3_5_text"
-                | "qwen3_5_moe"
-                | "qwen3_5_moe_text"
-                | "qwen4_exp"
-                | "qwen4_exp_text"
-                | "qwen4_moe"
-                | "qwen4_moe_text"
-        )
+        let family = crate::canonical_model_type(&self.family);
+        family_facts()
+            .norms
+            .zero_centred
+            .iter()
+            .any(|known| known == family)
     }
 
     /// The parts a run of this architecture needs.
@@ -2193,9 +2187,45 @@ impl Architecture {
     }
 }
 
-fn layers(text: &Value, family: &str) -> Result<Vec<Layer>, ConfigError> {
-    if family == "dory" {
-        return dory_layers(text);
+/// What `models/families.toml` states: facts a family's documents do not spell out.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FamilyFacts {
+    /// The norm conventions.
+    #[serde(default)]
+    norms: NormFacts,
+}
+
+/// The `[norms]` section of [FamilyFacts].
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NormFacts {
+    /// The families whose RMSNorm weights are zero-centred.
+    #[serde(default)]
+    zero_centred: Vec<String>,
+}
+
+/// The family facts this build carries, read once.
+///
+/// # Panics
+/// Only if the carried file does not parse, which every build's tests refuse.
+fn family_facts() -> &'static FamilyFacts {
+    static FACTS: std::sync::LazyLock<FamilyFacts> = std::sync::LazyLock::new(|| {
+        toml::from_str(include_str!("../../../models/families.toml"))
+            .unwrap_or_else(|error| panic!("models/families.toml: {error}"))
+    });
+    &FACTS
+}
+
+/// Whether the document describes a looped stack: it states how many sublayers its input
+/// stage holds (`n_input_layers`), which only a looped document does.
+fn is_looped(text: &Value) -> bool {
+    read_key(text, "n_input_layers").is_some_and(|value| !value.is_null())
+}
+
+fn layers(text: &Value) -> Result<Vec<Layer>, ConfigError> {
+    if is_looped(text) {
+        return looped_layers(text);
     }
     let count = required_usize(text, "num_hidden_layers", "text_config")?;
     let mut layer_types = string_list(read_key(text, "layer_types"))?;
@@ -2392,7 +2422,7 @@ fn layers(text: &Value, family: &str) -> Result<Vec<Layer>, ConfigError> {
 /// Dory stores each transformer block as two entries in layer_types: an attention sublayer and
 /// an MLP sublayer. The shared layer walk wants one Layer per block, so the pair becomes one
 /// layer whose attention and dense MLP are the pair's two stored sublayers.
-fn dory_layers(text: &Value) -> Result<Vec<Layer>, ConfigError> {
+fn looped_layers(text: &Value) -> Result<Vec<Layer>, ConfigError> {
     let count = required_usize(text, "num_hidden_layers", "text_config")?;
     if !count.is_multiple_of(2) {
         return Err(invalid(
@@ -2442,9 +2472,9 @@ fn dory_layers(text: &Value) -> Result<Vec<Layer>, ConfigError> {
     Ok(layers)
 }
 
-/// The loop metadata of a looped Dory checkpoint.
-fn loop_schedule(text: &Value, family: &str) -> Result<Option<LoopSchedule>, ConfigError> {
-    if family != "dory" {
+/// The loop metadata of a looped checkpoint.
+fn loop_schedule(text: &Value) -> Result<Option<LoopSchedule>, ConfigError> {
+    if !is_looped(text) {
         return Ok(None);
     }
     let input_sublayers = required_usize(text, "n_input_layers", "text_config")?;
@@ -2464,7 +2494,7 @@ fn loop_schedule(text: &Value, family: &str) -> Result<Option<LoopSchedule>, Con
     ] {
         if !sublayers.is_multiple_of(2) {
             return Err(invalid(format!(
-                "{name} must be even: Dory stores attention and MLP sublayers in pairs"
+                "{name} must be even: a looped model stores attention and MLP sublayers in pairs"
             )));
         }
     }
@@ -3204,19 +3234,12 @@ fn ple_geometry(text: &Value) -> Result<PleGeometry, ConfigError> {
     })
 }
 
-/// The Inkling-2 geometry, when the document describes one.
+/// The relative-attention geometry, when the document describes one: a document that states
+/// `d_rel` (Inkling-2's) describes it, whatever its `model_type`.
 fn inkling(text: &Value, root: &Value, vocab_size: usize) -> Result<Option<Inkling>, ConfigError> {
-    let family = string(root, "model_type")
-        .or_else(|| string(text, "model_type"))
-        .unwrap_or_default();
     let Some(d_rel) = optional_usize(text, "d_rel")? else {
         return Ok(None);
     };
-    if family != "inkling2" {
-        return Err(invalid(format!(
-            "d_rel is declared by {family:?}, not an inkling2 document"
-        )));
-    }
     let layers = required_usize(text, "num_hidden_layers", "text_config")?;
     let local = usize_list(read_key(text, "local_layer_ids"))?;
     if local.iter().any(|index| *index >= layers) {

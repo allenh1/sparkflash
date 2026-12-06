@@ -16,7 +16,7 @@
 //! resolves.
 //!
 //! This is the path the issue calls the zero-code one. A model id that is not in
-//! [sparkflash_model::MODELS] is resolved through [sparkflash_weights::hub], parsed by the shared
+//! [sparkflash_model::release_cards] is resolved through [sparkflash_weights::hub], parsed by the shared
 //! [Architecture], planned by [EnginePlan] and checked against the [KernelResolver]. Its descriptor
 //! and prompt dialect come from the checkpoint's own `config.json` and `tokenizer.json`; its
 //! profile is the canonical preset when the family matches one, else the typed default with the

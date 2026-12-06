@@ -153,31 +153,25 @@ pub struct ArmLedger {
 /// The ledger a layout names when it names none: a checkpoint no shipped layout describes.
 pub const DEFAULT: &str = "dense";
 
-/// The ledger files this build carries, by file stem.
-const SOURCES: &[(&str, &str)] = &[
-    (
-        "deepseek",
-        include_str!("../../../models/ledgers/deepseek.toml"),
-    ),
-    ("dense", include_str!("../../../models/ledgers/dense.toml")),
-    ("dory", include_str!("../../../models/ledgers/dory.toml")),
-    ("glm", include_str!("../../../models/ledgers/glm.toml")),
-    (
-        "inkling",
-        include_str!("../../../models/ledgers/inkling.toml"),
-    ),
-    ("qwen", include_str!("../../../models/ledgers/qwen.toml")),
-];
+include!(concat!(env!("OUT_DIR"), "/ledgers.rs"));
+
+/// The ledger files this build carries (`models/ledgers/*.toml`), by file stem and text.
+fn sources() -> impl Iterator<Item = (&'static str, &'static str)> {
+    SHIPPED_LEDGERS.iter().map(|(file, text)| {
+        let stem: &'static str = file.strip_suffix(".toml").unwrap_or(file);
+        (stem, *text)
+    })
+}
 
 /// Every carried ledger file's stem.
 pub fn stems() -> impl Iterator<Item = &'static str> {
-    SOURCES.iter().map(|(stem, _)| *stem)
+    sources().map(|(stem, _)| stem)
 }
 
 /// Whether this build carries the ledger file `stem`.
 #[must_use]
 pub fn carries(stem: &str) -> bool {
-    SOURCES.iter().any(|(name, _)| *name == stem)
+    sources().any(|(name, _)| name == stem)
 }
 
 /// The carried ledgers, read once. A file that does not read is a build defect every reader
@@ -187,11 +181,10 @@ fn carried() -> Result<&'static [(&'static str, &'static ArmLedger)], String> {
         std::sync::OnceLock::new();
     LEDGERS
         .get_or_init(|| {
-            SOURCES
-                .iter()
+            sources()
                 .map(|(stem, text)| {
                     let ledger: &'static ArmLedger = Box::leak(Box::new(parse(stem, text)?));
-                    Ok((*stem, ledger))
+                    Ok((stem, ledger))
                 })
                 .collect()
         })
@@ -444,7 +437,7 @@ mod tests {
 
     #[test]
     fn a_ledger_file_that_misstates_a_row_is_refused_by_name() {
-        let text = SOURCES[0].1;
+        let text = SHIPPED_LEDGERS[0].1;
         let missing = text.replace("\ngroup = ", "\n# group = ");
         assert!(
             parse("x", &missing)

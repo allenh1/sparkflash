@@ -280,7 +280,7 @@ fn scan_with(
             served_id: cli
                 .served_model_name
                 .clone()
-                .unwrap_or_else(|| sparkflash_model::descriptor::DEFAULT_MODEL_ID.to_owned()),
+                .unwrap_or_else(|| sparkflash_model::default_model().id.clone()),
             description: None,
             window: None,
         });
@@ -291,7 +291,7 @@ fn scan_with(
             let directory = match cli.model.as_deref() {
                 Some(model) => cached(hub, &dynamic::served_id_for(model))?,
                 None => hub(&dynamic::served_id_for(
-                    sparkflash_model::descriptor::DEFAULT_MODEL_ID,
+                    &sparkflash_model::default_model().id,
                 ))
                 .ok_or_else(no_weights_message)?,
             };
@@ -619,10 +619,7 @@ mod tests {
 
         let synthetic =
             scan_with(&mut args(&["--synthetic"]), &hub).unwrap_or_else(|error| panic!("{error}"));
-        assert_eq!(
-            synthetic.served_id,
-            sparkflash_model::descriptor::DEFAULT_MODEL_ID
-        );
+        assert_eq!(synthetic.served_id, "deepseek-ai/DeepSeek-V4.1-Flash");
     }
 
     const QWEN: &str = include_str!("../../../../models/configs/qwen38_flash_next_nvfp4.hf.json");
@@ -720,11 +717,11 @@ mod tests {
     #[test]
     fn every_released_config_names_its_own_release() {
         for (config, expected) in [
-            (DEEPSEEK, sparkflash_model::descriptor::DEFAULT_MODEL_ID),
-            (QWEN, sparkflash_model::descriptor::QWEN38_FLASH_NEXT_ID),
-            (GLM, sparkflash_model::descriptor::GLM53_FLASH_ID),
-            (DORY, sparkflash_model::descriptor::DORY1_0_4B_BF16_ID),
-            (INKLING, sparkflash_model::descriptor::INKLING2_SMALL_ID),
+            (DEEPSEEK, "deepseek-ai/DeepSeek-V4.1-Flash"),
+            (QWEN, "nvidia/Qwen3.8-Flash-Next-NVFP4"),
+            (GLM, "zai-org/GLM-5.3-Flash"),
+            (DORY, "nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16"),
+            (INKLING, "thinkingmachines/Inkling-2-Small"),
         ] {
             assert_eq!(release_of(config), Some(expected));
         }
@@ -750,7 +747,7 @@ mod tests {
         }
         assert_eq!(
             release_of(&flat.to_string()),
-            Some(sparkflash_model::descriptor::QWEN38_FLASH_NEXT_ID)
+            Some("nvidia/Qwen3.8-Flash-Next-NVFP4")
         );
         // The family names neither of its two releases (doc 11 defect 6).
         assert!(sparkflash_model::find_model("qwen4_exp_text").is_none());
@@ -758,20 +755,20 @@ mod tests {
 
     #[test]
     fn only_the_deepseek_layout_states_the_host_reference() {
-        for model in sparkflash_model::MODELS.iter() {
+        for model in sparkflash_model::release_cards().iter() {
             for id in [model.id.as_str(), model.weights_id.as_str()] {
                 let layout = sparkflash_model::layout::of_release(id)
                     .unwrap_or_else(|| panic!("the registry id {id} names no layout"));
                 assert_eq!(
                     layout.host_reference,
-                    model.id == sparkflash_model::descriptor::DEFAULT_MODEL_ID,
+                    model.id == "deepseek-ai/DeepSeek-V4.1-Flash",
                     "{id}"
                 );
             }
         }
         assert!(sparkflash_model::layout::of_release("example/no-arm").is_none());
         let dory =
-            sparkflash_model::layout::of_release(sparkflash_model::descriptor::DORY1_0_4B_BF16_ID)
+            sparkflash_model::layout::of_release("nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16")
                 .expect("Dory's layout");
         assert_eq!(dory.schedule, Schedule::Recurrence);
         // Without a Dory cubin the recurrence opens its CPU host reference, which needs no image.

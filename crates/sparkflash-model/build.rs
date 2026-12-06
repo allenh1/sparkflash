@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Embed every shipped layout and drafter class, so adding one is a data change.
+//! Embed every shipped layout, ledger, profile and drafter class, so adding one is a data change.
 
 use std::path::Path;
 
@@ -66,6 +66,20 @@ fn main() {
         "SHIPPED",
         "Every shipped layout",
         "layouts.rs",
+    );
+    embed(
+        &manifest,
+        "ledgers",
+        "SHIPPED_LEDGERS",
+        "Every shipped strategy ledger",
+        "ledgers.rs",
+    );
+    embed(
+        &manifest,
+        "profiles",
+        "SHIPPED_PROFILES",
+        "Every shipped profile",
+        "profiles.rs",
     );
     embed(
         &manifest,

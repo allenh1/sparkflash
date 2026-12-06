@@ -27,12 +27,8 @@
 # name is.
 
 [model]
-# Model means the weights. Three checkpoints ship in this build:
-#   deepseek-v4.1-flash            four Sparks, TP=4, converted per rank
-#   qwen3.8-flash-next-nvfp4       one Spark,  TP=1, loaded directly from the checkpoint
-#   glm5.3-flash-fp8                four Sparks, TP=4, converted per rank
-weights = "deepseek-v4.1-flash"
-# The checkpoint's Hugging Face model ID.
+# The checkpoint's Hugging Face model ID. How it serves (the world, the lanes, the conversion)
+# comes from the layout its config.json selects; `sparkflash arms --list` prints every release.
 id = "deepseek-ai/DeepSeek-V4.1-Flash"
 # The checkpoint directory, the same path on every node. Empty looks `id` up in the Hugging Face
 # hub cache: <cache>/models--<org>--<name>/snapshots/<refs/main>.
@@ -50,25 +46,22 @@ converted_dir = "~/.cache/sparkflash/converted"
 cubins = "target/cubins"
 
 [engine]
-# Engine means how the weights run. Match it to the weights:
-#   deepseek-v4.1-flash            TP=4 device engine
-#   qwen4-exp                      TP=1 pack engine
-#   glm5-next                       TP=4 GLM pack engine
-kind = "deepseek-v4.1-flash"
-# false runs the CPU host twin and is only useful for a smoke test.
+# false runs the CPU host reference: a smoke test for a released checkpoint, and the only way to
+# run a checkpoint no shipped layout releases.
 device = true
 
 [runtime]
 # SPARK_MAX_SEQ_LEN. 1,048,576 is the model maximum.
 max_context_tokens = 1048576
-# SPARKFLASH_LANES. 32 is the engine design point. For the GLM and Inkling groups this is the
-# fused lanes every rank steps (--concurrency): 4 is their default, 1 serves one request at a time.
+# SPARKFLASH_LANES. 32 is the engine design point. For a lane group (a release whose layout runs
+# the base's lanes) this is the fused lanes every rank steps (--concurrency): 4 is their default,
+# 1 serves one request at a time.
 max_concurrency = 32
-# The GLM and Inkling groups only (validation refuses them for another model):
+# Lane groups only (validation refuses them for another model):
 # drafting = "default"     # "on" drafts with the model's drafter, "off" never drafts
 # lane_memory_mb = 18000   # the memory a rank's lanes share; unset is one whole context's worth
 # joint_rounds = true      # false verifies drafting lanes one after another
-# Inkling-2-Small only: the prefill chunk rows; unset is 4,096 widening to 8,192 on long prompts.
+# Lane groups only: the prefill chunk rows; unset is 4,096 widening to 8,192 on long prompts.
 # prefill_chunk = 4096
 
 [cluster]

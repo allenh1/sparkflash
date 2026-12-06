@@ -28,7 +28,7 @@ pub fn render() -> String {
         "{:<38} {:<24} {:>10} {:>10}  capabilities\n",
         "id", "weights", "context", "max out"
     ));
-    for model in sparkflash_model::MODELS.iter() {
+    for model in sparkflash_model::release_cards().iter() {
         let capabilities = format!(
             "{}{}{}{}",
             if model.capabilities.tools {
@@ -81,7 +81,7 @@ mod tests {
     #[test]
     fn catalogue_names_every_registered_model_and_engine() {
         let text = render();
-        for model in sparkflash_model::MODELS.iter() {
+        for model in sparkflash_model::release_cards().iter() {
             assert!(text.contains(&model.id), "missing {}", model.id);
             assert!(
                 text.contains(&model.weights_id),
