@@ -640,6 +640,210 @@ mod tests {
     }
 
     #[test]
+    fn a_renamed_source_answers_to_the_base_names_and_reads_the_stored_bytes() {
+        use crate::safetensors::open_checkpoint;
+        use crate::weights::WeightSource;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tensors = vec![
+            (
+                spec("model.norm.weight", DType::F32, &[2]),
+                vec![1, 2, 3, 4, 5, 6, 7, 8],
+            ),
+            (
+                spec("model.embed_tokens.weight", DType::F32, &[1]),
+                vec![9, 9, 9, 9],
+            ),
+        ];
+        write_checkpoint(dir.path(), &tensors, 2).expect("the fixture writes");
+        let names = BTreeMap::from([("model.norm.weight".to_owned(), "norm.weight".to_owned())]);
+        let source = open_checkpoint(dir.path())
+            .expect("open")
+            .with_names(names)
+            .expect("rename");
+        assert_eq!(
+            source.names(),
+            vec![
+                "model.embed_tokens.weight".to_owned(),
+                "norm.weight".to_owned()
+            ]
+        );
+        assert_eq!(
+            source.read("norm.weight").expect("read"),
+            vec![1, 2, 3, 4, 5, 6, 7, 8]
+        );
+        assert!(source.read("model.norm.weight").is_err());
+        assert_eq!(
+            source
+                .header("norm.weight")
+                .expect("header")
+                .tensor("norm.weight")
+                .expect("entry")
+                .shape,
+            vec![2]
+        );
+        // One name cannot mean two tensors.
+        let clash = BTreeMap::from([(
+            "model.norm.weight".to_owned(),
+            "model.embed_tokens.weight".to_owned(),
+        )]);
+        assert!(
+            open_checkpoint(dir.path())
+                .expect("open")
+                .with_names(clash)
+                .is_err()
+        );
+        let absent = BTreeMap::from([("model.head.weight".to_owned(), "head.weight".to_owned())]);
+        assert!(
+            open_checkpoint(dir.path())
+                .expect("open")
+                .with_names(absent)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_stacked_tensor_reads_as_one_tensor_an_expert() {
+        use crate::safetensors::{StoredView, open_checkpoint};
+        use crate::weights::WeightSource;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tensors = vec![
+            (
+                spec("experts.w2", DType::U8, &[3, 2, 2]),
+                (0u8..12).collect::<Vec<u8>>(),
+            ),
+            (
+                spec("experts.amax", DType::F32, &[3]),
+                [1.0f32, 2.0, 3.0]
+                    .iter()
+                    .flat_map(|value| value.to_le_bytes())
+                    .collect(),
+            ),
+            (
+                spec("experts.denominator", DType::F32, &[1]),
+                7.0f32.to_le_bytes().to_vec(),
+            ),
+        ];
+        write_checkpoint(dir.path(), &tensors, 2).expect("the fixture writes");
+        let mut views = BTreeMap::new();
+        for expert in 0..3 {
+            let slice = |stored: &str| StoredView::Slice {
+                stored: stored.to_owned(),
+                index: expert,
+                count: 3,
+            };
+            views.insert(format!("experts.{expert}.w2.weight"), slice("experts.w2"));
+            views.insert(format!("experts.{expert}.w2.amax"), slice("experts.amax"));
+            views.insert(
+                format!("experts.{expert}.w2.denominator"),
+                StoredView::Whole {
+                    stored: "experts.denominator".to_owned(),
+                },
+            );
+        }
+        let source = open_checkpoint(dir.path())
+            .expect("open")
+            .with_views(views.clone())
+            .expect("views")
+            .with_names(BTreeMap::from([(
+                "experts.w2".to_owned(),
+                "stacked.w2".to_owned(),
+            )]))
+            .expect("rename");
+        assert_eq!(
+            source.read("experts.1.w2.weight").expect("slice"),
+            vec![4, 5, 6, 7]
+        );
+        assert_eq!(
+            source.spec("experts.2.w2.weight").expect("spec").shape,
+            vec![2, 2]
+        );
+        assert_eq!(
+            source.read("experts.2.w2.amax").expect("amax"),
+            3.0f32.to_le_bytes().to_vec()
+        );
+        assert_eq!(
+            source.spec("experts.0.w2.amax").expect("spec").shape,
+            vec![1]
+        );
+        assert_eq!(
+            source.read("experts.1.w2.denominator").expect("shared"),
+            7.0f32.to_le_bytes().to_vec()
+        );
+        assert_eq!(
+            source
+                .read_ranges("experts.2.w2.weight", &[(1, 2)])
+                .expect("range"),
+            vec![9, 10]
+        );
+        // The stored tensor keeps answering, under its new name.
+        assert_eq!(source.read("stacked.w2").expect("whole").len(), 12);
+        // A plan walks each expert by its view's name and no stored tensor a view reads.
+        let planned: Vec<&str> = source.planned_names().collect();
+        for name in views.keys() {
+            assert!(planned.contains(&name.as_str()), "{name}");
+        }
+        for stored in [
+            "stacked.w2",
+            "experts.w2",
+            "experts.amax",
+            "experts.denominator",
+        ] {
+            assert!(!planned.contains(&stored), "{stored}");
+        }
+        // A slice the first axis does not hold is refused when it is read.
+        let wrong = BTreeMap::from([(
+            "experts.0.w2.weight".to_owned(),
+            StoredView::Slice {
+                stored: "experts.w2".to_owned(),
+                index: 0,
+                count: 2,
+            },
+        )]);
+        let source = open_checkpoint(dir.path())
+            .expect("open")
+            .with_views(wrong)
+            .expect("views");
+        assert!(source.read("experts.0.w2.weight").is_err());
+        // A view of an absent tensor, or one named like a stored tensor, is refused.
+        let absent = BTreeMap::from([(
+            "experts.0.w1.weight".to_owned(),
+            StoredView::Whole {
+                stored: "experts.w1".to_owned(),
+            },
+        )]);
+        assert!(
+            open_checkpoint(dir.path())
+                .expect("open")
+                .with_views(absent)
+                .is_err()
+        );
+        let clash = BTreeMap::from([(
+            "experts.amax".to_owned(),
+            StoredView::Whole {
+                stored: "experts.w2".to_owned(),
+            },
+        )]);
+        assert!(
+            open_checkpoint(dir.path())
+                .expect("open")
+                .with_views(clash)
+                .is_err()
+        );
+        // Views read stored names, so a renamed source takes none.
+        assert!(
+            open_checkpoint(dir.path())
+                .expect("open")
+                .with_names(BTreeMap::from([(
+                    "experts.w2".to_owned(),
+                    "stacked.w2".to_owned(),
+                )]))
+                .expect("rename")
+                .with_views(views)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn a_sharded_directory_reads_its_headers_and_ignores_the_index() {
         let dir = tempfile::tempdir().expect("tempdir");
         let specs = checkpoint(dir.path(), 2);

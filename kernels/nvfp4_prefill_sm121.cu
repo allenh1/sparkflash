@@ -20,7 +20,7 @@
 // tensor-wide conventions and the two row forms:
 //
 //   * Qwen folds weight_scale_2 into the group scale at the weight load, which is where its
-//     separate q4e/q4p bodies apply it.
+//     separate token/bulk bodies apply it.
 //   * Inkling applies amax / outer_scale_denominator to the output after the accumulation.
 //
 // The prompt entries read a 128-row x 128-column tile; the rows entries are the few-row end of
@@ -36,10 +36,10 @@
 #include "opt_mma_common_sm121.cuh"
 #include "shared_prefill_mma_sm121.cuh"
 
-// The matrix shapes are runtime launch words: the wrappers take the geometry as arguments, and
-// the instance's hidden/intermediate values pin which build the device arm loads. This source
-// therefore asserts nothing about them at compile time; the instance table is the record.
-extern "C" __global__ __launch_bounds__(OM_THREADS) void nvfp4_prefill_qwen_gate_up_sm121(
+// The matrix shapes are runtime launch words; the instance's hidden/intermediate values only pin
+// the build the device arm loads. They are used in the static assertion so a row that claims a
+// shape cannot be built without it.
+extern "C" __global__ __launch_bounds__(OM_THREADS) void nvfp4_prefill_folded_gate_up_sm121(
     const uint8_t *__restrict__ w, const uint8_t *__restrict__ ws, float wide,
     const float *__restrict__ a, float *__restrict__ out, uint32_t cols, uint32_t inner,
     uint32_t tokens) {
@@ -48,7 +48,7 @@ extern "C" __global__ __launch_bounds__(OM_THREADS) void nvfp4_prefill_qwen_gate
         1u, nullptr, 0u, wide);
 }
 
-extern "C" __global__ __launch_bounds__(OM_THREADS) void nvfp4_prefill_qwen_down_sm121(
+extern "C" __global__ __launch_bounds__(OM_THREADS) void nvfp4_prefill_folded_down_sm121(
     const uint8_t *__restrict__ w, const uint8_t *__restrict__ ws, float wide,
     const float *__restrict__ a, float *__restrict__ out, uint32_t cols, uint32_t inner,
     uint32_t tokens) {
@@ -57,7 +57,7 @@ extern "C" __global__ __launch_bounds__(OM_THREADS) void nvfp4_prefill_qwen_down
         1u, nullptr, 0u, wide);
 }
 
-extern "C" __global__ __launch_bounds__(OM_THREADS) void nvfp4_prefill_inkling_gate_up_sm121(
+extern "C" __global__ __launch_bounds__(OM_THREADS) void nvfp4_prefill_outer_gate_up_sm121(
     const uint8_t *__restrict__ w, const uint8_t *__restrict__ ws, float wide,
     const float *__restrict__ a, float *__restrict__ out, uint32_t cols, uint32_t inner,
     uint32_t tokens) {
@@ -66,7 +66,7 @@ extern "C" __global__ __launch_bounds__(OM_THREADS) void nvfp4_prefill_inkling_g
         1u, nullptr, 0u, wide);
 }
 
-extern "C" __global__ __launch_bounds__(OM_THREADS) void nvfp4_prefill_inkling_down_sm121(
+extern "C" __global__ __launch_bounds__(OM_THREADS) void nvfp4_prefill_outer_down_sm121(
     const uint8_t *__restrict__ w, const uint8_t *__restrict__ ws, float wide,
     const float *__restrict__ a, float *__restrict__ out, uint32_t cols, uint32_t inner,
     uint32_t tokens) {
@@ -75,7 +75,7 @@ extern "C" __global__ __launch_bounds__(OM_THREADS) void nvfp4_prefill_inkling_d
         1u, nullptr, 0u, wide);
 }
 
-extern "C" __global__ __launch_bounds__(128) void nvfp4_rows_qwen_gate_up_sm121(
+extern "C" __global__ __launch_bounds__(128) void nvfp4_rows_folded_gate_up_sm121(
     const uint8_t *__restrict__ w, const uint8_t *__restrict__ ws, float wide,
     const float *__restrict__ a, float *__restrict__ out, uint32_t cols, uint32_t inner,
     uint32_t tokens) {
@@ -83,7 +83,7 @@ extern "C" __global__ __launch_bounds__(128) void nvfp4_rows_qwen_gate_up_sm121(
     shared_prefill_mma_rows_body<false>(stage, a, out, cols, inner, tokens);
 }
 
-extern "C" __global__ __launch_bounds__(128) void nvfp4_rows_qwen_down_sm121(
+extern "C" __global__ __launch_bounds__(128) void nvfp4_rows_folded_down_sm121(
     const uint8_t *__restrict__ w, const uint8_t *__restrict__ ws, float wide,
     const float *__restrict__ a, float *__restrict__ out, uint32_t cols, uint32_t inner,
     uint32_t tokens) {
@@ -91,7 +91,7 @@ extern "C" __global__ __launch_bounds__(128) void nvfp4_rows_qwen_down_sm121(
     shared_prefill_mma_rows_body<false>(stage, a, out, cols, inner, tokens);
 }
 
-extern "C" __global__ __launch_bounds__(128) void nvfp4_rows_inkling_gate_up_sm121(
+extern "C" __global__ __launch_bounds__(128) void nvfp4_rows_outer_gate_up_sm121(
     const uint8_t *__restrict__ w, const uint8_t *__restrict__ ws, float wide,
     const float *__restrict__ a, float *__restrict__ out, uint32_t cols, uint32_t inner,
     uint32_t tokens) {
@@ -99,7 +99,7 @@ extern "C" __global__ __launch_bounds__(128) void nvfp4_rows_inkling_gate_up_sm1
     shared_prefill_mma_rows_body<false>(stage, a, out, cols, inner, tokens, wide);
 }
 
-extern "C" __global__ __launch_bounds__(128) void nvfp4_rows_inkling_down_sm121(
+extern "C" __global__ __launch_bounds__(128) void nvfp4_rows_outer_down_sm121(
     const uint8_t *__restrict__ w, const uint8_t *__restrict__ ws, float wide,
     const float *__restrict__ a, float *__restrict__ out, uint32_t cols, uint32_t inner,
     uint32_t tokens) {

@@ -97,10 +97,25 @@ pub struct TensorClaim {
     /// The stored element class, as the layout spells it.
     pub dtype: String,
     /// The rank split (`whole`, `rows`, `columns`, `kv_rows`, `vector`, `conv`, `expert_rows`,
-    /// `expert_columns`, `expert_axis`, `tiles` or `tile_rows`).
+    /// `expert_columns`, `expert_axis`, `stacked_rows`, `stacked_columns`, `tiles` or
+    /// `tile_rows`).
     pub split: String,
     /// The tile width a `tiles` or `tile_rows` split cuts on.
     pub tile: Option<usize>,
+    /// The base forward's name for the tensor, when the checkpoint spells it otherwise (the
+    /// layout's `slot`).
+    pub slot: Option<String>,
+    /// The runs a `rows` or `conv` split's first axis stacks, a rank taking its share of each
+    /// (the layout's `sections`); empty for one run.
+    pub sections: Vec<usize>,
+}
+
+impl TensorClaim {
+    /// The name the base forward reads this tensor by: its slot, else its stored name.
+    #[must_use]
+    pub fn base_name(&self) -> &str {
+        self.slot.as_deref().unwrap_or(&self.name)
+    }
 }
 
 /// Which stack of a model description a block belongs to.

@@ -791,24 +791,7 @@ const OPT_STAGE_T1: u32 = 20480;
 /// reduction length, a reduction that is not a whole number of MX blocks, or one longer than
 /// [MAX_INNER].
 pub fn launch(cuda: &Cuda, kernel: Kernel, params: &Mxfp8DenseParams) -> Result<(), String> {
-    launch_within(cuda, kernel, params, MAX_INNER)
-}
-
-/// [launch], refusing past `max_inner` instead of the released [MAX_INNER].
-///
-/// A second-shape cubin carries its own compiled shared row; a caller that knows the loaded
-/// instance's width passes it here so an over-wide launch is refused on the host, not by the
-/// kernel's silent shape contract.
-///
-/// # Errors
-/// As [check_within] and [grid].
-pub fn launch_within(
-    cuda: &Cuda,
-    kernel: Kernel,
-    params: &Mxfp8DenseParams,
-    max_inner: u32,
-) -> Result<(), String> {
-    check_within(params, max_inner)?;
+    check(params)?;
     let grid = grid(params.rows(), params.cols())?;
     if let Some((kind, opt)) = opt_for(kernel) {
         let p = params.as_slice();
@@ -845,14 +828,6 @@ pub fn launch_within(
 /// reduction length, a reduction that is not a whole number of MX blocks, or one longer than
 /// [MAX_INNER].
 pub fn check(params: &Mxfp8DenseParams) -> Result<(), String> {
-    check_within(params, MAX_INNER)
-}
-
-/// [check], refusing a reduction longer than `max_inner` (the loaded instance's width).
-///
-/// # Errors
-/// As [check], with `max_inner` in place of the released bound.
-pub fn check_within(params: &Mxfp8DenseParams, max_inner: u32) -> Result<(), String> {
     if params.rows() != ROWS {
         return Err(format!(
             "the decode GEMV computes exactly {ROWS} output row, the launch asked for {}",
@@ -868,9 +843,9 @@ pub fn check_within(params: &Mxfp8DenseParams, max_inner: u32) -> Result<(), Str
             params.inner()
         ));
     }
-    if params.inner() > max_inner {
+    if params.inner() > MAX_INNER {
         return Err(format!(
-            "the decode GEMV holds {max_inner} activation values in shared memory, the launch asked for inner = {}",
+            "the decode GEMV holds {MAX_INNER} activation values in shared memory, the launch asked for inner = {}",
             params.inner()
         ));
     }
@@ -887,22 +862,8 @@ pub fn launch_mode(
     mode: Mode,
     params: &Mxfp8DenseParams,
 ) -> Result<(), String> {
-    launch_mode_within(cuda, kernel, mode, params, MAX_INNER)
-}
-
-/// [launch_mode], refusing past `max_inner` instead of the released [MAX_INNER].
-///
-/// # Errors
-/// As [launch_within].
-pub fn launch_mode_within(
-    cuda: &Cuda,
-    kernel: Kernel,
-    mode: Mode,
-    params: &Mxfp8DenseParams,
-    max_inner: u32,
-) -> Result<(), String> {
     let _ = mode;
-    launch_within(cuda, kernel, params, max_inner)
+    launch(cuda, kernel, params)
 }
 
 #[cfg(test)]
@@ -1041,19 +1002,6 @@ mod tests {
         assert_eq!(p.rows(), 1);
         assert_eq!(p.cols(), 512);
         assert_eq!(p.inner(), 5120);
-    }
-
-    #[test]
-    fn the_instance_bound_is_the_loaded_width() {
-        let released = params(1, 512, 5120);
-        assert!(check(&released).is_ok());
-        assert!(
-            check_within(&released, 4096).is_err(),
-            "the 4096-wide proof build refuses the released 5120 reduction"
-        );
-        assert!(check_within(&released, 5120).is_ok());
-        let proof = params(1, 512, 4096);
-        assert!(check_within(&proof, 4096).is_ok());
     }
 
     #[test]

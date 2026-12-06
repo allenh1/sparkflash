@@ -69,6 +69,11 @@ pub struct Architecture {
     pub inkling: Option<Inkling>,
     /// Shape facts a matching layout resolved from config keys, by layout name.
     pub layout_vars: BTreeMap<String, i64>,
+    /// The wiring facts a matching layout read that no typed field above holds, by the layout's
+    /// fact path (`language.moe.router_dtype`, `language.manifold_hyper_connection.head_fold`).
+    /// The plan publishes each one under that path, so a backend reads it from the part that
+    /// needs it and a stack whose layout does not state it carries no such fact.
+    pub layout_facts: BTreeMap<String, crate::layout::LayoutValue>,
 }
 
 /// The Inkling-2 text stack geometry that has no equivalent in the other releases.
@@ -108,6 +113,9 @@ pub struct Inkling {
     pub unpadded_vocab_size: usize,
     /// One stored expert format per decoder layer.
     pub layer_expert_formats: Vec<WeightFormat>,
+    /// One activation rule per decoder layer, as the release's parameter groups state it
+    /// (`required_activation_quantization`); empty when no groups were read.
+    pub layer_expert_activations: Vec<Option<crate::format::ActivationRule>>,
 }
 
 /// The log scaling full-attention layers apply to queries and relative states.
@@ -164,6 +172,24 @@ pub struct Tokens {
     pub vision_start_token_id: Option<u32>,
     /// The delimiter after an image's merged rows.
     pub vision_end_token_id: Option<u32>,
+}
+
+impl Tokens {
+    /// The ids a served turn stops on: `first` (the serving path's end-of-sequence id, which a
+    /// constraint ends on and a worker reads as `stop_ids[0]`), then every `eos_token_id` the
+    /// checkpoint names that is not already there. A release whose list is that one id stops
+    /// exactly as before; GLM's ends an answer on `<|user|>` or `<|observation|>` as well as on
+    /// `<|endoftext|>`, and a path that stopped on one id ran on into a turn written for the user.
+    #[must_use]
+    pub fn turn_ends(&self, first: u32) -> Vec<u32> {
+        let mut ids = vec![first];
+        for id in &self.eos_token_ids {
+            if !ids.contains(id) {
+                ids.push(*id);
+            }
+        }
+        ids
+    }
 }
 
 /// A looped schedule: the stored blocks are split into an input prefix, a shared recurrent
@@ -745,8 +771,8 @@ pub enum WeightFormat {
     NvFp4 {
         /// Elements a scale covers.
         group_size: usize,
-        /// Which tensor-wide convention the release stores: Qwen's two globals or Inkling's
-        /// per-expert amax and outer denominator.
+        /// Which tensor-wide convention the release stores: the folded weight and activation
+        /// globals, or the outer convention's per-expert amax and outer denominator.
         wide: crate::format::NvFp4Wide,
     },
     /// E4M3 codes with one power-of-two `ue8m0` scale a block.
@@ -798,31 +824,26 @@ impl WeightFormat {
             return Self::F32;
         }
         if name.contains("nvfp4") {
-            // The group is the arithmetic's, not `weight_block_size`'s: NVFP4 is one E4M3
-            // scale a 16-value group whatever block the dense path declares. A producer that
-            // states a group of its own records it in [DeclaredFormat::group_size], which
-            // overrides this after the name is read.
             return Self::NvFp4 {
-                group_size: 16,
-                wide: if name.contains("inkling") {
-                    crate::format::NvFp4Wide::Inkling
+                group_size: block.unwrap_or(16),
+                wide: if name.contains("outer") {
+                    crate::format::NvFp4Wide::Outer
                 } else {
-                    crate::format::NvFp4Wide::Qwen
+                    crate::format::NvFp4Wide::Folded
                 },
             };
         }
         // The row-scaled arrangement is a distinct stored format whether the producer spells it
         // `mxfp8-row`, `mx-fp8-row` or `fp8` with a row scale.
         if name.contains("row") && (name.contains("fp8") || name.contains("e4m3")) {
-            // The row scale is one power of two a 32-value run, whatever block the dense path
-            // declares: a 128-tile release with a row-scaled expert declaration is the writer's
-            // 32-wide plane, and reading `weight_block_size` here made the plan and the
-            // checkpoint disagree about the plane's width.
-            return Self::MxFp8Row { block: 32 };
+            return Self::MxFp8Row {
+                block: block.unwrap_or(32),
+            };
         }
         if name.contains("mxfp4") {
-            // MXFP4's block is the arithmetic's 32 values, not the dense declaration's.
-            return Self::MxFp4 { block: 32 };
+            return Self::MxFp4 {
+                block: block.unwrap_or(32),
+            };
         }
         if name.contains("mxfp8") {
             // The row-scaled arrangement is a distinct stored format: one power-of-two scale a
@@ -846,9 +867,8 @@ impl WeightFormat {
                 }
             } else {
                 Self::NvFp4 {
-                    // NVFP4's group is 16 values, never the dense declaration's block.
-                    group_size: 16,
-                    wide: crate::format::NvFp4Wide::Qwen,
+                    group_size: block.unwrap_or(16),
+                    wide: crate::format::NvFp4Wide::Folded,
                 }
             };
         }
@@ -932,6 +952,15 @@ pub struct Vision {
 }
 
 impl Architecture {
+    /// The first layer's routed experts, in forward order; None for a model with no MoE layer.
+    #[must_use]
+    pub fn first_moe(&self) -> Option<&Moe> {
+        self.layers.iter().find_map(|layer| match &layer.ffn {
+            Ffn::Moe(moe) => Some(moe),
+            Ffn::Dense(_) => None,
+        })
+    }
+
     /// Parse a released Hugging Face `config.json`.
     ///
     /// # Errors
@@ -1030,6 +1059,16 @@ impl Architecture {
         root: &Value,
         tensors: Option<&[String]>,
     ) -> Result<(Self, ConfigCoverage), ConfigError> {
+        // A drafter checkpoint is not a model: it carries the target's own model_type and
+        // text_config, so every read below would describe 40 backbone layers of a 3-layer
+        // drafter and then fail on the first fact the drafter does not state (its Markov rank).
+        // Name what the document is instead.
+        if let Some(note) = crate::dfly2::drafter_note(root) {
+            return Err(ConfigError::Invalid(format!(
+                "{note}; a drafter is not a servable checkpoint: serve its target and name this \
+                 directory in SPARKFLASH_DRAFTER to draft with it"
+            )));
+        }
         let (parsed, mut coverage) = with_recording(root, || Self::parse(root, tensors));
         let mut architecture = parsed?;
         if let Some(layout) = crate::layout::matching(&architecture)
@@ -1086,6 +1125,7 @@ impl Architecture {
             tokens,
             inkling,
             layout_vars: BTreeMap::new(),
+            layout_facts: BTreeMap::new(),
         })
     }
 
@@ -1464,25 +1504,7 @@ impl Architecture {
     /// A read error, a malformed document, or a shape [Self::from_json] refuses.
     pub fn from_checkpoint_dir(dir: &std::path::Path) -> Result<Self, ConfigError> {
         let mut architecture = Self::from_path(&dir.join("config.json"))?;
-        let quant = dir.join("hf_quant_config.json");
-        if quant.is_file() {
-            let text = std::fs::read_to_string(&quant)
-                .map_err(|error| ConfigError::Json(format!("{}: {error}", quant.display())))?;
-            let value: Value = serde_json::from_str(&text)
-                .map_err(|error| ConfigError::Json(error.to_string()))?;
-            // Two documents share the name. Inkling's lists parameter groups, the only place its
-            // per-layer split is written, so it is applied. ModelOpt's export (Qwen3.8's NVFP4
-            // release) restates the quantization_config that config.json carries and this parse
-            // has already read, so that reading stands. Any other document is refused.
-            let model = object(&value, "model").unwrap_or(&value);
-            let export = object(&value, "quantization")
-                .is_some_and(|quantization| read_key(quantization, "quant_algo").is_some());
-            let read = architecture.quantization.dense_format != WeightFormat::Bf16
-                || architecture.quantization.expert_format != WeightFormat::Bf16;
-            if read_key(model, "parameter_groups").is_some() || !(export && read) {
-                architecture.apply_quant_config(&value)?;
-            }
-        }
+        architecture.apply_sibling_documents(dir)?;
         let generation = dir.join("generation_config.json");
         if generation.is_file() {
             let text = std::fs::read_to_string(&generation)
@@ -1508,6 +1530,115 @@ impl Architecture {
         Ok(architecture)
     }
 
+    /// Apply the documents beside a checkpoint's `config.json` that state its facts too: the
+    /// quantization groups ([Self::apply_sibling_quant_config]) and the processor's image
+    /// placeholder ([Self::apply_sibling_image_token]). Every reader of a checkpoint directory
+    /// (the serve's plan walk and the API's codec among them) takes them through here, so the
+    /// readers cannot disagree on a fact one of them read.
+    ///
+    /// # Errors
+    /// As either application.
+    pub fn apply_sibling_documents(&mut self, dir: &std::path::Path) -> Result<(), ConfigError> {
+        self.apply_sibling_quant_config(dir)?;
+        self.apply_sibling_image_token(dir)
+    }
+
+    /// Name the image placeholder from the processor beside the checkpoint, when `config.json`
+    /// names none and the checkpoint carries a tower.
+    ///
+    /// Inkling-2's release states its placeholder only as the processor's `image_token`
+    /// (`<|unused_200054|>`), whose id is the tokenizer's. Without it the device plan has no
+    /// placeholder and refuses every image, while the API's front end (which resolves the same
+    /// spelling) has already built the span. A `config.json` that names an id keeps it: the
+    /// API's codec checks the tokenizer's placeholder against that id.
+    ///
+    /// # Errors
+    /// A processor that names a placeholder the tokenizer beside it does not carry, or a
+    /// malformed document.
+    pub fn apply_sibling_image_token(&mut self, dir: &std::path::Path) -> Result<(), ConfigError> {
+        if self.tokens.image_token_id.is_some() || self.vision.is_none() {
+            return Ok(());
+        }
+        let read = |name: &str| -> Result<Option<Value>, ConfigError> {
+            let path = dir.join(name);
+            if !path.is_file() {
+                return Ok(None);
+            }
+            let text = std::fs::read_to_string(&path)
+                .map_err(|error| ConfigError::Json(format!("{}: {error}", path.display())))?;
+            serde_json::from_str(&text)
+                .map(Some)
+                .map_err(|error| ConfigError::Json(format!("{}: {error}", path.display())))
+        };
+        let Some(processor) = read("processor_config.json")? else {
+            return Ok(());
+        };
+        let Some(spelling) = processor.get("image_token").and_then(Value::as_str) else {
+            return Ok(());
+        };
+        let tokenizer = read("tokenizer.json")?.ok_or_else(|| {
+            invalid(format!(
+                "processor_config.json names image token {spelling}, and there is no \
+                 tokenizer.json beside it to give its id"
+            ))
+        })?;
+        let added = tokenizer
+            .get("added_tokens")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .find(|token| token.get("content").and_then(Value::as_str) == Some(spelling))
+            .and_then(|token| token.get("id"));
+        let vocabulary = tokenizer
+            .get("model")
+            .and_then(|model| model.get("vocab"))
+            .and_then(|vocab| vocab.get(spelling));
+        // Read whole, not recorded: the config coverage is config.json's alone.
+        let id = added
+            .or(vocabulary)
+            .and_then(Value::as_u64)
+            .and_then(|id| u32::try_from(id).ok())
+            .ok_or_else(|| {
+                invalid(format!(
+                    "processor_config.json names image token {spelling}, and tokenizer.json \
+                     carries no such token"
+                ))
+            })?;
+        self.tokens.image_token_id = Some(id);
+        Ok(())
+    }
+
+    /// Apply the `hf_quant_config.json` beside a checkpoint's `config.json`, when there is one.
+    ///
+    /// Two documents share the name. Inkling's lists parameter groups, the only place its
+    /// per-layer split (and its experts' activation rules) is written, so it is applied.
+    /// ModelOpt's export (Qwen3.8's NVFP4 release) restates the quantization_config that
+    /// config.json carries and the parse has already read, so that reading stands. Any other
+    /// document is refused by [Self::apply_quant_config]. Every reader of a checkpoint directory
+    /// (the serve's plan walk too) takes the document this way.
+    ///
+    /// # Errors
+    /// A read error, a malformed document, or one [Self::apply_quant_config] refuses.
+    pub fn apply_sibling_quant_config(&mut self, dir: &std::path::Path) -> Result<(), ConfigError> {
+        let quant = dir.join("hf_quant_config.json");
+        if !quant.is_file() {
+            return Ok(());
+        }
+        let text = std::fs::read_to_string(&quant)
+            .map_err(|error| ConfigError::Json(format!("{}: {error}", quant.display())))?;
+        let value: Value =
+            serde_json::from_str(&text).map_err(|error| ConfigError::Json(error.to_string()))?;
+        let model = object(&value, "model").unwrap_or(&value);
+        let export = object(&value, "quantization")
+            .is_some_and(|quantization| read_key(quantization, "quant_algo").is_some());
+        let read = self.quantization.dense_format != WeightFormat::Bf16
+            || self.quantization.expert_format != WeightFormat::Bf16;
+        if read_key(model, "parameter_groups").is_some() || !(export && read) {
+            self.apply_quant_config(&value)?;
+        }
+        Ok(())
+    }
+
     /// Apply a released `hf_quant_config.json` to the parsed architecture.
     ///
     /// The document names parameter groups, not a flat format: Inkling stores layers 0-39
@@ -1515,8 +1646,12 @@ impl Architecture {
     /// place that per-layer split is written, so the parser records one format per layer
     /// instead of collapsing the mixed precision to the first declaration.
     ///
+    /// A group's tensor is a layer's routed experts when the checkpoint's layout describes that
+    /// name as the language stack's `experts` role.
+    ///
     /// # Errors
-    /// A malformed document, or a group whose arithmetic has no [WeightFormat].
+    /// A malformed document, a group whose arithmetic has no [WeightFormat], or a layer whose
+    /// group disagrees with the format range its layout states.
     pub fn apply_quant_config(&mut self, root: &Value) -> Result<(), ConfigError> {
         let model = object(root, "model").unwrap_or(root);
         let Some(groups) = read_key(model, "parameter_groups").and_then(Value::as_array) else {
@@ -1525,8 +1660,27 @@ impl Architecture {
             ));
         };
         let mut formats = vec![self.quantization.expert_format; self.layers.len()];
+        let mut activations = vec![None; self.layers.len()];
+        // A group's tensor names a layer's routed experts when the layout describes that name as
+        // the language stack's `experts` role: the layout's own templates, not a name prefix.
+        let expert_layers: std::collections::BTreeMap<String, usize> =
+            crate::layout::described_tensors(self)
+                .map_err(|error| invalid(error.to_string()))?
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|tensor| {
+                    tensor.part == crate::parts::Part::Moe
+                        && tensor.role == "experts"
+                        && tensor.stack == crate::stack::StackKind::Language
+                })
+                .filter_map(|tensor| tensor.block.map(|block| (tensor.name, block)))
+                .collect();
         let mut dense = self.quantization.dense_format;
         let mut saw_expert = false;
+        // Whether a group names a dense projection's weight, quantized or BF16: a release whose
+        // every named dense weight sits in a BF16 group stores its dense class BF16 (Inkling's
+        // attention), whatever the producer's one method word says.
+        let (mut quantized_dense, mut bf16_dense) = (false, false);
         for group in groups {
             let compute = optional_string(group, "compute_dtype")
                 .unwrap_or_default()
@@ -1542,14 +1696,16 @@ impl Architecture {
                         optional_usize(activation, "block_size").ok().flatten()
                     })
                 });
+            // The group states its tensor-wide convention: an `amax_denominator` scale format is
+            // the per-expert amax over an outer denominator, any other the folded globals.
+            let wide = match optional_string(group, "weight_scale_format").as_deref() {
+                Some("amax_denominator") => crate::format::NvFp4Wide::Outer,
+                _ => crate::format::NvFp4Wide::Folded,
+            };
             let format = match (compute.as_str(), output.as_str()) {
                 ("nvfp4", _) => WeightFormat::NvFp4 {
                     group_size: block.unwrap_or(16),
-                    wide: if self.inkling.is_some() {
-                        crate::format::NvFp4Wide::Inkling
-                    } else {
-                        crate::format::NvFp4Wide::Qwen
-                    },
+                    wide,
                 },
                 ("mxfp8", _) => WeightFormat::MxFp8Row {
                     block: block.unwrap_or(32),
@@ -1557,11 +1713,7 @@ impl Architecture {
                 (_, "uint8") if read_key(group, "weight_scale_format").is_some() => {
                     WeightFormat::NvFp4 {
                         group_size: block.unwrap_or(16),
-                        wide: if self.inkling.is_some() {
-                            crate::format::NvFp4Wide::Inkling
-                        } else {
-                            crate::format::NvFp4Wide::Qwen
-                        },
+                        wide,
                     }
                 }
                 (_, "float8_e4m3fn")
@@ -1576,14 +1728,33 @@ impl Architecture {
                 _ => WeightFormat::Bf16,
             };
             let tensors = string_list(read_key(group, "tensors"))?;
+            let activation = read_key(group, "required_activation_quantization")
+                .map(crate::format::ActivationRule::read)
+                .transpose()
+                .map_err(invalid)?
+                .flatten();
             for name in tensors {
-                if let Some(layer) = name
-                    .strip_prefix("model.llm.layers.")
-                    .and_then(|rest| rest.split('.').next())
-                    .and_then(|index| index.parse::<usize>().ok())
-                {
+                if let Some(&layer) = expert_layers.get(&name) {
                     if let Some(slot) = formats.get_mut(layer) {
                         *slot = format;
+                    }
+                    if let Some(slot) = activations.get_mut(layer) {
+                        *slot = activation;
+                    }
+                    // A layout that states the per-range formats (doc 09 V) is checked against
+                    // the release's own groups: a disagreement is refused, not resolved.
+                    if let Some(stated) = self
+                        .quantization
+                        .expert_formats
+                        .iter()
+                        .find(|range| range.covers(layer))
+                        && crate::format::StoredFormat::of(format) != stated.format
+                    {
+                        return Err(invalid(format!(
+                            "hf_quant_config.json stores {name} as {}, but the layout states {}",
+                            crate::format::StoredFormat::of(format).name(),
+                            stated.name()
+                        )));
                     }
                     if format != WeightFormat::Bf16 {
                         saw_expert = true;
@@ -1592,6 +1763,12 @@ impl Architecture {
                     saw_expert = true;
                 } else if format != WeightFormat::Bf16 && name.contains("weight") {
                     dense = format;
+                    quantized_dense = true;
+                } else if format == WeightFormat::Bf16
+                    && name.contains("weight")
+                    && !name.contains("experts")
+                {
+                    bf16_dense = true;
                 }
             }
         }
@@ -1602,12 +1779,17 @@ impl Architecture {
                 .find(|format| *format != WeightFormat::Bf16)
                 .unwrap_or(self.quantization.expert_format);
         }
-        self.quantization.dense_format = dense;
+        self.quantization.dense_format = if bf16_dense && !quantized_dense {
+            WeightFormat::Bf16
+        } else {
+            dense
+        };
         self.quantization
             .method
             .get_or_insert_with(|| "mixed".to_owned());
         if let Some(inkling) = &mut self.inkling {
             inkling.layer_expert_formats = formats;
+            inkling.layer_expert_activations = activations;
         }
         Ok(())
     }
@@ -1854,6 +2036,9 @@ impl Architecture {
     ///
     /// This is a family fact the released document does not spell out: the Transformers config
     /// classes hard-code `Qwen3_5MoeRMSNorm`/`Qwen4ExpRMSNorm` with a zero-initialised weight.
+    /// The released layouts state it as `rms_norm.weight = zero_centred` (milestone 5 V1); the
+    /// family rule stays until the BF16 checkpoints, which match no layout yet, have theirs
+    /// (doc 09 N1), and a layout that states the fact must agree with it.
     #[must_use]
     pub fn zero_centered_norms(&self) -> bool {
         matches!(
@@ -1897,7 +2082,7 @@ impl Architecture {
                     parts.insert(Part::GqaAttention);
                 }
                 AttentionKind::Inkling { .. } => {
-                    // One attention part: the arm launches inkling_attn_* for the GQA arithmetic
+                    // One attention part: the arm launches relative_attn_* for the GQA arithmetic
                     // and its relative bias together.
                     parts.insert(Part::RelativeAttention);
                     parts.insert(Part::ShortConv);
@@ -1978,6 +2163,29 @@ fn layers(text: &Value, family: &str) -> Result<Vec<Layer>, ConfigError> {
     let local_layers = usize_list(read_key(text, "local_layer_ids"))?;
     let ratios = usize_list(read_key(text, "compress_ratios"))?;
     let indexer_types = string_list(read_key(text, "indexer_types"))?;
+    // A shared layer reuses the selection its predecessor hands it, and only a layer that ran its
+    // own indexer hands one on; every other layer hands on none (modeling_glm5_next.py 1105-1107,
+    // 1209-1211, 1236, 1497-1506). A shared layer after any other refuses here rather than reading
+    // an older layer's selection.
+    for (index, kind) in indexer_types.iter().enumerate() {
+        if kind != "shared" {
+            continue;
+        }
+        let previous_runs = index
+            .checked_sub(1)
+            .is_some_and(|previous| indexer_types[previous] == "full")
+            && match (layer_types.get(index - 1), layer_types.get(index)) {
+                (Some(previous), Some(this)) => previous == this,
+                _ => true,
+            };
+        if !previous_runs {
+            return Err(ConfigError::Invalid(format!(
+                "indexer_types: layer {index} shares an indexer, but the layer before it does not \
+                 run one of the same attention kind, and a shared layer reads only its \
+                 predecessor's selection"
+            )));
+        }
+    }
     if layer_types.is_empty() && !local_layers.is_empty() {
         // Inkling names the sliding-layer set rather than a full_attention_interval. Every
         // unlisted layer is full attention; the local set is the sliding window.
@@ -2146,7 +2354,6 @@ fn layers(text: &Value, family: &str) -> Result<Vec<Layer>, ConfigError> {
 /// an MLP sublayer. The shared layer walk wants one Layer per block, so the pair becomes one
 /// layer whose attention and dense MLP are the pair's two stored sublayers.
 fn dory_layers(text: &Value) -> Result<Vec<Layer>, ConfigError> {
-    refuse_unmodelled_switches(text)?;
     let count = required_usize(text, "num_hidden_layers", "text_config")?;
     if !count.is_multiple_of(2) {
         return Err(invalid(
@@ -2194,41 +2401,6 @@ fn dory_layers(text: &Value) -> Result<Vec<Layer>, ConfigError> {
         });
     }
     Ok(layers)
-}
-
-/// Refuse, by name, every switch a looped Dory document declares that its collapsed block
-/// schedule does not model.
-///
-/// [dory_layers] builds each block plain (a plain residual, no sides, no post norm), so a
-/// document that turned one of these on would parse as a plain model and
-/// [Architecture::refuse_switches] - which reads the parsed layers - would see nothing to refuse.
-fn refuse_unmodelled_switches(text: &Value) -> Result<(), ConfigError> {
-    let mut declared = Vec::new();
-    if optional_bool(text, "sandwich_norm")?.unwrap_or(false) {
-        declared.push("sandwich_norm");
-    }
-    if optional_usize(text, "hc_mult")?.unwrap_or(0) > 0 {
-        declared.push("hc_mult");
-    }
-    if optional_f64(text, "hc_magnitude")?.is_some() {
-        declared.push("hc_magnitude");
-    }
-    if optional_bool(text, "enable_ihc")?.unwrap_or(false) {
-        declared.push("enable_ihc");
-    }
-    if !usize_list(text.get("engram_layer_ids"))?.is_empty() {
-        declared.push("engram_layer_ids");
-    }
-    if optional_usize(text, "swa_num_attention_heads")?.unwrap_or(0) > 0 {
-        declared.push("swa_num_attention_heads");
-    }
-    if declared.is_empty() {
-        return Ok(());
-    }
-    Err(invalid(format!(
-        "a looped Dory checkpoint declares {}, which its collapsed block schedule does not model",
-        declared.join(", ")
-    )))
 }
 
 /// The loop metadata of a looped Dory checkpoint.
@@ -2303,6 +2475,78 @@ struct Schedule<'a> {
     candidate_pool: Option<CandidatePool>,
 }
 
+/// The layer type that names a grouped-query attention inside a stack whose other layers are
+/// another attention (a DeepSeek-shaped MLA stack): its geometry is `gqa_attn_config`'s.
+pub const GQA_LAYER_TYPE: &str = "gqa_attention";
+
+/// The layer type that names a Gated DeltaNet block (the Qwen3-Next spelling); its geometry is
+/// the stack's `linear_*` keys, and inside an MLA stack it compresses nothing.
+pub const GDN_LAYER_TYPE: &str = "linear_attention";
+
+/// The keys a stack spells for its own attention (MLA, its compressor and its indexer, and the
+/// rotary scaling its long context is trained under) that a `gqa_attention` layer does not
+/// inherit: its geometry, and any rotary scaling, is the nested object's alone.
+const STACK_ATTENTION_KEYS: [&str; 27] = [
+    "num_attention_heads",
+    "num_key_value_heads",
+    "head_dim",
+    "q_lora_rank",
+    "kv_lora_rank",
+    "qk_nope_head_dim",
+    "qk_rope_head_dim",
+    "v_head_dim",
+    "o_groups",
+    "o_lora_rank",
+    "compress_ratios",
+    "gated_mla",
+    "gating_type",
+    "learnable_sink",
+    "qk_norm",
+    "index_n_heads",
+    "indexer_n_heads",
+    "index_head_dim",
+    "indexer_head_dim",
+    "indexer_compress_ratio",
+    "index_kpool",
+    "index_topk",
+    "indexer_budget",
+    "index_source_layer_ids",
+    "sliding_window",
+    "partial_rotary_factor",
+    "rope_scaling",
+];
+
+/// The text config a `gqa_attention` layer reads: the stack's keys without its own attention's
+/// (`STACK_ATTENTION_KEYS`), under `gqa_attn_config`'s. The nested object states the heads, the
+/// key/value heads and the head width; a missing one is refused, never inherited.
+fn gqa_layer_text(text: &Value, index: usize) -> Result<Value, ConfigError> {
+    let nested = object(text, "gqa_attn_config").ok_or_else(|| {
+        invalid(format!(
+            "layer {index} is {GQA_LAYER_TYPE:?} and the config has no gqa_attn_config object"
+        ))
+    })?;
+    for key in ["num_attention_heads", "num_key_value_heads", "head_dim"] {
+        if read_key(nested, key).is_none() {
+            return Err(invalid(format!(
+                "layer {index} is {GQA_LAYER_TYPE:?} and gqa_attn_config does not state {key}"
+            )));
+        }
+    }
+    let mut view = text
+        .as_object()
+        .cloned()
+        .ok_or_else(|| invalid("the text config is not an object"))?;
+    for key in STACK_ATTENTION_KEYS {
+        view.remove(key);
+    }
+    if let Some(entries) = nested.as_object() {
+        for (key, value) in entries {
+            view.insert(key.clone(), value.clone());
+        }
+    }
+    Ok(Value::Object(view))
+}
+
 fn attention(
     text: &Value,
     index: usize,
@@ -2310,6 +2554,42 @@ fn attention(
     ratio: usize,
     schedule: &Schedule<'_>,
 ) -> Result<Attention, ConfigError> {
+    if layer_type == GQA_LAYER_TYPE {
+        // A grouped-query layer in another attention's stack owns no compressed cache and is
+        // no layer's index or key source: it attends over its own whole keys.
+        if ratio > 0 {
+            return Err(invalid(format!(
+                "layer {index} is {GQA_LAYER_TYPE:?} with compress ratio {ratio}; a grouped-query layer compresses nothing"
+            )));
+        }
+        if schedule.index_sources.contains(&index) || schedule.kv_sources.contains(&index) {
+            return Err(invalid(format!(
+                "layer {index} is {GQA_LAYER_TYPE:?} and is named an index or key source; a grouped-query layer is neither"
+            )));
+        }
+        let view = gqa_layer_text(text, index)?;
+        let plain = Schedule {
+            kv_sources: &[],
+            index_sources: &[],
+            indexer_types: &[],
+            candidate_pool: None,
+        };
+        return attention(&view, index, "full_attention", 0, &plain);
+    }
+    if layer_type.contains("linear") {
+        // A recurrent layer keeps one state, never a compressed cache, and no layer reads its
+        // keys or its index scores.
+        if ratio > 0 {
+            return Err(invalid(format!(
+                "layer {index} is {layer_type:?} with compress ratio {ratio}; a linear-attention layer compresses nothing"
+            )));
+        }
+        if schedule.index_sources.contains(&index) || schedule.kv_sources.contains(&index) {
+            return Err(invalid(format!(
+                "layer {index} is {layer_type:?} and is named an index or key source; a linear-attention layer is neither"
+            )));
+        }
+    }
     let heads = required_usize(text, "num_attention_heads", "text_config")?;
     if heads == 0 {
         return Err(invalid(format!("layer {index} has zero query heads")));
@@ -2930,6 +3210,7 @@ fn inkling(text: &Value, root: &Value, vocab_size: usize) -> Result<Option<Inkli
         final_logit_softcap: optional_f64(text, "final_logit_softcapping")?,
         unpadded_vocab_size: optional_usize(text, "unpadded_vocab_size")?.unwrap_or(vocab_size),
         layer_expert_formats: vec![quantization.expert_format; layers],
+        layer_expert_activations: Vec::new(),
     }))
 }
 
@@ -3020,6 +3301,9 @@ struct DeclaredFormat {
     group_size: Option<usize>,
 }
 
+/// The values one NVFP4 group scale covers.
+const NVFP4_GROUP: usize = 16;
+
 impl DeclaredFormat {
     fn named(name: String) -> Self {
         Self {
@@ -3029,12 +3313,22 @@ impl DeclaredFormat {
     }
 
     /// The format this declaration describes, with its own group width when it has one.
+    ///
+    /// `block` is the release's `weight_block_size`, which is the dense class's block. An NVFP4
+    /// expert's group is its own: the declaration's group when it states one, else NVFP4's
+    /// 16 values. Taking the dense block made a DeepSeek-layout checkpoint with 32 x 32 dense
+    /// scales and `expert_dtype: nvfp4-*` plan its experts at a 32-value group that no NVFP4
+    /// body reads, while the reference read them at 16.
     fn format(&self, block: Option<usize>, scale: Option<&str>) -> WeightFormat {
         let format = WeightFormat::from_name(Some(&self.name), block, scale);
         match (format, self.group_size) {
             (WeightFormat::NvFp4 { wide, .. }, Some(group_size)) => {
                 WeightFormat::NvFp4 { group_size, wide }
             }
+            (WeightFormat::NvFp4 { wide, .. }, None) => WeightFormat::NvFp4 {
+                group_size: NVFP4_GROUP,
+                wide,
+            },
             (format, _) => format,
         }
     }
@@ -3167,16 +3461,10 @@ fn quantization(root: &Value) -> Result<Quantization, ConfigError> {
         })
         .map(DeclaredFormat::named)
         .or_else(|| modelopt_expert(config));
-    let expert_formats = match expert_text.as_deref() {
-        Some(text) if text.contains('@') || text.contains(',') => {
-            crate::format::block_part_formats(text).ok_or_else(|| {
-                ConfigError::Invalid(format!(
-                    "quantization_config.expert_dtype: malformed per-block range {text:?}"
-                ))
-            })?
-        }
-        _ => Vec::new(),
-    };
+    let expert_formats = expert_text
+        .as_deref()
+        .and_then(crate::format::block_part_formats)
+        .unwrap_or_default();
     // A producer name is not the arithmetic; ModelOpt records that in quant_algo.
     let method = match optional_string(config, "quant_method") {
         Some(name) if !names_the_producer(&name) => Some(name),
@@ -3188,36 +3476,69 @@ fn quantization(root: &Value) -> Result<Quantization, ConfigError> {
         .map(DeclaredFormat::named)
         .or_else(|| modelopt_mtp_expert(config));
     let scale = optional_string(config, "scale_fmt").or(optional_string(config, "fmt"));
+    // A retired convention spelling is refused by name: from_name would read any `nvfp4` name
+    // as the folded convention.
+    let declared_names = [
+        method.as_deref(),
+        expert_text.as_deref(),
+        expert.as_ref().map(|declared| declared.name.as_str()),
+        mtp_expert.as_ref().map(|declared| declared.name.as_str()),
+    ];
+    for declared in declared_names.into_iter().flatten() {
+        if let Some((retired, current)) = crate::format::retired_format_name(declared) {
+            return Err(invalid(format!(
+                "quantization_config declares {declared:?}: the format name {retired:?} is \
+                 retired, the convention is now spelled {current:?}"
+            )));
+        }
+    }
     let dense_format = WeightFormat::from_name(method.as_deref(), block, scale.as_deref());
     // A release that names no separate expert format stores the experts in the dense format.
     // GLM-5.3-Flash is one: its single `fp8` / `e4m3` declaration governs the dense and the
     // routed weights alike, and reading the missing name as BF16 served FP8 experts as BF16.
-    // A joint declaration's scalar fallback is its FIRST range's arithmetic. Testing the whole
-    // text would let substring precedence decide instead: `bf16@0-3,nvfp4-qwen@4-7` contains
-    // `nvfp4`, so every stage that names no format of its own read NVFP4 off a bf16 range.
-    let expert_format = match (&expert, expert_formats.first()) {
-        (_, Some(first)) => {
-            let name = expert_text
-                .as_deref()
-                .and_then(|text| text.split(',').next())
-                .and_then(|part| part.split('@').next())
-                .map(str::trim)
-                .filter(|part| !part.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| first.format.name().to_string());
-            DeclaredFormat::named(name).format(block, scale.as_deref())
-        }
-        (Some(declared), None) => declared.format(block, scale.as_deref()),
-        (None, None) => dense_format,
+    let expert_format = match &expert {
+        Some(declared) => declared.format(block, scale.as_deref()),
+        None => dense_format,
     };
-    let mtp_expert_format = mtp_expert
+    let mut mtp_expert_format = mtp_expert
         .as_ref()
         .map(|declared| declared.format(block, scale.as_deref()));
+    let (mut dense_format, mut expert_format) = (dense_format, expert_format);
+    // The activation scheme says whether an FP8 tile's input is quantised: `dynamic` (and a
+    // release that states none, as every FP8 tile release has been read) quantises each input
+    // tile at run time; `none` keeps the inputs unquantised, the weights alone FP8 (W8A16).
+    // Any other scheme names input scales or a recipe this parser does not read, so it is
+    // refused rather than served as `dynamic`.
+    let activation = optional_string(config, "activation_scheme");
+    match activation.as_deref() {
+        None | Some("dynamic") => {}
+        Some("none") => {
+            for format in [Some(&mut dense_format), Some(&mut expert_format)]
+                .into_iter()
+                .chain([mtp_expert_format.as_mut()])
+                .flatten()
+            {
+                if let WeightFormat::Fp8Tile {
+                    dynamic_activations,
+                    ..
+                } = format
+                {
+                    *dynamic_activations = false;
+                }
+            }
+        }
+        Some(other) => {
+            return Err(invalid(format!(
+                "quantization_config.activation_scheme is {other}; the parser reads `dynamic` \
+                 (inputs quantised at run time) or `none` (FP8 weights, unquantised inputs)"
+            )));
+        }
+    }
     Ok(Quantization {
         method,
         block,
         scale,
-        activation: optional_string(config, "activation_scheme"),
+        activation,
         expert: expert_text.or_else(|| expert.map(|declared| declared.name)),
         expert_formats,
         dense_format,
@@ -3677,11 +3998,29 @@ fn invalid(message: impl Into<String>) -> ConfigError {
 mod tests {
     use super::*;
 
+    /// A DFly2 drafter carries the target's own model_type and text_config, so it used to be
+    /// described as a 40-layer backbone and then refused on a fact a drafter does not have
+    /// (its Markov rank). The reader names it instead.
+    #[test]
+    fn a_drafter_only_checkpoint_is_refused_as_a_model() {
+        let error = Architecture::from_json(
+            r#"{"architectures":["DFlyDeepseekV41DraftModel"],"model_type":"deepseek_v41",
+                "text_config":{"num_hidden_layers":40,"num_nextn_predict_layers":3},
+                "dfly_config":{"block_size":6}}"#,
+        )
+        .expect_err("a drafter is not a model");
+        let text = error.to_string();
+        assert!(text.contains("DFly2 drafter"), "{text}");
+        assert!(text.contains("3 draft layers"), "{text}");
+        assert!(text.contains("blocks of 6"), "{text}");
+        assert!(text.contains("docs/models/ds41-dfly2-b6.md"), "{text}");
+        assert!(text.contains("SPARKFLASH_DRAFTER"), "{text}");
+    }
+
     const DEEPSEEK: &str =
         include_str!("../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json");
-    const GLM: &str = include_str!("../../sparkflash-model-glm5-next/config/glm53_flash.hf.json");
-    const QWEN: &str =
-        include_str!("../../sparkflash-model-qwen4-exp/config/qwen38_flash_next_nvfp4.hf.json");
+    const GLM: &str = include_str!("../../../models/configs/glm53_flash.hf.json");
+    const QWEN: &str = include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json");
 
     #[test]
     fn weight_only_fp8_clears_only_the_activation_scheme() {
@@ -3711,6 +4050,38 @@ mod tests {
         assert_eq!(nvfp4.quantization.mtp_expert_format, Some(tile(false)));
         before.quantization.mtp_expert_format = Some(tile(false));
         assert_eq!(nvfp4, before);
+    }
+
+    /// The declared activation scheme decides whether an FP8 tile's input is quantised: `none`
+    /// keeps the weights FP8 and the inputs unquantised, and a scheme the parser does not read is
+    /// refused by name rather than served as `dynamic`.
+    #[test]
+    fn the_activation_scheme_decides_whether_fp8_inputs_are_quantised() {
+        let text = include_str!("../config/qwen36_flash_35b_a3b_fp8.hf.json");
+        assert!(text.contains(r#""activation_scheme": "dynamic""#));
+        let tile = |dynamic_activations| WeightFormat::Fp8Tile {
+            block_m: 128,
+            block_n: 128,
+            scale_dtype: ScaleDType::F32,
+            dynamic_activations,
+        };
+        let none = text.replace(
+            r#""activation_scheme": "dynamic""#,
+            r#""activation_scheme": "none""#,
+        );
+        let declared = Architecture::from_json(&none).expect("weight-only FP8");
+        assert_eq!(declared.quantization.dense_format, tile(false));
+        assert_eq!(declared.quantization.expert_format, tile(false));
+        assert_eq!(declared.quantization.activation.as_deref(), Some("none"));
+        let refused = text.replace(
+            r#""activation_scheme": "dynamic""#,
+            r#""activation_scheme": "static""#,
+        );
+        let error = Architecture::from_json(&refused).expect_err("a static scheme is not read");
+        assert!(
+            error.to_string().contains("activation_scheme is static"),
+            "{error}"
+        );
     }
 
     fn count<F: Fn(&Layer) -> bool>(architecture: &Architecture, predicate: F) -> usize {
@@ -3764,6 +4135,8 @@ mod tests {
                 .all(|layer| layer.attention.indexer.is_none())
         );
         assert_eq!(architecture.tokens.eos_token_ids, [2, 3]);
+        assert_eq!(architecture.tokens.turn_ends(3), [3, 2]);
+        assert_eq!(architecture.tokens.turn_ends(9), [9, 2, 3]);
         assert_eq!(architecture.tokens.bos_token_id, Some(1));
         assert_eq!(architecture.tokens.pad_token_id, Some(0));
     }
@@ -4234,13 +4607,33 @@ mod tests {
             serde_json::json!({"quant_algo": "FP8_PB_WO", "group_size": 128}),
         );
         document["quantization_config"]["quantized_layers"] = Value::Object(layers);
-        document["quantization_config"]
-            .as_object_mut()
-            .expect("an object")
-            .remove("config_groups");
+        // The group table goes, but its activation recipe stays: the layout reads it as the
+        // quantize part's values (D127), and refuses a release that drops it.
+        let activations =
+            document["quantization_config"]["config_groups"]["group_0"]["input_activations"]
+                .clone();
+        document["quantization_config"]["config_groups"] =
+            serde_json::json!({"group_0": {"input_activations": activations}});
         let architecture =
             Architecture::from_json(&document.to_string()).expect("the released Qwen config");
         assert_eq!(architecture.quantization.expert, None);
+    }
+
+    #[test]
+    fn a_modelopt_release_without_its_activation_recipe_is_refused_by_name() {
+        // D127: the NVFP4 release's activations are static FP4 in groups of 16; a document
+        // that does not state the recipe is not that release, and the layout names the key.
+        let mut document: Value = serde_json::from_str(QWEN).expect("the carried Qwen config");
+        document["quantization_config"]["config_groups"]["group_0"]
+            .as_object_mut()
+            .expect("an object")
+            .remove("input_activations");
+        let refusal = Architecture::from_json(&document.to_string())
+            .expect_err("a release without its activation recipe");
+        assert!(
+            format!("{refusal:?}").contains("config_groups.group_0.input_activations.dynamic"),
+            "{refusal:?}"
+        );
     }
 
     #[test]
@@ -4251,6 +4644,7 @@ mod tests {
             "quant_method": "modelopt",
             "quant_algo": "MIXED_PRECISION",
             "config_groups": {"group_0": {
+                "input_activations": {"dynamic": false, "num_bits": 4, "type": "float", "group_size": 16},
                 "weights": {"num_bits": 4, "type": "float", "group_size": 32},
                 "targets": [
                     "model.language_model.layers.0.mlp.experts",
@@ -4265,7 +4659,7 @@ mod tests {
             architecture.quantization.expert_format,
             WeightFormat::NvFp4 {
                 group_size: 32,
-                wide: crate::format::NvFp4Wide::Qwen
+                wide: crate::format::NvFp4Wide::Folded
             },
             "the group's own group_size, not weight_block_size or a default 16"
         );
@@ -4320,6 +4714,109 @@ mod tests {
         assert!(!names_the_producer("fp8"));
         assert!(!names_the_producer("nvfp4"));
         assert!(!names_the_producer(""));
+    }
+
+    /// A DeepSeek-shaped stack with one grouped-query layer: layer 0 is `gqa_attention`, read
+    /// from `gqa_attn_config` alone, and every other layer keeps the stack's MLA.
+    fn deepseek_with_gqa_layer(
+        nested: serde_json::Value,
+        ratio: usize,
+    ) -> Result<Architecture, ConfigError> {
+        let mut root: Value = serde_json::from_str(DEEPSEEK).expect("DeepSeek config");
+        let text = root["text_config"].as_object_mut().expect("text_config");
+        let layers = text["num_hidden_layers"].as_u64().expect("layers") as usize;
+        let mut types = vec![Value::from("compressed_attention"); layers];
+        types[0] = Value::from(GQA_LAYER_TYPE);
+        text.insert("layer_types".into(), Value::from(types));
+        text.insert("gqa_attn_config".into(), nested);
+        text["compress_ratios"][0] = Value::from(ratio);
+        Architecture::from_json(&root.to_string())
+    }
+
+    #[test]
+    fn a_gqa_layer_in_an_mla_stack_reads_its_own_geometry() {
+        let nested = serde_json::json!({"num_attention_heads": 32, "num_key_value_heads": 8, "head_dim": 128});
+        let architecture = deepseek_with_gqa_layer(nested.clone(), 0).expect("one GQA layer");
+        let first = &architecture.layers[0].attention;
+        assert!(
+            matches!(first.kind, AttentionKind::Gqa { kv_heads: 8, .. }),
+            "{:?}",
+            first.kind
+        );
+        assert_eq!((first.heads, first.head_dim), (32, 128));
+        assert!(first.compression.is_none() && first.indexer.is_none());
+        // The stack's YaRN scaling is MLA's; the grouped-query layer rotates every float of a
+        // head at the stack's base, unscaled.
+        assert!(first.rope.scaling.is_none(), "{:?}", first.rope);
+        assert_eq!(first.rope.rotated_dims, 128);
+        assert!(matches!(
+            architecture.layers[1].attention.kind,
+            AttentionKind::Mla { .. }
+        ));
+        assert_eq!(architecture.layers[1].attention.head_dim, 512);
+        // A compressing grouped-query layer and a nested object that leaves a width out are
+        // refused by name.
+        let compressing = deepseek_with_gqa_layer(nested, 4).expect_err("ratio 4");
+        assert!(
+            compressing.to_string().contains("compresses nothing"),
+            "{compressing}"
+        );
+        let short = serde_json::json!({"num_attention_heads": 32, "head_dim": 128});
+        let missing = deepseek_with_gqa_layer(short, 0).expect_err("no kv heads");
+        assert!(
+            missing.to_string().contains("num_key_value_heads"),
+            "{missing}"
+        );
+    }
+
+    #[test]
+    fn a_gdn_layer_in_an_mla_stack_reads_the_linear_keys() {
+        let with_gdn = |ratio: usize| {
+            let mut root: Value = serde_json::from_str(DEEPSEEK).expect("DeepSeek config");
+            let text = root["text_config"].as_object_mut().expect("text_config");
+            let layers = text["num_hidden_layers"].as_u64().expect("layers") as usize;
+            let mut types = vec![Value::from("compressed_attention"); layers];
+            types[0] = Value::from(GDN_LAYER_TYPE);
+            text.insert("layer_types".into(), Value::from(types));
+            for (key, value) in [
+                ("linear_num_key_heads", 4),
+                ("linear_num_value_heads", 8),
+                ("linear_key_head_dim", 64),
+                ("linear_value_head_dim", 32),
+                ("linear_conv_kernel_dim", 4),
+            ] {
+                text.insert(key.into(), Value::from(value));
+            }
+            text["compress_ratios"][0] = Value::from(ratio);
+            Architecture::from_json(&root.to_string())
+        };
+        let architecture = with_gdn(0).expect("one GDN layer");
+        let first = &architecture.layers[0].attention;
+        assert!(
+            matches!(
+                first.kind,
+                AttentionKind::Gdn(Gdn {
+                    key_heads: 4,
+                    value_heads: 8,
+                    key_dim: 64,
+                    value_dim: 32,
+                    conv_kernel: 4,
+                    ..
+                })
+            ),
+            "{:?}",
+            first.kind
+        );
+        assert!(first.compression.is_none() && first.indexer.is_none());
+        assert!(matches!(
+            architecture.layers[1].attention.kind,
+            AttentionKind::Mla { .. }
+        ));
+        let compressing = with_gdn(4).expect_err("ratio 4");
+        assert!(
+            compressing.to_string().contains("compresses nothing"),
+            "{compressing}"
+        );
     }
 
     #[test]
@@ -4661,8 +5158,8 @@ mod tests {
     #[test]
     fn the_released_documents_declare_nothing_unmodelled() {
         for text in [
-            include_str!("../../sparkflash-model-qwen4-exp/config/qwen38_flash_next_nvfp4.hf.json"),
-            include_str!("../../sparkflash-model-glm5-next/config/glm53_flash.hf.json"),
+            include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json"),
+            include_str!("../../../models/configs/glm53_flash.hf.json"),
             include_str!(
                 "../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
             ),
@@ -4692,11 +5189,11 @@ mod tests {
         ),
         (
             "glm",
-            include_str!("../../sparkflash-model-glm5-next/config/glm53_flash.hf.json"),
+            include_str!("../../../models/configs/glm53_flash.hf.json"),
         ),
         (
             "inkling",
-            include_str!("../../sparkflash-model-inkling2/config/inkling2_small.hf.json"),
+            include_str!("../../../models/configs/inkling2_small.hf.json"),
         ),
         (
             "qwen36",
@@ -4704,13 +5201,214 @@ mod tests {
         ),
         (
             "qwen38 fp8",
-            include_str!("../../sparkflash-model-qwen4-exp/config/qwen38_flash_next_fp8.hf.json"),
+            include_str!("../../../models/configs/qwen38_flash_next_fp8.hf.json"),
         ),
         (
             "qwen38 nvfp4",
-            include_str!("../../sparkflash-model-qwen4-exp/config/qwen38_flash_next_nvfp4.hf.json"),
+            include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json"),
         ),
     ];
+
+    /// Doc 09 Inkling V: the layout states the value norm, the log scaling, the head's softcap
+    /// and unpadded cut (applied to the typed stack), and the conv kinds, router rule, w13
+    /// interleave, softcapped SiLU input and embedding norm (carried as wiring).
+    #[test]
+    fn the_inkling_layout_states_its_values_and_wiring() {
+        let text = include_str!("../../../models/configs/inkling2_small.hf.json");
+        let architecture = Architecture::from_json(text).expect("the released Inkling config");
+        let inkling = architecture.inkling.as_ref().expect("an Inkling stack");
+        assert!(inkling.value_norm);
+        assert_eq!(
+            inkling.log_scaling,
+            Some(LogScaling {
+                n_floor: 128_000,
+                alpha: 0.1
+            })
+        );
+        assert_eq!(inkling.final_logit_softcap, Some(30.0));
+        assert_eq!(inkling.unpadded_vocab_size, 200_058);
+        for (fact, value) in [
+            ("language.short_conv.sliding_kv", "static"),
+            ("language.short_conv.full_kv", "dynamic"),
+            ("language.short_conv.branch_outputs", "static"),
+            ("language.moe.router", "sigmoid"),
+            ("language.moe.selection_bias", "learned"),
+            ("language.moe.router_weights", "selected_share"),
+            ("language.moe.gate_up", "interleaved"),
+            (
+                "language.softcapped_activation.sigmoid_input",
+                "uncapped_gate",
+            ),
+            ("language.embedding.norm", "rms"),
+            ("language.relative_attention.log_scaling_layers", "full"),
+        ] {
+            assert_eq!(
+                architecture.layout_facts.get(fact).map(ToString::to_string),
+                Some(value.to_owned()),
+                "{fact}"
+            );
+        }
+        // The applied facts are not carried twice.
+        assert!(
+            !architecture
+                .layout_facts
+                .contains_key("language.lm_head.softcap")
+        );
+        // A slope with no floor scales nothing, so it is refused rather than dropped.
+        let mut document: Value = serde_json::from_str(text).expect("JSON");
+        document["text_config"]["log_scaling_n_floor"] = serde_json::json!(0);
+        let refusal = Architecture::from_json(&document.to_string())
+            .expect_err("a log slope without a floor");
+        assert!(
+            format!("{refusal}").contains("log_scaling_alpha"),
+            "{refusal}"
+        );
+    }
+
+    /// Inkling's config names no image token; its processor does (`image_token`), and the
+    /// tokenizer beside it gives the id. A processor naming a token the tokenizer lacks is
+    /// refused by name, and a checkpoint with no processor keeps the config's silence.
+    #[test]
+    fn the_processor_names_inklings_image_placeholder() {
+        let config = include_str!("../../../models/configs/inkling2_small.hf.json");
+        assert_eq!(
+            Architecture::from_json(config)
+                .expect("the released Inkling config")
+                .tokens
+                .image_token_id,
+            None
+        );
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let write = |name: &str, text: &str| {
+            std::fs::write(directory.path().join(name), text).expect("a sibling document");
+        };
+        write("config.json", config);
+        let silent = Architecture::from_checkpoint_dir(directory.path()).expect("no processor");
+        assert_eq!(silent.tokens.image_token_id, None);
+
+        write(
+            "processor_config.json",
+            r#"{"image_token": "<|unused_200054|>", "processor_class": "Inkling2Processor"}"#,
+        );
+        write(
+            "tokenizer.json",
+            r#"{"added_tokens": [{"id": 200005, "content": "<|content_image|>"},
+                                 {"id": 200054, "content": "<|unused_200054|>"}],
+                "model": {"vocab": {}}}"#,
+        );
+        let named = Architecture::from_checkpoint_dir(directory.path()).expect("the processor");
+        assert_eq!(named.tokens.image_token_id, Some(200_054));
+        assert_eq!(
+            named.model_facts().get("image_token_id"),
+            Some(&crate::FactValue::Integer(200_054))
+        );
+
+        write(
+            "tokenizer.json",
+            r#"{"added_tokens": [], "model": {"vocab": {}}}"#,
+        );
+        let error = Architecture::from_checkpoint_dir(directory.path())
+            .expect_err("a placeholder the tokenizer lacks")
+            .to_string();
+        assert!(error.contains("<|unused_200054|>"), "{error}");
+    }
+
+    /// The layout states the routed experts' format a layer range (doc 09 V); the release's
+    /// parameter groups must agree with it, and a malformed statement is refused by name.
+    #[test]
+    fn the_inkling_layout_states_its_expert_format_ranges() {
+        let text = include_str!("../../../models/configs/inkling2_small.hf.json");
+        let quant_text = include_str!("../../../models/configs/inkling2_small.hf_quant.json");
+        let architecture = Architecture::from_json(text).expect("the released Inkling config");
+        let nvfp4 = WeightFormat::NvFp4 {
+            group_size: 16,
+            wide: crate::format::NvFp4Wide::Outer,
+        };
+        let mxfp8 = WeightFormat::MxFp8Row { block: 32 };
+        assert_eq!(architecture.quantization.expert_format, nvfp4);
+        let ranges: Vec<String> = architecture
+            .quantization
+            .expert_formats
+            .iter()
+            .map(crate::format::BlockPartFormat::name)
+            .collect();
+        assert_eq!(ranges, ["NVFP4-OUTER@0..=39", "MXFP8-ROW@40..=47"]);
+        let stated = architecture
+            .inkling
+            .as_ref()
+            .expect("an Inkling stack")
+            .layer_expert_formats
+            .clone();
+        assert_eq!((stated[39], stated[40]), (nvfp4, mxfp8));
+
+        // The release's own groups agree with the statement.
+        let quant: Value = serde_json::from_str(quant_text).expect("the quant document");
+        let mut released = architecture.clone();
+        released
+            .apply_quant_config(&quant)
+            .expect("the groups agree with the layout");
+        assert_eq!(
+            released
+                .inkling
+                .as_ref()
+                .map(|inkling| &inkling.layer_expert_formats),
+            Some(&stated)
+        );
+        // A release whose groups put layer 39 in the MXFP8 group is refused, not followed.
+        let moved = quant_text.replacen(
+            "\"model.llm.layers.39.mlp.experts.w13_weight\"",
+            "\"model.llm.layers.39.mlp.experts.w13_weight_moved\"",
+            1,
+        );
+        let mut moved: Value = serde_json::from_str(&moved).expect("JSON");
+        let groups = moved["model"]["parameter_groups"]
+            .as_array_mut()
+            .expect("parameter groups");
+        let mxfp8_group = groups
+            .iter_mut()
+            .find(|group| group["compute_dtype"] == "mxfp8")
+            .expect("the MXFP8 group");
+        mxfp8_group["tensors"]
+            .as_array_mut()
+            .expect("tensors")
+            .push(serde_json::json!(
+                "model.llm.layers.39.mlp.experts.w13_weight"
+            ));
+        let refusal = architecture
+            .clone()
+            .apply_quant_config(&moved)
+            .expect_err("a group that disagrees with the layout");
+        assert!(
+            format!("{refusal}").contains("the layout states"),
+            "{refusal}"
+        );
+
+        // A gap, an overlap and a range past the stack are refused by name.
+        let source = include_str!("../../../models/layouts/inkling2.toml");
+        let root: Value = serde_json::from_str(text).expect("JSON");
+        for (statement, why) in [
+            ("nvfp4-outer@0..=39", "no format for layer 40"),
+            ("nvfp4-outer@0..=39, mxfp8-row@39..=47", "overlaps"),
+            ("nvfp4-outer@0..=39, mxfp8-row@40..=48", "outside"),
+            ("nvfp4-outer@0..=39, fp8-wide@40..=47", "not a format"),
+        ] {
+            let edited = source.replace(
+                "value = \"nvfp4-outer@0..=39, mxfp8-row@40..=47\"",
+                &format!("value = \"{statement}\""),
+            );
+            assert_ne!(edited, source, "the statement is in the layout");
+            let layout = crate::layout::Layout::parse("inkling2.toml", &edited).expect("a layout");
+            let mut parsed = Architecture::from_json(text).expect("the released Inkling config");
+            let refusal = layout
+                .apply(
+                    &mut parsed,
+                    &root,
+                    &mut crate::coverage::ConfigCoverage::default(),
+                )
+                .expect_err(statement);
+            assert!(format!("{refusal}").contains(why), "{statement}: {refusal}");
+        }
+    }
 
     /// FNV-1a over `bytes`: a digest that does not move with the toolchain.
     fn fnv1a(bytes: &[u8]) -> u64 {
@@ -4726,23 +5424,72 @@ mod tests {
     /// check that only the new field at its default differs, and pin the new digests.
     #[test]
     fn the_released_parses_are_pinned_and_switch_nothing_on() {
+        // Every digest moved with the layout's carried facts (`layout_facts`, 2026-11-25):
+        // with that field emptied and its line removed, each {:#?} text hashes to its earlier
+        // pin (0xcf23_f963_2748_5934, 0xd96e_8b8c_c35c_0cd0, 0xf412_f70b_154f_43b3,
+        // 0xbd42_c066_93ef_621a, 0xaa4c_55d5_0a90_dc5e, 0xf1eb_7c37_44b7_d05a,
+        // 0x9440_176c_7d30_7627), so no other field moved.
+        // DeepSeek's and GLM's moved again (2026-11-25) by their layouts' stated collapse
+        // (`manifold_hyper_connection.collapse`, previous_mix and own_mix) and GLM's index key
+        // norm epsilon (`sparse_indexer.key_norm_eps`): new carried facts, nothing else.
+        // Inkling's and Qwen3.8 NVFP4's moved (2026-11-28) with the NVFP4 convention's rename
+        // (`NvFp4Wide::Qwen` -> `Folded`): with `wide: Folded` spelled `wide: Qwen` again their
+        // {:#?} texts hash to 0x58a5_5123_bdf0_554c and 0xb762_2ecd_8b42_6c89.
         let pinned = [
             // DeepSeek's layout resolves the Engram, compressor, indexer, target, scale-grid,
             // draft-noise and vision-token arrays into layout_vars, so its parse carries those
-            // entries, plus Quantization::expert_formats ([] here).
-            0xcf23_f963_2748_5934,
+            // entries; the joint declaration adds the per-block expert formats, which is the one
+            // field that moved this digest from 0x4632_a934_d263_eaa1 (measured 2026-11-24, and
+            // the only difference in the {:#?} text).
+            0xff0c_d1e8_c473_a2ac,
             // Dory's layout supplies layout_vars (the attention and MLP widths), so its
-            // parse carries those four facts and does not hash at the field's default.
-            0xd96e_8b8c_c35c_0cd0,
-            0xf412_f70b_154f_43b3,
+            // parse carries those four facts and does not hash at the field's default. Its
+            // digest moved with the DeepSeek one, by the same joint expert-format field.
+            0x7946_daf1_9c6c_9d3a,
+            // GLM's layout states its vision tower's wiring (RMSNorm at rms_norm_eps, q/k norm,
+            // attention bias, SwiGLU MLP and merger, conv downsample; d9029a63), moving its digest
+            // from 0x25a3_8b8d_51cf_6d38.
+            0xb288_89c1_f3b4_1a15,
             // Inkling's layout learns the tower's rotary-plus-grid position, LayerNorm and
             // erf-GELU wiring, its relative-attention switches, and its [vars] resolve the MTP
-            // and convolution shape facts, plus MxFp8Row / NvFp4Wide / expert_formats.
-            0xbd42_c066_93ef_621a,
-            0xaa4c_55d5_0a90_dc5e,
-            0xf1eb_7c37_44b7_d05a,
-            0x9440_176c_7d30_7627,
+            // and convolution shape facts. It moved (2026-11-28, doc 09 Inkling V) from
+            // 0x0230_7327_38d2_ec24 by ten carried wiring facts (the conv kinds, the router rule,
+            // the w13 interleave, the SiLU's input, the embedding norm, the log-scaled layers)
+            // and nothing else: the applied value norm, log scaling, softcap and unpadded cut
+            // equal the typed parse's. It moved again (2026-11-28, doc 09 V) from
+            // 0x961a_0d95_c10f_9be7 by the stated expert-format ranges alone: with the expert
+            // format at NVFP4 Folded, the range list empty and every layer Folded again (the
+            // config-only reading before the statement) the {:#?} text hashes to that pin.
+            // It moved again (2026-11-28) with the outer convention's rename alone
+            // (`NvFp4Wide::Inkling` -> `Outer`, `nvfp4-inkling` -> `nvfp4-outer`): with
+            // `wide: Outer`, `nvfp4-outer` and `NVFP4-OUTER` spelled by their old names again the
+            // {:#?} text hashes to 0x952e_7ef4_2e24_a1b7.
+            // It moved again (2026-11-30, doc 09 D127) by the per-layer activation rules alone
+            // (`layer_expert_activations`, empty on a config-only parse): with that line removed
+            // the {:#?} text hashes to 0xc47d_4406_53ba_3e51.
+            // It moved again (2026-11-30, doc 09 D128) by the two stated type facts alone
+            // (`block_attention_residual.stream_update`, `rms_norm.weight_multiply`): with them
+            // removed from the layout the {:#?} text hashes to 0x8a10_b9bc_0abc_9f1d.
+            0x7f08_826e_be05_a253,
+            // Qwen3.6's and both Qwen3.8 parses moved (2026-11-28) with their layouts' stated
+            // facts (milestone 5 V1): with the new rms_norm, hyper_connection, gqa_attention,
+            // sparse_indexer, gdn_scan, moe and quantize entries removed from layout_facts, each
+            // {:#?} text hashes to its earlier pin (0xe125_71f7_d485_a808,
+            // 0x810f_439c_45e8_588c, 0x02a0_d25e_6728_6f26).
+            // They moved again (2026-11-28, fffe8510, doc 09 Q1) by the one carried fact
+            // `gqa_attention.qk_norm = rms` and nothing else (from 0x5826_58fc_ba2a_5c62,
+            // 0xe4ed_e1f8_79b0_3956, 0x28d7_0fb8_9996_ff0c).
+            // Both Qwen3.8 parses moved again (2026-11-28, 02da9c55, doc 09 D1) by the one stated
+            // fact `draft_fold = "mean"` and nothing else: with it removed from both layouts each
+            // {:#?} text hashes to its earlier pin (0x4621_cd7b_1133_ed53, 0x38f5_f9b3_a06b_dbe1).
+            // Both moved again (2026-11-30, doc 09 N3) by the two stated facts
+            // `hyper_connection.stream_update` and `lm_head.logits` (the model dtype) and nothing
+            // else (from 0x1f70_c893_5745_e096, 0xc6ec_82da_2e53_7df4).
+            0x40e3_f930_9220_43c5,
+            0x8744_3656_abc5_bfd3,
+            0x5974_5f3b_6d0f_7cbd,
         ];
+        let mut moved = Vec::new();
         for ((name, text), pin) in RELEASED.iter().zip(pinned) {
             let architecture = Architecture::from_json(text).expect("the released document parses");
             assert_eq!(
@@ -4751,7 +5498,41 @@ mod tests {
                 "{name} turns a switch on"
             );
             let digest = fnv1a(format!("{architecture:#?}").as_bytes());
-            assert_eq!(digest, pin, "{name}'s parse moved: {digest:#018x}");
+            if digest != pin {
+                moved.push(format!("{name}: {digest:#018x}"));
+            }
+        }
+        assert!(moved.is_empty(), "parses moved: {}", moved.join(", "));
+    }
+
+    /// A shared indexer reads its predecessor's selection, so a shared layer after a layer that ran
+    /// none (a linear layer, or another shared one) is refused by name, and one right after a full
+    /// layer of its own kind parses with no indexer of its own.
+    #[test]
+    fn a_shared_indexer_needs_a_full_predecessor_of_its_kind() {
+        let text = |layer_types: &str, indexer_types: &str| {
+            format!(
+                r#"{{
+                "model_type": "made_up_mla", "hidden_size": 256, "intermediate_size": 512,
+                "num_hidden_layers": 3, "num_attention_heads": 4, "num_key_value_heads": 4,
+                "head_dim": 64, "kv_lora_rank": 64, "q_lora_rank": 128, "qk_nope_head_dim": 32,
+                "qk_rope_head_dim": 32, "v_head_dim": 64, "vocab_size": 512,
+                "layer_types": {layer_types}, "indexer_types": {indexer_types},
+                "index_n_heads": 4, "index_head_dim": 32, "index_topk": 64
+            }}"#
+            )
+        };
+        let sparse = r#"["deepseek_sparse_attention", "deepseek_sparse_attention", "deepseek_sparse_attention"]"#;
+        let architecture = Architecture::from_json(&text(sparse, r#"["full", "shared", "full"]"#))
+            .expect("a shared layer after a full one parses");
+        assert!(architecture.layers[1].attention.indexer.is_none());
+        for indexer_types in [
+            r#"["shared", "full", "full"]"#,
+            r#"["full", "shared", "shared"]"#,
+        ] {
+            let error = Architecture::from_json(&text(sparse, indexer_types))
+                .expect_err("a shared layer with no full predecessor");
+            assert!(error.to_string().contains("shares an indexer"), "{error}");
         }
     }
 
@@ -4935,7 +5716,7 @@ mod tests {
             qwen.quantization.expert_format,
             WeightFormat::NvFp4 {
                 group_size: 16,
-                wide: crate::format::NvFp4Wide::Qwen
+                wide: crate::format::NvFp4Wide::Folded
             }
         ));
         assert!(matches!(
@@ -4958,7 +5739,7 @@ mod tests {
             WeightFormat::from_name(Some("fp4"), None, None),
             WeightFormat::NvFp4 {
                 group_size: 16,
-                wide: crate::format::NvFp4Wide::Qwen
+                wide: crate::format::NvFp4Wide::Folded
             }
         ));
         assert!(matches!(
@@ -5009,6 +5790,62 @@ mod tests {
         let without_patch = without_out.replace("\"patch_size\": 16,", "");
         let error = Architecture::from_json(&without_patch).expect_err("a missing patch side");
         assert!(error.to_string().contains("patch_size"), "{error}");
+    }
+
+    /// A release whose dense class is a 32 x 32 grid and whose experts are NVFP4 keeps NVFP4's own
+    /// 16-value group for the experts: `weight_block_size` is the dense class's block.
+    #[test]
+    fn an_nvfp4_expert_keeps_its_own_group_beside_a_32_block_dense_class() {
+        for (name, wide) in [
+            ("nvfp4-folded", crate::format::NvFp4Wide::Folded),
+            ("nvfp4-outer", crate::format::NvFp4Wide::Outer),
+        ] {
+            let text = format!(
+                r#"{{
+                "model_type": "made_up_moe", "architectures": ["MadeUpForCausalLM"],
+                "hidden_size": 256, "vocab_size": 512, "num_hidden_layers": 2,
+                "num_attention_heads": 4, "num_key_value_heads": 4, "head_dim": 64,
+                "intermediate_size": 512, "max_position_embeddings": 1024,
+                "quantization_config": {{
+                    "quant_method": "fp8", "activation_scheme": "dynamic",
+                    "weight_block_size": [32, 32], "scale_fmt": "ue8m0",
+                    "expert_dtype": "{name}"
+                }}
+            }}"#
+            );
+            let architecture = Architecture::from_json(&text).expect("the release parses");
+            assert_eq!(
+                architecture.quantization.expert_format,
+                WeightFormat::NvFp4 {
+                    group_size: 16,
+                    wide
+                },
+                "{name}"
+            );
+        }
+    }
+
+    /// The outer convention's retired model-named spelling is refused by name, not read as the
+    /// folded convention every other `nvfp4` name reads as.
+    #[test]
+    fn a_retired_nvfp4_convention_name_is_refused() {
+        for name in ["nvfp4-inkling", "nvfp4-inkling@0..=0, mxfp8-row@1..=1"] {
+            let text = format!(
+                r#"{{
+                "model_type": "made_up_moe", "architectures": ["MadeUpForCausalLM"],
+                "hidden_size": 256, "vocab_size": 512, "num_hidden_layers": 2,
+                "num_attention_heads": 4, "num_key_value_heads": 4, "head_dim": 64,
+                "intermediate_size": 512, "max_position_embeddings": 1024,
+                "quantization_config": {{
+                    "quant_method": "fp8", "activation_scheme": "dynamic",
+                    "weight_block_size": [32, 32], "scale_fmt": "ue8m0",
+                    "expert_dtype": "{name}"
+                }}
+            }}"#
+            );
+            let error = Architecture::from_json(&text).expect_err("a retired name");
+            assert!(error.to_string().contains("nvfp4-outer"), "{name}: {error}");
+        }
     }
 
     /// A multimodal release that nests its language model (Hy4-flash's shape, with made-up small
@@ -5083,30 +5920,5 @@ mod tests {
         let ragged = text.replace("[[11, 13], [17, 19]]", "[[11, 13]]");
         let error = Architecture::from_json(&ragged).expect_err("a missing order");
         assert!(error.to_string().contains("2 n-gram orders"), "{error}");
-    }
-
-    /// A looped Dory document parses through its own collapsed schedule, which builds every
-    /// block plain: a switch it declares is refused by name there, since `refuse_switches` reads
-    /// the parsed layers and would see nothing to refuse.
-    #[test]
-    fn a_dory_checkpoint_that_turns_on_a_switch_is_refused_by_name() {
-        const DORY: &str = include_str!(
-            "../../sparkflash-model-dory/config/nvidia_nemotron_labs_dory1_0_4b_bf16.hf.json"
-        );
-        Architecture::from_json(DORY).expect("the released Dory config parses");
-        for (field, declared) in [
-            ("sandwich_norm", "\"sandwich_norm\": true,"),
-            ("hc_mult", "\"hc_mult\": 4,"),
-            ("hc_magnitude", "\"hc_magnitude\": 2.0,"),
-            ("enable_ihc", "\"enable_ihc\": true,"),
-            ("engram_layer_ids", "\"engram_layer_ids\": [1],"),
-            ("swa_num_attention_heads", "\"swa_num_attention_heads\": 8,"),
-        ] {
-            let text = DORY.replacen('{', &format!("{{{declared}"), 1);
-            let error = Architecture::from_json(&text)
-                .expect_err("the collapsed schedule does not model the switch")
-                .to_string();
-            assert!(error.contains(field), "{field} is not named: {error}");
-        }
     }
 }

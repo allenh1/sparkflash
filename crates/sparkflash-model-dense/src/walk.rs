@@ -46,25 +46,17 @@ use super::{
     TOKEN_DECODE, floats, head as dense_head, head_choices as dense_head_choices,
 };
 
-/// The refusal for a sequence whose recurrent state has no arena to restore it from. The remedy
-/// is the runtime's switch, which reads `on`/`off`, not `1`.
-const NO_ARENA: &str =
-    "the sequence has recurrent state but no rewind arena; set SPARKFLASH_REWIND=on to keep one";
-
 /// The dense arm, exposed to the shared runtime as a Walk: the runtime's walk over [Shared].
 pub type DenseWalk = PlanWalk<Shared>;
 
-/// The wide policy the existing loop uses for a pass shape.
+/// The wide policy a pass shape takes: the arm's policy for every pass.
 ///
-/// A token or verify step passes none: the row GEMV takes at most
-/// [sparkflash_ops::gemv::GEMV_MAX_BATCH] rows a launch, so a step that batches nine or more runs
-/// the same per-row sum as a lone row and a member's bits never depend on its peers. Only a bulk
-/// or paired prompt pass takes the arm's [`WidePolicy::DENSE`].
-pub(crate) fn policy_for_kind(kind: PassKind, policy: Option<WidePolicy>) -> Option<WidePolicy> {
-    match kind {
-        PassKind::TokenRows | PassKind::Verify { .. } => None,
-        PassKind::Bulk { .. } | PassKind::Paired { .. } => policy,
-    }
+/// [`WidePolicy::DENSE`] keeps the row GEMV at eight rows or fewer, so a one-row or four-lane
+/// decode step still runs the kernel its bits were recorded under; a step that batches nine or
+/// more rows takes the shared wide tile, as the policy says. Passing `None` here would hide the
+/// tile from exactly those steps.
+pub(crate) fn policy_for_kind(_kind: PassKind, policy: Option<WidePolicy>) -> Option<WidePolicy> {
+    policy
 }
 
 /// The dense walk for `shared`'s weights and `capacity` lanes, for the tick engine's thread.
@@ -80,9 +72,6 @@ impl PlanLane for DenseLane {
 
     fn save(&mut self, at: usize) -> Result<(), BackendError> {
         let live = self.linear_regions();
-        if self.checkpoint.is_none() && !live.is_empty() {
-            return Err(BackendError::new(DEVICE, NO_ARENA));
-        }
         if let Some(checkpoint) = self.checkpoint.as_mut() {
             checkpoint
                 .save(&self.shared.cuda, None, &live, at)
@@ -92,11 +81,8 @@ impl PlanLane for DenseLane {
     }
 
     fn restore(&mut self, to: usize) -> Result<(), BackendError> {
-        let live = self.linear_regions();
-        if self.checkpoint.is_none() && !live.is_empty() {
-            return Err(BackendError::new(DEVICE, NO_ARENA));
-        }
         if let Some(checkpoint) = &self.checkpoint {
+            let live = self.linear_regions();
             checkpoint
                 .restore(&self.shared.cuda, None, &live, to)
                 .map_err(|error| BackendError::new(DEVICE, format!("the rewind point: {error}")))?;
@@ -127,7 +113,6 @@ impl PlanHost for Shared {
         passes: PassMask::ALL,
         segments: Segments::Many,
         state: StateKind::Both,
-        group: State::Native("a tensor-parallel group over the shared RDMA exchange"),
         // The arm's own four rows, word for word the declaration in
         // `sparkflash_model::ARM_LEDGERS`; a test below holds them equal. The token row is the
         // same constant the profile check that refuses `decode.tensor_cores = true` reads.
@@ -169,11 +154,6 @@ impl PlanHost for Shared {
 
     fn drafter(_: &Arc<Self>) -> Result<Self::Drafter, BackendError> {
         Ok(Absent("dense has no draft head"))
-    }
-
-    /// A checkpoint's end-of-sequence token ends the reply: the head answers `None` for it.
-    fn ends(&self, token: u32) -> bool {
-        self.eos.contains(&token)
     }
 
     fn mode(&self, pass: PlanPass, _rows: usize) -> Option<WidePolicy> {
@@ -601,18 +581,17 @@ mod tests {
         assert_eq!(architecture.hidden_size, 1024);
         assert_eq!(architecture.layers.len(), 2);
     }
-    /// Token and verify steps take the row GEMV whatever the arm's policy is, so a member's
-    /// bits are its lone row's at any lane count; a prompt pass takes the wide policy.
     #[test]
-    fn token_steps_keep_the_row_gemv_at_every_lane_count() {
+    fn every_pass_routes_to_the_dense_policy() {
         let policy = Some(WidePolicy::DENSE);
-        assert_eq!(policy_for_kind(PassKind::TokenRows, policy), None);
-        assert_eq!(policy_for_kind(PassKind::Verify { rows: 4 }, policy), None);
-        assert_eq!(policy_for_kind(PassKind::Bulk { rows: 1 }, policy), policy);
-        assert_eq!(
-            policy_for_kind(PassKind::Paired { chunks: 2 }, policy),
-            policy
-        );
+        for kind in [
+            PassKind::TokenRows,
+            PassKind::Verify { rows: 4 },
+            PassKind::Bulk { rows: 1 },
+            PassKind::Paired { chunks: 2 },
+        ] {
+            assert_eq!(policy_for_kind(kind, policy), policy, "{kind:?}");
+        }
     }
 
     /// The policy's own threshold is dense's legacy input: eight rows or fewer keep the row
@@ -643,7 +622,7 @@ mod tests {
         assert_eq!(
             route_fp8(Some(WidePolicy::DENSE), columns, inner, 9),
             Route::Wide,
-            "nine FP8 rows take q4p_dense_fp8"
+            "nine FP8 rows take bulk_dense_fp8"
         );
         assert_eq!(
             route_bf16(None, columns, inner, 9),

@@ -66,8 +66,8 @@ fn route(cuda: &Cuda, logits: &[f32], topk: usize) -> (Vec<i32>, Vec<f32>, Vec<f
     cuda.copy_htod(&indices, &vec![index_bytes; topk * 4])
         .expect("poison indices");
     let (_, kernel) = cuda
-        .load_named(embedded_moe_cubin(), "q4e_router")
-        .expect("the cubin carries q4e_router");
+        .load_named(embedded_moe_cubin(), "token_router")
+        .expect("the cubin carries token_router");
     cuda.launch(
         kernel,
         (1, 1, 1),
@@ -205,7 +205,7 @@ fn the_selection_survives_the_accumulator_reset_that_follows_it() {
     let indices = cuda.alloc(topk * 4, &mut total).expect("indices");
     let accumulator = cuda.alloc(10240, &mut total).expect("accumulator");
     let (_, kernel) = cuda
-        .load_named(embedded_moe_cubin(), "q4e_router")
+        .load_named(embedded_moe_cubin(), "token_router")
         .expect("router");
     cuda.launch(
         kernel,

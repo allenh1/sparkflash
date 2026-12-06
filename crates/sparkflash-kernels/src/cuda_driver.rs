@@ -107,10 +107,11 @@ fn pdl_enabled() -> bool {
 }
 
 /// Whether a kernel launches with programmatic stream serialization: the opt kernels, the
-/// Qwen4-Exp pack's q4e (token) and q4p (tensor-core) kernels, Dory's dory kernels and
-/// Inkling-2's inkling kernels. Every one opens with griddepcontrol.launch_dependents +
-/// griddepcontrol.wait (OPT_PDL_ENTRY), or issues only constant weight loads between the two, so
-/// it reads and writes nothing before the previous grid has completed and stream order holds.
+/// shared token (`token_`) and tensor-core bulk (`bulk_`) kernels, Dory's dory kernels and the
+/// relative-attention stack's kernels (first served by Inkling-2). Every one opens with
+/// griddepcontrol.launch_dependents + griddepcontrol.wait (OPT_PDL_ENTRY), or issues only
+/// constant weight loads between the two, so it reads and writes nothing before the previous grid
+/// has completed and stream order holds.
 fn programmatic(kernel: &Kernel) -> bool {
     PROGRAMMATIC_PREFIXES
         .iter()
@@ -120,7 +121,24 @@ fn programmatic(kernel: &Kernel) -> bool {
 
 /// The kernel name prefixes [programmatic] launches with programmatic stream serialization;
 /// tests/pdl_entry.rs holds every such kernel in kernels/ to the dependency wait.
-pub const PROGRAMMATIC_PREFIXES: [&str; 5] = ["opt_", "q4e_", "q4p_", "dory_", "inkling_"];
+///
+/// The last six are the relative-attention stack's (relative attention, the short convolutions,
+/// the block-attention residual, the drafter's stages, the softcapped epilogues and the scaled
+/// experts). `short_conv` and `block_residual` carry no underscore because the stack's plain
+/// `short_conv` and `block_residual` kernels launch programmatically too; no other kernel starts
+/// with any of the six.
+pub const PROGRAMMATIC_PREFIXES: [&str; 10] = [
+    "opt_",
+    "token_",
+    "bulk_",
+    "dory_",
+    "relative_attn_",
+    "short_conv",
+    "block_residual",
+    "draft_",
+    "epilogue_",
+    "expert_",
+];
 
 /// The driver's CUresult names, so a report says OUT_OF_MEMORY rather than 2.
 fn name(code: CuResult) -> String {
@@ -794,8 +812,21 @@ pub fn cubin_path(dir: &Path, name: &str) -> Result<PathBuf, String> {
             })?
             .cubin_names()
     };
+    // A rows-family stem resolves at this process's installed width first, so a plan of another
+    // width never loads a build whose compiled-in row stride is the released arm's. The plain name
+    // stays as the fallback: a cubin that is not part of the rows family keeps one build.
     let mut tried = Vec::new();
+    let mut order: Vec<String> = Vec::with_capacity(candidates.len() * 2);
     for candidate in candidates {
+        let family = crate::rows_family::stem(candidate);
+        if !order.contains(&family) {
+            order.push(family);
+        }
+        if *candidate != crate::rows_family::stem(candidate) {
+            order.push((*candidate).to_owned());
+        }
+    }
+    for candidate in &order {
         let path = dir.join(format!("{candidate}.cubin"));
         if path.is_file() {
             return Ok(path);
@@ -3531,62 +3562,6 @@ impl Cuda {
         ))
     }
 
-    /// Loads every named symbol from a single `CUmodule` loaded once from `cubin`.
-    pub fn load_named_batch(
-        &self,
-        cubin: &[u8],
-        names: &[&'static str],
-    ) -> Result<(Module, Vec<Kernel>), String> {
-        let Some((&first, rest)) = names.split_first() else {
-            return Err("load_named_batch: empty symbol list".to_string());
-        };
-        let image = self
-            .modules
-            .lock()
-            .map_err(|error| format!("module cache lock: {error}"))?
-            .intern(cubin);
-        let (module, first_fn) = self.load_function(cubin, first)?;
-        let mut kernels = Vec::with_capacity(names.len());
-        kernels.push(Kernel {
-            function: first_fn,
-            shared_bytes: 0,
-            name: first,
-        });
-        let get: libloading::Symbol<
-            unsafe extern "C" fn(*mut CuFunction, CuModule, *const i8) -> CuResult,
-        > = self.sym(b"cuModuleGetFunction")?;
-        for &name in rest {
-            let cached = self
-                .modules
-                .lock()
-                .map_err(|error| format!("module cache lock: {error}"))?
-                .function(image, name);
-            let function = if let Some((_, cached_fn)) = cached {
-                cached_fn
-            } else {
-                let cname = std::ffi::CString::new(name).map_err(|e| e.to_string())?;
-                let mut func: CuFunction = std::ptr::null_mut();
-                // SAFETY: `module` is a live CUmodule loaded from `cubin`, and `cname` is NUL-terminated.
-                let r = unsafe { get(&mut func, module, cname.as_ptr().cast()) };
-                if r != 0 {
-                    return Err(format!("cuModuleGetFunction({name}) failed: {r}"));
-                }
-                self.modules
-                    .lock()
-                    .map_err(|error| format!("module cache lock: {error}"))?
-                    .insert_function(image, name, module, func);
-                func
-            };
-            crate::open_manifest::note_kernel(cubin, name);
-            kernels.push(Kernel {
-                function,
-                shared_bytes: 0,
-                name,
-            });
-        }
-        Ok((Module(module), kernels))
-    }
-
     /// Loads the router's stage-two top-6 merge kernel from the router cubin.
     ///
     /// Stage two is a second symbol in the same cubin as [KernelId::MoeRouter]. It is not a new
@@ -4265,7 +4240,23 @@ impl Cuda {
             return self.graph_segment_launch(mode, kernel, grid, block, args);
         }
         self.launch_kernel(std::ptr::null_mut(), kernel, grid, block, args)
-            .map_err(|r| format!("cuLaunchKernel failed: {r}"))
+            .map_err(|r| {
+                // A refused launch names the kernel and the geometry it was given: the driver's
+                // code alone cannot say which of a stage's launches failed, and a run that reports
+                // only the code sends its reader to the caller's neighbour.
+                format!(
+                    "cuLaunchKernel failed: {r} on {} (grid {}x{}x{}, block {}x{}x{}, {} B \
+                     shared)",
+                    kernel.name,
+                    grid.0,
+                    grid.1,
+                    grid.2,
+                    block.0,
+                    block.1,
+                    block.2,
+                    kernel.shared_bytes
+                )
+            })
     }
 
     /// Queues one launch on `stream`, with programmatic stream serialization when the kernel
@@ -5097,7 +5088,10 @@ impl Cuda {
                 note_sync(started.elapsed().as_nanos() as u64);
             }
             if r != 0 {
-                return Err(format!("cuCtxSynchronize failed: {r}"));
+                return Err(format!(
+                    "cuCtxSynchronize failed: {r} after {}",
+                    kernel.name
+                ));
             }
             self.completed
                 .store(self.issued.load(Ordering::Relaxed), Ordering::Relaxed);

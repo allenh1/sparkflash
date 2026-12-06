@@ -18,7 +18,7 @@
 //! from that checkpoint's `config.json` and the layout, at the same world and rank, and requires
 //! the plan to reproduce every model value, every device-bound tensor (name, shape, format, rank
 //! slice and bytes) and the exact kernel symbol set. The fixture is the gzipped rank-0 manifest
-//! from that baseline run (`tests/data/deepseek-v41-manifest-r0.jsonl.gz`).
+//! from the baseline run; see `docs/engine/m2a-baseline-20261122.md`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -103,9 +103,16 @@ fn the_plan_reproduces_the_deepseek_baseline_manifest() {
             );
         }
     }
+    // The plan also carries facts the value object reads only through a part and never
+    // serializes for the released stack: the MLA latent's widths (read by the absorbed form) and
+    // the layout's wiring facts under `language.`. Each is named here; any other fact the
+    // baseline lacks is a difference.
+    const PLAN_ONLY: [&str; 2] = ["kv_lora_rank", "v_head_dim"];
+    let plan_only = |name: &str| PLAN_ONLY.contains(&name) || name.starts_with("language.");
     let plan_model: BTreeMap<String, serde_json::Value> = plan
         .model_facts()
         .iter()
+        .filter(|(name, _)| !(plan_only(name) && !baseline_model.contains_key(*name)))
         .map(|(name, value)| (name.clone(), fact_json(value)))
         .collect();
     assert_eq!(
@@ -188,26 +195,31 @@ fn the_plan_reproduces_the_deepseek_baseline_manifest() {
     let additions: BTreeSet<&str> = [
         ("b12x_mxfp4_moe_sm121", Part::Moe),
         ("b12x_mxfp8_dense_sm121", Part::DenseGemm),
-        ("b12x_mxfp8_dense_split_k_sm121", Part::DenseGemm),
-        ("b12x_mxfp8_dense_par_k_sm121", Part::DenseGemm),
-        ("b12x_mxfp8_dense_tile_sm121", Part::DenseGemm),
-        ("b12x_mxfp8_dense_warp_sm121", Part::DenseGemm),
-        ("b12x_mxfp8_dense_m1_sm121", Part::DenseGemm),
-        ("b12x_bf16a_mxfp8w_dense_sm121", Part::DenseGemm),
         ("b12x_mxfp8_wo_a_sm121", Part::DenseGemm),
         ("flash_mla_csa2_sm121", Part::MlaAttention),
         ("lm_head_reduce_sm121", Part::LmHead),
         // The row-scaled MXFP8 expert body the plan chooses for a checkpoint that stores its
         // routed experts one ue8m0 scale a row every 32 columns (F4).
         ("opt_mma_fp8_rowscale_f32o", Part::Moe),
+        // The drafter's norm entry that also writes the unquantised rows, for a dense class the
+        // released bodies do not read (its own cubin, so the released one keeps its bytes).
+        ("opt_draft_norm_quant_normed", Part::Mtp),
     ]
     .into_iter()
     .map(|(symbol, _part)| symbol)
     .collect();
     let missing: Vec<&String> = baseline_symbols.difference(&plan_symbols).collect();
+    // The format routes (kernels/dense_format_sm121.cu, kernels/routed_format_sm121.cu) serve a
+    // stored class the released bodies do not read, so the released run never loads them; the
+    // catalogue carries every entry so a variant checkpoint finds its own.
+    let format_route = |symbol: &str| {
+        ["dense_format_", "routed_format_"]
+            .iter()
+            .any(|prefix| symbol.starts_with(prefix))
+    };
     let extra: Vec<&String> = plan_symbols
         .difference(&baseline_symbols)
-        .filter(|symbol| !additions.contains(symbol.as_str()))
+        .filter(|symbol| !additions.contains(symbol.as_str()) && !format_route(symbol))
         .collect();
     assert!(
         missing.is_empty() && extra.is_empty(),
@@ -216,16 +228,11 @@ fn the_plan_reproduces_the_deepseek_baseline_manifest() {
     for (symbol, part) in [
         ("b12x_mxfp4_moe_sm121", Part::Moe),
         ("b12x_mxfp8_dense_sm121", Part::DenseGemm),
-        ("b12x_mxfp8_dense_split_k_sm121", Part::DenseGemm),
-        ("b12x_mxfp8_dense_par_k_sm121", Part::DenseGemm),
-        ("b12x_mxfp8_dense_tile_sm121", Part::DenseGemm),
-        ("b12x_mxfp8_dense_warp_sm121", Part::DenseGemm),
-        ("b12x_mxfp8_dense_m1_sm121", Part::DenseGemm),
-        ("b12x_bf16a_mxfp8w_dense_sm121", Part::DenseGemm),
         ("b12x_mxfp8_wo_a_sm121", Part::DenseGemm),
         ("flash_mla_csa2_sm121", Part::MlaAttention),
         ("lm_head_reduce_sm121", Part::LmHead),
         ("opt_mma_fp8_rowscale_f32o", Part::Moe),
+        ("opt_draft_norm_quant_normed", Part::Mtp),
     ] {
         assert!(
             baseline_symbols.contains(symbol) || plan_symbols.contains(symbol),

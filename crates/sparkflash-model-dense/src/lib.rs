@@ -19,16 +19,17 @@
 //! a plain residual and the head) needs no code of its own: this arm reads the shared
 //! [Architecture], resolves the checkpoint's own spelling through [sparkflash_ops::naming],
 //! uploads every tensor through [DraftUploader] and launches the shared token-image bodies through
-//! their typed [sparkflash_ops::calls]. Its prompt projections take the shared wide tile under
-//! [WidePolicy::DENSE]; decode rows keep the row GEMV.
+//! their typed [sparkflash_ops::calls]. Its projections take the shared wide tile under
+//! [WidePolicy::DENSE]; decode rows of eight or fewer keep the row GEMV, and a step that batches
+//! more takes the tile.
 //!
 //! A projection or expert stored as E4M3 codes under one BF16 inverse scale a 128 x 128 tile (the
-//! Qwen3 FP8 releases' form, `Proj::Fp8`) runs the kernels Qwen's and GLM's FP8 weights run: the
+//! Qwen3 FP8 releases' form, [Proj::Fp8]) runs the kernels Qwen's and GLM's FP8 weights run: the
 //! FP8 tensor-core tile ([Fp8Tile]) for a prompt chunk by [route_fp8], the tiled E4M3 GEMV for
 //! decode rows, and the token passes' FP8 form for the experts. Activations stay f32 in all of
 //! them, as in the host reference, which applies the same tile scales to the same codes.
 //!
-//! A routed layer runs the parts the released arms run: the one router body (`q4e_route`, any
+//! A routed layer runs the parts the released arms run: the one router body (`token_route`, any
 //! family's score, top-k, renormalisation and scale), the shared token expert passes
 //! ([TokenExperts]: the expert plan's run walk, then a gate/up and a down pass a run, in the BF16
 //! form or Qwen's NVFP4 and FP8 one) and the combine ([Combine]), with the shared expert and its
@@ -69,8 +70,8 @@ use std::sync::Arc;
 use sparkflash_kernels::checkpoint::Checkpoint;
 use sparkflash_kernels::cuda_driver::{Cuda, Deviceptr, Kernel};
 use sparkflash_kernels::images::{
-    Image, dory_cubin, moe_plan_cubin, qwen4_attn_cubin, qwen4_exp_cubin, qwen4_moe_cubin,
-    qwen4_prefill_cubin, qwen4_scan_cubin,
+    Image, bulk_prefill_cubin, bulk_scan_cubin, dory_cubin, moe_plan_cubin, token_attention_cubin,
+    token_cubin, token_experts_cubin,
 };
 use sparkflash_kernels::lane_memory::{Layout, SequenceLane, SequenceLanes};
 use sparkflash_model::architecture::{Activation, AttentionKind, Ffn, WeightFormat};
@@ -86,7 +87,7 @@ use sparkflash_ops::formats::{
     Bf16, F32 as F32Format, FormatKind, Fp8E4m3, Mat, NvFp4, PackedBf16, PackedOrder, Scales,
     Tensor, upload as upload_format,
 };
-use sparkflash_ops::gdn::{ChunkConv, ConvRows, GatedNorm, GdnChunk, GdnGeometry, gdn_qk_row};
+use sparkflash_ops::gdn::{ChunkConv, GatedNorm, GdnChunk, GdnGeometry};
 use sparkflash_ops::gemv::{
     CudaHandle, E4M3_TILE, GEMV_MAX_BATCH, GemvDevice, GpuMat, GpuMatE4m3Tile, TILED_GEMV_BLOCKS,
     TILED_GEMV_PARTIALS, gemv_e4m3_tile,
@@ -99,8 +100,8 @@ use sparkflash_ops::projection::{
     Fp8Tile, Route, WIDE_SHARED, WidePolicy, WideTile, route_bf16, route_fp8,
 };
 use sparkflash_ops::roles::{
-    Bound, Combine, ExpertRows, ExpertShape, GqaAttention, GqaRows, GqaShape, Injection, Launcher,
-    ManifoldMixer, Norm, Router, RouterRows, RouterRule, SplitSwiGlu, TokenExperts,
+    Bound, Combine, ExpertRows, ExpertShape, GatedMlp, GqaAttention, GqaShape, Injection, Launcher,
+    ManifoldMixer, MlpRows, Norm, Router, RouterRows, RouterRule, SplitSwiGlu, TokenExperts,
 };
 use sparkflash_ops::scan::{ScanKind, ScanPlan};
 use sparkflash_ops::tp::RowSums;
@@ -131,14 +132,14 @@ const DEVICE: &str = "dense_device";
 /// The prompt rows one pass of the layer walk takes by default: two of the wide tile's 128-row
 /// blocks. This is the arm's legacy input to [sparkflash_runtime::ChunkPolicy], so a profile that
 /// names no `prefill.chunk` keeps the 256-row chunks its kernels were chosen for. A profile may
-/// name a documented smaller size; `chunk_rows` quantises it and the walk's limits carry it.
+/// name a documented smaller size; [chunk_rows] quantises it and the walk's limits carry it.
 pub const CHUNK_ROWS: usize = 256;
 
-/// The dense arm's token step: the row GEMV, not a tensor-core body. A token or verify pass of
-/// any row count runs the row GEMV a group of [sparkflash_ops::gemv::GEMV_MAX_BATCH] at a time, so
-/// a member's bits are its lone row's. The walk's capability row and the profile check that
-/// refuses `decode.tensor_cores = true` read this one value, so the ledger and the refusal cannot
-/// disagree.
+/// The dense arm's one-row token step: the row GEMV, not a tensor-core body. A step that batches
+/// more than [sparkflash_ops::gemv::GEMV_MAX_BATCH] rows takes the shared wide tile, but the
+/// single-row decode the strategy row is about does not. The walk's capability row and the profile
+/// check that refuses `decode.tensor_cores = true` read this one value, so the ledger and the
+/// refusal cannot disagree.
 pub(crate) const TOKEN_DECODE: State = State::Off("row GEMV; decode.tensor_cores=true is refused");
 
 /// One layer's attention and MLP shape. A Gated DeltaNet layer's attention fields are zero and
@@ -216,7 +217,7 @@ struct Linear {
     sigmoid: bool,
 }
 
-/// A routed layer's rule: what `q4e_route` and the expert passes take.
+/// A routed layer's rule: what `token_route` and the expert passes take.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Routed {
     experts: usize,
@@ -496,7 +497,7 @@ struct Gqa {
 #[derive(Debug, Clone)]
 struct Gdn {
     shape: Shape,
-    weights: GdnLayer,
+    weights: GdnWeights,
     o: Proj,
     /// The conv history and the delta-rule state.
     state: [Region; 2],
@@ -506,7 +507,7 @@ struct Gdn {
 /// decay logits', the conv (BF16 `[conv_width][taps]`), the decay vectors and the gated norm (BF16
 /// a value head's width).
 #[derive(Debug, Clone)]
-struct GdnLayer {
+struct GdnWeights {
     qkv: Proj,
     z: Proj,
     b: Proj,
@@ -585,6 +586,37 @@ struct Mlp {
     down: Proj,
 }
 
+impl Mlp {
+    /// `output = down(silu(gate(normed)) * up(normed))` over the pass's rows on the shared
+    /// [GatedMlp] body, in the MLP scratch, the gate and up clamped first under `clamp`.
+    fn run(
+        &self,
+        cx: &PassCx<'_>,
+        clamp: Option<f32>,
+        output: Deviceptr,
+    ) -> Result<(), BackendError> {
+        let b = cx.b;
+        GatedMlp {
+            gate: &self.gate,
+            up: &self.up,
+            down: &self.down,
+            width: self.gate.rows(),
+        }
+        .run(
+            cx,
+            &cx.shared.kernels.swiglu,
+            &MlpRows {
+                input: b.normed,
+                gate: b.ffn_gate,
+                up: b.ffn_up,
+                output,
+            },
+            cx.rows,
+            clamp,
+        )
+    }
+}
+
 /// A layer's dense SwiGLU MLP on the device ([sparkflash_model::Part::DenseMlp]).
 #[derive(Debug, Clone)]
 struct DenseMlp {
@@ -659,7 +691,7 @@ struct Kernels {
     gqa: GqaAttention,
     swiglu: SplitSwiGlu,
     wide: Bound,
-    /// The vocabulary-wide argmax the greedy head chooses with (`q4e_argmax_slices`).
+    /// The vocabulary-wide argmax the greedy head chooses with (`token_argmax_slices`).
     argmax: Bound,
     moe: Option<MoeKernels>,
     fp8: Option<Fp8Kernels>,
@@ -678,7 +710,7 @@ struct GdnKernels {
     zero: Bound,
 }
 
-/// Threads in the block `q4e_argmax_slices` reduces a vocabulary with: the 32 warps its block
+/// Threads in the block `token_argmax_slices` reduces a vocabulary with: the 32 warps its block
 /// reduction holds.
 const ARGMAX_BLOCK: u32 = 1024;
 
@@ -707,42 +739,42 @@ impl Kernels {
         scan: Option<&ScanPlan>,
     ) -> Result<Self, String> {
         let token = |symbol: &'static str, precision: Precision| {
-            Bound::new(cuda, Image::Qwen4Exp, qwen4_exp_cubin(), symbol, precision)
+            Bound::new(cuda, Image::Token, token_cubin(), symbol, precision)
         };
         let attention = |symbol: &'static str, precision: Precision| {
             Bound::new(
                 cuda,
-                Image::Qwen4Attn,
-                qwen4_attn_cubin(),
+                Image::TokenAttention,
+                token_attention_cubin(),
                 symbol,
                 precision,
             )
         };
         let (gate_up, gate_up_clamped, down, expert_precision) = match formats.expert {
             ExpertForm::Fp8 => (
-                "q4e_expert_gate_up_fp8",
-                Some("q4e_expert_gate_up_fp8_clamped"),
-                "q4e_expert_down_fp8",
+                "token_expert_gate_up_fp8",
+                Some("token_expert_gate_up_fp8_clamped"),
+                "token_expert_down_fp8",
                 Precision::Fp8E4M3,
             ),
             ExpertForm::NvFp4 => (
-                "q4e_expert_gate_up",
+                "token_expert_gate_up",
                 None,
-                "q4e_expert_down",
+                "token_expert_down",
                 Precision::NvFp4,
             ),
             ExpertForm::Bf16 => (
-                "q4e_expert_gate_up_bf16",
-                Some("q4e_expert_gate_up_bf16_clamped"),
-                "q4e_expert_down_bf16",
+                "token_expert_gate_up_bf16",
+                Some("token_expert_gate_up_bf16_clamped"),
+                "token_expert_down_bf16",
                 Precision::Bf16,
             ),
         };
         let staged = |symbol: &'static str, precision: Precision, bytes: u32| {
             Bound::shared(
                 cuda,
-                Image::Qwen4Moe,
-                qwen4_moe_cubin(),
+                Image::TokenExperts,
+                token_experts_cubin(),
                 symbol,
                 precision,
                 bytes,
@@ -752,9 +784,9 @@ impl Kernels {
             Some(bytes) => Some(MoeKernels {
                 route: Router::new(Bound::new(
                     cuda,
-                    Image::Qwen4Moe,
-                    qwen4_moe_cubin(),
-                    "q4e_route",
+                    Image::TokenExperts,
+                    token_experts_cubin(),
+                    "token_route",
                     Precision::Bf16,
                 )?)?,
                 experts: TokenExperts::new(
@@ -773,9 +805,9 @@ impl Kernels {
                 )?,
                 combine: Combine::new(Bound::new(
                     cuda,
-                    Image::Qwen4Moe,
-                    qwen4_moe_cubin(),
-                    "q4e_moe_combine",
+                    Image::TokenExperts,
+                    token_experts_cubin(),
+                    "token_moe_combine",
                     Precision::Bf16,
                 )?)?,
             }),
@@ -783,12 +815,12 @@ impl Kernels {
         };
         let fp8 = if formats.fp8 {
             Some(Fp8Kernels {
-                gemv: token("q4e_gemv_tiled_e4m3_tile", Precision::Fp8E4M3)?,
+                gemv: token("token_gemv_tiled_e4m3_tile", Precision::Fp8E4M3)?,
                 tile: Bound::new(
                     cuda,
-                    Image::Qwen4Prefill,
-                    qwen4_prefill_cubin(),
-                    "q4p_dense_fp8",
+                    Image::BulkPrefill,
+                    bulk_prefill_cubin(),
+                    "bulk_dense_fp8",
                     Precision::Fp8E4M3,
                 )?,
             })
@@ -801,21 +833,21 @@ impl Kernels {
                 let scan = |symbol: &'static str| {
                     Bound::new(
                         cuda,
-                        Image::Qwen4Scan,
-                        qwen4_scan_cubin(),
+                        Image::BulkScan,
+                        bulk_scan_cubin(),
                         symbol,
                         Precision::Bf16,
                     )
                 };
                 Some(GdnKernels {
                     chunk: GdnChunk::new(
-                        ChunkConv::new(scan("q4p_gdn_conv")?, scan("q4p_gdn_conv_state")?)?,
-                        scan("q4p_gdn_prep")?,
-                        GatedNorm::new(scan("q4p_gdn_gate")?)?,
+                        ChunkConv::new(scan("bulk_gdn_conv")?, scan("bulk_gdn_conv_state")?)?,
+                        scan("bulk_gdn_prep")?,
+                        GatedNorm::new(scan("bulk_gdn_gate")?)?,
                     )?,
                     scan: scan(launch.kernel.symbol)?,
                     scan_launch: (launch.grid, launch.block),
-                    zero: token("q4e_zero", Precision::Bf16)?,
+                    zero: token("token_zero", Precision::Bf16)?,
                 })
             }
             None => None,
@@ -826,36 +858,36 @@ impl Kernels {
             "the FP8 GEMV resolves at FP8 E4M3"
         );
         let packed = PackedKernels {
-            pack: token("q4e_pack_bf16", Precision::Bf16)?,
-            unpack: token("q4e_unpack_bf16", Precision::Bf16)?,
-            gemv: token("q4e_gemv_packed", Precision::Bf16)?,
-            gemv4: token("q4e_gemv4_packed", Precision::Bf16)?,
+            pack: token("token_pack_bf16", Precision::Bf16)?,
+            unpack: token("token_unpack_bf16", Precision::Bf16)?,
+            gemv: token("token_gemv_packed", Precision::Bf16)?,
+            gemv4: token("token_gemv4_packed", Precision::Bf16)?,
         };
         Ok(Self {
             moe,
             fp8,
             gdn,
-            add: token("q4e_add", Precision::Bf16)?,
-            sum_slots: token("q4e_sum_slots", Precision::Bf16)?,
-            embed: token("q4e_embed", Precision::Bf16)?,
-            gemv: token("q4e_gemv_bf16", Precision::Bf16)?,
+            add: token("token_add", Precision::Bf16)?,
+            sum_slots: token("token_sum_slots", Precision::Bf16)?,
+            embed: token("token_embed", Precision::Bf16)?,
+            gemv: token("token_gemv_bf16", Precision::Bf16)?,
             packed,
-            norm: Norm::new(token("q4e_rmsnorm", Precision::Bf16)?, None)?,
+            norm: Norm::new(token("token_rmsnorm", Precision::Bf16)?, None)?,
             gqa: GqaAttention::new(
                 [
-                    token("q4e_deinterleave", Precision::Bf16)?,
-                    token("q4e_rope", Precision::Bf16)?,
-                    attention("q4e_cache_bf16", Precision::Bf16)?,
-                    attention("q4e_attn_full", Precision::Bf16)?,
-                    attention("q4e_attn_full_combine", Precision::Bf16)?,
+                    token("token_deinterleave", Precision::Bf16)?,
+                    token("token_rope", Precision::Bf16)?,
+                    attention("token_cache_bf16", Precision::Bf16)?,
+                    attention("token_attn_full", Precision::Bf16)?,
+                    attention("token_attn_full_combine", Precision::Bf16)?,
                 ],
                 None,
             )?,
             swiglu: SplitSwiGlu::new(
-                token("q4e_swiglu", Precision::Bf16)?,
-                Some(token("q4e_swiglu_clamped", Precision::Bf16)?),
+                token("token_swiglu", Precision::Bf16)?,
+                Some(token("token_swiglu_clamped", Precision::Bf16)?),
             )?,
-            argmax: token("q4e_argmax_slices", Precision::Bf16)?,
+            argmax: token("token_argmax_slices", Precision::Bf16)?,
             wide: Bound::shared(
                 cuda,
                 Image::Dory,
@@ -937,9 +969,6 @@ pub struct Shared {
     sums: Option<RowSums>,
     /// Which share of each sharded axis this rank holds.
     shard: Shard,
-    /// The ids the checkpoint names as end of sequence: the head answers `None` for them, so a
-    /// reply ends where the model says it does.
-    eos: Vec<u32>,
 }
 
 impl Drop for Shared {
@@ -1311,7 +1340,6 @@ impl DenseDeviceBackend {
                 packed,
                 sums,
                 shard,
-                eos: architecture.tokens.eos_token_ids.clone(),
             }),
         })
     }
@@ -2120,7 +2148,7 @@ impl Uploads<'_> {
             geometry.value_width(),
         )];
         let value_heads = [Run::Rows(cut.value_heads, heads)];
-        let weights = GdnLayer {
+        let weights = GdnWeights {
             qkv: self.proj_runs(qkv, (all.conv_width(), hidden), &qkv_runs)?,
             z: self.proj_runs(z, (all.value_width(), hidden), &values)?,
             b: self.proj_runs(b, (all.heads, hidden), &value_heads)?,
@@ -2513,172 +2541,6 @@ impl Shared {
         }
     }
 
-    /// A grouped-query attention layer over the normed rows in `b.normed`, into `b.attended`: the
-    /// row-wise projections and norms over every row, the rotary, cache appends and attention a
-    /// segment at a time.
-    fn attend(&self, part: &Gqa, cx: &PassCx<'_>) -> Result<(), BackendError> {
-        let &PassCx {
-            b,
-            segments,
-            rows,
-            policy,
-            index,
-            slot,
-            ..
-        } = cx;
-        let Gqa {
-            q,
-            k,
-            v,
-            q_norm,
-            k_norm,
-            ..
-        } = part;
-        let gqa = &self.kernels.gqa;
-        let shape = part.shape.gqa();
-        let projected_query = if shape.gated { b.interleaved } else { b.query };
-        self.project(q, b, b.normed.0, projected_query.0, rows, policy)?;
-        self.project(k, b, b.normed.0, b.key.0, rows, policy)?;
-        self.project(v, b, b.normed.0, b.value.0, rows, policy)?;
-        let heads = GqaRows {
-            interleaved: b.interleaved,
-            query: b.query,
-            gate: b.gate,
-            key: b.key,
-            value: b.value,
-            partials: b.partials,
-            attended: b.attended,
-        };
-        gqa.heads(
-            self,
-            &self.kernels.norm,
-            shape,
-            &heads,
-            (*q_norm, *k_norm),
-            (self.eps, self.zero_centred),
-            rows,
-        )?;
-        let mut first = 0usize;
-        for (sequence, tokens) in segments.iter() {
-            let count = tokens.len();
-            let position = sequence.position();
-            let &[keys, values] = sequence.lane.regions[slot].as_slice() else {
-                return Err(BackendError::new(
-                    DEVICE,
-                    format!("layer {index}'s lane part holds no key/value cache"),
-                ));
-            };
-            gqa.append(
-                self,
-                shape,
-                &heads,
-                (keys, values),
-                position,
-                (first, count),
-            )?;
-            // The partials are one segment's: the combine reads them before the next segment's
-            // attention writes them, both on the one stream.
-            gqa.attend(
-                self,
-                shape,
-                &heads,
-                (keys, values),
-                position,
-                (first, count),
-                || Ok(()),
-            )?;
-            first += count;
-        }
-        Ok(())
-    }
-
-    /// A Gated DeltaNet layer over the normed rows in `b.normed`, into `b.attended`: the
-    /// projections over every row; a segment at a time, the conv over its rows from its history
-    /// and its history advanced past them; the prep over every row; a segment at a time, the scan
-    /// from its state, in place; and the gated norm over every row. Every row count takes these
-    /// kernels, so a row's bits do not depend on what it shares a walk with.
-    fn linear(&self, part: &Gdn, cx: &PassCx<'_>) -> Result<(), BackendError> {
-        let &PassCx {
-            b,
-            segments,
-            rows,
-            policy,
-            index,
-            slot,
-            ..
-        } = cx;
-        let gdn = &part.weights;
-        let refuse = |message: String| Err(BackendError::new(DEVICE, message));
-        let (Some(kernels), Some(linear)) = (self.kernels.gdn, part.shape.linear) else {
-            return refuse(format!("layer {index} has no Gated DeltaNet kernels"));
-        };
-        let geometry = linear.geometry;
-        let width = geometry.conv_width();
-        let conv = (width, geometry.taps);
-        self.project(&gdn.qkv, b, b.normed.0, b.gdn_raw.0, rows, policy)?;
-        self.project(&gdn.z, b, b.normed.0, b.gdn_z.0, rows, policy)?;
-        self.project(&gdn.b, b, b.normed.0, b.gdn_b.0, rows, policy)?;
-        self.project(&gdn.a, b, b.normed.0, b.gdn_a.0, rows, policy)?;
-        let chunk = &kernels.chunk;
-        let mut first = 0usize;
-        for (sequence, tokens) in segments {
-            let &[history, _] = sequence.lane.regions[slot].as_slice() else {
-                return refuse(format!(
-                    "layer {index}'s lane part holds no recurrent state"
-                ));
-            };
-            let count = tokens.len();
-            let at = first * width * 4;
-            let conv_rows = ConvRows {
-                raw: b.gdn_raw.offset(at),
-                history,
-                weight: gdn.conv,
-                out: b.gdn_mixed.offset(at),
-            };
-            chunk.conv.run(self, &conv_rows, conv, count, (0, 0, 0))?;
-            first += count;
-        }
-        chunk.prep(
-            self,
-            &geometry,
-            (b.gdn_mixed, b.gdn_a, b.gdn_b),
-            (gdn.a_log, gdn.dt_bias),
-            (b.gdn_qk, b.gdn_decay),
-            rows,
-        )?;
-        let qk_row = geometry.key_heads * gdn_qk_row(geometry.key_dim) * 4;
-        let mut first = 0usize;
-        for (sequence, tokens) in segments {
-            let &[_, state] = sequence.lane.regions[slot].as_slice() else {
-                return refuse(format!(
-                    "layer {index}'s lane part holds no recurrent state"
-                ));
-            };
-            let count = tokens.len();
-            chunk.scan(
-                self,
-                (kernels.scan, kernels.scan_launch),
-                &geometry,
-                (
-                    b.gdn_qk.offset(first * qk_row),
-                    b.gdn_decay.offset(first * geometry.heads * 8),
-                    b.gdn_mixed.offset(first * width * 4),
-                ),
-                (state, state),
-                b.attended.offset(first * geometry.value_width() * 4),
-                count,
-            )?;
-            first += count;
-        }
-        chunk.gate.run(
-            self,
-            (b.attended, b.gdn_z, gdn.norm, b.attended),
-            (geometry.heads, geometry.value_dim),
-            (self.eps, linear.sigmoid),
-            rows,
-        )
-    }
-
     /// `output[rows][proj.rows] = input[rows][proj.columns] x projᵀ` in the projection's format,
     /// on the kernel [route_bf16] or [route_fp8] picks under `policy` (`None` keeps the row GEMV);
     /// an FP8 GEMV splits its sums in `b`'s tiled scratch.
@@ -2773,7 +2635,7 @@ impl Shared {
                 .map_err(|error| BackendError::new(DEVICE, error))?;
                 self.cuda
                     .launch_async(kernels.tile.kernel(), tile.grid, tile.block, &tile.args)
-                    .map_err(|error| BackendError::new(DEVICE, format!("q4p_dense_fp8: {error}")))
+                    .map_err(|error| BackendError::new(DEVICE, format!("bulk_dense_fp8: {error}")))
             }
             Route::Wide | Route::BatchedGemv => batched(),
             route @ (Route::Skinny | Route::Refuse) => Err(BackendError::new(
@@ -2868,33 +2730,11 @@ impl Shared {
             .run(self, plan.zero_centred(self.zero_centred), rows)
     }
 
-    /// `output = down(silu(gate(normed)) * up(normed))` over `rows`, in the MLP scratch, the gate
-    /// and up clamped first under the layer's `clamp`.
-    fn mlp(
-        &self,
-        mlp: &Mlp,
-        clamp: Option<f32>,
-        b: &Buffers,
-        output: Deviceptr,
-        rows: usize,
-        policy: Option<WidePolicy>,
-    ) -> Result<(), BackendError> {
-        self.project(&mlp.gate, b, b.normed.0, b.ffn_gate.0, rows, policy)?;
-        self.project(&mlp.up, b, b.normed.0, b.ffn_up.0, rows, policy)?;
-        let count = rows * mlp.gate.rows();
-        self.kernels
-            .swiglu
-            .run(self, (b.ffn_gate, b.ffn_up, b.ffn_up), count, clamp)?;
-        self.project(&mlp.down, b, b.ffn_up.0, output.0, rows, policy)
-    }
-
     /// A routed layer's MLP over `rows` into `b.projected`: the router on the row GEMV (so a
-    /// prompt row picks the experts its decode row would), `q4e_route`, the shared plan's runs,
+    /// prompt row picks the experts its decode row would), `token_route`, the shared plan's runs,
     /// the BF16 token passes, the shared expert and its gate, and the combine.
     fn routed(&self, part: &RoutedExperts, cx: &PassCx<'_>) -> Result<(), BackendError> {
-        let &PassCx {
-            b, rows, policy, ..
-        } = cx;
+        let &PassCx { b, rows, .. } = cx;
         let (
             Some(routed),
             RoutedExperts {
@@ -2956,10 +2796,10 @@ impl Shared {
                 weight_stride: top_k,
             },
             rows,
-            shape.clamp,
+            (shape.clamp, None),
         )?;
         match shared {
-            Some(mlp) => self.mlp(mlp, shape.clamp, b, b.shared_out, rows, policy)?,
+            Some(mlp) => mlp.run(cx, shape.clamp, b.shared_out)?,
             // The combine always adds a shared row; a layer without one adds zeros.
             None => self
                 .cuda
@@ -3054,22 +2894,18 @@ impl LaneParts {
     fn plan(layout: &mut Layout, layers: &[Layer], capacity: usize, rewind: bool) -> Self {
         let regions = branches(layers)
             .map(|branch| {
-                branch
-                    .part
-                    .state()
-                    .iter()
-                    .map(|region| match *region {
-                        Region::Positional { bytes_per_row, .. } => {
-                            layout.part(capacity * bytes_per_row, bytes_per_row, 0)
-                        }
-                        Region::Recurrent { bytes, .. } => layout.part(bytes, 0, 0),
-                    })
-                    .collect()
+                sparkflash_runtime::carve(branch.part.state(), capacity, |bytes, row| {
+                    if row == 0 {
+                        layout.state(bytes)
+                    } else {
+                        layout.part(bytes, row, 0)
+                    }
+                })
             })
             .collect();
         let sizes = linear_sizes(layers);
-        let arena = (rewind && !sizes.is_empty())
-            .then(|| layout.part(Checkpoint::arena_bytes(&sizes), 0, 0));
+        let arena =
+            (rewind && !sizes.is_empty()).then(|| layout.state(Checkpoint::arena_bytes(&sizes)));
         Self { regions, arena }
     }
 }
@@ -3091,7 +2927,7 @@ struct Buffers {
     ffn_gate: Deviceptr,
     ffn_up: Deviceptr,
     logits: Deviceptr,
-    /// The greedy head's pick a row, from `q4e_argmax_slices`.
+    /// The greedy head's pick a row, from `token_argmax_slices`.
     picks: Deviceptr,
     /// A routed layer's router logits, `[rows][experts]`.
     router: Deviceptr,
@@ -3249,8 +3085,6 @@ impl Scratch {
             rows * linear(|geometry| geometry.heads),
             linear(|geometry| geometry.qk_floats(CHUNK_ROWS)),
             rows * linear(|geometry| 2 * geometry.heads),
-            // The greedy head's picks: one u32 a head row, and the scratch's rows are wide
-            // enough for every head row [head_logits] admits.
             rows,
         ];
         let fixed = floats.len();
@@ -3390,16 +3224,12 @@ impl DenseLane {
         }
         for (region, bytes) in self.recurrent.iter().zip(&self.shared.linear_sizes) {
             match self.shared.kernels.gdn {
-                // The kernel zeroes a word a thread, so a region that is not a whole number of
-                // words takes the driver's byte memset: a truncated word count would leave the
-                // tail set.
-                Some(kernels) if bytes % 4 == 0 => self
+                Some(kernels) => self
                     .shared
                     .call(kernels.zero, calls::zero(region.0, bytes / 4))?,
                 // A plugged-in part's recurrent state on a checkpoint with no Gated DeltaNet
-                // layer (the scan image's zero is not loaded), or a region a word count cannot
-                // cover.
-                _ => self
+                // layer: the scan image's zero is not loaded, so the driver clears it.
+                None => self
                     .shared
                     .cuda
                     .memset_d8_async(*region, 0, *bytes)
@@ -3461,13 +3291,13 @@ fn head(
 }
 
 /// The chosen token of each of `count` residual rows from row `first`, on the device: the final
-/// norm and head as [head], then the vocabulary-wide argmax (`q4e_argmax_slices`) writes one
+/// norm and head as [head], then the vocabulary-wide argmax (`token_argmax_slices`) writes one
 /// u32 a row. Only the picks cross to the host, not the logits.
 ///
 /// The kernel is the host [sparkflash_ops::sampler::argmax] for a finite row: the higher value
-/// wins and a tie takes the lower index. A NaN never wins, except in the kernel's documented
-/// case: a row whose first logit is NaN answers 0, even when another entry is finite. With every
-/// logit finite, a greedy request therefore gets the host sampler's token.
+/// wins and a tie takes the lower index. A NaN never wins. (A row whose first logit is NaN is
+/// the kernel's documented exception: it answers 0.) With every logit finite, a greedy request
+/// therefore gets the host sampler's token.
 fn head_choices(
     shared: &Shared,
     b: &Buffers,
@@ -3492,7 +3322,7 @@ fn head_choices(
                 shared.vocab as u64,
             ],
         )
-        .map_err(|error| BackendError::new(DEVICE, format!("q4e_argmax_slices: {error}")))?;
+        .map_err(|error| BackendError::new(DEVICE, format!("token_argmax_slices: {error}")))?;
     let mut bytes = vec![0u8; count * 4];
     shared
         .cuda
@@ -3717,59 +3547,79 @@ mod tests {
     /// Every symbol `Kernels::load` resolves, with its image and precision. A symbol that drifts
     /// out of the catalogue then fails here, on the CPU, rather than at a device boot.
     const LOADED_SYMBOLS: &[(Image, &str, Precision)] = &[
-        (Image::Qwen4Exp, "q4e_add", Precision::Bf16),
-        (Image::Qwen4Exp, "q4e_sum_slots", Precision::Bf16),
-        (Image::Qwen4Exp, "q4e_deinterleave", Precision::Bf16),
-        (Image::Qwen4Exp, "q4e_embed", Precision::Bf16),
-        (Image::Qwen4Exp, "q4e_gemv_bf16", Precision::Bf16),
-        (Image::Qwen4Exp, "q4e_pack_bf16", Precision::Bf16),
-        (Image::Qwen4Exp, "q4e_unpack_bf16", Precision::Bf16),
-        (Image::Qwen4Exp, "q4e_gemv_packed", Precision::Bf16),
-        (Image::Qwen4Exp, "q4e_gemv4_packed", Precision::Bf16),
-        (Image::Qwen4Exp, "q4e_rmsnorm", Precision::Bf16),
-        (Image::Qwen4Exp, "q4e_rope", Precision::Bf16),
-        (Image::Qwen4Exp, "q4e_swiglu", Precision::Bf16),
-        (Image::Qwen4Exp, "q4e_swiglu_clamped", Precision::Bf16),
+        (Image::Token, "token_add", Precision::Bf16),
+        (Image::Token, "token_sum_slots", Precision::Bf16),
+        (Image::Token, "token_deinterleave", Precision::Bf16),
+        (Image::Token, "token_embed", Precision::Bf16),
+        (Image::Token, "token_gemv_bf16", Precision::Bf16),
+        (Image::Token, "token_pack_bf16", Precision::Bf16),
+        (Image::Token, "token_unpack_bf16", Precision::Bf16),
+        (Image::Token, "token_gemv_packed", Precision::Bf16),
+        (Image::Token, "token_gemv4_packed", Precision::Bf16),
+        (Image::Token, "token_rmsnorm", Precision::Bf16),
+        (Image::Token, "token_rope", Precision::Bf16),
+        (Image::Token, "token_swiglu", Precision::Bf16),
+        (Image::Token, "token_swiglu_clamped", Precision::Bf16),
         (
-            Image::Qwen4Exp,
-            "q4e_gemv_tiled_e4m3_tile",
+            Image::Token,
+            "token_gemv_tiled_e4m3_tile",
             Precision::Fp8E4M3,
         ),
-        (Image::Qwen4Exp, "q4e_zero", Precision::Bf16),
-        (Image::Qwen4Exp, "q4e_argmax_slices", Precision::Bf16),
-        (Image::Qwen4Attn, "q4e_attn_full", Precision::Bf16),
-        (Image::Qwen4Attn, "q4e_attn_full_combine", Precision::Bf16),
-        (Image::Qwen4Attn, "q4e_cache_bf16", Precision::Bf16),
-        (Image::Qwen4Prefill, "q4p_dense_fp8", Precision::Fp8E4M3),
-        (Image::Qwen4Moe, "q4e_route", Precision::Bf16),
-        (Image::Qwen4Moe, "q4e_moe_combine", Precision::Bf16),
-        (Image::Qwen4Moe, "q4e_expert_gate_up_bf16", Precision::Bf16),
+        (Image::Token, "token_zero", Precision::Bf16),
+        (Image::Token, "token_argmax_slices", Precision::Bf16),
+        (Image::TokenAttention, "token_attn_full", Precision::Bf16),
         (
-            Image::Qwen4Moe,
-            "q4e_expert_gate_up_bf16_clamped",
+            Image::TokenAttention,
+            "token_attn_full_combine",
             Precision::Bf16,
         ),
-        (Image::Qwen4Moe, "q4e_expert_down_bf16", Precision::Bf16),
+        (Image::TokenAttention, "token_cache_bf16", Precision::Bf16),
+        (Image::BulkPrefill, "bulk_dense_fp8", Precision::Fp8E4M3),
+        (Image::TokenExperts, "token_route", Precision::Bf16),
+        (Image::TokenExperts, "token_moe_combine", Precision::Bf16),
         (
-            Image::Qwen4Moe,
-            "q4e_expert_gate_up_fp8",
+            Image::TokenExperts,
+            "token_expert_gate_up_bf16",
+            Precision::Bf16,
+        ),
+        (
+            Image::TokenExperts,
+            "token_expert_gate_up_bf16_clamped",
+            Precision::Bf16,
+        ),
+        (
+            Image::TokenExperts,
+            "token_expert_down_bf16",
+            Precision::Bf16,
+        ),
+        (
+            Image::TokenExperts,
+            "token_expert_gate_up_fp8",
             Precision::Fp8E4M3,
         ),
         (
-            Image::Qwen4Moe,
-            "q4e_expert_gate_up_fp8_clamped",
+            Image::TokenExperts,
+            "token_expert_gate_up_fp8_clamped",
             Precision::Fp8E4M3,
         ),
-        (Image::Qwen4Moe, "q4e_expert_down_fp8", Precision::Fp8E4M3),
-        (Image::Qwen4Moe, "q4e_expert_gate_up", Precision::NvFp4),
-        (Image::Qwen4Moe, "q4e_expert_down", Precision::NvFp4),
+        (
+            Image::TokenExperts,
+            "token_expert_down_fp8",
+            Precision::Fp8E4M3,
+        ),
+        (
+            Image::TokenExperts,
+            "token_expert_gate_up",
+            Precision::NvFp4,
+        ),
+        (Image::TokenExperts, "token_expert_down", Precision::NvFp4),
         (Image::Dory, "dory_mma_wide", Precision::Bf16),
         (Image::MoePlan, "moe_plan", Precision::Bf16),
-        (Image::Qwen4Scan, "q4p_gdn_conv", Precision::Bf16),
-        (Image::Qwen4Scan, "q4p_gdn_conv_state", Precision::Bf16),
-        (Image::Qwen4Scan, "q4p_gdn_prep", Precision::Bf16),
-        (Image::Qwen4Scan, "q4p_gdn_scan", Precision::Bf16),
-        (Image::Qwen4Scan, "q4p_gdn_gate", Precision::Bf16),
+        (Image::BulkScan, "bulk_gdn_conv", Precision::Bf16),
+        (Image::BulkScan, "bulk_gdn_conv_state", Precision::Bf16),
+        (Image::BulkScan, "bulk_gdn_prep", Precision::Bf16),
+        (Image::BulkScan, "bulk_gdn_scan", Precision::Bf16),
+        (Image::BulkScan, "bulk_gdn_gate", Precision::Bf16),
     ];
 
     #[test]
@@ -3785,12 +3635,12 @@ mod tests {
     /// handle's precision; a launch site never looks a kernel up by string.
     #[test]
     fn a_bound_handle_names_a_catalogued_symbol_and_precision() {
-        Bound::carried(Image::Qwen4Exp, "q4e_gemv_bf16", Precision::Bf16)
-            .expect("the catalogue carries q4e_gemv_bf16 at bf16");
-        let error = Bound::carried(Image::Qwen4Exp, "q4e_gemv_bf16", Precision::Fp8E4M3)
-            .expect_err("q4e_gemv_bf16 is a bf16 body, not an FP8 one");
+        Bound::carried(Image::Token, "token_gemv_bf16", Precision::Bf16)
+            .expect("the catalogue carries token_gemv_bf16 at bf16");
+        let error = Bound::carried(Image::Token, "token_gemv_bf16", Precision::Fp8E4M3)
+            .expect_err("token_gemv_bf16 is a bf16 body, not an FP8 one");
         assert!(error.contains("accepting e4m3"), "{error}");
-        let error = Bound::carried(Image::Qwen4Exp, "q4e_not_a_kernel", Precision::Bf16)
+        let error = Bound::carried(Image::Token, "token_not_a_kernel", Precision::Bf16)
             .expect_err("the image does not export it");
         assert!(error.contains("does not export"), "{error}");
     }
@@ -3952,7 +3802,7 @@ mod tests {
         assert!(ledger.to_string().contains("widened bf16 -> f32"));
     }
 
-    /// The token the device head's kernel chooses, transcribed from `q4e_argmax_slices`: the
+    /// The token the device head's kernel chooses, transcribed from `token_argmax_slices`: the
     /// higher value wins, a tie takes the lower index, a NaN never wins, and a row whose first
     /// logit is NaN answers 0.
     fn device_argmax(row: &[f32]) -> u32 {
@@ -3996,19 +3846,19 @@ mod tests {
         }
     }
 
-    /// The bit delta between the two kernels the arm can route to, on a device: a nine-row BF16
-    /// projection through `dory_mma_wide` (a bulk prompt pass's route at nine rows) against the
-    /// row GEMV a one-row launch runs (what every token step takes, at any row count). The test
-    /// reports the largest absolute and ULP difference rather than pinning the tile's arithmetic;
-    /// it is the prompt path's kernel delta, which no token's bits depend on.
+    /// The bit delta the policy change can make, on a device: a nine-row BF16 projection through
+    /// `dory_mma_wide` (the policy's route at nine rows) against the row GEMV the same rows took
+    /// before (one row a launch). The test reports the largest absolute and ULP difference rather
+    /// than pinning the tile's arithmetic; it is the first dense number a device gate can compare
+    /// with the host reference.
     #[test]
-    fn the_wide_tile_and_the_row_gemv_move_a_nine_row_projection_in_the_last_bits() {
+    fn the_dense_tile_and_the_row_gemv_move_a_nine_row_projection_in_the_last_bits() {
         let Ok(cuda) = sparkflash_kernels::cuda_driver::Cuda::load() else {
             eprintln!("skipping the dense tile bit delta: no CUDA device");
             return;
         };
         if sparkflash_kernels::images::dory_cubin().is_empty()
-            || sparkflash_kernels::images::qwen4_exp_cubin().is_empty()
+            || sparkflash_kernels::images::token_cubin().is_empty()
         {
             eprintln!("skipping the dense tile bit delta: this build has no Dory/Qwen cubin");
             return;
@@ -4030,12 +3880,12 @@ mod tests {
             .collect();
         let gemv = Bound::new(
             &cuda,
-            Image::Qwen4Exp,
-            sparkflash_kernels::images::qwen4_exp_cubin(),
-            "q4e_gemv_bf16",
+            Image::Token,
+            sparkflash_kernels::images::token_cubin(),
+            "token_gemv_bf16",
             Precision::Bf16,
         )
-        .expect("the Qwen4-Exp image carries q4e_gemv_bf16")
+        .expect("the Qwen4-Exp image carries token_gemv_bf16")
         .kernel();
         let wide = Bound::shared(
             &cuda,
@@ -4127,19 +3977,19 @@ mod tests {
             eprintln!("skipping the device head choice: no CUDA device");
             return;
         };
-        let image = sparkflash_kernels::images::qwen4_exp_cubin();
+        let image = sparkflash_kernels::images::token_cubin();
         if image.is_empty() {
             eprintln!("skipping the device head choice: this build has no Qwen4-Exp cubin");
             return;
         }
         let argmax = Bound::new(
             &cuda,
-            Image::Qwen4Exp,
+            Image::Token,
             image,
-            "q4e_argmax_slices",
+            "token_argmax_slices",
             Precision::Bf16,
         )
-        .expect("the Qwen4-Exp image carries q4e_argmax_slices")
+        .expect("the Qwen4-Exp image carries token_argmax_slices")
         .kernel();
         let rows = toy_rows();
         let vocab = rows[0].len();

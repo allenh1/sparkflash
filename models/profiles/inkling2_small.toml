@@ -1,0 +1,62 @@
+# Inkling-2-Small (NVFP4) runtime profile.
+#
+# The released checkpoint is 393.5 GB on disk and needs four Sparks at TP=4. The context default
+# is the model's 2^20 positions. Measured on the lead rank (2026-12-01, window ipf11, D157): 11.5
+# GiB is left after weights, network, setup and the 4096-row prompt chunk's rows; a sequence adds
+# 8608 bytes a position past its window rings, and one of 1,048,576 positions holds up to 10710
+# MiB of lane memory on its way (the lanes log both at boot, with the longest sequence the budget
+# backs).
+
+model = "thinkingmachines/Inkling-2-Small"
+family = "inkling2"
+weights = "inkling2-small-nvfp4"
+
+[runtime]
+context_tokens = 1048576
+# The four-rank group serves four lanes at once, the registration's GROUP_LANES.
+concurrency = 4
+# The memory every lane's chunks may hold together on a rank (MiB). The base refuses a budget it
+# cannot back once setup is done (the 24 GiB default is refused here); 10240 backs one sequence
+# of up to 991,232 positions, or four lanes sharing it, and leaves ~3.2 GiB on the lead rank once
+# its pool is full. A longer sequence is refused by name at admission: the full 2^20 would take
+# 10710 MiB, more than the lead rank keeps.
+lane_memory_mb = 10240
+
+[prefill]
+enabled = true
+# Prompt chunks take DeepSeek's 4096 rows (D157; D153's 2048 is gone): an expert's weights are
+# read once a pass for as many rows as the chunk holds. The width orders a long prompt's
+# attention across chunk boundaries, so a prompt longer than one chunk differs from 2048-row
+# chunks at near-ties (the owner's ruling). A bulk chunk carves no release rows and runs the
+# expert down pass in bands (below), which keeps the lead rank's margin with the pool full near
+# 2048 rows'.
+# The block-scaled expert walk's down pass and mix run over four column bands of 1152, so the
+# per-slot f32 down rows carve 151 MiB for a 4096-row walk instead of 604. Output-neutral.
+expert_down_bands = 4
+tensor_cores = true
+exact = false
+# The dense projections take one BF16 copy of their inputs, the release's stated bfloat16 compute
+# dtype, not the two-plane split that carries an f32 input's remainder. A declared bit change the
+# owner ruled for prefill speed (D155), held by the teacher-forced distance and quality checks.
+activation = "bf16"
+
+[decode]
+# Decode runs the shared GEMV path; the new attention body is warp-per-head.
+tensor_cores = false
+
+[speculation]
+# The checkpoint's DSpark drafter stage drafts: on the base a drafted turn's tokens equal the
+# plain turn's, and it decodes faster.
+enabled = true
+# The drafter's full-attention layer reads the last 65536 positions: a ring of that many rows a
+# lane instead of 2 KiB a position a rank (~2 GiB at 1M). Drafted ids still equal plain.
+draft_window = 65536
+
+[sequence]
+parallel = false
+overlap = false
+
+[diagnostics]
+profile = false
+trace = false
+spec_trace = false

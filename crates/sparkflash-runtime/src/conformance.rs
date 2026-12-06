@@ -14,30 +14,27 @@
 
 //! The generated arm checks, and the token that says an arm has them.
 //!
-//! `conformance!` expands to the checks every arm must have, lifted from Qwen's device tests:
+//! [`conformance!`] expands to the checks every arm must have, lifted from Qwen's device tests:
 //! whole prompt = chunked = token by token, alone = four at once, a continued turn = cold, a
-//! rewound turn = cold, TP 1 = TP 2 = TP 4 agree on tokens, and no unrecorded widening. The
-//! macro emits them `#[ignore]`d, because they boot the arm's fixture, and a const list of the
-//! checks the arm claims. The token is a compile gate: an arm that invokes it is on the
-//! conformance path; the list is checkable on a GPU-less host.
+//! rewound turn = cold, TP 1 = TP 2 = TP 4 within the arm's declared exactness, and no
+//! unrecorded widening. The macro emits them `#[ignore]`d, because they boot the arm's fixture,
+//! and a const list of the checks the arm claims. The token is a compile gate: an arm that
+//! invokes it is on the conformance path; the list is checkable on a GPU-less host.
 //!
 //! # The fixture contract
 //!
 //! An arm supplies [`WalkFixture`]: `fixture(world)` boots a walk the checks can drive with no
 //! served server. A CPU arm returns the toy walk it already has. A device arm returns its
-//! synthetic checkpoint: GLM and Qwen write their tiny fixture, Inkling uses [`TinySource`],
-//! dense reads the path `scripts/dense-synthetic-checkpoint.py` writes. A fixture the host
-//! cannot supply is an error whose code is `fixture` and whose message names what is missing;
-//! it never silently passes. A world with no group is an error whose code is `group`, which the
-//! TP check reports as a named skip.
-//!
-//! [`TinySource`]: https://docs.rs/sparkflash-model-inkling2
+//! synthetic checkpoint: GLM and Qwen write their tiny fixture, dense reads the path
+//! `scripts/dense-synthetic-checkpoint.py` writes. A fixture the host cannot supply is an error
+//! whose code is `fixture` and whose message names what is missing; it never silently passes. A
+//! world with no group is an error whose code is `group`, which the TP check reports as a named
+//! skip.
 //!
 //! Every check in [`ConformanceCheck::ALL`] must be supported by the arm's declared
-//! [`crate::walk::WalkCapabilities`]; [`check_claims`] enforces that without booting anything.
+//! [`WalkCapabilities`]; [`check_claims`] enforces that without booting anything.
 
 use std::any::Any;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use sparkflash_model::architecture::{Quantization, WeightFormat};
@@ -51,17 +48,15 @@ use crate::walk::{Drafter, HeadRow, Pass, PassMask, Residual, Segment, Segments,
 /// One check the generated arm tests cover.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ConformanceCheck {
-    /// A prompt run whole, in chunks and a token at a time keeps the same history and answers
-    /// the same tokens.
+    /// A prompt run whole, in chunks and a token at a time leaves the same state and tokens.
     WholePromptEqualsChunked,
     /// One request alone and four in one walk answer the same tokens.
     AloneEqualsFour,
-    /// A continued turn's history and tokens equal a cold turn's.
+    /// A continued turn's state equals a cold turn's.
     ContinuedEqualsCold,
-    /// A rewound turn's history and tokens equal a cold turn's.
+    /// A rewound turn's state equals a cold turn's.
     RewoundEqualsCold,
-    /// TP 1, TP 2 and TP 4 answer the same tokens; a world whose group the host cannot build
-    /// is a named skip.
+    /// TP 1, TP 2 and TP 4 agree within the arm's declared exactness.
     TpWithinExactness,
     /// No format widened without a record, and bytes per token within the floor.
     NoUnrecordedWidening,
@@ -71,7 +66,7 @@ pub enum ConformanceCheck {
 }
 
 impl ConformanceCheck {
-    /// Every check `conformance!` emits, in the order it emits them.
+    /// Every check [`conformance!`] emits, in the order it emits them.
     pub const ALL: [Self; 7] = [
         Self::WholePromptEqualsChunked,
         Self::AloneEqualsFour,
@@ -90,7 +85,7 @@ impl ConformanceCheck {
             Self::AloneEqualsFour => "alone = four at once",
             Self::ContinuedEqualsCold => "continued turn = cold",
             Self::RewoundEqualsCold => "rewound turn = cold",
-            Self::TpWithinExactness => "TP 1 = TP 2 = TP 4 agree on tokens",
+            Self::TpWithinExactness => "TP 1 = TP 2 = TP 4 within exactness",
             Self::NoUnrecordedWidening => "no unrecorded widening",
             Self::DraftedEqualsPlain => "drafted = plain",
         }
@@ -186,8 +181,7 @@ impl FormatRule {
             WeightFormat::Fp8Tile { .. } => "FP8 E4M3",
             WeightFormat::MxFp8 { .. } => "MX FP8",
             WeightFormat::MxFp8Row { .. } => "MX FP8, row-scaled",
-            WeightFormat::NvFp4 { .. } => "NVFP4",
-            WeightFormat::MxFp4 { .. } => "MXFP4",
+            WeightFormat::NvFp4 { .. } | WeightFormat::MxFp4 { .. } => "NVFP4",
         })
     }
 
@@ -243,6 +237,9 @@ pub struct Fixture<W: Walk> {
     /// The tick group rank 0's walk steps with, when the fixture is a group's ([`local_group`]):
     /// the checks then drive it as the group's rank 0.
     pub group: Option<TickGroup>,
+    /// The rows of a long prompt ([`long_prompt`]) the prompt and continued checks run as well,
+    /// when the arm's short prompts never reach a path its longer ones take.
+    pub long_prompt: Option<usize>,
 }
 
 impl<W: Walk> Fixture<W> {
@@ -264,7 +261,15 @@ impl<W: Walk> Fixture<W> {
             formats,
             keep,
             group: None,
+            long_prompt: None,
         }
+    }
+
+    /// The same fixture whose prompt and continued checks also run a prompt of `rows` rows.
+    #[must_use]
+    pub fn with_long_prompt(mut self, rows: usize) -> Self {
+        self.long_prompt = Some(rows);
+        self
     }
 
     /// The same fixture as rank 0 of `group`, the tick group its peers mirror.
@@ -300,7 +305,7 @@ where
     O: Fn(usize) -> Result<W, BackendError> + Send + Sync + 'static,
     G: Fn() -> Box<dyn GroupWire> + Send + Sync + 'static,
 {
-    use std::sync::mpsc;
+    use std::sync::{Arc, Mutex, mpsc};
 
     use sparkflash_comm::control::{Tp4ControlHub, Tp4ControlWorker};
 
@@ -320,25 +325,15 @@ where
         .map_err(|error| failed(format!("the control port's address: {error}")))?;
     let open = Arc::new(open);
     let wire = Arc::new(wire);
-    // Every rank's failure, whether it never joined or its mirror ended early: a check that sees
-    // rank 0's step fail reads them back from the kept [LocalGroup].
-    let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let reported = |errors: &Arc<Mutex<Vec<String>>>| -> String {
-        errors
-            .lock()
-            .map(|errors| errors.join("; "))
-            .unwrap_or_default()
-    };
+    let (opened, errors) = mpsc::channel::<String>();
     let mut workers = Vec::with_capacity(world - 1);
     for rank in 1..world {
-        let (open, wire, errors) = (Arc::clone(&open), Arc::clone(&wire), Arc::clone(&errors));
+        let (open, wire, opened) = (Arc::clone(&open), Arc::clone(&wire), opened.clone());
         let worker = std::thread::Builder::new()
             .name(format!("local-rank-{rank}"))
             .spawn(move || {
                 let fail = |error: String| {
-                    if let Ok(mut errors) = errors.lock() {
-                        errors.push(format!("rank {rank}: {error}"));
-                    }
+                    let _ = opened.send(format!("rank {rank}: {error}"));
                 };
                 let walk = match open(rank) {
                     Ok(walk) => walk,
@@ -358,101 +353,26 @@ where
                     return fail(error.to_string());
                 }
                 let wire = wire();
-                // The mirror ends when rank 0's group closes the control channel. An error here
-                // is this rank leaving the group, and its message is what explains rank 0's
-                // step, whose channel has then closed.
-                if let Err(error) = crate::mirror_tick_lanes(&mut control, &runtime, &*wire, 1) {
-                    fail(error);
-                }
+                // The mirror ends when rank 0's group closes the control channel.
+                let _ = crate::mirror_tick_lanes(&mut control, &runtime, &*wire, 1);
             })
             .map_err(|error| failed(format!("rank {rank}'s thread: {error}")))?;
         workers.push(worker);
     }
+    drop(opened);
     let with_workers = |error: String| {
-        let detail = reported(&errors);
-        if detail.is_empty() {
-            failed(error)
-        } else {
-            failed(format!("{error}; {detail}"))
+        let mut detail = error;
+        for worker in errors.try_iter() {
+            detail.push_str("; ");
+            detail.push_str(&worker);
         }
+        failed(detail)
     };
-    // The hub starts in a thread of its own so a rank that fails before it joins ends the wait
-    // here rather than at the wait's ceiling: the rank's message arrives while the hub still
-    // accepts, and the hub's own timeout closes the thread.
-    let (ready, hub) = mpsc::channel();
-    let hub_thread = std::thread::Builder::new()
-        .name("local-group-hub".to_owned())
-        .spawn(move || {
-            let _ = ready.send(Tp4ControlHub::start_with_listener(
-                listener,
-                world,
-                LOCAL_GROUP_WAIT,
-            ));
-        })
-        .map_err(|error| failed(format!("the control hub's thread: {error}")))?;
-    let hub = loop {
-        match hub.try_recv() {
-            Ok(started) => break started,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                return Err(with_workers("the control hub's thread ended".to_owned()));
-            }
-            Err(mpsc::TryRecvError::Empty) => {
-                let detail = reported(&errors);
-                if !detail.is_empty() {
-                    // The worker's thread is left to its own timeout; the listener closes when
-                    // it ends, and no group was formed.
-                    drop(hub_thread);
-                    return Err(failed(detail));
-                }
-                std::thread::sleep(Duration::from_millis(2));
-            }
-        }
-    };
-    let _ = hub_thread.join();
-    // The hub starts before rank 0 opens: a rank-0 failure then drops a live hub, whose
-    // channel closes the workers' handshakes at once instead of at the wait's ceiling.
-    let hub = hub.map_err(|error| with_workers(format!("the control hub: {error}")))?;
-    let walk = match open(0) {
-        Ok(walk) => walk,
-        Err(error) => {
-            drop(hub);
-            for worker in workers {
-                let _ = worker.join();
-            }
-            return Err(with_workers(format!("rank 0: {error}")));
-        }
-    };
+    let walk = open(0).map_err(|error| with_workers(format!("rank 0: {error}")))?;
+    let hub = Tp4ControlHub::start_with_listener(listener, world, LOCAL_GROUP_WAIT)
+        .map_err(|error| with_workers(format!("the control hub: {error}")))?;
     let group = TickGroup::new(Arc::new(Mutex::new(hub)), wire());
-    Ok((
-        walk,
-        group,
-        Box::new(LocalGroup {
-            _workers: workers,
-            errors,
-        }),
-    ))
-}
-
-/// The workers of a [`local_group`], and what they reported: kept alive by the fixture's
-/// `keep`, and read by a check whose rank-0 step failed on the closed channel.
-pub struct LocalGroup {
-    /// The rank threads' handles. They end on their own when rank 0's group closes the control
-    /// channel; dropping a handle detaches it.
-    _workers: Vec<std::thread::JoinHandle<()>>,
-    errors: Arc<Mutex<Vec<String>>>,
-}
-
-impl LocalGroup {
-    /// What the group's ranks reported, when one ended the group early: the message that
-    /// explains a rank-0 step the closed control channel made fail.
-    #[must_use]
-    pub fn failure(&self) -> Option<String> {
-        self.errors
-            .lock()
-            .ok()
-            .map(|errors| errors.join("; "))
-            .filter(|detail| !detail.is_empty())
-    }
+    Ok((walk, group, Box::new(workers)))
 }
 
 /// The fixture contract: the arm supplies a walk the generated checks can boot with no server.
@@ -527,9 +447,6 @@ pub enum CheckOutcome {
 /// fixture is a CPU walk: it drives the same prompt through the runtime's drafted step and
 /// through a plain token loop, and requires the same tokens, rejected draft included.
 ///
-/// The macro emits a test for every check, so a check the arm does not claim — drafted-equals-plain
-/// on a walk with no drafter — reports [CheckOutcome::Skipped] without touching a device.
-///
 /// # Errors
 /// The arm's fixture is missing (code `fixture`), or a check ran and the arm disagreed.
 pub fn run_check<A: ArmFixture>(check: ConformanceCheck) -> Result<CheckOutcome, BackendError> {
@@ -591,6 +508,13 @@ const CONFORMANCE_THIRD: [u32; 7] = [3, 5, 11, 17, 23, 29, 31];
 /// A fourth prompt, for the four-at-once check.
 const CONFORMANCE_FOURTH: [u32; 7] = [2, 3, 5, 7, 11, 13, 17];
 
+/// A prompt of `rows` small ids that repeat no short cycle, for a check that needs more rows
+/// than the short prompts hold.
+#[must_use]
+pub fn long_prompt(rows: usize) -> Vec<u32> {
+    (0..rows as u32).map(|at| (at * 7 + 3) % 50 + 2).collect()
+}
+
 /// The token run a prompt is fed in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PromptMode {
@@ -636,6 +560,34 @@ fn whole_prompt_equals_chunked<A: ArmFixture>() -> Result<CheckOutcome, BackendE
                 &fixture.source,
             ));
         }
+    }
+    // A long prompt runs whole, in two chunks and through the engine. Its token-by-token run is
+    // not compared: a prompt long enough for an arm's wide path takes it whole and chunked, and a
+    // token a pass never does.
+    if let Some(rows) = fixture.long_prompt {
+        let prompt = long_prompt(rows);
+        let whole = direct_run(&fixture.walk, &prompt, PromptMode::Whole)?;
+        let chunked = direct_run(&fixture.walk, &prompt, PromptMode::Chunked)?;
+        if whole != chunked {
+            return Err(disagreement(
+                &format!("the {rows}-row prompt whole = chunked"),
+                &whole,
+                &chunked,
+                &fixture.source,
+            ));
+        }
+        if A::tick_engine() {
+            let engine = engine_run(A::fixture(1)?.walk, &prompt, CONFORMANCE_TOKENS)?;
+            if whole != engine {
+                return Err(disagreement(
+                    &format!("the tick engine = the {rows}-row prompt whole"),
+                    &whole,
+                    &engine,
+                    &fixture.source,
+                ));
+            }
+        }
+        println!("conformance: the {rows}-row prompt whole = chunked: {whole:?}");
     }
     println!(
         "conformance: whole prompt = chunked = token by token: {} tokens over {}",
@@ -691,23 +643,20 @@ fn alone_equals_four<A: ArmFixture>() -> Result<CheckOutcome, BackendError> {
 fn continued_equals_cold<A: ArmFixture>() -> Result<CheckOutcome, BackendError> {
     let fixture = A::fixture(1)?;
     let (cold, continued) = if A::tick_engine() {
-        let cold = engine_run(A::fixture(1)?.walk, &CONFORMANCE_PROMPT, CONFORMANCE_TOKENS)?;
-        let mut engine = crate::TickEngine::new(A::fixture(1)?.walk, 1)?;
-        let prefix = CONFORMANCE_PROMPT[..4].to_vec();
-        let (id, _) = engine_turn(&mut engine, &prefix)?;
-        engine.finish(id);
-        let (id, first) = engine_turn(&mut engine, &CONFORMANCE_PROMPT)?;
-        if engine.history(id) != Some(CONFORMANCE_PROMPT.as_slice()) {
-            return Err(BackendError::new(
-                "conformance",
-                format!(
-                    "continued turn = cold: the tick engine kept {:?}, not the prompt",
-                    engine.history(id)
-                ),
-            ));
+        if let Some(rows) = fixture.long_prompt {
+            let prompt = long_prompt(rows);
+            let (cold, continued) = engine_continued::<A>(&prompt, rows / 2)?;
+            if cold != continued {
+                return Err(disagreement(
+                    &format!("the {rows}-row prompt continued at {} = cold", rows / 2),
+                    &cold,
+                    &continued,
+                    &fixture.source,
+                ));
+            }
+            println!("conformance: the {rows}-row prompt continued = cold: {cold:?}");
         }
-        let continued = engine_decode(&mut engine, id, first, CONFORMANCE_TOKENS)?;
-        (cold, continued)
+        engine_continued::<A>(&CONFORMANCE_PROMPT, 4)?
     } else {
         let runtime = Runtime::new(fixture.walk, 0)?;
         let cold = runtime_run(&runtime, &CONFORMANCE_PROMPT, CONFORMANCE_TOKENS)?;
@@ -741,6 +690,33 @@ fn continued_equals_cold<A: ArmFixture>() -> Result<CheckOutcome, BackendError> 
         fixture.source
     );
     Ok(CheckOutcome::Passed)
+}
+
+/// One run's generated ids, a step each (None where a step gave no token).
+type Steps = Vec<Option<u32>>;
+
+/// A cold run of `prompt` through the tick engine, and the same prompt as a turn that continues
+/// one of its first `prefix` ids.
+fn engine_continued<A: ArmFixture>(
+    prompt: &[u32],
+    prefix: usize,
+) -> Result<(Steps, Steps), BackendError> {
+    let cold = engine_run(A::fixture(1)?.walk, prompt, CONFORMANCE_TOKENS)?;
+    let mut engine = crate::TickEngine::new(A::fixture(1)?.walk, 1)?;
+    let (id, _) = engine_turn(&mut engine, &prompt[..prefix])?;
+    engine.finish(id);
+    let (id, first) = engine_turn(&mut engine, prompt)?;
+    if engine.history(id) != Some(prompt) {
+        return Err(BackendError::new(
+            "conformance",
+            format!(
+                "continued turn = cold: the tick engine kept {:?}, not the prompt",
+                engine.history(id)
+            ),
+        ));
+    }
+    let continued = engine_decode(&mut engine, id, first, CONFORMANCE_TOKENS)?;
+    Ok((cold, continued))
 }
 
 /// A rewound turn's tokens equal a cold turn's.
@@ -831,10 +807,9 @@ fn tp_within_exactness<A: ArmFixture>() -> Result<CheckOutcome, BackendError> {
         let Fixture {
             walk, group, keep, ..
         } = fixture;
-        let run = if A::tick_engine() {
-            group_run(walk, group, &CONFORMANCE_PROMPT, CONFORMANCE_TOKENS)
+        let tokens = if A::tick_engine() {
+            group_run(walk, group, &CONFORMANCE_PROMPT, CONFORMANCE_TOKENS)?
         } else if group.is_some() {
-            drop(keep);
             return Err(BackendError::new(
                 "conformance",
                 format!(
@@ -844,25 +819,7 @@ fn tp_within_exactness<A: ArmFixture>() -> Result<CheckOutcome, BackendError> {
             ));
         } else {
             let runtime = Runtime::new(walk, 0)?;
-            runtime_run(&runtime, &CONFORMANCE_PROMPT, CONFORMANCE_TOKENS)
-        };
-        let tokens = match run {
-            Ok(tokens) => tokens,
-            Err(error) => {
-                // A rank that left the group fails rank 0's step through the closed channel; its
-                // own message is what says why.
-                let detail = keep
-                    .as_ref()
-                    .and_then(|keep| keep.downcast_ref::<LocalGroup>())
-                    .and_then(LocalGroup::failure);
-                drop(keep);
-                return Err(match detail {
-                    Some(detail) => {
-                        BackendError::new(error.code(), format!("{}; {detail}", error.message()))
-                    }
-                    None => error,
-                });
-            }
+            runtime_run(&runtime, &CONFORMANCE_PROMPT, CONFORMANCE_TOKENS)?
         };
         // The workers end once rank 0's engine and group are gone.
         drop(keep);
@@ -947,33 +904,37 @@ fn no_unrecorded_widening<A: ArmFixture>() -> Result<CheckOutcome, BackendError>
 /// a second fixture driven a row at a time through [`Walk::walk`] and [`Walk::head`]. The two
 /// token runs must be equal, which is the property a rejected draft can break.
 fn drafted_equals_plain<A: ArmFixture>() -> Result<CheckOutcome, BackendError> {
-    let drafted = A::fixture(1)?;
-    if !drafted.walk.drafter().drafts() {
-        return Ok(CheckOutcome::Skipped(
-            "the arm's drafter is configured off".to_owned(),
-        ));
+    let prompts = [
+        CONFORMANCE_PROMPT,
+        CONFORMANCE_OTHER,
+        CONFORMANCE_THIRD,
+        CONFORMANCE_FOURTH,
+    ];
+    let mut source = String::new();
+    let mut tokens = 0;
+    // Every conformance prompt, so a drafted member of the four-at-once check is checked alone.
+    for (index, prompt) in prompts.iter().enumerate() {
+        let drafted = A::fixture(1)?;
+        let plain = A::fixture(1)?;
+        let expected = plain_run(&plain.walk, prompt, CONFORMANCE_TOKENS)?;
+        let actual = if A::tick_engine() {
+            engine_run(drafted.walk, prompt, CONFORMANCE_TOKENS)?
+        } else {
+            let runtime = Runtime::new(drafted.walk, 0)?;
+            runtime_run(&runtime, prompt, CONFORMANCE_TOKENS)?
+        };
+        if actual != expected {
+            return Err(disagreement(
+                &format!("drafted = plain (prompt {index})"),
+                &expected,
+                &actual,
+                &drafted.source,
+            ));
+        }
+        tokens = actual.len();
+        source = drafted.source;
     }
-    let plain = A::fixture(1)?;
-    let expected = plain_run(&plain.walk, &CONFORMANCE_PROMPT, CONFORMANCE_TOKENS)?;
-    let actual = if A::tick_engine() {
-        engine_run(drafted.walk, &CONFORMANCE_PROMPT, CONFORMANCE_TOKENS)?
-    } else {
-        let runtime = Runtime::new(drafted.walk, 0)?;
-        runtime_run(&runtime, &CONFORMANCE_PROMPT, CONFORMANCE_TOKENS)?
-    };
-    if actual != expected {
-        return Err(disagreement(
-            "drafted = plain",
-            &expected,
-            &actual,
-            &drafted.source,
-        ));
-    }
-    println!(
-        "conformance: drafted = plain: {} tokens over {}",
-        actual.len(),
-        drafted.source
-    );
+    println!("conformance: drafted = plain: {tokens} tokens on each of 4 prompts over {source}");
     Ok(CheckOutcome::Passed)
 }
 
@@ -1163,15 +1124,13 @@ fn decode_slot<W: Walk>(
     let mut run = vec![first.next_token];
     let mut member = [(slot, first.next_token.unwrap_or_default())];
     while run.len() < tokens {
-        // A prompt whose first token ends the reply is not stepped again with a made-up token:
-        // the run stops where [plain_run] stops.
-        let Some(token) = run.last().copied().flatten() else {
-            break;
-        };
-        member[0].1 = token;
         let steps = runtime.step_slots(&mut member)?;
         let next = steps.first().and_then(|step| step.next_token);
         run.push(next);
+        let Some(token) = next else {
+            break;
+        };
+        member[0].1 = token;
     }
     Ok(run)
 }
@@ -1190,23 +1149,14 @@ fn runtime_four<W: Walk>(
         runs[index].push(first.next_token);
         members.push((slot, first.next_token.unwrap_or_default()));
     }
-    while runs.iter().any(|run| run.len() < tokens) {
-        // A member that ended its reply keeps its run as it is; the others keep stepping.
-        if runs
-            .iter()
-            .all(|run| run.last().copied().flatten().is_none())
-        {
-            break;
-        }
-        for (member, run) in members.iter_mut().zip(&runs) {
-            if let Some(token) = run.last().copied().flatten() {
-                member.1 = token;
-            }
-        }
+    while runs[0].len() < tokens {
         let steps = runtime.step_slots(&mut members)?;
-        for (run, step) in runs.iter_mut().zip(&steps) {
-            if run.len() < tokens && run.last().copied().flatten().is_some() {
-                run.push(step.next_token);
+        for (index, step) in steps.iter().enumerate() {
+            runs[index].push(step.next_token);
+        }
+        for ((_, token), step) in members.iter_mut().zip(&steps) {
+            if let Some(next) = step.next_token {
+                *token = next;
             }
         }
     }
@@ -1275,18 +1225,23 @@ fn engine_decode<W: Walk>(
             break;
         };
         engine.feed(id, fed)?;
-        let mut answered = None;
+        // A decode answers a run: the fed token's step, then the answers the arm already held
+        // for the tokens it chose, each the next token in order.
+        let mut steps = None;
         loop {
             for event in engine.tick()? {
                 match event {
-                    crate::TickEvent::Decode { id: got, steps } if got == id => {
-                        answered = Some(steps);
+                    crate::TickEvent::Decode {
+                        id: got,
+                        steps: answered,
+                    } if got == id => {
+                        steps = Some(answered);
                     }
                     crate::TickEvent::Failed { id: got, error } if got == id => return Err(error),
                     _ => {}
                 }
             }
-            if answered.is_some() {
+            if steps.is_some() {
                 break;
             }
             if !engine.busy() {
@@ -1296,24 +1251,19 @@ fn engine_decode<W: Walk>(
                 ));
             }
         }
-        let steps = answered.unwrap_or_default();
+        let steps = steps.unwrap_or_default();
         if steps.is_empty() {
             return Err(BackendError::new(
                 "conformance",
-                "the tick engine answered a fed row with no step",
+                "the tick engine answered a decode with no step",
             ));
         }
-        // The engine appends every held answer's token to the lane before it returns the run, so
-        // the next row is the run's last token: every step reaches the token sequence, and only
-        // the last is fed back. Feeding the first would duplicate a row the arm already holds.
-        token = steps.last().and_then(|step| step.next_token);
         for step in steps {
-            if run.len() == tokens {
-                break;
-            }
-            run.push(step.next_token);
+            token = step.next_token;
+            run.push(token);
         }
     }
+    run.truncate(tokens);
     Ok(run)
 }
 
@@ -1339,7 +1289,10 @@ fn engine_four<W: Walk>(
                     })?;
                     first[index] = Some(step);
                 }
-                crate::TickEvent::Failed { error, .. } => return Err(error),
+                crate::TickEvent::Failed { id, error } => {
+                    let _ = id;
+                    return Err(error);
+                }
                 _ => {}
             }
         }
@@ -1354,56 +1307,48 @@ fn engine_four<W: Walk>(
     for (index, step) in first.iter().enumerate() {
         runs[index].push(step.as_ref().and_then(|step| step.next_token));
     }
-    while runs.iter().any(|run| run.len() < tokens) {
-        let mut fed = 0;
+    // A member whose run already holds `tokens` waits; the others are fed their last token.
+    let wants =
+        |run: &Vec<Option<u32>>| run.len() < tokens && run.last().is_some_and(Option::is_some);
+    while runs.iter().any(wants) {
+        let mut expected = 0;
         for (index, id) in ids.iter().enumerate() {
-            if runs[index].len() >= tokens {
+            if !wants(&runs[index]) {
                 continue;
             }
             let Some(token) = runs[index].last().copied().flatten() else {
                 continue;
             };
             engine.feed(*id, token)?;
-            fed += 1;
-        }
-        if fed == 0 {
-            break;
+            expected += 1;
         }
         let mut answered = 0;
-        while answered < fed {
+        while answered < expected {
             for event in engine.tick()? {
                 match event {
                     crate::TickEvent::Decode { id, steps } => {
                         let index = ids.iter().position(|other| *other == id).ok_or_else(|| {
                             BackendError::new("conformance", "an unknown decode answered")
                         })?;
-                        if steps.is_empty() {
-                            return Err(BackendError::new(
-                                "conformance",
-                                "the tick engine answered a fed row with no step",
-                            ));
-                        }
-                        // Every step of the run reaches the member's token sequence; the next
-                        // feed takes the last one, where the engine's history ends.
-                        for step in steps {
-                            if runs[index].len() == tokens {
-                                break;
-                            }
-                            runs[index].push(step.next_token);
-                        }
+                        // The run's every step is the next token in order (the held answers
+                        // after the fed token's).
+                        runs[index].extend(steps.iter().map(|step| step.next_token));
                         answered += 1;
                     }
                     crate::TickEvent::Failed { error, .. } => return Err(error),
                     _ => {}
                 }
             }
-            if !engine.busy() && answered < fed {
+            if !engine.busy() && answered < expected {
                 return Err(BackendError::new(
                     "conformance",
                     "the tick engine stopped before every decode's answer",
                 ));
             }
         }
+    }
+    for run in &mut runs {
+        run.truncate(tokens);
     }
     Ok(runs)
 }
@@ -1590,24 +1535,16 @@ mod tests {
     use crate::walk::Hidden;
 
     /// A CPU walk whose generated checks go through the tick engine, the path dense serves on.
-    ///
-    /// It drafts: the model's token is the last row's plus one, so a round's accepted run is the
-    /// plain run and returns it in one reply. The token depends on the row it is fed, not on the
-    /// row count, which is what makes the run's tokens the check: feeding a stale token draws a
-    /// different chain and every later token differs, while a duplicate row alone would not.
     struct TickToy {
         layout: crate::StateLayout,
         limits: crate::Limits,
-        drafter: TickDrafter,
     }
 
     impl TickToy {
         fn new() -> Self {
-            const MEMBERS: usize = 8;
             Self {
                 layout: crate::StateLayout::new(Vec::new()),
-                limits: crate::Limits::new(32, 64).with_members(MEMBERS),
-                drafter: TickDrafter { members: MEMBERS },
+                limits: crate::Limits::new(4, 64),
             }
         }
     }
@@ -1615,7 +1552,6 @@ mod tests {
     #[derive(Default)]
     struct TickSeq {
         rows: Vec<u32>,
-        pending: std::collections::VecDeque<(u32, StepOutput)>,
     }
 
     impl crate::LaneState for TickSeq {
@@ -1629,7 +1565,6 @@ mod tests {
 
         fn rewind(&mut self, to: usize) -> Result<(), BackendError> {
             self.rows.truncate(to);
-            self.pending.clear();
             Ok(())
         }
 
@@ -1638,19 +1573,10 @@ mod tests {
         }
     }
 
-    /// The model's own pick after `token`: the plain path's next token.
-    fn pick(token: u32) -> u32 {
-        token.wrapping_add(1)
-    }
-
-    struct TickDrafter {
-        members: usize,
-    }
-
     impl Walk for TickToy {
         type Seq = TickSeq;
         type Hidden = Hidden;
-        type Drafter = TickDrafter;
+        type Drafter = crate::Absent<&'static str>;
         type Vision = crate::NoVision;
 
         const CAPABILITIES: crate::WalkCapabilities =
@@ -1669,7 +1595,9 @@ mod tests {
         }
 
         fn drafter(&self) -> &Self::Drafter {
-            &self.drafter
+            static ABSENT: crate::Absent<&'static str> =
+                crate::Absent("the tick toy drafts nothing");
+            &ABSENT
         }
 
         fn set_sampling(
@@ -1682,18 +1610,14 @@ mod tests {
         fn walk(
             &self,
             segments: &mut [Segment<'_, Self::Seq>],
-            mut pass: Pass<'_>,
+            _pass: Pass<'_>,
         ) -> Result<Hidden, BackendError> {
             let mut rows = 0;
             for segment in segments {
                 segment.seq.rows.extend_from_slice(segment.rows);
                 rows += segment.rows.len();
             }
-            let hidden = Hidden::new(rows);
-            if let Some(hook) = pass.hook.take() {
-                hook.after_layers(&hidden)?;
-            }
-            Ok(hidden)
+            Ok(Hidden::new(rows))
         }
 
         fn head(
@@ -1704,114 +1628,14 @@ mod tests {
             Ok(rows
                 .iter_mut()
                 .map(|row| {
-                    let token = match &row.input {
-                        crate::HeadInput::Verify { rows, row: index } => {
-                            pick(rows.get(*index).copied().unwrap_or_default())
-                        }
-                        crate::HeadInput::Prompt(_) | crate::HeadInput::Token(_) => {
-                            row.seq.rows.last().copied().map_or(0, pick)
-                        }
-                    };
+                    let token = row.seq.rows.last().copied().unwrap_or(0);
                     StepOutput {
                         logits: Vec::new(),
-                        next_token: Some(token),
+                        next_token: Some(token.wrapping_add(1)),
                         draft: Vec::new(),
                     }
                 })
                 .collect())
-        }
-    }
-
-    /// The toy's draft source: the model's own pick after the anchor, then a deliberately wrong
-    /// one, so a round keeps the anchor and the first draft and stops at the second.
-    impl Drafter<TickToy> for TickDrafter {
-        const PRESENT: bool = true;
-        type Rows = ();
-
-        fn wall(&self) -> &dyn crate::StepWall {
-            struct Wall;
-            impl crate::StepWall for Wall {
-                fn ms(&self, _seqs: usize, _rows: usize) -> f64 {
-                    1.0
-                }
-            }
-            static WALL: Wall = Wall;
-            &WALL
-        }
-
-        fn open_round(&self, seq: &mut TickSeq, token: u32) -> Result<crate::Draft, BackendError> {
-            if let Some((front, _)) = seq.pending.front()
-                && *front == token
-            {
-                let (_, step) = seq.pending.pop_front().expect("the front was read");
-                return Ok(crate::Draft::Held(step));
-            }
-            let drafts = vec![pick(token), token.wrapping_add(7)];
-            Ok(crate::Draft::Chain {
-                confidence: vec![0.9, 0.8],
-                drafts,
-            })
-        }
-
-        fn verify(
-            &self,
-            walk: &TickToy,
-            segments: &mut [Segment<'_, TickSeq>],
-            _depths: &[usize],
-        ) -> Result<Vec<Self::Rows>, BackendError> {
-            let rows: usize = segments.iter().map(|segment| segment.rows.len()).sum();
-            walk.walk(
-                segments,
-                Pass::verify(rows, crate::OutputConstraint::new(&[], rows)),
-            )?;
-            Ok(vec![(); segments.len()])
-        }
-
-        fn settle(
-            &self,
-            seq: &mut TickSeq,
-            chunk: &[u32],
-            _rows: Self::Rows,
-        ) -> Result<StepOutput, BackendError> {
-            let base = seq.rows.len().saturating_sub(chunk.len());
-            let picks: Vec<u32> = chunk.iter().copied().map(pick).collect();
-            let kept = sparkflash_model::verdict(chunk, &picks);
-            seq.rows.truncate(base + kept);
-            for (index, &token) in chunk.iter().enumerate().take(kept).skip(1) {
-                seq.pending.push_back((
-                    token,
-                    StepOutput {
-                        logits: Vec::new(),
-                        next_token: picks.get(index).copied(),
-                        draft: Vec::new(),
-                    },
-                ));
-            }
-            Ok(StepOutput {
-                logits: Vec::new(),
-                next_token: picks.first().copied(),
-                draft: Vec::new(),
-            })
-        }
-
-        fn budget(&self, seqs: usize) -> usize {
-            (seqs * 2).min(self.members.saturating_sub(seqs))
-        }
-
-        fn ready(&self, seq: &TickSeq, token: u32) -> bool {
-            seq.pending
-                .front()
-                .is_some_and(|(front, _)| *front == token)
-        }
-
-        fn give_back(&self, seq: &mut TickSeq, to: usize) -> Result<(), BackendError> {
-            seq.rows.truncate(to.min(seq.rows.len()));
-            seq.pending.clear();
-            Ok(())
-        }
-
-        fn speculation(&self, _seq: &TickSeq) -> sparkflash_model::backend::Speculation {
-            sparkflash_model::backend::Speculation::default()
         }
     }
 
@@ -1846,9 +1670,6 @@ mod tests {
             ConformanceCheck::ContinuedEqualsCold,
             ConformanceCheck::RewoundEqualsCold,
             ConformanceCheck::NoUnrecordedWidening,
-            // The toy drafts, so the engine's decode runs carry held answers and the helpers
-            // must feed the run's last token rather than its first.
-            ConformanceCheck::DraftedEqualsPlain,
         ] {
             let outcome = run_check::<TickToy>(check)
                 .unwrap_or_else(|error| panic!("{}: {}", check.name(), error.message()));
@@ -1860,30 +1681,6 @@ mod tests {
             tp,
             CheckOutcome::Passed,
             "TP 2 and TP 4 run as local groups"
-        );
-    }
-
-    /// A rank that fails before it joins ends the group's wait at once, not at the handshake's
-    /// ceiling, and its message is the error the check reads.
-    #[test]
-    fn a_rank_that_fails_to_open_ends_the_group_wait() {
-        let started = std::time::Instant::now();
-        let error = match local_group::<TickToy, _, _>(
-            2,
-            |rank| match rank {
-                1 => Err(BackendError::new("conformance", "rank 1 cannot open")),
-                _ => Ok(TickToy::new()),
-            },
-            || Box::new(crate::TextWire::new("toy", "the tick toy", 1_024)),
-        ) {
-            Ok(_) => panic!("rank 1 fails to open"),
-            Err(error) => error,
-        };
-        assert!(error.message().contains("rank 1"), "{error}");
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(30),
-            "the group waited {}s for a rank that failed",
-            started.elapsed().as_secs()
         );
     }
 

@@ -28,6 +28,8 @@ sparkflash-weights = { workspace = true }
 half = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+# src/derived_layout.rs reads models/templates/hf-decoder.toml's parts.
+toml = { workspace = true }
 
 [build-dependencies]
 # build.rs reads kernels/instances.toml and generates the catalogue's shape rules for the kernel
@@ -42,6 +44,8 @@ rdma = ["sparkflash-kernels/rdma"]
 
 [dev-dependencies]
 sparkflash-model-deepseek-v41 = { workspace = true }
+# tests/one_stack.rs reads the instance list to check what kernel names say.
+toml = { workspace = true }
 flate2 = { workspace = true }
 serde = { workspace = true }
 tempfile = { workspace = true }

@@ -294,6 +294,11 @@ fn the_seams_family_has_its_released_shapes_and_a_second_shape() {
         if row.entry == "opt_mhc_seam_4096h2_sm121" {
             continue;
         }
+        // The dense arm's 4096-wide builds are a second release of these bodies at Qwen's width;
+        // they name their own cubins and are not the DeepSeek bodies this family releases.
+        if row.shapes["hidden"] == 4096 {
+            continue;
+        }
         assert_eq!(row.shapes["hidden"], 5120, "{}", row.entry);
     }
     for entry in [
@@ -306,8 +311,8 @@ fn the_seams_family_has_its_released_shapes_and_a_second_shape() {
     ] {
         let row = seams
             .iter()
-            .find(|row| row.entry == entry)
-            .unwrap_or_else(|| panic!("{entry} is not in the seams family"));
+            .find(|row| row.entry == entry && row.shapes["hidden"] == 5120)
+            .unwrap_or_else(|| panic!("{entry} is not in the seams family at 5120"));
         assert_eq!(row.shapes.get("hc").copied(), Some(4), "{entry}");
     }
     // The runtime-width entries record only the hidden width; they must not claim a stream count
@@ -430,6 +435,7 @@ fn the_rows_family_has_its_released_shapes_and_a_second_shape() {
     for key in [
         "deepseek-rows-norm",
         "deepseek-rows-mlp",
+        "deepseek-rows-gemm",
         "deepseek-rows-activation",
         "deepseek-rows-combine",
     ] {
@@ -523,12 +529,26 @@ fn the_head_family_has_its_released_shape_and_a_second_shape() {
         assert!(row.catalogue.as_deref() == Some("deepseek-head"), "{entry}");
     }
     for source in ["cert_lm_head_sm121.cu", "lm_head_reduce_sm121.cu"] {
-        let cubins: BTreeSet<&str> = heads
+        // One released cubin per released geometry. The dense arm's width is a second release of
+        // the same source, so the grouping is the shape the entries record, not the source.
+        let mut by_shape: BTreeMap<u64, BTreeSet<&str>> = BTreeMap::new();
+        for row in heads
             .iter()
             .filter(|row| row.source.ends_with(source) && row.catalogue.is_some())
-            .map(|row| row.cubin.as_str())
-            .collect();
-        assert_eq!(cubins.len(), 1, "{source} entries share one released cubin");
+        {
+            by_shape
+                .entry(row.shapes["hidden"])
+                .or_default()
+                .insert(row.cubin.as_str());
+        }
+        assert!(!by_shape.is_empty(), "{source} has no released instance");
+        for (hidden, cubins) in &by_shape {
+            assert_eq!(
+                cubins.len(),
+                1,
+                "{source} entries at hidden {hidden} share one released cubin: {cubins:?}"
+            );
+        }
     }
 
     let second = heads
@@ -561,8 +581,9 @@ fn the_vision_family_has_its_released_shape_and_a_second_shape() {
         .collect();
     assert_eq!(
         released.len(),
-        10,
-        "the released vision image's ten entries"
+        11,
+        "the released vision image's eleven entries (Inkling-2's tower stages its rows through the \
+         span-rows body)"
     );
     assert_eq!(released[0].shapes["hidden"], 1024);
     assert_eq!(released[0].shapes["heads"], 16);
@@ -731,6 +752,146 @@ fn the_woa_family_and_the_b12x_routed_sources_have_released_and_second_shapes() 
         assert!(
             !baseline.iter().any(|pin| pin.name == proof.cubin),
             "{source}'s proof cubin is not in the baseline"
+        );
+    }
+}
+
+#[test]
+fn the_routed_device_pair_is_built_for_the_released_shape_and_every_second_shape_world() {
+    let rows = instances();
+    let pair: Vec<&Instance> = rows
+        .iter()
+        .filter(|row| row.source.ends_with("moe_routed_device_sm121.cu"))
+        .collect();
+    // One compile group holds the stage and the combine; every geometry must state both entries,
+    // because the forward resolves them from one cubin and the stage/combine kernels read the same
+    // hidden width and top-k.
+    for (cubin, world, hidden, intermediate, padded, experts, top_k) in [
+        (
+            "moe_routed_device_sm121",
+            4u64,
+            5120u64,
+            576u64,
+            640u64,
+            384u64,
+            6u64,
+        ),
+        ("moe_routed_device_sm121_s2", 4, 4096, 128, 128, 64, 4),
+        ("moe_routed_device_sm121_s2w1", 1, 4096, 512, 512, 64, 4),
+        ("moe_routed_device_sm121_s2w2", 2, 4096, 256, 256, 64, 4),
+    ] {
+        let entries: Vec<&&Instance> = pair.iter().filter(|row| row.cubin == cubin).collect();
+        assert_eq!(
+            entries.len(),
+            2,
+            "{cubin} holds the stage and combine entries"
+        );
+        for row in entries {
+            assert_eq!(row.family, "routed", "{cubin}");
+            assert_eq!(row.shapes["hidden"], hidden, "{cubin}");
+            assert_eq!(
+                row.shapes["intermediate"], intermediate,
+                "{cubin}: the row states the per-rank width, so a world is a build"
+            );
+            assert_eq!(row.shapes["padded"], padded, "{cubin}");
+            assert_eq!(row.shapes["experts"], experts, "{cubin}");
+            assert_eq!(row.shapes["top_k"], top_k, "{cubin}");
+            assert!(
+                row.catalogue.is_none(),
+                "{cubin} is loaded by symbol, not decoded by a catalogue rule"
+            );
+        }
+        // The global intermediate the geometry carries is the per-rank width times the rank count
+        // its cubin suffix states.
+        let global = if hidden == 5120 { 2304 } else { 512 };
+        assert_eq!(intermediate * world, global, "{cubin}");
+    }
+}
+
+#[test]
+fn the_second_shape_loads_a_build_of_its_own_at_every_world() {
+    // scripts/instances.py states which fields change with the world and refuses a world whose
+    // per-rank cubin has no build there, so staging never keeps a released body under a second
+    // shape. The routers and the MXFP4 bodies are named because a world once ran without them.
+    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let script = crate_dir.join("../../scripts/instances.py");
+    for world in [1usize, 2, 4] {
+        let output = std::process::Command::new("python3")
+            .arg(&script)
+            .args(["--world-builds", &world.to_string()])
+            .output()
+            .expect("python3 runs scripts/instances.py");
+        assert!(
+            output.status.success(),
+            "scripts/instances.py --world-builds {world}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let plan = String::from_utf8(output.stdout).expect("the plan is UTF-8");
+        let suffixes = if world == 4 {
+            vec!["_s2".to_owned()]
+        } else {
+            vec!["_s2".to_owned(), format!("_s2w{world}")]
+        };
+        for stem in [
+            "moe_router_sm121",
+            "opt_router_sm121",
+            "b12x_mxfp4_moe_sm121",
+            "b12x_mxfp4_moe_stored_sm121",
+            "opt_draft_sm121",
+            "layer_seams_sm121",
+        ] {
+            let line = plan
+                .lines()
+                .find(|line| line.split('\t').next() == Some(stem))
+                .unwrap_or_else(|| panic!("world {world}: {stem} has no second-shape build"));
+            let cubin = line.split('\t').nth(1).expect("stem<TAB>cubin");
+            assert!(
+                suffixes
+                    .iter()
+                    .any(|suffix| cubin == format!("{stem}{suffix}")),
+                "world {world}: {stem} loads {cubin}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_cubin_plan_resolves_the_routed_device_at_4096_and_512() {
+    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let script = crate_dir.join("../../scripts/instances.py");
+    for (cubin, intermediate) in [
+        ("moe_routed_device_sm121_s2", 128),
+        ("moe_routed_device_sm121_s2w1", 512),
+        ("moe_routed_device_sm121_s2w2", 256),
+    ] {
+        let output = std::process::Command::new("python3")
+            .arg(&script)
+            .args(["--defines-for-cubin", cubin])
+            .output()
+            .expect("python3 runs scripts/instances.py");
+        assert!(
+            output.status.success(),
+            "scripts/instances.py --defines-for-cubin {cubin}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let defines = String::from_utf8(output.stdout).expect("the plan is UTF-8");
+        for needle in [
+            "-DSPARK_INSTANCE_MOE_EXPERT_STAGE_SM121_HIDDEN=4096u",
+            "-DSPARK_INSTANCE_MOE_EXPERT_STAGE_SM121_EXPERTS=64u",
+            "-DSPARK_INSTANCE_MOE_EXPERT_STAGE_SM121_TOP_K=4u",
+            "-DSPARK_INSTANCE_MOE_ROUTED_COMBINE_SM121_HIDDEN=4096u",
+            "-DSPARK_INSTANCE_MOE_ROUTED_COMBINE_SM121_TOP_K=4u",
+        ] {
+            assert!(
+                defines.contains(needle),
+                "{cubin} is missing {needle}: {defines}"
+            );
+        }
+        let per_rank =
+            format!("-DSPARK_INSTANCE_MOE_EXPERT_STAGE_SM121_INTERMEDIATE={intermediate}u");
+        assert!(
+            defines.contains(&per_rank),
+            "{cubin} is missing {per_rank}: {defines}"
         );
     }
 }

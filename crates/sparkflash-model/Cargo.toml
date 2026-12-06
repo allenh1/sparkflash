@@ -22,12 +22,7 @@ rust-version.workspace = true
 
 [dependencies]
 serde = { workspace = true }
-# A released document parses the same way in every build: exact floats, and objects in the
-# document's own order (the ModelOpt `config_groups` path reads the first matching group). Inkling
-# and Dory already enable both, so a standalone build of this crate would otherwise parse a
-# different architecture than the serving binary, and a pinned parse digest would move with the
-# build. Every arm reads its architecture through this crate.
-serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"] }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 toml = { workspace = true }
 sparkflash-trace = { workspace = true }

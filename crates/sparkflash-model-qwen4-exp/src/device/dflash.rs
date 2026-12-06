@@ -47,9 +47,9 @@ pub(super) fn load_dflash_from_env(
     };
     let loaded = super::Bound::new(
         cuda,
-        sparkflash_kernels::images::Image::Qwen4Exp,
+        sparkflash_kernels::images::Image::Token,
         super::embedded_cubin(),
-        "q4e_quantize_e4m3_rows",
+        "token_quantize_e4m3_rows",
         sparkflash_ops::plan::Precision::Bf16,
     )
     .and_then(|quantize| {

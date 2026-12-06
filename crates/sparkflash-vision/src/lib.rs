@@ -49,7 +49,7 @@ pub use decode::{AlphaPolicy, DecodeLimits, ImageFormat, decode, decode_with_alp
 pub use plan::{Geometry, Grid, plan_grid};
 pub use prep::{PrepOptions, PreparedImage, prepare, shrink_long_side};
 pub use resample::{RgbImage, resize_bicubic};
-pub use span::{IMAGE_TOKEN_ID, ImageSpan, SpanRow, TokenType};
+pub use span::{IMAGE_TOKEN_ID, ImageSpan, SpanRow, TokenType, expand_with};
 
 /// Why an image could not be turned into a canvas.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]

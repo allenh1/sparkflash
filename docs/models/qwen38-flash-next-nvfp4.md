@@ -1,12 +1,8 @@
 # Qwen3.8-Flash-Next (NVFP4)
 
 Status: **served at TP=1 on an RTX Spark (GB10), and at TP=2 and TP=4 over DGX Sparks
-([Tensor parallel](#tensor-parallel-tp2-and-tp4)), with a tensor-core prefill, the tensor-core
-decode (numerics version 3) and the DFlash 2 block drafter.** Version 2 served the token kernels
-for the speed rule's 2.45% at world 1, but they compute a row a tolerance off the tile's bits, so
-a resumed turn stopped matching a cold prefill; version 3 restores version 1's arithmetic on
-version 1's captures, for every world
-([the version 3 report](../numerics/qwen38/v3-tensor-core-decode.md)). The pack is `sparkflash-model-qwen4-exp`, registered as
+([Tensor parallel](#tensor-parallel-tp2-and-tp4)), with a tensor-core prefill and the DFlash 2
+block drafter.** The pack is `sparkflash-model-qwen4-exp`, registered as
 `nvidia/Qwen3.8-Flash-Next-NVFP4` (weight selector `qwen3.8-flash-next-nvfp4`). There is no host
 forward arm: the model runs on the device or not at all. The current rates are in
 [Where it stands](#where-it-stands); the sections after it record how the arm got there.
@@ -33,7 +29,7 @@ on the host. TP=1 is the supported configuration: an expert's 640-wide intermedi
 over 2 or 4 ranks into whole 128-wide scale tiles, so `rank_config` refuses a group. The profile
 switches are the NVFP4 profile's, because the arithmetic they select is the same; only the stored
 weight format differs. Prefill currently runs the FP8 experts on the token kernels (the NVFP4
-chunk path is the tensor-core `q4p_moe_*` image); a grouped FP8 expert MMA is the next step.
+chunk path is the tensor-core `bulk_moe_*` image); a grouped FP8 expert MMA is the next step.
 
 ## What the checkpoint is
 
@@ -115,7 +111,7 @@ TP=4, and decodes 27-49 tok/s with DFlash 2; see [Tensor parallel](#tensor-paral
 
 ### Prefill on the tensor cores
 
-`kernels/qwen4_prefill_sm121.cu` is a second image that takes a chunk of `GEMM_MIN_BATCH` (64)
+`kernels/bulk_prefill_sm121.cu` is a second image that takes a chunk of `GEMM_MIN_BATCH` (64)
 tokens or more. A prompt is cut into layer-major chunks of 4,096 tokens, the pieces the server
 already hands the model: the routed experts are 1.26 GB of NVFP4 a layer and a chunk reads each
 expert it routes to once per 32 of its rows, so the chunk width is what amortises them (at 128
@@ -126,7 +122,7 @@ tokens the weight traffic alone caps prefill near 580 tok/s, at 512 near 2,300).
   also include, split over K when a matrix has too few tiles for the 48 SMs. The split is chosen
   per 512-row piece (`DENSE_ROWS`), as it was when chunks were 512 tokens, and a tail under 64
   rows still runs on its own, so every row computes to the same bits at any chunk width;
-* the routed experts are grouped by expert (`q4p_moe_plan`) into items of 32 (token, slot) rows,
+* the routed experts are grouped by expert (`bulk_moe_plan`) into items of 32 (token, slot) rows,
   and each item runs on the tensor cores against a panel of its expert's NVFP4 weights, decoded
   to BF16 in registers (exact: an E2M1 times E4M3 product fits BF16) with `weight_scale_2` applied
   in f32;
@@ -157,80 +153,70 @@ bytes in request order, from four threads at once.
 | `SPARKFLASH_QWEN4_PREFILL_MMA=0` | every chunk on the token kernels, at their 128-token chunk |
 | `SPARKFLASH_QWEN4_PREFILL_CHUNK=N` | tokens per chunk, clamped to 16..4,096 and, past 512, rounded down to a multiple of 512; the scratch is about 0.85 MiB a token |
 | `SPARKFLASH_QWEN4_PREFILL_PARTS=dense,experts,gdn` | which of the image's three paths a chunk may take, for bisecting a difference against the token kernels |
-| `SPARKFLASH_DECODE_MMA=off` | decode steps, verifies and chunks under 64 rows on the token kernels ([Decode on the tensor cores](#decode-on-the-tensor-cores)); the shipped profile declares version 3's tensor-core decode, so `off` reports the configuration as overridden |
+| `SPARKFLASH_DECODE_MMA=off` | decode steps, verifies and chunks under 64 rows on the token kernels ([Decode on the tensor cores](#decode-on-the-tensor-cores)) |
 
 ### Decode on the tensor cores
 
-**The shipped profile decodes on the tensor cores since numerics version 3.** Version 2 served
-the token kernels for the speed rule's 2.45% at one lane, but they compute a row a tolerance off
-the tile's bits, so a resumed turn stopped matching a cold prefill; version 3 restores version 1's
-arithmetic on version 1's own capture
-([v3-tensor-core-decode.md](../numerics/qwen38/v3-tensor-core-decode.md)). The FP8 release's own
-profile keeps the token-kernel decode (`decode.tensor_cores = false`). What follows describes the
-tensor-core route: `PrefillPlan::new(chunk, true)` puts every forward on the image.
-
-`[decode] tensor_cores` (the DeepSeek arm's switch, spelling and default,
-`SPARKFLASH_DECODE_MMA`) puts every forward on the tensor-core image: a decode step, a
+`[decode] tensor_cores` (on by default; `SPARKFLASH_DECODE_MMA=off` turns it off, the DeepSeek
+arm's switch, spelling and default) puts every forward on the tensor-core image: a decode step, a
 speculative verify, a chunk under 64 rows and the suffix of a continued request. Each kernel there
 computes a row to the bits it gets in a 4,096-token chunk, whatever else shares the launch, so a
 chat turn continued from the sequence a worker kept ([Serving](#serving)) is bit for bit
 a cold prefill of its whole transcript. On the eight-prompt resume set (first turns of up to 480
 tokens, then a second user turn), every continued turn matched its cold prefill exactly, with the
-drafter and without. On the token kernels, which version 2 ships, seven of the eight continued
-turns differ (all eight without the drafter): mean KL 6.4e-4 a token against the cold prefill,
-top-1 agreement 99.2%, and two of the eight greedy continuations change (three without the
-drafter). The tensor-core route's report is
-[v1-tc-decode.md](../numerics/qwen38/v1-tc-decode.md); version 2's is
-[v2-token-kernels.md](../numerics/qwen38/v2-token-kernels.md).
+drafter and without. With the token kernels decoding, seven of the eight continued turns differed
+(all eight without the drafter): mean KL 6.4e-4 a token against the cold prefill, top-1 agreement
+99.2%, and two of the eight greedy continuations changed (three without the drafter). The
+numerics report is [v1-tc-decode.md](../numerics/qwen38/v1-tc-decode.md).
 
 Three of the image's kernels have a tile cut for wide chunks, so each has a few-row twin that runs
 the same chain of MMAs on the same operands and differs only in how the work is cut:
 
-* `q4p_dense_rows` for the BF16 projections: one m16 tile of rows and four warps of eight output
+* `bulk_dense_rows` for the BF16 projections: one m16 tile of rows and four warps of eight output
   columns a CTA. A round is one 512-byte load of each of a warp's eight weight rows, 16 bytes a
   lane (`ld.global.nc.L1::no_allocate.L2::256B`, the stream a plain GEMV reads), staged in the
   warp's own shared tile and taken back out with `ldmatrix` into the B fragments the wide tile's
   `ldmatrix` fills; the next round streams while this one computes. On the release's large shapes
   it reads 214-233 GB/s, 3-8% past the first form (a 16-byte load a K block, quad-transposed in
   registers), where the CTA tile's shared-memory staging managed about 160;
-* `q4p_moe_rows_gate_up` and `q4p_moe_rows_down` for the routed experts: two groups of eight
+* `bulk_moe_rows_gate_up` and `bulk_moe_rows_down` for the routed experts: two groups of eight
   weight rows a warp, read 16 bytes a lane and quad-transposed, against the panel's 128 (177 to
   127 us a layer at one token);
-* `q4p_gemm_rows` for the token GEMM the image falls back to on shapes off its tile (the
+* `bulk_gemm_rows` for the token GEMM the image falls back to on shapes off its tile (the
   hyper-connection's four-row injection, the GDN gates, the shared-expert gate), one thread an
   output over its rows' weights, which the CTA first stages in shared memory 16 bytes a load.
 
 Their splits of K are the wide chunk's: the dense projection's chosen per 512-row piece as before,
 the token GEMM's a whole tile's whatever the run's width. Where the wide tile leaves its slices to
-`q4e_gemm_reduce` (and an unsplit sum to `q4p_epilogue`), a few-row launch finishes its own: the
+`token_gemm_reduce` (and an unsplit sum to `bulk_epilogue`), a few-row launch finishes its own: the
 last CTA of a tile to write its slice adds the slices in the same order and applies the same
 epilogue, counted in on a ticket a tile that it resets, the token path's tiled-GEMV scheme. The
 tickets sit after the partials of every `gemm_partials` region, so they follow it into a batch
 lane's slice and the overlap stream's copy. A decode step drops a reduce or epilogue launch for
 nearly every projection it makes.
 
-Projections of one input go out as one `q4p_dense_rows` launch (`gemm_group`): up to four
+Projections of one input go out as one `bulk_dense_rows` launch (`gemm_group`): up to four
 matrices the dense tile takes, each at its own split, and up to two it does not, which ride the
-launch as `q4p_gemm_rows` CTAs past the dense ones. A Gated DeltaNet layer's in-projection is one
+launch as `bulk_gemm_rows` CTAs past the dense ones. A Gated DeltaNet layer's in-projection is one
 launch (q, k and v with z; the b and a gates riding), attention's is another (q unsplit, its k, v
 and indexer projections in five slices), the MoE block's router, shared expert and shared up a
 third (the shared expert's one-row gate riding), and the hyper connection's down projection
 carries its four-row injection. Each CTA finds its matrix or its rider from its column block and
 its slice of K from that matrix's own split, so a matrix's rows see exactly the work they would
-alone, and a rider runs the same device function on the same split as its own `q4p_gemm_rows`
+alone, and a rider runs the same device function on the same split as its own `bulk_gemm_rows`
 launch; the grouping fills the 48 SMs a narrow matrix leaves idle and takes the small launches
 out of the step. `tests/few_rows.rs` holds each twin to its tile for every row of a 1..=63-row
 launch, slices and finished outputs both, a grouped launch to each matrix's own (matrices at
 different splits included) and a rider to its own launch, and the dense and expert forms to an
 f64 bound; `device_parity`'s `a_continued_conversation_is_the_bits_of_a_cold_prefill` holds the
-whole forward to it. Every `q4p_` kernel now also launches with programmatic dependent launch, as
+whole forward to it. Every `bulk_` kernel now also launches with programmatic dependent launch, as
 the token kernels do; `crates/sparkflash-kernels/tests/pdl_entry.rs` holds each one to the
 dependency wait.
 
-The hyper connection's up projection and its stream mix are one launch, `q4p_hyper_up_rows`. Warp
+The hyper connection's up projection and its stream mix are one launch, `bulk_hyper_up_rows`. Warp
 s of a CTA runs the n8 tile of stream s's rows that the projection's own launch runs, the same MMA
 chain over the 320-wide low-rank input, into shared memory, and the CTA then mixes its eight
-columns of every stream as `q4e_hyper_mix` does: summed from zero a stream at a time, the sigmoid
+columns of every stream as `token_hyper_mix` does: summed from zero a stream at a time, the sigmoid
 of the raw sum times the normed stream, over `hc`. It takes the unsplit projection of up to four
 streams, which is the release's (320 columns is ten K blocks); anything else runs the pair, and
 `tests/few_rows.rs` holds the launch to the pair's bits at 1, 5, 16 and 63 rows, on the release's
@@ -242,13 +228,12 @@ cores take no f32 operand and TF32 keeps 10 bits, so the image splits each f32 a
 bf16 head and the bf16 of what is left, about 16 significant bits, and runs both through the same
 weight fragments into one f32 accumulator. At the release's shapes that is within 5e-5 of the
 largest output against f64 (measured 7e-6 to 5e-5), where a single bf16 activation lands near
-6e-4. It is the prefill's own arithmetic: on the tensor-core route decode matches the prompt
-rather than the reverse.
+6e-4. It is the prefill's own arithmetic: decode now matches the prompt rather than the reverse.
 
 On DGX Sparks (greedy, the median of five 256-token completions of raw story prompts, timed from
-the first streamed token to the last), `SPARKFLASH_DECODE_MMA=on` against `off`:
+the first streamed token to the last), the default against `SPARKFLASH_DECODE_MMA=off`:
 
-| | tensor cores | token kernels |
+| | tensor cores (default) | token kernels |
 | :-- | ---: | ---: |
 | TP=1, no drafter (`SPARKFLASH_DRAFT=0`) | 18.5 tok/s | 20.1 tok/s |
 | TP=1, DFlash 2 (`SPARKFLASH_DRAFT=1`) | 28.0 tok/s | 29.9 tok/s |
@@ -260,7 +245,7 @@ measured no difference past the run's noise: 43.7 to 46.7 tok/s aggregate on the
 against 34.4 to 48.5 on the token kernels, with step medians of 79 to 81 ms against 77 to 117 (the
 first pass after the first boot, 25.9 tok/s on a cold page cache, left out). At TP=1, both an nsys
 critical-path split of a step and the `SPARKFLASH_QWEN4_PROF` stages put the difference in
-`q4p_dense_rows` reading the medium shapes slower than the token GEMVs do, where the large ones are
+`bulk_dense_rows` reading the medium shapes slower than the token GEMVs do, where the large ones are
 at parity (the LM head 5.45 against 5.31 ms) and attention's q/k/v projection is faster. In the
 order of what they cost: the hyper connection's down and up projections (about 1.8 ms of a 52 ms
 step; 147 and 188 GB/s against the tiled GEMVs' 200 and 220), the Gated DeltaNet in-projection (0.9
@@ -271,14 +256,14 @@ Since then the PLE read pool ([Prefill on the tensor cores](#prefill-on-the-tens
 paths), attention's in-projection as one launch and the fused hyper up (the tensor cores only)
 measure, at TP=1 over two alternating rounds of the same completions (TP=4 not re-measured):
 
-| | tensor cores | token kernels |
+| | tensor cores (default) | token kernels |
 | :-- | ---: | ---: |
 | TP=1, no drafter (`SPARKFLASH_DRAFT=0`) | 19.7 tok/s | 20.6 to 20.7 tok/s |
 | TP=1, DFlash 2 (`SPARKFLASH_DRAFT=1`) | 30.4 to 30.5 tok/s | 30.3 to 31.2 tok/s |
 
 With the drafter the two are level within the runs' spread; without it the token kernels are 4.5%
 faster, about 2.3 ms of a 50.8 ms step. What is left is the short split launches. In isolation on
-DRAM-resident weights, a 640 x 2,560 matrix in five slices takes 23.5 us in `q4p_dense_rows`
+DRAM-resident weights, a 640 x 2,560 matrix in five slices takes 23.5 us in `bulk_dense_rows`
 against a plain GEMV's 17.3, and 1,280 x 2,560 in two 38.6 against 30.6, where the larger shapes
 are within 3-7% of it (19,456 x 2,560: 435 against 423 us). Their splits are the wide chunk's, so
 the bits pin them. An L2 bulk prefetch ahead of the register stream (one, two or four rounds
@@ -314,10 +299,10 @@ drafts over the eight-prompt set - is the drafter's own, not a mis-fed one; and 
 confirms the taps are a TP1/CP1 capture, which is what this arm serves.
 
 A step verifies the chain as one forward of the target over up to eight rows. Every row computes
-exactly as the one-token decode step it stands in for - on the token kernels, which version 2
-ships, on the batched GEMV, the tiled wide GEMVs and the hyper passes, which `tests/verify_rows.rs`
-holds to the row-alone bits; on the tensor-core image's few-row forms, which `tests/few_rows.rs`
-holds to the bits a row gets at any row count - so the greedy text with a drafter is the text
+exactly as the one-token decode step it stands in for - by default on the tensor-core image's
+few-row forms, which `tests/few_rows.rs` holds to the bits a row gets at any row count; with
+`SPARKFLASH_DECODE_MMA=off` on the batched GEMV, the tiled wide GEMVs and the hyper passes, which
+`tests/verify_rows.rs` holds to the row-alone bits - so the greedy text with a drafter is the text
 without one. The verify leaves each Gated DeltaNet layer's recurrent state
 as it found it, writes its last row's state into a spare, and keeps the rows' convolved inputs and
 gates. A step that keeps every row swaps the spare in; one that keeps fewer first replays just
@@ -500,7 +485,7 @@ loop over a file the converter wrote and requires the checkpoint path's logits; 
 ~2e-7 relative on the tiny fixture. `DeviceSequence` allocates per-session KV/indexer caches in
 BF16, the model dtype, plus f32 GDN convolution and recurrent state, PLE convolution state and one
 workspace, then runs the layer order above one token at a time through
-`kernels/qwen4_exp_sm121.cu`.
+`kernels/token_sm121.cu`.
 
 Kernels: embed, BF16 GEMV, grouped zero-centred RMSNorm, hyper mix/inject, gated residual
 injection, SwiGLU, router softmax+top-k, NVFP4 expert body, MoE combine, GDN convolution and
@@ -513,8 +498,8 @@ Three properties of this cubin are deliberate and worth stating, because each wa
 parity gate below rather than by reading the code:
 
 * **No dynamic shared memory.** The shared launch path passes a dynamic shared-memory size of zero,
-  so every buffer is a fixed array with a bound (`Q4E_MAX_LOWRANK`, `Q4E_MAX_INTERMEDIATE`,
-  `Q4E_MAX_SELECTED`, `Q4E_MAX_BUDGET`) and the host refuses a geometry past it. The first version
+  so every buffer is a fixed array with a bound (`TOKEN_MAX_LOWRANK`, `TOKEN_MAX_INTERMEDIATE`,
+  `TOKEN_MAX_SELECTED`, `TOKEN_MAX_BUDGET`) and the host refuses a geometry past it. The first version
   declared `extern __shared__` buffers, which faulted with an illegal address.
 * **The indexer selection is bounded by the budget, not by the sequence.** A 262,144-token position
   has 65,536 complete blocks; a score per block was a quarter of a megabyte of per-thread local
@@ -536,7 +521,7 @@ parity gate below rather than by reading the code:
   `-1` index, two hundred lines away from the cause. The host decoder had it right all along, and
   the tiny fixture never caught it because it encoded every block scale as `1.0`. The fixture now
   spreads its scales across the codebook, and `tests/quant_kernel.rs` pins all 256 codes against
-  the host decoder through a test-seam kernel (`q4e_decode_f8e4m3`).
+  the host decoder through a test-seam kernel (`token_decode_f8e4m3`).
 * **The PLE hasher is seeded by the layer's index, not its position among PLE layers.** The two
   coincide only when the PLE sits on layer 1, which is what the tiny fixture does and what the
   released checkpoint does not (it sits on layer 2), so the released model was hashing a different
@@ -638,7 +623,7 @@ without it). At 64.61 ms/token:
 
 | stage | ms | share | what it was |
 | :-- | ---: | ---: | :-- |
-| `attn_inject` | 29.21 | 45.2% | attention projections. 143 MB a layer in 608 us is 235 GB/s, i.e. 93% of the loop's best observed rate. `q4e_qsa_select` is *not* it at this context: at 32 tokens there are 8 blocks to score, so parallelising it measured neutral, and its win is at long context |
+| `attn_inject` | 29.21 | 45.2% | attention projections. 143 MB a layer in 608 us is 235 GB/s, i.e. 93% of the loop's best observed rate. `token_qsa_select` is *not* it at this context: at 32 tokens there are 8 blocks to score, so parallelising it measured neutral, and its win is at long context |
 | `experts` | 7.79 | 12.1% | 172 GB/s; the E2M1 decode is ~4 ALU ops per weight, which is what block-scaled tensor-core MMA removes |
 | `hyper_down` + `hyper_up` | 7.49 | 11.6% | 178 GB/s over 97 launches - the down projection is only 320 rows, so it has 320 warps carrying the whole 10,240-wide row |
 | `lm_head` | 4.75 | 7.4% | 267 GB/s, at the memory system's limit |
@@ -655,7 +640,7 @@ about thirteen issue slots for one multiply. A block touch 4.9M packed weights p
 (layer, slot), so that arithmetic, not bytes, set the stage.
 
 The sixteen E2M1 codes are exactly representable, so a table of the decoded values is
-lossless. `q4e_e2m1_table_fill` builds it once per block into shared memory, next to the
+lossless. `token_e2m1_table_fill` builds it once per block into shared memory, next to the
 activation staging and folded into the `__syncthreads()` already there, and each nibble then
 costs a shift, a mask, one shared load and the multiply. Decode 17.9 -> 19.2 tok/s (52 -> 56 ms/token), prefill
 59 -> 67 tok/s and TTFT 576 -> 503 ms at a 34-token prompt, 53 -> 62-66 tok/s and TTFT
@@ -674,9 +659,9 @@ parity test passed on the workstation, because the reduced geometries all round 
 trip count; the released 640-wide expert rows are what expose it. Shared memory has no
 convergence requirement, so the same saving is safe.
 
-Batching the prefill chunk wider was measured too. `Q4E_MAX_BATCH` 8 -> 16 is neutral
+Batching the prefill chunk wider was measured too. `TOKEN_MAX_BATCH` 8 -> 16 is neutral
 (prefill 65.5 -> 65.7 tok/s at 256 tokens, 52.6 -> 51.5 at 672) and it costs 44 more
-registers in `q4e_hyper_down` (54 -> 98, i.e. half the occupancy) with no spills anywhere,
+registers in `token_hyper_down` (54 -> 98, i.e. half the occupancy) with no spills anywhere,
 so the chunk stays at eight. The neutrality is the informative part: doubling the tokens in a
 chunk doubles its wall clock, which says the chunk is *not* bound by the one weight read it
 amortises but by per-token work - the same work decode pays.
@@ -684,13 +669,13 @@ amortises but by per-token work - the same work decode pays.
 Programmatic dependent launch was measured and is *not* one of these. The driver already
 supports it (`cuLaunchKernelEx` with programmatic stream serialization, `opt_`-gated) and
 `kernels/opt_pdl_sm121.cuh` is the opt-in, so all 23 qwen kernels were wired to it and the
-gate widened to `q4e_`. It came out slightly *worse* - `attn_inject` 29.21 -> 29.90 ms,
+gate widened to `token_`. It came out slightly *worse* - `attn_inject` 29.21 -> 29.90 ms,
 `experts` 7.79 -> 7.91 - because the host already runs ~1,400 launches ahead of the GPU, so
 there is no launch latency left to overlap; only the two `griddepcontrol` instructions were
 added. Reverted - so the loop sits at 174 GB/s rather than `lm_head`'s 267 for some reason
 other than launch gaps between kernels.
 
-More warps is not it either. `q4e_hyper_down` is the strongest candidate for that theory -
+More warps is not it either. `token_hyper_down` is the strongest candidate for that theory -
 320 rows against a 10,240-wide row, 146 GB/s, and `lm_head` reaches 267 with 248,320 rows -
 so it was rewritten to split each row across eight warps with the slices summed in shared
 memory. Wall clock 16.23 against 16.36 tok/s: neutral, and reverted rather than carried as
@@ -719,8 +704,8 @@ machine can work on it - and two are the same defect on the host side:
   reduction fixes the shape, and the 40-chunk row also keeps four loads in flight.
 * **Two `copy_dtoh` calls per layer, each draining the stream.** The shared expert's gate and
   the indexer's selected-token count are one scalar each, and the host read both back mid-step:
-  48 + 12 host round trips per token, each of which waits for everything queued. `q4e_moe_combine`
-  and `q4e_attn` now take the device pointer and read it themselves. `shared` 4.62 -> 3.39 ms,
+  48 + 12 host round trips per token, each of which waits for everything queued. `token_moe_combine`
+  and `token_attn` now take the device pointer and read it themselves. `shared` 4.62 -> 3.39 ms,
   `attn_inject` 32.65 -> 30.29 ms, 68.44 -> 62.46 ms of profile total.
 * **The router's top-k was serial on thread 0**, scanning all 512 experts and re-scanning the
   slots already taken for each of ten slots: 28,000 dependent shared-memory loads a layer, ~1 ms,
@@ -781,10 +766,10 @@ Concurrency alone does not add throughput. A decode step reads about 10.9 GB of 
 row, so two sessions on their own streams read it twice: measured on this node with four 256-token
 prompts, 29.9 tok/s aggregate at one session with the DFlash 2 drafter, 32.8 at two and 32.4 at
 four (1.10x), and 1.03x on 32-token greedy requests. The DRAM is the ceiling and the streams share
-no bytes. These figures, and the table below, were measured on the token kernels, which are what
-the shipped profile serves again since numerics version 2; between D68 and version 2 the
-tensor-core decode was the default, and one session with the drafter measured 28.0 tok/s on it,
-with four `--fuse-batch` streams at the same aggregate as the token kernels within the run's noise
+no bytes. These figures, and the table below, were measured on the token kernels, before D68 made
+the tensor-core decode the default; they are what `SPARKFLASH_DECODE_MMA=off` serves. On the
+default, one session with the drafter measures 28.0 tok/s, and four `--fuse-batch` streams
+measure the same as on the token kernels within the run's noise
 ([Decode on the tensor cores](#decode-on-the-tensor-cores)).
 
 `--fuse-batch` (requires `--concurrency` above 1, `--model` only) steps the sessions as one batch
@@ -811,7 +796,7 @@ memory at a 16k context: `--concurrency 8` was killed during start-up with the c
 
 A fused member can verify its drafts inside the batch: its token plus the drafts it proposed are
 that member's rows of the same pass, so a verify is not a second read of the weights.
-`SPARKFLASH_QWEN4_FUSE_SPEC=1` turns it on and it is exact - the batch gate runs it, at one, two and
+It is always on (its switch, `SPARKFLASH_QWEN4_FUSE_SPEC`, is gone) and it is exact - the batch gate runs it, at one, two and
 four members, and requires every member's tokens to match a lone member's.
 
 It also took two bugs out of the way, both of which made the drafter look useless rather than
@@ -910,7 +895,7 @@ What a rank holds ([`device/tp.rs`](../../crates/sparkflash-model-qwen4-exp/src/
 
 A world the heads or widths do not split over is refused at load. Each branch leaves a partial of
 its hidden row, and the ranks sum the partials before the row is injected: they exchange them over
-the NCCL device leg and each sums the slots in rank order (`q4e_sum_slots`). Below 16 rows every
+the NCCL device leg and each sums the slots in rank order (`token_sum_slots`). Below 16 rows every
 rank sends every peer its whole partial; from 16 rows (`SPARKFLASH_TWO_SHOT_ROWS`) the sum is
 two-shot, a reduce-scatter and then a gather of the summed pieces, half the bytes a rank. Either
 way every rank holds the same residual streams, so the router's experts, the indexer's blocks, the
@@ -952,11 +937,11 @@ value other than 0 or 1 refuses.
 **Fewer launches.** Three stages launched far more often than their work needed, all without
 changing a bit:
 
-* the Gated DeltaNet scan (`q4p_gdn_scan`, which GLM-5.3-Flash's KDA layers also run) ran a block
+* the Gated DeltaNet scan (`bulk_gdn_scan`, which GLM-5.3-Flash's KDA layers also run) ran a block
   a head, 12 blocks on a TP=4 rank's heads against 48 SMs; it now splits a head's value columns
   over blocks until the heads fill the SMs (`gdn_scan_shape`). A column's recurrence is the same
   in any split (`tests/glm_kernels.rs` compares splits 2-16 with one, bit for bit);
-* the token GEMM (`q4e_gemm_bf16`, the narrow projections a TP=4 rank leaves on the CUDA cores:
+* the token GEMM (`token_gemm_bf16`, the narrow projections a TP=4 rank leaves on the CUDA cores:
   the Gated DeltaNet's `a` and `b`, the shared expert's gate, the hyper-connection mixes)
   launched a 128-row tile at a time, and its split-K reduce once a tile; a chunk's whole tiles
   are now one launch on the grid's third axis, each tile summed exactly as its own launch was
@@ -968,9 +953,9 @@ changing a bit:
 The collective stream was the critical path when they landed, so the rate barely moved; they
 are what the compute stream has to give up now that it is.
 
-**Six-head grouped attention.** `q4e_attn_group` computes four query heads of one KV head
+**Six-head grouped attention.** `token_attn_group` computes four query heads of one KV head
 together, sharing their key and value reads. A TP=4 rank holds six heads of its KV head, which
-four does not divide, so it fell back to a block a head. `q4e_attn_group6` is the same body at six
+four does not divide, so it fell back to a block a head. `token_attn_group6` is the same body at six
 heads, bit-identical per head to the one-head kernel (`tests/attn_kernel.rs`): a TP=4 chunk's
 sparse attention went from 542 to 220 ms, and prefill from about 1,375 to 1,525 tok/s.
 
@@ -1081,25 +1066,25 @@ rewind to:
 * with `--concurrency` above 1 a request is served by whichever worker takes it, so only a
   request the same worker keeps continues from a prefix, and a `--fuse-batch` session keeps none
   yet: every request prefills its whole prompt;
-* the suffix is prefilled as its own chunk, and with the decode steps on the tensor cores every
-  row computes to the bits it gets in any chunk, so a continued request is bit for bit a cold
-  prefill of its transcript ([Decode on the tensor cores](#decode-on-the-tensor-cores)). Since
-  numerics version 2 the decode steps and a short suffix run on the token kernels (the shipped
-  default) and a continued request is not a cold one: on the resume set, mean KL 6.4e-4 a token
-  and two of eight greedy continuations changed.
+* the suffix is prefilled as its own chunk, and with the decode steps on the tensor cores (the
+  default) every row computes to the bits it gets in any chunk, so a continued request is bit for
+  bit a cold prefill of its transcript ([Decode on the tensor
+  cores](#decode-on-the-tensor-cores)). With `SPARKFLASH_DECODE_MMA=off` the decode steps and a
+  short suffix run on the token kernels and a continued request is not a cold one: on the resume
+  set, mean KL 6.4e-4 a token and two of eight greedy continuations changed.
 
-Decode used to fall with context because `q4e_qsa_pick` scanned all 512 kept blocks for every
+Decode used to fall with context because `token_qsa_pick` scanned all 512 kept blocks for every
 block past the indexer budget. The kept set is a min-heap now, so each later block costs
 `O(log budget)`; greedy decode on this node measured 23.9 tok/s at a 3.6k-token prompt, 22.9 at
 8.0k, and 19.7 at 28.5k, against roughly 3-5 tok/s before the change at those lengths.
 
 What the served arm does **not** claim yet: images. `GET /v1/models` reports `tools: true`,
 `thinking: true`, `multimodal: false`, because the device prefill does not consume the vision
-rows. The pack now carries a Qwen-style preparation (`smart_resize` to a multiple of 32,
-normalise with mean/std 0.5, patchify in 2x2-merge-block order), the packed image span, and a
-host f32 reference tower with axial 2-D RoPE and bilinear learned-position resampling
-(`crates/sparkflash-model-qwen4-exp/src/vision.rs`). It is not yet the released processor bit for
-bit: alpha is dropped as Pillow does, but resampling is the shared OpenCV-style bicubic rather
+rows. The request surface carries a Qwen-style preparation (`smart_resize` to a multiple of 32)
+and the packed image span (`crates/sparkflash-api/src/qwen_vision.rs`); the pack carries the
+patchify (mean/std 0.5, 2x2-merge-block order) and a host f32 reference tower with axial 2-D RoPE
+and bilinear learned-position resampling (`crates/sparkflash-model-qwen4-exp/src/vision.rs`). It is not yet the released processor
+bit for bit: alpha is dropped as Pillow does, but resampling is the shared OpenCV-style bicubic rather
 than torchvision's PIL bicubic. The reference tower also caps an image at 576 merged tokens (the
 48 x 48 learned-position grid) because its score matrix is `patches x patches`; the released
 16-Mi-pixel ceiling would need a 17 GiB matrix. Its unit tests pin the resize plan, the endpoint
@@ -1140,9 +1125,9 @@ four-matrix twin (at every batch from two to eight, which take two weight rows a
 last row and a pair split across matrices), the tiled wide GEMVs, the hyper passes, the snapshot writers, the recurrence replay - to the bits the
 same row gets alone, which is what keeps a drafter's greedy text equal to the plain decode's, and
 checks the drafter's E4M3 GEMV against the codes and scales its quantiser writes. `few_rows` holds
-the tensor-core image's few-row forms (`q4p_dense_rows`, `q4p_moe_rows_*`, `q4p_gemm_rows`) to the
+the tensor-core image's few-row forms (`bulk_dense_rows`, `bulk_moe_rows_*`, `bulk_gemm_rows`) to the
 bits their wide tiles give every row of a 1..=63-row launch, their own split reduce and epilogue
-to the bits `q4e_gemm_reduce` and `q4p_epilogue` give the tile's, and to an f64 bound.
+to the bits `token_gemm_reduce` and `bulk_epilogue` give the tile's, and to an f64 bound.
 `dflash_kernel` checks the drafter's vocabulary top-k, candidate selector, block convolution and
 ring attention against host references. Three `#[ignore]` benches
 time kernels at the released shapes without a checkpoint: `decode_bench` (the decode step's
@@ -1253,3 +1238,4 @@ resident size, and the server is the largest such task by construction. Two cons
 measurement as well as for serving: any compile, build or page-cache-heavy job moves decode
 throughput by 30-40% (15.5 tok/s idle against 8.3 contended) because both the PLE `pread` and the
 memory system are shared, and a benchmark taken during one is not comparable to one taken idle.
+

@@ -566,6 +566,9 @@ pub struct Tp4RankConfig {
     pub resident_cache: bool,
     /// Per-collective read timeout.
     pub timeout: Duration,
+    /// The `tokenizer.json` whose compressed map the Engram n-grams hash over; a checkpoint with
+    /// Engram layers is refused without one.
+    pub tokenizer: Option<PathBuf>,
 }
 
 impl Default for Tp4RankConfig {
@@ -579,6 +582,7 @@ impl Default for Tp4RankConfig {
             element_limit: ELEMENT_LIMIT,
             resident_cache: true,
             timeout: Duration::from_secs(180),
+            tokenizer: None,
         }
     }
 }
@@ -937,7 +941,7 @@ impl Tp4Rank {
             resident_cache: config.resident_cache,
             profile: false,
             bench_steps: 0,
-            tokenizer: None,
+            tokenizer: config.tokenizer.clone(),
         };
         Self::open_input_with_transport(
             &input,
@@ -981,7 +985,7 @@ impl Tp4Rank {
         };
         let index_path = input.source_dir.join("model.safetensors.index.json");
         let source = Arc::new(
-            SafeTensorsSource::open(&input.source_dir, &index_path)
+            sparkflash_model::layout::open_checkpoint(&input.source_dir, &index_path)
                 .map_err(|error| Tp4Error::new(format!("open checkpoint: {error}")))?,
         );
         let attention_shard = attention_shard_enabled(&config, input.world);
@@ -1054,6 +1058,22 @@ impl Tp4Rank {
         };
         let mut engine = InferenceEngine::new(config.clone(), engine_source, element_limit)
             .map_err(|error| Tp4Error::new(format!("engine: {error}")))?;
+        // The Engram n-grams hash over the tokenizer's compressed map, as the reference does. The
+        // fixture's ids are synthetic and already compressed, so only it hashes them as given.
+        if !config.engram_layer_ids.is_empty() && input.source_mode != "fixture" {
+            let path = input.tokenizer.as_ref().ok_or_else(|| {
+                Tp4Error::new(format!(
+                    "the checkpoint has Engram layers {:?}: pass --tokenizer FILE, whose \
+                     compressed map the n-grams hash over",
+                    config.engram_layer_ids
+                ))
+            })?;
+            let map = sparkflash_engram::compress::compressed_token_map_json(path)
+                .map_err(|error| Tp4Error::new(format!("{}: {error}", path.display())))?;
+            engine
+                .set_engram_token_map(map)
+                .map_err(|error| Tp4Error::new(format!("{}: {error}", path.display())))?;
+        }
         if attention_shard {
             engine = engine.with_bit_gather(Box::new(Tp4Seam {
                 rank: input.rank,
@@ -1504,8 +1524,14 @@ impl Tp4Rank {
         let mut history = state.tokens().to_vec();
         history.extend_from_slice(tokens);
         let mut hashes = Vec::new();
-        engram::ngram_hashes(config, &history, start_pos, &mut hashes)
-            .map_err(|error| Tp4Error::new(format!("engram hashes: {error}")))?;
+        engram::ngram_hashes_mapped(
+            config,
+            engine.engram_token_map(),
+            &history,
+            start_pos,
+            &mut hashes,
+        )
+        .map_err(|error| Tp4Error::new(format!("engram hashes: {error}")))?;
         let per_token = hashes.len() / seqlen.max(1);
         backend.position = start_pos;
         let providers = HostProviders::for_rank(config, shared);
@@ -1669,8 +1695,14 @@ impl Tp4Rank {
         let mut history = state.tokens().to_vec();
         history.push(token);
         let mut hashes = Vec::new();
-        engram::ngram_hashes(config, &history, position, &mut hashes)
-            .map_err(|error| Tp4Error::new(format!("engram hashes: {error}")))?;
+        engram::ngram_hashes_mapped(
+            config,
+            engine.engram_token_map(),
+            &history,
+            position,
+            &mut hashes,
+        )
+        .map_err(|error| Tp4Error::new(format!("engram hashes: {error}")))?;
         let embedding = read_embedding_row(source, config, token).map_err(Tp4Error::new)?;
         backend.position = position;
         let providers = HostProviders::for_rank(config, shared);
@@ -1802,8 +1834,8 @@ fn checkpoint_config(directory: &std::path::Path) -> Result<ModelConfig, String>
     let path = directory.join("config.json");
     let text =
         std::fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-    let config =
-        ModelConfig::from_json(&text).map_err(|error| format!("{}: {error}", path.display()))?;
+    let (config, _) = sparkflash_engine::described::checkpoint_config(&text)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
     config
         .validate()
         .map_err(|error| format!("config: {error}"))?;
@@ -2082,12 +2114,19 @@ impl SharedSource {
 
     fn bound_refusal(&self, name: &str) -> Option<WeightError> {
         let category = category_of(name)?;
-        self.bound.contains(&category).then(|| {
-            malformed_weight(
-                name,
-                format!("rank {} of {} host weight read of an arena-owned category: {name}: {category} is bound in the device arena; the host path must not materialise it (weight H2D must stay zero)", self.rank, self.world),
-            )
-        })
+        if self.bound.contains(&category) {
+            Some(WeightError::Malformed {
+                name: name.to_owned(),
+                detail: format!(
+                    "rank {} of {} host weight read of an arena-owned category: ",
+                    self.rank, self.world
+                ) + &format!(
+                    "{name}: {category} is bound in the device arena; the host path must not materialise it (weight H2D must stay zero)"
+                ),
+            })
+        } else {
+            None
+        }
     }
 }
 
@@ -2168,36 +2207,17 @@ impl RankWeights {
         self.read_bytes.load(Ordering::Relaxed)
     }
 
-    /// The escape tensor beside a packed BF16 weight, when the checkpoint stores it that way.
-    fn packed_escape(&self, name: &str) -> Option<String> {
-        let base = name.strip_suffix(".weight")?;
-        let escape = format!("{base}.escape");
-        self.source.contains(&escape).then_some(escape)
+    /// Whether the checkpoint stores `name` packed, its escape list beside it.
+    fn is_packed(&self, name: &str) -> bool {
+        sparkflash_device::shard::PackedWeight::escape_name(name)
+            .is_some_and(|escape| self.source.contains(&escape))
     }
 
     /// A packed weight's logical (rows, columns), from the packed row header.
     fn packed_shape(&self, name: &str) -> Result<Option<(usize, usize)>, WeightError> {
-        if self.packed_escape(name).is_none() {
-            return Ok(None);
-        }
-        let header = self.source.header(name)?;
-        let descriptor = header.tensor(name).map_err(|error| WeightError::Missing {
-            name: format!("{name} ({error})"),
-        })?;
-        let [rows, stride] = descriptor.shape.as_slice() else {
-            return Err(malformed_weight(
-                name,
-                "a packed BF16 weight is two-dimensional",
-            ));
-        };
-        let columns =
-            sparkflash_model::packed_bf16::columns_of_row_bytes(*stride).ok_or_else(|| {
-                malformed_weight(
-                    name,
-                    format!("a packed row of {stride} bytes is not one of the form's strides"),
-                )
-            })?;
-        Ok(Some((*rows, columns)))
+        sparkflash_device::shard::PackedWeight::in_source(&*self.source, name)
+            .map(|packed| packed.map(|packed| (packed.rows, packed.columns)))
+            .map_err(|error| shard_error_to_weight(name, error))
     }
 
     /// The logical rows and columns this rank reads of a packed matrix.
@@ -2208,66 +2228,15 @@ impl RankWeights {
             ShardRule::Row => (rows, columns / self.world),
         }
     }
-
-    /// Reads a packed BF16 matrix, unpacks it and returns this rank's logical slice.
-    fn read_packed(
-        &self,
-        name: &str,
-        escape: &str,
-        rule: ShardRule,
-    ) -> Result<Vec<u8>, WeightError> {
-        let packed = self.source.read(name)?;
-        let escapes = self.source.read(escape)?;
-        let (rows, columns) = self.packed_shape(name)?.ok_or_else(|| {
-            malformed_weight(name, "missing escape descriptor for packed BF16 weight")
-        })?;
-        let (chunks, rem) = escapes.as_chunks::<4>();
-        if !rem.is_empty() {
-            return Err(malformed_weight(
-                escape,
-                format!(
-                    "escape stream length {} is not a multiple of 4",
-                    escapes.len()
-                ),
-            ));
-        }
-        let entries: Vec<u32> = chunks.iter().map(|e| u32::from_le_bytes(*e)).collect();
-        let logical = sparkflash_model::packed_bf16::unpack(rows, columns, &packed, &entries)
-            .map_err(|d| malformed_weight(name, d))?;
-        let (local_rows, local_columns) = self.local_packed(rule, (rows, columns));
-        let rank = self.plan.tp_rank();
-        let mut out = Vec::with_capacity(local_rows * local_columns * 2);
-        match rule {
-            ShardRule::Replicated => return Ok(logical),
-            ShardRule::Column => {
-                let first = rank * local_rows;
-                out.extend_from_slice(
-                    &logical[first * columns * 2..(first + local_rows) * columns * 2],
-                );
-            }
-            ShardRule::Row => {
-                let first = rank * local_columns;
-                for row in 0..rows {
-                    let start = (row * columns + first) * 2;
-                    out.extend_from_slice(&logical[start..start + local_columns * 2]);
-                }
-            }
-        }
-        Ok(out)
-    }
-}
-
-fn malformed_weight(name: &str, detail: impl Into<String>) -> WeightError {
-    WeightError::Malformed {
-        name: name.to_owned(),
-        detail: detail.into(),
-    }
 }
 
 fn shard_error_to_weight(name: &str, error: ShardError) -> WeightError {
     match error {
         ShardError::Weights(inner) => inner,
-        ShardError::Plan(detail) => malformed_weight(name, detail),
+        ShardError::Plan(detail) => WeightError::Malformed {
+            name: name.to_owned(),
+            detail,
+        },
     }
 }
 
@@ -2292,25 +2261,21 @@ impl WeightSource for RankWeights {
                 let descriptor = header.tensor(name).map_err(|error| WeightError::Missing {
                     name: format!("{name} ({error})"),
                 })?;
-                shard_spec(name, descriptor, rule, self.world)
-                    .map_err(|detail| malformed_weight(name, detail))
+                shard_spec(name, descriptor, rule, self.world).map_err(|detail| {
+                    WeightError::Malformed {
+                        name: name.to_owned(),
+                        detail,
+                    }
+                })
             }
         }
     }
 
     fn read(&self, name: &str) -> Result<Vec<u8>, WeightError> {
-        // A packed weight is not a byte range of its stored tensor: it is unpacked and sliced by
-        // rows and columns, so it bypasses the resident cache (which holds stored slices).
-        if let Some(escape) = self.packed_escape(name)
-            && let Some(rule) = self.plan.rule(name)
-        {
-            self.read_calls.fetch_add(1, Ordering::Relaxed);
-            let bytes = self.read_packed(name, &escape, rule)?;
-            self.read_bytes
-                .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-            return Ok(bytes);
-        }
-        if let Some(cache) = &self.cache
+        // A packed weight is not a byte range of its stored tensor: the plan unpacks it and cuts
+        // the slice from its rows, so it bypasses the resident cache (which holds stored slices).
+        if !self.is_packed(name)
+            && let Some(cache) = &self.cache
             && let Some(bytes) = cache.get(name)
         {
             self.cache_hits.fetch_add(1, Ordering::Relaxed);
@@ -2333,7 +2298,7 @@ impl WeightSource for RankWeights {
 
     fn read_view(&self, name: &str) -> Result<Option<&[u8]>, WeightError> {
         // A packed weight's stored bytes are not its logical rows; the reader unpacks them.
-        if self.packed_escape(name).is_some() {
+        if self.is_packed(name) {
             return Ok(None);
         }
         Ok(self
@@ -2559,11 +2524,9 @@ fn expert_shard_plan(
             // one block and stay replicated (every rank reads the same block scale); the released
             // 64-head geometry divides exactly.
             if name.ends_with(".scale") {
-                // A grid shards along the axis its weight does, so a Row grid is divisibility-
-                // checked on its columns rather than on its rows.
                 let rows = source
                     .spec(name)
-                    .map(|spec| spec.shape.get(rule.axis()).copied().unwrap_or(0))
+                    .map(|spec| spec.shape.first().copied().unwrap_or(0))
                     .unwrap_or(0);
                 if rows == 0 || !rows.is_multiple_of(world) {
                     continue;
@@ -4078,13 +4041,6 @@ fn write_summary(directory: &Path, outcome: &RankOutcome, wall_ms: u64) -> Resul
 #[cfg(test)]
 mod tests {
     use sparkflash_comm::{LoopbackCluster, LoopbackConfig};
-    use sparkflash_engine::linalg::REFERENCE_TENSOR_LIMIT;
-    use sparkflash_engine::parallel_tp::{
-        BitGatherHandle, LocalBus, LocalRank, TpLayout, TpRuntime,
-    };
-    use sparkflash_engine::safetensors::INDEX_NAME;
-    use sparkflash_model_glm5_next::checkpoint::write_synthetic_checkpoint;
-    use sparkflash_model_glm5_next::{Glm5NextConfig, Glm5NextWeights};
 
     use super::*;
 
@@ -4814,129 +4770,6 @@ mod tests {
             reference.reference_tokens
         );
         assert!(reference.seam_comparisons >= 40);
-    }
-
-    /// GLM's sharded host forward on the tiny fixture, one thread per rank, with `seams(rank)` built
-    /// on the rank's own thread so a TCP rank can wait there for its peers. Returns every rank's
-    /// logits and what a probe through the rounded gather gave it.
-    fn glm_ranks(
-        source: &SafeTensorsSource,
-        world: usize,
-        tokens: &[u32],
-        seams: impl Fn(usize) -> Seams + Sync,
-    ) -> Vec<(Vec<Vec<f32>>, Vec<f32>)> {
-        let config = Glm5NextConfig::tiny();
-        let ranks: Vec<(TpLayout, Glm5NextWeights)> = (0..world)
-            .map(|rank| {
-                let layout = TpLayout {
-                    rank,
-                    world_size: world,
-                };
-                let weights =
-                    Glm5NextWeights::load_tp(&config, source, REFERENCE_TENSOR_LIMIT, layout)
-                        .expect("the fixture splits");
-                (layout, weights)
-            })
-            .collect();
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = ranks
-                .iter()
-                .map(|(layout, weights)| {
-                    let seams = &seams;
-                    scope.spawn(move || {
-                        let (collective, gather) = seams(layout.rank);
-                        let tp =
-                            TpRuntime::new(*layout, collective).expect("the seams are this rank");
-                        let gather = BitGatherHandle::new(gather);
-                        let mut state = weights.new_state();
-                        let logits = weights
-                            .forward_tp(&tp, &gather, &mut state, tokens)
-                            .expect("the rank runs");
-                        // Thirds are not bf16 values, so the probe shows whether the gather rounds.
-                        let probe = [layout.rank as f32 + 1.0 / 3.0, -2.0 / 3.0];
-                        let mut gathered = vec![0.0; probe.len() * world];
-                        tp.all_gather(&probe, &mut gathered)
-                            .expect("the probe gathers");
-                        (logits, gathered)
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|handle| handle.join().expect("rank thread"))
-                .collect()
-        })
-    }
-
-    /// GLM's sharded host forward through this adapter: two and four ranks over sparkflash-comm's
-    /// loopback cluster and over TCP give every rank the same bits as the in-process bus, on the
-    /// canonical bf16 wire and on the exact one, and one rank with no transport gives the plain
-    /// one-rank forward.
-    #[test]
-    fn glm_over_loopback_and_tcp_matches_the_in_process_bus_bit_for_bit() {
-        let bits = |values: &[f32]| -> Vec<u32> { values.iter().map(|v| v.to_bits()).collect() };
-        let fixture = tempfile::tempdir().expect("tempdir");
-        let config = Glm5NextConfig::tiny();
-        write_synthetic_checkpoint(fixture.path(), &config, 7, 2).expect("fixture");
-        let source = SafeTensorsSource::open(fixture.path(), &fixture.path().join(INDEX_NAME))
-            .expect("source");
-        let tokens = [3, 17, 42, 5, 63, 0, 28];
-
-        let whole =
-            Glm5NextWeights::load(&config, &source, REFERENCE_TENSOR_LIMIT).expect("weights");
-        let plain = whole
-            .forward(&mut whole.new_state(), &tokens)
-            .expect("forward");
-        let one = glm_ranks(&source, 1, &tokens, |rank| {
-            tp4_seams(rank, 1, None, Wire::Bf16)
-        });
-        assert_eq!(bits(&one[0].0.concat()), bits(&plain.concat()), "one rank");
-        assert_eq!(
-            bits(&one[0].1),
-            bits(&[1.0 / 3.0, -2.0 / 3.0]),
-            "one rank's gather"
-        );
-
-        for (world, wire) in [2, 4]
-            .into_iter()
-            .flat_map(|w| [(w, Wire::Bf16), (w, Wire::F32)])
-        {
-            let bus = Arc::new(LocalBus::new(world).with_wire(wire));
-            let in_process = glm_ranks(&source, world, &tokens, |rank| {
-                let adapter = LocalRank {
-                    rank,
-                    bus: Arc::clone(&bus),
-                };
-                (Box::new(adapter.clone()), Box::new(adapter))
-            });
-            let _range = PORT_RANGE_LOCK
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let base_port = free_base_port(world as u16);
-            for wiring in [Wiring::Loopback, Wiring::Tcp] {
-                let cluster = LoopbackCluster::new(LoopbackConfig {
-                    world_size: world,
-                    ..LoopbackConfig::default()
-                })
-                .expect("loopback cluster");
-                let ranks = glm_ranks(&source, world, &tokens, |rank| {
-                    let transport = wired(wiring, rank, world, base_port, &cluster);
-                    tp4_seams(rank, world, Some(transport), wire)
-                });
-                for (rank, (ours, theirs)) in ranks.iter().zip(&in_process).enumerate() {
-                    assert_eq!(
-                        bits(&ours.0.concat()),
-                        bits(&theirs.0.concat()),
-                        "world {world} rank {rank}: {wiring:?} {wire:?} logits"
-                    );
-                    assert_eq!(
-                        bits(&ours.1),
-                        bits(&theirs.1),
-                        "world {world} rank {rank}: {wiring:?} {wire:?} gather"
-                    );
-                }
-            }
-        }
     }
 
     #[test]

@@ -70,14 +70,11 @@ It reports, in order:
 - the crate it wrote, `sparkflash-model-hy-v4-flash`: `Cargo.toml` (25 lines), `src/lib.rs` (94:
   the config, `architecture()`, `parts()` registering one `MlaAttentionPart` stub) and
   `tests/conformance.rs` (56: the fixture and the stated profile). As a workspace member it is
-  clippy-clean, and its generated device checks name what is missing: six fail with "needs a
-  fixture: write the tiny checkpoint and open the arm with
-  `sparkflash_model_hy_v4_flash::parts()`", and `drafted = plain` and `bits_equal_the_record`
-  SKIP (the family drafts nothing, and no record directory was named);
+  clippy-clean, and its seven generated device checks fail by name ("needs a fixture: write the
+  tiny checkpoint and open the arm with `sparkflash_model_hy_v4_flash::parts()`");
 - the four edits outside the crate: the workspace member, the two CI files, a `MODELS`
   descriptor with its `ARMS` entry to serve under a registry id, and the CLI dependency with one
-  `DENSE_FAMILIES` row
-  (`("hy_v4_flash", "sparkflash-model-hy-v4-flash", sparkflash_model_hy_v4_flash::parts)`).
+  `DENSE_FAMILIES` row (`("hy_v4_flash", sparkflash_model_hy_v4_flash::parts)`).
 
 With the MLA part registered, the dense host's structure gate takes the attention layers: a
 family's own mixer is the family's (`dense_device_refusal_hosting`). What it still refuses is

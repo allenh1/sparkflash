@@ -145,8 +145,8 @@ fn a_batched_gemv_row_is_bit_identical_to_the_row_alone() {
         return;
     };
     let (_, gemv) = cuda
-        .load_named(embedded_cubin(), "q4e_gemv_bf16")
-        .expect("the cubin carries q4e_gemv_bf16");
+        .load_named(embedded_cubin(), "token_gemv_bf16")
+        .expect("the cubin carries token_gemv_bf16");
     let mut rng = Lcg(0x5eed);
     // 2,560 is the hidden size, 10,240 the hyper-connection width and 4,416 leaves a pair and a
     // single chunk after the groups of four on some lanes. A batch takes two rows a warp, so 97
@@ -190,8 +190,8 @@ fn a_batched_gemv4_row_is_bit_identical_to_the_row_alone() {
         return;
     };
     let (_, gemv4) = cuda
-        .load_named(embedded_cubin(), "q4e_gemv4_bf16")
-        .expect("the cubin carries q4e_gemv4_bf16");
+        .load_named(embedded_cubin(), "token_gemv4_bf16")
+        .expect("the cubin carries token_gemv4_bf16");
     let mut rng = Lcg(0x6e4);
     let columns = 2560_usize;
     // Odd row counts put a warp's two rows in different matrices, and the third matrix starts
@@ -255,11 +255,11 @@ fn a_batched_hyper_connection_row_is_bit_identical_to_the_row_alone() {
         return;
     };
     let (_, down) = cuda
-        .load_named(embedded_cubin(), "q4e_hyper_down")
-        .expect("the cubin carries q4e_hyper_down");
+        .load_named(embedded_cubin(), "token_hyper_down")
+        .expect("the cubin carries token_hyper_down");
     let (_, up) = cuda
-        .load_named(embedded_cubin(), "q4e_hyper_up")
-        .expect("the cubin carries q4e_hyper_up");
+        .load_named(embedded_cubin(), "token_hyper_up")
+        .expect("the cubin carries token_hyper_up");
     // The released model's four streams of 2,560 and its 320-wide low-rank mix.
     let (hc, hidden, lowrank) = (4_usize, 2560_usize, 320_usize);
     let width = hc * hidden;
@@ -345,11 +345,11 @@ fn a_tiled_gemv_row_is_bit_identical_to_the_row_alone() {
         return;
     };
     let (_, tiled) = cuda
-        .load_named(embedded_cubin(), "q4e_gemv_tiled_bf16")
-        .expect("the cubin carries q4e_gemv_tiled_bf16");
+        .load_named(embedded_cubin(), "token_gemv_tiled_bf16")
+        .expect("the cubin carries token_gemv_tiled_bf16");
     let (_, gemv) = cuda
-        .load_named(embedded_cubin(), "q4e_gemv_bf16")
-        .expect("the cubin carries q4e_gemv_bf16");
+        .load_named(embedded_cubin(), "token_gemv_bf16")
+        .expect("the cubin carries token_gemv_bf16");
     let mut rng = Lcg(0x711ed);
     // The output projections (split three ways), a whole-tile matrix with no split, a ragged
     // last tile with a ragged last round, and a narrow split matrix.
@@ -392,11 +392,11 @@ fn an_e4m3_gemv_row_is_its_quantised_matrix_and_the_row_alone() {
         return;
     };
     let (_, quantize) = cuda
-        .load_named(embedded_cubin(), "q4e_quantize_e4m3_rows")
-        .expect("the cubin carries q4e_quantize_e4m3_rows");
+        .load_named(embedded_cubin(), "token_quantize_e4m3_rows")
+        .expect("the cubin carries token_quantize_e4m3_rows");
     let (_, tiled) = cuda
-        .load_named(embedded_cubin(), "q4e_gemv_tiled_e4m3")
-        .expect("the cubin carries q4e_gemv_tiled_e4m3");
+        .load_named(embedded_cubin(), "token_gemv_tiled_e4m3")
+        .expect("the cubin carries token_gemv_tiled_e4m3");
     let mut rng = Lcg(0xe4a3);
     // The drafter's query projection (split two ways) and down projection (three ways), a ragged
     // last tile with a last round of one chunk, and a narrow split matrix.
@@ -510,8 +510,8 @@ fn a_tiled_hyper_connection_row_is_bit_identical_to_the_row_alone() {
             .unwrap_or_else(|error| panic!("{name}: {error}"))
             .1
     };
-    let (down, up) = (load("q4e_hyper_down"), load("q4e_hyper_up"));
-    let (down_tiled, up_tiled) = (load("q4e_hyper_down_tiled"), load("q4e_hyper_up_tiled"));
+    let (down, up) = (load("token_hyper_down"), load("token_hyper_up"));
+    let (down_tiled, up_tiled) = (load("token_hyper_down_tiled"), load("token_hyper_up_tiled"));
     let (hc, hidden, lowrank) = (4_usize, 2560_usize, 320_usize);
     let width = hc * hidden;
     let mut rng = Lcg(0x4c0de5);
@@ -628,12 +628,12 @@ fn a_replayed_recurrence_is_the_state_its_rows_left_behind() {
         .alloc(BATCH * value_width * 4, &mut total)
         .expect("out");
     let staged = cuda
-        .load_named_shared(embedded_cubin(), "q4e_gdn_recur", (dim * dim * 4) as u32)
-        .expect("q4e_gdn_recur with its staged state")
+        .load_named_shared(embedded_cubin(), "token_gdn_recur", (dim * dim * 4) as u32)
+        .expect("token_gdn_recur with its staged state")
         .1;
     let global = cuda
-        .load_named(embedded_cubin(), "q4e_gdn_recur")
-        .expect("q4e_gdn_recur")
+        .load_named(embedded_cubin(), "token_gdn_recur")
+        .expect("token_gdn_recur")
         .1;
     for (label, kernel) in [("staged", staged), ("global", global)] {
         // Rows from `first`, `rows` of them, from `from` into `to`, outputs to `out` unless `out`

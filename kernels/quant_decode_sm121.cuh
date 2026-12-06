@@ -18,6 +18,7 @@
 //     a finite number up to 448). Used for MXFP8 weights, the DeepSeek Engram table, the Qwen4-Exp
 //     PLE n-gram shards, and the 16-column block scales of NVFP4 weights.
 //   * FP4 E2M1 (the sixteen-entry codebook of MXFP4 and NVFP4).
+//   * The scale of a dynamic E4M3 activation tile (spark_e4m3_tile_scale).
 //
 // Attribution:
 //   - Block-scaled NVFP4 / MXFP4 / MXFP8 dequantization conventions on SM120/SM121 (GB10) follow
@@ -64,6 +65,15 @@ __device__ __forceinline__ float spark_fp4_e2m1_decode(unsigned char nibble) {
     const unsigned int shift = (b << 2) & 0x1Cu;
     const float magnitude = (float)((0xC8643210u >> shift) & 0xFu) * 0.5f;
     return __uint_as_float(__float_as_uint(magnitude) | sign);
+}
+
+// The scale of one dynamic E4M3 activation tile from its largest magnitude, as the checkpoint's
+// producer computes it: times the folded constant 1/448 (Triton and CUDA fold `amax / 448.0` into
+// this product), not the IEEE quotient, which lands one f32 ulp away for some magnitudes and moves
+// the codes at exact E4M3 midpoints. The host's quant::quantize_activation_fp8_tiles is the same
+// rule; every device quantiser of such a tile takes its scale here.
+__device__ __forceinline__ float spark_e4m3_tile_scale(float largest) {
+    return largest * (1.0f / 448.0f);
 }
 
 #endif
