@@ -3648,10 +3648,7 @@ pub fn image_loadable(image: Image, cubin_dir: bool) -> bool {
     image.available()
         || (matches!(
             image,
-            Image::Deepseek
-                | Image::TemporalVision
-                | Image::CentredVision
-                | Image::AxialVision
+            Image::Deepseek | Image::TemporalVision | Image::CentredVision | Image::AxialVision
         ) && cubin_dir)
         || image == Image::Rocenante
 }

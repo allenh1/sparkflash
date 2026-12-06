@@ -1640,7 +1640,7 @@ impl DeviceLayer<'_> {
             let base = self.stated_upload(&wide, allocations)?;
             experts
                 .iter()
-                .zip(offsets.chunks_exact(3))
+                .zip(offsets.as_chunks::<3>().0.iter())
                 .map(|(pair, offsets)| {
                     std::array::from_fn(|index| {
                         let mut bound = pair[index];
