@@ -182,6 +182,31 @@ pub const fn combine_held_gated(
     }
 }
 
+/// `token_combine_held_summed`: [combine_held_gated]'s call `held` with the routed sum rounded
+/// after every add where `rounded` (`moe.combine = bfloat16`) and multiplied by `scale` in BF16
+/// before the shared row is added (`moe.route_scale = routed_sum`; one leaves it).
+#[must_use]
+pub const fn combine_held_summed(held: Call<9>, rounded: bool, scale: f32) -> Call<11> {
+    let [y, weights, shared, gate, indices, out, dim, topk, stride] = held.args;
+    Call {
+        grid: held.grid,
+        block: held.block,
+        args: [
+            y,
+            weights,
+            shared,
+            gate,
+            indices,
+            out,
+            dim,
+            topk,
+            stride,
+            rounded as u64,
+            scale.to_bits() as u64,
+        ],
+    }
+}
+
 /// `token_zero`: `count` floats of `dst` set to zero.
 #[must_use]
 pub const fn zero(dst: u64, count: usize) -> Call<2> {
@@ -435,6 +460,40 @@ impl Rope {
                 self.rotary as u64,
                 self.position as u64,
                 self.theta.to_bits() as u64,
+                self.row_stride as u64,
+                self.tokens as u64,
+                typed as u64,
+            ],
+        }
+    }
+}
+
+/// A rotary's frequency table on the device (`token_rope_table`, doc 12 G4): the frequency of
+/// each of the turned span's pairs (f32, as `sparkflash_weights::gqa::yarn_frequencies` computes
+/// them) and the factor the cosine and sine take before they narrow (YaRN's attention factor).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RopeTable {
+    /// The frequencies, `rotary / 2` f32.
+    pub frequencies: u64,
+    /// The cosine and sine's factor.
+    pub factor: f32,
+}
+
+impl Rope {
+    /// The same turn at `table`'s frequencies (`token_rope_table`): a block a (head, row), the
+    /// first `rotary` floats of a head turning.
+    #[must_use]
+    pub const fn table_call(&self, typed: bool, table: RopeTable) -> Call<9> {
+        Call {
+            grid: (self.heads as u32, self.tokens as u32, 1),
+            block: (ROPE_BLOCK, 1, 1),
+            args: [
+                self.rows,
+                self.head_dim as u64,
+                table.frequencies,
+                (self.rotary / 2) as u64,
+                table.factor.to_bits() as u64,
+                self.position as u64,
                 self.row_stride as u64,
                 self.tokens as u64,
                 typed as u64,
@@ -803,6 +862,108 @@ impl FullAttention {
                 self.position as u64,
                 self.heads as u64,
                 self.head_dim as u64,
+            ],
+        }
+    }
+}
+
+/// The query rows a `gqa_attn_mma` block takes (`SHARED_ATTN_Q`).
+pub const GROUPED_MMA_Q: usize = 16;
+/// The keys a `gqa_attn_mma` tile holds (`SHARED_ATTN_KEYS`).
+pub const GROUPED_MMA_KEYS: usize = 32;
+/// The most query heads a key/value head `gqa_attn_mma` takes (`GQA_ATTN_MMA_GROUPS`).
+pub const GROUPED_MMA_GROUPS: usize = 16;
+
+/// `gqa_attn_mma`'s symbol for a head `head_dim` wide, if one is built.
+#[must_use]
+pub const fn grouped_mma_symbol(head_dim: usize) -> Option<&'static str> {
+    match head_dim {
+        16 => Some("gqa_attn_mma16"),
+        64 => Some("gqa_attn_mma64"),
+        128 => Some("gqa_attn_mma128"),
+        256 => Some("gqa_attn_mma256"),
+        _ => None,
+    }
+}
+
+/// `gqa_attn_mma`'s dynamic shared memory at `group` query heads a key/value head: the group's
+/// BF16 query rows, a key tile and a value tile (53,248 bytes at Laguna's sliding layers at world
+/// 4: nine heads of 128).
+#[must_use]
+pub const fn grouped_mma_shared_bytes(group: usize, head_dim: usize) -> u32 {
+    ((group * GROUPED_MMA_Q + 2 * GROUPED_MMA_KEYS) * head_dim * 2) as u32
+}
+
+/// `gqa_attn_mma{head_dim}`: causal grouped-query attention of `tokens` query rows at absolute
+/// `position` on the tensor cores in a BF16 producer's types, over a BF16
+/// `[position][kv_heads * head_dim]` key and value cache, each row seeing the `window` keys
+/// through its own (every causal key at 0). The attended heads narrow to BF16 into `out`, times
+/// the BF16 of the softplus of `gate`'s value for the head (`gate_span` = `head_dim`) or channel
+/// (`gate_span` = 1) where `gate` is not null (doc 12 L3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroupedMma {
+    /// The queries, `[tokens][q_stride]` f32.
+    pub query: u64,
+    /// The cached keys, BF16.
+    pub keys: u64,
+    /// The cached values, BF16.
+    pub values: u64,
+    /// The own gate's projection, `[tokens][gate_stride]` f32, or 0.
+    pub gate: u64,
+    /// The attended heads, `[tokens][out_stride]` f32.
+    pub out: u64,
+    /// The first row's absolute position.
+    pub position: usize,
+    /// The query rows.
+    pub tokens: usize,
+    /// The query heads.
+    pub heads: usize,
+    /// The key/value heads.
+    pub kv_heads: usize,
+    /// The keys a row sees through its own, 0 for every causal key.
+    pub window: usize,
+    /// A query row's floats.
+    pub q_stride: usize,
+    /// An output row's floats.
+    pub out_stride: usize,
+    /// A gate row's floats.
+    pub gate_stride: usize,
+    /// The channels one gate value multiplies.
+    pub gate_span: usize,
+}
+
+impl GroupedMma {
+    /// A block a (sixteen rows, key/value head), a warp a query head of its group.
+    #[must_use]
+    pub const fn call(&self) -> Call<15> {
+        let group = match self.heads.checked_div(self.kv_heads) {
+            Some(group) => group,
+            None => 1,
+        };
+        Call {
+            grid: (
+                self.tokens.div_ceil(GROUPED_MMA_Q) as u32,
+                self.kv_heads as u32,
+                1,
+            ),
+            block: ((group * 32) as u32, 1, 1),
+            args: [
+                self.query,
+                self.keys,
+                self.values,
+                self.gate,
+                self.out,
+                self.position as u64,
+                self.tokens as u64,
+                self.heads as u64,
+                self.kv_heads as u64,
+                self.window as u64,
+                self.q_stride as u64,
+                self.out_stride as u64,
+                self.gate_stride as u64,
+                self.gate_span as u64,
+                // A linear cache: an absolute position is its row (a ring is doc 12 L6's).
+                0,
             ],
         }
     }

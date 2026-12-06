@@ -12,16 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The base's parity gate for checkpoints no release names (doc 11 C3b, D206).
+//! The base's parity gate for checkpoints no release names (doc 11 C3b, D206), and for the tiny
+//! checkpoints of releases the base learns from a shipped layout (doc 12 L3: Laguna's).
 //!
-//! Every synthetic fixture of `support/dense_fixtures.rs` is written to disk as a checkpoint
-//! with a word-level tokenizer and served twice by the binary: once on the base as a group of
-//! one, once on the host reference (`SPARKFLASH_DENSE_DEVICE=0`). The two answer the same
-//! prompt ids greedily, and their tokens must agree at every step. They may part only where the
-//! host's token is among the base's own top [CANDIDATES] candidates within [MARGIN] of the base's
-//! choice: the base keeps its key/value cache in BF16 where the reference keeps f32, so a near tie
-//! (of two candidates or more, as a flat step of a small vocabulary has) may break either way, and
-//! nothing after the first parting is compared.
+//! Every synthetic fixture of `support/dense_fixtures.rs`, and each [DESCRIBED] tiny in its
+//! layout's own spelling (`write_described_checkpoint`), is written to disk as a checkpoint
+//! with a word-level tokenizer and served on the base by the binary as a group of one. The host
+//! answers too: the binary's host reference (`SPARKFLASH_DENSE_DEVICE=0`) for a derived fixture,
+//! and the host engine in this process for a released family's tiny, whose layout the serve's
+//! host reference does not open (only the reference release's does: [host_answers]). The two
+//! answer the same prompt ids greedily, and their tokens must agree at every step. They may part
+//! only where the host's token is among the base's own top [CANDIDATES] candidates within
+//! [MARGIN] of the base's choice: the base keeps its key/value cache in BF16 where the reference
+//! keeps f32, so a near tie (of two candidates or more, as a flat step of a small vocabulary has)
+//! may break either way, and nothing after the first parting is compared.
 //!
 //! The base's lanes are gated on the same fixtures: two prompts sent at once answer each its own
 //! tokens and log-probabilities to the bit, as each did alone.
@@ -173,16 +177,121 @@ fn tokenizer(vocab: usize) -> Value {
 
 /// `fixture` as a checkpoint under `root/<family>`, with its tokenizer, [chatml::TEMPLATE] and a
 /// generation config whose end ids are `<|im_end|>` and `<|endoftext|>`, the vocabulary's last two.
+/// The tiny checkpoints of shipped layouts the gate serves beside the derived fixtures: each
+/// config at the widths the device's dense bodies take (the derived fixtures' hidden 256; the
+/// host's tiny is 64 wide, which no device body serves), written with the described writer's
+/// values at [DESCRIBED_SEED].
+const DESCRIBED: [(&str, &[(&str, u64)]); 1] = [(
+    include_str!("../../sparkflash-engine/tests/fixtures/laguna-tiny/config.json"),
+    &[
+        ("hidden_size", 256),
+        ("intermediate_size", 512),
+        ("moe_intermediate_size", 64),
+        ("shared_expert_intermediate_size", 64),
+        ("head_dim", 64),
+    ],
+)];
+
+/// The described writer's seed (the host reference's Laguna fixture's).
+const DESCRIBED_SEED: u64 = 7;
+
 fn checkpoint(fixture: &Fixture, root: &Path) -> (String, PathBuf) {
     let architecture =
         Architecture::from_json(&fixture.config.to_string()).expect("the fixture parses");
     let directory = root.join(&architecture.family);
     write_fixture(fixture, &directory);
     let vocab = fixture.value("vocab_size");
+    serving_files(&architecture.family, &directory, vocab);
+    (architecture.family, directory)
+}
+
+/// A [DESCRIBED] config at its widths, written as a checkpoint in its layout's own spelling under
+/// `root`, its template reading the thinking switch the layout names.
+fn described_checkpoint(
+    (config, widths): (&str, &[(&str, u64)]),
+    root: &Path,
+) -> (String, PathBuf) {
+    let mut value: Value = serde_json::from_str(config).expect("the config is JSON");
+    for (key, width) in widths {
+        value[*key] = json!(width);
+    }
+    let config = serde_json::to_string_pretty(&value).expect("the config renders");
+    let architecture = Architecture::from_json(&config).expect("the config parses");
+    let directory = root.join(&architecture.family);
+    std::fs::create_dir_all(&directory).expect("the fixture directory");
+    std::fs::write(directory.join("config.json"), &config).expect("the config writes");
+    let described =
+        Architecture::from_checkpoint_dir(&directory).expect("the shipped layout describes it");
+    sparkflash_engine::checkpoint::write_described_checkpoint(
+        &directory,
+        &described,
+        DESCRIBED_SEED,
+        1,
+    )
+    .expect("the checkpoint writes");
+    let vocab = value["vocab_size"].as_u64().expect("a vocabulary") as usize;
+    serving_files(&architecture.family, &directory, vocab);
+    let switch = sparkflash_model::layout::matching(&described)
+        .expect("the shipped layouts load")
+        .and_then(|layout| layout.prompt)
+        .and_then(|prompt| prompt.thinking);
+    chatml::write_reading(&directory, switch.as_deref());
+    (architecture.family, directory)
+}
+
+/// The host engine's greedy answers to `prompts` over the checkpoint at `directory`, as the
+/// serve's host reference would give them: `STEPS + 1` tokens each, ending early at a stop id the
+/// serve reads from the same checkpoint. The serve's host
+/// reference opens only the reference release's layout, so a released family's tiny is answered
+/// here, by the same engine.
+fn host_answers(directory: &Path, prompts: &[Vec<u32>]) -> Vec<Answer> {
+    use sparkflash_engine::forward::{InferenceEngine, SequenceState};
+    let config = sparkflash_engine::described::host_config_dir(directory)
+        .unwrap_or_else(|error| panic!("the host opens {}: {error}", directory.display()));
+    let source = sparkflash_model::layout::open_checkpoint(
+        directory,
+        &directory.join("model.safetensors.index.json"),
+    )
+    .expect("the checkpoint opens");
+    let tokens = Architecture::from_checkpoint_dir(directory)
+        .expect("the checkpoint describes itself")
+        .tokens;
+    let stops = tokens.turn_ends(tokens.end_of_sequence().expect("an end of sequence"));
+    let engine = InferenceEngine::new(
+        config,
+        Box::new(source),
+        sparkflash_weights::linalg::REFERENCE_TENSOR_LIMIT,
+    )
+    .expect("the host engine opens");
+    prompts
+        .iter()
+        .map(|prompt| {
+            let mut state = SequenceState::new(engine.config());
+            let mut step = engine
+                .prefill(&mut state, prompt)
+                .expect("the host prefills");
+            let mut ids = Vec::new();
+            loop {
+                let id = step.next_token.expect("the host chose a token");
+                ids.push(id);
+                if ids.len() == STEPS + 1 || stops.contains(&id) {
+                    break;
+                }
+                step = engine.decode(&mut state, id).expect("the host decodes");
+            }
+            Answer {
+                ids,
+                top: Vec::new(),
+            }
+        })
+        .collect()
+}
+
+/// The tokenizer, generation config and chat template a served fixture reads.
+fn serving_files(family: &str, directory: &Path, vocab: usize) {
     assert!(
         vocab >= 241 + SPECIALS.len(),
-        "{}: the prompts' words and the specials need a vocabulary of 247",
-        architecture.family
+        "{family}: the prompts' words and the specials need a vocabulary of 247"
     );
     std::fs::write(
         directory.join("tokenizer.json"),
@@ -194,8 +303,7 @@ fn checkpoint(fixture: &Fixture, root: &Path) -> (String, PathBuf) {
         json!({"eos_token_id": [vocab - 2, vocab - 1]}).to_string(),
     )
     .expect("the generation config writes");
-    chatml::write(&directory);
-    (architecture.family, directory)
+    chatml::write(directory);
 }
 
 fn free_port() -> u16 {
@@ -507,8 +615,18 @@ fn every_derived_fixture_serves_on_the_base_as_the_host_reference_answers() {
     let pool = PoolLeg::from_env();
     let root = tempfile::tempdir().expect("a temporary directory");
     let mut failures = Vec::new();
-    for fixture in derived_fixtures() {
-        let (family, directory) = checkpoint(&fixture, root.path());
+    let checkpoints: Vec<(String, PathBuf, bool)> = derived_fixtures()
+        .iter()
+        .map(|fixture| {
+            let (family, directory) = checkpoint(fixture, root.path());
+            (family, directory, false)
+        })
+        .chain(DESCRIBED.iter().map(|&described| {
+            let (family, directory) = described_checkpoint(described, root.path());
+            (family, directory, true)
+        }))
+        .collect();
+    for (family, directory, described) in checkpoints {
         let before = failures.len();
         // A fixture that cannot boot or answer is recorded and the gate goes on, so one window
         // names every fixture's state, not the first refusal's.
@@ -517,7 +635,9 @@ fn every_derived_fixture_serves_on_the_base_as_the_host_reference_answers() {
                 .iter()
                 .map(|&(length, salt)| prompt_of(length, salt))
                 .collect();
-            let host: Vec<Answer> = {
+            let host: Vec<Answer> = if described {
+                host_answers(&directory, &prompts)
+            } else {
                 let server = Server::host(&directory);
                 prompts
                     .iter()

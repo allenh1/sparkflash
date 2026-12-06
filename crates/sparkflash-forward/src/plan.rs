@@ -2049,15 +2049,6 @@ pub fn language_steps(
         "forward open: the device forward",
         &runs,
     )?;
-    // Geometry the host runs ahead of the device (doc 12 L2): refused by name, never served as
-    // the stack's one unscaled, unwindowed, query-gated geometry.
-    let ahead = values.host_only_forms();
-    if !ahead.is_empty() {
-        return Err(format!(
-            "forward open: the device forward does not run {} (the host forward does; doc 12 L3)",
-            ahead.join(", ")
-        ));
-    }
     if stated && crate_arithmetic {
         let facts = plan.model_facts();
         let crate_run: Vec<&str> = CRATE_ARITHMETIC

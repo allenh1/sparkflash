@@ -140,8 +140,10 @@ pub const BASE_RUNS: [(&str, &str); 9] = [
 /// block-attention residual's BF16 layer boundary, with the producer's types inside the layer
 /// (D128: f32 mixes and residual, BF16 module outputs, the norm's f32 product rounded once).
 /// A plain norm gain, and on a BF16 stream the gain multiplying the input-typed normalised row
-/// (the Hugging Face decoders' RMSNorm, D138).
-pub const HOST_RUNS: [(&str, &str); 55] = [
+/// (the Hugging Face decoders' RMSNorm, D138). Laguna's own-projection softplus gate in both
+/// forms and its BF16 MoE steps (logits rounded before the score function, a BF16 combine, the
+/// route scale on the routed sum), each a BF16 stream's (doc 12 L2-L3).
+pub const HOST_RUNS: [(&str, &str); 61] = [
     BASE_RUNS[0],
     BASE_RUNS[1],
     BASE_RUNS[2],
@@ -206,6 +208,12 @@ pub const HOST_RUNS: [(&str, &str); 55] = [
         "uncapped_gate",
     ),
     ("language.embedding.norm", "rms"),
+    ("language.gqa_attention.gate_activation", "softplus"),
+    ("language.gqa_attention.gate_form", "own_heads"),
+    ("language.gqa_attention.gate_form", "own_channels"),
+    ("language.moe.router_logits", "bfloat16"),
+    ("language.moe.combine", "bfloat16"),
+    ("language.moe.route_scale", "routed_sum"),
 ];
 
 /// The stated facts a stack's crate ran at its own arithmetic (doc 09 N3): the gated delta scan's
@@ -244,27 +252,6 @@ pub const CRATE_ARITHMETIC: [(&str, &str); 16] = [
 #[must_use]
 pub fn host_typed_runs() -> Vec<(&'static str, &'static str)> {
     HOST_RUNS.iter().chain(&CRATE_ARITHMETIC).copied().collect()
-}
-
-/// Wiring the host forward runs ahead of the device (doc 12 L2): Laguna's own-projection
-/// softplus gate in both forms, and its BF16 MoE steps (logits rounded before the score function,
-/// a BF16 combine, the route scale on the routed sum). The device's stated walk reads
-/// [host_typed_runs] alone, so it refuses these by name until its kernels run them (doc 12 L3).
-pub const HOST_AHEAD: [(&str, &str); 6] = [
-    ("language.gqa_attention.gate_activation", "softplus"),
-    ("language.gqa_attention.gate_form", "own_heads"),
-    ("language.gqa_attention.gate_form", "own_channels"),
-    ("language.moe.router_logits", "bfloat16"),
-    ("language.moe.combine", "bfloat16"),
-    ("language.moe.route_scale", "routed_sum"),
-];
-
-/// What the host forward runs: [host_typed_runs] and [HOST_AHEAD].
-#[must_use]
-pub fn host_forward_runs() -> Vec<(&'static str, &'static str)> {
-    let mut runs = host_typed_runs();
-    runs.extend(HOST_AHEAD);
-    runs
 }
 
 /// The host runs [CRATE_ARITHMETIC] in the producer's types, which are a BF16 stream's: a stack
@@ -481,7 +468,11 @@ fn gqa_geometries(
     let activation = facts
         .get("language.gqa_attention.gate_activation")
         .and_then(FactValue::as_text);
-    let wanted = if own_gate.is_some() { "softplus" } else { "sigmoid" };
+    let wanted = if own_gate.is_some() {
+        "softplus"
+    } else {
+        "sigmoid"
+    };
     if gated
         && let Some(activation) = activation
         && activation != wanted
@@ -552,8 +543,7 @@ fn gqa_geometries(
         }),
     };
     // A stack whose grouped-query layers all slide states them as its one geometry too.
-    let full = if windowed.is_some()
-        && facts.get("gqa_layers") == facts.get("gqa_windowed_layers")
+    let full = if windowed.is_some() && facts.get("gqa_layers") == facts.get("gqa_windowed_layers")
     {
         windowed
     } else {
@@ -1653,7 +1643,7 @@ pub fn checkpoint_config(text: &str) -> Result<(ModelConfig, bool), ConfigError>
 pub fn host_config(text: &str) -> Result<ModelConfig, ConfigError> {
     let architecture = Architecture::from_json(text).map_err(|error| error.to_string())?;
     let facts = architecture.model_facts();
-    refuse_unrun_wiring(&facts, "the host forward", &host_forward_runs())?;
+    refuse_unrun_wiring(&facts, "the host forward", &host_typed_runs())?;
     let config = from_config(text)?;
     refuse_unstreamed_types(&facts, &config)?;
     Ok(config)
@@ -1675,7 +1665,7 @@ pub fn host_config_dir(dir: &std::path::Path) -> Result<ModelConfig, ConfigError
     let architecture =
         sparkflash_model::layout::walked(architecture).map_err(|error| error.to_string())?;
     let facts = architecture.model_facts();
-    refuse_unrun_wiring(&facts, "the host forward", &host_forward_runs())?;
+    refuse_unrun_wiring(&facts, "the host forward", &host_typed_runs())?;
     let config = from_facts(
         &facts,
         &architecture,

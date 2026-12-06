@@ -125,29 +125,18 @@ fn the_host_opens_each_grouped_query_geometry() {
 }
 
 #[test]
-fn the_device_refuses_what_the_host_runs_ahead_by_name() {
-    // The device's stated walk reads the host's typed runs without HOST_AHEAD (doc 12 L3).
+fn the_device_runs_what_the_host_runs() {
+    // The device's stated walk reads the host's typed runs (doc 12 L3): Laguna's gate, geometry
+    // and MoE steps run on both.
     let document: Value = serde_json::from_str(LAGUNA).expect("the document is JSON");
     let (architecture, _) = sparkflash_model::Architecture::from_value_with_coverage(&document)
         .expect("the layout reads Laguna");
-    let error = described::refuse_unrun_wiring(
+    described::refuse_unrun_wiring(
         &architecture.model_facts(),
         "the device",
         &described::host_typed_runs(),
     )
-    .expect_err("the device runs no softplus gate yet");
-    for named in [
-        "gate_activation = softplus",
-        "router_logits = bfloat16",
-        "combine = bfloat16",
-        "route_scale = routed_sum",
-    ] {
-        assert!(error.contains(named), "{named}: {error}");
-    }
-    let forms = config().host_only_forms().join(", ");
-    for named in ["gqa_windowed_layers", "gqa_rope_scaled", "gqa_gate_form"] {
-        assert!(forms.contains(named), "{named}: {forms}");
-    }
+    .expect("the device runs every Laguna fact");
 }
 
 /// The tiny fixture: two full layers with YaRN and two sliding ones over a 16-position window,

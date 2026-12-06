@@ -98,6 +98,11 @@ fn relative_l2(got: &[f32], want: &[f32]) -> f64 {
 
 /// The bar over `device` against `host`, `width` floats a row.
 fn assert_bar(what: &str, host: &[f32], device: &[f32], width: usize) {
+    assert_bar_within(what, host, device, width, ROW_BAR);
+}
+
+/// [assert_bar] with the worst row held within `row_bar` relative L2.
+fn assert_bar_within(what: &str, host: &[f32], device: &[f32], width: usize, row_bar: f64) {
     assert_eq!(host.len(), device.len(), "{what}: lengths");
     if let Some(at) = device
         .iter()
@@ -127,7 +132,7 @@ fn assert_bar(what: &str, host: &[f32], device: &[f32], width: usize) {
         "{what}: {equal} of {} values equal ({:.4}), worst row {row} at {worst:.3e} ({:.2} of the bar)",
         host.len(),
         share,
-        worst / ROW_BAR
+        worst / row_bar
     );
     assert!(
         share >= EQUAL_SHARE,
@@ -135,8 +140,8 @@ fn assert_bar(what: &str, host: &[f32], device: &[f32], width: usize) {
         share
     );
     assert!(
-        worst <= ROW_BAR,
-        "{what}: row {row} is {worst:.3e} from the host's, past {ROW_BAR:.3e}"
+        worst <= row_bar,
+        "{what}: row {row} is {worst:.3e} from the host's, past {row_bar:.3e}"
     );
 }
 
@@ -601,5 +606,201 @@ fn the_typed_index_scores_on_tensor_cores_hold_the_host() {
             "the tensor-core scores sit {worst_mma:.3} of the bar from the host's, the scalar \
              body's {worst_scalar:.3}"
         );
+    }
+}
+
+/// The shared tensor-core body's arithmetic on the host (shared_attn_mma_sm121.cuh with
+/// PLANES = 1, DECISIONS.md D242): the FlashAttention-2 recurrence over the 32-key tiles a row's
+/// block of 16 walks from its first key, the rescale and the f32 denominator of the unrounded
+/// weights (each thread's quarter folded in pairs at the end), and the value sum over the
+/// weights narrowed to BF16 before it is divided. One row of `heads` heads at position `at`,
+/// whose block starts at `pos0`; the f32 sum orders of the MMAs are the host's own.
+fn attend_tiles(
+    query: &[f32],
+    (keys, values): (&[f32], &[f32]),
+    (heads, kv_heads, head_dim): (usize, usize, usize),
+    (at, pos0, window): (usize, usize, usize),
+) -> Vec<f32> {
+    const KEYS: usize = 32;
+    let kv_width = kv_heads * head_dim;
+    let scale = (head_dim as f32).sqrt().recip();
+    let first = if window > 0 && pos0 + 1 > window {
+        pos0 + 1 - window
+    } else {
+        0
+    };
+    let mut out = vec![0.0f32; heads * head_dim];
+    for head in 0..heads {
+        let kv_head = head / (heads / kv_heads);
+        let q = &query[head * head_dim..(head + 1) * head_dim];
+        let (mut max, mut quarters) = (f32::NEG_INFINITY, [0.0f32; 4]);
+        let mut sum = vec![0.0f32; head_dim];
+        let mut base = first;
+        while base <= at {
+            let mut scores = [f32::NEG_INFINITY; KEYS];
+            for (slot, score) in scores.iter_mut().enumerate() {
+                let key = base + slot;
+                if key <= at && (window == 0 || key + window > at) {
+                    let row = &keys[key * kv_width + kv_head * head_dim..][..head_dim];
+                    *score = q.iter().zip(row).map(|(a, b)| a * b).sum::<f32>() * scale;
+                }
+            }
+            let next = scores.iter().copied().fold(max, f32::max);
+            let shift = if next == f32::NEG_INFINITY { 0.0 } else { next };
+            let rescale = (max - shift).exp();
+            let weights = scores.map(|score| (score - shift).exp());
+            for (t4, quarter) in quarters.iter_mut().enumerate() {
+                let mut part = 0.0f32;
+                for n in 0..4 {
+                    part += weights[8 * n + 2 * t4] + weights[8 * n + 2 * t4 + 1];
+                }
+                *quarter = *quarter * rescale + part;
+            }
+            for slot in &mut sum {
+                *slot *= rescale;
+            }
+            for (slot, &weight) in weights.iter().enumerate() {
+                let key = base + slot;
+                if weight == 0.0 || key > at {
+                    continue;
+                }
+                let row = &values[key * kv_width + kv_head * head_dim..][..head_dim];
+                let weight = round(weight);
+                for (out, value) in sum.iter_mut().zip(row) {
+                    *out += weight * value;
+                }
+            }
+            max = next;
+            base += KEYS;
+        }
+        let denominator = (quarters[0] + quarters[1]) + (quarters[2] + quarters[3]);
+        for (out, value) in out[head * head_dim..(head + 1) * head_dim]
+            .iter_mut()
+            .zip(&sum)
+        {
+            *out = round(value / denominator);
+        }
+    }
+    out
+}
+
+/// Laguna's tensor-core attention (`gqa_attn_mma{D}`, doc 12 L3): the release's full and
+/// sliding layers at world 4 (12 and 18 query heads over 2, head 128, a 512-key window), the head
+/// gate and the channel gate, the tiny's head of 16 and the body's widest group (16), each a
+/// prompt chunk behind a cached prefix and one decode row, so the window cuts into the cache and
+/// the causal edge falls inside a chunk. The body holds the share bar against its own arithmetic
+/// on the host ([attend_tiles], then the own gate's narrowed softplus), every row within two BF16
+/// ulps: the MMA sums a score in its own order, an f32 ulp from the host's, and where that tips a
+/// large weight across a BF16 step its whole head row moves by up to that step (the first ulp),
+/// before the output's own rounding (the second). Against the host engine's eager arithmetic
+/// (`gqa::attend_rounded`, the normalised weights narrowed) every row stays within the same two
+/// ulps: the two narrow different weights, so their bits part on about half the values (D242).
+#[test]
+fn the_laguna_tensor_core_attention_holds_the_bar() {
+    use sparkflash_ops::calls::{GroupedMma, grouped_mma_shared_bytes, grouped_mma_symbol};
+    let Some(cuda) = open() else { return };
+    let softplus = |x: f32| if x > 20.0 { x } else { x.exp().ln_1p() };
+    // (head, heads, kv heads, window, gate span in channels: the head's own or 1)
+    let cases = [
+        (128usize, 18usize, 2usize, 512usize, 128usize),
+        (128, 12, 2, 0, 128),
+        (128, 18, 2, 512, 1),
+        (16, 6, 2, 16, 16),
+        (64, 32, 2, 0, 64),
+        (128, 32, 2, 0, 128),
+    ];
+    for (head_dim, heads, kv_heads, window, span) in cases {
+        for (position, tokens) in [(600usize, 40usize), (1500, 1), (0, 33)] {
+            let rows = position + tokens;
+            let width = heads * head_dim;
+            let gate_width = width / span;
+            let mut rng = Lcg(0x6c61_6775 ^ (heads * head_dim + position) as u64);
+            let q: Vec<f32> = (0..tokens * width).map(|_| rng.bf16(4.0)).collect();
+            let gate: Vec<f32> = (0..tokens * gate_width).map(|_| rng.bf16(3.0)).collect();
+            let keys: Vec<f32> = (0..rows * kv_heads * head_dim)
+                .map(|_| rng.bf16(1.0))
+                .collect();
+            let values: Vec<f32> = (0..rows * kv_heads * head_dim)
+                .map(|_| rng.bf16(1.0))
+                .collect();
+            let gated = |token: usize, attended: Vec<f32>| {
+                attended
+                    .into_iter()
+                    .enumerate()
+                    .map(|(channel, out)| {
+                        let g = gate[token * gate_width + channel / span];
+                        round(out * round(softplus(g)))
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let (mut tiled, mut eager) = (Vec::new(), Vec::new());
+            for token in 0..tokens {
+                let at = position + token;
+                let query = &q[token * width..(token + 1) * width];
+                let shape = (heads, kv_heads, head_dim);
+                let pos0 = position + token / 16 * 16;
+                let attended = attend_tiles(query, (&keys, &values), shape, (at, pos0, window));
+                tiled.extend(gated(token, attended));
+                let first = if window == 0 {
+                    0
+                } else {
+                    (at + 1).saturating_sub(window)
+                };
+                let picks: Vec<usize> = (first..=at).collect();
+                let attended =
+                    gqa::attend_rounded(query, (&keys, &values), shape, Some(&picks), round);
+                eager.extend(gated(token, attended));
+            }
+            let to_bf16 = |v: &[f32]| v.iter().map(|&x| bf16::from_f32(x)).collect::<Vec<_>>();
+            let (q_d, gate_d) = (upload(&cuda, &q), upload(&cuda, &gate));
+            let (keys_d, values_d) = (
+                upload(&cuda, &to_bf16(&keys)),
+                upload(&cuda, &to_bf16(&values)),
+            );
+            let out = upload(&cuda, &vec![f32::NAN; tokens * width]);
+            let name = grouped_mma_symbol(head_dim).expect("a tensor-core head");
+            let (_module, kernel) = cuda
+                .load_named_shared(
+                    Image::TokenAttention.bytes(),
+                    name,
+                    grouped_mma_shared_bytes(heads / kv_heads, head_dim),
+                )
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let call = GroupedMma {
+                query: q_d.0,
+                keys: keys_d.0,
+                values: values_d.0,
+                gate: gate_d.0,
+                out: out.0,
+                position,
+                tokens,
+                heads,
+                kv_heads,
+                window,
+                q_stride: width,
+                out_stride: width,
+                gate_stride: gate_width,
+                gate_span: span,
+            }
+            .call();
+            cuda.launch(kernel, call.grid, call.block, &call.args)
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let device = download::<f32>(&cuda, &out, tokens * width);
+            let what = format!(
+                "{name}, {heads}/{kv_heads} heads, window {window}, span {span}, {tokens} rows \
+                 at {position}"
+            );
+            assert_bar_within(&what, &tiled, &device, head_dim, 2.0 * ROW_BAR);
+            let worst = eager
+                .chunks(head_dim)
+                .zip(device.chunks(head_dim))
+                .map(|(e, d)| relative_l2(d, e))
+                .fold(0.0f64, f64::max);
+            println!("{what}: worst row {worst:.3e} from the eager host's");
+            assert!(
+                worst <= 2.0 * ROW_BAR,
+                "{what}: a row is {worst:.3e} from the eager host's, past two BF16 ulps"
+            );
+        }
     }
 }

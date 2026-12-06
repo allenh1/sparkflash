@@ -777,23 +777,29 @@ __device__ __forceinline__ float token_bf16_round(float x) {
     return __bfloat162float(__float2bfloat16_rn(x));
 }
 
-// token_rope_pair in a BF16 producer's types (Hugging Face's rotate_half on BF16 tensors,
-// sparkflash_weights::gqa::rotate_half_rounded): the inverse frequency and angle in f32, the
-// cosine and sine (accurate, not the fast intrinsics) rounded to BF16, each product rounded and
-// the sum rounded.
-__device__ __forceinline__ void token_rope_pair_rounded(const float* src, float* dst, int index,
-                                                      int half, int rotary, float position,
-                                                      float theta) {
-    const float frequency = 1.0f / powf(theta, (float)(2 * index) / (float)rotary);
-    const float angle = position * frequency;
+// One rotary pair in a BF16 producer's types at `angle` (Hugging Face's rotate_half on BF16
+// tensors, sparkflash_weights::gqa::rotate_half_at): the cosine and sine (accurate, not the fast
+// intrinsics) times `factor` (YaRN's attention factor; 1 is exact) rounded to BF16, each product
+// rounded and the sum rounded.
+__device__ __forceinline__ void token_rope_pair_turned(const float* src, float* dst, int index,
+                                                     int half, float angle, float factor) {
     float sine, cosine;
     sincosf(angle, &sine, &cosine);
-    cosine = token_bf16_round(cosine);
-    sine = token_bf16_round(sine);
+    cosine = token_bf16_round(cosine * factor);
+    sine = token_bf16_round(sine * factor);
     const float a = src[index];
     const float b = src[index + half];
     dst[index] = token_bf16_round(token_bf16_round(a * cosine) + token_bf16_round(-(b * sine)));
     dst[index + half] = token_bf16_round(token_bf16_round(b * cosine) + token_bf16_round(a * sine));
+}
+
+// token_rope_pair in a BF16 producer's types (sparkflash_weights::gqa::rotate_half_rounded): the
+// inverse frequency and angle in f32, then token_rope_pair_turned unscaled.
+__device__ __forceinline__ void token_rope_pair_rounded(const float* src, float* dst, int index,
+                                                      int half, int rotary, float position,
+                                                      float theta) {
+    const float frequency = 1.0f / powf(theta, (float)(2 * index) / (float)rotary);
+    token_rope_pair_turned(src, dst, index, half, position * frequency, 1.0f);
 }
 
 // One cached indexer key as f32: Qwen caches BF16 keys, GLM caches f32 keys.

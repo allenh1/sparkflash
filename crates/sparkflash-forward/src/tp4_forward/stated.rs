@@ -191,6 +191,8 @@ struct GqaTensors {
     k: TiledMatrix,
     v: TiledMatrix,
     o: TiledMatrix,
+    /// An own output gate's projection, this rank's heads (or channels) of `attn.wg`.
+    g: Option<TiledMatrix>,
     norms: (Option<Deviceptr>, Option<Deviceptr>),
     /// A sparse block's mean-pooled indexer: its fused projection (the index heads' queries,
     /// then the raw key) and its query and key gains, whole on every rank (doc 09 Q3).
@@ -322,8 +324,11 @@ pub(super) struct TokenRule {
     score: u64,
     /// The picked weights sum to one.
     renormalise: bool,
-    /// The routed scaling factor.
+    /// The routed scaling factor on each weight: one where the stack scales the routed sum.
     scaling: f32,
+    /// The routed scaling factor on the combined routed row, in BF16 (`moe.route_scale =
+    /// routed_sum`, doc 12 L3): one where the stack scales each weight.
+    sum_scale: f32,
     /// The SwiGLU clamp, where the release declares one.
     clamp: Option<f32>,
 }
@@ -338,6 +343,10 @@ pub(super) struct TokenRouteBodies {
     /// The held combine (`token_combine_held`, or `token_combine_held_wide` where the release
     /// weighs each choice in f32), opened on a BF16 stream.
     held_combine: Option<Bound>,
+    /// The held combine is `token_combine_held_summed` (doc 12 L3): the stack rounds its routed
+    /// sum after every add (`moe.combine = bfloat16`) or scales the sum (`moe.route_scale =
+    /// routed_sum`), and the call carries the two.
+    held_summed: bool,
 }
 
 impl TokenRouteBodies {
@@ -1409,6 +1418,17 @@ impl DeviceLayer<'_> {
                 table.extend(bound.scales.0.to_le_bytes());
             }
         }
+        // A stack that scales the routed sum leaves each weight unscaled (the host's rule).
+        let scaling = moe.routed_scaling as f32;
+        let (scaling, sum_scale) = if crate::plan::description()
+            .values()
+            .stated()
+            .scale_routed_sum
+        {
+            (1.0, scaling)
+        } else {
+            (scaling, 1.0)
+        };
         Ok(StatedRoute::Token {
             table: self.stated_upload(&table, allocations)?,
             form,
@@ -1418,7 +1438,8 @@ impl DeviceLayer<'_> {
             rule: TokenRule {
                 score: sparkflash_ops::moe::router_score(moe.score),
                 renormalise: moe.norm_topk,
-                scaling: moe.routed_scaling as f32,
+                scaling,
+                sum_scale,
                 clamp: moe.clamp.map(|clamp| clamp as f32),
             },
         })
@@ -2196,12 +2217,10 @@ impl DeviceLayer<'_> {
                     })
                 }
                 StatedMixer::Gqa { indexed } => {
-                    let shape = self.grouped_shape()?.ok_or_else(|| {
-                        format!(
-                            "stated layer {layer}: a grouped-query block in a stack with no grouped-query geometry"
-                        )
-                    })?;
-                    let geometry = values.gqa.ok_or_else(|| {
+                    // Each block takes its own geometry: a sliding layer's heads differ (doc 12
+                    // G1).
+                    let shape = self.grouped_shape_at(layer)?;
+                    let geometry = values.grouped_geometry(layer).ok_or_else(|| {
                         format!("stated layer {layer}: a grouped-query block and no geometry")
                     })?;
                     let names = sparkflash_engine::tensor::GQA_TENSORS;
@@ -2250,6 +2269,10 @@ impl DeviceLayer<'_> {
                         k: m(names.k, (kv, dim))?,
                         v: m(names.v, (kv, dim))?,
                         o: m(names.o, (dim, query))?,
+                        g: match shape.own_gate {
+                            Some(_) => Some(m(names.g, (shape.gate_width(), dim))?),
+                            None => None,
+                        },
                         norms,
                         index,
                     })
@@ -2654,8 +2677,23 @@ impl DeviceLayer<'_> {
                     } else {
                         (fp8_plain, bf16_plain)
                     };
+                    // A router whose logits the layout states BF16 weighs as a typed one does (the
+                    // host's stated_expert_body); a stack that rounds or scales its routed sum
+                    // takes the summed combine, which weighs that way only.
+                    let typed_weights = wiring.typed_router || wiring.bf16_router_logits;
+                    let held_summed = wiring.bf16_combine || wiring.scale_routed_sum;
+                    if wiring.bf16_stream && held_summed && !typed_weights {
+                        return Err(
+                            "the held combine rounds or scales a routed sum only over BF16 \
+                             weights (moe.router_logits or router_weights = logits), and this \
+                             stack weighs each choice in f32"
+                                .to_string(),
+                        );
+                    }
                     let held_combine = if wiring.bf16_stream {
-                        let symbol = if wiring.typed_router {
+                        let symbol = if held_summed {
+                            "token_combine_held_summed"
+                        } else if typed_weights {
                             "token_combine_held"
                         } else {
                             "token_combine_held_wide"
@@ -2679,6 +2717,7 @@ impl DeviceLayer<'_> {
                         bf16: open(bf16_token, Precision::Bf16, token_forms(true))?,
                         fp8: open(fp8_token, Precision::Fp8E4M3, token_forms(false))?,
                         held_combine,
+                        held_summed: held_summed && wiring.bf16_stream,
                     })
                 } else {
                     None
@@ -4154,18 +4193,20 @@ impl DeviceLayer<'_> {
                         ));
                     }
                 };
+                let g = gqa.g.map(linear);
                 sparkflash_ops::roles::GqaLayer {
                     q: &q,
                     k: &k,
                     v: &v,
                     o: &o,
+                    g: g.as_ref(),
                     norms: gqa.norms,
                     index,
                 }
                 .run(
                     &RowsCx::new(self.cuda, n, share).with_segments(&segments),
                     (&grouped.attention, &grouped.norm),
-                    grouped.shape,
+                    grouped.layer_shape(layer)?,
                     &grouped.rows,
                     (normed, state.branch),
                     (eps, zero_centred),
@@ -4527,7 +4568,9 @@ impl DeviceLayer<'_> {
                 // A token route's router types its logits where the release types its weights.
                 let typed_route = match route {
                     StatedRoute::Softmax { .. } => values.stated().bf16_stream,
-                    StatedRoute::Token { .. } => values.stated().typed_router,
+                    StatedRoute::Token { .. } => {
+                        values.stated().typed_router || values.stated().bf16_router_logits
+                    }
                     _ => false,
                 };
                 {
@@ -4752,23 +4795,32 @@ impl DeviceLayer<'_> {
                                          combine"
                                     )
                                 })?;
-                                cx.call(
-                                    combine,
-                                    calls::combine_held_gated(
-                                        (
-                                            state.expert_out.0,
-                                            state.router.weights.offset(first * top_k * 4).0,
-                                            state.shared.0,
-                                        ),
-                                        (
-                                            gate.map_or(0, |gate| gate.0),
-                                            state.router.indices.offset(first * top_k * 4).0,
-                                            top_k,
-                                        ),
-                                        b.attn_out + (first * dim * 2) as u64,
-                                        (count, top_k, dim),
+                                let held = calls::combine_held_gated(
+                                    (
+                                        state.expert_out.0,
+                                        state.router.weights.offset(first * top_k * 4).0,
+                                        state.shared.0,
                                     ),
-                                )
+                                    (
+                                        gate.map_or(0, |gate| gate.0),
+                                        state.router.indices.offset(first * top_k * 4).0,
+                                        top_k,
+                                    ),
+                                    b.attn_out + (first * dim * 2) as u64,
+                                    (count, top_k, dim),
+                                );
+                                if token.held_summed {
+                                    cx.call(
+                                        combine,
+                                        calls::combine_held_summed(
+                                            held,
+                                            values.stated().bf16_combine,
+                                            rule.sum_scale,
+                                        ),
+                                    )
+                                } else {
+                                    cx.call(combine, held)
+                                }
                                 .map_err(what)?;
                                 continue;
                             }

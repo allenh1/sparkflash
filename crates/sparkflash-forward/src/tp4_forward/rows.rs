@@ -374,7 +374,14 @@ pub(super) struct RowsState {
 pub(super) struct GroupedRows {
     pub(super) attention: sparkflash_ops::roles::GqaAttention,
     pub(super) norm: sparkflash_ops::roles::Norm,
+    /// The widest layer's shape, which the rows are carved for.
     pub(super) shape: sparkflash_ops::roles::GqaShape,
+    /// The full layers' and the sliding layers' shapes, each with its uploaded frequency table
+    /// where its rotary is YaRN's ([Self::layer_shape]).
+    pub(super) kinds: (
+        Option<sparkflash_ops::roles::GqaShape>,
+        Option<sparkflash_ops::roles::GqaShape>,
+    ),
     pub(super) rows: sparkflash_ops::roles::GqaRows,
     /// A stack with a sparse grouped-query block: the mean-pooled indexer and its scratch.
     pub(super) index: Option<(
@@ -443,13 +450,46 @@ pub(super) fn mean_pool_geometry() -> Result<Option<sparkflash_ops::roles::MeanP
 }
 
 impl GroupedRows {
+    /// Grouped-query block `layer`'s shape on this rank: the sliding layers' for a sliding block,
+    /// else the full layers'.
+    ///
+    /// # Errors
+    /// A layer of a kind the rows state did not open.
+    pub(super) fn layer_shape(
+        &self,
+        layer: usize,
+    ) -> Result<sparkflash_ops::roles::GqaShape, String> {
+        let windowed = crate::plan::description()
+            .values()
+            .gqa_windowed_layers
+            .contains(&layer);
+        let kind = if windowed { self.kinds.1 } else { self.kinds.0 };
+        kind.ok_or_else(|| {
+            format!(
+                "rows layer {layer}: the rows state opened no {} grouped-query shape",
+                if windowed { "sliding" } else { "full" }
+            )
+        })
+    }
+
     /// Loads the shared grouped-query kernels from the images this build embeds and carves `rows`
-    /// rows of `shape` with `alloc`.
+    /// rows of `shape` (the widest layer's) with `alloc`. `kinds` are the full and the sliding
+    /// layers' shapes with each one's YaRN scaling and rotary base: a scaled rotary's
+    /// frequencies are computed as the host does and uploaded as its table, and a kind with a
+    /// window or an own gate opens the tensor-core attention.
     /// A stack with a sparse block also opens the mean-pooled indexer, its scratch covering
     /// `positions` positions.
+    #[allow(clippy::type_complexity)]
     fn open(
         cuda: &Cuda,
-        shape: sparkflash_ops::roles::GqaShape,
+        (shape, kinds): (
+            sparkflash_ops::roles::GqaShape,
+            [Option<(
+                sparkflash_ops::roles::GqaShape,
+                Option<sparkflash_weights::gqa::Yarn>,
+                f64,
+            )>; 2],
+        ),
         (rows, positions): (usize, usize),
         alloc: &mut impl FnMut(usize) -> Result<u64, String>,
     ) -> Result<Self, String> {
@@ -517,6 +557,63 @@ impl GroupedRows {
                 .with_mrope(token(GqaAttention::MROPE_SYMBOL).map_err(what)?, sections)
                 .map_err(what)?,
             None => body,
+        };
+        // A YaRN-scaled kind turns at its uploaded frequencies (doc 12 G4), with the cosine and
+        // sine times its attention factor, as the host's rotate_half_at does.
+        let mut tabled = [None, None];
+        for (slot, kind) in tabled.iter_mut().zip(&kinds) {
+            let Some((kind, yarn, theta)) = kind else {
+                continue;
+            };
+            let table = match yarn {
+                None => None,
+                Some(yarn) => {
+                    let frequencies =
+                        sparkflash_weights::gqa::yarn_frequencies(*theta, kind.rotary, yarn);
+                    let bytes: Vec<u8> = frequencies.iter().flat_map(|f| f.to_le_bytes()).collect();
+                    let at = Deviceptr(alloc(bytes.len().max(4))?);
+                    cuda.copy_htod(&at, &bytes).map_err(what)?;
+                    Some(sparkflash_ops::calls::RopeTable {
+                        frequencies: at.0,
+                        factor: yarn.attention_factor as f32,
+                    })
+                }
+            };
+            *slot = Some(sparkflash_ops::roles::GqaShape { table, ..*kind });
+        }
+        let body = if tabled.iter().flatten().any(|kind| kind.table.is_some()) {
+            body.with_rope_table(token(GqaAttention::ROPE_TABLE_SYMBOL).map_err(what)?)
+                .map_err(what)?
+        } else {
+            body
+        };
+        // A kind with a window or an own gate attends on the tensor cores (D242), its shared
+        // memory the widest group's.
+        let body = if tabled
+            .iter()
+            .flatten()
+            .any(|kind| kind.needs_tensor_cores())
+        {
+            let symbol = sparkflash_ops::calls::grouped_mma_symbol(shape.head_dim).ok_or_else(|| {
+                format!(
+                    "rows grouped-query attention: the tensor-core attention is built for heads of \
+                     16, 64, 128 and 256, and these are {}",
+                    shape.head_dim
+                )
+            })?;
+            let group = shape.heads.div_ceil(shape.kv_heads.max(1));
+            let bound = Bound::shared(
+                cuda,
+                Image::TokenAttention,
+                token_attention_cubin(),
+                symbol,
+                Precision::Bf16,
+                sparkflash_ops::calls::grouped_mma_shared_bytes(group, shape.head_dim),
+            )
+            .map_err(what)?;
+            body.with_tensor_cores(bound).map_err(what)?
+        } else {
+            body
         };
         let index_geometry = mean_pool_geometry()?;
         // The index queries' norm reads them out of the wider projection row: the strided body.
@@ -594,6 +691,7 @@ impl GroupedRows {
             attention: body,
             norm,
             shape,
+            kinds: (tabled[0], tabled[1]),
             rows: GqaRows {
                 // A gated layer projects each query head with its gate head, which the heads'
                 // deinterleave splits into the queries and the gates.
@@ -603,8 +701,11 @@ impl GroupedRows {
                     Deviceptr(0)
                 },
                 query: carve(rows * query)?,
+                // A query-carried gate is a channel's, an own gate's a head's or a channel's.
                 gate: if shape.gated {
                     carve(rows * query)?
+                } else if shape.own_gate.is_some() {
+                    carve(rows * shape.gate_width())?
                 } else {
                     Deviceptr(0)
                 },
@@ -1461,7 +1562,7 @@ impl RowsState {
         let grouped = match device.grouped_shape()? {
             Some(shape) => Some(GroupedRows::open(
                 cuda,
-                shape,
+                (shape, device.grouped_kinds()?),
                 (d, device.max_positions),
                 &mut alloc,
             )?),
@@ -2570,20 +2671,90 @@ impl DeviceLayer<'_> {
         Ok(())
     }
 
-    /// This rank's grouped-query shape: the stack's grouped-query geometry with this rank's
-    /// query heads and key/value heads (a count under the world is shared), or `None` for a
-    /// stack with no grouped-query block.
+    /// This rank's widest grouped-query shape, which the rows and caches are carved for: the
+    /// geometry with the most query heads (a sliding layer's own or the stack's, which share
+    /// their key/value heads and head width), or `None` for a stack with no grouped-query block.
     ///
     /// # Errors
     /// A head count the group does not split.
     pub(super) fn grouped_shape(&self) -> Result<Option<sparkflash_ops::roles::GqaShape>, String> {
         let values = crate::plan::description().values();
-        if values.gqa_layers.is_empty() {
+        if values.grouped_layers().is_empty() {
             return Ok(None);
         }
         let geometry = values.gqa.ok_or(
             "rows grouped-query attention: the stack has grouped-query blocks and no geometry",
         )?;
+        let full = self.grouped_rank_shape(&geometry)?;
+        let Some(windowed) = values.gqa_windowed else {
+            return Ok(Some(full));
+        };
+        let windowed = self.grouped_rank_shape(&windowed)?;
+        if (windowed.kv_heads, windowed.head_dim) != (full.kv_heads, full.head_dim) {
+            return Err(format!(
+                "rows grouped-query attention: the sliding layers' {} key/value heads of {} and \
+                 the full layers' {} of {} share one cache row",
+                windowed.kv_heads, windowed.head_dim, full.kv_heads, full.head_dim
+            ));
+        }
+        Ok(Some(if windowed.heads > full.heads {
+            windowed
+        } else {
+            full
+        }))
+    }
+
+    /// This rank's shape of grouped-query block `layer`: its own geometry
+    /// ([sparkflash_engine::config::ModelConfig::grouped_geometry]) at this rank's heads, without
+    /// its rotary's frequency table, which the rows state uploads ([GroupedRows::layer_shape]).
+    ///
+    /// # Errors
+    /// A layer that is no grouped-query block, or a head count the group does not split.
+    pub(super) fn grouped_shape_at(
+        &self,
+        layer: usize,
+    ) -> Result<sparkflash_ops::roles::GqaShape, String> {
+        let geometry = crate::plan::description()
+            .values()
+            .grouped_geometry(layer)
+            .ok_or_else(|| format!("rows layer {layer}: no grouped-query geometry"))?;
+        self.grouped_rank_shape(&geometry)
+    }
+
+    /// The full and the sliding layers' shapes on this rank, each with its YaRN scaling and
+    /// rotary base ([GroupedRows::open]'s kinds).
+    ///
+    /// # Errors
+    /// A head count the group does not split.
+    #[allow(clippy::type_complexity)]
+    fn grouped_kinds(
+        &self,
+    ) -> Result<
+        [Option<(
+            sparkflash_ops::roles::GqaShape,
+            Option<sparkflash_weights::gqa::Yarn>,
+            f64,
+        )>; 2],
+        String,
+    > {
+        let values = crate::plan::description().values();
+        let kind = |geometry: Option<sparkflash_engine::config::GqaGeometry>| {
+            geometry
+                .map(|geometry| {
+                    self.grouped_rank_shape(&geometry)
+                        .map(|shape| (shape, geometry.yarn.map(|yarn| yarn.rule()), geometry.theta))
+                })
+                .transpose()
+        };
+        Ok([kind(values.gqa)?, kind(values.gqa_windowed)?])
+    }
+
+    /// `geometry` at this rank's query heads and key/value heads (a count under the world is
+    /// shared).
+    fn grouped_rank_shape(
+        &self,
+        geometry: &sparkflash_engine::config::GqaGeometry,
+    ) -> Result<sparkflash_ops::roles::GqaShape, String> {
         // An epoch that serves images refuses the multimodal rotary at its vision open; one that
         // does not feeds text positions alone.
         geometry.refuse_unbuilt("rows grouped-query attention", !self.has_vision())?;
@@ -2600,14 +2771,22 @@ impl DeviceLayer<'_> {
                 .map(|split| split.per_rank)
                 .map_err(|error| format!("rows grouped-query attention: {error}"))
         };
-        Ok(Some(sparkflash_ops::roles::GqaShape {
+        Ok(sparkflash_ops::roles::GqaShape {
             heads: split(geometry.heads, sparkflash_model::TpAxis::Heads)?,
             kv_heads: split(geometry.kv_heads, sparkflash_model::TpAxis::KvHeads)?,
             head_dim: geometry.head_dim,
             gated: geometry.gated,
             rotary: geometry.rotary,
             theta: geometry.theta as f32,
-        }))
+            window: geometry.window.unwrap_or(0),
+            table: None,
+            own_gate: geometry.own_gate.map(|form| match form {
+                sparkflash_engine::config::OwnGate::Heads => sparkflash_ops::roles::OwnGate::Heads,
+                sparkflash_engine::config::OwnGate::Channels => {
+                    sparkflash_ops::roles::OwnGate::Channels
+                }
+            }),
+        })
     }
 
     /// The pass's segments `segs`, each with its sequence's grouped-query key/value cache for
@@ -2704,7 +2883,7 @@ impl DeviceLayer<'_> {
                 .ok_or_else(|| format!("rows layer {layer}: the bind has no {name}"))
         };
         let dim = self.dim;
-        let shape = grouped.shape;
+        let shape = grouped.layer_shape(layer)?;
         let (query, kv) = (shape.query_width(), shape.kv_width());
         let linear = |tail: &str, (cols, inner): (usize, usize), output: RowForm| {
             lookup(tail).map(|(weight, scales)| RouteLinear {
@@ -2721,7 +2900,7 @@ impl DeviceLayer<'_> {
         let names = sparkflash_engine::tensor::GQA_TENSORS;
         let geometry = crate::plan::description()
             .values()
-            .gqa
+            .grouped_geometry(layer)
             .ok_or_else(|| format!("rows layer {layer}: a grouped-query block and no geometry"))?;
         let q = linear(
             names.q,
@@ -2749,6 +2928,9 @@ impl DeviceLayer<'_> {
             k: &k,
             v: &v,
             o: &o,
+            // The dense format route has no own gate's projection; GqaLayer refuses a layer
+            // that has one by name.
+            g: None,
             norms,
             index: None,
         }
