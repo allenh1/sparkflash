@@ -5483,7 +5483,8 @@ fn run_tp4(options: &ServeOptions, tp4: Tp4ServeOptions) -> ExitCode {
         None
     };
     println!(
-        "sparkflash serve: TP=4 rank 0/{} on {}; control {}; workers never detokenize",
+        "sparkflash serve: TP={} rank 0/{} on {}; control {}; workers never detokenize",
+        tp4.world_size,
         tp4.world_size,
         tp4.peers
             .first()

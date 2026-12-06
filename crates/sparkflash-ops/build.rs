@@ -119,7 +119,7 @@ fn stored_format_constant(token: &str, key: &str) -> &'static str {
         "mx-fp4" | "mx-fp4-row" => "StoredFormat::MXFP4_ROW_32",
         "mx-fp4-grid" => "StoredFormat::MXFP4_32",
         other => panic!(
-            "sparkflash-ops: {key} states format {other:?}; the instance list names bf16, f32, fp8, fp8-bf16, mx-fp8, mx-fp8-tiled, mx-fp8-row, nvfp4, mx-fp4 or mx-fp4-grid"
+            "sparkflash-ops: {key} states format {other:?}; the instance list names bf16, f32, fp8, fp8-bf16, mx-fp8, mx-fp8-tiled, mx-fp8-row, nvfp4, nvfp4-qwen, nvfp4-inkling, mx-fp4, mx-fp4-row or mx-fp4-grid"
         ),
     }
 }

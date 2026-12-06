@@ -1257,7 +1257,7 @@ fn epoch_args(
     device: &DeviceServeOptions,
 ) -> Result<Vec<String>, String> {
     let checkpoint = options.checkpoint.as_ref().ok_or(
-        "--tp4-device requires --checkpoint DIR: the four ranks serve one released sharded checkpoint",
+        "--tp4-device requires --checkpoint DIR: the ranks serve one released sharded checkpoint",
     )?;
     let positions = device.positions();
     let cubins = device.cubins.display().to_string();
@@ -1453,8 +1453,8 @@ fn start_leader(
         )
     })?;
     println!(
-        "sparkflash serve: TP=4 device rank 0/{}: waiting for the workers on control {control}",
-        tp4.world_size
+        "sparkflash serve: TP={} device rank 0/{}: waiting for the workers on control {control}",
+        tp4.world_size, tp4.world_size
     );
     let hub = Tp4ControlHub::start(control, tp4.world_size, TP4_CONTROL_TIMEOUT)
         .map_err(|error| format!("rank 0 control channel: {error}"))?;
