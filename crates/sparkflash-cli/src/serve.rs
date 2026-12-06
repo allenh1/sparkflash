@@ -164,7 +164,7 @@ use sparkflash_engram::store::{BackendPreference, DirectTable, RowTable, specs_f
 use sparkflash_kernels::images::CUDA_ARCH;
 use sparkflash_kv::PrefixMatchPlan;
 use sparkflash_model::numerics::{ARCH_HOST, ConfigKey, NumericsIdentity, NumericsProfile};
-use sparkflash_model::{Architecture, ModelProfile, Target};
+use sparkflash_model::{ModelProfile, Target};
 use sparkflash_model_deepseek_v41::encoding::{
     HfTokenizerEncoder, TokenizerSeam, load_hf_tokenizer, resolve_reference_tokenizer,
 };
@@ -186,6 +186,7 @@ mod device;
 pub use device::DeviceServeOptions;
 #[cfg(feature = "tp4-serve")]
 use sparkflash_comm::control::*;
+mod deployment;
 #[cfg(test)]
 mod derived_checkpoints;
 pub(crate) mod dynamic;
@@ -596,6 +597,8 @@ fn serve_engine(options: &ServeOptions) -> ServeEngine {
 /// Everything `sparkflash serve` needs once its arguments are parsed.
 #[derive(Debug, Clone)]
 pub struct ServeOptions {
+    /// How the checkpoint is served, settled once as the arguments parsed (doc 11 S1, D227).
+    pub(crate) deployment: deployment::Deployment,
     /// The socket to bind. The default is loopback: a reference server binds where an operator can
     /// reach it and nowhere else, and a wider bind is an explicit choice.
     pub bind: SocketAddr,
@@ -721,207 +724,19 @@ impl ServeOptions {
                 "{flag} is retired: it formed the Inkling device group, and Inkling serves as a --tp4-rank group on the base; see scripts/serve-four-node.sh"
             ));
         }
-        // A packed model's released config names its architecture. When the operator passed a
-        // checkpoint and no --model, read that document before the flag checks below, so a
-        // checkpoint whose parts this build carries is served by its own arm rather than being
-        // mistaken for the V4.1 engine.
-        if cli.model.is_none()
-            && !cli.synthetic
-            && let Some(path) = cli.checkpoint.as_deref()
-        {
-            let directory = pack::checkpoint_directory(path);
-            // A checkpoint whose family has two releases and whose layout names neither is
-            // refused here, before anything serves it under the wrong one (D199).
-            if let Some(pack) = pack::Pack::detect_checked(&directory)
-                .map_err(|error| format!("--checkpoint {}: {error}", directory.display()))?
-            {
-                // The default DeepSeek arm is the V4.1 path, not a PackArm. Its reference
-                // server launches no kernel, so the loadable-image check belongs to the boot
-                // plan check (`check_checkpoint_plan`) and not to detection: a DeepSeek
-                // checkpoint with no SPARKFLASH_CUBINS still serves on the host.
-                if pack.is_base() {
-                    Self::refuse_base_without_rank(&cli, &directory, pack.model_id())?;
-                    // Keep `cli.model` unset so `run` takes the base's TP4 path.
-                } else if pack.is_reference() {
-                    // Keep `cli.model` unset so `run` takes the V4.1 reference/TP4 path.
-                } else {
-                    let missing = pack::Pack::missing_parts(&directory);
-                    if !missing.is_empty() {
-                        let names: Vec<String> = missing.iter().map(ToString::to_string).collect();
-                        return Err(format!(
-                            "--checkpoint {} names parts this build does not carry for sm121: {}",
-                            directory.display(),
-                            names.join(", ")
-                        ));
-                    }
-                    cli.model = Some(pack.model_id().to_owned());
-                }
-            } else if directory.join(CHECKPOINT_CONFIG_NAME).is_file() {
-                // No preset arm, but the checkpoint has a configuration: parse and plan it now.
-                // A malformed document is a refusal naming the file, never a silent fall-through
-                // to the DeepSeek loader. The shared Architecture reads both the nested
-                // `text_config` schema and the flat one.
-                let config = directory.join(CHECKPOINT_CONFIG_NAME);
-                let text = std::fs::read_to_string(&config)
-                    .map_err(|error| format!("--checkpoint {}: {error}", config.display()))?;
-                let architecture = Architecture::from_json(&text).map_err(|error| {
-                    format!(
-                        "--checkpoint {}: {} is not a usable architecture: {error}",
-                        directory.display(),
-                        config.display()
-                    )
-                })?;
-                // The base serves it when its layout (derived from the shared naming when no file
-                // describes it) opens there (doc 09 D139, doc 11 C3a); `cli.model` then stays
-                // unset, as a base release's does. Every rank parses these arguments, so each
-                // registers the same derived layout before it reads a weight. A checkpoint the
-                // base does not take runs on the host reference, which is one process.
-                #[cfg(feature = "tp4-serve")]
-                let group = cli
-                    .tp4_rank
-                    .map(|rank| (cli.tp4_world_size.unwrap_or(4), rank));
-                #[cfg(not(feature = "tp4-serve"))]
-                let group = None;
-                match dynamic::novel_route(&directory, &text, &architecture, group)? {
-                    dynamic::NovelRoute::Base => {}
-                    dynamic::NovelRoute::Host(reason) => {
-                        dynamic::announce_host(&directory.display().to_string(), &reason);
-                        Self::novel_model(&mut cli, &directory, &config, &architecture)?;
-                    }
-                }
-            }
-        }
-        Self::with_model(cli)
+        // How the checkpoint is served is settled once, from its own documents (doc 11 S1, D227).
+        let deployment = deployment::scan(&mut cli)?;
+        Self::with_model(cli, deployment)
     }
 
-    /// Refuses, by name, a family the base serves when no `--tp4-rank` makes this process a rank
-    /// of the base's device group: without one, `run` would take the V4.1 reference path, whose
-    /// seam, profile and host engine are DeepSeek's, and serve the checkpoint as DeepSeek.
-    fn refuse_base_without_rank(
-        cli: &ServeArgs,
-        directory: &Path,
-        model_id: &str,
-    ) -> Result<(), String> {
-        if cli.tp4_rank.is_some() || cli.synthetic {
-            return Ok(());
-        }
-        Err(format!(
-            "--checkpoint {}: {model_id} serves on the base as a device group; pass --tp4-rank \
-             and --tp4-world-size (--tp4-rank 0 --tp4-world-size 1 for one rank), or launch it \
-             with scripts/serve-four-node.sh",
-            directory.display()
-        ))
-    }
-
-    /// A checkpoint no pack detects and the base does not serve: its plan, the host path's
-    /// parts, and the dynamic path's id.
-    fn novel_model(
-        cli: &mut ServeArgs,
-        directory: &Path,
-        config: &Path,
-        architecture: &Architecture,
-    ) -> Result<(), String> {
-        let plan = EnginePlan::from_path(config, Target::Sm121, 1, 0)
-            .map_err(|error| format!("--checkpoint {}: {error}", directory.display()))?;
-        let parts = crate::dynamic::unsupported_parts(architecture);
-        if !parts.is_empty() {
-            let names: Vec<String> = parts.iter().map(ToString::to_string).collect();
-            return Err(format!(
-                "--checkpoint {} (model_type {:?}) names parts the dynamic host path does not execute: {}",
-                directory.display(),
-                architecture.family,
-                names.join(", ")
-            ));
-        }
-        let _ = plan;
-        cli.model = Some(dynamic::directory_id(directory));
-        Ok(())
-    }
-
-    /// The options from parsed arguments whose model (a pack, the dynamic path's id, or the
-    /// base's `None`) is settled.
-    fn with_model(mut cli: ServeArgs) -> Result<Self, String> {
-        // A registry model name selects a pack; the default DeepSeek arm is a pack identity but
-        // not a PackArm, so the packed-model flag checks below are keyed on `is_arm`.
-        let pack = cli.model.as_deref().and_then(pack::Pack::named);
-        // A family served by the base's engine is selected by its checkpoint, not by a pack:
-        // its name still resolves (so `--model` keeps working), and the run takes the base's
-        // path with the checkpoint's own description. Without a checkpoint there is nothing to
-        // describe, so the name is refused rather than served as the wrong family.
-        let pack = match pack {
-            Some(base) if base.is_base() => {
-                let Some(checkpoint) = cli.checkpoint.as_deref() else {
-                    return Err(format!(
-                        "--model {}: this family serves on the base from its own checkpoint; pass --checkpoint <dir>",
-                        cli.model.as_deref().unwrap_or_default()
-                    ));
-                };
-                Self::refuse_base_without_rank(
-                    &cli,
-                    &pack::checkpoint_directory(checkpoint),
-                    base.model_id(),
-                )?;
-                cli.model = None;
-                None
-            }
-            other => other,
-        };
+    /// The options from parsed arguments and their settled [deployment::Deployment].
+    fn with_model(cli: ServeArgs, deployment: deployment::Deployment) -> Result<Self, String> {
         // --concurrency steps Dory's lanes: its recurrence group's, or one process's (where only
         // 1 is accepted, below). Every other path refuses it: the base and the V4.1 engine batch
         // with their own scheduler, and the host reference serves one request at a time.
         let concurrency = cli.concurrency.unwrap_or(1);
-        // No release brings a tiny fixture of its own any more (doc 11 C2b): --synthetic is the
-        // V4.1 engine's tiny plan, and a named model serves its own checkpoint.
-        if cli.synthetic
-            && let Some(model) = cli.model.as_deref()
-            && !pack.is_some_and(pack::Pack::is_reference)
-        {
-            return Err(format!(
-                "--synthetic serves the V4.1 engine's tiny plan; --model {model} serves its own \
-                 checkpoint (pass --checkpoint DIR, or download it into the Hugging Face cache)"
-            ));
-        }
         let tokenizer = cli.tokenizer;
-        let mut checkpoint = cli.checkpoint;
-        // A model id names its snapshot through the hub cache. Resolve it before the
-        // exactly-one-weight-source check, so `--model org/FineTune` serves the cached
-        // `models--org--FineTune` rather than failing as "no weights". A canonical preset with a
-        // cache miss is left to its arm's own message; a non-preset id must resolve now.
-        if !cli.synthetic && checkpoint.is_none() {
-            let requested = cli
-                .model
-                .as_deref()
-                .unwrap_or(sparkflash_model::descriptor::DEFAULT_MODEL_ID);
-            let id = dynamic::served_id_for(requested);
-            match sparkflash_weights::hub::cached_model_dir(&id) {
-                Some(directory) => {
-                    if pack.is_none() {
-                        #[cfg(feature = "tp4-serve")]
-                        let group = cli
-                            .tp4_rank
-                            .map(|rank| (cli.tp4_world_size.unwrap_or(4), rank));
-                        #[cfg(not(feature = "tp4-serve"))]
-                        let group = None;
-                        dynamic::route_resolved(&id, &directory, group)?;
-                    }
-                    checkpoint = Some(directory);
-                }
-                None => {
-                    if cli.model.is_some() && pack.is_none() {
-                        let cache = sparkflash_weights::hub::default_cache_dir();
-                        return Err(match cache {
-                            Some(cache) => format!(
-                                "{id} is not in the Hugging Face cache at {}; run hf download {id} or pass --checkpoint DIR",
-                                cache.display()
-                            ),
-                            None => format!(
-                                "{id} is not in the Hugging Face cache (HF_HUB_CACHE is unset); run hf download {id} or pass --checkpoint DIR"
-                            ),
-                        });
-                    }
-                }
-            }
-        }
+        let checkpoint = cli.checkpoint;
         // An empty key would authenticate only an empty bearer token; refuse it at parse time
         // instead of turning the server into something neither open nor protected.
         if cli
@@ -1083,18 +898,13 @@ impl ServeOptions {
                         .to_owned(),
                 );
             }
-            if !pack.is_some_and(pack::Pack::is_dory) && cli.model.is_none() {
-                return Err(
-                    "--recurrence-rank splits Dory's recurrent loops across ranks; name a Dory \
-                     checkpoint with --model or --checkpoint"
-                        .to_owned(),
-                );
-            }
-            if pack.is_some_and(|pack| !pack.is_dory()) {
+            if deployment.walk != deployment::Walk::Recurrence {
                 return Err(format!(
-                    "--recurrence-rank splits Dory's recurrent loops across ranks; --model {} has \
-                     no latent recurrence (its group is --tp4-rank)",
-                    cli.model.as_deref().unwrap_or_default()
+                    "--recurrence-rank splits a recurrent release's loops across ranks; {} has \
+                     no latent recurrence (its layout states none; its group is --tp4-rank)",
+                    checkpoint
+                        .as_deref()
+                        .map_or_else(String::new, |path| path.display().to_string())
                 ));
             }
         }
@@ -1127,9 +937,8 @@ impl ServeOptions {
         // A packed model is served by its own arm. Every flag below describes the V4.1 engine's
         // weights, its device session, its Engram paging or its four-rank group; silently ignoring
         // one would serve something other than what the operator asked for.
-        if let Some(model) = cli.model.as_deref()
-            && !pack.is_some_and(pack::Pack::is_reference)
-        {
+        if deployment.walk.is_dynamic() {
+            let model = cli.model.as_deref().unwrap_or_default();
             let mut unsupported: Vec<&str> = Vec::new();
             if cli.engram_dir.is_some() {
                 unsupported.push("--engram-dir");
@@ -1198,6 +1007,7 @@ impl ServeOptions {
             ),
             (false, None) => Err(no_weights_message()),
             (synthetic, checkpoint) => Ok(Self {
+                deployment,
                 bind: cli.bind,
                 synthetic,
                 checkpoint,
@@ -5238,19 +5048,11 @@ pub fn run(args: impl IntoIterator<Item = String>) -> ExitCode {
         eprintln!("sparkflash serve: {message}");
         return ExitCode::from(EXIT_REFUSED);
     }
-    // A packed model is served by its own arm: none of the V4.1 recipe, engine selection or
-    // device-chain wiring below describes it, and running through them would serve the wrong model.
-    if let Some(model) = options.model.clone() {
-        // The registry's default DeepSeek identity is served by the existing reference/TP4
-        // path; a packed model is served by its own arm. Any other id is either a dynamic
-        // checkpoint or a refusal naming what this build can resolve.
-        if !pack::Pack::named(&model).is_some_and(pack::Pack::is_reference) {
-            // A cached fine-tune of the released DeepSeek family is still the reference
-            // engine's arithmetic: its checkpoint was already resolved into `options`.
-            if !dynamic::names_deepseek(&options) {
-                return serve_dynamic(&options);
-            }
-        }
+    // The release's own crate (the recurrence schedule) and the generic host backend serve from
+    // the dynamic path: none of the base's recipe, engine selection or device-chain wiring below
+    // describes them.
+    if options.deployment.walk.is_dynamic() {
+        return serve_dynamic(&options);
     }
     // Past this point is the V4.1 reference engine and its TP=4 groups: only a device group
     // hands its sequences' states out (its scheduler's lanes, through rank 0).
@@ -8751,6 +8553,15 @@ mod tests {
 
     #[test]
     fn the_v41_only_flags_are_refused_alongside_a_dynamic_model() {
+        // Dory's checkpoint states the recurrence schedule, so its crate serves it (D172, D227).
+        let directory = tempfile::tempdir().expect("a temporary checkpoint");
+        std::fs::write(
+            directory.path().join(CHECKPOINT_CONFIG_NAME),
+            include_str!(
+                "../../sparkflash-model-dory/config/nvidia_nemotron_labs_dory1_0_4b_bf16.hf.json"
+            ),
+        )
+        .expect("write");
         for flag in [
             vec!["--engine", "device"],
             vec!["--engram-dir", "/tmp/engram"],
@@ -8759,10 +8570,8 @@ mod tests {
             vec!["--element-limit", "1024"],
         ] {
             let mut args = vec![
-                "--model".to_owned(),
-                sparkflash_model::descriptor::DORY1_0_4B_BF16_ID.to_owned(),
                 "--checkpoint".to_owned(),
-                "/tmp/dory-checkpoint".to_owned(),
+                directory.path().display().to_string(),
             ];
             args.extend(flag.iter().map(|value| (*value).to_owned()));
             let error = ServeOptions::parse(args)
@@ -8775,51 +8584,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_base_family_name_resolves_and_needs_its_checkpoint() {
-        let parse = |model: &str, extra: &[&str]| {
-            let mut args = vec!["--model", model, "--synthetic"];
-            args.extend_from_slice(extra);
-            ServeOptions::parse(args.into_iter().map(str::to_owned))
-        };
-        // A family that serves on the base is named by its checkpoint, not by a pack: its model
-        // name still resolves to its registry entry, and naming it without a checkpoint is
-        // refused rather than served as the wrong family.
-        let arm_id = |pack: pack::Pack| pack.arm().id();
-        for (weights, id, arm) in [
-            (
-                sparkflash_model::descriptor::GLM53_FLASH_ID,
-                sparkflash_model::descriptor::GLM53_FLASH_ID,
-                "GLM",
-            ),
-            // Qwen3.8 NVFP4 (doc 11 C1), its official FP8 release (C2a) and Qwen3.6 FP8 (C2b)
-            // serve on the base too, each under its own registration.
-            (
-                sparkflash_model::descriptor::QWEN38_FLASH_NEXT_WEIGHTS_ID,
-                sparkflash_model::descriptor::QWEN38_FLASH_NEXT_ID,
-                "Qwen",
-            ),
-            (
-                sparkflash_model::descriptor::QWEN38_FLASH_NEXT_FP8_WEIGHTS_ID,
-                sparkflash_model::descriptor::QWEN38_FLASH_NEXT_FP8_ID,
-                "Qwen (FP8)",
-            ),
-            (
-                sparkflash_model::descriptor::QWEN36_FLASH_35B_A3B_FP8_WEIGHTS_ID,
-                sparkflash_model::descriptor::QWEN36_FLASH_35B_A3B_FP8_ID,
-                "Qwen3.6 (FP8)",
-            ),
-        ] {
-            assert_eq!(
-                pack::Pack::named(&weights.to_ascii_lowercase()).map(arm_id),
-                Some(arm)
-            );
-            let error = parse(id, &[]).expect_err("a base-served release has no pack to serve");
-            assert!(error.contains("serves on the base"), "{id}: {error}");
-        }
-        assert_eq!(pack::Pack::named("example/no-arm"), None);
-    }
-
+    /// A released name with the synthetic plan is refused unless it is the V4.1 engine's own:
+    /// every other release serves its own checkpoint, which the refusal names.
     #[test]
     fn every_registry_model_id_and_weights_id_is_accepted_by_the_cli() {
         for model in sparkflash_model::MODELS.iter() {
@@ -8829,32 +8595,21 @@ mod tests {
                     id.to_owned(),
                     "--synthetic".to_owned(),
                 ]);
-                // A family served on the base has no synthetic pack of its own: its name
-                // resolves, and the refusal says which path serves it.
-                if sparkflash_model::arm_for_weights(model.weights_id.as_str())
-                    .is_some_and(|arm| arm.source().route == sparkflash_model::Route::Base)
-                {
-                    let error = parsed.expect_err("a base-served family has no pack");
-                    assert!(
-                        error.contains("serves on the base"),
-                        "--model {id}: {error}"
-                    );
-                    continue;
-                }
-                // Every other release serves its own checkpoint, so only the reference takes
-                // the V4.1 engine's tiny plan (doc 11 C2b).
                 if !pack::Pack::named(id).is_some_and(pack::Pack::is_reference) {
                     let error = parsed.expect_err("only the reference has a synthetic plan");
                     assert!(
-                        error.contains("--synthetic serves the V4.1 engine's tiny plan"),
+                        error.contains("--synthetic serves the V4.1 engine's tiny plan")
+                            && error.contains("--checkpoint"),
                         "--model {id}: {error}"
                     );
                     continue;
                 }
                 let options = parsed.unwrap_or_else(|error| panic!("--model {id}: {error}"));
                 assert_eq!(options.model.as_deref(), Some(id));
+                assert_eq!(options.deployment.walk, deployment::Walk::Synthetic);
             }
         }
+        assert_eq!(pack::Pack::named("example/no-arm"), None);
     }
 
     #[test]

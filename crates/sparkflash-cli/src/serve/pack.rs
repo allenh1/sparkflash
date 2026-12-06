@@ -204,11 +204,13 @@ impl Pack {
 
     /// Whether this pack is another family served by that same engine from its own
     /// description, with no arm crate of its own.
+    #[cfg(test)]
     pub(super) const fn is_base(self) -> bool {
         matches!(self.route, Route::Base)
     }
 
     /// Whether this pack is Dory1.0-4B, whose `--recurrence-rank` ring is its own path.
+    #[cfg(test)]
     pub(super) fn is_dory(self) -> bool {
         self.has_weights(sparkflash_model::descriptor::DORY1_0_4B_BF16_WEIGHTS_ID)
     }
