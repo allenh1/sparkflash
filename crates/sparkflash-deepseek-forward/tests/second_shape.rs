@@ -50,8 +50,13 @@ fn the_device_arm_refuses_the_second_shape() {
     );
 }
 
+/// Serialises the tests that install a plan: the forward's description is one process-wide
+/// slot, so two installers racing would have one assert the other's world and handles.
+static INSTALL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn the_second_shape_installs_and_resolves_every_handle() {
+    let _install = INSTALL.lock().unwrap_or_else(|error| error.into_inner());
     let dir = fixture();
     for rank in 0..4 {
         let plan = sparkflash_deepseek_forward::plan::plan_from_path(&dir, 4, rank)
@@ -103,6 +108,7 @@ fn the_second_shape_installs_and_resolves_every_handle() {
 
 #[test]
 fn a_drafter_shape_the_catalogue_does_not_carry_is_refused_at_open() {
+    let _install = INSTALL.lock().unwrap_or_else(|error| error.into_inner());
     // The released drafter compiles three taps and a 256-wide Markov head. A checkpoint that
     // names another rank still plans (the value is a fact), but the open must refuse it: the
     // tap and Markov bodies size their writes from the compiled constant, so a plan-sized
@@ -212,6 +218,7 @@ fn every_tensor_the_second_shape_binds_matches_the_writers_stored_form() {
 
 #[test]
 fn one_ranks_shapes_come_from_the_plans_world() {
+    let _install = INSTALL.lock().unwrap_or_else(|error| error.into_inner());
     let dir = fixture();
     let text = std::fs::read_to_string(dir.join("config.json")).expect("the fixture config");
     let config = ModelConfig::from_json(&text).expect("the fixture parses");
@@ -318,6 +325,7 @@ const RELEASED_HANDLES: [&str; 32] = [
 
 #[test]
 fn the_released_handles_are_the_catalogues_exact_symbols() {
+    let _install = INSTALL.lock().unwrap_or_else(|error| error.into_inner());
     let released = sparkflash_ops::EnginePlan::from_json(
         include_str!("../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"),
         sparkflash_model::Target::Sm121,

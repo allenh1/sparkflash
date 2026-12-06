@@ -2210,6 +2210,59 @@ pub const CATALOGUE: &[PartKernel] = &[
                 RowBand::ALL,
             )
             .decoding(StoredFormat::MXFP8_ROW_32),
+            // The NVFP4 expert wrappers over the shared tile body's FP4 weight mode: the
+            // release's own gate/up and down pair for prompt rows and for token rows, one
+            // pair a tensor-wide convention. The instance table states each one's compiled
+            // (hidden, rank intermediate) and its format, so a release whose geometry or
+            // convention was never built is refused by the entry's own shape rule.
+            KernelSymbol::prefill(
+                "nvfp4_prefill_qwen_gate_up_sm121",
+                &[Precision::NvFp4],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
+            ),
+            KernelSymbol::prefill(
+                "nvfp4_prefill_qwen_down_sm121",
+                &[Precision::NvFp4],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
+            ),
+            KernelSymbol::prefill(
+                "nvfp4_prefill_inkling_gate_up_sm121",
+                &[Precision::NvFp4],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
+            ),
+            KernelSymbol::prefill(
+                "nvfp4_prefill_inkling_down_sm121",
+                &[Precision::NvFp4],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
+            ),
+            KernelSymbol::decode(
+                "nvfp4_rows_qwen_gate_up_sm121",
+                &[Precision::NvFp4],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
+            ),
+            KernelSymbol::decode(
+                "nvfp4_rows_qwen_down_sm121",
+                &[Precision::NvFp4],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
+            ),
+            KernelSymbol::decode(
+                "nvfp4_rows_inkling_gate_up_sm121",
+                &[Precision::NvFp4],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
+            ),
+            KernelSymbol::decode(
+                "nvfp4_rows_inkling_down_sm121",
+                &[Precision::NvFp4],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
+            ),
         ],
         true,
     ),

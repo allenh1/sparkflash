@@ -1400,10 +1400,12 @@ pub fn tensor_format(
     dtype: &str,
 ) -> Option<sparkflash_model::format::StoredFormat> {
     let tensor = plan.tensors().iter().find(|tensor| tensor.name == name);
-    tensor_format_for(plan, tensor, name, dtype)
+    tensor_format_of(plan, tensor, name, dtype)
 }
 
-fn tensor_format_for(
+/// The stored format the plan states for one tensor, from a name map the caller built once.
+#[must_use]
+pub fn tensor_format_of(
     plan: &sparkflash_ops::engine_plan::EnginePlan,
     tensor: Option<&sparkflash_ops::engine_plan::PlanTensor>,
     name: &str,
@@ -1534,7 +1536,7 @@ fn load_entries(args: &ResidentArgs) -> Result<(Vec<HeaderEntry>, String, usize)
                 let tensor = header
                     .tensor(name)
                     .map_err(|error| format!("{name}: {error}"))?;
-                let format = tensor_format_for(
+                let format = tensor_format_of(
                     &plan,
                     tensor_by_name.get(name).copied(),
                     name,

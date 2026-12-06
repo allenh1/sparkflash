@@ -50,6 +50,19 @@ pub enum ShardRule {
 }
 
 impl ShardRule {
+    /// The stored axis this rule splits: Column the output rows (axis 0), Row the columns
+    /// (axis 1).
+    ///
+    /// A replicated tensor splits neither axis, so reading this for one is a caller bug; it
+    /// answers 0 rather than inventing a second answer.
+    #[must_use]
+    pub const fn axis(self) -> usize {
+        match self {
+            Self::Replicated | Self::Column => 0,
+            Self::Row => 1,
+        }
+    }
+
     /// A one-word name for evidence files.
     pub fn as_str(self) -> &'static str {
         match self {

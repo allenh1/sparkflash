@@ -3186,9 +3186,23 @@ fn quantization(root: &Value) -> Result<Quantization, ConfigError> {
     // A release that names no separate expert format stores the experts in the dense format.
     // GLM-5.3-Flash is one: its single `fp8` / `e4m3` declaration governs the dense and the
     // routed weights alike, and reading the missing name as BF16 served FP8 experts as BF16.
-    let expert_format = match &expert {
-        Some(declared) => declared.format(block, scale.as_deref()),
-        None => dense_format,
+    // A joint declaration's scalar fallback is its FIRST range's arithmetic. Testing the whole
+    // text would let substring precedence decide instead: `bf16@0-3,nvfp4-qwen@4-7` contains
+    // `nvfp4`, so every stage that names no format of its own read NVFP4 off a bf16 range.
+    let expert_format = match (&expert, expert_formats.first()) {
+        (_, Some(first)) => {
+            let name = expert_text
+                .as_deref()
+                .and_then(|text| text.split(',').next())
+                .and_then(|part| part.split('@').next())
+                .map(str::trim)
+                .filter(|part| !part.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| first.format.name().to_string());
+            DeclaredFormat::named(name).format(block, scale.as_deref())
+        }
+        (Some(declared), None) => declared.format(block, scale.as_deref()),
+        (None, None) => dense_format,
     };
     let mtp_expert_format = mtp_expert
         .as_ref()

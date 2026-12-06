@@ -391,6 +391,68 @@ impl DraftState {
                 ptr(format!("{base}.scale"))?,
             ))
         };
+        // The plan states the MTP parts' stored formats, and this stage reads exactly two
+        // arrangements: 4-bit MXFP4-row routed experts (the k3 bodies) and B12x FP8 pairs (the
+        // attention, shared-expert and main_proj wrappers, one byte an element with a scale
+        // plane). A tensor the plan states otherwise is refused here, by name and format,
+        // instead of by an arena entry that is missing, or by handing a body bytes it was not
+        // compiled for. A name the plan does not state at all is left to the arena lookup.
+        {
+            let plan = crate::plan::description().plan();
+            let by_name: std::collections::HashMap<&str, &sparkflash_ops::engine_plan::PlanTensor> =
+                plan.tensors()
+                    .iter()
+                    .map(|tensor| (tensor.name.as_str(), tensor))
+                    .collect();
+            let stored = |name: &str| -> Option<sparkflash_model::format::StoredFormat> {
+                let tensor = by_name.get(name).copied();
+                let dtype = tensor.map(|tensor| tensor.format.as_str()).unwrap_or("");
+                crate::tp4_resident::tensor_format_of(plan, tensor, name, dtype)
+            };
+            for stage in 0..stage_count() {
+                for expert in 0..draft_experts() {
+                    let base = crate::plan::mtp_prefix(stage, &format!("ffn.experts.{expert}.w1"));
+                    let Some(format) = stored(&format!("{base}.weight")) else {
+                        continue;
+                    };
+                    if !format.same_arithmetic(sparkflash_model::format::StoredFormat::MXFP4_ROW_32)
+                    {
+                        return Err(format!(
+                            "draft: the plan stores {base}.weight as {}; the draft expert bodies decode MXFP4 rows only",
+                            format.name()
+                        ));
+                    }
+                }
+                let mut pairs: Vec<String> =
+                    vec![crate::plan::mtp_prefix(0, "main_proj").to_owned()];
+                for segment in [
+                    "attn.wq_a",
+                    "attn.wkv",
+                    "attn.wq_b",
+                    "attn.wo_a",
+                    "attn.wo_b",
+                    "ffn.shared_experts.w1",
+                    "ffn.shared_experts.w3",
+                    "ffn.shared_experts.w2",
+                ] {
+                    pairs.push(crate::plan::mtp_prefix(stage, segment).to_owned());
+                }
+                for base in pairs {
+                    let name = format!("{base}.weight");
+                    let Some(format) = stored(&name) else {
+                        continue;
+                    };
+                    if format.values() != sparkflash_model::format::FormatValues::Fp8E4M3
+                        || format.scales().is_empty()
+                    {
+                        return Err(format!(
+                            "draft: the plan stores {name} as {}; the draft attention and shared-expert wrappers read B12x FP8 pairs",
+                            format.name()
+                        ));
+                    }
+                }
+            }
+        }
         let mut allocations = Vec::new();
         let mut total = 0usize;
         let mut alloc = |bytes: usize| -> Result<u64, String> {

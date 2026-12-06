@@ -2559,9 +2559,11 @@ fn expert_shard_plan(
             // one block and stay replicated (every rank reads the same block scale); the released
             // 64-head geometry divides exactly.
             if name.ends_with(".scale") {
+                // A grid shards along the axis its weight does, so a Row grid is divisibility-
+                // checked on its columns rather than on its rows.
                 let rows = source
                     .spec(name)
-                    .map(|spec| spec.shape.first().copied().unwrap_or(0))
+                    .map(|spec| spec.shape.get(rule.axis()).copied().unwrap_or(0))
                     .unwrap_or(0);
                 if rows == 0 || !rows.is_multiple_of(world) {
                     continue;

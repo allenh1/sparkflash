@@ -82,6 +82,14 @@ impl ModelConfig {
     /// MXFP4.
     #[must_use]
     pub fn expert_format(&self) -> StoredFormat {
+        // A joint declaration's scalar is its first range's arithmetic, never the first
+        // substring that names a 4-bit one: `bf16@0-3,nvfp4-qwen@4-7` is one bf16 range first.
+        if let Some(first) = self
+            .expert_formats()
+            .and_then(|formats| formats.first().copied())
+        {
+            return first.format;
+        }
         let block = if self.expert_dtype.contains("nvfp4") {
             16
         } else if self.expert_dtype.contains("fp4") || self.expert_dtype.contains("mx-fp8-row") {
