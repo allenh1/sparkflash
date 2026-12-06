@@ -467,6 +467,13 @@ group of the same row, and the tile already stages bf16 weight words, so the dec
 multiply. The wrappers are `kernels/nvfp4_prefill_sm121.cu`: prompt and few-row entries for the
 gate/up and down projections, one pair per convention.
 
+**This path is not reachable in a served process yet.** Every device entry point calls
+`device_arm_refusal` before its first stage, and that gate refuses any routed tuple other than
+the compiled released one and any routed experts that are not the MXFP4 row arithmetic. The
+`--device` windows below therefore stop at the gate with its named refusal instead of launching
+these bodies, which is what `scripts/second-shape.py` prints for `--device`. Lifting the gate is
+what turns the code below into a measured verdict.
+
 The base's seam reads it. `ScalePlanes::of` sizes the group plane and the two factors;
 `ModelConfig::expert_format` selects the convention; `MoeDeviceBackendImpl` branches on
 `expert_format().has_group()` before the released MXFP4 path, reads the same `.weight`,
@@ -656,8 +663,9 @@ routed slots, launches `opt_mma_fp8_rowscale_f32o` for gate and up over each ran
 slice, applies the reference's SwiGLU and routing weight on the host, quantises those rows, and
 launches the down projection over a gathered `[dim, width]` slice, adding the rank partials in
 rank order. The cubin rows use the harness's per-world names (`opt_mma_sm121_s2`, `_s2w2`,
-`_s2w1`) so `stage_cubins` picks them up. **No device kernel has read this format**: the verdict
-is pending the lead's window with:
+`_s2w1`) so `stage_cubins` picks them up. **No device kernel has read this format**, and a
+`--device` run stops at `device_arm_refusal` before this launch: the verdict is pending both the
+lead's window and that gate, with:
 
 ```
 python3 scripts/second-shape.py run \

@@ -535,12 +535,24 @@ impl KernelResolver {
         // plane, while the requirement describes the rows it reads. Its format key is therefore
         // the output dtype's, stated by the symbol the plan named, not by the part's tensor.
         let converts = requirement.part == Part::Quantize;
-        let found = entry.symbols.iter().copied().find(|symbol| {
+        let serves = |symbol: &crate::plan::KernelSymbol| {
             name.is_none_or(|name| symbol.name == name)
                 && symbol.accepts(requirement.precision())
                 && symbol.phase.serves(phase)
                 && (converts || symbol.decodes(requirement.format))
-        });
+        };
+        // A symbol whose entry the build recorded no format for accepts any arithmetic, so the
+        // first such symbol would answer for a convention it may not decode (the PREFILL NVFP4
+        // entry's Qwen body for an Inkling requirement). Prefer a symbol whose own format is
+        // recorded and matches, and fall back to the wildcard only when the arm has no exact
+        // body at all, so an embedded arm stays resolvable without shadowing a built one.
+        let exact = |symbol: &crate::plan::KernelSymbol| symbol.format.is_some();
+        let found = entry
+            .symbols
+            .iter()
+            .copied()
+            .find(|symbol| serves(symbol) && exact(symbol))
+            .or_else(|| entry.symbols.iter().copied().find(serves));
         match found {
             Some(symbol) => {
                 if let Err(reason) = symbol.shape.accepts(&requirement.geometry) {
