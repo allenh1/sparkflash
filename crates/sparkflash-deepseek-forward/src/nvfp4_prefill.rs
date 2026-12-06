@@ -88,30 +88,32 @@ impl Nvfp4Kernels {
         let Some(bytes) = staged(dir)? else {
             return Ok(None);
         };
-        let mut modules = Vec::with_capacity(8);
-        let (module, prompt_qwen_gate_up) =
-            cuda.load_named(&bytes, "nvfp4_prefill_qwen_gate_up_sm121")?;
-        modules.push(module);
-        let (module, prompt_qwen_down) =
-            cuda.load_named(&bytes, "nvfp4_prefill_qwen_down_sm121")?;
-        modules.push(module);
-        let (module, prompt_inkling_gate_up) =
-            cuda.load_named(&bytes, "nvfp4_prefill_inkling_gate_up_sm121")?;
-        modules.push(module);
-        let (module, prompt_inkling_down) =
-            cuda.load_named(&bytes, "nvfp4_prefill_inkling_down_sm121")?;
-        modules.push(module);
-        let (module, rows_qwen_gate_up) =
-            cuda.load_named(&bytes, "nvfp4_rows_qwen_gate_up_sm121")?;
-        modules.push(module);
-        let (module, rows_qwen_down) = cuda.load_named(&bytes, "nvfp4_rows_qwen_down_sm121")?;
-        modules.push(module);
-        let (module, rows_inkling_gate_up) =
-            cuda.load_named(&bytes, "nvfp4_rows_inkling_gate_up_sm121")?;
-        modules.push(module);
-        let (module, rows_inkling_down) =
-            cuda.load_named(&bytes, "nvfp4_rows_inkling_down_sm121")?;
-        modules.push(module);
+        let (module, loaded) = cuda.load_named_batch(
+            &bytes,
+            &[
+                "nvfp4_prefill_qwen_gate_up_sm121",
+                "nvfp4_prefill_qwen_down_sm121",
+                "nvfp4_prefill_inkling_gate_up_sm121",
+                "nvfp4_prefill_inkling_down_sm121",
+                "nvfp4_rows_qwen_gate_up_sm121",
+                "nvfp4_rows_qwen_down_sm121",
+                "nvfp4_rows_inkling_gate_up_sm121",
+                "nvfp4_rows_inkling_down_sm121",
+            ],
+        )?;
+        let [
+            prompt_qwen_gate_up,
+            prompt_qwen_down,
+            prompt_inkling_gate_up,
+            prompt_inkling_down,
+            rows_qwen_gate_up,
+            rows_qwen_down,
+            rows_inkling_gate_up,
+            rows_inkling_down,
+        ] = loaded
+            .try_into()
+            .map_err(|_| "nvfp4 prefill: unexpected batch kernel count".to_string())?;
+        let modules = vec![module];
         Ok(Some(Self {
             prompt_qwen_gate_up,
             prompt_qwen_down,
@@ -166,18 +168,27 @@ impl Nvfp4Kernels {
     }
 }
 
-/// The cubin name candidates, in the order a staged directory is asked.
-const SHAPE_STEMS: [&str; 5] = ["qwen", "inkling", "i512", "i256", "i128"];
-
 fn staged(dir: &Path) -> Result<Option<Vec<u8>>, String> {
-    for stem in SHAPE_STEMS {
-        let name = format!("nvfp4_prefill_sm121_{stem}");
-        let path = sparkflash_device::cubins::cubin_path(dir, &name);
+    let per_rank = crate::plan::moe_inter_dim() / crate::plan::world().max(1);
+    let preferred = sparkflash_ops::parts::nvfp4_prefill_cubin(crate::plan::hidden(), per_rank);
+    let mut candidates: Vec<&str> = Vec::with_capacity(
+        sparkflash_ops::parts::NVFP4_PREFILL_CUBINS.len() + usize::from(preferred.is_some()),
+    );
+    if let Some(name) = preferred {
+        candidates.push(name);
+    }
+    for &(_, _, name) in sparkflash_ops::parts::NVFP4_PREFILL_CUBINS {
+        if !candidates.contains(&name) {
+            candidates.push(name);
+        }
+    }
+    for name in candidates {
+        let path = sparkflash_device::cubins::cubin_path(dir, name);
         if !path.is_file() {
             continue;
         }
         let bytes = std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-        if let Some(pin) = sparkflash_kernels::baseline::pin(&name)? {
+        if let Some(pin) = sparkflash_kernels::baseline::pin(name)? {
             sparkflash_device::cubins::verify_bytes(&bytes, &pin)?;
         } else if !crate::plan::unpinned_second_shape() {
             // An unpinned NVFP4 cubin is a second-shape or development build. A released run

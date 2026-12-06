@@ -765,6 +765,23 @@ fn stored_formats(
                     _ => layout_format(tensor.dtype, architecture).map(WeightFormat::stored_format),
                 }
             }
+        } else if tensor.part == Part::Mtp {
+            let mtp_expert = architecture
+                .quantization
+                .mtp_expert_format
+                .unwrap_or(architecture.quantization.expert_format);
+            match tensor.dtype {
+                LayoutDtype::Expert => Some(mtp_expert.stored_format()),
+                LayoutDtype::F4E2M1
+                    if matches!(
+                        mtp_expert,
+                        WeightFormat::NvFp4 { .. } | WeightFormat::MxFp4 { .. }
+                    ) =>
+                {
+                    Some(mtp_expert.stored_format())
+                }
+                _ => layout_format(tensor.dtype, architecture).map(WeightFormat::stored_format),
+            }
         } else {
             layout_format(tensor.dtype, architecture).map(WeightFormat::stored_format)
         };
@@ -777,16 +794,17 @@ fn stored_formats(
         // arithmetic is the class their own dtype declares, not the routed experts' packed class
         // beside them. Tally those tensors by block so the forward can state the shared expert's
         // format without borrowing a dense-MLP part the layer does not carry.
-        if tensor.role == "shared_expert"
-            && let Some(block) = tensor.block
-            && let Some(format) =
-                layout_format(tensor.dtype, architecture).map(WeightFormat::stored_format)
-        {
-            add_format(
-                shared_expert_totals.entry(block).or_default(),
-                arranged(tensor.dtype, format),
-                elements,
-            );
+        if tensor.role == "shared_expert" {
+            if let Some(block) = tensor.block
+                && let Some(format) =
+                    layout_format(tensor.dtype, architecture).map(WeightFormat::stored_format)
+            {
+                add_format(
+                    shared_expert_totals.entry(block).or_default(),
+                    arranged(tensor.dtype, format),
+                    elements,
+                );
+            }
             continue;
         }
         let Some(format) = format else {
@@ -2170,6 +2188,25 @@ mod tests {
         assert_eq!(
             resolve_stored_format(&arch, &formats, &shared, Part::HyperConnection, Some(0)),
             Some(StoredFormat::BF16)
+        );
+    }
+
+    #[test]
+    fn mtp_part_uses_mtp_expert_format_distinct_from_routed_moe() {
+        let mut value: serde_json::Value = serde_json::from_str(include_str!(
+            "../../sparkflash-model-glm5-next/config/glm53_flash.hf.json"
+        ))
+        .expect("glm53 json");
+        value["quantization_config"] = serde_json::json!({
+            "quant_method": "modelopt",
+            "quant_algo": "NVFP4",
+            "mtp_expert_weight": { "quant_algo": "FP8" }
+        });
+        let arch = Architecture::from_json(&value.to_string()).expect("mtp mixed config");
+        let (formats, shared, _) = stored_formats(&arch).expect("stored_formats");
+        assert_eq!(
+            resolve_stored_format(&arch, &formats, &shared, Part::Mtp, None),
+            Some(StoredFormat::FP8_E4M3_TILE_128)
         );
     }
 }

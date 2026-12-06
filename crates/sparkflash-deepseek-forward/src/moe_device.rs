@@ -432,10 +432,10 @@ impl MoeDeviceBackendImpl {
                 "the checkpoint stores NVFP4 experts, but no NVFP4 cubin is staged".to_owned(),
             ));
         };
-        if dim == 0 || !dim.is_multiple_of(16) || inter == 0 || !inter.is_multiple_of(16) {
+        if dim == 0 || !dim.is_multiple_of(32) || inter == 0 || !inter.is_multiple_of(32) {
             return Err(err(
                 "device routed NVFP4 experts",
-                format!("dim {dim} and intermediate {inter} must be positive multiples of 16"),
+                format!("dim {dim} and intermediate {inter} must be positive multiples of 32"),
             ));
         }
         let qwen = format.tensor_wide() == NvFp4Wide::Qwen;

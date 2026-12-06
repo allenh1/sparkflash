@@ -190,6 +190,7 @@ fn generate() -> String {
     // row is the padded one, so the stage must read the compiled value rather than assume the
     // released 640.
     let mut routed_padded: BTreeMap<(u64, u64), BTreeSet<u64>> = BTreeMap::new();
+    let mut nvfp4_prefill_cubins: BTreeMap<(u64, u64), BTreeSet<String>> = BTreeMap::new();
     // The compression ratio a CSA2 instance proves. The source takes the ratio at run time, so
     // the catalogue carries the minimum the released instances name rather than an equality.
     let mut ratio: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
@@ -474,6 +475,15 @@ fn generate() -> String {
                 .entry((width, intermediate))
                 .or_default()
                 .insert(padded);
+        }
+        if table.get("source").and_then(toml::Value::as_str) == Some("nvfp4_prefill_sm121.cu")
+            && let Some(intermediate) = positive("intermediate")
+            && let Some(cubin) = table.get("cubin").and_then(toml::Value::as_str)
+        {
+            nvfp4_prefill_cubins
+                .entry((width, intermediate))
+                .or_default()
+                .insert(cubin.to_owned());
         }
         if let Some(multiple) = table.get("intermediate_multiple") {
             let multiple = multiple
@@ -764,6 +774,39 @@ fn generate() -> String {
     let _ = writeln!(
         generated,
         "    ROUTED_PADDED.iter().find_map(|(h, i, padded)| (*h == hidden && *i == intermediate).then_some(*padded))"
+    );
+    let _ = writeln!(generated, "}}");
+    let mut nvfp4_rows = Vec::new();
+    for ((hidden, intermediate), cubins) in &nvfp4_prefill_cubins {
+        assert_eq!(
+            cubins.len(),
+            1,
+            "sparkflash-ops: ({hidden}, {intermediate}) names {cubins:?} nvfp4_prefill cubins"
+        );
+        let cubin = cubins.iter().next().expect("one nvfp4 cubin");
+        nvfp4_rows.push(format!("({hidden}usize, {intermediate}usize, \"{cubin}\")"));
+    }
+    let _ = writeln!(
+        generated,
+        "/// The NVFP4 prefill cubin stem each compiled instance names, by (hidden, rank intermediate)."
+    );
+    let _ = writeln!(
+        generated,
+        "pub const NVFP4_PREFILL_CUBINS: &[(usize, usize, &str)] = &[{}];",
+        nvfp4_rows.join(", ")
+    );
+    let _ = writeln!(
+        generated,
+        "/// The NVFP4 prefill cubin stem for this plan shape, if any."
+    );
+    let _ = writeln!(generated, "#[must_use]");
+    let _ = writeln!(
+        generated,
+        "pub fn nvfp4_prefill_cubin(hidden: usize, intermediate: usize) -> Option<&'static str> {{"
+    );
+    let _ = writeln!(
+        generated,
+        "    NVFP4_PREFILL_CUBINS.iter().find_map(|(h, i, cubin)| (*h == hidden && *i == intermediate).then_some(*cubin))"
     );
     let _ = writeln!(generated, "}}");
     // The per-symbol format table. A symbol's format is looked up by its entry name at compile

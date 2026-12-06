@@ -29,7 +29,12 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// The kernel-lookup calls a model crate may not make once it is converted.
-const LOOKUPS: &[&str] = &["load_named(", "load_named_shared(", "load_function("];
+const LOOKUPS: &[&str] = &[
+    "load_named(",
+    "load_named_shared(",
+    "load_named_batch(",
+    "load_function(",
+];
 
 /// One file's recorded string lookups: the crate, the path under it, the number of sites, and
 /// why each is still a string lookup.
@@ -67,8 +72,8 @@ const EXEMPTIONS: &[Exemption] = &[
     Exemption {
         crate_name: "sparkflash-deepseek-forward",
         file: "src/nvfp4_prefill.rs",
-        sites: 8,
-        why: "the NVFP4 wrappers are new bodies the catalogue does not name yet; each loads its own cubin symbol",
+        sites: 1,
+        why: "the NVFP4 wrappers are new bodies the catalogue does not name yet; one module batch load resolves their symbols",
     },
     Exemption {
         crate_name: "sparkflash-model-qwen4-exp",

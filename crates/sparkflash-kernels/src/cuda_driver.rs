@@ -3531,6 +3531,62 @@ impl Cuda {
         ))
     }
 
+    /// Loads every named symbol from a single `CUmodule` loaded once from `cubin`.
+    pub fn load_named_batch(
+        &self,
+        cubin: &[u8],
+        names: &[&'static str],
+    ) -> Result<(Module, Vec<Kernel>), String> {
+        let Some((&first, rest)) = names.split_first() else {
+            return Err("load_named_batch: empty symbol list".to_string());
+        };
+        let image = self
+            .modules
+            .lock()
+            .map_err(|error| format!("module cache lock: {error}"))?
+            .intern(cubin);
+        let (module, first_fn) = self.load_function(cubin, first)?;
+        let mut kernels = Vec::with_capacity(names.len());
+        kernels.push(Kernel {
+            function: first_fn,
+            shared_bytes: 0,
+            name: first,
+        });
+        let get: libloading::Symbol<
+            unsafe extern "C" fn(*mut CuFunction, CuModule, *const i8) -> CuResult,
+        > = self.sym(b"cuModuleGetFunction")?;
+        for &name in rest {
+            let cached = self
+                .modules
+                .lock()
+                .map_err(|error| format!("module cache lock: {error}"))?
+                .function(image, name);
+            let function = if let Some((_, cached_fn)) = cached {
+                cached_fn
+            } else {
+                let cname = std::ffi::CString::new(name).map_err(|e| e.to_string())?;
+                let mut func: CuFunction = std::ptr::null_mut();
+                // SAFETY: `module` is a live CUmodule loaded from `cubin`, and `cname` is NUL-terminated.
+                let r = unsafe { get(&mut func, module, cname.as_ptr().cast()) };
+                if r != 0 {
+                    return Err(format!("cuModuleGetFunction({name}) failed: {r}"));
+                }
+                self.modules
+                    .lock()
+                    .map_err(|error| format!("module cache lock: {error}"))?
+                    .insert_function(image, name, module, func);
+                func
+            };
+            crate::open_manifest::note_kernel(cubin, name);
+            kernels.push(Kernel {
+                function,
+                shared_bytes: 0,
+                name,
+            });
+        }
+        Ok((Module(module), kernels))
+    }
+
     /// Loads the router's stage-two top-6 merge kernel from the router cubin.
     ///
     /// Stage two is a second symbol in the same cubin as [KernelId::MoeRouter]. It is not a new

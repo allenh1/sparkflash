@@ -28,7 +28,7 @@
 //! \`device_execution: false\`, \`token_produced: false\` and the RDMA shim mode unconditionally, and
 //! it names the window measurement it does not perform instead of implying one.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -1399,6 +1399,16 @@ pub fn tensor_format(
     name: &str,
     dtype: &str,
 ) -> Option<sparkflash_model::format::StoredFormat> {
+    let tensor = plan.tensors().iter().find(|tensor| tensor.name == name);
+    tensor_format_for(plan, tensor, name, dtype)
+}
+
+fn tensor_format_for(
+    plan: &sparkflash_ops::engine_plan::EnginePlan,
+    tensor: Option<&sparkflash_ops::engine_plan::PlanTensor>,
+    name: &str,
+    dtype: &str,
+) -> Option<sparkflash_model::format::StoredFormat> {
     use sparkflash_device::arena::{is_b12x_projection_weight, is_scale_or_auxiliary};
     use sparkflash_model::Part;
     use sparkflash_model::format::{FormatValues, StoredFormat};
@@ -1410,7 +1420,6 @@ pub fn tensor_format(
         return None;
     }
 
-    let tensor = plan.tensors().iter().find(|tensor| tensor.name == name);
     let is_b12x_projection = is_b12x_projection_weight(name);
 
     let base = if name.contains(".shared_experts.") {
@@ -1512,6 +1521,11 @@ fn load_entries(args: &ResidentArgs) -> Result<(Vec<HeaderEntry>, String, usize)
             let index_path = path.join("model.safetensors.index.json");
             let index = CheckpointIndex::load(&index_path)
                 .map_err(|error| format!("read the checkpoint index: {error}"))?;
+            let tensor_by_name: HashMap<&str, &sparkflash_ops::engine_plan::PlanTensor> = plan
+                .tensors()
+                .iter()
+                .map(|tensor| (tensor.name.as_str(), tensor))
+                .collect();
             let mut entries = Vec::with_capacity(index.weight_map.len());
             for name in index.names() {
                 let header = source
@@ -1520,7 +1534,12 @@ fn load_entries(args: &ResidentArgs) -> Result<(Vec<HeaderEntry>, String, usize)
                 let tensor = header
                     .tensor(name)
                     .map_err(|error| format!("{name}: {error}"))?;
-                let format = tensor_format(&plan, name, &tensor.dtype);
+                let format = tensor_format_for(
+                    &plan,
+                    tensor_by_name.get(name).copied(),
+                    name,
+                    &tensor.dtype,
+                );
                 entries.push(
                     HeaderEntry::new(name.to_string(), tensor.dtype.clone(), tensor.shape.clone())
                         .with_format(format),

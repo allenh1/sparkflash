@@ -178,7 +178,7 @@ pub(super) struct RowsKernels {
     /// opt_mma_hostw_bf16a_bf16w: a BF16-stored projection over BF16 activation rows. The row
     /// hostw kernels take f32 rows, so a seam that has BF16 rows (q_normed, the attention body,
     /// the o latent) uses this one instead.
-    hostw_bf16a: Kernel,
+    hostw_bf16a: Option<Kernel>,
     /// A step's completed compressor groups, every lane's at once (none in an older cubin, or
     /// SPARKFLASH_ROWS_GROUPS=0).
     groups: Option<GroupKernels>,
@@ -523,10 +523,20 @@ impl RowsState {
         } else {
             None
         };
-        let (mma, _sha) = cached_cubin(&kernel_dir.join("opt_mma_sm121.cubin"))
-            .map_err(|error| format!("rows: {error}"))?;
-        let (mma_module, hostw_bf16a) = cuda.load_named(&mma, "opt_mma_hostw_bf16a_bf16w")?;
-        modules.push(mma_module);
+        let needs_hostw_bf16a = (0..crate::plan::n_layers()).any(|layer| {
+            let stored =
+                crate::plan::operand(Some(layer), sparkflash_model::Part::MlaAttention).stored;
+            stored.values() == sparkflash_model::format::FormatValues::Bf16 && stored.is_unscaled()
+        });
+        let hostw_bf16a = if needs_hostw_bf16a {
+            let (mma, _sha) = cached_cubin(&kernel_dir.join("opt_mma_sm121.cubin"))
+                .map_err(|error| format!("rows: {error}"))?;
+            let (mma_module, kernel) = cuda.load_named(&mma, "opt_mma_hostw_bf16a_bf16w")?;
+            modules.push(mma_module);
+            Some(kernel)
+        } else {
+            None
+        };
         let kernels = RowsKernels {
             _modules: modules,
             seam,
@@ -2510,9 +2520,12 @@ impl DeviceLayer<'_> {
                     rows.q_cols
                 ));
             }
+            let hostw_bf16a = rows.kernels.hostw_bf16a.ok_or_else(|| {
+                "rows wq_b: opt_mma_hostw_bf16a_bf16w is not loaded for BF16 attention".to_string()
+            })?;
             // opt_mma_hostw_bf16a_bf16w: BF16 activation rows (q_normed) against B12x-tiled BF16.
             self.cuda.launch(
-                rows.kernels.hostw_bf16a,
+                hostw_bf16a,
                 (
                     (rows.q_cols as u32).div_ceil(128),
                     (tokens).div_ceil(128),
@@ -3592,6 +3605,10 @@ impl DeviceLayer<'_> {
                     geometry.hidden, rows.lo_cols
                 ));
             }
+            let hostw_bf16a = rows.kernels.hostw_bf16a.ok_or_else(|| {
+                "rows output: opt_mma_hostw_bf16a_bf16w is not loaded for BF16 attention"
+                    .to_string()
+            })?;
             // wo_a groups its reduction; the host-weight body has no group stride, so one launch
             // a group over the same BF16 rows. wo_b then reads the BF16 latent the body wrote.
             let hostw = |a: u64,
@@ -3602,7 +3619,7 @@ impl DeviceLayer<'_> {
                          a_stride: u64,
                          out_stride: u64| {
                 self.cuda.launch(
-                    rows.kernels.hostw_bf16a,
+                    hostw_bf16a,
                     ((cols as u32).div_ceil(128), tokens.div_ceil(128), 1),
                     (256, 1, 1),
                     &[

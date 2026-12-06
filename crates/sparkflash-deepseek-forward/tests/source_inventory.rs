@@ -223,7 +223,7 @@ const BUDGET: &[(&str, Counts)] = &[
             model_constants: 0,
             shape_literals: 0,
             tensor_names: 0,
-            kernel_symbols: 12,
+            kernel_symbols: 8,
         },
     ),
     (
