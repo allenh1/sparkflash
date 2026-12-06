@@ -3514,8 +3514,12 @@ pub struct GqaRows {
     pub key: Deviceptr,
     /// The values, `[rows][kv_width]`.
     pub value: Deviceptr,
-    /// The split partials of one launch's rows ([calls::FullAttention::partial_floats]).
+    /// The split partials of one launch's rows ([calls::FullAttention::partial_floats]), and a
+    /// tensor-core decode or verify block's split key chunks
+    /// ([calls::GroupedMma::partial_floats]).
     pub partials: Deviceptr,
+    /// The floats [Self::partials] holds.
+    pub partial_floats: usize,
     /// The attended heads, `[rows][query_width]`.
     pub attended: Deviceptr,
 }
@@ -3546,8 +3550,8 @@ pub struct GqaAttention {
     mrope: Option<(Bound, calls::MropeSections)>,
     /// The frequency-table rotary ([Self::with_rope_table]).
     rope_table: Option<Bound>,
-    /// The tensor-core causal attention ([Self::with_tensor_cores]).
-    tensor_cores: Option<Bound>,
+    /// The tensor-core causal attention and its split combine ([Self::with_tensor_cores]).
+    tensor_cores: Option<(Bound, Bound)>,
 }
 
 impl GqaAttention {
@@ -3620,11 +3624,14 @@ impl GqaAttention {
     /// `gqa_attn_mma` for the layers' head width ([calls::grouped_mma_symbol]), loaded with the
     /// shared memory of the widest group it runs ([calls::grouped_mma_shared_bytes]): every
     /// pass's rows, with a layer's window and its own gate (doc 12 L3, DECISIONS.md D242). A
-    /// [Self::typed] body only: its weights and queries are one BF16 plane.
+    /// [Self::typed] body only: its weights and queries are one BF16 plane. `combine` is the
+    /// same width's `gqa_attn_mma_combine` ([calls::grouped_mma_combine_symbol]), which merges
+    /// a decode or verify block's split key chunks (doc 12 L5).
     ///
     /// # Errors
-    /// An untyped body, or a kernel that is no `gqa_attn_mma`, by name.
-    pub fn with_tensor_cores(self, kernel: Bound) -> Result<Self, String> {
+    /// An untyped body, a kernel that is no `gqa_attn_mma` or a combine of another width, by
+    /// name.
+    pub fn with_tensor_cores(self, kernel: Bound, combine: Bound) -> Result<Self, String> {
         if !self.typed {
             return Err(
                 "the tensor-core grouped-query attention runs a BF16 producer's types, and this \
@@ -3641,8 +3648,22 @@ impl GqaAttention {
                 "the tensor-core grouped-query attention takes a gqa_attn_mma kernel".to_owned(),
             );
         }
+        let width = [16, 64, 128, 256]
+            .into_iter()
+            .find(|&width| calls::grouped_mma_symbol(width) == Some(kernel.kernel().name()));
+        let wanted = width.and_then(calls::grouped_mma_combine_symbol);
+        if wanted
+            .is_none_or(|symbol| runs(combine, symbol, "tensor-core attention combine").is_err())
+        {
+            return Err(format!(
+                "the tensor-core grouped-query attention {} takes {} as its combine, not {}",
+                kernel.kernel().name(),
+                wanted.unwrap_or("no combine"),
+                combine.kernel().name()
+            ));
+        }
         Ok(Self {
-            tensor_cores: Some(kernel),
+            tensor_cores: Some((kernel, combine)),
             ..self
         })
     }
@@ -3898,10 +3919,10 @@ impl GqaAttention {
         (first, count): (usize, usize),
         mut each: impl FnMut() -> Result<(), BackendError>,
     ) -> Result<(), BackendError> {
-        if let Some(kernel) = self.tensor_cores {
+        if let Some(kernels) = self.tensor_cores {
             return self.attend_tensor_cores(
                 cx,
-                kernel,
+                kernels,
                 shape,
                 rows,
                 (keys, values),
@@ -3984,12 +4005,15 @@ impl GqaAttention {
 
 impl GqaAttention {
     /// [Self::attend] on the tensor cores: one launch over the segment's rows, each row seeing
-    /// its window, the own gate's softplus applied in the store.
+    /// its window, the own gate's softplus applied in the store. A decode or verify block (at
+    /// most [calls::GROUPED_MMA_Q] rows) whose keys span more than one chunk takes a block a
+    /// chunk and the combine where the partials hold them; the bits are the same either way
+    /// (doc 12 L5).
     #[allow(clippy::too_many_arguments)]
     fn attend_tensor_cores<L: Launcher + ?Sized>(
         &self,
         cx: &L,
-        kernel: Bound,
+        (kernel, combine): (Bound, Bound),
         shape: GqaShape,
         rows: &GqaRows,
         (keys, values): (Deviceptr, Deviceptr),
@@ -4038,6 +4062,16 @@ impl GqaAttention {
             None => (0, 1),
         };
         let at = |base: Deviceptr| base.0 + (first * width * 4) as u64;
+        let chunks = calls::GroupedMma::chunks(position, count, shape.window);
+        let splits = if count <= calls::GROUPED_MMA_Q
+            && chunks > 1
+            && calls::GroupedMma::partial_floats(count, shape.heads, shape.head_dim, chunks)
+                <= rows.partial_floats
+        {
+            chunks
+        } else {
+            0
+        };
         let attention = calls::GroupedMma {
             query: at(rows.query),
             keys: keys.0,
@@ -4053,8 +4087,13 @@ impl GqaAttention {
             out_stride: width,
             gate_stride: gate_width.max(1),
             gate_span: gate.1,
+            partials: if splits > 0 { rows.partials.0 } else { 0 },
+            splits,
         };
         cx.call(kernel, attention.call())?;
+        if splits > 0 {
+            cx.call(combine, attention.combine(shape.head_dim))?;
+        }
         each()
     }
 }

@@ -27,7 +27,9 @@
 //     position, split over the context (the Qwen3.5/3.6 layers that have no indexer).
 //   - gqa_attn_mma{16,64,128,256}: causal grouped-query attention on the tensor cores in a BF16
 //     producer's types, with a sliding window and an own-projection softplus gate (Laguna's,
-//     doc 12 L3), on the shared prompt body (shared_attn_mma_sm121.cuh).
+//     doc 12 L3), on the shared prompt body (shared_attn_mma_sm121.cuh), its keys cut into
+//     chunks fixed by absolute position; gqa_attn_mma_combine{16,64,128,256} merges a decode or
+//     verify block's split chunks (doc 12 L5).
 //
 // The reductions and the indexer's block selection are the shared headers' (token_common and
 // token_gemv); none of them is an exported symbol, so the cubins do not disagree over a global.
@@ -1375,17 +1377,52 @@ struct GqaAttnPolicy {
     }
 };
 
+// The keys are cut into chunks of `chunk_keys` fixed by absolute position, each walked from an
+// empty state over tiles at absolute multiples of SHARED_ATTN_KEYS and merged in ascending order
+// (the body's CHUNKED, doc 12 L5), so a row takes the same bits in a prompt chunk, a verify block
+// or a decode step. `splits` 0: each block walks and merges its chunks itself (grid z 1).
+// `splits` > 0 (one block of rows, grid z `splits`): block z walks the z-th chunk from its first
+// tile's and leaves it in `partials` ([tokens][heads][splits][D + 2] f32), and
+// gqa_attn_mma_combine{D} merges and stores them.
 #define GQA_ATTN_MMA(D)                                                                           \
     extern "C" __global__ void __launch_bounds__(GQA_ATTN_MMA_GROUPS * 32, 1) gqa_attn_mma##D(    \
         const float* __restrict__ q, const __nv_bfloat16* __restrict__ keys,                      \
         const __nv_bfloat16* __restrict__ values, const float* __restrict__ gate,                 \
         float* __restrict__ out, int position, int tokens, int heads, int kv_heads, int window,   \
-        int q_stride, int out_stride, int gate_stride, int gate_span, int cache_rows) {           \
+        int q_stride, int out_stride, int gate_stride, int gate_span, int cache_rows,             \
+        int chunk_keys, float* __restrict__ partials, int splits) {                               \
         OPT_PDL_ENTRY();                                                                          \
         GqaAttnPolicy<D> policy{gate, out, out_stride, gate_stride, gate_span};                   \
-        shared_attn_mma_body<D, GqaAttnPolicy<D>, 1>(q, keys, values, position, tokens, heads,    \
-                                                     kv_heads, window, q_stride, cache_rows,      \
-                                                     policy);                                     \
+        shared_attn_mma_body<D, GqaAttnPolicy<D>, 1, true>(                                       \
+            q, keys, values, position, tokens, heads, kv_heads, window, q_stride, cache_rows,     \
+            policy, chunk_keys, splits > 0 ? (int)blockIdx.z : -1, partials, splits);             \
+    }                                                                                             \
+    /* The split chunks of (row, head) merged in ascending order as the body merges them, then */ \
+    /* stored by the policy: grid (tokens, heads), D / 2 threads, a thread two channels. */       \
+    extern "C" __global__ void gqa_attn_mma_combine##D(                                           \
+        const float* __restrict__ partials, const float* __restrict__ gate,                       \
+        float* __restrict__ out, int heads, int splits, int out_stride, int gate_stride,          \
+        int gate_span) {                                                                          \
+        OPT_PDL_ENTRY();                                                                          \
+        GqaAttnPolicy<D> policy{gate, out, out_stride, gate_stride, gate_span};                   \
+        const int token = blockIdx.x;                                                             \
+        const int head = blockIdx.y;                                                              \
+        const int pair = threadIdx.x;                                                             \
+        if (pair >= D / 2) {                                                                      \
+            return;                                                                               \
+        }                                                                                         \
+        const float* slot =                                                                       \
+            partials + ((unsigned long long)token * heads + head) * splits * (D + 2);             \
+        float M = -INFINITY, L = 0.0f, V0 = 0.0f, V1 = 0.0f;                                      \
+        for (int z = 0; z < splits; ++z, slot += D + 2) {                                         \
+            float a = 0.0f, b = 0.0f;                                                             \
+            const int mode = shared_attn_merge_factors(M, slot[0], &a, &b);                       \
+            V0 = shared_attn_merge_value(mode, a, b, V0, slot[2 + 2 * pair]);                     \
+            V1 = shared_attn_merge_value(mode, a, b, V1, slot[2 + 2 * pair + 1]);                 \
+            L = shared_attn_merge_value(mode, a, b, L, slot[1]);                                  \
+            M = shared_attn_merge_max(mode, M, slot[0]);                                          \
+        }                                                                                         \
+        policy.store((unsigned long long)token, head, pair >> 2, pair & 3, V0, V1, L);            \
     }
 GQA_ATTN_MMA(16)
 GQA_ATTN_MMA(64)

@@ -1145,6 +1145,11 @@ pub const CATALOGUE: &[PartKernel] = &[
             sym("gqa_attn_mma64", &[Precision::Bf16]),
             sym("gqa_attn_mma128", &[Precision::Bf16]),
             sym("gqa_attn_mma256", &[Precision::Bf16]),
+            // A decode or verify block's split key chunks merged and stored (doc 12 L5).
+            sym("gqa_attn_mma_combine16", &[Precision::Bf16]),
+            sym("gqa_attn_mma_combine64", &[Precision::Bf16]),
+            sym("gqa_attn_mma_combine128", &[Precision::Bf16]),
+            sym("gqa_attn_mma_combine256", &[Precision::Bf16]),
             // The BF16 cache a boundary row appends to its lane, and the row-at-a-time form
             // the sparse indexer writes its keys through.
             sym("token_cache_bf16", &[Precision::Bf16]),

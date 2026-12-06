@@ -898,6 +898,11 @@ pub const GROUPED_MMA_KEYS: usize = 32;
 /// The most query heads a key/value head `gqa_attn_mma` takes (`GQA_ATTN_MMA_GROUPS`).
 pub const GROUPED_MMA_GROUPS: usize = 16;
 
+/// The keys of a `gqa_attn_mma` chunk: a row's keys are cut at its multiples of absolute
+/// position, each chunk walked from an empty state and the chunks merged in ascending order
+/// (doc 12 L5). A row whose live keys lie in one chunk takes the unchunked walk's bits.
+pub const GROUPED_MMA_CHUNK_KEYS: usize = 1024;
+
 /// `gqa_attn_mma`'s symbol for a head `head_dim` wide, if one is built.
 #[must_use]
 pub const fn grouped_mma_symbol(head_dim: usize) -> Option<&'static str> {
@@ -906,6 +911,18 @@ pub const fn grouped_mma_symbol(head_dim: usize) -> Option<&'static str> {
         64 => Some("gqa_attn_mma64"),
         128 => Some("gqa_attn_mma128"),
         256 => Some("gqa_attn_mma256"),
+        _ => None,
+    }
+}
+
+/// `gqa_attn_mma_combine`'s symbol for a head `head_dim` wide, if one is built.
+#[must_use]
+pub const fn grouped_mma_combine_symbol(head_dim: usize) -> Option<&'static str> {
+    match head_dim {
+        16 => Some("gqa_attn_mma_combine16"),
+        64 => Some("gqa_attn_mma_combine64"),
+        128 => Some("gqa_attn_mma_combine128"),
+        256 => Some("gqa_attn_mma_combine256"),
         _ => None,
     }
 }
@@ -924,6 +941,11 @@ pub const fn grouped_mma_shared_bytes(group: usize, head_dim: usize) -> u32 {
 /// through its own (every causal key at 0). The attended heads narrow to BF16 into `out`, times
 /// the BF16 of the softplus of `gate`'s value for the head (`gate_span` = `head_dim`) or channel
 /// (`gate_span` = 1) where `gate` is not null (doc 12 L3).
+///
+/// A row's keys are cut into [GROUPED_MMA_CHUNK_KEYS] chunks (doc 12 L5). With `splits` 0 each
+/// block walks and merges its chunks itself; with `splits` > 0 (at most [GROUPED_MMA_Q] rows,
+/// `splits` = [Self::chunks]) a block a chunk leaves it in `partials` and [Self::combine]
+/// merges them. The two take the same bits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GroupedMma {
     /// The queries, `[tokens][q_stride]` f32.
@@ -954,12 +976,42 @@ pub struct GroupedMma {
     pub gate_stride: usize,
     /// The channels one gate value multiplies.
     pub gate_span: usize,
+    /// The split chunks' partials, `[tokens][heads][splits][head_dim + 2]` f32, or 0.
+    pub partials: u64,
+    /// 0: each block merges its own chunks. Else the launch's [Self::chunks], a block each.
+    pub splits: usize,
 }
 
 impl GroupedMma {
-    /// A block a (sixteen rows, key/value head), a warp a query head of its group.
+    /// The key chunks a one-block launch walks: from the chunk of the first row's first tile to
+    /// the last row's.
     #[must_use]
-    pub const fn call(&self) -> Call<15> {
+    pub const fn chunks(position: usize, tokens: usize, window: usize) -> usize {
+        let first = if window > 0 && position + 1 > window {
+            position + 1 - window
+        } else {
+            0
+        };
+        let start = first / GROUPED_MMA_KEYS * GROUPED_MMA_KEYS;
+        let last = position + tokens.saturating_sub(1);
+        last / GROUPED_MMA_CHUNK_KEYS - start / GROUPED_MMA_CHUNK_KEYS + 1
+    }
+
+    /// The partial floats a split launch of `tokens` rows of `heads` heads over `splits` chunks
+    /// takes.
+    #[must_use]
+    pub const fn partial_floats(
+        tokens: usize,
+        heads: usize,
+        head_dim: usize,
+        splits: usize,
+    ) -> usize {
+        tokens * heads * splits * (head_dim + 2)
+    }
+
+    /// A block a (sixteen rows, key/value head[, split chunk]), a warp a query head of its group.
+    #[must_use]
+    pub const fn call(&self) -> Call<18> {
         let group = match self.heads.checked_div(self.kv_heads) {
             Some(group) => group,
             None => 1,
@@ -968,7 +1020,11 @@ impl GroupedMma {
             grid: (
                 self.tokens.div_ceil(GROUPED_MMA_Q) as u32,
                 self.kv_heads as u32,
-                1,
+                if self.splits > 0 {
+                    self.splits as u32
+                } else {
+                    1
+                },
             ),
             block: ((group * 32) as u32, 1, 1),
             args: [
@@ -988,6 +1044,29 @@ impl GroupedMma {
                 self.gate_span as u64,
                 // A linear cache: an absolute position is its row (a ring is doc 12 L6's).
                 0,
+                GROUPED_MMA_CHUNK_KEYS as u64,
+                self.partials,
+                self.splits as u64,
+            ],
+        }
+    }
+
+    /// `gqa_attn_mma_combine{head_dim}` after a split [Self::call]: a block a (row, query
+    /// head), a thread two channels. `head_dim` is the layer's.
+    #[must_use]
+    pub const fn combine(&self, head_dim: usize) -> Call<8> {
+        Call {
+            grid: (self.tokens as u32, self.heads as u32, 1),
+            block: ((head_dim / 2) as u32, 1, 1),
+            args: [
+                self.partials,
+                self.gate,
+                self.out,
+                self.heads as u64,
+                self.splits as u64,
+                self.out_stride as u64,
+                self.gate_stride as u64,
+                self.gate_span as u64,
             ],
         }
     }

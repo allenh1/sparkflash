@@ -57,6 +57,18 @@
 //   store(token, head, n, t4, v0, v1, denominator)
 //                                        output dims 8 n + 2 t4 and + 1 of (token, head)
 // A policy that leaves a hook as the identity compiles to the body without it.
+//
+// CHUNKED (Laguna's gqa_attn_mma, doc 12 L5): a row's tiles start at absolute multiples of
+// SHARED_ATTN_KEYS, so a row walks the same tiles whatever block it is in (a decode row and the
+// same row inside a prompt chunk take the same bits), and its keys are cut into chunks of
+// `chunk_keys` fixed by absolute position. Each chunk runs the recurrence from an empty state and
+// the chunks merge in ascending order (shared_attn_merge_*), so a row's bits depend only on its
+// keys and these fixed grids. `split` < 0: the block walks every chunk and merges in registers.
+// `split` >= 0: the block walks only chunk `split` of its first tile's chunk onward and leaves
+// that chunk's (maximum, denominator, unnormalised values) in slot `split` of `splits` per (row,
+// head) in `partials`, for a combine to merge in the same order. A tile wholly masked for a row
+// leaves its state as it was, and a chunk with no live key is skipped by the merge, so a row
+// whose live keys lie in one chunk takes the bits of the unchunked walk over aligned tiles.
 
 #pragma once
 
@@ -100,11 +112,40 @@ __device__ __forceinline__ void shared_attn_load_tile(uint32_t tile, const __nv_
     }
 }
 
-template <int D, class Policy, int PLANES = 2>
+// How a merged state (maximum M) takes a chunk's (maximum m): 0 keeps the merged state (the
+// chunk has no live key), 1 takes the chunk's whole (nothing merged yet), 2 rescales both to their
+// common maximum by `a` and `b`.
+__device__ __forceinline__ int shared_attn_merge_factors(float M, float m, float* a, float* b) {
+    if (m == -INFINITY) {
+        return 0;
+    }
+    if (M == -INFINITY) {
+        return 1;
+    }
+    const float top = fmaxf(M, m);
+    *a = expf(M - top);
+    *b = expf(m - top);
+    return 2;
+}
+
+// One merged value (a denominator or an unnormalised output) under shared_attn_merge_factors'
+// answer. The products and the sum are rounded one at a time (never fused), so the body's merge
+// and a combine kernel's take the same bits.
+__device__ __forceinline__ float shared_attn_merge_value(int mode, float a, float b, float X,
+                                                         float x) {
+    return mode == 0 ? X : mode == 1 ? x : __fadd_rn(__fmul_rn(X, a), __fmul_rn(x, b));
+}
+
+__device__ __forceinline__ float shared_attn_merge_max(int mode, float M, float m) {
+    return mode == 0 ? M : mode == 1 ? m : fmaxf(M, m);
+}
+
+template <int D, class Policy, int PLANES = 2, bool CHUNKED = false>
 __device__ __forceinline__ void shared_attn_mma_body(
     const float* __restrict__ q, const __nv_bfloat16* __restrict__ keys,
     const __nv_bfloat16* __restrict__ values, int position, int tokens, int heads, int kv_heads,
-    int window, int q_stride, int cache_rows, Policy& policy) {
+    int window, int q_stride, int cache_rows, Policy& policy, int chunk_keys = 0, int split = -1,
+    float* __restrict__ partials = nullptr, int splits = 0) {
     constexpr int CH = D / 8;   // 16-byte chunks of a row, and n-tiles of a head's output
     constexpr int KS = D / 16;  // k-steps of a score
     constexpr int ROW = D * 2;  // bytes of a BF16 row
@@ -119,6 +160,18 @@ __device__ __forceinline__ void shared_attn_mma_body(
     const int pos0 = position + qbase;
     const int last = pos0 + count_q - 1;
     const int first = (window > 0 && pos0 + 1 > window) ? pos0 + 1 - window : 0;
+    // The tiles the block walks: from its first key, or (CHUNKED) from the tile that holds it,
+    // to its last row's position, or (a split) the one chunk's run of them.
+    int start = first;
+    int stop = last;
+    if (CHUNKED) {
+        start = first / SHARED_ATTN_KEYS * SHARED_ATTN_KEYS;
+        if (split >= 0) {
+            const int chunk = start / chunk_keys + split;
+            start = max(start, chunk * chunk_keys);
+            stop = min(last, chunk * chunk_keys + chunk_keys - 1);
+        }
+    }
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
     const int head = kv_head * group + warp;
@@ -131,8 +184,8 @@ __device__ __forceinline__ void shared_attn_mma_body(
     const uint32_t v_tile = k_tile + SHARED_ATTN_KEYS * ROW;
     const uint32_t extra = v_tile + SHARED_ATTN_KEYS * ROW;
 
-    shared_attn_load_tile<D>(k_tile, keys, first, last, cache_rows, kv_row, kv_head);
-    policy.keys(extra, kv_head, first, last);
+    shared_attn_load_tile<D>(k_tile, keys, start, stop, cache_rows, kv_row, kv_head);
+    policy.keys(extra, kv_head, start, stop);
     om_commit();
 
     // q as BF16 head and remainder, rows (warp, position) of the group.
@@ -192,10 +245,51 @@ __device__ __forceinline__ void shared_attn_mma_body(
           m1 = policy.open_max(head, qbase, count_q, g + 8);
     float l0 = policy.open_sum(head, qbase, count_q, g, t4),
           l1 = policy.open_sum(head, qbase, count_q, g + 8, t4);
+    // CHUNKED, walking every chunk: the chunks merged so far, rows g and g + 8 (the denominators
+    // folded over the quad).
+    float merged[CHUNKED ? CH : 1][4];
+    float M0 = -INFINITY, M1 = -INFINITY, L0 = 0.0f, L1 = 0.0f;
+    if (CHUNKED) {
+#pragma unroll
+        for (int n = 0; n < (CHUNKED ? CH : 1); ++n) {
+            merged[n][0] = merged[n][1] = merged[n][2] = merged[n][3] = 0.0f;
+        }
+    }
+    // Folds this thread's chunk state over its quad and merges it into `merged` (CHUNKED).
+    auto merge_chunk = [&]() {
+        float f0 = l0 + __shfl_xor_sync(0xffffffffu, l0, 1);
+        f0 += __shfl_xor_sync(0xffffffffu, f0, 2);
+        float f1 = l1 + __shfl_xor_sync(0xffffffffu, l1, 1);
+        f1 += __shfl_xor_sync(0xffffffffu, f1, 2);
+        float a0 = 0.0f, b0 = 0.0f, a1 = 0.0f, b1 = 0.0f;
+        const int mode0 = shared_attn_merge_factors(M0, m0, &a0, &b0);
+        const int mode1 = shared_attn_merge_factors(M1, m1, &a1, &b1);
+#pragma unroll
+        for (int n = 0; n < (CHUNKED ? CH : 1); ++n) {
+            merged[n][0] = shared_attn_merge_value(mode0, a0, b0, merged[n][0], o[n][0]);
+            merged[n][1] = shared_attn_merge_value(mode0, a0, b0, merged[n][1], o[n][1]);
+            merged[n][2] = shared_attn_merge_value(mode1, a1, b1, merged[n][2], o[n][2]);
+            merged[n][3] = shared_attn_merge_value(mode1, a1, b1, merged[n][3], o[n][3]);
+        }
+        L0 = shared_attn_merge_value(mode0, a0, b0, L0, f0);
+        L1 = shared_attn_merge_value(mode1, a1, b1, L1, f1);
+        M0 = shared_attn_merge_max(mode0, M0, m0);
+        M1 = shared_attn_merge_max(mode1, M1, m1);
+    };
 
-    for (int base = first; base <= last; base += SHARED_ATTN_KEYS) {
-        shared_attn_load_tile<D>(v_tile, values, base, last, cache_rows, kv_row, kv_head);
-        policy.values(extra, kv_head, base, last);
+    for (int base = start; base <= stop; base += SHARED_ATTN_KEYS) {
+        if (CHUNKED && split < 0 && base != start && base % chunk_keys == 0) {
+            // A chunk boundary: merge the chunk behind and open the next from an empty state.
+            merge_chunk();
+            m0 = m1 = -INFINITY;
+            l0 = l1 = 0.0f;
+#pragma unroll
+            for (int n = 0; n < CH; ++n) {
+                o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.0f;
+            }
+        }
+        shared_attn_load_tile<D>(v_tile, values, base, stop, cache_rows, kv_row, kv_head);
+        policy.values(extra, kv_head, base, stop);
         om_commit();
         om_wait<1>();
         __syncthreads();
@@ -290,10 +384,10 @@ __device__ __forceinline__ void shared_attn_mma_body(
 
         om_wait<0>();
         __syncthreads();
-        if (base + SHARED_ATTN_KEYS <= last) {
-            shared_attn_load_tile<D>(k_tile, keys, base + SHARED_ATTN_KEYS, last, cache_rows,
+        if (base + SHARED_ATTN_KEYS <= stop) {
+            shared_attn_load_tile<D>(k_tile, keys, base + SHARED_ATTN_KEYS, stop, cache_rows,
                                      kv_row, kv_head);
-            policy.keys(extra, kv_head, base + SHARED_ATTN_KEYS, last);
+            policy.keys(extra, kv_head, base + SHARED_ATTN_KEYS, stop);
         }
         om_commit();
 
@@ -334,6 +428,52 @@ __device__ __forceinline__ void shared_attn_mma_body(
         __syncthreads();
     }
     om_wait<0>();
+
+    if (CHUNKED && split >= 0) {
+        // A split's chunk: (maximum, denominator, unnormalised values) of each live row.
+        float f0 = l0 + __shfl_xor_sync(0xffffffffu, l0, 1);
+        f0 += __shfl_xor_sync(0xffffffffu, f0, 2);
+        float f1 = l1 + __shfl_xor_sync(0xffffffffu, l1, 1);
+        f1 += __shfl_xor_sync(0xffffffffu, f1, 2);
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const int row = g + 8 * half;
+            if (row >= count_q) {
+                continue;
+            }
+            float* slot = partials +
+                          (((unsigned long long)(qbase + row) * heads + head) * splits + split) *
+                              (D + 2);
+            if (t4 == 0) {
+                slot[0] = half == 0 ? m0 : m1;
+                slot[1] = half == 0 ? f0 : f1;
+            }
+#pragma unroll
+            for (int n = 0; n < CH; ++n) {
+                slot[2 + 8 * n + 2 * t4] = o[n][2 * half];
+                slot[2 + 8 * n + 2 * t4 + 1] = o[n][2 * half + 1];
+            }
+        }
+        return;
+    }
+    if (CHUNKED) {
+        // The last chunk joins the merge, and the store takes the merged state.
+        merge_chunk();
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const int row = g + 8 * half;
+            if (row >= count_q) {
+                continue;
+            }
+            const unsigned long long token = (unsigned long long)(qbase + row);
+#pragma unroll
+            for (int n = 0; n < (CHUNKED ? CH : 1); ++n) {
+                policy.store(token, head, n, t4, merged[n][2 * half], merged[n][2 * half + 1],
+                             half == 0 ? L0 : L1);
+            }
+        }
+        return;
+    }
 
     l0 += __shfl_xor_sync(0xffffffffu, l0, 1);
     l0 += __shfl_xor_sync(0xffffffffu, l0, 2);

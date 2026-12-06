@@ -611,7 +611,17 @@ impl GroupedRows {
                 sparkflash_ops::calls::grouped_mma_shared_bytes(group, shape.head_dim),
             )
             .map_err(what)?;
-            body.with_tensor_cores(bound).map_err(what)?
+            let combine = sparkflash_ops::calls::grouped_mma_combine_symbol(shape.head_dim)
+                .ok_or_else(|| format!("rows grouped-query attention: no combine for {symbol}"))?;
+            let combine = Bound::new(
+                cuda,
+                Image::TokenAttention,
+                token_attention_cubin(),
+                combine,
+                Precision::Bf16,
+            )
+            .map_err(what)?;
+            body.with_tensor_cores(bound, combine).map_err(what)?
         } else {
             body
         };
@@ -623,11 +633,19 @@ impl GroupedRows {
         };
         let norm = Norm::new(token("token_rmsnorm").map_err(what)?, strided).map_err(what)?;
         let (query, kv) = (shape.query_width(), shape.kv_width());
+        // The split partials, and a decode or verify block's key chunks at the longest context
+        // (doc 12 L5).
         let partials = sparkflash_ops::calls::FullAttention::partial_floats(
             R_MAX,
             shape.heads,
             shape.head_dim,
-        );
+        )
+        .max(sparkflash_ops::calls::GroupedMma::partial_floats(
+            sparkflash_ops::calls::GROUPED_MMA_Q,
+            shape.heads,
+            shape.head_dim,
+            sparkflash_ops::calls::GroupedMma::chunks(positions.saturating_sub(1), 1, 0),
+        ));
         let mut carve = |floats: usize| alloc(floats * 4).map(Deviceptr);
         let index = match index_geometry {
             None => None,
@@ -712,6 +730,7 @@ impl GroupedRows {
                 key: carve(rows * kv)?,
                 value: carve(rows * kv)?,
                 partials: carve(partials)?,
+                partial_floats: partials,
                 attended: carve(rows * query)?,
             },
         })

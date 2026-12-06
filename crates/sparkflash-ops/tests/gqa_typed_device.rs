@@ -610,22 +610,27 @@ fn the_typed_index_scores_on_tensor_cores_hold_the_host() {
 }
 
 /// The shared tensor-core body's arithmetic on the host (shared_attn_mma_sm121.cuh with
-/// PLANES = 1, DECISIONS.md D242): the FlashAttention-2 recurrence over the 32-key tiles a row's
-/// block of 16 walks from its first key, the rescale and the f32 denominator of the unrounded
-/// weights (each thread's quarter folded in pairs at the end), and the value sum over the
-/// weights narrowed to BF16 before it is divided. One row of `heads` heads at position `at`,
-/// whose block starts at `pos0`; the f32 sum orders of the MMAs are the host's own.
+/// PLANES = 1 and CHUNKED, DECISIONS.md D242 and doc 12 L5): the FlashAttention-2 recurrence over
+/// the 32-key tiles at absolute multiples of 32 from the tile holding a row's first key, the
+/// rescale and the f32 denominator of the unrounded weights (each thread's quarter folded in
+/// pairs at the end of a chunk), and the value sum over the weights narrowed to BF16; each
+/// [GROUPED_MMA_CHUNK_KEYS] chunk from an empty state, the chunks merged in ascending order
+/// (products and sums rounded one at a time, a chunk with no live key skipped), then divided.
+/// One row of `heads` heads at position `at`; the f32 sum orders of the MMAs are the host's own.
+///
+/// [GROUPED_MMA_CHUNK_KEYS]: sparkflash_ops::calls::GROUPED_MMA_CHUNK_KEYS
 fn attend_tiles(
     query: &[f32],
     (keys, values): (&[f32], &[f32]),
     (heads, kv_heads, head_dim): (usize, usize, usize),
-    (at, pos0, window): (usize, usize, usize),
+    (at, window): (usize, usize),
 ) -> Vec<f32> {
     const KEYS: usize = 32;
+    let chunk_keys = sparkflash_ops::calls::GROUPED_MMA_CHUNK_KEYS;
     let kv_width = kv_heads * head_dim;
     let scale = (head_dim as f32).sqrt().recip();
-    let first = if window > 0 && pos0 + 1 > window {
-        pos0 + 1 - window
+    let first = if window > 0 && at + 1 > window {
+        at + 1 - window
     } else {
         0
     };
@@ -633,52 +638,73 @@ fn attend_tiles(
     for head in 0..heads {
         let kv_head = head / (heads / kv_heads);
         let q = &query[head * head_dim..(head + 1) * head_dim];
-        let (mut max, mut quarters) = (f32::NEG_INFINITY, [0.0f32; 4]);
-        let mut sum = vec![0.0f32; head_dim];
-        let mut base = first;
+        let (mut merged_max, mut merged_sum) = (f32::NEG_INFINITY, 0.0f32);
+        let mut merged = vec![0.0f32; head_dim];
+        let mut base = first / KEYS * KEYS;
         while base <= at {
-            let mut scores = [f32::NEG_INFINITY; KEYS];
-            for (slot, score) in scores.iter_mut().enumerate() {
-                let key = base + slot;
-                if key <= at && (window == 0 || key + window > at) {
-                    let row = &keys[key * kv_width + kv_head * head_dim..][..head_dim];
-                    *score = q.iter().zip(row).map(|(a, b)| a * b).sum::<f32>() * scale;
+            // One chunk from an empty state.
+            let (mut max, mut quarters) = (f32::NEG_INFINITY, [0.0f32; 4]);
+            let mut sum = vec![0.0f32; head_dim];
+            let end = (base / chunk_keys + 1) * chunk_keys;
+            while base <= at && base < end {
+                let mut scores = [f32::NEG_INFINITY; KEYS];
+                for (slot, score) in scores.iter_mut().enumerate() {
+                    let key = base + slot;
+                    if key <= at && (window == 0 || key + window > at) {
+                        let row = &keys[key * kv_width + kv_head * head_dim..][..head_dim];
+                        *score = q.iter().zip(row).map(|(a, b)| a * b).sum::<f32>() * scale;
+                    }
                 }
-            }
-            let next = scores.iter().copied().fold(max, f32::max);
-            let shift = if next == f32::NEG_INFINITY { 0.0 } else { next };
-            let rescale = (max - shift).exp();
-            let weights = scores.map(|score| (score - shift).exp());
-            for (t4, quarter) in quarters.iter_mut().enumerate() {
-                let mut part = 0.0f32;
-                for n in 0..4 {
-                    part += weights[8 * n + 2 * t4] + weights[8 * n + 2 * t4 + 1];
+                let next = scores.iter().copied().fold(max, f32::max);
+                let shift = if next == f32::NEG_INFINITY { 0.0 } else { next };
+                let rescale = (max - shift).exp();
+                let weights = scores.map(|score| (score - shift).exp());
+                for (t4, quarter) in quarters.iter_mut().enumerate() {
+                    let mut part = 0.0f32;
+                    for n in 0..4 {
+                        part += weights[8 * n + 2 * t4] + weights[8 * n + 2 * t4 + 1];
+                    }
+                    *quarter = *quarter * rescale + part;
                 }
-                *quarter = *quarter * rescale + part;
-            }
-            for slot in &mut sum {
-                *slot *= rescale;
-            }
-            for (slot, &weight) in weights.iter().enumerate() {
-                let key = base + slot;
-                if weight == 0.0 || key > at {
-                    continue;
+                for slot in &mut sum {
+                    *slot *= rescale;
                 }
-                let row = &values[key * kv_width + kv_head * head_dim..][..head_dim];
-                let weight = round(weight);
-                for (out, value) in sum.iter_mut().zip(row) {
-                    *out += weight * value;
+                for (slot, &weight) in weights.iter().enumerate() {
+                    let key = base + slot;
+                    if weight == 0.0 || key > at {
+                        continue;
+                    }
+                    let row = &values[key * kv_width + kv_head * head_dim..][..head_dim];
+                    let weight = round(weight);
+                    for (out, value) in sum.iter_mut().zip(row) {
+                        *out += weight * value;
+                    }
                 }
+                max = next;
+                base += KEYS;
             }
-            max = next;
-            base += KEYS;
+            if max == f32::NEG_INFINITY {
+                continue;
+            }
+            let denominator = (quarters[0] + quarters[1]) + (quarters[2] + quarters[3]);
+            if merged_max == f32::NEG_INFINITY {
+                (merged_max, merged_sum) = (max, denominator);
+                merged.copy_from_slice(&sum);
+                continue;
+            }
+            let top = merged_max.max(max);
+            let (a, b) = ((merged_max - top).exp(), (max - top).exp());
+            merged_sum = merged_sum * a + denominator * b;
+            for (merged, value) in merged.iter_mut().zip(&sum) {
+                *merged = *merged * a + value * b;
+            }
+            merged_max = top;
         }
-        let denominator = (quarters[0] + quarters[1]) + (quarters[2] + quarters[3]);
         for (out, value) in out[head * head_dim..(head + 1) * head_dim]
             .iter_mut()
-            .zip(&sum)
+            .zip(&merged)
         {
-            *out = round(value / denominator);
+            *out = round(value / merged_sum);
         }
     }
     out
@@ -710,7 +736,7 @@ fn the_laguna_tensor_core_attention_holds_the_bar() {
         (128, 32, 2, 0, 128),
     ];
     for (head_dim, heads, kv_heads, window, span) in cases {
-        for (position, tokens) in [(600usize, 40usize), (1500, 1), (0, 33)] {
+        for (position, tokens) in [(600usize, 40usize), (1500, 1), (0, 33), (2040, 20)] {
             let rows = position + tokens;
             let width = heads * head_dim;
             let gate_width = width / span;
@@ -738,8 +764,7 @@ fn the_laguna_tensor_core_attention_holds_the_bar() {
                 let at = position + token;
                 let query = &q[token * width..(token + 1) * width];
                 let shape = (heads, kv_heads, head_dim);
-                let pos0 = position + token / 16 * 16;
-                let attended = attend_tiles(query, (&keys, &values), shape, (at, pos0, window));
+                let attended = attend_tiles(query, (&keys, &values), shape, (at, window));
                 tiled.extend(gated(token, attended));
                 let first = if window == 0 {
                     0
@@ -781,6 +806,8 @@ fn the_laguna_tensor_core_attention_holds_the_bar() {
                 out_stride: width,
                 gate_stride: gate_width,
                 gate_span: span,
+                partials: 0,
+                splits: 0,
             }
             .call();
             cuda.launch(kernel, call.grid, call.block, &call.args)
@@ -802,5 +829,125 @@ fn the_laguna_tensor_core_attention_holds_the_bar() {
                 "{what}: a row is {worst:.3e} from the eager host's, past two BF16 ulps"
             );
         }
+    }
+}
+
+/// Laguna's tensor-core attention takes a row's bits from its keys alone (doc 12 L5): over a
+/// context of four key chunks, with and without a window, a prompt launch of 40 rows, each row
+/// decoded alone with every chunk merged in its block, each row decoded alone a block a chunk
+/// and the combine, and a verify block of 16 rows a block a chunk give every row the same bits.
+#[test]
+fn the_laguna_tensor_core_attention_takes_the_same_bits_however_it_is_launched() {
+    use sparkflash_ops::calls::{
+        GROUPED_MMA_CHUNK_KEYS, GroupedMma, grouped_mma_combine_symbol, grouped_mma_shared_bytes,
+        grouped_mma_symbol,
+    };
+    let Some(cuda) = open() else { return };
+    // (head, heads, kv heads, window, gate span)
+    let cases = [
+        (128usize, 18usize, 2usize, 0usize, 128usize),
+        (128, 18, 2, 1500, 1),
+        (16, 6, 2, 700, 16),
+        (256, 8, 2, 0, 256),
+    ];
+    let (position, tokens) = (3 * GROUPED_MMA_CHUNK_KEYS + 600 - 40, 40usize);
+    for (head_dim, heads, kv_heads, window, span) in cases {
+        let rows = position + tokens;
+        let (width, gate_width) = (heads * head_dim, heads * head_dim / span);
+        let mut rng = Lcg(0x6c35_0000 ^ (heads * head_dim + window) as u64);
+        let q: Vec<f32> = (0..tokens * width).map(|_| rng.bf16(4.0)).collect();
+        let gate: Vec<f32> = (0..tokens * gate_width).map(|_| rng.bf16(3.0)).collect();
+        let cache = |rng: &mut Lcg| {
+            (0..rows * kv_heads * head_dim)
+                .map(|_| bf16::from_f32(rng.bf16(1.0)))
+                .collect::<Vec<_>>()
+        };
+        let (keys, values) = (cache(&mut rng), cache(&mut rng));
+        let (q_d, gate_d) = (upload(&cuda, &q), upload(&cuda, &gate));
+        let (keys_d, values_d) = (upload(&cuda, &keys), upload(&cuda, &values));
+        let name = grouped_mma_symbol(head_dim).expect("a tensor-core head");
+        let combine_name = grouped_mma_combine_symbol(head_dim).expect("a combine");
+        let (_module, kernel) = cuda
+            .load_named_shared(
+                Image::TokenAttention.bytes(),
+                name,
+                grouped_mma_shared_bytes(heads / kv_heads, head_dim),
+            )
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        let (_combine_module, combine) = cuda
+            .load_named(Image::TokenAttention.bytes(), combine_name)
+            .unwrap_or_else(|error| panic!("{combine_name}: {error}"));
+        let chunks = GroupedMma::chunks(position, 16, window);
+        let partials = upload(
+            &cuda,
+            &vec![f32::NAN; GroupedMma::partial_floats(16, heads, head_dim, chunks.max(1))],
+        );
+        // `count` rows from row `from` of the prompt, split or walked.
+        let run = |from: usize, count: usize, split: bool| {
+            let out = upload(&cuda, &vec![f32::NAN; count * width]);
+            let splits = if split {
+                GroupedMma::chunks(position + from, count, window)
+            } else {
+                0
+            };
+            let call = GroupedMma {
+                query: q_d.0 + (from * width * 4) as u64,
+                keys: keys_d.0,
+                values: values_d.0,
+                gate: gate_d.0 + (from * gate_width * 4) as u64,
+                out: out.0,
+                position: position + from,
+                tokens: count,
+                heads,
+                kv_heads,
+                window,
+                q_stride: width,
+                out_stride: width,
+                gate_stride: gate_width,
+                gate_span: span,
+                partials: if split { partials.0 } else { 0 },
+                splits,
+            };
+            let body = call.call();
+            cuda.launch(kernel, body.grid, body.block, &body.args)
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            if split {
+                let merge = call.combine(head_dim);
+                cuda.launch(combine, merge.grid, merge.block, &merge.args)
+                    .unwrap_or_else(|error| panic!("{combine_name}: {error}"));
+            }
+            (download::<f32>(&cuda, &out, count * width), splits)
+        };
+        let (prompt, _) = run(0, tokens, false);
+        let what = format!("{name}, {heads}/{kv_heads} heads, window {window}, span {span}");
+        assert!(
+            prompt.iter().all(|x| x.is_finite()),
+            "{what}: the prompt launch left a row unwritten"
+        );
+        let (verify, verify_splits) = run(tokens - 16, 16, true);
+        assert!(verify_splits > 1, "{what}: the verify block took one chunk");
+        let mut differ = Vec::new();
+        for token in 0..tokens {
+            let want = &prompt[token * width..(token + 1) * width];
+            let (walked, _) = run(token, 1, false);
+            let (split, splits) = run(token, 1, true);
+            let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            if bits(&walked) != bits(want) {
+                differ.push(format!("row {token} walked"));
+            }
+            if bits(&split) != bits(want) {
+                differ.push(format!("row {token} split over {splits}"));
+            }
+            if let Some(at) = token.checked_sub(tokens - 16)
+                && bits(&verify[at * width..(at + 1) * width]) != bits(want)
+            {
+                differ.push(format!("row {token} in the verify block"));
+            }
+        }
+        println!("{what}: {tokens} rows at {position}, verify over {verify_splits} chunks");
+        assert!(
+            differ.is_empty(),
+            "{what}: bits differ from the prompt's: {differ:?}"
+        );
     }
 }
