@@ -2,6 +2,38 @@
   "captured": "2026-12-05",
   "evidence": "logprobs",
   "fingerprint": "036341f735519682c9a906883e6ad07e2e050216561ba2aa76457e1e976a2124",
+  "floor": {
+    "against": "the base build f30c9832 (doc 11 C2b), teacher-forced on this capture's own 1024 greedy tokens: the crate that produced it was retired by that change, so the forced comparison and the known-answer decode are its successor's (numerics/captures/qwen36/fp8-w1-v1-anchor-forced.json)",
+    "explanation": null,
+    "forced": {
+      "max_abs_delta": 0.273471474647522,
+      "mean_abs_delta": 0.005245602797072957,
+      "mean_nll_delta": 0.0004299239416486161,
+      "positions": 1024,
+      "top1_agreement": 0.998046875
+    },
+    "known_answers": [
+      {
+        "expected": "Paris",
+        "got": " Paris, a city renowned for its iconic landmarks such as the Eiffel Tower,",
+        "pass": true,
+        "prompt": "The capital of France is"
+      },
+      {
+        "expected": "Au",
+        "got": " Au. What is the atomic number of gold?\n\n<think>\nThinking Process:",
+        "pass": true,
+        "prompt": "The chemical symbol for gold is"
+      },
+      {
+        "expected": "4",
+        "got": "4",
+        "pass": true,
+        "prompt": "Answer with the number only: what is 2 + 2?"
+      }
+    ],
+    "nll_per_token": 0.0598162285330045
+  },
   "forced_from": null,
   "key": {
     "arch": "sm_121a",

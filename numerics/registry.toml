@@ -119,6 +119,7 @@ reference = "references/qwen38-tp4-sm121a-v2.json"
 fingerprint = "ec346a07b21b79eb3acdda45431f1486fbbb39a9b8a98dd7ae13d1af609f9c17"
 captured = "2026-12-05"
 report = "docs/numerics/qwen38/w4-v2-base.md"
+approved = { decision = "The base serves the release at world 4: the drift from the crate accepted at 97.43% top-1 (D149, the owner's) and the tensor-core index scores since (D169, the owner's tensor-cores rule) at 97.53%; registered under D233", date = "2026-12-06", report = "docs/numerics/qwen38/w4-v2-base.md" }
 note = "The base engine (doc 11 C1c): the crate's walk is retired at every world; the reference is captured at temperature 0 on the base's cold prefill."
 
 # Qwen3.8-Flash-Next FP8 serves on the base as a four-rank group too (doc 11 C2a, D203). Its first
