@@ -222,8 +222,10 @@ const QWEN_INDEXER_HIDDEN: &[usize] = &[2560, 2048];
 /// The grouped-query attention group sizes this tree has a proven body for.
 ///
 /// token_attn is generic, and token_attn_group / token_attn_group6 specialise four and six. The
-/// published list is the set the released arms resolve at.
-const GQA_GROUPS: &[usize] = &[1, 2, 3, 4, 6, 8, 12];
+/// tensor-core body (gqa_attn_mma, one warp a query head) takes any group to 16; its device test
+/// holds Laguna-S-2.1's sliding share, 18 query heads over 2 (group 9). The published list is the
+/// set the released arms resolve at.
+const GQA_GROUPS: &[usize] = &[1, 2, 3, 4, 6, 8, 9, 12];
 
 /// The Inkling-2-Small text geometry every relative-stack entry is compiled for.
 ///

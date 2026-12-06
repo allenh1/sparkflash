@@ -27,6 +27,9 @@
 //! It reads only headers, so it runs on a skeleton: each `*.safetensors` file's header with its
 //! data left as a hole (`truncate` to the stored size), beside the checkpoint's small files
 //! (`scripts/release-skeleton.py` builds one from a host that holds the checkpoint).
+//! At each world's rank 0 it also asks the serve's kernel boot check (the catalogue's view, the
+//! language parts): a part no catalogue body takes at its shape is refused at boot before a weight
+//! is read, and window L5-1 (doc 12) spent a launch finding Laguna's sliding group of 9 there.
 //! `SPARKFLASH_RELEASE_SKELETON` names one such directory; the opt-out the release serves under
 //! (`SPARKFLASH_CRATE_ARITHMETIC`) is the caller's, as the serve's is. Run with `--ignored`.
 
@@ -38,7 +41,10 @@ use sparkflash_device::resident::{Placement, ResidentPlan};
 use sparkflash_forward::plan;
 use sparkflash_kernels::dense_format::DenseIo;
 use sparkflash_model::layout::TensorSplit;
-use sparkflash_model::{Architecture, Part, TpPlan};
+use sparkflash_model::{Architecture, Part, Target, TpPlan};
+use sparkflash_ops::engine_plan::EnginePlan;
+use sparkflash_ops::parts::serving_language;
+use sparkflash_ops::resolver::{Availability, KernelResolver};
 
 const WORLDS: [usize; 3] = [1, 2, 4];
 
@@ -115,6 +121,21 @@ fn check_rank(
     kv_splits: &BTreeMap<String, usize>,
     stacked: &BTreeMap<&str, (&str, usize)>,
 ) {
+    // The serve's kernel boot check, as `sparkflash serve` makes it before a weight is read.
+    if rank == 0 {
+        match EnginePlan::walk_from_path(&dir.join("config.json"), Target::Sm121, world, 0) {
+            Ok(walked) => {
+                let resolver = KernelResolver::new(Target::Sm121, Availability::Catalogue);
+                let parts = serving_language(Target::Sm121);
+                if let Err(failures) = resolver.boot_check_serving(&walked, &parts) {
+                    for failure in failures {
+                        gate.push(format!("the kernel boot check: {failure}"));
+                    }
+                }
+            }
+            Err(error) => gate.push(format!("the engine plan: {error}")),
+        }
+    }
     // The plan the serve installs.
     let engine = match plan::plan_from_path(dir, world, rank) {
         Ok(engine) => engine,
