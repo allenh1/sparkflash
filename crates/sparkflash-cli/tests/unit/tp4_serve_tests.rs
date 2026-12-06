@@ -47,30 +47,89 @@ fn a_checkpoints_family_names_the_card_it_serves() {
     assert_eq!(family_of_checkpoint(empty.path()), None);
 }
 
-/// The card's id comes from the weights, and more than one place builds the state a card is served
-/// from. Three windows in a row served GLM's checkpoint and answered with the released id because a
-/// state kept `AppState::new`'s default descriptor; this is the guard that a fourth cannot: every
-/// `AppState::new` in the serve module must name a descriptor before its builder chain ends.
+/// One place builds the state a card is served from (doc 11 S1a), and it names the served weights'
+/// descriptor. Three windows in a row served GLM's checkpoint and answered with the released id
+/// because a state kept `AppState::new`'s default descriptor, and the three builders that existed
+/// then drifted apart (the device path served no settings, the host twin no output ceiling).
 #[test]
-fn every_served_state_names_the_descriptor_of_its_weights() {
+fn the_serve_module_builds_its_app_state_once_and_names_the_descriptor() {
+    let mut builders = Vec::new();
     for (name, source) in [
         ("serve.rs", include_str!("../../src/serve.rs")),
         ("serve/device.rs", include_str!("../../src/serve/device.rs")),
+        (
+            "serve/dynamic.rs",
+            include_str!("../../src/serve/dynamic.rs"),
+        ),
+        (
+            "serve/dynamic_host.rs",
+            include_str!("../../src/serve/dynamic_host.rs"),
+        ),
+        (
+            "serve/kv_pool.rs",
+            include_str!("../../src/serve/kv_pool.rs"),
+        ),
+        ("serve/pack.rs", include_str!("../../src/serve/pack.rs")),
+        (
+            "serve/recurrence.rs",
+            include_str!("../../src/serve/recurrence.rs"),
+        ),
+        (
+            "serve/sampling.rs",
+            include_str!("../../src/serve/sampling.rs"),
+        ),
     ] {
+        // The served code ends where the file's first inline test module starts (a test-only
+        // `mod name;` declaration is not one).
+        let served = source
+            .match_indices("\n#[cfg(test)]\nmod ")
+            .find(|(at, marker)| {
+                let rest = &source[at + marker.len()..];
+                rest.find('\n').is_some_and(|eol| rest[..eol].trim_end().ends_with('{'))
+            })
+            .map_or(source, |(end, _)| &source[..end]);
         let mut from = 0usize;
-        while let Some(found) = source[from..].find("AppState::new(") {
+        while let Some(found) = served[from..].find("AppState::new(") {
             let at = from + found;
-            let line = source[..at].matches('\n').count() + 1;
-            let rest = &source[at..];
+            let line = served[..at].matches('\n').count() + 1;
+            let rest = &served[at..];
             let end = rest.find(";\n").unwrap_or(rest.len());
             assert!(
                 rest[..end].contains("with_model_descriptor("),
                 "{name}:{line} builds an AppState without naming the served weights' descriptor: \
                  the card would answer the released id whatever the checkpoint is"
             );
+            builders.push(format!("{name}:{line}"));
             from = at + 1;
         }
     }
+    assert_eq!(
+        builders.len(),
+        1,
+        "the serve module builds its app state in {builders:?}; every path goes through \
+         served_state"
+    );
+}
+
+/// A recorded device window replays through the host twin; the device group serves its own
+/// tokens, so the flag is refused there rather than accepted and ignored.
+#[test]
+fn the_device_group_refuses_a_recorded_token_window() {
+    let window = tempfile::tempdir().expect("a temporary directory");
+    let cubins = tempfile::tempdir().expect("a temporary directory");
+    let window = window.path().display().to_string();
+    let cubins = cubins.path().display().to_string();
+    let error = ServeOptions::parse(tp4_args(&[
+        "--tp4-device",
+        &cubins,
+        "--device-token-dir",
+        &window,
+    ]))
+    .expect_err("a device group with a recorded window is refused");
+    assert!(
+        error.contains("--device-token-dir") && error.contains("--tp4-device"),
+        "{error}"
+    );
 }
 
 #[test]

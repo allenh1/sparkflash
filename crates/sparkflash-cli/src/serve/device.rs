@@ -48,6 +48,7 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use futures::stream::{self, BoxStream};
+use sparkflash_api::Metrics;
 use sparkflash_api::engine::InferenceEngine as ApiInferenceEngine;
 use sparkflash_api::engine::{
     Capabilities, ClusterStatsSnapshot, EngineEvent, EngineRequest, FinishReason, MAX_SEQ_LEN_ENV,
@@ -55,7 +56,6 @@ use sparkflash_api::engine::{
 };
 use sparkflash_api::reply::ReasoningIds;
 use sparkflash_api::telemetry_types::DSparkStepStats;
-use sparkflash_api::{AppState, Metrics};
 use sparkflash_model::numerics::ConfigKey;
 use sparkflash_model_deepseek_v41::encoding::{HfTokenizerEncoder, TokenizerSeam};
 
@@ -63,7 +63,7 @@ use super::{
     ENGINE_ERROR_CODE, ENGINE_GONE_CODE, EXIT_REFUSED, REFUSED_CODE, RequestTiming, RunSummary,
     ServeOptions, StopBuffer, TP4_CONTROL_TIMEOUT, TP4_TICK_PROMPT_IDS, Tp4ControlFrame,
     Tp4ControlHub, Tp4ControlWorker, Tp4DeviceAdmit, Tp4DeviceImage, Tp4ServeOptions,
-    bind_and_serve, control_frame_bytes, control_pixels_bytes, default_tokenizer, epoch_millis,
+    control_frame_bytes, control_pixels_bytes, default_tokenizer, epoch_millis,
     finished_event_with_fabric, load_tokenizer, refused, tp4_cluster_snapshot,
 };
 use crate::device_link::{DeviceFinish, DeviceJob, DeviceLink, DeviceOutcome, DeviceTick};
@@ -1804,10 +1804,8 @@ fn start_leader(
     // The served weights' id, not the released default: the numerics key and the model card name
     // the same checkpoint. A GLM serve here used to announce DeepSeek's registered arithmetic
     // (`deepseek-ai/DeepSeek-V4.1-Flash world=4 ... status=registered`) while answering as GLM.
-    let descriptor = Arc::new(crate::serve::served_descriptor(
-        options.model.as_deref(),
-        options.checkpoint.as_deref(),
-    ));
+    let descriptor =
+        crate::serve::served_descriptor(options.model.as_deref(), options.checkpoint.as_deref());
     let numerics = crate::serve::announce_numerics(ConfigKey::tp(
         descriptor.id.clone(),
         tp4.world_size,
@@ -1904,9 +1902,8 @@ fn start_leader(
     cluster.transport.fabric_mode = DEVICE_FABRIC.to_owned();
     let driver = DeviceDriver {
         jobs,
-        max_tokens: options
-            .max_tokens
-            .unwrap_or(sparkflash_api::engine::MODEL_MAX_OUTPUT_TOKENS),
+        // The card's ceiling: the served checkpoint's, not another release's protocol bound.
+        max_tokens: options.output_ceiling(descriptor.max_output_tokens),
         max_model_len: device.max_model_len,
         // The checkpoint's own rows: a forced id is bounded by the model served, not DeepSeek's.
         vocab_size: architecture.vocab_size,
@@ -1932,32 +1929,21 @@ fn start_leader(
         Some(checkpoint),
         &super::sampling::release_section(&architecture)?,
     )?;
-    super::sampling::engine(&sampling, &driver)?;
-    let state = AppState::new(Arc::new(driver), codec)
-        .with_sampling(sampling)
-        .with_media(super::dynamic::media_policy())
-        .with_reply(reply, sparkflash_api::reply::Layer::CallsOnly)
-        .with_metrics(metrics)
-        // The card's id is the served weights', not the released default. Without this the device
-        // path answered `deepseek-ai/DeepSeek-V4.1-Flash` while serving GLM's checkpoint, and a
-        // coverage sweep refuses to record a dump whose model disagrees with the card — which is
-        // what three windows measured before this line existed.
-        .with_model_descriptor(descriptor)
-        .with_max_logprobs(options.max_logprobs)
-        .with_api_key(options.api_key.clone())
-        .with_cors(options.cors.clone())
-        .with_model_aliases(crate::serve::model_aliases())
-        // This is the path a `--tp4-device` launch takes, so it is the one the model card is
-        // actually served from: without these two the card reports the released id for a served
-        // finetune and no build identifier (DECISIONS.md D38, D61).
-        .with_served_checkpoint(
-            options
-                .checkpoint
-                .as_ref()
-                .map(|path| path.display().to_string()),
-        )
-        .with_build_id(std::env::var("SPARKFLASH_BUILD_ID").ok())
-        .with_numerics(numerics);
+    let state = crate::serve::served_state(
+        Arc::new(driver),
+        crate::serve::Served {
+            codec,
+            descriptor,
+            numerics,
+            reply: (reply, sparkflash_api::reply::Layer::CallsOnly),
+            sampling,
+            metrics: Arc::clone(&metrics),
+            // A recorded window replays through the host twin; the parse refuses
+            // --device-token-dir beside --tp4-device.
+            device_tokens: None,
+        },
+        options,
+    )?;
     let bind = options.bind;
     let boot = Instant::now();
     std::thread::Builder::new()
@@ -1972,18 +1958,7 @@ fn start_leader(
                 epoch_millis(),
                 boot.elapsed().as_secs_f64()
             );
-            let runtime = match tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(runtime) => runtime,
-                Err(error) => {
-                    eprintln!("sparkflash serve: cannot start the async runtime: {error}");
-                    exit_now(1);
-                }
-            };
-            let router = sparkflash_api::server::router(state.clone());
-            let code = runtime.block_on(bind_and_serve(router, state, bind));
+            let code = crate::serve::serve_router(state, bind);
             // The HTTP side is the server: when it ends (a drain, or a bind failure), so does
             // the process, and the workers follow when the control channel closes.
             exit_now(i32::from(code != ExitCode::SUCCESS));
