@@ -165,8 +165,9 @@ struct KeptBlocks {
     /// The relative blocks' position-addressed parts: a full layer's key and value caches and
     /// every kv head's key tables, the rank's heads' rows.
     relative_rows: Vec<usize>,
-    /// The relative blocks' window rings: a point carries the window's rows behind it.
-    relative_windows: Vec<usize>,
+    /// The window rings, a relative block's or a sliding grouped-query block's, the rank's heads'
+    /// rows: a point carries the window's rows behind it.
+    windows: Vec<usize>,
 }
 
 /// A DFlare drafter's lane regions (doc 09 Inkling D): each layer's (keys, values) ring and
@@ -378,9 +379,9 @@ fn kept_layout(
         }
         if region.slides
             && region.row_bytes > 0
-            && (region.offset < o.wkv || kept.relative_windows.contains(&region.offset))
+            && (region.offset < o.wkv || kept.windows.contains(&region.offset))
         {
-            sharded |= kept.relative_windows.contains(&region.offset);
+            sharded |= kept.windows.contains(&region.offset);
             recent.push((region.offset, region.row_bytes));
             continue;
         }
@@ -535,9 +536,10 @@ pub(super) struct Lanes<'a> {
     /// a saved or live point and every window ring is a relative layer's ([Self::window_floor]);
     /// None keeps [`SLIDE_KEEP`] rows behind the position.
     tight: Option<usize>,
-    /// The relative blocks' attention window (0 for a stack with none): a resume reads that many
-    /// window rows behind it ([Self::window_need]).
-    relative_window: usize,
+    /// The window rows a resume reads behind it: the relative blocks' attention window, or the
+    /// sliding grouped-query blocks' from their first key tile, whichever is more (0 for a stack
+    /// with neither) ([Self::window_need]).
+    window_rows: usize,
     /// Every lane's multimodal rotary table, [ROTARY_TABLE_BYTES] a lane ([Self::rotary]).
     rotary: Deviceptr,
     /// Per lane, the table's words as the device holds them: empty for a prompt with no image.
@@ -733,7 +735,7 @@ impl Lanes<'_> {
         let base = 2 * sparkflash_kernels::flash_mla_csa2_seq_launch::SWA_WINDOW;
         self.tight
             .map_or(base, |keep| base.max(keep / 2))
-            .max(self.relative_window)
+            .max(self.window_rows)
     }
 
     /// The rows a rewind may go back and still find its window behind it: what the rings keep
@@ -1136,19 +1138,41 @@ impl<'a> DeviceLayer<'a> {
         // A grouped-query block's BF16 keys and values, one row of the rank's key/value heads a
         // position, backed as far as the lane's positions reach.
         let mut grouped = vec![None; layers];
+        let mut kept = KeptBlocks::default();
+        // The rows a resume reads behind it for the sliding blocks: the window, from the first
+        // row's first key tile (doc 12 L6).
+        let mut grouped_window = 0;
         if let Some(shape) = self.grouped_shape()? {
             let row_bytes = shape.kv_width() * 2;
-            // Full and sliding blocks alike: a sliding block keeps every position until its ring
-            // (doc 12 L6).
-            for layer in crate::plan::description().values().grouped_layers() {
+            let values = crate::plan::description().values();
+            let window = values
+                .gqa_windowed
+                .and_then(|geometry| geometry.window)
+                .filter(|&window| window > 0);
+            for layer in values.grouped_layers() {
                 let slot = grouped.get_mut(layer).ok_or_else(|| {
                     format!("lanes: grouped-query block {layer} of {layers} layers")
                 })?;
                 let bytes = self.max_positions * row_bytes;
-                *slot = Some((
-                    layout.part(bytes, row_bytes, 0),
-                    layout.part(bytes, row_bytes, 0),
-                ));
+                // A sliding block's keys and values are window rings, as a relative block's
+                // windowed layer's are: its attention reads no key before its window's first
+                // tile, far above the floor. A full block keeps every position.
+                *slot = Some(match window {
+                    Some(window) if values.gqa_windowed_layers.contains(&layer) => {
+                        grouped_window = window + sparkflash_ops::calls::GROUPED_MMA_KEYS;
+                        let mut ring = || {
+                            let first = layout.reserve(bytes);
+                            layout.window(first, bytes, row_bytes);
+                            kept.windows.push(first);
+                            first
+                        };
+                        (ring(), ring())
+                    }
+                    _ => (
+                        layout.part(bytes, row_bytes, 0),
+                        layout.part(bytes, row_bytes, 0),
+                    ),
+                });
             }
         }
         // A sparse grouped-query block's raw index keys, BF16 one index head a position (doc 09
@@ -1199,7 +1223,6 @@ impl<'a> DeviceLayer<'a> {
         // one row per kpool positions.
         groups.push(("grouped-query caches", layout.regions()));
         let mut absorbed = vec![None; layers];
-        let mut kept = KeptBlocks::default();
         for plan in super::stated::absorbed_regions()? {
             let slot = absorbed.get_mut(plan.layer).ok_or_else(|| {
                 format!("lanes: absorbed block {} of {layers} layers", plan.layer)
@@ -1271,7 +1294,7 @@ impl<'a> DeviceLayer<'a> {
                     } else {
                         let first = layout.reserve(bytes);
                         layout.window(first, bytes, row_bytes);
-                        kept.relative_windows.push(first);
+                        kept.windows.push(first);
                         first
                     };
                 }
@@ -1434,7 +1457,7 @@ impl<'a> DeviceLayer<'a> {
             recurrent_sizes,
             checkpoint_sizes,
             tight,
-            relative_window: relative_window.unwrap_or(0),
+            window_rows: relative_window.unwrap_or(0).max(grouped_window),
             rotary,
             rotary_words: vec![Vec::new(); count],
         };
@@ -2575,6 +2598,49 @@ mod tests {
     }
 
     #[test]
+    fn a_sliding_grouped_block_carries_its_window_in_the_point_and_a_full_one_its_rows() {
+        let mut layout = Layout::default();
+        let mut kept = KeptBlocks::default();
+        // A full layer's keys and values, a row a position, then a sliding layer's rings (doc 12
+        // L6).
+        let full = (
+            layout.part(4096 * 512, 512, 0),
+            layout.part(4096 * 512, 512, 0),
+        );
+        let mut ring = || {
+            let first = layout.reserve(4096 * 512);
+            layout.window(first, 4096 * 512, 512);
+            kept.windows.push(first);
+            first
+        };
+        let sliding = (ring(), ring());
+        let regions = layout.finish(1, 1).regions;
+        let mut offsets = bare_offsets(kept);
+        offsets.grouped = vec![Some(full), Some(sliding)];
+        let shape = KeptShape {
+            regions: &regions,
+            offsets: &offsets,
+            checkpoint_sizes: None,
+            window_need: 544,
+        };
+        let layout = kept_layout(shape, &[], 1).expect("a sliding grouped block is carried");
+        let rows: Vec<_> = layout
+            .parts
+            .iter()
+            .map(|&(offset, row, per)| (offset, row, per))
+            .collect();
+        assert_eq!(rows, [(full.0, 512, 1), (full.1, 512, 1)]);
+        assert_eq!(
+            layout.recent,
+            [(sliding.0, 512), (sliding.1, 512)],
+            "the sliding layer's rows ride the point"
+        );
+        assert_eq!(layout.recent_rows, 544);
+        assert_eq!(layout.point_bytes, 544 * 1024);
+        assert!(!layout.replicated);
+    }
+
+    #[test]
     fn a_relative_block_keeps_its_caches_and_tables_and_carries_its_window_in_the_point() {
         let mut layout = Layout::default();
         let mut kept = KeptBlocks::default();
@@ -2586,7 +2652,7 @@ mod tests {
         for _ in 0..2 {
             let first = layout.reserve(4096 * 256);
             layout.window(first, 4096 * 256, 256);
-            kept.relative_windows.push(first);
+            kept.windows.push(first);
         }
         layout.state(1000);
         let first = layout.reserve(2 * 4096 * 4);
