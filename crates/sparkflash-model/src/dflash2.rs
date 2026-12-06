@@ -26,6 +26,12 @@
 //! ([DraftTarget]): a draft trained for another model or another layout is refused at load rather
 //! than drafting garbage. A pack's device arm runs it.
 //!
+//! Poolside's DFlash drafter for Laguna-S-2.1 ([DraftForm::Laguna]) is the same block without
+//! DFlash 2's additions: no convolutions and no selector, each mask row drafting its own head
+//! argmax. Its layers carry Laguna's attention (a fused query-key-value projection and a per-head
+//! softplus gate), each captured tap has its own norm before `fc`, and each layer norms the
+//! context with its input norm before its keys and values. The same arm runs both.
+//!
 //! # Attribution
 //!
 //! * Block-diffusion speculative drafting is the DFlash method of Jian Chen, Yesheng Liang and
@@ -41,6 +47,11 @@
 //! * The forward and the verify protocol follow SGLang's DFlash support
 //!   ([sgl-project/sglang](https://github.com/sgl-project/sglang), Apache-2.0). No source is
 //!   copied. See the root NOTICE file.
+//! * The Laguna drafter is Poolside's
+//!   [poolside/Laguna-S-2.1-DFlash](https://huggingface.co/poolside/Laguna-S-2.1-DFlash), loaded
+//!   from the user's copy. Its form follows vLLM's `laguna_dflash` support
+//!   ([vllm-project/vllm](https://github.com/vllm-project/vllm), Apache-2.0) and Transformers'
+//!   `LagunaConfig`; no source is copied. See the root NOTICE file.
 
 use serde::Deserialize;
 
@@ -73,9 +84,23 @@ pub struct DraftTarget {
     pub num_hidden_layers: usize,
 }
 
+/// Which DFlash drafter a configuration describes: what runs around the block both share.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DraftForm {
+    /// Inco AI's DFlash 2 (kind `dflash2`): a grouped convolution on either side of each
+    /// sublayer, separate query, key and value projections, and the selector's walk.
+    Dflash2,
+    /// Poolside's DFlash for Laguna (kind `dflash`): each captured tap normed before `fc`, each
+    /// layer's input norm on the context before its keys and values, a fused `qkv_proj`, a
+    /// per-head softplus gate on the attention, and each mask row's argmax.
+    Laguna,
+}
+
 /// A DFlash 2 drafter's shape, as the device arm runs it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Dflash2Config {
+    /// Which drafter this is.
+    pub form: DraftForm,
     /// The drafter's residual width, which must equal the target's.
     pub hidden_size: usize,
     /// The SwiGLU intermediate width.
@@ -97,25 +122,95 @@ pub struct Dflash2Config {
     /// How many committed positions before a query it sees, besides the block: the HF
     /// `sliding_window` counts the query itself, so this is one less.
     pub window_left: usize,
-    /// The block's rows: the anchor and `block_size - 1` drafts.
+    /// The block's rows: the anchor and `block_size - 1` drafts. A causal block without
+    /// convolutions runs fewer rows than it was trained with when those are past
+    /// [MAX_BLOCK_SIZE]: no row sees a later one, so the first rows are what the whole block's
+    /// would be.
     pub block_size: usize,
     /// Whether a block row sees only the block rows up to itself (`is_causal: true`, SGLang's
     /// decoder attention) rather than all of them (`is_causal: false`, the released Inco AI
     /// drafters). The committed context is seen alike either way.
     pub causal: bool,
     /// Channels one grouped-convolution tap covers; the hidden width is a whole number of them.
+    /// 0 for a form without convolutions.
     pub conv_group_size: usize,
-    /// Taps a grouped convolution takes, which is at most the block's rows.
+    /// Taps a grouped convolution takes, which is at most the block's rows. 0 for a form without
+    /// convolutions.
     pub conv_kernel_size: usize,
     /// The token a block's mask positions start from.
     pub mask_token_id: u32,
-    /// The selector's low rank, which is the codebooks' row width.
+    /// The selector's low rank, which is the codebooks' row width. 0 for a form without a
+    /// selector, whose walk over one candidate a row is each row's argmax.
     pub selector_rank: usize,
-    /// Candidates a row's selector walks.
+    /// Candidates a row's selector walks: 1 for a form without a selector.
     pub selector_top_k: usize,
     /// The target layers (zero-based) whose completed outputs the drafter reads, in feature
     /// order.
     pub target_layer_ids: Vec<usize>,
+    /// The target's layer count the drafter was trained beside, where its document states one.
+    pub num_target_layers: Option<usize>,
+}
+
+/// A Laguna DFlash drafter's `config.json`, every key named: one this parser does not know may
+/// change the arithmetic, so it is refused rather than passed over.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LagunaRoot {
+    /// Matched by the drafter's class file.
+    #[allow(dead_code)]
+    architectures: Vec<String>,
+    /// Checked by the drafter's class file.
+    #[allow(dead_code)]
+    model_type: String,
+    /// The weights' type, which the file's own headers state.
+    #[serde(default)]
+    #[allow(dead_code)]
+    torch_dtype: Option<String>,
+    /// The target's window bounds the positions a drafter sees.
+    #[serde(default)]
+    #[allow(dead_code)]
+    max_position_embeddings: Option<usize>,
+    hidden_size: usize,
+    intermediate_size: usize,
+    num_hidden_layers: usize,
+    num_attention_heads: usize,
+    num_key_value_heads: usize,
+    head_dim: usize,
+    rms_norm_eps: f64,
+    vocab_size: usize,
+    #[serde(default)]
+    draft_vocab_size: Option<usize>,
+    #[serde(default)]
+    hidden_act: Option<String>,
+    #[serde(default)]
+    attention_bias: bool,
+    layer_types: Vec<String>,
+    sliding_window: usize,
+    #[serde(default)]
+    sliding_windows: Option<Vec<usize>>,
+    #[serde(default)]
+    num_attention_heads_per_layer: Option<Vec<usize>>,
+    #[serde(default)]
+    rope_parameters: Option<RopeConfig>,
+    #[serde(default)]
+    rope_theta: Option<f64>,
+    gating: String,
+    #[serde(default)]
+    num_experts: usize,
+    #[serde(default)]
+    eagle_aux_hidden_state_layer_ids: Option<Vec<usize>>,
+    dflash_config: LagunaSection,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LagunaSection {
+    block_size: usize,
+    mask_token_id: u32,
+    #[serde(default)]
+    num_target_layers: Option<usize>,
+    target_layer_ids: Vec<usize>,
+    causal: bool,
 }
 
 #[derive(Deserialize)]
@@ -142,10 +237,40 @@ struct RootConfig {
     dflash_config: DflashSection,
 }
 
+/// A rotary's parameters: one set, or (Laguna's) one per layer type, of which a drafter whose
+/// layers all slide reads `sliding_attention`.
 #[derive(Deserialize)]
 struct RopeConfig {
     rope_theta: Option<f64>,
     rope_type: Option<String>,
+    partial_rotary_factor: Option<f64>,
+    sliding_attention: Option<Box<RopeConfig>>,
+}
+
+/// The sliding layers' rotary base: `rope_parameters` (its `sliding_attention` set when it has
+/// one), else the top-level `rope_theta`, else 10,000. Only an unscaled rotary over the whole
+/// head is run.
+fn sliding_rope(rope: Option<&RopeConfig>, top: Option<f64>) -> Result<f64, ConfigError> {
+    let rope = rope.map(|rope| rope.sliding_attention.as_deref().unwrap_or(rope));
+    let rope_type = rope
+        .and_then(|rope| rope.rope_type.as_deref())
+        .unwrap_or("default");
+    if rope_type != "default" {
+        return Err(ConfigError::Invalid(format!(
+            "rope_type {rope_type:?}; only default is run"
+        )));
+    }
+    if let Some(partial) = rope.and_then(|rope| rope.partial_rotary_factor)
+        && partial != 1.0
+    {
+        return Err(ConfigError::Invalid(format!(
+            "partial_rotary_factor {partial}; only a rotary over the whole head is run"
+        )));
+    }
+    Ok(rope
+        .and_then(|rope| rope.rope_theta)
+        .or(top)
+        .unwrap_or(10_000.0))
 }
 
 #[derive(Deserialize)]
@@ -181,11 +306,15 @@ impl Dflash2Config {
     /// arm does not run: another architecture, unstated causality or full attention, an option whose
     /// arithmetic is not implemented, or a shape past the kernels' limits.
     pub fn from_json(text: &str) -> Result<Self, ConfigError> {
-        let document = crate::drafters::require_text(
-            text,
-            crate::drafters::DraftKind::Dflash2,
-            crate::drafters::DraftStack::Stated,
-        )?;
+        use crate::drafters::{DraftKind, DraftStack};
+        let root: serde_json::Value =
+            serde_json::from_str(text).map_err(|error| ConfigError::Json(error.to_string()))?;
+        if crate::drafters::classify(&root).is_some_and(|class| class.kind == DraftKind::Dflash) {
+            let document =
+                crate::drafters::require_text(text, DraftKind::Dflash, DraftStack::Stated)?;
+            return Self::laguna(document);
+        }
+        let document = crate::drafters::require_text(text, DraftKind::Dflash2, DraftStack::Stated)?;
         let root: RootConfig = serde_json::from_value(document)
             .map_err(|error| ConfigError::Json(error.to_string()))?;
         let invalid = |message: String| Err(ConfigError::Invalid(message));
@@ -217,20 +346,7 @@ impl Dflash2Config {
         let Some(sliding_window) = root.sliding_window.filter(|window| *window > 0) else {
             return invalid("sliding_attention layers need a sliding_window".to_owned());
         };
-        let rope_type = root
-            .rope_parameters
-            .as_ref()
-            .and_then(|rope| rope.rope_type.as_deref())
-            .unwrap_or("default");
-        if rope_type != "default" {
-            return invalid(format!("rope_type {rope_type:?}; only default is run"));
-        }
-        let rope_theta = root
-            .rope_parameters
-            .as_ref()
-            .and_then(|rope| rope.rope_theta)
-            .or(root.rope_theta)
-            .unwrap_or(10_000.0);
+        let rope_theta = sliding_rope(root.rope_parameters.as_ref(), root.rope_theta)?;
         let section = root.dflash_config;
         if section.attention_value_scale.is_some()
             || section.attention_sink_bias == Some(true)
@@ -245,6 +361,7 @@ impl Dflash2Config {
             );
         }
         let config = Self {
+            form: DraftForm::Dflash2,
             hidden_size: root.hidden_size,
             intermediate_size: root.intermediate_size,
             num_hidden_layers: root.num_hidden_layers,
@@ -263,6 +380,124 @@ impl Dflash2Config {
             selector_rank: section.selector_rank,
             selector_top_k: section.selector_top_k,
             target_layer_ids: section.target_layer_ids,
+            num_target_layers: None,
+        };
+        config.check_limits()?;
+        Ok(config)
+    }
+
+    /// A Laguna DFlash drafter ([DraftForm::Laguna]) from its document, its class's defaults
+    /// already under it.
+    fn laguna(document: serde_json::Value) -> Result<Self, ConfigError> {
+        let root: LagunaRoot = serde_json::from_value(document)
+            .map_err(|error| ConfigError::Json(error.to_string()))?;
+        let invalid = |message: String| Err(ConfigError::Invalid(message));
+        if root.hidden_act.as_deref().unwrap_or("silu") != "silu" {
+            return invalid(format!(
+                "hidden_act {:?}; only silu is run",
+                root.hidden_act
+            ));
+        }
+        if root.attention_bias {
+            return invalid("attention_bias is not implemented".to_owned());
+        }
+        if root.gating != "per-head" {
+            return invalid(format!(
+                "gating {:?}; only the per-head softplus gate is run",
+                root.gating
+            ));
+        }
+        if root.num_experts != 0 {
+            return invalid(format!(
+                "num_experts {}: a routed drafter MLP is not run",
+                root.num_experts
+            ));
+        }
+        let layers = root.num_hidden_layers;
+        if root.layer_types.len() != layers
+            || root
+                .layer_types
+                .iter()
+                .any(|kind| kind != "sliding_attention")
+        {
+            return invalid(format!(
+                "layer_types {:?}: every layer must be sliding_attention",
+                root.layer_types
+            ));
+        }
+        if root.sliding_window == 0
+            || root.sliding_windows.as_ref().is_some_and(|windows| {
+                windows.len() != layers || windows.iter().any(|w| *w != root.sliding_window)
+            })
+        {
+            return invalid(format!(
+                "sliding_window {} with sliding_windows {:?}: every layer must slide over the \
+                 same window",
+                root.sliding_window, root.sliding_windows
+            ));
+        }
+        if root
+            .num_attention_heads_per_layer
+            .as_ref()
+            .is_some_and(|heads| {
+                heads.len() != layers || heads.iter().any(|h| *h != root.num_attention_heads)
+            })
+        {
+            return invalid(format!(
+                "num_attention_heads_per_layer {:?}: every layer must hold {} heads",
+                root.num_attention_heads_per_layer, root.num_attention_heads
+            ));
+        }
+        if root
+            .draft_vocab_size
+            .is_some_and(|draft| draft != root.vocab_size)
+        {
+            return invalid(format!(
+                "draft_vocab_size {:?} is not vocab_size {}: a mapped draft vocabulary is not run",
+                root.draft_vocab_size, root.vocab_size
+            ));
+        }
+        let section = root.dflash_config;
+        // The aux ids count the embedding as layer 0, so each is one past its target layer.
+        if let Some(aux) = &root.eagle_aux_hidden_state_layer_ids
+            && !aux
+                .iter()
+                .copied()
+                .eq(section.target_layer_ids.iter().map(|id| id + 1))
+        {
+            return invalid(format!(
+                "eagle_aux_hidden_state_layer_ids {aux:?} are not target_layer_ids {:?} each one on",
+                section.target_layer_ids
+            ));
+        }
+        // A causal block without convolutions runs its first rows as the whole block would.
+        if !section.causal && section.block_size > MAX_BLOCK_SIZE {
+            return invalid(format!(
+                "a non-causal block of {} rows is past {MAX_BLOCK_SIZE}",
+                section.block_size
+            ));
+        }
+        let config = Self {
+            form: DraftForm::Laguna,
+            hidden_size: root.hidden_size,
+            intermediate_size: root.intermediate_size,
+            num_hidden_layers: layers,
+            num_attention_heads: root.num_attention_heads,
+            num_key_value_heads: root.num_key_value_heads,
+            head_dim: root.head_dim,
+            rms_norm_eps: root.rms_norm_eps,
+            rope_theta: sliding_rope(root.rope_parameters.as_ref(), root.rope_theta)?,
+            vocab_size: root.vocab_size,
+            window_left: root.sliding_window - 1,
+            block_size: section.block_size.min(MAX_BLOCK_SIZE),
+            causal: section.causal,
+            conv_group_size: 0,
+            conv_kernel_size: 0,
+            mask_token_id: section.mask_token_id,
+            selector_rank: 0,
+            selector_top_k: 1,
+            target_layer_ids: section.target_layer_ids,
+            num_target_layers: section.num_target_layers,
         };
         config.check_limits()?;
         Ok(config)
@@ -288,6 +523,13 @@ impl Dflash2Config {
                 "{} query heads do not group over {} key heads",
                 self.num_attention_heads, self.num_key_value_heads
             ));
+        }
+        if self.form == DraftForm::Laguna {
+            // No convolutions, and the walk over one candidate a row with no selector.
+            if self.target_layer_ids.is_empty() {
+                return invalid("target_layer_ids is empty".to_owned());
+            }
+            return Ok(());
         }
         if self.conv_group_size == 0
             || !self.hidden_size.is_multiple_of(self.conv_group_size)
@@ -335,6 +577,14 @@ impl Dflash2Config {
             return invalid(format!(
                 "mask token {} is out of vocabulary",
                 self.mask_token_id
+            ));
+        }
+        if let Some(layers) = self.num_target_layers
+            && layers != target.num_hidden_layers
+        {
+            return invalid(format!(
+                "the drafter was trained beside {layers} layers, the target has {}",
+                target.num_hidden_layers
             ));
         }
         if let Some(layer) = self
@@ -404,9 +654,13 @@ impl Dflash2Config {
         Ok((share, kv.offset))
     }
 
-    /// Floats in one row's convolution taps: two sides, `conv_kernel_size` taps, one per group.
+    /// Floats in one row's convolution taps: two sides, `conv_kernel_size` taps, one per group
+    /// (none for a form without convolutions).
     #[must_use]
     pub fn conv_taps_width(&self) -> usize {
+        if self.conv_group_size == 0 {
+            return 0;
+        }
         2 * self.conv_kernel_size * (self.hidden_size / self.conv_group_size)
     }
 
@@ -659,6 +913,107 @@ mod tests {
             ..target
         };
         assert!(config.check_target(shallow).is_err());
+    }
+
+    /// poolside/Laguna-S-2.1-DFlash's config.json at revision b0486d15.
+    const LAGUNA: &str = r#"{
+        "attention_bias": false, "head_dim": 128, "hidden_act": "silu", "hidden_size": 3072,
+        "intermediate_size": 12288, "max_position_embeddings": 1048576, "model_type": "laguna",
+        "num_attention_heads": 72, "num_hidden_layers": 6, "num_key_value_heads": 8,
+        "rms_norm_eps": 1e-06, "sliding_window": 512, "vocab_size": 100352,
+        "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention",
+                        "sliding_attention", "sliding_attention", "sliding_attention"],
+        "rope_theta": 500000.0, "gating": "per-head",
+        "architectures": ["DFlashLagunaForCausalLM"], "num_experts": 0,
+        "sliding_windows": [512, 512, 512, 512, 512, 512], "draft_vocab_size": 100352,
+        "torch_dtype": "bfloat16", "eagle_aux_hidden_state_layer_ids": [2, 11, 20, 30, 39, 48],
+        "dflash_config": {"block_size": 16, "mask_token_id": 12, "num_target_layers": 48,
+                          "target_layer_ids": [1, 10, 19, 29, 38, 47], "causal": true}
+    }"#;
+
+    const LAGUNA_TARGET: DraftTarget = DraftTarget {
+        hidden_size: 3072,
+        vocab_size: 100_352,
+        num_hidden_layers: 48,
+    };
+
+    /// The release runs as Laguna's form: its causal block cut to the rows the GEMVs take, its
+    /// sliding layers on Laguna's sliding rotary (the class file's default, not the top-level
+    /// base), and one candidate a row.
+    #[test]
+    fn the_laguna_drafter_parses_in_its_own_form() {
+        let config = Dflash2Config::from_json(LAGUNA).expect("the Laguna drafter parses");
+        assert_eq!(config.form, DraftForm::Laguna);
+        assert_eq!(config.block_size, MAX_BLOCK_SIZE);
+        assert!(config.causal);
+        assert_eq!(config.window_left, 511);
+        assert_eq!(config.ring_positions(), 520);
+        assert!((config.rope_theta - 10_000.0).abs() < f64::EPSILON);
+        assert_eq!(config.feature_width(), 6 * 3072);
+        assert_eq!((config.q_width(), config.kv_width()), (9216, 1024));
+        assert_eq!(config.conv_taps_width(), 0);
+        assert_eq!((config.selector_top_k, config.selector_rank), (1, 0));
+        assert_eq!(config.mask_token_id, 12);
+        assert_eq!(config.target_layer_ids, vec![1, 10, 19, 29, 38, 47]);
+        config
+            .check_target(LAGUNA_TARGET)
+            .expect("the drafter fits Laguna-S-2.1");
+        let shallow = DraftTarget {
+            num_hidden_layers: 47,
+            ..LAGUNA_TARGET
+        };
+        assert!(config.check_target(shallow).is_err());
+        // Four ranks: 18 query heads each, reading key-value heads 2r and 2r + 1.
+        for rank in 0..4 {
+            let (share, first) = config.rank_share(rank, 4).expect("a share");
+            assert_eq!(
+                (share.num_attention_heads, share.num_key_value_heads, first),
+                (18, 2, 2 * rank)
+            );
+            assert_eq!(share.intermediate_size, 3072);
+        }
+    }
+
+    #[test]
+    fn a_stated_sliding_rotary_wins_over_the_class_default() {
+        let stated = LAGUNA.replace(
+            "\"rope_theta\": 500000.0,",
+            "\"rope_theta\": 500000.0, \"rope_parameters\": {\"sliding_attention\": \
+             {\"rope_type\": \"default\", \"rope_theta\": 20000.0}},",
+        );
+        let config = Dflash2Config::from_json(&stated).expect("parses");
+        assert!((config.rope_theta - 20_000.0).abs() < f64::EPSILON);
+        let partial = LAGUNA.replace(
+            "\"rope_theta\": 500000.0,",
+            "\"rope_parameters\": {\"sliding_attention\": {\"partial_rotary_factor\": 0.5}},",
+        );
+        assert!(Dflash2Config::from_json(&partial).is_err());
+    }
+
+    #[test]
+    fn a_laguna_drafter_past_what_this_form_runs_is_refused() {
+        for (from, to) in [
+            ("\"gating\": \"per-head\"", "\"gating\": \"per-channel\""),
+            ("\"num_experts\": 0", "\"num_experts\": 8"),
+            ("[2, 11, 20, 30, 39, 48]", "[1, 10, 19, 29, 38, 47]"),
+            (
+                "\"draft_vocab_size\": 100352",
+                "\"draft_vocab_size\": 32000",
+            ),
+            (
+                "[512, 512, 512, 512, 512, 512]",
+                "[512, 512, 512, 512, 512, 1024]",
+            ),
+            (
+                "\"torch_dtype\": \"bfloat16\",",
+                "\"torch_dtype\": \"bfloat16\", \"new_key\": 1,",
+            ),
+            ("\"causal\": true", "\"causal\": false"),
+        ] {
+            let changed = LAGUNA.replace(from, to);
+            assert_ne!(changed, LAGUNA, "{from}");
+            assert!(Dflash2Config::from_json(&changed).is_err(), "{to}");
+        }
     }
 
     #[test]

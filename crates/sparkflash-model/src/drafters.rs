@@ -46,16 +46,20 @@ pub enum DraftKind {
     Dflash2,
     /// A side-loaded DFly2 drafter.
     Dfly2,
+    /// A side-loaded DFlash block drafter: the block of DFlash 2 without its convolutions or
+    /// selector, each mask row drafting its own head argmax.
+    Dflash,
 }
 
 impl DraftKind {
     /// Every kind, in the order a refusal lists them.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Dspark,
         Self::Dflare,
         Self::Mtp,
         Self::Dflash2,
         Self::Dfly2,
+        Self::Dflash,
     ];
 
     /// The word `speculation.drafter` and the boot line use.
@@ -67,6 +71,7 @@ impl DraftKind {
             Self::Mtp => "mtp",
             Self::Dflash2 => "dflash2",
             Self::Dfly2 => "dfly2",
+            Self::Dflash => "dflash",
         }
     }
 
@@ -81,7 +86,7 @@ impl DraftKind {
     /// Whether a drafter of this kind lives in its own directory rather than the checkpoint.
     #[must_use]
     pub const fn side_loaded(self) -> bool {
-        matches!(self, Self::Dflash2 | Self::Dfly2)
+        matches!(self, Self::Dflash2 | Self::Dfly2 | Self::Dflash)
     }
 
     fn words() -> String {
@@ -136,6 +141,10 @@ pub struct DrafterClass {
     pub model_types: Vec<String>,
     /// The `text_config.model_type` values its document may carry (empty: any).
     pub text_model_types: Vec<String>,
+    /// What the drafter's producer takes for keys its document leaves out, as a JSON object
+    /// [require_text] merges under the document (the document's own values win). Empty for a
+    /// class whose document states everything its parser reads.
+    pub defaults: Value,
 }
 
 #[derive(Deserialize)]
@@ -148,6 +157,8 @@ struct RawClass {
     doc: String,
     #[serde(rename = "match")]
     matching: RawMatch,
+    #[serde(default)]
+    defaults: Option<toml::Table>,
 }
 
 #[derive(Deserialize)]
@@ -178,7 +189,7 @@ impl DrafterClass {
             .filter(|kind| kind.side_loaded())
             .ok_or_else(|| {
                 format!(
-                    "{origin}: kind {:?} is not a side-loaded drafter (dflash2, dfly2)",
+                    "{origin}: kind {:?} is not a side-loaded drafter (dflash2, dfly2, dflash)",
                     raw.kind
                 )
             })?;
@@ -194,6 +205,8 @@ impl DrafterClass {
         if raw.matching.architectures.is_empty() {
             return Err(format!("{origin}: [match] names no architectures"));
         }
+        let defaults = serde_json::to_value(raw.defaults.unwrap_or_default())
+            .map_err(|error| format!("{origin}: [defaults]: {error}"))?;
         Ok(Self {
             id: raw.id,
             kind,
@@ -202,7 +215,29 @@ impl DrafterClass {
             architectures: raw.matching.architectures,
             model_types: raw.matching.model_types,
             text_model_types: raw.matching.text_model_types,
+            defaults,
         })
+    }
+
+    /// `document` with the class's [defaults](Self::defaults) under it: every key the document
+    /// leaves out, at any depth, takes the class's value; a key it states keeps its own.
+    #[must_use]
+    pub fn with_defaults(&self, mut document: Value) -> Value {
+        fn merge(into: &mut Value, defaults: &Value) {
+            let (Value::Object(into), Value::Object(defaults)) = (into, defaults) else {
+                return;
+            };
+            for (key, value) in defaults {
+                match into.get_mut(key) {
+                    Some(stated) => merge(stated, value),
+                    None => {
+                        into.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+        }
+        merge(&mut document, &self.defaults);
+        document
     }
 
     /// Whether a `config.json` names this class.
@@ -316,7 +351,8 @@ pub fn require(
     Ok(class)
 }
 
-/// [require] over a `config.json` text, for a parser: the document, parsed once.
+/// [require] over a `config.json` text, for a parser: the document, parsed once, with the
+/// class's [defaults](DrafterClass::defaults) under it.
 ///
 /// # Errors
 /// [ConfigError::Json] for a malformed document, [ConfigError::Invalid] for one [require]
@@ -328,8 +364,8 @@ pub fn require_text(
 ) -> Result<Value, crate::config::ConfigError> {
     let root: Value = serde_json::from_str(text)
         .map_err(|error| crate::config::ConfigError::Json(error.to_string()))?;
-    require(&root, kind, stack).map_err(crate::config::ConfigError::Invalid)?;
-    Ok(root)
+    let class = require(&root, kind, stack).map_err(crate::config::ConfigError::Invalid)?;
+    Ok(class.with_defaults(root))
 }
 
 /// Name a document that is a drafter rather than a model, for a reader's refusal: a drafter's
@@ -375,7 +411,7 @@ impl OwnDrafters {
             DraftKind::Dspark => self.dspark,
             DraftKind::Dflare => self.dflare,
             DraftKind::Mtp => self.mtp,
-            DraftKind::Dflash2 | DraftKind::Dfly2 => false,
+            DraftKind::Dflash2 | DraftKind::Dfly2 | DraftKind::Dflash => false,
         }
     }
 
@@ -430,6 +466,7 @@ impl DraftKind {
             Self::Mtp => 3,
             Self::Dflash2 => 4,
             Self::Dfly2 => 5,
+            Self::Dflash => 6,
         }
     }
 }
@@ -909,6 +946,26 @@ mod tests {
         );
         let refused = pick(Some("dfly2"), own, Some(cache.path()), &fits_all);
         assert_eq!(fingerprint(&refused)[0], u32::MAX);
+    }
+
+    /// A class's defaults fill what the document leaves out, at any depth, and never what it
+    /// states.
+    #[test]
+    fn class_defaults_sit_under_the_document() {
+        let laguna = r#"{"architectures": ["DFlashLagunaForCausalLM"], "model_type": "laguna"}"#;
+        let document = require_text(laguna, DraftKind::Dflash, DraftStack::Stated).expect("laguna");
+        assert_eq!(
+            document["rope_parameters"]["sliding_attention"]["rope_theta"],
+            serde_json::json!(10000.0)
+        );
+        let stated = r#"{"architectures": ["DFlashLagunaForCausalLM"],
+            "rope_parameters": {"sliding_attention": {"rope_theta": 20000.0}}}"#;
+        let document = require_text(stated, DraftKind::Dflash, DraftStack::Stated).expect("stated");
+        let sliding = &document["rope_parameters"]["sliding_attention"];
+        assert_eq!(sliding["rope_theta"], serde_json::json!(20000.0));
+        assert_eq!(sliding["partial_rotary_factor"], serde_json::json!(1.0));
+        let other = r#"{"architectures": ["DFlashLagunaForCausalLM"], "model_type": "qwen3"}"#;
+        assert!(require_text(other, DraftKind::Dflash, DraftStack::Stated).is_err());
     }
 
     #[test]

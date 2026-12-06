@@ -34,6 +34,8 @@
 //     at TP the merge of the ranks' candidates for their slices of the vocabulary.
 //   - q4d_select: the candidate selector's greedy walk through the candidates' transition
 //     scores.
+//   - q4d_head_gate: Laguna's per-head attention gate, each head's output scaled by the
+//     softplus of its gate.
 //
 // Attribution: block-diffusion drafting is the DFlash method of Chen, Liang and Liu ("DFlash:
 // Block Diffusion for Flash Speculative Decoding", ICML 2026; github.com/z-lab/dflash, MIT,
@@ -42,7 +44,9 @@
 // Inco AI's release for Qwen3.8-Flash-Next (huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2,
 // Apache-2.0). The arithmetic follows SGLang's DFlash support (github.com/sgl-project/sglang,
 // Apache-2.0: python/sglang/srt/models/dflash.py and python/sglang/srt/speculative/dflash_*.py);
-// no source is copied. See the root NOTICE file.
+// no source is copied. Laguna's drafter (poolside's Laguna-S-2.1-DFlash) follows vLLM's
+// laguna_dflash model (github.com/vllm-project/vllm, Apache-2.0) and transformers' LagunaConfig
+// (Apache-2.0); no source is copied. See the root NOTICE file.
 
 #include <cuda_bf16.h>
 
@@ -691,5 +695,20 @@ extern "C" __global__ void q4d_select(const int* __restrict__ candidates,
             s_previous = token;
         }
         __syncthreads();
+    }
+}
+
+// Laguna's per-head gate: attention[row][head][:] *= softplus(gates[row][head]), softplus as
+// torch's (x past 20 taken as is). Grid (heads, rows), any block width.
+extern "C" __global__ void q4d_head_gate(float* __restrict__ attention,
+                                         const float* __restrict__ gates, int heads,
+                                         int head_dim) {
+    const int head = blockIdx.x;
+    const int row = blockIdx.y;
+    const float gate = gates[(unsigned long long)row * heads + head];
+    const float scale = gate > 20.0f ? gate : log1pf(expf(gate));
+    float* out = attention + ((unsigned long long)row * heads + head) * head_dim;
+    for (int column = threadIdx.x; column < head_dim; column += blockDim.x) {
+        out[column] *= scale;
     }
 }

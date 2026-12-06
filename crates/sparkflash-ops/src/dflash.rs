@@ -59,7 +59,7 @@ use crate::gemv::{
     E4M3_TILE, GEMV_MAX_BATCH, GemvDevice, GpuMat, GpuMatE4m3, GpuMatE4m3Tile,
     tiled_gemv_e4m3_splits, tiled_operands,
 };
-use sparkflash_model::dflash2::{Dflash2Config, DraftTarget};
+use sparkflash_model::dflash2::{Dflash2Config, DraftForm, DraftTarget};
 use sparkflash_weights::{DType, TensorSpec, WeightSource};
 
 /// The drafter's own errors, whichever arm runs it.
@@ -128,6 +128,7 @@ struct Dflash2Kernels {
     topk_partial: Kernel,
     topk_final: Kernel,
     select: Kernel,
+    head_gate: Kernel,
     quantize: Kernel,
     gemv_e4m3: Kernel,
     rmsnorm: Kernel,
@@ -166,6 +167,7 @@ impl Dflash2Kernels {
             topk_partial: named(embedded_dflash2_cubin(), "q4d_topk_partial")?,
             topk_final: named(embedded_dflash2_cubin(), "q4d_topk_final")?,
             select: named(embedded_dflash2_cubin(), "q4d_select")?,
+            head_gate: named(embedded_dflash2_cubin(), "q4d_head_gate")?,
             quantize: named(token, "token_quantize_e4m3_rows")?,
             gemv_e4m3: named(token, "token_gemv_tiled_e4m3")?,
             rmsnorm: named(token, "token_rmsnorm")?,
@@ -185,12 +187,30 @@ struct GpuConv {
     projection: GpuMatE4m3,
 }
 
+/// DFlash 2's convolutions around one layer's attention and MLP.
+#[derive(Debug)]
+struct GpuConvs {
+    attention: GpuConv,
+    mlp: GpuConv,
+}
+
+/// DFlash 2's candidate selector: the mask rows' projection and the two codebooks its walk
+/// scores transitions with.
+#[derive(Debug)]
+struct GpuSelector {
+    hidden_projection: GpuMat,
+    predecessor: Deviceptr,
+    successor: Deviceptr,
+}
+
 #[derive(Debug)]
 struct GpuDraftLayer {
     input_norm: Deviceptr,
     post_norm: Deviceptr,
-    attention_conv: GpuConv,
-    mlp_conv: GpuConv,
+    /// DFlash 2's convolutions; `None` for a form without them ([DraftForm::Laguna]).
+    convs: Option<GpuConvs>,
+    /// Laguna's per-head gate projection, this rank's heads' rows; `None` for DFlash 2.
+    head_gate: Option<GpuMat>,
     q_proj: GpuMatE4m3,
     /// The context path projects a forward's rows into the rings with these too.
     k_proj: GpuMat,
@@ -221,9 +241,10 @@ pub struct GpuDflash2 {
     hidden_norm: Deviceptr,
     norm: Deviceptr,
     layers: Vec<GpuDraftLayer>,
-    hidden_projection: GpuMat,
-    predecessor: Deviceptr,
-    successor: Deviceptr,
+    /// Laguna's per-tap norms, `[taps][hidden]` BF16 in feature order; `None` for DFlash 2.
+    tap_norms: Option<Deviceptr>,
+    /// DFlash 2's selector; `None` for a form whose rows draft their argmax.
+    selector: Option<GpuSelector>,
 }
 
 impl GpuDflash2 {
@@ -275,6 +296,7 @@ impl GpuDflash2 {
         let source = single_file_source(directory, DRAFT_SHARD)?;
         let uploader = DraftUploader::new(cuda, &source);
         let hidden = config.hidden_size;
+        let laguna = config.form == DraftForm::Laguna;
         let conv = |prefix: String| -> Result<GpuConv, String> {
             Ok(GpuConv {
                 base: uploader.vector(
@@ -289,30 +311,72 @@ impl GpuDflash2 {
                 )?,
             })
         };
+        // Laguna's query, key and value rows are one fused matrix: the queries, then the keys,
+        // then the values, each head's rows in order.
+        let qkv_rows = whole.q_width() + 2 * whole.kv_width();
+        let kv_offset = kv_first * config.head_dim;
         let mut layers = Vec::with_capacity(config.num_hidden_layers);
         for index in 0..config.num_hidden_layers {
             let at = |name: &str| format!("layers.{index}.{name}");
+            let (q_proj, k_proj, v_proj) = if laguna {
+                let qkv = at("self_attn.qkv_proj.weight");
+                (
+                    uploader.mat_e4m3_part(quantize, &qkv, (qkv_rows, hidden), rows(q_width))?,
+                    uploader.mat_part(
+                        &qkv,
+                        (qkv_rows, hidden),
+                        Part::Rows(whole.q_width() + kv_offset, kv_width),
+                    )?,
+                    uploader.mat_part(
+                        &qkv,
+                        (qkv_rows, hidden),
+                        Part::Rows(whole.q_width() + whole.kv_width() + kv_offset, kv_width),
+                    )?,
+                )
+            } else {
+                (
+                    uploader.mat_e4m3_part(
+                        quantize,
+                        &at("self_attn.q_proj.weight"),
+                        (whole.q_width(), hidden),
+                        rows(q_width),
+                    )?,
+                    uploader.mat_part(
+                        &at("self_attn.k_proj.weight"),
+                        (whole.kv_width(), hidden),
+                        kv_rows,
+                    )?,
+                    uploader.mat_part(
+                        &at("self_attn.v_proj.weight"),
+                        (whole.kv_width(), hidden),
+                        kv_rows,
+                    )?,
+                )
+            };
+            let heads = config.num_attention_heads;
             layers.push(GpuDraftLayer {
                 input_norm: uploader.vector(&at("input_layernorm.weight"), hidden)?,
                 post_norm: uploader.vector(&at("post_attention_layernorm.weight"), hidden)?,
-                attention_conv: conv(at("attention_conv"))?,
-                mlp_conv: conv(at("mlp_conv"))?,
-                q_proj: uploader.mat_e4m3_part(
-                    quantize,
-                    &at("self_attn.q_proj.weight"),
-                    (whole.q_width(), hidden),
-                    rows(q_width),
-                )?,
-                k_proj: uploader.mat_part(
-                    &at("self_attn.k_proj.weight"),
-                    (whole.kv_width(), hidden),
-                    kv_rows,
-                )?,
-                v_proj: uploader.mat_part(
-                    &at("self_attn.v_proj.weight"),
-                    (whole.kv_width(), hidden),
-                    kv_rows,
-                )?,
+                convs: if laguna {
+                    None
+                } else {
+                    Some(GpuConvs {
+                        attention: conv(at("attention_conv"))?,
+                        mlp: conv(at("mlp_conv"))?,
+                    })
+                },
+                head_gate: if laguna {
+                    Some(uploader.mat_part(
+                        &at("self_attn.g_proj.weight"),
+                        (whole.num_attention_heads, hidden),
+                        Part::Rows(rank * heads, heads),
+                    )?)
+                } else {
+                    None
+                },
+                q_proj,
+                k_proj,
+                v_proj,
                 o_proj: uploader.mat_e4m3_part(
                     quantize,
                     &at("self_attn.o_proj.weight"),
@@ -341,7 +405,30 @@ impl GpuDflash2 {
                 )?,
             });
         }
-        let codebook = config.vocab_size * config.selector_rank;
+        let tap_norms = if laguna {
+            let mut gains = Vec::with_capacity(config.feature_width() * 2);
+            for tap in 0..config.target_layer_ids.len() {
+                gains.extend(uploader.read(&format!("aux_hidden_norms.{tap}.weight"), hidden * 2)?);
+            }
+            Some(uploader.bytes(&gains)?)
+        } else {
+            None
+        };
+        let selector = if laguna {
+            None
+        } else {
+            let codebook = config.vocab_size * config.selector_rank;
+            Some(GpuSelector {
+                hidden_projection: uploader.mat(
+                    "candidate_selector.hidden_projection.weight",
+                    config.selector_rank,
+                    hidden,
+                )?,
+                predecessor: uploader
+                    .vector("candidate_selector.predecessor_codebook", codebook)?,
+                successor: uploader.vector("candidate_selector.successor_codebook", codebook)?,
+            })
+        };
         Ok(Self {
             kernels,
             head: *head,
@@ -349,13 +436,8 @@ impl GpuDflash2 {
             hidden_norm: uploader.vector("hidden_norm.weight", hidden)?,
             norm: uploader.vector("norm.weight", hidden)?,
             layers,
-            hidden_projection: uploader.mat(
-                "candidate_selector.hidden_projection.weight",
-                config.selector_rank,
-                hidden,
-            )?,
-            predecessor: uploader.vector("candidate_selector.predecessor_codebook", codebook)?,
-            successor: uploader.vector("candidate_selector.successor_codebook", codebook)?,
+            tap_norms,
+            selector,
             config,
             world,
         })
@@ -369,17 +451,23 @@ impl GpuDflash2 {
 
     /// Frees the drafter's device buffers; nothing may run on them after.
     pub fn free(&self, cuda: &Cuda) {
-        let mut buffers = vec![
-            &self.fc.pointer,
-            &self.hidden_norm,
-            &self.norm,
-            &self.hidden_projection.pointer,
-            &self.predecessor,
-            &self.successor,
-        ];
+        let mut buffers = vec![&self.fc.pointer, &self.hidden_norm, &self.norm];
+        buffers.extend(&self.tap_norms);
+        if let Some(selector) = &self.selector {
+            buffers.extend([
+                &selector.hidden_projection.pointer,
+                &selector.predecessor,
+                &selector.successor,
+            ]);
+        }
         for layer in &self.layers {
-            for conv in [&layer.attention_conv, &layer.mlp_conv] {
-                buffers.extend([&conv.base, &conv.projection.weight, &conv.projection.scales]);
+            if let Some(convs) = &layer.convs {
+                for conv in [&convs.attention, &convs.mlp] {
+                    buffers.extend([&conv.base, &conv.projection.weight, &conv.projection.scales]);
+                }
+            }
+            if let Some(gate) = &layer.head_gate {
+                buffers.push(&gate.pointer);
             }
             for matrix in [
                 &layer.q_proj,
@@ -815,6 +903,9 @@ pub struct DraftScratch {
     features: Deviceptr,
     /// [rows][hidden] The context path's fc output, normed in place.
     context: Deviceptr,
+    /// [rows][hidden] Laguna's context rows normed by one layer's input norm (unused, one float,
+    /// for DFlash 2, whose layers project the context as fc leaves it).
+    context_normed: Deviceptr,
     /// [rows][kv_width] One layer's context keys and values on their way into its ring.
     context_keys: Deviceptr,
     context_values: Deviceptr,
@@ -842,6 +933,8 @@ pub struct DraftScratch {
     activated: Deviceptr,
     /// [block][selector_rank] The mask rows' hidden projections.
     selector: Deviceptr,
+    /// [block][heads] Laguna's per-head attention gates before their softplus.
+    gates: Deviceptr,
     /// [block][head rows] The head's logits for the mask rows.
     logits: Deviceptr,
     /// [block][parts][top_k] The first top-k stage's values and ids.
@@ -875,9 +968,11 @@ impl DraftScratch {
         let mut floats = |elements: usize| floats(elements.max(1));
         let ring = config.ring_positions() * config.kv_width();
         let parts = draft.topk_parts() * config.selector_top_k;
+        let laguna = config.form == DraftForm::Laguna;
         Ok(Self {
             features: floats(rows * config.feature_width())?,
             context: floats(rows * hidden)?,
+            context_normed: floats(if laguna { rows * hidden } else { 0 })?,
             context_keys: floats(rows * config.kv_width())?,
             context_values: floats(rows * config.kv_width())?,
             rings: floats(config.num_hidden_layers * 2 * ring)?,
@@ -895,6 +990,11 @@ impl DraftScratch {
             up: floats(block * config.intermediate_size)?,
             activated: floats(block * config.intermediate_size)?,
             selector: floats(block * config.selector_rank)?,
+            gates: floats(if laguna {
+                block * config.num_attention_heads
+            } else {
+                0
+            })?,
             logits: floats(block * draft.head.rows)?,
             part_values: floats(block * parts)?,
             part_ids: floats(block * parts)?,
@@ -921,10 +1021,11 @@ impl DraftScratch {
     }
 
     /// Every device pointer this chain owns, in the order the later operations expect them.
-    pub fn pointers(&self) -> [&Deviceptr; 25] {
+    pub fn pointers(&self) -> [&Deviceptr; 27] {
         [
             &self.features,
             &self.context,
+            &self.context_normed,
             &self.context_keys,
             &self.context_values,
             &self.rings,
@@ -942,6 +1043,7 @@ impl DraftScratch {
             &self.up,
             &self.activated,
             &self.selector,
+            &self.gates,
             &self.logits,
             &self.part_values,
             &self.part_ids,
@@ -1114,11 +1216,39 @@ impl GpuDflash2 {
         let features = scratch
             .features
             .offset(first_row * config.feature_width() * 4);
+        if let Some(gains) = self.tap_norms {
+            // Laguna norms each captured layer's slice by its own gains before fc, in place:
+            // these rows are read by fc alone.
+            let call = RmsNorm::new(
+                features.0,
+                gains.0,
+                features.0,
+                config.feature_width(),
+                config.rms_norm_eps as f32,
+            )
+            .groups(hidden, false)
+            .call(rows);
+            device.call(self.kernels.rmsnorm, call)?;
+        }
         device.gemv(&self.fc, features, scratch.context, rows)?;
         self.norm(device, scratch.context, self.hidden_norm, rows, hidden)?;
         for (index, layer) in self.layers.iter().enumerate() {
-            device.gemv(&layer.k_proj, scratch.context, scratch.context_keys, rows)?;
-            device.gemv(&layer.v_proj, scratch.context, scratch.context_values, rows)?;
+            // Laguna's layers project the context through their own input norm.
+            let context = if config.form == DraftForm::Laguna {
+                self.norm_into(
+                    device,
+                    scratch.context,
+                    layer.input_norm,
+                    scratch.context_normed,
+                    rows,
+                    hidden,
+                )?;
+                scratch.context_normed
+            } else {
+                scratch.context
+            };
+            device.gemv(&layer.k_proj, context, scratch.context_keys, rows)?;
+            device.gemv(&layer.v_proj, context, scratch.context_values, rows)?;
             self.norm(
                 device,
                 scratch.context_keys,
@@ -1227,7 +1357,14 @@ impl GpuDflash2 {
         let mask_rows = scratch.normed.offset(hidden * 4);
         self.gemv_e4m3(device, &self.head, mask_rows, scratch.logits, edges)?;
         device.mark("d_lm_head")?;
-        device.gemv(&self.hidden_projection, mask_rows, scratch.selector, edges)?;
+        if let Some(selector) = &self.selector {
+            device.gemv(
+                &selector.hidden_projection,
+                mask_rows,
+                scratch.selector,
+                edges,
+            )?;
+        }
         let top_k = config.selector_top_k;
         let parts = self.topk_parts();
         device.launch(
@@ -1317,6 +1454,11 @@ impl GpuDflash2 {
     ) -> Result<(), BackendError> {
         let config = &self.config;
         let block = config.block_size;
+        // Without a selector (Laguna) the walk runs at rank 0: each draft is its row's best
+        // candidate, at confidence 1.
+        let (predecessor, successor) = self.selector.as_ref().map_or((0, 0), |selector| {
+            (selector.predecessor.0, selector.successor.0)
+        });
         device.launch(
             self.kernels.select,
             ((1, 1, 1), (256, 1, 1)),
@@ -1324,8 +1466,8 @@ impl GpuDflash2 {
                 scratch.candidate_ids.0,
                 scratch.candidate_values.0,
                 scratch.selector.0,
-                self.predecessor.0,
-                self.successor.0,
+                predecessor,
+                successor,
                 scratch.drafts.0,
                 scratch.drafts.offset(block * 4).0,
                 u64::from(anchor),
@@ -1364,29 +1506,10 @@ impl GpuDflash2 {
             block,
             hidden,
         )?;
-        self.gemv_e4m3(
-            device,
-            &layer.attention_conv.projection,
-            scratch.normed,
-            scratch.taps,
-            block,
-        )?;
-        self.conv(
-            device,
-            (scratch.normed, scratch.taps),
-            layer.attention_conv.base,
-            scratch.convolved,
-            0,
-        )?;
-        self.gemv_e4m3(
-            device,
-            &layer.q_proj,
-            scratch.convolved,
-            scratch.query,
-            block,
-        )?;
-        device.gemv(&layer.k_proj, scratch.convolved, scratch.keys, block)?;
-        device.gemv(&layer.v_proj, scratch.convolved, scratch.values, block)?;
+        let input = self.conv_in(device, layer.convs.as_ref().map(|c| &c.attention), scratch)?;
+        self.gemv_e4m3(device, &layer.q_proj, input, scratch.query, block)?;
+        device.gemv(&layer.k_proj, input, scratch.keys, block)?;
+        device.gemv(&layer.v_proj, input, scratch.values, block)?;
         self.norm(
             device,
             scratch.query,
@@ -1442,19 +1565,27 @@ impl GpuDflash2 {
                 u64::from(config.causal),
             ],
         )?;
-        self.gemv_e4m3(
+        if let Some(gate) = &layer.head_gate {
+            // Laguna scales each head's output by softplus of its gate from the normed input.
+            let heads = config.num_attention_heads;
+            device.gemv(gate, input, scratch.gates, block)?;
+            device.launch(
+                self.kernels.head_gate,
+                ((heads as u32, block as u32, 1), (128, 1, 1)),
+                &[
+                    scratch.attention.0,
+                    scratch.gates.0,
+                    heads as u64,
+                    config.head_dim as u64,
+                ],
+            )?;
+        }
+        self.conv_out(
             device,
+            layer.convs.as_ref().map(|c| &c.attention),
             &layer.o_proj,
             scratch.attention,
-            scratch.projected,
-            block,
-        )?;
-        self.conv(
-            device,
-            (scratch.projected, scratch.taps),
-            layer.attention_conv.base,
-            scratch.hidden,
-            1,
+            scratch,
         )
     }
 
@@ -1477,9 +1608,36 @@ impl GpuDflash2 {
             block,
             hidden,
         )?;
+        let input = self.conv_in(device, layer.convs.as_ref().map(|c| &c.mlp), scratch)?;
+        self.gemv_e4m3(device, &layer.gate_proj, input, scratch.gate, block)?;
+        self.gemv_e4m3(device, &layer.up_proj, input, scratch.up, block)?;
+        let width = block * config.intermediate_size;
+        let call = calls::swiglu(scratch.gate.0, scratch.up.0, scratch.activated.0, width);
+        device.call(self.kernels.swiglu, call)?;
+        self.conv_out(
+            device,
+            layer.convs.as_ref().map(|c| &c.mlp),
+            &layer.down_proj,
+            scratch.activated,
+            scratch,
+        )
+    }
+
+    /// A sublayer's input from its normed rows in `scratch.normed`: through the opening
+    /// convolution into `scratch.convolved` when the drafter has one, else the normed rows.
+    fn conv_in(
+        &self,
+        device: &impl DraftDevice,
+        conv: Option<&GpuConv>,
+        scratch: &DraftScratch,
+    ) -> Result<Deviceptr, BackendError> {
+        let Some(conv) = conv else {
+            return Ok(scratch.normed);
+        };
+        let block = self.config.block_size;
         self.gemv_e4m3(
             device,
-            &layer.mlp_conv.projection,
+            &conv.projection,
             scratch.normed,
             scratch.taps,
             block,
@@ -1487,32 +1645,32 @@ impl GpuDflash2 {
         self.conv(
             device,
             (scratch.normed, scratch.taps),
-            layer.mlp_conv.base,
+            conv.base,
             scratch.convolved,
             0,
         )?;
-        self.gemv_e4m3(
-            device,
-            &layer.gate_proj,
-            scratch.convolved,
-            scratch.gate,
-            block,
-        )?;
-        self.gemv_e4m3(device, &layer.up_proj, scratch.convolved, scratch.up, block)?;
-        let width = block * config.intermediate_size;
-        let call = calls::swiglu(scratch.gate.0, scratch.up.0, scratch.activated.0, width);
-        device.call(self.kernels.swiglu, call)?;
-        self.gemv_e4m3(
-            device,
-            &layer.down_proj,
-            scratch.activated,
-            scratch.projected,
-            block,
-        )?;
+        Ok(scratch.convolved)
+    }
+
+    /// A sublayer's closing projection of `input` into `scratch.hidden`: through
+    /// `scratch.projected` and the closing convolution when the drafter has one.
+    fn conv_out(
+        &self,
+        device: &impl DraftDevice,
+        conv: Option<&GpuConv>,
+        projection: &GpuMatE4m3,
+        input: Deviceptr,
+        scratch: &DraftScratch,
+    ) -> Result<(), BackendError> {
+        let block = self.config.block_size;
+        let Some(conv) = conv else {
+            return self.gemv_e4m3(device, projection, input, scratch.hidden, block);
+        };
+        self.gemv_e4m3(device, projection, input, scratch.projected, block)?;
         self.conv(
             device,
             (scratch.projected, scratch.taps),
-            layer.mlp_conv.base,
+            conv.base,
             scratch.hidden,
             1,
         )
@@ -1633,42 +1791,67 @@ pub fn drafter_tensor_specs(config: &Dflash2Config) -> Vec<TensorSpec> {
         dtype: DType::BF16,
         shape,
     };
-    let mut specs = vec![
-        spec(
-            "candidate_selector.hidden_projection.weight".to_owned(),
-            vec![config.selector_rank, hidden],
-        ),
-        spec(
-            "candidate_selector.predecessor_codebook".to_owned(),
-            vec![config.vocab_size, config.selector_rank],
-        ),
-        spec(
-            "candidate_selector.successor_codebook".to_owned(),
-            vec![config.vocab_size, config.selector_rank],
-        ),
+    let laguna = config.form == DraftForm::Laguna;
+    let mut specs = Vec::new();
+    if laguna {
+        for tap in 0..config.target_layer_ids.len() {
+            specs.push(spec(format!("aux_hidden_norms.{tap}.weight"), vec![hidden]));
+        }
+    } else {
+        specs.extend([
+            spec(
+                "candidate_selector.hidden_projection.weight".to_owned(),
+                vec![config.selector_rank, hidden],
+            ),
+            spec(
+                "candidate_selector.predecessor_codebook".to_owned(),
+                vec![config.vocab_size, config.selector_rank],
+            ),
+            spec(
+                "candidate_selector.successor_codebook".to_owned(),
+                vec![config.vocab_size, config.selector_rank],
+            ),
+        ]);
+    }
+    specs.extend([
         spec("fc.weight".to_owned(), vec![hidden, config.feature_width()]),
         spec("hidden_norm.weight".to_owned(), vec![hidden]),
         spec("norm.weight".to_owned(), vec![hidden]),
-    ];
+    ]);
     for layer in 0..config.num_hidden_layers {
         let at = |name: &str| format!("layers.{layer}.{name}");
-        for conv in ["attention_conv", "mlp_conv"] {
+        if laguna {
             specs.push(spec(
-                at(&format!("{conv}.base_kernel")),
-                vec![2, config.conv_kernel_size, hidden],
+                at("self_attn.qkv_proj.weight"),
+                vec![config.q_width() + 2 * config.kv_width(), hidden],
             ));
             specs.push(spec(
-                at(&format!("{conv}.kernel_projection.weight")),
-                vec![config.conv_taps_width(), hidden],
+                at("self_attn.g_proj.weight"),
+                vec![config.num_attention_heads, hidden],
             ));
+        } else {
+            for conv in ["attention_conv", "mlp_conv"] {
+                specs.push(spec(
+                    at(&format!("{conv}.base_kernel")),
+                    vec![2, config.conv_kernel_size, hidden],
+                ));
+                specs.push(spec(
+                    at(&format!("{conv}.kernel_projection.weight")),
+                    vec![config.conv_taps_width(), hidden],
+                ));
+            }
+            for (name, width) in [
+                ("self_attn.q_proj.weight", config.q_width()),
+                ("self_attn.k_proj.weight", config.kv_width()),
+                ("self_attn.v_proj.weight", config.kv_width()),
+            ] {
+                specs.push(spec(at(name), vec![width, hidden]));
+            }
         }
         for norm in ["input_layernorm", "post_attention_layernorm"] {
             specs.push(spec(at(&format!("{norm}.weight")), vec![hidden]));
         }
         for (name, shape) in [
-            ("self_attn.q_proj.weight", vec![config.q_width(), hidden]),
-            ("self_attn.k_proj.weight", vec![config.kv_width(), hidden]),
-            ("self_attn.v_proj.weight", vec![config.kv_width(), hidden]),
             ("self_attn.o_proj.weight", vec![hidden, config.q_width()]),
             ("self_attn.q_norm.weight", vec![config.head_dim]),
             ("self_attn.k_norm.weight", vec![config.head_dim]),

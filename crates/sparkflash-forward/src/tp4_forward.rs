@@ -19024,7 +19024,7 @@ fn run_forward_loop(
          -> Result<(), String> {
             use sparkflash_model::drafters::{DraftKind, DraftStack};
             match (class.kind, class.stack) {
-                (DraftKind::Dflash2, _) => {
+                (DraftKind::Dflash2 | DraftKind::Dflash, _) => {
                     let config = sparkflash_model::dflash2::Dflash2Config::from_json(text)
                         .map_err(|error| error.to_string())?;
                     config

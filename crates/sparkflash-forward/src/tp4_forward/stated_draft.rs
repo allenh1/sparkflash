@@ -341,7 +341,7 @@ impl DFlash2Draft {
             vocab_size: values.vocab_size,
         };
         let dflash = GpuDflash2::load(cuda, dir, target, &head, (rank, world))
-            .map_err(|error| format!("stated dflash2: {error}"))?;
+            .map_err(|error| format!("stated DFlash: {error}"))?;
         let [capture_bound] = KernelTable {
             image: Image::Dflash2,
             symbols: [("q4d_capture", Precision::Bf16)],
@@ -396,6 +396,16 @@ impl DFlash2Draft {
 
     fn block_size(&self) -> usize {
         self.dflash.config.block_size.saturating_sub(1)
+    }
+
+    /// The drafter kind this block drafter serves as: DFlash 2, or Laguna's DFlash form.
+    fn kind(&self) -> sparkflash_model::drafters::DraftKind {
+        use sparkflash_model::dflash2::DraftForm;
+        use sparkflash_model::drafters::DraftKind;
+        match self.dflash.config.form {
+            DraftForm::Dflash2 => DraftKind::Dflash2,
+            DraftForm::Laguna => DraftKind::Dflash,
+        }
     }
 
     fn tap_info(&self) -> (Kernel, Deviceptr, Vec<usize>, usize) {
@@ -467,7 +477,7 @@ impl DFlash2Draft {
             let bound = scratch.with_features(self.capture_features);
             self.dflash
                 .commit(&dev, &bound, seg.row0, seg.n, seg.p0)
-                .map_err(|error| format!("stated dflash2 commit: {error}"))?;
+                .map_err(|error| format!("stated DFlash commit: {error}"))?;
             let ring = self.dflash.config.ring_positions();
             let mut spans = self.spans.borrow_mut();
             let span = spans.get(&lane).copied();
@@ -540,7 +550,7 @@ impl DFlash2Draft {
                     first_id,
                     (self.local_cand_v, self.local_cand_i),
                 )
-                .map_err(|error| format!("stated dflash2 score: {error}"))?;
+                .map_err(|error| format!("stated DFlash score: {error}"))?;
             if world > 1 {
                 device.cuda.synchronize()?;
                 let mut lv_bytes = vec![0u8; cand_elems * 4];
@@ -575,7 +585,7 @@ impl DFlash2Draft {
                         world,
                         cand_elems,
                     )
-                    .map_err(|error| format!("stated dflash2 merge: {error}"))?;
+                    .map_err(|error| format!("stated DFlash merge: {error}"))?;
             } else {
                 self.dflash
                     .merge(
@@ -585,11 +595,11 @@ impl DFlash2Draft {
                         1,
                         cand_elems,
                     )
-                    .map_err(|error| format!("stated dflash2 merge: {error}"))?;
+                    .map_err(|error| format!("stated DFlash merge: {error}"))?;
             }
             self.dflash
                 .select(&dev, &scratch, block.anchor)
-                .map_err(|error| format!("stated dflash2 select: {error}"))?;
+                .map_err(|error| format!("stated DFlash select: {error}"))?;
             device.cuda.synchronize()?;
             let mut raw = vec![0u8; 2 * block_size * 4];
             device.cuda.copy_dtoh(&mut raw, &scratch.drafts())?;
@@ -2548,7 +2558,7 @@ impl StatedDraftState {
                 let block = draft.drafts();
                 (StatedDraftKind::Dfly2(Box::new(draft)), block)
             }
-            DraftKind::Dflash2 => {
+            DraftKind::Dflash2 | DraftKind::Dflash => {
                 let dflash = DFlash2Draft::open(device, arena, directory()?, max_rows)?;
                 let block = dflash.block_size().clamp(1, super::rows::R_MAX - 1);
                 (StatedDraftKind::DFlash2(Box::new(dflash)), block)
@@ -2607,7 +2617,7 @@ impl StatedDraftState {
         use sparkflash_model::drafters::DraftKind;
         match &self.kind {
             StatedDraftKind::Mtp(_) | StatedDraftKind::Stage(_) => DraftKind::Mtp,
-            StatedDraftKind::DFlash2(_) => DraftKind::Dflash2,
+            StatedDraftKind::DFlash2(d) => d.kind(),
             StatedDraftKind::Dflare(_) => DraftKind::Dflare,
             StatedDraftKind::Dfly2(_) => DraftKind::Dfly2,
         }
