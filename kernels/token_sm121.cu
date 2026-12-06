@@ -2603,20 +2603,44 @@ extern "C" __global__ void token_copy_rows(float* __restrict__ dst, const float*
 // a projection need not round them in a pass of its own (a value already held reads as itself).
 // The host twin is sparkflash-engine forward/moe.rs stated_expert_body. count values,
 // a thread each.
+__device__ __forceinline__ float token_swiglu_held_value(float gate, float up, float limit) {
+    float g = token_held(gate);
+    float u = token_held(up);
+    if (limit > 0.0f) {
+        g = fminf(g, limit);
+        u = fminf(fmaxf(u, -limit), limit);
+    }
+    const float activated = token_held(__fmul_rn(g, token_sigmoid_ref(g)));
+    return token_held(__fmul_rn(activated, u));
+}
+
 extern "C" __global__ void token_swiglu_held(const float* __restrict__ gate,
                                            const float* __restrict__ up, float* __restrict__ out,
                                            int count, float limit) {
     OPT_PDL_ENTRY();
     for (int index = blockIdx.x * blockDim.x + threadIdx.x; index < count;
          index += blockDim.x * gridDim.x) {
-        float g = token_held(gate[index]);
-        float u = token_held(up[index]);
-        if (limit > 0.0f) {
-            g = fminf(g, limit);
-            u = fminf(fmaxf(u, -limit), limit);
+        out[index] = token_swiglu_held_value(gate[index], up[index], limit);
+    }
+}
+
+// token_swiglu_held over sums a K-sliced projection left in `parts` planes of gate and up,
+// `plane` floats apart (bulk_moe_gate_up_bf16): each value's planes added in plane order from
+// the first, in f32, then held as token_swiglu_held holds its one plane.
+extern "C" __global__ void token_swiglu_held_parts(const float* __restrict__ gate,
+                                                 const float* __restrict__ up,
+                                                 float* __restrict__ out, int count, float limit,
+                                                 int parts, unsigned long long plane) {
+    OPT_PDL_ENTRY();
+    for (int index = blockIdx.x * blockDim.x + threadIdx.x; index < count;
+         index += blockDim.x * gridDim.x) {
+        float g = gate[index];
+        float u = up[index];
+        for (int part = 1; part < parts; ++part) {
+            g = __fadd_rn(g, gate[index + part * plane]);
+            u = __fadd_rn(u, up[index + part * plane]);
         }
-        const float activated = token_held(__fmul_rn(g, token_sigmoid_ref(g)));
-        out[index] = token_held(__fmul_rn(activated, u));
+        out[index] = token_swiglu_held_value(g, u, limit);
     }
 }
 

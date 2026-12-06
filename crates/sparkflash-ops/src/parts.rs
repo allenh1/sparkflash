@@ -1701,6 +1701,7 @@ pub const CATALOGUE: &[PartKernel] = &[
             // the producer's BF16 types.
             sym("token_copy_rows", &[Precision::F32]),
             sym("token_swiglu_held", &[Precision::Bf16]),
+            sym("token_swiglu_held_parts", &[Precision::Bf16]),
             sym("token_combine_held", &[Precision::Bf16]),
             sym("token_combine_held_bf16y", &[Precision::Bf16]),
             sym("token_combine_held_summed", &[Precision::Bf16]),
@@ -2106,6 +2107,10 @@ pub const CATALOGUE: &[PartKernel] = &[
             // band takes it as it stands; the catalogue has no MXFP8 few-row form).
             tc("bulk_moe_gate_up_capped_mx8", &[Precision::MxFp8]),
             tc("bulk_moe_down_mx8", &[Precision::MxFp8]),
+            // Laguna's held BF16 experts (doc 12 L4): the same tile over BF16 weights, every
+            // row count's body (a decode step's rows are the tile's own bits for those rows).
+            tc("bulk_moe_gate_up_bf16", &[Precision::Bf16]),
+            tc("bulk_moe_down_bf16", &[Precision::Bf16]),
             // Their typed forms: the sums and the activation each rounded to BF16.
             tc_tile("bulk_moe_gate_up_capped_typed", &[Precision::NvFp4]),
             tc("bulk_moe_gate_up_capped_mx8_typed", &[Precision::MxFp8]),
@@ -2293,6 +2298,10 @@ pub const CATALOGUE: &[PartKernel] = &[
             // band takes it as it stands; the catalogue has no MXFP8 few-row form).
             tc("bulk_moe_gate_up_capped_mx8", &[Precision::MxFp8]),
             tc("bulk_moe_down_mx8", &[Precision::MxFp8]),
+            // Laguna's held BF16 experts (doc 12 L4): the same tile over BF16 weights, every
+            // row count's body (a decode step's rows are the tile's own bits for those rows).
+            tc("bulk_moe_gate_up_bf16", &[Precision::Bf16]),
+            tc("bulk_moe_down_bf16", &[Precision::Bf16]),
             // Their typed forms: the sums and the activation each rounded to BF16.
             tc_tile("bulk_moe_gate_up_capped_typed", &[Precision::NvFp4]),
             tc("bulk_moe_gate_up_capped_mx8_typed", &[Precision::MxFp8]),

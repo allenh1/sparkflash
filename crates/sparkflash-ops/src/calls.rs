@@ -142,6 +142,30 @@ pub const fn swiglu_held(gate: u64, up: u64, out: u64, count: usize, limit: f32)
     flat(count, [gate, up, out, count as u64, limit.to_bits() as u64])
 }
 
+/// `token_swiglu_held_parts`: [swiglu_held] over `count` values whose gate and up sums a K-sliced
+/// projection left in `parts` planes of `count` floats each, added in plane order.
+#[must_use]
+pub const fn swiglu_held_parts(
+    (gate, up): (u64, u64),
+    out: u64,
+    count: usize,
+    limit: f32,
+    parts: usize,
+) -> Call<7> {
+    flat(
+        count,
+        [
+            gate,
+            up,
+            out,
+            count as u64,
+            limit.to_bits() as u64,
+            parts as u64,
+            count as u64,
+        ],
+    )
+}
+
 /// `token_combine_held`: `rows` tokens' `topk` held expert outputs `y` ([rows][topk][dim]) times
 /// their BF16 weights ([rows][topk]), summed in slot order, rounded and added to the held `shared`
 /// output, as BF16 words at `out` ([combine_held_gated] with no gate and no order).

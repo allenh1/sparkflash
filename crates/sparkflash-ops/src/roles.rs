@@ -1012,12 +1012,13 @@ impl HeldGroupedExperts {
     }
 }
 
-/// The rows [GroupedFp8Experts::run] reads and writes over `count` rows of `top_k` slots.
+/// The rows [GroupedTokenExperts::run] reads and writes over `count` rows of `top_k` slots.
 #[derive(Clone, Copy, Debug)]
-pub struct GroupedFp8Rows {
+pub struct GroupedTokenRows {
     /// `[slots]` i32, the router's choice.
     pub indices: Deviceptr,
-    /// `[count][weight_stride]` f32, each row's routing weights in its first `top_k` entries.
+    /// `[count][weight_stride]` f32, each row's routing weights in its first `top_k` entries
+    /// (unread by the held form, whose combine weighs the rows).
     pub weights: Deviceptr,
     /// `[count][hidden]` f32, the normed rows.
     pub input: Deviceptr,
@@ -1027,36 +1028,54 @@ pub struct GroupedFp8Rows {
     pub items: Deviceptr,
     /// One i32, the plan's item count.
     pub item_count: Deviceptr,
-    /// `[slots][intermediate]` f32 each: the gate's and the up's sums, then the SwiGLU.
+    /// The gate's and the up's f32 sums: `[slots][intermediate]` each, or for the BF16 form one
+    /// such plane a K slice ([GroupedTokenExperts::gate_up_floats] floats each).
     pub gate: Deviceptr,
     /// See [Self::gate].
     pub up: Deviceptr,
-    /// See [Self::gate].
+    /// `[slots][intermediate]` f32, the SwiGLU.
     pub activated: Deviceptr,
-    /// `[slots][hidden]` f32, each slot's down row under its routing weight, as
-    /// [TokenExperts]' plain FP8 down pass writes it for the combine.
+    /// `[slots][hidden]` f32, each slot's down row as [TokenExperts]' pass of the same form
+    /// writes it for the combine: under its routing weight (FP8), or held and unweighted (BF16).
     pub partials: Deviceptr,
 }
 
-/// The plain FP8 routed experts over a prompt chunk on the tensor cores (D95, carried from the
-/// Qwen crate onto the base by doc 11 C2): [TokenExperts]' plain FP8 form (E4M3 weights with one
-/// BF16 inverse scale a 128 x 128 tile, the f32 activation) as the grouped MMA on the shared
-/// prefill tile (`bulk_moe_gate_up_fp8` / `bulk_moe_swiglu_fp8` / `bulk_moe_down_fp8`). The
-/// shared plan cuts the chunk's slots into items of [crate::moe::grouped::ITEM_ROWS] an expert,
-/// so each expert's weights are read once a chunk. The activation is the tile's two BF16 planes
-/// (head and remainder) and the E4M3 weights are exact in BF16; each projection's sum is f32 in
-/// the tile's order, a different order from the token passes' (a D67 numerics note).
+/// The forms [GroupedTokenExperts] runs: the arithmetic of one of [TokenExperts]' forms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupedTokenForm {
+    /// The plain FP8 form (D95): E4M3 weights with one BF16 inverse scale a 128 x 128 tile, the
+    /// SwiGLU in f32 and each slot's down row weighted.
+    Fp8,
+    /// The held BF16 form (doc 12 L4, D243): BF16 weights, `token_swiglu_held` over the gate's
+    /// and the up's sums (held on the read, clamped where the release clamps) and each slot's
+    /// down row rounded to BF16 and unweighted, for the held combine to weigh.
+    Bf16Held,
+}
+
+/// Routed experts on the tensor cores at any row count: one of [TokenExperts]' forms as the
+/// grouped MMA on the shared prefill tile. The shared plan cuts the slots into items of
+/// [crate::moe::grouped::ITEM_ROWS] an expert, so each expert's weights are read once a pass.
+/// The plain FP8 form (D95, carried from the Qwen crate onto the base by doc 11 C2) runs
+/// `bulk_moe_gate_up_fp8` / `bulk_moe_swiglu_fp8` / `bulk_moe_down_fp8`; the held BF16 form
+/// (Laguna's token route) `bulk_moe_gate_up_bf16` / `token_swiglu_held_parts` /
+/// `bulk_moe_down_bf16`, its gate and up in one launch over the layer's K slices
+/// ([Self::slices]), which `token_swiglu_held_parts` adds in order.
+/// Gate and up read the f32 activation as the tile's two BF16 planes (head and remainder) and
+/// E4M3 or BF16 weights, exact in BF16; each projection's sum is f32 in the tile's order, a
+/// different order from the token passes' (a D67 numerics note). The tile computes each row
+/// from its own activation alone, so a decode lane's rows do not change with the rows beside it.
 #[derive(Clone, Copy, Debug)]
-pub struct GroupedFp8Experts {
+pub struct GroupedTokenExperts {
     plan: Bound,
     gate_up: Bound,
     swiglu: Bound,
     down: Bound,
+    form: GroupedTokenForm,
 }
 
-impl GroupedFp8Experts {
-    /// The passes.
-    pub const TABLE: KernelTable<3> = KernelTable {
+impl GroupedTokenExperts {
+    /// The plain FP8 passes.
+    pub const FP8: KernelTable<3> = KernelTable {
         image: Image::BulkPrefill,
         symbols: [
             ("bulk_moe_gate_up_fp8", Precision::Fp8E4M3),
@@ -1064,47 +1083,163 @@ impl GroupedFp8Experts {
             ("bulk_moe_down_fp8", Precision::Fp8E4M3),
         ],
     };
-    /// The tile's columns and its K block: every width a 128 x 128 scale tile covers whole.
-    const TILE: usize = 128;
+    /// The held BF16 form's gate/up and down passes.
+    pub const BF16_HELD: KernelTable<2> = KernelTable {
+        image: Image::BulkPrefill,
+        symbols: [
+            ("bulk_moe_gate_up_bf16", Precision::Bf16),
+            ("bulk_moe_down_bf16", Precision::Bf16),
+        ],
+    };
+    /// The held BF16 form's SwiGLU: the stated stacks' held activation over the K slices' sums.
+    pub const HELD_SWIGLU: KernelTable<1> = KernelTable {
+        image: Image::Token,
+        symbols: [("token_swiglu_held_parts", Precision::Bf16)],
+    };
+    /// The most K slices a BF16 gate/up takes.
+    const MAX_SLICES: usize = 4;
+    /// The fewest 32-column K stages a slice keeps.
+    const MIN_SLICE_STAGES: usize = 16;
+    /// An FP8 width's unit: every width a 128 x 128 scale tile covers whole.
+    const FP8_TILE: usize = 128;
+    /// A BF16 width's unit: the tile's 32-column K stage and column tile.
+    const BF16_STAGE: usize = 32;
 
-    /// Opens the plan and the passes.
+    /// Opens the plan and `form`'s passes.
     ///
     /// # Errors
     /// As [KernelTable::load].
-    pub fn open(cuda: &Cuda) -> Result<Self, String> {
+    pub fn open(cuda: &Cuda, form: GroupedTokenForm) -> Result<Self, String> {
         let [plan] = ScaledExperts::PLAN.load(cuda)?;
-        let [gate_up, swiglu, down] = Self::TABLE.load(cuda)?;
+        let (gate_up, swiglu, down) = match form {
+            GroupedTokenForm::Fp8 => {
+                let [gate_up, swiglu, down] = Self::FP8.load(cuda)?;
+                (gate_up, swiglu, down)
+            }
+            GroupedTokenForm::Bf16Held => {
+                let [gate_up, down] = Self::BF16_HELD.load(cuda)?;
+                let [swiglu] = Self::HELD_SWIGLU.load(cuda)?;
+                (gate_up, swiglu, down)
+            }
+        };
         Ok(Self {
             plan,
             gate_up,
             swiglu,
             down,
+            form,
         })
     }
 
-    /// Whether the tile covers an expert of `hidden` and `intermediate` on this rank, at most
-    /// [crate::moe::MAX_EXPERTS] of them.
+    /// The form the passes run.
     #[must_use]
-    pub const fn fits(hidden: usize, intermediate: usize, experts: usize) -> bool {
-        hidden.is_multiple_of(Self::TILE)
-            && intermediate.is_multiple_of(Self::TILE)
+    pub const fn form(&self) -> GroupedTokenForm {
+        self.form
+    }
+
+    /// Whether `form`'s tile covers an expert of `hidden` and `intermediate` on this rank, at
+    /// most [crate::moe::MAX_EXPERTS] of them.
+    #[must_use]
+    pub const fn fits(
+        form: GroupedTokenForm,
+        hidden: usize,
+        intermediate: usize,
+        experts: usize,
+    ) -> bool {
+        let unit = match form {
+            GroupedTokenForm::Fp8 => Self::FP8_TILE,
+            GroupedTokenForm::Bf16Held => Self::BF16_STAGE,
+        };
+        hidden.is_multiple_of(unit)
+            && intermediate.is_multiple_of(unit)
             && intermediate > 0
             && experts <= crate::moe::MAX_EXPERTS
     }
 
+    /// The K slices the BF16 form's gate and up split a `hidden`-wide sum into: the most, up to
+    /// [Self::MAX_SLICES], that cut the 32-column stages evenly and leave each slice at least
+    /// [Self::MIN_SLICE_STAGES]. Fixed by the shape and never by the rows, so a value sums the
+    /// same way in a prompt chunk, a verify block and a decode step, and a lane's rows stay its
+    /// own. The FP8 form takes one.
+    #[must_use]
+    pub const fn slices(&self, hidden: usize) -> usize {
+        if matches!(self.form, GroupedTokenForm::Fp8) {
+            return 1;
+        }
+        let stages = hidden / Self::BF16_STAGE;
+        let mut slices = Self::MAX_SLICES;
+        while slices > 1
+            && !(stages.is_multiple_of(slices) && stages / slices >= Self::MIN_SLICE_STAGES)
+        {
+            slices /= 2;
+        }
+        slices
+    }
+
+    /// The floats [GroupedTokenRows::gate] and [GroupedTokenRows::up] each hold for `slots`
+    /// slots: a `[slots][intermediate]` plane a K slice.
+    #[must_use]
+    pub const fn gate_up_floats(&self, slots: usize, hidden: usize, intermediate: usize) -> usize {
+        slots * intermediate * self.slices(hidden)
+    }
+
+    /// The rows an item holds and the most items `slots` slots over `experts` experts cut into
+    /// (the item list [GroupedTokenRows::items] holds four words each). The FP8 form cuts the
+    /// D95 walk's 32-row items; the BF16 form the tile's whole 128 rows
+    /// ([crate::tiled::ITEM_ROWS]), so a prompt chunk reads an expert's weights once a 128 of its
+    /// slots.
+    #[must_use]
+    pub const fn items(&self, slots: usize, experts: usize) -> (usize, usize) {
+        match self.form {
+            GroupedTokenForm::Fp8 => (
+                crate::moe::grouped::ITEM_ROWS,
+                crate::moe::grouped::items(slots, experts),
+            ),
+            GroupedTokenForm::Bf16Held => (
+                crate::tiled::ITEM_ROWS,
+                crate::tiled::grouped_items(slots, experts),
+            ),
+        }
+    }
+
     /// The plan, gate and up, the SwiGLU and down over `count` rows of `table` (`[experts][6]`
-    /// gate, up and down weights and BF16 tile scales). `rows.partials` gets each slot's
-    /// weighted row; a slot the plan drops is zeroed.
+    /// gate, up and down weights and their tile scales, zero words for BF16), the SwiGLU clamped
+    /// at `limit` where the release declares one. `rows.partials` gets each slot's row as the
+    /// form writes it; a slot the plan drops is zeroed.
     ///
     /// # Errors
-    /// A shape the tile does not cover, by name, or the driver's refusal.
+    /// A shape the tile does not cover or a clamp on the FP8 form (whose SwiGLU has none), by
+    /// name, or the driver's refusal.
     pub fn run<L: Launcher + ?Sized>(
         &self,
         cx: &L,
         table: Deviceptr,
-        rows: &GroupedFp8Rows,
+        rows: &GroupedTokenRows,
         shape: ExpertShape,
         count: usize,
+        limit: Option<f32>,
+    ) -> Result<(), BackendError> {
+        let slices = self.slices(shape.hidden);
+        self.run_sliced(cx, table, rows, shape, count, limit, slices)
+    }
+
+    /// [Self::run] over `slices` K slices of the BF16 form's gate and up instead of the layer's
+    /// own: a measurement's hook (the slices change the sums' order, so a serve takes
+    /// [Self::slices]). `rows.gate` and `rows.up` hold `slices` planes.
+    ///
+    /// # Errors
+    /// As [Self::run], and a slice count that does not cut the K stages evenly, or other than one
+    /// on the FP8 form, by name.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_sliced<L: Launcher + ?Sized>(
+        &self,
+        cx: &L,
+        table: Deviceptr,
+        rows: &GroupedTokenRows,
+        shape: ExpertShape,
+        count: usize,
+        limit: Option<f32>,
+        slices: usize,
     ) -> Result<(), BackendError> {
         use crate::moe::grouped;
         let ExpertShape {
@@ -1114,18 +1249,43 @@ impl GroupedFp8Experts {
             intermediate,
             weight_stride,
         } = shape;
-        if !Self::fits(hidden, intermediate, experts) {
+        if !Self::fits(self.form, hidden, intermediate, experts) {
             return Err(BackendError::new(
                 ROLE,
                 format!(
-                    "the grouped FP8 experts' tile does not cover hidden {hidden}, intermediate \
+                    "the grouped {:?} experts' tile does not cover hidden {hidden}, intermediate \
                      {intermediate} and {experts} experts; {EXPERT_WALK_ENV}=items walks them on \
-                     the token passes"
+                     the token passes",
+                    self.form
+                ),
+            ));
+        }
+        if self.form == GroupedTokenForm::Fp8 && limit.is_some() {
+            return Err(BackendError::new(
+                ROLE,
+                format!(
+                    "the grouped FP8 experts' SwiGLU has no clamp; {EXPERT_WALK_ENV}=items walks a \
+                     clamped release on the token passes"
+                ),
+            ));
+        }
+        let stages = hidden / Self::BF16_STAGE;
+        let sliced = match self.form {
+            GroupedTokenForm::Fp8 => slices == 1,
+            GroupedTokenForm::Bf16Held => slices >= 1 && stages.is_multiple_of(slices),
+        };
+        if !sliced {
+            return Err(BackendError::new(
+                ROLE,
+                format!(
+                    "the grouped {:?} experts' gate and up cannot sum hidden {hidden} in {slices} \
+                     K slices",
+                    self.form
                 ),
             ));
         }
         let slots = count * top_k;
-        let items = grouped::items(slots, experts);
+        let (item_rows, items) = self.items(slots, experts);
         let grid_items =
             u32::try_from(items).map_err(|error| BackendError::new(ROLE, error.to_string()))?;
         let slot_rows =
@@ -1135,60 +1295,117 @@ impl GroupedFp8Experts {
             rows.sorted.0,
             (rows.items.0, rows.item_count.0),
             (slots, experts, top_k),
-            grouped::ITEM_ROWS,
+            item_rows,
             items,
         )
         .zeroing(rows.partials.0, hidden);
         cx.launch(self.plan, crate::moe::MoePlanCall::launch(), &plan.args())?;
         let block = (grouped::THREADS, 1, 1);
-        for (matrix, out) in [(0u64, rows.gate), (2, rows.up)] {
-            cx.launch(
+        let columns = |width: usize| width.div_ceil(Self::FP8_TILE) as u32;
+        // A K slice's plane of gate or up.
+        let plane = slots * intermediate;
+        match self.form {
+            GroupedTokenForm::Fp8 => {
+                for (matrix, out) in [(0u64, rows.gate), (2, rows.up)] {
+                    cx.launch(
+                        self.gate_up,
+                        ((columns(intermediate), 1, grid_items), block),
+                        &[
+                            table.0,
+                            rows.items.0,
+                            rows.input.0,
+                            out.0,
+                            intermediate as u64,
+                            hidden as u64,
+                            rows.sorted.0,
+                            top_k as u64,
+                            matrix,
+                            // The slot-row stride.
+                            intermediate as u64,
+                        ],
+                    )?;
+                }
+            }
+            GroupedTokenForm::Bf16Held => cx.launch(
                 self.gate_up,
-                (((intermediate / Self::TILE) as u32, 1, grid_items), block),
+                (
+                    (columns(intermediate), 2 * slices as u32, grid_items),
+                    block,
+                ),
                 &[
                     table.0,
                     rows.items.0,
                     rows.input.0,
-                    out.0,
+                    rows.gate.0,
+                    rows.up.0,
                     intermediate as u64,
                     hidden as u64,
                     rows.sorted.0,
                     top_k as u64,
-                    matrix,
+                    slices as u64,
+                    plane as u64,
+                ],
+            )?,
+        }
+        match self.form {
+            GroupedTokenForm::Fp8 => cx.launch(
+                self.swiglu,
+                (
+                    (intermediate.div_ceil(256).max(1) as u32, slot_rows, 1),
+                    (256, 1, 1),
+                ),
+                &[
+                    rows.gate.0,
+                    rows.up.0,
+                    rows.activated.0,
+                    slots as u64,
                     intermediate as u64,
                 ],
-            )?;
+            )?,
+            GroupedTokenForm::Bf16Held => cx.call(
+                self.swiglu,
+                crate::calls::swiglu_held_parts(
+                    (rows.gate.0, rows.up.0),
+                    rows.activated.0,
+                    plane,
+                    limit.unwrap_or(0.0),
+                    slices,
+                ),
+            )?,
         }
-        cx.launch(
-            self.swiglu,
-            (
-                (intermediate.div_ceil(256).max(1) as u32, slot_rows, 1),
-                (256, 1, 1),
+        let down = ((columns(hidden), 1, grid_items), block);
+        match self.form {
+            GroupedTokenForm::Fp8 => cx.launch(
+                self.down,
+                down,
+                &[
+                    table.0,
+                    rows.items.0,
+                    rows.activated.0,
+                    rows.weights.0,
+                    rows.partials.0,
+                    hidden as u64,
+                    intermediate as u64,
+                    rows.sorted.0,
+                    top_k as u64,
+                    weight_stride as u64,
+                ],
             ),
-            &[
-                rows.gate.0,
-                rows.up.0,
-                rows.activated.0,
-                slots as u64,
-                intermediate as u64,
-            ],
-        )?;
-        cx.launch(
-            self.down,
-            (((hidden / Self::TILE) as u32, 1, grid_items), block),
-            &[
-                table.0,
-                rows.items.0,
-                rows.activated.0,
-                rows.weights.0,
-                rows.partials.0,
-                hidden as u64,
-                intermediate as u64,
-                rows.sorted.0,
-                top_k as u64,
-                weight_stride as u64,
-            ],
-        )
+            GroupedTokenForm::Bf16Held => cx.launch(
+                self.down,
+                down,
+                &[
+                    table.0,
+                    rows.items.0,
+                    rows.activated.0,
+                    rows.partials.0,
+                    hidden as u64,
+                    intermediate as u64,
+                    rows.sorted.0,
+                    top_k as u64,
+                ],
+            ),
+        }
     }
 }
 

@@ -2383,3 +2383,57 @@ extern "C" __global__ __launch_bounds__(OM_THREADS) void bulk_moe_down_fp8(
         0ull, 0, 0, sorted, topk, route, weight_stride);
 }
 
+// ---------------------------------------------------------------------------------------------
+// BF16 routed experts in a BF16 producer's types on the shared 128 x 128 tile (doc 12 L4, D243).
+//
+// Laguna stores its experts as BF16 matrices and its token route's table is the FP8 walk's
+// [gate w, gate s, up w, up s, down w, down s] with zero scale words. The token passes
+// (token_expert_*_bf16_held) read an expert one run of slots at a time on CUDA cores; these run
+// the shared plan's items through the tile, so every row count multiplies on the tensor cores:
+// a prompt chunk's slots in items of BLOCK_MOE_ROWS (the plan cuts them so, and each expert's
+// weights are read once an item), and a decode or verify step's few, whose rows the tile
+// computes each from its own activation alone (a lane's row does not change with the rows beside
+// it).
+//
+// Gate and up run in one launch, grid (width / 128, 2 x slices, items): block y is matrix
+// y / slices (gate, then up) and K slice y % slices. Each reads its slots' token rows as the
+// tile's two BF16 planes (head and remainder, as the f32 input stands) over its slice of the
+// hidden width and writes the slots' unrounded f32 partial rows to its slice's [slots][width]
+// plane of its matrix, `plane` floats a plane. The slices are the layer's, fixed by its shape
+// and not by the rows, so every row count sums a value the same way and a lane's rows stay its
+// own; they put more blocks on a decode step's few items, which alone leave most of the GPU
+// idle while the weights stream. token_swiglu_held_parts, their one reader, adds the slices in
+// order, holds both sums on the read, clamps them where the release does, and rounds the
+// activation as the token pass does. Down reads each slot's held
+// activation row (BF16 values, so the head plane is all of it) and writes the slot's [hidden]
+// row rounded to BF16 and unweighted, as token_expert_down_bf16_held writes it for the held
+// combine. Each sum runs in the tile's K order, a different order from the token passes' (the
+// numerics note D243 records).
+extern "C" __global__ __launch_bounds__(OM_THREADS) void bulk_moe_gate_up_bf16(
+    const unsigned long long* __restrict__ table, const int4* __restrict__ items,
+    const float* __restrict__ a, float* __restrict__ gate, float* __restrict__ up,
+    unsigned int cols, unsigned int inner, const int* __restrict__ sorted, unsigned int topk,
+    unsigned int slices, unsigned long long plane) {
+    OPT_PDL_ENTRY();
+    const unsigned int slice = blockIdx.y % slices;
+    if (blockIdx.y < slices) {
+        shared_prefill_mma_body<SPM_W_BF16, true, true, float, 6, 0, false, true>(
+            a, nullptr, nullptr, table, items, gate, cols, inner, BLOCK_MOE_ROWS, inner, cols,
+            0ull, 0ull, 0, 0, sorted, topk, nullptr, 0, 1.0f, slice, slices, plane);
+    } else {
+        shared_prefill_mma_body<SPM_W_BF16, true, true, float, 6, 2, false, true>(
+            a, nullptr, nullptr, table, items, up, cols, inner, BLOCK_MOE_ROWS, inner, cols,
+            0ull, 0ull, 0, 0, sorted, topk, nullptr, 0, 1.0f, slice, slices, plane);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(OM_THREADS) void bulk_moe_down_bf16(
+    const unsigned long long* __restrict__ table, const int4* __restrict__ items,
+    const float* __restrict__ a, float* __restrict__ out, unsigned int cols, unsigned int inner,
+    const int* __restrict__ sorted, unsigned int topk) {
+    OPT_PDL_ENTRY();
+    shared_prefill_mma_body<SPM_W_BF16, true, false, float, 6, 4, true, false, 0, float, float,
+                            true>(a, nullptr, nullptr, table, items, out, cols, inner,
+                                  BLOCK_MOE_ROWS, inner, cols, 0ull, 0ull, 0, 0, sorted, topk);
+}
+
