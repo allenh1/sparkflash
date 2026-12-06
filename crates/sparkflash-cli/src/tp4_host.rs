@@ -2698,38 +2698,6 @@ struct Tp4Seam {
     wire: Wire,
 }
 
-/// One rank's reduce and gather seams, as a model's `TpRuntime` and `BitGatherHandle` take them.
-pub(crate) type Seams = (
-    Box<dyn sparkflash_engine::parallel_tp::TpCollective>,
-    Box<dyn BitGather>,
-);
-
-/// Both of one rank's seams over one collective, so they share its sequence counter, reducing in
-/// the arithmetic of `wire`.
-pub(crate) fn tp4_seams(
-    rank: usize,
-    world: usize,
-    transport: Option<Box<dyn Transport>>,
-    wire: Wire,
-) -> Seams {
-    let collective = Arc::new(TpCollective::new(world, transport));
-    let reduce = Tp4Seam {
-        rank,
-        world,
-        collective: Arc::clone(&collective),
-        wire,
-    };
-    (
-        Box::new(reduce),
-        Box::new(Tp4Seam {
-            rank,
-            world,
-            collective,
-            wire,
-        }),
-    )
-}
-
 /// The TCP collective of rank `rank` of `peers`, where rank `r` listens on `base_port + r`. A
 /// released-checkpoint run waits long enough for any rank's cold load to reach the collective;
 /// the fixture runs keep the defaults.

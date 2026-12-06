@@ -183,9 +183,8 @@ pub fn carries(stem: &str) -> bool {
 /// The carried ledgers, read once. A file that does not read is a build defect every reader
 /// reports, by name.
 fn carried() -> Result<&'static [(&'static str, &'static ArmLedger)], String> {
-    static LEDGERS: std::sync::OnceLock<
-        Result<Vec<(&'static str, &'static ArmLedger)>, String>,
-    > = std::sync::OnceLock::new();
+    static LEDGERS: std::sync::OnceLock<Result<Vec<(&'static str, &'static ArmLedger)>, String>> =
+        std::sync::OnceLock::new();
     LEDGERS
         .get_or_init(|| {
             SOURCES
@@ -272,11 +271,11 @@ fn parse(stem: &str, text: &str) -> Result<ArmLedger, String> {
     }
     let origin = format!("models/ledgers/{stem}.toml");
     let raw: RawLedger = toml::from_str(text).map_err(|error| format!("{origin}: {error}"))?;
-    if let Some(key) = raw
-        .rows
-        .keys()
-        .find(|key| !Strategy::ALL.iter().any(|strategy| strategy.key() == key.as_str()))
-    {
+    if let Some(key) = raw.rows.keys().find(|key| {
+        !Strategy::ALL
+            .iter()
+            .any(|strategy| strategy.key() == key.as_str())
+    }) {
         return Err(format!(
             "{origin}: {key:?} is no strategy ({})",
             Strategy::ALL.map(Strategy::key).join(", ")
@@ -307,7 +306,6 @@ fn parse(stem: &str, text: &str) -> Result<ArmLedger, String> {
     })
 }
 
-
 impl ArmLedger {
     /// The state this arm declares for `strategy`, if it declares one.
     #[must_use]
@@ -316,6 +314,25 @@ impl ArmLedger {
             .iter()
             .find(|(stated, _)| *stated == strategy)
             .map(|(_, state)| *state)
+    }
+
+    /// Refuses a profile asking for what this ledger states off: `decode.tensor_cores = true`
+    /// where the tensor-core decode row is off, in one message naming the row (doc 11 S2b). A
+    /// ledger states what the serve does, so a switch it holds off is refused, never accepted and
+    /// ignored.
+    ///
+    /// # Errors
+    /// The profile turns on a strategy this ledger states off.
+    pub fn refuse_profile(&self, profile: &crate::ModelProfile) -> Result<(), String> {
+        match self.state(Strategy::TensorCoreDecode) {
+            Some(State::Off(detail)) if profile.decode.tensor_cores == Some(true) => Err(format!(
+                "the {} ledger states tensor-core decode off ({detail}): the tensor-core decode \
+                 route is held back. Unset SPARKFLASH_DECODE_MMA, or set it to off, to run the \
+                 arithmetic the reference describes",
+                self.arm
+            )),
+            _ => Ok(()),
+        }
     }
 
     /// Every strategy this arm leaves out, in ledger order.
@@ -364,7 +381,9 @@ mod tests {
             ("dory1-4b-bf16", "Dory"),
         ] {
             assert!(
-                named_by.iter().any(|(layout, name)| layout == id && *name == arm),
+                named_by
+                    .iter()
+                    .any(|(layout, name)| layout == id && *name == arm),
                 "{id} should print {arm}: {named_by:?}"
             );
         }
@@ -374,8 +393,14 @@ mod tests {
             }
         }
         assert_eq!(of_layout(None).expect("the default").arm, "dense");
-        assert_eq!(for_family("glm5_next").map(|ledger| ledger.arm), Some("GLM"));
-        assert_eq!(for_family("deepseek_v41").map(|ledger| ledger.arm), Some("DeepSeek"));
+        assert_eq!(
+            for_family("glm5_next").map(|ledger| ledger.arm),
+            Some("GLM")
+        );
+        assert_eq!(
+            for_family("deepseek_v41").map(|ledger| ledger.arm),
+            Some("DeepSeek")
+        );
         assert!(for_family("no_such_family").is_none());
     }
 
@@ -392,15 +417,59 @@ mod tests {
         );
     }
 
+    /// A ledger that states tensor-core decode off refuses the switch that turns it on, naming
+    /// the row; one that states it native, or a profile that leaves it unset, serves.
+    #[test]
+    fn a_switch_the_ledger_holds_off_is_refused_by_name() {
+        let mut on = crate::ModelProfile::default();
+        on.decode.tensor_cores = Some(true);
+        let refused = named("glm")
+            .expect("the GLM ledger")
+            .refuse_profile(&on)
+            .expect_err("GLM's decode is the row GEMV");
+        assert!(
+            refused.contains("the GLM ledger states tensor-core decode off"),
+            "{refused}"
+        );
+        assert!(refused.contains("SPARKFLASH_DECODE_MMA"), "{refused}");
+        named("deepseek")
+            .expect("the DeepSeek ledger")
+            .refuse_profile(&on)
+            .expect("DeepSeek decodes on the tensor cores");
+        named("glm")
+            .expect("the GLM ledger")
+            .refuse_profile(&crate::ModelProfile::default())
+            .expect("an unset switch serves");
+    }
+
     #[test]
     fn a_ledger_file_that_misstates_a_row_is_refused_by_name() {
         let text = SOURCES[0].1;
         let missing = text.replace("\ngroup = ", "\n# group = ");
-        assert!(parse("x", &missing).expect_err("missing").contains("leaves group unstated"));
+        assert!(
+            parse("x", &missing)
+                .expect_err("missing")
+                .contains("leaves group unstated")
+        );
         let unknown = format!("{text}speed = {{ native = \"fast\" }}\n");
-        assert!(parse("x", &unknown).expect_err("unknown").contains("\"speed\" is no strategy"));
-        let both = text.replace("\ngroup = { native = ", "\ngroup = { off = \"no\", native = ");
-        assert!(parse("x", &both).expect_err("both").contains("group states one of"));
-        assert!(named("nope").expect_err("unknown stem").contains("names no carried ledger"));
+        assert!(
+            parse("x", &unknown)
+                .expect_err("unknown")
+                .contains("\"speed\" is no strategy")
+        );
+        let both = text.replace(
+            "\ngroup = { native = ",
+            "\ngroup = { off = \"no\", native = ",
+        );
+        assert!(
+            parse("x", &both)
+                .expect_err("both")
+                .contains("group states one of")
+        );
+        assert!(
+            named("nope")
+                .expect_err("unknown stem")
+                .contains("names no carried ledger")
+        );
     }
 }

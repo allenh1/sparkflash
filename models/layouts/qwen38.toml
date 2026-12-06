@@ -34,6 +34,7 @@ family = "qwen4-exp"
 label = "Qwen"
 context_tokens = 262_144
 max_output_tokens = 32_768
+world = 4
 vision = false
 
 [match]

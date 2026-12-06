@@ -355,11 +355,10 @@ fn render(input: &Input) -> String {
         });
     match arm {
         Some(arm) => {
-            let conversion = arm.conversion();
             let _ = writeln!(
                 out,
-                "registered arm: {} (model {}, weights {}, context {}, tokenizer {}, prompt {}, \
-                 conversion TP{} {}, ledger {})",
+                "registered arm: {} (model {}, weights {}, context {}, prompt {}, conversion {}, \
+                 ledger {})",
                 arm.id(),
                 arm.model_id(),
                 if arm.weights().is_empty() {
@@ -368,14 +367,8 @@ fn render(input: &Input) -> String {
                     arm.weights().join(", ")
                 },
                 arm.default_context(),
-                arm.tokenizer().tokenizer_id,
                 crate::arms::prompt_of(arm),
-                conversion.world_size,
-                if conversion.converts() {
-                    "converted"
-                } else {
-                    "direct"
-                },
+                crate::arms::conversion_of(arm.model_id()),
                 arm.ledger().arm
             );
         }

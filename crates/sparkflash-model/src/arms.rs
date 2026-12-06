@@ -14,18 +14,12 @@
 
 //! One entry per serving arm: the registration the console, the ledger and the tests read.
 //!
-//! [ARMS] is the model table, not the serving paths. Each entry names the arm the console prints,
-//! the registry weight selectors it serves, the profile TOML it carries, its default context,
-//! its ledger declaration ([crate::ledger]), the tokenizer it reads, the
-//! converter its checkpoint goes through, the defaults its group serves by, the row the web
-//! console launches it from and the crate and switches the scripts know it by. [crate::MODELS]
-//! remains the registry: an arm's weights are selectors into it, and a test holds every one to a
-//! descriptor.
-//!
-//! A file that would have kept a second arm list reads this table instead: the CLI's codec and
-//! response engine, its group defaults and its converter dispatch, the console's deployment rows,
-//! and (through the tests in `tests/arms.rs`) the launch scripts. The code a family brings (its
-//! codec, its converter, its backend) stays in its own crate; this table names which one answers.
+//! [ARMS] is the model table the console still reads, not the serving paths: the serve reads the
+//! checkpoint's layout (its route, conversion world, ledger and profile, doc 11 S2b). Each entry
+//! names the arm the console prints, the registry weight selectors it serves, the profile TOML it
+//! carries, its default context, its ledger declaration ([crate::ledger]), the row the web console
+//! launches it from and the crate and switches the scripts know it by. S5 replaces the table with
+//! the console's scan.
 
 use crate::descriptor::{
     DEFAULT_WEIGHTS_ID, DORY1_0_4B_BF16_WEIGHTS_ID, DORY1_0_4B_CONTEXT_TOKENS,
@@ -54,65 +48,6 @@ pub mod engine {
     pub const DYNAMIC: &str = "dynamic";
 }
 
-/// The tokenizer an arm reads. Its prompt is the checkpoint's own template or the format its
-/// layout names (D173, doc 11 P6), never the arm's.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Tokenizer {
-    /// The tokenizer's identity: the checkpoint id whose `tokenizer.json` the arm reads.
-    pub tokenizer_id: &'static str,
-}
-
-/// The converter a family's checkpoint goes through. The converters are the families' own code;
-/// the CLI maps each variant to its function.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Converter {
-    /// DeepSeek's resident converter and its manifest.
-    DeepSeek,
-    /// GLM's ranks in the base's converted format (its walk-ordered files went with its crate).
-    Glm,
-    /// Inkling-2's ranks in the base's converted format (its plan-ordered files went with its
-    /// crate).
-    Inkling,
-    /// The base's converted format, for a family that never had another: its ranks are planned
-    /// from its layout's stated splits at the world its registration names.
-    Base,
-    /// No converter: the arm reads the checkpoint's own safetensors (Dory's), so `sparkflash
-    /// convert` refuses it by name. The shared walk's rank files, which nothing read, are retired
-    /// (doc 11 C3a, D205).
-    Direct,
-}
-
-/// How a checkpoint of this arm converts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Conversion {
-    /// The tensor-parallel world the released checkpoint converts at when the operator names
-    /// none.
-    pub world_size: usize,
-    /// The converter the checkpoint goes through.
-    pub converter: Converter,
-    /// The model, as a conversion error names it.
-    pub name: &'static str,
-}
-
-impl Conversion {
-    /// Whether the family converts to rank files at all (rather than serving its safetensors).
-    #[must_use]
-    pub fn converts(&self) -> bool {
-        self.converter != Converter::Direct
-    }
-}
-
-/// The defaults a group of this arm serves by.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GroupDefaults {
-    /// The window the arm's device group admits when the operator names none, when that is
-    /// narrower than the arm's whole window: every rank allocates its KV at the admitted context.
-    pub context: Option<usize>,
-    /// The lanes `serve` steps for a group of this arm when the operator names none. An arm
-    /// whose group serves one request at a time unless told otherwise says 1.
-    pub lanes: usize,
-}
-
 /// The web console's row for an arm: the deployment fields the model registry does not own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Deployment {
@@ -132,31 +67,11 @@ pub struct Deployment {
     pub lane_group: bool,
 }
 
-/// Which serving code boots an arm's checkpoint.
-///
-/// The arm states it, so the serving table cannot disagree with it. No release brings a typed
-/// pack of its own any more (doc 11 C2b): a release is the reference, a family on the base, or
-/// Dory's dynamic path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Route {
-    /// The V4.1 reference/TP4 engine.
-    Reference,
-    /// The dynamic path: the checkpoint's own arm, opened from its configuration.
-    Dynamic,
-    /// The base's engine, serving the checkpoint from its own description: the V4.1 path,
-    /// with no arm crate of its own. The checkpoint's `config.json` is the description, so the
-    /// weights, the plan and the prompt are read from one document ([`Route::Reference`] is the
-    /// base's own family, this is another family on it).
-    Base,
-}
-
 /// Where an arm's code lives and how the scripts name it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Source {
     /// The crate that carries the arm.
     pub crate_name: &'static str,
-    /// The serving code that boots the arm.
-    pub route: Route,
     /// The environment switches (or prefixes of them) that are the arm's own. Every rank of a
     /// group must see the same values, so a group launcher forwards each one.
     pub switches: &'static [&'static str],
@@ -181,33 +96,10 @@ pub trait Arm: Sync {
     fn default_context(&self) -> usize;
     /// The ledger declaration, from its file ([crate::ledger]).
     fn ledger(&self) -> &'static ArmLedger;
-    /// The tokenizer and prompt dialect the arm reads.
-    fn tokenizer(&self) -> Tokenizer;
-    /// How the arm's checkpoint converts.
-    fn conversion(&self) -> Conversion;
-    /// The defaults a group of this arm serves by.
-    fn group(&self) -> GroupDefaults;
-    /// The numerics report that holds the arm's tensor-core decode back, when its decode is the
-    /// row GEMV ([check_profile]); `None` for an arm that takes `decode.tensor_cores`.
-    fn row_decode_report(&self) -> Option<&'static str>;
     /// The web console's row, for an arm the console launches by a registry selector.
     fn deployment(&self) -> Option<Deployment>;
     /// The arm's crate and its own environment switches.
     fn source(&self) -> Source;
-}
-
-/// Refuses a profile `arm` does not serve: `decode.tensor_cores = true` on an arm whose decode
-/// is the row GEMV, in the one message every such arm gives.
-///
-/// # Errors
-/// As [crate::profile::refuse_tensor_core_decode].
-pub fn check_profile(arm: &dyn Arm, profile: &crate::ModelProfile) -> Result<(), String> {
-    match arm.row_decode_report() {
-        Some(report) => {
-            crate::profile::refuse_tensor_core_decode(arm.id(), arm.model_id(), report, profile)
-        }
-        None => Ok(()),
-    }
 }
 
 /// The numerics registry's status for an arm: the same classification `sparkflash arms` prints.
@@ -266,27 +158,6 @@ impl Arm for DeepSeek {
     fn ledger(&self) -> &'static ArmLedger {
         crate::ledger::named("deepseek").expect("the DeepSeek ledger is carried")
     }
-    fn tokenizer(&self) -> Tokenizer {
-        Tokenizer {
-            tokenizer_id: crate::descriptor::DEFAULT_MODEL_ID,
-        }
-    }
-    fn conversion(&self) -> Conversion {
-        Conversion {
-            world_size: 4,
-            converter: Converter::DeepSeek,
-            name: "DeepSeek-V4.1",
-        }
-    }
-    fn group(&self) -> GroupDefaults {
-        GroupDefaults {
-            context: None,
-            lanes: 1,
-        }
-    }
-    fn row_decode_report(&self) -> Option<&'static str> {
-        None
-    }
     fn deployment(&self) -> Option<Deployment> {
         Some(Deployment {
             engine: engine::DEEPSEEK,
@@ -302,7 +173,6 @@ impl Arm for DeepSeek {
     fn source(&self) -> Source {
         Source {
             crate_name: "sparkflash-model-deepseek-v41",
-            route: Route::Reference,
             switches: &[],
         }
     }
@@ -332,27 +202,6 @@ impl Arm for Qwen {
     fn ledger(&self) -> &'static ArmLedger {
         crate::ledger::named("qwen").expect("the Qwen ledger is carried")
     }
-    fn tokenizer(&self) -> Tokenizer {
-        Tokenizer {
-            tokenizer_id: crate::descriptor::QWEN38_FLASH_NEXT_ID,
-        }
-    }
-    fn conversion(&self) -> Conversion {
-        Conversion {
-            world_size: 4,
-            converter: Converter::Base,
-            name: "Qwen3.8-NVFP4",
-        }
-    }
-    fn group(&self) -> GroupDefaults {
-        GroupDefaults {
-            context: None,
-            lanes: GROUP_LANES,
-        }
-    }
-    fn row_decode_report(&self) -> Option<&'static str> {
-        None
-    }
     fn deployment(&self) -> Option<Deployment> {
         Some(Deployment {
             engine: engine::QWEN,
@@ -371,7 +220,6 @@ impl Arm for Qwen {
         Source {
             // The base carries the family (doc 09 S1-S5, doc 11 C1 and C2a).
             crate_name: "sparkflash-model-deepseek-v41",
-            route: Route::Base,
             // The family's settings are the shared switches (profile.rs's ENV_OVERRIDES); its
             // old SPARKFLASH_QWEN4_ names are refused with their shared names (D229).
             switches: &[],
@@ -403,27 +251,6 @@ impl Arm for QwenFp8 {
     fn ledger(&self) -> &'static ArmLedger {
         crate::ledger::named("qwen").expect("the Qwen ledger is carried")
     }
-    fn tokenizer(&self) -> Tokenizer {
-        Tokenizer {
-            tokenizer_id: crate::descriptor::QWEN38_FLASH_NEXT_FP8_ID,
-        }
-    }
-    fn conversion(&self) -> Conversion {
-        Conversion {
-            world_size: 4,
-            converter: Converter::Base,
-            name: "Qwen3.8-FP8",
-        }
-    }
-    fn group(&self) -> GroupDefaults {
-        GroupDefaults {
-            context: None,
-            lanes: GROUP_LANES,
-        }
-    }
-    fn row_decode_report(&self) -> Option<&'static str> {
-        None
-    }
     fn deployment(&self) -> Option<Deployment> {
         Some(Deployment {
             engine: engine::QWEN,
@@ -441,7 +268,6 @@ impl Arm for QwenFp8 {
     fn source(&self) -> Source {
         Source {
             crate_name: "sparkflash-model-deepseek-v41",
-            route: Route::Base,
             switches: &[],
         }
     }
@@ -471,27 +297,6 @@ impl Arm for Qwen36 {
     fn ledger(&self) -> &'static ArmLedger {
         crate::ledger::named("qwen").expect("the Qwen ledger is carried")
     }
-    fn tokenizer(&self) -> Tokenizer {
-        Tokenizer {
-            tokenizer_id: crate::descriptor::QWEN36_FLASH_35B_A3B_FP8_ID,
-        }
-    }
-    fn conversion(&self) -> Conversion {
-        Conversion {
-            world_size: 1,
-            converter: Converter::Base,
-            name: "Qwen3.6-FP8",
-        }
-    }
-    fn group(&self) -> GroupDefaults {
-        GroupDefaults {
-            context: None,
-            lanes: GROUP_LANES,
-        }
-    }
-    fn row_decode_report(&self) -> Option<&'static str> {
-        None
-    }
     fn deployment(&self) -> Option<Deployment> {
         Some(Deployment {
             // A 35 GB release: one Spark holds it, so its group is one rank, converted and
@@ -508,7 +313,6 @@ impl Arm for Qwen36 {
     fn source(&self) -> Source {
         Source {
             crate_name: "sparkflash-model-deepseek-v41",
-            route: Route::Base,
             switches: &[],
         }
     }
@@ -542,27 +346,6 @@ impl Arm for Qwen4Moe {
     fn ledger(&self) -> &'static ArmLedger {
         crate::ledger::named("qwen").expect("the Qwen ledger is carried")
     }
-    fn tokenizer(&self) -> Tokenizer {
-        Tokenizer {
-            tokenizer_id: crate::descriptor::QWEN4_35B_A3B_FP8_ID,
-        }
-    }
-    fn conversion(&self) -> Conversion {
-        Conversion {
-            world_size: 1,
-            converter: Converter::Base,
-            name: "Qwen4-MoE",
-        }
-    }
-    fn group(&self) -> GroupDefaults {
-        GroupDefaults {
-            context: None,
-            lanes: GROUP_LANES,
-        }
-    }
-    fn row_decode_report(&self) -> Option<&'static str> {
-        None
-    }
     fn deployment(&self) -> Option<Deployment> {
         // The console does not launch it yet: its launcher rows are per engine selector, and
         // this release has been served only by hand at one rank.
@@ -572,7 +355,6 @@ impl Arm for Qwen4Moe {
         Source {
             // The base carries the family; it has no arm crate of its own.
             crate_name: "sparkflash-model-deepseek-v41",
-            route: Route::Base,
             switches: &[],
         }
     }
@@ -602,27 +384,6 @@ impl Arm for Glm {
     fn ledger(&self) -> &'static ArmLedger {
         crate::ledger::named("glm").expect("the GLM ledger is carried")
     }
-    fn tokenizer(&self) -> Tokenizer {
-        Tokenizer {
-            tokenizer_id: crate::descriptor::GLM53_FLASH_ID,
-        }
-    }
-    fn conversion(&self) -> Conversion {
-        Conversion {
-            world_size: 4,
-            converter: Converter::Glm,
-            name: "GLM-5.3",
-        }
-    }
-    fn group(&self) -> GroupDefaults {
-        GroupDefaults {
-            context: None,
-            lanes: GROUP_LANES,
-        }
-    }
-    fn row_decode_report(&self) -> Option<&'static str> {
-        Some("docs/numerics/glm53/v3-gemv.md")
-    }
     fn deployment(&self) -> Option<Deployment> {
         Some(Deployment {
             engine: engine::GLM,
@@ -641,7 +402,6 @@ impl Arm for Glm {
             // The base crate carries this family's hosted proof (its described_glm
             // test); the family has no arm crate of its own.
             crate_name: "sparkflash-model-deepseek-v41",
-            route: Route::Base,
             // Its per-model names are refused (profile.rs's REFUSED_ENV): the shared prefixes at
             // the top of the launcher's list cover every setting it reads.
             switches: &[],
@@ -673,27 +433,6 @@ impl Arm for Dory {
     fn ledger(&self) -> &'static ArmLedger {
         crate::ledger::named("dory").expect("the Dory ledger is carried")
     }
-    fn tokenizer(&self) -> Tokenizer {
-        Tokenizer {
-            tokenizer_id: crate::descriptor::DORY1_0_4B_BF16_ID,
-        }
-    }
-    fn conversion(&self) -> Conversion {
-        Conversion {
-            world_size: 1,
-            converter: Converter::Direct,
-            name: "Dory",
-        }
-    }
-    fn group(&self) -> GroupDefaults {
-        GroupDefaults {
-            context: None,
-            lanes: 1,
-        }
-    }
-    fn row_decode_report(&self) -> Option<&'static str> {
-        Some("docs/numerics/dory10/v2-gemv.md")
-    }
     fn deployment(&self) -> Option<Deployment> {
         Some(Deployment {
             // The dynamic route opens Dory's device arm when its cubins are present, and its
@@ -711,7 +450,6 @@ impl Arm for Dory {
     fn source(&self) -> Source {
         Source {
             crate_name: "sparkflash-model-dory",
-            route: Route::Dynamic,
             // Its knobs are the profile's; SPARKFLASH_DORY_CUBIN is read when the kernels build.
             switches: &[],
         }
@@ -742,30 +480,6 @@ impl Arm for Inkling {
     fn ledger(&self) -> &'static ArmLedger {
         crate::ledger::named("inkling").expect("the Inkling ledger is carried")
     }
-    fn tokenizer(&self) -> Tokenizer {
-        Tokenizer {
-            tokenizer_id: crate::descriptor::INKLING2_SMALL_ID,
-        }
-    }
-    fn conversion(&self) -> Conversion {
-        Conversion {
-            world_size: 4,
-            converter: Converter::Inkling,
-            name: "Inkling-2-Small",
-        }
-    }
-    fn group(&self) -> GroupDefaults {
-        GroupDefaults {
-            // The release's whole window (1M): the model card's, and the group's rank files plus
-            // its KV fit the four Sparks at it. --context narrows it.
-            context: None,
-            lanes: GROUP_LANES,
-        }
-    }
-    fn row_decode_report(&self) -> Option<&'static str> {
-        // Decode and verify rows take the tensor cores (D160).
-        None
-    }
     fn deployment(&self) -> Option<Deployment> {
         Some(Deployment {
             engine: engine::INKLING,
@@ -785,7 +499,6 @@ impl Arm for Inkling {
             // The base crate carries this family's hosted proof (its described_inkling test);
             // the family has no arm crate of its own.
             crate_name: "sparkflash-model-deepseek-v41",
-            route: Route::Base,
             // Its per-model names are refused (profile.rs's REFUSED_ENV): the shared prefixes at
             // the top of the launcher's list cover every setting it reads.
             switches: &[],
@@ -819,29 +532,6 @@ impl Arm for Dense {
     fn ledger(&self) -> &'static ArmLedger {
         crate::ledger::named("dense").expect("the dense ledger is carried")
     }
-    fn tokenizer(&self) -> Tokenizer {
-        Tokenizer {
-            tokenizer_id: "the checkpoint's tokenizer.json",
-        }
-    }
-    fn conversion(&self) -> Conversion {
-        Conversion {
-            // A checkpoint no registration names converts on the base at one Spark unless the
-            // operator names its group's world (doc 11 C3a).
-            world_size: 1,
-            converter: Converter::Base,
-            name: "the checkpoint",
-        }
-    }
-    fn group(&self) -> GroupDefaults {
-        GroupDefaults {
-            context: None,
-            lanes: GROUP_LANES,
-        }
-    }
-    fn row_decode_report(&self) -> Option<&'static str> {
-        None
-    }
     fn deployment(&self) -> Option<Deployment> {
         None
     }
@@ -850,7 +540,6 @@ impl Arm for Dense {
             // A checkpoint no arm names serves on the base, with its layout derived from its
             // headers (doc 11 C3); the host reference it is judged against is the CLI's.
             crate_name: "sparkflash-model-deepseek-v41",
-            route: Route::Base,
             switches: &["SPARKFLASH_DENSE_DEVICE"],
         }
     }
@@ -947,10 +636,6 @@ mod tests {
             );
             assert!(!ids.contains(&arm.id()), "{} is listed twice", arm.id());
             ids.push(arm.id());
-            assert!(!arm.tokenizer().tokenizer_id.is_empty());
-            assert!(arm.conversion().world_size >= 1);
-            assert!(!arm.conversion().name.is_empty());
-            assert!(arm.group().lanes >= 1, "{} steps no lane", arm.id());
             assert!(
                 arm.source().crate_name.starts_with("sparkflash-model-"),
                 "{} names no model crate",

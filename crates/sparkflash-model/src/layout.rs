@@ -121,6 +121,11 @@ pub struct Layout {
     /// `ledger`: the strategy ledger the serve prints and holds itself to, by file stem (doc 11
     /// S2b, [crate::ledger]). None serves under [crate::ledger::DEFAULT].
     pub ledger: Option<String>,
+    /// `host_reference`: whether the base's host reference (one process, or a group's host twin)
+    /// opens this description (doc 11 S2b, defect 5). Only the reference release's layout says
+    /// so; any other description the base serves is refused there by name rather than served
+    /// as another release's arithmetic.
+    pub host_reference: bool,
 }
 
 /// How a release's forward is scheduled, as its layout states it (doc 11 S1b, D227).
@@ -728,6 +733,8 @@ struct RawLayout {
     profile: Option<String>,
     #[serde(default)]
     ledger: Option<String>,
+    #[serde(default)]
+    host_reference: bool,
 }
 
 /// `[image]`, as the file spells it.
@@ -890,6 +897,7 @@ struct RawRelease {
     label: String,
     context_tokens: usize,
     max_output_tokens: usize,
+    world: usize,
     vision: bool,
     #[serde(default = "stated_true")]
     reasoning_effort: bool,
@@ -919,6 +927,9 @@ pub struct Release {
     pub context_tokens: usize,
     /// The protocol upper bound on one request's generated tokens.
     pub max_output_tokens: usize,
+    /// The group world the release converts at and the console launches it on when the operator
+    /// names none (doc 11 S2b): the fewest Sparks its weights and window fit.
+    pub world: usize,
     /// Whether the release serves images.
     pub vision: bool,
     /// Whether the release's prompt takes a reasoning effort.
@@ -936,10 +947,10 @@ impl Release {
                 ),
             ));
         }
-        if raw.context_tokens == 0 || raw.max_output_tokens == 0 {
+        if raw.context_tokens == 0 || raw.max_output_tokens == 0 || raw.world == 0 {
             return Err(LayoutError::invalid(
                 origin,
-                "[release] context_tokens and max_output_tokens are positive",
+                "[release] context_tokens, max_output_tokens and world are positive",
             ));
         }
         if raw.max_output_tokens > raw.context_tokens {
@@ -958,6 +969,7 @@ impl Release {
             label: raw.label,
             context_tokens: raw.context_tokens,
             max_output_tokens: raw.max_output_tokens,
+            world: raw.world,
             vision: raw.vision,
             reasoning_effort: raw.reasoning_effort,
         })
@@ -1592,6 +1604,7 @@ impl Layout {
                 }
                 ledger => ledger,
             },
+            host_reference: raw.host_reference,
         })
     }
 
@@ -4088,6 +4101,23 @@ impl LayoutSet {
             }),
         }
     }
+}
+
+/// The shipped layout stating the release `query` names, if any: a served id, weight selector or
+/// id leaf, or a family one release has ([crate::find_model]).
+#[must_use]
+pub fn of_release(query: &str) -> Option<Layout> {
+    let id = &crate::find_model(query)?.id;
+    LayoutSet::shipped()
+        .ok()?
+        .layouts
+        .into_iter()
+        .find(|layout| {
+            layout
+                .release
+                .as_ref()
+                .is_some_and(|release| &release.id == id)
+        })
 }
 
 /// The one layout that describes architecture, if any.

@@ -16,8 +16,8 @@
 //! and the crate an arm's code lives in.
 //!
 //! `--list` reads `sparkflash_model::ARMS`, the one model table: the console id, the registry
-//! weight selectors, the default context, the tokenizer, the prompt its layout states, the conversion
-//! defaults and the ledger pointer. `--ledger` reads the ledger files the binary carries
+//! weight selectors, the default context, the prompt and the conversion its layout states, and
+//! the ledger pointer. `--ledger` reads the ledger files the binary carries
 //! (`models/ledgers/*.toml`, `sparkflash_model::ledger`), the same declaration a serve prints and
 //! holds itself to at boot, so the gap table is a preview of the boot line and not a second
 //! hand-kept list. No device is opened: an arm with no checkpoint and
@@ -57,27 +57,40 @@ pub fn prompt_of(arm: &dyn Arm) -> String {
     }
 }
 
-/// Render the arm table as Markdown: one row an entry in `sparkflash_model::ARMS`.
+/// How `sparkflash convert` takes the release `model_id`, from its layout: the release's world and
+/// whether its weights are converted (every schedule but the recurrence, which reads its
+/// safetensors directly). A model no layout releases converts as a derived registration at TP4.
+#[must_use]
+pub fn conversion_of(model_id: &str) -> String {
+    match sparkflash_model::layout::of_release(model_id) {
+        Some(layout) => format!(
+            "TP{} {}",
+            layout.release.as_ref().map_or(4, |release| release.world),
+            if layout.schedule == sparkflash_model::Schedule::Recurrence {
+                "direct"
+            } else {
+                "converted"
+            }
+        ),
+        None => "TP4 converted".to_owned(),
+    }
+}
+
+/// Render the arm table as Markdown: one row an entry in `sparkflash_model::ARMS`. A release's
+/// tokenizer is its checkpoint's own `tokenizer.json`.
 #[must_use]
 pub fn render_arms() -> String {
-    let mut out = String::from(
-        "| arm | model id | weights | context | tokenizer | prompt | conversion | ledger |\n",
-    );
-    out.push_str("| :-- | :-- | :-- | :-- | :-- | :-- | :-- | :-- |\n");
+    let mut out =
+        String::from("| arm | model id | weights | context | prompt | conversion | ledger |\n");
+    out.push_str("| :-- | :-- | :-- | :-- | :-- | :-- | :-- |\n");
     for arm in ARMS {
         let weights = if arm.weights().is_empty() {
             "the checkpoint".to_owned()
         } else {
             arm.weights().join(", ")
         };
-        let conversion = arm.conversion();
-        let converts = if conversion.converts() {
-            "converted"
-        } else {
-            "direct"
-        };
         out.push_str(&format!(
-            "| {} | {} | {} | {} | {} | {} | TP{} {} | {} |\n",
+            "| {} | {} | {} | {} | {} | {} | {} |\n",
             arm.id(),
             arm.model_id(),
             weights.replace('|', "\\|"),
@@ -86,10 +99,8 @@ pub fn render_arms() -> String {
             } else {
                 arm.default_context().to_string()
             },
-            arm.tokenizer().tokenizer_id,
             prompt_of(*arm),
-            conversion.world_size,
-            converts,
+            conversion_of(arm.model_id()),
             arm.ledger().arm,
         ));
     }
@@ -140,7 +151,12 @@ fn weights_of(stem: &str) -> Vec<String> {
         .layouts()
         .iter()
         .filter(|layout| layout.ledger.as_deref().unwrap_or(ledger::DEFAULT) == stem)
-        .filter_map(|layout| layout.release.as_ref().map(|release| release.weights.clone()))
+        .filter_map(|layout| {
+            layout
+                .release
+                .as_ref()
+                .map(|release| release.weights.clone())
+        })
         .collect()
 }
 

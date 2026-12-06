@@ -32,6 +32,7 @@ family = "inkling2"
 label = "Inkling"
 context_tokens = 1_048_576
 max_output_tokens = 1_048_576
+world = 4
 vision = true
 
 [match]

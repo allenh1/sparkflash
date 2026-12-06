@@ -7,13 +7,19 @@ use futures::StreamExt;
 use super::*;
 
 /// The group flags over a Qwen3.6 FP8 checkpoint (its released config.json in a temporary
-/// directory), with `extra` after them.
+/// directory), as a device group (`--tp4-device`, which the base's lanes need: the host twin opens
+/// only DeepSeek's description), with `extra` after them.
 fn qwen36_group_args(extra: &[&str]) -> (tempfile::TempDir, Vec<String>) {
     const QWEN36: &str = include_str!("../../../../models/configs/qwen36_35b_a3b_fp8.hf.json");
     let directory = tempfile::tempdir().expect("a temporary checkpoint");
     std::fs::write(directory.path().join(CHECKPOINT_CONFIG_NAME), QWEN36).expect("write");
     let shown = directory.path().display().to_string();
-    let args = tp4_args(extra)
+    let device: &[&str] = if extra.contains(&"--tp4-device") {
+        &[]
+    } else {
+        &["--tp4-device", "/tmp/tp4-cubins"]
+    };
+    let args = tp4_args(&[device, extra].concat())
         .into_iter()
         .map(|arg| {
             if arg == "/tmp/tp4-checkpoint" {
@@ -83,7 +89,6 @@ fn the_serve_module_builds_its_app_state_once_and_names_the_descriptor() {
             "serve/kv_pool.rs",
             include_str!("../../src/serve/kv_pool.rs"),
         ),
-        ("serve/pack.rs", include_str!("../../src/serve/pack.rs")),
         (
             "serve/recurrence.rs",
             include_str!("../../src/serve/recurrence.rs"),
@@ -172,12 +177,27 @@ fn a_file_in_the_checkpoint_names_its_directory() {
     let dir = tempfile::tempdir().expect("tempdir");
     let file = dir.path().join(CHECKPOINT_CONFIG_NAME);
     std::fs::write(&file, "{}").expect("write");
-    assert_eq!(pack::checkpoint_directory(&file), dir.path());
-    assert_eq!(pack::checkpoint_directory(dir.path()), dir.path());
+    assert_eq!(
+        sparkflash_serve::tp4::checkpoint_directory(&file),
+        dir.path()
+    );
+    assert_eq!(
+        sparkflash_serve::tp4::checkpoint_directory(dir.path()),
+        dir.path()
+    );
+}
+
+/// The release a checkpoint directory's own `config.json` names.
+fn released_id(directory: &std::path::Path) -> Option<&'static str> {
+    let text = std::fs::read_to_string(directory.join(CHECKPOINT_CONFIG_NAME)).ok()?;
+    let architecture = sparkflash_model::Architecture::from_json(&text).ok()?;
+    sparkflash_model::find_model_for(&architecture)
+        .expect("one release")
+        .map(|release| release.id.as_str())
 }
 
 #[test]
-fn a_checkpoint_names_its_pack_from_its_own_config() {
+fn a_checkpoint_names_its_release_from_its_own_config() {
     const GLM: &str = include_str!("../../../../models/configs/glm53_flash.hf.json");
     const QWEN: &str = include_str!("../../../../models/configs/qwen38_flash_next_nvfp4.hf.json");
     const QWEN_FP8: &str = include_str!("../../../../models/configs/qwen38_flash_next_fp8.hf.json");
@@ -190,23 +210,22 @@ fn a_checkpoint_names_its_pack_from_its_own_config() {
     let glm = tempfile::tempdir().expect("tempdir");
     std::fs::write(glm.path().join(CHECKPOINT_CONFIG_NAME), GLM).expect("write");
     assert_eq!(
-        pack::Pack::detect(glm.path()).map(pack::Pack::model_id),
+        released_id(glm.path()),
         Some(sparkflash_model::descriptor::GLM53_FLASH_ID)
     );
 
     let qwen = tempfile::tempdir().expect("tempdir");
     std::fs::write(qwen.path().join(CHECKPOINT_CONFIG_NAME), QWEN).expect("write");
     assert_eq!(
-        pack::Pack::detect(qwen.path()).map(pack::Pack::model_id),
+        released_id(qwen.path()),
         Some(sparkflash_model::descriptor::QWEN38_FLASH_NEXT_ID)
     );
 
-    // The V4.1 document is the default arm's model; detection names it, and the serve path
-    // routes it to the existing reference/TP4 engine rather than a PackArm.
+    // The V4.1 document is the default model; its layout states the host reference.
     let deepseek = tempfile::tempdir().expect("tempdir");
     std::fs::write(deepseek.path().join(CHECKPOINT_CONFIG_NAME), DEEPSEEK).expect("write");
     assert_eq!(
-        pack::Pack::detect(deepseek.path()).map(pack::Pack::model_id),
+        released_id(deepseek.path()),
         Some(sparkflash_model::descriptor::DEFAULT_MODEL_ID)
     );
 

@@ -31,6 +31,7 @@ family = "qwen3.6"
 label = "Qwen"
 context_tokens = 262_144
 max_output_tokens = 32_768
+world = 1
 vision = false
 
 [match]

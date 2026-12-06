@@ -32,8 +32,8 @@
 //! file's index names.
 //!
 //! `--model ORG/REPO` resolves the snapshot through the hub cache. Dispatch is the checkpoint's
-//! own `Architecture` and the converter its family's `sparkflash_model::ARMS` entry names
-//! ([Converter]).
+//! own layout: the world its `[release]` converts at, and its schedule (a recurrent release reads
+//! its safetensors; doc 11 S2b).
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -43,7 +43,7 @@ use serde_json::Value;
 use sparkflash_device::converted::{
     ConvertOptions, convert_checkpoint, inspect_converted_rank, read_index, verify_converted_file,
 };
-use sparkflash_model::{Architecture, Arm as _, Converter, Target};
+use sparkflash_model::{Architecture, Schedule, Target};
 use sparkflash_ops::engine_plan::EnginePlan;
 
 /// Prints one job-progress line for the web control plane and flushes it so the reader sees it
@@ -175,8 +175,8 @@ pub fn run_lines(args: &[&str]) -> Result<Vec<String>, String> {
         }
         return inspect_file(&path, verify_weights);
     }
-    // The world a base-only family's conversion writes (its registration's, or the flag's).
-    let mut base_world: Option<usize> = None;
+    // The world a described checkpoint's conversion writes (the flag's, else its release's).
+    let mut described_world: Option<usize> = None;
     let mut described = false;
 
     let checkpoint_dir = match (checkpoint, model.as_deref()) {
@@ -194,18 +194,34 @@ pub fn run_lines(args: &[&str]) -> Result<Vec<String>, String> {
         described = true;
         let unparsed =
             |error: String| format!("{}: {error}", checkpoint_dir.join("config.json").display());
-        // The plan is the dispatch: the checkpoint's own architecture names its family, and the
-        // family's registration names the converter. A document that does not parse is a
-        // refusal naming the file, never a silent fall-through to DeepSeek's loader.
+        // The plan is the dispatch: the checkpoint's own architecture is matched to its layout.
+        // A document that does not parse is a refusal naming the file, never a silent
+        // fall-through to DeepSeek's loader, and a family with two releases its layouts do not
+        // tell apart is refused before it converts as either (D199).
         let architecture = Architecture::from_checkpoint_dir(&checkpoint_dir)
             .map_err(|error| unparsed(error.to_string()))?;
-        // The registration states how the checkpoint converts: the world the release shards at,
-        // the converter it goes through and what an error calls it. A family with no entry is a
-        // novel one: it converts on the base, from the layout derived from its headers when no
-        // file describes it (doc 11 C3a, D205).
-        let arm = sparkflash_model::arm_for(&architecture).map_err(&unparsed)?;
-        let conversion = arm.map_or(sparkflash_model::Dense.conversion(), |arm| arm.conversion());
-        if arm.is_none() {
+        sparkflash_model::find_model_for(&architecture).map_err(&unparsed)?;
+        // The layout states how the checkpoint converts: the world its release shards at, and
+        // whether it converts at all. A checkpoint no shipped layout describes is a novel one:
+        // it converts on the base, from the layout derived from its headers (doc 11 C3a, D205).
+        let layout = sparkflash_model::layout::matching(&architecture)
+            .map_err(|error| unparsed(error.to_string()))?;
+        let release = layout.as_ref().and_then(|layout| layout.release.as_ref());
+        if let Some(layout) = layout.as_ref()
+            && layout.schedule == Schedule::Recurrence
+        {
+            return Err(format!(
+                "{} is a {} checkpoint, whose release reads its safetensors directly (its layout \
+                 {} states the recurrence schedule): there is nothing to convert; serve it from \
+                 the checkpoint",
+                checkpoint_dir.display(),
+                release.map_or(architecture.family.as_str(), |release| release
+                    .label
+                    .as_str()),
+                layout.id
+            ));
+        }
+        if release.is_none() {
             let value: Value =
                 serde_json::from_str(&checkpoint_config(&checkpoint_dir)?.unwrap_or_default())
                     .map_err(|error| unparsed(error.to_string()))?;
@@ -235,27 +251,15 @@ pub fn run_lines(args: &[&str]) -> Result<Vec<String>, String> {
                 .map_err(&refused)?;
             sparkflash_device::converted::described_classes(&architecture).map_err(&refused)?;
         }
-        let world = world_size.unwrap_or(conversion.world_size);
+        // A novel checkpoint converts at one Spark unless the operator names its group's world.
+        let world = world_size.unwrap_or(release.map_or(1, |release| release.world));
         let config_path = checkpoint_dir.join("config.json");
         let _plan = EnginePlan::from_path(&config_path, Target::Sm121, world, 0)
             .map_err(|error| unparsed(format!("the execution plan: {error}")))?;
-        match conversion.converter {
-            // DeepSeek, GLM and Inkling convert through the base's converter, below, with or
-            // without --base: the flag states what they already do. Inkling's expert stacks split
-            // by the layout's stated intermediate share, read in their stored order.
-            Converter::DeepSeek | Converter::Glm | Converter::Inkling => {}
-            // A family with no converter but the base's: its registration's world (or the
-            // flag's), with or without --base.
-            Converter::Base => base_world = Some(world),
-            Converter::Direct => {
-                return Err(format!(
-                    "{} is a {} checkpoint, whose arm reads its safetensors directly: there is \
-                     nothing to convert; serve it from the checkpoint",
-                    checkpoint_dir.display(),
-                    conversion.name
-                ));
-            }
-        }
+        // Every described checkpoint converts through the base's converter, with or without
+        // --base: the flag states what it already does. Inkling's expert stacks split by the
+        // layout's stated intermediate share, read in their stored order.
+        described_world = Some(world);
     }
     if base && !described {
         return Err(format!(
@@ -263,7 +267,7 @@ pub fn run_lines(args: &[&str]) -> Result<Vec<String>, String> {
             checkpoint_dir.display()
         ));
     }
-    let world_size = base_world.or(world_size).unwrap_or(4);
+    let world_size = described_world.or(world_size).unwrap_or(4);
     let options = ConvertOptions {
         checkpoint_dir,
         output_dir: out_dir.clone(),
