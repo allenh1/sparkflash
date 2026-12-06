@@ -460,9 +460,11 @@ fn an_inkling_row_uses_the_format_and_shape_its_claimed_tensors_state() {
         moe(0).format,
         Some(sparkflash_model::format::StoredFormat::NVFP4_16)
     );
+    // The upper stack's scale is one entry a row of 32 values, so the row says the row-scaled
+    // arrangement rather than the 32 x 32 grid.
     assert_eq!(
         moe(40).format,
-        Some(sparkflash_model::format::StoredFormat::MXFP8_32)
+        Some(sparkflash_model::format::StoredFormat::MXFP8_ROW_32)
     );
 
     let mtp = report

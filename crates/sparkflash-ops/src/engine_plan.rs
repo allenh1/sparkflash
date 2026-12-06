@@ -722,10 +722,20 @@ fn stored_formats(
     // A row-scaled weight's sibling scale is one entry a row, every 32 columns; a block grid's
     // is one a 32 x 32 block. The layout's own shape is the evidence for which arrangement the
     // release stores, since both are E4M3 bytes with a u8 scale stream.
+    // Keyed by the WEIGHT's name and holding the SIBLING SCALE's shape: the question below is
+    // "is this weight's scale one entry a row?". Keying the scale's name with the weight's own
+    // shape made the comparison read a tensor against itself, so every real weight looked like a
+    // grid and the row-scaled branch was dead.
+    let shape_by_name: BTreeMap<&str, &[usize]> = tensors
+        .iter()
+        .map(|tensor| (tensor.name.as_str(), tensor.shape.as_slice()))
+        .collect();
     let mut scale_shapes: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for tensor in &tensors {
-        if let Some(scale_name) = layout_scale_name(&tensor.name) {
-            scale_shapes.insert(scale_name, tensor.shape.clone());
+        if let Some(scale_name) = layout_scale_name(&tensor.name)
+            && let Some(scale) = shape_by_name.get(scale_name.as_str())
+        {
+            scale_shapes.insert(tensor.name.clone(), scale.to_vec());
         }
     }
     let packed = architecture
@@ -771,8 +781,8 @@ fn stored_formats(
                         Some(architecture.quantization.expert_format.stored_format())
                     }
                     LayoutDtype::F8E4M3 => {
-                        let row_scaled = layout_scale_name(&tensor.name)
-                            .and_then(|scale| scale_shapes.get(&scale))
+                        let row_scaled = scale_shapes
+                            .get(&tensor.name)
                             .is_some_and(|scale| is_row_scale(&tensor.shape, scale));
                         Some(if row_scaled {
                             StoredFormat::MXFP8_ROW_32

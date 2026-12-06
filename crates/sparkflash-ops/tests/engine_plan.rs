@@ -1215,3 +1215,29 @@ fn a_non_replicated_qwen_mtp_is_not_a_tp4_global() {
         .find(|requirement| requirement.part == Part::Mtp)
         .expect("the GLM TP4 boot plan carries its replicated MTP stage");
 }
+
+/// Inkling's upper stack stores its routed experts one `ue8m0` scale a row of 32 values, and the
+/// plan must carry that arrangement rather than the 2-D grid: the layout's `w13_weight_scale`
+/// is the evidence, read through the weight's own name.
+#[test]
+fn the_row_scaled_layout_reaches_the_plan_as_the_row_form() {
+    let plan = EnginePlan::from_json(
+        include_str!("../../sparkflash-model-inkling2/config/inkling2_small.hf.json"),
+        Target::Sm121,
+        4,
+        0,
+    )
+    .expect("the Inkling plan");
+    for block in 40..48 {
+        assert_eq!(
+            plan.stored_format(Part::Moe, Some(block)),
+            Some(sparkflash_model::format::StoredFormat::MXFP8_ROW_32),
+            "block {block} is the row-scaled arrangement"
+        );
+    }
+    assert_eq!(
+        plan.stored_format(Part::Moe, Some(0)),
+        Some(sparkflash_model::format::StoredFormat::NVFP4_QWEN_16),
+        "the lower stack is Qwen-convention NVFP4"
+    );
+}
