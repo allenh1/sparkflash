@@ -242,10 +242,16 @@ fn run_lines(args: &[&str]) -> Result<(GateOutcome, PathBuf), String> {
     }
     // The format the configuration declares is the one this gate judges headers against: a
     // 128-tile release is refused here rather than bound as a B12x operand.
-    let config = match crate::plan::installed() {
-        Some(description) => description.values().clone(),
-        None => crate::plan::cached_values().clone(),
+    // `--tensor-index` without `--checkpoint` is a documented form, but the rank geometry and
+    // the declared formats are the plan's: without one this refuses by name rather than reading
+    // a process-global that was never installed (which panics in a release build).
+    let Some(description) = crate::plan::installed() else {
+        return Err(
+            "attn operands: no plan is installed, so the rank geometry has no model description; pass --checkpoint or open the checkpoint first"
+                .to_string(),
+        );
     };
+    let config = description.values().clone();
     let (entries, source) = load_entries(&args, &config)?;
     let plan = ResidentPlan::plan(args.rank, args.world, entries)
         .map_err(|error| format!("plan rank {}: {error}", args.rank))?;

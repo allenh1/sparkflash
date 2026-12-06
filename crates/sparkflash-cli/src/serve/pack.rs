@@ -1435,7 +1435,7 @@ fn serve_group<R: Release>(
         "sparkflash serve: {} TP={} rank 0 on {}; control {}; workers never detokenize",
         R::model_id(),
         tp4.world_size,
-        tp4.peers[0],
+        tp4.peers.first().copied().unwrap_or([127, 0, 0, 1].into()),
         tp4.control_port
     );
     let metrics = driver.metrics();
@@ -1477,12 +1477,13 @@ fn serve_group_lanes<R: Release>(
     let (_, seam) = pack_seam::<R>(options, directory, config)?;
     let (backend, lanes) = open(&rank_config, requested)?;
     let backend = backend.ok_or_else(|| format!("{} rank 0 opened no lanes", R::NAME))?;
+    let peer = tp4.peers.first().copied().unwrap_or([127, 0, 0, 1].into());
     let banner = format!(
         "sparkflash serve: {} TP={} rank 0 on {}; control {}; {} fused lanes; workers never \
          detokenize",
         R::model_id(),
         tp4.world_size,
-        tp4.peers[0],
+        peer,
         tp4.control_port,
         lanes
     );
