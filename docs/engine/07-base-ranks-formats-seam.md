@@ -179,7 +179,7 @@ not one of the shapes the kernel was built for ([128, 576])
 ```
 
 The two-rank split halves the 512-wide expert intermediate to 256, and the instance list has
-rows at 128 and 576 only. World 4 was not attempted, because the harness stops at the first
+rows at 128, 256, 512 and 576. World 4 was not attempted, because the harness stops at the first
 disagreeing world. The host reference for the same checkpoint gave
 
 ```

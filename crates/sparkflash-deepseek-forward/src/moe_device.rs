@@ -1843,7 +1843,9 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
         let staging_started = std::time::Instant::now();
         let base = crate::plan::layer_prefix(layer, "ffn.shared_experts");
         let format = shared_format(layer)?;
-        if !sparkflash_device::arena::reads_b12x(Some(format)) {
+        // This body packs the release's row-major bytes itself (`pack_b12x` below), so the gate
+        // asks the arithmetic it decodes, not the layout the checkpoint stored.
+        if !sparkflash_device::arena::reads_b12x_arithmetic(Some(format)) {
             return Err(err(
                 "device shared expert",
                 format!(

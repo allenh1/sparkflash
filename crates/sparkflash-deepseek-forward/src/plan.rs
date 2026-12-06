@@ -258,13 +258,36 @@ pub fn device_arm_refusal(plan: &EnginePlan) -> Option<String> {
         geometry.experts,
         geometry.top_k,
     );
-    (planned != compiled).then(|| {
-        format!(
+    if planned != compiled {
+        return Some(format!(
             "the device arm's stored combine still compiles the released ({}, {}, {}, {}) A8 row layout; the plan's routed shape is (hidden {}, intermediate {}, experts {}, top-k {}). Run this checkpoint on the host arm (scripts/second-shape.py without --device)",
-            compiled.0, compiled.1, compiled.2, compiled.3,
-            planned.0, planned.1, planned.2, planned.3
-        )
-    })
+            compiled.0,
+            compiled.1,
+            compiled.2,
+            compiled.3,
+            planned.0,
+            planned.1,
+            planned.2,
+            planned.3
+        ));
+    }
+    // The served rows path launches the MXFP4 k3 gate/up and down/combine handles, whose
+    // symbols are fixed catalogue positions, so the plan's routed experts must be the
+    // arithmetic those bodies decode. A row-scaled or 8-bit expert class resolves a Moe
+    // requirement through the catalogue but has no launch here: refusing by name is the
+    // honest gate until the rows path selects its body from the format.
+    let stored = crate::plan::description()
+        .operand(Some(0), Part::Moe)
+        .map(|operand| operand.stored);
+    if let Some(stored) = stored
+        && !stored.same_arithmetic(sparkflash_model::format::StoredFormat::MXFP4_ROW_32)
+    {
+        return Some(format!(
+            "the device rows path launches the MXFP4 k3 expert bodies; the plan stores the routed experts as {} (run this checkpoint on the host arm)",
+            stored.describe()
+        ));
+    }
+    None
 }
 
 /// The released values, built from the checkpoint plan.

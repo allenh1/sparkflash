@@ -814,14 +814,15 @@ impl WeightFormat {
         // The row-scaled arrangement is a distinct stored format whether the producer spells it
         // `mxfp8-row`, `mx-fp8-row` or `fp8` with a row scale.
         if name.contains("row") && (name.contains("fp8") || name.contains("e4m3")) {
-            return Self::MxFp8Row {
-                block: block.unwrap_or(32),
-            };
+            // The row scale is one power of two a 32-value run, whatever block the dense path
+            // declares: a 128-tile release with a row-scaled expert declaration is the writer's
+            // 32-wide plane, and reading `weight_block_size` here made the plan and the
+            // checkpoint disagree about the plane's width.
+            return Self::MxFp8Row { block: 32 };
         }
         if name.contains("mxfp4") {
-            return Self::MxFp4 {
-                block: block.unwrap_or(32),
-            };
+            // MXFP4's block is the arithmetic's 32 values, not the dense declaration's.
+            return Self::MxFp4 { block: 32 };
         }
         if name.contains("mxfp8") {
             // The row-scaled arrangement is a distinct stored format: one power-of-two scale a
