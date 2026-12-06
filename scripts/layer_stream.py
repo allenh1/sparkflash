@@ -116,8 +116,15 @@ class StreamedProducer:
         if experts is not None:
             config._experts_implementation = experts
         self.config = config
-        with torch.device("meta"):
-            self.model = model_class(config)
+        # Built under the checkpoint's dtype, as from_pretrained builds it: parameters take the
+        # default dtype, and tables a module computes in f32 (the rotary frequencies) stay f32.
+        default = torch.get_default_dtype()
+        torch.set_default_dtype(self.dtype)
+        try:
+            with torch.device("meta"):
+                self.model = model_class(config)
+        finally:
+            torch.set_default_dtype(default)
         self.model.eval()
         self.consumed: set[str] = set()
         inner = self.model.model
@@ -125,8 +132,13 @@ class StreamedProducer:
             state, used = layer_state(self.reader, module, prefix, self.dtype)
             materialize(module, state, self.device)
             self.consumed |= used
-        # The rotary module's tables are computed, not stored: rebuild it on the device.
-        inner.rotary_emb = type(inner.rotary_emb)(config=config, device=self.device)
+        # The rotary module's tables are computed, not stored: rebuild it on the device, under
+        # the checkpoint's dtype as above.
+        torch.set_default_dtype(self.dtype)
+        try:
+            inner.rotary_emb = type(inner.rotary_emb)(config=config, device=self.device)
+        finally:
+            torch.set_default_dtype(default)
 
     def layer_inputs(self, embeds: torch.Tensor):
         """The masks and rotary tables `model(input_ids)` would hand each layer type."""

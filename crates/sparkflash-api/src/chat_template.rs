@@ -25,6 +25,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::ops::Range;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use minijinja::value::{Kwargs, Rest, Serde, Value as JinjaValue, ValueKind};
@@ -99,6 +100,7 @@ impl ChatTemplate {
     /// Compiles `source`. A template that does not compile is refused, naming its line.
     pub fn compile(source: &str, clock: Clock) -> Result<Self, String> {
         let source = rewrite_generation_tags(source)?;
+        let self_reads = self_assigned_reads(&source)?;
         let mut env = Environment::new();
         let syntax = minijinja::syntax::SyntaxConfig::builder()
             .trim_blocks(true)
@@ -141,6 +143,7 @@ impl ChatTemplate {
         let variables = template
             .undeclared_variables(false)
             .into_iter()
+            .chain(self_reads)
             .filter(|name| !GLOBALS.contains(&name.as_str()))
             .collect();
         Ok(Self { env, variables })
@@ -197,51 +200,107 @@ fn describe(error: &Error) -> String {
 /// training compile and render the same text. Comments, raw blocks and expressions are skipped.
 pub fn rewrite_generation_tags(source: &str) -> Result<String, String> {
     let mut out = String::with_capacity(source.len());
-    let mut rest = source;
+    let mut at = 0;
+    for tag in statement_tags(source)? {
+        out.push_str(&source[at..tag.start]);
+        let (open, body, close) = tag_parts(&source[tag.clone()]);
+        match body.trim() {
+            "generation" => {
+                let _ = write!(out, "{{%{open} if true {close}%}}");
+            }
+            "endgeneration" => {
+                let _ = write!(out, "{{%{open} endif {close}%}}");
+            }
+            _ => out.push_str(&source[tag.clone()]),
+        }
+        at = tag.end;
+    }
+    out.push_str(&source[at..]);
+    Ok(out)
+}
+
+/// The byte ranges of `source`'s statement tags (`{% ... %}`), in order. Comments, expressions,
+/// raw blocks and the raw tags themselves are skipped.
+fn statement_tags(source: &str) -> Result<Vec<Range<usize>>, String> {
+    let mut tags = Vec::new();
+    let mut at = 0;
     let mut raw = false;
-    while let Some(start) = rest.find('{') {
-        out.push_str(&rest[..start]);
-        rest = &rest[start..];
+    while let Some(found) = source[at..].find('{') {
+        let start = at + found;
+        let rest = &source[start..];
         if rest.starts_with("{#") && !raw {
             let end = rest
                 .find("#}")
                 .ok_or("the chat template has an unclosed {# comment")?;
-            out.push_str(&rest[..end + 2]);
-            rest = &rest[end + 2..];
+            at = start + end + 2;
         } else if rest.starts_with("{{") && !raw {
-            let end = tag_end(rest, "}}").ok_or("the chat template has an unclosed {{")?;
-            out.push_str(&rest[..end]);
-            rest = &rest[end..];
+            at = start + tag_end(rest, "}}").ok_or("the chat template has an unclosed {{")?;
         } else if rest.starts_with("{%") {
-            let end = tag_end(rest, "%}").ok_or("the chat template has an unclosed {%")?;
-            let tag = &rest[..end];
-            let inner = &tag[2..tag.len() - 2];
-            let (open, body) = split_marker_front(inner);
-            let (body, close) = split_marker_back(body);
-            let word = body.trim();
+            let end = start + tag_end(rest, "%}").ok_or("the chat template has an unclosed {%")?;
+            let word = tag_parts(&source[start..end]).1.trim();
             if raw {
-                if word == "endraw" {
-                    raw = false;
-                }
-                out.push_str(tag);
+                raw = word != "endraw";
             } else if word == "raw" {
                 raw = true;
-                out.push_str(tag);
-            } else if word == "generation" {
-                let _ = write!(out, "{{%{open} if true {close}%}}");
-            } else if word == "endgeneration" {
-                let _ = write!(out, "{{%{open} endif {close}%}}");
             } else {
-                out.push_str(tag);
+                tags.push(start..end);
             }
-            rest = &rest[end..];
+            at = end;
         } else {
-            out.push('{');
-            rest = &rest[1..];
+            at = start + 1;
         }
     }
-    out.push_str(rest);
-    Ok(out)
+    Ok(tags)
+}
+
+/// A statement tag's opening marker, body and closing marker (`{%- set x = 1 %}` gives `-`,
+/// ` set x = 1 `, ``).
+fn tag_parts(tag: &str) -> (&str, &str, &str) {
+    let (open, body) = split_marker_front(&tag[2..tag.len() - 2]);
+    let (body, close) = split_marker_back(body);
+    (open, body, close)
+}
+
+/// The inputs a template reads through a `{% set name = expression %}` whose expression reads
+/// `name` itself, as `{% set enable_thinking = enable_thinking | default(true) %}` does, when no
+/// earlier `set` assigned `name`. MiniJinja's `undeclared_variables` marks the target assigned
+/// before it walks the expression, so it misses these reads; each expression is handed to
+/// MiniJinja's own parser here, and only the order of the `set` statements is read from the text.
+fn self_assigned_reads(source: &str) -> Result<BTreeSet<String>, String> {
+    let mut assigned = BTreeSet::new();
+    let mut reads = BTreeSet::new();
+    for tag in statement_tags(source)? {
+        let body = tag_parts(&source[tag]).1.trim();
+        let Some(rest) = body.strip_prefix("set") else {
+            continue;
+        };
+        if !rest.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let rest = rest.trim_start();
+        let name_end = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len());
+        let (name, after) = rest.split_at(name_end);
+        let Some(expression) = after.trim_start().strip_prefix('=') else {
+            continue;
+        };
+        if name.is_empty() || expression.starts_with('=') {
+            continue;
+        }
+        if !assigned.contains(name) {
+            let env = Environment::new();
+            let text = format!("{{{{ {expression} }}}}");
+            let probe = env
+                .template_from_str(&text)
+                .map_err(|error| format!("`set {name}`: {}", describe(&error)))?;
+            if probe.undeclared_variables(false).contains(name) {
+                reads.insert(name.to_string());
+            }
+        }
+        assigned.insert(name.to_string());
+    }
+    Ok(reads)
 }
 
 /// The index just past the `close` that ends the tag opening `text`, skipping quoted strings.
@@ -1014,6 +1073,19 @@ mod tests {
         .unwrap();
         let names: Vec<&str> = template.variables().iter().map(String::as_str).collect();
         assert_eq!(names, vec!["bos_token", "enable_thinking", "messages"]);
+    }
+
+    #[test]
+    fn a_set_that_reads_its_own_name_first_reads_an_input() {
+        // Laguna-S-2.1's shipped template opens this way; a later self-referencing set of a name
+        // already assigned reads the local, and a namespace attribute is no input.
+        let template = ChatTemplate::compile(
+            "{%- set enable_thinking = enable_thinking | default(true) -%}\n{%- set n = 1 %}{% set n = n + 1 %}{% set ns = namespace(k=0) %}{% set ns.k = ns.k + 1 %}{{ '{% set quoted = quoted %}' }}{% if enable_thinking %}{{ n }}{% endif %}",
+            Clock::Fixed(0),
+        )
+        .unwrap();
+        let names: Vec<&str> = template.variables().iter().map(String::as_str).collect();
+        assert_eq!(names, vec!["enable_thinking"]);
     }
 
     #[test]
