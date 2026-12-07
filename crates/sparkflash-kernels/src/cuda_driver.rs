@@ -2850,6 +2850,24 @@ impl Cuda {
         }
     }
 
+    /// Returns `(free_bytes, total_bytes)` of GPU device memory (`cuMemGetInfo_v2`).
+    ///
+    /// # Errors
+    /// Returns an error if the symbol cannot be loaded or `cuMemGetInfo_v2` fails.
+    pub fn mem_info(&self) -> Result<(usize, usize), String> {
+        unsafe {
+            let f: libloading::Symbol<unsafe extern "C" fn(*mut usize, *mut usize) -> CuResult> =
+                self.sym(b"cuMemGetInfo_v2")?;
+            let mut free: usize = 0;
+            let mut total: usize = 0;
+            let r = f(&mut free, &mut total);
+            if r != 0 {
+                return Err(format!("cuMemGetInfo_v2 failed: {r}"));
+            }
+            Ok((free, total))
+        }
+    }
+
     /// Allocates device memory and adds the byte count to the running total.
     pub fn alloc(&self, bytes: usize, total: &mut usize) -> Result<Deviceptr, String> {
         if let Some(refusal) = self.graph_refusal(SegmentOp::Allocation) {
@@ -2861,7 +2879,17 @@ impl Cuda {
             let mut p: CuDeviceptr = 0;
             let r = f(&mut p, bytes);
             if r != 0 {
-                return Err(format!("cuMemAlloc({bytes}) failed: {r}"));
+                let info = self.mem_info().map_or_else(
+                    |_| String::new(),
+                    |(free, total)| format!(" (free {} MiB / total {} MiB)", free >> 20, total >> 20),
+                );
+                if std::env::var_os("SPARKFLASH_SETUP_TRACE").is_some() {
+                    eprintln!(
+                        "cuMemAlloc({bytes}) failed: {r}{info}\n{}",
+                        std::backtrace::Backtrace::force_capture()
+                    );
+                }
+                return Err(format!("cuMemAlloc({bytes}) failed: {r}{info}"));
             }
             *total += bytes;
             note_alloc();
@@ -4580,6 +4608,96 @@ impl Cuda {
             return Err(format!("cuMemcpyHtoDAsync failed: {r}"));
         }
         self.synchronize_stream(stream)
+    }
+
+    /// Queues a copy out of a pinned host slab on a [SideStream] without waiting.
+    ///
+    /// # Errors
+    /// Inside a graph segment, a range outside the slab, or the driver's cuMemcpyHtoDAsync failure code.
+    pub fn copy_htod_async_on_side(
+        &self,
+        side: &SideStream,
+        dst: &Deviceptr,
+        src: &HostMapped,
+        offset: usize,
+        bytes: usize,
+    ) -> Result<(), String> {
+        if let Some(refusal) = self.graph_refusal(SegmentOp::Copy) {
+            return Err(refusal.to_string());
+        }
+        if offset.checked_add(bytes).is_none_or(|end| end > src.len) {
+            return Err(format!(
+                "copy_htod_async_on_side: {offset}+{bytes} is outside the {}-byte slab",
+                src.len
+            ));
+        }
+        // SAFETY: the source range is inside the page-locked `HostMapped` slab (checked above).
+        unsafe {
+            self.copy_htod_async_pinned_on_side(side, dst, src.host.cast::<u8>().add(offset), bytes)
+        }
+    }
+
+    /// Queues an async H2D copy from a caller-owned page-locked host pointer on `side`.
+    ///
+    /// # Safety
+    /// `src..src+bytes` must point into a live page-locked CUDA host allocation that remains valid
+    /// until `side` finishes executing this copy.
+    ///
+    /// # Errors
+    /// Inside a graph segment or the driver's `cuMemcpyHtoDAsync_v2` failure code.
+    pub unsafe fn copy_htod_async_pinned_on_side(
+        &self,
+        side: &SideStream,
+        dst: &Deviceptr,
+        src: *const u8,
+        bytes: usize,
+    ) -> Result<(), String> {
+        if let Some(refusal) = self.graph_refusal(SegmentOp::Copy) {
+            return Err(refusal.to_string());
+        }
+        if bytes == 0 {
+            return Ok(());
+        }
+        let copy: libloading::Symbol<
+            unsafe extern "C" fn(CuDeviceptr, *const c_void, usize, CuStream) -> CuResult,
+        > = self.sym(b"cuMemcpyHtoDAsync_v2")?;
+        let r = unsafe { copy(dst.0, src.cast(), bytes, side.stream) };
+        if r != 0 {
+            return Err(format!("cuMemcpyHtoDAsync failed: {r}"));
+        }
+        self.issued.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Queues an async H2D copy from a caller-owned page-locked host pointer on the default stream.
+    ///
+    /// # Safety
+    /// `src..src+bytes` must point into a live page-locked CUDA host allocation that remains valid
+    /// until the default stream finishes executing this copy.
+    ///
+    /// # Errors
+    /// Inside a graph segment or the driver's `cuMemcpyHtoDAsync_v2` failure code.
+    pub unsafe fn copy_htod_async_pinned(
+        &self,
+        dst: &Deviceptr,
+        src: *const u8,
+        bytes: usize,
+    ) -> Result<(), String> {
+        if let Some(refusal) = self.graph_refusal(SegmentOp::Copy) {
+            return Err(refusal.to_string());
+        }
+        if bytes == 0 {
+            return Ok(());
+        }
+        let copy: libloading::Symbol<
+            unsafe extern "C" fn(CuDeviceptr, *const c_void, usize, *mut c_void) -> CuResult,
+        > = self.sym(b"cuMemcpyHtoDAsync_v2")?;
+        let r = unsafe { copy(dst.0, src.cast(), bytes, std::ptr::null_mut()) };
+        if r != 0 {
+            return Err(format!("cuMemcpyHtoDAsync failed: {r}"));
+        }
+        self.issued.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Queues a copy out of a pinned host slab on a session's stream without waiting.

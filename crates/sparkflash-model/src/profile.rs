@@ -114,6 +114,17 @@ pub struct RuntimeProfile {
     pub arena_hostmapped: Option<bool>,
     /// Verify every weight after loading.
     pub verify_weights: Option<bool>,
+    /// Keep routed experts resident in pinned host memory and cache hot experts in VRAM.
+    pub expert_offload: Option<bool>,
+    /// VRAM budget in MiB for the routed-expert cache (`None` auto-sizes from free VRAM).
+    pub expert_cache_mb: Option<usize>,
+    /// Eviction policy for the VRAM expert cache (`"lfu"`, `"lru"`, `"static"`).
+    pub expert_cache_policy: Option<String>,
+    /// VRAM headroom in MiB reserved outside the expert cache when auto-sizing.
+    pub expert_vram_reserve_mb: Option<usize>,
+    /// Number of full-attention GQA layers whose K/V caches live in pinned host RAM (`HostMapped`)
+    /// rather than VRAM (`None` auto-selects when `expert_offload` is active).
+    pub host_kv_layers: Option<usize>,
     /// Directory holding converted rank files, which must hold this rank's file. Unset, the
     /// checkpoint's own home under `~/.cache/sparkflash/converted` is used when it holds one; `""`
     /// serves from the checkpoint ([sparkflash_weights::home::ConvertedHome]).
@@ -868,6 +879,14 @@ pub const ENV_OVERRIDES: &[(&str, &str)] = &[
     ("SPARKFLASH_ARENA_MMAP", "runtime.arena_mmap"),
     ("SPARKFLASH_ARENA_HOSTMAPPED", "runtime.arena_hostmapped"),
     ("SPARKFLASH_VERIFY_WEIGHTS", "runtime.verify_weights"),
+    ("SPARKFLASH_EXPERT_OFFLOAD", "runtime.expert_offload"),
+    ("SPARKFLASH_EXPERT_CACHE_MB", "runtime.expert_cache_mb"),
+    ("SPARKFLASH_EXPERT_CACHE_POLICY", "runtime.expert_cache_policy"),
+    (
+        "SPARKFLASH_EXPERT_VRAM_RESERVE_MB",
+        "runtime.expert_vram_reserve_mb",
+    ),
+    ("SPARKFLASH_HOST_KV_LAYERS", "runtime.host_kv_layers"),
     ("SPARKFLASH_CONVERTED_DIR", "runtime.converted_dir"),
     ("SPARKFLASH_ROWS", "runtime.rows"),
     ("SPARKFLASH_ROWS_FROM", "runtime.rows_from"),
@@ -1331,6 +1350,7 @@ const BOOL_FIELDS: &[(&str, BoolField)] = &[
         &mut p.runtime.arena_hostmapped
     }),
     ("runtime.verify_weights", |p| &mut p.runtime.verify_weights),
+    ("runtime.expert_offload", |p| &mut p.runtime.expert_offload),
     ("drafter.head_tiled", |p| &mut p.drafter.head_tiled),
     ("drafter.markov_mma", |p| &mut p.drafter.markov_mma),
     ("drafter.moe_dedup", |p| &mut p.drafter.moe_dedup),
@@ -1346,6 +1366,11 @@ const COUNT_FIELDS: &[(&str, CountField)] = &[
     ("runtime.concurrency", |p| &mut p.runtime.concurrency),
     ("runtime.lane_memory_mb", |p| &mut p.runtime.lane_memory_mb),
     ("runtime.mem_floor_gib", |p| &mut p.runtime.mem_floor_gib),
+    ("runtime.expert_cache_mb", |p| &mut p.runtime.expert_cache_mb),
+    ("runtime.expert_vram_reserve_mb", |p| {
+        &mut p.runtime.expert_vram_reserve_mb
+    }),
+    ("runtime.host_kv_layers", |p| &mut p.runtime.host_kv_layers),
     ("runtime.rows", |p| &mut p.runtime.rows),
     ("runtime.rows_from", |p| &mut p.runtime.rows_from),
     ("prefill.chunk", |p| &mut p.prefill.chunk),
@@ -1402,6 +1427,9 @@ const F64_FIELDS: &[(&str, F64Field)] = &[
 /// The text fields an [ENV_OVERRIDES] alias writes.
 const TEXT_FIELDS: &[(&str, TextField)] = &[
     ("runtime.converted_dir", |p| &mut p.runtime.converted_dir),
+    ("runtime.expert_cache_policy", |p| {
+        &mut p.runtime.expert_cache_policy
+    }),
     ("speculation.drafter", |p| &mut p.speculation.drafter),
     ("speculation.batch_spec_cost", |p| {
         &mut p.speculation.batch_spec_cost
@@ -1874,6 +1902,17 @@ impl ModelProfile {
         row!("runtime.concurrency", self.runtime.concurrency);
         row!("runtime.kv_budget_gib", self.runtime.kv_budget_gib);
         row!("runtime.device", self.runtime.device);
+        row!("runtime.expert_offload", self.runtime.expert_offload);
+        row!("runtime.expert_cache_mb", self.runtime.expert_cache_mb);
+        row!(
+            "runtime.expert_cache_policy",
+            self.runtime.expert_cache_policy.as_deref()
+        );
+        row!(
+            "runtime.expert_vram_reserve_mb",
+            self.runtime.expert_vram_reserve_mb
+        );
+        row!("runtime.host_kv_layers", self.runtime.host_kv_layers);
         row!("prefill.enabled", self.prefill.enabled);
         row!("prefill.chunk", self.prefill.chunk);
         row!("prefill.tensor_cores", self.prefill.tensor_cores);

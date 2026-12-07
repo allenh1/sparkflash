@@ -1222,6 +1222,7 @@ pub fn load_converted_rank_arena(
                 bytes: entry.bytes,
                 layout: entry.layout,
                 digest: entry.digest,
+                host_ptr: None,
             },
         );
     }

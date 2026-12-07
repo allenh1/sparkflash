@@ -640,6 +640,8 @@ pub(super) struct StatedDevice {
     pub(super) head_cap: Option<(Bound, f32)>,
     /// The head's and the embedding's bodies at a hidden the rows family has no build for.
     pub(super) width_free: Option<WidthFree>,
+    /// Dynamic VRAM expert cache + streaming DMA state when `runtime.expert_offload` is enabled.
+    pub(super) expert_cache: Option<super::expert_cache::ExpertCache>,
     allocations: Vec<Deviceptr>,
 }
 
@@ -707,6 +709,9 @@ pub(super) struct GroupedBulk {
 impl StatedDevice {
     /// Frees what the attach built (the arena's own tensors are the arena's).
     pub(super) fn release(self, cuda: &Cuda) {
+        if let Some(cache) = self.expert_cache {
+            cache.release(cuda);
+        }
         let refs: Vec<&Deviceptr> = self.allocations.iter().collect();
         cuda.free_buffers(&refs);
         if let Some(ple) = self.ple {
@@ -1600,6 +1605,99 @@ impl DeviceLayer<'_> {
         Ok(Some(GroupedTokenExperts::open(cuda, form)?))
     }
 
+    /// Registers one layer's host-resident 128-tile E4M3 experts for dynamic VRAM caching.
+    fn offloaded_tiled_registration(
+        &self,
+        host_slices: &std::collections::HashMap<u64, (usize, usize)>,
+        layer: usize,
+        experts: &[[crate::resident_weights::MatrixBind; 3]],
+        inter: usize,
+    ) -> Result<super::expert_cache::LayerRegistration, String> {
+        let dim = self.dim;
+        let values = crate::plan::description().values();
+        let format = super::routed_expert_format(layer)?;
+        let bf16_scales = format
+            .same_arithmetic(sparkflash_model::format::StoredFormat::FP8_E4M3_TILE_128_BF16);
+        let gate_rows = if values.stated().interleaved_gate_up {
+            2 * inter
+        } else {
+            inter
+        };
+        let shapes = [(gate_rows, dim), (inter, dim), (dim, inter)];
+        let blocks = |(rows, columns): (usize, usize)| {
+            rows.div_ceil(ACTIVATION_TILE) * columns.div_ceil(ACTIVATION_TILE)
+        };
+        let mut weight_slices = Vec::with_capacity(experts.len());
+        let mut scale_data = Vec::with_capacity(experts.len());
+        for (expert_id, pair) in experts.iter().enumerate() {
+            let mut w_pair = [super::expert_cache::HostWeightSlice {
+                host_ptr: 0,
+                bytes: 0,
+            }; 3];
+            let mut s_pair: [Vec<u8>; 3] = Default::default();
+            for (m, (bound, &shape)) in pair.iter().zip(&shapes).enumerate() {
+                if bound.weight.0 != 0 {
+                    let &(host_ptr, bytes) = host_slices.get(&bound.weight.0).ok_or_else(|| {
+                        format!(
+                            "expert_offload: layer {layer} expert {expert_id} matrix {m} is not in host-mapped memory"
+                        )
+                    })?;
+                    w_pair[m] = super::expert_cache::HostWeightSlice { host_ptr, bytes };
+                }
+                if bound.scales.0 != 0 {
+                    let &(host_ptr, bytes) = host_slices.get(&bound.scales.0).ok_or_else(|| {
+                        format!(
+                            "expert_offload: layer {layer} expert {expert_id} scale {m} is not in host-mapped memory"
+                        )
+                    })?;
+                    let count = blocks(shape);
+                    if bf16_scales {
+                        if bytes < count * 2 {
+                            return Err(format!(
+                                "expert_offload: layer {layer} expert {expert_id} scale {m} holds {bytes} B, expected >= {} B",
+                                count * 2
+                            ));
+                        }
+                        // SAFETY: `host_ptr` points into the live pinned host-mapped arena slab.
+                        let raw = unsafe {
+                            std::slice::from_raw_parts(host_ptr as *const u8, count * 2)
+                        };
+                        s_pair[m] = raw
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .flat_map(|w| {
+                                sparkflash_weights::quant::bf16_to_f32(u16::from_le_bytes([
+                                    w[0], w[1],
+                                ]))
+                                .to_le_bytes()
+                            })
+                            .collect();
+                    } else {
+                        if bytes < count * 4 {
+                            return Err(format!(
+                                "expert_offload: layer {layer} expert {expert_id} scale {m} holds {bytes} B, expected >= {} B",
+                                count * 4
+                            ));
+                        }
+                        // SAFETY: `host_ptr` points into the live pinned host-mapped arena slab.
+                        let raw = unsafe {
+                            std::slice::from_raw_parts(host_ptr as *const u8, count * 4)
+                        };
+                        s_pair[m] = raw.to_vec();
+                    }
+                }
+            }
+            weight_slices.push(w_pair);
+            scale_data.push(s_pair);
+        }
+        Ok(super::expert_cache::LayerRegistration {
+            layer,
+            weight_slices,
+            scale_data,
+        })
+    }
+
     /// A layer's 128-tile E4M3 experts as the expert GEMV and the grouped tile read them: the
     /// gate's, the up's and the down's `[experts][2]` (weight, scales) tables.
     ///
@@ -1935,6 +2033,20 @@ impl DeviceLayer<'_> {
         let world = self.routed_geometry.world;
         let dim = self.dim;
         let hc = values.hc_mult;
+        let expert_offload = sparkflash_model::active_profile()
+            .runtime
+            .expert_offload
+            .unwrap_or(false);
+        let host_slices: std::collections::HashMap<u64, (usize, usize)> = if expert_offload {
+            arena
+                .slices()
+                .values()
+                .filter_map(|s| s.host_ptr.map(|h| (s.ptr.0, (h, s.bytes))))
+                .collect()
+        } else {
+            std::collections::HashMap::new()
+        };
+        let mut expert_regs: Vec<super::expert_cache::LayerRegistration> = Vec::new();
         let manifold = if low_rank || block_stack {
             None
         } else {
@@ -2462,6 +2574,12 @@ impl DeviceLayer<'_> {
                             })?,
                     };
                     let token = token_route_reason(layer, softmax).map_err(what)?;
+                    if expert_offload && !(token.is_none() && softmax && quantise) {
+                        return Err(what(
+                            "expert_offload currently supports SoftmaxTiled (dynamic-quantized FP8 softmax MoE) layers only"
+                                .to_owned(),
+                        ));
+                    }
                     let route = if let Some(reason) = token {
                         token_layers.push((layer, reason));
                         self.stated_token_route(
@@ -2472,14 +2590,36 @@ impl DeviceLayer<'_> {
                         )
                         .map_err(what)?
                     } else if softmax {
-                        self.stated_softmax_route(
-                            arena,
-                            bind,
-                            (layer, experts, inter),
-                            shared_inter,
-                            &mut allocations,
-                        )
-                        .map_err(what)?
+                        if expert_offload {
+                            let reg = self
+                                .offloaded_tiled_registration(&host_slices, layer, experts, inter)
+                                .map_err(what)?;
+                            expert_regs.push(reg);
+                            let widened_gate = RefCell::new(Vec::new());
+                            let shared_gate = self
+                                .stated_matrix(
+                                    arena,
+                                    claim(layer, "ffn.shared_gate.weight").map_err(what)?,
+                                    (1, self.dim),
+                                    &widened_gate,
+                                )
+                                .map_err(what)?;
+                            allocations.extend(widened_gate.into_inner());
+                            StatedRoute::SoftmaxTiled {
+                                tables: [Deviceptr(0); 3],
+                                shared_gate,
+                                inter,
+                            }
+                        } else {
+                            self.stated_softmax_route(
+                                arena,
+                                bind,
+                                (layer, experts, inter),
+                                shared_inter,
+                                &mut allocations,
+                            )
+                            .map_err(what)?
+                        }
                     } else if super::stated_block::routes_scaled(layer).map_err(what)? {
                         if shared_inter != 0 {
                             return Err(what(
@@ -2907,6 +3047,28 @@ impl DeviceLayer<'_> {
                 ));
             }
         }
+        let expert_cache = if expert_offload && !expert_regs.is_empty() {
+            let policy = super::expert_cache::CachePolicy::parse(
+                sparkflash_model::active_profile()
+                    .runtime
+                    .expert_cache_policy
+                    .as_deref(),
+            )?;
+            let cache =
+                super::expert_cache::ExpertCache::open(cuda, expert_regs, layers.len(), policy)?;
+            for (layer, layer_state) in layers.iter_mut().enumerate() {
+                if let FfnTensors::Moe {
+                    route: StatedRoute::SoftmaxTiled { tables, .. },
+                    ..
+                } = &mut layer_state.ffn
+                {
+                    *tables = cache.layer_tables(layer)?;
+                }
+            }
+            Some(cache)
+        } else {
+            None
+        };
         self.stated = Some(StatedDevice {
             residual,
             tiled,
@@ -2934,11 +3096,22 @@ impl DeviceLayer<'_> {
             scaled,
             head_cap,
             width_free,
+            expert_cache,
             allocations: {
                 allocations.extend(widened.into_inner());
                 allocations
             },
         });
+        Ok(())
+    }
+
+    /// Allocates the expert cache's VRAM slot pool from remaining free VRAM after `lanes_creatable`.
+    pub(super) fn finalize_expert_cache(&self, lanes_creatable: usize) -> Result<(), String> {
+        if let Some(stated) = self.stated.as_ref()
+            && let Some(cache) = stated.expert_cache.as_ref()
+        {
+            cache.finalize_vram_pool(self.cuda, lanes_creatable)?;
+        }
         Ok(())
     }
 }
@@ -5344,6 +5517,12 @@ impl DeviceLayer<'_> {
                     self.record_routing(state.router.indices.0, layer, n, top_k);
                 }
                 let rounding = stated.tiled.rounding();
+                let is_bulk = bulk && state.bulk.is_some() && stated.grouped.is_some();
+                let expert_queued = if let Some(cache) = stated.expert_cache.as_ref() {
+                    cache.prepare_layer(self.cuda, layer, state.router.indices, n * top_k, is_bulk)?
+                } else {
+                    false
+                };
                 if let (true, Some(plan), Some(grouped)) =
                     (bulk, state.bulk, stated.grouped.as_ref())
                 {
@@ -5381,6 +5560,11 @@ impl DeviceLayer<'_> {
                         // the producer's FP8 experts return BF16: token_swiglu_held, their one
                         // reader, rounds them on the read.
                         stated.tiled.quantise_into(&cx, normed, codes, n, dim)?;
+                        if expert_queued && let Some(cache) = stated.expert_cache.as_ref() {
+                            cache
+                                .wait_ready(self.cuda)
+                                .map_err(|msg| sparkflash_model::backend::BackendError::new("expert_cache", msg))?;
+                        }
                         // By default one launch computes the same codes the four in the other
                         // arm do: the activation's codes land in `act`, its scales in `gate`,
                         // both unread otherwise, while `codes` still holds the chunk's input.
@@ -5464,6 +5648,17 @@ impl DeviceLayer<'_> {
                     let cx = RowsCx::new(self.cuda, count, share);
                     let input = normed.offset(first * dim * 4);
                     let indices = state.router.indices.offset(first * top_k * 4);
+                    let mut shared_done = false;
+                    if first == 0 && expert_queued {
+                        if let Some(body) = shared {
+                            // Overlap shared expert MLP with side-stream expert weight H2D copies.
+                            mlp(&cx, body, input, state.shared, count).map_err(what)?;
+                            shared_done = true;
+                        }
+                        if let Some(cache) = stated.expert_cache.as_ref() {
+                            cache.wait_ready(self.cuda)?;
+                        }
+                    }
                     // gate and up on the token's input, down on the pair's activation; each
                     // output held, as the producer's FP8 experts return BF16, by its reader
                     // (token_swiglu_held, token_combine_held) on the read. The probe reads a
@@ -5532,7 +5727,7 @@ impl DeviceLayer<'_> {
                         probe,
                     )
                     .map_err(what)?;
-                    if let Some(body) = shared {
+                    if !shared_done && let Some(body) = shared {
                         mlp(&cx, body, input, state.shared, count).map_err(what)?;
                     }
                     combine_rows(&cx, first, count, combine).map_err(what)?;

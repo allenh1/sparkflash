@@ -1417,12 +1417,12 @@ impl ModelConfig {
     }
 
     /// A grouped-query block's geometry: a sliding layer's own (`gqa_windowed`), else the
-    /// stack's (`gqa`), as [Self::mixer] chooses; `None` for another block.
+    /// stack's (`gqa`) for full grouped-query blocks and GQA MTP stages; `None` for another block.
     #[must_use]
     pub fn grouped_geometry(&self, layer: usize) -> Option<GqaGeometry> {
         if self.gqa_windowed_layers.contains(&layer) {
             self.gqa_windowed
-        } else if self.gqa_layers.contains(&layer) {
+        } else if self.gqa_layers.contains(&layer) || (self.is_mtp(layer) && self.gqa.is_some()) {
             self.gqa
         } else {
             None

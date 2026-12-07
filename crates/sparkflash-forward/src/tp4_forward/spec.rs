@@ -2632,6 +2632,7 @@ fn serve_ticks(
     inputs: &SpecInputs<'_>,
     link: &mut dyn DeviceLink,
 ) -> Result<(), String> {
+    batch.size_lanes()?;
     // Before rank 0 binds HTTP, so the first client does not pay the lazy module loads and
     // first-use collective setup (a warm 2K prompt's prefill is ~0.3 s faster than a cold
     // one's). SPARKFLASH_WARMUP=0 skips it.
@@ -2649,7 +2650,6 @@ fn serve_ticks(
             );
         }
     }
-    batch.size_lanes()?;
     batch.open_keep()?;
     if inputs.rank == 0 {
         let ledger = batch.ledger();

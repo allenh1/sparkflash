@@ -86,6 +86,8 @@ pub fn rows_streams() -> usize {
     ROWS_STREAMS
 }
 // Pure host code, built (and tested) without the device too; only the device path uses it.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+mod expert_cache;
 #[cfg(test)]
 mod live_trace;
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
@@ -8276,10 +8278,15 @@ pub(crate) fn open_dense_format(
 /// that sweep, not model geometry.
 #[must_use]
 pub fn prefill_chunk() -> usize {
-    sparkflash_model::active_profile()
-        .prefill
-        .chunk
-        .unwrap_or(4096)
+    let profile = sparkflash_model::active_profile();
+    let configured = profile.prefill.chunk.unwrap_or(4096);
+    if profile.runtime.expert_offload.unwrap_or(false)
+        && std::env::var_os("SPARKFLASH_PREFILL_CHUNK").is_none()
+    {
+        configured.min(512)
+    } else {
+        configured
+    }
 }
 
 #[cfg(feature = "cuda")]
@@ -12548,7 +12555,11 @@ impl<'a> DeviceLayer<'a> {
             kv_latent_bytes: config.head_dim * 2,
             q_lora_values: config.q_lora_rank,
             attn_lo_values,
-            rope_head_dim: config.rope_head_dim,
+            rope_head_dim: if crate::plan::stated_stack() {
+                0
+            } else {
+                config.rope_head_dim
+            },
             tap_layers: crate::plan::tap_layers_ref(),
             max_positions,
         };
@@ -12788,10 +12799,11 @@ impl<'a> DeviceLayer<'a> {
         };
         let opt_select = match kernel_cubin_dir {
             Some(dir)
-                if sparkflash_model::active_profile()
-                    .diagnostics
-                    .opt_select
-                    .unwrap_or(true) =>
+                if !crate::plan::stated_stack()
+                    && sparkflash_model::active_profile()
+                        .diagnostics
+                        .opt_select
+                        .unwrap_or(true) =>
             {
                 let (cubin, _sha) = cached_cubin(&dir.join("opt_select_sm121.cubin"))
                     .map_err(|error| format!("layer device opt select: {error}"))?;
@@ -18181,8 +18193,11 @@ fn run_forward_loop(
     let setup_started = std::time::Instant::now();
     let setup_trace = |stage: &str| {
         if setup_trace_on() {
+            let vram = cuda
+                .mem_info()
+                .map_or_else(|_| String::new(), |(free, _)| format!(", free {} MiB", free >> 20));
             eprintln!(
-                "setup trace r{} {stage}: {} ms",
+                "setup trace r{} {stage}: {} ms{vram}",
                 request.rank,
                 setup_started.elapsed().as_millis()
             );
@@ -18751,12 +18766,29 @@ fn run_forward_loop(
     let mut step_counters = crate::device_counters::DeviceStepCounters::new();
     let mut device_frontier: Option<String> = None;
     let mut layer_device: Option<DeviceLayer<'_>> = if layer_arm.is_device() {
+        let device_max_positions = if sparkflash_model::active_profile()
+            .runtime
+            .expert_offload
+            .unwrap_or(false)
+            && lanes_planned
+            && total_positions > 262_144
+            && cuda.mem_info().is_ok_and(|(_, total)| total <= (24 << 30))
+        {
+            if request.rank == 0 {
+                eprintln!(
+                    "tp4-forward: expert_offload=on: capping device context from {total_positions} to 262144 tokens for <=24 GiB VRAM"
+                );
+            }
+            262_144
+        } else {
+            total_positions
+        };
         Some(DeviceLayer::open(
             &cuda,
             config,
             request.kernel_cubin_dir,
             request.world,
-            total_positions,
+            device_max_positions,
             bound.as_ref().map(|(_arena, bind)| &bind.attention),
             bound.as_ref().map(|(_arena, bind)| &bind.mhc_seam),
             bound.map(|(arena, _bind)| arena),

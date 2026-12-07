@@ -461,7 +461,11 @@ impl GroupKeep {
         } else {
             None
         };
-        let layout = device.lane_state_layout(draft);
+        let layout = if !device.host_grouped_layers().is_empty() {
+            Err("host-mapped KV layers cannot be exported to a remote state store".to_owned())
+        } else {
+            device.lane_state_layout(draft)
+        };
         let refused = store.as_deref().and_then(refusal);
         let own_error = match (&layout, &refused) {
             (Err(error), _) => Some(error.clone()),

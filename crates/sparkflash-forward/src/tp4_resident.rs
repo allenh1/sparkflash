@@ -913,15 +913,70 @@ pub fn upload_arena_streaming<T>(
     mut use_arena: impl FnMut(&sparkflash_device::arena::ResidentArena) -> Result<T, String>,
 ) -> Result<(T, Value, Vec<String>), String> {
     use sparkflash_device::arena::{AllocationMode, CudaArenaAllocator, ResidentArena};
-    use sparkflash_device::resident::Placement;
+    use sparkflash_device::resident::{Placement, ResidentGroup};
 
     let cuda = sparkflash_kernels::cuda_driver::Cuda::load()
         .map_err(|error| format!("open the CUDA driver: {error}"))?;
+    let profile = sparkflash_model::active_profile();
+    let expert_offload = profile.runtime.expert_offload.unwrap_or(false);
+    let offload_embed = expert_offload
+        && !crate::plan::description()
+            .plan()
+            .architecture()
+            .embedding_tied_to_head;
+    let offload_mtp = expert_offload && profile.speculation.enabled == Some(false);
     let floor = mem_available_floor_bytes();
     let before = mem_available_bytes();
-    check_mem_available_once_for_plan(plan, floor)?;
-
-    let profile = sparkflash_model::active_profile();
+    if expert_offload {
+        let host_bytes: u64 = plan
+            .shards()
+            .iter()
+            .filter(|s| {
+                s.placement == Placement::Resident
+                    && (matches!(
+                        s.group,
+                        ResidentGroup::ExpertsColumn | ResidentGroup::ExpertsRow
+                    ) || (offload_embed && s.name == "embed.weight")
+                        || (offload_mtp && s.name.starts_with("mtp.")))
+            })
+            .map(|s| s.shard_bytes)
+            .sum();
+        let device_bytes = plan.resident_bytes().saturating_sub(host_bytes);
+        if let Ok((vram_free, vram_total)) = cuda.mem_info()
+            && (vram_free as u64) < device_bytes
+        {
+            return Err(format!(
+                "expert_offload: free VRAM ({:.2} GiB / {:.2} GiB) is below non-expert resident \
+                 weights ({:.2} GiB)",
+                bytes_to_gib(vram_free as u64),
+                bytes_to_gib(vram_total as u64),
+                bytes_to_gib(device_bytes),
+            ));
+        }
+        let host_floor = if profile.runtime.mem_floor_gib.is_some() {
+            floor
+        } else {
+            4u64 << 30
+        };
+        if let Some(available) = before
+            && available < host_bytes.saturating_add(host_floor)
+        {
+            return Err(format!(
+                "expert_offload: MemAvailable ({:.2} GiB) cannot back offloaded experts ({:.2} GiB) \
+                 plus {:.2} GiB host floor",
+                bytes_to_gib(available),
+                bytes_to_gib(host_bytes),
+                bytes_to_gib(host_floor),
+            ));
+        }
+        eprintln!(
+            "tp4-resident: expert_offload=on: {:.2} GiB non-expert weights in VRAM, {:.2} GiB routed experts in pinned host RAM",
+            bytes_to_gib(device_bytes),
+            bytes_to_gib(host_bytes),
+        );
+    } else {
+        check_mem_available_once_for_plan(plan, floor)?;
+    }
     let use_mmap = profile.runtime.arena_mmap.unwrap_or(false);
     let verify_weights = profile.runtime.verify_weights.unwrap_or(false);
     // Plain device memory (cuMemAlloc) by default: on GB10 the GPU streams a host-mapped slab at
@@ -945,12 +1000,16 @@ pub fn upload_arena_streaming<T>(
         profile.runtime.converted_dir.as_deref(),
         source.dir(),
     );
-    let converted_file = sparkflash_weights::rank_file::served_rank_file(
-        &home,
-        source.dir(),
-        plan.rank(),
-        plan.world(),
-    )?;
+    let converted_file = if expert_offload {
+        None
+    } else {
+        sparkflash_weights::rank_file::served_rank_file(
+            &home,
+            source.dir(),
+            plan.rank(),
+            plan.world(),
+        )?
+    };
 
     let (arena, peak_read_bytes, converted_report) = if let Some(conv_path) = converted_file {
         let load_opts = sparkflash_device::converted::ConvertedLoadOptions {
@@ -974,6 +1033,16 @@ pub fn upload_arena_streaming<T>(
             AllocationMode::UnifiedSingle
         };
         let mut allocator_fallback = CudaArenaAllocator::with_mode(&cuda, stream_mode);
+        if expert_offload {
+            allocator_fallback = allocator_fallback
+                .with_host_groups(&[ResidentGroup::ExpertsColumn, ResidentGroup::ExpertsRow]);
+            if offload_embed {
+                allocator_fallback = allocator_fallback.with_host_tensors(&["embed.weight"]);
+            }
+            if offload_mtp {
+                allocator_fallback = allocator_fallback.with_host_prefixes(&["mtp."]);
+            }
+        }
         let mut reader = StreamingReader {
             plan: shard_plan,
             source,

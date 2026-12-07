@@ -3183,6 +3183,23 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         Ok(rows)
     }
 
+    /// Maximum verify rows the decode rows state's snapshot slab can hold (`R_MAX` when no
+    /// recurrent snapshot slab is used).
+    fn verify_row_budget(&self) -> usize {
+        if let Some(snapshots) = self
+            .rows
+            .recurrent
+            .as_ref()
+            .and_then(|r| r.snapshots.as_ref())
+        {
+            snapshots.rows()
+        } else if self.device.has_recurrent() {
+            1
+        } else {
+            R_MAX
+        }
+    }
+
     /// Starts the Engram reads of sequence `index`'s anchor row, to run under its draft.
     fn read_ahead(&mut self, index: usize) -> Result<(), String> {
         let (Some(reader), Some(reads), Some(staging), true) = (
@@ -3221,7 +3238,12 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         out: &mut Vec<Emission>,
         ahead: Ahead<'_>,
     ) -> Result<usize, String> {
-        let (rows, inputs, k) = (self.rows, self.inputs, self.k);
+        let verify_cap = self.verify_row_budget();
+        let k = self.k.min(verify_cap.saturating_sub(1));
+        if k == 0 {
+            return self.plain_step(&[index], out, ahead);
+        }
+        let (rows, inputs) = (self.rows, self.inputs);
         let draft = self
             .draft
             .ok_or("decode: a speculative step needs the drafter")?;
@@ -3682,7 +3704,11 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         out: &mut Vec<Emission>,
         ahead: Ahead<'_>,
     ) -> Result<usize, String> {
-        let k = self.k;
+        let verify_cap = self.verify_row_budget();
+        if group.len() >= verify_cap || verify_cap < 2 {
+            return self.plain_step(group, out, ahead);
+        }
+        let k = self.k.min(verify_cap - group.len());
         if self.exchange.is_none() {
             return Err("decode: several sequences need the exchange".to_owned());
         }
@@ -3701,7 +3727,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         self.wait_ahead()?;
         let t0 = Instant::now();
         // No sequence can take more draft rows than the anchors leave, so none drafts deeper.
-        let mut drafted = self.draft_group(group, k.min(R_MAX - group.len()))?;
+        let mut drafted = self.draft_group(group, k)?;
         // A reply's first step: its first token and the drafter's own first draft, and in the
         // draft's place the token that followed last time when the drafter missed it then.
         let mut opened: Vec<Option<(u32, u32)>> = vec![None; group.len()];
@@ -3728,7 +3754,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             .map(|(&index, (_, probs))| self.seqs[index].policy.chain(probs))
             .collect();
         let model = super::spec::batch_step_cost();
-        let depths = share_rows(&chains, R_MAX - group.len(), floor, model);
+        let depths = share_rows(&chains, verify_cap - group.len(), floor, model);
         for ((&index, (drafts, _)), &depth) in group.iter().zip(&drafted).zip(&depths) {
             let seq = &mut self.seqs[index];
             let pos = seq.pos;

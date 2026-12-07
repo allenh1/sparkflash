@@ -1064,13 +1064,13 @@ pub(super) fn recurrent_block(layer: usize) -> Result<usize, String> {
 
 impl RecurrentRows {
     /// Loads the scan image's chunk kernels and the scan the installed plan resolves, and carves
-    /// `rows` rows of `geometry` with `alloc`; `verify` also carves the snapshot slab of
-    /// [R_MAX] pass rows.
+    /// `rows` rows of `geometry` with `alloc`; `verify_rows > 0` also carves the snapshot slab of
+    /// `verify_rows` pass rows.
     fn open(
         cuda: &Cuda,
         geometry: sparkflash_ops::gdn::GdnGeometry,
         rows: usize,
-        verify: bool,
+        verify_rows: usize,
         alloc: &mut impl FnMut(usize) -> Result<u64, String>,
     ) -> Result<Self, String> {
         use sparkflash_model::Target;
@@ -1187,12 +1187,15 @@ impl RecurrentRows {
                 }
             }
         };
-        let snapshots = if verify {
+        let snapshots = if verify_rows > 0 {
             let sizes = recurrent_sizes(&geometry).map_err(what)?;
-            let bytes = sparkflash_kernels::checkpoint::VerifySnapshots::slab_bytes(&sizes, R_MAX);
+            let bytes =
+                sparkflash_kernels::checkpoint::VerifySnapshots::slab_bytes(&sizes, verify_rows);
             let slab = Deviceptr(alloc(bytes)?);
             Some(sparkflash_kernels::checkpoint::VerifySnapshots::new(
-                slab, sizes, R_MAX,
+                slab,
+                sizes,
+                verify_rows,
             ))
         } else {
             None
@@ -1609,13 +1612,35 @@ impl RowsState {
             )?),
             None => None,
         };
+        let verify_rows = if r == R_MAX {
+            let profile = sparkflash_model::active_profile();
+            if profile.runtime.expert_offload.unwrap_or(false) {
+                if profile.speculation.enabled == Some(false)
+                    || profile.speculation.dspark_k == Some(0)
+                {
+                    0
+                } else {
+                    let k = profile
+                        .speculation
+                        .dspark_k
+                        .or(profile.speculation.drafts)
+                        .or(profile.speculation.depth)
+                        .unwrap_or(3);
+                    (k + 1).max(8).min(R_MAX)
+                }
+            } else {
+                R_MAX
+            }
+        } else {
+            0
+        };
         // A stack with no recurrent block carves nothing here.
         let recurrent = match recurrent_geometry()? {
             Some(geometry) => Some(RecurrentRows::open(
                 cuda,
                 geometry,
                 d,
-                r == R_MAX,
+                verify_rows,
                 &mut alloc,
             )?),
             None => None,

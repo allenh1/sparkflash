@@ -136,6 +136,32 @@ pub trait ArenaAllocator {
     /// The driver's refusal, or an allocator that does not support the requested mode.
     fn allocate(&mut self, bytes: usize) -> Result<Deviceptr, String>;
 
+    /// Allocates one contiguous device slab of `bytes` for `group`, defaulting to [Self::allocate].
+    ///
+    /// # Errors
+    /// The allocator's error if the allocation fails.
+    fn allocate_group(&mut self, _group: ResidentGroup, bytes: usize) -> Result<Deviceptr, String> {
+        self.allocate(bytes)
+    }
+
+    /// Returns `true` if `name` should be placed in host-mapped memory rather than a device slab.
+    fn is_host_tensor(&self, _name: &str) -> bool {
+        false
+    }
+
+    /// Allocates one contiguous host-mapped slab of `bytes`, defaulting to [Self::allocate].
+    ///
+    /// # Errors
+    /// The allocator's error if the allocation fails.
+    fn allocate_host(&mut self, bytes: usize) -> Result<Deviceptr, String> {
+        self.allocate(bytes)
+    }
+
+    /// Returns the pinned host address backing `destination`, if any.
+    fn host_pointer(&self, _destination: &Deviceptr) -> Option<usize> {
+        None
+    }
+
     /// Copies host bytes to a slab.
     ///
     /// # Errors
@@ -221,6 +247,8 @@ pub struct ArenaSlice {
     pub layout: TensorLayout,
     /// FNV-1a 64 of the uploaded bytes, for the first-use assertion.
     pub digest: u64,
+    /// Host-visible virtual address when the slice lives in a host-mapped pinned slab.
+    pub host_ptr: Option<usize>,
 }
 
 /// One group slab.
@@ -450,6 +478,7 @@ impl ResidentArena {
                         bytes: payload.len(),
                         layout: tensor.layout,
                         digest: slice_digest,
+                        host_ptr: allocator.host_pointer(&ptr),
                     },
                 );
             }
@@ -583,8 +612,13 @@ impl ResidentArena {
             });
         }
         let mut by_group: BTreeMap<ResidentGroup, Vec<usize>> = BTreeMap::new();
+        let mut host_slots: Vec<usize> = Vec::new();
         for (index, slot) in slots.iter().enumerate() {
-            by_group.entry(slot.group).or_default().push(index);
+            if allocator.is_host_tensor(&slot.name) {
+                host_slots.push(index);
+            } else {
+                by_group.entry(slot.group).or_default().push(index);
+            }
         }
         let allocate_started = Instant::now();
         let mut groups: Vec<GroupArena> = Vec::with_capacity(by_group.len());
@@ -634,7 +668,7 @@ impl ResidentArena {
         } else {
             for (group, offsets, size, tiled) in &layout {
                 let base = allocator
-                    .allocate(*size)
+                    .allocate_group(*group, *size)
                     .map_err(|error| format!("arena group {}: {error}", group.as_str()))?;
                 slabs.insert(*group, (base, offsets.clone(), *size));
                 allocated_bytes = allocated_bytes.saturating_add(*size as u64);
@@ -730,6 +764,74 @@ impl ResidentArena {
                         bytes: payload.len(),
                         layout: slot.layout,
                         digest: slice_digest,
+                        host_ptr: allocator.host_pointer(&ptr),
+                    },
+                );
+            }
+        }
+        if !host_slots.is_empty() {
+            let mut offset = 0usize;
+            let mut host_offsets = Vec::with_capacity(host_slots.len());
+            for &index in &host_slots {
+                host_offsets.push(offset);
+                offset = align_up(offset + slots[index].payload);
+            }
+            let host_base = allocator
+                .allocate_host(offset.max(align_up(1)))
+                .map_err(|error| format!("arena host tensors ({offset} bytes): {error}"))?;
+            for (slot_index, &index) in host_slots.iter().enumerate() {
+                let slot = &slots[index];
+                watch(&slot.name)?;
+                let planned = planned_shards
+                    .get(slot.planned)
+                    .ok_or_else(|| format!("{}: planned shard vanished", slot.name))?;
+                let stored_len = usize::try_from(slot.stored)
+                    .map_err(|_| format!("{}: stored bytes do not fit usize", slot.name))?;
+                reader.read_shard_into(planned, &mut scratch[..stored_len])?;
+                let raw = &scratch[..stored_len];
+                let tiled_buf: Option<Vec<u8>> = match (slot.b12x, slot.fill) {
+                    (Some((cols, inner)), _) => Some(
+                        tile_b12x(raw, cols, inner)
+                            .map_err(|error| format!("{}: {error}", slot.name))?,
+                    ),
+                    (None, Some(fill)) => Some(
+                        fill.pad(raw)
+                            .map_err(|error| format!("{}: {error}", slot.name))?,
+                    ),
+                    (None, None) => None,
+                };
+                let payload: &[u8] = tiled_buf.as_deref().unwrap_or(raw);
+                if payload.len() != slot.payload {
+                    return Err(format!(
+                        "{}: payload is {} bytes, the layout reserved {}",
+                        slot.name,
+                        payload.len(),
+                        slot.payload
+                    ));
+                }
+                let ptr = host_base.offset(host_offsets[slot_index]);
+                allocator
+                    .upload(&ptr, payload)
+                    .map_err(|error| format!("arena upload {}: {error}", slot.name))?;
+                let slice_digest = fnv1a(payload);
+                stored_bytes = stored_bytes.saturating_add(slot.stored);
+                payload_bytes = payload_bytes.saturating_add(payload.len() as u64);
+                if slot.layout == TensorLayout::B12x {
+                    tiled_tensors += 1;
+                }
+                digest ^= slice_digest;
+                digest = digest.wrapping_mul(FNV_PRIME);
+                slices.insert(
+                    slot.name.clone(),
+                    ArenaSlice {
+                        name: slot.name.clone(),
+                        group: slot.group,
+                        ptr,
+                        offset: host_offsets[slot_index],
+                        bytes: payload.len(),
+                        layout: slot.layout,
+                        digest: slice_digest,
+                        host_ptr: allocator.host_pointer(&ptr),
                     },
                 );
             }
@@ -757,6 +859,12 @@ impl ResidentArena {
     #[must_use]
     pub fn slice(&self, name: &str) -> Option<&ArenaSlice> {
         self.slices.get(name)
+    }
+
+    /// Every resident slice by name.
+    #[must_use]
+    pub fn slices(&self) -> &BTreeMap<String, ArenaSlice> {
+        &self.slices
     }
 
     /// Names `target`'s slice a second time as `alias`: one stored matrix two names read, such as
@@ -1056,6 +1164,9 @@ where
 pub struct CudaArenaAllocator<'a> {
     cuda: &'a Cuda,
     mode: AllocationMode,
+    host_groups: Vec<ResidentGroup>,
+    host_tensors: Vec<String>,
+    host_prefixes: Vec<String>,
     pointers: Vec<Deviceptr>,
     host_mapped: Vec<HostMapped>,
     mmap_registered: Vec<RegisteredMmap>,
@@ -1068,6 +1179,9 @@ impl<'a> CudaArenaAllocator<'a> {
         Self {
             cuda,
             mode: AllocationMode::Device,
+            host_groups: Vec::new(),
+            host_tensors: Vec::new(),
+            host_prefixes: Vec::new(),
             pointers: Vec::new(),
             host_mapped: Vec::new(),
             mmap_registered: Vec::new(),
@@ -1080,10 +1194,35 @@ impl<'a> CudaArenaAllocator<'a> {
         Self {
             cuda,
             mode,
+            host_groups: Vec::new(),
+            host_tensors: Vec::new(),
+            host_prefixes: Vec::new(),
             pointers: Vec::new(),
             host_mapped: Vec::new(),
             mmap_registered: Vec::new(),
         }
+    }
+
+    /// Marks `groups` to be allocated in page-locked host-mapped memory (`cuMemHostAlloc`) rather
+    /// than device VRAM, for expert offloading on discrete GPUs.
+    #[must_use]
+    pub fn with_host_groups(mut self, groups: &[ResidentGroup]) -> Self {
+        self.host_groups = groups.to_vec();
+        self
+    }
+
+    /// Marks exact tensor names to be placed in page-locked host-mapped memory rather than VRAM.
+    #[must_use]
+    pub fn with_host_tensors(mut self, names: &[&str]) -> Self {
+        self.host_tensors = names.iter().map(|s| (*s).to_owned()).collect();
+        self
+    }
+
+    /// Marks tensor name prefixes to be placed in page-locked host-mapped memory rather than VRAM.
+    #[must_use]
+    pub fn with_host_prefixes(mut self, prefixes: &[&str]) -> Self {
+        self.host_prefixes = prefixes.iter().map(|s| (*s).to_owned()).collect();
+        self
     }
 
     /// The mode this allocator serves.
@@ -1138,6 +1277,31 @@ impl ArenaAllocator for CudaArenaAllocator<'_> {
                 Err("AllocationMode::MmapRegistered uses mmap_from_file, not allocate".to_string())
             }
         }
+    }
+
+    fn allocate_group(&mut self, group: ResidentGroup, bytes: usize) -> Result<Deviceptr, String> {
+        if self.host_groups.contains(&group) {
+            return self.allocate_host(bytes);
+        }
+        self.allocate(bytes)
+    }
+
+    fn is_host_tensor(&self, name: &str) -> bool {
+        self.host_tensors.iter().any(|n| n == name)
+            || self.host_prefixes.iter().any(|p| name.starts_with(p))
+    }
+
+    fn allocate_host(&mut self, bytes: usize) -> Result<Deviceptr, String> {
+        let mut total = 0usize;
+        let mapped = self.cuda.alloc_host_mapped(bytes, &mut total)?;
+        let device = mapped.device();
+        self.host_mapped.push(mapped);
+        Ok(device)
+    }
+
+    fn host_pointer(&self, destination: &Deviceptr) -> Option<usize> {
+        self.find_host_mapped(destination)
+            .map(|(mapped, offset)| mapped.host_ptr() as usize + offset)
     }
 
     fn upload(&mut self, destination: &Deviceptr, bytes: &[u8]) -> Result<(), String> {

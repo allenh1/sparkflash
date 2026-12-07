@@ -544,6 +544,14 @@ pub(super) struct Lanes<'a> {
     rotary: Deviceptr,
     /// Per lane, the table's words as the device holds them: empty for a prompt with no image.
     rotary_words: Vec<Vec<u32>>,
+    /// Full-attention GQA layer indices whose K/V caches live in pinned `HostMapped` host RAM.
+    host_grouped_layers: Vec<usize>,
+    /// Per-position byte stride (`kv_width * 2`) for each host-mapped GQA K/V buffer.
+    host_grouped_row_bytes: usize,
+    /// Maximum positions allowed in host-mapped GQA K/V buffers.
+    host_grouped_max_rows: usize,
+    /// Per lane: `layer -> (keys_host, values_host, capacity_rows)`.
+    host_grouped: Vec<BTreeMap<usize, (sparkflash_kernels::cuda_driver::HostMapped, sparkflash_kernels::cuda_driver::HostMapped, usize)>>,
 }
 
 impl Lanes<'_> {
@@ -597,6 +605,19 @@ impl Lanes<'_> {
         let base = self.base + (lane * self.shape.stride) as u64;
         let at = |offset: usize| base + offset as u64;
         let o = &self.offsets;
+        let mut grouped: Vec<Option<(u64, u64)>> = o
+            .grouped
+            .iter()
+            .map(|part| part.map(|(keys, values)| (at(keys), at(values))))
+            .collect();
+        if let Some(host_layers) = self.host_grouped.get(lane) {
+            for (&layer, (keys, values, _)) in host_layers {
+                if layer >= grouped.len() {
+                    grouped.resize(layer + 1, None);
+                }
+                grouped[layer] = Some((keys.device().0, values.device().0));
+            }
+        }
         LanePointers {
             kv_ring: at(o.kv_ring),
             wkv: at(o.wkv),
@@ -609,11 +630,7 @@ impl Lanes<'_> {
                 .iter()
                 .map(|&(codes, scales)| (at(codes), at(scales)))
                 .collect(),
-            grouped: o
-                .grouped
-                .iter()
-                .map(|part| part.map(|(keys, values)| (at(keys), at(values))))
-                .collect(),
+            grouped,
             grouped_index: o.grouped_index.iter().map(|part| part.map(at)).collect(),
             recurrent: o
                 .recurrent
@@ -768,8 +785,69 @@ impl Lanes<'_> {
             .spans
             .get_mut(lane)
             .ok_or_else(|| format!("lanes: lane {lane} of {count}"))?;
-        span.ensure(self.cuda, &self.shape, &mut self.pool, rows)
-            .map_err(|error| format!("lanes: lane {lane}: {error}"))
+        let backed = span
+            .ensure(self.cuda, &self.shape, &mut self.pool, rows)
+            .map_err(|error| format!("lanes: lane {lane}: {error}"))?;
+        if !backed {
+            return Ok(false);
+        }
+        self.ensure_host_grouped(lane, rows)?;
+        Ok(true)
+    }
+
+    /// Allocates or grows host-mapped GQA K/V buffers for `lane` so they hold at least `rows`.
+    fn ensure_host_grouped(&mut self, lane: usize, rows: usize) -> Result<(), String> {
+        if self.host_grouped_layers.is_empty() || self.host_grouped_row_bytes == 0 {
+            return Ok(());
+        }
+        let needed = rows.clamp(1, self.host_grouped_max_rows.max(1));
+        let row_bytes = self.host_grouped_row_bytes;
+        let step = 32_768usize.min(self.host_grouped_max_rows.max(1));
+        let target = needed
+            .next_multiple_of(step)
+            .min(self.host_grouped_max_rows.max(needed));
+        let layers = &self.host_grouped_layers;
+        let needs_alloc = layers.iter().any(|layer| {
+            self.host_grouped[lane]
+                .get(layer)
+                .is_none_or(|(_, _, cap)| *cap < needed)
+        });
+        if !needs_alloc {
+            return Ok(());
+        }
+        self.cuda.synchronize()?;
+        let bytes = target
+            .checked_mul(row_bytes)
+            .ok_or_else(|| "lanes: host_grouped buffer size overflows".to_owned())?;
+        for &layer in layers {
+            let cur_cap = self.host_grouped[lane]
+                .get(&layer)
+                .map_or(0, |(_, _, cap)| *cap);
+            if cur_cap >= needed {
+                continue;
+            }
+            let new_k = self.cuda.alloc_host_mapped(bytes, &mut 0)?;
+            let new_v = self.cuda.alloc_host_mapped(bytes, &mut 0)?;
+            if let Some((old_k, old_v, old_cap)) = self.host_grouped[lane].remove(&layer) {
+                let copy_bytes = old_cap.min(target) * row_bytes;
+                if copy_bytes > 0 {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            old_k.host_ptr() as *const u8,
+                            new_k.host_ptr() as *mut u8,
+                            copy_bytes,
+                        );
+                        std::ptr::copy_nonoverlapping(
+                            old_v.host_ptr() as *const u8,
+                            new_v.host_ptr() as *mut u8,
+                            copy_bytes,
+                        );
+                    }
+                }
+            }
+            self.host_grouped[lane].insert(layer, (new_k, new_v, target));
+        }
+        Ok(())
     }
 
     /// The chunks lane `lane` would give back if its window rings started at row `floor`: those
@@ -807,14 +885,47 @@ impl Lanes<'_> {
             let (low, high) = self.spans.split_at_mut(dst);
             (&mut high[0], &low[src])
         };
-        dst_span.copy_prefix(
+        let copied = dst_span.copy_prefix(
             self.cuda,
             &self.shape,
             &mut self.pool,
             src_span,
             rows,
             floor,
-        )
+        )?;
+        if !copied {
+            return Ok(false);
+        }
+        if !self.host_grouped_layers.is_empty() && rows > 0 && self.host_grouped_row_bytes > 0 {
+            self.ensure_host_grouped(dst, rows)?;
+            self.cuda.synchronize()?;
+            let copy_bytes = rows * self.host_grouped_row_bytes;
+            for &layer in &self.host_grouped_layers {
+                if let (Some((sk, sv, scap)), Some((dk, dv, dcap))) = (
+                    self.host_grouped[src].get(&layer),
+                    self.host_grouped[dst].get(&layer),
+                ) {
+                    let bytes = copy_bytes
+                        .min(*scap * self.host_grouped_row_bytes)
+                        .min(*dcap * self.host_grouped_row_bytes);
+                    if bytes > 0 {
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                sk.host_ptr() as *const u8,
+                                dk.host_ptr() as *mut u8,
+                                bytes,
+                            );
+                            std::ptr::copy_nonoverlapping(
+                                sv.host_ptr() as *const u8,
+                                dv.host_ptr() as *mut u8,
+                                bytes,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// Returns every chunk of lane `lane` to the pool. The device must be idle: nothing queued may
@@ -824,6 +935,9 @@ impl Lanes<'_> {
     /// A driver failure unmapping a chunk.
     pub(super) fn release(&mut self, lane: usize) -> Result<(), String> {
         self.spans[lane].release(self.cuda, &self.shape, &mut self.pool)?;
+        if let Some(host_kv) = self.host_grouped.get_mut(lane) {
+            host_kv.clear();
+        }
         if let Some(checkpoint) = self.checkpoints.get_mut(lane) {
             checkpoint.forget();
         }
@@ -1142,6 +1256,8 @@ impl<'a> DeviceLayer<'a> {
         // The rows a resume reads behind it for the sliding blocks: the window, from the first
         // row's first key tile (doc 12 L6).
         let mut grouped_window = 0;
+        let mut host_grouped_layers = Vec::new();
+        let mut host_grouped_row_bytes = 0usize;
         if let Some(shape) = self.grouped_shape()? {
             let row_bytes = shape.kv_width() * 2;
             let values = crate::plan::description().values();
@@ -1149,10 +1265,41 @@ impl<'a> DeviceLayer<'a> {
                 .gqa_windowed
                 .and_then(|geometry| geometry.window)
                 .filter(|&window| window > 0);
+            let full_layers: Vec<usize> = values
+                .grouped_layers()
+                .iter()
+                .copied()
+                .filter(|layer| !(window.is_some() && values.gqa_windowed_layers.contains(layer)))
+                .collect();
+            let host_kv_count = if sparkflash_model::active_profile()
+                .runtime
+                .expert_offload
+                .unwrap_or(false)
+            {
+                match sparkflash_model::active_profile().runtime.host_kv_layers {
+                    Some(n) => n.min(full_layers.len()),
+                    None if self.max_positions >= 131_072
+                        && self.cuda.mem_info().is_ok_and(|(_, t)| t <= (24 << 30)) =>
+                    {
+                        full_layers.len().saturating_sub(3)
+                    }
+                    None => 0,
+                }
+            } else {
+                0
+            };
+            if host_kv_count > 0 {
+                let split_at = full_layers.len() - host_kv_count;
+                host_grouped_layers = full_layers[split_at..].to_vec();
+                host_grouped_row_bytes = row_bytes;
+            }
             for layer in values.grouped_layers() {
                 let slot = grouped.get_mut(layer).ok_or_else(|| {
                     format!("lanes: grouped-query block {layer} of {layers} layers")
                 })?;
+                if host_grouped_layers.contains(&layer) {
+                    continue;
+                }
                 let bytes = self.max_positions * row_bytes;
                 // A sliding block's keys and values are window rings, as a relative block's
                 // windowed layer's are: its attention reads no key before its window's first
@@ -1188,8 +1335,14 @@ impl<'a> DeviceLayer<'a> {
             }
         }
         // A stated draft stage runs as a grouped-query block past the language blocks (doc 09
-        // D1): its cache is the copied block's, at the stage's own index.
-        if let Some((at, block)) = super::stated_draft::grouped_draft_stage() {
+        // D1): its cache is the copied block's, at the stage's own index. Only allocate when
+        // speculative drafting is enabled.
+        if sparkflash_model::active_profile()
+            .speculation
+            .enabled
+            .unwrap_or(false)
+            && let Some((at, block)) = super::stated_draft::grouped_draft_stage()
+        {
             let shape = self.grouped_shape()?.ok_or_else(|| {
                 "lanes: the draft stage copies a grouped-query block, and the stack has none"
                     .to_owned()
@@ -1460,7 +1613,19 @@ impl<'a> DeviceLayer<'a> {
             window_rows: relative_window.unwrap_or(0).max(grouped_window),
             rotary,
             rotary_words: vec![Vec::new(); count],
+            host_grouped_layers,
+            host_grouped_row_bytes,
+            host_grouped_max_rows: self.max_positions,
+            host_grouped: (0..count).map(|_| BTreeMap::new()).collect(),
         };
+        if !lanes.host_grouped_layers.is_empty() {
+            eprintln!(
+                "lanes: {} grouped-query layer(s) ({:?}) backed in pinned HostMapped RAM ({} B/pos offloaded)",
+                lanes.host_grouped_layers.len(),
+                lanes.host_grouped_layers,
+                lanes.host_grouped_row_bytes * 2 * lanes.host_grouped_layers.len(),
+            );
+        }
         eprintln!(
             "lanes: {count} lanes of {} MiB virtual each, {} MiB physical budget until setup is done, {} KiB chunks",
             stride >> 20,
@@ -1551,12 +1716,52 @@ impl<'a> DeviceLayer<'a> {
         };
         let chunk = lanes.pool.granularity();
         let share = runtime.memory_utilization();
-        let node = sparkflash_kernels::cuda_driver::mem_total_kb()
+        let host_node = sparkflash_kernels::cuda_driver::mem_total_kb()
             .zip(sparkflash_kernels::cuda_driver::mem_available_kb())
             .map(|(total, available)| ((total as usize) << 10, (available as usize) << 10));
+        let vram_node = self.cuda.mem_info().map(|(free, total)| (total, free)).ok();
+        let expert_offload = runtime.expert_offload.unwrap_or(false);
+        let discrete = expert_offload
+            || vram_node.is_some_and(|(vt, _)| host_node.is_none_or(|(ht, _)| vt < ht * 9 / 10));
+        let node = if discrete {
+            vram_node.or(host_node)
+        } else {
+            host_node
+        };
         let held = lanes.pool.created() * chunk;
-        let own =
+        let first_step = lanes
+            .shape
+            .chunks_for(ROW_QUANTUM.min(max_positions.max(1)), 0);
+        let mut own =
             node.map(|(total, available)| utilization_budget(total, available, held, chunk, share));
+        if expert_offload && runtime.lane_memory_mb.is_none()
+            && let (Some((_, available)), Some(rank_mem)) = (node, own.as_mut())
+        {
+            let reserve = runtime.expert_vram_reserve_mb.unwrap_or(512) << 20;
+            let cap_bytes = if let Some(cache_mb) = runtime.expert_cache_mb {
+                available.saturating_sub((cache_mb << 20).saturating_add(reserve))
+            } else {
+                // Split usable remaining VRAM between KV/state lanes and hot-expert caching. When
+                // host-mapped GQA layers reduce VRAM KV pressure, ensure lanes can back up to
+                // `max_positions` (e.g. 256K) while leaving generous VRAM for `ExpertCache`.
+                let usable = available.saturating_sub(reserve);
+                let min_cache = 512usize << 20;
+                let max_for_lanes = usable.saturating_sub(min_cache).max(first_step * chunk);
+                let target_bytes = if !lanes.host_grouped_layers.is_empty() {
+                    lanes.peak_chunks(max_positions, 0) * chunk
+                } else {
+                    0
+                };
+                let desired = if target_bytes > 0 {
+                    target_bytes.max(usable / 2).min(2950 << 20)
+                } else {
+                    (usable * 60 / 100).min(2560 << 20)
+                };
+                desired.min(max_for_lanes)
+            };
+            let cap_chunks = (held.saturating_add(cap_bytes) / chunk.max(1)).max(first_step);
+            rank_mem.budget = rank_mem.budget.min(cap_chunks);
+        }
         if let Some(mb) = runtime.lane_memory_mb {
             let Some((_, available)) = node else {
                 return Ok(());
@@ -1575,7 +1780,10 @@ impl<'a> DeviceLayer<'a> {
                     (own.budget * chunk) >> 20
                 ));
             }
-            return refuse_unbackable(&lanes.pool, rank, available);
+            refuse_unbackable(&lanes.pool, rank, available)?;
+            let creatable = lanes.pool.creatable() * chunk;
+            self.finalize_expert_cache(creatable)?;
+            return Ok(());
         }
         // The node's memory unknown (no /proc/meminfo) keeps the provisional budget.
         let own = own.unwrap_or(RankMemory {
@@ -1590,9 +1798,6 @@ impl<'a> DeviceLayer<'a> {
             LANE_BUDGET_SEQ,
         )?;
         let ranks: Vec<RankMemory> = words.chunks(3).map(RankMemory::from_words).collect();
-        let first_step = lanes
-            .shape
-            .chunks_for(ROW_QUANTUM.min(max_positions.max(1)), 0);
         let ceiling = (lanes.count() * lanes.shape.stride).div_ceil(chunk);
         let (budget, tightest) = agreed_budget(&ranks, first_step, ceiling, chunk, share)?;
         lanes.pool.set_budget(budget);
@@ -1607,10 +1812,11 @@ impl<'a> DeviceLayer<'a> {
                 tight.total_mib
             );
         }
-        match node {
-            Some((_, available)) => refuse_unbackable(&lanes.pool, rank, available),
-            None => Ok(()),
+        if let Some((_, available)) = node {
+            refuse_unbackable(&lanes.pool, rank, available)?;
         }
+        let creatable = lanes.pool.creatable() * chunk;
+        self.finalize_expert_cache(creatable)
     }
 
     /// Points the run's sequence state at lane `lane`: its window ring, compressor rings, stores,
@@ -1866,6 +2072,13 @@ impl<'a> DeviceLayer<'a> {
     /// The lanes attached, or 0.
     pub(super) fn lane_count(&self) -> usize {
         self.lanes.as_ref().map_or(0, |lanes| lanes.count())
+    }
+
+    /// GQA layers backed in pinned `HostMapped` host RAM rather than VRAM.
+    pub(super) fn host_grouped_layers(&self) -> &[usize] {
+        self.lanes
+            .as_ref()
+            .map_or(&[], |lanes| lanes.host_grouped_layers.as_slice())
     }
 
     /// The physical bytes the lanes hold and may hold.
