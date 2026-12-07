@@ -45,7 +45,12 @@ new model is gated by these checks as they stand, not by a copy written for it:
                                is judged as think-dropped. Dory's lanes keep their point one id
                                before the prompt's end (its reply opener's last id is not written
                                back), so they rewind as REWOUND+.
-  all PORT --long FILE         lanes, lanes --sampled, interleave and turns.
+  first PORT --long FILE       16 cold prompts of 200 ids, each past a rows step: the id after
+                               each prompt scored from its prefill's last row is within 0.3 nats
+                               on average of the same id scored from a decode step (a prefill head
+                               that reads another row's inputs misses by whole nats). Skipped, by
+                               name, on a server that scores no forced tokens.
+  all PORT --long FILE         first, lanes, lanes --sampled, interleave and turns.
 
 --out FILE writes a check's digests as JSON; --baseline FILE fails the check unless they equal a
 file an earlier run wrote (the bit-neutral comparison against the last deployed build). Prints
@@ -184,6 +189,79 @@ def against(name, digests, args):
     print("CHECK %s equals the baseline %s: %s%s" % (
         name, args.baseline, same, "" if same else " (%s vs %s)" % (old, digests)), flush=True)
     return same
+
+
+# The first check's probes: FIRST_PROBES cold prompts of FIRST_IDS ids each, past a rows step
+# (64 rows), so each prompt prefills as a bulk chunk. The prefill's last row and a decode step
+# round apart, so they agree to FIRST_TOLERANCE nats on average over the probes, not to the bit.
+# Measured 2026-12-07 (D256): Qwen4 and Qwen3.8 0.000 (their chunks keep a step's bits), Inkling
+# 0.046, GLM 0.089, DeepSeek 0.142; Inkling's head reading another row's block summaries 0.868.
+FIRST_PROBES = 16
+FIRST_IDS = 200
+FIRST_TOLERANCE = 0.3
+
+
+def complete(server, path, body):
+    """One answer of `path` on the server, or its error."""
+    request = urllib.request.Request(
+        server.base + path,
+        data=json.dumps(dict(body, model=server.model)).encode(),
+        headers={"content-type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=1800) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as error:
+        return {"error": "%s %s" % (error.code, error.read()[:300])}
+    except Exception as error:  # a dropped connection fails the check too
+        return {"error": str(error)}
+
+
+def first(server, args):
+    """A prompt's first token from its prefill's last row against the same token from a decode
+    step: each probe's prompt scores the id after it from the prefill's last row, and the prompt
+    less its last id, forced through that id and the next, scores the same id from a decode step.
+    Each probe opens with a line of its own, so no probe's prefix is cached."""
+    with open(args.long, errors="replace") as text:
+        long = text.read()
+    if len(long) < 4000:
+        print("CHECK first: the --long file holds %d characters, fewer than a probe's 4000" %
+              len(long), flush=True)
+        return False
+    gaps = []
+    for probe in range(FIRST_PROBES):
+        start = (probe * 1500) % (len(long) - 3000)
+        prompt = "Passage %s:\n%s" % (uuid.uuid4().hex, long[start:start + 3000])
+        tokens = complete(server, "/tokenize", {"prompt": prompt})
+        ids = tokens.get("tokens", [])
+        if "error" in tokens or len(ids) <= FIRST_IDS:
+            print("CHECK first probe %d: %d ids from /tokenize, %s" % (
+                probe, len(ids), tokens.get("error", "too few")), flush=True)
+            return False
+        ids = ids[:FIRST_IDS + 1]
+        prefill = complete(server, "/v1/completions", {
+            "prompt": ids[:FIRST_IDS], "forced_tokens": [ids[FIRST_IDS]], "max_tokens": 1,
+            "temperature": 0, "logprobs": 1})
+        decode = complete(server, "/v1/completions", {
+            "prompt": ids[:FIRST_IDS - 1], "forced_tokens": ids[FIRST_IDS - 1:],
+            "max_tokens": 2, "temperature": 0, "logprobs": 1})
+        if "error" in prefill or "error" in decode:
+            error = prefill.get("error") or decode.get("error")
+            if probe == 0 and "forced_tokens" in error:
+                print("RESULT first: SKIP, the server scores no forced tokens: %s" % error,
+                      flush=True)
+                return True
+            print("CHECK first probe %d: %s" % (probe, error), flush=True)
+            return False
+        a = prefill["choices"][0]["logprobs"]["token_logprobs"][0]
+        b = decode["choices"][0]["logprobs"]["token_logprobs"][1]
+        gaps.append(abs(a - b))
+        print("RESULT first probe %d: prefill %.4f decode %.4f" % (probe, a, b), flush=True)
+    mean = sum(gaps) / len(gaps)
+    ok = mean <= FIRST_TOLERANCE
+    print("CHECK first: mean |prefill - decode| %.4f nats over %d probes (max %.4f), within %.2f: %s"
+          % (mean, len(gaps), max(gaps), FIRST_TOLERANCE, ok), flush=True)
+    return ok
 
 
 def lanes(server, args, sampled):
@@ -368,28 +446,30 @@ def turns(server, args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("check", choices=["lanes", "interleave", "turns", "all"])
+    parser.add_argument("check", choices=["first", "lanes", "interleave", "turns", "all"])
     parser.add_argument("port", type=int)
     parser.add_argument("--sampled", action="store_true", help="lanes: seeded sampling")
-    parser.add_argument("--long", help="interleave: the long prompt's text file")
+    parser.add_argument("--long", help="first, interleave: the long prompt's text file")
     parser.add_argument("--chars", type=int, default=60000, help="interleave: its length")
     parser.add_argument("--strict", action="store_true",
                         help="turns: a continued answer must equal the cold one")
     parser.add_argument("--out", help="write the check's digests here (one check only)")
     parser.add_argument("--baseline", help="the digests an earlier run wrote (one check only)")
     args = parser.parse_args()
-    if args.check in ("interleave", "all") and not args.long:
-        parser.error("interleave needs --long")
+    if args.check in ("first", "interleave", "all") and not args.long:
+        parser.error("%s needs --long" % args.check)
     if args.check == "all" and (args.out or args.baseline):
         parser.error("--out and --baseline name one check's digests; run the checks one by one")
     server = Server(args.port)
     print("RESULT model %s on port %d" % (server.model, args.port), flush=True)
     runs = {
+        "first": [("first", lambda: first(server, args))],
         "lanes": [("lanes", lambda: lanes(server, args, args.sampled))],
         "interleave": [("interleave", lambda: interleave(server, args))],
         "turns": [("turns", lambda: turns(server, args))],
     }
     runs["all"] = [
+        ("first", lambda: first(server, args)),
         ("lanes", lambda: lanes(server, args, False)),
         ("lanes sampled", lambda: lanes(server, args, True)),
         ("interleave", lambda: interleave(server, args)),
