@@ -3081,8 +3081,8 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
     }
 
     /// The first token of sequence `index`, from the last row of the bulk chunk of `n` rows that
-    /// ended its prompt on `state`: the head reads that row only, so its stream and pre mix move
-    /// to the decode rows.
+    /// ended its prompt on `state`: the head reads that row only, so its stream and pre mix (and
+    /// a block-residual stack's summaries, which its head mixes) move to the decode rows.
     fn bulk_first(
         &mut self,
         index: usize,
@@ -3104,6 +3104,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             &Deviceptr(state.b.pre_mix + row * (hc * 4) as u64),
             hc * 4,
         )?;
+        self.device.move_block_summaries(state, n - 1, rows)?;
         let sampler = self.seqs[index].sampler;
         let constraints = [self.seqs[index].constraint.as_ref()];
         let (picks, mut scores) = self.device.head_rows_scored(

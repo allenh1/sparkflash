@@ -1781,6 +1781,41 @@ impl DeviceLayer<'_> {
         self.block_head_from(Deviceptr(rows.b.stream), (stack, state), n)
     }
 
+    /// Row `row`'s summaries in `from` into the first row of `to`, which [Self::block_head] reads
+    /// beside that row's stream: a block stack's head mixes the summaries too, so a row moved to
+    /// other rows for its head carries them. Nothing when neither state is a block stack's.
+    pub(super) fn move_block_summaries(
+        &self,
+        from: &RowsState,
+        row: usize,
+        to: &RowsState,
+    ) -> Result<(), String> {
+        fn block(rows: &RowsState) -> Option<&BlockRows> {
+            rows.stated.as_ref().and_then(|state| state.block.as_ref())
+        }
+        let (source, target) = match (block(from), block(to)) {
+            (None, None) => return Ok(()),
+            (Some(source), Some(target)) => (source, target),
+            _ => {
+                return Err(
+                    "rows head: a row moved between a block stack's rows and another's".to_owned(),
+                );
+            }
+        };
+        if source.residual.depth != target.residual.depth || row >= from.cap {
+            return Err(format!(
+                "rows head: row {row} of {} rows with {} summaries moved to rows of {}",
+                from.cap, source.residual.depth, target.residual.depth
+            ));
+        }
+        let bytes = BlockResidualRows::summary_bytes(1, self.dim, source.residual.depth);
+        self.cuda.copy_dtod_async(
+            &target.residual.summaries,
+            &Deviceptr(source.residual.summaries.0 + (row * bytes) as u64),
+            bytes,
+        )
+    }
+
     /// [Self::block_head] over the first `n` rows of `stream`.
     fn block_head_from(
         &self,
