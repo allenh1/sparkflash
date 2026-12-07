@@ -125,6 +125,18 @@ fn the_host_opens_each_grouped_query_geometry() {
 }
 
 #[test]
+fn a_stage_past_the_backbone_takes_the_full_layers_geometry() {
+    // An MTP stage (Qwen4's layer 40, Qwen3.8's 48) is a full grouped-query block: the per-layer
+    // lookup L3 brought in must give it the stack's geometry, never the sliding one or none.
+    let config = config();
+    let past = config.n_layers;
+    assert!(config.is_mtp(past));
+    assert_eq!(config.grouped_geometry(past), config.gqa);
+    assert!(config.gqa.is_some());
+    assert_eq!(config.grouped_geometry(1), config.gqa_windowed);
+}
+
+#[test]
 fn the_device_runs_what_the_host_runs() {
     // The device's stated walk reads the host's typed runs (doc 12 L3): Laguna's gate, geometry
     // and MoE steps run on both.

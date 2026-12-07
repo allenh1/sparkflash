@@ -1417,12 +1417,14 @@ impl ModelConfig {
     }
 
     /// A grouped-query block's geometry: a sliding layer's own (`gqa_windowed`), else the
-    /// stack's (`gqa`), as [Self::mixer] chooses; `None` for another block.
+    /// stack's (`gqa`), as [Self::mixer] chooses; `None` for another block. An MTP stage past
+    /// the backbone ([Self::is_mtp]) is a full block, so it takes the stack's (Qwen4's and
+    /// Qwen3.8's single stage attends as their full layers do).
     #[must_use]
     pub fn grouped_geometry(&self, layer: usize) -> Option<GqaGeometry> {
         if self.gqa_windowed_layers.contains(&layer) {
             self.gqa_windowed
-        } else if self.gqa_layers.contains(&layer) {
+        } else if self.gqa_layers.contains(&layer) || self.is_mtp(layer) {
             self.gqa
         } else {
             None
