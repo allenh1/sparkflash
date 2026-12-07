@@ -642,6 +642,10 @@ pub(super) struct StatedDevice {
     pub(super) width_free: Option<WidthFree>,
     /// Dynamic VRAM expert cache + streaming DMA state when `runtime.expert_offload` is enabled.
     pub(super) expert_cache: Option<super::expert_cache::ExpertCache>,
+    /// Single persistent dual-ended VRAM slab for single-stream staged inference.
+    pub(super) phase_arena: std::cell::RefCell<Option<super::phase_arena::VramPhaseArena>>,
+    /// Measured top-arena bytes consumed by opening `bulk_owned` `RowsState` in Prefill.
+    prefill_bulk_bytes_hint: std::cell::Cell<usize>,
     allocations: Vec<Deviceptr>,
 }
 
@@ -711,6 +715,9 @@ impl StatedDevice {
     pub(super) fn release(self, cuda: &Cuda) {
         if let Some(cache) = self.expert_cache {
             cache.release(cuda);
+        }
+        if let Some(arena) = self.phase_arena.into_inner() {
+            arena.release(cuda);
         }
         let refs: Vec<&Deviceptr> = self.allocations.iter().collect();
         cuda.free_buffers(&refs);
@@ -893,6 +900,9 @@ const DENSE_COPY_WEIGHTS: usize = 1 << 23;
 pub(super) struct DenseCopies {
     set: sparkflash_ops::packed::PackedSet<sparkflash_ops::packed::Tiled>,
     kernels: Option<sparkflash_ops::packed::Kernels>,
+    bf16_sources: Vec<(u64, usize)>,
+    prefill_vram_slab: Option<(Deviceptr, bool)>,
+    prefill_vram_map: std::collections::HashMap<u64, Deviceptr>,
 }
 
 impl DenseCopies {
@@ -912,6 +922,9 @@ impl DenseCopies {
         Ok(Self {
             set: PackedSet::new(form, Placement::Beside).tiled(),
             kernels: None,
+            bf16_sources: Vec::new(),
+            prefill_vram_slab: None,
+            prefill_vram_map: std::collections::HashMap::new(),
         })
     }
 
@@ -946,6 +959,10 @@ impl DenseCopies {
                 &[(matrix.weight, matrix.rows, matrix.columns)],
                 0,
             )?;
+            if self.set.get(matrix.weight).is_some() {
+                self.bf16_sources
+                    .push((matrix.weight.0, matrix.rows * matrix.columns * 2));
+            }
         }
         matrix.packed = self.copy_of(&matrix);
         Ok(matrix)
@@ -954,10 +971,152 @@ impl DenseCopies {
     /// The planes of the copy made for `matrix`'s rows, if one was: the whole copy's columns
     /// and no more rows than it holds.
     pub(super) fn copy_of(&self, matrix: &TiledMatrix) -> Option<[u64; 4]> {
+        if !self.prefill_vram_map.is_empty() {
+            return None;
+        }
         let copy = self.set.get(matrix.weight)?;
         copy.admits(matrix.rows, matrix.columns, Deviceptr(0))
             .ok()
             .map(|()| copy.tiled_planes())
+    }
+
+    /// Resolves `matrix` against the currently active phase (`prefill_vram_map` when BF16 prefill
+    /// slab is loaded, or live `PackedSet` planes during Decode).
+    pub(super) fn resolve(&self, mut matrix: TiledMatrix) -> TiledMatrix {
+        if let Some(&vram_weight) = self.prefill_vram_map.get(&matrix.weight.0) {
+            matrix.weight = vram_weight;
+            matrix.packed = None;
+        } else {
+            matrix.packed = self.copy_of(&matrix);
+        }
+        matrix
+    }
+
+    fn prefill_slab_layout(&self) -> (usize, Vec<usize>) {
+        let align = 16usize;
+        let mut total = 0usize;
+        let mut offsets = Vec::with_capacity(self.bf16_sources.len());
+        for &(_, bytes) in &self.bf16_sources {
+            total = total.next_multiple_of(align);
+            offsets.push(total);
+            total += bytes;
+        }
+        (total, offsets)
+    }
+
+    pub(super) fn prefill_slab_bytes(&self) -> usize {
+        if !self.set.packs() || self.bf16_sources.is_empty() {
+            0
+        } else {
+            self.prefill_slab_layout().0
+        }
+    }
+
+    pub(super) fn packed_slab_bytes(&self) -> usize {
+        if self.set.packs() {
+            self.set.host_backup_bytes()
+        } else {
+            0
+        }
+    }
+
+    pub(super) fn has_prefill_slab(&self) -> bool {
+        self.prefill_vram_slab.is_some()
+    }
+
+    pub(super) fn offload_packed_to_host(&mut self, cuda: &Cuda) -> Result<(), String> {
+        if !self.set.packs() {
+            return Ok(());
+        }
+        cuda.synchronize()?;
+        self.set.offload_to_host(cuda)
+    }
+
+    pub(super) fn detach_prefill_slab(&mut self, cuda: &Cuda) {
+        if let Some((slab, owns_vram)) = self.prefill_vram_slab.take()
+            && owns_vram
+        {
+            cuda.free_buffers(&[&slab]);
+        }
+        self.prefill_vram_map.clear();
+    }
+
+    fn swap_to_prefill_with(
+        &mut self,
+        cuda: &Cuda,
+        alloc_slab: impl FnOnce(usize) -> Result<(Deviceptr, bool), String>,
+    ) -> Result<(), String> {
+        if !self.set.packs() || self.prefill_vram_slab.is_some() || self.bf16_sources.is_empty() {
+            return Ok(());
+        }
+        cuda.synchronize()?;
+        self.set.offload_to_host(cuda)?;
+        let (total, offsets) = self.prefill_slab_layout();
+        if total == 0 {
+            return Ok(());
+        }
+        let (slab, owns_vram) = alloc_slab(total)?;
+        let mut map = std::collections::HashMap::with_capacity(self.bf16_sources.len());
+        for (&(host_ptr, bytes), offset) in self.bf16_sources.iter().zip(offsets) {
+            let dst = slab.offset(offset);
+            if let Err(err) = cuda.copy_dtod(&dst, &Deviceptr(host_ptr), bytes) {
+                if owns_vram {
+                    cuda.free_buffers(&[&slab]);
+                }
+                return Err(err);
+            }
+            map.insert(host_ptr, dst);
+        }
+        self.prefill_vram_slab = Some((slab, owns_vram));
+        self.prefill_vram_map = map;
+        Ok(())
+    }
+
+    /// Unloads packed Decode VRAM (stashing to pinned host RAM once) and stages packable BF16
+    /// matrices into one contiguous prefill VRAM slab.
+    pub(super) fn swap_to_prefill(&mut self, cuda: &Cuda) -> Result<(), String> {
+        self.swap_to_prefill_with(cuda, |total| Ok((cuda.alloc(total, &mut 0)?, true)))
+    }
+
+    /// [`Self::swap_to_prefill`] backed by an already-allocated caller slab (`VramPhaseArena`).
+    pub(super) fn swap_to_prefill_in_arena(
+        &mut self,
+        cuda: &Cuda,
+        slab: Deviceptr,
+        slab_bytes: usize,
+    ) -> Result<(), String> {
+        let needed = self.prefill_slab_bytes();
+        if needed > slab_bytes {
+            return Err(format!(
+                "dense_copies: BF16 slab ({slab_bytes} bytes) is smaller than required {needed} bytes"
+            ));
+        }
+        self.swap_to_prefill_with(cuda, |_| Ok((slab, false)))
+    }
+
+    /// Frees the prefill BF16 VRAM slab and restores packed Decode VRAM from pinned host backups.
+    pub(super) fn swap_to_decode(&mut self, cuda: &Cuda) -> Result<(), String> {
+        if !self.set.packs() {
+            return Ok(());
+        }
+        cuda.synchronize()?;
+        self.detach_prefill_slab(cuda);
+        self.set.restore_from_host(cuda)
+    }
+
+    /// [`Self::swap_to_decode`] restoring `PackedSet` into one caller-owned slab (`VramPhaseArena`).
+    pub(super) fn swap_to_decode_in_arena(
+        &mut self,
+        cuda: &Cuda,
+        slab: Deviceptr,
+        slab_bytes: usize,
+    ) -> Result<(), String> {
+        if !self.set.packs() {
+            return Ok(());
+        }
+        cuda.synchronize()?;
+        self.detach_prefill_slab(cuda);
+        self.set.restore_into_slab(cuda, slab, slab_bytes)
     }
 
     /// One line for the boot log.
@@ -965,10 +1124,12 @@ impl DenseCopies {
         self.set.summary()
     }
 
-    /// Frees the copies.
-    pub(super) fn release(&self, cuda: &Cuda) {
+    /// Frees the copies and any host backups or prefill slabs.
+    pub(super) fn release(&mut self, cuda: &Cuda) {
+        self.detach_prefill_slab(cuda);
         let held: Vec<Deviceptr> = self.set.allocations().collect();
         cuda.free_buffers(&held.iter().collect::<Vec<_>>());
+        self.set.release_host_backups(cuda);
     }
 }
 
@@ -3097,6 +3258,8 @@ impl DeviceLayer<'_> {
             head_cap,
             width_free,
             expert_cache,
+            phase_arena: std::cell::RefCell::new(None),
+            prefill_bulk_bytes_hint: std::cell::Cell::new(0),
             allocations: {
                 allocations.extend(widened.into_inner());
                 allocations
@@ -3105,12 +3268,243 @@ impl DeviceLayer<'_> {
         Ok(())
     }
 
-    /// Allocates the expert cache's VRAM slot pool from remaining free VRAM after `lanes_creatable`.
+    /// Allocates the expert cache's VRAM slot pool (or persistent dual-ended `VramPhaseArena` in
+    /// single-stream staged mode) from remaining free VRAM after `lanes_creatable`.
     pub(super) fn finalize_expert_cache(&self, lanes_creatable: usize) -> Result<(), String> {
+        let Some(stated) = self.stated.as_ref() else {
+            return Ok(());
+        };
+        let Some(cache) = stated.expert_cache.as_ref() else {
+            return Ok(());
+        };
+        if super::stage_vram_enabled() {
+            self.dense.borrow_mut().offload_packed_to_host(self.cuda)?;
+            let reserve_mb = sparkflash_model::active_profile()
+                .runtime
+                .expert_vram_reserve_mb
+                .unwrap_or(384);
+            let reserve_bytes = lanes_creatable.saturating_add(reserve_mb << 20);
+            let mut arena =
+                super::phase_arena::VramPhaseArena::reserve_remaining(self.cuda, reserve_bytes)?;
+            let packed_bytes = self.dense.borrow().packed_slab_bytes();
+            if packed_bytes > 0 {
+                let slab = Deviceptr(arena.alloc_top(packed_bytes)?);
+                self.dense
+                    .borrow_mut()
+                    .swap_to_decode_in_arena(self.cuda, slab, packed_bytes)?;
+            }
+            cache.expand_in_arena_for_decode(self.cuda, &mut arena)?;
+            *stated.phase_arena.borrow_mut() = Some(arena);
+            Ok(())
+        } else {
+            cache.finalize_vram_pool(self.cuda, lanes_creatable)
+        }
+    }
+
+    /// Shrinks the expert cache bottom region inside the persistent `VramPhaseArena` to leave top
+    /// room for Prefill dense BF16 + `bulk_rows` (+ optional vision) while keeping lower hot slots
+    /// resident, then uploads BF16 dense weights into top of the arena.
+    pub(super) fn enter_prefill_phase_arena(
+        &self,
+        need_bulk: bool,
+        bulk_chunk: usize,
+        vision_images: usize,
+        has_bulk_already: bool,
+    ) -> Result<bool, String> {
+        let Some(stated) = self.stated.as_ref() else {
+            return Ok(false);
+        };
+        let mut arena_borrow = stated.phase_arena.borrow_mut();
+        let Some(arena) = arena_borrow.as_mut() else {
+            return Ok(false);
+        };
+        self.cuda.synchronize()?;
+        self.dense.borrow_mut().offload_packed_to_host(self.cuda)?;
+        let need_bf16 = !self.dense.borrow().has_prefill_slab();
+        if need_bf16 {
+            arena.reset_top();
+        }
+        let bf16_need = if need_bf16 {
+            self.dense.borrow().prefill_slab_bytes()
+        } else {
+            0
+        };
+        let bulk_need = if need_bulk && !has_bulk_already {
+            let hint = stated.prefill_bulk_bytes_hint.get();
+            if hint > 0 {
+                hint
+            } else {
+                (bulk_chunk * 1024 * 1024).max(256 << 20)
+            }
+        } else {
+            0
+        };
+        let vision_need = self.vision_prefill_bytes_needed(vision_images);
+        let top_planned = arena.top_bytes()
+            + super::phase_arena::align_up(bf16_need)
+            + bulk_need
+            + vision_need
+            + (32 << 20);
+        if let Some(cache) = stated.expert_cache.as_ref() {
+            let avail_bottom = arena.available_bottom_with_top(top_planned);
+            cache.resize_in_arena_for_prefill(self.cuda, arena, avail_bottom, 256)?;
+        }
+        if bf16_need > 0 {
+            let slab = Deviceptr(arena.alloc_top(bf16_need)?);
+            self.dense
+                .borrow_mut()
+                .swap_to_prefill_in_arena(self.cuda, slab, bf16_need)?;
+        }
+        Ok(true)
+    }
+
+    /// Opens bulk prefill `RowsState` inside the top end of `VramPhaseArena`, shrinking bottom
+    /// hot cache slots and retrying once if the first-ever chunk exceeds the initial bulk size
+    /// estimate, then records the exact measured footprint for all subsequent requests.
+    pub(super) fn open_bulk_rows_in_arena(
+        &self,
+        kernel_dir: &std::path::Path,
+        cap: usize,
+    ) -> Result<super::rows::RowsState, String> {
+        let stated = self
+            .stated
+            .as_ref()
+            .ok_or("phase-arena: stated device missing")?;
+        let mut arena_borrow = stated.phase_arena.borrow_mut();
+        let arena = arena_borrow
+            .as_mut()
+            .ok_or("phase-arena: arena not initialized")?;
+        let top_before = arena.top_bytes();
+        let first_try = {
+            let mut alloc = |bytes: usize| arena.alloc_top(bytes);
+            super::rows::RowsState::open_shared_with_alloc(
+                self,
+                kernel_dir,
+                cap,
+                None,
+                Some(&mut alloc),
+            )
+        };
+        match first_try {
+            Ok(state) => {
+                let measured = arena.top_bytes().saturating_sub(top_before);
+                if measured > 0 {
+                    stated.prefill_bulk_bytes_hint.set(measured);
+                }
+                Ok(state)
+            }
+            Err(_) => {
+                arena.rollback_top(top_before);
+                if let Some(cache) = stated.expert_cache.as_ref() {
+                    let min_bottom = cache.min_prefill_bytes(256);
+                    cache.resize_in_arena_for_prefill(self.cuda, arena, min_bottom, 256)?;
+                }
+                let mut alloc = |bytes: usize| arena.alloc_top(bytes);
+                let state = super::rows::RowsState::open_shared_with_alloc(
+                    self,
+                    kernel_dir,
+                    cap,
+                    None,
+                    Some(&mut alloc),
+                )?;
+                let measured = arena.top_bytes().saturating_sub(top_before);
+                if measured > 0 {
+                    stated.prefill_bulk_bytes_hint.set(measured);
+                }
+                Ok(state)
+            }
+        }
+    }
+
+    pub(super) fn is_in_prefill_vram_phase(&self) -> bool {
+        self.dense.borrow().has_prefill_slab()
+    }
+
+    /// Sub-allocates `bytes` from the top end of `VramPhaseArena`, shrinking bottom `ExpertCache`
+    /// slots if necessary while keeping lower hot slots intact. Returns `None` outside arena mode.
+    pub(super) fn alloc_top_in_phase_arena(
+        &self,
+        bytes: usize,
+    ) -> Result<Option<Deviceptr>, String> {
+        if !super::stage_vram_enabled() {
+            return Ok(None);
+        }
+        let Some(stated) = self.stated.as_ref() else {
+            return Ok(None);
+        };
+        let mut arena_borrow = stated.phase_arena.borrow_mut();
+        let Some(arena) = arena_borrow.as_mut() else {
+            return Ok(None);
+        };
+        let need = super::phase_arena::align_up(bytes.max(4));
+        if arena.free_bytes() < need
+            && let Some(cache) = stated.expert_cache.as_ref()
+        {
+            let budget = arena.available_bottom_with_top(arena.top_bytes() + need);
+            cache.resize_in_arena_for_prefill(self.cuda, arena, budget, 256)?;
+        }
+        Ok(Some(Deviceptr(arena.alloc_top(bytes)?)))
+    }
+
+    /// Reclaims top Prefill allocations in O(1), restores `PackedSet` into top of `VramPhaseArena`,
+    /// and expands the bottom Decode expert cache while keeping lower hot slots intact.
+    pub(super) fn enter_decode_phase_arena(&self) -> Result<bool, String> {
+        let Some(stated) = self.stated.as_ref() else {
+            return Ok(false);
+        };
+        let mut arena_borrow = stated.phase_arena.borrow_mut();
+        let Some(arena) = arena_borrow.as_mut() else {
+            return Ok(false);
+        };
+        self.cuda.synchronize()?;
+        self.dense.borrow_mut().detach_prefill_slab(self.cuda);
+        arena.reset_top();
+        let packed_bytes = self.dense.borrow().packed_slab_bytes();
+        if packed_bytes > 0 {
+            let slab = Deviceptr(arena.alloc_top(packed_bytes)?);
+            self.dense
+                .borrow_mut()
+                .swap_to_decode_in_arena(self.cuda, slab, packed_bytes)?;
+        }
+        if let Some(cache) = stated.expert_cache.as_ref() {
+            cache.expand_in_arena_for_decode(self.cuda, arena)?;
+        }
+        Ok(true)
+    }
+
+    /// Shrinks the expert cache VRAM pool to a streaming-sized ring for prefill chunks.
+    pub(super) fn shrink_expert_cache_for_prefill(&self) -> Result<(), String> {
         if let Some(stated) = self.stated.as_ref()
             && let Some(cache) = stated.expert_cache.as_ref()
         {
-            cache.finalize_vram_pool(self.cuda, lanes_creatable)?;
+            cache.shrink_for_prefill(self.cuda, 256)?;
+        }
+        Ok(())
+    }
+
+    /// Expands the expert cache VRAM pool to fill all remaining free VRAM for decode.
+    pub(super) fn expand_expert_cache_for_decode(&self) -> Result<(), String> {
+        if let Some(stated) = self.stated.as_ref()
+            && let Some(cache) = stated.expert_cache.as_ref()
+        {
+            let reserve_mb = if super::stage_vram_enabled() { 128 } else { 512 };
+            cache.expand_for_decode(self.cuda, self.lane_creatable_bytes(), reserve_mb)?;
+        }
+        Ok(())
+    }
+
+    /// Swaps packed Decode weights out of VRAM and stages prefill BF16 dense weights into VRAM.
+    pub(super) fn swap_dense_to_prefill(&self) -> Result<(), String> {
+        if super::stage_vram_enabled() {
+            self.dense.borrow_mut().swap_to_prefill(self.cuda)?;
+        }
+        Ok(())
+    }
+
+    /// Frees the prefill BF16 dense slab and restores packed Decode weights into VRAM.
+    pub(super) fn swap_dense_to_decode(&self) -> Result<(), String> {
+        if super::stage_vram_enabled() {
+            self.dense.borrow_mut().swap_to_decode(self.cuda)?;
         }
         Ok(())
     }
@@ -3567,7 +3961,7 @@ impl DeviceLayer<'_> {
         let linear = |matrix| TiledLinear {
             body: &stated.tiled,
             scratch: &state.scratch,
-            matrix,
+            matrix: self.dense.borrow().resolve(matrix),
             exact: true,
             held: false,
             stage: None,
@@ -3958,7 +4352,7 @@ impl DeviceLayer<'_> {
         let linear = |matrix: TiledMatrix| TiledLinear {
             body: &stated.tiled,
             scratch: &state.scratch,
-            matrix,
+            matrix: self.dense.borrow().resolve(matrix),
             exact: !tiles,
             held: true,
             stage: None,
@@ -4287,7 +4681,7 @@ impl DeviceLayer<'_> {
         let linear = |matrix: TiledMatrix| TiledLinear {
             body: &stated.tiled,
             scratch: &state.scratch,
-            matrix,
+            matrix: self.dense.borrow().resolve(matrix),
             exact: !tiles,
             held: typed,
             stage: None,
@@ -4361,7 +4755,7 @@ impl DeviceLayer<'_> {
         let linear = |matrix: TiledMatrix| TiledLinear {
             body: &stated.tiled,
             scratch: &state.scratch,
-            matrix,
+            matrix: self.dense.borrow().resolve(matrix),
             exact: !tiles,
             held: true,
             stage: None,
@@ -4567,7 +4961,7 @@ impl DeviceLayer<'_> {
         let linear = |matrix: TiledMatrix, exact: bool| TiledLinear {
             body: &stated.tiled,
             scratch: &state.scratch,
-            matrix,
+            matrix: self.dense.borrow().resolve(matrix),
             exact,
             held: true,
             stage: None,
@@ -4809,7 +5203,7 @@ impl DeviceLayer<'_> {
         let linear = |matrix: TiledMatrix, held: bool| TiledLinear::<'s> {
             body: &stated.tiled,
             scratch: &state.scratch,
-            matrix,
+            matrix: self.dense.borrow().resolve(matrix),
             exact: !tiles,
             held,
             stage: None,

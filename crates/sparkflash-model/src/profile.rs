@@ -116,14 +116,18 @@ pub struct RuntimeProfile {
     pub verify_weights: Option<bool>,
     /// Keep routed experts resident in pinned host memory and cache hot experts in VRAM.
     pub expert_offload: Option<bool>,
+    /// Stage VRAM allocations across single-stream vision/prefill/decode phases (`None` enables
+    /// automatically when `expert_offload` is active).
+    pub stage_vram: Option<bool>,
     /// VRAM budget in MiB for the routed-expert cache (`None` auto-sizes from free VRAM).
     pub expert_cache_mb: Option<usize>,
     /// Eviction policy for the VRAM expert cache (`"lfu"`, `"lru"`, `"static"`).
     pub expert_cache_policy: Option<String>,
     /// VRAM headroom in MiB reserved outside the expert cache when auto-sizing.
     pub expert_vram_reserve_mb: Option<usize>,
-    /// Number of full-attention GQA layers whose K/V caches live in pinned host RAM (`HostMapped`)
-    /// rather than VRAM (`None` auto-selects when `expert_offload` is active).
+    /// Number of full-attention GQA layers (including any GQA MTP stage and sparse index keys)
+    /// whose K/V caches live in pinned host RAM (`HostMapped`) rather than VRAM (`None`
+    /// auto-selects when `expert_offload` is active).
     pub host_kv_layers: Option<usize>,
     /// Directory holding converted rank files, which must hold this rank's file. Unset, the
     /// checkpoint's own home under `~/.cache/sparkflash/converted` is used when it holds one; `""`
@@ -880,6 +884,7 @@ pub const ENV_OVERRIDES: &[(&str, &str)] = &[
     ("SPARKFLASH_ARENA_HOSTMAPPED", "runtime.arena_hostmapped"),
     ("SPARKFLASH_VERIFY_WEIGHTS", "runtime.verify_weights"),
     ("SPARKFLASH_EXPERT_OFFLOAD", "runtime.expert_offload"),
+    ("SPARKFLASH_STAGE_VRAM", "runtime.stage_vram"),
     ("SPARKFLASH_EXPERT_CACHE_MB", "runtime.expert_cache_mb"),
     ("SPARKFLASH_EXPERT_CACHE_POLICY", "runtime.expert_cache_policy"),
     (
@@ -1351,6 +1356,7 @@ const BOOL_FIELDS: &[(&str, BoolField)] = &[
     }),
     ("runtime.verify_weights", |p| &mut p.runtime.verify_weights),
     ("runtime.expert_offload", |p| &mut p.runtime.expert_offload),
+    ("runtime.stage_vram", |p| &mut p.runtime.stage_vram),
     ("drafter.head_tiled", |p| &mut p.drafter.head_tiled),
     ("drafter.markov_mma", |p| &mut p.drafter.markov_mma),
     ("drafter.moe_dedup", |p| &mut p.drafter.moe_dedup),
@@ -1903,6 +1909,7 @@ impl ModelProfile {
         row!("runtime.kv_budget_gib", self.runtime.kv_budget_gib);
         row!("runtime.device", self.runtime.device);
         row!("runtime.expert_offload", self.runtime.expert_offload);
+        row!("runtime.stage_vram", self.runtime.stage_vram);
         row!("runtime.expert_cache_mb", self.runtime.expert_cache_mb);
         row!(
             "runtime.expert_cache_policy",

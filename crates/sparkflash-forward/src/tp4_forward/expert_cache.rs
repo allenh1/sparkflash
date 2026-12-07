@@ -80,10 +80,14 @@ impl CachePolicy {
     }
 }
 
+/// Decode streaming ring cap in staged single-stream mode (`48 * 3 MiB = 144 MiB`), leaving
+/// `+624 MiB` (`+208` slots on Qwen4-35B-A3B) permanently in hot Decode cache compared to `256`.
+pub(super) const DECODE_STAGE_SLOTS: usize = 48;
+
 /// How many `(cache_slots, stage_slots)` fit in `budget_bytes` of VRAM.
 ///
-/// Guarantees at least `min(max_experts_per_layer, max(64, total_slots / 8))` streaming slots
-/// when enough VRAM exists so bulk prefill and cold decode misses do not thrash hot cache slots.
+/// Guarantees `min(stage_slots_cap, max_experts_per_layer, max(64, total_slots / 8))` streaming
+/// slots when enough VRAM exists so cold decode misses do not thrash hot cache slots.
 ///
 /// # Errors
 /// Returns an error if `budget_bytes` cannot hold even the minimum viable slot count (`min_slots`).
@@ -92,6 +96,7 @@ pub(super) fn compute_pool_slots(
     slot_bytes: usize,
     max_experts_per_layer: usize,
     min_slots: usize,
+    stage_slots_cap: Option<usize>,
 ) -> Result<(usize, usize), String> {
     if slot_bytes == 0 {
         return Err("expert_cache: slot_bytes must be positive".to_owned());
@@ -109,9 +114,11 @@ pub(super) fn compute_pool_slots(
     let stage_slots = if total_slots <= required {
         total_slots
     } else {
+        let cap = stage_slots_cap.unwrap_or(max_experts_per_layer).max(1);
         let target = (total_slots / 8)
             .max(64.min(total_slots / 2))
-            .min(max_experts_per_layer.max(1));
+            .min(max_experts_per_layer.max(1))
+            .min(cap);
         target.min(total_slots)
     };
     let cache_slots = total_slots.saturating_sub(stage_slots);
@@ -203,6 +210,52 @@ impl SlotPlanner {
                 ..CacheStats::default()
             },
         }
+    }
+
+    /// Re-sizes `(cache_slots, stage_slots)` after freeing/re-allocating the VRAM pool while
+    /// preserving access frequency counters and cumulative hit/miss stats.
+    pub(super) fn resize(&mut self, cache_slots: usize, stage_slots: usize) {
+        self.cache_slots = cache_slots;
+        self.stage_slots = stage_slots;
+        self.total_slots = cache_slots + stage_slots;
+        self.cache_occupants = vec![None; cache_slots];
+        self.stage_cursor = 0;
+        self.stats.cache_slots = cache_slots;
+        self.stats.stage_slots = stage_slots;
+        for layer in &mut self.experts {
+            for entry in layer {
+                entry.cached_slot = None;
+            }
+        }
+    }
+
+    /// Re-sizes `(cache_slots, stage_slots)` inside a fixed-base VRAM arena while preserving
+    /// every cached binding in `0 .. cache_slots.min(old_cache_slots)`.
+    ///
+    /// Returns the `(layer, expert)` pairs evicted from slots `>= keep` so the caller can clear
+    /// their stale device pointer-table entries before reusing those slots.
+    pub(super) fn resize_preserving_prefix(
+        &mut self,
+        cache_slots: usize,
+        stage_slots: usize,
+    ) -> Vec<(usize, usize)> {
+        let keep = cache_slots.min(self.cache_occupants.len());
+        let mut evicted = Vec::new();
+        for &(layer, expert) in self.cache_occupants.iter().skip(keep).flatten() {
+            self.experts[layer][expert].cached_slot = None;
+            evicted.push((layer, expert));
+        }
+        self.cache_occupants.truncate(keep);
+        if self.cache_occupants.len() < cache_slots {
+            self.cache_occupants.resize(cache_slots, None);
+        }
+        self.cache_slots = cache_slots;
+        self.stage_slots = stage_slots;
+        self.total_slots = cache_slots + stage_slots;
+        self.stage_cursor = 0;
+        self.stats.cache_slots = cache_slots;
+        self.stats.stage_slots = stage_slots;
+        evicted
     }
 
     #[must_use]
@@ -469,6 +522,7 @@ struct ExpertCacheInner {
     slot_bytes: usize,
     max_experts: usize,
     vram_pool: Option<sparkflash_kernels::cuda_driver::Deviceptr>,
+    vram_pool_in_arena: bool,
     vram_pool_bytes: usize,
     planner: Option<SlotPlanner>,
     policy: CachePolicy,
@@ -617,6 +671,7 @@ impl ExpertCache {
                 slot_bytes,
                 max_experts,
                 vram_pool: None,
+                vram_pool_in_arena: false,
                 vram_pool_bytes: 0,
                 planner: None,
                 policy,
@@ -655,17 +710,317 @@ impl ExpertCache {
         if inner.vram_pool.is_some() {
             return Ok(());
         }
-        Self::allocate_pool_locked(cuda, &mut inner, lanes_reserved_bytes)
+        Self::allocate_pool_locked(cuda, &mut inner, lanes_reserved_bytes, 512)
+    }
+
+    /// Shrinks the VRAM pool to a prefill-sized streaming ring (`min_stage_slots`, at least
+    /// `max_experts` so any bulk chunk fits), freeing the hot cache VRAM for prefill buffers.
+    pub(super) fn shrink_for_prefill(
+        &self,
+        cuda: &sparkflash_kernels::cuda_driver::Cuda,
+        min_stage_slots: usize,
+    ) -> Result<(), String> {
+        cuda.synchronize()?;
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| "expert_cache: lock poisoned".to_owned())?;
+        let stage_slots = min_stage_slots.max(inner.max_experts).max(1);
+        if let Some(planner) = inner.planner.as_ref()
+            && inner.vram_pool.is_some()
+            && planner.cache_slots == 0
+            && planner.stage_slots == stage_slots
+        {
+            return Ok(());
+        }
+        Self::free_pool_and_clear_tables_locked(cuda, &self.shadow_tables, &mut inner)?;
+        Self::install_pool_locked(cuda, &mut inner, 0, stage_slots, "prefill-stream")
+    }
+
+    /// Expands the VRAM pool to consume all remaining free VRAM after `lanes_reserved_bytes` and
+    /// `default_reserve_mb` (or `runtime.expert_vram_reserve_mb`), used when entering Decode.
+    pub(super) fn expand_for_decode(
+        &self,
+        cuda: &sparkflash_kernels::cuda_driver::Cuda,
+        lanes_reserved_bytes: usize,
+        default_reserve_mb: usize,
+    ) -> Result<(), String> {
+        cuda.synchronize()?;
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| "expert_cache: lock poisoned".to_owned())?;
+        Self::free_pool_and_clear_tables_locked(cuda, &self.shadow_tables, &mut inner)?;
+        Self::allocate_pool_locked(cuda, &mut inner, lanes_reserved_bytes, default_reserve_mb)
+    }
+
+    /// Minimum byte span needed at bottom for prefill streaming slots (`min_stage_slots`).
+    pub(super) fn min_prefill_bytes(&self, min_stage_slots: usize) -> usize {
+        self.inner.lock().map_or(0, |inner| {
+            min_stage_slots.max(inner.max_experts).max(1) * inner.slot_bytes
+        })
+    }
+
+    /// Resizes the expert cache bottom region inside a fixed-base persistent `VramPhaseArena`
+    /// for Prefill (`stage_slots >= max_experts`), preserving as many lower hot cache slots
+    /// `0..cache_slots` as fit below the prefill top allocations.
+    pub(super) fn resize_in_arena_for_prefill(
+        &self,
+        cuda: &sparkflash_kernels::cuda_driver::Cuda,
+        arena: &mut super::phase_arena::VramPhaseArena,
+        budget_bytes: usize,
+        min_stage_slots: usize,
+    ) -> Result<(usize, usize), String> {
+        cuda.synchronize()?;
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| "expert_cache: lock poisoned".to_owned())?;
+        let stage_need = min_stage_slots.max(inner.max_experts).max(1);
+        let total_slots = budget_bytes / inner.slot_bytes;
+        if total_slots < stage_need {
+            return Err(format!(
+                "expert_cache: {:.2} MiB prefill bottom budget holds {total_slots} slots, below \
+                 required {stage_need} prefill streaming slots",
+                budget_bytes as f64 / (1024.0 * 1024.0),
+            ));
+        }
+        let runtime = &sparkflash_model::active_profile().runtime;
+        let max_cache = total_slots - stage_need;
+        let cache_slots = if let Some(mb) = runtime.expert_cache_mb {
+            ((mb << 20) / inner.slot_bytes)
+                .saturating_sub(stage_need)
+                .min(max_cache)
+        } else {
+            max_cache
+        };
+        Self::install_or_resize_arena_locked(
+            cuda,
+            &self.shadow_tables,
+            &mut inner,
+            arena,
+            cache_slots,
+            stage_need,
+            "prefill-arena",
+        )?;
+        Ok((cache_slots, stage_need))
+    }
+
+    /// Expands the expert cache bottom region inside a persistent `VramPhaseArena` to claim
+    /// all free space below top Decode allocations with trimmed `DECODE_STAGE_SLOTS`, keeping
+    /// any lower hot cache slots intact across `Prefill -> Decode`.
+    pub(super) fn expand_in_arena_for_decode(
+        &self,
+        cuda: &sparkflash_kernels::cuda_driver::Cuda,
+        arena: &mut super::phase_arena::VramPhaseArena,
+    ) -> Result<(usize, usize), String> {
+        cuda.synchronize()?;
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| "expert_cache: lock poisoned".to_owned())?;
+        let runtime = &sparkflash_model::active_profile().runtime;
+        let avail = arena.available_bottom_with_top(arena.top_bytes());
+        let budget_bytes = if let Some(mb) = runtime.expert_cache_mb {
+            (mb << 20).min(avail)
+        } else {
+            avail
+        };
+        let min_slots = inner.max_experts.clamp(1, 64);
+        let (cache_slots, stage_slots) = compute_pool_slots(
+            budget_bytes,
+            inner.slot_bytes,
+            inner.max_experts,
+            min_slots,
+            Some(DECODE_STAGE_SLOTS),
+        )?;
+        Self::install_or_resize_arena_locked(
+            cuda,
+            &self.shadow_tables,
+            &mut inner,
+            arena,
+            cache_slots,
+            stage_slots,
+            "decode-arena",
+        )?;
+        Ok((cache_slots, stage_slots))
+    }
+
+    fn clear_evicted_entries_locked(
+        shadow_tables: &sparkflash_kernels::cuda_driver::HostMapped,
+        inner: &mut ExpertCacheInner,
+        evicted: &[(usize, usize)],
+    ) -> Result<(), String> {
+        if evicted.is_empty() {
+            return Ok(());
+        }
+        let zero = [0u8; 16];
+        for &(layer, expert) in evicted {
+            if let Some(rt) = inner.layers[layer].as_mut() {
+                for m in 0..3 {
+                    shadow_tables.write_at(rt.shadow_offsets[m] + expert * 16, &zero)?;
+                }
+                rt.dirty = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn install_or_resize_arena_locked(
+        cuda: &sparkflash_kernels::cuda_driver::Cuda,
+        shadow_tables: &sparkflash_kernels::cuda_driver::HostMapped,
+        inner: &mut ExpertCacheInner,
+        arena: &mut super::phase_arena::VramPhaseArena,
+        cache_slots: usize,
+        stage_slots: usize,
+        label: &str,
+    ) -> Result<(), String> {
+        let total_slots = cache_slots + stage_slots;
+        let pool_bytes = total_slots * inner.slot_bytes;
+        let base_ptr = arena.base_ptr();
+        let reuse = inner.vram_pool_in_arena && inner.vram_pool == Some(base_ptr);
+        if reuse {
+            if let Some(planner) = inner.planner.as_ref()
+                && planner.cache_slots == cache_slots
+                && planner.stage_slots == stage_slots
+                && inner.vram_pool_bytes == pool_bytes
+            {
+                return Ok(());
+            }
+            arena.set_bottom_bytes(pool_bytes)?;
+            inner.vram_pool_bytes = pool_bytes;
+            let (kept, evicted) = if let Some(planner) = inner.planner.as_mut() {
+                let old_cache = planner.cache_slots;
+                let kept = cache_slots.min(old_cache);
+                let evicted = planner.resize_preserving_prefix(cache_slots, stage_slots);
+                (kept, evicted)
+            } else {
+                let counts: Vec<usize> = inner
+                    .layers
+                    .iter()
+                    .map(|l| l.as_ref().map_or(0, |r| r.experts))
+                    .collect();
+                inner.planner = Some(SlotPlanner::new(
+                    inner.policy,
+                    &counts,
+                    cache_slots,
+                    stage_slots,
+                ));
+                (0, Vec::new())
+            };
+            let trimmed = evicted.len();
+            Self::clear_evicted_entries_locked(shadow_tables, inner, &evicted)?;
+            eprintln!(
+                "expert-cache ({label}): {:.2} MiB bottom arena ({cache_slots} cache + {stage_slots} \
+                 streaming slots; kept_prefix<={kept} trimmed={trimmed}; top={:.2} MiB)",
+                pool_bytes as f64 / (1024.0 * 1024.0),
+                arena.top_bytes() as f64 / (1024.0 * 1024.0),
+            );
+            return Ok(());
+        }
+
+        Self::free_pool_and_clear_tables_locked(cuda, shadow_tables, inner)?;
+        arena.set_bottom_bytes(pool_bytes)?;
+        inner.vram_pool = Some(base_ptr);
+        inner.vram_pool_in_arena = true;
+        inner.vram_pool_bytes = pool_bytes;
+        let counts: Vec<usize> = inner
+            .layers
+            .iter()
+            .map(|l| l.as_ref().map_or(0, |r| r.experts))
+            .collect();
+        if let Some(planner) = inner.planner.as_mut() {
+            planner.resize(cache_slots, stage_slots);
+        } else {
+            inner.planner = Some(SlotPlanner::new(
+                inner.policy,
+                &counts,
+                cache_slots,
+                stage_slots,
+            ));
+        }
+        eprintln!(
+            "expert-cache ({label}): initialized {:.2} MiB bottom arena ({cache_slots} cache + \
+             {stage_slots} streaming slots of {:.2} MiB; top={:.2} MiB)",
+            pool_bytes as f64 / (1024.0 * 1024.0),
+            inner.slot_bytes as f64 / (1024.0 * 1024.0),
+            arena.top_bytes() as f64 / (1024.0 * 1024.0),
+        );
+        Ok(())
+    }
+
+    fn free_pool_and_clear_tables_locked(
+        cuda: &sparkflash_kernels::cuda_driver::Cuda,
+        shadow_tables: &sparkflash_kernels::cuda_driver::HostMapped,
+        inner: &mut ExpertCacheInner,
+    ) -> Result<(), String> {
+        if let Some(pool) = inner.vram_pool.take()
+            && !inner.vram_pool_in_arena
+        {
+            cuda.free_buffers(&[&pool]);
+        }
+        inner.vram_pool_in_arena = false;
+        inner.vram_pool_bytes = 0;
+        for rt in inner.layers.iter_mut().flatten() {
+            let table_bytes = (rt.experts * 16).max(4);
+            let zeros = vec![0u8; table_bytes];
+            for m in 0..3 {
+                shadow_tables.write_at(rt.shadow_offsets[m], &zeros)?;
+                cuda.copy_htod(&rt.device_tables[m], &zeros)?;
+            }
+            rt.dirty = false;
+        }
+        Ok(())
+    }
+
+    fn install_pool_locked(
+        cuda: &sparkflash_kernels::cuda_driver::Cuda,
+        inner: &mut ExpertCacheInner,
+        cache_slots: usize,
+        stage_slots: usize,
+        label: &str,
+    ) -> Result<(), String> {
+        let total_slots = cache_slots + stage_slots;
+        let pool_bytes = total_slots * inner.slot_bytes;
+        let pool_ptr = cuda.alloc(pool_bytes, &mut 0)?;
+        inner.vram_pool = Some(pool_ptr);
+        inner.vram_pool_bytes = pool_bytes;
+        if let Some(planner) = inner.planner.as_mut() {
+            planner.resize(cache_slots, stage_slots);
+        } else {
+            let counts: Vec<usize> = inner
+                .layers
+                .iter()
+                .map(|l| l.as_ref().map_or(0, |r| r.experts))
+                .collect();
+            inner.planner = Some(SlotPlanner::new(
+                inner.policy,
+                &counts,
+                cache_slots,
+                stage_slots,
+            ));
+        }
+        let (vram_free, vram_total) = cuda.mem_info()?;
+        eprintln!(
+            "expert-cache ({label}): allocated {:.2} MiB VRAM pool ({cache_slots} cache slots + \
+             {stage_slots} streaming slots of {:.2} MiB; free VRAM now {:.2} / {:.2} MiB)",
+            pool_bytes as f64 / (1024.0 * 1024.0),
+            inner.slot_bytes as f64 / (1024.0 * 1024.0),
+            vram_free as f64 / (1024.0 * 1024.0),
+            vram_total as f64 / (1024.0 * 1024.0),
+        );
+        Ok(())
     }
 
     fn allocate_pool_locked(
         cuda: &sparkflash_kernels::cuda_driver::Cuda,
         inner: &mut ExpertCacheInner,
         lanes_reserved_bytes: usize,
+        default_reserve_mb: usize,
     ) -> Result<(), String> {
         let runtime = &sparkflash_model::active_profile().runtime;
         let (vram_free, vram_total) = cuda.mem_info()?;
-        let reserve_bytes = runtime.expert_vram_reserve_mb.unwrap_or(512) << 20;
+        let reserve_bytes = runtime.expert_vram_reserve_mb.unwrap_or(default_reserve_mb) << 20;
         let usable = vram_free
             .saturating_sub(lanes_reserved_bytes)
             .saturating_sub(reserve_bytes);
@@ -684,31 +1039,26 @@ impl ExpertCache {
             usable
         };
         let min_slots = inner.max_experts.clamp(1, 64);
+        let stage_cap = if super::stage_vram_enabled() {
+            Some(DECODE_STAGE_SLOTS)
+        } else {
+            None
+        };
         let (cache_slots, stage_slots) = compute_pool_slots(
             budget_bytes,
             inner.slot_bytes,
             inner.max_experts,
             min_slots,
+            stage_cap,
         )?;
-        let total_slots = cache_slots + stage_slots;
-        let pool_bytes = total_slots * inner.slot_bytes;
-        let pool_ptr = cuda.alloc(pool_bytes, &mut 0)?;
-        let counts: Vec<usize> = inner
-            .layers
-            .iter()
-            .map(|l| l.as_ref().map_or(0, |r| r.experts))
-            .collect();
-        inner.vram_pool = Some(pool_ptr);
-        inner.vram_pool_bytes = pool_bytes;
-        inner.planner = Some(SlotPlanner::new(inner.policy, &counts, cache_slots, stage_slots));
+        Self::install_pool_locked(cuda, inner, cache_slots, stage_slots, "decode")?;
         eprintln!(
-            "expert-cache: allocated {:.2} MiB VRAM pool ({cache_slots} cache slots + {stage_slots} \
-             streaming slots of {:.2} MiB; free VRAM was {:.2} / {:.2} MiB, lanes reserve {:.2} MiB)",
-            pool_bytes as f64 / (1024.0 * 1024.0),
-            inner.slot_bytes as f64 / (1024.0 * 1024.0),
+            "expert-cache: free VRAM before alloc was {:.2} / {:.2} MiB, lanes reserve {:.2} MiB, \
+             reserve {:.2} MiB",
             vram_free as f64 / (1024.0 * 1024.0),
             vram_total as f64 / (1024.0 * 1024.0),
             lanes_reserved_bytes as f64 / (1024.0 * 1024.0),
+            reserve_bytes as f64 / (1024.0 * 1024.0),
         );
         Ok(())
     }
@@ -743,7 +1093,7 @@ impl ExpertCache {
             .lock()
             .map_err(|_| "expert_cache: lock poisoned".to_owned())?;
         if inner.vram_pool.is_none() {
-            Self::allocate_pool_locked(cuda, &mut inner, 0)?;
+            Self::allocate_pool_locked(cuda, &mut inner, 0, 512)?;
         }
         let pool_ptr = inner
             .vram_pool
@@ -866,7 +1216,9 @@ impl ExpertCache {
                 }
             }
             let mut ptrs: Vec<sparkflash_kernels::cuda_driver::Deviceptr> = vec![self.scale_slab];
-            if let Some(pool) = inner.vram_pool {
+            if let Some(pool) = inner.vram_pool
+                && !inner.vram_pool_in_arena
+            {
                 ptrs.push(pool);
             }
             for layer in inner.layers.into_iter().flatten() {
@@ -914,10 +1266,36 @@ mod tests {
         // 8 GiB usable VRAM, 3 MiB/expert slot, 256 experts/layer:
         let slot = align_slot(3 * 1024 * 1024);
         let budget = 8usize << 30;
-        let (cache, stage) = compute_pool_slots(budget, slot, 256, 64).unwrap();
+        let (cache, stage) = compute_pool_slots(budget, slot, 256, 64, None).unwrap();
         assert_eq!(stage, 256);
         assert_eq!(cache + stage, budget / slot);
         assert!(cache > 2400);
+
+        let (cache_trimmed, stage_trimmed) =
+            compute_pool_slots(budget, slot, 256, 64, Some(DECODE_STAGE_SLOTS)).unwrap();
+        assert_eq!(stage_trimmed, DECODE_STAGE_SLOTS);
+        assert_eq!(cache_trimmed, cache + (stage - DECODE_STAGE_SLOTS));
+    }
+
+    #[test]
+    fn resize_preserving_prefix_keeps_lower_hot_slots_intact() {
+        let mut planner = SlotPlanner::new(CachePolicy::Lru, &[16], 4, 2);
+        planner.plan_layer(0, &[0, 1, 2, 3], false).unwrap();
+        assert_eq!(planner.stats().cache_occupied, 4);
+
+        // Shrink from 4 cache slots down to 2 cache + 4 stage: slots 0..2 stay intact, 2..4 evict.
+        let evicted = planner.resize_preserving_prefix(2, 4);
+        assert_eq!(evicted.len(), 2);
+        let keep_hit = planner.plan_layer(0, &[0, 1], false).unwrap();
+        assert_eq!(keep_hit.hits, 2);
+        assert!(keep_hit.assignments.iter().all(|a| !a.needs_copy));
+
+        // Expand back up to 6 cache + 2 stage: 0..2 are still hot with zero evictions!
+        let evicted_on_expand = planner.resize_preserving_prefix(6, 2);
+        assert!(evicted_on_expand.is_empty());
+        let expand_hit = planner.plan_layer(0, &[0, 1], false).unwrap();
+        assert_eq!(expand_hit.hits, 2);
+        assert!(expand_hit.assignments.iter().all(|a| !a.needs_copy));
     }
 
     #[test]
@@ -995,5 +1373,23 @@ mod tests {
         assert_eq!(planner.stats().evictions, 0);
         let hit = planner.plan_layer(0, &[0, 1], false).unwrap();
         assert_eq!(hit.hits, 2);
+    }
+
+    #[test]
+    fn resize_clears_slot_bindings_but_keeps_frequency_and_stats() {
+        let mut planner = SlotPlanner::new(CachePolicy::DecayedLfu, &[8], 2, 2);
+        planner.plan_layer(0, &[0, 1], false).unwrap();
+        let before = planner.stats();
+        assert_eq!(before.misses, 2);
+
+        planner.resize(4, 4);
+        assert_eq!(planner.stats().cache_slots, 4);
+        assert_eq!(planner.stats().stage_slots, 4);
+        assert_eq!(planner.stats().misses, 2);
+
+        // After resize, old VRAM slots are invalid so re-accessing 0 must copy again, yet freq>0.
+        let after = planner.plan_layer(0, &[0], false).unwrap();
+        assert_eq!(after.misses, 1);
+        assert!(after.assignments[0].needs_copy);
     }
 }

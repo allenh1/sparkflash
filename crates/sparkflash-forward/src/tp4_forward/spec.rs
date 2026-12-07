@@ -48,16 +48,29 @@ pub(super) struct SpecInputs<'s> {
     pub(super) tail: &'s crate::tp4_tail::TailStage,
     pub(super) transport: &'s dyn sparkflash_comm::transport::Transport,
     pub(super) engram: Option<&'s EngramReader>,
+    pub(super) weights: Option<&'s sparkflash_engine::safetensors::SafeTensorsSource>,
+    pub(super) kernel_cubin_dir: Option<&'s std::path::Path>,
     pub(super) staged: &'s [Option<SeamStagedWeights>],
     pub(super) embed: Deviceptr,
     /// The harness's prompt (serving passes each request's own).
     pub(super) prompt: &'s [u32],
     pub(super) rank: usize,
     pub(super) world: usize,
-    /// The bulk prefill's rows state (super::bulk), when one is open.
-    pub(super) bulk: Option<&'s RowsState>,
+    /// The bulk prefill's rows state (super::bulk), when one is open (transferred into `Batch`).
+    pub(super) bulk: std::cell::RefCell<Option<RowsState>>,
     /// More bulk states of the same capacity, for chunks run together (prefill_layers_paired).
     pub(super) bulk_more: &'s [RowsState],
+    /// Configured bulk prefill chunk capacity when `bulk` may be freed during decode and reopened.
+    pub(super) bulk_chunk: usize,
+    /// Optional DSpark / DFlash2 / DFlare tap configuration to re-attach when reopening `bulk`.
+    pub(super) tap_kernel: Option<(sparkflash_kernels::cuda_driver::Kernel, Vec<usize>)>,
+    pub(super) dflash_tap: Option<(
+        sparkflash_kernels::cuda_driver::Kernel,
+        Deviceptr,
+        Vec<usize>,
+        usize,
+    )>,
+    pub(super) dflare_tap: Option<sparkflash_ops::dflare::TapSink>,
 }
 
 /// The shortest uncached prompt the bulk prefill takes (SPARKFLASH_PREFILL_BULK_MIN, default

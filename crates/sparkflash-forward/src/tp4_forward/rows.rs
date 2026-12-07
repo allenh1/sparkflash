@@ -1260,6 +1260,18 @@ impl RowsState {
         cap: usize,
         share: Option<(&super::bulk::MoeShare, usize)>,
     ) -> Result<Self, String> {
+        Self::open_shared_with_alloc(device, kernel_dir, cap, share, None)
+    }
+
+    /// [`Self::open_shared`] placing all row buffers inside an optional external allocator
+    /// (e.g., top-down allocations inside `VramPhaseArena`).
+    pub(super) fn open_shared_with_alloc(
+        device: &DeviceLayer<'_>,
+        kernel_dir: &Path,
+        cap: usize,
+        share: Option<(&super::bulk::MoeShare, usize)>,
+        mut custom_alloc: Option<&mut dyn FnMut(usize) -> Result<u64, String>>,
+    ) -> Result<Self, String> {
         let refuse = |what: &str| Err(format!("rows: {what}"));
         if device.dim != crate::plan::hidden() || device.hc_mult != crate::plan::hc_mult() {
             return refuse("the row kernels hold the plan dim and hc only");
@@ -1496,9 +1508,17 @@ impl RowsState {
         // state is carved (a diagnostic for what a prompt row costs).
         let mut sizes = Vec::new();
         let mut alloc = |bytes: usize| -> Result<u64, String> {
-            let ptr = cuda.alloc(bytes.max(4), &mut total)?;
-            cuda.copy_htod(&ptr, &vec![0u8; bytes.max(4)])?;
-            allocations.push(ptr);
+            let need = bytes.max(4);
+            let ptr = if let Some(alloc_fn) = custom_alloc.as_deref_mut() {
+                let raw = alloc_fn(need)?;
+                total += need;
+                Deviceptr(raw)
+            } else {
+                let p = cuda.alloc(need, &mut total)?;
+                allocations.push(p);
+                p
+            };
+            cuda.copy_htod(&ptr, &vec![0u8; need])?;
             sizes.push(bytes);
             Ok(ptr.0)
         };
@@ -1620,13 +1640,23 @@ impl RowsState {
                 {
                     0
                 } else {
+                    let default_k = if crate::plan::description().stage_block().is_some() {
+                        2
+                    } else {
+                        3
+                    };
                     let k = profile
                         .speculation
                         .dspark_k
                         .or(profile.speculation.drafts)
                         .or(profile.speculation.depth)
-                        .unwrap_or(3);
-                    (k + 1).max(8).min(R_MAX)
+                        .unwrap_or(default_k);
+                    let floor = if profile.runtime.stage_vram.unwrap_or(true) {
+                        1
+                    } else {
+                        8
+                    };
+                    (k + 1).max(floor).min(R_MAX)
                 }
             } else {
                 R_MAX
@@ -7072,9 +7102,9 @@ impl DeviceLayer<'_> {
         let full_head = || {
             if width_free {
                 let cap = capped.map_or(0.0, |(_, cap)| cap);
-                let mut whole =
-                    sparkflash_ops::tiled::TiledMatrix::whole(tail.head_weight, None, vocab, dim);
-                whole.packed = self.dense.borrow().copy_of(&whole);
+                let whole = self.dense.borrow().resolve(
+                    sparkflash_ops::tiled::TiledMatrix::whole(tail.head_weight, None, vocab, dim),
+                );
                 let head = copy.unwrap_or(&whole);
                 return self.width_free_head(rows, head, n, (scored, cap), head_noise);
             }

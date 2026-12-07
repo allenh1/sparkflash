@@ -32,7 +32,7 @@
 use std::collections::HashMap;
 use std::marker::PhantomData;
 
-use sparkflash_kernels::cuda_driver::{Cuda, Deviceptr, Kernel};
+use sparkflash_kernels::cuda_driver::{Cuda, Deviceptr, HostMapped, Kernel};
 use sparkflash_kernels::images::token_cubin;
 
 use crate::calls::{BLOCK, Call};
@@ -413,6 +413,12 @@ fn unpack<L: MatrixLayout>(
     }
 }
 
+struct PinnedBackup(HostMapped);
+
+// Safety: `PackedSet` only reads/writes `PinnedBackup` buffers under `&mut self` (exclusive
+// ownership) and exposes no unsynchronized shared mutation through `&PackedSet`.
+unsafe impl Sync for PinnedBackup {}
+
 /// A set of packed matrices, by the device pointer of the BF16 rows each stands for, all in the
 /// layout `L` names: a set is packed in one layout, so its matrices' readers are typed with it.
 pub struct PackedSet<L: MatrixLayout = Walk> {
@@ -422,6 +428,14 @@ pub struct PackedSet<L: MatrixLayout = Walk> {
     placement: Placement,
     /// Each [Self::pack] call's offsets, escapes and (beside the rows) packed rows.
     arenas: Vec<Deviceptr>,
+    /// Byte length paired with each entry in `arenas` (or previously stashed arena base VAs).
+    arena_ranges: Vec<(u64, usize)>,
+    /// Whether the packed arenas are currently resident in VRAM (`true`) or offloaded (`false`).
+    resident: bool,
+    /// Pinned host copies of offloaded packed arenas when unloaded from VRAM during prefill.
+    host_arenas: Vec<PinnedBackup>,
+    /// Keys belonging to each `arena_ranges[idx]` slot so rebasing is exact.
+    arena_keys: Vec<Vec<u64>>,
     /// In place only: a BF16 matrix's worth, for the walks that read BF16 rows, and what the
     /// load packs through.
     scratch: Option<(Deviceptr, usize)>,
@@ -440,6 +454,10 @@ impl PackedSet<Walk> {
             form,
             placement,
             arenas: Vec::new(),
+            arena_ranges: Vec::new(),
+            resident: false,
+            host_arenas: Vec::new(),
+            arena_keys: Vec::new(),
             scratch: None,
             bf16_bytes: 0,
             packed_bytes: 0,
@@ -460,6 +478,10 @@ impl PackedSet<Walk> {
             form: self.form,
             placement: self.placement,
             arenas: self.arenas,
+            arena_ranges: self.arena_ranges,
+            resident: self.resident,
+            host_arenas: self.host_arenas,
+            arena_keys: self.arena_keys,
             scratch: self.scratch,
             bf16_bytes: self.bf16_bytes,
             packed_bytes: self.packed_bytes,
@@ -597,8 +619,14 @@ impl<L: MatrixLayout> PackedSet<L> {
         release(&[counts, differ]);
         match packed {
             Ok((packed, bf16_bytes, packed_bytes)) => {
+                if let Some((base, bytes)) = arena {
+                    let keys: Vec<u64> = packed.keys().copied().collect();
+                    self.arenas.push(base);
+                    self.arena_ranges.push((base.0, bytes));
+                    self.arena_keys.push(keys);
+                    self.resident = true;
+                }
                 self.packed.extend(packed);
-                self.arenas.extend(arena);
                 if self.placement == Placement::InPlace {
                     self.scratch = scratch;
                 }
@@ -607,7 +635,7 @@ impl<L: MatrixLayout> PackedSet<L> {
                 Ok((bf16_bytes, packed_bytes))
             }
             Err(error) => {
-                let mut held: Vec<Deviceptr> = arena.into_iter().collect();
+                let mut held: Vec<Deviceptr> = arena.into_iter().map(|(ptr, _)| ptr).collect();
                 if fresh && let Some((scratch, _)) = scratch {
                     held.push(scratch);
                 }
@@ -677,6 +705,139 @@ impl<L: MatrixLayout> PackedSet<L> {
             100.0 * (1.0 - self.packed_bytes as f64 / self.bf16_bytes.max(1) as f64)
         )
     }
+
+    /// Total aligned VRAM bytes needed to restore all offloaded packed arenas into a single
+    /// contiguous slab via [`Self::restore_into_slab`].
+    #[must_use]
+    pub fn host_backup_bytes(&self) -> usize {
+        self.arena_ranges
+            .iter()
+            .map(|&(_, bytes)| bytes.max(4).next_multiple_of(256))
+            .sum()
+    }
+
+    /// Stashes the packed VRAM arenas into pinned host RAM (if not already cached there) and
+    /// clears GPU residency so prefill can reuse that memory.
+    pub fn offload_to_host(&mut self, cuda: &Cuda) -> Result<(), String> {
+        if !self.resident {
+            return Ok(());
+        }
+        if self.host_arenas.is_empty() {
+            let mut host: Vec<PinnedBackup> = Vec::with_capacity(self.arena_ranges.len());
+            for &(base, bytes) in &self.arena_ranges {
+                let mapped = cuda.alloc_host_mapped(bytes.max(4), &mut 0)?;
+                if bytes > 0 {
+                    if let Err(err) = cuda.copy_dtod(&mapped.device(), &Deviceptr(base), bytes) {
+                        cuda.free_host_mapped(&mapped);
+                        for m in &host {
+                            cuda.free_host_mapped(&m.0);
+                        }
+                        return Err(err);
+                    }
+                }
+                host.push(PinnedBackup(mapped));
+            }
+            self.host_arenas = host;
+        }
+        if !self.arenas.is_empty() {
+            let refs: Vec<&Deviceptr> = self.arenas.iter().collect();
+            cuda.free_buffers(&refs);
+            self.arenas.clear();
+        }
+        self.resident = false;
+        Ok(())
+    }
+
+    fn restore_chunks_with(
+        &mut self,
+        cuda: &Cuda,
+        mut alloc_chunk: impl FnMut(usize) -> Result<(Deviceptr, bool), String>,
+    ) -> Result<(), String> {
+        if self.resident || self.host_arenas.is_empty() {
+            return Ok(());
+        }
+        let mut owned_arenas = Vec::new();
+        let mut new_ranges = Vec::with_capacity(self.host_arenas.len());
+        for (idx, ((old_base, bytes), host)) in self
+            .arena_ranges
+            .iter()
+            .zip(&self.host_arenas)
+            .enumerate()
+        {
+            let (new_base, owned) = match alloc_chunk((*bytes).max(4)) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    if !owned_arenas.is_empty() {
+                        let refs: Vec<&Deviceptr> = owned_arenas.iter().collect();
+                        cuda.free_buffers(&refs);
+                    }
+                    return Err(err);
+                }
+            };
+            if *bytes > 0
+                && let Err(err) = cuda.copy_dtod(&new_base, &host.0.device(), *bytes)
+            {
+                let mut refs: Vec<&Deviceptr> = owned_arenas.iter().collect();
+                if owned {
+                    refs.push(&new_base);
+                }
+                cuda.free_buffers(&refs);
+                return Err(err);
+            }
+            let delta = new_base.0.wrapping_sub(*old_base);
+            for key in &self.arena_keys[idx] {
+                if let Some(entry) = self.packed.get_mut(key) {
+                    entry.pointer = Deviceptr(entry.pointer.0.wrapping_add(delta));
+                    entry.offsets = Deviceptr(entry.offsets.0.wrapping_add(delta));
+                    entry.entries = Deviceptr(entry.entries.0.wrapping_add(delta));
+                }
+            }
+            if owned {
+                owned_arenas.push(new_base);
+            }
+            new_ranges.push((new_base.0, *bytes));
+        }
+        self.arenas = owned_arenas;
+        self.arena_ranges = new_ranges;
+        self.resident = true;
+        Ok(())
+    }
+
+    /// Restores the packed arenas from pinned host RAM into freshly allocated VRAM buffers and
+    /// updates every packed matrix's plane pointers to match the new base addresses.
+    pub fn restore_from_host(&mut self, cuda: &Cuda) -> Result<(), String> {
+        self.restore_chunks_with(cuda, |bytes| cuda.alloc(bytes, &mut 0).map(|p| (p, true)))
+    }
+
+    /// Restores the packed arenas from pinned host RAM sequentially into one caller-owned VRAM slab
+    /// (`[slab .. slab + slab_bytes)`), avoiding any `cuMemAlloc` / `cuMemFree` churn.
+    pub fn restore_into_slab(
+        &mut self,
+        cuda: &Cuda,
+        slab: Deviceptr,
+        slab_bytes: usize,
+    ) -> Result<(), String> {
+        let needed = self.host_backup_bytes();
+        if needed > slab_bytes {
+            return Err(format!(
+                "packed: slab ({slab_bytes} bytes) is smaller than required {needed} bytes"
+            ));
+        }
+        let mut cursor = 0usize;
+        self.restore_chunks_with(cuda, |bytes| {
+            let aligned = bytes.max(4).next_multiple_of(256);
+            let ptr = slab.offset(cursor);
+            cursor += aligned;
+            Ok((ptr, false))
+        })
+    }
+
+    /// Releases any pinned host backups of packed arenas held for Prefill/Decode swaps.
+    pub fn release_host_backups(&mut self, cuda: &Cuda) {
+        for mapped in self.host_arenas.drain(..) {
+            cuda.free_host_mapped(&mapped.0);
+        }
+    }
 }
 
 /// One matrix to pack.
@@ -703,7 +864,7 @@ fn pack_matrices<L: MatrixLayout>(
     matrices: &mut [Candidate],
     (counts, differ): (Deviceptr, Deviceptr),
     scratch: Option<(Deviceptr, usize)>,
-    arena: &mut Option<Deviceptr>,
+    arena: &mut Option<(Deviceptr, usize)>,
 ) -> Result<(PackedMatrices<L>, usize, usize), String> {
     let launch = |kernel: Kernel, grid: (u32, u32, u32), args: &[u64]| -> Result<(), String> {
         cuda.launch(kernel, grid, (BLOCK, 1, 1), args)
@@ -757,7 +918,7 @@ fn pack_matrices<L: MatrixLayout>(
     }
     let mut total = 0usize;
     let base = cuda.alloc(arena_bytes, &mut total)?;
-    *arena = Some(base);
+    *arena = Some((base, arena_bytes));
     let mut packed = HashMap::new();
     let mut at = 0usize;
     let (mut bf16_bytes, mut packed_bytes) = (0usize, 0usize);

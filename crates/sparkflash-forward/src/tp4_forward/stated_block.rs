@@ -1395,7 +1395,7 @@ impl DeviceLayer<'_> {
         let linear_held = |matrix: TiledMatrix, held: bool| TiledLinear {
             body: &stated.tiled,
             scratch: &state.scratch,
-            matrix,
+            matrix: self.dense.borrow().resolve(matrix),
             exact: !bulk,
             held,
             stage: None,

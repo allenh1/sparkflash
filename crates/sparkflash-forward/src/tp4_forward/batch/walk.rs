@@ -83,7 +83,10 @@ impl Batch<'_, '_, '_> {
             slack: self.device.lane_window_slack(),
             row_bytes: self.device.lane_row_bytes(),
             recurrent_bytes: self.device.recurrent_bytes(),
-            bulk_rows: if self.inputs.bulk.is_some() && self.exchange.is_some() {
+            bulk_rows: if (self.bulk_owned.is_some()
+                || (self.stage_vram && self.inputs.bulk_chunk > R_MAX))
+                && self.exchange.is_some()
+            {
                 bulk_min()
             } else {
                 0

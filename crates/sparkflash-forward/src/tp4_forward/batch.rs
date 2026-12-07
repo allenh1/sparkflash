@@ -631,6 +631,8 @@ impl<'r> Pools<'r> {
     {
         let bulk_staging = inputs
             .bulk
+            .borrow()
+            .as_ref()
             .and_then(|state| state.bulk.as_ref())
             .is_some_and(|state| state.engram_staging.is_some());
         Self {
@@ -656,6 +658,12 @@ struct PrefillReads<'r> {
     buffer: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VramPhase {
+    Prefill,
+    Decode,
+}
+
 /// The scheduler.
 pub(super) struct Batch<'b, 'a, 'r> {
     device: &'b mut DeviceLayer<'a>,
@@ -665,6 +673,10 @@ pub(super) struct Batch<'b, 'a, 'r> {
     inputs: &'b SpecInputs<'r>,
     pools: &'b Pools<'r>,
     k: usize,
+    /// Owned bulk prefill rows state (dropped on Prefill -> Decode when `stage_vram` is true).
+    bulk_owned: Option<RowsState>,
+    stage_vram: bool,
+    vram_phase: VramPhase,
     /// The decode steps' pinned Engram staging (R_MAX rows per slot).
     staging: Option<HostMapped>,
     lanes: Vec<Lane>,
@@ -753,6 +765,13 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             .max_positions
             .saturating_sub(k + draft::draft_block() + 2);
         let decoder_skip = prefill_decoder_skip()?;
+        let bulk_owned = inputs.bulk.borrow_mut().take();
+        let stage_vram = super::stage_vram_enabled() && inputs.bulk_more.is_empty();
+        let vram_phase = if bulk_owned.is_some() || device.is_in_prefill_vram_phase() {
+            VramPhase::Prefill
+        } else {
+            VramPhase::Decode
+        };
         Ok(Self {
             device,
             rows,
@@ -760,6 +779,9 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             inputs,
             pools,
             k,
+            bulk_owned,
+            stage_vram,
+            vram_phase,
             staging,
             lanes: (0..count).map(|_| Lane::default()).collect(),
             attached,
@@ -838,7 +860,91 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
 
     /// How many more sequences the scheduler takes.
     pub(super) fn room(&self) -> usize {
-        (self.lanes.len() + QUEUE).saturating_sub(self.seqs.len())
+        if self.stage_vram {
+            usize::from(self.seqs.iter().all(|seq| seq.done))
+        } else {
+            (self.lanes.len() + QUEUE).saturating_sub(self.seqs.len())
+        }
+    }
+
+    fn install_bulk_state(&mut self, mut state: RowsState) {
+        if let Some((tap_kernel, ref target_ids)) = self.inputs.tap_kernel {
+            let taps = state.bulk.as_ref().map_or(0, |bulk| bulk.taps);
+            state.taps = Some((tap_kernel, taps, target_ids.clone()));
+        }
+        if let Some(ref tap) = self.inputs.dflash_tap {
+            state.dflash_tap = Some(tap.clone());
+        }
+        state.dflare_tap = self.inputs.dflare_tap;
+        self.bulk_owned = Some(state);
+    }
+
+    fn ensure_prefill_vram_phase(
+        &mut self,
+        need_bulk: bool,
+        vision_images: usize,
+    ) -> Result<(), String> {
+        if !self.stage_vram {
+            return Ok(());
+        }
+        let has_bulk = self.bulk_owned.is_some();
+        if self.device.enter_prefill_phase_arena(
+            need_bulk,
+            self.inputs.bulk_chunk,
+            vision_images,
+            has_bulk,
+        )? {
+            if need_bulk
+                && self.bulk_owned.is_none()
+                && self.inputs.bulk_chunk > R_MAX
+                && let Some(dir) = self.inputs.kernel_cubin_dir
+            {
+                let state = self
+                    .device
+                    .open_bulk_rows_in_arena(dir, self.inputs.bulk_chunk)?;
+                self.install_bulk_state(state);
+            }
+            self.vram_phase = VramPhase::Prefill;
+            return Ok(());
+        }
+        self.device.shrink_expert_cache_for_prefill()?;
+        self.device.swap_dense_to_prefill()?;
+        if need_bulk
+            && self.bulk_owned.is_none()
+            && self.inputs.bulk_chunk > R_MAX
+            && let Some(dir) = self.inputs.kernel_cubin_dir
+        {
+            let state = RowsState::open_shared(self.device, dir, self.inputs.bulk_chunk, None)?;
+            self.install_bulk_state(state);
+        }
+        self.vram_phase = VramPhase::Prefill;
+        Ok(())
+    }
+
+    fn ensure_decode_vram_phase(&mut self) -> Result<(), String> {
+        if !self.stage_vram {
+            return Ok(());
+        }
+        if self.vram_phase == VramPhase::Decode
+            && self.bulk_owned.is_none()
+            && !self.device.is_in_prefill_vram_phase()
+        {
+            return Ok(());
+        }
+        self.device.cuda.synchronize()?;
+        self.device.unload_vision_tower()?;
+        if let Some(draft) = self.draft {
+            draft.clear_arena_scratch();
+        }
+        if let Some(state) = self.bulk_owned.take() {
+            state.release(self.device.cuda);
+        }
+        if !self.device.enter_decode_phase_arena()? {
+            self.device.swap_dense_to_decode()?;
+            self.device.expand_expert_cache_for_decode()?;
+        }
+        self.vram_phase = VramPhase::Decode;
+        Ok(())
     }
 
     /// The sequences on the scheduler.
@@ -1440,7 +1546,30 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
     /// A step failed.
     pub(super) fn warm_up(&mut self) -> Result<(), String> {
         let greedy = Sampler::GREEDY;
-        for (index, len) in [bulk_min().max(1024), 40].into_iter().enumerate() {
+        let lengths = [bulk_min().max(1024), 40];
+        if self.stage_vram {
+            for len in lengths {
+                let len = len.min(self.room);
+                let vocab = crate::plan::vocab() as u32;
+                let ids: Vec<u32> = (0..len as u32)
+                    .map(|i| (1000 + i.wrapping_mul(7919) % 90_000) % vocab)
+                    .collect();
+                self.admit_seq(u64::MAX, &ids, &[], 8, greedy, &[], true, None)?;
+                while !self.idle() {
+                    for emission in self.tick(false, &mut NoLink)? {
+                        if let Some(Err(error)) = emission.done {
+                            return Err(format!("warm-up: {error}"));
+                        }
+                    }
+                }
+                for lane in 0..self.lanes.len() {
+                    self.forget(lane)?;
+                }
+            }
+            self.ensure_decode_vram_phase()?;
+            return Ok(());
+        }
+        for (index, len) in lengths.into_iter().enumerate() {
             let len = len.min(self.room);
             // Folded into the plan's vocabulary: a smaller one (the second shape's) would
             // otherwise read past its embedding table; the released ids are unchanged.
@@ -1801,9 +1930,8 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         !self.inputs.bulk_more.is_empty()
             && self.device.bulk_comm_open()
             && self
-                .inputs
-                .bulk
-                .into_iter()
+                .bulk_owned
+                .iter()
                 .chain(self.inputs.bulk_more)
                 .all(|state| state.bulk.is_some())
     }
@@ -2098,10 +2226,12 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
 
     /// Whether a prefill from `start` to `target` takes the bulk chunks.
     fn bulk_from(&self, target: usize, start: usize) -> bool {
+        let has_bulk = self.bulk_owned.is_some()
+            || (self.stage_vram && self.inputs.bulk_chunk > R_MAX);
         bulk_from(
             target,
             start,
-            self.inputs.bulk.is_some(),
+            has_bulk,
             self.exchange.is_some(),
             self.exact_prefill,
             bulk_min(),
@@ -2242,7 +2372,10 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
 
     /// The bulk rows state's capacity, when the run has one.
     fn bulk_cap(&self) -> Option<usize> {
-        self.inputs.bulk.map(|state| state.cap)
+        self.bulk_owned
+            .as_ref()
+            .map(|state| state.cap)
+            .or_else(|| (self.stage_vram && self.inputs.bulk_chunk > R_MAX).then_some(self.inputs.bulk_chunk))
     }
 
     /// The bulk chunk a tick runs and the most it may stretch to ([`bulk_rows`]).
@@ -2394,6 +2527,10 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         self.device.cuda.synchronize()?;
         let seq = &mut self.seqs[index];
         seq.phase = Phase::Decode;
+        if self.stage_vram && self.prefill_order().is_empty() {
+            self.ensure_decode_vram_phase()?;
+        }
+        let seq = &mut self.seqs[index];
         let Some(first) = first else {
             // A recomputed sequence: its anchor is already known.
             return Ok(());
@@ -2435,7 +2572,12 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
     ) -> Result<Option<u32>, String> {
         let (rows, inputs, draft) = (self.rows, self.inputs, self.draft);
         let lane = self.seqs[index].lane.ok_or("prefill: no lane")?;
-        let steps = self.tick_rows(false, decoding).div_ceil(R_MAX);
+        let max_step = if self.stage_vram && self.vram_phase == VramPhase::Decode {
+            sparkflash_ops::tiled::PACKED_MMA_ROWS
+        } else {
+            R_MAX
+        };
+        let steps = self.tick_rows(false, decoding).div_ceil(max_step);
         let save = self.save_point(index, target);
         let mut first = None;
         for _ in 0..steps {
@@ -2443,7 +2585,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             if p == target {
                 break;
             }
-            let n = R_MAX.min(save_cut(p, target, save) - p);
+            let n = max_step.min(save_cut(p, target, save) - p);
             self.traced(Decision::Prefill {
                 seq: self.seqs[index].id,
                 from: p,
@@ -2469,8 +2611,13 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                     self.device
                         .cuda
                         .copy_htod(&Deviceptr(rows.b.row_ids), &ids)?;
+                    if !self.seqs[index].images.is_empty() {
+                        let image_count = self.seqs[index].images.len();
+                        self.ensure_prefill_vram_phase(false, image_count)?;
+                    }
                     let seq = &self.seqs[index];
-                    self.device.vision_begin(seq.id, &seq.images, p, n)?;
+                    self.device
+                        .vision_begin(seq.id, &seq.images, p, n, inputs.weights)?;
                     self.device.begin_rows_device(
                         rows,
                         p,
@@ -2555,8 +2702,22 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         target: usize,
         decoding: bool,
     ) -> Result<Option<u32>, String> {
+        let image_count = self.seqs[index].images.len();
+        self.ensure_prefill_vram_phase(true, image_count)?;
+        let state = self.bulk_owned.take().ok_or("prefill: no bulk rows state")?;
+        let res = self.prefill_bulk_with_state(&state, index, target, decoding);
+        self.bulk_owned = Some(state);
+        res
+    }
+
+    fn prefill_bulk_with_state(
+        &mut self,
+        state: &RowsState,
+        index: usize,
+        target: usize,
+        decoding: bool,
+    ) -> Result<Option<u32>, String> {
         let (inputs, draft) = (self.inputs, self.draft);
-        let state = inputs.bulk.ok_or("prefill: no bulk rows state")?;
         let exchange = self
             .exchange
             .ok_or("prefill: the bulk chunks need the exchange")?;
@@ -2703,7 +2864,8 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 .cuda
                 .copy_htod(&Deviceptr(state.b.row_ids), &ids)?;
             let seq = &self.seqs[index];
-            self.device.vision_begin(seq.id, &seq.images, p, n)?;
+            self.device
+                .vision_begin(seq.id, &seq.images, p, n, inputs.weights)?;
             let tokens = &self.seqs[index].tokens;
             self.device.begin_rows_device(
                 state,
@@ -2973,11 +3135,23 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         picked: &[usize],
         out: &mut Vec<Emission>,
     ) -> Result<usize, String> {
+        let bulk_state = self.bulk_owned.take();
+        let res = self.prefill_together_with_state(bulk_state.as_ref(), picked, out);
+        self.bulk_owned = bulk_state;
+        res
+    }
+
+    fn prefill_together_with_state(
+        &mut self,
+        bulk_state: Option<&RowsState>,
+        picked: &[usize],
+        out: &mut Vec<Emission>,
+    ) -> Result<usize, String> {
         let (inputs, draft) = (self.inputs, self.draft);
         let exchange = self
             .exchange
             .ok_or("prefill: the bulk chunks need the exchange")?;
-        let states = inputs.bulk.into_iter().chain(inputs.bulk_more);
+        let states = bulk_state.into_iter().chain(inputs.bulk_more);
         let pools = self.pools;
         let mut slots = Vec::with_capacity(picked.len());
         for (&index, state) in picked.iter().zip(states) {
@@ -4135,6 +4309,9 @@ impl Drop for Batch<'_, '_, '_> {
         let _ = self.wait_prefill_next();
         let _ = self.device.cuda.synchronize();
         self.device.clear_segments();
+        if let Some(state) = self.bulk_owned.take() {
+            state.release(self.device.cuda);
+        }
         if let Some(staging) = self.staging.take() {
             self.device.cuda.free_host_mapped(&staging);
         }

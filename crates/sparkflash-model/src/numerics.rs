@@ -150,6 +150,7 @@ pub const NEUTRAL_FIELDS: &[&str] = &[
     "runtime.arena_hostmapped",
     "runtime.verify_weights",
     "runtime.expert_offload",
+    "runtime.stage_vram",
     "runtime.expert_cache_mb",
     "runtime.expert_cache_policy",
     "runtime.expert_vram_reserve_mb",

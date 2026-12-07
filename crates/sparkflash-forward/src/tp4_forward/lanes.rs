@@ -548,10 +548,16 @@ pub(super) struct Lanes<'a> {
     host_grouped_layers: Vec<usize>,
     /// Per-position byte stride (`kv_width * 2`) for each host-mapped GQA K/V buffer.
     host_grouped_row_bytes: usize,
+    /// Sparse GQA layer indices whose index keys live in pinned `HostMapped` host RAM.
+    host_grouped_index_layers: Vec<usize>,
+    /// Per-position byte stride (`index_head_dim * 2`) for each host-mapped GQA index-key buffer.
+    host_grouped_index_row_bytes: usize,
     /// Maximum positions allowed in host-mapped GQA K/V buffers.
     host_grouped_max_rows: usize,
     /// Per lane: `layer -> (keys_host, values_host, capacity_rows)`.
     host_grouped: Vec<BTreeMap<usize, (sparkflash_kernels::cuda_driver::HostMapped, sparkflash_kernels::cuda_driver::HostMapped, usize)>>,
+    /// Per lane: `layer -> (index_keys_host, capacity_rows)`.
+    host_grouped_index: Vec<BTreeMap<usize, (sparkflash_kernels::cuda_driver::HostMapped, usize)>>,
 }
 
 impl Lanes<'_> {
@@ -618,6 +624,16 @@ impl Lanes<'_> {
                 grouped[layer] = Some((keys.device().0, values.device().0));
             }
         }
+        let mut grouped_index: Vec<Option<u64>> =
+            o.grouped_index.iter().map(|part| part.map(at)).collect();
+        if let Some(host_index_layers) = self.host_grouped_index.get(lane) {
+            for (&layer, (index_keys, _)) in host_index_layers {
+                if layer >= grouped_index.len() {
+                    grouped_index.resize(layer + 1, None);
+                }
+                grouped_index[layer] = Some(index_keys.device().0);
+            }
+        }
         LanePointers {
             kv_ring: at(o.kv_ring),
             wkv: at(o.wkv),
@@ -631,7 +647,7 @@ impl Lanes<'_> {
                 .map(|&(codes, scales)| (at(codes), at(scales)))
                 .collect(),
             grouped,
-            grouped_index: o.grouped_index.iter().map(|part| part.map(at)).collect(),
+            grouped_index,
             recurrent: o
                 .recurrent
                 .iter()
@@ -795,57 +811,106 @@ impl Lanes<'_> {
         Ok(true)
     }
 
-    /// Allocates or grows host-mapped GQA K/V buffers for `lane` so they hold at least `rows`.
+    /// Allocates or grows host-mapped GQA K/V and index-key buffers for `lane` so they hold at
+    /// least `rows`.
     fn ensure_host_grouped(&mut self, lane: usize, rows: usize) -> Result<(), String> {
-        if self.host_grouped_layers.is_empty() || self.host_grouped_row_bytes == 0 {
+        let has_kv = !self.host_grouped_layers.is_empty() && self.host_grouped_row_bytes > 0;
+        let has_idx =
+            !self.host_grouped_index_layers.is_empty() && self.host_grouped_index_row_bytes > 0;
+        if !has_kv && !has_idx {
             return Ok(());
         }
         let needed = rows.clamp(1, self.host_grouped_max_rows.max(1));
-        let row_bytes = self.host_grouped_row_bytes;
-        let step = 32_768usize.min(self.host_grouped_max_rows.max(1));
+        let step = 8_192usize.min(self.host_grouped_max_rows.max(1));
         let target = needed
             .next_multiple_of(step)
             .min(self.host_grouped_max_rows.max(needed));
-        let layers = &self.host_grouped_layers;
-        let needs_alloc = layers.iter().any(|layer| {
-            self.host_grouped[lane]
-                .get(layer)
-                .is_none_or(|(_, _, cap)| *cap < needed)
-        });
-        if !needs_alloc {
+        let needs_kv = has_kv
+            && self.host_grouped_layers.iter().any(|layer| {
+                self.host_grouped[lane]
+                    .get(layer)
+                    .is_none_or(|(_, _, cap)| *cap < needed)
+            });
+        let needs_idx = has_idx
+            && self.host_grouped_index_layers.iter().any(|layer| {
+                self.host_grouped_index[lane]
+                    .get(layer)
+                    .is_none_or(|(_, cap)| *cap < needed)
+            });
+        if !needs_kv && !needs_idx {
             return Ok(());
         }
         self.cuda.synchronize()?;
-        let bytes = target
-            .checked_mul(row_bytes)
-            .ok_or_else(|| "lanes: host_grouped buffer size overflows".to_owned())?;
-        for &layer in layers {
-            let cur_cap = self.host_grouped[lane]
-                .get(&layer)
-                .map_or(0, |(_, _, cap)| *cap);
-            if cur_cap >= needed {
-                continue;
-            }
-            let new_k = self.cuda.alloc_host_mapped(bytes, &mut 0)?;
-            let new_v = self.cuda.alloc_host_mapped(bytes, &mut 0)?;
-            if let Some((old_k, old_v, old_cap)) = self.host_grouped[lane].remove(&layer) {
-                let copy_bytes = old_cap.min(target) * row_bytes;
-                if copy_bytes > 0 {
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            old_k.host_ptr() as *const u8,
-                            new_k.host_ptr() as *mut u8,
-                            copy_bytes,
-                        );
-                        std::ptr::copy_nonoverlapping(
-                            old_v.host_ptr() as *const u8,
-                            new_v.host_ptr() as *mut u8,
-                            copy_bytes,
-                        );
-                    }
+        if needs_kv {
+            let row_bytes = self.host_grouped_row_bytes;
+            let bytes = target
+                .checked_mul(row_bytes)
+                .ok_or_else(|| "lanes: host_grouped buffer size overflows".to_owned())?;
+            for &layer in &self.host_grouped_layers {
+                let cur_cap = self.host_grouped[lane]
+                    .get(&layer)
+                    .map_or(0, |(_, _, cap)| *cap);
+                if cur_cap >= needed {
+                    continue;
                 }
+                let new_k = self.cuda.alloc_host_mapped(bytes, &mut 0)?;
+                let new_v = match self.cuda.alloc_host_mapped(bytes, &mut 0) {
+                    Ok(v) => v,
+                    Err(error) => {
+                        self.cuda.free_host_mapped(&new_k);
+                        return Err(error);
+                    }
+                };
+                if let Some((old_k, old_v, old_cap)) = self.host_grouped[lane].remove(&layer) {
+                    let copy_bytes = old_cap.min(target) * row_bytes;
+                    if copy_bytes > 0 {
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                old_k.host_ptr() as *const u8,
+                                new_k.host_ptr() as *mut u8,
+                                copy_bytes,
+                            );
+                            std::ptr::copy_nonoverlapping(
+                                old_v.host_ptr() as *const u8,
+                                new_v.host_ptr() as *mut u8,
+                                copy_bytes,
+                            );
+                        }
+                    }
+                    self.cuda.free_host_mapped(&old_k);
+                    self.cuda.free_host_mapped(&old_v);
+                }
+                self.host_grouped[lane].insert(layer, (new_k, new_v, target));
             }
-            self.host_grouped[lane].insert(layer, (new_k, new_v, target));
+        }
+        if needs_idx {
+            let idx_row_bytes = self.host_grouped_index_row_bytes;
+            let idx_bytes = target
+                .checked_mul(idx_row_bytes)
+                .ok_or_else(|| "lanes: host_grouped_index buffer size overflows".to_owned())?;
+            for &layer in &self.host_grouped_index_layers {
+                let cur_cap = self.host_grouped_index[lane]
+                    .get(&layer)
+                    .map_or(0, |(_, cap)| *cap);
+                if cur_cap >= needed {
+                    continue;
+                }
+                let new_idx = self.cuda.alloc_host_mapped(idx_bytes, &mut 0)?;
+                if let Some((old_idx, old_cap)) = self.host_grouped_index[lane].remove(&layer) {
+                    let copy_bytes = old_cap.min(target) * idx_row_bytes;
+                    if copy_bytes > 0 {
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                old_idx.host_ptr() as *const u8,
+                                new_idx.host_ptr() as *mut u8,
+                                copy_bytes,
+                            );
+                        }
+                    }
+                    self.cuda.free_host_mapped(&old_idx);
+                }
+                self.host_grouped_index[lane].insert(layer, (new_idx, target));
+            }
         }
         Ok(())
     }
@@ -896,30 +961,57 @@ impl Lanes<'_> {
         if !copied {
             return Ok(false);
         }
-        if !self.host_grouped_layers.is_empty() && rows > 0 && self.host_grouped_row_bytes > 0 {
+        let has_host_kv = !self.host_grouped_layers.is_empty() && self.host_grouped_row_bytes > 0;
+        let has_host_idx =
+            !self.host_grouped_index_layers.is_empty() && self.host_grouped_index_row_bytes > 0;
+        if (has_host_kv || has_host_idx) && rows > 0 {
             self.ensure_host_grouped(dst, rows)?;
             self.cuda.synchronize()?;
-            let copy_bytes = rows * self.host_grouped_row_bytes;
-            for &layer in &self.host_grouped_layers {
-                if let (Some((sk, sv, scap)), Some((dk, dv, dcap))) = (
-                    self.host_grouped[src].get(&layer),
-                    self.host_grouped[dst].get(&layer),
-                ) {
-                    let bytes = copy_bytes
-                        .min(*scap * self.host_grouped_row_bytes)
-                        .min(*dcap * self.host_grouped_row_bytes);
-                    if bytes > 0 {
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                sk.host_ptr() as *const u8,
-                                dk.host_ptr() as *mut u8,
-                                bytes,
-                            );
-                            std::ptr::copy_nonoverlapping(
-                                sv.host_ptr() as *const u8,
-                                dv.host_ptr() as *mut u8,
-                                bytes,
-                            );
+            if has_host_kv {
+                let copy_bytes = rows * self.host_grouped_row_bytes;
+                for &layer in &self.host_grouped_layers {
+                    if let (Some((sk, sv, scap)), Some((dk, dv, dcap))) = (
+                        self.host_grouped[src].get(&layer),
+                        self.host_grouped[dst].get(&layer),
+                    ) {
+                        let bytes = copy_bytes
+                            .min(*scap * self.host_grouped_row_bytes)
+                            .min(*dcap * self.host_grouped_row_bytes);
+                        if bytes > 0 {
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    sk.host_ptr() as *const u8,
+                                    dk.host_ptr() as *mut u8,
+                                    bytes,
+                                );
+                                std::ptr::copy_nonoverlapping(
+                                    sv.host_ptr() as *const u8,
+                                    dv.host_ptr() as *mut u8,
+                                    bytes,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            if has_host_idx {
+                let copy_bytes = rows * self.host_grouped_index_row_bytes;
+                for &layer in &self.host_grouped_index_layers {
+                    if let (Some((sidx, scap)), Some((didx, dcap))) = (
+                        self.host_grouped_index[src].get(&layer),
+                        self.host_grouped_index[dst].get(&layer),
+                    ) {
+                        let bytes = copy_bytes
+                            .min(*scap * self.host_grouped_index_row_bytes)
+                            .min(*dcap * self.host_grouped_index_row_bytes);
+                        if bytes > 0 {
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    sidx.host_ptr() as *const u8,
+                                    didx.host_ptr() as *mut u8,
+                                    bytes,
+                                );
+                            }
                         }
                     }
                 }
@@ -936,7 +1028,15 @@ impl Lanes<'_> {
     pub(super) fn release(&mut self, lane: usize) -> Result<(), String> {
         self.spans[lane].release(self.cuda, &self.shape, &mut self.pool)?;
         if let Some(host_kv) = self.host_grouped.get_mut(lane) {
-            host_kv.clear();
+            for (_, (keys, values, _)) in std::mem::take(host_kv) {
+                self.cuda.free_host_mapped(&keys);
+                self.cuda.free_host_mapped(&values);
+            }
+        }
+        if let Some(host_idx) = self.host_grouped_index.get_mut(lane) {
+            for (_, (index_keys, _)) in std::mem::take(host_idx) {
+                self.cuda.free_host_mapped(&index_keys);
+            }
         }
         if let Some(checkpoint) = self.checkpoints.get_mut(lane) {
             checkpoint.forget();
@@ -1251,6 +1351,13 @@ impl<'a> DeviceLayer<'a> {
         groups.push(("draft stage rings", layout.regions()));
         // A grouped-query block's BF16 keys and values, one row of the rank's key/value heads a
         // position, backed as far as the lane's positions reach.
+        let profile = sparkflash_model::active_profile();
+        let expert_offload = profile.runtime.expert_offload.unwrap_or(false);
+        let draft_stage = if profile.speculation.enabled.unwrap_or(false) {
+            super::stated_draft::grouped_draft_stage()
+        } else {
+            None
+        };
         let mut grouped = vec![None; layers];
         let mut kept = KeptBlocks::default();
         // The rows a resume reads behind it for the sliding blocks: the window, from the first
@@ -1265,28 +1372,24 @@ impl<'a> DeviceLayer<'a> {
                 .gqa_windowed
                 .and_then(|geometry| geometry.window)
                 .filter(|&window| window > 0);
-            let full_layers: Vec<usize> = values
+            let mut full_layers: Vec<usize> = values
                 .grouped_layers()
                 .iter()
                 .copied()
                 .filter(|layer| !(window.is_some() && values.gqa_windowed_layers.contains(layer)))
                 .collect();
-            let host_kv_count = if sparkflash_model::active_profile()
-                .runtime
-                .expert_offload
-                .unwrap_or(false)
-            {
-                match sparkflash_model::active_profile().runtime.host_kv_layers {
-                    Some(n) => n.min(full_layers.len()),
-                    None if self.max_positions >= 131_072
-                        && self.cuda.mem_info().is_ok_and(|(_, t)| t <= (24 << 30)) =>
-                    {
-                        full_layers.len().saturating_sub(3)
-                    }
-                    None => 0,
+            if let Some((at, _)) = draft_stage {
+                full_layers.push(at);
+            }
+            let host_kv_count = match profile.runtime.host_kv_layers {
+                Some(n) => n.min(full_layers.len()),
+                None if expert_offload
+                    && self.max_positions >= 131_072
+                    && self.cuda.mem_info().is_ok_and(|(_, t)| t <= (24 << 30)) =>
+                {
+                    full_layers.len().saturating_sub(3)
                 }
-            } else {
-                0
+                None => 0,
             };
             if host_kv_count > 0 {
                 let split_at = full_layers.len() - host_kv_count;
@@ -1325,24 +1428,43 @@ impl<'a> DeviceLayer<'a> {
         // A sparse grouped-query block's raw index keys, BF16 one index head a position (doc 09
         // Q3): the pool reads every whole pool a pass's rows see from them.
         let mut grouped_index = vec![None; layers];
+        let mut host_grouped_index_layers = Vec::new();
+        let mut host_grouped_index_row_bytes = 0usize;
         if let Some(geometry) = super::rows::mean_pool_geometry()? {
             let row_bytes = geometry.head_dim * 2;
             for layer in super::rows::sparse_grouped_layers() {
-                let slot = grouped_index.get_mut(layer).ok_or_else(|| {
-                    format!("lanes: sparse grouped-query block {layer} of {layers} layers")
-                })?;
-                *slot = Some(layout.part(self.max_positions * row_bytes, row_bytes, 0));
+                if layer >= layers {
+                    return Err(format!(
+                        "lanes: sparse grouped-query block {layer} of {layers} layers"
+                    ));
+                }
+                if host_grouped_layers.contains(&layer) {
+                    host_grouped_index_layers.push(layer);
+                    host_grouped_index_row_bytes = row_bytes;
+                } else {
+                    grouped_index[layer] =
+                        Some(layout.part(self.max_positions * row_bytes, row_bytes, 0));
+                }
+            }
+            if let Some((at, block)) = draft_stage
+                && matches!(block.mixer, crate::plan::StatedMixer::Gqa { indexed: true })
+            {
+                if host_grouped_layers.contains(&at) {
+                    host_grouped_index_layers.push(at);
+                    host_grouped_index_row_bytes = row_bytes;
+                } else {
+                    if grouped_index.len() <= at {
+                        grouped_index.resize(at + 1, None);
+                    }
+                    grouped_index[at] =
+                        Some(layout.part(self.max_positions * row_bytes, row_bytes, 0));
+                }
             }
         }
         // A stated draft stage runs as a grouped-query block past the language blocks (doc 09
         // D1): its cache is the copied block's, at the stage's own index. Only allocate when
         // speculative drafting is enabled.
-        if sparkflash_model::active_profile()
-            .speculation
-            .enabled
-            .unwrap_or(false)
-            && let Some((at, block)) = super::stated_draft::grouped_draft_stage()
-        {
+        if let Some((at, block)) = draft_stage {
             let shape = self.grouped_shape()?.ok_or_else(|| {
                 "lanes: the draft stage copies a grouped-query block, and the stack has none"
                     .to_owned()
@@ -1352,21 +1474,19 @@ impl<'a> DeviceLayer<'a> {
             if grouped.len() <= at {
                 grouped.resize(at + 1, None);
             }
-            grouped[at] = Some((
-                layout.part(bytes, row_bytes, 0),
-                layout.part(bytes, row_bytes, 0),
-            ));
-            if grouped_index.len() <= at {
-                grouped_index.resize(at + 1, None);
+            if !host_grouped_layers.contains(&at) {
+                grouped[at] = Some((
+                    layout.part(bytes, row_bytes, 0),
+                    layout.part(bytes, row_bytes, 0),
+                ));
             }
-            if matches!(block.mixer, crate::plan::StatedMixer::Gqa { indexed: true }) {
-                let geometry = super::rows::mean_pool_geometry()?.ok_or_else(|| {
-                    format!(
-                        "lanes: the draft stage {at} runs an indexer and the stack states no pool"
-                    )
-                })?;
-                let row_bytes = geometry.head_dim * 2;
-                grouped_index[at] = Some(layout.part(self.max_positions * row_bytes, row_bytes, 0));
+            if matches!(block.mixer, crate::plan::StatedMixer::Gqa { indexed: true })
+                && !host_grouped_index_layers.contains(&at)
+                && grouped_index.get(at).copied().flatten().is_none()
+            {
+                return Err(format!(
+                    "lanes: the draft stage {at} runs an indexer and the stack states no pool"
+                ));
             }
         }
         // A stated absorbed MLA block's latent cache (E4M3 codes + f32 block scales by default, or
@@ -1615,12 +1735,24 @@ impl<'a> DeviceLayer<'a> {
             rotary_words: vec![Vec::new(); count],
             host_grouped_layers,
             host_grouped_row_bytes,
+            host_grouped_index_layers,
+            host_grouped_index_row_bytes,
             host_grouped_max_rows: self.max_positions,
             host_grouped: (0..count).map(|_| BTreeMap::new()).collect(),
+            host_grouped_index: (0..count).map(|_| BTreeMap::new()).collect(),
         };
         if !lanes.host_grouped_layers.is_empty() {
+            let idx_msg = if lanes.host_grouped_index_layers.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " + {} index key layer(s) ({} B/pos)",
+                    lanes.host_grouped_index_layers.len(),
+                    lanes.host_grouped_index_row_bytes * lanes.host_grouped_index_layers.len()
+                )
+            };
             eprintln!(
-                "lanes: {} grouped-query layer(s) ({:?}) backed in pinned HostMapped RAM ({} B/pos offloaded)",
+                "lanes: {} grouped-query layer(s) ({:?}) backed in pinned HostMapped RAM ({} B/pos K/V{idx_msg} offloaded)",
                 lanes.host_grouped_layers.len(),
                 lanes.host_grouped_layers,
                 lanes.host_grouped_row_bytes * 2 * lanes.host_grouped_layers.len(),
@@ -1734,10 +1866,15 @@ impl<'a> DeviceLayer<'a> {
             .chunks_for(ROW_QUANTUM.min(max_positions.max(1)), 0);
         let mut own =
             node.map(|(total, available)| utilization_budget(total, available, held, chunk, share));
+        let stage_vram = runtime.expert_offload.unwrap_or(false)
+            && runtime.stage_vram.unwrap_or(true);
         if expert_offload && runtime.lane_memory_mb.is_none()
             && let (Some((_, available)), Some(rank_mem)) = (node, own.as_mut())
         {
-            let reserve = runtime.expert_vram_reserve_mb.unwrap_or(512) << 20;
+            let reserve = runtime
+                .expert_vram_reserve_mb
+                .unwrap_or(if stage_vram { 128 } else { 512 })
+                << 20;
             let cap_bytes = if let Some(cache_mb) = runtime.expert_cache_mb {
                 available.saturating_sub((cache_mb << 20).saturating_add(reserve))
             } else {
@@ -1753,7 +1890,14 @@ impl<'a> DeviceLayer<'a> {
                     0
                 };
                 let desired = if target_bytes > 0 {
-                    target_bytes.max(usable / 2).min(2950 << 20)
+                    if stage_vram {
+                        target_bytes.max(128usize << 20).min(2950 << 20)
+                    } else {
+                        target_bytes
+                            .max(target_bytes.saturating_mul(lanes.count().min(4)).min(usable / 2))
+                            .max(512usize << 20)
+                            .min(2950 << 20)
+                    }
                 } else {
                     (usable * 60 / 100).min(2560 << 20)
                 };
@@ -1817,6 +1961,13 @@ impl<'a> DeviceLayer<'a> {
         }
         let creatable = lanes.pool.creatable() * chunk;
         self.finalize_expert_cache(creatable)
+    }
+
+    /// Physical lane budget remaining for future KV/state growth (`creatable` chunks * granularity).
+    pub(super) fn lane_creatable_bytes(&self) -> usize {
+        self.lanes
+            .as_ref()
+            .map_or(0, |lanes| lanes.pool.creatable() * lanes.pool.granularity())
     }
 
     /// Points the run's sequence state at lane `lane`: its window ring, compressor rings, stores,

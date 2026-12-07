@@ -323,6 +323,7 @@ pub struct QwenTower {
     kernels: Kernels,
     arena: Deviceptr,
     arena_bytes: usize,
+    owns_arena: bool,
     patch: [Deviceptr; 2],
     blocks: Vec<Block>,
     merger_norm: [Deviceptr; 2],
@@ -384,6 +385,23 @@ impl QwenTower {
         cubin: &[u8],
         source: &dyn WeightSource,
         samples: &SampleTable,
+    ) -> Result<Self, String> {
+        let mut total = 0usize;
+        Self::load_with_alloc(cuda, geometry, cubin, source, samples, |bytes| {
+            let ptr = cuda.alloc(bytes, &mut total)?;
+            Ok((ptr, true))
+        })
+    }
+
+    /// [`Self::load`] placing the tower weights inside an external device buffer supplied by
+    /// `alloc(bytes) -> (ptr, owns_allocation)`.
+    pub fn load_with_alloc(
+        cuda: &Cuda,
+        geometry: &QwenGeometry,
+        cubin: &[u8],
+        source: &dyn WeightSource,
+        samples: &SampleTable,
+        mut alloc: impl FnMut(usize) -> Result<(Deviceptr, bool), String>,
     ) -> Result<Self, String> {
         geometry.check()?;
         if cubin.is_empty() {
@@ -472,8 +490,8 @@ impl QwenTower {
             .map(|pair| bf16_to_f32(u16::from_le_bytes(*pair)))
             .collect();
 
-        let mut total = 0usize;
-        let arena = cuda.alloc(at, &mut total)?;
+        let (arena, owns_arena) = alloc(at)?;
+        let total = at;
         let upload = || -> Result<(), String> {
             for item in &placed {
                 let bytes = read(&item.suffix, &item.shape)?;
@@ -492,7 +510,9 @@ impl QwenTower {
             cuda.copy_htod(&arena.offset(samples_at), &samples.bytes())
         };
         if let Err(error) = upload() {
-            cuda.free_buffers(&[&arena]);
+            if owns_arena {
+                cuda.free_buffers(&[&arena]);
+            }
             return Err(error);
         }
         let addr = |index: usize| arena.offset(placed[index].offset);
@@ -514,6 +534,7 @@ impl QwenTower {
             kernels,
             arena,
             arena_bytes: total,
+            owns_arena,
             patch: two(patch),
             blocks,
             merger_norm: two(merger_norm),
@@ -524,11 +545,14 @@ impl QwenTower {
         })
     }
 
-    /// Frees the arena. The modules unload when the tower itself drops.
+    /// Frees the arena if CUDA-owned. The modules unload when the tower itself drops.
     pub fn free(&mut self, cuda: &Cuda) {
-        cuda.free_buffers(&[&self.arena]);
+        if self.owns_arena && self.arena.0 != 0 {
+            cuda.free_buffers(&[&self.arena]);
+        }
         self.arena = Deviceptr(0);
         self.arena_bytes = 0;
+        self.owns_arena = false;
     }
 
     /// Encodes one canvas (`height * width * 3` bytes, rows of RGB) into its merged rows, bf16

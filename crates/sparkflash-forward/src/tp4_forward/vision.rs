@@ -155,6 +155,16 @@ fn qwen_geometry() -> Result<QwenGeometry, String> {
 }
 
 impl Tower {
+    fn free(self, cuda: &Cuda) {
+        match self {
+            Self::Deepseek(tower) => tower.free(cuda),
+            // The tower's modules unload with it; its arena is the only buffer it holds.
+            Self::Glm(tower) => tower.free(cuda),
+            Self::Axial(mut tower) => tower.free(cuda),
+            Self::Qwen(mut tower) => tower.free(cuda),
+        }
+    }
+
     /// Encodes one canvas into `out`, answering the LLM grid it made `(rows, columns)`.
     fn encode(
         &mut self,
@@ -251,12 +261,69 @@ use sparkflash_model::vision::SpanRow;
 use sparkflash_vision::front_end::TowerSide;
 use std::collections::HashMap;
 
+struct VisionReload {
+    kind: TowerKind,
+    cubin_path: std::path::PathBuf,
+    span_rows_4096_cubin_path: std::path::PathBuf,
+    samples: sparkflash_vision::front_end::SampleTable,
+    tower_bytes: usize,
+}
+
+fn load_vision_tower(
+    cuda: &Cuda,
+    reload: &VisionReload,
+    source: Option<&sparkflash_engine::safetensors::SafeTensorsSource>,
+    alloc_qwen: Option<&mut dyn FnMut(usize) -> Result<(Deviceptr, bool), String>>,
+) -> Result<Tower, String> {
+    let source = source.ok_or("vision: the tower rank has no checkpoint source")?;
+    let (cubin, _) = cached_cubin(&reload.cubin_path).map_err(|error| format!("vision: {error}"))?;
+    match reload.kind {
+        TowerKind::Axial => {
+            let mut tower =
+                InklingTower::load(cuda, &axial_geometry()?, &cubin, source, &reload.samples)?;
+            tower.bind_span_rows(cuda, &cubin)?;
+            Ok(Tower::Axial(tower))
+        }
+        TowerKind::Qwen => {
+            let qwen = match alloc_qwen {
+                Some(alloc) => QwenTower::load_with_alloc(
+                    cuda,
+                    &qwen_geometry()?,
+                    &cubin,
+                    source,
+                    &reload.samples,
+                    alloc,
+                )?,
+                None => QwenTower::load(cuda, &qwen_geometry()?, &cubin, source, &reload.samples)?,
+            };
+            Ok(Tower::Qwen(qwen))
+        }
+        TowerKind::Glm => Ok(Tower::Glm(GlmTower::load(
+            cuda,
+            &cubin,
+            &cached_cubin(&reload.span_rows_4096_cubin_path)
+                .map_err(|error| format!("vision: the 4,096-wide span-row copy: {error}"))?
+                .0,
+            source,
+            &reload.samples,
+        )?)),
+        TowerKind::Deepseek => Ok(Tower::Deepseek(VisionTower::load(
+            cuda,
+            &cubin,
+            source,
+            &reload.samples,
+        )?)),
+    }
+}
+
 /// The vision path's device state.
 pub(super) struct VisionState {
     _module: Module,
     route: Kernel,
-    /// The tower, on the tower rank only.
+    /// The tower, on the tower rank only (loaded on demand when `lazy_offload` is active).
     tower: Option<Tower>,
+    /// Parameters to reload `tower` on demand after unloading it for decode.
+    reload: Option<VisionReload>,
     /// The rows one encoded image occupies at most: the served front end's most merged tokens
     /// ([TowerSide::max_merged_tokens]), the one budget the front plans a canvas by.
     slot_rows: usize,
@@ -274,6 +341,8 @@ pub(super) struct VisionState {
     free: Vec<Deviceptr>,
     /// Every slot allocated, for the release.
     slots: Vec<Deviceptr>,
+    /// Whether `slots` (and Qwen tower weights) were sub-allocated inside `VramPhaseArena`.
+    slots_in_arena: bool,
     /// The chunk being run, between [`DeviceLayer::vision_begin`] and [`DeviceLayer::vision_end`]:
     /// its span rows in `rows` (every rank) and `table` (the tower rank).
     current: Option<usize>,
@@ -329,6 +398,7 @@ impl DeviceLayer<'_> {
         dir: &Path,
         source: Option<&sparkflash_engine::safetensors::SafeTensorsSource>,
         cap: usize,
+        lazy_offload: bool,
     ) -> Result<(), String> {
         // A tower the base cannot open (no tower stated, a rotary the base does not turn over
         // image positions, or no catalogued kernel at its shape) is refused by name.
@@ -391,7 +461,6 @@ impl DeviceLayer<'_> {
             TowerKind::Qwen => crate::device_link::CENTRED_VISION_CUBIN,
             TowerKind::Deepseek => crate::device_link::VISION_CUBIN,
         });
-        let (cubin, _) = cached_cubin(&path).map_err(|error| format!("vision: {error}"))?;
         // The kernel's cell is compiled in; the release's is the processor's, and they must agree.
         let kernel_cell = match kind {
             TowerKind::Axial => {
@@ -413,8 +482,6 @@ impl DeviceLayer<'_> {
                  are built for {kernel_cell}"
             ));
         }
-        // GLM's tower clamps its SwiGLU gate and up: the description's `swiglu_limit` is the only
-        // source of the value, refused by name when absent rather than defaulted.
         let clamp = match (kind, stated_clamp) {
             (TowerKind::Glm, None) => {
                 return Err(
@@ -425,53 +492,37 @@ impl DeviceLayer<'_> {
             }
             (_, clamp) => clamp.unwrap_or(f64::INFINITY) as f32,
         };
+        let mut reload = VisionReload {
+            kind,
+            cubin_path: path,
+            span_rows_4096_cubin_path: dir.join("opt_vision_span_rows_4096_sm121.cubin"),
+            samples: front.samples().clone(),
+            tower_bytes: 0,
+        };
         let tower = if runs_tower(self.tp_rank) {
-            let source = source.ok_or("vision: the tower rank has no checkpoint source")?;
             let started = std::time::Instant::now();
-            let (mut tower, height, width) = if kind == TowerKind::Axial {
-                // One merge cell's canvas: the scratch grows to a canvas when one comes, so the
-                // warm-up only has to fail a launch at open.
-                let mut tower =
-                    InklingTower::load(cuda, &axial_geometry()?, &cubin, source, front.samples())?;
-                tower.bind_span_rows(cuda, &cubin)?;
-                (Tower::Axial(tower), cell, cell)
-            } else if kind == TowerKind::Qwen {
-                // Qwen allocates its scratch a canvas too: the warm-up is one 2 x 2-cell canvas
-                // that fails a launch at open, not a sizing pass.
-                let tower =
-                    QwenTower::load(cuda, &qwen_geometry()?, &cubin, source, front.samples())?;
-                (Tower::Qwen(tower), 2 * cell, 2 * cell)
-            } else if kind == TowerKind::Glm {
-                // GLM allocates its scratch a canvas, so its warm-up is one small canvas rather
-                // than the widest one: the point is to fail a launch at open, not to size anything.
-                (
-                    Tower::Glm(GlmTower::load(
-                        cuda,
-                        &cubin,
-                        &cached_cubin(&dir.join("opt_vision_span_rows_4096_sm121.cubin"))
-                            .map_err(|error| {
-                                format!("vision: the 4,096-wide span-row copy: {error}")
-                            })?
-                            .0,
-                        source,
-                        front.samples(),
-                    )?),
+            let (mut tower, height, width) = match kind {
+                TowerKind::Axial => (load_vision_tower(cuda, &reload, source, None)?, cell, cell),
+                TowerKind::Qwen => (
+                    load_vision_tower(cuda, &reload, source, None)?,
                     2 * cell,
                     2 * cell,
-                )
-            } else {
-                // The widest span (one token row) has the most patches, so the released tower's
-                // scratch reaches its largest size at boot and never grows in service.
-                let (height, width) = front.widest_row_canvas().ok_or(
-                    "vision: the released tower sizes its scratch by the widest row canvas, and \
-                     the release's plan states none",
-                )?;
-                (
-                    Tower::Deepseek(VisionTower::load(cuda, &cubin, source, front.samples())?),
-                    height,
-                    width,
-                )
+                ),
+                TowerKind::Glm => (
+                    load_vision_tower(cuda, &reload, source, None)?,
+                    2 * cell,
+                    2 * cell,
+                ),
+                TowerKind::Deepseek => {
+                    let (height, width) = front.widest_row_canvas().ok_or(
+                        "vision: the released tower sizes its scratch by the widest row canvas, and \
+                         the release's plan states none",
+                    )?;
+                    (load_vision_tower(cuda, &reload, source, None)?, height, width)
+                }
             };
+            let tower_bytes = tower.device_bytes();
+            reload.tower_bytes = tower_bytes;
             // The warm-up's values are never read: it proves the launches, so any canvas does.
             let canvas = vec![0u8; height * width * 3];
             let mut total = 0usize;
@@ -480,12 +531,21 @@ impl DeviceLayer<'_> {
             cuda.synchronize()?;
             cuda.free_buffers(&[&out]);
             warmed?;
-            eprintln!(
-                "vision: the tower holds {} MiB of weights, ready in {:.1} s",
-                tower.device_bytes() >> 20,
-                started.elapsed().as_secs_f64()
-            );
-            Some(tower)
+            let mb = tower_bytes >> 20;
+            if lazy_offload {
+                tower.free(cuda);
+                eprintln!(
+                    "vision: the tower holds {mb} MiB of weights, ready in {:.1} s (on-demand host offload active)",
+                    started.elapsed().as_secs_f64()
+                );
+                None
+            } else {
+                eprintln!(
+                    "vision: the tower holds {mb} MiB of weights, ready in {:.1} s",
+                    started.elapsed().as_secs_f64()
+                );
+                Some(tower)
+            }
         } else {
             None
         };
@@ -497,6 +557,7 @@ impl DeviceLayer<'_> {
             _module: module,
             route,
             tower,
+            reload: runs_tower(self.tp_rank).then_some(reload),
             slot_rows,
             clamp,
             rows,
@@ -505,6 +566,7 @@ impl DeviceLayer<'_> {
             encoded: HashMap::new(),
             free: Vec::new(),
             slots: Vec::new(),
+            slots_in_arena: false,
             current: None,
             runs: Vec::new(),
             ids,
@@ -515,6 +577,27 @@ impl DeviceLayer<'_> {
     /// Whether the epoch serves images.
     pub(super) fn has_vision(&self) -> bool {
         self.vision.is_some()
+    }
+
+    /// Upper-bound Prefill VRAM needed when reloading vision weights and encoding `image_count`
+    /// image slots inside the phase arena.
+    pub(super) fn vision_prefill_bytes_needed(&self, image_count: usize) -> usize {
+        if image_count == 0 {
+            return 0;
+        }
+        let Some(vision) = self.vision.as_ref() else {
+            return 0;
+        };
+        let tower_need = if vision.tower.is_none() {
+            vision
+                .reload
+                .as_ref()
+                .map_or(0, |r| super::phase_arena::align_up(r.tower_bytes.max(1)))
+        } else {
+            0
+        };
+        let slot_each = super::phase_arena::align_up((vision.slot_rows * self.dim * 2).max(4));
+        tower_need + image_count * slot_each
     }
 
     /// Prepares the chunk of rows `p..p + n` of sequence `seq`, whose prompt has `images`: on the
@@ -530,8 +613,11 @@ impl DeviceLayer<'_> {
         images: &[VisionImage],
         p: usize,
         n: usize,
+        weight_source: Option<&sparkflash_engine::safetensors::SafeTensorsSource>,
     ) -> Result<(), String> {
         let cuda = self.cuda;
+        let dim = self.dim;
+        let stated = self.stated.as_ref();
         let Some(vision) = self.vision.as_mut() else {
             return if images.is_empty() {
                 Ok(())
@@ -559,6 +645,34 @@ impl DeviceLayer<'_> {
                 vision.cap
             ));
         }
+        let mut alloc_qwen_arena = |bytes: usize| -> Result<(Deviceptr, bool), String> {
+            if super::stage_vram_enabled()
+                && let Some(st) = stated
+                && let Some(arena) = st.phase_arena.borrow_mut().as_mut()
+            {
+                let need = super::phase_arena::align_up(bytes.max(4));
+                if arena.free_bytes() < need {
+                    let budget = arena.available_bottom_with_top(arena.top_bytes() + need);
+                    if let Some(cache) = st.expert_cache.as_ref() {
+                        cache.resize_in_arena_for_prefill(cuda, arena, budget, 256)?;
+                    }
+                }
+                let ptr = Deviceptr(arena.alloc_top(bytes)?);
+                return Ok((ptr, false));
+            }
+            let ptr = cuda.alloc(bytes, &mut 0)?;
+            Ok((ptr, true))
+        };
+        if vision.tower.is_none()
+            && let Some(reload) = vision.reload.as_ref()
+        {
+            vision.tower = Some(load_vision_tower(
+                cuda,
+                reload,
+                weight_source,
+                Some(&mut alloc_qwen_arena),
+            )?);
+        }
         let mut offsets: Vec<u32> = Vec::new();
         let mut table: Vec<u64> = Vec::new();
         let mut runs: Vec<ImageRun> = Vec::new();
@@ -580,13 +694,32 @@ impl DeviceLayer<'_> {
                             let slot = match vision.free.pop() {
                                 Some(slot) => slot,
                                 None => {
-                                    let mut total = 0usize;
-                                    let slot = cuda.alloc(
-                                        vision.slot_rows * tower.row_width() * 2,
-                                        &mut total,
-                                    )?;
-                                    vision.slots.push(slot);
-                                    slot
+                                    let slot_bytes = vision.slot_rows * tower.row_width() * 2;
+                                    if super::stage_vram_enabled()
+                                        && let Some(st) = stated
+                                        && let Some(arena) = st.phase_arena.borrow_mut().as_mut()
+                                    {
+                                        let need = super::phase_arena::align_up(slot_bytes.max(4));
+                                        if arena.free_bytes() < need {
+                                            let budget = arena.available_bottom_with_top(
+                                                arena.top_bytes() + need,
+                                            );
+                                            if let Some(cache) = st.expert_cache.as_ref() {
+                                                cache.resize_in_arena_for_prefill(
+                                                    cuda, arena, budget, 256,
+                                                )?;
+                                            }
+                                        }
+                                        let slot = Deviceptr(arena.alloc_top(slot_bytes)?);
+                                        vision.slots_in_arena = true;
+                                        vision.slots.push(slot);
+                                        slot
+                                    } else {
+                                        let mut total = 0usize;
+                                        let slot = cuda.alloc(slot_bytes, &mut total)?;
+                                        vision.slots.push(slot);
+                                        slot
+                                    }
                                 }
                             };
                             vision.encoded.insert((seq, index), slot);
@@ -629,7 +762,7 @@ impl DeviceLayer<'_> {
                             "vision: sequence {seq} image {index} carries a delimiter row of the \
                              tower's at position {pos}, and a {}-wide stack (no exchanged gather) \
                              widens image rows only",
-                            self.dim
+                            dim
                         ));
                     };
                     push_image_row(&mut runs, &mut run_ids, pos - p, *slot, i)?;
@@ -802,21 +935,45 @@ impl DeviceLayer<'_> {
         )
     }
 
+    /// Unloads the vision tower weights and encoded image slots from VRAM while keeping the
+    /// light routing handle and reload metadata so future image prompts can re-load on demand.
+    pub(super) fn unload_vision_tower(&mut self) -> Result<(), String> {
+        let Some(vision) = self.vision.as_mut() else {
+            return Ok(());
+        };
+        if vision.tower.is_none() && vision.slots.is_empty() {
+            return Ok(());
+        }
+        self.cuda.synchronize()?;
+        vision.encoded.clear();
+        vision.free.clear();
+        vision.current = None;
+        vision.runs.clear();
+        if !vision.slots.is_empty() {
+            if !vision.slots_in_arena {
+                let refs: Vec<&Deviceptr> = vision.slots.iter().collect();
+                self.cuda.free_buffers(&refs);
+            }
+            vision.slots.clear();
+            vision.slots_in_arena = false;
+        }
+        if let Some(tower) = vision.tower.take() {
+            tower.free(self.cuda);
+        }
+        Ok(())
+    }
+
     /// Frees the vision path's device memory.
     pub(super) fn release_vision(&mut self) {
         let cuda = self.cuda;
         if let Some(vision) = self.vision.take() {
             let mut buffers = vec![&vision.rows, &vision.table, &vision.ids];
-            buffers.extend(vision.slots.iter());
+            if !vision.slots_in_arena {
+                buffers.extend(vision.slots.iter());
+            }
             cuda.free_buffers(&buffers);
             if let Some(tower) = vision.tower {
-                match tower {
-                    Tower::Deepseek(tower) => tower.free(cuda),
-                    // The tower's modules unload with it; its arena is the only buffer it holds.
-                    Tower::Glm(tower) => tower.free(cuda),
-                    Tower::Axial(mut tower) => tower.free(cuda),
-                    Tower::Qwen(mut tower) => tower.free(cuda),
-                }
+                tower.free(cuda);
             }
         }
     }

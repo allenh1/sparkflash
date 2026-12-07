@@ -924,7 +924,35 @@ pub fn upload_arena_streaming<T>(
             .plan()
             .architecture()
             .embedding_tied_to_head;
-    let offload_mtp = expert_offload && profile.speculation.enabled == Some(false);
+    let offload_mtp_all = expert_offload && profile.speculation.enabled == Some(false);
+    let offload_mtp_experts = expert_offload && !offload_mtp_all;
+    let stage_vram = expert_offload && profile.runtime.stage_vram.unwrap_or(true);
+    let stage_dense_host = stage_vram
+        && plan.world() == 1
+        && profile.decode.tensor_cores != Some(false)
+        && matches!(
+            sparkflash_ops::packed::Form::from_env(),
+            Ok(sparkflash_ops::packed::Form::Packed)
+        );
+    let is_mtp_expert = |name: &str| name.starts_with("mtp.") && name.contains(".ffn.experts.");
+    let is_packable_bf16_dense = |s: &sparkflash_device::resident::ResidentShard| -> bool {
+        if !stage_dense_host
+            || s.placement != Placement::Resident
+            || matches!(
+                s.group,
+                ResidentGroup::ExpertsColumn | ResidentGroup::ExpertsRow
+            )
+            || (offload_embed && s.name == "embed.weight")
+            || (offload_mtp_all && s.name.starts_with("mtp."))
+            || (offload_mtp_experts && is_mtp_expert(&s.name))
+            || s.dtype != "BF16"
+            || s.shard_shape.len() != 2
+        {
+            return false;
+        }
+        let (rows, cols) = (s.shard_shape[0], s.shard_shape[1]);
+        rows * cols >= (1 << 23) && sparkflash_ops::packed::packable(rows, cols)
+    };
     let floor = mem_available_floor_bytes();
     let before = mem_available_bytes();
     if expert_offload {
@@ -937,7 +965,9 @@ pub fn upload_arena_streaming<T>(
                         s.group,
                         ResidentGroup::ExpertsColumn | ResidentGroup::ExpertsRow
                     ) || (offload_embed && s.name == "embed.weight")
-                        || (offload_mtp && s.name.starts_with("mtp.")))
+                        || (offload_mtp_all && s.name.starts_with("mtp."))
+                        || (offload_mtp_experts && is_mtp_expert(&s.name))
+                        || is_packable_bf16_dense(s))
             })
             .map(|s| s.shard_bytes)
             .sum();
@@ -970,9 +1000,15 @@ pub fn upload_arena_streaming<T>(
             ));
         }
         eprintln!(
-            "tp4-resident: expert_offload=on: {:.2} GiB non-expert weights in VRAM, {:.2} GiB routed experts in pinned host RAM",
+            "tp4-resident: expert_offload=on: {:.2} GiB static VRAM weights, {:.2} GiB host-mapped \
+             (experts{})",
             bytes_to_gib(device_bytes),
             bytes_to_gib(host_bytes),
+            if stage_dense_host {
+                " + staged dense BF16"
+            } else {
+                ""
+            },
         );
     } else {
         check_mem_available_once_for_plan(plan, floor)?;
@@ -1036,11 +1072,32 @@ pub fn upload_arena_streaming<T>(
         if expert_offload {
             allocator_fallback = allocator_fallback
                 .with_host_groups(&[ResidentGroup::ExpertsColumn, ResidentGroup::ExpertsRow]);
+            let mut host_tensors: Vec<String> = Vec::new();
             if offload_embed {
-                allocator_fallback = allocator_fallback.with_host_tensors(&["embed.weight"]);
+                host_tensors.push("embed.weight".to_owned());
             }
-            if offload_mtp {
-                allocator_fallback = allocator_fallback.with_host_prefixes(&["mtp."]);
+            if stage_dense_host {
+                for s in plan.shards() {
+                    if is_packable_bf16_dense(s) {
+                        host_tensors.push(s.name.clone());
+                    }
+                }
+            }
+            if !host_tensors.is_empty() {
+                let refs: Vec<&str> = host_tensors.iter().map(String::as_str).collect();
+                allocator_fallback = allocator_fallback.with_host_tensors(&refs);
+            }
+            let mut host_prefixes: Vec<String> = Vec::new();
+            if offload_mtp_all {
+                host_prefixes.push("mtp.".to_owned());
+            } else if offload_mtp_experts {
+                for stage in 0..crate::plan::n_mtp_layers() {
+                    host_prefixes.push(format!("mtp.{stage}.ffn.experts."));
+                }
+            }
+            if !host_prefixes.is_empty() {
+                let refs: Vec<&str> = host_prefixes.iter().map(String::as_str).collect();
+                allocator_fallback = allocator_fallback.with_host_prefixes(&refs);
             }
         }
         let mut reader = StreamingReader {

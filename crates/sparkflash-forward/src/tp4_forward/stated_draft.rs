@@ -701,8 +701,10 @@ pub(super) struct MtpDraft {
     rows_norm: Bound,
     /// `token_embed`, bound: the seed's embeddings over a pass's rows.
     embed: Bound,
-    /// The seed's rows, grown to the widest pass it has seeded.
+    /// The seed's rows, grown to the widest pass it has seeded (`> R_MAX`, in phase arena when active).
     seed_rows: RefCell<SeedRows>,
+    /// Fixed `R_MAX` decode seed rows kept outside the transient phase arena.
+    decode_seed_rows: RefCell<SeedRows>,
 }
 
 /// The MTP seed's per-pass rows, f32: each row's embedding, the hidden it follows, the two
@@ -714,6 +716,7 @@ struct SeedRows {
     hidden: Deviceptr,
     eh_in: Deviceptr,
     mtp_x: Deviceptr,
+    in_arena: bool,
 }
 
 impl Default for SeedRows {
@@ -726,6 +729,7 @@ impl Default for SeedRows {
             hidden: none,
             eh_in: none,
             mtp_x: none,
+            in_arena: false,
         }
     }
 }
@@ -985,19 +989,73 @@ impl MtpDraft {
             rows_norm,
             embed: e_b,
             seed_rows: RefCell::new(SeedRows::default()),
+            decode_seed_rows: RefCell::new(SeedRows::default()),
         })
     }
 
-    /// The seed's rows for a pass of `rows` rows. A wider pass allocates wider rows; the narrower
-    /// ones stay with the lanes' allocations until the drafter is released, as work queued on
-    /// them may still be running.
+    fn clear_arena_scratch(&self) {
+        let mut seed = self.seed_rows.borrow_mut();
+        if seed.in_arena {
+            *seed = SeedRows::default();
+        }
+    }
+
+    /// The seed's rows for a pass of `rows` rows. Passes `<= R_MAX` reuse a fixed decode buffer;
+    /// wide prefill passes allocate from `VramPhaseArena` when active (or replace prior buffers).
     fn seed_rows(&self, device: &DeviceLayer<'_>, rows: usize) -> Result<SeedRows, String> {
+        if rows <= super::rows::R_MAX {
+            let mut seed = self.decode_seed_rows.borrow_mut();
+            if seed.cap >= rows {
+                return Ok(*seed);
+            }
+            let cap = super::rows::R_MAX;
+            let dim = device.dim;
+            let mut extra = self.lane_allocs.borrow_mut();
+            let mut alloc = |floats: usize| -> Result<Deviceptr, String> {
+                let ptr = device.cuda.alloc(floats * 4, &mut 0)?;
+                extra.push(ptr);
+                Ok(ptr)
+            };
+            *seed = SeedRows {
+                cap,
+                embed: alloc(cap * dim)?,
+                hidden: alloc(cap * dim)?,
+                eh_in: alloc(cap * 2 * dim)?,
+                mtp_x: alloc(cap * dim)?,
+                in_arena: false,
+            };
+            return Ok(*seed);
+        }
         let mut seed = self.seed_rows.borrow_mut();
         if seed.cap >= rows {
             return Ok(*seed);
         }
-        let cap = rows.max(super::rows::R_MAX);
+        if seed.cap > 0 && !seed.in_arena {
+            device.cuda.synchronize()?;
+            let stale = [seed.embed, seed.hidden, seed.eh_in, seed.mtp_x];
+            let mut extra = self.lane_allocs.borrow_mut();
+            extra.retain(|p| !stale.contains(p));
+            device.cuda.free_buffers(&[&stale[0], &stale[1], &stale[2], &stale[3]]);
+            *seed = SeedRows::default();
+        }
         let dim = device.dim;
+        let total_floats = rows * (dim * 5);
+        let in_arena = device.alloc_top_in_phase_arena(total_floats * 4)?;
+        if let Some(base) = in_arena {
+            let b0 = 0usize;
+            let b1 = b0 + rows * dim * 4;
+            let b2 = b1 + rows * dim * 4;
+            let b3 = b2 + rows * 2 * dim * 4;
+            *seed = SeedRows {
+                cap: rows,
+                embed: base.offset(b0),
+                hidden: base.offset(b1),
+                eh_in: base.offset(b2),
+                mtp_x: base.offset(b3),
+                in_arena: true,
+            };
+            return Ok(*seed);
+        }
         let mut extra = self.lane_allocs.borrow_mut();
         let mut alloc = |floats: usize| -> Result<Deviceptr, String> {
             let ptr = device.cuda.alloc(floats * 4, &mut 0)?;
@@ -1005,11 +1063,12 @@ impl MtpDraft {
             Ok(ptr)
         };
         *seed = SeedRows {
-            cap,
-            embed: alloc(cap * dim)?,
-            hidden: alloc(cap * dim)?,
-            eh_in: alloc(cap * 2 * dim)?,
-            mtp_x: alloc(cap * dim)?,
+            cap: rows,
+            embed: alloc(rows * dim)?,
+            hidden: alloc(rows * dim)?,
+            eh_in: alloc(rows * 2 * dim)?,
+            mtp_x: alloc(rows * dim)?,
+            in_arena: false,
         };
         Ok(*seed)
     }
@@ -1528,12 +1587,13 @@ impl MtpDraft {
             eps,
         )?;
         let cx = RowsCx::<TiledLinear<'_>>::new(device.cuda, 1, None);
+        let eh_proj = device.dense.borrow().resolve(self.eh_proj);
         stated
             .tiled
             .project(
                 &cx,
                 &state.scratch,
-                &self.eh_proj,
+                &eh_proj,
                 (self.eh_in, self.mtp_x),
                 1,
                 (true, true),
@@ -1977,6 +2037,7 @@ struct StageRows {
     embed: Deviceptr,
     mixed: Deviceptr,
     finals: Deviceptr,
+    in_arena: bool,
 }
 
 /// How a draft stage enters its residual.
@@ -2021,8 +2082,10 @@ pub(super) struct StageDraft {
     width: usize,
     /// `[R_MAX]` u32: a draft step's tokens.
     tokens: Deviceptr,
-    /// `None` until the first pass grows them.
+    /// `None` until the first wide prefill pass grows them (`> R_MAX`, in phase arena when active).
     rows: RefCell<Option<StageRows>>,
+    /// Fixed `R_MAX` decode scratch kept outside the transient phase arena.
+    decode_rows: RefCell<Option<StageRows>>,
     rings: RefCell<BTreeMap<usize, StageRing>>,
     grown: RefCell<Vec<Deviceptr>>,
     allocations: Vec<Deviceptr>,
@@ -2089,6 +2152,7 @@ impl StageDraft {
             width,
             tokens,
             rows: RefCell::new(None),
+            decode_rows: RefCell::new(None),
             rings: RefCell::new(BTreeMap::new()),
             grown: RefCell::new(Vec::new()),
             allocations,
@@ -2178,17 +2242,100 @@ impl StageDraft {
         Ok(Some(TiledMatrix::whole(codes, Some(scales), vocab, dim)))
     }
 
-    /// The stage's rows for a pass of `n` rows. A wider pass allocates wider rows; the narrower
-    /// ones stay allocated until the drafter is released, as work queued on them may still run.
+    fn clear_arena_scratch(&self) {
+        let mut rows = self.rows.borrow_mut();
+        if rows.as_ref().is_some_and(|r| r.in_arena) {
+            *rows = None;
+        }
+    }
+
+    /// The stage's rows for a pass of `n` rows. Passes `<= R_MAX` reuse a fixed decode buffer;
+    /// wide prefill passes allocate from `VramPhaseArena` when active (or replace prior buffers).
     fn pass_rows(&self, device: &DeviceLayer<'_>, n: usize) -> Result<StageRows, String> {
+        let (dim, width) = (device.dim, self.width);
+        let normed_w = width.max(2 * dim);
+        if n <= super::rows::R_MAX {
+            let mut rows = self.decode_rows.borrow_mut();
+            if let Some(held) = *rows
+                && held.cap >= n
+            {
+                return Ok(held);
+            }
+            let cap = super::rows::R_MAX;
+            let mut grown = self.grown.borrow_mut();
+            let mut alloc = |floats: usize| -> Result<Deviceptr, String> {
+                let ptr = device.cuda.alloc(floats * 4, &mut 0)?;
+                grown.push(ptr);
+                Ok(ptr)
+            };
+            let grown_rows = StageRows {
+                cap,
+                hidden: alloc(cap * width)?,
+                stream: alloc(cap * width)?,
+                normed: alloc(cap * normed_w)?,
+                folded: alloc(cap * dim)?,
+                embed: alloc(cap * dim)?,
+                mixed: alloc(cap * dim)?,
+                finals: alloc(cap * dim)?,
+                in_arena: false,
+            };
+            *rows = Some(grown_rows);
+            return Ok(grown_rows);
+        }
         let mut rows = self.rows.borrow_mut();
         if let Some(held) = *rows
             && held.cap >= n
         {
             return Ok(held);
         }
-        let cap = n.max(super::rows::R_MAX);
-        let (dim, width) = (device.dim, self.width);
+        if let Some(held) = rows.take()
+            && !held.in_arena
+        {
+            device.cuda.synchronize()?;
+            let stale = [
+                held.hidden,
+                held.stream,
+                held.normed,
+                held.folded,
+                held.embed,
+                held.mixed,
+                held.finals,
+            ];
+            let mut grown = self.grown.borrow_mut();
+            grown.retain(|p| !stale.contains(p));
+            device.cuda.free_buffers(&[
+                &stale[0],
+                &stale[1],
+                &stale[2],
+                &stale[3],
+                &stale[4],
+                &stale[5],
+                &stale[6],
+            ]);
+        }
+        let total_floats = n * (2 * width + normed_w + 4 * dim);
+        if let Some(base) = device.alloc_top_in_phase_arena(total_floats * 4)? {
+            let o0 = 0usize;
+            let o1 = o0 + n * width * 4;
+            let o2 = o1 + n * width * 4;
+            let o3 = o2 + n * normed_w * 4;
+            let o4 = o3 + n * dim * 4;
+            let o5 = o4 + n * dim * 4;
+            let o6 = o5 + n * dim * 4;
+            let arena_rows = StageRows {
+                cap: n,
+                hidden: base.offset(o0),
+                stream: base.offset(o1),
+                normed: base.offset(o2),
+                folded: base.offset(o3),
+                embed: base.offset(o4),
+                mixed: base.offset(o5),
+                finals: base.offset(o6),
+                in_arena: true,
+            };
+            *rows = Some(arena_rows);
+            return Ok(arena_rows);
+        }
         let mut grown = self.grown.borrow_mut();
         let mut alloc = |floats: usize| -> Result<Deviceptr, String> {
             let ptr = device.cuda.alloc(floats * 4, &mut 0)?;
@@ -2196,14 +2343,15 @@ impl StageDraft {
             Ok(ptr)
         };
         let grown_rows = StageRows {
-            cap,
-            hidden: alloc(cap * width)?,
-            stream: alloc(cap * width)?,
-            normed: alloc(cap * width.max(2 * dim))?,
-            folded: alloc(cap * dim)?,
-            embed: alloc(cap * dim)?,
-            mixed: alloc(cap * dim)?,
-            finals: alloc(cap * dim)?,
+            cap: n,
+            hidden: alloc(n * width)?,
+            stream: alloc(n * width)?,
+            normed: alloc(n * normed_w)?,
+            folded: alloc(n * dim)?,
+            embed: alloc(n * dim)?,
+            mixed: alloc(n * dim)?,
+            finals: alloc(n * dim)?,
+            in_arena: false,
         };
         *rows = Some(grown_rows);
         Ok(grown_rows)
@@ -2251,7 +2399,7 @@ impl StageDraft {
         let linear = |matrix: TiledMatrix| TiledLinear {
             body: &stated.tiled,
             scratch: &state.scratch,
-            matrix,
+            matrix: device.dense.borrow().resolve(matrix),
             exact: !bulk,
             held: true,
             stage: None,
@@ -2820,6 +2968,14 @@ impl StatedDraftState {
             }
             StatedDraftKind::Mtp(m) => m.adopt(device, own, src, start),
             StatedDraftKind::Dflare(_) | StatedDraftKind::Stage(_) => Ok(()),
+        }
+    }
+
+    pub(super) fn clear_arena_scratch(&self) {
+        match &self.kind {
+            StatedDraftKind::Mtp(m) => m.clear_arena_scratch(),
+            StatedDraftKind::Stage(stage) => stage.clear_arena_scratch(),
+            _ => {}
         }
     }
 

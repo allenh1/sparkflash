@@ -889,6 +889,12 @@ impl DraftState {
         }
     }
 
+    pub(super) fn clear_arena_scratch(&self) {
+        if let Self::Stated(s) = self {
+            s.clear_arena_scratch();
+        }
+    }
+
     pub(super) fn release(self, cuda: &Cuda) {
         match self {
             Self::DSpark(d) => d.release(cuda),

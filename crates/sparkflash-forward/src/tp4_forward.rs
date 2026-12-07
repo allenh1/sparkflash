@@ -88,6 +88,8 @@ pub fn rows_streams() -> usize {
 // Pure host code, built (and tested) without the device too; only the device path uses it.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 mod expert_cache;
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+mod phase_arena;
 #[cfg(test)]
 mod live_trace;
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
@@ -8289,6 +8291,14 @@ pub fn prefill_chunk() -> usize {
     }
 }
 
+/// Whether single-stream VRAM staging across Vision/Prefill/Decode phases is active.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[must_use]
+pub(super) fn stage_vram_enabled() -> bool {
+    let runtime = &sparkflash_model::active_profile().runtime;
+    runtime.expert_offload.unwrap_or(false) && runtime.stage_vram.unwrap_or(true)
+}
+
 #[cfg(feature = "cuda")]
 /// A row-major `[rows][cols]` grid of `unit`-byte values laid out rank-major: rank r's
 /// `[rows][cols / world]` column slice, then rank r + 1's.
@@ -15859,7 +15869,7 @@ impl Drop for DeviceLayer<'_> {
         if let Some(stated) = self.stated.take() {
             stated.release(self.cuda);
         }
-        self.dense.borrow().release(self.cuda);
+        self.dense.borrow_mut().release(self.cuda);
         if let Some(mut ring) = self.seam_ring.take() {
             // With lanes the rings, stores and keys are the selected lane's, inside the lanes'
             // reservation (they drop with it); the single sequence's were freed at attach.
@@ -19132,13 +19142,19 @@ fn run_forward_loop(
                 .ok_or("dspark: the tail stage is closed")?,
             transport,
             engram: engram_reader.as_ref(),
+            weights: request.weights,
+            kernel_cubin_dir: request.kernel_cubin_dir,
             staged: &staged,
             embed: bind.tail.embed,
             prompt: &request.prompt_tokens[..prompt_len],
             rank: request.rank,
             world: request.world,
-            bulk: None,
+            bulk: std::cell::RefCell::new(None),
             bulk_more: &[],
+            bulk_chunk: 0,
+            tap_kernel: None,
+            dflash_tap: None,
+            dflare_tap: None,
         };
         let counter = Cell::new(0u64);
         let drafter = match pick.as_ref() {
@@ -19246,7 +19262,12 @@ fn run_forward_loop(
         if link.is_some()
             && crate::device_link::vision_enabled(dir, crate::plan::description().plan())
         {
-            device.open_vision(dir, request.weights, chunk.max(rows::R_MAX))?;
+            device.open_vision(
+                dir,
+                request.weights,
+                chunk.max(rows::R_MAX),
+                stage_vram_enabled(),
+            )?;
         }
         if device.embed_table.is_none() {
             device.replicate_embedding(bind.tail.embed.0)?;
@@ -19328,7 +19349,8 @@ fn run_forward_loop(
             None
         };
         let way_of = |way: usize| moe_share.as_ref().map(|share| (share, way));
-        let mut bulk_rows = if chunk > rows::R_MAX {
+        let stage_lazy_bulk = stage_vram_enabled() && ways == 1 && request.world == 1;
+        let mut bulk_rows = if chunk > rows::R_MAX && !stage_lazy_bulk {
             Some(rows::RowsState::open_shared(device, dir, chunk, way_of(0))?)
         } else {
             None
@@ -19405,8 +19427,12 @@ fn run_forward_loop(
             state.dflare_tap = dflare_tap;
         }
         let inputs = spec::SpecInputs {
-            bulk: bulk_rows.as_ref(),
+            bulk: std::cell::RefCell::new(bulk_rows),
             bulk_more: &more_rows,
+            bulk_chunk: if chunk > rows::R_MAX { chunk } else { 0 },
+            tap_kernel: tap_kernel.map(|k| (k, config.dspark_target_layer_ids.clone())),
+            dflash_tap,
+            dflare_tap,
             ..inputs
         };
         let max_new: usize = sparkflash_model::active_profile()
@@ -19429,7 +19455,7 @@ fn run_forward_loop(
         if let Some(drafter) = drafter {
             drafter.release(&cuda);
         }
-        if let Some(state) = bulk_rows.take() {
+        if let Some(state) = inputs.bulk.into_inner() {
             state.release(&cuda);
         }
         for state in more_rows {
@@ -19441,6 +19467,7 @@ fn run_forward_loop(
         if let Some(rows) = rows_state.take() {
             rows.release(&cuda);
         }
+        drop(layer_device.take());
         use std::io::Write as _;
         let _ = std::io::stdout().flush();
         std::process::exit(0);
