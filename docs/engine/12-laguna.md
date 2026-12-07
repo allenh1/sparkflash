@@ -1,6 +1,6 @@
 # Milestone 7: Laguna-S-2.1 and its DFlash drafter on the base
 
-Status: **L1-L7 done 2026-12-06 (D240-D253); L8, the battery, next.** The owner picked the release: Laguna-S-2.1 with its DFlash drafter,
+Status: **done 2026-12-07 (D240-D256): L1-L7 2026-12-06, L8, the battery, 2026-12-07.** The owner picked the release: Laguna-S-2.1 with its DFlash drafter,
 served on the KV pool. The owner gave autonomous authority for milestones 6 and 7 on 2026-12-05.
 Each decision below is recorded in `docs/DECISIONS.md`, to be reviewed.
 
@@ -277,7 +277,30 @@ bits, in one window.
     against 34.8-35.2 undrafted, 71.1-73.0 four at once against 66.7-67.4, and 73.7-76.2 eight at
     once against 69.7-70.6.
 * **L8. The battery.** Every registered release, as doc 11 S7, plus Laguna with and without the
-  drafter and with the pool.
+  drafter and with the pool. Ran 2026-12-07 on the closing build (window s8b, then a speed window).
+  * The parity gate passes on all 12 fixtures, Laguna's included. Device suites: forward 435 of
+    435; the ops `one_stack` CLI line gate and the plans router test fail as they did before the
+    milestone (pre-existing). The forward suites pass again (435 of 435) at D256's fix.
+  * Numerics checks pass: GLM v6, Qwen3.8 NVFP4 v2, Qwen3.8 FP8 v1, Qwen3.6 FP8 v1, Laguna v1.
+    The Qwen4, Inkling and DeepSeek fingerprints equal milestone 6's captures (DeepSeek's at D254's
+    build; its numerics v2 is held for the owner). D256's fix then moves Inkling's (85de14cb), as
+    a fix to its first-token head must; on that build GLM and Qwen3.8 NVFP4 pass their checks and
+    Qwen4's capture is unchanged.
+  * Known answers 3 of 3 on every release but DeepSeek's 2 of 3: the no-BOS "capital of France"
+    prompt, the knife edge D254 records. Lanes, sampled lanes and interleave pass everywhere but
+    DeepSeek's lanes and interleave (NUMERICS section 7's open item); the turns gate fails on every
+    release, as before.
+  * Laguna drafted: both captures' texts equal the undrafted text on all 8 prompts; 3.25 and 3.30
+    tokens a step against the reference's 3.43.
+  * Speed (256 tokens a stream, three rounds): Laguna undrafted 32.8 tok/s alone, 78.8 four at once,
+    99.5 eight at once; drafted 41.0, 87.2 and 95.6. DeepSeek undrafted at D254's build against
+    the build before it, twice each: 47.3 and 46.7 against 47.6 and 47.3 alone, 188.7 and 189.2
+    against 188.0 and 188.7 eight at once, so D254's arithmetic costs no measurable decode speed.
+  * The producer comparisons D254 began: GLM holds (D255). Inkling holds once a bulk prompt's last
+    row carries its block summaries to the head (D256): the prefill's last row read the decode
+    rows' stale summaries, so the first token after a long prompt depended on earlier requests.
+    The served gate's new `first` check fails that build and passes the fixed one, DeepSeek, GLM,
+    Qwen4 and Qwen3.8 NVFP4 (Laguna and the FP8 Qwens have not run it yet).
 
 ## 4. Checks
 

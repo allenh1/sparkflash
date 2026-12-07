@@ -1,7 +1,8 @@
 # Milestone 6: one serving path and one weight path, with no model dispatch
 
-Status: **planned 2026-12-04, not started.** The owner answered section 6 on 2026-12-04. Q3 is
-read back to the owner for confirmation, and Q4 is restated in plainer words.
+Status: **done 2026-12-06 (D171-D239); section 5's end battery ran as S7.** Planned 2026-12-04.
+The owner answered section 6 on 2026-12-04. Q3 is read back to the owner for confirmation, and
+Q4 is restated in plainer words.
 
 This is the breakdown of milestone 6 of [05-runtime-models.md](05-runtime-models.md): section 6,
 item 6, "Serving and weights have no model dispatch", which covers workstreams 5.3 and 5.4. It
