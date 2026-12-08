@@ -283,7 +283,7 @@ bits, in one window.
     milestone (pre-existing). The forward suites pass again (435 of 435) at the fix that carries a bulk prompt's last-row block summaries.
   * Numerics checks pass: GLM v6, Qwen3.8 NVFP4 v2, Qwen3.8 FP8 v1, Qwen3.6 FP8 v1, Laguna v1.
     The Qwen4, Inkling and DeepSeek fingerprints equal milestone 6's captures (DeepSeek's at the released-boundaries
-    build; its numerics v2 is held for the owner). That block-summary fix then moves Inkling's (85de14cb), as
+    build; it is not registered, see the close-out below). That block-summary fix then moves Inkling's (85de14cb), as
     a fix to its first-token head must; on that build GLM and Qwen3.8 NVFP4 pass their checks and
     Qwen4's capture is unchanged.
   * Known answers 3 of 3 on every release but DeepSeek's 2 of 3: the no-BOS "capital of France"
@@ -300,7 +300,17 @@ bits, in one window.
     row carries its block summaries to the head: the prefill's last row read the decode
     rows' stale summaries, so the first token after a long prompt depended on earlier requests.
     The served gate's new `first` check fails that build and passes the fixed one, DeepSeek, GLM,
-    Qwen4 and Qwen3.8 NVFP4 (Laguna and the FP8 Qwens have not run it yet).
+    Qwen4 and Qwen3.8 NVFP4.
+  * The close-out, 2026-12-08, at the fix (99bc35a5). `first` passes on Laguna (0.000 nats),
+    Qwen3.8 FP8 (0.000) and Qwen3.6 FP8 (0.014), and each passes its numerics check. DeepSeek's
+    cold text capture equals the build before the fix (84a69782) with the same known answers, so
+    production serves the fixed build since 2026-12-08, `first` 0.114 on the pool.
+  * Not registered: DeepSeek's and Inkling's rows hold the official checkpoints' bits, and the
+    cluster now holds only fine-tunes that share their descriptions (doc 11 S4e). Their captures
+    (84a69782, 85de14cb) are the fine-tunes' bits, so a new version of either row would record
+    another checkpoint's output under the release's id. DeepSeek's row also cannot bump on text
+    evidence (NUMERICS.md section 5). Both wait for the owner: fetch the official checkpoints, or
+    give the fine-tunes rows of their own.
 
 ## 4. Checks
 
