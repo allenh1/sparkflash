@@ -283,7 +283,7 @@ bits, in one window.
     milestone (pre-existing). The forward suites pass again (435 of 435) at the fix that carries a bulk prompt's last-row block summaries.
   * Numerics checks pass: GLM v6, Qwen3.8 NVFP4 v2, Qwen3.8 FP8 v1, Qwen3.6 FP8 v1, Laguna v1.
     The Qwen4, Inkling and DeepSeek fingerprints equal milestone 6's captures (DeepSeek's at the released-boundaries
-    build; it is not registered, see the close-out below). That block-summary fix then moves Inkling's (85de14cb), as
+    build; DeepSeek's version 2 is taken on the official checkpoint, see the close-out below). That block-summary fix then moves Inkling's (85de14cb), as
     a fix to its first-token head must; on that build GLM and Qwen3.8 NVFP4 pass their checks and
     Qwen4's capture is unchanged.
   * Known answers 3 of 3 on every release but DeepSeek's 2 of 3: the no-BOS "capital of France"
@@ -305,12 +305,20 @@ bits, in one window.
     Qwen3.8 FP8 (0.000) and Qwen3.6 FP8 (0.014), and each passes its numerics check. DeepSeek's
     cold text capture equals the build before the fix (84a69782) with the same known answers, so
     production serves the fixed build since 2026-12-08, `first` 0.114 on the pool.
-  * Not registered: DeepSeek's and Inkling's rows hold the official checkpoints' bits, and the
-    cluster now holds only fine-tunes that share their descriptions (doc 11 S4e). Their captures
-    (84a69782, 85de14cb) are the fine-tunes' bits, so a new version of either row would record
-    another checkpoint's output under the release's id. DeepSeek's row also cannot bump on text
-    evidence (NUMERICS.md section 5). Both wait for the owner: fetch the official checkpoints, or
-    give the fine-tunes rows of their own.
+  * DeepSeek version 2, on the official checkpoint (D257: DeepSeek's numerics held to the
+    release's own `inference/model.py`). The cluster's production DeepSeek is a fine-tune that
+    shares the official description (doc 11 S4e), so its captures (84a69782) are not the
+    release's bits; every node still holds the official 1017 snapshot, and version 2 is captured
+    on it at the fix's binary. Logprobs evidence, two boots bit-identical (1a9b7103), known
+    answers 3 of 3, `first` 0.120. The anchor is the release's own `inference/model.py` and
+    `engram.py` on the CPU (`scripts/deepseek-anchor.py`); teacher-forced on its 958 tokens the
+    device holds 97.70% top-1 and 3.69e-02 nat mean abs NLL
+    ([report](../numerics/deepseek/v2-official-logprobs.md)). Production went back to the
+    fine-tune on the fixed build with the pool after the window.
+  * Inkling is not registered at 85de14cb: that capture is the cluster's fine-tune, and no node
+    holds the official Inkling-2-Small checkpoint (only converted rank files without a
+    manifest, which cannot be served). Registering the release's bits needs the official
+    checkpoint downloaded; otherwise the fine-tune needs a row of its own.
 
 ## 4. Checks
 

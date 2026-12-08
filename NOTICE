@@ -178,6 +178,14 @@ Attribution:
   unbiased scores weight them) shared through
   crates/sparkflash-weights/src/topk.rs follows the same reference's gate; the
   GLM-5.3-Flash pack routes through it.
+- scripts/deepseek_reference.py runs the 1017 release's own inference/model.py
+  and inference/engram.py on the CPU, read from the local snapshot and not
+  copied. Its six replacements for inference/kernel.py's tilelang kernels (the
+  FP8 and FP4 activation quantizers, the FP8 and FP4 block-scaled GEMMs, the
+  sparse attention with its sink, and the split Sinkhorn) re-implement that
+  file's arithmetic in plain torch; no source is copied.
+  scripts/deepseek-anchor.py builds DeepSeek's numerics anchor
+  (numerics/references/deepseek-v41-anchor.json) on it.
 
 --------------------------------------------------------------------------------
 7. Qwen / Alibaba Cloud, vLLM, and NVIDIA ModelOpt (Qwen3.8-Flash-Next-NVFP4)

@@ -133,3 +133,4 @@ live in commit messages, the milestone documents under `docs/engine/` and the nu
 | D251 | Laguna-S-2.1's numerics version 1 | The base's world-4 arithmetic, held to the producer streamed one layer at a time. *Unreviewed* |
 | D252 | Rotary base of Laguna's DFlash drafter's sliding layers | The release's top-level base (500,000). *Unreviewed* |
 | D254 | Where DeepSeek's served paths round | At the released checkpoint's own five BF16/fp8 boundaries, and the native rounding defaults to the model's (amends D39). *Owner's directive* |
+| D257 | What DeepSeek-V4.1-Flash's numerics are held to | Logprobs evidence on the official checkpoint, anchored on the release's own `inference/model.py` and `engram.py` run on the CPU; the text exemption ends with version 2. *Unreviewed* |

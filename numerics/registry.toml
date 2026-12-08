@@ -48,10 +48,11 @@ schema = 1
 # model's row is missing, malformed or below its bar. Only `declaration_check` gates every bump.
 # Turning an aggregate flag on is a reviewed edit that adds the rows it rests on in the same change.
 [prerequisites]
-# Per model. Qwen3.8, GLM-5.3, Inkling-2 and Dory1.0 each have an anchor and a committed
-# teacher-forced capture; DeepSeek is exempt because its device path serves no logprobs, so a text
-# reference cannot teacher-force and a text-evidence bump is refused. The aggregate is true because
-# every captured logprobs model is anchored; a model without its own anchor still cannot bump.
+# Per model. Every captured model now has logprobs evidence, an anchor and a committed
+# teacher-forced capture; DeepSeek's text exemption ended with its version 2 (D257: DeepSeek's
+# numerics held to the release's own model.py). A text-evidence bump is still refused. The
+# aggregate is true because every captured logprobs model is anchored; a model without its own
+# anchor still cannot bump.
 anchor = true
 # The CI declaration check (`scripts/numerics.py ci`, run by the scripts-tests job).
 declaration_check = true
@@ -64,14 +65,15 @@ declaration_check = true
 # prints the achieved fraction and the per-layer missing experts and fails below this value.
 coverage_slots = 0.93
 # Per model. The aggregate is false because the registry holds two [[coverage]] rows (Qwen3.8 world
-# 1 and GLM-5.3 world 4) and two captured logprobs models (Inkling-2, Dory1.0) without one; a model
-# with no row has coverage missing, so an unapproved bump on it is refused with the model named.
+# 1 and GLM-5.3 world 4) and other captured logprobs models without one (DeepSeek, Inkling-2 and
+# Dory1.0 among them); a model with no row has coverage missing, so an unapproved bump on it is
+# refused with the model named.
 coverage = false
 # Per model. The aggregate is false because the registry holds one [[monitors]] row (GLM-5.3's
-# pair) and three captured logprobs models (Qwen3.8, Inkling-2, Dory1.0) without one; a model with
-# no pair row has monitors missing. GLM-5.3 is the one model holding both rows; an unapproved bump
-# elsewhere is refused with the missing item named, and an approved bump needs neither
-# (docs/NUMERICS.md §5).
+# pair) and other captured logprobs models without one (DeepSeek, Qwen3.8, Inkling-2 and Dory1.0
+# among them); a model with no pair row has monitors missing. GLM-5.3 is the one model holding
+# both rows; an unapproved bump elsewhere is refused with the missing item named, and an approved
+# bump needs neither (docs/NUMERICS.md §5).
 monitors = false
 
 # The per-model coverage evidence: one row a model, the dump committed under numerics/coverage/ and
@@ -160,11 +162,15 @@ captured = "2026-12-05"
 report = "docs/numerics/qwen36/fp8-w1-v1-base.md"
 note = "The base engine (doc 11 C2b), build f30c9832, binary b1e3b3fc: weight-only E4M3 tiles, the grouped FP8 expert tile for prompt chunks; captured at temperature 0 with SPARKFLASH_PREFIX_CACHE=0 (a neutral field), two free captures bit-identical."
 
-# DeepSeek-V4.1-Flash's TP=4 device path serves greedy text only, so its evidence is text and it
-# has no anchor. Its greedy text depends on the server's history: a request resumed from the
-# prefix a reused lane holds can differ from the same request prefilled whole (docs/NUMERICS.md
-# §7). The reference is the suite's first pass on a freshly booted server, which reproduces; a
-# check must run on a freshly booted server too.
+# DeepSeek-V4.1-Flash serves at world 4. Version 1 was greedy text, taken when the device path
+# served no logprobs, so it had no anchor and could not bump. Version 2 is logprobs on the base's
+# device path with the release's own rounding boundaries (D254: the served paths round where the
+# released checkpoint's model.py rounds), captured on the official 1017 checkpoint and held to the
+# release's own inference/model.py run on the CPU (the anchor below; v2-official-logprobs.md
+# measures it). Its greedy text still depends on the server's history (docs/NUMERICS.md §7), so
+# the reference is the suite's first pass on a freshly booted server and a check needs one too.
+# The description fingerprints the layout, not the weights: a fine-tune of the same layout
+# matches this row and its check reports the different bits.
 [[config]]
 model = "deepseek-ai/DeepSeek-V4.1-Flash"
 world = 4
@@ -172,12 +178,14 @@ profile = "reference"
 plan = "tp"
 arch = "sm_121a"
 description = "334e40220c4a49d9"
-version = 1
-evidence = "text"
-reference = "references/deepseek-v41-tp4-sm121a.json"
-fingerprint = "4e513949b99c263eb407459bfeedc6b513bcd0f37f2e30cc348838976ac725a1"
-captured = "2026-11-03"
-note = "Production's launch (debug build, NCCL reduce, prefix reuse on), 128 greedy tokens, on a freshly booted server."
+version = 2
+evidence = "logprobs"
+reference = "references/deepseek-v41-tp4-sm121a-v2.json"
+fingerprint = "1a9b7103c26da881eb5c300ac83110f66747bbb325fefcc26d4560e075247b40"
+captured = "2026-12-08"
+report = "docs/numerics/deepseek/v2-official-logprobs.md"
+approved = { decision = "DeepSeek's numerics move to logprobs evidence on the official checkpoint, held to the release's own inference/model.py (D257), under the owner's 2026-12-08 request to finish milestone 7", date = "2026-12-08", report = "docs/numerics/deepseek/v2-official-logprobs.md" }
+note = "The base's device path at build 99bc35a5 (dirty tree), binary 3e0d9db7, on the official DeepSeek-V4.1-Flash-1017 checkpoint; 128 greedy tokens, top-8 logprobs, temperature 0, production launch with the KV pool off, first pass on a freshly booted server; two boots bit-identical (1a9b7103). Teacher-forced on the anchor's 958 tokens: 97.70% top-1, 3.691e-02 mean abs NLL, max 1.005 nat. Known answers 3 of 3, own NLL 0.1548 nat a token (the anchor's 0.1623)."
 
 # GLM-5.3-Flash serves only at world 4. Its shipped default keeps the attention window's latent
 # cache in E4M3 and prefills in bulk with FP8 operands; v1-e4m3-window.md measures that trade
@@ -292,6 +300,17 @@ fingerprint = "4b5c250fe9f227a4318a7258951c6ca100a7405114d0a7be72333025785d5a29"
 captured = "2026-12-06"
 report = "docs/numerics/laguna/v1-base.md"
 note = "The base engine (doc 12 L5), build d01d2850, binary 1c511774: BF16 as released, the held BF16 experts on the grouped MMA tile (L4) and BF16 router logits; captured at temperature 0, two free captures bit-identical."
+
+[[retired]]
+model = "deepseek-ai/DeepSeek-V4.1-Flash"
+world = 4
+profile = "reference"
+plan = "tp"
+arch = "sm_121a"
+version = 1
+reference = "references/deepseek-v41-tp4-sm121a.json"
+fingerprint = "4e513949b99c263eb407459bfeedc6b513bcd0f37f2e30cc348838976ac725a1"
+reason = "greedy text from before the release's rounding boundaries (D254); version 2 is logprobs on the official checkpoint, anchored on the release's own model.py"
 
 [[retired]]
 model = "nvidia/Qwen3.8-Flash-Next-NVFP4"
@@ -477,6 +496,23 @@ The crate's own world-4 capture of the release (top-20 logprobs, drafting, warm-
 cache off), taken in the C1c window before the release moved to the base (doc 11 C2b). The crate \
 never registered the release, so this is the arithmetic it served; the base's version 1 is \
 teacher-forced on it in numerics/captures/qwen36/fp8-w1-v1-anchor-forced.json."""
+
+[[anchor]]
+model = "deepseek-ai/DeepSeek-V4.1-Flash"
+world = 4
+profile = "reference"
+plan = "tp"
+arch = "sm_121a"
+evidence = "logprobs"
+reference = "references/deepseek-v41-anchor.json"
+fingerprint = "61c3817e74e9f68aa6bead7ac9dbff438f19b201976e86403c8b2c17a7e4d647"
+captured = "2026-12-08"
+note = """\
+The release's own arithmetic: DeepSeek-V4.1-Flash-1017's inference/model.py and engram.py on the \
+CPU (scripts/deepseek_reference.py: kernel.py's kernels in plain torch with the same arithmetic \
+contract, routed experts and Engram rows read on demand), teacher-forced over the tokens of the \
+base's first free capture, top-8 logprobs at every position (scripts/deepseek-anchor.py). The \
+base's version 2 is teacher-forced on it in numerics/captures/deepseek/v2-anchor-forced.json."""
 
 [[anchor]]
 model = "poolside/Laguna-S-2.1"
