@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Images on the device path (DECISIONS.md D59): the vision tower, the span rows and the image
+//! Images on the device path (D59): the vision tower, the span rows and the image
 //! tokens' routing.
 //!
 //! Every position of an image span carries the placeholder id, so its embedding row is the

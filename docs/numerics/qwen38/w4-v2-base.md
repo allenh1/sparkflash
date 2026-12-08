@@ -25,10 +25,10 @@ serves only as the base's four-rank group now (doc 11 C1c).
 ## What moves the bits
 
 * The base move (milestone 5, doc 09): the release's own arithmetic on the base's bodies, the
-  low-rank mix on the bulk tiles (D144), the widened residual's prompt chunks split by rows over
-  the ranks (D151) and 8192-row prompt chunks (D152, the owner's). Drift against version 1 was
-  accepted at 97.43% top-1 (D149, the owner's).
-* After D149 was measured, D169 moved the base's bits again, so this version is captured fresh on
+  low-rank mix on the bulk tiles, the widened residual's prompt chunks split by rows over
+  the ranks and 8192-row prompt chunks (D152, the owner's). Drift against version 1 was
+  accepted at 97.43% top-1 (D149: Qwen3.8 NVFP4's 97.43% drift accepted, the owner's).
+* After the accepted drift (D149) was measured, tensor-core index scores moved the base's bits again, so this version is captured fresh on
   the base rather than carried from the milestone 5 measurement.
 
 ## The verdict
@@ -37,16 +37,16 @@ serves only as the base's four-rank group now (doc 11 C1c).
 | :-- | :-- | :-- | :-- |
 | reproducible | two free captures bit-identical | `ec346a07…` twice; the card checks against a third boot | pass |
 | known answers and own NLL (the floor) | NUMERICS.md section 5 | 3 of 3; 0.2122 nat a token | pass |
-| teacher-forced against version 1 | top-1 >= 98%, mean abs NLL <= 0.02 nat | 97.531% (972 positions), 3.074e-02, mean KL 5.912e-03 | **missed**, as D149's 97.43% was |
+| teacher-forced against version 1 | top-1 >= 98%, mean abs NLL <= 0.02 nat | 97.531% (972 positions), 3.074e-02, mean KL 5.912e-03 | **missed**, as the 97.43% accepted in D149 was |
 | teacher-forced against the anchor | no further than milestone 5's base | 97.267% (988), 3.093e-02, mean KL 6.318e-03 (m5qs34: 97.77%, 6.293e-03) | top-1 0.5 points lower, KL level |
 
 Against version 1 the base sits exactly where milestone 5 left it (m5qs34: 97.53%), with a lower
 mean KL (5.912e-03 against 6.222e-03). Against the anchor five more of 988 positions pick another
-top-1 token than in m5qs34, at the same mean KL. These are near-ties re-drawn by D169's reorders,
-which move no type and add no part the model was not trained with (D124).
+top-1 token than in m5qs34, at the same mean KL. These are near-ties re-drawn by the tensor-core index scores' reorders,
+which move no type and add no part the model was not trained with (D124: a model keeps its own architecture and its producer's types).
 
 **Decision (2026-12-05, overnight, recorded for the owner).** Version 2 is registered with the 98%
-bar recorded as missed, on D149's precedent ("close enough" at 97.43%). The bar is not loosened.
+bar recorded as missed, on the precedent of D149 ("close enough" at 97.43%). The bar is not loosened.
 
 ## The served model
 

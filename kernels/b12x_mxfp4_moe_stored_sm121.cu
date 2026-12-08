@@ -21,7 +21,7 @@
 // (https://github.com/NVIDIA/flare-local-inference, Apache-2.0). See the root NOTICE file.
 //
 // The stored-layout variant of the routed-expert down projection: the same tensor-parallel rank
-// partial GEMM as b12x_mxfp4_moe_sm121 (specification 2.1/6.2, decision D39), reading the released
+// partial GEMM as b12x_mxfp4_moe_sm121 (specification 2.1/6.2, D39: native arithmetic, numeric acceptance), reading the released
 // plan's real 576-wide rows instead of the A8 chain's 640-padded rows. This file is a NEW symbol
 // rather than a runtime layout flag: the incumbent kernel and every pin of the A8 path stay exactly
 // as they are, and the chain selects one cubin per bound plan layout before the first launch.

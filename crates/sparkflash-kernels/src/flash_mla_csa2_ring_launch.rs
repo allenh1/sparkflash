@@ -12,16 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Typed launch capability of the D49 ring-capacity CSA2 attention entry
+//! Typed launch capability of the ring-capacity CSA2 attention entry
 //! (kernels/flash_mla_csa2_ring_sm121.cu).
 //!
 //! The argument array is the kernel declaration's parameter list in order: the frozen sequence
-//! entry's nineteen words plus the two D49 arguments, ring_capacity and compression_ratio. The
+//! entry's nineteen words plus the two ring arguments (D49), ring_capacity and compression_ratio. The
 //! declaration is pinned here against the kernel source (SOURCE): PARAMS is the pinned name and type
 //! of every parameter and declaration_matches is the check, with a mutation test proving it is not
 //! vacuous.
 //!
-//! D49 semantics. The KV ring holds 134 slots (window 128 + nextn + 1), so the caller's slot is
+//! Ring semantics (D49: capacity apart from the window). The KV ring holds 134 slots (window 128 + nextn + 1), so the caller's slot is
 //! position % 134, but the arithmetic window stays 128 and the union score array is bounded by
 //! 512 candidates + 134 ring slots = 646. Capacity and compression ratio are explicit arguments;
 //! neither is inferred from a candidate count. The frozen flash_mla_csa2_seq_sm121 entry, its
@@ -53,7 +53,7 @@ pub const INDEX_HEADS: usize = 32;
 pub const LATENT: usize = 512;
 /// The 128-token arithmetic sliding window; it is NOT the ring capacity.
 pub const SWA_WINDOW: usize = 128;
-/// D49 ring slots: window 128 + nextn + 1.
+/// Ring slots (D49): window 128 + nextn + 1.
 pub const RING_CAPACITY: usize = 134;
 /// The candidate list bound (index_topk).
 pub const MAX_SELECTED: usize = 512;
@@ -208,7 +208,7 @@ pub fn load(cuda: &Cuda, cubin: &[u8]) -> Result<(Module, Kernel), String> {
 /// Launches one ring-capacity attention: grid (heads, 1, 1), block (256, 1, 1).
 ///
 /// Parity with the sequence entry: `word(7)` is ring_capacity (1..=134) and `word(8)` is the
-/// explicit compression ratio. The kernel refuses a capacity outside the D49 ring, a zero ratio, a
+/// explicit compression ratio. The kernel refuses a capacity outside the ring (D49), a zero ratio, a
 /// window that does not fit the ring, or a union that does not fit the score array, writing NaN into
 /// out[] and no trace pair.
 ///

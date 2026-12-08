@@ -1,4 +1,4 @@
-//! Each carried profile against what the device serve installed before S3b (doc 11 S3a, D228).
+//! Each carried profile against what the device serve installed before S3b (doc 11 S3a, D228: a profile states only what the serve applies).
 //!
 //! The device group serves every base model. Before S3b its epoch read
 //! [ModelProfile::default] with the environment's overrides, except that Inkling, Qwen4 FP8
@@ -6,7 +6,7 @@
 //! drafting on unless the launch said otherwise. S3b installs each layout's whole profile, so
 //! every key a profile states beyond that changes what the model serves. This test lists those
 //! keys as literals, so a departure is never taken unseen: each is dropped from the profile or
-//! kept on a ruling that names it (D228).
+//! kept on a ruling that names it (D228: a profile states only what the serve applies).
 
 use std::collections::BTreeMap;
 
@@ -115,7 +115,7 @@ fn each_profile_departs_from_the_served_defaults_only_where_listed() {
     let expected: &[(&str, &[&str])] = &[
         ("deepseek_v41_flash", &[]),
         ("glm53_flash", &[]),
-        // The owner's 1M defaults (D153), which the device serve had never applied; both are
+        // The owner's 1M defaults (D153: Inkling's 1M default context), which the device serve had never applied; both are
         // neutral fields (numerics::NEUTRAL_FIELDS), so they move no served bit.
         (
             "inkling2_small",

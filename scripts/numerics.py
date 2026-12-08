@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The numerics declaration tool (docs/NUMERICS.md, DECISIONS.md D67).
+"""The numerics declaration tool (docs/NUMERICS.md, D67: the numerics policy).
 
     numerics.py capture --url URL --out numerics/references/NAME.json [--suite FILE]
                         [--forced-from REFERENCE] [--max-tokens N] [--top-logprobs K]
@@ -142,7 +142,7 @@ PREREQUISITES = ("anchor", "declaration_check", "coverage", "monitors")
 GATING_PREREQUISITES = ("declaration_check",)
 
 KEY_FIELDS = ("model", "world", "profile", "plan", "arch")
-# The fingerprint of the description the served checkpoint's layout reads (doc 11 S4, D232). A
+# The fingerprint of the description the served checkpoint's layout reads (doc 11 S4, D232: a registry row is held to its description). A
 # row states the one its references were captured on, and a serve claims the row only over that
 # description; one row a configuration, so the rows still match by KEY_FIELDS across a change.
 DESCRIPTION_DIGITS = 16
@@ -1493,7 +1493,7 @@ def declaration_findings(
             continue
         bumped = entry["version"] > old["version"]
         # A row's description is the checkpoint its bits were captured on: another description
-        # is another checkpoint, served under its own id, never an edit of this row (D232).
+        # is another checkpoint, served under its own id, never an edit of this row (D232: a registry row is held to its description).
         if "description" in old and entry.get("description") != old["description"]:
             findings.append(
                 f"{name}: description {old['description']} -> {entry.get('description')}; another "

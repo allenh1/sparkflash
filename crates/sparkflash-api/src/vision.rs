@@ -81,7 +81,7 @@ pub struct ChatImage {
 ///
 /// The copy is what the image-carrier scan runs on afterwards (see refuse_unread_image): an
 /// image carrier it still finds is a shape this function did not take, so its image would reach no
-/// placeholder, and the request is refused rather than answered without it (D27).
+/// placeholder, and the request is refused rather than answered without it.
 ///
 /// # Errors
 ///

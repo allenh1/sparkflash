@@ -40,7 +40,7 @@
 //! sums the dot in a tree where the host sums it in order, so the gate lands one ulp apart (up to
 //! 1/256 of a gate near 0.5) and scales the whole stream, and each element's rounding of
 //! `gate * value` then moves again. One ulp of a row-wide scalar plus the re-rounding it causes
-//! is up to two ulps of relative L2, so the bar is restated as [TYPED_BAR], 2/256 (D141, to be
+//! is up to two ulps of relative L2, so the bar is restated as [TYPED_BAR], 2/256 (the PLE gate's two-ulp bar, D141, to be
 //! reviewed); the wide branch's 1e-4 and 1e-5 hold the wiring itself.
 //!
 //! `cargo run --release -p sparkflash-ops --example ple-gate` on a GB10 (the kernels are the

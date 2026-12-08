@@ -276,7 +276,7 @@ fn the_bulk_fp8_dense_gemm_matches_the_host_block_scaled_linear() {
 }
 
 /// The per-head projection groups its weight and scale strides: head h's tile scales start
-/// ws_grp_stride *elements* on, not bytes (D88's regression). Two heads make an f32 stride read
+/// ws_grp_stride *elements* on, not bytes (the byte-addressed tile-scale regression). Two heads make an f32 stride read
 /// as four times too far, so heads >= 2 read the wrong tile scale; the test holds head 1 to the
 /// host block-scaled linear over its own codes.
 ///
@@ -1147,7 +1147,7 @@ fn the_wide_bf16_gemm_is_the_128_column_tiles_bit_for_bit() {
 
 /// On rows whose every value is a BF16 already (a typed stream's activations), the split body's
 /// low plane is zero and its second chain adds exact zeros: the one-plane `_bf16a` bodies give
-/// the split bodies' bits, plain and held (D168). Signed zeros among the rows, partial row and
+/// the split bodies' bits, plain and held. Signed zeros among the rows, partial row and
 /// column tiles.
 #[test]
 fn the_one_plane_bodies_are_the_split_bits_on_bf16_rows() {

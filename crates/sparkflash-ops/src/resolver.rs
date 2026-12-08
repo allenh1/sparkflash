@@ -429,7 +429,7 @@ impl KernelResolver {
             .collect();
         // Score the canonical entry ahead of the others; the stable sort keeps catalogue order
         // within each group. This is what makes the canonical flag more than documentation. No
-        // plan names its release here (D209): where two bodies accept one shape, the catalogue
+        // plan names its release here: where two bodies accept one shape, the catalogue
         // lists the one compiled at that width first.
         candidates.sort_by_key(|entry| !entry.canonical);
         if candidates.is_empty() {
@@ -588,7 +588,7 @@ impl KernelResolver {
     /// The serving boot check: prove both passes for the parts the arm actually executes.
     ///
     /// A plan describes the checkpoint, not the process. Every released document names a vision
-    /// tower (D84): DeepSeek loads and runs the 14-patch tower, while the Qwen and GLM packs do
+    /// tower: DeepSeek loads and runs the 14-patch tower, while the Qwen and GLM packs do
     /// not load theirs, so gating a serve on the whole plan refuses a 16-patch document whose
     /// language parts all resolve. Restricting the check to served keeps [Self::boot_check]'s
     /// whole-plan answer - and the catalogue's honest 14-patch refusal with it - while the

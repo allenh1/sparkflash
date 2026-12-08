@@ -742,7 +742,7 @@ async fn every_route_refuses_an_untyped_image_carrier_with_the_same_typed_error(
 #[tokio::test]
 async fn a_text_only_body_that_mentions_images_is_still_served() {
     // The detector looks for carriers, not words: prose about an image, and even a data: URL in a
-    // text field, is text (D27's fail-open rule for genuinely non-image content).
+    // text field, is text (the fail-open rule for genuinely non-image content).
     let body = json!({
         "model": MODEL,
         "messages": [{"role": "user", "content": [{
@@ -761,7 +761,7 @@ async fn a_text_only_body_that_mentions_images_is_still_served() {
 #[tokio::test]
 async fn an_audio_or_video_part_is_refused_by_name_on_every_route() {
     // The engine serves text and images: a video or audio part is refused by its type and path
-    // (doc 11 V2, D217) rather than answered from the text beside it.
+    // (doc 11 V2) rather than answered from the text beside it.
     let audio = json!({"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}});
     for (path, body) in [
         (
@@ -830,7 +830,7 @@ async fn the_media_opt_out_serves_the_rest_of_the_request() {
 #[tokio::test]
 async fn a_non_media_unknown_chat_part_is_still_accepted_and_ignored() {
     // The ContentPart::Other catch-all stays fail-open for a part that is neither an image nor
-    // a medium the router refuses (D27).
+    // a medium the router refuses.
     let body = json!({
         "model": MODEL,
         "messages": [{"role": "user", "content": [
@@ -1239,7 +1239,7 @@ async fn models_reports_the_engines_own_capabilities() {
 
     // And an engine that declares every text channel is advertised with every text channel.
     // `Capabilities::ALL` leaves vision out, so it does not advertise multimodal/image_url: only an
-    // engine with the vision tower loaded declares that (D59; tests/vision_chat.rs).
+    // engine with the vision tower loaded declares that (D59: the vision path; tests/vision_chat.rs).
     let seeing = MockEngine::new(MODEL).with_capabilities(Capabilities::ALL);
     assert_eq!(seeing.capabilities(), Capabilities::ALL);
     let (status, _, bytes) = send(app_with(seeing), get_request("/v1/models")).await;
@@ -1268,7 +1268,7 @@ async fn models_reports_the_engines_own_capabilities() {
 #[tokio::test]
 async fn models_card_reports_the_served_checkpoint_rather_than_the_requested_id() {
     // A finetune served under the released model's id would otherwise be indistinguishable from
-    // the released weights (DECISIONS.md D38): `root` names the checkpoint that answered.
+    // the released weights (D38: vLLM parity only on the same weights): `root` names the checkpoint that answered.
     let checkpoint = "/models/models--example--DeepSeek-V4.1-Flash-finetune/snapshots/0000";
     let state = AppState::new(
         Arc::new(MockEngine::new(MODEL).with_capabilities(Capabilities::ALL)),
@@ -2771,7 +2771,7 @@ async fn the_recipe_comes_from_the_installed_policy() {
 }
 
 /// A checkpoint's stated defaults fill the members a request leaves out, on every endpoint that
-/// samples (D174), and a named member still wins.
+/// samples (the request, then generation_config, then DeepSeek's defaults, D174), and a named member still wins.
 #[tokio::test]
 async fn stated_defaults_fill_unnamed_members_on_every_endpoint() {
     let policy = Arc::new(sparkflash_model::SamplingPolicy {
@@ -2841,7 +2841,7 @@ async fn stated_defaults_fill_unnamed_members_on_every_endpoint() {
 }
 
 /// An engine that declares min_p receives the request's value on chat and completions, and a
-/// stated default fills a request that names none (D193).
+/// stated default fills a request that names none (D193: vLLM v1's min_p order).
 #[tokio::test]
 async fn min_p_reaches_an_engine_that_applies_it() {
     let chat = json!({"model": MODEL, "messages": [{"role": "user", "content": "hi"}],

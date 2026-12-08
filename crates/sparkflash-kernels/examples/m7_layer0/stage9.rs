@@ -1449,7 +1449,7 @@ fn stage9_chain(
                 RowValue::F32(widen_bits(&residual_out_bits)),
             );
             println!(
-                "  L{layer:02} K16 captured: residual_out {} bf16 values (the last hc_post applied by a dedicated launch, decision D5){}",
+                "  L{layer:02} K16 captured: residual_out {} bf16 values (the last hc_post applied by a dedicated launch){}",
                 residual_out_bits.len(),
                 if next_engram {
                     format!(

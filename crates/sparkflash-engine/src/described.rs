@@ -136,11 +136,11 @@ pub const BASE_RUNS: [(&str, &str); 9] = [
 /// (the value table's `score_func`, `norm_topk_prob` and `route_scale`, each checked against the
 /// fact), interleaved gate and up rows, the softcapped SwiGLU's sigmoid over the uncapped gate,
 /// and the embedding's RMSNorm (doc 09 M). A draft stage's mean stream fold at its entry (doc 09
-/// D1) or its projection of each stream (D163): the host drafts nothing through a stage, and the device's stage drafter runs it. The
+/// D1) or its projection of each stream: the host drafts nothing through a stage, and the device's stage drafter runs it. The
 /// block-attention residual's BF16 layer boundary, with the producer's types inside the layer
 /// (D128: f32 mixes and residual, BF16 module outputs, the norm's f32 product rounded once).
 /// A plain norm gain, and on a BF16 stream the gain multiplying the input-typed normalised row
-/// (the Hugging Face decoders' RMSNorm, D138). Laguna's own-projection softplus gate in both
+/// (the Hugging Face decoders' RMSNorm, D138: the Hugging Face decoder template). Laguna's own-projection softplus gate in both
 /// forms and its BF16 MoE steps (logits rounded before the score function, a BF16 combine, the
 /// route scale on the routed sum), each a BF16 stream's (doc 12 L2-L3).
 pub const HOST_RUNS: [(&str, &str); 61] = [
@@ -640,7 +640,7 @@ pub fn from_facts(
         Some(form @ ("absorbed" | "expanded")) => Some(crate::config::AbsorbedLatent {
             kv_lora_rank: int(facts, "kv_lora_rank")?,
             v_head_dim: int(facts, "v_head_dim")?,
-            // `expanded` is the producer's order, for the host reference's parity check (D125);
+            // `expanded` is the producer's order, for the host reference's parity check (D125: absorbing a low-rank projection is an allowed reorder);
             // a rank serves the absorbed form.
             expanded: form == "expanded",
         }),
@@ -705,7 +705,7 @@ pub fn from_facts(
                 .to_owned(),
         );
     }
-    // The experts' activation rules (doc 09 D127): the release's groups state one a layer and
+    // The experts' activation rules (D127: activations follow the release's recipe): the release's groups state one a layer and
     // the profile may run them wide. A stack whose release states its rules in groups that were
     // not read (a config-only parse) is refused, not run wide.
     let expert_activations = match inkling {
@@ -975,7 +975,7 @@ fn stated_wiring(
         "mean",
     )?;
     // The stream's type is the residual's: the mHC stream update (GLM), the block-attention
-    // residual's layer boundary (Inkling, D128) or the low-rank residual's stream (Qwen, N3),
+    // residual's layer boundary (Inkling, D128: BF16 where the producer is BF16) or the low-rank residual's stream (Qwen, N3),
     // whose one-stream case is the plain residual (a Hugging Face decoder's, D138). A stack
     // states it on one of them.
     let mut bf16_stream = false;
@@ -1134,7 +1134,7 @@ fn stated_wiring(
         );
     }
     // A draft stage entering the low-rank residual folds the streams it reads by their mean or
-    // their sum (doc 09 D1), or projects each one on its own (the release's entry, D163).
+    // their sum (doc 09 D1), or projects each one on its own (the release's entry).
     let (draft_sum_fold, draft_each) = match fact("language.hyper_connection.draft_fold") {
         None | Some("mean") => (false, false),
         Some("sum") => (true, false),
@@ -1154,7 +1154,7 @@ fn stated_wiring(
     let zero_centred = choose("language.rms_norm.weight", "plain", "zero_centred")?;
     // A stack of plain residuals is the low-rank mixer's one-stream case (doc 09 H2): each
     // sublayer reads the stream through its own norm, `1 + w` on zero-centred gains (Qwen3.6) and
-    // `w` on plain ones (the Hugging Face decoders, D138).
+    // `w` on plain ones (the Hugging Face decoders, D138: the Hugging Face decoder template).
     let plain_residual = !architecture.layers.is_empty()
         && architecture.layers.iter().all(|layer| {
             matches!(
@@ -1171,7 +1171,7 @@ fn stated_wiring(
     // On an f32 stream the gain is multiplied in f32 already; on a BF16 one the stated f32
     // product is rounded once (Inkling's RMSNorm, D128), where the input-typed multiply rounds
     // the normalised row before its BF16 multiply (`weight * hidden.to(input_dtype)`, the
-    // Hugging Face decoders', D138). GLM's layout states nothing, which is the input-typed form.
+    // Hugging Face decoders': the shipped template, D138). GLM's layout states nothing, which is the input-typed form.
     let wide_norm_product = match fact("language.rms_norm.weight_multiply") {
         None | Some("input") => false,
         Some("f32") => bf16_stream,

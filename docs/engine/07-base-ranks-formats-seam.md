@@ -1062,13 +1062,13 @@ the few-row (token) end of the same tile - one header, one 128-row x 128-column 
 scale (`ScaleT`: `float` for GLM, `__nv_bfloat16` for Qwen). `opt_mma_bf16_body` was the other
 candidate and is refused: its weight modes are the B12x E4M3 tiling with a ue8m0 scale a 32 values,
 row-major bf16/f32, and row-scaled FP8. None of them reads a 128 x 128 tile scale, and adding that
-mode is the third copy D95 and D96 removed.
+mode is the third copy that moving Qwen's FP8 experts onto the shared item path removed.
 
-The measurements behind the choice are the ones on record. D96 moved Qwen's FP8 experts onto this
-tile and measured GLM's FP8 prefill at 594 tok/s against Qwen's 463-467 on the token kernels; D101
+The measurements behind the choice are the ones on record. Qwen's FP8 experts moved onto this
+tile, measuring GLM's FP8 prefill at 594 tok/s against Qwen's 463-467 on the token kernels; the bulk-chunk drafting default
 measured the same body on GLM's bulk chunk at 979-993 tok/s against 81 tok/s on the token path for a
 6.6k-token prompt, with the drafter's acceptance at 24 % against 90 % while the chunk was detached.
-D95 records why V4.1's own `opt_mma_moe_*` cannot take this format at all: ue8m0 powers of two
+The FP8 prefill-gap analysis records why V4.1's own `opt_mma_moe_*` cannot take this format at all: ue8m0 powers of two
 against an arbitrary bf16 tile scale, packed E2M1 weights, and compile-time shapes. On the token end
 the same tile body is the few-rows form, so no second kernel family is introduced; the DeepSeek
 plan's `opt_mma_bf16a_*` bodies keep serving the released MXFP8 arithmetic.
@@ -1500,7 +1500,7 @@ stack.
     because it depends on which concurrent request arrives first.
   * **The suite reaches the bulk prefill.** It adds a 256-row prompt (`Fixture::with_long_prompt`),
     so whole = chunked and continued = cold go through the bulk prefill (564 to 632 bulk
-    launches). On these checkpoints the warm-server resume break (D67) did not appear.
+    launches). On these checkpoints the warm-server resume break (D67: the numerics policy) did not appear.
   * **Recurrent stacks** (`9d100392`). The walk declares the Gated DeltaNet region (state kind
     `Both`). A rewind resumes where placing a prompt resumes: the resume boundary, clamped to
     the lane's saved point. From there it replays the rows to the rewind through the prompt's own

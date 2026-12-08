@@ -25,7 +25,7 @@
 //   and, when codes is set, quantise the normed row (E4M3 + ue8m0 per 32; quant_narrow selects the
 //   attention prologue's BF16-narrowed rule over the FFN's raw f32 rule). The per-element
 //   expressions are layer_seams_sm121.cu's; the reduction order of the three sums is a different
-//   tree (the D54 tolerance class those kernels already declare).
+//   tree (the numerical gate's tolerance class those kernels already declare).
 //
 // opt_mhc_post: hc_post for the attention residual or the FFN epilogue, one thread per column.
 

@@ -43,7 +43,7 @@ use crate::calls::{BLOCK, Call};
 pub const FORM_ENV: &str = "SPARKFLASH_WEIGHT_FORM";
 /// The switch's earlier shared names (the `=packed|bf16` one, then `SPARKFLASH_DENSE_WEIGHTS`,
 /// renamed so no shared switch sits under the per-arm `DENSE_` names the group launcher stops
-/// forwarding, D229); refused with a pointer to [FORM_ENV] rather than read, so an old script
+/// forwarding: every setting has one shared name); refused with a pointer to [FORM_ENV] rather than read, so an old script
 /// cannot think it chose a form. Inkling's own name is refused at boot with the other per-model
 /// names (`REFUSED_ENV`).
 const RETIRED_ENVS: [&str; 2] = [

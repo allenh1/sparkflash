@@ -23,7 +23,7 @@
 //! the slot rows then hold the last band only, so its dump and compare are the mix alone (a
 //! whole-row file's mix is its tail). `--wire` mixes onto the BF16 wire as a serve's prompt pass
 //! does (the dump is then the wire's rows widened, alone), `--slot-rows bf16` carries the
-//! per-slot rows as BF16 (D160; it implies the wire), and `--distance FILE` prints how far the
+//! per-slot rows as BF16 (D160: no value wider than the producer's; it implies the wire), and `--distance FILE` prints how far the
 //! mix is from a dumped one where `--compare` demands every bit.
 
 use std::time::Instant;

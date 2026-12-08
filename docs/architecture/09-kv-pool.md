@@ -5,7 +5,7 @@ disk to the KV cache, so that a serving node can spill cached state past its own
 conversation so it survives the node's restarts, and keep several models' caches side by side.
 
 This document records what is built and how. It is written from the code, not ahead of it. The
-choices the issue left open are listed in section 11 and in [DECISIONS.md](../DECISIONS.md) D161.
+choices the issue left open are listed in section 11 and in [DECISIONS.md](../DECISIONS.md) D161, the remote KV pool.
 
 Code:
 
@@ -219,7 +219,7 @@ arm exports three things through `PlanLane` (`state_shape`, `export_rows`, `impo
 
 | Arm | Rows a position | Point |
 | :--- | :--- | :--- |
-| base device group (`--tp4-rank`, a group of one included) | each lane part a position addresses, in lane order, sharded by rank | the rewind checkpoint and each sliding window's recent rows (D170) |
+| base device group (`--tp4-rank`, a group of one included) | each lane part a position addresses, in lane order, sharded by rank | the rewind checkpoint and each sliding window's recent rows (D170: the pool through the runtime's shared Keep) |
 | Dory single-process arm (`sparkflash-model-dory`) | the full-attention K and V planes | for each sliding plane, the window's rows and one prompt tile more, in position order |
 
 An arm whose sequences cannot hand their state out has no shape, and an engine given a store
@@ -355,7 +355,7 @@ parse. So is `--kv-pool` with `--synthetic`, `--tp4-rank` or `--recurrence-rank`
 was given a pool and starts no engine that binds it is refused before it listens, with the
 serves that do: the single-process Dory arm and a base device group of any world. A device
 group does not stop a prompt at a fork: a pool given no `--kv-pool-uses` serves resume, record
-and spill, and one that names fork is refused (D208).
+and spill, and one that names fork is refused (D208: no fork on the pool for moved releases).
 
 ```text
 sparkflash serve --model <id> --kv-pool 192.0.2.20:7424 --kv-pool-secret-file ~/.config/kvpool.secret
@@ -581,7 +581,7 @@ once.
 
 ## 11. Choices, and what is left
 
-The owner's picks of 2026-12-03 (D161):
+The owner's picks of 2026-12-03 (D161: the remote KV pool):
 
 1. Several models are exercised against one pool.
 2. The serve path uses the pool both ways: resume and record, and spill.

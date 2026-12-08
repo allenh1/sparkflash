@@ -18,15 +18,15 @@
 //! Next's `VisionTowerConfig` (depth 27, width 1,152, heads 16, MLP 4,304, merger 2,560, patch 16,
 //! temporal 2, merge 2, 2,304 positions, RoPE 10,000) and GLM-5.3-Flash's `VisionConfig` (24,
 //! 1,024, 16, 4,096, 4,096, patch 14, temporal 2, merge 2). They are the same description with
-//! different numbers, which is the shape [D69](../../../docs/DECISIONS.md) says belongs in this
+//! different numbers, which is the shape the named-parts rule ([D69](../../../docs/DECISIONS.md): a model is a config plus named parts) says belongs in this
 //! crate: a part's geometry is data, and the arm that uses it maps its own configuration onto it.
 //!
 //! Nothing here runs a tower. The device kernels are one shared image
-//! (`kernels/opt_vision_sm121.cu`) and the orchestration is [D84]'s next extraction; this type is
+//! (`kernels/opt_vision_sm121.cu`) and the orchestration is the tower's next part to lift; this type is
 //! what both will read, so a tower's shape cannot differ between the arm that loads it and the
 //! kernel sequence that runs it.
 //!
-//! [D84]: ../../../docs/DECISIONS.md
+//!
 
 use crate::config::ConfigError;
 

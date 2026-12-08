@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The sampling a served model fills a request's unnamed members with (doc 11 G2/G3, D174,
-//! D192): the checkpoint's `generation_config.json`, then the defaults every model shares, and the
+//! The sampling a served model fills a request's unnamed members with (doc 11 G2/G3: request, then generation_config, then DeepSeek's, D174;
+//! the thinking recipe is DeepSeek's profile data, D192): the checkpoint's `generation_config.json`, then the defaults every model shares, and the
 //! thinking recipe only where the model's own profile states one.
 
 use std::path::Path;
@@ -40,7 +40,7 @@ pub(super) fn reference(checkpoint: Option<&Path>) -> Result<Arc<SamplingPolicy>
     served(checkpoint, &deepseek_section()?)
 }
 
-/// Dory's sampling, unchanged by milestone 6 (D172): no checkpoint defaults read, and the
+/// Dory's sampling, unchanged by milestone 6 (D172: Dory stays as it is): no checkpoint defaults read, and the
 /// thinking recipe every model took before the recipe became DeepSeek's profile data.
 pub(super) fn todays() -> Result<Arc<SamplingPolicy>, String> {
     let policy = SamplingPolicy {
@@ -48,7 +48,7 @@ pub(super) fn todays() -> Result<Arc<SamplingPolicy>, String> {
         thinking: ThinkingRecipe::from_profile(&deepseek_section()?),
     };
     println!(
-        "sparkflash serve: sampling defaults (D172, as before): {}",
+        "sparkflash serve: sampling defaults (D172: Dory stays as it is, as before): {}",
         policy.describe()
     );
     Ok(Arc::new(policy))

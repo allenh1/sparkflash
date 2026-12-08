@@ -39,7 +39,7 @@
 //! 2. GATE/UP (routed_gate_up_sm121, 15,672 B / 12ddc097...): the w1 and w3 projections of the
 //!    experts the router selected, all four 576-row rank slices of the 2304-wide intermediate (8
 //!    launches: 4 ranks x 2 projections). Weights are the released experts.<e>.w1/w3.weight (I8
-//!    packed FP4) and .scale (F8_E8M0) byte slices; the activation is the D8-quantised embed
+//!    packed FP4) and .scale (F8_E8M0) byte slices; the activation is the ceil-rule-quantised embed
 //!    stand-in. Class: device output BIT-IDENTICAL (ULP 0) to routed_gate_up_ref on every
 //!    tokens*6*640 bf16 value of both projections, columns 576..639 exactly zero, two launches
 //!    byte-identical. The eight launches are independent of each other (same activation bytes,
@@ -55,7 +55,7 @@
 //!    and weights, AND the real 576-wide operand BIT-EXACT against
 //!    mxfp4_ref::routed_activation_operand over the same real values and weight (built by calling
 //!    that function, not an equal twin); any difference is a finding, never a tolerance. Two
-//!    launches byte-identical. This is the F6 seam's device closure (D33).
+//!    launches byte-identical. This is the F6 seam's device closure.
 //!
 //! 4. DOWN/COMBINE (b12x_mxfp4_moe_sm121, 11,704 B / ccb9d127...): four serial rank launches over
 //!    the 576-wide w2 slices of the same selected experts, each ADDING its f32 partials into one
@@ -67,14 +67,14 @@
 //!    not a host-built tensor. Class: device f32 BIT-EXACT against the mxfp4_ref::moe_combine_rank
 //!    chain over the SAME device-built operand bytes; two full chains byte-identical.
 //!
-//! THE F6 SEAM, CLOSED ON THE DEVICE (D33). The released arithmetic multiplies the SwiGLU output
+//! THE F6 SEAM, CLOSED ON THE DEVICE. The released arithmetic multiplies the SwiGLU output
 //! by the routing weight BEFORE the w2 activation quantiser reads it (model.py:841-851). The
 //! weighted stage-3 entry point takes the routing weight as an operand, so the multiply and the
 //! quantise both happen on the device: gate/up bf16 -> weighted epilogue -> the combine's E4M3 +
 //! ue8m0 operand, with the router's weights_d read in place. Stage 3's device codes/scales are the
 //! operand stage 4 consumes, re-uploaded from the stage-3 readback byte for byte, so no host
 //! multiply and no host quantise remain in the routed path
-//! (D32's host seam is gone; b27/b30 measured the unweighted predecessor). The host still reads the
+//! (the routing-weight host seam is gone; b27/b30 measured the unweighted predecessor). The host still reads the
 //! gate/up and operand bytes back, but only to compare them against the reference twins - the
 //! operand the combine consumes is device-produced; the harness prints the crossing shapes. The
 //! NOT-claimed list at the end keeps this to one layer's routed branch: not a chain, token,
@@ -453,7 +453,7 @@ fn run() -> Result<(), String> {
         println!("  ... {} more entries", table_rows.len() - 16);
     }
 
-    // The activation stand-in: released embed rows, D8-quantised (the mega_mhc ffn-block input).
+    // The activation stand-in: released embed rows, ceil-rule-quantised (the mega_mhc ffn-block input).
     let mut act_fp8 = Vec::with_capacity(args.tokens * HIDDEN);
     let mut act_scales = Vec::with_capacity(args.tokens * SCALE_ROW);
     for token in 0..args.tokens {
@@ -463,7 +463,7 @@ fn run() -> Result<(), String> {
         act_scales.extend_from_slice(&scales);
     }
     println!(
-        "activation stand-in: {} embed rows x {HIDDEN} bf16 values, D8-quantised to {} E4M3 bytes + {} ue8m0 bytes",
+        "activation stand-in: {} embed rows x {HIDDEN} bf16 values, ceil-rule-quantised to {} E4M3 bytes + {} ue8m0 bytes",
         args.tokens,
         act_fp8.len(),
         act_scales.len()

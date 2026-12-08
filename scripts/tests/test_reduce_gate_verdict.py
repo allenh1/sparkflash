@@ -166,7 +166,7 @@ class ReduceGateVerdictTest(unittest.TestCase):
             self.assertFailWith(result, "latency gate failed")
 
     def test_the_verdict_rederives_the_p90_bar(self):
-        """p90 is a bar in its own right (D57): a tail regression must fail even with p50 and p99 fine."""
+        """p90 is a bar in its own right (D57: boost-clock collectives gate): a tail regression must fail even with p50 and p99 fine."""
         ranks = [rank_document(r) for r in range(4)]
         ranks[1] = rank_document(1, p90=200.0)
         with tempfile.TemporaryDirectory() as tmp:

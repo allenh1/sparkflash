@@ -246,9 +246,9 @@ pub enum ContentPart {
     /// `Image` lands here too - which is why the enum is not the guarantee. The guarantee is
     /// `crate::image_carrier::find_image_carrier`, which scans the raw request body in every handler and
     /// refuses an image-family `type` value or carrier key at any depth, in any case, before
-    /// generation (D27); a part that deserialised to `Other` produces no
+    /// generation; a part that deserialised to `Other` produces no
     /// [`crate::multimodal::ImagePart`], so without that scan the capability check would pass and
-    /// the request would be answered from text - exactly the silent fallback D27 forbids. The scan
+    /// the request would be answered from text - exactly the silent fallback the vision path forbids (D59). The scan
     /// does not carrier-match the immediate child keys of a JSON Schema name map
     /// (`properties`, `patternProperties`, `$defs`, `definitions`) **when the mapped
     /// value is itself a JSON Schema**, where a property named `image` is a name rather than media,

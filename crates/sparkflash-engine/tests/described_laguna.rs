@@ -161,7 +161,7 @@ const TINY: &str = include_str!("fixtures/laguna-tiny/config.json");
 /// the scores to BF16, moves no position's gap past the band below either.
 const PRODUCER: &str = include_str!("fixtures/laguna-tiny/producer-top8.json");
 
-/// D206's near-tie band: a position whose producer's second choice is this close to its first
+/// The served parity gate's near-tie band (D206): a position whose producer's second choice is this close to its first
 /// may take either.
 const NEAR_TIE: f32 = 0.05;
 

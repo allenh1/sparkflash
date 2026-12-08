@@ -194,7 +194,7 @@ def against(name, digests, args):
 # The first check's probes: FIRST_PROBES cold prompts of FIRST_IDS ids each, past a rows step
 # (64 rows), so each prompt prefills as a bulk chunk. The prefill's last row and a decode step
 # round apart, so they agree to FIRST_TOLERANCE nats on average over the probes, not to the bit.
-# Measured 2026-12-07 (D256): Qwen4 and Qwen3.8 0.000 (their chunks keep a step's bits), Inkling
+# Measured 2026-12-07: Qwen4 and Qwen3.8 0.000 (their chunks keep a step's bits), Inkling
 # 0.046, GLM 0.089, DeepSeek 0.142; Inkling's head reading another row's block summaries 0.868.
 FIRST_PROBES = 16
 FIRST_IDS = 200

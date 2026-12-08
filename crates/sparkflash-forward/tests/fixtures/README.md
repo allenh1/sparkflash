@@ -1,6 +1,6 @@
 Fixture: logits-dump-demo-scale.jsonl
 
-This is a byte-for-byte copy of the existing D40-protocol demo dump
+This is a byte-for-byte copy of the existing serving-parity protocol demo dump
 `/home/user/phase2-evidence/demo-scale/logits-scale.jsonl`, produced on 2026-10-19 before the
 in-tree writer existed (sha256
 `1ff1a29c7891bf9fce71c10c609ecf5b176c76871c3eb0c236e872963865a510`, 9 positions 129..137, vocab

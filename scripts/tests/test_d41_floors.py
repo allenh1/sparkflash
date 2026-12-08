@@ -567,9 +567,9 @@ class OutputTest(FloorTestCase):
         self.assertNotIn("top5_overlap_mean_min", report["bars"]["bars"])
         with open(out_md, encoding="utf-8") as handle:
             markdown = handle.read()
-        self.assertIn("# D41 floor computation", markdown)
+        self.assertIn("# parity floor computation", markdown)
         self.assertIn(report["provenance"]["captures"][0]["sha256"], markdown)
-        self.assertIn("| bar | provisional | measured floor | rule | D41 value | review |", markdown)
+        self.assertIn("| bar | provisional | measured floor | rule | parity value | review |", markdown)
         self.assertIn("top20_overlap_mean_min", markdown)
         self.assertIn("## Dropped bars", markdown)
         self.assertNotIn("| top5_overlap_mean_min |", markdown)

@@ -1328,7 +1328,7 @@ extern "C" __global__ void __launch_bounds__(TOKEN_QSA_MMA_THREADS) token_qsa_sc
 
 // ---------------------------------------------------------------------------------------------
 // Causal grouped-query attention on the tensor cores in a BF16 producer's types (doc 12 L3,
-// DECISIONS.md D242): the shared prompt body (shared_attn_mma_sm121.cuh) with q and the softmax
+// held to its own FlashAttention arithmetic, D242): the shared prompt body (shared_attn_mma_sm121.cuh) with q and the softmax
 // weights on one BF16 plane, the producer's bfloat16 attention compute. Every pass takes it: a
 // decode or verify row is a block's first query row. The window is the body's (0: every causal
 // position). The policy's part is the store: the attended value narrows to BF16, and where `gate`

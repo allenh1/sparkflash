@@ -44,14 +44,14 @@
 //!     tensor needs no transform and is uploaded as stored - that is a claim checked by the
 //!     b12x-size assertions below, not an assumption.
 //!   * activations: [rows][inner] E4M3 with [rows][inner/32] ue8m0, produced by the engine's own
-//!     D8 activation quantiser (m4_quant::act_quant_fp8_row).
+//!     ceil-rule activation quantiser (m4_quant::act_quant_fp8_row).
 //!
 //! The activation operands are host-built stand-ins and are declared:
 //!   * wq_a and wkv: the released embed.weight row of position t, bf16 widened to f32, quantised
-//!     by the D8 rule. This stands in for the layer-0 hidden state that the chain's K1 mHC entry
+//!     by the ceil rule (D23). This stands in for the layer-0 hidden state that the chain's K1 mHC entry
 //!     produces; K1 is not launched here, so the operand is a declared seam, not a stage output.
 //!   * wq_b: the DEVICE wq_a result of position t (bf16 widened to f32), passed through the
-//!     released q_norm RMS normalisation (NORM_EPS = 1e-20) and the D8 quantiser - the chain's
+//!     released q_norm RMS normalisation (NORM_EPS = 1e-20) and the ceil-rule quantiser (D23) - the chain's
 //!     K2 -> K3 host seam exactly as stage 7 of M7 performs it. The operand is built once and is
 //!     identical for the device and the CPU twin, so the seam is declared and not claimed.
 //!
@@ -79,7 +79,7 @@
 //!                   32,768/32,768 and K4 512/512 exact at this same real geometry. There is no
 //!                   reduction-order bar to declare for the scalar path this cubin carries.
 //!   determinism:    the launch is repeated on the same operands and all output bytes must match.
-//!   f32/FP8 control: the activation quantiser's own gap - the D8 codes x ue8m0 scales, decoded,
+//!   f32/FP8 control: the activation quantiser's own gap - the ceil-rule codes x ue8m0 scales, decoded,
 //!                   against the f32 value they were quantised from - reported per projection and
 //!                   bounded at 10% of that operand's maximum absolute value (the m10/m11 control
 //!                   style). It measures the activation-side FP8 cost and is NOT part of the
@@ -341,7 +341,7 @@ fn rms_norm_row(values: &mut [f32], weight: &[f32], eps: f32) {
     }
 }
 
-/// The D8 quantiser's own gap: decoded codes x scales against the f32 value they quantised.
+/// The ceil-rule quantiser's own gap: decoded codes x scales against the f32 value they quantised.
 ///
 /// Returns (max abs gap, index, max abs source). It is the f32/FP8 control, not an exactness claim.
 fn activation_gap(source: &[f32], codes: &[u8], scales: &[u8]) -> (f32, usize, f32) {
@@ -764,7 +764,7 @@ fn run_projection(
         activation_gap(&activations.source, &activations.codes, &activations.scales);
     let control_ok = control_gap_within_bar(gap, capture_max);
     println!(
-        "  f32/FP8 control (D8 activation quantisation gap): max abs gap {:e} at index {gap_at} \
+        "  f32/FP8 control (ceil-rule activation quantisation gap): max abs gap {:e} at index {gap_at} \
          against operand max {:e} ({:.4}% of the operand maximum; bar {:.0}%)",
         gap,
         capture_max,
@@ -856,7 +856,7 @@ fn run() -> Result<(), String> {
          32-value blocks, ascending within a block, one f32 accumulation, one bf16 rounding) is the \
          reference's order, and M7 stage 7 measured K2 1,280/1,280, K3 32,768/32,768 and K4 512/512 \
          exact at this real layer-0 geometry. Determinism: the launch repeats byte-identically. \
-         Separate control: the D8 activation quantisation gap (codes x scales against the f32 \
+         Separate control: the ceil-rule activation quantisation gap (codes x scales against the f32 \
          operand), bounded at 10% of the operand maximum and not part of the exactness claim. NOT \
          claimed: attention (flash_mla, sink, softmax, RoPE), q/kv norm as a measured step, K5-K16, \
          any chain ordering or seam ledger, any token/text/end-to-end output, routing/SwiGLU/MoE/ \
@@ -905,7 +905,7 @@ fn run() -> Result<(), String> {
         snapshot.read_f32_or_bf16(&format!("{prefix}.attn.q_norm.weight"), &[Q_LORA_RANK])?;
     println!(
         "activation provenance (declared): embed.weight rows 0..{} ({} values each) widened from \
-         bf16 and quantised by the D8 rule for wq_a and wkv; q_norm {} f32 (released) for the wq_b \
+         bf16 and quantised by the ceil rule (D23) for wq_a and wkv; q_norm {} f32 (released) for the wq_b \
          seam",
         args.tokens,
         HIDDEN,
@@ -979,7 +979,7 @@ fn run() -> Result<(), String> {
     let wq_a_activations = quantise_rows(&embed_rows)?;
     let wkv_activations = quantise_rows(&embed_rows)?;
     println!(
-        "wq_a / wkv activation operands: {} rows x {} E4M3 codes, {} ue8m0 scales (D8 quantiser on \
+        "wq_a / wkv activation operands: {} rows x {} E4M3 codes, {} ue8m0 scales (ceil-rule quantiser on \
          the released embed rows)",
         args.tokens,
         HIDDEN,
@@ -1000,7 +1000,7 @@ fn run() -> Result<(), String> {
         sk_combine.map(|(_, _, _, combine)| combine),
     )?;
 
-    // The declared K2 -> K3 seam: the device wq_a output, bf16 widened, released q_norm RMS, D8.
+    // The declared K2 -> K3 seam: the device wq_a output, bf16 widened, released q_norm RMS, ceil-rule quantiser.
     let mut wq_b_sources = Vec::with_capacity(args.tokens);
     for row in 0..args.tokens {
         let start = row * Q_LORA_RANK;
@@ -1015,7 +1015,7 @@ fn run() -> Result<(), String> {
     println!(
         "wq_b activation operand (declared K2 -> K3 host seam): the device wq_a output for each row, \
          widened from bf16, RMS-normalised with the released q_norm (NORM_EPS = {NORM_EPS:e}), then \
-         D8-quantised; {} rows x {} codes, {} scales - the operand is identical for the device and \
+         ceil-rule-quantised; {} rows x {} codes, {} scales - the operand is identical for the device and \
          the twin, and the seam itself is NOT claimed",
         args.tokens,
         Q_LORA_RANK,
@@ -1207,7 +1207,7 @@ mod tests {
 
     #[test]
     fn the_activation_control_is_zero_on_an_exact_scale() {
-        // 1.5 is exactly representable in E4M3, and the D8 rule picks a power-of-two scale, so the
+        // 1.5 is exactly representable in E4M3, and the ceil rule (D23) picks a power-of-two scale, so the
         // reconstruction is exact and the control gap is zero.
         let source = vec![1.5f32; QUANT_BLOCK];
         let (codes, scales) = act_quant_fp8_row(&source);

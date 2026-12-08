@@ -488,7 +488,7 @@ class OracleTest(AcceptanceTestBase):
             "--device", device, "--device-dump", dump, "--oracle", oracle,
             "--expect-vocab", str(VOCAB), "--provisional-d40",
         )
-        self.assertEqual(doc["oracle_comparison"]["provisional_d40"]["label"], "D40-PROVISIONAL-NOT-A-GATE")
+        self.assertEqual(doc["oracle_comparison"]["provisional_d40"]["label"], "PARITY-PROVISIONAL-NOT-A-GATE")
 
     def test_requires_review_bars_file_is_refused(self):
         oracle = write_json(os.path.join(self.root, "oracle.json"), oracle_doc([

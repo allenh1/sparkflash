@@ -16,7 +16,7 @@
 //!
 //! The state's reply chooses the layer the engine is read through and whether the router parses
 //! DSML. Calls are lifted only when the request offered tools (D183); the device path's layer
-//! lifts calls and leaves reasoning to the driver (D184); a model that never writes a call claims
+//! lifts calls and leaves reasoning to the driver; a model that never writes a call claims
 //! no tools and refuses a request that offers them.
 
 use std::sync::{Arc, Mutex};

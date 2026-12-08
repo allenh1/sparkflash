@@ -12,14 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The deployment: how one checkpoint is served, settled once (doc 11 S1b and S1c, D227).
+//! The deployment: how one checkpoint is served, settled once (doc 11 S1b and S1c).
 //!
 //! [scan] reads the weights the operator named (`--checkpoint`, or a `--model` id through the hub
 //! cache: both reach the same scan) and the group flags, and settles the [Walk]. Every flag
 //! check after it and the one dispatch in `run` read the walk; nothing else routes a serve.
 //!
 //! The one release that leaves the base is the one whose layout states the recurrence schedule
-//! ([recurrent]); its crate serves it unchanged (D172). That check is here and nowhere else.
+//! ([recurrent]); its crate serves it unchanged (D172: Dory stays as it is). That check is here and nowhere else.
 
 use std::path::{Path, PathBuf};
 
@@ -41,7 +41,7 @@ pub(crate) enum Walk {
         /// Whether the base's host reference opens this description.
         host_reference: bool,
     },
-    /// The layout states the recurrence schedule: the release's own crate serves it (D172).
+    /// The layout states the recurrence schedule: the release's own crate serves it (D172: Dory stays as it is).
     Recurrence,
     /// A checkpoint the base does not take, on the generic host backend, for the reason given.
     Host(String),
@@ -71,7 +71,7 @@ pub(crate) struct Deployment {
     /// checkpoint directory's name. A synthetic serve answers as the reference release.
     pub(crate) served_id: String,
     /// The fingerprint of the description its layout reads from `config.json` (doc 11 S4,
-    /// D232), which the numerics registry holds the served id to. None for a synthetic serve, a
+    /// a registry row is held to its description, D232), which the numerics registry holds the served id to. None for a synthetic serve, a
     /// checkpoint with no configuration, and one no layout describes.
     pub(crate) description: Option<String>,
     /// The window a group allocates when the operator names no `--context`: the release's, else
@@ -115,7 +115,7 @@ struct LayoutFacts {
 }
 
 /// The profile the layout matching `architecture` names, the fingerprint of the description it
-/// reads from `root` (D232), and the window its release states, else the description's own.
+/// reads from `root` (D232: a registry row is held to its description), and the window its release states, else the description's own.
 fn layout_facts(
     architecture: &Architecture,
     root: &serde_json::Value,
@@ -145,7 +145,7 @@ fn layout_facts(
 }
 
 /// Whether `architecture`'s layout states the recurrence schedule: the one check that hands a
-/// release to its own crate (D172, D227). No family name is compared.
+/// release to its own crate (D172: Dory stays as it is). No family name is compared.
 ///
 /// # Errors
 /// The shipped or cached layouts do not load.
@@ -184,7 +184,7 @@ fn device_group(cli: &ServeArgs) -> bool {
 
 /// The parts a recurrent release's checkpoint names that this build cannot load for the device
 /// arm its crate opens. Without that crate's kernels it opens its host reference, which needs
-/// no image, so nothing is missing (D172).
+/// no image, so nothing is missing (D172: Dory stays as it is).
 fn recurrent_missing_parts(architecture: &Architecture) -> Vec<sparkflash_model::Part> {
     if !sparkflash_model_dory::DoryDeviceBackend::available() {
         return Vec::new();
@@ -220,7 +220,7 @@ fn cached(hub: &dyn Fn(&str) -> Option<PathBuf>, id: &str) -> Result<PathBuf, St
 ///
 /// # Errors
 /// A `--model` the hub cache lacks, no weights at all, a checkpoint whose family has two releases
-/// its layout does not tell apart (D199), a configuration that is not an architecture, parts this
+/// its layout does not tell apart, a configuration that is not an architecture, parts this
 /// build does not carry, and a description the base serves asked for without the group's flags.
 pub(super) fn scan(cli: &mut ServeArgs) -> Result<Deployment, String> {
     scan_with(cli, &sparkflash_weights::hub::cached_model_dir)
@@ -359,7 +359,7 @@ fn route(
 ) -> Result<Walk, String> {
     let shown = directory.display();
     // A checkpoint whose family has two releases and whose layout names neither is refused
-    // here, before anything serves it under the wrong one (D199).
+    // here, before anything serves it under the wrong one.
     let release = sparkflash_model::find_model_for(architecture)
         .map_err(|error| format!("--checkpoint {shown}: {error}"))?;
     let layout =
@@ -406,7 +406,7 @@ fn route(
                 host_reference: false,
             }
         }
-        // No release names it: the base takes it when its layout opens there (doc 09 D139, doc
+        // No release names it: the base takes it when its layout opens there (doc
         // 11 C3a), else the generic host backend, which says why. Every rank parses these
         // arguments, so each registers the same derived layout before it reads a weight.
         None => match dynamic::novel_route(directory, text, architecture, group)? {
@@ -627,7 +627,7 @@ mod tests {
         include_str!("../../../sparkflash-model/config/qwen36_flash_35b_a3b_fp8.hf.json");
     const INKLING: &str = include_str!("../../../../models/configs/inkling2_small.hf.json");
 
-    /// The release a carried `config.json` names (D199's refusal is the error).
+    /// The release a carried `config.json` names (a family's release is told apart by its matched layout, and that refusal is the error).
     fn release_of(config: &str) -> Option<&'static str> {
         let architecture = Architecture::from_json(config).expect("the released config");
         sparkflash_model::find_model_for(&architecture)
@@ -672,7 +672,7 @@ mod tests {
             sparkflash_model::profiles::text("qwen38_flash_next_nvfp4").expect("the Qwen profile");
         let carried = sparkflash_model::ModelProfile::from_toml(toml).expect("the profile");
         assert_eq!(carried.prefill.chunk, Some(8192));
-        // The profile states no depth (D228): the device serve never applied one.
+        // The profile states no depth (D228: a profile states only what the serve applies): the device serve never applied one.
         assert_eq!(carried.speculation.depth, None);
         let mut overridden = carried.clone();
         overridden
@@ -739,7 +739,7 @@ mod tests {
             "image_token_id",
             "vision_start_token_id",
             "vision_end_token_id",
-            // The quantizer is what tells Qwen3.8's two releases apart (D199).
+            // The quantizer is what tells Qwen3.8's two releases apart.
             "quantization_config",
         ] {
             flat[key] = nested[key].clone();

@@ -31,11 +31,11 @@ use sparkflash_model::{Schedule, Strategy, ledger};
 /// The prompt a release's checkpoints read, as its layout states it (D173, doc 11 P6): the
 /// checkpoint's own chat template, or the built-in format the layout names (in place of the
 /// template, or when the checkpoint ships none). The recurrence renders its released template
-/// itself (D172).
+/// itself (D172: Dory stays as it is).
 #[must_use]
 pub fn prompt_of(serving: &Serving) -> String {
     if serving.schedule == Schedule::Recurrence {
-        return "the recurrence crate's own (D172)".to_owned();
+        return "the recurrence crate's own (D172: Dory stays as it is)".to_owned();
     }
     let layouts = match LayoutSet::shipped() {
         Ok(layouts) => layouts,

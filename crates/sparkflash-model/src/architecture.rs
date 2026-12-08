@@ -75,7 +75,7 @@ pub struct Architecture {
     /// needs it and a stack whose layout does not state it carries no such fact.
     pub layout_facts: BTreeMap<String, crate::layout::LayoutValue>,
     /// The image processor the layout's `[image]`, the tower and the processor documents beside
-    /// the checkpoint describe (doc 11 V1a, D212); None for a release with no tower or no
+    /// the checkpoint describe (doc 11 V1a); None for a release with no tower or no
     /// `[image]`.
     pub image_processor: Option<crate::image_processor::ImageProcessor>,
 }
@@ -1638,7 +1638,7 @@ impl Architecture {
     /// `preprocessor_config.json` (flat) and `processor_config.json` (its `image_processor`
     /// object), whose values replace the layout's defaults. Two documents that disagree, or a
     /// document that disagrees with `vision_config`, are refused naming both; a key the engine
-    /// neither applies nor ignores with a reason is refused by name (D212).
+    /// neither applies nor ignores with a reason is refused by name.
     ///
     /// # Errors
     /// As [crate::image_processor::ImageProcessor::apply_documents], or a malformed document.
@@ -5171,7 +5171,7 @@ mod tests {
 
     #[test]
     fn a_modelopt_release_without_its_activation_recipe_is_refused_by_name() {
-        // D127: the NVFP4 release's activations are static FP4 in groups of 16; a document
+        // Activations follow the release's recipe (D127): the NVFP4 release's are are static FP4 in groups of 16; a document
         // that does not state the recipe is not that release, and the layout names the key.
         let mut document: Value = serde_json::from_str(QWEN).expect("the carried Qwen config");
         document["quantization_config"]["config_groups"]["group_0"]
@@ -6164,7 +6164,7 @@ mod tests {
         // 0x7946_daf1_9c6c_9d3a, 0xb288_89c1_f3b4_1a15, 0x7f08_826e_be05_a253,
         // 0x40e3_f930_9220_43c5, 0x8744_3656_abc5_bfd3, 0x5974_5f3b_6d0f_7cbd).
         let pinned = [
-            // Every pin moved (2026-12-05, doc 11 V1a, D212) by the new `image_processor` field
+            // Every pin moved (2026-12-05, doc 11 V1a) by the new `image_processor` field
             // alone: with that field cut from the {:#?} text, each release hashes to its earlier
             // pin (0x9353_b82e_3aeb_f81c, 0x4e26_1468_0ed7_edaa, 0x7499_1586_bde7_64ef,
             // 0xe5b8_404c_ad91_4a7f, 0x66af_e0ca_c67a_85ff, 0xc5ea_c2dd_3ed7_2e21,
@@ -6186,7 +6186,7 @@ mod tests {
             0x0ee8_bb83_522c_bfe2,
             // GLM's layout states its vision tower's wiring (RMSNorm at rms_norm_eps, q/k norm,
             // attention bias, SwiGLU MLP and merger, conv downsample; d9029a63), moving its digest
-            // from 0x25a3_8b8d_51cf_6d38. It moved again (2026-12-05, d8cfd671, D225) by its
+            // from 0x25a3_8b8d_51cf_6d38. It moved again (2026-12-05, d8cfd671, D225: transparency composited onto white) by its
             // layout's image alpha alone (`drop` -> `blend` onto white): with `alpha = "drop"` and
             // no background it hashes to 0x8715_0865_a2d3_5b58.
             0xa2e1_d08a_f786_5fd9,
@@ -6204,10 +6204,10 @@ mod tests {
             // (`NvFp4Wide::Inkling` -> `Outer`, `nvfp4-inkling` -> `nvfp4-outer`): with
             // `wide: Outer`, `nvfp4-outer` and `NVFP4-OUTER` spelled by their old names again the
             // {:#?} text hashes to 0x952e_7ef4_2e24_a1b7.
-            // It moved again (2026-11-30, doc 09 D127) by the per-layer activation rules alone
+            // It moved again (2026-11-30, D127: activations follow the release's recipe) by the per-layer activation rules alone
             // (`layer_expert_activations`, empty on a config-only parse): with that line removed
             // the {:#?} text hashes to 0xc47d_4406_53ba_3e51.
-            // It moved again (2026-11-30, doc 09 D128) by the two stated type facts alone
+            // It moved again (2026-11-30, D128: BF16 where the producer is BF16) by the two stated type facts alone
             // (`block_attention_residual.stream_update`, `rms_norm.weight_multiply`): with them
             // removed from the layout the {:#?} text hashes to 0x8a10_b9bc_0abc_9f1d.
             0x5074_39cd_fa5c_f588,
@@ -6225,7 +6225,7 @@ mod tests {
             // Both moved again (2026-11-30, doc 09 N3) by the two stated facts
             // `hyper_connection.stream_update` and `lm_head.logits` (the model dtype) and nothing
             // else (from 0x1f70_c893_5745_e096, 0xc6ec_82da_2e53_7df4).
-            // All three moved again (2026-12-05, d8cfd671, D225) by their layouts' image alpha
+            // All three moved again (2026-12-05, d8cfd671, D225: transparency composited onto white) by their layouts' image alpha
             // alone (`drop` -> `blend` onto white): with `alpha = "drop"` and no background they
             // hash to 0x626b_ea1d_4d4a_60b9, 0x6e7c_b8cf_cc0f_95af and 0x2302_ae4b_0a61_26fd.
             // All three moved again (2026-12-06, milestone 7 L1) by the same two field changes as

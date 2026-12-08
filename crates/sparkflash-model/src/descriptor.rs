@@ -21,7 +21,7 @@ use crate::capabilities::Capabilities;
 /// What one model is and what it can serve.
 ///
 /// This is data, not a trait: every field is the checkpoint's matched layout's `[release]`, the
-/// checkpoint's own `config.json`, or the id the operator serves it under (doc 11 S4, D231). The
+/// checkpoint's own `config.json`, or the id the operator serves it under (doc 11 S4, D231: the served id is the checkpoint's hub id). The
 /// descriptor deliberately does not carry weights or paths; those belong to the deployment
 /// configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,7 +94,7 @@ impl ModelDescriptor {
     ///
     /// A descriptor built here carries the release's `weights_id` when its layout states a
     /// release, and otherwise the id itself, which is what keeps a novel model honestly
-    /// `unregistered` in the numerics registry (D67).
+    /// `unregistered` in the numerics registry (D67: the numerics policy).
     #[must_use]
     pub fn from_architecture(
         id: impl Into<String>,
@@ -256,7 +256,7 @@ pub fn find_model(query: &str) -> Option<&'static ModelDescriptor> {
     kin.next().is_none().then_some(first)
 }
 
-/// The descriptor a checkpoint serves as, from its own `config.json` (D199).
+/// The descriptor a checkpoint serves as, from its own `config.json`.
 ///
 /// A family with one release is that release. A family with more than one (Qwen3.8's NVFP4 and
 /// FP8 releases share an architecture and a `model_type`) is told apart by the layout the
@@ -441,7 +441,7 @@ mod tests {
     }
 
     /// The catalogue as the per-release constructors stated it before S4 moved the facts into
-    /// the layouts (D231): each release's card, field for field.
+    /// the layouts (D231: the served id is the checkpoint's hub id): each release's card, field for field.
     #[test]
     fn the_catalogue_states_each_releases_card() {
         let expected: &[(&str, &str, &str, &str, &str, usize, usize, bool, bool)] = &[
@@ -716,7 +716,7 @@ mod tests {
         assert_eq!(descriptor.context_tokens, 64);
         assert_eq!(descriptor.vocab_size, Some(256));
         // A novel id is not in the canonical registry, which is what keeps the numerics key
-        // unregistered (D67) rather than borrowing a released model's claim.
+        // unregistered (D67: the numerics policy) rather than borrowing a released model's claim.
         assert!(find_model(&descriptor.weights_id).is_none());
     }
 

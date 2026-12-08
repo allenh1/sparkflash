@@ -25,7 +25,7 @@ release moved.
 
 The official FP8 release stores E4M3 codes with one BF16 inverse scale a 128 by 128 tile on every
 projection; the base computes them weight-only (`Architecture::weight_only_fp8`), as the crate
-did. The routed experts take the grouped FP8 tile for prompt chunks (D95, carried from the crate)
+did. The routed experts take the grouped FP8 tile for prompt chunks (carried from the crate)
 and the token FP8 bodies for decode rows. The hybrid stack's Gated DeltaNet blocks and its
 grouped-query blocks are the base's stated bodies; the MTP stage drafts on a plain residual
 (doc 11 C2e).

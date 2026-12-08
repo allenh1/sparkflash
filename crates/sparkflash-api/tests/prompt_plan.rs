@@ -61,7 +61,7 @@ fn plan_with_a_schema_builds_the_turn_without_thinking() {
     assert_eq!(
         ids,
         seam.encode_chat(&chat).expect("encode"),
-        "built in chat mode, as the encoder builds it (D185)"
+        "built in chat mode, as the encoder builds it (D185: a no-thinking turn as the encoder builds it)"
     );
     let refused = chat_prompt(
         &seam,

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The c4a-1 device projection backend quantises every activation once, with the engine's D8
+//! The c4a-1 device projection backend quantises every activation once, with the engine's ceil rule (D23)
 //! quantiser, and hands those bytes to the same B12x kernel the m12/m13 harnesses use. The harness
 //! quantises with `m4_quant::act_quant_fp8_row` instead, so this test pins the two implementations
 //! to the same bytes over a fixture that covers positives, negatives and zero blocks.

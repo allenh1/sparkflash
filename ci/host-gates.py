@@ -16,7 +16,7 @@
 """Run the host gate set and write one machine-readable artifact per run.
 
 The host gate set is the part of .gitlab-ci.yml that needs no GPU, no checkpoint, no RDMA fabric
-and no network: fmt, check, clippy, rustdoc, the D26 freeze ratchet, the m4_abi split proof, the
+and no network: fmt, check, clippy, rustdoc, the m4 ABI lint freeze ratchet (D26), the m4_abi split proof, the
 workspace tests, the trace no-default tests, the example-harness tests, and the feature sweep. This
 script runs exactly those commands, in order, and records what happened:
 

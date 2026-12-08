@@ -56,7 +56,7 @@
 //! setup or measurement error (transport, library, exchange, or a payload that mismatched the
 //! canonical reference badly - more than 2 ULP or non-finite), 6 the device-arm latency gate failed
 //! (p50, p90 or p99 over its ceiling; the measurement is real and is printed before this exit). All
-//! three ceilings are required together, because `docs/DECISIONS.md` D57 makes p90 a bar: the p99 on
+//! three ceilings are required together, because the boost-clock collectives gate (D57) makes p90 a bar: the p99 on
 //! this fabric is bimodal, so a p99-only tail bar is either flaky or useless. The clock protocol and
 //! its validity rule live in scripts/gpu-reduce-bench.sh: this binary cannot lock clocks and must not
 //! be quoted as a clock-row number on its own.
@@ -571,7 +571,7 @@ fn run(args: &Args) -> Result<bool, String> {
     if args.p50_max_us.is_some() != args.p99_max_us.is_some() {
         return Err("the gate needs both --p50-max-us and --p99-max-us (a one-sided gate is not the declared gate)".to_owned());
     }
-    // DECISIONS.md D57 makes p90 a bar in its own right: the p99 on this fabric is bimodal, so a
+    // The collectives gate (D57) makes p90 a bar in its own right: the p99 on this fabric is bimodal, so a
     // p99-only tail bar is either flaky or useless. A gate run without a p90 ceiling would be a
     // weaker gate than the decision records, so it is refused rather than silently downgraded.
     if args.p50_max_us.is_some() != args.p90_max_us.is_some() {

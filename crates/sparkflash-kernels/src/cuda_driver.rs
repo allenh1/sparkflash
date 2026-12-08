@@ -666,11 +666,11 @@ pub enum KernelId {
     /// flash_mla_csa2_seq_sm121: the deferred sequence's position-causal CSA2 attention entry, the
     /// start_pos > 0 path the c4a-2 call-site guard currently denies.
     FlashMlaCsa2Seq,
-    /// flash_mla_csa2_ring_sm121: D49's ring-capacity CSA2 entry. Capacity is an explicit argument
+    /// flash_mla_csa2_ring_sm121: the ring-capacity CSA2 entry (D49). Capacity is an explicit argument
     /// separate from the 128-token arithmetic window; the frozen sequence entry is not mutated.
     FlashMlaCsa2Ring,
     /// b12x_bf16a_mxfp8w_dense_sm121: the BF16-activation variant of the dense MXFP8 projection
-    /// (D37's precision-first path); weights stay B12x FP8 codes and ue8m0 scales.
+    /// (the precision-first path); weights stay B12x FP8 codes and ue8m0 scales.
     Bf16aMxfp8wDense,
     /// b12x_bf16a_mxfp8w_wo_a_sm121: the BF16-activation variant of the grouped wo_a projection.
     Bf16aMxfp8wWoA,
@@ -681,7 +681,7 @@ pub enum KernelId {
     /// engram_gate_write_sm121: the Engram gate and residual write (task-9, audit F4).
     EngramGateWrite,
     /// routed_gate_up_swiglu_splitk_sm121: the split-K grouped routed gate/up projection with the
-    /// weighted SwiGLU and the activation quantiser fused into one epilogue (D51 amendment A). A
+    /// weighted SwiGLU and the activation quantiser fused into one epilogue (a reassociation D51 allows). A
     /// NEW symbol: the pinned nineteen-word flash_mla entry and every pinned kernel are untouched.
     /// Default-off at the launch site, which is the Lead's wiring; the kernel's ABI, tolerance row
     /// and pin checklist live in crate::routed_gate_up_swiglu_splitk_abi.
@@ -4153,7 +4153,7 @@ impl Cuda {
         ))
     }
 
-    /// Loads the D49 ring-capacity CSA2 symbol by name.
+    /// Loads the ring-capacity CSA2 symbol (D49) by name.
     pub fn load_flash_mla_csa2_ring(&self, cubin: &[u8]) -> Result<(Module, Kernel), String> {
         let (module, function) = self.load_function(cubin, "flash_mla_csa2_ring_sm121")?;
         Ok((

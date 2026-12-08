@@ -13,11 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""One command for the next D41 capture window: plan check, capture, floors, flips, manifest.
+"""One command for the next parity capture window: plan check, capture, floors, flips, manifest.
 
 Why this exists
 ---------------
-D41 was refused twice: once against the wrong served root (the guard fired correctly), and once from
+The parity capture was refused twice: once against the wrong served root (the guard fired correctly), and once from
 the two-class idle fallback because (a) busy_distractor was absent and (b) the idle_distractor class
 had 19 rank-1 flips above the flat threshold. Fixing that next window needs one command that does not
 let the window leave without the full evidence set:
@@ -130,7 +130,7 @@ def plan_check(plan: str, expected_sha: str | None) -> dict:
     busy = [block for block in blocks if block.get("class") == "busy_distractor"]
     if missing:
         raise WindowError(
-            f"--plan {plan}: missing required class(es) {missing}; the D41 floor needs repeat, idle_distractor and busy_distractor"
+            f"--plan {plan}: missing required class(es) {missing}; the parity floor needs repeat, idle_distractor and busy_distractor"
         )
     if not busy or not any(block.get("background") for block in busy):
         raise WindowError(f"--plan {plan}: busy_distractor block has no background generation; a controlled co-tenant is required")
@@ -305,7 +305,7 @@ def compose(capture_path: str, plan_doc: dict | None, floors_run: dict, flips_ru
         "next_actions": next_actions,
         "non_claims": [
             "a bars file is a proposal for Lead review, not an accepted gate",
-            "no device or token-parity claim is made from a D41 capture: this is serving self-consistency evidence (D39)",
+            "no device or token-parity claim is made from a parity capture: this is serving self-consistency evidence (D39)",
             "the capture JSON is the frozen input; this summary is derived evidence",
             "nothing in this window widens --flat-prob or edits docs/DECISIONS.md",
         ],
@@ -314,7 +314,7 @@ def compose(capture_path: str, plan_doc: dict | None, floors_run: dict, flips_ru
 
 def render_markdown(result: dict) -> str:
     lines = []
-    lines.append("# D41 window record (" + result["generated_utc"] + ")")
+    lines.append("# parity window record (" + result["generated_utc"] + ")")
     lines.append("")
     lines.append("Status: **" + result["status"] + "**  ")
     lines.append("Mode: " + result["mode"] + "  ")
@@ -421,7 +421,7 @@ def analyse(capture_path: str, out_dir: str, source_revision: str | None, flat_p
 
 
 def parse_args(argv):
-    parser = argparse.ArgumentParser(description="One-command D41 capture window: plan, capture, strict floors, flip investigation")
+    parser = argparse.ArgumentParser(description="One-command parity capture window: plan, capture, strict floors, flip investigation")
     parser.add_argument("mode", choices=("capture", "analyse"), help="capture a live instance, or analyse an existing capture offline")
     parser.add_argument("--capture", help="existing sparkflash-d41-capture/1 JSON (analyse mode)")
     parser.add_argument("--out-dir", required=True, help="artefact directory for this window (created if absent)")

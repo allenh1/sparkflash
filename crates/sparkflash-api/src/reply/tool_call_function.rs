@@ -144,7 +144,7 @@ pub struct FunctionStreamParser {
     /// The content stream, split into text and tool-call bodies by the shared framer.
     blocks: BlockSplitter,
     calls: usize,
-    /// Whether a call block becomes a call; false keeps its text as content (D183).
+    /// Whether a call block becomes a call; false keeps its text as content (D183: tool calls only when tools were offered).
     lift: bool,
 }
 

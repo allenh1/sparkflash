@@ -321,7 +321,7 @@ concurrency or at one request, and each arm's report records the numbers. The sh
 the typed operands and their `compile_fail` pins stay, and DeepSeek's `opt_gemv_mma` path is the
 one tensor-core decode in service.
 
-One rule still comes with the shared bodies, learned on Qwen (D68): **where a few-row body runs, a
+One rule still comes with the shared bodies, learned on Qwen (D68: every Qwen3.8 forward on the tensor-core image): **where a few-row body runs, a
 part has one arithmetic image per precision, and it is the tile's.** A few-row body may be a
 different kernel, but it must reproduce the tile's bits, and the generated tests in mechanism 6
 check it. The row GEMV is the reference arithmetic every such route is measured against.

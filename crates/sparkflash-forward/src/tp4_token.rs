@@ -15,11 +15,11 @@
 //! The four-rank token evidence: `sparkflash-tp4-token/1` and the full-vocabulary dump.
 //!
 //! This module owns the second half of the M1 token deliverable: the per-rank envelope qa-lead's
-//! `scripts/accept_device_token.py` consumes, and the D40 logits dump it points at. The schema is
+//! `scripts/accept_device_token.py` consumes, and the serving-parity logits dump it points at. The schema is
 //! frozen field-for-field by qa-lead's message; [`TokenEnvelope::validate`] encodes their shape
 //! rules so a malformed envelope fails on the node that writes it instead of at review time.
 //!
-//! The dump is written by the frozen D40 writer in [`crate::logits_dump`] - the same code path the
+//! The dump is written by the frozen serving-parity writer in [`crate::logits_dump`] - the same code path the
 //! single-node chain uses - from the consensus logits the four ranks all-gather, so there is one
 //! implementation of the artefact. Rank 0 writes it; ranks 1-3 record only duplicated consensus
 //! values, because qa-lead's consumer compares the four rank envelopes for identical token ids and
@@ -102,12 +102,12 @@ pub struct Tokens {
     pub logits_sha256: Option<String>,
     /// The teacher-forced list the run was given: the whole `--token-ids` argument.
     ///
-    /// Recorded separately from [`Self::ids`] (the run's own answers) because D55's fixture key is
+    /// Recorded separately from [`Self::ids`] (the run's own answers) because the teacher-forced gate's fixture key (D55) is
     /// built from these: a device arm that flips a token answered the same question and must stay
     /// comparable with the reference, which is the whole point of teacher forcing. The whole list,
     /// not just its tail, because the prompt is part of the question - two prompts of the same
     /// length with the same forced tail are different questions. Empty on a run that predates the
-    /// field, and the gate then falls back to `ids` (the D54 key).
+    /// field, and the gate then falls back to `ids` (the numerical gate's key, D54).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub forced_ids: Vec<u32>,
 }
@@ -588,7 +588,7 @@ impl TokenEnvelope {
     }
 }
 
-/// Writes the D40 dump for one rank from the consensus full-vocabulary logits.
+/// Writes the serving-parity dump for one rank from the consensus full-vocabulary logits.
 ///
 /// Reuses crate::logits_dump::write_logits_dump - the frozen writer - so the artefact has one
 /// implementation. The rows carry the consensus token as both device_argmax and hybrid_id, the

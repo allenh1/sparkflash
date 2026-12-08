@@ -132,7 +132,7 @@ pub(super) struct BlockStack {
     pub(super) geometry: Option<RelativeRank>,
     /// The stated embedding norm's gains (BF16), applied to the looked-up rows at layer 0.
     pub(super) embed_norm: Option<Deviceptr>,
-    /// On a BF16 stream (doc 09 D128), whether the walk's module outputs are held to BF16 on
+    /// On a BF16 stream (D128: BF16 where the producer is BF16), whether the walk's module outputs are held to BF16 on
     /// their stores: the norms (each the f32 row times the widened gain, rounded once), the
     /// sublayers' output convolutions and the stream after each FFN's leave.
     pub(super) held: bool,
@@ -244,7 +244,7 @@ struct RelativePassRows {
 
 /// The planes the relative attention's tensor-core prompt walk carries q and the softmax
 /// weights on: one when the profile's `prefill.activation` is `bf16` (the producer's bfloat16
-/// compute, D155), the head-and-remainder split otherwise. `fp8` names the GEMMs' quantised
+/// compute: one BF16 copy of the prompt inputs, D155), the head-and-remainder split otherwise. `fp8` names the GEMMs' quantised
 /// activations, which the attention has none of, so it keeps the split.
 pub(super) fn prompt_planes(
     mode: Option<sparkflash_model::profile::ActivationMode>,
@@ -1389,7 +1389,7 @@ impl DeviceLayer<'_> {
             .ok_or_else(|| format!("rows layer {layer}: the rows state carved no relative rows"))?;
         let share = self.stated_share()?;
         let bulk = self.stated_bulk(state, n);
-        // Typed (a BF16 stream, doc 09 D128), the projections into the attention round to BF16 as
+        // Typed (a BF16 stream, D128), the projections into the attention round to BF16 as
         // the producer's BF16 linears return; the output projection's sum stays f32 to the wire.
         let typed = body.typed();
         let linear_held = |matrix: TiledMatrix, held: bool| TiledLinear {
@@ -1926,7 +1926,7 @@ impl DeviceLayer<'_> {
         };
         // A group whose ranks each hold a run of the intermediate columns folds the four-over-six
         // rule's down-input row maxima over every rank, so the row's global is the whole row's
-        // (doc 09 D127): this rank's maxima go to its slot of the scratch's `[world][slots]` and
+        // (D127: activations follow the release's recipe): this rank's maxima go to its slot of the scratch's `[world][slots]` and
         // every peer's land in theirs.
         let world = crate::plan::world();
         let rank = if world > 1 && layer_experts.activation.is_some() {
@@ -2027,8 +2027,8 @@ pub(super) fn open_scaled<'f>(
             }
         )
     }) {
-        // On a BF16 stream the experts' projections and activation round (doc 09 D128); the
-        // profile names the type a prompt pass's per-slot rows travel in (D160).
+        // On a BF16 stream the experts' projections and activation round (D128: BF16 where the producer is BF16); the
+        // profile names the type a prompt pass's per-slot rows travel in (D160: no value wider than the producer's).
         Ok(Some(ScaledExperts::open_rows(
             cuda,
             crate::plan::description().values().stated().bf16_stream,

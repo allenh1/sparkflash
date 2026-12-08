@@ -51,7 +51,7 @@ fn text_only_checkpoint_of(document: &str) -> (tempfile::TempDir, PathBuf) {
     let mut flat = nested["text_config"].clone();
     flat["model_type"] = json!("qwen4_exp_text");
     flat["architectures"] = json!(["Qwen4ExpTextForCausalLM"]);
-    // The quantizer is what tells Qwen3.8's two releases apart (D199): a text-only checkpoint
+    // The quantizer is what tells Qwen3.8's two releases apart: a text-only checkpoint
     // carries it at the root as the nested one does.
     for field in [
         "tie_word_embeddings",
@@ -80,7 +80,7 @@ fn text_only_checkpoint() -> (tempfile::TempDir, PathBuf) {
     text_only_checkpoint_of(QWEN_TINY_FP8)
 }
 
-/// The flat NVFP4 document names the base's release (D199): without a rank it is refused by
+/// The flat NVFP4 document names the base's release: without a rank it is refused by
 /// name, never served on DeepSeek's reference path.
 #[test]
 fn a_text_only_qwen_nvfp4_checkpoint_is_the_base_release() {
@@ -153,7 +153,7 @@ fn tokenizer() -> Value {
 fn a_text_only_qwen_checkpoint_converts_through_the_base() {
     let (_directory, checkpoint) = text_only_checkpoint();
     let output = tempfile::tempdir().expect("output");
-    // D89: a fixture process never reads or writes the operator's hub cache.
+    // A fixture process never reads or writes the operator's hub cache.
     let hub_cache = tempfile::tempdir().expect("hub cache");
     let convert = binary()
         .arg("convert")

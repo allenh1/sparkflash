@@ -71,7 +71,7 @@ before the work that needs it, not a rule to skip.
    `crates/sparkflash-ops/tests/one_stack.rs` (`the_scan_vocabulary_names_no_model_family_or_crate`
    and the rules of plan 05 section 7).
 2. **The model computes what its producer computes, in the producer's types** (owner's
-   decision D124, 2026-11-25).
+   a model keeps its own architecture and its producer's types, D124, 2026-11-25).
    * The function is the model's. A part the model was not trained with is never substituted
      for one of its own. Example: CSA2 compression is DeepSeek V4.1's alone, so no other model
      gets it, and no other model's indexer is reshaped into it. No sink, window, rotation,

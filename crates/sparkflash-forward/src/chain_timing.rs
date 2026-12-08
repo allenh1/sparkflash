@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Opt-in device-chain timing: the staging-vs-kernel lines D42 requires from one window.
+//! Opt-in device-chain timing: the staging-vs-kernel lines the KV-seam decision requires (D42) from one window.
 //!
-//! The chain already prints per-position totals, but D42 asks for a line that separates the
+//! The chain already prints per-position totals, but the KV-seam decision asks for a line that separates the
 //! staging cost by source (window rows, absolute main-KV rows, indexer key pool) from the host
 //! copy and kernel time. This module is the accounting half of that: Recorder accepts one
 //! LayerSample per attention body call and one StepSample per sequence step, and writes a single

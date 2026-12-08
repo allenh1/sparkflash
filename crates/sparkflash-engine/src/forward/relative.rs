@@ -158,7 +158,7 @@ pub(crate) fn relative_attention_forward(
         let count = input.len() / inputs;
         let mut projected = vec![0.0f32; count * outputs];
         view.matmul(&mut projected, input, outputs, inputs, count)?;
-        // Every projection returns the stated stream type (BF16 under D128).
+        // Every projection returns the stated stream type (BF16 where the producer is BF16, D128).
         stated::hold(config, &mut projected);
         Ok::<_, EngineError>(projected)
     };

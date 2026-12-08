@@ -274,7 +274,7 @@ def request_json(url: str, payload: dict | None = None, timeout: float = DEFAULT
 
 
 def wait_for_server(base_url: str, expect_root: str | None, deadline: float, log) -> dict:
-    """Wait until /v1/models answers, then verify the served root (D38)."""
+    """Wait until /v1/models answers, then verify the served root (D38: vLLM parity only on the same weights)."""
     last_error: str | None = None
     while time.time() < deadline:
         try:
@@ -287,7 +287,7 @@ def wait_for_server(base_url: str, expect_root: str | None, deadline: float, log
         if not root_matches(served_root, expect_root):
             raise OracleError(
                 f"served root {served_root!r} is not the released snapshot {expect_root!r}; "
-                "refusing to record oracle evidence against another checkpoint (D38)"
+                "refusing to record oracle evidence against another checkpoint (D38: vLLM parity only on the same weights)"
             )
         log(f"server up: id={served_id!r} root={served_root!r} models_sha256={sha256_bytes(body)}")
         return {"id": served_id, "root": served_root, "models_response_sha256": sha256_bytes(body)}

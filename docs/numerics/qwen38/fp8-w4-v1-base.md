@@ -17,14 +17,14 @@ limitations under the License.
 
 **Registry state: version 1** (`numerics/references/qwen38-fp8-tp4-sm121a.json`, `4a0e118c…`,
 captured 2026-12-05 on build `92791461`, binary `77a8100c`). The release never had a registered
-version on the crate, so its first version is the base's (doc 11 C2a, D203). Its anchor is the
+version on the crate, so its first version is the base's (doc 11 C2a). Its anchor is the
 crate's capture (`numerics/references/qwen38-fp8-anchor.json`, `1ba8dfc1…`).
 
 ## What the arithmetic is
 
 The official FP8 release stores E4M3 codes with one BF16 inverse scale a 128 by 128 tile on the
 routed experts (the MTP stage's included) and on the PLE table's shards; every other tensor is
-BF16. On the base those experts take Qwen4's tile route (`StatedRoute::SoftmaxTiled`, D162) and
+BF16. On the base those experts take Qwen4's tile route (`StatedRoute::SoftmaxTiled`) and
 the rest of the walk is the NVFP4 release's (`w4-v2-base.md`): the same bodies, prompt chunks and
 row split.
 

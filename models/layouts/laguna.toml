@@ -16,7 +16,7 @@
 
 schema = 1
 id = "laguna-s-2.1"
-# The carried profile the serve installs whole (doc 11 S3b, D228).
+# The carried profile the serve installs whole (doc 11 S3b, D228: a profile states only what the serve applies).
 profile = "laguna_s_2_1"
 
 # The release this layout describes: what its checkpoint's config.json does not say.

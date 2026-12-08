@@ -14,7 +14,7 @@
 
 //! The one writer for the per-position logits dump (O6 / task-19).
 //!
-//! D40 (docs/DECISIONS.md) freezes the device side of the serving-parity measurement: one JSONL
+//! The serving-parity protocol fixes the device side of the serving-parity measurement: one JSONL
 //! object per compared position plus `FILE.bin`, consecutive little-endian f32 blocks holding the
 //! full vocabulary logits in the same position order. This module is the single implementation of
 //! that artefact: the device chain calls [write_logits_dump] from `hybrid_sequence`, the field set
@@ -54,7 +54,7 @@ pub const FIELDS: [&str; 11] = [
 /// The keys the frozen consumer requires (`scripts/compare_native_vs_vllm.py::read_dump`).
 pub const CONSUMED_FIELDS: [&str; 3] = ["position", "vocab", "logits_offset"];
 
-/// The sidecar path for a dump path: D40 freezes it as the dump path plus `.bin`.
+/// The sidecar path for a dump path: the serving-parity protocol fixes it as the dump path plus `.bin`.
 #[must_use]
 pub fn sidecar_path(path: &Path) -> PathBuf {
     let mut sidecar = path.as_os_str().to_owned();
@@ -180,7 +180,7 @@ mod tests {
         }
     }
 
-    /// The dump written by the D40 protocol demo on 2026-10-19, kept as
+    /// The dump written by the serving-parity protocol demo on 2026-10-19, kept as
     /// `tests/fixtures/logits-dump-demo-scale.jsonl`. It was not produced by this writer: it is the
     /// existing artefact the new writer has to stay compatible with.
     const EXISTING_DUMP: &str = include_str!("../tests/fixtures/logits-dump-demo-scale.jsonl");

@@ -19,10 +19,10 @@ exact = false
 # The prompt projections take one BF16 copy of their inputs, not the two-plane split that carries
 # an f32 input's remainder: every input this stack hands them is a BF16 value already (the typed
 # stream), so the split's low plane is zero and its second tensor-core chain adds nothing. Same
-# bits, one chain (D168). SPARKFLASH_PREFILL_ACTIVATION=split restores the two chains.
+# bits, one chain. SPARKFLASH_PREFILL_ACTIVATION=split restores the two chains.
 activation = "bf16"
 
 [speculation]
 # The release's own MTP stage drafts, two drafts a step (its default and the measured best,
-# D165); a cached DFlash 2 block is drafted with when named (`drafter = "dflash2"`).
+# drafts are scored against an E4M3 copy of the head); a cached DFlash 2 block is drafted with when named (`drafter = "dflash2"`).
 enabled = true

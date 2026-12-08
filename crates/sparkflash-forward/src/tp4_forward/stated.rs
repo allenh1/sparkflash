@@ -300,7 +300,7 @@ pub(super) enum StatedRoute {
         bias: Deviceptr,
         layer: sparkflash_ops::roles::ScaledLayer,
     },
-    /// Any routed layer the routes above do not run (D214): the layer's own rule (its score,
+    /// Any routed layer the routes above do not run: the layer's own rule (its score,
     /// selection bias, renormalisation and scale) on the shared `token_route`, each expert on the
     /// shared token passes of its stored form (BF16, or E4M3 under a BF16 128 x 128 tile grid)
     /// from one `[experts][6]` table with its SwiGLU clamped where the release clamps, and the
@@ -347,7 +347,7 @@ pub(super) struct TokenRouteBodies {
     /// sum after every add (`moe.combine = bfloat16`) or scales the sum (`moe.route_scale =
     /// routed_sum`), and the call carries the two.
     held_summed: bool,
-    /// The held BF16 passes on the grouped MMA (doc 12 L4, D243), at every row count: opened on
+    /// The held BF16 passes on the grouped MMA (doc 12 L4, D243: one expert arithmetic at every row count), at every row count: opened on
     /// a BF16 stream whose token-routed layers store BF16 experts, unless
     /// `SPARKFLASH_EXPERT_WALK=items` keeps the token passes.
     grouped: Option<sparkflash_ops::roles::GroupedTokenExperts>,
@@ -365,12 +365,12 @@ impl TokenRouteBodies {
     }
 }
 
-/// Why a routed layer takes the token route (D214), or `None` where a specialised route runs
+/// Why a routed layer takes the token route, or `None` where a specialised route runs
 /// its rule and its experts' form: the softmax route runs Qwen's recipe over NVFP4 experts under
 /// the folded global or E4M3 ones under a BF16 tile grid, the noaux route GLM's biased sigmoid
 /// choice over 128-tile E4M3 experts beside an ungated shared expert, and the scaled route
 /// Inkling's scaled forms. The specialised routes are their releases' tuned walks; the token
-/// route is the shared bodies' general one, the order D209 gives kernels: the body made for a
+/// route is the shared bodies' general one, the order the shape-only kernel catalogue gives kernels: the body made for a
 /// shape first, the general one for what it does not take.
 fn token_route_reason(layer: usize, softmax: bool) -> Result<Option<String>, String> {
     use sparkflash_model::architecture::Score;
@@ -476,7 +476,7 @@ pub(super) enum ExpertForm {
     /// release, and the MTP stage of the NVFP4 one).
     Fp8,
     /// Plain BF16 rows with no scale (the table's scale entries are unread): a BF16 release's
-    /// experts, which only the token route runs (D214).
+    /// experts, which only the token route runs.
     Bf16,
 }
 
@@ -506,11 +506,11 @@ pub(super) struct StatedExperts {
     /// rule and the profile's chunk takes bulk rows (`SPARKFLASH_EXPERT_WALK=items` keeps the
     /// token passes).
     pub(super) grouped: Option<(sparkflash_ops::roles::HeldGroupedExperts, Deviceptr)>,
-    /// A prompt chunk's plain FP8 experts on the grouped MMA (D95, doc 11 C2), opened off the
+    /// A prompt chunk's plain FP8 experts on the grouped MMA (doc 11 C2), opened off the
     /// typed walk when a layer's softmax route stores E4M3 experts and the profile's chunk takes
     /// bulk rows (`SPARKFLASH_EXPERT_WALK=items` keeps the token passes).
     pub(super) fp8_grouped: Option<sparkflash_ops::roles::GroupedTokenExperts>,
-    /// The token route's bodies, when a layer takes it (D214).
+    /// The token route's bodies, when a layer takes it.
     pub(super) token: Option<TokenRouteBodies>,
 }
 
@@ -883,7 +883,7 @@ const DENSE_COPY_WEIGHTS: usize = 1 << 23;
 /// A one-rank group takes the copies unless `SPARKFLASH_WEIGHT_FORM=checkpoint` says not to.
 /// A tensor-parallel group never does, whatever the switch says to the arms that pack their own
 /// rows: the copies are bytes on top (77% of the copied BF16 bytes a rank), a group's ranks were
-/// sized without them, and no group was measured with them (D166). Nor does a run with the
+/// sized without them, and no group was measured with them. Nor does a run with the
 /// decode tensor cores off, whose FMA tile reads the BF16 rows as fast.
 pub(super) struct DenseCopies {
     set: sparkflash_ops::packed::PackedSet<sparkflash_ops::packed::Tiled>,
@@ -1182,7 +1182,7 @@ impl DeviceLayer<'_> {
             allocations.extend(widened.into_inner());
             Ok::<_, String>(gate)
         };
-        // A release that quantises its FP8 linears' inputs at run time (D127): the experts are
+        // A release that quantises its FP8 linears' inputs at run time (D127: activations follow the release's recipe): the experts are
         // the 128-tile E4M3 ones the quantising bodies read, with the scale grid in either
         // stored type (the tables widen a BF16 one exactly).
         if crate::plan::description().values().stated().activation_tile != 0 {
@@ -1319,7 +1319,7 @@ impl DeviceLayer<'_> {
         })
     }
 
-    /// A token-routed layer's route (D214): its experts' `[experts][6]` table from the routed
+    /// A token-routed layer's route: its experts' `[experts][6]` table from the routed
     /// slices just attached, its selection bias and its shared expert's gate where the release
     /// states them, and its rule.
     fn stated_token_route(
@@ -1508,7 +1508,7 @@ impl DeviceLayer<'_> {
     }
 
     /// The token passes' `form` on the grouped MMA, when `wanted`: the plain FP8 experts a
-    /// softmax route's prompt chunks take (D95), where the profile's chunk takes bulk rows, or
+    /// softmax route's prompt chunks take, where the profile's chunk takes bulk rows, or
     /// the held BF16 experts a token route takes at every row count (doc 12 L4, D243). `None`
     /// under `SPARKFLASH_EXPERT_WALK=items`, refused by name under `check` (that compares the
     /// scaled experts' walks) and where a layer's experts are a shape the tile does not cover.
@@ -1537,7 +1537,7 @@ impl DeviceLayer<'_> {
         }
         let geometry = self.routed_geometry;
         // A held BF16 layer the tile does not cover keeps the token passes, which take any
-        // width (D243): the walk is the engine's choice of body, not a request's.
+        // width (D243: one expert arithmetic at every row count): the walk is the engine's choice of body, not a request's.
         let (mut covered, mut narrow) = (0usize, Vec::new());
         for (layer, stated) in layers.iter().enumerate() {
             let inter = match (form, stated.ffn) {
@@ -1587,7 +1587,7 @@ impl DeviceLayer<'_> {
         }
         if let Some(&(first, inter)) = narrow.first() {
             eprintln!(
-                "[stated] held BF16 experts (D243): {} layer(s) from layer {first} keep the token \
+                "[stated] held BF16 experts (D243: one expert arithmetic at every row count): {} layer(s) from layer {first} keep the token \
                  passes: the grouped tile takes hidden {} and expert widths in steps of 32, and \
                  layer {first}'s is {inter}",
                 narrow.len(),
@@ -1930,7 +1930,7 @@ impl DeviceLayer<'_> {
         // and the block-scaled expert GEMV (GLM's).
         let softmax = values.score_func == "softmax";
         // A layer the softmax or noaux route does not run takes the token route
-        // ([token_route_reason], D214); the scaled route's own facts are its attach's.
+        // ([token_route_reason]); the scaled route's own facts are its attach's.
         let cuda = self.cuda;
         let world = self.routed_geometry.world;
         let dim = self.dim;
@@ -2059,7 +2059,7 @@ impl DeviceLayer<'_> {
             }
         };
         let mut layers = Vec::with_capacity(values.n_layers);
-        // The routed layers that take the token route, and why (D214).
+        // The routed layers that take the token route, and why.
         let mut token_layers: Vec<(usize, String)> = Vec::new();
         let mut any_absorbed = false;
         let mut any_indexer = false;
@@ -2569,7 +2569,7 @@ impl DeviceLayer<'_> {
         let any_token = !token_layers.is_empty();
         if let Some((first, reason)) = token_layers.first() {
             eprintln!(
-                "[stated] token route (D214): {} routed layer(s) from layer {first}: {reason}",
+                "[stated] token route: {} routed layer(s) from layer {first}: {reason}",
                 token_layers.len()
             );
         }
@@ -2871,7 +2871,7 @@ impl DeviceLayer<'_> {
                 .with_copy(cuda, TiledMatrix::whole(head.ptr, None, rows, self.dim))?;
         }
         eprintln!("[stated] {}", self.dense.borrow().summary());
-        // A chunk that keeps a step's bits (`prefill.row_invariant`, D250) is honoured where
+        // A chunk that keeps a step's bits (`prefill.row_invariant`, D250: Laguna's chunks keep an exact step's bits) is honoured where
         // every body a chunk runs computes a row the same at every row count: chunks kept whole
         // (the plain residual), grouped-query mixers without an indexer, no PLE branch, and
         // experts on the token route's held passes. Anything else is refused by name rather than
@@ -3778,7 +3778,7 @@ impl DeviceLayer<'_> {
         let eps = crate::plan::description().values().norm_eps as f32;
         // The low-rank mix's projections take the bulk tiles on a prompt chunk, as the crate's
         // mixer did (its GEMM past the row GEMV's batch), and keep the row GEMV's bits on a
-        // decode or verify pass at any row count ([Self::stated_tiles], D144). The manifold mix's
+        // decode or verify pass at any row count ([Self::stated_tiles]). The manifold mix's
         // takes the bulk route past the row GEMV's batch, as the crate's mixer did (`gemv`,
         // which is the bulk GEMM past eight rows): the skinny kernel over its few outputs.
         let tiles = self.stated_tiles(state, n);
@@ -3981,7 +3981,7 @@ impl DeviceLayer<'_> {
                 self.rows_dump(dir, &name, &[("out", b.reduced, n * dim * 2)], 0, n)?;
             }
             // The sum arrives on the BF16 wire: the manifold leave rounds the stream to the
-            // producer's BF16, the low-rank one keeps its f32 stream (D128's wire half).
+            // producer's BF16, the low-rank one keeps its f32 stream (the TP wire half of BF16 where the producer is BF16, D128).
             match (&stated.residual, state.mix) {
                 (StatedResidual::Manifold(mixer), RowsMix::Manifold(rows_mix)) => mixer.leave(
                     &mix_cx,
@@ -4055,7 +4055,7 @@ impl DeviceLayer<'_> {
     /// before the block's first mix, as the host walk and the crate add it. The rows' looked-up
     /// codes were staged by [Self::ple_set_rows]; a pass whose rows were not is refused by name.
     /// The projections keep the row GEMV's bits on a decode or verify pass at any row count and
-    /// take the bulk tile only on a prompt chunk ([Self::stated_bulk], D143), and keep their f32
+    /// take the bulk tile only on a prompt chunk ([Self::stated_bulk]), and keep their f32
     /// output unheld (the producer's f32 branch) unless the stream is typed. A pass longer than [PLE_CHUNK] walks it a chunk at a
     /// time, each piece's convolution resuming from the lane's history (a verify pass, which
     /// keeps snapshots, is never that long).
@@ -4108,7 +4108,7 @@ impl DeviceLayer<'_> {
         // A stated BF16 stream runs the branch in the producer's types (doc 09 N3): the
         // projections held, the rest in PleLayer's typed kernels. A prompt chunk takes the bulk
         // tiles; a decode or verify step keeps the row GEMV's bits at any row count, so a lane's
-        // rows do not change with the lanes stepped beside it (doc 09 D143).
+        // rows do not change with the lanes stepped beside it.
         let typed = values.stated().bf16_stream;
         let tiles = self.stated_tiles(state, n);
         let linear = |matrix: TiledMatrix| TiledLinear {
@@ -4829,7 +4829,7 @@ impl DeviceLayer<'_> {
                         // The layer's own rule on the shared router, the token passes of its
                         // form (each slot's down row weighted), the shared expert (zero where the
                         // layer has none) and its gate's logit, the f32 combine, then the one
-                        // narrow onto the BF16 wire (D214). On a BF16 stream the held passes
+                        // narrow onto the BF16 wire. On a BF16 stream the held passes
                         // leave each slot's row BF16 and unweighted, and the held combine weighs
                         // them, sums them in ascending expert order, adds the shared row in BF16
                         // and writes the wire itself.
@@ -5160,7 +5160,7 @@ impl DeviceLayer<'_> {
                             };
                             return run().map_err(what);
                         }
-                        // A prompt chunk's plain FP8 experts on the grouped MMA (D95): each
+                        // A prompt chunk's plain FP8 experts on the grouped MMA: each
                         // expert's weights read once for the chunk's slots, each slot's down row
                         // weighted as the token passes weigh it, then the shared expert, its
                         // gate's logit and the f32 combine over every row at once.

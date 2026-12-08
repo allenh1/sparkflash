@@ -22,7 +22,7 @@
 // The weight format is a template parameter, so the same body serves
 //   * BF16 weights (GLM's dense BF16 projections),
 //   * E4M3 weights with one block scale a 128 x 128 tile, where the scale is f32 (GLM) or
-//     __nv_bfloat16 (Qwen's FP8 release) - typed, never indexed by byte (D88).
+//     __nv_bfloat16 (Qwen's FP8 release) - typed, never indexed by byte.
 //
 // Qwen's NVFP4 experts keep their own bulk_moe_body: this body has no E2M1 weight form, because
 // that body applies the per-tensor scale to a bf16 weight where the scalar decoder applies it in
@@ -145,7 +145,7 @@ __device__ __forceinline__ uint32_t block_wide_a_off(uint32_t row, uint32_t chun
 
 
 // The block scale of a tile as f32, whatever dtype the release stores it in: GLM's E4M3
-// release keeps one f32 a 128 x 128 tile, Qwen's FP8 release one __nv_bfloat16 (D88).
+// release keeps one f32 a 128 x 128 tile, Qwen's FP8 release one __nv_bfloat16.
 // An output a held projection keeps: rounded to BF16 as the separate rounding pass (draft_round)
 // rounds it, so a body that rounds on its store writes that pass's bits.
 __device__ __forceinline__ float spm_held(float value) {
@@ -227,7 +227,7 @@ __device__ __forceinline__ void shared_prefill_mma_body(
 
     const uint8_t *w_grp = w + group * w_grp_stride;
     // ws_grp_stride is a count of ScaleT elements, not bytes: GLM's f32 tile scales and Qwen's
-    // bf16 ones are both addressed typed (D88).
+    // bf16 ones are both addressed typed.
     const ScaleT *ws_grp =
         ws == nullptr ? nullptr
                       : reinterpret_cast<const ScaleT *>(ws) + group * ws_grp_stride;

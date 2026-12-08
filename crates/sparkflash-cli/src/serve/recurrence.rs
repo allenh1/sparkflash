@@ -414,7 +414,7 @@ mod group {
             descriptor,
             seam,
             reply,
-            // Dory keeps today's sampling (D172).
+            // Dory keeps today's sampling (D172: Dory stays as it is).
             super::super::sampling::todays()?,
             options,
             &banner,

@@ -18,7 +18,7 @@
 Every number in the JSON and Markdown this script writes is a HOST PATH number,
 measured on the development host against the synthetic tiny plan: a reference
 arithmetic exercise with a 128-row vocabulary, no checkpoint, no device, no
-CUDA. It is explicitly UNBARED / diagnostic (D41 has no frozen floor yet), so
+CUDA. It is explicitly UNBARED / diagnostic (the parity bars have no frozen floor yet), so
 the numbers support regression tracking and parity triage; they are not a
 device result, not a model-quality claim, and must never be compared with a GPU
 number or a vLLM number.
@@ -997,7 +997,7 @@ def build_json(
             "host path only: reference CPU arithmetic, no device, no CUDA, no checkpoint",
             "synthetic tiny plan: 128 vocabulary rows; chat and any real-tokenizer text "
             "prompt is refused at prefill, so the parity probes use token-id prompts",
-            "UNBARED / diagnostic: D41 has no frozen floor, so these numbers are for "
+            "UNBARED / diagnostic: the parity bars have no frozen floor, so these numbers are for "
             "regression tracking and parity triage, not a qualification result",
             "TTFT and tokens/s are client-measured over loopback and include queue wait; a "
             "concurrency rung can therefore be slower than its predecessor by design",
@@ -1021,7 +1021,7 @@ def write_markdown(report: dict[str, Any], path: Path) -> None:
     add(
         f"**Label: {report['label']}.** Host path only: reference CPU arithmetic, no device, "
         "no CUDA, no checkpoint. These are not device numbers, not a model-quality result and "
-        "not a qualification claim (the D41 floor is not frozen)."
+        "not a qualification claim (the parity floor is not frozen)."
     )
     add("")
     add("## Identity")

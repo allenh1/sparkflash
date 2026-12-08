@@ -13,7 +13,7 @@
 # limitations under the License.
 """The producer's forward on a ModelOpt NVFP4 release, streamed from the checkpoint.
 
-`producer-capture.py --modelopt {w4a4,w4a16}` runs this (doc 09 N1, D127). The release stores
+`producer-capture.py --modelopt {w4a4,w4a16}` runs this (doc 09 N1, D127: activations follow the release's recipe). The release stores
 its routed experts as NVFP4 (group 16: U8 codes `[out, in/2]`, low nibble the even column; an
 E4M3 scale per 16 columns; an F32 `weight_scale_2`; an F32 `input_scale` per projection) and its
 PLE n-gram table as FP8 shards with one BF16 scale. Widened to BF16 the experts and the table are

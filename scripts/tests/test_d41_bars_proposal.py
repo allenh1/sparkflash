@@ -13,9 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for the task-12 D41 bars proposal and its dry-run helpers.
+"""Unit tests for the task-12 parity bars proposal and its dry-run helpers.
 
-No GPU, no network, no device: the committed proposal fixture is checked against the D41 derivation
+No GPU, no network, no device: the committed proposal fixture is checked against the parity derivation
 rule, the gate loader must refuse status proposal, and the dry-run helpers are tested on tiny inputs.
 """
 

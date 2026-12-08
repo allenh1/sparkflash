@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Media this engine does not serve: video and audio content parts (doc 11 V2, D217).
+//! Media this engine does not serve: video and audio content parts (doc 11 V2).
 //!
 //! The engine serves text and images. A request whose messages carry a video or audio part is
 //! refused at the router, by the part's type and where it sits, for every release, before a

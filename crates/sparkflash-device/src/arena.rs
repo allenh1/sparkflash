@@ -905,7 +905,7 @@ pub fn released_tiled_operand(dtype: &str, group: ResidentGroup) -> bool {
 /// shared expert. Every other group keeps its stored rows, whatever its format.
 ///
 /// The group is the layout row's statement ([crate::resident::layout_class]), so this reads which
-/// body the row says reads the tensor, not its name (D198): an MTP stage's projections are filed
+/// body the row says reads the tensor, not its name: an MTP stage's projections are filed
 /// as attention and shared-expert rows and tiled, its heads as `mtp-heads` and read stored.
 #[must_use]
 pub fn b12x_group(group: ResidentGroup) -> bool {

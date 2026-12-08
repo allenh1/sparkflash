@@ -185,7 +185,7 @@ A name the probe did not match is refused, so the section cannot override the te
 
 ## The image section
 
-`[image]` states the image processor facts only the producer's code gives (doc 11 V1a, D212):
+`[image]` states the image processor facts only the producer's code gives (doc 11 V1a):
 how the canvas is planned, the normalisation's arithmetic, the fill, the alpha rule and the
 span's shape. The tower's patch, merge and frames are `vision_config`'s, never repeated here.
 

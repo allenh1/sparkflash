@@ -67,12 +67,12 @@ pub const USAGE: &str = "sparkflash device-chain --run-stage attn-operands (--te
 
 /// The checkpoint's native dense projection kernel family (wq_a, wkv, wq_b, wo_b): E4M3
 /// activation codes with ue8m0 block-32 scales against B12x E4M3 weights, f32 accumulate, bf16
-/// output (D39 rule 1; docs/archive/build/native-kernel-arithmetic-audit.md section 2.1).
+/// output (the released W8A8 rule, D39; docs/archive/build/native-kernel-arithmetic-audit.md section 2.1).
 pub fn kernel_dense() -> &'static str {
     crate::plan::handles().dense_fallback
 }
 /// The BF16-activation grouped wo_a kernel: the released rule's native projection for wo_a only
-/// (D39 task-29 note).
+/// (native arithmetic, D39).
 pub const KERNEL_WO_A: &str = "b12x_bf16a_mxfp8w_wo_a_sm121";
 /// The released plan fingerprint at world 4, from the 2026-10-20 bind window's chain log.
 pub const RELEASED_PLAN_HASH: u64 = 0x9a59_035f_c407_76c8;
@@ -676,7 +676,7 @@ fn evaluate(
             "stored": blocked.len(),
             "blocked": &blocked,
             "activation_dtype": "BF16",
-            "note": "the chain-native path feeds these projections BF16 activations on the D37 bf16a kernels; the weights are the checkpoint's B12x-tiled F8_E4M3 codes and F8_E8M0 grids, read from the arena with no repack",
+            "note": "the chain-native path feeds these projections BF16 activations on the bf16a kernels; the weights are the checkpoint's B12x-tiled F8_E4M3 codes and F8_E8M0 grids, read from the arena with no repack",
         },
         "operands": rows.iter().map(|row| json!({
             "projection": row.leaf,

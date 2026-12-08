@@ -177,7 +177,7 @@ const ROTATION_BYTES_PER_LAYER: usize = WINDOW_CODES_BYTES + WINDOW_SCALES_BYTES
 const ROTATION_BYTES_PER_STEP: usize = ROTATION_BYTES_PER_LAYER * NUM_HIDDEN_LAYERS;
 
 /// Byte length of the released golden fixture. A fixture with the same schema but different weights
-/// is not the D25 truth, so the loader pins its size and hash before any comparison.
+/// is not the golden fixture's truth (D25), so the loader pins its size and hash before any comparison.
 const EXPECTED_FIXTURE_BYTES: usize = 2_536_194;
 /// sha256 of the released golden fixture (D25). Pinned by `load_fixture`.
 const EXPECTED_FIXTURE_SHA256: &str =

@@ -27,7 +27,7 @@
 //!     routed sum / shared-add epilogue (b12x_mxfp4_moe_sm121's job).
 //!
 //! Activation stand-in: the released embed.weight rows 0..tokens, bf16-rounded and quantised with
-//! the D8 quantiser (m4_quant::act_quant_fp8_row), exactly as mega_mhc_sm121 leaves the ffn block
+//! the ceil-rule quantiser (D23) (m4_quant::act_quant_fp8_row), exactly as mega_mhc_sm121 leaves the ffn block
 //! input. It is a stand-in for the post-attention hidden, reported as such, never as layer text.
 //!
 //! Weight slice: the checkpoint stores each routed expert's w1/w3 as I8 [2304, 2560] (packed FP4,
@@ -361,7 +361,7 @@ fn run() -> Result<(), String> {
     let mut snap = Snapshot::open(&args.checkpoint)?;
     println!("checkpoint: {}", args.checkpoint.display());
 
-    // Activation stand-in: released embed rows, bf16-rounded, quantised with the D8 quantiser.
+    // Activation stand-in: released embed rows, bf16-rounded, quantised with the ceil-rule quantiser (D23).
     let mut act_fp8 = Vec::with_capacity(args.tokens * twin::HIDDEN);
     let mut act_scales = Vec::with_capacity(args.tokens * twin::SCALE_ROW_BYTES);
     let mut block_activation: Vec<Vec<f32>> = Vec::with_capacity(args.tokens);
@@ -373,7 +373,7 @@ fn run() -> Result<(), String> {
         block_activation.push(row_f32);
     }
     println!(
-        "activation stand-in: {} released embed rows x {} values, D8-quantised to E4M3 + {} ue8m0 \
+        "activation stand-in: {} released embed rows x {} values, ceil-rule-quantised to E4M3 + {} ue8m0 \
          scales per row ({} + {} bytes)",
         args.tokens,
         twin::HIDDEN,

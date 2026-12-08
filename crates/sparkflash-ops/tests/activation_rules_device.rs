@@ -12,12 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The experts' activation rules on the device (doc 09 D127) equal the host's bit for bit on the
+//! The experts' activation rules on the device (D127: activations follow the release's recipe) equal the host's bit for bit on the
 //! same rows: `epilogue_quantize_nvfp4_rows` against `sparkflash_weights::quant::four_over_six_row`
 //! (the row's own maximum and a folded one), `epilogue_quantize_mxfp8_rows` against
 //! `mxfp8_activation_row`, `epilogue_quantize_nvfp4_static_rows` against `nvfp4_static_row`
 //! (doc 09 N3, wide and typed), the MMA's two BF16 planes, and `epilogue_amax_fold` against the
-//! maximum. The second shape holds Inkling's seams with the rule off on both sides (D133), where
+//! maximum. The second shape holds Inkling's seams with the rule off on both sides (D133: Inkling's seams held with wide expert activations), where
 //! a BF16 ulp the rule turns into a whole FP4 step cannot hide a wiring fault; this test is what
 //! holds the rule itself.
 

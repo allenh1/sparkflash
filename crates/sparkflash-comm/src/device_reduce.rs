@@ -68,15 +68,15 @@
 //!
 //! ## Arithmetic, stated honestly
 //!
-//! The reduce is NCCL's ncclSum over ncclBfloat16. Under D54 that is the declared tolerance arm: a
+//! The reduce is NCCL's ncclSum over ncclBfloat16. Under the numerical gate (D54) that is the declared tolerance arm: a
 //! four-rank sum with the same bf16 output rounding as the host reduce, up to the order of the
 //! additions inside NCCL's ring. It is NOT the canonical (bit-identical) path, which exists in
 //! crate::reduce and is what crate::tcp and the one-shot RDMA path replay. The measured deviation of
 //! the same payload against the canonical f32-accumulate reduce is what scripts/gpu-reduce-bench.sh
-//! reports (differing elements and max ULP), and the D54 logits bars are the acceptance criterion,
+//! reports (differing elements and max ULP), and the numerical gate's logits bars are the acceptance criterion,
 //! not this wrapper's opinion.
 //!
-//! ## Tolerance-arm declaration (D54), written before any number exists
+//! ## Tolerance-arm declaration (D54: the numerical correctness gate), written before any number exists
 //!
 //! The arm is: a four-rank bf16 Sum all-reduce on NCCL - one f32 accumulation per element and one
 //! bf16 round on the result - over the same exchange payload, between the same four peers, in the
@@ -89,7 +89,7 @@
 //! fixture's tightest top1-top2 margin, 0.0038 nats at position 4, as the position that decides it.
 //!
 //! NCCL's reduce order inside its ring is not the canonical rank order. That is the arm, not a
-//! defect: D54 admits it, the bench measures its deviation, and any claim beyond the declared bars
+//! defect: the numerical gate admits it, the bench measures its deviation, and any claim beyond the declared bars
 //! would have to go back through the canonical path instead.
 //!
 //! ## The declared S1 host-bridge exception (typed, counted, opt-in, never a fallback)
@@ -122,7 +122,7 @@
 //!
 //! Arithmetic: the host reduce is the canonical rank-order f32-accumulate-then-round path
 //! ([`crate::reduce`]), so this arm is the strict-mode arithmetic rather than the NCCL arm's ring
-//! order; D54's declared tolerance is over-satisfied by construction, and the cost is the two PCIe
+//! order; the numerical gate's declared tolerance is over-satisfied by construction, and the cost is the two PCIe
 //! copies plus the blocking exchange. It exists for an S1 run that cannot start the device arm, not
 //! as a performance path, and it is never enabled by default.
 //!
@@ -143,7 +143,7 @@ use crate::nccl::{
 
 /// Which transport the layer's cross-rank all-reduce uses.
 ///
-/// Both arms sit behind the same DeviceReduce API and the same D54 tolerance declaration; only the
+/// Both arms sit behind the same DeviceReduce API and the same numerical-gate tolerance declaration; only the
 /// wire changes. The arm is chosen once at init and never switched mid-run, so a run's numbers
 /// always belong to one transport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

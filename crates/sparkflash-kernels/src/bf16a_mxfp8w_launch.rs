@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Typed launch capability of the BF16-activation MXFP8 dense projection
-//! (`kernels/b12x_bf16a_mxfp8w_dense_sm121.cu`), the D37 precision-first variant of the dense
+//! (`kernels/b12x_bf16a_mxfp8w_dense_sm121.cu`), the precision-first variant of the dense
 //! MXFP8 GEMM.
 //!
 //! The argument array is the kernel declaration's parameter list in order - four device pointers,

@@ -206,7 +206,7 @@ pub(crate) fn absorbed_attention_forward(
     let scale = inverse_sqrt(head_dim + config.rope_head_dim);
     let mut mixed_heads = vec![0.0f32; positions * heads * value_dim];
     if latent_form.expanded {
-        // The producer's own order (D125's parity mode): every cached position's latent is
+        // The producer's own order (the parity mode of the allowed absorb reorder, D125): every cached position's latent is
         // expanded through `wkv_b` once into per-head keys and values, and each lands in the
         // producer's type, BF16, because `kv_b` is a module output. The absorbed form below is
         // the same linear map evaluated in another order; it never makes these two roundings.

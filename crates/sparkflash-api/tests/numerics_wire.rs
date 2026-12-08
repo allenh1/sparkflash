@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The wire surface the numerics policy relies on (docs/NUMERICS.md, DECISIONS.md D67).
+//! The wire surface the numerics policy relies on (docs/NUMERICS.md, D67).
 //!
 //! A reference capture identifies every token by id (`return_tokens_as_token_ids`), scores a
 //! frozen sequence by teacher forcing (`forced_tokens`), and reads which declared arithmetic

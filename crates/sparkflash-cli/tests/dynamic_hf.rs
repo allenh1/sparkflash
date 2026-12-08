@@ -24,7 +24,7 @@
 //! and completes a `/v1/chat/completions` request. The base's group needs a CUDA host; the
 //! cluster gates it.
 //!
-//! D89: the child's `HF_HUB_CACHE` is pinned to the fixture, so the test cannot read or write
+//! The child's `HF_HUB_CACHE` is pinned to the fixture, so the test cannot read or write
 //! the operator's cache.
 
 #[path = "support/chatml.rs"]

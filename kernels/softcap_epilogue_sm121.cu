@@ -33,7 +33,7 @@
 // vocabulary, in BF16, so the sampler never sees a padded row.
 //
 // The activation rules are the release's `required_activation_quantization` for its experts'
-// inputs (doc 09 D127): on an NVFP4 layer a per-row global 1536 / amax and one E4M3 scale a
+// inputs (D127: activations follow the release's recipe): on an NVFP4 layer a per-row global 1536 / amax and one E4M3 scale a
 // 16-element block, chosen between the /6 and /4 candidates by the smaller summed error after
 // the E2M1 round trip (ties keep /6); on an MXFP8 layer one ceiled ue8m0 scale a 32-element
 // block. They run as fake quantization: each row becomes the value its codes decode to, times
@@ -504,7 +504,7 @@ extern "C" __global__ void __launch_bounds__(EPILOGUE_BLOCK) epilogue_join_piece
 }
 
 // ---------------------------------------------------------------------------------------------
-// The release's expert activation rules (doc 09 D127), as fake quantization in f32: each row is
+// The release's expert activation rules (D127: activations follow the release's recipe), as fake quantization in f32: each row is
 // replaced by the value its quantized form decodes to, which the expert walks read unchanged.
 // sparkflash_weights::quant::{four_over_six_row, mxfp8_activation_row} are the definition; these
 // kernels equal them bit for bit. A row is read and written in one of three forms: f32
@@ -814,7 +814,7 @@ extern "C" __global__ void __launch_bounds__(EPILOGUE_QUANT_BLOCK) epilogue_quan
 
 // ---------------------------------------------------------------------------------------------
 // The same two rules written as the quantized form itself, for the block-scaled tensor-core
-// passes (bulk_moe_*_nvf4 / _mxf8, doc 09 D156): the codes, the block scales and (NVFP4) the
+// passes (bulk_moe_*_nvf4 / _mxf8): the codes, the block scales and (NVFP4) the
 // row's outer scale, whose product is the value epilogue_quantize_*_rows writes. One block a row.
 //
 //   epilogue_pack_nvfp4_rows(x, x_plane, in_planes, amax, codes, scales, outer, rows, width,

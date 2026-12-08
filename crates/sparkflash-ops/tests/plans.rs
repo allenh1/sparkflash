@@ -767,7 +767,7 @@ fn norm_rope_activation_and_quantize_resolve_their_own_parts() {
     );
 
     // At 4,096 wide the canonical body compiled at that width answers before the run-time
-    // bodies whose rule only bounds it: no requirement names its release (D209).
+    // bodies whose rule only bounds it: no requirement names its release.
     let wide_mlp = synthetic(Part::Activation, 4096, 3072, 1, Precision::Bf16);
     let activation =
         ActivationPlan::new(CTX, &wide_mlp, ActivationKind::SwiGlu, 1, 3072, StreamId(0))
@@ -898,7 +898,7 @@ fn the_combine_is_reachable_for_every_arm_shape() {
     let mut glm = glm;
     glm.geometry.top_k = 8;
     // The canonical combine takes its width and top-k at run time and answers GLM's shape too;
-    // no requirement names its release (D209).
+    // no requirement names its release.
     let combine =
         ExpertCombinePlan::new(CTX, &glm, 8, DType::F32, StreamId(0)).expect("GLM combine");
     assert_eq!(
@@ -1296,7 +1296,7 @@ fn the_glm_plan_sizes_the_head_from_the_checkpoint_s_vocabulary() {
 /// The GLM tower's parts resolve to bodies of GLM's own image where its description states
 /// constants the shared rows refuse (two temporal frames, a q/k norm the caller applies, the
 /// clamped SwiGLU, and a 2 x 2 merge). Its plain 2D rotary is the canonical image's
-/// `opt_vision_rope`, compiled at the tower's widths: the shape, not the release, answers (D209).
+/// `opt_vision_rope`, compiled at the tower's widths: the shape, not the release, answers.
 #[test]
 fn the_glm_tower_resolves_to_glm_bodies() {
     let glm = arm(GLM, 4);

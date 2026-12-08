@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The held BF16 routed experts on the device (doc 12 L4, D243): the grouped MMA walk
+//! The held BF16 routed experts on the device (doc 12 L4, D243: one expert arithmetic at every row count): the grouped MMA walk
 //! ([GroupedTokenExperts] in its [GroupedTokenForm::Bf16Held] form) and the token passes
 //! (`token_expert_*_bf16_held`) against a host walk of the same BF16 values in the producer's
 //! types. Each slot's gate and up sums are rounded to BF16 (clamped where the release clamps),
@@ -34,9 +34,9 @@
 //!
 //! [ROW_BAR] was one BF16 ulp before the first run, on the premise that a gate one ulp apart
 //! moves its down row by much less than a step. The rank shape's grouped walk at 64 rows had a
-//! row at 1.31 ulps (D243): when one activation dominates a slot's row, as a large SwiGLU output
+//! row at 1.31 ulps (D243: one expert arithmetic at every row count): when one activation dominates a slot's row, as a large SwiGLU output
 //! does, a sum's order that tips its gate across a BF16 step moves the whole row by up to that
-//! step, and the row's own rounding adds up to half an ulp more. The bar is two ulps, as D242
+//! step, and the row's own rounding adds up to half an ulp more. The bar is two ulps, as Laguna's attention bar (D242)
 //! holds the attention body's rows; the bit-equal share is unchanged.
 //!
 //! `bf16_grouped_bench` (ignored) times both walks on the release's rank share.

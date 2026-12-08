@@ -16,7 +16,7 @@
 """D38 vLLM recapture: a measured, reproducible baseline from a live OpenAI-compatible endpoint.
 
 WHY THIS EXISTS
-    D52 (2026-10-21) parked the decode-mode vLLM recapture, but replacing vLLM needs a real
+    The 2026-10-21 interim relaxation parked the decode-mode vLLM recapture, but replacing vLLM needs a real
     comparison, so a live four-node TP4 deployment serving deepseek-v4.1-flash is the recapture
     opportunity. This script captures that deployment as evidence instead of prose: per-request
     client-measured TTFT and decode tok/s, generated tokens and their logprobs, prompt logprobs
@@ -36,14 +36,14 @@ HONESTY RULES (enforced by the document this script writes)
       before and after every request; a capture taken while other streams are running is
       latency-under-load and is labelled as such. This script never touches the server state (no
       stop/restart/config change) and sends only a small, fixed number of short requests.
-    * No token-equality claim (D39) and no tok/s claim about SparkFlash: the only numbers here
+    * No token-equality claim (D39: native arithmetic, numeric acceptance) and no tok/s claim about SparkFlash: the only numbers here
       are vLLM's.
 
 WHAT IS MEASURED
-    canonical prompt  : b69-fixture-130 - the frozen 130-token D41/D48 prompt, max_tokens 9 (the
+    canonical prompt  : b69-fixture-130 - the frozen 130-token parity and step-budget (D48) prompt, max_tokens 9 (the
                         D38 nine-position token row / D48 nine-token row), 3 samples.
-    d41 control prompt: the D41 plan's idle-A-repeat-139 request rep-139-0, same recipe with
-                        max_tokens 9 (D41's own recipe uses max_tokens 1 for prompt_logprobs;
+    d41 control prompt: the parity capture plan's idle-A-repeat-139 request rep-139-0, same recipe with
+                        max_tokens 9 (the parity capture's own recipe uses max_tokens 1 for prompt_logprobs;
                         generating tokens is required for a decode row, so the deviation is
                         recorded in the row), 3 samples.
     steady-state      : b69-fixture-130 again with max_tokens 64, 3 samples, labelled
@@ -94,7 +94,7 @@ DEFAULT_SEED = 20261021
 DEFAULT_LOGPROBS = 5
 DEFAULT_SSH_TIMEOUT_S = 15.0
 
-#: D38 root: the released snapshot the fixture, the device engine and the frozen D41 oracle use.
+#: D38 root: the released snapshot the fixture, the device engine and the frozen parity oracle use.
 D38_RELEASED_ROOT = "1bae0e1088993b9b82de08f59de5be5a34e42170"
 #: The deployment observed on 2026-10-21 (serving-readiness.md 5.1: "not a parity target").
 KNOWN_FINETUNE_ROOT = "12d58ad0878b5008e80d720251adb969a0069412"
@@ -123,7 +123,7 @@ METRIC_COUNTERS = (
     "vllm:spec_decode_num_accepted_tokens_total",
 )
 
-#: Prompts are token-id lists on purpose: the fixture and the D41 plan pin integers, so the
+#: Prompts are token-id lists on purpose: the fixture and the parity capture plan pin integers, so the
 #: capture does not depend on a tokenizer version (and cannot silently re-tokenise the prompt).
 PROMPT_SPECS = (
     {
@@ -132,7 +132,7 @@ PROMPT_SPECS = (
         "source": {"kind": "fixture", "path": FIXTURE_PATH, "prompt_key": "prompt_tokens"},
         "max_tokens": 9,
         "samples": 3,
-        "label": "MEASURED-CLIENT canonical prompt (D41/D48 130-token prompt, D38 nine-position row)",
+        "label": "MEASURED-CLIENT canonical prompt (the 130-token parity and step-budget prompt, D38 nine-position row)",
     },
     {
         "id": "d41-repeat-139",
@@ -145,7 +145,7 @@ PROMPT_SPECS = (
         },
         "max_tokens": 9,
         "samples": 3,
-        "label": "MEASURED-CLIENT D41 repeat-block prompt (max_tokens 9 vs D41 recipe's 1: decode row)",
+        "label": "MEASURED-CLIENT parity repeat-block prompt (max_tokens 9 vs the parity capture recipe's 1: decode row)",
     },
     {
         "id": "b69-fixture-130-steady",
@@ -153,12 +153,12 @@ PROMPT_SPECS = (
         "source": {"kind": "fixture", "path": FIXTURE_PATH, "prompt_key": "prompt_tokens"},
         "max_tokens": 64,
         "samples": 3,
-        "label": "MEASURED-CLIENT diagnostic steady-state row (longer window; not a D41/D48 row)",
+        "label": "MEASURED-CLIENT diagnostic steady-state row (longer window; not a parity or step-budget row)",
     },
 )
 
 #: Natural-language prompt_logprobs probes. These are the degeneracy / usable-oracle test: the
-#: D41/D48 fixture prompt is random token ids, so it can never be that test.
+#: parity and step-budget (D48) fixture prompt is random token ids, so it can never be that test.
 NATURAL_PROMPTS = (
     {"id": "nl-capital", "text": "The capital of France is"},
     {"id": "nl-rust", "text": "In Rust, the borrow checker rejects this code because:"},
@@ -456,7 +456,7 @@ def git_provenance() -> dict:
 
 
 def load_fixture_prompt(path: str) -> tuple[list[int], dict]:
-    """Load and validate the frozen 130-token prompt from the D38/D41 fixture."""
+    """Load and validate the frozen 130-token prompt from the released-root parity fixture (D38)."""
     sha = sha256_file(path)
     with open(path, "r", encoding="utf-8") as handle:
         fixture = json.load(handle)
@@ -484,7 +484,7 @@ def load_fixture_prompt(path: str) -> tuple[list[int], dict]:
 
 
 def load_d41_prompt(path: str, block_id: str, request_id: str) -> tuple[list[int], dict]:
-    """Load one pinned token-id prompt from the frozen D41 capture plan."""
+    """Load one pinned token-id prompt from the frozen parity capture plan."""
     with open(path, "r", encoding="utf-8") as handle:
         plan = json.load(handle)
     for block in plan.get("blocks", []):
@@ -1071,7 +1071,7 @@ def root_check(models_document: dict, expect_root: str) -> dict:
             if met
             else (
                 "served root is NOT the released snapshot: this is a DEPLOYMENT baseline. It "
-                "cannot be joined to the frozen D41/D38 released-root oracle; distributional "
+                "cannot be joined to the frozen released-root parity oracle (D38); distributional "
                 "parity needs a capture on the released snapshot, which needs a GPU window "
                 "(vLLM restart under Lead authorization)."
             )
@@ -1173,8 +1173,8 @@ def write_markdown(document: dict, out_md: str) -> None:
     )
     lines.append("")
     lines.append(
-        "D52 is in force: this is a PERF row, not a gate row. No token-accuracy, tok/s, TTFT or "
-        "gate-validity claim is made from it (docs/DECISIONS.md D52 item 3). The released-root "
+        "The 2026-10-21 interim relaxation is in force: this is a PERF row, not a gate row. No token-accuracy, tok/s, TTFT or "
+        "gate-validity claim is made from it (the 2026-10-21 interim relaxation, item 3). The released-root "
         "parity programme is documented in docs/archive/build/ws-g-vllm-parity-plan-20261021.md and stays "
         "parked until the Lead authorises a GPU window; this capture is the deployment reference "
         "that work will replace, not a substitute for it."
@@ -1377,7 +1377,7 @@ def write_markdown(document: dict, out_md: str) -> None:
     lines.append("## Prompt self-consistency: random-token fixture vs natural language")
     lines.append("")
     lines.append(
-        "The D41/D48 130-token fixture prompt is 130 RANDOM token ids (seed 7; task32-root-cause.md "
+        "The parity and step-budget (D48) 130-token fixture prompt is 130 RANDOM token ids (seed 7; task32-root-cause.md "
         "says so explicitly). On a random-token continuation a correct model assigns the actual "
         "next token a low logprob and a large rank, so the fixture row below is EXPECTED behaviour "
         "and is NOT evidence of degeneracy or of an unusable oracle. The natural-language rows are "
@@ -1879,11 +1879,11 @@ def main(argv: list[str] | None = None) -> int:
         "non_claims": [
             "no SparkFlash number: this host has no GPU and the deployment holds the cards (see "
             "node GPU rows), so every SparkFlash comparison row is NOT-MEASURED here",
-            "no token-equality gate (D39): reference-token agreement is a diagnostic only",
+            "no token-equality gate (D39: native arithmetic, numeric acceptance): reference-token agreement is a diagnostic only",
             "no clean single-stream baseline when load_conditions.verdict is UNDER-LOAD: "
             "num_requests_running is recorded around every request",
-            "no D41/D48 gate: gate_eligible is false when the served root is not the released "
-            "snapshot, and no D41 bars file exists",
+            "no parity or step-budget (D48) gate: gate_eligible is false when the served root is not the released "
+            "snapshot, and no parity bars file exists",
             "the 130-token fixture prompt is 130 RANDOM token ids (seed 7): a low target logprob "
             "or a huge target rank on it is EXPECTED of a correct model and is NOT evidence of "
             "degeneracy; only the natural-language prompt_logprobs rows test that",
@@ -1907,7 +1907,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  not gate-eligible: {reason}")
     if not root["met"]:
         print(
-            "LABEL: LIVE-DEPLOYMENT-BASELINE (not a D38/D41 parity row; released-root capture "
+            "LABEL: LIVE-DEPLOYMENT-BASELINE (not a released-root parity row (D38); released-root capture "
             "needs a GPU window)"
         )
     return 1 if failed_samples else 0

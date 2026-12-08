@@ -47,7 +47,7 @@
 //!    later step *reads* are reproduced: the window KV through fp8 (model.py:707), the compressed
 //!    latent through fp4 with E4M3 scales (model.py:760), the index keys and queries through fp4
 //!    (model.py:546, 552), and the attention output through fp8 before wo_a (model.py:786-787, the
-//!    in-place quantiser whose values the BF16 einsum reads; D254).
+//!    in-place quantiser whose values the BF16 einsum reads; DeepSeek's released boundaries, D254).
 //! 2. There is no bf16 arithmetic in this crate, so the reference's bf16 roundings of module outputs
 //!    are not reproduced either. The clearest case is the compressor: model.py:446 keeps its weights
 //!    bf16 at ratio 1 and model.py:485 casts the pooled result back, where this is f32 throughout.
@@ -3696,7 +3696,7 @@ fn attention_forward_with(
         true,
     )?;
     // o takes act_quant in place before wo_a: 32-value blocks of each head, ue8m0 scales, E4M3
-    // codes written back as BF16 values (model.py:786-787, 1073; D254).
+    // codes written back as BF16 values (model.py:786-787, 1073; D254: DeepSeek's five released BF16/fp8 boundaries).
     narrow_and_round_trip(
         &mut out[..seqlen * heads * head_dim],
         head_dim,
@@ -4003,7 +4003,7 @@ pub fn dspark_attention_forward(
         true,
     )?;
     // o takes act_quant in place before wo_a: 32-value blocks of each head, ue8m0 scales, E4M3
-    // codes written back as BF16 values (model.py:786-787, 1073; D254).
+    // codes written back as BF16 values (model.py:786-787, 1073; D254: DeepSeek's five released BF16/fp8 boundaries).
     narrow_and_round_trip(
         &mut out[..block_rows * heads * head_dim],
         head_dim,

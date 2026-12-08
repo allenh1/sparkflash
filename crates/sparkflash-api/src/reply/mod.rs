@@ -733,7 +733,7 @@ impl Reply {
     ///
     /// None where the reply has no reasoning block, or where the close is not one token of this
     /// vocabulary: such a decoder does not split by id, as a checkpoint without a `</think>`
-    /// token is served today (D189). The open is None where it alone is not one token.
+    /// token is served today (D189: reasoning splits on the format's own close). The open is None where it alone is not one token.
     #[must_use]
     pub fn reasoning_ids(&self, token_to_id: impl Fn(&str) -> Option<u32>) -> Option<ReasoningIds> {
         let (open_text, close_text) = self.format?.think?;
@@ -746,7 +746,7 @@ impl Reply {
     }
 
     /// The ids of the format's markers that are special tokens of this vocabulary: the ids a
-    /// decode that skips special tokens must still keep for the format's parser (D189).
+    /// decode that skips special tokens must still keep for the format's parser (D189: reasoning splits on the format's own close).
     /// `special_id` names a spelling's id only where the tokenizer marks it special; a marker
     /// that is ordinary text survives the skip and needs no id.
     #[must_use]

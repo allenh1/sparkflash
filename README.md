@@ -388,5 +388,5 @@ contracts too, so `sparkflash-api`'s normal dependency tree no longer contains t
 Engram, KV or the vision crate. `sparkflash-model::backend` names the host execution seam, and
 `sparkflash-serve` now provides a generic `HostDriver` over it; its toy test serves a chat
 completion through the real router without any V4.1 type. The V4.1 reference driver still lives
-in the CLI until the remaining Phase 3 move. D60 in [docs/DECISIONS.md](docs/DECISIONS.md) is the
+in the CLI until the remaining Phase 3 move. The model registry descriptor (D60 in [docs/DECISIONS.md](docs/DECISIONS.md)) is the
 record of how a model pack is built and registered.

@@ -13,11 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""D41 close-margin flip investigation: make the 19 refused flips reviewable.
+"""parity close-margin flip investigation: make the 19 refused flips reviewable.
 
 Why this exists
 ---------------
-The 2026-10-20 idle-only D41 capture was refused by scripts/d41_floors.py with 19 rank-1 flips
+The 2026-10-20 idle-only parity capture was refused by scripts/d41_floors.py with 19 rank-1 flips
 above the flat-position threshold (top-1 probability >= 0.05) in the idle_distractor class. A count
 is not an investigation: the next capture window needs the per-flip evidence on one page, or the
 same refusal will recur with no actionable record.
@@ -219,7 +219,7 @@ def investigate(doc: dict, path: str, flat_prob: float, outlier_factor: float) -
 
 def render_markdown(doc: dict) -> str:
     lines = []
-    lines.append("# D41 close-margin flip investigation (" + doc["generated_utc"] + ")")
+    lines.append("# parity close-margin flip investigation (" + doc["generated_utc"] + ")")
     lines.append("")
     lines.append("Status: **" + doc["status"] + "**  ")
     lines.append("Capture: " + doc["capture"]["path"] + "  ")
@@ -279,7 +279,7 @@ def render_markdown(doc: dict) -> str:
 
 
 def parse_args(argv):
-    parser = argparse.ArgumentParser(description="Investigate D41 close-margin rank-1 flips (offline, no GPU)")
+    parser = argparse.ArgumentParser(description="Investigate parity close-margin rank-1 flips (offline, no GPU)")
     parser.add_argument("--capture", required=True, help="sparkflash-d41-capture/1 JSON capture")
     parser.add_argument("--flat-prob", type=float, default=floors.DEFAULT_FLAT_PROB if hasattr(floors, "DEFAULT_FLAT_PROB") else 0.05, help="flat-position threshold (default: the floor tool's 0.05; never widen to pass)")
     parser.add_argument("--outlier-factor", type=float, default=3.0)

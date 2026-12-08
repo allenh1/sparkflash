@@ -19,7 +19,7 @@
 //! `KernelId::RoutedGateUpSwigluSplitK`: the declaration pin, the typed parameter row, the arity
 //! pin, the geometry constants (pinned against the CPU twin), the joined-signature row, the
 //! baseline 20 -> 21 expectation and the documented pin checklist. It is deliberately NOT in
-//! m4_abi.rs: that module family is frozen by D26 (its `KERNELS` table is the six Milestone 4
+//! m4_abi.rs: that module family is frozen by the m4 ABI lint freeze (D26) (its `KERNELS` table is the six Milestone 4
 //! kernels and its source-text scanners are size-ratcheted), which is the same reason
 //! router_abi.rs and routed_gate_up_abi.rs are separate modules. The joined-signature row below is
 //! the m4_abi row in form (`m4_abi::SIGNATURES`' `(file, symbol, "params joined by '; '")`), placed
@@ -33,7 +33,7 @@
 //! * the joined declaration signature, against [SIGNATURE] (a qualifier edit is visible);
 //! * the kernel's constants, against the CPU twin
 //!   ([crate::routed_gate_up_swiglu_splitk_ref]) - the module that defines the arithmetic and the
-//!   D51 tolerance row;
+//!   per-kernel tolerance row (D51);
 //! * the geometry `static_assert`s in the kernel, each evaluated through [Consts].
 //!
 //! What is deliberately NOT pinned here yet: the cubin. [PIN_RECORDED] is false, [CUBIN_BYTES] and
@@ -44,7 +44,7 @@
 //! CUDA host executes, and `the_pin_is_recorded_before_the_manifest_names_it` fails if the manifest
 //! half of that job is applied without the rest.
 //!
-//! Default-off (D51 amendment A, rule 5). The kernel is not wired into any chain by this crate: the
+//! Default-off (reassociation needs a measured tolerance first, D51). The kernel is not wired into any chain by this crate: the
 //! engine and the launch sites belong to the Lead's host-side writer. Even the typed launcher
 //! refuses to run unless the process arms [crate::routed_gate_up_swiglu_splitk_launch::gate_armed],
 //! so nothing can reach the new arithmetic by accident.
@@ -70,7 +70,7 @@ const ACT_HEADER: &str = include_str!("../../../kernels/m4_activation_quant_sm12
 pub const HIDDEN: u32 = 5120;
 /// The routed width per rank before padding (moe_inter_dim 2304 / four ranks).
 pub const WIDTH: u32 = 576;
-/// The padded routed width the activation operand is 640 wide over (D30).
+/// The padded routed width the activation operand is 640 wide over (D30: routed experts split by intermediate width).
 pub const WIDTH_PADDED: u32 = 640;
 /// Routed experts selected per token (config.json num_experts_per_tok).
 pub const TOP_K: u32 = 6;
@@ -156,7 +156,7 @@ pub const PIN_CHECKLIST: [&str; 8] = [
     "4. run scripts/regen-kernel-baseline.sh on the pinned toolkit, append the new kernel line to baseline/kernel_baseline.txt, and move the manifest's entry count to 23 (the header text that says twenty-two becomes twenty-three)",
     "5. fill CUBIN_BYTES, CUBIN_SHA256 and CUBIN_MEMBAR_LINES from that measurement and set PIN_RECORDED = true in the same commit - the_pin_is_recorded_before_the_manifest_names_it fails otherwise",
     "6. raise the expectations that count kernels: tests/kernel_baseline.rs (listed.len() 22 -> 23, the manifest/lookup count 19 -> 20) and this module's BASELINE_ENTRIES_NOW 22 -> 23",
-    "7. re-run the gates (fmt, clippy -D warnings, cargo test --workspace, scripts tests, cargo check -p sparkflash-kernels) and record the cubin sha256 in the D49 pin row",
+    "7. re-run the gates (fmt, clippy -D warnings, cargo test --workspace, scripts tests, cargo check -p sparkflash-kernels) and record the cubin sha256 in the ring-symbol pin row",
     "8. run GPU_VERIFICATION_PLAN on the device and record its rows next to the kernel's tolerance row; only then may a launch site arm the kernel (the Lead's host-side writer owns that edit)",
 ];
 
@@ -164,12 +164,12 @@ pub const PIN_CHECKLIST: [&str; 8] = [
 /// prediction; the CPU arm can produce only the tolerance and the traffic arithmetic.
 pub const GPU_VERIFICATION_PLAN: [&str; 7] = [
     "1. stage the pinned cubin (after PIN_CHECKLIST) under the harness kernel dir and run the m10-shaped gate/up harness with SPARKFLASH_ENABLE_MOE_SPLITK=1; it must print the tolerance row (max/mean deviation against the bit-exact twin) before any timing, and the row must match the CPU arm's declared tolerance",
-    "2. bit-exactness is NOT required of this kernel (D51 amendment A): the pass condition is the declared tolerance in routed_gate_up_swiglu_splitk_ref::DECLARED_TOLERANCE plus the D41 suite row, not the twin's sha",
+    "2. bit-exactness is NOT required of this kernel (a reassociation D51 allows): the pass condition is the declared tolerance in routed_gate_up_swiglu_splitk_ref::DECLARED_TOLERANCE plus the serving-parity suite row, not the twin's sha",
     "3. occupancy sweep: TILE blocks per CTA (1, 2, 4 MX blocks) and a second grid axis over expert slots (grid (tokens, tiles, top_k) with one CTA per expert) - the 20-CTA geometry at TILE=1 is the launch-fusion arm, not the bandwidth arm; record each variant's achieved GB/s",
     "4. record achieved GB/s against the 273 GB/s per-node floor for the whole launch (traffic_bytes = the arguments' own bytes: 6 experts x 2 projections x 576 rows x 2560 B packed weights + 1,105,920 B of weight scales + the activation row + the two outputs), with the percentage, not the time alone",
     "5. compare against the incumbent 12-launch path on the same layer bytes: 8 x routed_gate_up_sm121 + 4 x swiglu_mxfp8_quant_weighted_sm121 device_us from the b68 ledger, and the 12-launch -> 4-launch count change",
     "6. probe run-to-run determinism (the shuffle fold is order-fixed, so two launches on the same inputs must produce the same codes and scales byte for byte) and record the sha of both outputs",
-    "7. run the D41 oracle suite because D51 rule 4 rejects a perf merge that regresses it, and record the logits-bin sha row; a default-on wiring is allowed only after both rows exist (D51 amendment A, rule 5)",
+    "7. run the serving-parity oracle suite because the reassociation rule (D51) rejects a perf merge that regresses it, and record the logits-bin sha row; a default-on wiring is allowed only after both rows exist (D51 amendment A, rule 5)",
 ];
 
 /// Parses the kernel declaration out of the pending source.
@@ -444,7 +444,7 @@ mod tests {
             "regen-kernel-baseline.sh",
             "CUBIN_SHA256",
             "kernel_baseline.rs",
-            "D49 pin row",
+            "ring-symbol pin row",
             "GPU_VERIFICATION_PLAN",
         ] {
             assert!(
@@ -457,7 +457,7 @@ mod tests {
             "tolerance row",
             "273 GB/s",
             "occupancy sweep",
-            "D41 oracle suite",
+            "serving-parity oracle suite",
             "determinism",
         ] {
             assert!(
@@ -480,7 +480,7 @@ mod tests {
         assert_eq!(
             crate::m4_abi::KERNELS.len(),
             6,
-            "the D26-frozen m4_abi table must not grow: a new kernel's row lives in its own module"
+            "the frozen m4_abi table (D26) must not grow: a new kernel's row lives in its own module"
         );
         // And the new KernelId is a new variant, appended rather than substituted.
         use crate::cuda_driver::KernelId;

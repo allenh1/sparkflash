@@ -173,7 +173,7 @@ const EXPECTED: &[(&str, &str)] = &[
         "e9cfd8e75d1272633c2e72b3cc76e99567e2bc8912b960483aed483ad35d54c7",
         "typed_messages",
     ),
-    // DeepSeek-V4.1-Flash-1017's official template (revision 08c8657f, D186) and a fine-tune's.
+    // DeepSeek-V4.1-Flash-1017's official template (revision 08c8657f) and a fine-tune's.
     (
         "95b7033a693b321ceaefb6f89ad07d1e0cf2b095305711f934a4ac649456739d",
         "dsml",
@@ -182,7 +182,7 @@ const EXPECTED: &[(&str, &str)] = &[
         "d959d804d5101b79a49b6ff1bf3c54cd5affa9a5a78c503d925f3090040b31c3",
         "dsml",
     ),
-    // Dory1.0-4B (two revisions; named, not probed, when served: D172).
+    // Dory1.0-4B (two revisions; named, not probed, when served: Dory stays as it is, D172).
     (
         "82753bef5cedc4932c1ed509b5c9a12be680fd86d1adb65bc3f7398d11c8eebc",
         "tool_call_function",

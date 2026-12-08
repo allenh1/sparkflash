@@ -17,7 +17,7 @@
 //! The flat runtime hyperparameters and the released-HF mapping, the storage formats, the tensor
 //! and layer plans, the host reference forward, the checkpoint loader, the sequence fixture, and
 //! the prompt encoding/tokenizer seam (DeepSeek's encoder is a dialect here). The device forward
-//! (`sparkflash-forward`) and the CLI read these. Until N (D237) this crate was named for
+//! (`sparkflash-forward`) and the CLI read these. Until N this crate was named for
 //! DeepSeek V4.1 and re-exported by a facade under this name; the facade is gone.
 
 #![forbid(unsafe_code)]

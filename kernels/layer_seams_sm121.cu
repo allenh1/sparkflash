@@ -63,12 +63,12 @@
 //                    amax is a maximum, so its reduction order cannot change the code; the
 //                    per-element encoder is the same RNE rule the engine's bisection implements.
 //
-// TOLERANCE CLASS (D54). The per-element expressions above are the engine's, spelled with the
+// TOLERANCE CLASS (D54: the numerical correctness gate). The per-element expressions above are the engine's, spelled with the
 // rounding intrinsics so nvcc cannot contract them. What this kernel changes is the REDUCTION
 // ORDER of the sums: the 24 dot products, the projection's sum of squares and the RMSNorm's sum of
 // squares are split across the block's lanes and combined as a tree (see PARALLELISM). f32 addition
 // is not associative, so those sums can differ from the engine's sequential ones in the last bits;
-// the declared comparison class is therefore the D54 tolerance arm, not bit identity:
+// the declared comparison class is therefore the numerical gate's tolerance arm (D54), not bit identity:
 //   * coefficient tables (pre/post/comb): max abs delta <= 1e-4 (the bar the mHC device slice and
 //     mega_mhc_ref already declare for the same coefficient tail);
 //   * the normed/seam rows and 1/rms: last-bits agreement, max abs delta <= 3e-4 in the 1/rms
@@ -607,7 +607,7 @@ extern "C" __global__ void mhc_ffn_seams(
 // by the layout.
 // THE NARROWING IS PART OF THE REFERENCE'S RULE, NOT A FLOURISH. The reference's W8A8 activation is a
 // BF16 module output: it narrows the f32 row to BF16 with RNE and *then* quantises the narrowed
-// values (D39 rule 1; the host arm's `quantise_native_activation` is `bf16_round` followed by
+// values (the released W8A8 rule, D39; the host arm's `quantise_native_activation` is `bf16_round` followed by
 // `quantize_activation_fp8`, and the shared expert's host path narrows the same way). So the amax and
 // the codes here are taken over bf16-representable values; encoding the raw f32 row would encode
 // bytes the reference never had. This is NOT the FFN activation's rule: the reference quantises the
@@ -907,7 +907,7 @@ extern "C" __global__ void mhc_ffn_epilogue(
 // when limit > 0, gate is min(gate, limit) and up is clamped to [-limit, limit]; then
 //   out = silu(gate) * up,  silu(x) = x / (1 + exp(-x)).
 //
-// DECLARED DEVIATIONS, two of them, both inside the D54 f32-reference tolerance arm:
+// DECLARED DEVIATIONS, two of them, both inside the numerical gate's f32-reference tolerance arm (D54):
 //   * the exponential. The host silu calls Rust's exp (glibc expf on this host); the kernel calls
 //     CUDA's expf, a different implementation of the same function, not bit-identical for every
 //     input.
@@ -915,7 +915,7 @@ extern "C" __global__ void mhc_ffn_epilogue(
 //     (tp4_forward.rs:7441-7462, linalg::silu at linalg.rs:1171-1173): a reciprocal rounded, then a
 //     multiply rounded. This kernel divides once, x / (1 + exp(-x)) (__fdiv_rn), so even with an
 //     identical exponential the two round at different points.
-// This row therefore belongs to f32-reference arithmetic with a D54 tolerance, not to a
+// This row therefore belongs to f32-reference arithmetic with a numerical-gate tolerance, not to a
 // bit-identical arm - the first by-construction difference in the default FFN arm, declared here
 // rather than discovered by a logits bar.
 //

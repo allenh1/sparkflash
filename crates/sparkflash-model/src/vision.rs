@@ -263,7 +263,7 @@ pub trait VisionCodec: Send + Sync {
 /// delimiters kept as the span's first and last positions.
 ///
 /// This is how the producers' processors expand an enclosed image: the template writes the
-/// delimiters once and the processor repeats only the placeholder (D211).
+/// delimiters once and the processor repeats only the placeholder.
 ///
 /// # Errors
 /// A refusal when the placeholders and the images differ in number, or a placeholder is not

@@ -109,20 +109,20 @@ or space separated). The alias list is what lets a client configured for another
 asked for. `root` is the `--checkpoint` path when one was declared (and the model id otherwise),
 `checkpoint` carries the same value as its own member, and `build` carries the package version
 plus `SPARKFLASH_BUILD_ID` when an operator set one. A finetune served under the released model's
-id is therefore distinguishable from the released weights (DECISIONS.md D38, D61).
+id is therefore distinguishable from the released weights (vLLM parity only on the same weights, D38; the card names the weights that answered, D61).
 
 The `capabilities` block names the modes the server actually enforces, so an unsupported mode is
 visible before a request rather than as a typed 400 mid-run. On the device path, where the head can
 mask its logits against a schema, `response_format_modes` is `["text", "json_object", "json_schema"]`
 and `tool_choice_modes` is `["auto", "none", "required", "named"]` with `tool_choice_forced: true`;
 a process without the tokenizer's vocabulary table advertises `["text"]`, `["auto", "none"]` and
-`false` instead, because that is all it can guarantee (DECISIONS.md D64).
+`false` instead, because that is all it can guarantee (D64: structured output enforced on every rank).
 
 Speculative-decode counters are exported twice from one increment: the `sparkflash_draft_tokens_*`
 spelling, and vLLM's (`vllm:spec_decode_num_accepted_tokens_total`,
 `vllm:spec_decode_num_draft_tokens_total`, `vllm:spec_decode_num_drafts_total`), which is what
 `tool-eval-bench --spec-bench` and vLLM dashboards read. `sparkflash_verify_steps_total` is the
-step denominator behind tokens-per-verify-step (D61).
+step denominator behind tokens-per-verify-step (D61: the card names the weights that answered).
 
 ### Not supported yet
 
@@ -147,7 +147,7 @@ step denominator behind tokens-per-verify-step (D61).
   than a stream that fails midway. The keyword subset is listed in
   `crates/sparkflash-api/src/constrained.rs`. A sequence that reaches a point where no vocabulary
   token continues the schema ends with an error of its own; the requests decoding beside it carry
-  on (D65).
+  on (D65: a constrained dead end ends one sequence).
 - `response_format` together with a `tool_choice` that forces a call: refused with a typed 400,
   because the call's arguments are not the response_format document. A named `tool_choice` whose
   function name holds a quote, an angle bracket or a line break is refused too: the forced call
@@ -192,11 +192,11 @@ Defaults are what the numbers in [performance.md](performance.md) were measured 
 | `SPARKFLASH_PREFILL_MOE_MERGE=0` | Run each in-flight prefill chunk's experts separately (slower; for comparison) |
 | `SPARKFLASH_WARMUP=0` | Skip the warm-up pass before HTTP binds (the first request then pays the one-time setup) |
 | `SPARKFLASH_MOE_DEDUP=0` | Run the routed experts once per routed row instead of once per distinct expert (slower at several streams; for comparison). Both paths produce the same bits, so the output does not move |
-| `SPARKFLASH_MOE_PLAN_INCTA=1` | Rebuild the routed MoE's expert grouping in every dedup block instead of once a stage call (slower at c16; the A/B arm of [issue #20](https://git.allen-software.com/allenh1/deepseek-v4.1-flash-spark/-/work_items/20) WS1a, DECISIONS.md D102). The plan is the same bytes either way, so the output does not move. `SPARKFLASH_MOE_PLAN_STATS=1` prints the plan's per-band counts and bytes, but only on the hoisted path (the plan kernel that accumulates them is not launched with `INCTA=1`) |
+| `SPARKFLASH_MOE_PLAN_INCTA=1` | Rebuild the routed MoE's expert grouping in every dedup block instead of once a stage call (slower at c16; the A/B arm of [issue #20](https://git.allen-software.com/allenh1/deepseek-v4.1-flash-spark/-/work_items/20) WS1a, which builds the grouping once a stage call). The plan is the same bytes either way, so the output does not move. `SPARKFLASH_MOE_PLAN_STATS=1` prints the plan's per-band counts and bytes, but only on the hoisted path (the plan kernel that accumulates them is not launched with `INCTA=1`) |
 | `SPARKFLASH_INDEX_PACK_APPEND=0` | Re-pack the whole packed-key history every prefill chunk instead of appending only the groups the chunk completed (the A/B arm; performance.md's WS2 section). The append is the default and reproduces the re-pack's text, but the saving is bus time, not time to first token at the measured lengths |
 | `SPARKFLASH_INDEX_PACK_DEDUPE=1` | Skip the repeated owner-3 pack inside one chunk pass (opt-in). The append removes the *earlier chunks'* re-pack; inside one chunk the five owner-3 layers all run at the chunk's `p0`, so each would re-pack the whole history without this - the four skips are 22% of the pack traffic at 7,538 tokens and under 1% at 60,488. `SPARKFLASH_INDEX_PACK_LOG=1` prints the blocks each call asks for, and `SPARKFLASH_INDEX_PACK_VERIFY=1` checksums the store after each pack |
-| `SPARKFLASH_SPEC_BATCH_COST=a0,a1,b0,b1[,seq_ms]` | Price a shared step with the fitted two-band model (D110): `a0 + a1*rows` up to 16 rows, `b0 + b1*rows` past it, plus `seq_ms` a sequence, over the step's rows (every anchor plus the verified drafts). Four numbers keep the engine's per-sequence term; unset is the old flat model, and a value that is not four or five non-negative numbers refuses at startup |
-| `SPARKFLASH_SPEC_ROW_MS=N` | Price a verified row at `N` ms in the depth policy for the WS4 A/B (`speculation.row_ms`; unset keeps the engine's 4 ms; anything but a non-negative number refuses at startup). The measured A/B at c1 was neutral (DECISIONS.md D106, D113), so this is an instrument, not a default |
+| `SPARKFLASH_SPEC_BATCH_COST=a0,a1,b0,b1[,seq_ms]` | Price a shared step with the fitted two-band model: `a0 + a1*rows` up to 16 rows, `b0 + b1*rows` past it, plus `seq_ms` a sequence, over the step's rows (every anchor plus the verified drafts). Four numbers keep the engine's per-sequence term; unset is the old flat model, and a value that is not four or five non-negative numbers refuses at startup |
+| `SPARKFLASH_SPEC_ROW_MS=N` | Price a verified row at `N` ms in the depth policy for the WS4 A/B (`speculation.row_ms`; unset keeps the engine's 4 ms; anything but a non-negative number refuses at startup). The measured A/B at c1 was neutral, so this is an instrument, not a default |
 | `SPARKFLASH_MOE_IDS_DUMP=<layer>` | Copy one step's routed expert ids at `<layer>` to the host and print them (a layer number, e.g. `20`; the first 48 steps that reach it, on a prefill or a decode step). The datum a row price needs, and the one the plan-stat instrument cannot report (WS4; performance.md) |
 | `SPARKFLASH_DECODE_MMA=off` | Run the dense decode projections on the CUDA cores instead of the tensor cores (`on` by default): for DeepSeek-V4.1-Flash 5% slower at eight streams, with the greedy output from before the tensor-core decode. Read by Qwen3.8-Flash-Next too, where `off` puts decode steps and verifies back on its token kernels: faster at one stream (20.1 against 18.5 tok/s without a drafter, 29.9 against 28.0 with DFlash 2), but a continued chat turn is then no longer bit for bit a cold prefill of its transcript ([qwen38](models/qwen38-flash-next-nvfp4.md#decode-on-the-tensor-cores)). A request decodes the same alone as in a batch either way ([performance](performance.md#what-an-extra-verify-row-costs)). GLM-5.3-Flash reads it too: the shipped default is the tile's few-row body for its one-to-eight-row FP8 parts, and `off` puts those parts on the tiled row GEMV (its BF16 parts are there either way) |
 | `SPARKFLASH_GLM_PREFILL=0` | Run GLM-5.3-Flash prompts on the token path (one GEMV a few rows) instead of the bulk prefill: 82 instead of 1,114 tok/s at a 6.5k-token prompt, with the bit-identical greedy output ([glm53-flash](models/glm53-flash.md#bulk-prefill)) |
@@ -281,9 +281,9 @@ entry, and block_size/num_blocks are 32-bit. pico-dgx-ds4's 17-bit block list is
 shared-memory packing of their blist, a constraint our path does not have. What bounds a
 session is the lane budget: ~1.9 GB for 250K tokens (lanes.rs), so ~7.6 GB for 1M against the
 per-rank pool - one 1M session fits, sixteen do not, and a sequence that cannot grow waits for
-memory rather than evicting another lane. D109. The pool is what the memory utilization
+memory rather than evicting another lane. The pool is what the memory utilization
 (`--memory-utilization`, `runtime.memory_utilization`, SPARKFLASH_MEMORY_UTILIZATION; default
-0.95) leaves after setup on the tightest node, the same on every rank (D222);
+0.95) leaves after setup on the tightest node, the same on every rank (D222: the lane budget sized to the node);
 SPARKFLASH_LANE_MEMORY_MB names a fixed one instead. The bulk
 prefill's packed-key store is part of that budget too: one scratch slot per kv-source owner
 (four owners) holds `max_positions * index_dim / 2` code bytes plus its scales, which four

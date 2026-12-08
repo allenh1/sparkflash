@@ -107,11 +107,11 @@ n_local_experts = n_routed_experts // world_size and experts_start_idx = rank * 
 (model.py:867-870). At world_size 4 that is **96 whole experts per rank, each 2304 wide**, not 384
 experts of width 576. The expert width is never split.
 
-**Implementation note (DECISIONS.md D30, 2026-10-18).** Everything in this section is the
+**Implementation note (D30, 2026-10-18).** Everything in this section is the
 *reference's* rule and the evidence for it stands, but it is not the layout this tree's device path
 runs. The only routed-expert device GEMM in the tree, and the only routed-expert layout the device
 has verified, slices the intermediate width instead: every rank holds every routed expert's
-576-value slice padded to 640, fed as four rank-chained launches (M7 K9-K12). D30 records that
+576-value slice padded to 640, fed as four rank-chained launches (M7 K9-K12). The routed-expert split (D30) records that
 divergence, prices it (74.0 -> 82.2 GB/rank) and states what is still the reference's: the engine
 reads whole 2304-wide experts and is untouched, and if reference-exact sharding is required it is a
 new kernel ABI and a new decision.
@@ -151,7 +151,7 @@ Kernel-level rules:
   and the scale is the smallest power of two at or above amax/448, i.e. the exponent is rounded UP
   (kernel.py:74-80). That is the activation rule, not the checkpoint's weight-grid floor-log2 rule;
   the device SwiGLU quantiser takes it from `kernels/m4_activation_quant_sm121.cuh`'s
-  `spark_act_quant_scale_code` and the mHC block input uses the same helper (D23/D8).
+  `spark_act_quant_scale_code` and the mHC block input uses the same helper (the ceil-rule quantiser, D23).
 - **The routed-expert GEMM is W4A8, not W4A4**: fp4 e2m1 weights against fp8 e4m3 activations. The
   kernel that implements it is documented as "FP8 act x FP4 weight GEMM" and typed
   `A: T.Tensor[(M, K), FP8]`, `B: T.Tensor[(N, K), FP4]` (kernel.py:486-499, 511-515). The dispatch
@@ -249,4 +249,4 @@ typed as "FP8 act x FP4 weight", `A: T.Tensor[(M, K), FP8]` (kernel.py:486-499, 
 own section 2.4 has the fused mHC kernel emit the block input as dynamic FP8 `32x32 ue8m0` (spec
 line 86), which is the tensor the MoE consumes, and nothing in the spec re-quantises it to E2M1. W4A4
 would need an extra FP8 to E2M1 step that no source defines, and it would quantise a tensor that the
-preceding kernel already produced in FP8. Recorded as D14 in `docs/DECISIONS.md`.
+preceding kernel already produced in FP8. Recorded as W4A8 (D14) in `docs/DECISIONS.md`.

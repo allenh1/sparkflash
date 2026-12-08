@@ -261,7 +261,7 @@ pub struct EngineRequest {
     /// no extra event, so a request that did not ask for logprobs pays nothing for the feature.
     pub logprobs: LogprobsRequest,
     /// The prepared images, in prompt order: each span's place in [`Self::prompt_tokens`] and its
-    /// canvas (DECISIONS.md D59). Filled only for an engine that declares [`Capabilities::vision`].
+    /// canvas (D59: the vision path). Filled only for an engine that declares [`Capabilities::vision`].
     pub vision: Vec<VisionImage>,
     /// Hard cap on generated tokens.
     pub max_tokens: usize,
@@ -567,7 +567,7 @@ impl ClusterStatsSnapshot {
 /// Every field defaults to `false`: an engine that has not declared a channel is treated as not
 /// having it, so `GET /v1/models` can never advertise a capability by omission. `vision` is
 /// `true` only for an engine with the tower, aligner and image delimiters loaded (DECISIONS.md
-/// D59, amending D18).
+/// the vision path, D59, which extends the stored-checkpoint plan, D18).
 pub use sparkflash_model::Capabilities;
 
 /// A capability a request can require and an engine can lack.
@@ -1303,7 +1303,7 @@ mod tests {
     #[test]
     fn all_declares_every_text_channel_and_leaves_vision_out() {
         // A struct literal, so a new channel fails to compile until this test says whether `ALL`
-        // covers it. Vision is declared by an engine with the tower loaded, never by `ALL` (D59).
+        // covers it. Vision is declared by an engine with the tower loaded, never by `ALL` (D59: the vision path).
         let every_text_channel = Capabilities {
             constrained: false,
             forced_decoding: false,

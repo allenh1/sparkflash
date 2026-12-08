@@ -53,7 +53,7 @@ pub use tensor::{DoryTensorPlan, Role};
 use sparkflash_model::ModelDescriptor;
 
 /// The descriptor this pack serves: its shipped layout's release card, with the carried
-/// checkpoint's vocabulary (doc 11 S4, D231).
+/// checkpoint's vocabulary (doc 11 S4, D231: the served id is the checkpoint's hub id).
 ///
 /// # Panics
 /// Only if the build ships no layout stating Dory's release, or its carried configuration does

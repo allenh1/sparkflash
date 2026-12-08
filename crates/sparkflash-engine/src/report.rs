@@ -287,7 +287,7 @@ pub fn one_token_report(
     // At a first step the unread names fall into four classes the format document and criterion 5
     // name, and classifying them disjointly is what makes the line a partition rather than a hope:
     // the experts the router did not select; the DSpark stages (every mtp.* tensor, including the
-    // stage experts, so it is tested first); the text-path tensor gate.bias_vl, which D18 excludes;
+    // stage experts, so it is tested first); the text-path tensor gate.bias_vl, which the stored-checkpoint plan (D18) excludes;
     // and an indexer no position needs at compress_len == 0. Anything outside those classes is a
     // tensor the plan expects and this pass never read, and the report refuses rather than hides it.
     let stages = unread

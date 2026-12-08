@@ -1043,10 +1043,10 @@ pub struct GroupedTokenRows {
 /// The forms [GroupedTokenExperts] runs: the arithmetic of one of [TokenExperts]' forms.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GroupedTokenForm {
-    /// The plain FP8 form (D95): E4M3 weights with one BF16 inverse scale a 128 x 128 tile, the
+    /// The plain FP8 form: E4M3 weights with one BF16 inverse scale a 128 x 128 tile, the
     /// SwiGLU in f32 and each slot's down row weighted.
     Fp8,
-    /// The held BF16 form (doc 12 L4, D243): BF16 weights, `token_swiglu_held` over the gate's
+    /// The held BF16 form (doc 12 L4, D243: one expert arithmetic at every row count): BF16 weights, `token_swiglu_held` over the gate's
     /// and the up's sums (held on the read, clamped where the release clamps) and each slot's
     /// down row rounded to BF16 and unweighted, for the held combine to weigh.
     Bf16Held,
@@ -1055,14 +1055,14 @@ pub enum GroupedTokenForm {
 /// Routed experts on the tensor cores at any row count: one of [TokenExperts]' forms as the
 /// grouped MMA on the shared prefill tile. The shared plan cuts the slots into items of
 /// [crate::moe::grouped::ITEM_ROWS] an expert, so each expert's weights are read once a pass.
-/// The plain FP8 form (D95, carried from the Qwen crate onto the base by doc 11 C2) runs
+/// The plain FP8 form (carried from the Qwen crate onto the base by doc 11 C2) runs
 /// `bulk_moe_gate_up_fp8` / `bulk_moe_swiglu_fp8` / `bulk_moe_down_fp8`; the held BF16 form
 /// (Laguna's token route) `bulk_moe_gate_up_bf16` / `token_swiglu_held_parts` /
 /// `bulk_moe_down_bf16`, its gate and up in one launch over the layer's K slices
 /// ([Self::slices]), which `token_swiglu_held_parts` adds in order.
 /// Gate and up read the f32 activation as the tile's two BF16 planes (head and remainder) and
 /// E4M3 or BF16 weights, exact in BF16; each projection's sum is f32 in the tile's order, a
-/// different order from the token passes' (a D67 numerics note). The tile computes each row
+/// different order from the token passes' (a numerics note under the numerics policy, D67). The tile computes each row
 /// from its own activation alone, so a decode lane's rows do not change with the rows beside it.
 #[derive(Clone, Copy, Debug)]
 pub struct GroupedTokenExperts {
@@ -1227,7 +1227,7 @@ impl GroupedTokenExperts {
 
     /// The rows an item holds and the most items `slots` slots over `experts` experts cut into
     /// (the item list [GroupedTokenRows::items] holds four words each). The FP8 form cuts the
-    /// D95 walk's 32-row items; the BF16 form the tile's whole 128 rows
+    /// FP8 item walk's 32-row items; the BF16 form the tile's whole 128 rows
     /// ([crate::tiled::ITEM_ROWS]), so a prompt chunk reads an expert's weights once a 128 of its
     /// slots.
     #[must_use]
@@ -1804,12 +1804,12 @@ pub struct ScaledLayer {
     /// The grouped MMA's table, laid out when a prompt's experts walk the tensor cores
     /// ([ExpertWalk::mma]).
     pub mma: Option<ScaledTable>,
-    /// The release's rule for both projections' inputs (doc 09 D127), `None` for wide inputs.
+    /// The release's rule for both projections' inputs (D127: activations follow the release's recipe), `None` for wide inputs.
     pub activation: Option<sparkflash_model::format::ActivationRule>,
 }
 
 /// Folds each of `rows` f32 row maxima at a device address over the ranks that each hold a run
-/// of the row's columns, so the four-over-six rule's row global is the whole row's (doc 09 D127).
+/// of the row's columns, so the four-over-six rule's row global is the whole row's (D127: activations follow the release's recipe).
 /// `None` where this rank holds whole rows.
 pub type RowMaxFold<'f> = &'f dyn Fn(Deviceptr, usize) -> Result<(), BackendError>;
 
@@ -1844,14 +1844,14 @@ pub const EXPERT_WALK_ENV: &str = "SPARKFLASH_EXPERT_WALK";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExpertWalk {
     /// The grouped MMA ([ScaledExperts::run_mma]) on the block-scaled tensor cores wherever the
-    /// layer states its activation rule (doc 09 D156): the activation's own codes and block
+    /// layer states its activation rule: the activation's own codes and block
     /// scales times the weight's (`kind::mxf4nvf4` for NVFP4, `kind::mxf8f6f4` for MXFP8), the
     /// outer scales on the f32 sum. A layer with wide inputs (no rule) takes [Self::Planes]'
     /// body, the one that multiplies an unquantized activation. The default.
     Mma,
     /// The grouped MMA with every weight exact in BF16 (E2M1 x E4M3, and MXFP8 under codes the
     /// open admits) and the activation's 16 significant bits in two BF16 planes, f32 sums in the
-    /// tile's order: the release crate's served prompt walk, and [Self::Mma]'s before D156.
+    /// tile's order: the release crate's served prompt walk, and [Self::Mma]'s before the prompt experts moved to the block-scaled tensor cores.
     Planes,
     /// The item walk ([ScaledExperts::run]), the decode rows' arithmetic.
     Items,
@@ -1890,7 +1890,7 @@ impl ExpertWalk {
         !matches!(self, Self::Items)
     }
 
-    /// Whether the MMA multiplies a stated rule's quantized activation as its codes (D156).
+    /// Whether the MMA multiplies a stated rule's quantized activation as its codes.
     #[must_use]
     pub const fn native(self) -> bool {
         matches!(self, Self::Mma | Self::Check)
@@ -1971,7 +1971,7 @@ pub struct ScaledShape {
 /// down projection's per-slot outputs stay f32 (a rank's partial under the split, so the wire is
 /// where the sum rounds).
 ///
-/// BF16 slot rows ([Self::open_rows], D160): a bulk prompt pass's block-scaled walk carries the
+/// BF16 slot rows ([Self::open_rows], D160: no value wider than the producer's): a bulk prompt pass's block-scaled walk carries the
 /// activation and each slot's down row as BF16, half the bytes the passes write and read back
 /// (a slot's down row is `hidden` floats, eight of them a prompt row). The typed activation is a
 /// BF16 value already; each slot's down row is rounded once before the mix, which the f32 rows
@@ -1988,7 +1988,7 @@ pub struct ScaledExperts {
     typed: Option<Bound>,
 }
 
-/// The block-scaled passes (doc 09 D156): the activation packers, then the NVFP4 and the MXFP8
+/// The block-scaled passes: the activation packers, then the NVFP4 and the MXFP8
 /// gate/up and down passes.
 #[derive(Clone, Copy, Debug)]
 struct Native {
@@ -2023,7 +2023,7 @@ impl ScaledExperts {
         image: Image::RelativeStack,
         symbols: [("epilogue_expert_mix_wire", Precision::Bf16)],
     };
-    /// The release's activation rules as fake quantization (doc 09 D127), and the row maxima a
+    /// The release's activation rules as fake quantization (D127: activations follow the release's recipe), and the row maxima a
     /// group folds.
     pub const QUANTIZE: KernelTable<4> = KernelTable {
         image: Image::RelativeStack,
@@ -2256,7 +2256,7 @@ impl ScaledExperts {
         )
     }
 
-    /// `rule` over `rows` rows of `width` (doc 09 D127): `x` read and `y` written in their forms,
+    /// `rule` over `rows` rows of `width` (D127: activations follow the release's recipe): `x` read and `y` written in their forms,
     /// f32 (`planes` 1) or the MMA's BF16 head and remainder `plane` elements apart (2); `y` may
     /// be `x`. An NVFP4 row's global is `amax`'s, or the row's own without one.
     ///
@@ -2509,7 +2509,7 @@ impl ScaledExperts {
         }
     }
 
-    /// [Self::run_mma] on the block-scaled tensor cores (doc 09 D156), the shares already
+    /// [Self::run_mma] on the block-scaled tensor cores, the shares already
     /// written: the input packed by `rule` into `band`, the plan, gate/up into `activated` as
     /// f32, the down input's row maxima folded over the group, packed into `band`, down, mix.
     /// Under BF16 slot rows `activated` and `down` hold BF16 and the mix needs the wire.
@@ -3682,7 +3682,7 @@ impl GqaAttention {
     /// The same body attending on the tensor cores in a BF16 producer's types through the loaded
     /// `gqa_attn_mma` for the layers' head width ([calls::grouped_mma_symbol]), loaded with the
     /// shared memory of the widest group it runs ([calls::grouped_mma_shared_bytes]): every
-    /// pass's rows, with a layer's window and its own gate (doc 12 L3, DECISIONS.md D242). A
+    /// pass's rows, with a layer's window and its own gate (doc 12 L3, D242: Laguna's attention held to its FlashAttention arithmetic). A
     /// [Self::typed] body only: its weights and queries are one BF16 plane. `combine` is the
     /// same width's `gqa_attn_mma_combine` ([calls::grouped_mma_combine_symbol]), which merges
     /// a decode or verify block's split key chunks (doc 12 L5).

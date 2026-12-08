@@ -506,7 +506,7 @@ pub struct AbsorbedLatent {
     pub kv_lora_rank: usize,
     /// One head's value width (`v_head_dim`).
     pub v_head_dim: usize,
-    /// The producer's own order, for parity checks (D125): expand every cached position through
+    /// The producer's own order, for parity checks (D125: absorbing a low-rank projection is an allowed reorder): expand every cached position through
     /// `wkv_b` into per-head keys and values, round both to BF16 where the producer's module
     /// output is, and score and mix them. The absorbed form (`false`) is the same linear map
     /// evaluated in another order and is what a rank serves; this is the host reference's second
@@ -742,7 +742,7 @@ pub struct ModelConfig {
     /// The routed experts' softcapped SwiGLU; `None` for the plain (or clamped) one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub softcaps: Option<ActivationSoftcaps>,
-    /// Each backbone layer's expert activation rule (doc 09 D127): the release's
+    /// Each backbone layer's expert activation rule (D127: activations follow the release's recipe): the release's
     /// `required_activation_quantization` under the profile's `numerics.activations`; empty when
     /// the release states none or the profile runs them wide.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

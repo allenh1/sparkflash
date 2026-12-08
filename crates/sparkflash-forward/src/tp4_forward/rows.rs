@@ -50,7 +50,7 @@ pub(crate) const R_MAX: usize = 64;
 const _: () = assert!(R_MAX <= 64);
 
 /// Whether a bulk prompt chunk computes each row to an exact step's bits (`prefill.row_invariant`,
-/// D250): its projections keep the row GEMV's and its all-reduce sums in a step's rank order, a
+/// Laguna's chunks keep an exact step's bits, D250): its projections keep the row GEMV's and its all-reduce sums in a step's rank order, a
 /// step's rows at a time, so a prompt resumed from a kept prefix (whose suffix may run as exact
 /// steps) and the same prompt prefilled whole agree to the bit (NUMERICS §1 item 2). The chunk's
 /// other bodies (the grouped experts, the attention) compute a row the same at every row count
@@ -601,7 +601,7 @@ impl GroupedRows {
         } else {
             body
         };
-        // A kind with a window or an own gate attends on the tensor cores (D242), its shared
+        // A kind with a window or an own gate attends on the tensor cores (D242: Laguna's attention held to its FlashAttention arithmetic), its shared
         // memory the widest group's.
         let body = if tabled
             .iter()
@@ -784,7 +784,7 @@ fn typed_tensor_cores(
     .map_err(|error| format!("{symbol}: {error} (SPARKFLASH_TYPED_ATTENTION=scalar opts out)"))
 }
 
-/// The typed indexer's scores on tensor cores (`token_qsa_scores_mma`, D169) unless
+/// The typed indexer's scores on tensor cores (`token_qsa_scores_mma`) unless
 /// `SPARKFLASH_TYPED_INDEX_SCORES=scalar` keeps the scalar body (its bits); `None` on an untyped
 /// stack, whose queries and pooled keys are not BF16 values. Another value is refused.
 fn typed_score_cores(
@@ -1759,7 +1759,7 @@ impl RowsState {
             .map_err(|error| error.to_string())
     }
 
-    /// The released shared expert's SwiGLU (model.py:843-853, D254): BF16 gate and up rows in
+    /// The released shared expert's SwiGLU (model.py:843-853, D254: DeepSeek's five released BF16/fp8 boundaries): BF16 gate and up rows in
     /// (w1's and w3's outputs), and w2's quantised activation out as f32 values, each an E4M3
     /// code times its block's ue8m0 scale, so w2's f32-activation GEMV reads exactly the codes.
     /// `count` is rows times the rank's columns, both whole 32-value blocks.
@@ -5910,7 +5910,7 @@ impl DeviceLayer<'_> {
                     u64::from(self.rope_head_dim),
                     seg.p0 as u64,
                     table.unwrap_or(0),
-                    // the released o quantiser before wo_a (model.py:786-787, D254)
+                    // the released o quantiser before wo_a (model.py:786-787, D254: DeepSeek's five released BF16/fp8 boundaries)
                     u64::from(crate::plan::release_arithmetic()),
                 ],
             )?;
@@ -6325,7 +6325,7 @@ impl DeviceLayer<'_> {
             )
             .map_err(|error| format!("rows shared swiglu: {error}"))?;
         } else {
-            // The released shared expert (model.py:843-853, 903, D254): gate and up read the
+            // The released shared expert (model.py:843-853, 903, D254: DeepSeek's five released BF16/fp8 boundaries): gate and up read the
             // FFN rows' own act_quant (the codes the routed experts read) and write BF16; the
             // SwiGLU rounds to BF16 and takes w2's quantiser.
             launch_opt_rows(

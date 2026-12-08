@@ -1,4 +1,4 @@
-# The Dory ledger: Dory1.0's recurrence group, served by its own crate (D172).
+# The Dory ledger: Dory1.0's recurrence group, served by its own crate (D172: Dory stays as it is).
 #
 # What the serve does with each run-time strategy, printed at boot as the ledger line
 # (sparkflash_runtime::Ledger). A row is native (the walk takes the shape), looped (the runtime

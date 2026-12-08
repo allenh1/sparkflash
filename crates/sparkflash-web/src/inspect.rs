@@ -1261,7 +1261,7 @@ free converted 2000000000000
                 })
             })
             .collect();
-        // Every converting release writes the manifest as its completion marker (D235), GLM's
+        // Every converting release writes the manifest as its completion marker, GLM's
         // as DeepSeek's, so the same file set is partial for both.
         for config in [
             crate::config::tests::plan("glm5-next-fp8"),

@@ -8,7 +8,7 @@ bit gate catches it the way it always has.
 The bit gate exists to prove the implementation is correct and that model quality never degrades
 silently. It was never there to block speed. This policy keeps that guarantee for every
 accidental change exactly as it was, and lets a deliberate change land only with evidence at
-least as strong as the bit gate. The decision is [D67](DECISIONS.md); the issue that argued it is
+least as strong as the bit gate. The decision is the numerics policy, [D67](DECISIONS.md); the issue that argued it is
 #7.
 
 ## 1. What stays exactly as it was
@@ -19,7 +19,7 @@ least as strong as the bit gate. The decision is [D67](DECISIONS.md); the issue 
    concurrency invariance, speculation never changes the output, chunk-width invariance, and a
    resumed request matches a fresh one. A change that breaks one says so in its decision, and §7
    names the break of every configuration it measures (DeepSeek's device path; Qwen3.8-Flash-Next
-   version 2, D124); Inkling-2-Small's tensor-core prompt walk records its own in D117. They cost
+   version 2, under the producer's-types rule, D124); Inkling-2-Small's tensor-core prompt walk records its own (D117). They cost
    almost nothing (the batch-invariant tensor-core decode made eight-stream steps faster) and they
    are the guarantees users see.
 3. **Frozen references are never edited quietly.** An anchor (§4) is never edited at all.
@@ -124,7 +124,7 @@ architecture (or `host`):
 
 | Field | Meaning |
 | :-- | :-- |
-| `description` | the fingerprint of the description the release's checkpoint presents (16 hex digits, the card's `numerics.description`, DECISIONS.md D232). A serve claims the row only over that description, so a checkpoint read otherwise under the same id is unregistered; a stated description is never edited |
+| `description` | the fingerprint of the description the release's checkpoint presents (16 hex digits, the card's `numerics.description`, D232: a registry row is held to its description). A serve claims the row only over that description, so a checkpoint read otherwise under the same id is unregistered; a stated description is never edited |
 | `version` | starts at 1; each declared change bumps it by one |
 | `evidence` | `logprobs` (every token's id, logprob and top-k) or `text` (greedy text, for a path that serves neither logprobs nor ids) |
 | `reference` | the capture under `numerics/references/` |
@@ -1028,7 +1028,7 @@ What the round established:
   comparison of the resumed and whole prefills, can. Until it is fixed, DeepSeek's reference is the
   suite's first pass on a freshly booted server, so its check needs one too: the operator boots the
   server and runs `numerics.py check` before any other request, since the tool only takes `--url`.
-- **Qwen3.8's continued turns are the bits of cold ones (D68).** The host driver's prefix reuse
+- **Qwen3.8's continued turns are the bits of cold ones (D68: every Qwen3.8 forward on the tensor-core image).** The host driver's prefix reuse
   (D66) continues a chat turn from the sequence a worker kept and prefills only the new suffix.
   While Qwen3.8 decoded on its token kernels, the continued turn's history had been computed in
   different arithmetic from a cold prefill of the same transcript. On the suite, continued turns

@@ -245,7 +245,7 @@ fn the_group_launcher_forwards_every_group_switch() {
 }
 
 /// No per-model name reaches a rank: every family serves on the base, whose settings have shared
-/// names, and a name under a deleted crate's prefix is refused before launch (D229). A pattern
+/// names, and a name under a deleted crate's prefix is refused before launch. A pattern
 /// that forwarded one (or a shorter prefix that covers one) would carry a name no rank reads.
 #[test]
 fn the_group_launcher_forwards_no_per_model_prefix() {

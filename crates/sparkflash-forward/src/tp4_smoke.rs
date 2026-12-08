@@ -1539,7 +1539,7 @@ fn orchestration_section() -> Value {
             "real mid-request rank-death detection and teardown timing",
             "real watchdog deadlines for a stalled rank",
             "first-token and per-position logit agreement across the four-node mesh",
-            "the per-request D40 artifact including timings",
+            "the per-request serving-parity artifact including timings",
             "per-request latency and throughput at serving shape",
         ],
         "note": "in-process four-rank orchestration behind the loopback seam; the first-token collective really runs, the failure policy is a deterministic knob, and no hardware number is claimed",

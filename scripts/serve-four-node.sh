@@ -189,7 +189,7 @@ rank_env() {
     [ -n "${SPARKFLASH_LANE_MEMORY_MB:-}" ] && printf ' SPARKFLASH_LANE_MEMORY_MB=%s' "$SPARKFLASH_LANE_MEMORY_MB"
     [ -n "${SPARKFLASH_SERVE_API_KEY:-}" ] && printf ' SPARKFLASH_SERVE_API_KEY=%q' "$SPARKFLASH_SERVE_API_KEY"
     # The build identifier the model card reports, so a served card names the binary that
-    # answered and not just the package version (DECISIONS.md D61).
+    # answered and not just the package version (D61).
     [ -n "${SPARKFLASH_BUILD_ID:-}" ] && printf ' SPARKFLASH_BUILD_ID=%s' "$SPARKFLASH_BUILD_ID"
     # V4.1's external kernels are the only path that turns on the lean head; a packed model
     # (GLM) carries its kernels in the binary but still needs the NCCL library and fabric values.
@@ -238,7 +238,7 @@ rank_env() {
     # The per-model names (GLM_, QWEN4_, QWEN_, INKLING_) are not forwarded: every family serves on
     # the base, each such name is refused with its shared name or as a name no switch reads
     # (profile.rs's REFUSED_ENV and RETIRED_PREFIXES), and `sparkflash check-env` refuses it on
-    # this host before any rank starts, so no rank can stop alone on one (doc 11 S3c, D229).
+    # this host before any rank starts, so no rank can stop alone on one (doc 11 S3c).
     local knob
     #
     # The collective topology belongs here too: SPARKFLASH_RAIL_DEVICES picks the devices the
@@ -268,7 +268,7 @@ rank_env() {
     # not the bytes the baseline pins. It must reach every rank (a rank that refused the staged
     # cubin while its peers loaded it is the same split as a rank that stood down).
     # RUST_BACKTRACE is a diagnostic: a rank's open refusal that panics names its frames.
-    # SPARKFLASH_ACTIVATIONS (the experts' activation rule, doc 09 D127) changes a rank's bits, so a
+    # SPARKFLASH_ACTIVATIONS (the experts' activation rule, D127: activations follow the release's recipe) changes a rank's bits, so a
     # value one rank alone took would split the group's sums.
     # SPARKFLASH_ROWS_DUMP (the first prefill pass's per-layer rows) and SPARKFLASH_WARMUP are a
     # seam check's pair: warm-up is a collective walk, so a rank that skipped it while its peers

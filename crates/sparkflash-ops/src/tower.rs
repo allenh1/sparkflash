@@ -15,7 +15,7 @@
 //! The vision tower's tensors and row arithmetic, described once.
 //!
 //! A tower is a patch embedding, `depth` pre-norm blocks and a merger. Every release in this tree
-//! has that shape, and the device kernels ([D84](../../../docs/DECISIONS.md)) do not care which
+//! has that shape, and the shared device kernels do not care which
 //! checkpoint the weights came from: what differs is the geometry, which
 //! [sparkflash_model::VisionGeometry] now carries, and the *names* under which a checkpoint stores
 //! each piece, which stay the arm's business ([TowerTensor::role] is what the loader matches on).

@@ -34,7 +34,7 @@ on the row GEMV and its attention by row count. Since then:
   attention body and a decode row never does (`d8413c99`, which also makes a row's bits independent
   of how many lanes share its step). A chunk's rows split over the ranks (`bca75277`, `ad53e883`).
   Each is a different summation order over the same values in the same types. No type changes,
-  and nothing GLM was not trained with is added (D124).
+  and nothing GLM was not trained with is added (D124: a model keeps its own architecture and its producer's types).
 * **The bits do not move (bit-equal speed fixes).** The exact projection at any split count
   (`20a74c35`), the held parts rounding on the tile's store (`2f398be9`), KDA's held values rounding
   on their stores (`5a514cde`), the pooled indexer projecting a chunk's queries once (`2c2801f3`),
@@ -42,7 +42,7 @@ on the row GEMV and its attention by row count. Since then:
   bits of the pass it replaces.
 
 What does not move: the types of version 4 (BF16 streams and module outputs, f32 only where the
-producer casts), the absorbed MLA (D125), the producer's `amax * (1/448)` FP8 scale, the E4M3
+producer casts), the absorbed MLA (D125: absorbing a low-rank projection is an allowed reorder), the producer's `amax * (1/448)` FP8 scale, the E4M3
 latent cache, the row GEMV decode, the KDA body, the drafters and the converted file.
 
 ## The verdict
@@ -60,13 +60,13 @@ against 5.244e-02, p99 0.576 against 0.865, max 4.03 against 5.56, mean KL lower
 against 2.037e-02 (970 positions, both recomputed in the same window). Its own NLL on its free
 tokens is lower too.
 
-The drift bar against version 4 is missed, as version 4 missed it against version 3 (D126). The
+The drift bar against version 4 is missed, as version 4 missed it against version 3 (D126: GLM version 4 registered with its drift miss). The
 cause is the one version 4's report measured on the synthetic: any change to a value's summation
 order re-draws the dynamic E4M3 activation codes. That noise is about 0.05 nat on GLM, above the
 0.02 nat bar. The bar is recorded as missed and not raised.
 
 **Decision (2026-11-29, overnight, recorded for the owner).** Version 5 is registered with the
-drift bar recorded as missed, on D126's precedent. It is a pure reorder of version 4's types,
+drift bar recorded as missed, on the precedent of version 4 (D126). It is a pure reorder of version 4's types,
 which the producer comparison of version 4's report already holds (3.206e-02 against version 3's
 3.318e-02). It moves GLM closer to its anchor, and rule 4 requires its speed. The crate's prefill
 took these bulk forms too, and they are what bring the base level with it (window gd7c, 9k

@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! The chat template a test checkpoint ships. A served checkpoint's prompt comes from its own
-//! template (D219), so a fixture without one is refused; this one writes ChatML turns, which
+//! template (D219: DeepSeek keeps its encoder by ignore_template), so a fixture without one is refused; this one writes ChatML turns, which
 //! the fixtures' tokenizers spell as special tokens.
 
 use std::path::Path;

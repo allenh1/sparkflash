@@ -39,7 +39,7 @@ const TOKENS: [u32; 20] = [
 fn main() -> Result<(), String> {
     let mut args = std::env::args().skip(1).peekable();
     let mut boundaries_dir: Option<PathBuf> = None;
-    // D125's parity mode: `expanded` runs the producer's own order in the host reference, so the
+    // The parity mode of the allowed absorb reorder (D125): `expanded` runs the producer's own order in the host reference, so the
     // absorbed form's distance from it is measured on the same inputs. A rank serves `absorbed`.
     let mut mla_form: Option<bool> = None;
     let mut wide_types = false;

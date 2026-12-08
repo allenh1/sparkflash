@@ -18,7 +18,7 @@ limitations under the License.
 This report is the evidence the declaration check asks for when the serving side adds a field to
 `sparkflash_model::numerics::NEUTRAL_FIELDS`. It covers `runtime.memory_utilization`, which joined
 the list when the lanes' memory budget became the share of each node's memory the serve may keep
-in use (D222). The standard is section 5 of [docs/NUMERICS.md](../NUMERICS.md): a field is neutral
+in use (D222: the lane budget sized to the node). The standard is section 5 of [docs/NUMERICS.md](../NUMERICS.md): a field is neutral
 only if a profile may change it without recapturing a reference, and the entry has to say which
 statement in the code makes that true.
 

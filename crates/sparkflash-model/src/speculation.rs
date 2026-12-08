@@ -39,7 +39,7 @@
 /// expert-matrix about 0.97 ms, so 1.5 of the 1.88 is the read. Since only differences between
 /// depths are used, the effect of the overshoot is a policy that verifies fewer drafts than the
 /// bytes justify, most of all at the tail of a step where the marginal row brings no new expert.
-/// The A/B has run since (docs/performance.md, "WS4"; DECISIONS.md D106 and D113): pricing the
+/// The A/B has run since (docs/performance.md, "WS4"): pricing the
 /// row at the measured 5.2 ms is exactly neutral at c1, because the depth policy is set by the
 /// draft chain's decay against a floor, not by the row price. The override remains an instrument
 /// for a shape where the decision does move, not a default waiting to flip.

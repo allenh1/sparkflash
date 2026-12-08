@@ -23,7 +23,7 @@
 //! [ArchitectureTensorPlan::served] is what a rank uploads, [ArchitectureTensorPlan::checkpoint]
 //! adds the unserved vision tower, and [ArchitectureTensorPlan::rank_spec_at] is the rank-local
 //! shape the weight walk reads. The split rules are the ones the arms already execute: heads and
-//! intermediate widths divide evenly, an FP8 expert is a run of whole `block_n`-wide tiles (D91),
+//! intermediate widths divide evenly, an FP8 expert is a run of whole `block_n`-wide tiles,
 //! and an NVFP4 expert is padded to the 64-column MMA tile above TP1.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -139,7 +139,7 @@ fn scale_dtype_of(scale: ScaleDType) -> DType {
 
 /// One tensor's rank-local run along its sharded axis, in elements.
 ///
-/// This is the D91 whole-tile slice a loader needs: `offset` is the first element of the
+/// This is the whole-tile slice (an FP8 expert's share is a run of whole 128-wide scale tiles) a loader needs: `offset` is the first element of the
 /// logical axis this rank holds, `count` is how many it holds, and `total` is the logical
 /// axis. Concatenating every rank's `[offset, offset + count)` in rank order reconstructs
 /// `[0, total)`; for an FP8 expert those are whole `block_n` tiles, never a fractional one.
@@ -210,7 +210,7 @@ impl ArchitectureTensorPlan {
 
     /// Plan the served set plus the MTP stage at every world: the base runs a release's stage
     /// on every rank of a group, split as the layout states, where a crate that serves only one
-    /// rank's stage leaves a non-replicated one out ([Self::served_and_mtp]; doc 09 D129).
+    /// rank's stage leaves a non-replicated one out ([Self::served_and_mtp]; D129).
     ///
     /// # Errors
     /// As [Self::served].
@@ -694,7 +694,7 @@ impl Builder {
             }
             TensorSplit::StackedRows | TensorSplit::StackedColumns => {
                 // Every rank holds every expert's even run of the intermediate axis: axis 1
-                // for the rows, the last axis for the columns (doc 09 V, D131).
+                // for the rows, the last axis for the columns (doc 09 V).
                 let axis = if matches!(split, TensorSplit::StackedRows) {
                     1
                 } else {

@@ -13,12 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""D41 bars proposal (task-12): evidence-derived floors, written BEFORE any device token exists.
+"""parity bars proposal (task-12): evidence-derived floors, written BEFORE any device token exists.
 
 The output is status "proposal": compare.check_gate_bars refuses status != "ok", so nothing here
 can be installed as a gate. A same-values status-ok dry-run fixture and an impossible fixture are
 also written for the mechanics tests. Exit 0 = proposal written; 3 = at least one proposed bar is
-looser than the D40 provisional (Lead review required); 2 = refused input.
+looser than the provisional parity bar (Lead review required); 2 = refused input.
 """
 import argparse
 import hashlib
@@ -171,18 +171,18 @@ def derive(metrics, suite, crosscheck):
     for name, field in CEIL.items():
         floor = max(metrics[field], crosscheck[field])
         proposal[name] = max(PROVISIONAL[name], 3.0 * floor)
-        evidence[name] = {"measured_reference_floor": floor, "reference_repeat_floor": metrics[field], "capture_crosscheck_floor": crosscheck[field], "rule": "max(D40 provisional, 3 x worst measured reference floor)", "proposed": proposal[name]}
+        evidence[name] = {"measured_reference_floor": floor, "reference_repeat_floor": metrics[field], "capture_crosscheck_floor": crosscheck[field], "rule": "max(provisional parity bar, 3 x worst measured reference floor)", "proposed": proposal[name]}
     for name, field in FLOOR.items():
         floor = min(metrics[field], crosscheck[field])
         proposal[name] = min(PROVISIONAL[name], 1.0 - 3.0 * (1.0 - floor))
-        evidence[name] = {"measured_reference_floor": floor, "reference_repeat_floor": metrics[field], "capture_crosscheck_floor": crosscheck[field], "rule": "min(D40 provisional, 1 - 3 x (1 - worst measured reference floor))", "proposed": proposal[name]}
+        evidence[name] = {"measured_reference_floor": floor, "reference_repeat_floor": metrics[field], "capture_crosscheck_floor": crosscheck[field], "rule": "min(provisional parity bar, 1 - 3 x (1 - worst measured reference floor))", "proposed": proposal[name]}
     floor = min(PROVISIONAL["top1_agreement_min"], 1.0 - 3.0 * suite["flip_above_flat_rate"])
     proposal["top1_agreement_min"] = floor
     evidence["top1_agreement_min"] = {
         "measured_reference_floor_at_positions": metrics["top1_agreement"],
         "suite_wide_strict_top1_rate": suite["strict_top1_rate"],
         "suite_wide_flip_above_flat_rate": suite["flip_above_flat_rate"],
-        "rule": "min(D40 provisional, 1 - 3 x suite-wide rank-1 flip rate)",
+        "rule": "min(provisional parity bar, 1 - 3 x suite-wide rank-1 flip rate)",
         "proposed": floor,
     }
     proposal["positions_min"] = PROVISIONAL["positions_min"]
@@ -270,14 +270,14 @@ def build(oracle, oracle_repeat, capture, o4, paths):
         "capture": {"path": os.path.abspath(paths["capture"]), "sha256": sha(paths["capture"]), "capture_id": capture.get("capture_id")},
         "pre_fix_b70_comparison": {"path": os.path.abspath(paths["o4"]), "sha256": sha(paths["o4"])} if pre_fix else None,
         "proposal_script_sha256": sha(os.path.abspath(__file__)),
-        "provisional_source": "docs/DECISIONS.md D40 (quoted, never changed here)",
+        "provisional_source": "the serving-parity protocol's provisional bars (quoted, never changed here)",
         "flat_prob": FLAT,
     }
     proposal_doc = {
         "schema": "sparkflash-d41-bars/1",
         "status": "proposal",
         "bar_class": "idle_distractor",
-        "label": "D41-BARS-PROPOSAL (evidence-derived; NOT a gate; Lead declaration required)",
+        "label": "PARITY-BARS-PROPOSAL (evidence-derived; NOT a gate; Lead declaration required)",
         "generated_utc": utc(),
         "provenance": provenance,
         "comparison_set": {
@@ -301,7 +301,7 @@ def build(oracle, oracle_repeat, capture, o4, paths):
         "requires_lead_declaration": True,
         "not_a_gate": "status is 'proposal'; compare.check_gate_bars refuses any status != 'ok'",
         "non_claims": [
-            "not a D41 capture floor: no capture has all three classes; this derivation class is reference-repeat (vLLM-vs-vLLM)",
+            "not a parity capture floor: no capture has all three classes; this derivation class is reference-repeat (vLLM-vs-vLLM)",
             "not installed: a Lead-declared status-ok file is still required",
             "no device token measured: no numeric device-vs-oracle claim",
             "comparison is on the oracle top-1000 support only; retained mass at these positions is recorded",
@@ -318,14 +318,14 @@ def write(result, outdir):
         handle.write("\n")
     fixture = json.loads(json.dumps(result["proposal"]))
     fixture["status"] = "ok"
-    fixture["label"] = "D41-BARS-DRYRUN-FIXTURE (mechanics only; same values as the proposal; NOT declared by the Lead)"
+    fixture["label"] = "PARITY-BARS-DRYRUN-FIXTURE (mechanics only; same values as the proposal; NOT declared by the Lead)"
     fixture["dry_run_fixture"] = True
     fixture_path = os.path.join(outdir, "d41-bars-dryrun-ok.json")
     with open(fixture_path, "w", encoding="utf-8") as handle:
         json.dump(fixture, handle, indent=1)
         handle.write("\n")
     impossible = json.loads(json.dumps(fixture))
-    impossible["label"] = "D41-BARS-DRYRUN-IMPOSSIBLE (mechanics: must fail a perfect synthetic device)"
+    impossible["label"] = "PARITY-BARS-DRYRUN-IMPOSSIBLE (mechanics: must fail a perfect synthetic device)"
     impossible["bars"] = {"positions_min": 9, "top1_agreement_min": 1.5, "kl_mean_max": 0.0}
     impossible_path = os.path.join(outdir, "d41-bars-dryrun-impossible.json")
     with open(impossible_path, "w", encoding="utf-8") as handle:
@@ -348,10 +348,10 @@ def write(result, outdir):
     with open(os.path.join(outdir, "reference-repeat-evidence.json"), "w", encoding="utf-8") as handle:
         json.dump(evidence, handle, indent=1)
         handle.write("\n")
-    lines = ["# D41 bars proposal - evidence summary", "", "generated: " + evidence["generated_utc"], "", "## Measured vLLM-vs-vLLM repeatability at positions 129..137", "", "| metric | two oracle runs | third run (capture) |", "| :-- | ---: | ---: |"]
+    lines = ["# parity bars proposal - evidence summary", "", "generated: " + evidence["generated_utc"], "", "## Measured vLLM-vs-vLLM repeatability at positions 129..137", "", "| metric | two oracle runs | third run (capture) |", "| :-- | ---: | ---: |"]
     for label, key in (("positions", "positions"), ("top1 agreement", "top1_agreement"), ("top20 overlap", "top20_mean"), ("top100 overlap", "top100_mean"), ("top1000 overlap", "top1000_mean"), ("max abs delta", "abs_max"), ("mean abs delta", "abs_mean"), ("KL mean", "kl_mean"), ("KL p95", "kl_p95"), ("JS mean", "js_mean")):
         lines.append("| %s | %.9g | %.9g |" % (label, result["repeat"][key], result["cross"][key]))
-    lines += ["", "## Proposed bars", "", "| bar | proposed | D40 provisional | measured floor |", "| :-- | ---: | ---: | ---: |"]
+    lines += ["", "## Proposed bars", "", "| bar | proposed | provisional parity bar | measured floor |", "| :-- | ---: | ---: | ---: |"]
     for name in sorted(result["bars"]):
         item = result["evidence"].get(name, {})
         lines.append("| %s | %.9g | %s | %.9g |" % (name, result["bars"][name], PROVISIONAL.get(name, "-"), item.get("measured_reference_floor", 0)))
@@ -362,7 +362,7 @@ def write(result, outdir):
             if not bar["pass"]:
                 lines.append("  - FAIL " + bar["bar"] + ": value %.9g vs threshold %.9g" % (bar["value"], bar["threshold"]))
     if result["flags"]:
-        lines += ["", "## Requires Lead review (looser than the D40 provisional)", ""]
+        lines += ["", "## Requires Lead review (looser than the provisional parity bar)", ""]
         for name, flag in sorted(result["flags"].items()):
             lines.append("- %s: %.9g vs provisional %.9g" % (name, flag["proposed"], flag["d40_provisional"]))
     lines += ["", "No device token was measured. Nothing here is a device-vs-oracle numeric claim."]
@@ -372,7 +372,7 @@ def write(result, outdir):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="D41 bars proposal (status proposal; never a gate)")
+    parser = argparse.ArgumentParser(description="parity bars proposal (status proposal; never a gate)")
     parser.add_argument("--oracle", default=DEFAULTS["oracle"])
     parser.add_argument("--oracle-repeat", default=DEFAULTS["repeat"])
     parser.add_argument("--capture", default=DEFAULTS["capture"])
@@ -398,7 +398,7 @@ def main(argv=None):
     print("measured reference repeat: top1=%.4f kl_mean=%.6f top20=%.4f" % (result["repeat"]["top1_agreement"], result["repeat"]["kl_mean"], result["repeat"]["top20_mean"]))
     print("proposed bars: " + json.dumps(result["bars"], sort_keys=True))
     if result["flags"]:
-        print("REQUIRES LEAD REVIEW: %d proposed bar(s) are looser than the D40 provisional" % len(result["flags"]))
+        print("REQUIRES LEAD REVIEW: %d proposed bar(s) are looser than the provisional parity bar" % len(result["flags"]))
         return 3
     return 0
 

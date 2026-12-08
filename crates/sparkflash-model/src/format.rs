@@ -797,7 +797,7 @@ impl From<WeightFormat> for StoredFormat {
 }
 
 /// A release's rule for a projection's input activations, read from a parameter group's
-/// `required_activation_quantization` (doc 09 D127). Each names one fake quantization the expert
+/// `required_activation_quantization` (D127: activations follow the release's recipe). Each names one fake quantization the expert
 /// walks apply to their inputs (`sparkflash_weights::quant` holds the definitions).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]

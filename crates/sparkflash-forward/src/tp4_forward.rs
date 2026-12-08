@@ -674,7 +674,7 @@ impl BlockTimer {
     }
 }
 
-/// The native-arithmetic rounding switches for the four-rank forward loop (the D41 native arm).
+/// The native-arithmetic rounding switches for the four-rank forward loop (the serving-parity native arm).
 ///
 /// [NativeRounding::NONE] is the f32 arm and selects exactly the existing arithmetic: every switch
 /// only turns on an additive native path, and the default branches are the pre-existing code. The
@@ -754,11 +754,11 @@ impl NativeRounding {
     }
 
     /// The installed model's own rounding, which a run takes unless `--native-rounding` names
-    /// another (D254). A release stack ([crate::plan::release_arithmetic]) keeps its
+    /// another (D254: DeepSeek's five released BF16/fp8 boundaries). A release stack ([crate::plan::release_arithmetic]) keeps its
     /// stream at BF16: model.py's hc_pre casts the collapsed copies back to the stream type,
     /// RMSNorm casts its output to its input's, and hc_post's `type_as` rounds the update
     /// (model.py:288-293, 959-968). The f32 stream fed the attention's compressor and the shared
-    /// expert unrounded values the released model never sees, and with the other departures D254
+    /// expert unrounded values the released model never sees, and with the other departures from the released boundaries D254
     /// names it turned "The capital of France is" from " Paris" into " ____". A stated stack
     /// states its stream type itself ([sparkflash_engine::config::StatedWiring::bf16_stream]).
     #[must_use]
@@ -1008,15 +1008,15 @@ pub fn attention_operand_census(
 }
 
 /// The checkpoint's native dense projection kernel: E4M3 activation codes with one ue8m0 scale per
-/// 32 contiguous values against B12x E4M3 weights, f32 accumulate, bf16 output (D39 rule 1;
+/// 32 contiguous values against B12x E4M3 weights, f32 accumulate, bf16 output (the released W8A8 rule, D39;
 /// docs/archive/build/native-kernel-arithmetic-audit.md section 2.1). The native kernel for wq_a, wkv, wq_b
-/// and wo_b; the D37 bf16a dense family computes a different model (audit Appendix A) and is not
+/// and wo_b; the bf16a dense family computes a different model (audit Appendix A) and is not
 /// native for any of them.
 pub fn native_dense_kernel() -> &'static str {
     crate::plan::handles().dense_fallback
 }
 
-/// The BF16-activation wo_a kernel: the checkpoint's native rule for exactly that projection (D39
+/// The BF16-activation wo_a kernel: the checkpoint's native rule for exactly that projection (native arithmetic, D39
 /// task-29 note: the released forward dequantises wo_a to bf16 and runs a bf16 grouped einsum with
 /// no activation quantiser, so this variant removes only the quantisation native does not perform).
 pub fn native_wo_a_kernel() -> &'static str {
@@ -2192,7 +2192,7 @@ pub fn evidence_f32_sha256(values: &[f32]) -> String {
 
 /// Quantises a W8A8 activation the way the released forward does (model.py:27-30, 182-205): the
 /// value is a BF16 module output, so the f32 host value is narrowed to BF16 first and then
-/// quantised to E4M3 codes with one ue8m0 scale per 32-element block (D23's amax floor).
+/// quantised to E4M3 codes with one ue8m0 scale per 32-element block (the ceil-rule quantiser's amax floor, D23).
 ///
 /// The narrowing is idempotent on a value that is already BF16-exact (a device GEMM output read
 /// back as f32), so it is safe at every W8A8 activation seam. This mirrors the single-node native
@@ -2217,7 +2217,7 @@ pub fn quantise_native_activation(
 
 /// Where the rank-0 native dense launch-parity block captures (--forward-native-dense-parity).
 ///
-/// The block is a D41 attribution diagnostic: it re-runs the single-node native chain's launch
+/// The block is a serving-parity attribution diagnostic: it re-runs the single-node native chain's launch
 /// construction on byte-identical activation codes/scales and B12x weight bytes and compares the
 /// bf16 output with the four-rank loop's production output, so a distribution gap can be attributed
 /// to the MoE/mHC rounding arms instead of the dense launch. Absent from the argv, the code never
@@ -3113,9 +3113,9 @@ impl Layer0Projections {
                 "latent_bf16_sha256": self.wkv_latent_sha256,
                 "latent_l2": self.wkv_l2,
             },
-            "activation": "the mHC seam's normed attention input, narrowed to BF16 then quantised to E4M3 with ue8m0 scales (the released W8A8 rule, D39 rule 1)",
+            "activation": "the mHC seam's normed attention input, narrowed to BF16 then quantised to E4M3 with ue8m0 scales (the released W8A8 rule, D39)",
             "activation_quant": {
-                "rule": "BF16 module output narrowed to BF16, then E4M3 codes with one ue8m0 scale per 32 contiguous values: 2^ceil(log2(amax/448)) after D23's 1e-4 amax floor, f32 accumulate",
+                "rule": "BF16 module output narrowed to BF16, then E4M3 codes with one ue8m0 scale per 32 contiguous values: 2^ceil(log2(amax/448)) after the ceil rule's 1e-4 amax floor (D23), f32 accumulate",
                 "block": 32,
                 "rows": 1,
                 "inner": crate::plan::hidden(),
@@ -3125,7 +3125,7 @@ impl Layer0Projections {
                 "scale_bytes": self.activation_scale_bytes,
             },
             "weights": "arena B12x weights and scale grids bound by the plan-dtype census (no repack, no H2D)",
-            "exact": "the native dense family: E4M3 activations with ue8m0 block-32 scales against FP8 E4M3 B12x weights, f32 accumulate, bf16 output (D39 rule 1; native-kernel-arithmetic-audit section 2.1)",
+            "exact": "the native dense family: E4M3 activations with ue8m0 block-32 scales against FP8 E4M3 B12x weights, f32 accumulate, bf16 output (the released W8A8 rule, D39; native-kernel-arithmetic-audit section 2.1)",
             "trace_ring": {
                 "bytes": TRACE_RING_BYTES,
                 "zeroed": true,
@@ -3197,7 +3197,7 @@ impl Layer0QueryPath {
                 "inner": 1280,
                 "pre_rope_sha256": self.q_pre_rope_sha256,
                 "activation_quant": {
-                    "rule": "the BF16 q_norm output quantised to E4M3 codes with one ue8m0 scale per 32 contiguous values (the released W8A8 rule, D39 rule 1)",
+                    "rule": "the BF16 q_norm output quantised to E4M3 codes with one ue8m0 scale per 32 contiguous values (the released W8A8 rule, D39)",
                     "block": 32,
                     "codes_sha256": self.activation_codes_sha256,
                     "scales_sha256": self.activation_scales_sha256,
@@ -3960,7 +3960,7 @@ fn run_layer_query_path(
     .map_err(|error| format!("layer-0 query path: q_norm: {error}"))?;
     // The reference's q_norm output is a bf16 tensor: the F5 seam narrows it before wq_b.
     let normed_bytes = bf16_le_bytes(&normed);
-    // D39 rule 1: the W8A8 activation is that BF16 q_norm output, quantised to E4M3 codes with one
+    // The released W8A8 rule (D39): the activation is that BF16 q_norm output, quantised to E4M3 codes with one
     // ue8m0 scale per 32 values before the native dense GEMM. The values are decoded from the same
     // BF16 bytes the buffered launch consumes, so the codes match the F5 seam exactly.
     let activation_values = bf16_from_le_bytes(&normed_bytes)?;
@@ -4222,7 +4222,7 @@ impl Layer0AttentionOutput {
                 "cols": crate::plan::hidden(),
                 "inner": self.groups * self.o_lora_rank,
                 "activation_quant": {
-                    "rule": "the BF16 wo_a output quantised to E4M3 codes with one ue8m0 scale per 32 contiguous values (the released W8A8 rule, D39 rule 1)",
+                    "rule": "the BF16 wo_a output quantised to E4M3 codes with one ue8m0 scale per 32 contiguous values (the released W8A8 rule, D39)",
                     "block": 32,
                     "codes_sha256": self.wo_b_activation_codes_sha256,
                     "scales_sha256": self.wo_b_activation_scales_sha256,
@@ -4242,7 +4242,7 @@ impl Layer0AttentionOutput {
                 "reduced_l2": self.reduced_l2,
                 "exact": "the same canonical reduce the walk uses; the sum is over bf16 addends in ascending-rank order",
             },
-            "exact": "wo_a is the released rule's BF16-activation grouped projection (BF16 activation, B12x FP8 weights, ue8m0 scales, no activation quantiser; D39 task-29); wo_b is the native dense family with the E4M3/ue8m0 activation quantiser and the row shard's inner slice",
+            "exact": "wo_a is the released rule's BF16-activation grouped projection (BF16 activation, B12x FP8 weights, ue8m0 scales, no activation quantiser; native arithmetic, D39); wo_b is the native dense family with the E4M3/ue8m0 activation quantiser and the row shard's inner slice",
             "not_reference": "the attention delta still comes from the one-window-row smoke body, not the reference 128-row attention, so no token can be claimed from it",
         })
     }
@@ -4518,7 +4518,7 @@ fn run_layer_attention_output(
         } else {
             0.0
         };
-        // D39 rule 1: the wo_b activation is the wo_a BF16 output, narrowed to BF16 (idempotent on
+        // The released W8A8 rule (D39): the wo_b activation is the wo_a BF16 output, narrowed to BF16 (idempotent on
         // a value already read back as bf16) then quantised to E4M3 codes with ue8m0 scales,
         // exactly as the single-node native chain does at this seam.
         let (wo_b_codes, wo_b_scale_bytes) =
@@ -4855,7 +4855,7 @@ impl Layer0FfnSeams {
                 "scales_sha256": self.act_scales_sha256,
                 "codes_bytes": self.act_fp8.len(),
                 "scales_bytes": self.act_scales.len(),
-                "rule": "D8 quantize_activation_fp8 over the f32 pre-FFN hidden row: E4M3 codes, E8M0 scales per 32-element block",
+                "rule": "ceil-rule (D23) quantize_activation_fp8 over the f32 pre-FFN hidden row: E4M3 codes, E8M0 scales per 32-element block",
             },
             "router_input": {
                 "rule": "the router consumes the BF16 RNE round of pre_ffn_hidden, derived at the launch; the activation quantiser still takes the f32 row",
@@ -9179,7 +9179,7 @@ fn load_pinned_addition(
 }
 
 /// This is the first real attention launch of the four-rank loop: one BF16 activation row (the mHC
-/// seam's normed attention input) against the plan-bound B12x weight/scale pairs, through the D37
+/// seam's normed attention input) against the plan-bound B12x weight/scale pairs, through the
 /// bf16a dense kernel family. It reads the latents back so the evidence can pin what the next stage
 /// (q_norm/kv_norm and the attention body) will consume. No weight is uploaded: the B12x bytes are
 /// the arena's own slices from the bind, and the plan-dtype census has already refused a pair that
@@ -9208,7 +9208,7 @@ fn run_layer_attention_projections(
             crate::plan::hidden()
         ));
     }
-    // D39 rule 1: the W8A8 activation is a BF16 module output, narrowed to BF16 and then quantised
+    // The released W8A8 rule (D39): the activation is a BF16 module output, narrowed to BF16 and then quantised
     // to E4M3 codes with one ue8m0 scale per 32 values before the native dense GEMM.
     let (activation_codes, activation_scales) =
         quantise_native_activation(normed, "layer-0 projections")?;
@@ -15647,7 +15647,7 @@ impl<'a> DeviceLayer<'a> {
         } else if !self.shared_swiglu_f32 {
             "f32-reference-on-device (blocked: the device f32 SwiGLU is not loaded)"
         } else {
-            "f32-reference-on-device (expf silu with a true divide; a declared D54 tolerance item, not bit-identical to the host row)"
+            "f32-reference-on-device (expf silu with a true divide; a declared numerical-gate tolerance item, not bit-identical to the host row)"
         }
     }
 
@@ -17791,7 +17791,7 @@ impl crate::layer_device::LayerStages for DeviceLayer<'_> {
             // The default arm is f32-reference arithmetic ON THE DEVICE: three f32a/f32o GEMVs (the
             // f32 activation row is seam_row's base itself, no quantise step) and one device SwwiGLU.
             // The host does that SwiGLU in Rust between two D2H/H2D pairs; this removes the round
-            // trip. Declared deviation: expf/true-divide vs Rust exp, a D54 tolerance item.
+            // trip. Declared deviation: expf/true-divide vs Rust exp, a numerical-gate (D54) tolerance item.
             let f32_launch = |activation: Deviceptr,
                               weight: Deviceptr,
                               weight_scales: Deviceptr,
@@ -19209,7 +19209,7 @@ fn run_forward_loop(
                 link.is_some()
             ));
         }
-        // Serving with the vision cubin staged takes images (DECISIONS.md D59): every rank opens the
+        // Serving with the vision cubin staged takes images (D59: the vision path): every rank opens the
         // routing kernel, the tower rank the tower too.
         if link.is_some()
             && crate::device_link::vision_enabled(dir, crate::plan::description().plan())
@@ -19632,7 +19632,7 @@ fn run_forward_loop(
                     device_frontier = Some(summary);
                 }
                 layers_completed = layer + 1;
-                // The reduce's operands, so the D51 reduction can be attributed offline: this
+                // The reduce's operands, so the reassociated reduction (D51) can be attributed offline: this
                 // writes the pre-reduce partial and the post-reduce delta of both collectives, per
                 // rank, and nothing reads them back here. With the four ranks' partials in hand the
                 // canonical ascending-rank reduction can be replayed and compared with both arms'
@@ -20095,7 +20095,7 @@ fn run_forward_loop(
                     // and the max RELATIVE error. The bit count is the number that decides a
                     // bit-identical op - elementwise stages, the mHC coefficient sets and the GEMVs
                     // that kept the host's ascending-K order must report `nd = 0`, so any
-                    // difference there is a bug and not noise. A reassociated reduction (D51) is
+                    // difference there is a bug and not noise. A reassociated reduction (D51: performance kernels may reassociate within tolerance) is
                     // judged by relative error, and the all-reduced bf16 delta by its own bf16-round
                     // class; an absolute ULP distance is NOT quoted here because a pair that
                     // straddles zero turns into a meaningless integer gap. `sign` counts the pairs
@@ -21041,7 +21041,7 @@ fn run_forward_loop(
     let mut tokens = Tokens {
         start_position: head_positions.first().copied(),
         prompt_len: Some(prompt_len),
-        // The question this run answers (D55's fixture key), kept apart from the answers in `ids`.
+        // The question this run answers (the teacher-forced gate's fixture key, D55), kept apart from the answers in `ids`.
         forced_ids: request.prompt_tokens.to_vec(),
         ..Tokens::default()
     };
@@ -21150,7 +21150,7 @@ fn run_forward_loop(
                 "tokens".to_string(),
                 serde_json::json!({
                     "ids": tokens.ids,
-                    // The teacher-forced inputs, recorded separately from the generated ids. D55's
+                    // The teacher-forced inputs, recorded separately from the generated ids. The teacher-forced gate's (D55)
                     // fixture key is built from THESE (the question the run answered), not from
                     // `ids` (the run's own answer): a device arm that flips one token answers the
                     // same question and must still be comparable with the reference, which is the

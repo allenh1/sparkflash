@@ -1,16 +1,16 @@
 # Inkling-2-Small (NVFP4) runtime profile.
 #
 # The released checkpoint is 393.5 GB on disk and needs four Sparks at TP=4. The context default
-# is the model's 2^20 positions. Measured on the lead rank (2026-12-01, window ipf11, D157): 11.5
+# is the model's 2^20 positions. Measured on the lead rank (2026-12-01, window ipf11, D157: Inkling's 4096-row chunks): 11.5
 # GiB is left after weights, network, setup and the 4096-row prompt chunk's rows; a sequence adds
 # 8608 bytes a position past its window rings, and one of 1,048,576 positions holds up to 10710
 # MiB of lane memory on its way (the lanes log both at boot, with the longest sequence the budget
 # backs).
 #
 # Every setting here is installed whole at boot (doc 11 S3). The file states only what the device
-# serve applies, and the owner's 1M defaults (D153) that it had never applied: the lane budget and
+# serve applies, and the owner's 1M defaults (D153: Inkling's 1M default context) that it had never applied: the lane budget and
 # the drafter window. A value it never applied otherwise was dropped rather than switched on
-# unmeasured (D228). The environment variables in sparkflash_model::profile::ENV_OVERRIDES still
+# unmeasured (D228: a profile states only what the serve applies). The environment variables in sparkflash_model::profile::ENV_OVERRIDES still
 # override a field.
 
 model = "thinkingmachines/Inkling-2-Small"
@@ -28,7 +28,7 @@ lane_memory_mb = 10240
 
 [prefill]
 enabled = true
-# Prompt chunks take DeepSeek's 4096 rows (D157; D153's 2048 is gone): an expert's weights are
+# Prompt chunks take DeepSeek's 4096 rows (D157; the 2048 that came with the 1M default is gone): an expert's weights are
 # read once a pass for as many rows as the chunk holds. The width orders a long prompt's
 # attention across chunk boundaries, so a prompt longer than one chunk differs from 2048-row
 # chunks at near-ties (the owner's ruling). A bulk chunk carves no release rows and runs the

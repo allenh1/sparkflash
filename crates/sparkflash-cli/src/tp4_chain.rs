@@ -84,8 +84,8 @@ struct ChainArgs {
     /// full prompt plus decode rows. It exercises the real body/staging/rope/head path on
     /// a few positions; absent means the whole sequence.
     prefill_limit: Option<usize>,
-    /// The native-rounding switch value for the forward loop (the D41 native arm), when the run
-    /// names one; absent, the run takes the model's own ([ChainArgs::native_rounding], D254). The
+    /// The native-rounding switch value for the forward loop (the serving-parity native arm), when the run
+    /// names one; absent, the run takes the model's own ([ChainArgs::native_rounding], D254: DeepSeek's five released BF16/fp8 boundaries). The
     /// active set is printed and recorded in the run evidence.
     native_rounding: Option<crate::tp4_forward::NativeRounding>,
     /// The rank-0 native dense launch-parity capture (--forward-native-dense-parity). Off when
@@ -516,19 +516,19 @@ fn write_forward_evidence(
     ));
     if args.forward_lean {
         lines.push(format!(
-            "tp4-chain r{} forward: lean=on (diagnostics only: twin off, deferred progress writes, deferred head seam files; NOT a D41 gate row)",
+            "tp4-chain r{} forward: lean=on (diagnostics only: twin off, deferred progress writes, deferred head seam files; NOT a serving-parity gate row)",
             args.rank
         ));
     }
     if args.forward_perf_probe {
         lines.push(format!(
-            "tp4-chain r{} forward: perf_probe=on (diagnostics only: one cuCtxSynchronize per block, separate tp4-forward-perf-r{}.json; NOT a D41 gate row)",
+            "tp4-chain r{} forward: perf_probe=on (diagnostics only: one cuCtxSynchronize per block, separate tp4-forward-perf-r{}.json; NOT a serving-parity gate row)",
             args.rank, args.rank
         ));
     }
     if args.forward_perf_probe_nosync {
         lines.push(format!(
-            "tp4-chain r{} forward: perf_probe=nosync (diagnostics only: no per-block cuCtxSynchronize, host-only wall_ms + one run-end event harvest for kernel_ns, separate tp4-forward-perf-r{}.json; NOT a D41 gate row)",
+            "tp4-chain r{} forward: perf_probe=nosync (diagnostics only: no per-block cuCtxSynchronize, host-only wall_ms + one run-end event harvest for kernel_ns, separate tp4-forward-perf-r{}.json; NOT a serving-parity gate row)",
             args.rank, args.rank
         ));
     }

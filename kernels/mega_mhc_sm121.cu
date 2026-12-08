@@ -278,7 +278,7 @@ extern "C" __global__ void mega_mhc_fused_bf16_sm121(
                 1.0f / spark_sqrt(total[SPARK_M4_HC_PREDICTOR_ROWS + 1u] / (float)(n * d) +
                                   (float)SPARK_M4_NORM_EPS);
             // mixing is in the RELEASED [source][destination] orientation, the orientation the
-            // released schedule's row softmax and column passes assume (D3).
+            // released schedule's row softmax and column passes assume (02-mhc.md D3).
             float mixing[SPARK_M4_HC_MULT][SPARK_M4_HC_MULT];
             float input[SPARK_M4_HC_MULT];
             float output[SPARK_M4_HC_MULT];
@@ -593,7 +593,7 @@ extern "C" __global__ void mega_mhc_fused_bf16_batched_sm121(
                 1.0f / spark_sqrt(total[SPARK_M4_HC_PREDICTOR_ROWS + 1u] / (float)(n * d) +
                                   (float)SPARK_M4_NORM_EPS);
             // mixing is in the RELEASED [source][destination] orientation, the orientation the
-            // released schedule's row softmax and column passes assume (D3).
+            // released schedule's row softmax and column passes assume (02-mhc.md D3).
             float mixing[SPARK_M4_HC_MULT][SPARK_M4_HC_MULT];
             float input[SPARK_M4_HC_MULT];
             float output[SPARK_M4_HC_MULT];

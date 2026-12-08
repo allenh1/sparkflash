@@ -150,7 +150,7 @@ pub struct ArgKeyStreamParser {
     blocks: BlockSplitter,
     /// How many complete calls the answer has emitted.
     calls: usize,
-    /// Whether a call block becomes a call; false keeps its text as content (D183).
+    /// Whether a call block becomes a call; false keeps its text as content (D183: tool calls only when tools were offered).
     lift: bool,
 }
 
@@ -293,7 +293,7 @@ impl ArgKeyReplyEngine {
     }
 
     /// Wraps an engine that splits the reasoning channel itself (the device driver, which closes
-    /// it on the `</think>` id): only the calls are lifted out of the content (D184).
+    /// it on the `</think>` id): only the calls are lifted out of the content.
     #[must_use]
     pub fn calls(inner: Arc<dyn InferenceEngine>) -> Arc<dyn InferenceEngine> {
         Arc::new(Self {

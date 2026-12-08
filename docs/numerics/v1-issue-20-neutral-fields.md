@@ -50,8 +50,8 @@ replaces `StepCost::row_ms`, the price the depth policy charges a verified row. 
 the policy's ratio of expected tokens to modelled milliseconds; it never enters a kernel. The
 invariance that holds it is `speculation never changes the output` (NUMERICS §1): the depth
 policy chooses *how many* drafts are verified, and the verified rows' arithmetic and the emitted
-tokens are the step's own. Measured: D106 has 85.2 against 85.6 tok/s at c1 and 29.7 either arm
-at c16 with the tokens a step identical to two decimals; D113 priced the row at the measured
+tokens are the step's own. Measured: the per-row price arm has 85.2 against 85.6 tok/s at c1 and 29.7 either arm
+at c16 with the tokens a step identical to two decimals; the single-stream depth A/B priced the row at the measured
 5.2 ms for **+0.0 %** paired over six prompts, text byte-identical (`a629cb2d93922881`).
 
 ### `speculation.batch_spec_cost`
@@ -60,7 +60,7 @@ Read at `crates/sparkflash-deepseek-forward/src/tp4_forward/spec.rs:1710`
 (`batch_step_cost_from`), consumed by `share_rows`. It is the same mechanism as
 `speculation.row_ms` one level up: the fitted two-band curve decides how many verify rows the
 shared step gives each sequence, and the rows themselves are verified against the target exactly as
-before. D110 measured the fitted arm against the flat one with text byte-identical
+before. The two-band pricing work measured the fitted arm against the flat one with text byte-identical
 (`a629cb2d93922881`) at c4/c8/c16 and the per-stream rates flat within the 4-5 % spread. With the
 knob unset the model is the pre-bend flat one exactly (`23 + 4 * rows`, which at a c=1 step is
 27 + 4 x drafts), so the control arm is the engine's own.
@@ -72,7 +72,7 @@ knob unset the model is the pre-bend flat one exactly (`23 + 4 * rows`, which at
 Read at `crates/sparkflash-deepseek-forward/src/tp4_forward/spec.rs` (`EngramReader` /
 `EngramGather::settle`). A read whose (slot, table bytes) an earlier read of the same slot landed
 is copied from that landing buffer instead of read again; the bytes copied are the bytes the second
-read would have returned, and the upload that follows is unchanged. D108 measured identical text
+read would have returned, and the upload that follows is unchanged. The decode-gather change measured identical text
 with the switch on and off (`efb0f3d38a387f1d`), and `docs/serving.md` records the path as
 bit-identical either way.
 
@@ -91,9 +91,9 @@ and passed into `MoeRoutedDevice::open`, because `sparkflash-kernels` does not d
 `sparkflash-model`). It selects the in-block plan build (the A/B arm) over the hoisted
 `opt_moe_plan_sm121` launch. Both arms call the same `opt_moe_plan_ids`/`opt_moe_plan_build`, so
 the grouping, the group order and each group's row order are the same bytes, and the dedup
-gate/up, down and combine read the same plan (DECISIONS.md D102). Measured text is byte-identical
+gate/up, down and combine read the same plan. Measured text is byte-identical
 across the hoisted arm, the in-block arm and the previous build at one and sixteen streams. Gate:
-the single shared body (`kernels/opt_moe_sm121.cu:670`) plus D102's measurement.
+the single shared body (`kernels/opt_moe_sm121.cu:670`) plus the once-per-stage grouping's measurement.
 
 ### `diagnostics.moe_plan_stats`
 

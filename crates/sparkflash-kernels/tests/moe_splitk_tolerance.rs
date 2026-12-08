@@ -12,14 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The D51 tolerance harness for the fused split-K routed gate/up kernel, CPU-only.
+//! The per-kernel tolerance harness (D51) for the fused split-K routed gate/up kernel, CPU-only.
 //!
 //! This file is the CPU arm of the verification: it runs the reference chain and the performance
 //! arm's model on deterministic pseudo-random operands at the real shapes (hidden 5120, routed
 //! width 576 -> 640, six slots) and prints
 //!
 //! * the per-element deviation row against the bit-exact twin (max/mean absolute and relative, the
-//!   bf16 ulp row, the code/scale mismatch fractions, the dequantised-operand row) - D51's
+//!   bf16 ulp row, the code/scale mismatch fractions, the dequantised-operand row) - the reassociation rule's (D51)
 //!   per-kernel tolerance row;
 //! * the traffic the launch addresses and the CPU arm's achieved GB/s against the 273 GB/s per-node
 //!   floor - a HOST number, printed for the arithmetic and explicitly not a device claim. The
@@ -230,7 +230,7 @@ fn the_serial_fold_reproduces_the_pinned_reference_bytes() {
 ///
 /// Hand-built terms make the orders visible: the serial fold is a 160-add chain, the split-K fold
 /// is eight 20-term shard sums combined as `((t0+t1)+(t2+t3))+((t4+t5)+(t6+t7))`. With terms that
-/// cancel in different places the two disagree in the last bits, which is exactly what D51's
+/// cancel in different places the two disagree in the last bits, which is exactly what the reassociation rule's (D51)
 /// tolerance row is there to bound.
 #[test]
 fn the_splitk_fold_is_the_documented_butterfly() {
@@ -278,7 +278,7 @@ fn the_weighted_epilogue_is_the_reference_map() {
     }
 }
 
-/// The D51 tolerance row, the host throughput row and the traffic arithmetic.
+/// The per-kernel tolerance row (D51), the host throughput row and the traffic arithmetic.
 ///
 /// The assertions are the declared bounds; the printed lines are the record. The GB/s line is the
 /// CPU arm's, labelled as such: the device row is the Lead's run.
@@ -305,7 +305,7 @@ fn the_tolerance_row_is_within_the_declared_bounds_and_is_recorded() {
     );
     if let Err(failure) = splitk::DECLARED_TOLERANCE.check(&row) {
         panic!(
-            "the D51 tolerance row failed: {failure}\n{}",
+            "the per-kernel tolerance row failed: {failure}\n{}",
             splitk::summary(&row)
         );
     }
@@ -357,7 +357,7 @@ fn the_tolerance_row_is_within_the_declared_bounds_and_is_recorded() {
 ///
 /// The serial chain adds the dominant term first and then absorbs 159 terms each ~5e-7 of it, so
 /// their low bits are lost; the split-K schedule sums twenty terms per shard before the butterfly
-/// meets the dominant shard, so it keeps more of them. This is the shape of reassociation D51
+/// meets the dominant shard, so it keeps more of them. This is the shape of reassociation the rule (D51)
 /// permits, and the point of the declared tolerance: the difference is bounded and recorded, and
 /// this test states its size on the worst input the operands allow rather than only on random
 /// ones. It also pins that the two folds differ (a "tolerance" test on identical arms would assert

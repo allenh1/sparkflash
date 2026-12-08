@@ -17,7 +17,7 @@
 //! The kernel is the host rule of `engine/forward/attention.rs:985-1020` moved to the device: per
 //! latent element, the maximum over the ratio axis, `exp(score - max)`, the ascending normalised
 //! weights, and the ascending weighted sum of the KV rows. The device exponential is a **declared
-//! deviation** gated by D54 (`docs/build/s1-result.md` §7.1(3)), not a bit-identical oracle.
+//! deviation** gated by the numerical gate (D54) (`docs/build/s1-result.md` §7.1(3)), not a bit-identical oracle.
 //!
 //! The launch is one thread per latent element, so the only geometry is `head_dim` (the ratio is a
 //! per-thread loop). Spans are the caller's real byte lengths, never a computed pointer.

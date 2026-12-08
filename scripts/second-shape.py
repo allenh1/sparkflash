@@ -1385,9 +1385,9 @@ SEAM_GATED = {
         # flat 3e-2 (measured where no row was held past layer 30) failed world 2 at layer 25 by
         # 1%. The bar is twice that envelope: 2.4e-2 at layer 0 (tighter than 3e-2 and the widened
         # bank fault's 3.3e-2) to 3.4e-2 at layer 5, where every layer kind has run once (local
-        # from 0, global from 5); a wiring fault shows at its kind's first layer (doc 09 D134).
+        # from 0, global from 5); a wiring fault shows at its kind's first layer (D134: Inkling's held-row bar grows with depth).
         "bar": 2.4e-2,
-        # The release's four-over-six NVFP4 activations (D127) turn the BF16 stream's rounding
+        # The release's four-over-six NVFP4 activations (D127: activations follow the release's recipe) turn the BF16 stream's rounding
         # into whole FP4 steps: window m5qs22 (082fa1f7, one rank) met the host's FFN input at
         # layer 0 to 2.8e-3 and left its FFN output 9.3e-2 away on every row, where one
         # four-over-six pass alone takes those inputs 2.5e-2 apart (the wide host sits 1.56e-1

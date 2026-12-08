@@ -167,7 +167,7 @@ pub struct TypedMessagesStreamParser {
     /// The current invocation's body.
     invoke: String,
     calls: usize,
-    /// Whether an invocation becomes a call; false keeps its text as content (D183).
+    /// Whether an invocation becomes a call; false keeps its text as content (D183: tool calls only when tools were offered).
     lift: bool,
 }
 

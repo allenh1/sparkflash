@@ -27,7 +27,7 @@
 // the maximum over the group, `exp(score - max)`, the ascending sum into `total`, and an ascending
 // weighted sum of the kv rows by `weight / total` (division per row, never a reciprocal). The only
 // difference is the exponential itself: `expf` on the device is not bit-identical to the host libm's,
-// so the pooling is a DECLARED DEVIATION gated by D54, not a bit-identical oracle - the same class
+// so the pooling is a DECLARED DEVIATION gated by the numerical gate (D54), not a bit-identical oracle - the same class
 // the certified head's sigmoid exponential already carries (docs/build/s1-result.md §7.1(3)). An
 // all-`-inf` group (an empty slot) contributes zero, as the host rule states.
 //

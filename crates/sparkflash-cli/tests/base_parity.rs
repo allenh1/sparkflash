@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The base's parity gate for checkpoints no release names (doc 11 C3b, D206), and for the tiny
+//! The base's parity gate for checkpoints no release names (doc 11 C3b, D206: the served parity gate's 0.05-nat near tie), and for the tiny
 //! checkpoints of releases the base learns from a shipped layout (doc 12 L3: Laguna's).
 //!
 //! Every synthetic fixture of `support/dense_fixtures.rs`, and each [DESCRIBED] tiny in its
@@ -36,7 +36,7 @@
 //! parting from it only at a near tie as above. [POOL_ENV]`=off` skips this leg by name;
 //! unset, the gate refuses rather than pass a checkpoint the pool was never shown. On a described
 //! release, the same process then answers that prompt and [SUFFIX] ids more, resumed from its
-//! prefix, and a base that keeps no state answers it whole: the two agree to the bit (D250).
+//! prefix, and a base that keeps no state answers it whole: the two agree to the bit (D250: Laguna's chunks keep an exact step's bits).
 //!
 //! The gate needs a CUDA device and the base's cubins (`SPARKFLASH_CUBINS`), so it is ignored by
 //! default and run by a window: `SPARKFLASH_CUBINS=<dir> SPARKFLASH_GATE_KV_POOL=<host:port>
@@ -721,12 +721,12 @@ fn every_derived_fixture_serves_on_the_base_as_the_host_reference_answers() {
                 // a base that keeps none, to the bit (ids and top candidates). The suffix runs as
                 // exact steps and the whole prompt as a bulk chunk, so this is where a chunk's
                 // arithmetic would part from a step's. A described release's profile keeps its
-                // chunks row-invariant (D250); a derived fixture's walk has no such form yet, so
+                // chunks row-invariant (D250: Laguna's chunks keep an exact step's bits); a derived fixture's walk has no such form yet, so
                 // the leg is named and skipped for it.
                 if !described {
                     eprintln!(
                         "conformance: base parity {family}: the partial-resume bit leg runs on \
-                         row-invariant walks only (D250); skipped"
+                         row-invariant walks only (D250: Laguna's chunks keep an exact step's bits); skipped"
                     );
                     return;
                 }

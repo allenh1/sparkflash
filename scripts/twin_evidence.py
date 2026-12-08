@@ -15,7 +15,7 @@
 
 """Build canonical --twin evidence from the pinned host-reference fixture sequence.
 
-The D40/D41 M1 token gate compares the device's predicted token ids at the pinned
+The serving-parity M1 token gate compares the device's predicted token ids at the pinned
 positions against a host-side token sequence (twf "twin").  The pinned sequence fixture
 (sequence-130-released.json) records, for every compared position, the host reference
 engine's next token in steps[].next_token.  This tool turns that host sequence into the

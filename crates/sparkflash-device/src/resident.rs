@@ -319,7 +319,7 @@ pub enum ShareKind {
     /// over `heads` heads of `head_rows` rows, which may share a block. A rank reads the blocks
     /// its heads' rows fall in (split as [ShareKind::Heads]); a share that starts inside a block
     /// and spans past it is refused, since the base reads a share's row `i` at block
-    /// `i / tile` (doc 09 D142).
+    /// `i / tile`.
     HeadBlocks {
         /// The key/value heads.
         heads: usize,
@@ -1744,7 +1744,7 @@ mod tests {
         assert!(error.to_string().contains("key/value heads"), "{error}");
     }
 
-    /// A key/value block-scale plane whose heads share a block (doc 09 D142): four 64-row heads
+    /// A key/value block-scale plane whose heads share a block: four 64-row heads
     /// are two 128-row blocks, so over four ranks heads 0/1 read block 0 and heads 2/3 block 1;
     /// over two the even split holds with no run and the plan hash of an entry with no heads;
     /// a share that starts inside a block and runs past it is refused by name.
@@ -1935,7 +1935,7 @@ mod tests {
     }
 
     /// Qwen3.8's base slots (doc 09 W1): a block's stated split governs its name's default (the
-    /// MTP stage is whole at every world, D129), a scalar factor is one row, the PLE table pages
+    /// MTP stack is whole on every rank, D129), a scalar factor is one row, the PLE table pages
     /// from disk beside whole projections, and the embedding stays vocabulary-split.
     #[test]
     fn the_qwen_slots_plan_as_their_layout_states() {

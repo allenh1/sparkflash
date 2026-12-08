@@ -256,7 +256,7 @@ fn tokenizer_path(
     Ok(tokenizer)
 }
 
-/// Dory's codec (D172): its released template over ChatML's turns. Dory's ChatML tokenizer has
+/// Dory's codec (D172: Dory stays as it is): its released template over ChatML's turns. Dory's ChatML tokenizer has
 /// no Qwen <|endoftext|> or image delimiters, and its template is not Qwen's: it opens an empty
 /// system turn and never injects a reasoning-effort instruction.
 fn dory_codec(
@@ -282,7 +282,7 @@ pub(super) fn codec(
 ) -> Result<Arc<dyn PromptCodec>, String> {
     if super::deployment::recurrent(architecture)? {
         return Err(format!(
-            "{}: Dory builds its own codec (D172); the shared prompt source does not serve it",
+            "{}: Dory builds its own codec (D172: Dory stays as it is); the shared prompt source does not serve it",
             directory.display()
         ));
     }
@@ -328,7 +328,7 @@ const DSML: sparkflash_api::dialect::DialectEntry = sparkflash_api::dialect::Dia
     open: open_dsml,
 };
 
-/// A checkpoint's prompt by doc 11's precedence (D173), its source named on the boot line.
+/// A checkpoint's prompt by doc 11's precedence (D173: the checkpoint's own chat template builds the prompt), its source named on the boot line.
 pub(super) fn prompt_source(
     directory: &Path,
     tokenizer: &Path,
@@ -394,7 +394,7 @@ pub(crate) fn waive_the_tools_refusal(reply: Reply) -> Reply {
     reply
 }
 
-/// The served media policy (doc 11 V2, D217): video and audio parts refused by name, or removed
+/// The served media policy (doc 11 V2): video and audio parts refused by name, or removed
 /// under SPARKFLASH_IGNORE_UNAPPLIED_OPTIONS=1, which the boot line then says.
 pub(crate) fn media_policy() -> sparkflash_api::media::MediaPolicy {
     let policy = sparkflash_api::media::MediaPolicy::from_env();
@@ -411,7 +411,7 @@ pub(crate) fn serve(options: &ServeOptions) -> Result<ExitCode, String> {
     // The route (the base or this host reference) was chosen as the arguments parsed, for a
     // --checkpoint and for a --model id the hub cache resolved alike.
     let checkpoint = resolve(options)?;
-    // The layout's recurrence schedule hands the release to its own crate (D172, D227), which runs
+    // The layout's recurrence schedule hands the release to its own crate (D172: Dory stays as it is), which runs
     // on the device when this build carries its cubins and on its CPU host reference otherwise.
     let recurrent = options.deployment.walk == super::deployment::Walk::Recurrence;
     let on_device = recurrent && sparkflash_model_dory::DoryDeviceBackend::available();
@@ -457,7 +457,7 @@ pub(crate) fn serve(options: &ServeOptions) -> Result<ExitCode, String> {
             checkpoint.model_id
         ));
     }
-    // Dory builds its own codec in its own branch (D172); every other family goes through the
+    // Dory builds its own codec in its own branch (D172: Dory stays as it is); every other family goes through the
     // shared codec choice.
     let (seam, reply) = if recurrent {
         let seam = dory_codec(
@@ -555,7 +555,7 @@ fn dense_device(value: Option<&str>) -> Result<DenseDevice, String> {
     }
 }
 
-/// Where a checkpoint no registration names is served (doc 09 D139, doc 11 C3a).
+/// Where a checkpoint no registration names is served (doc 11 C3a).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum NovelRoute {
     /// This process is a rank of the base's device group.
@@ -566,7 +566,7 @@ pub(crate) enum NovelRoute {
 
 /// Routes a checkpoint no registration names, as a rank of `group` (world, rank) or as one
 /// process: the base serves it when its layout (a shipped or cached file, else one derived from
-/// its headers and registered for this process, D137) plans and its description opens to the
+/// its headers and registered for this process: a layout derived from the shared naming, D137) plans and its description opens to the
 /// base's values; else the host reference, which is one process, serves it, naming why.
 ///
 /// # Errors
@@ -828,7 +828,7 @@ fn serve_dory_host(
         descriptor.weights_id,
         checkpoint.directory.display(),
     );
-    // Dory keeps today's sampling (D172).
+    // Dory keeps today's sampling (D172: Dory stays as it is).
     serve_backend(
         backend,
         descriptor,
@@ -949,7 +949,7 @@ mod tests {
     fn only_dorys_release_leaves_the_base_for_its_crate() {
         // Every other released family serves on the base (doc 11 C2b), whose boot check judges
         // its parts; a novel family is the base's, or the host reference's when the base refuses
-        // it. The one hand-off is the layout's recurrence schedule (D172, D227), not a family name.
+        // it. The one hand-off is the layout's recurrence schedule (D172: Dory stays as it is), not a family name.
         for (name, config) in [
             (
                 "glm",
@@ -988,7 +988,7 @@ mod tests {
 
     #[test]
     fn a_dory_checkpoint_never_reaches_the_shared_codec_selection() {
-        // D172: Dory builds its codec in its own branch (dory_codec); the shared choice refuses it
+        // Dory stays as it is (D172): it builds its codec in its own branch (dory_codec); the shared choice refuses it
         // even when its tokenizer carries ChatML's markers.
         let config = include_str!(
             "../../../sparkflash-model-dory/config/nvidia_nemotron_labs_dory1_0_4b_bf16.hf.json"

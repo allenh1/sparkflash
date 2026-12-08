@@ -42,12 +42,12 @@ const QUANT: &str = include_str!("../../../models/configs/inkling2_small.hf_quan
 const TOKENS: [u32; 16] = [3, 17, 42, 5, 63, 0, 28, 9, 11, 200, 7, 33, 21, 60, 14, 90];
 
 /// Every position's greedy id under the writer's recipes (the head's first rows are drawn wider,
-/// so the argmax is decided by a margin), the release's expert activation rules (doc 09 D127)
+/// so the argmax is decided by a margin), the release's expert activation rules (D127: activations follow the release's recipe)
 /// and the producer's types (D128: BF16 module outputs and layer boundaries, f32 inside the
 /// layer). The BF16 roundings move a random tiny's narrow margins.
 const PINNED: [usize; 16] = [6, 6, 4, 1, 6, 3, 4, 1, 5, 2, 0, 3, 6, 3, 0, 7];
 
-/// The ids with the type map taken off (every value f32, the stated BF16 stream unset): D127's
+/// The ids with the type map taken off (every value f32, the stated BF16 stream unset): the release's activation recipe's (D127)
 /// pin, exactly. With the activation rules off too (`SPARKFLASH_ACTIVATIONS=wide`) they are the
 /// earlier `[2, 3, 4, 7, 6, 3, 4, 3, 6, 2, 0, 0, 5, 3, 0, 6]`.
 const PINNED_F32: [usize; 16] = [3, 6, 6, 7, 1, 2, 4, 1, 5, 5, 5, 0, 7, 3, 5, 5];
@@ -201,7 +201,7 @@ fn inkling_runs_from_its_description_whole_chunked_and_by_token_alike() {
     assert_eq!(bits(&rows), bits(&whole), "in chunks");
 }
 
-/// The type map is D128's only change: with it taken off, the walk is D127's to the id.
+/// The type map (BF16 where the producer is BF16, D128) is the only change: with it taken off, the walk is the activation recipe's (D127) to the id.
 #[test]
 fn the_type_map_off_is_the_f32_walk() {
     let (_scratch, engine) = engine_typed("f32", false);

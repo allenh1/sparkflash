@@ -12,7 +12,7 @@ weights = "qwen3.8-flash-next-nvfp4"
 context_tokens = 262144
 
 [prefill]
-# The base serves Qwen3.8's prompt in 8192-row chunks (D152, m5qs34: about 2.0k tok/s on a
+# The base serves Qwen3.8's prompt in 8192-row chunks (the owner's 8192, D152, m5qs34: about 2.0k tok/s on a
 # 22,131-token prompt at TP=4). Only the chunk departs from DeepSeek's prefill defaults, which
 # is what m5qs34 ran on.
 chunk = 8192

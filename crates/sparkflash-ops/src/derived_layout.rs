@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The layout of a checkpoint no shipped or cached layout describes (doc 09 D137-D138).
+//! The layout of a checkpoint no shipped or cached layout describes (a layout derived from the shared naming, D137, with the Hugging Face decoder template's arithmetic, D138).
 //!
 //! The base reads every checkpoint through a layout ([sparkflash_model::layout]): `[[tensor]]`
 //! rows map stored names to the base's slots and `[stacks.language.parts]` state the producer's
@@ -230,7 +230,7 @@ impl<S: WeightSource + ?Sized> Reader<'_, S> {
                      inverse scale a block-scaled projection keeps beside it"
                 )
             })?;
-            // A key/value split's plane states its block, since heads may share one (D142).
+            // A key/value split's plane states its block, since heads may share one.
             let tile = (scale.split == "kv_rows").then_some(FP8_BLOCK);
             self.record(&companion, layer, expert, scale, class, tile)?;
         }
@@ -890,8 +890,8 @@ pub fn derive<S: WeightSource + ?Sized>(
     };
     let _ = writeln!(
         out,
-        "# Derived by sparkflash from the checkpoint's own headers (doc 09 D137); the parts are\n\
-         # {TEMPLATE_ORIGIN}'s (D138) and the facts its tensors and configuration prove.\n"
+        "# Derived by sparkflash from the checkpoint's own headers (D137: a layout derived from the shared naming); the parts are\n\
+         # {TEMPLATE_ORIGIN}'s (D138: the Hugging Face decoder template) and the facts its tensors and configuration prove.\n"
     );
     let _ = writeln!(out, "schema = 1\nid = {}\n", text(&id));
     let _ = writeln!(out, "[match]");

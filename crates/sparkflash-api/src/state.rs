@@ -190,9 +190,9 @@ pub struct AppState {
     /// The format the served model writes its replies in (doc 11 T1). The router parses DSML
     /// itself and only for a DSML reply; every other format is a layer around [Self::engine].
     reply: crate::reply::Reply,
-    /// How a request's unnamed sampling members are filled (D174).
+    /// How a request's unnamed sampling members are filled (the request, then generation_config, then DeepSeek's defaults, D174).
     sampling: Arc<sparkflash_model::SamplingPolicy>,
-    /// How a video or audio content part is treated (doc 11 V2, D217): refused by name unless
+    /// How a video or audio content part is treated (doc 11 V2): refused by name unless
     /// the operator opts out.
     media: crate::media::MediaPolicy,
 }
@@ -245,7 +245,7 @@ impl AppState {
     }
 
     /// Fills a request's unnamed sampling members from `policy`: the served checkpoint's stated
-    /// defaults and its card's thinking recipe (doc 11 G2/G3, D174).
+    /// defaults and its card's thinking recipe (doc 11 G2/G3, D174: sampling defaults: request, generation_config, DeepSeek's).
     ///
     /// Every serve path installs the served model's policy here. A state that installs none
     /// serves the defaults every model shares (temperature 1, top_p 1, top_k 0) with no recipe,
@@ -288,7 +288,7 @@ impl AppState {
     /// Every `AppState` a serve command builds must call this: the reference engine, the host
     /// TP=4 path (`run_tp4`) and the device TP=4 path (`serve/device.rs`) each construct their own
     /// state, and a site that forgets reports the released model id for a served finetune
-    /// (DECISIONS.md D38, D61). The build identity needs no such call: [Self::new] starts at the
+    /// (vLLM parity only on the same weights, D38; the card names the weights that answered, D61). The build identity needs no such call: [Self::new] starts at the
     /// commit `build.rs` embedded, and [Self::with_build_id] only replaces it when an operator
     /// names one.
     #[must_use]

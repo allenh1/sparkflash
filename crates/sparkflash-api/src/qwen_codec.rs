@@ -14,7 +14,7 @@
 
 //! The ChatML tokenizer codec: Qwen4's segment format ([crate::chatml_segments], the
 //! `chatml-segments` prompt format a layout names), and the tokenizer Dory's own template renders
-//! over (D172). Every other checkpoint's prompt is its own chat template (doc 11 P6); the
+//! over (D172: Dory stays as it is). Every other checkpoint's prompt is its own chat template (doc 11 P6); the
 //! hand-written Qwen3.8 render that lived here is gone with the other codecs.
 //!
 //! It takes the checkpoint's [sparkflash_model::Architecture] from the caller and checks the
@@ -42,7 +42,7 @@ pub const VISION_END: &str = "<|vision_end|>";
 /// Which chat protocol a codec renders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Template {
-    /// None: the codec tokenizes, and its owner renders the turns (Dory's template, D172).
+    /// None: the codec tokenizes, and its owner renders the turns (Dory's template, D172: Dory stays as it is).
     Tokenizer,
     /// Qwen4's segment protocol ([crate::chatml_segments]): scaffolding and data are tokenized
     /// apart, and the reasoning block opens on the `<think>` control token alone.
@@ -197,7 +197,7 @@ impl QwenCodec {
         let think_open = control(crate::chatml_segments::THINK_OPEN)?;
         control(crate::chatml_segments::THINK_CLOSE)?;
         // The call tags are control tokens a reply's text keeps: the reply format's markers
-        // ([crate::reply::Reply::marker_ids], D189).
+        // ([crate::reply::Reply::marker_ids], D189: reasoning splits on the format's own close).
         control(crate::reply::tool_block::CALL_OPEN)?;
         control(crate::reply::tool_block::CALL_CLOSE)?;
         codec.template = Template::Qwen4 { think_open };

@@ -464,7 +464,7 @@ struct ExpertWeights<'a> {
     w2: WeightView<'a>,
     /// The intermediate width `inter` these share.
     inter: usize,
-    /// The rule the body's projection inputs take (doc 09 D127), `None` for wide inputs.
+    /// The rule the body's projection inputs take (D127: activations follow the release's recipe), `None` for wide inputs.
     activation: Option<Activation>,
 }
 
@@ -638,7 +638,7 @@ fn expert_body(
             ),
         ));
     }
-    // The release's activation rule on the gate/up input (doc 09 D127).
+    // The release's activation rule on the gate/up input (D127: activations follow the release's recipe).
     let (row, up_row) = Activation::gate_up_inputs(expert.activation, row, false)?;
     let row = &row[..];
     match &expert.gate_up {
@@ -1449,7 +1449,7 @@ pub fn dense_mlp_forward(
 /// BF16 weight after the down projection, as the release's FP8 experts do
 /// (`finegrained_fp8.py`, `fp8_grouped_mm_experts_forward`). `base` names the body's weights.
 /// Interleaved gate and up rows are one BF16 projection; the softcapped SwiGLU is f32 rounded
-/// once; the release's activation rules quantise both projections' inputs (D127, D128).
+/// once; the release's activation rules quantise both projections' inputs (activations follow the release's recipe, D127; BF16 where the producer is BF16, D128).
 #[allow(clippy::too_many_arguments)] // one body's operands, as [expert_body] takes them
 fn stated_expert_body(
     cfg: &ModelConfig,
@@ -1463,7 +1463,7 @@ fn stated_expert_body(
 ) -> Result<(), EngineError> {
     let (dim, inter) = (cfg.dim, expert.inter);
     let bf16 = crate::quant::bf16_round;
-    // The release's activation rule on the gate/up input (D127), on the BF16 row: a static rule
+    // The release's activation rule on the gate/up input (D127: activations follow the release's recipe), on the BF16 row: a static rule
     // quantises the gate's and the up's inputs under their own scales (N3).
     let (row, up_row) = Activation::gate_up_inputs(expert.activation, row, true)?;
     let row = &row[..];

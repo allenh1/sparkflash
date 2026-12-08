@@ -177,7 +177,9 @@ Unsupported configurations:
 - Subject line: `area: imperative summary`, at most about 72 characters.
 - Body: what changed, why, and the evidence. Include the command that produced a number.
 - Reference the issue or decision record (`D<n>` in `docs/DECISIONS.md`) when the change depends on
-  one.
+  one, and say what it decided beside the id: "activations follow the release's recipe (D127)", never
+  a bare "D127". A fix, a measurement or a finding is not a decision: it goes in the commit and the
+  report, not the register.
 - Keep the tree buildable at every commit; do not land generated binaries, cubins or checkpoint
   fragments.
 - Squash fixups before review, then leave the history readable.
@@ -188,7 +190,7 @@ Unsupported configurations:
 - Design and performance records: `docs/design.md`, `docs/performance.md`,
   `docs/DECISIONS.md`
 - Serving and the HTTP surface: `docs/serving.md`
-- Adding a model: D60 in `docs/DECISIONS.md`, and `docs/engine/08-glm-on-the-base.md`
+- Adding a model: the model registry descriptor (D60 in `docs/DECISIONS.md`), and `docs/engine/08-glm-on-the-base.md`
   for the milestone that moved GLM-5.3-Flash onto the base with no model crate of its own
 - Kernel conventions and the compiled baseline: `crates/sparkflash-kernels/`
 

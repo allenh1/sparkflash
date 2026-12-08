@@ -488,7 +488,7 @@ fn measure_the_typed_attention_bodies() {
     }
 }
 
-/// The typed index scores on tensor cores (`token_qsa_scores_mma`, D169) against the scalar body
+/// The typed index scores on tensor cores (`token_qsa_scores_mma`) against the scalar body
 /// and an f64 host sum, on BF16 queries and pooled keys at Qwen4's indexer (four heads of 128,
 /// pools of four). The bar, written before the first run: both bodies write exactly the pools
 /// each row sees and nothing past them; every score is within 2^-20 of its terms' magnitude of
@@ -610,7 +610,7 @@ fn the_typed_index_scores_on_tensor_cores_hold_the_host() {
 }
 
 /// The shared tensor-core body's arithmetic on the host (shared_attn_mma_sm121.cuh with
-/// PLANES = 1 and CHUNKED, DECISIONS.md D242 and doc 12 L5): the FlashAttention-2 recurrence over
+/// PLANES = 1 and CHUNKED, Laguna's attention held to its FlashAttention arithmetic, D242, and doc 12 L5): the FlashAttention-2 recurrence over
 /// the 32-key tiles at absolute multiples of 32 from the tile holding a row's first key, the
 /// rescale and the f32 denominator of the unrounded weights (each thread's quarter folded in
 /// pairs at the end of a chunk), and the value sum over the weights narrowed to BF16; each
@@ -720,7 +720,7 @@ fn attend_tiles(
 /// large weight across a BF16 step its whole head row moves by up to that step (the first ulp),
 /// before the output's own rounding (the second). Against the host engine's eager arithmetic
 /// (`gqa::attend_rounded`, the normalised weights narrowed) every row stays within the same two
-/// ulps: the two narrow different weights, so their bits part on about half the values (D242).
+/// ulps: the two narrow different weights, so their bits part on about half the values (D242: Laguna's attention held to its FlashAttention arithmetic).
 #[test]
 fn the_laguna_tensor_core_attention_holds_the_bar() {
     use sparkflash_ops::calls::{GroupedMma, grouped_mma_shared_bytes, grouped_mma_symbol};

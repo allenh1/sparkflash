@@ -1050,7 +1050,7 @@ impl DeviceLayer<'_> {
                 u64::from(self.rope_head_dim),
                 seg.p0 as u64,
                 0,
-                // no o quantiser: DFly2's producer arithmetic is its own, unchecked (D254)
+                // no o quantiser: DFly2's producer arithmetic is its own, unchecked (D254: DeepSeek's five released BF16/fp8 boundaries)
                 0,
             ],
         )
@@ -1088,7 +1088,7 @@ impl DeviceLayer<'_> {
                 u64::from(self.rope_head_dim),
                 p0 as u64,
                 0,
-                // DFly2's producer arithmetic is its own, unchecked (D254): no BF16 kv_norm.
+                // DFly2's producer arithmetic is its own, unchecked (D254: DeepSeek's five released BF16/fp8 boundaries): no BF16 kv_norm.
                 0,
             ],
         )
@@ -1380,7 +1380,7 @@ impl DeviceLayer<'_> {
                 u64::from(self.rope_head_dim),
                 d as u64,
                 0,
-                // no o quantiser: DFly2's producer arithmetic is its own, unchecked (D254)
+                // no o quantiser: DFly2's producer arithmetic is its own, unchecked (D254: DeepSeek's five released BF16/fp8 boundaries)
                 0,
             ],
         )?;

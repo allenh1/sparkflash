@@ -18,7 +18,7 @@
 
 schema = 1
 id = "qwen38-flash-next-nvfp4"
-# The carried profile the serve installs whole (doc 11 S3b, D228).
+# The carried profile the serve installs whole (doc 11 S3b, D228: a profile states only what the serve applies).
 profile = "qwen38_flash_next_nvfp4"
 # The strategy ledger the serve prints and holds itself to (doc 11 S2b).
 ledger = "qwen"
@@ -520,7 +520,7 @@ value = "logits"
 name = "shared_gate"
 value = "sigmoid"
 
-# The activation recipe (D127). config.json quantization_config.config_groups.group_0, the
+# The activation recipe (D127: activations follow the release's recipe). config.json quantization_config.config_groups.group_0, the
 # NVFP4 routed experts, is a ModelOpt W4A4 export: its input activations are static (dynamic
 # false), 4-bit floats (E2M1) in groups of 16 under each module's stored input_scale. group_1,
 # the MTP experts (quantized_layers FP8_PB_WO), quantizes the weights only, so the draft's
@@ -1735,13 +1735,13 @@ thinking = "enable_thinking"
 variable = "reasoning_effort"
 names = ["xhigh", "medium", "low"]
 
-# The image processor (doc 11 V1a, D212), from Qwen2VLImageProcessor: smart_resize to a
+# The image processor (doc 11 V1a), from Qwen2VLImageProcessor: smart_resize to a
 # multiple of the merge cell inside the pixel budget, transparency onto white (convert_to_rgb), no
 # padding, and the fast processor's fused rescale and normalisation (v - 127.5) / 127.5 (a mean
 # and std of 0.5). The floor is the released document's size.shortest_edge; its longest_edge
 # replaces the ceiling when the document is beside the checkpoint, and the engine's own cap
 # bounds it either way. The template writes vision_start and vision_end around the placeholder
-# (D211).
+#.
 [image]
 plan = "smart_resize"
 min_pixels = 65536

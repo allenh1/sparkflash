@@ -85,14 +85,14 @@ fn released() -> Vec<Released> {
         Released {
             name: "GLM BF16",
             text: glm_bf16(),
-            // The token route's BF16 passes (D214).
+            // The token route's BF16 passes.
             worlds: &[1, 2, 4],
             correct: unchanged,
         },
         Released {
             name: "Qwen BF16",
             text: qwen_bf16(),
-            // The token route's BF16 passes (D214).
+            // The token route's BF16 passes.
             worlds: &[1, 2, 4],
             correct: unchanged,
         },
@@ -327,7 +327,7 @@ fn expected_image(name: &str, part: Part) -> Option<Image> {
         ("DeepSeek", Part::LmHead | Part::DenseMlp) => Some(Image::Deepseek),
         (_, Part::LmHead) => Some(Image::Token),
         // GLM's dense layers sit at the second shape's compiled widths, so the body compiled at
-        // them answers ahead of the run-time GLM bodies: the plan names no release (D209).
+        // them answers ahead of the run-time GLM bodies: the plan names no release.
         ("GLM FP8" | "GLM BF16", Part::DenseMlp) => Some(Image::Deepseek),
         _ => None,
     }
@@ -647,7 +647,7 @@ fn the_glm_fp8_grouped_requirement_accepts_a_prefill_activation_override() {
 
 /// Every released document is boot-checked here, so a document whose experts have no body in
 /// one pass cannot hide behind a "Both"-pass resolution. The BF16 documents (GLM BF16, Qwen BF16)
-/// resolve their routed experts to the token route's BF16 passes in both passes (D214).
+/// resolve their routed experts to the token route's BF16 passes in both passes.
 #[test]
 fn every_released_document_boot_checks_in_both_passes() {
     let resolver = KernelResolver::new(Target::Sm121, Availability::Catalogue);
@@ -682,7 +682,7 @@ fn every_released_document_boot_checks_in_both_passes() {
 /// whole checkpoint plan: Qwen's tower resolves to its own image (`centred_vision_sm121`), whose
 /// merger is checked against the producer at Qwen4's 2,048-wide language model only, so these
 /// released documents' wider mergers are still refused; a serve without the tower executes the
-/// language parts only (D84), so the serving check must resolve them at every released width.
+/// language parts only, so the serving check must resolve them at every released width.
 #[test]
 fn the_serving_boot_check_skips_the_unloaded_vision_tower() {
     let resolver = KernelResolver::new(Target::Sm121, Availability::Catalogue);
@@ -810,7 +810,7 @@ fn the_qwen_nvfp4_expert_share_rounds_to_the_layout_tile() {
     );
 }
 
-/// Inkling's layout states the served intermediate expert split (doc 09 D131): every rank holds
+/// Inkling's layout states the served intermediate expert split: every rank holds
 /// every expert's even run of the 2,304 intermediate columns, w13 on its interleaved rows, w2 and
 /// its block scales on their last axis, the amax vectors whole.
 #[test]
@@ -967,7 +967,7 @@ fn the_catalogue_picks_the_image_by_shape_precision_and_pass() {
         "a Qwen3.6 chunk is the grouped FP8 tile"
     );
     // A routed shape neither Qwen release publishes is not claimed by the Qwen images; by shape
-    // alone (D209) it falls to the block-scaled E4M3 body that states no routed shape.
+    // alone it falls to the block-scaled E4M3 body that states no routed shape.
     let mut novel = *moe;
     novel.geometry.top_k = 6;
     let fallback = resolver
@@ -1683,7 +1683,7 @@ fn an_arm_refuses_the_wiring_it_does_not_run_by_name() {
 
 /// Qwen's layouts state the producer's wiring (milestone 5 V1) and the plan carries it: the
 /// zero-centred norm, the low-rank hyper form, the gated GQA, the QSA pool, the GDN types, the
-/// softmax router with its shared gate, and each release's activation recipe (D127). The base
+/// softmax router with its shared gate, and each release's activation recipe (D127: activations follow the release's recipe). The base
 /// walk runs none of it yet, so it refuses each by name, and the family's zero-centred norm
 /// agrees with the stated one.
 #[test]
@@ -2038,7 +2038,7 @@ fn the_inkling_target_opens_on_the_base_value_table() {
     use sparkflash_engine::described;
     let text = include_str!("../../../models/configs/inkling2_small.hf.json");
     // A config-only parse is refused: the release states its experts' activation rules in its
-    // parameter groups (D127), which such a parse does not read.
+    // parameter groups (D127: activations follow the release's recipe), which such a parse does not read.
     let refusal = described::from_config(text).expect_err("the release's unread groups");
     assert!(refusal.contains("hf_quant_config.json"), "{refusal}");
     let mut architecture = Architecture::from_json(text).expect("Inkling");
@@ -2095,7 +2095,7 @@ fn the_inkling_target_opens_on_the_base_value_table() {
     );
     let wiring = config.stated();
     assert!(wiring.interleaved_gate_up && wiring.embedding_norm);
-    // D128: the stream is BF16 and the norm rounds once (modeling_inkling2.py 105-110, 792).
+    // BF16 where the producer is BF16 (D128): the stream is BF16 and the norm rounds once (modeling_inkling2.py 105-110, 792).
     assert!(wiring.bf16_stream && wiring.wide_norm_product);
     assert_eq!(config.hc_mult, 1);
     assert!(config.block_residual.is_some() && config.relative.is_some());
@@ -2219,7 +2219,7 @@ fn the_walk_plans_the_target_beside_a_drafter_in_its_own_file() {
         Architecture::from_json(&std::fs::read_to_string(&inkling).unwrap()).expect("Inkling");
     assert!(architecture.mtp.is_some(), "the release states its drafter");
     assert!(sparkflash_model::layout::drafter_in_own_file(&architecture).expect("the layout"));
-    // The release's parameter groups state the experts' activation rules (D127); the plan reads
+    // The release's parameter groups state the experts' activation rules (D127: activations follow the release's recipe); the plan reads
     // them as a serving path does.
     let mut grouped = architecture.clone();
     let quant: serde_json::Value = serde_json::from_str(include_str!(
@@ -2283,7 +2283,7 @@ fn an_unstated_scale_plane_carries_no_split() {
 #[test]
 fn the_base_plans_a_non_replicated_stage_on_every_rank() {
     // Qwen clears mtp.replicated (the crate drafts with DFlash at TP>1 and leaves the stage
-    // out), but the base runs the stage on every rank (doc 09 D129): its tensor list carries the
+    // out), but the base runs the stage on every rank (D129): its tensor list carries the
     // stage at TP4, each tensor split as the language layer it mirrors, while the boot globals
     // keep the crate's gate until S1.
     let qwen = EnginePlan::from_json(QWEN_NVFP4, Target::Sm121, 4, 1).expect("Qwen TP4");

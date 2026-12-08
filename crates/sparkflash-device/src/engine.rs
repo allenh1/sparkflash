@@ -29,7 +29,7 @@
 //!   false in M2: the chain is still absent.
 //! - **Capability report.** [`DeviceEngine::report`] states `vision: false`, the session name and
 //!   what actually ran, with the kernel id and cubin sha256. The api seam's [`Capabilities`] has no
-//!   vision channel (D27/!68) and the delegated reference engine advertises no optional channel, so
+//!   vision channel (!68) and the delegated reference engine advertises no optional channel, so
 //!   [`InferenceEngine::capabilities`] deliberately stays [`Capabilities::default()`]: the report is
 //!   the explicit device surface, the trait set is the conservative protocol answer. Images are
 //!   refused through the typed [`MissingCapability::vision`] path before any delegation.
@@ -119,7 +119,7 @@ impl DeviceRefusal {
 /// What the device engine can serve and what it actually is.
 ///
 /// [`Capabilities`] has no vision field on purpose (the image path is absent, not a capability
-/// that defaults to false; D18/D27). This report is the device path's explicit surface:
+/// that defaults to false). This report is the device path's explicit surface:
 /// `vision: false`, whether the session is fake, what a real session executed (kernel and cubin
 /// sha256, or nothing), and whether the forward chain ran. The cli prints
 /// [`CapabilityReport::startup_line`] when the device selection is made.
@@ -317,7 +317,7 @@ impl<S: DeviceSession + 'static> InferenceEngine for DeviceEngine<S> {
 
     fn capabilities(&self) -> Capabilities {
         // Decision, deliberately: the trait set stays the conservative default. The api seam has
-        // no vision channel (D27/!68) and the delegated reference engine advertises no optional
+        // no vision channel (!68) and the delegated reference engine advertises no optional
         // channel, so claiming one here would be a claim nothing serves. The explicit device
         // surface is report(), including what a real session executed.
         Capabilities::default()

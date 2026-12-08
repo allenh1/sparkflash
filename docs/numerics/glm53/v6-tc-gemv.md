@@ -46,7 +46,7 @@ So there were two changes, not one:
    every plain BF16 matrix (`decode.tensor_cores = false` opts out). Each 32-column step runs on
    `mma.sync` m16n8k16, with the f32 activation split into a BF16 head and remainder. That is a
    different summation order over the same values, and the activation's split keeps its f32
-   precision. No type GLM was not trained with is added (D124). It is the owner's rule that decode
+   precision. No type GLM was not trained with is added (D124: a model keeps its own architecture and its producer's types). It is the owner's rule that decode
    and verify run on the tensor cores on every model, which needs no ruling but still a drift
    check.
 2. **`214a56bc`** ("Recurrent lanes: resume a continued turn at the live state, one forward for
@@ -84,8 +84,8 @@ a tenth, for the reason versions 4 and 5 measured: any change to a value's summa
 re-draws the dynamic E4M3 activation codes downstream, and that noise is about 0.02-0.05 nat on
 GLM.
 
-**Decision (2026-12-06, recorded for the owner, D234).** Version 6 is registered with the NLL
-half of the drift bar recorded as missed, on D126's and D132's precedent. The two changes are
+**Decision (2026-12-06, recorded for the owner, D234: GLM version 6: BF16 decode on the tensor cores).** Version 6 is registered with the NLL
+half of the drift bar recorded as missed, on the precedent of versions 4 and 5 (D126, D132). The two changes are
 the tensor-core decode the owner's standing rule asks for on every model, and a prompt lever
 that saves a forward. Both reorder version 5's types. Together they move GLM closer to its anchor
 on every mean, and the known answers and floor hold. Keeping version 5's bits would mean opting

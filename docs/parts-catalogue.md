@@ -155,7 +155,7 @@ name:
   `Part::KdaScan` claims only that pair. Anything else is a refusal, not a launch.
 * The shared vision tower serves a 14x14 patch. `opt_vision_sm121.cu` also exports a 16-patch
   `opt_vision_patchify_16`, but the Qwen tower's orchestration and weight loading are still
-  its own arm's (D84), so the catalogue does not claim a 16-patch tower and the Qwen3.8
+  its own arm's, so the catalogue does not claim a 16-patch tower and the Qwen3.8
   document that asks for one is an explicit refusal.
 * The genuine Qwen FP8 grouped prefill bodies (`bulk_moe_gate_up_fp8`, `bulk_moe_swiglu_fp8`,
   `bulk_moe_down_fp8`) are per-symbol FP8 and prefill-only. `bulk_moe_swiglu_fp8` reads the
@@ -167,7 +167,7 @@ name:
   verify step's rows take them as a prompt chunk's do, each row the tile's own bits. Gate and up
   run in one launch over K slices fixed by the shape, and their SwiGLU is
   `token_swiglu_held_parts`, which adds the slices in order before `token_swiglu_held`'s
-  expression (D243).
+  expression (D243: one expert arithmetic at every row count).
 * The DeepSeek dense projection's b12x MXFP8 body is generic over the hidden width, so the
   `DenseGemm` entry is not pinned to 5120; 2560 resolves the same body.
 

@@ -15,7 +15,7 @@
 
 schema = 1
 id = "inkling2-small"
-# The carried profile the serve installs whole (doc 11 S3b, D228).
+# The carried profile the serve installs whole (doc 11 S3b, D228: a profile states only what the serve applies).
 profile = "inkling2_small"
 # The strategy ledger the serve prints and holds itself to (doc 11 S2b).
 ledger = "inkling"
@@ -232,7 +232,7 @@ value = 1
 [[stacks.language.parts.facts]]
 name = "normalize"
 value = { key = "text_config.attn_res_normalize_values" }
-# The producer's types (transformers 5.24 modeling_inkling2.py, D128): a layer's input and
+# The producer's types (transformers 5.24 modeling_inkling2.py, D128: BF16 where the producer is BF16): a layer's input and
 # output are the model dtype (792, 855: `(residual + hidden_states).to(dtype)`), the residual
 # inside the layer f32 (783-787), the summaries the layer inputs (785, 1290), the mix over them
 # f32 throughout (728-737; `attention_input`, `mlp_input`, `final_input` keep_in_fp32, 1157-1167).
@@ -1201,7 +1201,7 @@ split = "rows"
 repeat = "layers"
 when = { layers = [5, 11, 17, 23, 29, 35, 41, 47] }
 
-# The served expert split is the intermediate one (doc 09 D131, the crate's ExpertSplit::Intermediate,
+# The served expert split is the intermediate one (Inkling's intermediate expert split, D122, the crate's ExpertSplit::Intermediate,
 # src/tensor.rs:776-800): every rank holds every expert's even run of the 2,304 intermediate
 # columns. w13's rows interleave gate and up (row 2c the gate of column c, 2c + 1 its up), so its
 # run is axis 1 in whole pairs (tile = 2); w2 and its block scales run on their last axis, the same
@@ -1946,13 +1946,13 @@ names = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 range = [0.0, 0.99]
 off = ["none"]
 
-# The image processor (doc 11 V1a, D212), from image_processing_inkling2.py: no resize (the
+# The image processor (doc 11 V1a), from image_processing_inkling2.py: no resize (the
 # image's own pixels on the patch x merge cell grid, which the processor's size restates),
 # convert_to_rgb composites alpha onto an 8-pixel checkerboard of 204 and 153 (the top-left
 # square light), the cells' right and bottom edges are padded with the sample -1.0, and the
 # rescale and normalisation fuse into (v - 127.5) / 127.5; the host's sample table holds both, the
 # pad normalised once (doc 11 V1e), and the kernel only reads it. The template writes
-# <|content_image|> and <|end_message|> around the placeholder (D211).
+# <|content_image|> and <|end_message|> around the placeholder.
 [image]
 plan = "cells"
 form = "fused"

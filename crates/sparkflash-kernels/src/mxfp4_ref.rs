@@ -25,7 +25,7 @@
 //! This module is the definition of that kernel's arithmetic, and it also counts what the kernel
 //! spends. Three claims are pinned here:
 //!
-//! 1. the A operand's format (decision D14, docs/DECISIONS.md): FP8 E4M3, one byte per value, with
+//! 1. the A operand's format (D14: W4A8 expert GEMMs, docs/DECISIONS.md): FP8 E4M3, one byte per value, with
 //!    one ue8m0 scale per 32 values, quantised by the reference's own act_quant (kernel.py:41-124)
 //!    rather than by anything that merely resembles it. The per-32 block maximum (not a running
 //!    maximum over the row), the 1e-4 amax floor, the round-up-to-a-power-of-two scale rule and the
@@ -54,7 +54,7 @@
 //!    The 64 extra MACs per output per slot are still issued and still counted, because the kernel
 //!    issues them, so the cost of the padding stays visible instead of being assumed away.
 //!
-//! What D14 changed in the cost, and therefore in the milestone's traffic claim: an activation is
+//! What W4A8 (D14) changed in the cost, and therefore in the milestone's traffic claim: an activation is
 //! one E4M3 byte per value plus one ue8m0 byte per 32, where this kernel used to read half a byte
 //! per value. Per routed row that is 640 + 20 bytes against 320 + 20, so the activation traffic
 //! nearly doubles (1.94x) while the weight traffic, the MAC count, the padding count and every
@@ -76,7 +76,7 @@ pub const MOE_WIDTH: usize = 576;
 pub const MOE_WIDTH_PADDED: usize = 640;
 /// Routed experts selected per token. Mirrors SPARK_M4_MOE_TOP_K.
 pub const MOE_TOP_K: usize = 6;
-/// Activation bytes per value: one, because the operand is FP8 E4M3 (D14; mirrors
+/// Activation bytes per value: one, because the operand is FP8 E4M3 (W4A8, D14; mirrors
 /// SPARK_M4_MOE_ACT_BYTES_PER_VALUE in the kernel). A packed E2M1 operand would be half a byte.
 pub const MOE_ACT_BYTES_PER_VALUE: usize = 1;
 /// The activation row stride the kernel reads: one byte per padded width value, scales aside.
@@ -100,7 +100,7 @@ pub const MOE_STORED_K_BLOCKS: usize = MOE_STORED_SCALE_ROW;
 /// The pre-padded row strides the MoE kernel reads, as an explicit contract rather than an
 /// implicit use of `MOE_SCALE_BYTES_PER_ROW`.
 ///
-/// D14 fixes the activation operand as FP8 E4M3 on the padded width, so the kernel reduces
+/// W4A8 (D14) fixes the activation operand as FP8 E4M3 on the padded width, so the kernel reduces
 /// `K = MOE_WIDTH_PADDED = 640` and walks 20-byte scale rows. The reference instead shards whole
 /// experts and keeps `K = 2304`, with `[out, 72]` scale grids for a whole expert or `[out, 18]`
 /// for a 576-wide per-rank slice: a loader producing either would misindex every row after the
@@ -278,7 +278,7 @@ pub fn moe_combine_rank(
     );
     assert!(
         act_fp8.len() >= routed_rows * MOE_ACT_BYTES_PER_ROW,
-        "the activation operand is FP8 E4M3, one byte per value ({} bytes per routed row, D14), but \
+        "the activation operand is FP8 E4M3, one byte per value ({} bytes per routed row, D14: W4A8 expert GEMMs), but \
          {} bytes were given for {} tokens x {} slots: that is the packed E2M1 operand this kernel \
          must not accept",
         MOE_ACT_BYTES_PER_ROW,
@@ -850,7 +850,7 @@ mod tests {
             cost.padding_macs,
             (tokens * hidden_dim * MOE_TOP_K * (MOE_WIDTH_PADDED - MOE_WIDTH)) as u64
         );
-        // The D14 traffic, pinned rather than described: the activation now costs a whole byte per
+        // The W4A8 traffic (D14), pinned rather than described: the activation now costs a whole byte per
         // value where the weight costs half of one, and the scales are counted separately.
         assert_eq!(
             cost.weight_bytes,
@@ -1736,7 +1736,7 @@ mod tests {
         assert_eq!(MOE_SCALE_BYTES_PER_ROW, 20);
         // An E2M1 operand cannot hold this value at all: E2M1's largest magnitude is 6, the
         // reference's activation is E4M3 with a maximum of 448, and the quantiser emits values above
-        // 6 for ordinary activations. That is the substance of D14, not a naming preference.
+        // 6 for ordinary activations. That is the substance of W4A8 (D14), not a naming preference.
         let (values, scales) = act_quant_fp8_row(&[30.0f32; QUANT_BLOCK]);
         let dequantised = fp8_e4m3_decode(values[0]) * ue8m0_decode(scales[0]);
         assert_eq!(dequantised, 30.0, "the E4M3 operand carries 30.0");
@@ -1824,7 +1824,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "the activation operand is FP8 E4M3")]
     fn the_e2m1_activation_operand_is_rejected_loudly() {
-        // The operand this kernel read before D14: half a byte per value. It must fail at the
+        // The operand this kernel read before W4A8 (D14): half a byte per value. It must fail at the
         // boundary rather than be reinterpreted as FP8, which would silently produce garbage.
         let tokens = 1usize;
         let act = vec![0u8; tokens * MOE_TOP_K * MOE_WEIGHT_BYTES_PER_ROW];

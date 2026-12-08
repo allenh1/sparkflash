@@ -414,7 +414,7 @@ pub(crate) fn invalid_body(error: serde_json::Error) -> ApiError {
 
 /// Refuses an image carrier found in the raw request body before generation.
 ///
-/// This is D27's structural backstop: [find_image_carrier] walks every object and array, so
+/// This is the image refusal's structural backstop (D59): [find_image_carrier] walks every object and array, so
 /// an image spelling no typed parser knows (the documented computer_screenshot output, a
 /// file_id-only screenshot, a code_interpreter_call output, a case-variant type) is refused with
 /// the same HTTP 400 unsupported_capability as the capability seam, and the message names the
@@ -433,7 +433,7 @@ fn refuse_image_carrier(carrier: Option<String>, vision: bool) -> Result<(), Api
             format!(
                 "this route does not read an image in this shape: it reads chat message \
                  image_url/input_image parts, Responses input_image parts and Anthropic image \
-                 blocks (DECISIONS.md D59), and the request body carries an image at {shape}; the \
+                 blocks (D59: the vision path), and the request body carries an image at {shape}; the \
                  request is refused rather than answered from its text tokens alone"
             ),
             None,
@@ -452,7 +452,7 @@ fn refuse_image_carrier(carrier: Option<String>, vision: bool) -> Result<(), Api
     ))
 }
 
-/// `body` under the served media policy (doc 11 V2, D217): a video or audio part is refused by
+/// `body` under the served media policy (doc 11 V2): a video or audio part is refused by
 /// its type and path as unsupported_capability, or removed under the operator's opt-out.
 ///
 /// # Errors
@@ -467,7 +467,7 @@ fn admit_media(state: &AppState, body: Value) -> Result<Value, ApiError> {
     })
 }
 
-/// Prepares a request's images and expands their placeholders in `summary` (DECISIONS.md D59).
+/// Prepares a request's images and expands their placeholders in `summary` (D59: the vision path).
 async fn prepare_and_place_images(
     state: &AppState,
     images: Vec<ChatImage>,
@@ -489,7 +489,7 @@ async fn prepare_and_place_images(
 /// The bridge turns only the fields it knows (`input` for Responses, `messages`/`system` for
 /// Anthropic) into chat parts, but [find_image_carrier] scans the whole raw body. An image
 /// anywhere else would be dropped from the prompt, so it is refused by name instead of answered
-/// from the text alone (D27's backstop, at the route's own boundary).
+/// from the text alone (the image backstop, D59, at the route's own boundary).
 ///
 /// # Errors
 ///
@@ -511,7 +511,7 @@ fn refuse_unbridged_image(body: &Value, rendered: &[&str]) -> Result<(), ApiErro
 /// The route has no image part to read, so two spellings are refused by name: the served vision
 /// codec's image token inside the prompt (in its text as the tokenizer reads it, or in
 /// pre-tokenized ids) and an image carrier in the body. Either would reach the model with no
-/// canvas behind it, and the request would be answered from its text alone (DECISIONS.md D59);
+/// canvas behind it, and the request would be answered from its text alone (D59: the vision path);
 /// the conversation routes read images.
 ///
 /// The check runs before the device-token fast path: a claimed envelope replays a recorded token
@@ -552,7 +552,7 @@ fn refuse_completion_image(
         format!(
             "/v1/completions takes a prompt, not messages, so it reads no image, and {shape} would \
              reach the model with no canvas behind it. Send the image on /v1/chat/completions, \
-             /v1/responses or /v1/messages (DECISIONS.md D59), or remove it; this route refuses \
+             /v1/responses or /v1/messages (D59: the vision path), or remove it; this route refuses \
              it rather than answering from the text alone"
         ),
         None,
@@ -1307,7 +1307,7 @@ struct RequestBuilder {
     vision: Vec<VisionImage>,
     /// The schema a structured-output request must satisfy, when the engine enforces one.
     constraint: Option<serde_json::Value>,
-    /// Whether the request offered tools (D183).
+    /// Whether the request offered tools (D183: tool calls only when tools were offered).
     tools_offered: bool,
 }
 
@@ -1320,7 +1320,7 @@ impl RequestBuilder {
     /// The sampling parameters are validated here, once, for every endpoint that can carry them;
     /// the messages are vLLM's own (with one documented extension: `top_p` 0.0 is accepted as
     /// "keep the single most likely token" where vLLM's range refuses it). A member the request
-    /// leaves out takes the served model's default from `policy` (D174).
+    /// leaves out takes the served model's default from `policy` (the request, then generation_config, then DeepSeek's defaults, D174).
     fn build(self, policy: &SamplingPolicy) -> Result<EngineRequest, ApiError> {
         let sampling = policy.resolve(
             RequestSampling {
@@ -5986,7 +5986,7 @@ async fn responses(
     let trace = trace_context(&headers)?;
     let mut summary = bridge_prompt_summary(&state, &bridge)?;
     // The bridge renders every input_image as a chat image_url part, so a request with an image
-    // takes the chat vision path (DECISIONS.md D59). A carrier the bridge left behind is a shape
+    // takes the chat vision path (D59). A carrier the bridge left behind is a shape
     // this route does not read, refused by name.
     let mut vision = Vec::new();
     if image_carrier.is_some() && capabilities.vision {
@@ -6710,7 +6710,7 @@ async fn messages(
     let trace = trace_context(&headers)?;
     let mut summary = bridge_prompt_summary(&state, &bridge)?;
     // The bridge renders every Anthropic image block as a chat image_url part, so a request with
-    // an image takes the chat vision path (DECISIONS.md D59). A carrier the bridge left behind is
+    // an image takes the chat vision path (D59). A carrier the bridge left behind is
     // a shape this route does not read, refused by name.
     let mut vision = Vec::new();
     if image_carrier.is_some() && capabilities.vision {
@@ -6887,7 +6887,7 @@ fn model_card(state: &AppState, created: u64) -> Value {
     //
     // `multimodal` and `image_url` are `Capabilities::vision`: true only for an engine with the
     // vision tower loaded, the same fact that decides whether the chat route prepares an image or
-    // refuses it (DECISIONS.md D59).
+    // refuses it (D59: the vision path).
     //
     // The capability block is a promise, so the modes that this seam cannot enforce are named
     // here rather than discovered by a 400: `tool_choice` accepts "auto" and "none" only

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The vision tower on the device (DECISIONS.md D59).
+//! The vision tower on the device (D59: the vision path).
 //!
 //! [VisionTower] holds the checkpoint's ViT (`vision.*`) and aligner (`aligner.*`) weights on one
 //! device and runs `kernels/opt_vision_sm121.cu` over a padded RGB canvas, producing the 5120-wide
@@ -286,7 +286,7 @@ impl VisionTower {
     }
 
     /// [VisionTower::load] for a tower whose patch side is 14 or 16. The kernel image carries
-    /// both patchify entry points; the patch-16 one is Qwen's tower (D85).
+    /// both patchify entry points; the patch-16 one is Qwen's tower.
     ///
     /// # Errors
     /// As [VisionTower::load], plus a patch side the image does not carry.

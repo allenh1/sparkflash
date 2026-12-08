@@ -14,7 +14,7 @@
 
 // kernels/opt_vision_sm121.cu
 //
-// The vision tower (DECISIONS.md D59): the checkpoint's vision.py ViT and aligner over one image,
+// The vision tower (D59: the vision path): the checkpoint's vision.py ViT and aligner over one image,
 // and the copy of an image span's rows into the embedding gather. Rank 3 runs all of it; the image
 // placeholder's embedding row is in its vocabulary slice, so the span rows go into its own gather
 // slot and the exchange that follows hands them to the other ranks.
@@ -105,7 +105,7 @@
 // width, head count, patch side, MLP/aligner width or expert count, and a build that does not
 // name an instance does not compile. Each entry below is gated on its own instance's macros, so
 // the released cubin keeps exactly the symbols the forward loads and a second shape can be built
-// into a cubin of its own. The patch side is a template parameter of the patchify body (D85): 14
+// into a cubin of its own. The patch side is a template parameter of the patchify body: 14
 // for DeepSeek's and GLM's towers, 16 for Qwen's; its feature count and the GEMM K stride follow
 // from it.
 #if !defined(SPARK_INSTANCE_OPT_VISION_PATCHIFY_HIDDEN) && \
@@ -222,7 +222,7 @@ extern "C" __global__ void __launch_bounds__(256) opt_vision_patchify(
 }
 #endif
 
-// The 16-pixel patch Qwen's tower declares (D85): the same body, its own instantiation.
+// The 16-pixel patch Qwen's tower declares: the same body, its own instantiation.
 #if defined(SPARK_INSTANCE_OPT_VISION_PATCHIFY_16_HIDDEN)
 extern "C" __global__ void __launch_bounds__(256) opt_vision_patchify_16(
     const uint8_t *__restrict__ canvas, const __nv_bfloat16 *__restrict__ samples,

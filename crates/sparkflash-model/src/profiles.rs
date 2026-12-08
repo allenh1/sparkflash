@@ -28,7 +28,7 @@ pub const REFERENCE: &str = "deepseek_v41_flash";
 
 include!(concat!(env!("OUT_DIR"), "/profiles.rs"));
 
-/// The profile that stays in the recurrence crate (D172), by file stem and text.
+/// The profile that stays in the recurrence crate (D172: Dory stays as it is), by file stem and text.
 const RECURRENCE: (&str, &str) = (
     "dory1_0_4b_bf16",
     include_str!("../../sparkflash-model-dory/config/dory1_0_4b_bf16.toml"),

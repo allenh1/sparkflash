@@ -161,7 +161,7 @@ pub enum SlotRows {
     /// f32 rows: the down pass's sums reach the mix unrounded.
     F32,
     /// BF16 rows, half the bytes: a typed activation's value as it is, and each slot's down row
-    /// rounded once before the mix (a bit change, D160).
+    /// rounded once before the mix (a bit change, D160: no value wider than the producer's).
     Bf16,
 }
 
@@ -245,13 +245,13 @@ pub struct DecodeProfile {
     pub tensor_cores: Option<bool>,
 }
 
-/// How the routed experts' inputs take the release's activation rules (doc 09 D127).
+/// How the routed experts' inputs take the release's activation rules (D127: activations follow the release's recipe).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ActivationsMode {
     /// The rules the release's quantization groups state (`required_activation_quantization`).
     Release,
-    /// Wide activations, no quantizer: the crate's arithmetic before D127. Refused on a release
+    /// Wide activations, no quantizer: the crate's arithmetic before activations followed the release's recipe (D127). Refused on a release
     /// that states no rule, where there is nothing to opt out of.
     Wide,
 }
@@ -1102,7 +1102,7 @@ pub const REFUSED_ENV: &[(&str, &str)] = &[
         "SPARKFLASH_DRAFT_MIN_DEPTH",
     ),
     // The rest of the deleted Qwen crate's `SPARKFLASH_QWEN4_*` names: every Qwen release serves
-    // on the base, so each setting has its shared name (doc 11 S3c, D229).
+    // on the base, so each setting has its shared name (doc 11 S3c).
     ("SPARKFLASH_QWEN4_PREFILL_CHUNK", "SPARKFLASH_PREFILL_CHUNK"),
     ("SPARKFLASH_QWEN4_PREFILL_MMA", "SPARKFLASH_PREFILL_MMA"),
     ("SPARKFLASH_QWEN4_MTP_FOLD", "SPARKFLASH_MTP_FOLD"),
@@ -1111,7 +1111,7 @@ pub const REFUSED_ENV: &[(&str, &str)] = &[
     ("SPARKFLASH_QWEN4_PROBE", "SPARKFLASH_PROBE"),
     ("SPARKFLASH_QWEN4_TRACE", "SPARKFLASH_TRACE"),
     ("SPARKFLASH_QWEN4_SPEC_TRACE", "SPARKFLASH_SPEC_TRACE"),
-    // The packed-weights switch is every packing arm's, not the dense route's (D229).
+    // The packed-weights switch is every packing arm's, not the dense route's.
     ("SPARKFLASH_DENSE_WEIGHTS", "SPARKFLASH_WEIGHT_FORM"),
     ("SPARKFLASH_INKLING_DENSE", "SPARKFLASH_WEIGHT_FORM"),
     // Every `SPARKFLASH_INKLING_*` name the deleted crate read: Inkling serves on the base, so
@@ -1164,7 +1164,7 @@ pub const REFUSED_ENV: &[(&str, &str)] = &[
 /// The per-model prefixes of the crates that are gone (GLM, Qwen and Inkling serve on the base).
 /// Every name under them that a crate read is in [REFUSED_ENV] with its shared name; any other
 /// name under them names no switch at all, and a process environment holding one is refused
-/// rather than ignored (doc 11 S3c, D229): the launcher forwards none of them.
+/// rather than ignored (doc 11 S3c): the launcher forwards none of them.
 pub const RETIRED_PREFIXES: &[&str] = &[
     "SPARKFLASH_GLM_",
     "SPARKFLASH_QWEN4_",
@@ -2353,7 +2353,7 @@ probe = "hash"
     }
 
     /// Every name the deleted Qwen crate read is refused with its shared name, and the shared name
-    /// sets the field the alias did (doc 11 S3c, D229).
+    /// sets the field the alias did (doc 11 S3c).
     #[test]
     fn every_qwen4_alias_is_refused_with_its_shared_name() {
         let shared: Vec<(&str, &str)> = REFUSED_ENV

@@ -2512,7 +2512,7 @@ impl InferenceEngine {
                 hidden,
                 false,
             )?;
-            // The layer returns the stream's type: `(residual + h).to(dtype)` (D128,
+            // The layer returns the stream's type: `(residual + h).to(dtype)` (BF16 where the producer is BF16, D128,
             // `modeling_inkling2.py` 792 and 855); inside the layer the residual stays f32.
             stated::hold(config, hidden);
             if let Some(row) = boundary {

@@ -88,7 +88,7 @@ def load_bars():
 
 
 def fixture_key(token_json):
-    """The fixture is the question, not the answer (D55).
+    """The fixture is the question, not the answer (D55: teacher-forced, relative gate bars).
 
     Kept from D54: positions, prompt length and the token sequence. Changed by D55: the token
     sequence is the TEACHER-FORCED one (`tokens.forced_ids`), because a device arm that flips a
@@ -322,7 +322,7 @@ def cmd_run(runs, refdir, host_baseline=None):
                 failures += 1
                 continue
             if summary["forced"] != ref["forced"]:
-                # Not a bar on the run's tokens any more (D55): it means the run was NOT fed the
+                # Not a bar on the run's tokens any more (D55: teacher-forced, relative gate bars): it means the run was NOT fed the
                 # reference's token sequence, so the comparison would be against a different
                 # question and every number below would be meaningless.
                 print(f"FAIL {os.path.basename(run)} rank{rank}: not teacher-forced on the "

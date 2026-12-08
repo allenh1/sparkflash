@@ -1566,7 +1566,7 @@ pub fn stated_stack() -> bool {
     !description().config().stated().is_release()
 }
 
-/// Whether the stack runs the release's own arithmetic (DeepSeek's model.py, D254): an installed
+/// Whether the stack runs the release's own arithmetic (DeepSeek's model.py, D254: DeepSeek's five released BF16/fp8 boundaries): an installed
 /// description whose blocks run the release's MLA ([release_mla]: no wiring stated beside the
 /// release's) between hyper-connected streams. Its BF16 stream, KV tail, attention output
 /// quantiser and shared expert are the reference's; a stated stack or another layout keeps its
@@ -2187,8 +2187,8 @@ pub fn check_language_parts(description: &Description) -> Result<(), ConfigError
 mod tests {
     use super::*;
 
-    /// The released description takes the release's arithmetic (D254): a predicate that read a part
-    /// its blocks do not carry left every D254 switch off in the serve.
+    /// The released description takes the release's arithmetic (D254: DeepSeek's five released BF16/fp8 boundaries): a predicate that read a part
+    /// its blocks do not carry left every released-boundary switch (D254) off in the serve.
     #[test]
     fn the_released_description_runs_the_release_arithmetic() {
         assert!(!stated_stack());
@@ -2571,7 +2571,7 @@ mod tests {
     }
 
     /// Inkling as its release is read: `config.json` and the parameter groups beside it, where its
-    /// experts' activation rules are written (doc 09 D127; a config-only parse is refused).
+    /// experts' activation rules are written (D127: activations follow the release's recipe; a config-only parse is refused).
     fn inkling_release() -> sparkflash_model::Architecture {
         let mut architecture = sparkflash_model::Architecture::from_json(include_str!(
             "../../../models/configs/inkling2_small.hf.json"

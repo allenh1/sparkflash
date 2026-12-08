@@ -1,6 +1,6 @@
 # Milestone 7: Laguna-S-2.1 and its DFlash drafter on the base
 
-Status: **done 2026-12-07 (D240-D256): L1-L7 2026-12-06, L8, the battery, 2026-12-07.** The owner picked the release: Laguna-S-2.1 with its DFlash drafter,
+Status: **done 2026-12-07 (D242-D254 in the register): L1-L7 2026-12-06, L8, the battery, 2026-12-07.** The owner picked the release: Laguna-S-2.1 with its DFlash drafter,
 served on the KV pool. The owner gave autonomous authority for milestones 6 and 7 on 2026-12-05.
 Each decision below is recorded in `docs/DECISIONS.md`, to be reviewed.
 
@@ -63,7 +63,7 @@ already served:
 
 * grouped-query attention with query and key norms, on Qwen;
 * sigmoid routing with a learned selection bias, on GLM and Inkling;
-* the BF16 token route with its held combine (D214, D216);
+* the BF16 token route with its held combine;
 * the dense SwiGLU layer;
 * the chat-template engine with `{% generation %}` tags;
 * the arg-key tool-call reply format;
@@ -76,7 +76,7 @@ already served:
 | G3 | **A sliding window on the grouped-query body**, with each layer type's own rotary. The per-type rotary already parses (Dory's looped release keys it the same way); the base's host and device run one rotary for the stack. The sliding layers also need a **query group of 9** (72 query heads over 8 key/value heads, 18 over 2 at world 4): `token_attention_sm121` serves groups 1, 2, 3, 4, 6, 8 and 12, so the scan's only unresolved rows at sm121 are those layers' attention | host body, device attention (decode, verify, prefill) and its group-9 tiles, cache sizing |
 | G4 | **YaRN's attention factor on the rotated dimensions only.** DeepSeek's YaRN scales the softmax. Laguna's multiplies cos and sin, so only the first 64 dimensions of each query and key are scaled | rotary fact, host and device rotary |
 | G5 | **The routed scale, the ungated shared expert and BF16 router logits.** The token route has a route scale (Inkling's). Laguna applies it to the routed sum before the shared row is added. Its router rounds the logits to BF16 before the f32 sigmoid (`F.linear` in BF16, then `.float()`); the layout states that as the new fact `language.moe.router_logits = "bfloat16"`, which the host runs since L2 and the device since L3. Softcapping and weights-on-input are refused by name unless they are 0 and false | description facts, token route, combine |
-| G6 | **BF16 routed experts on the tensor cores**, for prefill chunks and for decode and verify rows. D214 and D216 owe this: the BF16 token route runs row passes | kernels, the stated route |
+| G6 | **BF16 routed experts on the tensor cores**, for prefill chunks and for decode and verify rows. The shared token route owes this: the BF16 token route runs row passes | kernels, the stated route |
 | G7 | **Laguna's DFlash drafter**: a block drafter over tapped target rows, with Laguna's own layers | drafter kind, device drafter |
 | G8 | **The KV pool for sliding layers.** A sliding layer needs only its last 512 rows, but a pool page must still give a resumed lane exactly what a cold prefill would have built | KV layout, the pool leg |
 
@@ -109,9 +109,9 @@ bits, in one window.
 * **L2. The host reference.** The host forward runs G1-G5 in the producer's types. A tiny Laguna
   (random weights, two full and two sliding layers, a 16-position window, 8 experts) is generated
   by transformers on the lead. Its logits for a fixed prompt are committed as a fixture. Done when
-  the host matches the fixture inside D206's near-tie band, and the derived parity gate serves it.
+  the host matches the fixture inside the served gate's 0.05-nat near-tie band (D206), and the derived parity gate serves it.
 
-  What L2 found (D241):
+  What L2 found:
   * Each grouped-query layer takes its own geometry through `ModelConfig::mixer`. The description
     carries two: the full layers' (`gqa`) and the sliding layers' (`gqa_windowed`, from the
     `gqa_windowed_*` facts), each with its heads, window, rotary and YaRN scaling. A sliding
@@ -191,7 +191,7 @@ bits, in one window.
     shape. The rest come from the MMA's own order in a score's sum: an f32 ulp that tips one large
     weight across a BF16 step moves its head row by up to that step. So rows are held within two
     ulps, against both the tiled and the eager arithmetic. The host engine stays eager, as L2
-    checked it against the producer (D242).
+    checked it against the producer (D242: Laguna's attention held to its FlashAttention arithmetic).
 * **L4. The device's experts.** G6 (G5 went with L3): a BF16 grouped MMA body for chunks, and BF16
   MMA expert passes for decode and verify rows. The combine stays L3's summed held combine. Done
   when the tiny Laguna agrees with the host at 1, 8 and 64 rows, and the BF16 passes beat the row
@@ -207,24 +207,24 @@ bits, in one window.
   * A held layer the tile does not cover (an expert width that is not a multiple of 32) keeps the
     token passes, logged once at open.
   * The device test holds both walks to an f64 host walk: the grouped walk is 99.4-100% bit-equal,
-    every row within two BF16 ulps. The bar was one ulp before the first run (D243 says why it
+    every row within two BF16 ulps. The bar was one ulp before the first run (the one-arithmetic rule, D243, says why it
     moved). The base parity gate's 12 fixtures pass with lanes and pool legs.
   * On the release's rank share the tile beats the token passes from 64 rows up (1.06x at 64,
     3.7x at 256, 18x at 2048) and is 8-18% slower at 1-32 rows. The decode sizes' gap goes to
-    L5 (D243).
+    L5 (D243: one expert arithmetic at every row count).
 * **L5. The real release.** Convert at world 4 and serve on 8011.
   * Decode's experts at the DRAM floor: a few-row form of the grouped tile whose weight stream
     reaches the floor (about 175 us a layer at 1 row on the rank share), with L4's arithmetic
-    kept, so it beats the token passes at 1-32 rows as well (D243).
+    kept, so it beats the token passes at 1-32 rows as well (D243: one expert arithmetic at every row count).
   * Known answers.
   * Teacher-forced agreement with the producer over the numerics corpus. The producer runs
     transformers layer by layer on one node, because 219 GB does not fit in one node's memory.
   * `numerics.py capture` twice, then register version 1 with a report.
   * The served gate and decode at 1, 4 and 8.
-  * Done so far: group 9 in the catalogue (D244), the template's self-read `set` (D245), the
-    release's vLLM-only generation keys waived by name (D246), keys cut at fixed positions so a
-    decode step splits its keys with a chunk's bits (D247), the few-row expert form at 1-32 rows
-    (D248), rank files on every node's own disk (D249), and prompt chunks at an exact step's bits
+  * Done so far: group 9 in the catalogue, the template's self-read `set`, the
+    release's vLLM-only generation keys waived by name, keys cut at fixed positions so a
+    decode step splits its keys with a chunk's bits (D247: tiles at absolute key positions), the few-row expert form at 1-32 rows
+   , rank files on every node's own disk, and prompt chunks at an exact step's bits
     so a resumed prompt answers as the whole one does (D250).
   * Done 2026-12-06. Version 1 is registered (D251, `docs/numerics/laguna/v1-base.md`): two free
     captures bit-identical, known answers 3 of 3, and teacher-forced on the producer's own
@@ -235,14 +235,14 @@ bits, in one window.
     the tightest node), and each running sequence is promised a 4,096-row reply in 2 MiB chunks
     over 48 layers, so the seventh and eighth wait for a stream to end (about 19 s to first
     token). A serve with the node to itself has several times the budget.
-* **L6. The pool.** G8, and the pool leg of the parity gate (D221) on the tiny Laguna and the real
+* **L6. The pool.** G8, and the pool leg of the parity gate (D221: the KV pool is global) on the tiny Laguna and the real
   release. The cache sizes each layer by its own reach: a sliding layer holds a ring of 512 rows
   (plus the verify block), a full layer the whole window. At 1M positions the 12 full layers'
   keys and values are 12 x 2 x 8 x 128 x 2 bytes = 48 KiB a position before sharding, so the
   sliding layers' rings are what keep the window inside memory. A pool page keeps the full layers'
   rows and the sliding layers' last 512, which is everything a resumed lane's cold prefill would
   have left in its rings.
-  * Done 2026-12-06 (D253). The sliding grouped-query layers' keys and values are window rings,
+  * Done 2026-12-06. The sliding grouped-query layers' keys and values are window rings,
     as a relative block's windowed layer's are, and a resume point carries their window (the
     window plus the first key tile's rows). A sequence now adds 12,576 bytes a position past its
     windows, against 49,440 with every position kept: one of 262,160 positions holds up to
@@ -258,7 +258,7 @@ bits, in one window.
   `models/drafters/`. Run its forward on the host against a transformers-style reference of the
   drafter, then on the device. Done when it serves losslessly: greedy output equals the undrafted
   output. Report its acceptance and the speed it buys at 1 and 8.
-  * Done 2026-12-06 (D252). The drafter runs on the DFlash 2 arm in Laguna's form: the six tap
+  * Done 2026-12-06 (D252: the drafter's sliding layers on the top-level rotary base). The drafter runs on the DFlash 2 arm in Laguna's form: the six tap
     rows normed per tap before `fc`, each layer's context normed before its keys and values,
     `qkv_proj`'s fused rows read as q, k and v, the per-head softplus gate after attention, no
     convolutions and no selector (each mask row takes its head's argmax). The host reference
@@ -280,24 +280,24 @@ bits, in one window.
   drafter and with the pool. Ran 2026-12-07 on the closing build (window s8b, then a speed window).
   * The parity gate passes on all 12 fixtures, Laguna's included. Device suites: forward 435 of
     435; the ops `one_stack` CLI line gate and the plans router test fail as they did before the
-    milestone (pre-existing). The forward suites pass again (435 of 435) at D256's fix.
+    milestone (pre-existing). The forward suites pass again (435 of 435) at the fix that carries a bulk prompt's last-row block summaries.
   * Numerics checks pass: GLM v6, Qwen3.8 NVFP4 v2, Qwen3.8 FP8 v1, Qwen3.6 FP8 v1, Laguna v1.
-    The Qwen4, Inkling and DeepSeek fingerprints equal milestone 6's captures (DeepSeek's at D254's
-    build; its numerics v2 is held for the owner). D256's fix then moves Inkling's (85de14cb), as
+    The Qwen4, Inkling and DeepSeek fingerprints equal milestone 6's captures (DeepSeek's at the released-boundaries
+    build; its numerics v2 is held for the owner). That block-summary fix then moves Inkling's (85de14cb), as
     a fix to its first-token head must; on that build GLM and Qwen3.8 NVFP4 pass their checks and
     Qwen4's capture is unchanged.
   * Known answers 3 of 3 on every release but DeepSeek's 2 of 3: the no-BOS "capital of France"
-    prompt, the knife edge D254 records. Lanes, sampled lanes and interleave pass everywhere but
+    prompt, the knife edge recorded with the released boundaries (D254). Lanes, sampled lanes and interleave pass everywhere but
     DeepSeek's lanes and interleave (NUMERICS section 7's open item); the turns gate fails on every
     release, as before.
   * Laguna drafted: both captures' texts equal the undrafted text on all 8 prompts; 3.25 and 3.30
     tokens a step against the reference's 3.43.
   * Speed (256 tokens a stream, three rounds): Laguna undrafted 32.8 tok/s alone, 78.8 four at once,
-    99.5 eight at once; drafted 41.0, 87.2 and 95.6. DeepSeek undrafted at D254's build against
+    99.5 eight at once; drafted 41.0, 87.2 and 95.6. DeepSeek undrafted at the released-boundaries build (D254) against
     the build before it, twice each: 47.3 and 46.7 against 47.6 and 47.3 alone, 188.7 and 189.2
-    against 188.0 and 188.7 eight at once, so D254's arithmetic costs no measurable decode speed.
-  * The producer comparisons D254 began: GLM holds (D255). Inkling holds once a bulk prompt's last
-    row carries its block summaries to the head (D256): the prefill's last row read the decode
+    against 188.0 and 188.7 eight at once, so the released arithmetic costs no measurable decode speed.
+  * The producer comparisons the released-boundaries work began: GLM holds. Inkling holds once a bulk prompt's last
+    row carries its block summaries to the head: the prefill's last row read the decode
     rows' stale summaries, so the first token after a long prompt depended on earlier requests.
     The served gate's new `first` check fails that build and passes the fixed one, DeepSeek, GLM,
     Qwen4 and Qwen3.8 NVFP4 (Laguna and the FP8 Qwens have not run it yet).
@@ -318,7 +318,7 @@ bits, in one window.
 
 * **The demonstration does not take production.** Production stays on Qwen4 at port 8000. Laguna
   serves on 8011 inside windows, and production is restored after each one.
-* **Rank files on every node's own disk (D249).** A serve never reads weights over the bulk-store
+* **Rank files on every node's own disk.** A serve never reads weights over the bulk-store
   mount: at ~25 MB/s a world-4 window spent about 40 minutes on rank 0's 55 GB alone, and every
   window would pay it again. The checkpoint lives on node0's own disk (copied once over the
   inter-node link, ~2 minutes), is converted there at world 4 one rank at a time, and each rank
@@ -326,12 +326,12 @@ bits, in one window.
   `SPARKFLASH_CONVERTED_DIR`; `--checkpoint` names node0's local snapshot, and a worker without
   one reads only the config, tokenizer and tensor headers from the mount's. The owner freed room
   on node0 rather than have anything served from the mount. Boot is about 30 s.
-* **Sampling and thinking defaults** follow the release, as D174 and D173 say: temperature 1.0 and
+* **Sampling and thinking defaults** follow the release, as the sampling-defaults order (D174) and the checkpoint's own template (D173) say: temperature 1.0 and
   top_k 20, and thinking on unless the request turns it off.
 
 ## 6. Out of scope
 
 * Laguna's other releases (XS.2, the GGUF builds).
 * FP8 or NVFP4 Laguna. The release is BF16, and the engine does not quantise a release by itself
-  (D124).
+  (D124: a model keeps its own architecture and its producer's types).
 * Switching production to Laguna. That is the owner's call after the report.

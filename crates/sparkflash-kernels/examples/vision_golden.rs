@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The device vision tower against the reference's goldens (DECISIONS.md D59).
+//! The device vision tower against the reference's goldens (D59: the vision path).
 //!
 //! The goldens come from the checkpoint's own vision.py and image_processor.py run under torch
 //! (bf16, CUDA). Per image, `<name>.json` holds the grids and the image's file name,
@@ -23,7 +23,7 @@
 //!
 //! The canvas comes from the release's served front end, so the patch check covers the front end and
 //! the patchify kernel together. It must be exact for a lossless file; a JPEG decodes within 4
-//! levels of libjpeg-turbo (D59), so its patches are reported, not judged. The delimiter rows must
+//! levels of libjpeg-turbo (D59: the vision path), so its patches are reported, not judged. The delimiter rows must
 //! be exact too. The later
 //! stages sum in the device's own order, so for them the harness reports the share of equal values,
 //! the largest and mean absolute difference, the relative L2 error and the cosine similarity.

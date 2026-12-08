@@ -27,10 +27,10 @@ Version 4 is milestone 4's move ([08-glm-on-the-base.md](../../engine/08-glm-on-
 GLM-5.3-Flash runs on the shared base engine, built from its description, and the GLM crate is
 deleted. Two things move the bits at once, as rule 2 of that document declares:
 
-* **The types (D124).** Each value takes the type the producer computes it in: BF16 streams and
+* **The types (D124: a model keeps its own architecture and its producer's types).** Each value takes the type the producer computes it in: BF16 streams and
   module outputs (the config's `dtype`), f32 only where `modeling_glm5_next.py` casts to it.
   The crate (version 3) ran f32 throughout, wider than the model.
-* **The reorders.** The absorbed MLA (D125: the same linear map in another order, held by the
+* **The reorders.** The absorbed MLA (an allowed reorder, D125: the same linear map in another order, held by the
   host reference's expanded mode), the stated bodies' sum orders, and the FP8 activation scale
   in the producer's `amax * (1/448)` form (`309061a9`, `0601a1a7`).
 

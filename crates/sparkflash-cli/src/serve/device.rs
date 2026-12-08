@@ -292,7 +292,7 @@ pub struct DeviceDriver {
     metrics: Arc<Metrics>,
     seeds: RandomState,
     draws: AtomicU64,
-    /// Whether the epoch runs the vision tower (the cubin is staged; DECISIONS.md D59).
+    /// Whether the epoch runs the vision tower (the cubin is staged; D59: the vision path).
     vision: bool,
     health: Arc<DeviceHealth>,
 }
@@ -585,7 +585,7 @@ impl ApiInferenceEngine for DeviceDriver {
         Capabilities {
             vision: self.vision,
             // The head masks its logits for a constrained row, so `response_format` is a
-            // guarantee on this path rather than an instruction (DECISIONS.md D62/D64). It needs
+            // guarantee on this path rather than an instruction (structured output is enforced on every rank, D64). It needs
             // the vocabulary table the tokenizer builds, which every rank installs before it
             // joins the group; a process without one keeps refusing the request.
             // `runtime.constrained = false` turns it back off for a run without a rebuild.
@@ -597,7 +597,7 @@ impl ApiInferenceEngine for DeviceDriver {
             // Teacher forcing: every rank feeds the forced ids in place of its pick and gathers
             // each row whole for its logprobs (DeviceJob::forced_tokens, DeviceJob::scored).
             forced_decoding: true,
-            // The shared Gumbel cut applies min_p on every row (D193): a min_p row takes the
+            // The shared Gumbel cut applies min_p on every row (D193: vLLM v1's min_p order): a min_p row takes the
             // host cut over the exchanged candidates, as a top_p or top_k row does.
             min_p: true,
             ..Capabilities::ALL
@@ -1081,7 +1081,7 @@ fn admitted_job(
     // A rank that cannot enforce a schema the group was admitted with must fail the sequence
     // rather than run it unconstrained: every rank has to build the same automaton, so a silent
     // drop here would mask one rank's head while another's stays free, and the collectives after
-    // it would disagree (DECISIONS.md D64).
+    // it would disagree (D64: structured output enforced on every rank).
     let constraint = match admit.constraint.as_deref() {
         None => None,
         Some(schema) => {
@@ -1506,7 +1506,7 @@ fn epoch_args(
 /// is not a HuggingFace file puts beside it); else the staged reference tokenizer
 /// ([`default_tokenizer`]) for a checkpoint directory that carries none.
 ///
-/// Every layout reads its checkpoint's own file first (S7, D238). DeepSeek's used to take the
+/// Every layout reads its checkpoint's own file first (S7). DeepSeek's used to take the
 /// staged file first, which named a model's prompt format in the build; its checkpoints ship the
 /// same bytes as the staged file, so its serves read the same vocabulary either way.
 fn serve_tokenizer(
@@ -1625,7 +1625,7 @@ pub(super) fn run(
         eprintln!("sparkflash serve: {message}");
         return ExitCode::from(EXIT_REFUSED);
     }
-    // The layout's whole profile, after the epoch's environment (doc 11 S3b, D228).
+    // The layout's whole profile, after the epoch's environment (doc 11 S3b, D228: a profile states only what the serve applies).
     if let Err(message) = options.deployment.install_profile() {
         eprintln!("sparkflash serve: {message}");
         return ExitCode::from(EXIT_REFUSED);
@@ -1646,7 +1646,7 @@ pub(super) fn run(
     if tp4.rank != 0 {
         let started = (|| -> Result<(), String> {
             // Before the control channel: an admit frame may carry a constraint schema on the
-            // first tick, and a rank without the table would have to refuse it (D64).
+            // first tick, and a rank without the table would have to refuse it (D64: structured output enforced on every rank).
             install_constraint_vocabulary(options)?;
             if let Some(pool) = &options.kv_pool {
                 eprintln!(
@@ -1845,8 +1845,8 @@ fn start_leader(
         health,
     };
     // The driver splits the `</think>` channel itself, so a format's layer lifts only the calls
-    // (D184); DSML is parsed at the router.
-    // The checkpoint's stated defaults and the installed profile's thinking recipe (D174, D192,
+    //; DSML is parsed at the router.
+    // The checkpoint's stated defaults and the installed profile's thinking recipe (request, then generation_config, then DeepSeek's, D174; the recipe is DeepSeek's profile data, D192;
     // doc 11 S3b).
     let sampling = super::sampling::served(
         Some(checkpoint),
@@ -1898,7 +1898,7 @@ mod tests {
 
     #[test]
     fn a_checkpoint_serves_its_own_tokenizer_whatever_its_layout() {
-        // S7 (D238): no prompt format takes the staged file first; the flag still wins.
+        // S7: no prompt format takes the staged file first; the flag still wins.
         let dir = tempfile::tempdir().expect("a temporary checkpoint");
         let compat = dir.path().join("tokenizer-compat");
         std::fs::create_dir(&compat).expect("the compat directory");

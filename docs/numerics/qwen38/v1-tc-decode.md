@@ -2,7 +2,7 @@
 
 Version 1 of every Qwen3.8 configuration (worlds 1, 2 and 4 on sm_121a) decodes with the
 tensor-core image's arithmetic. This report measures that arithmetic against the frozen anchor and
-against the tensor-parallel floor. The decision is [D68](../../DECISIONS.md).
+against the tensor-parallel floor. The decision is [D68](../../DECISIONS.md): every forward on the tensor-core image.
 
 ## What changed, and why
 
@@ -14,7 +14,7 @@ summed in FMA chains in their own order. So a token the server decoded and the s
 in a cold prefill went through different arithmetic.
 
 That broke the resume invariance ([NUMERICS.md](../../NUMERICS.md) §1). With prefix reuse on
-(D66), a continued chat turn decodes on from the caches its earlier turns wrote. The same
+(D66: append-only prefix reuse), a continued chat turn decodes on from the caches its earlier turns wrote. The same
 conversation sent to a server that does not hold it is prefilled cold, through the tensor-core
 image. Turning the cache off would not have fixed it, because a long cold transcript also crosses
 from tensor-core rows into token-kernel rows at its last partial chunk.

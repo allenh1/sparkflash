@@ -290,7 +290,7 @@ x = wo_b(o.flatten(2))                -> [b, s, 5120]    # 8192 in, 5120 out    
 wo_a reads o after an in-place activation quantiser: every 32-value block of each head takes a ue8m0
 scale and E4M3 codes and is written back as their BF16 values (model.py:786-787), so the einsum's
 input is fp8-valued although its weight is BF16. An engine that skips this round trip feeds wo_a
-values the released model never sees; with the other departures D254 names it changed DeepSeek's
+values the released model never sees; with the other departures from the released boundaries (D254) it changed DeepSeek's
 greedy text. wo_a is stored bf16 (model.py:645-649) and convert.py dequantises the checkpoint's fp8 copy to bf16
 (convert.py:156-173); an fp8 grouped GEMM would halve its bytes (comment at model.py:783-784). A
 tensor-parallel engine shards groups across ranks (n_local_groups = 8 // world_size, model.py:634)

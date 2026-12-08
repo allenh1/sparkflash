@@ -543,7 +543,7 @@ fn the_ops_crate_is_a_workspace_member() {
 /// template or a built-in format its layout names; the only built-in ChatML format is the
 /// segment protocol (`chatml_segments.rs`, over `qwen_codec.rs`'s tokenizer). The reply formats
 /// (`reply/`) are named formats that read a reply's markers, DeepSeek's DSML lives in its own
-/// crate, and Dory renders its own template (D172). Test modules may spell any marker.
+/// crate, and Dory renders its own template (D172: Dory stays as it is). Test modules may spell any marker.
 #[test]
 fn no_codec_spells_a_models_turn_markers() {
     const MARKERS: [&str; 3] = ["<|im_start|>", "[gMASK]", "<|message_"];
@@ -1155,7 +1155,7 @@ fn hold_to_allow_list(rule: &str, found: &[(String, String)], allowed: &[(&str, 
 }
 
 /// Rule: no crate is named for a model. Dory's crate stays its own (Q2); the base's crates lost
-/// DeepSeek's name in N (D237).
+/// DeepSeek's name in N.
 #[test]
 fn no_crate_is_named_for_a_model() {
     const ALLOWED: [&str; 1] = ["sparkflash-model-dory"];
@@ -1311,7 +1311,7 @@ fn no_token_spelling_outside_a_dialect() {
         // DeepSeek's encoder, until N.
         ("crates/sparkflash-engine/src/encoding/case.rs", 1),
         ("crates/sparkflash-engine/src/encoding/render.rs", 7),
-        // Dory renders its own template (D172).
+        // Dory renders its own template (D172: Dory stays as it is).
         ("crates/sparkflash-model-dory/src/prompt.rs", 4),
         ("crates/sparkflash-api/src/chatml_segments.rs", 0),
     ];

@@ -14,7 +14,7 @@
 
 //! The raw-body image backstop: [find_image_carrier] scans a request body for an image carrier at
 //! any depth (any image-family `type` value or carrier key, case-insensitively), so a spelling
-//! the typed parsers do not know is refused rather than answered from the text alone (D27).
+//! the typed parsers do not know is refused rather than answered from the text alone.
 //!
 //! The one exemption is the immediate child keys of the JSON Schema name maps (`properties`,
 //! `patternProperties`, `$defs`, `definitions`) **when the mapped value is itself a JSON
@@ -23,7 +23,7 @@
 //! carrier-matched, while each child schema value is still walked. A non-schema value under such
 //! a name is payload, so the name is carrier-matched; no subtree is blanket-exempt and a carrier
 //! under `tools`, `arguments` or `metadata` is refused fail-closed, because silently serving it
-//! would be the same fallback D27 forbids.
+//! would be the same silent fallback to text that the vision path forbids (D59).
 
 use serde_json::Value;
 
@@ -179,7 +179,7 @@ fn names_the_image_family(type_value: &str) -> bool {
 
 /// Finds an image carrier anywhere in a raw request body, without the typed parsers.
 ///
-/// This is the structural half of D27's refusal. The typed parsers record the protocol image
+/// This is the structural half of the image refusal (D59). The typed parsers record the protocol image
 /// spellings they know; review found three successive spellings that reached generation because an
 /// enumeration is only as complete as the last shape read (a chat-route Anthropic block, a nested
 /// `function_call_output` array, and the documented `computer_screenshot` output pair).
@@ -195,7 +195,7 @@ fn names_the_image_family(type_value: &str) -> bool {
 /// value** under one of those keys - the key alone is the carrier, so `{"image_url": null}` is
 /// refused and the `data:` URL case is not special. Arbitrary string *values* elsewhere are not
 /// scanned: a text field that mentions the word "image", or even contains a `data:` URL, is
-/// text, not a carrier, and stays accepted (D27's fail-open rule for genuinely non-image content).
+/// text, not a carrier, and stays accepted (the fail-open rule for genuinely non-image content).
 ///
 /// Returns a description of the first carrier found - its JSON path and the key or `type`
 /// spelling that matched - so the HTTP refusal can name the shape it found.

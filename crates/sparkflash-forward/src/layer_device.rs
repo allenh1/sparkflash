@@ -1092,7 +1092,7 @@ pub const KERNEL_CONTRACTS: &[KernelContract] = &[
         // Five words, no trace ring: (gate, up, out, limit, inter), grid ceil(inter/256), one row.
         signature: "(const float* gate, const float* up, float* out, float limit, uint32_t inter)",
         // Two declared deviations from the host's Rust SwiGLU, both inside the f32-reference arm and
-        // both a D54 tolerance item, not bit-identical rows: the device silu is x/(1+expf(-x)) where
+        // both a numerical-gate (D54) tolerance item, not bit-identical rows: the device silu is x/(1+expf(-x)) where
         // the host uses exp, and it divides where the host multiplies by a reciprocal. limit > 0
         // clamps gate to min(limit) and up to [-limit, limit] before the product, as the host does.
         owner: "driver-fixer (the seam image's seventh symbol)",

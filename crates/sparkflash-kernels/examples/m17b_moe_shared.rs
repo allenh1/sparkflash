@@ -30,7 +30,7 @@
 //!    own combination (routed bf16 + shared bf16 -> f32) is applied to the device's stage-3 bf16
 //!    values and a declared stand-in routed vector. This stage is NOT a device measurement.
 //!
-//! The shared expert runs whole and replicated at the released 2304 width (D30); there is no rank
+//! The shared expert runs whole and replicated at the released 2304 width (D30: routed experts split by intermediate width); there is no rank
 //! slicing here and no routed expert is touched. The routed branch is m17a and its window evidence
 //! is not this harness's input.
 //!
@@ -210,7 +210,7 @@ fn run() -> Result<(), String> {
         "=== m17b: shared expert at real layer-0 geometry (w1/w3 dense, 2304-wide SwiGLU+quantise, w2 dense, host shared-add) ==="
     );
     println!(
-        "geometry: hidden {HIDDEN}, shared intermediate {INTER}, one shared expert (whole, replicated; D30); tokens {}",
+        "geometry: hidden {HIDDEN}, shared intermediate {INTER}, one shared expert (whole, replicated; D30: routed experts split by intermediate width); tokens {}",
         args.tokens
     );
     println!(
@@ -319,7 +319,7 @@ fn run() -> Result<(), String> {
         return Err("the B12x repack sizes do not match mxfp8_ref::b12x_buffer_bytes".to_owned());
     }
 
-    // Activation stand-in: released embed rows, quantised per row by the D8 quantiser.
+    // Activation stand-in: released embed rows, quantised per row by the ceil-rule quantiser (D23).
     let embed_bytes = read_embed_rows(&mut snap, args.tokens)?;
     let embed_f32 = bf16_bytes_to_f32(&embed_bytes);
     let mut act_codes = vec![0u8; args.tokens * HIDDEN];
@@ -331,7 +331,7 @@ fn run() -> Result<(), String> {
         act_scales[token * HIDDEN_SCALES..(token + 1) * HIDDEN_SCALES].copy_from_slice(&scales);
     }
     println!(
-        "activation stand-in: {} embed rows x {HIDDEN} bf16 values, D8-quantised to {} E4M3 bytes + {} ue8m0 bytes (released embed.weight rows, declared stand-in)",
+        "activation stand-in: {} embed rows x {HIDDEN} bf16 values, ceil-rule-quantised to {} E4M3 bytes + {} ue8m0 bytes (released embed.weight rows, declared stand-in)",
         args.tokens,
         act_codes.len(),
         act_scales.len()

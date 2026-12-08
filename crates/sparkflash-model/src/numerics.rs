@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The numerics identity of a served configuration (docs/NUMERICS.md, DECISIONS.md D67).
+//! The numerics identity of a served configuration (docs/NUMERICS.md, D67: the numerics policy).
 //!
 //! Nothing about a configuration's arithmetic changes unless someone declared it. The declaration
 //! lives in `numerics/registry.toml`: one entry per (model, world size, numerics profile, parallel
@@ -66,7 +66,7 @@ pub const ARITHMETIC_FIELDS: &[&str] = &[
     "prefill.exact",
     "prefill.row_invariant",
     "prefill.activation",
-    // BF16 slot rows round each slot's down row once before the mix (D160).
+    // BF16 slot rows round each slot's down row once before the mix (D160: no value wider than the producer's).
     "prefill.expert_slot_rows",
     "prefill.chunk_busy",
     "prefill.exact_busy",
@@ -433,7 +433,7 @@ pub struct ConfigKey {
     /// The CUDA architecture the kernels were built for, or [ARCH_HOST].
     pub arch: String,
     /// The fingerprint of the description the served checkpoint's layout reads (doc 11 S4,
-    /// D232), or None when no layout describes it. A registered entry states one, so a serve
+    /// a registry row is held to its description, D232), or None when no layout describes it. A registered entry states one, so a serve
     /// claims a version only for the description it was captured on.
     pub description: Option<String>,
 }
@@ -521,7 +521,7 @@ pub struct ConfigEntry {
     /// The CUDA architecture.
     pub arch: String,
     /// The fingerprint of the description its references were captured on
-    /// ([crate::layout::Layout::description_fingerprint], D232): 16 lowercase hex digits.
+    /// ([crate::layout::Layout::description_fingerprint], D232: a registry row is held to its description): 16 lowercase hex digits.
     pub description: String,
     /// The numerics version, starting at 1 and bumped by each declared arithmetic change.
     pub version: u32,
@@ -1420,7 +1420,7 @@ mod tests {
     #[test]
     fn another_description_under_a_registered_id_claims_no_version() {
         // A checkpoint another layout reads, or the same layout reads differently, is another
-        // model whatever id it serves under (D232): it claims none of the entry's versions.
+        // model whatever id it serves under (D232: a registry row is held to its description): it claims none of the entry's versions.
         let registry = Registry::from_toml(&registry_with(&entry(1, ""))).expect("parses");
         for description in [Some("ffeeddccbbaa9988".to_owned()), None] {
             let key = qwen_key().describing(description);

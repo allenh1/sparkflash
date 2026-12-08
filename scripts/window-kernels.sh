@@ -25,7 +25,7 @@
 # or the flat form <stage>/<harness> and <stage>/<kernel>.cubin.
 #
 # Environment:
-#   SPARKFLASH_CHECKPOINT   released snapshot dir (default: the D36 released checkpoint below)
+#   SPARKFLASH_CHECKPOINT   released snapshot dir (default: the released checkpoint (D38) below)
 #   WINDOW_TIMEOUT          hard per-invocation timeout in seconds (default 150)
 #   WINDOW_BUDGET_SECS      whole-slot budget in seconds; once exceeded the remaining invocations are
 #                           recorded as no-go instead of overrunning the GPU slot (default 780)

@@ -997,7 +997,7 @@ mod tests {
             max_relative = max_relative.max((a - b).abs() / scale);
         }
         // The gap is the bf16 latent operand: it exists (this is not a no-op deviation) and it is a
-        // bf16-ulp-scale difference, far inside the D54 arm's declared budget rather than a
+        // bf16-ulp-scale difference, far inside the numerical gate's declared budget rather than a
         // sequence error. If this ever grows, the sequence changed, not the operand.
         assert!(
             differing > 0,

@@ -181,7 +181,7 @@ pub fn chat_prompt_ids(seam: &dyn PromptCodec, plan: &PromptPlan) -> Result<Vec<
     if !closed && (plan.suppress_thinking || (!plan.thinking && seam.opens_thinking(&ids))) {
         // The turn does not reason but its thinking was not closed in place (the prompt did not
         // end on the opening think tag, or the codec builds a turn without thinking differently,
-        // as DeepSeek's encoder does: D185): re-render with the template's own thinking switch,
+        // as DeepSeek's encoder does, D185): re-render with the template's own thinking switch,
         // which costs the turn's prefix cache but keeps the prompt well formed. Both switches are
         // set over the client's other kwargs: the template reasons when either is true, and a
         // top-level reasoning_effort fills in enable_thinking when it is absent.

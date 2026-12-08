@@ -14,7 +14,7 @@
 
 // The BF16-activation variant of the dense MXFP8 GEMM: the same B12x weights, layout, tile and
 // trace ABI as b12x_mxfp8_dense_sm121.cu, with the ACTIVATION operand in __nv_bfloat16 instead of
-// E4M3 + ue8m0 block scales. This is the D37 precision-first path: the activation quantiser is
+// E4M3 + ue8m0 block scales. This is the precision-first path: the activation quantiser is
 // removed from the GEMM's input while the weights stay the checkpoint's own FP8 codes.
 //
 //     out[row][col] = __float2bfloat16_rn(

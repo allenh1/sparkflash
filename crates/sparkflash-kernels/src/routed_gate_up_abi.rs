@@ -16,7 +16,7 @@
 //! (kernels/routed_gate_up_sm121.cu).
 //!
 //! This is a separate module from m4_abi.rs for the same reason router_abi.rs is: that module is
-//! frozen by the D26 size ratchet and its KERNELS array is the six Milestone 4 kernels plus the M7
+//! frozen by the m4 ABI size ratchet (D26) and its KERNELS array is the six Milestone 4 kernels plus the M7
 //! SwiGLU epilogue, so a new, non-M4 kernel is pinned here instead of growing it. Nothing in this
 //! module is read by the engine; it exists so that the kernel's signature, its constants, its
 //! geometry asserts and its pinned cubin cannot drift without a test failing.

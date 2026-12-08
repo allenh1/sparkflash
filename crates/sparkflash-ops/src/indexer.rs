@@ -52,7 +52,7 @@ pub const RUN_SCORE_ROWS: usize = 32;
 /// See [RUN_SCORE_HEADS].
 pub const RUN_SCORE_THREADS: u32 = 128;
 
-/// The tensor-core score body (`token_qsa_scores_mma`, D169): a typed stack's QSA scores at
+/// The tensor-core score body (`token_qsa_scores_mma`): a typed stack's QSA scores at
 /// [QSA_MMA_HEADS] index heads of [QSA_MMA_DIM] channels, whose queries and pooled keys are BF16
 /// values. Its dots sum in the tensor cores' order; the head fold and the divide are the scalar
 /// body's.

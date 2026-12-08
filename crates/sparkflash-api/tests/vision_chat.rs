@@ -386,7 +386,7 @@ async fn an_image_that_does_not_decode_is_refused() {
 #[tokio::test]
 async fn an_image_shape_the_route_does_not_read_is_refused() {
     // The template renders an `image_pil` part as a placeholder, but there is no payload to read:
-    // the carrier left after the readable parts are taken refuses the request (D27).
+    // the carrier left after the readable parts are taken refuses the request.
     let body = chat(json!([
         {"type": "text", "text": "hi"},
         {"type": "image_pil", "image": "opaque"},

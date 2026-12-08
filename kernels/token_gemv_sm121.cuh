@@ -556,7 +556,7 @@ struct TokenTgE4m3Block : TokenTgE4m3 {
 };
 
 // A block scale as f32, typed by the dtype the release stores it in: GLM's E4M3 release keeps one
-// f32 a 128 x 128 block, Qwen's FP8 release one __nv_bfloat16 (D88; never read by byte).
+// f32 a 128 x 128 block, Qwen's FP8 release one __nv_bfloat16 (never read by byte).
 __device__ __forceinline__ float token_block_scale(const float* scale) { return token_ldg(scale); }
 __device__ __forceinline__ float token_block_scale(const __nv_bfloat16* scale) {
     return __bfloat162float(token_ldg(scale));

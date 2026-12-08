@@ -13,10 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Task-41: compute the D41 floors from a validated D41 capture.
+"""Task-41: compute the parity floors from a validated parity capture.
 
-D40 froze the serving-parity metric set and left the numeric thresholds
-provisional. D41 freezes them from the measured oracle self-consistency floor:
+The serving-parity protocol froze the metric set and left the numeric thresholds
+provisional. The parity floor rule freezes them from the measured oracle self-consistency floor:
 every bar must sit at least 3x the measured floor away from perfect. This
 script is the reproducible half of that rule. It refuses to invent numbers:
 
@@ -35,13 +35,13 @@ script is the reproducible half of that rule. It refuses to invent numbers:
 Input is the offline capture schema of docs/archive/build/d41-floor-schema.md
 ("sparkflash-d41-capture/1"), produced by scripts/d41_recapture.py. Output is
 one JSON document ("sparkflash-d41-floors/1"), one markdown table, and
-optionally a D41 bar file ("sparkflash-d41-bars/1") that
+optionally a parity bars file ("sparkflash-d41-bars/1") that
 scripts/compare_native_vs_vllm.py --bars consumes directly. All provenance
 hashes (input captures, this script, the prompt suite, the served root) are in
 the JSON and the markdown.
 
 Exit codes: 0 floor computed; 2 refused (nothing written); 3 floor computed but
-a bar has to be looser than the D40 provisional, so the D41 record must say so.
+a bar has to be looser than the provisional parity bar, so the parity record must say so.
 """
 
 from __future__ import annotations
@@ -59,7 +59,7 @@ CAPTURE_SCHEMA = "sparkflash-d41-capture/1"
 FLOOR_SCHEMA = "sparkflash-d41-floors/1"
 BAR_SCHEMA = "sparkflash-d41-bars/1"
 
-#: k >= 20 by D41. The previous top-5 set bar was below the measured floor and
+#: k >= 20 by the parity floor rule. The previous top-5 set bar was below the measured floor and
 #: is unmeasurable; it is not emitted at all.
 TOP_K = (20, 100, 1000)
 
@@ -80,7 +80,7 @@ PROVISIONAL_BARS = {
 
 DROPPED_BARS = {
     "top5_overlap_mean_min": (
-        "dropped by D41: the measured top-5 floor is below the D40 provisional bar, "
+        "dropped by the parity floor rule: the measured top-5 floor is below the provisional parity bar, "
         "so run-to-run noise alone fails it; top-k is k >= 20 (top-20/100/1000) only"
     )
 }
@@ -505,7 +505,7 @@ def validate_capture(doc, path: str) -> dict:
     _require_string(served.get("id"), f"{where}.served.id")
     served_root = _require_string(served.get("root"), f"{where}.served.root")
     expect_root = _require_string(doc.get("expect_root"), f"{where}.expect_root")
-    _require(doc.get("root_verified") is True, f"{where}.root_verified: must be true (D38)")
+    _require(doc.get("root_verified") is True, f"{where}.root_verified: must be true (D38: vLLM parity only on the same weights)")
     normalised_root = served_root.rstrip("/")
     _require(
         normalised_root == expect_root
@@ -604,7 +604,7 @@ def _topk_overlap(
     k: int,
     where: str,
 ) -> float:
-    _require(k >= 20, f"{where}: top-k overlap uses k >= 20 (D41); got k={k}")
+    _require(k >= 20, f"{where}: top-k overlap uses k >= 20; got k={k}")
     _require(len(ranked_a) >= k, f"{where}: capture has {len(ranked_a)} entries for top-{k}; raise prompt_logprobs")
     _require(len(ranked_b) >= k, f"{where}: capture has {len(ranked_b)} entries for top-{k}; raise prompt_logprobs")
     left = {token for token, _ in ranked_a[:k]}
@@ -831,7 +831,7 @@ def _derive_bars(class_result: dict, bar_class: str) -> dict:
         review = (3.0 * floor_value) > provisional
         if review:
             review_reasons.append(
-                f"{name}: 3x floor ({3.0 * floor_value:.6g}) exceeds the D40 provisional {provisional:.6g}"
+                f"{name}: 3x floor ({3.0 * floor_value:.6g}) exceeds the provisional parity bar {provisional:.6g}"
             )
         bars[name] = {
             "provisional": provisional,
@@ -839,7 +839,7 @@ def _derive_bars(class_result: dict, bar_class: str) -> dict:
             "rule": f"value = max(provisional, 3 x {statistic}); ceiling",
             "value": value,
             "review": review,
-            "review_reason": ("floor requires a looser bar than D40" if review else None),
+            "review_reason": ("floor requires a looser bar than the provisional parity bar" if review else None),
         }
 
     for name, (metric, statistic) in FLOOR_BARS.items():
@@ -851,7 +851,7 @@ def _derive_bars(class_result: dict, bar_class: str) -> dict:
         if review:
             review_reasons.append(
                 f"{name}: the >=3x floor envelope only allows {noise_implied:.6g}, "
-                f"below the D40 provisional {provisional:.6g}"
+                f"below the provisional parity bar {provisional:.6g}"
             )
         bars[name] = {
             "provisional": provisional,
@@ -873,7 +873,7 @@ def _derive_bars(class_result: dict, bar_class: str) -> dict:
         "dropped_bars": DROPPED_BARS,
         "busy_envelope_note": (
             "busy_distractor is the load-state envelope recorded alongside the floor; it is not the "
-            "D41 gate class (task32-root-cause.md section 4.3)"
+            "parity gate class (task32-root-cause.md section 4.3)"
         ),
     }
 
@@ -1061,10 +1061,10 @@ def render_markdown(report: dict) -> str:
     provenance = report["provenance"]
     bars = report["bars"]
     lines = [
-        "# D41 floor computation",
+        "# parity floor computation",
         "",
         f"- status: **{report['status']}**",
-        f"- bar class: {bars['bar_class']} (the D41 gate floor; busy is only the recorded envelope)",
+        f"- bar class: {bars['bar_class']} (the parity gate floor; busy is only the recorded envelope)",
         f"- generated: {report['generated_utc']}",
         "- k values: " + ", ".join(str(k) for k in report["parameters"]["k_values"]) + " (top-5 dropped: k >= 20 only)",
         "",
@@ -1118,11 +1118,11 @@ def render_markdown(report: dict) -> str:
     lines += [
         "",
         "Central floors are medians over pair comparisons (one outlier cannot widen them); tail floors are "
-        "p90 over pairs. busy_distractor is the load-state envelope, not the D41 gate floor.",
+        "p90 over pairs. busy_distractor is the load-state envelope, not the parity gate floor.",
         "",
         "## Bars",
         "",
-        "| bar | provisional | measured floor | rule | D41 value | review |",
+        "| bar | provisional | measured floor | rule | parity value | review |",
         "|:--|--:|--:|:--|--:|:--|",
     ]
     for name, bar in bars["bars"].items():
@@ -1181,7 +1181,7 @@ def _parse_k_values(raw: str) -> tuple[int, ...]:
     except ValueError as error:
         raise D41Error(f"--k: not a comma-separated integer list: {raw!r}") from error
     _require(values, "--k: empty list")
-    _require(all(value >= 20 for value in values), f"--k: top-k overlap uses k >= 20 (D41); got {values}")
+    _require(all(value >= 20 for value in values), f"--k: top-k overlap uses k >= 20; got {values}")
     return values
 
 
@@ -1196,7 +1196,7 @@ def _parse_required(raw: str) -> tuple[str, ...]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Compute the D41 floors from validated sparkflash-d41-capture/1 files (offline).",
+        description="Compute the parity floors from validated sparkflash-d41-capture/1 files (offline).",
     )
     parser.add_argument(
         "--capture",
@@ -1208,7 +1208,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out-md", required=True, help="floor markdown output")
     parser.add_argument(
         "--out-bars",
-        help="optional D41 bar file (sparkflash-d41-bars/1) for compare_native_vs_vllm.py --bars",
+        help="optional parity bars file (sparkflash-d41-bars/1) for compare_native_vs_vllm.py --bars",
     )
     parser.add_argument("--min-pairs", type=int, default=3, help="minimum pair comparisons per required class (default 3)")
     parser.add_argument(
@@ -1225,7 +1225,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--k",
         default=",".join(str(k) for k in TOP_K),
-        help="top-k set (D41: exactly 20,100,1000; k >= 20)",
+        help="top-k set (parity floor rule: exactly 20,100,1000; k >= 20)",
     )
     parser.add_argument(
         "--flat-prob",
@@ -1243,7 +1243,7 @@ def main(argv: list[str] | None = None) -> int:
         "--bar-class",
         default="idle_distractor",
         choices=("idle_distractor", "busy_distractor"),
-        help="class the bars are derived from (default idle_distractor, the D41 gate class)",
+        help="class the bars are derived from (default idle_distractor, the parity gate class)",
     )
     parser.add_argument(
         "--source-revision",

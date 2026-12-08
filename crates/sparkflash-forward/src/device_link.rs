@@ -29,7 +29,7 @@
 //! sampler's noise is a pure function of the seed and the position), and ends every sequence at
 //! the same tick.
 //!
-//! A request's images (DECISIONS.md D59) travel with it: every rank gets each span's place, grid
+//! A request's images (D59: the vision path) travel with it: every rank gets each span's place, grid
 //! and content key, and the rank that owns the image placeholder's embedding row ([`tower_rank`])
 //! also gets the canvas and runs the vision tower; the span rows reach the other ranks through the
 //! embedding exchange, like any token's.

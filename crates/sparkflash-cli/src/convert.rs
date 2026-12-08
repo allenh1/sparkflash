@@ -188,13 +188,13 @@ pub fn run_lines(args: &[&str]) -> Result<Vec<String>, String> {
         // The plan is the dispatch: the checkpoint's own architecture is matched to its layout.
         // A document that does not parse is a refusal naming the file, never a silent
         // fall-through to DeepSeek's loader, and a family with two releases its layouts do not
-        // tell apart is refused before it converts as either (D199).
+        // tell apart is refused before it converts as either.
         let architecture = Architecture::from_checkpoint_dir(&checkpoint_dir)
             .map_err(|error| unparsed(error.to_string()))?;
         sparkflash_model::find_model_for(&architecture).map_err(&unparsed)?;
         // The layout states how the checkpoint converts: the world its release shards at, and
         // whether it converts at all. A checkpoint no shipped layout describes is a novel one:
-        // it converts on the base, from the layout derived from its headers (doc 11 C3a, D205).
+        // it converts on the base, from the layout derived from its headers (doc 11 C3a).
         let layout = sparkflash_model::layout::matching(&architecture)
             .map_err(|error| unparsed(error.to_string()))?;
         let release = layout.as_ref().and_then(|layout| layout.release.as_ref());

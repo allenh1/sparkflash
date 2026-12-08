@@ -14,7 +14,7 @@
 
 // kernels/flash_mla_csa2_ring_sm121.cu
 //
-// The D49 ring-capacity CSA2 entry: the same position-causal, format-2 (CSA union) attention as
+// The ring-capacity CSA2 entry (D49: capacity apart from the window): the same position-causal, format-2 (CSA union) attention as
 // flash_mla_csa2_seq_sm121, but the KV ring capacity is an explicit argument separate from the
 // 128-token arithmetic window. The DSpark/MTP ring holds 134 slots (window 128 + nextn + 1), so
 // slot = position % ring_capacity while the attended window stays the last 128 positions and the
@@ -45,9 +45,9 @@
 // plus selected counts must fit the shared score array. The ring slot itself is the caller's
 // position % ring_capacity; this entry receives the already-gathered window rows oldest first.
 //
-// Verification status: source added for D49, compiled and pinned, and parsed by the clang
+// Verification status: source added for the ring-capacity decision (D49), compiled and pinned, and parsed by the clang
 // stub-header probe. No device run and no numeric claim: m20 exercises the frozen sequence entry,
-// not this symbol. The D49 gate needs a device run of the 134-slot ring before any serving claim.
+// not this symbol. The ring decision (D49) needs a device run of the 134-slot ring before any serving claim.
 
 #include "m4_common_sm121.cuh"
 

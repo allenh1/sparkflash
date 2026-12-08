@@ -16,7 +16,7 @@
 //! budget, with no padding (the plan a `smart_resize` layout names, doc 11 V1b).
 
 /// The most merged image tokens the host reference tower takes from one image under the
-/// smart-resize plan, the serving engine's limit apart from the release's processor (D212).
+/// smart-resize plan, the serving engine's limit apart from the release's processor.
 ///
 /// 576 merged tokens is the released learned-position grid (48 x 48 patches, 2 x 2 merge), or
 /// 768 x 768 pixels at a 32-pixel cell. The host reference tower materialises a

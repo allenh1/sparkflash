@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The image processor a release states (doc 11 line V, D212).
+//! The image processor a release states (doc 11 line V).
 //!
 //! One description of how an image becomes the tower's canvas and the prompt's span: the plan
 //! that sizes the canvas, the normalisation, the alpha rule, the padding and the span's shape.
@@ -353,7 +353,7 @@ pub enum Delimiter {
 pub enum SpanShape {
     /// The tower learns the span's start, newline and end rows (DeepSeek's).
     Rows,
-    /// Ordinary vocabulary delimiters the template writes around the placeholder (D211: the
+    /// Ordinary vocabulary delimiters the template writes around the placeholder (the
     /// front end expects them and repeats the placeholder once a merged token).
     Enclosed {
         /// The delimiter before the image rows.

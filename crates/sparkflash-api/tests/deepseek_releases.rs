@@ -173,7 +173,7 @@ fn a_continuation_leaves_the_final_assistant_message_open() {
     assert!(error.to_string().contains("always opens"), "{error}");
 }
 
-/// D185: a turn that does not reason is the prompt the encoder builds in chat mode (no effort
+/// A turn that does not reason is the prompt the encoder builds in chat mode (no effort
 /// line, `</think>` opening the reply), whichever way the request switched thinking off.
 #[test]
 fn a_turn_without_thinking_is_the_encoders_chat_prompt() {

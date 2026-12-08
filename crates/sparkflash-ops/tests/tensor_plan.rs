@@ -361,7 +361,7 @@ fn released_family() -> Architecture {
 
 #[test]
 fn an_fp8_expert_is_a_run_of_whole_tiles() {
-    // D91: five 128-wide tiles over four ranks are 2/1/1/1, never 1.25 each.
+    // An FP8 expert's share is whole scale tiles: five 128-wide tiles over four ranks are 2/1/1/1, never 1.25 each.
     let mut architecture = released_family();
     architecture.quantization.expert_format = WeightFormat::Fp8Tile {
         block_m: 128,
@@ -543,7 +543,7 @@ fn a_sparse_indexer_launcher_records_pool_score_and_pick() {
 
 #[test]
 fn the_rank_runs_reconstruct_the_five_tile_expert() {
-    // D91: 5 whole 128-wide tiles over 2 ranks are 3/2, over 4 are 2/1/1/1. The plan's rank
+    // Whole scale tiles: 5 whole 128-wide tiles over 2 ranks are 3/2, over 4 are 2/1/1/1. The plan's rank
     // runs must be those element offsets/counts and concatenate back to 640 without a gap.
     let mut architecture = released_family();
     architecture.quantization.expert_format = WeightFormat::Fp8Tile {

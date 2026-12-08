@@ -282,7 +282,7 @@ Recovering it is a protocol change, not a knob: the knobs that exist
 exchange replaced, and nothing exposes "how many rounds may be in flight". Pipelining rounds is the
 change, and it is the one class of edit this codebase has already been burned by: the exchange is a
 global round queue that every rank must enter in the same order with the same row sizes, and a
-per-round shape that differs between ranks fails at the next collective (D108's round-3039 failure,
+per-round shape that differs between ranks fails at the next collective (the shard's round-3039 failure,
 and this goal's own round-477 boot that a half-staged binary caused). It is worth about 6 % of a c1
 step and it is the last measured lever in this direction.
 
@@ -292,7 +292,7 @@ step and it is the last measured lever in this direction.
 `multi_step_ms(seqs, drafts, model)`, so the model's ratios decide which sequences get verify rows
 and how many. Until this measurement that model was a guess - 27 ms + 4 ms a row, plus 2.3 ms a
 sequence past the first, taken from a c1 six-row step and a c16 64-row step that happened to fit one
-line (D105).
+line (D105: the depth policy's cost is a profile constant).
 
 The engine prints one line a tick under `SPARKFLASH_BATCH_TRACE=1`, and a pure decode tick is
 exactly one shared step: its rows are the anchors plus the verified drafts, its milliseconds the
@@ -320,7 +320,7 @@ cannot move a step it was not asked to move. The flat band is stated over the st
 `23 + 4 x rows` for that same curve. A value that is not four or five non-negative finite numbers
 is refused when the profile is applied rather than silently taking the flat model. The model is a
 group knob: the depth it picks is the row layout every rank sends, so a rank whose model differs
-desynchronises the direct-RDMA exchange (D110).
+desynchronises the direct-RDMA exchange.
 
 **A/B, one fresh epoch an arm, the same cold corpus, tracing on for both so the comparison is like
 for like.** Per-stream decode rate: flat 38.4 against fitted 38.7 at c4, 24.9 against 24.8 at c8,
@@ -355,7 +355,7 @@ same model.
 one of its blocks**, before a weight byte moved, and the launch sizes its grid at the row count, so
 blocks below the distinct-expert count paid it only to leave. `opt_moe_plan_sm121` (one block, 128
 threads) builds it once and the dedup blocks copy it; `SPARKFLASH_MOE_PLAN_INCTA=1` puts the old
-in-block build back as the A/B arm (issue #20 WS1a, [DECISIONS.md](DECISIONS.md) D102).
+in-block build back as the A/B arm (issue #20 WS1a).
 
 Four Sparks, greedy, thinking off, 256-token completions, RDMA exchange, one pinned code prompt, each
 cell a warmed server; kernels from one `nsys` capture of rank 0 over the same c16 cell:
@@ -457,7 +457,7 @@ bands of `opt_moe_gate_up_dedup_sm121` and `opt_moe_down_dedup_sm121` from the r
   depth 3 - the rows a flat 4 ms over-prices most. Per lane it is wilder (0.50 to 4.00 experts a
   row), which says the number of lanes and the shallow drafts are what the step pays for.
 
-  Fitting both recorded shapes gives the two bands D105 asks for, with the wall 22.8 ms fixed +
+  Fitting both recorded shapes gives the two bands the static depth-policy cost (D105) asks for, with the wall 22.8 ms fixed +
   0.71 ms a row + 0.97 ms an expert, and experts a step as `29.5 x rows^0.24` for merged multi-lane
   rows (69 at 32, 81.5 at 64) against `5.9 x rows^0.34` for one sequence's drafts (11 at six, 22.2
   at 48). It reproduces both anchors - 22.8 + 6 x 0.71 + 11 x 0.97 = 38.0 and 22.8 + 64 x 0.71 +
@@ -472,7 +472,7 @@ bands of `opt_moe_gate_up_dedup_sm121` and `opt_moe_down_dedup_sm121` from the r
   not by what a row costs: at 0.95 acceptance the chain pays to the last draft either way, and at
   0.66 it stops either way. So a price on rows cannot buy deeper verification, and what is left of
   WS4 is the step's *shape* - how many lanes merge into one verify step - which is a scheduler
-  change outside WS4 as the issue writes it (D106).
+  change outside WS4 as the issue writes it.
 
   **The constant that comparison would replace is `spec.rs`'s `STEP_COST`: 27 ms plus 4 ms a
   verified row, documented as "each row reads its own six experts a layer".** Two recorded points

@@ -790,7 +790,7 @@ decode schedule with five entries swapped for row forms: `relative_attn_decode` 
 `short_conv` (a `lead` of stored history rows), `short_conv_dynamic_decode` →
 `short_conv_dynamic`, `token_rmsnorm` → `token_rmsnorm_rows`, and `epilogue_kv_store`
 writes the chunk's positions and lets the sliding layers' ring wrap each of them.
-`SPARKFLASH_INKLING_PREFILL` selects the walk: `tensor` (the default since D117, §15), `chunk`
+`SPARKFLASH_INKLING_PREFILL` selects the walk: `tensor` (the default since the owner made it so, D117, §15), `chunk`
 (the walk this section describes, with the decode step's bits), `rows` (the token-at-a-time one)
 or `gemm` (the reordered tiled projection, below).
 
@@ -925,7 +925,7 @@ and the device arm now agree again, this time on the model's own answer: both pu
 first for the recorded five ids (28.92 in the reference, 28.875 on four ranks), and the device
 walks generate the same 25 ids under `chunk` and `tensor`.
 
-### The tensor walk (D117)
+### The tensor walk (D117: Inkling's tensor-core prompt walk by default)
 
 `SPARKFLASH_INKLING_PREFILL` unset is now `tensor`. It is the chunk walk of §14 with the two
 heavy operations moved onto the tensor cores, reusing the workspace's kernels rather than adding
@@ -940,13 +940,13 @@ an Inkling form:
   `bulk_moe_down`, writing the `[slot][hidden]` partials the pair walk writes. The router's choice
   never leaves the device: `expert_band_shares` writes the shares and the plan's local ids.
 * **MXFP8 experts (layers 40-47)** first stayed on the pair walk, since no grouped MXFP8 MMA
-  existed in the workspace to reuse. They now take the same grouped MMA over E4M3 bytes (D120,
+  existed in the workspace to reuse. They now take the same grouped MMA over E4M3 bytes (by the owner's decision,
   "The MXFP8 layers on the grouped MMA" below); `SPARKFLASH_INKLING_MXFP8=pairs` keeps the pair
   walk.
 
 Both MMA forms carry each f32 activation as a BF16 head and remainder (16 significant bits) and
 accumulate in f32 in the tile's order, so this is a declared precision change, not a
-reassociation. D117 records the decision and its measurement: on twelve teacher-forced cuts of a
+reassociation. The tensor-core prompt walk decision (D117) records it and its measurement: on twelve teacher-forced cuts of a
 6,000-token text, tensor against exact agrees on the top-1 token at 11 of 12 cuts, with KL at most
 6.1e-3 nats and a mean absolute logit difference of 0.07-0.50 a cut. `chunk` stays as the
 opt-out with the decode step's bits.
@@ -984,7 +984,7 @@ thousand rows the MMA forms already read each expert's weights once a chunk, so 
 saves little, and the 16K prompt's extra time over 4K is attention over the growing context, not
 weights. The boost is kept because it is free in bits and buys a little at long prompts.
 
-That was before the MXFP8 layers took the grouped MMA (D120) and the row split's gathers went
+That was before the MXFP8 layers took the grouped MMA and the row split's gathers went
 under the compute. Since then a chunk's fixed costs (each expert's weights read once a chunk, a
 collective's latency, a band's two halves) are a larger share of a long prompt, and the width
 matters. The 93K prompt on four ranks under the row split (batch arm, 131,072-position context):
@@ -996,7 +996,7 @@ matters. The 93K prompt on four ranks under the row split (batch arm, 131,072-po
 | 16,384 fixed | 76.8 s | 1,213 | 9.1 GB |
 
 The served launch fixes 4,096 rows at the 1M window to keep its memory margin, so its 93K prompt
-takes about 12 % longer than the default width would. The bits do not depend on the width (D117),
+takes about 12 % longer than the default width would. The bits do not depend on the width (D117: Inkling's tensor-core prompt walk by default),
 so a wider pin at 1M is a question of memory alone: it is the maintainer's call, and its margin
 under a held 1M session has to be measured first.
 
@@ -1075,7 +1075,7 @@ the serial engine). Three changes make that the right default at a 1M context:
   their key-scale tables and DSpark's whole-context rings; the sliding layers and scratch stay
   per session. The pool is what the memory utilization (`--memory-utilization`,
   `SPARKFLASH_MEMORY_UTILIZATION`, 0.95 by default) leaves after setup on the tightest node, and
-  the same on every rank, so every rank makes the same decisions (D222).
+  the same on every rank, so every rank makes the same decisions (D222: the lane budget sized to the node).
   `SPARKFLASH_LANE_MEMORY_MB` (`runtime.lane_memory_mb`) names a fixed one instead. When a lane needs chunks the pool lacks, the engine releases
   the least recently parked slot that holds a conversation (`LaneRelease` on a group) until it
   fits; a prompt or step that still cannot fit is refused on rank 0 before anything is broadcast.
@@ -1105,7 +1105,7 @@ sampled), and the 93K text's ids equal the previous build's. The gate is
 `scripts/inkling-lanes-gate.py PORT full|tiny|alone` (four topics alone and together, concurrent second turns, the
 small-pool reclaim).
 
-### Images (D118)
+### Images
 
 Rank 0 holds the vision tower on its device (653,318,144 bytes, BF16) and encodes every image of a
 request before the prompt runs. The ViT is DeepSeek's geometry (1024 wide, 16 heads of 64), so its
@@ -1224,7 +1224,7 @@ abandoned 4 s into its prefill, then retried, reported 6,331 cached and the same
 cold run of that prompt (10.7 s including the abandoned prefill's remainder, against 14.5 s
 cold).
 
-### Fast attention: prompts on the tensor cores, decode split by keys (D119)
+### Fast attention: prompts on the tensor cores, decode split by keys (D119: Inkling's fast attention walks by default)
 
 The 84K turn above ran at 115 prompt tokens a second, and its decode at about 5 tokens a
 second. Past a few thousand positions both are attention: a prompt row's attention grows with
@@ -1300,7 +1300,7 @@ twice and its values twice (key scales, then scores, then the value sums), about
 layer at 93K positions, so the step is now within about 8 ms of its 40 ms floor at a short
 context.
 
-**Distance.** Teacher-forced on twelve cuts of the 6,000-token text (the D117 method), the
+**Distance.** Teacher-forced on twelve cuts of the 6,000-token text (the tensor-walk decision's method), the
 tensor-core prompt walk against the exact one, both under `tensor`: top-1 agrees on 11 of 12,
 top-5 overlap 4-5, mean abs logit difference 0.07-0.31 a row (max 2.11), **KL at most 1.2e-2
 nats**. `check` on the same text gives the per-layer bound, every layer from exact inputs:
@@ -1392,7 +1392,7 @@ changes take launches and serial work out of the step without moving a bit:
   deeper than the kernels' 17 rows is refused; the one-block kernel skipped it.
 
 Each was checked against the deployed build on the four ranks: teacher-forced logits identical
-on all twelve D117 cuts, and the greedy ids of both prompts below equal.
+on all twelve cuts of that method, and the greedy ids of both prompts below equal.
 
 | on the four ranks | key tables (before) | fused projections | and the residual |
 |---|---|---|---|
@@ -1517,7 +1517,7 @@ from.
 
 The served rows are single runs.
 
-### Experts split by intermediate columns (served since 2026-11-16, D122)
+### Experts split by intermediate columns (served since 2026-11-16, D122: Inkling's intermediate expert split)
 
 Expert parallelism gives each rank 96 whole experts, so a decode row's eight experts land on the
 ranks unevenly: one rank often holds three or four of them while another holds none. A profile
@@ -1532,7 +1532,7 @@ projection's contraction, so no collective is added. 576 is a whole number of NV
 MXFP8 (32) scale blocks, of the decode band's 16-column runs and of the prompt MMA's 64-wide
 stages; a world that would cut a scale block is refused. The rank file records the split and the
 loader takes it from there, so a server needs no flag. DeepSeek's routed experts take the same
-slicing at TP4 (D2, D30). The files are the same size as expert parallelism's (97,484,185,600
+slicing at TP4 (routed experts split over the intermediate width, D30). The files are the same size as expert parallelism's (97,484,185,600
 bytes a rank).
 
 The split changes where the down projection's sums are rounded: each rank's BF16 exchange row is
@@ -1546,11 +1546,11 @@ from expert parallelism's, and it stays opt-in at conversion until the maintaine
 | 93K prompt (batch arm) | 121.2 s | 121.1 s |
 
 After the 93K prompt the greedy ids agree for 15 tokens and part at the 16th.
-Teacher-forced on the D117 text against expert parallelism: top-1 agrees on 12 of 12 cuts, top-5
+Teacher-forced on the tensor-walk decision's text against expert parallelism: top-1 agrees on 12 of 12 cuts, top-5
 overlap 4-5, mean abs logit difference 0.08-0.37 a row (max 2.37), KL at most 1.19e-2 nats (mean
-4.1e-3). That is the size of D119's distance, and 2,253,663 of the 2,400,696 logits differ.
+4.1e-3). That is the size of the fast attention walks' distance (D119), and 2,253,663 of the 2,400,696 logits differ.
 
-Those figures are the token walk's. Under the tensor walk (D117, D120) the split's MXFP8 layers
+Those figures are the token walk's. Under the tensor walk (D117: Inkling's tensor-core prompt walk by default) the split's MXFP8 layers
 first took the pair walk: the MXFP8 tile read a stage's two ue8m0 codes as four bytes at the row's
 codes, and a 576-column down row holds 18 codes, so every other row's codes start two bytes into a
 word. The tile now copies the aligned word that holds the stage's pair and takes the half the row
@@ -1570,12 +1570,12 @@ Teacher-forced on twelve cuts of the 6,000-token text:
 |---|---|---|---|---|---|
 | intermediate split against exact | 12 of 12 | 4-5 | 0.059-0.354 | 2.06 | 1.53e-2 (5.57e-3) |
 | intermediate split against the row split | 12 of 12 | 4-5 | 0.084-0.367 | 2.37 | 1.19e-2 (3.68e-3) |
-| row split against exact (D117, for scale) | 12 of 12 | 4-5 | 0.057-0.339 | 2.03 | 1.55e-2 (4.58e-3) |
+| row split against exact (D117: Inkling's tensor-core prompt walk by default, for scale) | 12 of 12 | 4-5 | 0.057-0.339 | 2.03 | 1.55e-2 (4.58e-3) |
 
 So the split sits as far from exact as the row split does. After the 93K prompt its greedy ids
 agree with the row split's for 15 tokens and part at the 16th.
 
-The maintainer took the split for serving on 2026-11-16 (D122). The gate before the swap ran the
+The maintainer took the split for serving on 2026-11-16 (D122: Inkling's intermediate expert split). The gate before the swap ran the
 served binary on both file sets in one window, with DSpark at adaptive depth 7 on the split:
 
 | on the four ranks, served build | row split | intermediate split |
@@ -1820,7 +1820,7 @@ several queries measured slower, and an L2 prefetch of the next keys was 8% fast
 layer and slower on the sliding ones. The drafter's LM head (1.63 ms) is at its DRAM floor.
 DSpark stays off by default. At a million positions it costs a rank about 3.6 GB.
 
-### The MXFP8 layers on the grouped MMA (D120)
+### The MXFP8 layers on the grouped MMA
 
 A trace of the 93K prompt under the row split put the MXFP8 layers' pair walk at 31 % of the
 prompt: 41.9 s of 132 s. An MXFP8 layer cost about 915 ms of expert time an 8,192-row chunk, an
@@ -1838,7 +1838,7 @@ and refuses a checkpoint that holds either, naming `SPARKFLASH_INKLING_MXFP8=pai
 Inkling-2-Small's codes are all admitted. The table's outer scales are ones, since MXFP8 stores
 no per-tensor scale.
 
-So the MXFP8 layers carry D117's declared precision: the activation as a BF16 head and
+So the MXFP8 layers carry the tensor walk's declared precision (D117): the activation as a BF16 head and
 remainder, f32 sums in the tile's order, against weights that are exactly the pair walk's.
 `SPARKFLASH_INKLING_MXFP8=pairs` keeps the pair walk, and under it every bit is the deployed
 build's: the teacher-forced logits are identical and the repeating prompt's decode digest is
@@ -1855,7 +1855,7 @@ Four ranks, row split, batch arm, in one session:
 | decode step after the 93K prompt | 29.68, 29.45 ms | 29.50 ms |
 | decode step, repeating 5K prompt | 26.13 ms | 26.04 ms |
 
-The distance, teacher-forced on twelve cuts of the 6,000-token text (the D117 method): against
+The distance, teacher-forced on twelve cuts of the 6,000-token text (the tensor-walk decision's method): against
 the deployed build, top-1 agrees on 12 of 12 and KL is at most 2.3e-3 nats. Against the exact walk
 (`PREFILL=chunk`) the MMA is as far as the deployed build is: top-1 12 of 12 for both, KL at most
 1.55e-2 nats (mean 4.58e-3) against 1.52e-2 (mean 4.55e-3), and a mean absolute logit difference
@@ -1894,14 +1894,14 @@ walk. `on` named anywhere else is refused, as is any other value.
 
 Four ranks, row split, batch arm, one session, each prompt twice:
 
-| on the four ranks | D120 build | runs read in place | and the halves |
+| on the four ranks | grouped-MMA build | runs read in place | and the halves |
 |---|---|---|---|
 | 93K prompt | 93.4 s, 92.6 s | 91.0 s, 91.3 s | 81.1 s, 81.2 s |
 | prompt tokens a second at 93K | 1,001 | 1,022 | 1,148 |
 | repeating 5K prompt | | 6.78 s | 6.39 s |
 | 6,000-token text, twelve teacher-forced cuts | 9.46 s | 9.34 s | 8.54 s |
 
-All three give the same bits. The teacher-forced logits are identical to the D120 build's in
+All three give the same bits. The teacher-forced logits are identical to the grouped-MMA build's in
 every value, with the halves and without them. The repeating prompt's decode digest is
 `90f777a3c48a6bc4` and the 93K prompt's is `c6e0ef10fd49a8e0` in every column.
 
@@ -1957,7 +1957,7 @@ chained form's eight summary rows stands down to it when the switch is unset and
 
 ### Where the 93K prompt's time goes now
 
-The 93K prompt took 132 s (706 prompt tokens a second) before D120. At default bits it now takes
+The 93K prompt took 132 s (706 prompt tokens a second) before the MXFP8 experts took the grouped MMA. At default bits it now takes
 77.3 s (1,205), and 72.2 s with the opt-in head-only activation (measured before the attention
 halves). Rank 0's trace of the default build, a 77.1 s prefill span with 0.4 s of it idle:
 
@@ -1991,7 +1991,7 @@ Each of the last three is under the 2 % that separates two runs of the same buil
 
 ### The experts' activation as its head alone (opt-in, not the default)
 
-Under D117 an f32 activation enters the routed-expert MMA as two BF16 planes, its head and its
+Under the tensor walk (D117) an f32 activation enters the routed-expert MMA as two BF16 planes, its head and its
 remainder, both multiplied through the same weight fragments into one f32 accumulator. That keeps
 16 significant bits and costs two MMAs and two activation loads a K step, and under the row split
 the SwiGLU rows cross the wire as both planes.
@@ -2013,19 +2013,19 @@ opt-in until the maintainer decides.
 | 93K prompt | 81.0 s | 72.2 s |
 | prompt tokens a second at 93K | 1,150 | 1,290 |
 
-The distance, teacher-forced on twelve cuts of the 6,000-token text (the D117 method):
+The distance, teacher-forced on twelve cuts of the 6,000-token text (the tensor-walk decision's method):
 
 | | top-1 | top-5 overlap | mean abs logit difference a cut | max | KL max (mean), nats |
 |---|---|---|---|---|---|
 | head only against exact | 12 of 12 | 4-5 | 0.071-0.420 | 2.84 | 1.32e-2 (3.50e-3) |
 | head only against both planes | 12 of 12 | 4-5 | 0.074-0.400 | 2.81 | 1.88e-2 (5.23e-3) |
-| both planes against exact (D117, for scale) | 12 of 12 | 4-5 | 0.057-0.339 | 2.03 | 1.55e-2 (4.58e-3) |
+| both planes against exact (D117: Inkling's tensor-core prompt walk by default, for scale) | 12 of 12 | 4-5 | 0.057-0.339 | 2.03 | 1.55e-2 (4.58e-3) |
 
 So the head alone moves the logits about a quarter further from exact than both planes do, with
 a KL to exact of the same size. After the 93K prompt the greedy ids agree for 15 tokens and part
 at the 16th, as the intermediate split's do.
 
-### Rewinding to the last prompt's end (D121)
+### Rewinding to the last prompt's end
 
 A chat client sends the whole conversation every turn. When the reply comes back in the ids the
 model wrote, or in ids the byte match above takes, the held sequence extends and only the new turn
@@ -2069,9 +2069,9 @@ rewound session's logits are equal in every value, with the same decode digest
 prefill of the whole second prompt the logits differ (largest 2.06 at 6K, 1.13 at 93K) and the
 greedy ids agree: the rewound prompt's chunks start at the boundary rather than at row 0, and a
 prompt row's bits depend on where its chunk starts, as they do for any prompt that extends a held
-sequence (D66). Under `off` the second prompt is a cold prefill in every value.
+sequence (D66: append-only prefix reuse). Under `off` the second prompt is a cold prefill in every value.
 
-### One sampler for both models; DSpark drafts with the target's noise (D123)
+### One sampler for both models; DSpark drafts with the target's noise (D123: Inkling samples with DeepSeek's Gumbel-max)
 
 A sampled request used to draw from the engine sampler: it sorted the row, took the cut and drew
 one uniform from a generator stepped in order. The drafter had no share in that draw. It drafted

@@ -409,7 +409,7 @@ fn described_header_metadata(checkpoint_dir: &Path) -> Result<DescribedHeader, S
             }
             // A key/value split's rows are whole heads (a scale plane's, whole heads of blocks):
             // a rank reads the heads its query heads read, a count under the world shared.
-            // A block-scale plane's rows are blocks the heads' rows may share (doc 09 D142).
+            // A block-scale plane's rows are blocks the heads' rows may share.
             if let (TensorSplit::KvRows, Some(heads), Some(&extent)) =
                 (tensor.split, tensor.kv_heads, tensor.shape.first())
             {

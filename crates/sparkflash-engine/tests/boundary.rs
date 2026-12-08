@@ -36,7 +36,7 @@
 //!    a proof of where the fault is - localising it needs the document's layer replay.
 //!
 //! The perturbations sit in `wo_a`, not in a projection ahead of the attention: the attention output
-//! takes the release's fp8 quantiser before `wo_a` (model.py:786-787, D254), which absorbs a one-code
+//! takes the release's fp8 quantiser before `wo_a` (model.py:786-787, D254: DeepSeek's five released BF16/fp8 boundaries), which absorbs a one-code
 //! change upstream of it in this fixture as it would in the release.
 //!
 //! The weight source is [BoundarySource]: the plan's own names and shapes served as finite f32
@@ -480,7 +480,7 @@ fn a_one_code_change_in_layer_17s_wo_a_flags_layer_17_and_no_other_layer() {
     // The row's full measured result, pinned: these six tensors differ and the other twelve are
     // bit-identical. The counts and deltas are deterministic for this configuration and seed;
     // comparing the deltas by bits keeps the test from drifting. They were measured when the
-    // perturbation moved from `wq_b` to `wo_a` (D254: the o quantiser absorbs the `wq_b` change
+    // perturbation moved from `wq_b` to `wo_a` (DeepSeek's released boundaries, D254: the o quantiser absorbs the `wq_b` change
     // here, so the archived section 6 numbers, which were `wq_b`'s, no longer apply).
     let measured = [
         (

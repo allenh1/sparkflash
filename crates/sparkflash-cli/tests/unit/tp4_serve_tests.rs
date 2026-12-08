@@ -35,7 +35,7 @@ fn qwen36_group_args(extra: &[&str]) -> (tempfile::TempDir, Vec<String>) {
 #[test]
 fn a_base_family_takes_the_group_flags_by_its_checkpoint() {
     // Qwen3.6 FP8 serves on the base (doc 11 C2b), as GLM and both Qwen3.8 releases do: its
-    // checkpoint's own description routes it (D227), so the group flags are taken and the
+    // checkpoint's own description routes it, so the group flags are taken and the
     // deployment is the base's lanes.
     let (_directory, args) = qwen36_group_args(&[]);
     let options = ServeOptions::parse(args).expect("the base takes the group flags");
@@ -150,7 +150,7 @@ fn the_device_group_refuses_a_recorded_token_window() {
 fn a_model_beside_a_checkpoint_is_refused_by_name() {
     // The checkpoint names the weights and the layout it matches names the model; `--model`
     // beside it could only disagree, so it is refused with the flag that names the id instead
-    // (doc 11 S4, D231).
+    // (doc 11 S4, D231: the served id is the checkpoint's hub id).
     let (_directory, args) = qwen36_group_args(&["--model", "example/other"]);
     let error = ServeOptions::parse(args).expect_err("two names for the weights");
     assert!(error.contains("--model example/other"), "{error}");

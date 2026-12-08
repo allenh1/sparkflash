@@ -16,7 +16,7 @@
 //!
 //! The command reads the shipped layouts' releases rather than a second table, so the list is the
 //! same fact the web control plane and the HTTP surface use. A release's vocabulary is its
-//! checkpoint's, which this list does not read (D231).
+//! checkpoint's, which this list does not read (D231: the served id is the checkpoint's hub id).
 
 use std::process::ExitCode;
 

@@ -60,7 +60,7 @@
 //! port's state and negotiated rate, keeps only ACTIVE links of at least 200 Gb/s, prefers the
 //! spec's card order and reports any deviation. The spec names rocep1s0f0 and roceP2p1s0f0; on
 //! the live four-node cluster those f0 functions are DOWN at 40 Gb/s, so the ACTIVE f1 functions
-//! of the same two cards are selected (see DECISIONS.md D12). Startup must call
+//! of the same two cards are selected (an ACTIVE 200 Gb/s function is required, D12). Startup must call
 //! RailSelection::resolve and fail on Err, then hand the selection to
 //! DualPathCommunicator::attach_fabric so the per-rail state, netdev and rate travel with the
 //! collective telemetry.
@@ -229,7 +229,7 @@ impl DualPathCommunicator {
     /// The per-rail counter applies the specification's integer division literally, so an odd
     /// num_bytes would drop up to three bytes from the sum. Every collective this model
     /// dispatches carries bf16 elements, so num_bytes is always even and the truncation is
-    /// unreachable in practice; it is kept (decision D13) because these counters are the
+    /// unreachable in practice; it is kept (D13: the spec's truncating byte counter) because these counters are the
     /// conformance surface an operator compares against the paper, and it is pinned by the
     /// rail_bytes_follow_the_binding_formula_and_truncate_odd_byte_counts test. RailPlan is what
     /// conserves bytes exactly on the wire.
@@ -250,7 +250,7 @@ impl DualPathCommunicator {
                 .rocenante_allreduce_calls
                 .fetch_add(1, Ordering::Relaxed);
             // Specification formula 3 * (num_bytes / 2) per rail. Integer division drops up to
-            // three bytes only for an odd byte count, which a bf16 payload never has (D13).
+            // three bytes only for an odd byte count, which a bf16 payload never has (D13: the spec's truncating byte counter).
             let half_bytes = (num_bytes / 2) as u64;
             self.telemetry
                 .rdma_bytes_rail0
@@ -280,7 +280,7 @@ impl DualPathCommunicator {
     ///
     /// The RoCEnante one-shot compact gather covers at most 2 MiB with the same rail accounting
     /// as the all-reduce, including its integer division; see dispatch_all_reduce_bf16 for why
-    /// that truncation is unreachable for bf16 payloads (decision D13). Larger gathers fall back
+    /// that truncation is unreachable for bf16 payloads (D13: the spec's truncating byte counter). Larger gathers fall back
     /// to the NCCL ring.
     pub fn dispatch_all_gather_bf16(&self, layer_id: u32, num_bytes: usize) -> CollectiveRoute {
         // One source of truth for the threshold; see the dispatch module and its tests.
@@ -293,7 +293,7 @@ impl DualPathCommunicator {
             self.telemetry
                 .rocenante_allgather_calls
                 .fetch_add(1, Ordering::Relaxed);
-            // Same specification formula and the same unreachable-for-bf16 truncation (D13).
+            // Same specification formula and the same unreachable-for-bf16 truncation (D13: the spec's truncating byte counter).
             let half_bytes = (num_bytes / 2) as u64;
             self.telemetry
                 .rdma_bytes_rail0

@@ -31,7 +31,7 @@
 //! headers are read without weights so the tensor check runs; otherwise the report says
 //! `tensors not checked` and is not clean.
 //!
-//! `--emit` writes the layout the base derives from those headers (doc 09 D137) into the layout
+//! `--emit` writes the layout the base derives from those headers (D137: a layout derived from the shared naming) into the layout
 //! cache, or into `--into DIR`: the file the operator reads, edits and keeps, which every later
 //! convert and serve reads as a cached layout. A checkpoint the base cannot derive is refused
 //! with its first missing part; one a shipped or cached layout already describes needs no file.

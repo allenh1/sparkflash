@@ -132,7 +132,7 @@ pub struct PartKernel {
 ///
 /// `bulk_scan_sm121` instantiates the templated body at exactly these three pairs, and the Qwen
 /// device selects `bulk_gdn_scan_64_64` / `bulk_gdn_scan_128_256` for the two that are not the
-/// released 128/128 body (D98). The token `token_gdn_recur` body bounds the same geometries (value
+/// released 128/128 body. The token `token_gdn_recur` body bounds the same geometries (value
 /// head to 1024, key head to 256), so it carries the same list.
 const SCAN_HEAD_PAIRS: &[(usize, usize)] = &[(64, 64), (128, 128), (128, 256)];
 
@@ -154,7 +154,7 @@ const GLM_MAX_HIDDEN: usize = 16 * 256;
 ///
 /// GLM's LayerNorm and fused-activation bodies take their row width as a launch word, so this is
 /// not a bound the kernels state; it is the width the release's plans are built at. No plan names
-/// its release to the resolver (D209), so the shape rule itself has to name this width: a 2,560-wide Qwen activation once resolved GLM's
+/// its release to the resolver, so the shape rule itself has to name this width: a 2,560-wide Qwen activation once resolved GLM's
 /// `block_experts_swiglu_q8` on a rule that admitted any 128-multiple.
 const GLM_HIDDEN: usize = 4096;
 
@@ -168,7 +168,7 @@ const GLM_MAX_INDEX_DIM: usize = 128;
 /// Inkling runs its own patchify, rope and scale-add on the shared `opt_vision_*` gemm and
 /// attention bodies, so its entry must claim its own patch: without this constraint the vision
 /// part falls to `ShapeConstraint::ANY` and a Qwen 16-patch plan would resolve against
-/// Inkling's entry, which is the refusal D84 relies on. DeepSeek's own shapes are generated from
+/// Inkling's entry, which is the refusal the shared vision tower relies on. DeepSeek's own shapes are generated from
 /// kernels/instances.toml (D.2); only Inkling's separate tower stays hand-written here.
 const INKLING_VISION_PATCH_SIZES: &[usize] = &[20];
 
@@ -337,7 +337,7 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
         (Part::DenseMlp, Image::Deepseek) => CATALOGUE_DEEPSEEK_ROWS_MLP,
         // GLM's bulk-prefill GEMMs take rows, columns and outputs at run time
         // (`kernels/block_prefill_sm121.cu`) in whole 128-value FP8 tiles. A body compiled at the
-        // plan's exact widths is tried before this bounds rule (D209).
+        // plan's exact widths is tried before this bounds rule.
         (Part::DenseMlp, Image::BlockPrefill) => ShapeConstraint::ANY
             .hidden_multiple(128)
             .intermediate_multiple(16),
@@ -1297,7 +1297,7 @@ pub const CATALOGUE: &[PartKernel] = &[
     // The bulk-prefill MLP body precedes the block-prefill bodies, whose rule only bounds the
     // widths it is compiled at (2,560), and the token image's few-row GEMM: a 2,560-wide prefill
     // request picks bulk_dense_mma, while a decode request still falls through to the token entry
-    // because every bulk symbol is prefill-only (D209).
+    // because every bulk symbol is prefill-only.
     sm121(
         Part::DenseMlp,
         Image::BulkPrefill,
@@ -1793,7 +1793,7 @@ pub const CATALOGUE: &[PartKernel] = &[
             sym("relative_attn_merge", &[Precision::Bf16]),
             sym("relative_attn_prepare", &[Precision::Bf16]),
             sym("relative_attn_mma", &[Precision::Bf16]),
-            // Its one-plane form: q and P as one BF16 copy (doc 09 D155).
+            // Its one-plane form: q and P as one BF16 copy (D155: one BF16 copy of Inkling's prompt inputs).
             sym("relative_attn_mma_bf16", &[Precision::Bf16]),
             sym("relative_attn_window", &[Precision::Bf16]),
             // The typed walk's inputs and gate (a stack whose modules return BF16).
@@ -1925,7 +1925,7 @@ pub const CATALOGUE: &[PartKernel] = &[
         ],
         true,
     ),
-    // The release's expert activation rules (doc 09 D127) as fake quantization: four-over-six
+    // The release's expert activation rules (D127: activations follow the release's recipe) as fake quantization: four-over-six
     // NVFP4 under a per-row global, static NVFP4 under a calibrated one and ceiled-ue8m0 MXFP8, with the row maxima a group folds
     // when a rank holds a run of the row. They sit beside the canonical DeepSeek quantisers.
     sm121(
@@ -1940,7 +1940,7 @@ pub const CATALOGUE: &[PartKernel] = &[
                 "epilogue_quantize_mxfp8_rows",
                 &[Precision::F32, Precision::Bf16, Precision::MxFp8],
             ),
-            // The same rules packed as codes and block scales for the block-scaled MMA (D156).
+            // The same rules packed as codes and block scales for the block-scaled MMA.
             sym(
                 "epilogue_pack_nvfp4_rows",
                 &[Precision::F32, Precision::NvFp4],
@@ -2075,7 +2075,7 @@ pub const CATALOGUE: &[PartKernel] = &[
                 &[Precision::Fp8E4M3],
             )
             .with_shape(TOKEN_QUANTISED_SHAPE),
-            // A BF16 routed layer's passes, any family's (the token route, D214): every chunk
+            // A BF16 routed layer's passes, any family's (the token route): every chunk
             // and every step, since no grouped BF16 body exists to take the chunk.
             row("token_expert_gate_up_bf16", &[Precision::Bf16]).with_shape(TOKEN_BF16_SHAPE),
             row("token_expert_gate_up_bf16_clamped", &[Precision::Bf16])
@@ -2127,14 +2127,14 @@ pub const CATALOGUE: &[PartKernel] = &[
             // Their typed forms: the sums and the activation each rounded to BF16.
             tc_tile("bulk_moe_gate_up_capped_typed", &[Precision::NvFp4]),
             tc("bulk_moe_gate_up_capped_mx8_typed", &[Precision::MxFp8]),
-            // The block-scaled passes over the release rule's own activation codes (doc 09 D156).
+            // The block-scaled passes over the release rule's own activation codes.
             tc_tile("bulk_moe_gate_up_capped_nvf4", &[Precision::NvFp4]),
             tc_tile("bulk_moe_gate_up_capped_typed_nvf4", &[Precision::NvFp4]),
             tc_tile("bulk_moe_down_nvf4", &[Precision::NvFp4]),
             tc_tile("bulk_moe_gate_up_capped_mxf8", &[Precision::MxFp8]),
             tc_tile("bulk_moe_gate_up_capped_typed_mxf8", &[Precision::MxFp8]),
             tc_tile("bulk_moe_down_mxf8", &[Precision::MxFp8]),
-            // The same passes with BF16 slot rows (D160).
+            // The same passes with BF16 slot rows (D160: no value wider than the producer's).
             tc_tile(
                 "bulk_moe_gate_up_capped_typed_nvf4_narrow",
                 &[Precision::NvFp4],
@@ -2324,14 +2324,14 @@ pub const CATALOGUE: &[PartKernel] = &[
             // Their typed forms: the sums and the activation each rounded to BF16.
             tc_tile("bulk_moe_gate_up_capped_typed", &[Precision::NvFp4]),
             tc("bulk_moe_gate_up_capped_mx8_typed", &[Precision::MxFp8]),
-            // The block-scaled passes over the release rule's own activation codes (doc 09 D156).
+            // The block-scaled passes over the release rule's own activation codes.
             tc_tile("bulk_moe_gate_up_capped_nvf4", &[Precision::NvFp4]),
             tc_tile("bulk_moe_gate_up_capped_typed_nvf4", &[Precision::NvFp4]),
             tc_tile("bulk_moe_down_nvf4", &[Precision::NvFp4]),
             tc_tile("bulk_moe_gate_up_capped_mxf8", &[Precision::MxFp8]),
             tc_tile("bulk_moe_gate_up_capped_typed_mxf8", &[Precision::MxFp8]),
             tc_tile("bulk_moe_down_mxf8", &[Precision::MxFp8]),
-            // The same passes with BF16 slot rows (D160).
+            // The same passes with BF16 slot rows (D160: no value wider than the producer's).
             tc_tile(
                 "bulk_moe_gate_up_capped_typed_nvf4_narrow",
                 &[Precision::NvFp4],
@@ -4100,7 +4100,7 @@ pub fn host_reference_quantization_refusal(architecture: &Architecture) -> Optio
 ///
 /// The DeepSeek arm loads and runs the 14-patch tower, so [Vision](Part::Vision) stays in its
 /// serving set and a 16-patch document is refused at boot. [serving_language] is the narrower
-/// set for the Qwen and GLM arms, whose tower is a later extraction (D84).
+/// set for the Qwen and GLM arms, whose tower is a later extraction.
 #[must_use]
 pub fn serving(target: Target) -> PartSet {
     carried(target)
@@ -4108,7 +4108,7 @@ pub fn serving(target: Target) -> PartSet {
 
 /// The parts a language-only serving process launches for target.
 ///
-/// Every released document plans a vision tower (D84), but the Qwen and GLM packs do not stage
+/// Every released document plans a vision tower, but the Qwen and GLM packs do not stage
 /// one, so their serve gate must demand a body only for the language parts. A serving boot check
 /// uses this set; [CATALOGUE] and [crate::resolver::KernelResolver::boot_check] still judge the
 /// whole plan, so the catalogue's honest 14-patch vision constraint is untouched.

@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The determinism contract (DECISIONS.md D21), checked instead of described.
+//! The determinism contract (D21), checked instead of described.
 //!
-//! D21 records three statements - D-a kernel determinism, D-b reduction determinism, D-c no assumed
+//! The determinism contract (D21) records three statements - D-a kernel determinism, D-b reduction determinism, D-c no assumed
 //! cross-boundary equality - and the M7 harness cites them from its printed output. A decision that
 //! only lives in a document is a description; this test fails when either half disappears, so the
 //! contract cannot rot into prose.

@@ -21,7 +21,7 @@
 
 schema = 1
 id = "deepseek-v41-flash"
-# The carried profile the serve installs whole (doc 11 S3b, D228).
+# The carried profile the serve installs whole (doc 11 S3b, D228: a profile states only what the serve applies).
 profile = "deepseek_v41_flash"
 # The strategy ledger the serve prints and holds itself to (doc 11 S2b).
 ledger = "deepseek"
@@ -1903,14 +1903,14 @@ unloaded = "the resident image path reads this delimiter directly; the language 
 
 # The prompt (doc 11): the built-in dsml format (DeepSeek's encoder port,
 # crates/sparkflash-engine/src/encoding, following the encoder release the checkpoint
-# ships, D179) builds it. The served snapshot ships no chat template; a revision that ships one
+# ships, D179: the encoder the checkpoint ships) builds it. The served snapshot ships no chat template; a revision that ships one
 # (the 1017 release's chat_template.jinja) still takes the encoder, because the template's ids
-# differ from the encoder's on 9 of 52 corpus cases (D186), and doc 11's Q3 gate lets a DeepSeek
+# differ from the encoder's on 9 of 52 corpus cases, and doc 11's Q3 gate lets a DeepSeek
 # checkpoint switch only at equal ids or by the owner's ruling (D219). The encoder's switches are
 # thinking and enable_thinking; "none" turns thinking off; a number in [1, 100] is accepted.
 [prompt]
 dialect = "dsml"
-ignore_template = "the encoder is DeepSeek's producer; a shipped template differs from it on 9 of 52 corpus cases (D186, D219)"
+ignore_template = "the encoder is DeepSeek's producer; a shipped template differs from it on 9 of 52 corpus cases (D219)"
 thinking = "thinking"
 
 [prompt.effort]
@@ -1919,7 +1919,7 @@ names = ["none", "low", "high", "xhigh", "max"]
 range = [1.0, 100.0]
 off = ["none"]
 
-# The image processor (doc 11 V1a, D212), from the reference's vision.py: plan_image_grid pads
+# The image processor (doc 11 V1a), from the reference's vision.py: plan_image_grid pads
 # the image to the patch grid and solves the largest aspect-preserving size whose span (a
 # newline a row and two delimiters) fits max_image_tokens; images under vision_config's
 # min_pixels are planned scaled up. load_image composites alpha onto 253 grey, pads the canvas

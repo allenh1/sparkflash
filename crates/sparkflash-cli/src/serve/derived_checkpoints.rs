@@ -15,7 +15,7 @@
 //! Checks over synthetic checkpoints of families no release names: each reads through the layout
 //! derived from its own headers and opens on the base's plan, and two diagnostics trace a
 //! checkpoint on disk through the host reference. The base's served parity against the host
-//! reference over the same fixtures is `tests/base_parity.rs` (doc 11 C3b, D206).
+//! reference over the same fixtures is `tests/base_parity.rs` (doc 11 C3b, D206: the served parity gate's 0.05-nat near tie).
 
 use std::sync::Arc;
 
@@ -41,7 +41,7 @@ fn argmax(values: &[f32]) -> u32 {
 }
 
 /// Every fixture's checkpoint, read through the layout derived from its own headers (doc 09
-/// D137): each row the layout plans is a stored tensor of the shape it states, and every stored
+/// a layout derived from the shared naming, D137): each row the layout plans is a stored tensor of the shape it states, and every stored
 /// tensor is planned.
 #[test]
 fn every_fixture_reads_through_its_derived_layout() {
@@ -86,7 +86,7 @@ fn every_fixture_reads_through_its_derived_layout() {
 }
 
 /// Every derived stack states only wiring the device's stated walk runs: an FP8 tile release's
-/// `quantize.activations = dynamic` is the stated stream's tile (doc 09 D148), which the base's
+/// `quantize.activations = dynamic` is the stated stream's tile, which the base's
 /// open refused before the run list named it.
 #[test]
 fn every_derived_stack_opens_on_the_stated_device_runs() {
@@ -229,7 +229,7 @@ fn a_derived_layout_states_the_tensors_beside_the_decoder_unloaded() {
 
 /// Two 64-row key/value heads share one 128-row FP8 scale block: the derived plane states its
 /// block, and the layout carries the heads' rows, so a rank reads the block its heads fall in
-/// (doc 09 D142).
+///.
 #[test]
 fn a_derived_key_value_scale_plane_states_its_block() {
     let fixture = hybrid_fp8_routed();

@@ -34,7 +34,7 @@
 //! ~/.cache/sparkflash/layouts/*.toml files are read as well; a cache file replaces a shipped
 //! layout only by naming it in replaces. Two files that match one checkpoint are a refusal
 //! that names both, never a silent precedence rule. A layout this process derived from a
-//! checkpoint no file describes ([register_derived], doc 09 D137) is read after both, under the
+//! checkpoint no file describes ([register_derived], D137) is read after both, under the
 //! same rule.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -86,9 +86,9 @@ pub struct Layout {
     pub id: String,
     /// The shipped layout this cache file replaces, if any.
     pub replaces: Option<String>,
-    /// `[release]`: the release this layout describes (doc 11 S4, D231): its hub id, window,
+    /// `[release]`: the release this layout describes (doc 11 S4, D231: the served id is the checkpoint's hub id): its hub id, window,
     /// output ceiling and what it can do. A family with more than one release (Qwen3.8's NVFP4
-    /// and FP8) is told apart by the checkpoint's matched layout (D199). None on a derived layout.
+    /// and FP8) is told apart by the checkpoint's matched layout. None on a derived layout.
     pub release: Option<Release>,
     /// The architectures values this layout describes.
     pub architectures: Vec<String>,
@@ -106,14 +106,14 @@ pub struct Layout {
     pub tensors: Vec<TensorDecl>,
     /// Where this layout was read from, for a refusal that names both files.
     pub origin: String,
-    /// How the model's prompt is built (milestone 6, D173), when the file says.
+    /// How the model's prompt is built (milestone 6, D173: the checkpoint's own chat template builds the prompt), when the file says.
     pub prompt: Option<LayoutPrompt>,
     /// `[reply] format`: the reply format to take when the load-time probe finds the model's
     /// reply parses under more than one (doc 11 T1). Nothing else picks a format.
     pub reply_format: Option<String>,
-    /// `[image]`: the image processor facts only the producer's code states (doc 11 V1a, D212).
+    /// `[image]`: the image processor facts only the producer's code states (doc 11 V1a).
     pub image: Option<crate::image_processor::LayoutImage>,
-    /// `schedule`: how the release's forward is scheduled across ranks (doc 11 S1b, D227).
+    /// `schedule`: how the release's forward is scheduled across ranks (doc 11 S1b).
     pub schedule: Schedule,
     /// `profile`: the carried profile the serve installs whole, by file stem (doc 11 S3b,
     /// [crate::profiles]). None serves the default profile.
@@ -128,7 +128,7 @@ pub struct Layout {
     pub host_reference: bool,
 }
 
-/// How a release's forward is scheduled, as its layout states it (doc 11 S1b, D227).
+/// How a release's forward is scheduled, as its layout states it (doc 11 S1b).
 ///
 /// This is the one fact a serve reads to hand a release to its own crate: Dory's latent recurrence
 /// runs its loops rank to rank and stays in its crate (D172). Every other release runs as the
@@ -472,7 +472,7 @@ pub struct LayoutTensor {
     pub kv_heads: Option<usize>,
     /// The rows one key/value head holds, on a `kv_rows` block-scale plane that states a `tile`
     /// (the projection rows one of its rows covers): the heads' rows may share a block, so a
-    /// rank's share is the blocks its heads' rows fall in (doc 09 D142). `None` otherwise.
+    /// rank's share is the blocks its heads' rows fall in. `None` otherwise.
     pub kv_head_rows: Option<usize>,
     /// Whether the tensor stays on disk and is paged in at serve time ([TensorDecl::paged]).
     pub paged: bool,
@@ -907,7 +907,7 @@ const fn stated_true() -> bool {
     true
 }
 
-/// What a shipped layout states about the release it describes (doc 11 S4, D231).
+/// What a shipped layout states about the release it describes (doc 11 S4, D231: the served id is the checkpoint's hub id).
 ///
 /// These are the facts a checkpoint's `config.json` does not carry: the id the release is
 /// published under, the window and output ceiling it ships with, and what its prompt and tower
@@ -1281,7 +1281,7 @@ impl Layout {
                 ));
             }
             // On a key/value split the tile marks a block-scale plane: the projection rows one of
-            // its rows covers (doc 09 D142).
+            // its rows covers.
             let kv_split = split == TensorSplit::KvRows;
             if kv_split && tensor.tile == Some(0) {
                 return Err(LayoutError::invalid(
@@ -1672,7 +1672,7 @@ impl Layout {
         self.describe_stacks(architecture, &tensors)
     }
 
-    /// The description's fingerprint (doc 11 S4, D232): 16 hex digits of SipHash-1-3 over this
+    /// The description's fingerprint (doc 11 S4, D232: a registry row is held to its description): 16 hex digits of SipHash-1-3 over this
     /// layout's id and the value of every config key it reads (its keys that are not ignored,
     /// its vars' keys and its parts' fact keys), in path order, objects with their keys sorted.
     ///
@@ -3101,7 +3101,7 @@ impl Layout {
                 })?;
             match declaration.tile {
                 // A block-scale plane: its rows are blocks of `block` projection rows, which
-                // the heads' rows may share (doc 09 D142).
+                // the heads' rows may share.
                 Some(block) => {
                     let head_rows = vars
                         .get("head_dim")
@@ -4699,7 +4699,7 @@ pub fn cache_dir() -> PathBuf {
 /// with its origin ([register_derived]).
 static DERIVED: std::sync::RwLock<Vec<(String, String)>> = std::sync::RwLock::new(Vec::new());
 
-/// Register `text`, a layout derived from a checkpoint's own headers (doc 09 D137), as a source
+/// Register `text`, a layout derived from a checkpoint's own headers (D137: a layout derived from the shared naming), as a source
 /// every later [LayoutSet::load] in this process reads after the shipped and cached files. A
 /// shipped or cached layout that also matches the checkpoint is then an ambiguity refusal, as
 /// two files are. Registering the same text again is a no-op.
@@ -4797,7 +4797,7 @@ id = "one"
 model_types = ["synthetic"]
 "#;
 
-    /// Only Dory's layout states the recurrence schedule (D172, D227): it is the one release a
+    /// Only Dory's layout states the recurrence schedule (D172: Dory stays as it is): it is the one release a
     /// serve hands to its own crate, and the layout's statement is how a serve knows, never a
     /// family name.
     #[test]
@@ -4814,7 +4814,7 @@ model_types = ["synthetic"]
         assert_eq!(plain.schedule, Schedule::Lanes, "lanes is the default");
     }
 
-    /// Every shipped layout names a carried profile that parses (doc 11 S3b, D228).
+    /// Every shipped layout names a carried profile that parses (doc 11 S3b, D228: a profile states only what the serve applies).
     #[test]
     fn every_layout_names_a_profile_that_parses() {
         for (name, text) in SHIPPED {

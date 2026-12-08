@@ -167,7 +167,7 @@ the bytes a rank (`SPARKFLASH_TWO_SHOT_ROWS`, default 16, 0 for never).
 The four-rank serve arm drafts with a DFlash 2 block drafter when the profile names one
 (`SPARKFLASH_GLM_DFLASH2`, the typed `speculation.drafter` field): every rank loads it, a
 request's window is a block-drafting one, and the depth is the shared speculator's
-([D72](../DECISIONS.md)) — adaptive, because the block drafter says how sure it is of each draft,
+— adaptive, because the block drafter says how sure it is of each draft,
 weighed against `DFLASH2_STEP_COST`. This is the first served measurement of it (2026-11-05, four
 Sparks, converted ranks, one stream, greedy, 24-token prompt, 200 generated tokens, one run each):
 

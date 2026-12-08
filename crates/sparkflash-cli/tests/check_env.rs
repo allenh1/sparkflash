@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! `sparkflash check-env`, the group launcher's pre-launch check (doc 11 S3c, D229): it refuses,
+//! `sparkflash check-env`, the group launcher's pre-launch check (doc 11 S3c): it refuses,
 //! by name and exit status, an environment no serve would boot with, and passes one a serve
 //! would.
 

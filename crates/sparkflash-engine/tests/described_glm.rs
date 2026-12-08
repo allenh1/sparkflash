@@ -60,7 +60,7 @@ fn engine() -> (Scratch, InferenceEngine) {
 }
 
 /// The engine over the fixture's checkpoint in one of the MLA's two host orders: `absorbed` (the
-/// form a rank serves) or `expanded` (the producer's own, D125's parity mode).
+/// form a rank serves) or `expanded` (the producer's own order: the parity mode of the absorb reorder, D125).
 fn engine_in_mla_form(expanded: bool) -> (Scratch, InferenceEngine) {
     engine_in_mla_form_over(CONFIG, expanded)
 }
@@ -152,7 +152,7 @@ fn glm_runs_from_its_description_whole_chunked_and_by_token_alike() {
 /// The description's wiring reaches the value table: the own-mix collapse, the mean fold, the
 /// BF16 stream, the activation tiles, the pool and its tail, the absorbed latent and the key
 /// norm's epsilon.
-/// D125: the absorbed MLA is the producer's expansion evaluated in another order, so the two
+/// Absorbing is an allowed reorder (D125): the absorbed MLA is the producer's expansion evaluated in another order, so the two
 /// host forms agree on the same inputs to a rounding's distance. The bar (1e-2 median) is the one
 /// the decision set before its run; the same-input layer is the first block in the absorbed form,
 /// whose input the two runs share.
@@ -163,7 +163,7 @@ fn the_expanded_mla_form_meets_the_absorbed_form_as_a_reorder() {
     let layer = 3;
     let mut attention = Vec::new();
     // The BF16 declaration: the producer capture that measured the absorbed form's 3.6e-3 to
-    // 3.9e-3 from the producer ran on this checkpoint, so D125's 1e-2 median is held here. The
+    // 3.9e-3 from the producer ran on this checkpoint, so the absorb reorder's 1e-2 median bar (D125) is held here. The
     // release's dynamic scheme is measured separately (its quantiser amplifies a reorder).
     for expanded in [false, true] {
         let (scratch, engine) = engine_in_mla_form_over(BF16_CONFIG, expanded);
@@ -209,7 +209,7 @@ fn the_expanded_mla_form_meets_the_absorbed_form_as_a_reorder() {
     let median = relative[relative.len() / 2];
     assert!(
         median <= 1e-2,
-        "the absorbed form is {median:.3e} from the producer's order on the same inputs; D125's bar is 1e-2 median"
+        "the absorbed form is {median:.3e} from the producer's order on the same inputs; the absorb reorder's bar is 1e-2 median"
     );
 }
 

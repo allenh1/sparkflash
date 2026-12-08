@@ -17,12 +17,12 @@
 
 schema = 1
 id = "dory1-4b-bf16"
-# The carried profile the serve installs whole (doc 11 S3b, D228).
+# The carried profile the serve installs whole (doc 11 S3b, D228: a profile states only what the serve applies).
 profile = "dory1_0_4b_bf16"
 # The strategy ledger the serve prints and holds itself to (doc 11 S2b).
 ledger = "dory"
 # The shared recurrent block runs as loops, one rank a loop stage (--recurrence-rank); Dory serves
-# from its own crate (D172). Every other layout runs as the base's lanes, the default.
+# from its own crate (D172: Dory stays as it is). Every other layout runs as the base's lanes, the default.
 schedule = "recurrence"
 
 # The release this layout describes (doc 11 S4, D231): what its checkpoint's config.json does

@@ -356,7 +356,7 @@ pub struct AttentionDeviceBackend {
     diag_wkv_raw: Option<Vec<f32>>,
     diag_window_codes: Option<Vec<u8>>,
     diag_wq_b_kernel: Option<(usize, usize, f32)>,
-    // The opt-in D42 timing recorder. None is the default run: no sample is built and no counter
+    // The opt-in KV-seam timing recorder (D42). None is the default run: no sample is built and no counter
     // is touched, which is what keeps the default output and files unchanged.
     timing: Option<SharedRecorder>,
 }
@@ -518,7 +518,7 @@ impl AttentionDeviceBackend {
         self.stats
     }
 
-    /// Arms the opt-in D42 timing recorder: every staged sequence attention body call records its
+    /// Arms the opt-in KV-seam timing recorder (D42): every staged sequence attention body call records its
     /// source bytes, host staging time, H2D copies and sync-gated device time, and the chain writes
     /// the document at the end of the run.
     #[must_use]

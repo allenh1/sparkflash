@@ -12,10 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! D8's activation quantiser is one rule, and this test is where the two implementations of it
+//! The ceil-rule activation quantiser (D23) is one rule, and this test is where the two implementations of it
 //! are compared: the engine's reference (sparkflash_engine::quant, the rule the token stream is
 //! actually quantised by) and the host oracle the device kernels are diffed against
-//! (sparkflash_kernels::m4_quant). The D8 review's B1 found the kernel oracle still routing an
+//! (sparkflash_kernels::m4_quant). the quantiser review's B1 found the kernel oracle still routing an
 //! infinite block maximum through a fast_pow2-based path that panics, while the engine and the
 //! kernel header were total; this file pins the two together on exactly the inputs the old path
 //! could not take.

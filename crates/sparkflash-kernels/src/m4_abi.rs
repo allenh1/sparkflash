@@ -2716,9 +2716,9 @@ fn the_reviewed_invariants_are_pinned_in_the_kernel_sources() {
         "walking the padded width unmasked is the defect"
     );
 
-    // D14: the activation operand is FP8 E4M3 with per-32 ue8m0 scales, and the MMA is the
+    // W4A8 (D14): the activation operand is FP8 E4M3 with per-32 ue8m0 scales, and the MMA is the
     // reference's FP8xFP8 path (kernel.py:486-499). The packed E2M1 operand this kernel read before
-    // D14 must not be able to come back quietly: the byte width is a define that a static_assert
+    // W4A8 must not be able to come back quietly: the byte width is a define that a static_assert
     // reads, the activation is decoded as E4M3, and the routing weight is not folded into the GEMM.
     let moe_activation_is_e4m3 = |source: &str| -> bool {
         let code = crate::c_decl::strip_comments(source);
@@ -2751,7 +2751,7 @@ fn the_reviewed_invariants_are_pinned_in_the_kernel_sources() {
     assert_ne!(e2m1_operand, MXFP4_MOE, "the mutation must apply");
     assert!(
         !moe_activation_is_e4m3(&e2m1_operand),
-        "reading the activation as packed E2M1 is D14's defect"
+        "reading the activation as packed E2M1 is the defect W4A8 (D14) fixed"
     );
     let routing_folded = MXFP4_MOE.replace(
         "__fmul_rn(__fmul_rn(partial, act_scale), w_scale);",

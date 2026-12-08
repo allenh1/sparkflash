@@ -74,7 +74,7 @@
 #include "opt_pdl_sm121.cuh"
 #include "token_common_sm121.cuh"
 // The 128 x 128 bulk-prefill tile body GLM's dense and routed-expert images launch: Qwen's
-// block-scaled FP8 experts run their grouped prefill MMA on the same body (D95).
+// block-scaled FP8 experts run their grouped prefill MMA on the same body.
 #include "shared_prefill_mma_sm121.cuh"
 // Inkling-2-Small's softcapped SwiGLU, the activation bulk_moe_gate_up_capped applies.
 #include "softcap_swiglu_sm121.cuh"
@@ -109,7 +109,7 @@ extern "C" __global__ __launch_bounds__(256) void bulk_dense_mma(
 
 // out[t][c] = sum_i a[t][i] * w[c][i] for the Qwen3.5/3.6 FP8 release's dense projections: an
 // E4M3 [cols][inner] matrix with one BF16 inverse scale a 128 x 128 tile ([cols / 128][inner /
-// 128]), on the shared bulk-prefill tile GLM's FP8 projections run (the scale typed, D88). The
+// 128]), on the shared bulk-prefill tile GLM's FP8 projections run (the scale typed). The
 // grid is (cols / 128, tokens / 128) rounded up, 256 threads; cols must be a multiple of 32, inner
 // of 128, and the operands 16-byte aligned (the host checks). A row's sum is that row's alone, in
 // an order fixed by the matrix, so it has the same bits at any row count.
@@ -1596,9 +1596,9 @@ extern "C" __global__ __launch_bounds__(256, 2) void bulk_moe_down_head_tail(
 }
 
 // ---------------------------------------------------------------------------------------------
-// The release's own expert arithmetic on the block-scaled tensor cores (doc 09 D156).
+// The release's own expert arithmetic on the block-scaled tensor cores.
 //
-// The passes above read the release's quantized activation (D127) as its decoded f32 value in two
+// The passes above read the release's quantized activation (D127: activations follow the release's recipe) as its decoded f32 value in two
 // BF16 planes. These read the quantized form itself: an NVFP4 activation row as packed E2M1
 // codes, one E4M3 scale a 16 columns and the row's outer scale (epilogue_pack_nvfp4_rows), an
 // MXFP8 row as E4M3 codes and one ue8m0 a 32 columns (epilogue_pack_mxfp8_rows), and multiply
@@ -2042,7 +2042,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void bulk_moe_down_mxf8(
 // The passes with their per-slot rows as BF16 (`_narrow`), half the bytes the pass writes and
 // the next reads. The typed gate/up's activation is a BF16 value already, so its narrow rows are
 // the f32 rows' values; the down pass rounds each slot's row once (RN) where the f32 rows carry
-// the sum to the mix, a bit change a stack takes by its profile (D160).
+// the sum to the mix, a bit change a stack takes by its profile (D160: no value wider than the producer's).
 extern "C" __global__ __launch_bounds__(256, 2) void bulk_moe_gate_up_capped_typed_nvf4_narrow(
     BULK_NATIVE_ARGS, __nv_bfloat16* __restrict__ activated, int topk, int hidden,
     int intermediate, float gate_cap, float up_cap) {
@@ -2324,21 +2324,21 @@ extern "C" __global__ __launch_bounds__(128) void bulk_moe_rows_gate_up_capped(
 }
 
 // ---------------------------------------------------------------------------------------------
-// Block-scaled FP8 routed experts on the shared 128 x 128 tile (D95).
+// Block-scaled FP8 routed experts on the shared 128 x 128 tile.
 //
 // Qwen's FP8 release stores each expert as an E4M3 gate, up and down matrix with one BF16
 // inverse scale a 128 x 128 tile. The token path reads them one expert run at a time on CUDA
 // cores; a prefill chunk runs the grouped plan's items through the shared bulk-prefill tile,
 // exactly as GLM's FP8 experts do, so a prefill multiplies 128 rows x 128 columns a block on the
 // tensor cores. The weight/scale pointer pairs come from the expert table
-// [gate w, gate s, up w, up s, down w, down s], typed: a BF16 scale is read as a BF16 (D88).
+// [gate w, gate s, up w, up s, down w, down s], typed: a BF16 scale is read as a BF16.
 //
 // The activation stays f32. Gate and up each read an item's token rows and write its slots' rows
 // (sorted[first + token], so a plan permutation follows the row it names) of their own
 // [slots][intermediate] f32 buffer, `out_stride` floats a slot; the SwiGLU kernel maps them one to
 // one into [slots][intermediate], and the down pass applies the routing weight -
 // probabilities[(slot / topk) * topk + slot % topk] - on the way to token_moe_combine's
-// [slot][hidden] partials. This is a grouped accumulation order, so it is a D67 numerics note
+// [slot][hidden] partials. This is a grouped accumulation order, so it is a numerics note under the numerics policy (D67)
 // against the scalar token path, not a bit-identity claim.
 extern "C" __global__ __launch_bounds__(OM_THREADS) void bulk_moe_gate_up_fp8(
     const unsigned long long* __restrict__ table, const int4* __restrict__ items,
@@ -2387,7 +2387,7 @@ extern "C" __global__ __launch_bounds__(OM_THREADS) void bulk_moe_down_fp8(
 }
 
 // ---------------------------------------------------------------------------------------------
-// BF16 routed experts in a BF16 producer's types on the shared 128 x 128 tile (doc 12 L4, D243).
+// BF16 routed experts in a BF16 producer's types on the shared 128 x 128 tile (doc 12 L4, D243: one expert arithmetic at every row count).
 //
 // Laguna stores its experts as BF16 matrices and its token route's table is the FP8 walk's
 // [gate w, gate s, up w, up s, down w, down s] with zero scale words. The token passes
@@ -2411,7 +2411,7 @@ extern "C" __global__ __launch_bounds__(OM_THREADS) void bulk_moe_down_fp8(
 // activation row (BF16 values, so the head plane is all of it) and writes the slot's [hidden]
 // row rounded to BF16 and unweighted, as token_expert_down_bf16_held writes it for the held
 // combine. Each sum runs in the tile's K order, a different order from the token passes' (the
-// numerics note D243 records).
+// numerics note recorded with the one-arithmetic rule, D243).
 extern "C" __global__ __launch_bounds__(OM_THREADS) void bulk_moe_gate_up_bf16(
     const unsigned long long* __restrict__ table, const int4* __restrict__ items,
     const float* __restrict__ a, float* __restrict__ gate, float* __restrict__ up,

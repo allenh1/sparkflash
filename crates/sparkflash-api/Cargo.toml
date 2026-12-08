@@ -47,7 +47,7 @@ serde = { workspace = true }
 # The served binary already keeps a request's key order (the Dory crate turns this on, and the
 # workspace unifies features); stating it here makes this crate's own tests see the same order.
 serde_json = { workspace = true, features = ["preserve_order"] }
-# The checkpoint's chat template (src/chat_template.rs, D173/D178).
+# The checkpoint's chat template (src/chat_template.rs; the checkpoint's own template builds the prompt, D173, rendered by minijinja, D178).
 minijinja = { workspace = true }
 minijinja-contrib = { workspace = true }
 bytes = { workspace = true }

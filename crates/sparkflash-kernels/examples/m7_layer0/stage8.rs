@@ -302,7 +302,7 @@ fn probe_swiglu_shape(
 
 /// Stage 8: the B1 probes. Each probe compares a never-executed kernel against its in-crate
 /// reference on identical input bytes; the stage fails if any output is not bit-exact, and a
-/// failure is reported as a finding rather than absorbed by a tolerance (B1's contract, D6).
+/// failure is reported as a finding rather than absorbed by a tolerance (B1's contract).
 pub(crate) fn stage8(args: &Args) -> Result<(), String> {
     println!(
         "=== stage 8: B1 probes, never-executed kernels against their in-crate references ==="

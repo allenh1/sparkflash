@@ -590,7 +590,7 @@ fn serve_engine(options: &ServeOptions) -> ServeEngine {
 /// Everything `sparkflash serve` needs once its arguments are parsed.
 #[derive(Debug, Clone)]
 pub struct ServeOptions {
-    /// How the checkpoint is served, settled once as the arguments parsed (doc 11 S1, D227).
+    /// How the checkpoint is served, settled once as the arguments parsed (doc 11 S1).
     pub(crate) deployment: deployment::Deployment,
     /// The socket to bind. The default is loopback: a reference server binds where an operator can
     /// reach it and nowhere else, and a wider bind is an explicit choice.
@@ -717,7 +717,7 @@ impl ServeOptions {
                 "{flag} is retired: it formed the Inkling device group, and Inkling serves as a --tp4-rank group on the base; see scripts/serve-four-node.sh"
             ));
         }
-        // How the checkpoint is served is settled once, from its own documents (doc 11 S1, D227).
+        // How the checkpoint is served is settled once, from its own documents (doc 11 S1).
         let deployment = deployment::scan(&mut cli)?;
         Self::with_model(cli, deployment)
     }
@@ -2029,7 +2029,7 @@ impl ApiInferenceEngine for ReferenceDriver {
     fn generate(&self, request: EngineRequest) -> BoxStream<'static, EngineEvent> {
         // The reference pass is text-only. Answering from the text tokens alone would present an
         // answer as if the image had been seen, so the request is refused with the same typed
-        // missing-capability fact the seam reports (D27).
+        // missing-capability fact the seam reports.
         if !request.vision.is_empty() {
             let missing = MissingCapability::vision();
             return refused(&missing.to_string(), missing.code());
@@ -4199,7 +4199,7 @@ fn run_tp4_request(
     let mut next = prefill.next_token;
     // The last step's kept drafts: its verify ran them, so they are emitted but not fed back.
     let mut accepted = Vec::new().into_iter();
-    // The speculative accounting the request reports (D61): one verify a step, the drafts each
+    // The speculative accounting the request reports (D61: the card names the weights that answered): one verify a step, the drafts each
     // step's drafter offered and the target kept, and the rows the depth policy gated.
     let mut verify_steps = 0usize;
     let mut proposed = 0usize;
@@ -5295,7 +5295,7 @@ pub(crate) fn served_state(
         .with_media(dynamic::media_policy())
         .with_metrics(metrics)
         // The card reports the weights that actually answered: a finetune served under the
-        // released model's id is otherwise indistinguishable from the released weights (D38).
+        // released model's id is otherwise indistinguishable from the released weights (D38: vLLM parity only on the same weights).
         .with_model_descriptor(Arc::new(descriptor))
         .with_max_logprobs(options.max_logprobs)
         .with_api_key(options.api_key.clone())
@@ -8407,7 +8407,7 @@ mod tests {
 
     #[test]
     fn the_v41_only_flags_are_refused_alongside_a_dynamic_model() {
-        // Dory's checkpoint states the recurrence schedule, so its crate serves it (D172, D227).
+        // Dory's checkpoint states the recurrence schedule, so its crate serves it (D172: Dory stays as it is).
         let directory = tempfile::tempdir().expect("a temporary checkpoint");
         std::fs::write(
             directory.path().join(CHECKPOINT_CONFIG_NAME),
@@ -8512,7 +8512,7 @@ mod tests {
 
     #[test]
     fn concurrency_steps_only_the_recurrence_group() {
-        // A novel checkpoint serves on the base or the host reference (doc 11 C3a, D205):
+        // A novel checkpoint serves on the base or the host reference (doc 11 C3a):
         // neither reads --concurrency, so it is refused rather than ignored.
         let novel = ServeOptions::parse(vec![
             "--checkpoint".to_owned(),

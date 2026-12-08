@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! A checkpoint's chat template, compiled the way its producer's tooling compiles it (milestone 6,
-//! line P; D173, D178).
+//! line P; the checkpoint's own template builds the prompt, D173; minijinja renders it, D178).
 //!
 //! The environment follows Hugging Face Transformers' chat-template environment
 //! (`_compile_jinja_template` in transformers/utils/chat_template_utils.py, Apache-2.0; see

@@ -333,7 +333,7 @@ impl EnginePlan {
             .map_err(|error| PlanError::Io(format!("{}: {error}", path.display())))?;
         let mut architecture = Architecture::from_json(&text)?;
         // The documents beside it are the checkpoint's word too: the release's quantization
-        // groups (Inkling's per-layer formats and activation rules, D127) and the processor's
+        // groups (Inkling's per-layer formats and activation rules, D127: activations follow the release's recipe) and the processor's
         // image placeholder (Inkling's, which config.json does not name).
         if let Some(directory) = path.parent() {
             architecture.apply_sibling_documents(directory)?;
@@ -977,7 +977,7 @@ fn device_bound(name: &str, part: Part) -> bool {
 
 /// Every tensor the description claims at this rank, with the layout's split and the device
 /// placement the baseline names. The MTP stage is planned at every world: the base runs it on
-/// every rank, split as the layout states (doc 09 D129), and only the base reads this list.
+/// every rank, split as the layout states (D129), and only the base reads this list.
 ///
 /// # Errors
 /// The layout's slot names do not resolve (two tensors taking one slot, say): the checkpoint

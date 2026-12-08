@@ -1,5 +1,5 @@
 //! Each registered configuration states the description its release's checkpoint presents
-//! (doc 11 S4, D232).
+//! (doc 11 S4, D232: a registry row is held to its description).
 //!
 //! A serve keys the numerics registry on its served id and the fingerprint of the description
 //! its layout reads from `config.json`. Each row's `description` is the fingerprint of its

@@ -253,7 +253,7 @@ impl DraftDevice for StatedDraftDevice<'_, '_> {
 }
 
 /// D2: DFlash 2 drafter state on the base.
-/// What a lane's DFlash 2 rings hold for the sequence it runs (D145): every position in
+/// What a lane's DFlash 2 rings hold for the sequence it runs: every position in
 /// `[floor.max(end - ring), end)`, `ring` the rings' positions. A ring slot holds the last position
 /// committed to it, and a lane that resumes a sequence (its own earlier one, or a prefix adopted
 /// from another lane) may find slots holding positions of a different turn.
@@ -486,7 +486,7 @@ impl DFlash2Draft {
         Ok(())
     }
 
-    /// Carries `src`'s rings to `own`, which adopts `src`'s prefix (D145). The rings are this
+    /// Carries `src`'s rings to `own`, which adopts `src`'s prefix. The rings are this
     /// drafter's, beside the lane's memory, so the lane copy does not carry them; `own`'s next
     /// commit reads what they hold from the span ([RingSpan::committed]).
     fn adopt(&self, cuda: &Cuda, own: usize, src: usize) -> Result<(), String> {
@@ -633,7 +633,7 @@ struct MtpLane {
     idx_keys: Deviceptr,
     idx_gates: Deviceptr,
     idx_pooled: Deviceptr,
-    /// The position an adoption carried this lane's latents to (D145): a seed starting there
+    /// The position an adoption carried this lane's latents to: a seed starting there
     /// enters as at position 0, its first row's latent (the position before) already in place.
     adopted: Option<usize>,
     /// While a state store keeps the lanes ([MtpDraft::keep_points]): `[ring rows][dim]` f32,
@@ -1102,7 +1102,7 @@ impl MtpDraft {
     }
 
     /// The resume point a lane adopting `src`'s prefix (`shared` positions) at `start` can take
-    /// (D145). The latents are this layer's, beside the lane's memory: `src` holds every position
+    ///. The latents are this layer's, beside the lane's memory: `src` holds every position
     /// before its last seed's end less one, the adopted lane needs every position before `start`,
     /// and the latent before `start` reads the token at `start`, which must be a shared one.
     fn adopt_start(&self, src: usize, start: usize, shared: usize) -> usize {
@@ -2134,7 +2134,7 @@ impl StageDraft {
         })
     }
 
-    /// The E4M3 copy of this rank's head weight a draft step is scored against (D165), under
+    /// The E4M3 copy of this rank's head weight a draft step is scored against, under
     /// `drafter.head_fp8` (on unless the profile turns it off): a draft is verified against the
     /// stack's own head before it is kept, so the copy changes which drafts are proposed and
     /// never a token. `None` where the copy would not pay or cannot be read: a profile with the
@@ -2667,7 +2667,7 @@ impl StatedDraftState {
     }
 
     /// The resume point a lane adopting `src`'s prefix (`shared` positions) at `start` can take,
-    /// for a drafter whose lane state lives beside the lane's memory (D145). The DFlare drafter's
+    /// for a drafter whose lane state lives beside the lane's memory. The DFlare drafter's
     /// and the draft stage's lane state is the lane copy's, or enters on zero.
     pub(super) fn adopt_start(&self, src: usize, start: usize, shared: usize) -> usize {
         match &self.kind {
@@ -2803,7 +2803,7 @@ impl StatedDraftState {
         }
     }
 
-    /// Carries `src`'s drafter lane state to `own` for an adoption at `start` (D145).
+    /// Carries `src`'s drafter lane state to `own` for an adoption at `start`.
     pub(super) fn adopt(
         &self,
         device: &DeviceLayer<'_>,
@@ -2944,7 +2944,7 @@ mod tests {
 
     #[test]
     fn a_resumed_lane_reads_only_the_ring_positions_of_its_own_sequence() {
-        // D145, at DFlash 2's ring (2047 + 1 + 8).
+        // A resumed lane carries its drafter's state, at DFlash 2's ring (2047 + 1 + 8).
         let ring = 2056;
         let fresh = RingSpan::committed(None, 0, 100, ring);
         assert_eq!(fresh, RingSpan { floor: 0, end: 100 });

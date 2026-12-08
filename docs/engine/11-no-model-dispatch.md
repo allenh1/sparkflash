@@ -1,17 +1,17 @@
 # Milestone 6: one serving path and one weight path, with no model dispatch
 
-Status: **done 2026-12-06 (D171-D239); section 5's end battery ran as S7.** Planned 2026-12-04.
+Status: **done 2026-12-06 (D171-D239 in the register); section 5's end battery ran as S7.** Planned 2026-12-04.
 The owner answered section 6 on 2026-12-04. Q3 is read back to the owner for confirmation, and
 Q4 is restated in plainer words.
 
 This is the breakdown of milestone 6 of [05-runtime-models.md](05-runtime-models.md): section 6,
 item 6, "Serving and weights have no model dispatch", which covers workstreams 5.3 and 5.4. It
 also takes what milestone 5 carried over ([09](09-qwen-inkling-dense-on-the-base.md) section 9,
-D159). The dispatch cannot go while Qwen3.8 and dense still serve from their crates.
+milestone 5 closed with Inkling on the base, D159). The dispatch cannot go while Qwen3.8 and dense still serve from their crates.
 
 Line numbers are at `8acb81e1`, the end of milestone 5, unless the line names another commit. The
 work itself starts from `c31bca5a`, the Qwen4 branch's tip, which holds milestone 5, the MMA decode
-work, the KV pool (#103, with D170's shared `Keep`) and Qwen4 FP8 (#104).
+work, the KV pool (#103, with the runtime's shared `Keep`, D170) and Qwen4 FP8 (#104).
 
 **Milestone 6 moves no arithmetic.** Every released model computes the same bits before and after
 it. What changes is how a checkpoint reaches the engine, that is, who decides each of these:
@@ -47,10 +47,10 @@ The tree. Milestone 5 merges into GitHub `main` as the pull-request stack that e
   * It adds state export to the dense, Dory and Qwen crates' arms and to the tick engine.
   * The owner's pick of 2026-12-04 puts the pool on the base models through a shared `Keep` in
     DeepSeek's scheduler. That work is in progress on the same branch.
-* **#104, Qwen4-35B-A3B FP8 on the base** (D162-D169).
+* **#104, Qwen4-35B-A3B FP8 on the base** .
   * It is the first release to serve on the base without ever having had a crate.
   * It adds a profile, a layout, and a hand-written prompt dialect: `sparkflash-api/src/qwen4_prompt.rs`,
-    940 lines (D164).
+    940 lines.
 
 The milestone branches from `main` once #99 has merged, and takes #103 and #104 as they merge. Line
 C5 waits for the shared `Keep`.
@@ -207,7 +207,7 @@ DeepSeek V4.1's image geometry is stated nowhere in its checkpoint (V1).
 ### 1.4 Images
 
 * **The configs are barely read.** `preprocessor_config.json` is never read. `processor_config.json`
-  is read only for Inkling's image token (D158, `architecture.rs:1559-1625`).
+  is read only for Inkling's image token (`architecture.rs:1559-1625`).
 * **What is hard-coded** (`sparkflash-vision/src/plan.rs` and `plan/inkling.rs`):
   * GLM's CLIP mean and std, patch 14, merge 2, temporal 2, and 16 to 8,000 tokens;
   * Inkling's `(x - 127.5) / 127.5`, its pad sample and 8,192 merged tokens;
@@ -318,11 +318,11 @@ before its fix lands, under rule 5.
 11. **GLM's image slot held a quarter of an image.** The processor budgets merge cells
     (`max_image_tokens` 8000, one tower row each), and the device slot was 8000 / 4 rows, so a
     1080p image (2691 rows) wrote past it. Reproduced by `a_glm_slot_holds_the_widest_image`;
-    fixed with the slot at the whole budget (D211).
+    fixed with the slot at the whole budget.
 12. **GLM's, Qwen3.8's and Qwen3.6's image spans carried each delimiter twice.** The prompt wrote
     the open and close tokens and the front end wrapped the placeholder in another pair; the
     producers expand only the placeholder. Reproduced by `the_span_has_one_start_and_one_end`
-    and the Qwen span test; the front ends now expect the delimiters (D211).
+    and the Qwen span test; the front ends now expect the delimiters.
 
 ## 2. Rules that bind
 
@@ -434,18 +434,18 @@ C runs beside them on the cluster. D, W and S follow.
 Serving cannot lose its model dispatch while a released model still serves from a crate.
 
 * **C1. Qwen3.8 NVFP4 takes `Route::Base`.** This is doc 09 S1 and S3 to S5.
-  * The device gate's bars are met (D149, D151, D152, m5qs27, m5qs34). What is left is the flip,
+  * The device gate's bars are met (Qwen3.8 NVFP4's 97.43% drift accepted, D149; its 8192-row chunks, D152; m5qs27, m5qs34). What is left is the flip,
     lanes, fusion and rewind, the served gate, identity and registration, and the crate's 43
     outside references.
   * `SPARKFLASH_ON_BASE` is refused by name once it selects nothing (defect 7).
   * **C1a/C1b, recorded 2026-12-05.** Both Qwen profiles moved to `models/profiles/`, and
     Qwen3.8 NVFP4's carried chunk is the base's measured 8,192. The two Qwen3.8 releases are now
-    told apart by the layout each matches, which names its release (`served_id`, D199), where the
+    told apart by the layout each matches, which names its release (`served_id`), where the
     family lookup used to take whichever came first. A flat text-only checkpoint matches the same
-    layouts. Found on the way: since D200 the base no longer refused Qwen3.8's tower, though no
+    layouts. Found on the way: since Qwen4's image tower moved to the device arm the base no longer refused Qwen3.8's tower, though no
     2,560-wide merger is built, so a staged vision cubin stopped the boot. The tower refusal now
-    asks the catalogue (D201).
-  * **C1c, recorded 2026-12-05.** The flip (D202): the NVFP4 arm states `Route::Base`, the base's
+    asks the catalogue.
+  * **C1c, recorded 2026-12-05.** The flip: the NVFP4 arm states `Route::Base`, the base's
     converter at world 4 and a four-rank lane group, and the FP8 and Qwen3.6 releases keep their
     own crate rows. `runtime.on_base` is deleted and `SPARKFLASH_ON_BASE` refused by name. Readers
     with an architecture ask the release (`sparkflash_model::arm_for`), so the carried prefill,
@@ -453,21 +453,21 @@ Serving cannot lose its model dispatch while a released model still serves from 
     settings for the NVFP4 one. The release without a rank is refused by name. The web console's
     one-node pack is read from the registration. The numerics registry retires the crate's three
     entries and registers world 4 version 2, captured in the C1c window.
-* **C2. The FP8 releases move to the base** (Q1: the owner's answer of 2026-12-04 replaces D150).
+* **C2. The FP8 releases move to the base** (Q1: the owner's answer of 2026-12-04 replaces milestone 5's skip).
   * Qwen3.6 FP8 is on the laptop already. Qwen3.8 FP8 needs a download, which Q1 approves.
-  * Their move reuses Qwen4's FP8 tile route (`StatedRoute::SoftmaxTiled`, D162).
+  * Their move reuses Qwen4's FP8 tile route (`StatedRoute::SoftmaxTiled`).
   * Qwen3.6 is a config branch of the same crate: plain residual, full attention, no PLE and no
-    QSA. Its hyper part is the degenerate one-stream case, not a branch (D130).
+    QSA. Its hyper part is the degenerate one-stream case, not a branch.
   * Each takes its own numerics version and drift bar, as doc 09 section 5 did.
   * **C0, recorded 2026-12-05.** Both FP8 skeletons open on the base's plan at worlds 1, 2 and 4
     with no refusal (`release_open_gate`, lead skeletons `qwen38-fp8` and `qwen36-fp8`). The crate
     captured both releases at world 4 in the C1c window, before either flip, as their anchors.
   * **C2a, recorded 2026-12-05.** The Qwen3.8 FP8 arm states `Route::Base`, the base's converter
-    at world 4 and a four-rank lane group (D203). `Converter::Qwen` and its branch are deleted. The
+    at world 4 and a four-rank lane group. `Converter::Qwen` and its branch are deleted. The
     crate keeps Qwen3.6 alone until C2b. The web console's one-rank converted pack is retired: the
     one-node offer is Qwen3.6 on the dynamic engine.
   * **C2b and C2c, recorded 2026-12-05.** Qwen3.6 FP8 states `Route::Base` at world 1 with a
-    one-rank lane group (D204), so no release serves from the Qwen crate. `Route::Pack`, the typed
+    one-rank lane group, so no release serves from the Qwen crate. `Route::Pack`, the typed
     pack's serve and the dynamic route's qwen3_5_moe device branch are deleted; the dynamic path
     serves Dory and novel checkpoints only. Flags only the pack read are removed or refused by
     name (`--kv-budget-gib`, `--concurrency` and `--fuse-batch` off the dynamic path, `--synthetic`
@@ -482,15 +482,15 @@ Serving cannot lose its model dispatch while a released model still serves from 
     `--inspect`, as Inkling's retired format is. The NOTICE attributions keep their entries,
     pointing at the files that survive.
 * **C3. Dense takes `Route::Base`.** This is doc 09 section 6.1, steps 3 to 6:
-  * the route (D139) at TP 1 and 4;
-  * the parity suite on the device (D140);
+  * the route at TP 1 and 4;
+  * the parity suite on the device;
   * `sparkflash onboard` writing the derived layout;
   * the deletion.
 
   `SPARKFLASH_DENSE_DEVICE` is refused once the crate's host arm goes. The host reference stays
   reachable through S2.
   * **C3a, recorded 2026-12-05.** The dense arm states `Route::Base` and the base's converter
-    (D205). A checkpoint no arm names converts at world 1 (or the world the flag names) and
+   . A checkpoint no arm names converts at world 1 (or the world the flag names) and
     serves as a device group when its derived layout registers, its parts' resident groups are
     described and its plan walks. Otherwise the host reference serves it, naming why.
     `SPARKFLASH_DENSE_DEVICE=1` requires the base and `=0` keeps the host reference. The dense
@@ -503,7 +503,7 @@ Serving cannot lose its model dispatch while a released model still serves from 
     now opens no screen over a width-free head (`rows_family::head_is_width_free`, one predicate
     for both), and asking for one there is refused at boot. The parity gate passed `acme_dense`
     and `acme_dense_gated` and stopped at `acme_moe`, a BF16 routed layer no route served: the
-    token route (D214) serves it.
+    token route serves it.
     **Window C2k (2026-12-05):** five fixtures passed (`acme_dense`, `acme_dense_gated`,
     `acme_moe_noaux_fp8`, `acme_dense_fp8`, `acme_hybrid`). Every other routed fixture failed at
     open in the release's own staging, not in a stated route: the release's FP8 shared-expert
@@ -519,14 +519,14 @@ Serving cannot lose its model dispatch while a released model still serves from 
     the token route refused (it ran the f32 walk only); `acme_moe_sigmoid`'s 136-wide experts met
     the release's 32-value block rule; and `acme_moe_fp8` and `acme_hybrid_moe_fp8` sized their
     shared expert at a routed expert's width, not the stated `shared_expert_intermediate_size`.
-    D216 gives the token route held passes and the producer's weight rule on a BF16 stream,
+    The token route gets held passes and the producer's weight rule on a BF16 stream,
     binds the block rule to the release's bodies, and sizes the shared expert from the
     architecture.
     The AEON Qwen3.6-27B BF16 checkpoint booted on the base at world 1 (503 s, 369 projections
     packed, 4.8 tok/s at c1) and answered a near-uniform distribution (top logprob -8.8 over
     248,320 ids): its `model_type` is the dense `qwen3_5`, which the zero-centred norm rule did
     not list, so every gain multiplied the stream by about zero. It also answered as
-    `deepseek-ai/DeepSeek-V4.1-Flash` under DeepSeek's 1M window and numerics key. D218 adds the
+    `deepseek-ai/DeepSeek-V4.1-Flash` under DeepSeek's 1M window and numerics key. A later change adds the
     dense spelling to the rule and serves a checkpoint no family names under its own id and
     position window.
     **Window C2m (2026-12-05):** ten of eleven fixtures passed. The AEON checkpoint served under
@@ -578,12 +578,12 @@ Serving cannot lose its model dispatch while a released model still serves from 
     | Qwen3.8 NVFP4, four ranks (MTP) | 5,502 | 2.39 s | 0.93 s |
 
     No rank's digest differed, so the absorbed and MTP rows are the same bytes on every rank,
-    as D221 claims. GLM and Inkling did not boot under the default 24 GiB lane budget: the lead
+    as the global pool rule (D221) claims. GLM and Inkling did not boot under the default 24 GiB lane budget: the lead
     has 22 and 11 GiB left after their weights, and the budget check refuses by name. They ran
-    at 16 and 8 GiB (`SPARKFLASH_LANE_MEMORY_MB`). D222 retires the fixed default: the lanes
+    at 16 and 8 GiB (`SPARKFLASH_LANE_MEMORY_MB`). Sizing the budget to the node (D222) retires the fixed default: the lanes
     take what the memory utilization (`--memory-utilization`, 0.95 by default) leaves after
     setup on the tightest node.
-  * **D222's proof, recorded 2026-12-05 (windows c2q and c2r at dac08bd7).** Every derived
+  * **The node-sized budget's proof, recorded 2026-12-05 (windows c2q and c2r at dac08bd7).** Every derived
     fixture passes the parity gate with its pool leg, each sizing its own lanes. GLM-5.3-Flash and
     Inkling-2-Small booted on four ranks with no budget named: the tightest node gave GLM's lanes
     15,042 MiB and Inkling's 7,986 MiB at the 0.95 default. Each passed the pool proof above, with
@@ -624,7 +624,7 @@ Serving cannot lose its model dispatch while a released model still serves from 
 * **P3. Dialects, for releases whose prompt is code.**
   * A dialect is a Rust implementation of a release's encoder, named by its protocol and not by a
     model. The two today are DeepSeek's `encoding.py` (the DSML protocol) and Qwen4's segment
-    protocol (D164).
+    protocol.
   * The layout names the dialect (`[prompt] dialect = "..."`), and the `Dialect` enum declared by
     the arm registry goes.
   * Each dialect is held by its release's encoder on the corpus, which extends DeepSeek's five
@@ -645,7 +645,7 @@ Serving cannot lose its model dispatch while a released model still serves from 
     release's template, as the server renders it, equals the producer's rendering on every corpus
     case (`SPARKFLASH_RELEASE_TEXTS`), and it passes on every release in the text set at d8cfd671.
     The planned three-way script (PT7) is not written: P6 removed the legacy capture, so new
-    against producer is the whole gate, and DeepSeek's ids stay its encoder's (D179).
+    against producer is the whole gate, and DeepSeek's ids stay its encoder's (D179: the encoder the checkpoint ships).
 * **P5. Request options become template variables, and are refused by name when the template does
   not read them.**
   * `reasoning::resolve` stops enforcing DeepSeek's scale for every model. The values a release
@@ -665,7 +665,7 @@ Serving cannot lose its model dispatch while a released model still serves from 
   `PromptCodec` stays as the interface the template engine and the dialects implement. Its
   token-level hooks (`close_thinking`, `opens_thinking`, `reply_markers`) take their ids from
   T1's reasoning delimiters.
-  * **P6, recorded 2026-12-05 (D219).** `prompt_source::open` is the one way to a prompt: the
+  * **P6, recorded 2026-12-05 (D219: DeepSeek keeps its encoder by ignore_template).** `prompt_source::open` is the one way to a prompt: the
     shipped template, unless the layout states `ignore_template` with its reason; else the
     layout's dialect; else a refusal naming the files searched. `GlmCodec`, `InklingCodec`,
     `QwenCodec`'s chat render, the `[prompt] source` switch, `prompt --legacy`, the release
@@ -673,7 +673,7 @@ Serving cannot lose its model dispatch while a released model still serves from 
     `chatml_segments.rs`. DeepSeek states `ignore_template` (its template differs from
     `encoding.py` on 9 of 52 cases, Q3). `one_stack`'s `no_codec_spells_a_models_turn_markers`
     holds the tree to it. Left: the api's heuristic estimator (`prompt.rs`, P6b).
-  * **P6b, recorded 2026-12-05 (D220).** The router has no prompt path of its own:
+  * **P6b, recorded 2026-12-05.** The router has no prompt path of its own:
     `AppState::new(engine, codec)` takes the served `PromptCodec`, and every route sizes,
     renders and tokenizes through it. The estimator, `PromptSummary`, the placeholder
     normalisers and `EngineRequest.images` (unprepared parts, which only the estimator filled)
@@ -752,34 +752,34 @@ Serving cannot lose its model dispatch while a released model still serves from 
   * **Proof:** the image corpus (section 3), equal to today's front end for each release, with any
     difference from the producer's processor listed.
   * **V1c, recorded 2026-12-05.** `sparkflash_vision::front_end::ImageFrontEnd` is the one front
-    end, built from the resolved processor (D212) and the template's delimiters (D211); the three
+    end, built from the resolved processor and the template's delimiters; the three
     per-family front ends are deleted and DeepSeek's codec is the same front end over its carried
     release. The corpus (`crates/sparkflash-api/tests/image_front_end.rs`) holds every plan,
     canvas, id list and span equal to the old front ends'; only the non-DeepSeek image keys move
-    to the shared content key (D213), a one-time cache miss. The span and refusal behaviour tests
+    to the shared content key, a one-time cache miss. The span and refusal behaviour tests
     run once over every release.
   * **V1d, recorded 2026-12-05.** The device towers read the served front end
-    (`ImageFrontEnd::served`, D215) for their slot rows, the released tower's widest warm-up
+    (`ImageFrontEnd::served`) for their slot rows, the released tower's widest warm-up
     canvas and the canvas bound; the compiled kernel cell must equal the processor's, and GLM's
     SwiGLU clamp is the description's `swiglu_limit`. The canvas frame is 64 MiB, and a group
     whose widest canvas passes it is refused images at boot by name.
-  * **V1f, recorded 2026-12-05 (D219).** The template path builds its front end from the
+  * **V1f, recorded 2026-12-05 (D219: DeepSeek keeps its encoder by ignore_template).** The template path builds its front end from the
     template's own render of an image part (`TemplateCodec::image_part_ids`): the placeholder and
     delimiters are the ids it writes, and a processor that states other ones is refused at boot
     by name.
-  * **V1e, recorded 2026-12-05 (D223).** Each tower's patch kernel reads a 771-entry bf16 sample
+  * **V1e, recorded 2026-12-05.** Each tower's patch kernel reads a 771-entry bf16 sample
     table the front end builds from the release's description, so no kernel spells a mean, std,
     rescale or pad. No bit moves: every patchify entry old against new on the device, 31
     launches, every word equal (window c2s); GLM-5.3-Flash four images equal old against new, and
     Qwen4 four images equal to production (window c2t).
-  * **c2s's defects, fixed in a6bed640 (D224).** The tower read the front end through a path that
+  * **c2s's defects, fixed in a6bed640.** The tower read the front end through a path that
     needs the tokenizer, so Inkling's tower served text only; `TowerSide` is the tokenizer-free
     part the tower reads. Qwen4's processor document names its remote-code class in `auto_map`,
     which the resolver refused; it is read as the writer's name.
   * **V1 done, 2026-12-05.** No image geometry, mean, std, fill or placeholder is spelled in Rust
     for a model: the token-budget plan takes every number from its caller, GLM's reference
     constants live with the tests, and `one_stack` holds it (the rules below).
-  * **V1's proof: the producer listing (D225).** `scripts/image-producer-diff.py` runs each
+  * **V1's proof: the producer listing (D225: transparency composited onto white).** `scripts/image-producer-diff.py` runs each
     producer's own processor on the corpus the dump test writes and compares the patch input,
     bf16 bit for bit. Inkling: identical on every image but a 16-bit PNG and two JPEGs. GLM and
     Qwen4: every transparent image differed, because the layouts dropped alpha where
@@ -787,7 +787,7 @@ Serving cannot lose its model dispatch while a released model still serves from 
     is identical. Listed and kept: Pillow 13 clips 16-bit samples where the engine rounds
     `v / 257`; JPEG decoding parts by at most 0.06; Qwen4 plans at most 576 merged tokens an image
     (the engine's limit) where its producer allows more.
-  * **Inkling's image answers, 2026-12-05 (D226).** On the four c2t images Inkling answered
+  * **Inkling's image answers, 2026-12-05.** On the four c2t images Inkling answered
     wrongly ("red, white, red" for two halves), on production's pre-m6 build too (window c2w).
     `inkling_vision_golden` proves the device tower and projector against transformers' vision
     model (cos 0.9988-0.9999 on five images, within the bf16 reference's own distance from f32).
@@ -796,11 +796,11 @@ Serving cannot lose its model dispatch while a released model still serves from 
     norm, and Inkling answers all four images right (window c2x).
 * **V2. Unsupported media.** Video and audio stay refused by name for every release. Audio is
   refused from the stack kind; nothing in the tree serves it.
-  * **V2, recorded 2026-12-05 (D217).** The router refuses a video or audio content part by its
+  * **V2, recorded 2026-12-05.** The router refuses a video or audio content part by its
     type and JSON path for every release (chat, Responses and Anthropic shapes), before a codec
     renders the prompt; `SPARKFLASH_IGNORE_UNAPPLIED_OPTIONS=1` removes the parts instead. No
     layout states an audio stack, so the part type is the whole test.
-* **The image rules as tests, recorded 2026-12-05 (D224).** `one_stack` refuses a model's image
+* **The image rules as tests, recorded 2026-12-05.** `one_stack` refuses a model's image
   geometry, normalisation or placeholder in the served part of the image path
   (`no_image_geometry_or_normalisation_in_rust`), a vision module named for a family
   (`no_family_named_vision_modules`), and a layout with a vision stack but no `[image]` section
@@ -826,7 +826,7 @@ Serving cannot lose its model dispatch while a released model still serves from 
   equals today's, with the same drafter chosen. Dory's loop-1 drafting stays in its crate (Q2).
 * **Done when:** no drafter is named in Rust for a model, and the boot line says which drafter was
   attached and why.
-* **Taken (D210).** `sparkflash_model::drafters::pick` reads `speculation.drafter` as a kind word,
+* **Taken (D210: a drafter is found by what it is).** `sparkflash_model::drafters::pick` reads `speculation.drafter` as a kind word,
   a directory or a cached hub id; the class strings live in `models/drafters/*.toml`, and the
   parsers check a document with `drafters::require`. Unset, the checkpoint's own stack drafts in
   today's order (DSpark; DFlare, then the draft stage or MTP layer). The ranks gather the pick's
@@ -887,10 +887,10 @@ Serving cannot lose its model dispatch while a released model still serves from 
   plan-ordered format; `--inspect` names it as retired, and it is reconverted before it serves
   again. So W5's refusal touches no file that serves today.
 * **W2 and W3b, recorded 2026-12-05.** The plan reads each tensor's class from its layout row
-  and refuses a tensor no row states (D196, D197); a weight's stored scale companions take its
+  and refuses a tensor no row states; a weight's stored scale companions take its
   row. W3b's B12x choice already follows a row statement once the group is the row's: the group
   is what tells an MTP stage's tiled projections from its stored heads, which share a part
-  (D198).
+ .
 * **W4a, recorded 2026-12-05.** The `#[cfg(test)]` family planners (about 1,550 lines of
   `tensor_plan.rs`) and their two equivalence tests are gone; the layouts are the plan. The Qwen
   walk goes with its crate (C).
@@ -908,7 +908,7 @@ Serving cannot lose its model dispatch while a released model still serves from 
     keep-alive, and the twin clamps its card to the output ceiling. A `--tp4-device` group refuses
     the recorded device-token flags, which only the twin replays. `tp4_serve_tests` holds one
     `AppState::new(` in the serve module.
-  * **S1b and S1c, recorded 2026-12-06 (D227).** `serve/deployment.rs` scans once: `--model ID`
+  * **S1b and S1c, recorded 2026-12-06.** `serve/deployment.rs` scans once: `--model ID`
     finds its hub snapshot and routes as `--checkpoint` on it does, and the walk (synthetic, the
     base's lanes, the release's own crate, or the generic host backend) is what every flag check
     and `run`'s one dispatch read. The layout states the recurrence schedule (only Dory's), so
@@ -928,7 +928,7 @@ Serving cannot lose its model dispatch while a released model still serves from 
     name (`ledger = "<stem>"`, default `dense`); `ARM_LEDGERS` is gone. A layout states the rest
     of what `Route`, `Converter`, `Tokenizer` and `GroupDefaults` said: `host_reference = true`
     (only DeepSeek's) says the base's host reference opens the description, and `[release] world`
-    is the conversion's default world. The serve walk reads the release (`find_model_for`, D199's
+    is the conversion's default world. The serve walk reads the release (`find_model_for`, the matched layout's
     refusal) and its layout; `serve/pack.rs` and `Pack` are gone, and the dynamic path holds the
     host driver it used. A `--tp4-rank` group without `--tp4-device` on a layout that states no
     host reference is refused by name (defect 5). `sparkflash convert` dispatches on the layout:
@@ -943,7 +943,7 @@ Serving cannot lose its model dispatch while a released model still serves from 
   * **Before that switch:** each carried profile is audited against what the base serves today.
     A value that differs is either dropped or measured. GLM's `glm53_flash.toml` is the first
     (defect 8). This is why `CARRIED_PREFILL_FAMILIES` exists, and it goes after the audit.
-  * **S3a, recorded 2026-12-06 (D228).** `tests/profile_audit.rs` lists, per profile, every key
+  * **S3a, recorded 2026-12-06 (D228: a profile states only what the serve applies).** `tests/profile_audit.rs` lists, per profile, every key
     the device serve did not apply before S3b (the default, plus the carried `[prefill]` of
     Inkling, Qwen4 FP8 and Qwen3.8 NVFP4, drafting on, and `[sampling]`). Every such key was
     dropped except Inkling's lane budget and drafter window, the owner's 1M defaults (D153),
@@ -965,13 +965,13 @@ Serving cannot lose its model dispatch while a released model still serves from 
     `profile_toml` answers from the same table until S2b. An environment override the profile
     refuses now stops the serve when it parses its arguments; before, a read of the uninstalled
     profile dropped it.
-  * **S3c, 2026-12-06 (D229).** Every per-model `ENV_OVERRIDES` alias is refused by name with its
+  * **S3c, 2026-12-06.** Every per-model `ENV_OVERRIDES` alias is refused by name with its
     shared key (the last eight Qwen names; `SPARKFLASH_PREFILL_MMA`, `_MTP_FOLD`, `_PROBE` and
     `_TRACE` are new shared names), and a name under a deleted crate's prefix that no table lists
     is refused as unread. `SPARKFLASH_DENSE_WEIGHTS` is renamed `SPARKFLASH_WEIGHT_FORM`.
     `serve-four-node.sh` runs `sparkflash check-env` before it starts a rank and forwards no
     per-model prefix (`tests/arms.rs` pins both). The numerics recaptures S3b asks for (DeepSeek's
-    profile path, GLM, Inkling) run in S4's window, under S4's key (D230).
+    profile path, GLM, Inkling) run in S4's window, under S4's key.
 * **S4. Served ids come from the checkpoint.**
   * The id is the checkpoint's hub id, unless the operator names one (`--served-model-name`, or the
     console's config).
@@ -979,7 +979,7 @@ Serving cannot lose its model dispatch while a released model still serves from 
   * The numerics registry keys on the description's fingerprint and the id the operator serves.
   * The registry ids, the Qwen crate's identity tables and the API's `MODEL_ID` constants go
     (defect 6).
-  * **S4a, 2026-12-06 (D231).** Each shipped layout states its release (`[release]`: id, console
+  * **S4a, 2026-12-06 (D231: the served id is the checkpoint's hub id).** Each shipped layout states its release (`[release]`: id, console
     selector, family, label, window, output ceiling, vision, reasoning effort); `MODELS` is built
     from them, the per-model descriptor constructors and vocab constants are gone, a catalogue
     card states no vocabulary, and a family or `model_type` names a release only when one release
@@ -1002,13 +1002,13 @@ Serving cannot lose its model dispatch while a released model still serves from 
     under the final key (description fingerprint, served id) and compared against production's
     `bin10`:
     * Qwen4 and the Inkling fine-tune are bit-equal to `bin10`.
-    * DeepSeek differs only by D179's effort line.
+    * DeepSeek differs only by its shipped encoder's effort line (D179).
     * GLM is not version 5 on either build. Two bisected changes moved it: `27ca11ea` (the tiled
       BF16 MMA GEMV) and `214a56bc` (a recurrent lane's one-forward prompts). It is registered
       as version 6 (D234; [report](../numerics/glm53/v6-tc-gemv.md)).
     * Qwen4 has no registry row yet, and the DeepSeek tokenizer default is still a model name in
       the build. Both are on S7's list.
-    * S7 (D238): the device serve reads every checkpoint's own tokenizer first, DeepSeek's
+    * S7: the device serve reads every checkpoint's own tokenizer first, DeepSeek's
       included; the staged file is the fallback. DeepSeek's checkpoints ship the staged bytes.
     * The official DeepSeek and Inkling checkpoints are no longer in the cluster's cache.
       `bin10` serves the fine-tunes under the official ids. Whether to fetch the originals again
@@ -1018,7 +1018,7 @@ Serving cannot lose its model dispatch while a released model still serves from 
     cache and the deployment of S1.
   * `MODEL_PROFILES`, `is_qwen`, `is_glm`, `SoloDefaults`, `fit.rs`'s Qwen corrections,
     `SUPPORTED_MODEL_TYPES` and `app.js`'s `wasQwen` go.
-  * **S5a, 2026-12-06 (D235).** The console's facts come from `layout::Serving`: the release a
+  * **S5a, 2026-12-06.** The console's facts come from `layout::Serving`: the release a
     shipped layout states, its world, its schedule, its profile and its ledger. A checkpoint
     serves as the release its own `config.json` selects (explicit directory, else cache
     snapshot), and a release id not downloaded yet as itself. Derived from it: the world, a lane
@@ -1031,7 +1031,7 @@ Serving cannot lose its model dispatch while a released model still serves from 
     console's Qwen producer corrections are gone), the solo offer is the first lane release of
     world one, the launch always passes `SPARKFLASH_CONTEXT`, and `app.js` shows the release a
     checkpoint serves as instead of two disabled selectors.
-  * **S5b, 2026-12-06 (D235).** `ARMS`, the `Arm` trait, its engine selectors, `Deployment`,
+  * **S5b, 2026-12-06.** `ARMS`, the `Arm` trait, its engine selectors, `Deployment`,
     `Source`, `arm_for*`, `crate_for` and `numerics_status` are gone. `sparkflash arms --list`
     prints a row a release and the derived row; `--crate` (which `onboard-gate.sh` reads) matches
     a layout id, served id, weight selector or crate name; `sparkflash onboard` names the release
@@ -1048,12 +1048,12 @@ Serving cannot lose its model dispatch while a released model still serves from 
   * every request member is in the census table.
 
   The CLI line ratchet falls to what is left.
-  * **S6, 2026-12-06 (D236).** Five of the six rules are tests in `one_stack.rs`. Each scans served
+  * **S6, 2026-12-06.** Five of the six rules are tests in `one_stack.rs`. Each scans served
     Rust (no `tests/`, no test module, no `//` line) and holds a per-file count that only shrinks.
     To pass them, `MODELS` and the per-release constants are gone: cards come from the layouts,
     and Dory's crate spells its own id. The ledger and profile lists come from the build script,
     the zero-centred norm families from `models/families.toml`, and the looped stack from its
-    document. The reasoning markers are stated once. The census waits on D181's production
+    document. The reasoning markers are stated once. The census waits on the deferred production
     capture. The CLI gate is 32,981. Kernel image and attention-kind names, and the
     `x_deepseek_spark_stats` member, wait for N and the census.
 * **Done when:** a checkpoint goes from a path or hub id to a served endpoint through one
@@ -1074,7 +1074,7 @@ named for DeepSeek.
 * What remains is the base and DeepSeek's own config reader. The rename is mechanical, but it
   conflicts with every open branch. The owner has no preference on timing (Q7), so it is this
   milestone's last commit, made when no other branch is open against the renamed crates.
-* **N, 2026-12-06 (D237).** `sparkflash-deepseek-forward` is `sparkflash-forward`. The model
+* **N, 2026-12-06.** `sparkflash-deepseek-forward` is `sparkflash-forward`. The model
   crate `sparkflash-model-deepseek-v41` folds into `sparkflash-engine`, the facade that only
   re-exported it, so every `sparkflash_engine::` path still resolves and one crate goes. The crate
   rule in `one_stack.rs` allows Dory's crate alone. The Qwen4 branch, the one branch open against
@@ -1113,10 +1113,10 @@ named for DeepSeek.
        comparison, and Qwen4's transformers class is not on the cluster.
      * **Known answers.** 3 of 3 on every release but DeepSeek's fine-tune, which continues "The
        capital of France is" with soup. The m6 note blamed the fine-tune; it was wrong. The
-       device departed from the release's arithmetic in five places, and D254 brings them back.
-       After D254 the no-BOS France prompt still misses, because that prompt sits on a knife
+       device departed from the release's arithmetic in five places, and restoring the released boundaries (D254) brings them back.
+       After that the no-BOS France prompt still misses, because that prompt sits on a knife
        edge: the reference itself, with noise the size of the device's remaining local error,
-       answers blanks on 2 of 16 seeds and something other than " Paris" on 4 (D254).
+       answers blanks on 2 of 16 seeds and something other than " Paris" on 4 (D254: DeepSeek's five released BF16/fp8 boundaries).
      * **The gates.** Lanes, sampled lanes and interleave pass on every release but DeepSeek.
        DeepSeek fails lanes and interleave where a resumed prefix gives different greedy text
        from a cold one, NUMERICS.md section 7's open item. Turns fail on every release, as they
@@ -1136,9 +1136,9 @@ The owner answered on 2026-12-04, recorded as D171-D178. Q3 (D173) is recorded a
 owner, to be confirmed. Q4 is open, restated in plainer words.
 
 * **Q1. The Qwen FP8 releases: move both** (C2; D171). The owner's answer ("Yes, move both") replaces
-  D150. Qwen3.8 FP8 and Qwen3.6 FP8 move to the base, Qwen3.8 FP8's download is approved, and the
+  milestone 5's skip. Qwen3.8 FP8 and Qwen3.6 FP8 move to the base, Qwen3.8 FP8's download is approved, and the
   Qwen crate is deleted once they and Qwen3.8 NVFP4 serve from the base.
-* **Q2. Dory: leave it as it is** (D172; the owner: "Dory is very different. Leave it as is for now").
+* **Q2. Dory: leave it as it is** (D172: Dory stays as it is; the owner: "Dory is very different. Leave it as is for now").
   Dory keeps its crate, its serve path, its prompt codec, its sampling defaults and its drafting.
   Section 7 lists what that means for each line.
 * **Q3. Which prompt source wins when a checkpoint ships a template** (P3; D173). *Read back, to be
@@ -1175,7 +1175,7 @@ owner, to be confirmed. Q4 is open, restated in plainer words.
   milestone's last commit, made when no other branch is open against the renamed crates.
 * **Q8. Inkling's block-residual entry bar** (C4; D177). The owner will revisit it later. It is not in
   this milestone.
-* **Q9. `minijinja` as a dependency: yes** (P1; D178). Its license is checked again when it is added, and
+* **Q9. `minijinja` as a dependency: yes** (P1; D178: minijinja is the template engine). Its license is checked again when it is added, and
   it gets an entry in `NOTICE` if the attribution rule asks for one.
 
 ## 7. Out of scope

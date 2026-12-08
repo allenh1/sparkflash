@@ -19,7 +19,7 @@
 
 schema = 1
 id = "glm5-next-fp8"
-# The carried profile the serve installs whole (doc 11 S3b, D228).
+# The carried profile the serve installs whole (doc 11 S3b, D228: a profile states only what the serve applies).
 profile = "glm53_flash"
 # The strategy ledger the serve prints and holds itself to (doc 11 S2b).
 ledger = "glm"
@@ -1462,13 +1462,13 @@ split = "whole"
 variable = "reasoning_effort"
 names = ["low", "high", "max"]
 
-# The image processor (doc 11 V1a, D212), from Glm5NextImageProcessor: smart_resize into a
+# The image processor (doc 11 V1a), from Glm5NextImageProcessor: smart_resize into a
 # budget counted in merged tokens (the constructor's min_image_tokens 16 and max_image_tokens
 # 8000, which the released processor_config.json restates and replaces when present), the
 # content box resized into the top-left of a zero-filled canvas (tvF.pad(..., fill=0) on the
 # right and bottom), transparency onto white (convert_to_rgb), and the rescale multiplied
 # (v * rescale_factor - mean) / std with the CLIP mean and std. The template writes the span's
-# begin and end of image around the placeholder (D211).
+# begin and end of image around the placeholder.
 [image]
 plan = "token_budget"
 min_tokens = 16

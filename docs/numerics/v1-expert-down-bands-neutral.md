@@ -19,7 +19,7 @@ This report is the evidence the declaration check asks for when a serving side a
 `sparkflash_model::numerics::NEUTRAL_FIELDS` (section 5 of [docs/NUMERICS.md](../NUMERICS.md)). It
 covers `prefill.expert_down_bands`, which joined the list when the block-scaled expert walk's down
 pass learned to run in column bands, and `speculation.draft_window`, which joined it when
-Inkling-2-Small took a windowed drafter for 1M contexts (D153).
+Inkling-2-Small took a windowed drafter for 1M contexts (D153: Inkling's 1M default context).
 
 ### `prefill.expert_down_bands`
 
@@ -56,6 +56,6 @@ Read at the drafter's open: past this many positions the drafter's full-attentio
 ring of its last `draft_window` keys instead of the whole context. It changes only the drafter's
 proposals. Verification decides every emitted id with the target's own logits, so drafted ids
 equal plain ids whatever the drafter proposes (the speculation invariance gate, docs/NUMERICS.md
-section 1: `served-gate.py`'s drafted legs against plain, and D153's check that drafted equals
+section 1: `served-gate.py`'s drafted legs against plain, and the 1M default's check (D153) that drafted equals
 plain at the window). A smaller window can lower acceptance past 65,536 positions; that is speed,
 not output.

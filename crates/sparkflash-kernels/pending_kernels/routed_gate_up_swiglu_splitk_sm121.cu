@@ -16,7 +16,7 @@
 //
 // PENDING SOURCE - NOT YET IN kernels/ AND NOT YET PINNED.
 //
-// This file is the split-K / grouped gate+up kernel of task D51-A (docs/DECISIONS.md D51, m2
+// This file is the split-K / grouped gate+up kernel of task D51-A (performance kernels may reassociate, D51, m2
 // execution plan lever "merge the two gate_up launches" / "fuse the weighted SwiGLU + quantise").
 // It lives in the kernels crate while it is unpinned so that the CPU twin, the ABI pins and the
 // tolerance harness can be reviewed and tested WITHOUT a CUDA host; the pin job
@@ -33,10 +33,10 @@
 // SwiGLU + the activation MX quantiser in the epilogue. 12 -> 4 launches per layer (480 -> 160 per
 // decode position), and the two intermediate bf16 [6][640] gate/up tensors are never written.
 //
-// ARITHMETIC CONTRACT (D51 amendment A). The quantisation of D39 rule 1 is unchanged: E4M3
+// ARITHMETIC CONTRACT (D51: a performance kernel may reassociate). The released W8A8 quantisation (D39) is unchanged: E4M3
 // activations, packed E2M1 weights, ue8m0 scales, f32 accumulation, the same SwiGLU, the same
 // bf16 product rounding and the same activation quantiser. What changes is the reduction ORDER of
-// the f32 K-sum, which D51 permits behind a measured per-kernel tolerance against the bit-exact
+// the f32 K-sum, which the reassociation rule (D51) permits behind a measured per-kernel tolerance against the bit-exact
 // twin (crates/sparkflash-kernels/src/routed_gate_up_swiglu_splitk_ref.rs is the twin arm and the
 // tolerance record; the pinned kernels are untouched and stay the reference arm).
 //

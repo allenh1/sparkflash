@@ -1140,7 +1140,7 @@ impl DeviceLayer<'_> {
     /// (model.py:1128-1135), then each stage's wkv, kv_norm, rope and window round trip at the
     /// rows' own positions (dspark_seed_ring).
     /// The resume point a lane adopting `src`'s prefix (`shared` positions) at `start` can take
-    /// with its drafter (D145): DSpark's rings are the lane's memory, which the lane copy carries.
+    /// with its drafter: DSpark's rings are the lane's memory, which the lane copy carries.
     pub(super) fn draft_adopt_start(
         &self,
         draft: &DraftState,
@@ -1154,7 +1154,7 @@ impl DeviceLayer<'_> {
         }
     }
 
-    /// Carries the drafter's lane state from `src` to `own` for an adoption at `start` (D145).
+    /// Carries the drafter's lane state from `src` to `own` for an adoption at `start`.
     pub(super) fn draft_adopt(
         &self,
         draft: &DraftState,
@@ -2046,7 +2046,7 @@ impl DeviceLayer<'_> {
                         u64::from(self.rope_head_dim),
                         0,
                         table,
-                        // the released o quantiser (the MTP block's Attention, D254)
+                        // the released o quantiser (the MTP block's Attention, D254: DeepSeek's five released BF16/fp8 boundaries)
                         u64::from(crate::plan::release_arithmetic()),
                     ],
                 )?;
@@ -2111,7 +2111,7 @@ impl DeviceLayer<'_> {
                             u64::from(self.rope_head_dim),
                             seg.p0 as u64,
                             0,
-                            // the released o quantiser (the MTP block's Attention, D254)
+                            // the released o quantiser (the MTP block's Attention, D254: DeepSeek's five released BF16/fp8 boundaries)
                             u64::from(crate::plan::release_arithmetic()),
                         ],
                     )?;
@@ -2322,7 +2322,7 @@ impl DeviceLayer<'_> {
             )
             .map_err(|error| format!("draft shared expert: {error}"))?;
         } else {
-            // The released shared expert (the MTP block's Expert, model.py:843-853, D254): gate
+            // The released shared expert (the MTP block's Expert, model.py:843-853, D254: DeepSeek's five released BF16/fp8 boundaries): gate
             // and up read the FFN rows' act_quant codes and write BF16, and the SwiGLU rounds to
             // BF16 and takes w2's quantiser. Any other stack's drafter keeps its f32 arm.
             let released = crate::plan::release_arithmetic();

@@ -17,7 +17,7 @@
 //!
 //! THIS EXAMPLE IS THE EVIDENCE THE STORED-LAYOUT FOUR-RANK MoE STAGE COMPOSES ON THE DEVICE, and
 //! the CPU twin of the same arithmetic. It is not the served forward pass and it does not touch the
-//! engine: the host seams the engine still runs (hc_ffn mixes, ffn pre-mix, ffn norm, D8 activation
+//! engine: the host seams the engine still runs (hc_ffn mixes, ffn pre-mix, ffn norm, ceil-rule activation
 //! quantise, shared expert, ffn hc_post) are the loop's host code; this harness starts from their
 //! bytes (--input) or from the declared released-embed stand-in.
 //!
@@ -295,7 +295,7 @@ fn run_device(args: &Args) -> Result<StageOutcome, String> {
         "devices: four pinned cubins (router, split-K gate/up, weighted SwiGLU+quant, stored down combine), each verified by size+sha256 before any allocation; each stage's comparison class is printed before the numbers it judges"
     );
     println!(
-        "what this is not: not the served forward pass, not a chain/token/per-layer claim, not a timing claim; the engine host seams (hc_ffn mixes, ffn pre-mix, ffn norm, D8 quantise, shared expert, hc_post) are the loop's code. The pre-FFN rows are the --input bundle's H3 bytes, or released embed.weight rows as a declared stand-in."
+        "what this is not: not the served forward pass, not a chain/token/per-layer claim, not a timing claim; the engine host seams (hc_ffn mixes, ffn pre-mix, ffn norm, ceil-rule quantise, shared expert, hc_post) are the loop's code. The pre-FFN rows are the --input bundle's H3 bytes, or released embed.weight rows as a declared stand-in."
     );
     check_floor(args.floor_gib, "m26 start")?;
 
@@ -463,7 +463,7 @@ fn run_device(args: &Args) -> Result<StageOutcome, String> {
         println!("  ... {} more entries", table_rows.len() - 16);
     }
 
-    // H4: D8-quantise the pre-FFN rows; this is the gate/up A operand.
+    // H4: ceil-rule-quantise the pre-FFN rows; this is the gate/up A operand.
     let mut act_fp8 = Vec::with_capacity(args.tokens * HIDDEN);
     let mut act_scales = Vec::with_capacity(args.tokens * SCALE_ROW);
     for token in 0..args.tokens {
@@ -486,7 +486,7 @@ fn run_device(args: &Args) -> Result<StageOutcome, String> {
         );
     }
     println!(
-        "activation operand: {} pre-FFN rows x {HIDDEN} f32, D8-quantised to {} E4M3 bytes + {} ue8m0 bytes (the gate/up A operand)",
+        "activation operand: {} pre-FFN rows x {HIDDEN} f32, ceil-rule-quantised to {} E4M3 bytes + {} ue8m0 bytes (the gate/up A operand)",
         args.tokens,
         act_fp8.len(),
         act_scales.len()
@@ -1506,7 +1506,7 @@ fn run_twin_only(args: &Args) -> Result<StageOutcome, String> {
     let bias_f32 = f32_bytes_vec(&bias_bytes);
     let (pre_ffn_hidden, router_x_f32, _x_bytes, bundle_act) = load_input_any(&mut snap, args)?;
 
-    // H4: the D8 activation operand the gate/up kernels consume.
+    // H4: the ceil-rule activation operand the gate/up kernels consume.
     let mut act_fp8 = Vec::with_capacity(args.tokens * HIDDEN);
     let mut act_scales = Vec::with_capacity(args.tokens * SCALE_ROW);
     for token in 0..args.tokens {

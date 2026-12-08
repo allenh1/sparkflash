@@ -659,7 +659,7 @@ class DeclarationTests(unittest.TestCase):
         self.assertEqual(findings, [])
 
     def test_a_rows_description_is_never_edited_and_is_well_formed(self):
-        """Another description is another checkpoint, served under its own id (D232)."""
+        """Another description is another checkpoint, served under its own id (D232: a registry row is held to its description)."""
         base = NUMERICS.synthetic_registry([NUMERICS.synthetic_entry(1, self.old)], False)
         read = self.store(self.old)
         head = json.loads(json.dumps(base))

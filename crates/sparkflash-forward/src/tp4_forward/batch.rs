@@ -2187,7 +2187,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             start = recurrent_start(start, self.device.recurrent_point(src), None);
         }
         // A drafter whose lane state lives beside the lane's memory resumes only where that state
-        // can be carried (D145); a recurrent state stays at the point `src` saved.
+        // can be carried; a recurrent state stays at the point `src` saved.
         if let Some(draft) = self.draft {
             let carried = self
                 .device
@@ -2506,7 +2506,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 // Row y (position p + y) samples the token at sequence index p + y + 1, so the row
                 // that produces the first completion token is the chunk's last one; the rows before
                 // it are prompt positions whose picks are discarded. Only that row is masked, so a
-                // constrained prompt's first token already satisfies the schema (D64).
+                // constrained prompt's first token already satisfies the schema (D64: structured output enforced on every rank).
                 let last = n - 1;
                 let mut constraints: Vec<Option<&sparkflash_api::constrained::TokenConstraint>> =
                     vec![None; n];

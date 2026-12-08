@@ -765,7 +765,7 @@ Concurrency alone does not add throughput. A decode step reads about 10.9 GB of 
 row, so two sessions on their own streams read it twice: measured on this node with four 256-token
 prompts, 29.9 tok/s aggregate at one session with the DFlash 2 drafter, 32.8 at two and 32.4 at
 four (1.10x), and 1.03x on 32-token greedy requests. The DRAM is the ceiling and the streams share
-no bytes. These figures, and the table below, were measured on the token kernels, before D68 made
+no bytes. These figures, and the table below, were measured on the token kernels, before every forward moved to the tensor-core image (D68), which made
 the tensor-core decode the default; they are what `SPARKFLASH_DECODE_MMA=off` serves. On the
 default, one session with the drafter measures 28.0 tok/s, and four `--fuse-batch` streams
 measure the same as on the token kernels within the run's noise

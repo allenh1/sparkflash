@@ -18,7 +18,7 @@
 //! sixteen functions, each one the arithmetic of one block of the device code, written from the same
 //! reference (the engine's host path) the kernels are written from. The tests below pin the twin to
 //! the engine's own functions bit for bit, so the distance between the device arm and the host arm
-//! is exactly the distance the kernel header declares (the D54 tree-reduction class for the three
+//! is exactly the distance the kernel header declares (the numerical gate's tree-reduction class for the three
 //! reductions, and nothing at all for the activation quantiser).
 //!
 //! What is NOT here: the block's parallel decomposition. The kernels split the 24 dot products, the
@@ -410,7 +410,7 @@ pub fn quantise_activation(values: &[f32]) -> (Vec<u8>, Vec<u8>) {
 /// The attention projections' activation quantiser: the reference's BF16 narrowing, then the MX
 /// block rule.
 ///
-/// D39 rule 1 says the W8A8 activation is a BF16 module output - `bf16_round` and then
+/// The released W8A8 rule (D39) says the activation is a BF16 module output - `bf16_round` and then
 /// `quantize_activation_fp8`, which is `sparkflash_engine::quant::quantize_activation_fp8_narrowed` -
 /// so both the block amax and the codes are taken over BF16-representable values. The device kernel
 /// `w8a8_prologue_e4m3` is this function's arithmetic (one RNE narrowing per read); the FFN seam's

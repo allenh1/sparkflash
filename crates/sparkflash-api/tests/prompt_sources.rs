@@ -100,7 +100,7 @@ fn every_release_in_the_text_set_opens_its_prompt() {
             }
         };
         if architecture.family == "dory" {
-            println!("{name}: Dory builds its own prompt (D172)");
+            println!("{name}: Dory builds its own prompt (D172: Dory stays as it is)");
             continue;
         }
         let layout = sparkflash_model::layout::matching(&architecture).expect("layouts load");
@@ -126,7 +126,7 @@ fn every_release_in_the_text_set_opens_its_prompt() {
                 }
             }
             // A checkpoint that ships no template and that no layout describes has no stated
-            // prompt, and is refused by rule (doc 11 P6, D219): the text set carries DeepSeek V4
+            // prompt, and is refused by rule (doc 11 P6, D219: DeepSeek keeps its encoder by ignore_template): the text set carries DeepSeek V4
             // revisions no family serves.
             Err(error) if layout.is_none() && error.contains("ships no chat template") => {
                 println!("{name}: refused by rule: {error}");

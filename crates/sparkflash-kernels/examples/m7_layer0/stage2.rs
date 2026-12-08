@@ -61,13 +61,13 @@ pub(crate) const WINDOW_SCALE_BYTES: usize = MLA_LATENT / WINDOW_QUANT_BLOCK;
 const WINDOW_ROWS: usize = MLA_SWA_WINDOW as usize;
 /// The merged-chain FP4 numbers on the --tokens 130 plan, re-reported next to the engine column so
 /// that a change to the default path cannot pass unnoticed. These are the numbers the merged
-/// Stage-2 claim records on the chain that contains D8: 163,838/163,840 exact (99.9988%), 2.4414063e-4
+/// Stage-2 claim records on the chain that contains the ceil rule (D23): 163,838/163,840 exact (99.9988%), 2.4414063e-4
 /// max abs delta, one bf16 ULP max. They were defined by the paired diagnostic of 2026-10-18
 /// (phase1-task3-diag-oldkernel-20261018T060534Z.log and ...newkernel...): the merged-head binary
 /// with the old 15-parameter kernel (cubin 822df7f8) and the task-3 binary (cubin bbb216b7) write
 /// identical per-position lines on the same chain, so this constant is the old kernel's own number,
 /// not a value the new path is allowed to drift from. The earlier record's 9.765625e-4 max abs delta
-/// was measured on the pre-D8 stage-1 chain (phase1-b0-stage2-layer0-20261018T010919Z.log); it is
+/// was measured on the pre-ceil-rule stage-1 chain (phase1-b0-stage2-layer0-20261018T010919Z.log); it is
 /// kept only as a historical label and is not expected here.
 const STAGE2_MERGED_CHAIN_EXACT: usize = 163_838;
 const STAGE2_MERGED_CHAIN_TOTAL: usize = 163_840;
@@ -992,7 +992,7 @@ pub(crate) fn stage2(args: &Args) -> Result<(), String> {
             aggregate_max_delta
         );
         println!(
-            "historical FP4 note: 9.765625e-4 was the pre-D8 stage-1 chain, measured with the retired B0 binary (phase1-b0-stage2-layer0-20261018T010919Z.log); on the merged chain the merged-head old-kernel binary and this binary write identical per-position lines (phase1-task3-diag-oldkernel-20261018T060534Z.log vs phase1-task3-diag-newkernel-20261018T060534Z.log), so the merged-chain expectation above is that old kernel's own measured number"
+            "historical FP4 note: 9.765625e-4 was the pre-ceil-rule stage-1 chain, measured with the retired B0 binary (phase1-b0-stage2-layer0-20261018T010919Z.log); on the merged chain the merged-head old-kernel binary and this binary write identical per-position lines (phase1-task3-diag-oldkernel-20261018T060534Z.log vs phase1-task3-diag-newkernel-20261018T060534Z.log), so the merged-chain expectation above is that old kernel's own measured number"
         );
         if !merged_chain {
             return Err(

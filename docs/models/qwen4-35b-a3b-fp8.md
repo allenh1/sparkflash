@@ -2,7 +2,7 @@
 
 Status: **served on the base at one rank.** The checkpoint is `Qwen/Qwen4-35B-A3B-FP8`
 (weight selector `qwen4-35b-a3b-fp8`, Apache-2.0), a `qwen4_moe` model. It has no model crate:
-the base builds it at load from the checkpoint's own description (decisions D162 to D166).
+the base builds it at load from the checkpoint's own description .
 
 ## The model
 
@@ -38,12 +38,12 @@ is no conversion step.
 The experts run GLM's block-scaled bodies, the dense projections the tiled BF16 row GEMV, the
 Gated DeltaNet and attention layers the bodies Qwen3.8 runs on the base. At one rank the
 projections of 16 MiB or more and the LM head are also held in the lossless packed form, beside
-their rows, and a decode step reads those copies on the tensor cores (D166, 2.8 GB;
+their rows, and a decode step reads those copies on the tensor cores (2.8 GB;
 `SPARKFLASH_WEIGHT_FORM=checkpoint` serves without them, to the same bits). The indexed
-attention layers attend over their picked positions on tensor cores (D167,
+attention layers attend over their picked positions on tensor cores (
 `token_attn_group_mma`; `SPARKFLASH_TYPED_ATTENTION=scalar` restores the scalar bodies' bits). The prompt projections take one BF16 plane of their inputs,
-which are BF16 values already, so the split's second chain is skipped to the same bits (D168,
-`SPARKFLASH_PREFILL_ACTIVATION=split` runs it). The indexer's pooled scores take the tensor cores too (D169,
+which are BF16 values already, so the split's second chain is skipped to the same bits (
+`SPARKFLASH_PREFILL_ACTIVATION=split` runs it). The indexer's pooled scores take the tensor cores too (
 `token_qsa_scores_mma`; `SPARKFLASH_TYPED_INDEX_SCORES=scalar` restores the scalar body's bits). A prompt chunk's n-gram
 embedding rows (about 65K random 128-byte reads from the 19 GiB table) are read on the prefill
 readers while the chunk before it runs, into one of two pinned buffers; read in line they idled
@@ -83,7 +83,7 @@ image's hash).
 ### Chat protocol
 
 The release builds its prompt from segments, not from a Jinja template, and the serve follows
-it (D164):
+it:
 
 - The prompt always opens with a system turn that states the reasoning effort: `xhigh`,
   `high`, `low` or `off`. The API's `reasoning_effort` folds onto those: `low` and `minimal`
@@ -114,21 +114,21 @@ one stream.
 |---|---|
 | Ready | about 65 s from the safetensors |
 | Plain decode (`SPARKFLASH_DRAFT=0`) | 32.7 tok/s |
-| Drafted decode, mean-fold entry (before D163) | 21.4 tok/s, accept length 1.07-1.26 |
-| Drafted decode, the producer's entry (D163) | 44.2 tok/s, accept length 1.95-2.44 |
-| Drafted decode, drafts scored against the E4M3 head copy (D165) | 48.0 tok/s, 2.22 tokens a step |
+| Drafted decode, mean-fold entry (before a draft stage entered through its own projection) | 21.4 tok/s, accept length 1.07-1.26 |
+| Drafted decode, the producer's entry | 44.2 tok/s, accept length 1.95-2.44 |
+| Drafted decode, drafts scored against the E4M3 head copy | 48.0 tok/s, 2.22 tokens a step |
 | Drafted decode, four drafts a step | 43.4 tok/s, 2.32 tokens a step |
-| Drafted decode, packed copies of the large projections (D166) | 48.6 tok/s (48.0 without them in the same build) |
-| Plain decode, packed copies (D166) | 33.4 tok/s |
+| Drafted decode, packed copies of the large projections | 48.6 tok/s (48.0 without them in the same build) |
+| Plain decode, packed copies | 33.4 tok/s |
 | Drafted against plain | identical on 6 of 6 turns |
 | Prompt, 7.6K tokens | 3.8 s (2.0K tok/s) |
 | Prompt, 30.4K tokens | 17.8 s (1.7K tok/s) |
-| Cold prose prompt, 8,132 tokens, scalar attention / tensor cores (D167) | 5.41 s / 4.61 s (1.76K tok/s) |
-| Cold prose prompt, 33,661 tokens, scalar attention / tensor cores (D167) | 23.24 s / 19.23 s (1.75K tok/s) |
-| Held-out NLL, 768 forced tokens, scalar / tensor cores (D167) | 1.4797 / 1.4849 (paired +0.0051 +- 0.0079) |
-| Cold prose prompt, 8,132 / 33,661 tokens, one BF16 plane (D168) | 4.46 s / 18.17 s (1.85K tok/s), same bits |
-| Cold prose prompt, 8,132 / 33,661 tokens, index scores on tensor cores (D169) | 4.31 s / 16.88 s (1.99K tok/s) |
-| Held-out NLL, 1,536 forced tokens after 9K-28K, scalar / tensor-core index scores (D169) | 1.6860 / 1.6875 (paired +0.0015 +- 0.0043) |
+| Cold prose prompt, 8,132 tokens, scalar attention / tensor cores | 5.41 s / 4.61 s (1.76K tok/s) |
+| Cold prose prompt, 33,661 tokens, scalar attention / tensor cores | 23.24 s / 19.23 s (1.75K tok/s) |
+| Held-out NLL, 768 forced tokens, scalar / tensor cores | 1.4797 / 1.4849 (paired +0.0051 +- 0.0079) |
+| Cold prose prompt, 8,132 / 33,661 tokens, one BF16 plane | 4.46 s / 18.17 s (1.85K tok/s), same bits |
+| Cold prose prompt, 8,132 / 33,661 tokens, index scores on tensor cores | 4.31 s / 16.88 s (1.99K tok/s) |
+| Held-out NLL, 1,536 forced tokens after 9K-28K, scalar / tensor-core index scores | 1.6860 / 1.6875 (paired +0.0015 +- 0.0043) |
 | Cold prose prompt, 8,132 / 33,661 tokens, each chunk's PLE rows read under the chunk before | 3.77 s / 14.65 s (2.30K tok/s), same bits |
 | Cold prose prompt, 8,132 / 33,661 tokens, the mix in the up projection's store (off / on, back to back) | 3.44 / 3.36 s, 13.98 / 13.45 s (2.50K tok/s), same bits (held-out paired diff 0, same top choice on every token) |
 | Cold prose prompt, 8,132 / 33,661 tokens, the experts' gate, up, SwiGLU and quantisation in one launch (off / on, back to back) | 3.39 / 3.15 s, 13.71 / 12.51 s (2.69K tok/s), same bits (held-out paired diff 0, same top choice on every token; greedy turns 6 of 6 identical) |
@@ -137,7 +137,7 @@ one stream.
 | Drafted decode, MTP / the DFlash 2 drafter, same build back to back | 51.0 / 55.7-56.1 tok/s, 2.28 / 2.32 tokens a step, both identical to plain on 6 of 6 turns |
 
 A drafted step's device time (47 ms with every launch timed, three rows), by the stage ledger
-after D166: 15.4 ms the 118 launches over packed copies (the large projections and the verify
+after the packed copies: 15.4 ms the 118 launches over packed copies (the large projections and the verify
 rows' head, 2.8 GB a step), 9.6 ms the routed experts (126 launches, each expert read once a
 step), 9.1 ms the 586 small BF16 projections (the residual mixers, the shared expert, the
 router, the key and value projections: about 1 GiB, most of the time launch and split overhead),

@@ -220,7 +220,7 @@ Every arm has one typed TOML profile:
 | thinkingmachines/Inkling-2-Small (NVFP4) | `models/profiles/inkling2_small.toml` |
 
 Each layout names its profile (`profile = "<file stem>"` in `models/layouts/*.toml`), and the
-serve installs that profile whole (doc 11 S3, D228). A profile opens with the registry model it
+serve installs that profile whole (doc 11 S3, D228: a profile states only what the serve applies). A profile opens with the registry model it
 configures, beside its family and weights:
 
 ```toml
@@ -266,7 +266,7 @@ default. A new alias needs a table row, not a new `match` arm.
 Issue #20's switches are typed the same way: `prefill.index_pack_append`
 (`SPARKFLASH_INDEX_PACK_APPEND`, on unless `0`, which is the re-pack A/B arm),
 `prefill.index_pack_dedupe`/`_log`/`_verify` (`SPARKFLASH_INDEX_PACK_DEDUPE|LOG|VERIFY`),
-`diagnostics.moe_plan_in_cta` (`SPARKFLASH_MOE_PLAN_INCTA`, the in-block A/B arm of D102),
+`diagnostics.moe_plan_in_cta` (`SPARKFLASH_MOE_PLAN_INCTA`, the in-block A/B arm of the once-per-stage grouping),
 `diagnostics.moe_dedup` (`SPARKFLASH_MOE_DEDUP`, `0` for the per-row arm),
 `diagnostics.moe_plan_stats` (`SPARKFLASH_MOE_PLAN_STATS`) and `diagnostics.moe_ids_dump`
 (`SPARKFLASH_MOE_IDS_DUMP`, a layer number). `sparkflash-kernels` does not depend on
@@ -387,7 +387,7 @@ entry names the converter its checkpoint goes through (DeepSeek's B12x converter
 GLM, Inkling, the Qwen releases and every family no entry names; Dory's arm reads its
 safetensors, so `convert` refuses it with nothing to convert).
 
-**A checkpoint no entry names** (doc 11 C3a, D205) serves on the base when the base takes it:
+**A checkpoint no entry names** (doc 11 C3a) serves on the base when the base takes it:
 its layout is a shipped or cached file, else one `sparkflash_ops::derived_layout` derives from
 its `config.json` and safetensors headers and registers for the process, and the base opens it
 when that layout plans and its description reads to the base's values
