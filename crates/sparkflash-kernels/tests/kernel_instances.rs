@@ -376,8 +376,8 @@ fn the_drafter_family_has_its_released_shape_and_a_second_shape() {
         .collect();
     assert_eq!(
         released.len(),
-        15,
-        "the released drafter cubin carries fifteen entries"
+        24,
+        "the released drafter cubin carries twenty-four entries"
     );
     for row in &released {
         assert_eq!(row.shapes["hidden"], 5120);

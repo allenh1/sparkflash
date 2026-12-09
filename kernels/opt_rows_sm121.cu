@@ -515,15 +515,22 @@ extern "C" __global__ void __launch_bounds__(OR_S_THREADS) opt_rows_mhc_seam(
 // together (one fn_w read from L2 per RB rows, and the 25 RB warp sums in one or_warp_sum_many).
 // opt_rows_mhc_tail: grid (rows), 256 threads; or_seam_tail per row over its 80 partials, every
 // row's tail on its own block at once. No tickets.
-template <uint32_t RB>
-__device__ __forceinline__ void or_seam_partials_rb(const float *__restrict__ stream_all, const float *in_pre_all,
+template <uint32_t RB, bool POST = false, bool RANKS = false>
+__device__ __forceinline__ void or_seam_partials_rb(const float *stream_all, const float *in_pre_all,
                                                     const float *__restrict__ fn_w, float *__restrict__ hc_rows_all,
                                                     float *partials_all, float *row_buf_all,
+                                                    const float *__restrict__ mix_all,
+                                                    const __nv_bfloat16 *__restrict__ delta_all,
+                                                    float *stream_out_all,
                                                     const uint32_t native_bf16, const uint32_t in_pre_stride,
-                                                    const uint32_t rows) {
+                                                    const uint32_t mix_stride, const uint32_t rows,
+                                                    const __nv_bfloat16 *__restrict__ gather_all = nullptr,
+                                                    const __nv_bfloat16 *__restrict__ own_all = nullptr,
+                                                    const uint32_t rank = 0u, const uint32_t world = 1u) {
     OPT_PDL_LAUNCH();
     __shared__ float xs[RB][OR_S_THREADS];
     __shared__ float red[RB][OR_S_WARPS][OR_S_PART_STRIDE];
+    __shared__ __nv_bfloat16 s_delta[RANKS ? RB : 1u][RANKS ? OR_S_COLS : 1u];
     const uint32_t t = threadIdx.x;
     const uint32_t lane = t & 31u;
     const uint32_t warp = t >> 5;
@@ -536,11 +543,75 @@ __device__ __forceinline__ void or_seam_partials_rb(const float *__restrict__ st
     for (uint32_t r = 0; r < OR_S_ROWS; ++r) w[r] = __ldg(fn_w + (uint64_t)r * OR_S_WIDTH + index);
     OPT_PDL_WAIT();
     float x[RB];
+    if constexpr (POST) {
 #pragma unroll
-    for (uint32_t j = 0; j < RB; ++j) {
-        x[j] = j < n ? stream_all[(uint64_t)(y0 + j) * OR_S_WIDTH + index] : 0.0f;
-        xs[j][t] = x[j];
-        if (hc_rows_all != nullptr && j < n) hc_rows_all[(uint64_t)(y0 + j) * OR_S_WIDTH + index] = x[j];
+        for (uint32_t j = 0; j < RB; ++j) {
+            xs[j][t] = j < n ? stream_all[(uint64_t)(y0 + j) * OR_S_WIDTH + index] : 0.0f;
+            if constexpr (RANKS) {
+                if (j < n && t < OR_S_COLS) {
+                    const uint64_t off = (uint64_t)(y0 + j) * OR_S_HIDDEN + bx * OR_S_COLS + t;
+                    float sum = 0.0f;
+                    for (uint32_t r = 0; r < world; ++r) {
+                        const float v = __bfloat162float(
+                            r == rank ? __ldg(own_all + off)
+                                      : __ldcg(gather_all + (uint64_t)r * rows * OR_S_HIDDEN + off));
+                        sum = __fadd_rn(sum, v);
+                    }
+                    s_delta[j][t] = __float2bfloat16_rn(sum);
+                }
+            }
+        }
+        __syncthreads();
+        const uint32_t copy = t / OR_S_COLS;
+        const uint32_t col_in_blk = t % OR_S_COLS;
+        const uint32_t col = bx * OR_S_COLS + col_in_blk;
+#pragma unroll
+        for (uint32_t j = 0; j < RB; ++j) {
+            if (j < n) {
+                const float *mix_table = mix_all + (uint64_t)(y0 + j) * mix_stride;
+                const float d = RANKS
+                    ? __bfloat162float(s_delta[j][col_in_blk])
+                    : __bfloat162float(delta_all[(uint64_t)(y0 + j) * OR_S_HIDDEN + col]);
+                const float post = mix_table[OR_S_HC + copy];
+                float value;
+                if (native_bf16 != 0u) {
+                    float comb_sum = 0.0f;
+#pragma unroll
+                    for (uint32_t s = 0; s < OR_S_HC; ++s) {
+                        comb_sum = __fadd_rn(
+                            comb_sum,
+                            __fmul_rn(mix_table[2u * OR_S_HC + s * OR_S_HC + copy], xs[j][s * OR_S_COLS + col_in_blk]));
+                    }
+                    value = or_bf16_round(__fadd_rn(__fmul_rn(post, d), comb_sum));
+                } else {
+                    float accumulated = __fmul_rn(post, d);
+#pragma unroll
+                    for (uint32_t s = 0; s < OR_S_HC; ++s) {
+                        accumulated = __fadd_rn(
+                            accumulated,
+                            __fmul_rn(mix_table[2u * OR_S_HC + s * OR_S_HC + copy], xs[j][s * OR_S_COLS + col_in_blk]));
+                    }
+                    value = accumulated;
+                }
+                x[j] = value;
+                stream_out_all[(uint64_t)(y0 + j) * OR_S_WIDTH + index] = value;
+            } else {
+                x[j] = 0.0f;
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (uint32_t j = 0; j < RB; ++j) {
+            xs[j][t] = x[j];
+            if (hc_rows_all != nullptr && j < n) hc_rows_all[(uint64_t)(y0 + j) * OR_S_WIDTH + index] = x[j];
+        }
+    } else {
+#pragma unroll
+        for (uint32_t j = 0; j < RB; ++j) {
+            x[j] = j < n ? stream_all[(uint64_t)(y0 + j) * OR_S_WIDTH + index] : 0.0f;
+            xs[j][t] = x[j];
+            if (hc_rows_all != nullptr && j < n) hc_rows_all[(uint64_t)(y0 + j) * OR_S_WIDTH + index] = x[j];
+        }
     }
     if constexpr (RB == 1u) {
         float v[32];
@@ -615,8 +686,37 @@ __device__ __forceinline__ void or_seam_partials_rb(const float *__restrict__ st
         const float *__restrict__ stream_all, const float *in_pre_all, const float *__restrict__ fn_w,   \
         float *__restrict__ hc_rows_all, float *partials_all, float *row_buf_all,                        \
         const uint32_t native_bf16, const uint32_t in_pre_stride, const uint32_t rows) {                 \
-        or_seam_partials_rb<RB>(stream_all, in_pre_all, fn_w, hc_rows_all, partials_all, row_buf_all,    \
-                                native_bf16, in_pre_stride, rows);                                       \
+        or_seam_partials_rb<RB, false>(stream_all, in_pre_all, fn_w, hc_rows_all, partials_all,          \
+                                       row_buf_all, nullptr, nullptr, nullptr, native_bf16,              \
+                                       in_pre_stride, 0u, rows);                                         \
+    }
+// The three post-fused instantiations' symbols: opt_rows_mhc_post_partials_rb1,
+// opt_rows_mhc_post_partials_rb2 and opt_rows_mhc_post_partials_rb4.
+#define OR_SEAM_POST_PARTIALS_RB(RB)                                                                     \
+    extern "C" __global__ void __launch_bounds__(OR_S_THREADS) opt_rows_mhc_post_partials_rb##RB(        \
+        const float *residual_all, const float *__restrict__ mix_all,                                    \
+        const __nv_bfloat16 *__restrict__ delta_all, float *stream_out_all,                              \
+        const float *in_pre_all, const float *__restrict__ fn_w, float *partials_all,                    \
+        float *row_buf_all, const uint32_t native_bf16, const uint32_t in_pre_stride,                    \
+        const uint32_t mix_stride, const uint32_t rows) {                                                \
+        or_seam_partials_rb<RB, true>(residual_all, in_pre_all, fn_w, nullptr, partials_all,             \
+                                      row_buf_all, mix_all, delta_all, stream_out_all, native_bf16,      \
+                                      in_pre_stride, mix_stride, rows);                                  \
+    }
+// The rank-sum post-fused instantiations: opt_rows_mhc_post_partials_ranks_rb1 and
+// opt_rows_mhc_post_partials_ranks_rb2.
+#define OR_SEAM_POST_PARTIALS_RANKS_RB(RB)                                                               \
+    extern "C" __global__ void __launch_bounds__(OR_S_THREADS) opt_rows_mhc_post_partials_ranks_rb##RB(  \
+        const float *residual_all, const float *__restrict__ mix_all,                                    \
+        const __nv_bfloat16 *__restrict__ gather_all, const __nv_bfloat16 *__restrict__ own_all,         \
+        float *stream_out_all, const float *in_pre_all, const float *__restrict__ fn_w,                  \
+        float *partials_all, float *row_buf_all, const uint32_t native_bf16,                             \
+        const uint32_t in_pre_stride, const uint32_t mix_stride, const uint32_t rows,                    \
+        const uint32_t rank, const uint32_t world) {                                                     \
+        or_seam_partials_rb<RB, true, true>(residual_all, in_pre_all, fn_w, nullptr, partials_all,       \
+                                            row_buf_all, mix_all, nullptr, stream_out_all, native_bf16,  \
+                                            in_pre_stride, mix_stride, rows, gather_all, own_all, rank,  \
+                                            world);                                                      \
     }
 #if defined(SPARK_INSTANCE_OPT_ROWS_MHC_PARTIALS_RB1_HIDDEN)
 OR_SEAM_PARTIALS_RB(1)
@@ -626,6 +726,21 @@ OR_SEAM_PARTIALS_RB(2)
 #endif
 #if defined(SPARK_INSTANCE_OPT_ROWS_MHC_PARTIALS_RB4_HIDDEN)
 OR_SEAM_PARTIALS_RB(4)
+#endif
+#if defined(SPARK_INSTANCE_OPT_ROWS_MHC_POST_PARTIALS_RB1_HIDDEN)
+OR_SEAM_POST_PARTIALS_RB(1)
+#endif
+#if defined(SPARK_INSTANCE_OPT_ROWS_MHC_POST_PARTIALS_RB2_HIDDEN)
+OR_SEAM_POST_PARTIALS_RB(2)
+#endif
+#if defined(SPARK_INSTANCE_OPT_ROWS_MHC_POST_PARTIALS_RB4_HIDDEN)
+OR_SEAM_POST_PARTIALS_RB(4)
+#endif
+#if defined(SPARK_INSTANCE_OPT_ROWS_MHC_POST_PARTIALS_RANKS_RB1_HIDDEN)
+OR_SEAM_POST_PARTIALS_RANKS_RB(1)
+#endif
+#if defined(SPARK_INSTANCE_OPT_ROWS_MHC_POST_PARTIALS_RANKS_RB2_HIDDEN)
+OR_SEAM_POST_PARTIALS_RANKS_RB(2)
 #endif
 
 #define OR_S_TAIL_THREADS 1024u
@@ -921,27 +1036,36 @@ extern "C" __global__ void __launch_bounds__(OR_DERIVE_THREADS) opt_bulk_seam_de
 }
 #endif
 
-// Row y: residual + y*WIDTH, mix + y*mix_stride, delta + y*dim, shared + y*dim, out + y*WIDTH.
-#if defined(SPARK_INSTANCE_OPT_ROWS_MHC_POST_HIDDEN)
-extern "C" __global__ void __launch_bounds__(128) opt_rows_mhc_post(
-    const float *residual_all,
-    const float *__restrict__ mix_all,
-    const __nv_bfloat16 *__restrict__ delta_all,
-    const float *__restrict__ shared_all,
-    float *stream_out_all,
-    const uint32_t native_bf16,
-    const uint32_t mix_stride) {
+template <bool RANKS>
+__device__ __forceinline__ void or_mhc_post_body(
+    const float *residual_all, const float *__restrict__ mix_all,
+    const __nv_bfloat16 *__restrict__ delta_all, const __nv_bfloat16 *__restrict__ gather_all,
+    const __nv_bfloat16 *__restrict__ own_all, const float *__restrict__ shared_all,
+    float *stream_out_all, const uint32_t native_bf16, const uint32_t mix_stride,
+    const uint32_t rank, const uint32_t world) {
     OPT_PDL_ENTRY();
     const uint32_t column = blockIdx.x * blockDim.x + threadIdx.x;
     if (column >= OR_S_HIDDEN) return;
     const uint32_t y = blockIdx.y;
+    const uint32_t rows = gridDim.y;
     const float *residual = residual_all + (uint64_t)y * OR_S_WIDTH;
     const float *mix_table = mix_all + (uint64_t)y * mix_stride;
-    const __nv_bfloat16 *delta = delta_all + (uint64_t)y * OR_S_HIDDEN;
     const float *shared = shared_all != nullptr ? shared_all + (uint64_t)y * OR_S_HIDDEN : nullptr;
     float *stream_out = stream_out_all + (uint64_t)y * OR_S_WIDTH;
     const uint32_t hc = OR_S_HC;
-    float x = __bfloat162float(delta[column]);
+    float x;
+    if constexpr (RANKS) {
+        const uint64_t off = (uint64_t)y * OR_S_HIDDEN + column;
+        float sum = 0.0f;
+        for (uint32_t r = 0; r < world; ++r) {
+            const float v = __bfloat162float(
+                r == rank ? own_all[off] : __ldcg(gather_all + (uint64_t)r * rows * OR_S_HIDDEN + off));
+            sum = __fadd_rn(sum, v);
+        }
+        x = __bfloat162float(__float2bfloat16_rn(sum));
+    } else {
+        x = __bfloat162float(delta_all[(uint64_t)y * OR_S_HIDDEN + column]);
+    }
     if (shared != nullptr) x = __fadd_rn(x, shared[column]);
     float r[OR_S_HC];
 #pragma unroll
@@ -964,6 +1088,37 @@ extern "C" __global__ void __launch_bounds__(128) opt_rows_mhc_post(
         stream_out[c * OR_S_HIDDEN + column] = value;
     }
 }
+
+// Row y: residual + y*WIDTH, mix + y*mix_stride, delta + y*dim, shared + y*dim, out + y*WIDTH.
+#if defined(SPARK_INSTANCE_OPT_ROWS_MHC_POST_HIDDEN)
+extern "C" __global__ void __launch_bounds__(128) opt_rows_mhc_post(
+    const float *residual_all,
+    const float *__restrict__ mix_all,
+    const __nv_bfloat16 *__restrict__ delta_all,
+    const float *__restrict__ shared_all,
+    float *stream_out_all,
+    const uint32_t native_bf16,
+    const uint32_t mix_stride) {
+    or_mhc_post_body<false>(residual_all, mix_all, delta_all, nullptr, nullptr, shared_all,
+                            stream_out_all, native_bf16, mix_stride, 0u, 1u);
+}
+#endif
+
+#if defined(SPARK_INSTANCE_OPT_ROWS_MHC_POST_RANKS_HIDDEN)
+extern "C" __global__ void __launch_bounds__(128) opt_rows_mhc_post_ranks(
+    const float *residual_all,
+    const float *__restrict__ mix_all,
+    const __nv_bfloat16 *__restrict__ gather_all,
+    const __nv_bfloat16 *__restrict__ own_all,
+    const float *__restrict__ shared_all,
+    float *stream_out_all,
+    const uint32_t native_bf16,
+    const uint32_t mix_stride,
+    const uint32_t rank,
+    const uint32_t world) {
+    or_mhc_post_body<true>(residual_all, mix_all, nullptr, gather_all, own_all, shared_all,
+                           stream_out_all, native_bf16, mix_stride, rank, world);
+}
 #endif
 
 // ---------------------------------------------------------------------------------------------
@@ -984,7 +1139,8 @@ __device__ __forceinline__ uint64_t or_row_lane(const uint64_t *row_tab, uint32_
     return row_tab == nullptr ? 0ull : __ldg(row_tab + 2u * y);
 }
 
-extern "C" __global__ void __launch_bounds__(256) opt_rows_kv(
+template <bool FUSE_Q, bool TREE = false>
+__device__ __forceinline__ void or_kv_body(
     const __nv_bfloat16 *__restrict__ latent_all,   // [rows][head_width]
     const __nv_bfloat16 *__restrict__ norm,
     const float eps,
@@ -1000,8 +1156,14 @@ extern "C" __global__ void __launch_bounds__(256) opt_rows_kv(
     const uint32_t rope_head_dim,
     const uint32_t p0,
     const uint64_t *__restrict__ row_tab,           // null, or the batched rows (cache null)
-    const uint32_t bf16_norm) {                     // round kv_norm's output to BF16 first
-    OPT_PDL_ENTRY();
+    const uint32_t bf16_norm,
+    __nv_bfloat16 *__restrict__ q_all = nullptr,
+    const uint32_t q_heads = 0u,
+    uint8_t *__restrict__ tree_codes = nullptr,
+    uint8_t *__restrict__ tree_scales = nullptr) {
+    if constexpr (!TREE) {
+        OPT_PDL_ENTRY();
+    }
     __shared__ float s_part[8];
     const uint32_t y = blockIdx.x;
     const uint32_t position = or_row_position(row_tab, p0, y);
@@ -1014,6 +1176,20 @@ extern "C" __global__ void __launch_bounds__(256) opt_rows_kv(
     const float *cos = cos_table + (uint64_t)position * rope_pairs;
     const float *sin = sin_table + (uint64_t)position * rope_pairs;
     __nv_bfloat16 *out = rotated_all + (uint64_t)y * head_width;
+    if constexpr (FUSE_Q) {
+        const uint32_t q_start = head_width - rope_head_dim;
+        const uint32_t q_total = q_heads * rope_pairs;
+        for (uint32_t idx = t; idx < q_total; idx += 256u) {
+            const uint32_t head = idx / rope_pairs;
+            const uint32_t pair = idx - head * rope_pairs;
+            __nv_bfloat16 *q_row = q_all + ((uint64_t)y * q_heads + head) * head_width + q_start;
+            const float a = __bfloat162float(q_row[2u * pair]);
+            const float b = __bfloat162float(q_row[2u * pair + 1u]);
+            const float c = __ldg(cos + pair), s = __ldg(sin + pair);
+            q_row[2u * pair] = __float2bfloat16_rn(__fadd_rn(__fmul_rn(a, c), -__fmul_rn(b, s)));
+            q_row[2u * pair + 1u] = __float2bfloat16_rn(__fadd_rn(__fmul_rn(a, s), __fmul_rn(b, c)));
+        }
+    }
     float sum = 0.0f;
     for (uint32_t p = t; p < pairs; p += 256u) {
         const uint32_t w = __ldg(row2 + p);
@@ -1057,9 +1233,16 @@ extern "C" __global__ void __launch_bounds__(256) opt_rows_kv(
     __syncthreads();
     // Window quantiser: one thread per 32-value block, the reference's serial amax and encode.
     const uint32_t blocks = head_width / 32u;
-    const uint32_t ring_slot = position % ring_rows;
-    uint8_t *codes = ring_codes + (uint64_t)ring_slot * head_width;
-    uint8_t *scales = ring_scales + (uint64_t)ring_slot * blocks;
+    uint8_t *codes;
+    uint8_t *scales;
+    if constexpr (TREE) {
+        codes = tree_codes + (uint64_t)y * head_width;
+        scales = tree_scales + (uint64_t)y * blocks;
+    } else {
+        const uint32_t ring_slot = position % ring_rows;
+        codes = ring_codes + (uint64_t)ring_slot * head_width;
+        scales = ring_scales + (uint64_t)ring_slot * blocks;
+    }
     if (t < blocks) {
         const uint32_t base = t * 32u;
         float amax = 0.0f;
@@ -1079,15 +1262,105 @@ extern "C" __global__ void __launch_bounds__(256) opt_rows_kv(
             codes[base + i] = spark_fp8_e4m3_encode(scaled);
         }
     }
-    if (cache != nullptr) {
-        const uint32_t slot = position % cache_rows;
-        __nv_bfloat16 *const k_out = cache + (size_t)slot * 2u * head_width;
-        __nv_bfloat16 *const v_out = k_out + head_width;
-        for (uint32_t index = t; index < head_width; index += 256u) {
-            k_out[index] = out[index];
-            v_out[index] = out[index];
+    if constexpr (!TREE) {
+        if (cache != nullptr) {
+            const uint32_t slot = position % cache_rows;
+            __nv_bfloat16 *const k_out = cache + (size_t)slot * 2u * head_width;
+            __nv_bfloat16 *const v_out = k_out + head_width;
+            for (uint32_t index = t; index < head_width; index += 256u) {
+                k_out[index] = out[index];
+                v_out[index] = out[index];
+            }
         }
     }
+}
+
+extern "C" __global__ void __launch_bounds__(256) opt_rows_kv(
+    const __nv_bfloat16 *__restrict__ latent_all,
+    const __nv_bfloat16 *__restrict__ norm,
+    const float eps,
+    const float *__restrict__ cos_table,
+    const float *__restrict__ sin_table,
+    __nv_bfloat16 *__restrict__ rotated_all,
+    uint8_t *__restrict__ ring_codes,
+    uint8_t *__restrict__ ring_scales,
+    __nv_bfloat16 *__restrict__ cache,
+    const uint32_t cache_rows,
+    const uint32_t ring_rows,
+    const uint32_t head_width,
+    const uint32_t rope_head_dim,
+    const uint32_t p0,
+    const uint64_t *__restrict__ row_tab,
+    const uint32_t bf16_norm) {
+    or_kv_body<false>(latent_all, norm, eps, cos_table, sin_table, rotated_all, ring_codes,
+                      ring_scales, cache, cache_rows, ring_rows, head_width, rope_head_dim, p0,
+                      row_tab, bf16_norm);
+}
+
+extern "C" __global__ void __launch_bounds__(256) opt_rows_kv_rope(
+    const __nv_bfloat16 *__restrict__ latent_all,
+    const __nv_bfloat16 *__restrict__ norm,
+    const float eps,
+    const float *__restrict__ cos_table,
+    const float *__restrict__ sin_table,
+    __nv_bfloat16 *__restrict__ rotated_all,
+    uint8_t *__restrict__ ring_codes,
+    uint8_t *__restrict__ ring_scales,
+    __nv_bfloat16 *__restrict__ cache,
+    const uint32_t cache_rows,
+    const uint32_t ring_rows,
+    const uint32_t head_width,
+    const uint32_t rope_head_dim,
+    const uint32_t p0,
+    const uint64_t *__restrict__ row_tab,
+    const uint32_t bf16_norm,
+    __nv_bfloat16 *__restrict__ q_all,
+    const uint32_t q_heads) {
+    or_kv_body<true>(latent_all, norm, eps, cos_table, sin_table, rotated_all, ring_codes,
+                     ring_scales, cache, cache_rows, ring_rows, head_width, rope_head_dim, p0,
+                     row_tab, bf16_norm, q_all, q_heads);
+}
+
+extern "C" __global__ void __launch_bounds__(256) opt_rows_tree_kv(
+    const __nv_bfloat16 *__restrict__ latent_all,
+    const __nv_bfloat16 *__restrict__ norm,
+    const float eps,
+    const float *__restrict__ cos_table,
+    const float *__restrict__ sin_table,
+    __nv_bfloat16 *__restrict__ rotated_all,
+    uint8_t *__restrict__ tree_codes,
+    uint8_t *__restrict__ tree_scales,
+    const uint32_t head_width,
+    const uint32_t rope_head_dim,
+    const uint32_t p0,
+    const uint64_t *__restrict__ row_tab,
+    const uint32_t bf16_norm) {
+    OPT_PDL_ENTRY();
+    or_kv_body<false, true>(latent_all, norm, eps, cos_table, sin_table, rotated_all, nullptr,
+                            nullptr, nullptr, 1u, 1u, head_width, rope_head_dim, p0, row_tab,
+                            bf16_norm, nullptr, 0u, tree_codes, tree_scales);
+}
+
+extern "C" __global__ void __launch_bounds__(256) opt_rows_tree_kv_rope(
+    const __nv_bfloat16 *__restrict__ latent_all,
+    const __nv_bfloat16 *__restrict__ norm,
+    const float eps,
+    const float *__restrict__ cos_table,
+    const float *__restrict__ sin_table,
+    __nv_bfloat16 *__restrict__ rotated_all,
+    uint8_t *__restrict__ tree_codes,
+    uint8_t *__restrict__ tree_scales,
+    const uint32_t head_width,
+    const uint32_t rope_head_dim,
+    const uint32_t p0,
+    const uint64_t *__restrict__ row_tab,
+    const uint32_t bf16_norm,
+    __nv_bfloat16 *__restrict__ q_all,
+    const uint32_t q_heads) {
+    OPT_PDL_ENTRY();
+    or_kv_body<true, true>(latent_all, norm, eps, cos_table, sin_table, rotated_all, nullptr,
+                           nullptr, nullptr, 1u, 1u, head_width, rope_head_dim, p0, row_tab,
+                           bf16_norm, q_all, q_heads, tree_codes, tree_scales);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1398,13 +1671,20 @@ __device__ __forceinline__ float or_a3_reduce16(float v[16], uint32_t lane) {
 // Scores: block (chunk, row), 8 warps; warp w scores heads 4 (w & 3) .. + 3 over the chunk's slots
 // first + 16 (w >> 2) .. + 15, four at a time, into scores[row][head][640] (-FLT_MAX where the
 // slot is not live).
-extern "C" __global__ void __launch_bounds__(256, 2) opt_rows_attn_scores(
+template <bool TREE = false>
+__device__ __forceinline__ void or_attn_scores_body(
     const __nv_bfloat16 *__restrict__ q_all, const uint8_t *__restrict__ kv_fp4,
     const uint8_t *__restrict__ kv_scales, const uint8_t *__restrict__ ring_codes,
     const uint8_t *__restrict__ ring_scales, const uint32_t *__restrict__ selected_all,
     float *__restrict__ scores_all, const uint32_t p0, const uint32_t ratio, const uint32_t topk,
-    const uint32_t selected_stride, const uint32_t ring_rows, const uint64_t *__restrict__ row_tab) {
-    OPT_PDL_ENTRY();
+    const uint32_t selected_stride, const uint32_t ring_rows, const uint64_t *__restrict__ row_tab,
+    const uint8_t *__restrict__ tree_codes = nullptr,
+    const uint8_t *__restrict__ tree_scales = nullptr,
+    const uint32_t *__restrict__ tree_anc = nullptr,
+    const uint32_t tree_p0 = 0u) {
+    if constexpr (!TREE) {
+        OPT_PDL_ENTRY();
+    }
     const uint32_t y = blockIdx.y;
     const uint32_t position = or_row_position(row_tab, p0, y);
     ring_codes += or_row_lane(row_tab, y);
@@ -1464,13 +1744,29 @@ extern "C" __global__ void __launch_bounds__(256, 2) opt_rows_attn_scores(
         for (uint32_t u = 0; u < 4; ++u) {
             const uint32_t slot = s0 + u;
             const uint32_t candidate = s_cand[slot - first];
-            live[u] = slot < union_total && !(slot >= window_rows && candidate > position);
+            const uint32_t cand_limit = TREE ? (position + 64u) : position;
+            live[u] = slot < union_total && !(slot >= window_rows && candidate > cand_limit);
             raw[u] = make_uint4(0u, 0u, 0u, 0u);
             scale[u] = 127u;
             if (live[u]) {
                 if (slot < window_rows) {
-                    raw[u] = __ldg(reinterpret_cast<const uint4 *>(window_codes + (uint64_t)slot * OR_A_LATENT) + lane);
-                    scale[u] = window_scales[(uint64_t)slot * OR_A_WSCALES + (lane >> 1)];
+                    const uint32_t cand_pos = window_start + slot;
+                    if constexpr (TREE) {
+                        if (cand_pos >= tree_p0) {
+                            const uint32_t anc = tree_anc[y * 16u + (cand_pos - tree_p0)];
+                            raw[u] = __ldg(reinterpret_cast<const uint4 *>(
+                                tree_codes + (uint64_t)anc * OR_A_LATENT) + lane);
+                            scale[u] = tree_scales[(uint64_t)anc * OR_A_WSCALES + (lane >> 1)];
+                        } else {
+                            raw[u] = __ldg(reinterpret_cast<const uint4 *>(
+                                window_codes + (uint64_t)slot * OR_A_LATENT) + lane);
+                            scale[u] = window_scales[(uint64_t)slot * OR_A_WSCALES + (lane >> 1)];
+                        }
+                    } else {
+                        raw[u] = __ldg(reinterpret_cast<const uint4 *>(
+                            window_codes + (uint64_t)slot * OR_A_LATENT) + lane);
+                        scale[u] = window_scales[(uint64_t)slot * OR_A_WSCALES + (lane >> 1)];
+                    }
                 } else {
                     const uint2 packed = __ldg(reinterpret_cast<const uint2 *>(kv_fp4 + (uint64_t)candidate * (OR_A_LATENT / 2u)) + lane);
                     raw[u] = make_uint4(packed.x, packed.y, 0u, 0u);
@@ -1498,6 +1794,30 @@ extern "C" __global__ void __launch_bounds__(256, 2) opt_rows_attn_scores(
         if ((lane & 1u) == 0u && slot < union_total)
             scores[(h0 + h) * OR_A_MAX_ATTENDED + slot] = live[u] ? sum * SPARK_M4_MLA_SCORE_SCALE : -3.402823466e38f;
     }
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) opt_rows_attn_scores(
+    const __nv_bfloat16 *__restrict__ q_all, const uint8_t *__restrict__ kv_fp4,
+    const uint8_t *__restrict__ kv_scales, const uint8_t *__restrict__ ring_codes,
+    const uint8_t *__restrict__ ring_scales, const uint32_t *__restrict__ selected_all,
+    float *__restrict__ scores_all, const uint32_t p0, const uint32_t ratio, const uint32_t topk,
+    const uint32_t selected_stride, const uint32_t ring_rows, const uint64_t *__restrict__ row_tab) {
+    or_attn_scores_body<false>(q_all, kv_fp4, kv_scales, ring_codes, ring_scales, selected_all,
+                               scores_all, p0, ratio, topk, selected_stride, ring_rows, row_tab);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) opt_rows_tree_attn_scores(
+    const __nv_bfloat16 *__restrict__ q_all, const uint8_t *__restrict__ kv_fp4,
+    const uint8_t *__restrict__ kv_scales, const uint8_t *__restrict__ ring_codes,
+    const uint8_t *__restrict__ ring_scales, const uint32_t *__restrict__ selected_all,
+    float *__restrict__ scores_all, const uint32_t p0, const uint32_t ratio, const uint32_t topk,
+    const uint32_t selected_stride, const uint32_t ring_rows, const uint64_t *__restrict__ row_tab,
+    const uint8_t *__restrict__ tree_codes, const uint8_t *__restrict__ tree_scales,
+    const uint32_t *__restrict__ tree_anc, const uint32_t tree_p0) {
+    OPT_PDL_ENTRY();
+    or_attn_scores_body<true>(q_all, kv_fp4, kv_scales, ring_codes, ring_scales, selected_all,
+                              scores_all, p0, ratio, topk, selected_stride, ring_rows, row_tab,
+                              tree_codes, tree_scales, tree_anc, tree_p0);
 }
 
 // Softmax: block (head, row). opt_rows_attn's max over the slots, probabilities p = exp(score -
@@ -1601,15 +1921,25 @@ __device__ __forceinline__ void or_a3_value_step(uint32_t raw, uint32_t scale, c
 
 // Values: block (split, row), 8 warps = opt_rows_attn's 8 warps; a lane holds channels
 // 64 split + 2 lane, + 1 for all sixteen heads. Warp w accumulates its slots w, w + 8, ... in
-// order; the window slots (all live) come first, then the selected ones.
-extern "C" __global__ void __launch_bounds__(256) opt_rows_attn_values(
+// order; the window slots (all live) come first, then the selected ones. When FUSE_ROPE is set,
+// also applies inverse RoPE on tail channels and optional in-place MXFP8 rounding in SMEM.
+template <bool FUSE_ROPE, bool TREE = false>
+__device__ __forceinline__ void or_attn_values_body(
     const uint8_t *__restrict__ kv_fp4, const uint8_t *__restrict__ kv_scales,
     const uint8_t *__restrict__ ring_codes, const uint8_t *__restrict__ ring_scales,
     const uint32_t *__restrict__ selected_all, const float *__restrict__ probs_all,
     const float *__restrict__ ssum_all, __nv_bfloat16 *__restrict__ out_all, const uint32_t p0,
     const uint32_t ratio, const uint32_t topk, const uint32_t selected_stride, const uint32_t ring_rows,
-    const uint64_t *__restrict__ row_tab) {
-    OPT_PDL_ENTRY();
+    const uint64_t *__restrict__ row_tab,
+    const float *__restrict__ cos_table = nullptr, const float *__restrict__ sin_table = nullptr,
+    const uint32_t rope_head_dim = 0u, const uint32_t fp8_round = 0u,
+    const uint8_t *__restrict__ tree_codes = nullptr,
+    const uint8_t *__restrict__ tree_scales = nullptr,
+    const uint32_t *__restrict__ tree_anc = nullptr,
+    const uint32_t tree_p0 = 0u) {
+    if constexpr (!TREE) {
+        OPT_PDL_ENTRY();
+    }
     constexpr uint32_t CPB = 64u;
     const uint32_t y = blockIdx.y;
     const uint32_t position = or_row_position(row_tab, p0, y);
@@ -1660,25 +1990,42 @@ extern "C" __global__ void __launch_bounds__(256) opt_rows_attn_values(
 
     // Window slots warp, warp + 8, ... < window_rows.
     uint32_t slot = warp;
-    for (; slot + (OR_A3_UV - 1u) * OR_A_WARPS < window_rows; slot += OR_A3_UV * OR_A_WARPS) {
-        uint32_t raw[OR_A3_UV], scale[OR_A3_UV];
+    if constexpr (!TREE) {
+        for (; slot + (OR_A3_UV - 1u) * OR_A_WARPS < window_rows; slot += OR_A3_UV * OR_A_WARPS) {
+            uint32_t raw[OR_A3_UV], scale[OR_A3_UV];
 #pragma unroll
-        for (uint32_t u = 0; u < OR_A3_UV; ++u) {
-            const uint32_t s = slot + u * OR_A_WARPS;
-            raw[u] = __ldg(reinterpret_cast<const uint16_t *>(window_codes + (uint64_t)s * OR_A_LATENT + c0));
-            scale[u] = window_scales[(uint64_t)s * OR_A_WSCALES + c0 / 32u];
+            for (uint32_t u = 0; u < OR_A3_UV; ++u) {
+                const uint32_t s = slot + u * OR_A_WARPS;
+                raw[u] = __ldg(reinterpret_cast<const uint16_t *>(window_codes + (uint64_t)s * OR_A_LATENT + c0));
+                scale[u] = window_scales[(uint64_t)s * OR_A_WSCALES + c0 / 32u];
+            }
+#pragma unroll
+            for (uint32_t u = 0; u < OR_A3_UV; ++u) or_a3_value_step<true>(raw[u], scale[u], s_buf + (slot + u * OR_A_WARPS) * OR_A3_HEADS, acc);
         }
-#pragma unroll
-        for (uint32_t u = 0; u < OR_A3_UV; ++u) or_a3_value_step<true>(raw[u], scale[u], s_buf + (slot + u * OR_A_WARPS) * OR_A3_HEADS, acc);
     }
     for (; slot < window_rows; slot += OR_A_WARPS) {
-        const uint32_t raw = __ldg(reinterpret_cast<const uint16_t *>(window_codes + (uint64_t)slot * OR_A_LATENT + c0));
-        or_a3_value_step<true>(raw, window_scales[(uint64_t)slot * OR_A_WSCALES + c0 / 32u], s_buf + slot * OR_A3_HEADS, acc);
+        const uint32_t cand_pos = window_start + slot;
+        uint32_t raw, sc;
+        if constexpr (TREE) {
+            if (cand_pos >= tree_p0) {
+                const uint32_t anc = tree_anc[y * 16u + (cand_pos - tree_p0)];
+                raw = __ldg(reinterpret_cast<const uint16_t *>(tree_codes + (uint64_t)anc * OR_A_LATENT + c0));
+                sc = tree_scales[(uint64_t)anc * OR_A_WSCALES + c0 / 32u];
+            } else {
+                raw = __ldg(reinterpret_cast<const uint16_t *>(window_codes + (uint64_t)slot * OR_A_LATENT + c0));
+                sc = window_scales[(uint64_t)slot * OR_A_WSCALES + c0 / 32u];
+            }
+        } else {
+            raw = __ldg(reinterpret_cast<const uint16_t *>(window_codes + (uint64_t)slot * OR_A_LATENT + c0));
+            sc = window_scales[(uint64_t)slot * OR_A_WSCALES + c0 / 32u];
+        }
+        or_a3_value_step<true>(raw, sc, s_buf + slot * OR_A3_HEADS, acc);
     }
     // Selected slots: a non-live one (candidate past the position) is skipped, as in opt_rows_attn.
+    const uint32_t cand_limit = TREE ? (position + 64u) : position;
     bool all_live = true;
     for (uint32_t s = slot + lane * OR_A_WARPS; s < union_total + 31u * OR_A_WARPS; s += 32u * OR_A_WARPS)
-        if (s < union_total && s_candidates[s - window_rows] > position) all_live = false;
+        if (s < union_total && s_candidates[s - window_rows] > cand_limit) all_live = false;
     all_live = __all_sync(0xffffffffu, all_live);
     if (all_live && slot + (OR_A3_UV - 1u) * OR_A_WARPS < union_total) {
         // Software-pipelined: the next group's loads are in flight while this group accumulates.
@@ -1703,7 +2050,7 @@ extern "C" __global__ void __launch_bounds__(256) opt_rows_attn_values(
     }
     for (; slot < union_total; slot += OR_A_WARPS) {
         const uint32_t candidate = s_candidates[slot - window_rows];
-        if (candidate > position) continue;
+        if (candidate > cand_limit) continue;
         const uint32_t raw = __ldg(kv_fp4 + (uint64_t)candidate * (OR_A_LATENT / 2u) + c0 / 2u);
         or_a3_value_step<false>(raw, kv_scales[(uint64_t)candidate * OR_A_KSCALES + c0 / 16u], s_buf + slot * OR_A3_HEADS, acc);
     }
@@ -1718,12 +2065,432 @@ extern "C" __global__ void __launch_bounds__(256) opt_rows_attn_values(
     }
     __syncthreads();
     const float *ssum = ssum_all + y * OR_A3_HEADS;
-    for (uint32_t i = t; i < OR_A3_HEADS * CPB; i += 256u) {
-        const uint32_t h = i / CPB, c = i % CPB;
-        float total = s_red[0][h][c];
+    if constexpr (!FUSE_ROPE) {
+        for (uint32_t i = t; i < OR_A3_HEADS * CPB; i += 256u) {
+            const uint32_t h = i / CPB, c = i % CPB;
+            float total = s_red[0][h][c];
 #pragma unroll
-        for (uint32_t w = 1; w < OR_A_WARPS; ++w) total += s_red[w][h][c];
-        out[(uint64_t)h * OR_A_LATENT + cb + c] = __float2bfloat16_rn(total / __ldcg(ssum + h));
+            for (uint32_t w = 1; w < OR_A_WARPS; ++w) total += s_red[w][h][c];
+            out[(uint64_t)h * OR_A_LATENT + cb + c] = __float2bfloat16_rn(total / __ldcg(ssum + h));
+        }
+    } else {
+        float (*s_out)[CPB] = reinterpret_cast<float (*)[CPB]>(s_buf + OR_A_WARPS * OR_A3_HEADS * CPB);
+        for (uint32_t i = t; i < OR_A3_HEADS * CPB; i += 256u) {
+            const uint32_t h = i / CPB, c = i % CPB;
+            float total = s_red[0][h][c];
+#pragma unroll
+            for (uint32_t w = 1; w < OR_A_WARPS; ++w) total += s_red[w][h][c];
+            s_out[h][c] = or_bf16_round(total / __ldcg(ssum + h));
+        }
+        __syncthreads();
+        const uint32_t tail = OR_A_LATENT - rope_head_dim;
+        if (rope_head_dim > 0u && cb + CPB > tail) {
+            const uint32_t pairs = rope_head_dim >> 1u;
+            const float *cos = cos_table + (uint64_t)position * pairs;
+            const float *sin = sin_table + (uint64_t)position * pairs;
+            const float sign = -1.0f;
+            for (uint32_t i = t; i < OR_A3_HEADS * (CPB / 2u); i += 256u) {
+                const uint32_t h = i / (CPB / 2u);
+                const uint32_t c2 = (i % (CPB / 2u)) * 2u;
+                const uint32_t gc = cb + c2;
+                if (gc >= tail && gc < OR_A_LATENT) {
+                    const uint32_t pair = (gc - tail) >> 1u;
+                    const float a = s_out[h][c2];
+                    const float b = s_out[h][c2 + 1u];
+                    const float cv = __ldg(cos + pair), sv = __ldg(sin + pair);
+                    const float first = __fadd_rn(__fmul_rn(a, cv), -__fmul_rn(sign, __fmul_rn(b, sv)));
+                    const float second = __fadd_rn(__fmul_rn(sign, __fmul_rn(a, sv)), __fmul_rn(b, cv));
+                    s_out[h][c2] = or_bf16_round(first);
+                    s_out[h][c2 + 1u] = or_bf16_round(second);
+                }
+            }
+            __syncthreads();
+        }
+        if (fp8_round != 0u) {
+            constexpr uint32_t BLKS_PER_HEAD = CPB / SPARK_M4_QUANT_BLOCK;
+            for (uint32_t m = warp; m < OR_A3_HEADS * BLKS_PER_HEAD; m += OR_A_WARPS) {
+                const uint32_t h = m / BLKS_PER_HEAD;
+                const uint32_t blk_c = (m % BLKS_PER_HEAD) * SPARK_M4_QUANT_BLOCK;
+                const float value = s_out[h][blk_c + lane];
+                float amax = value < 0.0f ? -value : value;
+#pragma unroll
+                for (int offset = 16; offset > 0; offset >>= 1) {
+                    const float other = __shfl_xor_sync(0xFFFFFFFFu, amax, offset);
+                    amax = other > amax ? other : amax;
+                }
+                const float scale = spark_ue8m0_decode(spark_act_quant_scale_code(amax));
+                float scaled = __fdiv_rn(value, scale);
+                scaled = scaled > SPARK_M4_ACT_E4M3_MAX ? SPARK_M4_ACT_E4M3_MAX : scaled;
+                scaled = scaled < -SPARK_M4_ACT_E4M3_MAX ? -SPARK_M4_ACT_E4M3_MAX : scaled;
+                out[(uint64_t)h * OR_A_LATENT + cb + blk_c + lane] =
+                    __float2bfloat16_rn(__fmul_rn(spark_fp8_e4m3_decode(spark_fp8_e4m3_encode(scaled)), scale));
+            }
+        } else {
+            for (uint32_t i = t; i < OR_A3_HEADS * CPB; i += 256u) {
+                const uint32_t h = i / CPB, c = i % CPB;
+                out[(uint64_t)h * OR_A_LATENT + cb + c] = __float2bfloat16_rn(s_out[h][c]);
+            }
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) opt_rows_attn_values(
+    const uint8_t *__restrict__ kv_fp4, const uint8_t *__restrict__ kv_scales,
+    const uint8_t *__restrict__ ring_codes, const uint8_t *__restrict__ ring_scales,
+    const uint32_t *__restrict__ selected_all, const float *__restrict__ probs_all,
+    const float *__restrict__ ssum_all, __nv_bfloat16 *__restrict__ out_all, const uint32_t p0,
+    const uint32_t ratio, const uint32_t topk, const uint32_t selected_stride, const uint32_t ring_rows,
+    const uint64_t *__restrict__ row_tab) {
+    or_attn_values_body<false>(kv_fp4, kv_scales, ring_codes, ring_scales, selected_all, probs_all,
+                               ssum_all, out_all, p0, ratio, topk, selected_stride, ring_rows,
+                               row_tab);
+}
+
+extern "C" __global__ void __launch_bounds__(256) opt_rows_attn_values_rope(
+    const uint8_t *__restrict__ kv_fp4, const uint8_t *__restrict__ kv_scales,
+    const uint8_t *__restrict__ ring_codes, const uint8_t *__restrict__ ring_scales,
+    const uint32_t *__restrict__ selected_all, const float *__restrict__ probs_all,
+    const float *__restrict__ ssum_all, __nv_bfloat16 *__restrict__ out_all, const uint32_t p0,
+    const uint32_t ratio, const uint32_t topk, const uint32_t selected_stride, const uint32_t ring_rows,
+    const uint64_t *__restrict__ row_tab, const float *__restrict__ cos_table,
+    const float *__restrict__ sin_table, const uint32_t rope_head_dim, const uint32_t fp8_round) {
+    or_attn_values_body<true>(kv_fp4, kv_scales, ring_codes, ring_scales, selected_all, probs_all,
+                              ssum_all, out_all, p0, ratio, topk, selected_stride, ring_rows,
+                              row_tab, cos_table, sin_table, rope_head_dim, fp8_round);
+}
+
+extern "C" __global__ void __launch_bounds__(256) opt_rows_tree_attn_values(
+    const uint8_t *__restrict__ kv_fp4, const uint8_t *__restrict__ kv_scales,
+    const uint8_t *__restrict__ ring_codes, const uint8_t *__restrict__ ring_scales,
+    const uint32_t *__restrict__ selected_all, const float *__restrict__ probs_all,
+    const float *__restrict__ ssum_all, __nv_bfloat16 *__restrict__ out_all, const uint32_t p0,
+    const uint32_t ratio, const uint32_t topk, const uint32_t selected_stride, const uint32_t ring_rows,
+    const uint64_t *__restrict__ row_tab,
+    const uint8_t *__restrict__ tree_codes, const uint8_t *__restrict__ tree_scales,
+    const uint32_t *__restrict__ tree_anc, const uint32_t tree_p0) {
+    OPT_PDL_ENTRY();
+    or_attn_values_body<false, true>(kv_fp4, kv_scales, ring_codes, ring_scales, selected_all,
+                                     probs_all, ssum_all, out_all, p0, ratio, topk, selected_stride,
+                                     ring_rows, row_tab, nullptr, nullptr, 0u, 0u, tree_codes,
+                                     tree_scales, tree_anc, tree_p0);
+}
+
+extern "C" __global__ void __launch_bounds__(256) opt_rows_tree_attn_values_rope(
+    const uint8_t *__restrict__ kv_fp4, const uint8_t *__restrict__ kv_scales,
+    const uint8_t *__restrict__ ring_codes, const uint8_t *__restrict__ ring_scales,
+    const uint32_t *__restrict__ selected_all, const float *__restrict__ probs_all,
+    const float *__restrict__ ssum_all, __nv_bfloat16 *__restrict__ out_all, const uint32_t p0,
+    const uint32_t ratio, const uint32_t topk, const uint32_t selected_stride, const uint32_t ring_rows,
+    const uint64_t *__restrict__ row_tab, const float *__restrict__ cos_table,
+    const float *__restrict__ sin_table, const uint32_t rope_head_dim, const uint32_t fp8_round,
+    const uint8_t *__restrict__ tree_codes, const uint8_t *__restrict__ tree_scales,
+    const uint32_t *__restrict__ tree_anc, const uint32_t tree_p0) {
+    OPT_PDL_ENTRY();
+    or_attn_values_body<true, true>(kv_fp4, kv_scales, ring_codes, ring_scales, selected_all,
+                                    probs_all, ssum_all, out_all, p0, ratio, topk, selected_stride,
+                                    ring_rows, row_tab, cos_table, sin_table, rope_head_dim,
+                                    fp8_round, tree_codes, tree_scales, tree_anc, tree_p0);
+}
+
+// Commits the accepted win_len KV vectors ([0..win_len]) from per-layer tree scratch to the
+// canonical kv_ring across all n_layers simultaneously. Grid (win_len, n_layers), block 256.
+extern "C" __global__ void __launch_bounds__(256) opt_rows_tree_commit_kv(
+    const uint8_t *__restrict__ tree_codes,
+    const uint8_t *__restrict__ tree_scales,
+    uint8_t *__restrict__ ring_codes_0,
+    uint8_t *__restrict__ ring_scales_0,
+    const uint32_t *__restrict__ win_orig,
+    const uint32_t *__restrict__ win_compact,
+    const uint32_t split_layer,
+    const uint32_t p0,
+    const uint32_t ring_rows,
+    const uint32_t head_width,
+    const uint64_t layer_ring_stride) {
+    OPT_PDL_ENTRY();
+    const uint32_t i = blockIdx.x;
+    const uint32_t layer = blockIdx.y;
+    const uint32_t node = (layer <= split_layer) ? win_orig[i] : win_compact[i];
+    const uint32_t dst_slot = (p0 + i) % ring_rows;
+    const uint32_t blocks = head_width >> 5u;
+    const uint64_t src_base = (uint64_t)(layer * 16u + node) * head_width;
+    const uint64_t src_sbase = (uint64_t)(layer * 16u + node) * blocks;
+    const uint64_t layer_off = (uint64_t)layer * layer_ring_stride;
+    const uint32_t t = threadIdx.x;
+    for (uint32_t idx = t; idx < head_width; idx += 256u) {
+        ring_codes_0[layer_off + (uint64_t)dst_slot * head_width + idx] = tree_codes[src_base + idx];
+    }
+    if (t < blocks) {
+        ring_scales_0[layer_off + (uint64_t)dst_slot * blocks + t] = tree_scales[src_sbase + t];
+    }
+}
+
+// Compacts winning rows [win_nodes[0..win_len]] of an f32 tensor or ring (e.g. draft.taps in place
+// sequentially with dst_is_ring=0, or seam_ring wkv/wgate with dst_is_ring=1). Grid (n_groups),
+// block 256 so sequential i = 0..win_len-1 stays race-free for in-place monotonic win_nodes[i] >= i.
+extern "C" __global__ void __launch_bounds__(256) opt_rows_tree_commit_rows(
+    const float *__restrict__ src,
+    float *__restrict__ dst,
+    const uint32_t *__restrict__ win_nodes,
+    const uint32_t win_len,
+    const uint32_t row_floats,
+    const uint64_t src_grp_stride,
+    const uint64_t dst_grp_stride,
+    const uint32_t p0,
+    const uint32_t dst_ring_rows,
+    const uint32_t dst_is_ring) {
+    OPT_PDL_ENTRY();
+    const uint32_t grp = blockIdx.x;
+    const float *sg = src + (uint64_t)grp * src_grp_stride;
+    float *dg = dst + (uint64_t)grp * dst_grp_stride;
+    const uint32_t t = threadIdx.x;
+    for (uint32_t i = 0; i < win_len; ++i) {
+        const uint32_t src_r = win_nodes[i];
+        const uint32_t dst_r = dst_is_ring != 0u ? ((p0 + i) % dst_ring_rows) : i;
+        if (src != dst || src_r != dst_r) {
+            const uint64_t sb = (uint64_t)src_r * row_floats;
+            const uint64_t db = (uint64_t)dst_r * row_floats;
+            for (uint32_t c = t; c < row_floats; c += 256u) {
+                dg[db + c] = sg[sb + c];
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// Batch-score the per-row D1 tree extra ancestor index keys [base_comp .. reach(row)) for all
+// `n` tree rows in one launch: grid (n), block 256. Bit-identical arithmetic and rounding to
+// opt_select_scores. `extra_slots` has shape [n][16] holding key slot indices in `keys`.
+extern "C" __global__ void __launch_bounds__(256) opt_rows_tree_idx_extra(
+    const float *__restrict__ q_index,
+    const float *__restrict__ keys,
+    const float *__restrict__ weights,
+    float *__restrict__ scores,
+    const uint64_t *__restrict__ row_tab,
+    const uint32_t *__restrict__ extra_slots,
+    const uint32_t ratio,
+    const uint32_t base_comp,
+    const uint32_t score_stride,
+    const uint32_t heads,
+    const uint32_t head_dim) {
+    OPT_PDL_ENTRY();
+    const uint32_t row = blockIdx.x;
+    const uint32_t position = static_cast<uint32_t>(row_tab[2u * row + 1u]);
+    const uint32_t reach = (position + 1u) / ratio;
+    if (reach <= base_comp) return;
+    const uint32_t raw_extra = reach - base_comp;
+    const uint32_t n_extra = raw_extra < 16u ? raw_extra : 16u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t h_end = heads < 128u ? heads : 128u;
+    __shared__ float s_c[128];
+    const float *q_row = q_index + (uint64_t)row * heads * head_dim;
+    const float *w_row = weights + (uint64_t)row * heads;
+    float *out_row = scores + (uint64_t)row * score_stride;
+    const uint32_t *row_slots = extra_slots + (uint64_t)row * 16u;
+    for (uint32_t k = 0u; k < n_extra; ++k) {
+        const uint32_t slot = row_slots[k];
+        const float *key = keys + (uint64_t)slot * head_dim;
+        for (uint32_t head = warp; head < h_end; head += 8u) {
+            const float *q = q_row + (uint64_t)head * head_dim;
+            float acc = 0.0f;
+            for (uint32_t d = lane; d < head_dim; d += 32u) {
+                acc = fmaf(q[d], key[d], acc);
+            }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                acc += __shfl_xor_sync(0xffffffffu, acc, o);
+            }
+            if (lane == 0u) {
+                const float raw = or_bf16_round(acc);
+                s_c[head] = raw > 0.0f ? or_bf16_round(__fmul_rn(raw, w_row[head])) : 0.0f;
+            }
+        }
+        __syncthreads();
+        if (threadIdx.x == 0u) {
+            float sum = 0.0f;
+            for (uint32_t head = 0u; head < h_end; ++head) {
+                sum = __fadd_rn(sum, s_c[head]);
+            }
+            out_row[base_comp + k] = or_bf16_round(sum);
+        }
+        __syncthreads();
+    }
+}
+
+// Remap selected expanded store rows in `selected_all[row]` for temporary D1 tree ancestor
+// groups `[base_comp .. reach(row))` onto their isolated tree group slots `remap_slots`.
+// Grid (n), block 256; `remap_slots` has shape [n][16].
+extern "C" __global__ void __launch_bounds__(256) opt_rows_tree_remap_selected(
+    uint32_t *__restrict__ selected_all,
+    const uint32_t selected_stride,
+    const uint64_t *__restrict__ row_tab,
+    const uint32_t ratio,
+    const uint32_t base_comp,
+    const uint32_t *__restrict__ remap_slots,
+    const uint32_t count) {
+    OPT_PDL_ENTRY();
+    const uint32_t row = blockIdx.x;
+    const uint32_t position = static_cast<uint32_t>(row_tab[2u * row + 1u]);
+    const uint32_t reach = (position + 1u) / ratio;
+    if (reach <= base_comp) return;
+    const uint32_t raw_extra = reach - base_comp;
+    const uint32_t n_extra = raw_extra < 16u ? raw_extra : 16u;
+    const uint32_t *row_remap = remap_slots + (uint64_t)row * 16u;
+    uint32_t *sel = selected_all + (uint64_t)row * selected_stride;
+    for (uint32_t i = threadIdx.x; i < count; i += 256u) {
+        const uint32_t v = sel[i];
+        if (v == 0xffffffffu) continue;
+        const uint32_t g = v / ratio;
+        if (g >= base_comp && (g - base_comp) < n_extra) {
+            sel[i] = row_remap[g - base_comp] * ratio + (v - g * ratio);
+        }
+    }
+}
+
+// D3 Funnel verification: score candidate (parent_row, global_tok_id) edges against the residual
+// collapsed over hc, normed by head_norm, dotted with the owner rank's head_weight row. Non-owner
+// ranks write (0, 0) so all ranks sum identically over the exchange. Grid (n_edges), block 256.
+extern "C" __global__ void __launch_bounds__(256) opt_rows_funnel_scores(
+    const float *__restrict__ stream,
+    const __nv_bfloat16 *__restrict__ head_norm,
+    const __nv_bfloat16 *__restrict__ head_weight,
+    const uint32_t *__restrict__ edges,      // [n_edges][2]: {parent_row, global_tok_id}
+    const uint32_t vocab_per_rank,
+    const uint32_t rank,
+    const uint32_t hc,
+    const float eps,
+    float *__restrict__ out_scores) {        // [n_edges][2]: {logit, cosine}
+    OPT_PDL_ENTRY();
+    const uint32_t e = blockIdx.x;
+    const uint32_t parent = edges[2u * e];
+    const uint32_t tok = edges[2u * e + 1u];
+    const uint32_t owner = tok / vocab_per_rank;
+    const uint32_t t = threadIdx.x;
+    if (owner != rank) {
+        if (t == 0u) {
+            out_scores[2u * e] = 0.0f;
+            out_scores[2u * e + 1u] = 0.0f;
+        }
+        return;
+    }
+    __shared__ float s_x[OR_ROWS_HIDDEN];
+    __shared__ float s_part[8];
+    const uint32_t lane = t & 31u;
+    const uint32_t warp = t >> 5;
+    const float *base = stream + (uint64_t)parent * hc * OR_ROWS_HIDDEN;
+    const float inv_hc = 1.0f / (float)hc;
+    float ssq = 0.0f;
+    for (uint32_t c = t; c < OR_ROWS_HIDDEN; c += 256u) {
+        float x = 0.0f;
+        for (uint32_t h = 0; h < hc; ++h) x += base[(uint64_t)h * OR_ROWS_HIDDEN + c];
+        x *= inv_hc;
+        s_x[c] = x;
+        ssq = fmaf(x, x, ssq);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) ssq += __shfl_xor_sync(0xffffffffu, ssq, o);
+    if (lane == 0u) s_part[warp] = ssq;
+    __syncthreads();
+    if (t == 0u) {
+        float tot = s_part[0];
+        for (uint32_t w = 1; w < 8u; ++w) tot += s_part[w];
+        s_part[0] = rsqrtf(tot / (float)OR_ROWS_HIDDEN + eps);
+    }
+    __syncthreads();
+    const float inv_rms = s_part[0];
+    const uint32_t local_tok = tok - owner * vocab_per_rank;
+    const __nv_bfloat16 *w = head_weight + (uint64_t)local_tok * OR_ROWS_HIDDEN;
+    float dot = 0.0f, x2 = 0.0f, w2 = 0.0f;
+    for (uint32_t c = t; c < OR_ROWS_HIDDEN; c += 256u) {
+        const float nx = s_x[c] * inv_rms * __bfloat162float(head_norm[c]);
+        const float wv = __bfloat162float(w[c]);
+        dot = fmaf(nx, wv, dot);
+        x2 = fmaf(nx, nx, x2);
+        w2 = fmaf(wv, wv, w2);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        dot += __shfl_xor_sync(0xffffffffu, dot, o);
+        x2 += __shfl_xor_sync(0xffffffffu, x2, o);
+        w2 += __shfl_xor_sync(0xffffffffu, w2, o);
+    }
+    __shared__ float s_dot[8], s_x2[8], s_w2[8];
+    if (lane == 0u) {
+        s_dot[warp] = dot;
+        s_x2[warp] = x2;
+        s_w2[warp] = w2;
+    }
+    __syncthreads();
+    if (t == 0u) {
+        float d = 0.0f, xx = 0.0f, ww = 0.0f;
+        for (uint32_t w_i = 0; w_i < 8u; ++w_i) {
+            d += s_dot[w_i];
+            xx += s_x2[w_i];
+            ww += s_w2[w_i];
+        }
+        out_scores[2u * e] = d;
+        out_scores[2u * e + 1u] = d * rsqrtf(fmaxf(xx * ww, 1e-12f));
+    }
+}
+
+// Compact live verified/tree rows [kept_map[0..keep_n]] in place across all active layer buffers
+// synchronously after D3 funnel truncation. Grid 48, block 256; each CTA owns a disjoint column
+// range and walks i = 0..keep_n sequentially so in-place compaction (kept_map[i] >= i) has zero
+// cross-CTA hazards.
+extern "C" __global__ void __launch_bounds__(256) opt_rows_funnel_compact(
+    float *__restrict__ stream,
+    float *__restrict__ ffn_mix,
+    uint16_t *__restrict__ moe_reduced,
+    uint16_t *__restrict__ sum_gather,
+    uint32_t *__restrict__ selected,
+    uint32_t *__restrict__ masks,
+    const uint32_t *__restrict__ kept_map,
+    const uint32_t keep_n,
+    const uint32_t old_n,
+    const uint32_t hc,
+    const uint32_t dim,
+    const uint32_t mix_rows,
+    const uint32_t world,
+    const uint32_t selected_stride,
+    const uint32_t mask_words) {
+    OPT_PDL_ENTRY();
+    const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t stride = gridDim.x * blockDim.x;
+    const uint64_t stream_row = (uint64_t)hc * dim;
+    for (uint32_t i = 0; i < keep_n; ++i) {
+        const uint32_t src_r = kept_map[i];
+        if (src_r != i) {
+            for (uint32_t c = tid; c < stream_row; c += stride) {
+                stream[(uint64_t)i * stream_row + c] = stream[(uint64_t)src_r * stream_row + c];
+            }
+            for (uint32_t c = tid; c < mix_rows; c += stride) {
+                ffn_mix[(uint64_t)i * mix_rows + c] = ffn_mix[(uint64_t)src_r * mix_rows + c];
+            }
+            for (uint32_t c = tid; c < dim; c += stride) {
+                moe_reduced[(uint64_t)i * dim + c] = moe_reduced[(uint64_t)src_r * dim + c];
+            }
+            for (uint32_t c = tid; c < selected_stride; c += stride) {
+                selected[(uint64_t)i * selected_stride + c] =
+                    selected[(uint64_t)src_r * selected_stride + c];
+            }
+            if (masks != nullptr && mask_words > 0u) {
+                for (uint32_t c = tid; c < mask_words; c += stride) {
+                    masks[(uint64_t)i * mask_words + c] = masks[(uint64_t)src_r * mask_words + c];
+                }
+            }
+        }
+    }
+    if (sum_gather != nullptr && world > 0u) {
+        for (uint32_t r = 0; r < world; ++r) {
+            const uint16_t *sg = sum_gather + (uint64_t)r * old_n * dim;
+            uint16_t *dg = sum_gather + (uint64_t)r * keep_n * dim;
+            for (uint32_t i = 0; i < keep_n; ++i) {
+                const uint32_t src_r = kept_map[i];
+                for (uint32_t c = tid; c < dim; c += stride) {
+                    dg[(uint64_t)i * dim + c] = sg[(uint64_t)src_r * dim + c];
+                }
+            }
+        }
     }
 }
 
@@ -2474,6 +3241,269 @@ extern "C" __global__ void __launch_bounds__(OR_LM_THREADS) opt_head_screen_exac
 }
 #endif
 
+// Shared FP8 tiled vocabulary screen (opt_head_screen_fp8t_*): builds E4M3 codes + ue8m0
+// scales in the exact [tile][kb][128][32] layout that DSpark's opt_mma_head_fp8t_f32o reads,
+// letting HeadScreen and DSpark share one ~163 MiB vocab table instead of holding separate copies.
+#if defined(SPARK_INSTANCE_OPT_HEAD_SCREEN_FP8T_BUILD_HIDDEN)
+extern "C" __global__ void __launch_bounds__(256) opt_head_screen_fp8t_build(
+    const __nv_bfloat16 *__restrict__ w, uint8_t *__restrict__ codes, uint8_t *__restrict__ scales,
+    float *__restrict__ coef, const uint32_t vocab) {
+    OPT_PDL_ENTRY();
+    __shared__ float s_red[8];
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint64_t row = blockIdx.x;
+    const uint64_t tile = row >> 7;
+    const uint32_t col = (uint32_t)row & 127u;
+    const __nv_bfloat16 *src = w + row * OHS_HIDDEN;
+    float ss_err = 0.0f;
+    float ss_w = 0.0f;
+    for (uint32_t b = warp; b < OHS_KB; b += 8u) {
+        const uint64_t at = (tile * OHS_KB + b) * OHS_TILE + col;
+        if (row >= vocab) {
+            codes[at * 32u + lane] = 0u;
+            if (lane == 0u) scales[at] = 0u;
+            continue;
+        }
+        const float v = ohs_bf16(src + b * 32u + lane);
+        float amax = fabsf(v);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        const uint8_t scale = spark_act_quant_scale_code(amax);
+        const float s_val = spark_ue8m0_decode(scale);
+        const uint8_t code = spark_fp8_e4m3_encode(v * (1.0f / s_val));
+        codes[at * 32u + lane] = code;
+        if (lane == 0u) scales[at] = scale;
+        float qf[4];
+        or_e4m3x4((uint32_t)code, qf);
+        const float v_hat = qf[0] * s_val;
+        const float err = v - v_hat;
+        ss_err = fmaf(err, err, ss_err);
+        ss_w = fmaf(v_hat, v_hat, ss_w);
+    }
+    ss_err = ohs_block_sum(ss_err, s_red);
+    ss_w = ohs_block_sum(ss_w, s_red);
+    if (threadIdx.x == 0u) {
+        const bool ok = row < vocab && ss_w < OHS_SS_MAX && ss_err < OHS_SS_MAX;
+        const float w_err = row >= vocab ? 0.0f : (ok ? sqrtf(ss_err) * 1.005f + 1e-12f : OHS_INF);
+        const float w_norm = row >= vocab ? 0.0f : (ok ? sqrtf(ss_w) * 1.005f + 1e-12f : OHS_INF);
+        *reinterpret_cast<float4 *>(coef + 4u * row) = make_float4(w_err, w_norm, 0.0f, 0.0f);
+    }
+}
+#endif
+
+#if defined(SPARK_INSTANCE_OPT_HEAD_SCREEN_FP8T_ROWS_HIDDEN)
+extern "C" __global__ void __launch_bounds__(256) opt_head_screen_fp8t_rows(
+    const __nv_bfloat16 *__restrict__ hidden, uint8_t *__restrict__ act,
+    uint8_t *__restrict__ act_scales, float *__restrict__ meta) {
+    OPT_PDL_ENTRY();
+    __shared__ float s_red[8];
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t y = blockIdx.x;
+    const __nv_bfloat16 *src = hidden + (uint64_t)y * OHS_HIDDEN;
+    uint8_t *dst_c = act + (uint64_t)y * OHS_HIDDEN;
+    uint8_t *dst_s = act_scales + (uint64_t)y * OHS_KB;
+    float ss_a = 0.0f;
+    float ss_da = 0.0f;
+    for (uint32_t b = warp; b < OHS_KB; b += 8u) {
+        const float v = ohs_bf16(src + b * 32u + lane);
+        float amax = fabsf(v);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        const uint8_t scale = spark_act_quant_scale_code(amax);
+        const float s_val = spark_ue8m0_decode(scale);
+        const uint8_t code = spark_fp8_e4m3_encode(v * (1.0f / s_val));
+        dst_c[b * 32u + lane] = code;
+        if (lane == 0u) dst_s[b] = scale;
+        float qf[4];
+        or_e4m3x4((uint32_t)code, qf);
+        const float da = v - qf[0] * s_val;
+        ss_a = fmaf(v, v, ss_a);
+        ss_da = fmaf(da, da, ss_da);
+    }
+    ss_a = ohs_block_sum(ss_a, s_red);
+    ss_da = ohs_block_sum(ss_da, s_red);
+    if (threadIdx.x == 0u) {
+        const bool usable = ss_a < OHS_SS_MAX && ss_da < OHS_SS_MAX;
+        const float a_norm = usable ? sqrtf(ss_a) * 1.005f + 1e-12f : OHS_INF;
+        const float da_norm = usable ? sqrtf(ss_da) * 1.005f + 1e-12f : OHS_INF;
+        *reinterpret_cast<float4 *>(meta + 4u * y) = make_float4(a_norm, da_norm, 0.0f, 0.0f);
+    }
+}
+#endif
+
+#if defined(SPARK_INSTANCE_OPT_HEAD_SCREEN_FP8T_MMA_HIDDEN)
+extern "C" __global__ void __launch_bounds__(256) opt_head_screen_fp8t_mma(
+    const uint8_t *__restrict__ act, const uint8_t *__restrict__ act_scales,
+    const float *__restrict__ meta, const uint8_t *__restrict__ codes,
+    const uint8_t *__restrict__ w_scales, const float *__restrict__ coef,
+    float *__restrict__ upper, float *__restrict__ tile_lo, const uint32_t vocab,
+    const uint32_t rows, const float inv_t, const uint64_t seed, const uint32_t pos0,
+    const uint32_t id_base, const uint32_t *__restrict__ row_params) {
+    OPT_PDL_LAUNCH();
+    __shared__ __align__(16) uint8_t s_w[OHS_STAGES][OHS_W_BYTES];
+    __shared__ __align__(16) uint8_t s_ws[OHS_STAGES][OHS_TILE];
+    __shared__ __align__(16) uint8_t s_a[OHS_STAGES][OHS_ROWS * 32u];
+    __shared__ __align__(16) uint8_t s_as[OHS_STAGES][OHS_ROWS];
+    __shared__ float s_lo[8][OHS_ROWS];
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+    const uint32_t y0 = blockIdx.x * OHS_ROWS;
+    const uint32_t tile = blockIdx.y;
+    const uint32_t tiles = gridDim.y;
+    const uint32_t n0 = tile * OHS_TILE;
+    const uint32_t live = min(OHS_ROWS, rows - y0);
+    const uint32_t row_tiles = (live + 15u) >> 4;
+    const uint8_t *w_tile = codes + (uint64_t)tile * OHS_KB * OHS_W_BYTES;
+    const uint8_t *ws_tile = w_scales + (uint64_t)tile * OHS_KB * OHS_TILE;
+
+    const uint32_t c_row = tid >> 1;
+    const uint32_t c_half = tid & 1u;
+    const uint32_t a_row = tid >> 1;
+    const uint32_t a_half = tid & 1u;
+    const bool a_live = tid < OHS_ROWS * 2u && y0 + a_row < rows;
+    const uint8_t *a_src = act + (uint64_t)(a_live ? y0 + a_row : 0u) * OHS_HIDDEN + a_half * 16u;
+    auto load_w = [&](uint32_t kb) {
+        const uint32_t slot = kb % OHS_STAGES;
+        om_cp16(om_smem(&s_w[slot][ohs_off(c_row, c_half)]), w_tile + (uint64_t)kb * OHS_W_BYTES + tid * 16u, true);
+        if (tid < OHS_TILE / 16u) {
+            om_cp16(om_smem(&s_ws[slot][tid * 16u]), ws_tile + (uint64_t)kb * OHS_TILE + tid * 16u, true);
+        }
+    };
+    auto load_a = [&](uint32_t kb) {
+        const uint32_t slot = kb % OHS_STAGES;
+        if (tid < OHS_ROWS * 2u) {
+            om_cp16(om_smem(&s_a[slot][ohs_off(a_row, a_half)]), a_src + kb * 32u, a_live);
+        }
+        if (tid < OHS_ROWS) {
+            s_as[slot][tid] = y0 + tid < rows ? __ldg(act_scales + (uint64_t)(y0 + tid) * OHS_KB + kb) : 0u;
+        }
+    };
+
+    float acc[2][2][4];
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < 2; ++j)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) acc[i][j][e] = 0.0f;
+
+#pragma unroll
+    for (uint32_t kb = 0; kb + 1u < OHS_STAGES; ++kb) load_w(kb);
+    OPT_PDL_WAIT();
+#pragma unroll
+    for (uint32_t kb = 0; kb + 1u < OHS_STAGES; ++kb) {
+        load_a(kb);
+        om_commit();
+    }
+    for (uint32_t kb = 0; kb < OHS_KB; ++kb) {
+        om_wait<OHS_STAGES - 2u>();
+        __syncthreads();
+        if (kb + OHS_STAGES - 1u < OHS_KB) {
+            load_w(kb + OHS_STAGES - 1u);
+            load_a(kb + OHS_STAGES - 1u);
+        }
+        om_commit();
+        const uint32_t slot = kb % OHS_STAGES;
+        uint32_t b[2][2];
+        {
+            const uint32_t n = warp * 16u + 8u * (lane >> 4) + (lane & 7u);
+            om_ldsm4(om_smem(&s_w[slot][ohs_off(n, (lane >> 3) & 1u)]), b[0][0], b[0][1], b[1][0], b[1][1]);
+        }
+#pragma unroll
+        for (uint32_t mt = 0; mt < 2u; ++mt) {
+            if (mt < row_tiles) {
+                const uint32_t row = mt * 16u + (lane & 7u) + ((lane >> 3) & 1u) * 8u;
+                uint32_t af[4];
+                om_ldsm4(om_smem(&s_a[slot][ohs_off(row, lane >> 4)]), af[0], af[1], af[2], af[3]);
+                const uint32_t sfa = s_as[slot][mt * 16u + (lane >> 2) + 8u * (lane & 1u)];
+#pragma unroll
+                for (uint32_t nt = 0; nt < 2u; ++nt) {
+                    const uint32_t sfb = s_ws[slot][warp * 16u + nt * 8u + (lane >> 2)];
+                    om_mma_e4m3(acc[mt][nt], af, b[nt][0], b[nt][1], sfa, sfb);
+                }
+            }
+        }
+    }
+    om_wait<0>();
+
+    const uint32_t g = lane >> 2;
+    const uint32_t q = lane & 3u;
+    const uint32_t v0 = n0 + warp * 16u + 2u * q;
+    float4 c[2][2];
+#pragma unroll
+    for (uint32_t nt = 0; nt < 2u; ++nt)
+#pragma unroll
+        for (uint32_t e = 0; e < 2u; ++e) {
+            const uint32_t v = v0 + nt * 8u + e;
+            c[nt][e] = v < vocab ? __ldg(reinterpret_cast<const float4 *>(coef) + v) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+    float best[2][2];
+#pragma unroll
+    for (uint32_t mt = 0; mt < 2u; ++mt) {
+#pragma unroll
+        for (uint32_t half = 0; half < 2u; ++half) {
+            best[mt][half] = -OHS_INF;
+            const uint32_t y = y0 + mt * 16u + g + 8u * half;
+            if (mt >= row_tiles || y >= rows) continue;
+            const float4 row_meta = *reinterpret_cast<const float4 *>(meta + 4u * y);
+            const OhsNoise noise = ohs_noise(y, inv_t, seed, pos0, row_params);
+            const bool tempered = noise.inv_t > 0.0f && noise.inv_t < OHS_INF;
+            const bool row_bad = !(row_meta.x < OHS_INF);
+#pragma unroll
+            for (uint32_t nt = 0; nt < 2u; ++nt) {
+#pragma unroll
+                for (uint32_t e = 0; e < 2u; ++e) {
+                    const uint32_t v = v0 + nt * 8u + e;
+                    if (v >= vocab) continue;
+                    const float p = acc[mt][nt][2u * half + e];
+                    const bool bad = row_bad || !(c[nt][e].x < OHS_INF) || !(p == p);
+                    const float bound = c[nt][e].x * row_meta.x + c[nt][e].y * row_meta.y +
+                                        1e-4f * c[nt][e].y * row_meta.x + 1e-12f;
+                    float hi = bad ? OHS_INF : p + bound;
+                    float lower = bad ? -OHS_INF : p - bound;
+                    if (noise.inv_t != 0.0f) {
+                        if (!bad && tempered) {
+                            const float gn = opt_sample_gumbel(noise.seed, noise.pos, id_base + v);
+                            hi = fmaf(hi, noise.inv_t, gn);
+                            lower = fmaf(lower, noise.inv_t, gn);
+                        } else {
+                            hi = OHS_INF;
+                            lower = -OHS_INF;
+                        }
+                    }
+                    upper[(uint64_t)y * vocab + v] = hi;
+                    if (lower > best[mt][half]) best[mt][half] = lower;
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (uint32_t mt = 0; mt < 2u; ++mt) {
+#pragma unroll
+        for (uint32_t half = 0; half < 2u; ++half) {
+#pragma unroll
+            for (int o = 1; o < 4; o <<= 1) {
+                const float other = __shfl_xor_sync(0xffffffffu, best[mt][half], o);
+                if (other > best[mt][half]) best[mt][half] = other;
+            }
+            if (q == 0u) s_lo[warp][mt * 16u + g + 8u * half] = best[mt][half];
+        }
+    }
+    __syncthreads();
+    if (tid < live) {
+        float m = s_lo[0][tid];
+#pragma unroll
+        for (uint32_t k = 1; k < 8u; ++k)
+            if (s_lo[k][tid] > m) m = s_lo[k][tid];
+        tile_lo[(uint64_t)(y0 + tid) * tiles + tile] = m;
+    }
+}
+#endif
+
 // ---------------------------------------------------------------------------------------------
 // Truncated sampling (top-k / top-p): one row's slice statistics for the host cut.
 // ---------------------------------------------------------------------------------------------
@@ -2617,19 +3647,36 @@ extern "C" __global__ void __launch_bounds__(OR_TOPC_THREADS) opt_rows_topc(
 // waits on it and nothing it reads is written during the run.
 extern "C" __global__ void opt_rows_prefetch_l2(
     const uint64_t a0, const uint64_t n0, const uint64_t a1, const uint64_t n1,
-    const uint64_t a2, const uint64_t n2, const uint64_t a3, const uint64_t n3) {
+    const uint64_t a2, const uint64_t n2, const uint64_t a3, const uint64_t n3,
+    const volatile unsigned long long *ctrl, const uint64_t seq, const uint32_t poll_mask,
+    const uint32_t abort_idx) {
     const uint64_t address[4] = {a0, a1, a2, a3};
     const uint64_t length[4] = {n0, n1, n2, n3};
-    constexpr uint64_t CHUNK = 32768u;
+    constexpr uint64_t CHUNK = 8192u;
+    const uint32_t lane = threadIdx.x;
+    const uint64_t tid = (uint64_t)blockIdx.x * blockDim.x + lane;
+    const uint64_t stride = (uint64_t)gridDim.x * blockDim.x;
+    auto rdma_done = [&]() -> bool {
+        if (ctrl == nullptr) return false;
+        const bool here = ((poll_mask & (1u << lane)) == 0u) || ctrl[lane] >= seq;
+        if (__all_sync(0xffffffffu, here)) return true;
+        bool aborted = false;
+        if (lane == 0u && ctrl[abort_idx] != 0ull) aborted = true;
+        return __any_sync(0xffffffffu, aborted);
+    };
 #pragma unroll
     for (int s = 0; s < 4; ++s) {
         // Rounded inward to 16 bytes, so the prefetch never touches bytes outside the span.
         const uint64_t begin = (address[s] + 15ull) & ~15ull;
         const uint64_t end = (address[s] + length[s]) & ~15ull;
         if (end <= begin) continue;
-        for (uint64_t at = begin + threadIdx.x * CHUNK; at < end; at += blockDim.x * CHUNK) {
-            const uint32_t bytes = (uint32_t)(end - at < CHUNK ? end - at : CHUNK);
-            asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(at), "r"(bytes) : "memory");
+        for (uint64_t base = begin; base < end; base += stride * CHUNK) {
+            if (rdma_done()) return;
+            const uint64_t at = base + tid * CHUNK;
+            if (at < end) {
+                const uint32_t bytes = (uint32_t)(end - at < CHUNK ? end - at : CHUNK);
+                asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(at), "r"(bytes) : "memory");
+            }
         }
     }
 }
@@ -3017,10 +4064,10 @@ extern "C" __global__ void __launch_bounds__(256) opt_rows_prologue_bf16(
 // takes w2's act_quant, 32-value blocks with ue8m0 scales and E4M3 codes. Each output is the code's
 // value times its scale, exact in f32, so w2's f32-activation GEMV reads the quantised activation.
 // A warp's 32 lanes are one block: `inter` (rows * cols) and each row's cols are whole blocks.
-#if defined(SPARK_INSTANCE_OPT_ROWS_SHARED_SWIGLU_HIDDEN)
-extern "C" __global__ void __launch_bounds__(256) opt_rows_shared_swiglu(
-    const void *__restrict__ gate_in, const void *__restrict__ up_in, float *__restrict__ out,
-    const float limit, const uint32_t inter, const uint32_t released) {
+template <bool FP8_OUT>
+__device__ __forceinline__ void or_shared_swiglu_body(
+    const void *__restrict__ gate_in, const void *__restrict__ up_in, void *__restrict__ out,
+    uint8_t *__restrict__ scales_out, const float limit, const uint32_t inter, const uint32_t released) {
     OPT_PDL_ENTRY();
     const uint32_t index = blockIdx.x * blockDim.x + threadIdx.x;
     if (index >= inter) return;
@@ -3038,9 +4085,11 @@ extern "C" __global__ void __launch_bounds__(256) opt_rows_shared_swiglu(
     }
     const float silu = __fdiv_rn(g, __fadd_rn(1.0f, expf(-g)));
     const float value = __fmul_rn(silu, u);
-    if (released == 0u) {
-        out[index] = value;
-        return;
+    if constexpr (!FP8_OUT) {
+        if (released == 0u) {
+            reinterpret_cast<float *>(out)[index] = value;
+            return;
+        }
     }
     const float h = or_bf16_round(value);
     float amax = h < 0.0f ? -h : h;
@@ -3049,11 +4098,33 @@ extern "C" __global__ void __launch_bounds__(256) opt_rows_shared_swiglu(
         const float other = __shfl_xor_sync(0xFFFFFFFFu, amax, offset);
         amax = other > amax ? other : amax;
     }
-    const float scale = spark_ue8m0_decode(spark_act_quant_scale_code(amax));
+    const uint8_t scale_code = spark_act_quant_scale_code(amax);
+    const float scale = spark_ue8m0_decode(scale_code);
     float scaled = __fdiv_rn(h, scale);
     scaled = scaled > SPARK_M4_ACT_E4M3_MAX ? SPARK_M4_ACT_E4M3_MAX : scaled;
     scaled = scaled < -SPARK_M4_ACT_E4M3_MAX ? -SPARK_M4_ACT_E4M3_MAX : scaled;
-    out[index] = __fmul_rn(spark_fp8_e4m3_decode(spark_fp8_e4m3_encode(scaled)), scale);
+    const uint8_t code = spark_fp8_e4m3_encode(scaled);
+    if constexpr (FP8_OUT) {
+        reinterpret_cast<uint8_t *>(out)[index] = code;
+        if ((threadIdx.x & 31u) == 0u) scales_out[index >> 5] = scale_code;
+    } else {
+        reinterpret_cast<float *>(out)[index] = __fmul_rn(spark_fp8_e4m3_decode(code), scale);
+    }
+}
+
+#if defined(SPARK_INSTANCE_OPT_ROWS_SHARED_SWIGLU_HIDDEN)
+extern "C" __global__ void __launch_bounds__(256) opt_rows_shared_swiglu(
+    const void *__restrict__ gate_in, const void *__restrict__ up_in, float *__restrict__ out,
+    const float limit, const uint32_t inter, const uint32_t released) {
+    or_shared_swiglu_body<false>(gate_in, up_in, out, nullptr, limit, inter, released);
+}
+#endif
+
+#if defined(SPARK_INSTANCE_OPT_ROWS_SHARED_SWIGLU_FP8_HIDDEN)
+extern "C" __global__ void __launch_bounds__(256) opt_rows_shared_swiglu_fp8(
+    const void *__restrict__ gate_in, const void *__restrict__ up_in, uint8_t *__restrict__ codes_out,
+    uint8_t *__restrict__ scales_out, const float limit, const uint32_t inter) {
+    or_shared_swiglu_body<true>(gate_in, up_in, codes_out, scales_out, limit, inter, 1u);
 }
 #endif
 

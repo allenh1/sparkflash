@@ -842,6 +842,7 @@ const fn sm121(
 /// first, and a DeepSeek entry is canonical for every part DeepSeek implements. Exactly one entry
 /// per (part, target, image) is allowed; an operation that needs a different shape rule gets its
 /// own [Part] identity rather than a second entry for the same image.
+#[allow(long_running_const_eval)]
 pub const CATALOGUE: &[PartKernel] = &[
     sm121(
         Part::Embedding,
@@ -867,6 +868,7 @@ pub const CATALOGUE: &[PartKernel] = &[
             deepseek_sym("opt_rmsnorm_bf16", &[Precision::Bf16, Precision::F32]),
             deepseek_sym("opt_k_norm_rows", &[Precision::Bf16, Precision::F32]),
             deepseek_sym("k_norm_f32_to_bf16", &[Precision::Bf16, Precision::F32]),
+            deepseek_sym("opt_rmsnorm_quant_bf16", &[Precision::Bf16, Precision::F32]),
         ],
         true,
     ),
@@ -912,6 +914,9 @@ pub const CATALOGUE: &[PartKernel] = &[
             // The device reduction the forward's uncertified head path launches when the
             // certified screen is unavailable: four rank shards folded to one logit row.
             deepseek_sym("lm_head_reduce_sm121", &[Precision::F32, Precision::Bf16]),
+            deepseek_sym("opt_head_screen_fp8t_build", &[Precision::Bf16, Precision::MxFp8]),
+            deepseek_sym("opt_head_screen_fp8t_rows", &[Precision::Bf16, Precision::MxFp8]),
+            deepseek_sym("opt_head_screen_fp8t_mma", &[Precision::MxFp8, Precision::F32]),
         ],
         true,
     ),
@@ -974,6 +979,14 @@ pub const CATALOGUE: &[PartKernel] = &[
             // compressed view, the same arithmetic without the sequence entry's batching.
             deepseek_sym(
                 "flash_mla_csa2_sm121",
+                &[Precision::Bf16, Precision::Fp8E4M3, Precision::MxFp8],
+            ),
+            deepseek_sym(
+                "opt_rows_kv_rope",
+                &[Precision::Bf16, Precision::Fp8E4M3, Precision::MxFp8],
+            ),
+            deepseek_sym(
+                "opt_rows_attn_values_rope",
                 &[Precision::Bf16, Precision::Fp8E4M3, Precision::MxFp8],
             ),
         ],
@@ -1464,6 +1477,9 @@ pub const CATALOGUE: &[PartKernel] = &[
             // The untiled MXFP8 wo_a fallback beside the BF16-activation native path above.
             deepseek_sym("b12x_mxfp8_wo_a_sm121", &[Precision::MxFp8])
                 .decoding(StoredFormat::MXFP8_TILED_32),
+            deepseek_sym("opt_gemv_mma_bf16a_fp8q_m1", &[Precision::MxFp8]),
+            deepseek_sym("opt_gemv_mma_bf16a_fp8q_m2", &[Precision::MxFp8]),
+            deepseek_sym("opt_gemv_mma_fp8a_f32o_m1", &[Precision::MxFp8]),
         ],
         true,
     ),
@@ -1685,6 +1701,10 @@ pub const CATALOGUE: &[PartKernel] = &[
             deepseek_sym("shared_swiglu_f32", &[Precision::Bf16, Precision::F32]),
             deepseek_sym(
                 "opt_rows_shared_swiglu",
+                &[Precision::Bf16, Precision::F32, Precision::MxFp8],
+            ),
+            deepseek_sym(
+                "opt_rows_shared_swiglu_fp8",
                 &[Precision::Bf16, Precision::F32, Precision::MxFp8],
             ),
         ],
@@ -2023,6 +2043,9 @@ pub const CATALOGUE: &[PartKernel] = &[
                 sparkflash_kernels::routed_format::WIDEN,
                 &[Precision::Bf16, Precision::F32],
             ),
+            deepseek_sym("opt_moe_gate_up_dedup_mma_sm121", &[Precision::MxFp4]),
+            deepseek_sym("opt_moe_down_dedup_mma_sm121", &[Precision::MxFp4]),
+            deepseek_sym("opt_moe_gate_up_dedup_k3_mma_sm121", &[Precision::MxFp4]),
         ],
         true,
     ),
@@ -2203,6 +2226,20 @@ pub const CATALOGUE: &[PartKernel] = &[
             ),
             deepseek_sym("opt_mma_router_dots", &[Precision::Bf16, Precision::F32]),
             deepseek_sym("opt_mma_router_topk", &[Precision::Bf16, Precision::F32]),
+            deepseek_sym("opt_router_stage1_sm121", &[Precision::Bf16, Precision::F32]),
+            deepseek_sym("opt_router_stage2_sm121", &[Precision::Bf16, Precision::F32]),
+            deepseek_sym(
+                "opt_router_mma_stage1_sm121",
+                &[Precision::Bf16, Precision::F32],
+            ),
+            deepseek_sym(
+                "opt_router_stage1_e128_sm121",
+                &[Precision::Bf16, Precision::F32],
+            ),
+            deepseek_sym(
+                "opt_router_stage2_e128k3_sm121",
+                &[Precision::Bf16, Precision::F32],
+            ),
         ],
         true,
     ),
@@ -2468,6 +2505,27 @@ pub const CATALOGUE: &[PartKernel] = &[
             ),
             deepseek_sym(
                 "opt_rows_mhc_partials_rb4",
+                &[Precision::F32, Precision::Bf16],
+            ),
+            deepseek_sym(
+                "opt_rows_mhc_post_partials_rb1",
+                &[Precision::F32, Precision::Bf16],
+            ),
+            deepseek_sym(
+                "opt_rows_mhc_post_partials_rb2",
+                &[Precision::F32, Precision::Bf16],
+            ),
+            deepseek_sym(
+                "opt_rows_mhc_post_partials_rb4",
+                &[Precision::F32, Precision::Bf16],
+            ),
+            deepseek_sym("opt_rows_mhc_post_ranks", &[Precision::F32, Precision::Bf16]),
+            deepseek_sym(
+                "opt_rows_mhc_post_partials_ranks_rb1",
+                &[Precision::F32, Precision::Bf16],
+            ),
+            deepseek_sym(
+                "opt_rows_mhc_post_partials_ranks_rb2",
                 &[Precision::F32, Precision::Bf16],
             ),
         ],
@@ -2761,6 +2819,12 @@ pub const CATALOGUE: &[PartKernel] = &[
             // A split chunk's gathered BF16 rows widened to f32 for the combine.
             deepseek_sym(
                 sparkflash_kernels::routed_format::WIDEN,
+                &[Precision::Bf16, Precision::F32],
+            ),
+            deepseek_sym("opt_moe_gate_up_dedup_k3_mma_sm121", &[Precision::MxFp4]),
+            deepseek_sym("opt_moe_down_dedup_mma_sm121", &[Precision::MxFp4]),
+            deepseek_sym(
+                "opt_draft_markov_fold_seqs_mma",
                 &[Precision::Bf16, Precision::F32],
             ),
         ],

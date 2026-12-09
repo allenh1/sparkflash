@@ -39,7 +39,7 @@
 
 #include "opt_pdl_sm121.cuh"
 #include "m4_common_sm121.cuh"
-#include "opt_common_sm121.cuh"
+#include "opt_mma_common_sm121.cuh"
 #include "m4_activation_quant_sm121.cuh"
 
 // The model shapes are instance arguments (kernels/instances.toml). The source has no default
@@ -724,18 +724,13 @@ __device__ __forceinline__ void opt_moe_gate_up_dedup_body(
     if (rows > OPT_MOE_PLAN_MAX) {
         return;
     }
+    const OptMoePlan *p = plan_in;
     if (plan_in != nullptr) {
-        // The hoisted plan (opt_moe_plan_sm121, the launch before this one): a block past the
-        // distinct count leaves on the plan's own count before copying anything.
-        if (blockIdx.y >= plan_in->count) {
+        // The hoisted plan (opt_moe_plan_sm121, the launch before this one): read directly from L2
+        // without copying all sizeof(OptMoePlan) bytes into SMEM per block.
+        if (blockIdx.y >= __ldg(&plan_in->count)) {
             return;
         }
-        const uint32_t *src = reinterpret_cast<const uint32_t *>(plan_in);
-        uint32_t *dst = reinterpret_cast<uint32_t *>(&plan);
-        for (uint32_t i = threadIdx.x; i < sizeof(OptMoePlan) / 4u; i += blockDim.x) {
-            dst[i] = src[i];
-        }
-        __syncthreads();
     } else {
         // The A/B arm (SPARKFLASH_MOE_PLAN_INCTA=1): the plan is rebuilt in every block.
         uint32_t *scratch = reinterpret_cast<uint32_t *>(&s_terms[0][0][0]);
@@ -743,6 +738,7 @@ __device__ __forceinline__ void opt_moe_gate_up_dedup_body(
             return;
         }
         opt_moe_plan_build(rows, experts, scratch, plan);
+        p = &plan;
         if (plan_out != nullptr && blockIdx.x == 0u && blockIdx.y == 0u) {
             const uint32_t *src = reinterpret_cast<const uint32_t *>(&plan);
             uint32_t *dst = reinterpret_cast<uint32_t *>(plan_out);
@@ -752,14 +748,14 @@ __device__ __forceinline__ void opt_moe_gate_up_dedup_body(
         }
     }
     const uint32_t group = blockIdx.y;
-    if (group >= plan.count) {
+    if (group >= p->count) {
         return;
     }
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t warp = threadIdx.x >> 5u;
-    const uint32_t id = plan.expert[group];
-    const uint32_t first = plan.start[group];
-    const uint32_t members = plan.start[group + 1u] - first;
+    const uint32_t id = p->expert[group];
+    const uint32_t first = p->start[group];
+    const uint32_t members = p->start[group + 1u] - first;
     const uint8_t *gw = reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(gate_table[2u * id]));
     const uint8_t *gs = reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(gate_table[2u * id + 1u]));
     const uint8_t *uw = reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(up_table[2u * id]));
@@ -803,7 +799,7 @@ __device__ __forceinline__ void opt_moe_gate_up_dedup_body(
 #pragma unroll
                     for (uint32_t m = 0u; m < OPT_MOE_GD_MB; ++m) {
                         if (m < mb) {
-                            const uint32_t token = plan.rows[first + m0 + b * OPT_MOE_GD_MB + m] / TOPK;
+                            const uint32_t token = p->rows[first + m0 + b * OPT_MOE_GD_MB + m] / TOPK;
                             const uint4 *act = reinterpret_cast<const uint4 *>(act_fp8 + (uint64_t)token * OPT_MOE_HIDDEN);
                             opt_a_halves(__ldg(act + 2u * block), __ldg(act + 2u * block + 1u), ah[m]);
                             as[m] = spark_ue8m0_decode(act_scales[(uint64_t)token * OPT_MOE_GU_SCALE_ROW + block]);
@@ -818,7 +814,7 @@ __device__ __forceinline__ void opt_moe_gate_up_dedup_body(
         for (uint32_t b = 0u; b < OPT_MOE_GD_MP / OPT_MOE_GD_MB; ++b) {
             const uint32_t m = b * OPT_MOE_GD_MB + own_m;
             if (m < mp) {
-                const uint32_t row = plan.rows[first + m0 + m];
+                const uint32_t row = p->rows[first + m0 + m];
                 const float g = __bfloat162float(__float2bfloat16_rn(accg[b]));
                 const float u = __bfloat162float(__float2bfloat16_rn(accu[b]));
                 const float clamped_gate = fminf(g, limit);
@@ -830,7 +826,7 @@ __device__ __forceinline__ void opt_moe_gate_up_dedup_body(
         }
         __syncthreads();
         for (uint32_t m = warp; m < mp; m += OPT_MOE_GU_THREADS / 32u) {
-            const uint32_t row = plan.rows[first + m0 + m];
+            const uint32_t row = p->rows[first + m0 + m];
             const float value = s_val[m][lane];
             float amax = fabsf(value);
             for (int offset = 16; offset > 0; offset >>= 1) {
@@ -1007,7 +1003,7 @@ __device__ __forceinline__ void opt_moe_down_dedup_tiles_body(
 }
 
 #define OPT_MOE_DOWN_TILES_ENTRY(name, TILES)                                                      \
-    extern "C" __global__ void __launch_bounds__(OPT_MOE_DD_THREADS, 3) name(                      \
+    extern "C" __global__ void __launch_bounds__(OPT_MOE_DD_THREADS, 2) name(                      \
         const uint64_t *__restrict__ down_table, const OptMoePlan *__restrict__ plan,             \
         const uint8_t *__restrict__ h_codes, const uint8_t *__restrict__ h_scales,                \
         float *__restrict__ slot_val) {                                                           \
@@ -1077,4 +1073,272 @@ OPT_MOE_COMBINE_ENTRY(opt_moe_combine_sm121, SPARK_INSTANCE_OPT_MOE_COMBINE_SM12
 #endif
 #if defined(SPARK_INSTANCE_OPT_MOE_COMBINE_K3_SM121_HIDDEN)
 OPT_MOE_COMBINE_ENTRY(opt_moe_combine_k3_sm121, SPARK_INSTANCE_OPT_MOE_COMBINE_K3_SM121_TOP_K)
+#endif
+
+// SM121 kind::mxf8f6f4 (e4m3 x e2m1) tensor-core routed dedup kernels for decode:
+//   * Zero-SMEM weight streaming via 16-byte coalesced opt_ldg_stream loads (4 consecutive
+//     K-blocks per 4-lane quad, 4x4 register transpose in 4 warp shuffles) and masked __ldg
+//     activation loads, avoiding all K-loop barriers and SMEM weight roundtrips.
+#if defined(SPARK_INSTANCE_OPT_MOE_GATE_UP_DEDUP_MMA_SM121_HIDDEN) || \
+    defined(SPARK_INSTANCE_OPT_MOE_GATE_UP_DEDUP_K3_MMA_SM121_HIDDEN) || \
+    defined(SPARK_INSTANCE_OPT_MOE_DOWN_DEDUP_MMA_SM121_HIDDEN)
+
+__device__ __forceinline__ void opt_moe_transpose4x4(uint4 v, uint32_t &a0, uint32_t &a1,
+                                                     uint32_t &a2, uint32_t &a3) {
+    const uint32_t lane = threadIdx.x & 31u;
+    a0 = v.x;
+    a1 = v.y;
+    a2 = v.z;
+    a3 = v.w;
+    const bool p1 = (lane & 1u) != 0u;
+    const uint32_t r0 = __shfl_xor_sync(0xFFFFFFFFu, p1 ? a0 : a1, 1);
+    if (p1) a0 = r0;
+    else a1 = r0;
+    const uint32_t r1 = __shfl_xor_sync(0xFFFFFFFFu, p1 ? a2 : a3, 1);
+    if (p1) a2 = r1;
+    else a3 = r1;
+    const bool p2 = (lane & 2u) != 0u;
+    const uint32_t u0 = __shfl_xor_sync(0xFFFFFFFFu, p2 ? a0 : a2, 2);
+    if (p2) a0 = u0;
+    else a2 = u0;
+    const uint32_t u1 = __shfl_xor_sync(0xFFFFFFFFu, p2 ? a1 : a3, 2);
+    if (p2) a1 = u1;
+    else a3 = u1;
+}
+
+#define OPT_MOE_GUM_THREADS 128u
+#define OPT_MOE_GUM_ROWS 16u
+#define OPT_MOE_GUM_COLS 32u
+
+template <uint32_t TOPK>
+__device__ __forceinline__ void opt_moe_gate_up_dedup_mma_body(
+    const uint64_t *__restrict__ gate_table, const uint64_t *__restrict__ up_table,
+    const uint32_t *__restrict__ /*expert_ids*/, const float *__restrict__ weights,
+    const uint8_t *__restrict__ act_fp8, const uint8_t *__restrict__ act_scales,
+    uint8_t *__restrict__ out_codes, uint8_t *__restrict__ out_scales, const uint32_t rows,
+    const uint32_t /*experts*/, const float limit, OptMoePlan *__restrict__ /*plan_out*/,
+    const OptMoePlan *__restrict__ plan_in) {
+    static_assert(OPT_MOE_KB % 4u == 0u, "hidden blocks must match 4-block register prefetch");
+    static_assert(OPT_MOE_GU_SCALE_ROW % 4u == 0u, "scale row must allow uint32 loads");
+    if (rows > OPT_MOE_PLAN_MAX || plan_in == nullptr) {
+        return;
+    }
+    const uint32_t group = blockIdx.y;
+    if (group >= __ldg(&plan_in->count)) {
+        return;
+    }
+    __shared__ float s_val[OPT_MOE_GUM_ROWS][OPT_MOE_GUM_COLS];
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t id = plan_in->expert[group];
+    const uint32_t first = plan_in->start[group];
+    const uint32_t members = plan_in->start[group + 1u] - first;
+    const uint8_t *gw = reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(gate_table[2u * id]));
+    const uint8_t *gs = reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(gate_table[2u * id + 1u]));
+    const uint8_t *uw = reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(up_table[2u * id]));
+    const uint8_t *us = reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(up_table[2u * id + 1u]));
+    const uint32_t c0 = blockIdx.x * OPT_MOE_GUM_COLS;
+    const uint32_t g = lane >> 2u;
+    const uint32_t q = lane & 3u;
+    const uint32_t col = c0 + warp * 8u + g;
+    const uint4 *gw_ptr = reinterpret_cast<const uint4 *>(gw + (uint64_t)col * OPT_MOE_GU_ROW);
+    const uint4 *uw_ptr = reinterpret_cast<const uint4 *>(uw + (uint64_t)col * OPT_MOE_GU_ROW);
+    const uint32_t *gs_ptr = reinterpret_cast<const uint32_t *>(gs + (uint64_t)col * OPT_MOE_GU_SCALE_ROW);
+    const uint32_t *us_ptr = reinterpret_cast<const uint32_t *>(us + (uint64_t)col * OPT_MOE_GU_SCALE_ROW);
+    constexpr uint32_t STAGES = OPT_MOE_KB / 4u;
+
+    for (uint32_t m0 = 0u; m0 < members; m0 += OPT_MOE_GUM_ROWS) {
+        const uint32_t mp = min(OPT_MOE_GUM_ROWS, members - m0);
+        const uint32_t row0 = g < mp ? __ldg(&plan_in->rows[first + m0 + g]) : 0u;
+        const uint32_t row1 = (g + 8u) < mp ? __ldg(&plan_in->rows[first + m0 + g + 8u]) : 0u;
+        const uint32_t rows_idx = (g + 8u * (lane & 1u)) < mp ? ((lane & 1u) != 0u ? row1 : row0) : 0u;
+        const bool ok0 = g < mp;
+        const bool ok1 = (g + 8u) < mp;
+        const bool oks = (g + 8u * (lane & 1u)) < mp;
+        const uint8_t *a0_ptr = act_fp8 + (uint64_t)(ok0 ? row0 / TOPK : 0u) * OPT_MOE_HIDDEN + 8u * q;
+        const uint8_t *a1_ptr = act_fp8 + (uint64_t)(ok1 ? row1 / TOPK : 0u) * OPT_MOE_HIDDEN + 8u * q;
+        const uint32_t *as_ptr =
+            reinterpret_cast<const uint32_t *>(act_scales + (uint64_t)(oks ? rows_idx / TOPK : 0u) * OPT_MOE_GU_SCALE_ROW);
+
+        float accg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float accu[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+        uint4 wg_cur = opt_ldg_stream(gw_ptr + q);
+        uint4 wu_cur = opt_ldg_stream(uw_ptr + q);
+        uint32_t gs_cur = __ldg(gs_ptr);
+        uint32_t us_cur = __ldg(us_ptr);
+
+#pragma unroll 1
+        for (uint32_t stage = 0u; stage < STAGES; ++stage) {
+            uint4 wg_nxt, wu_nxt;
+            uint32_t gs_nxt = 0u, us_nxt = 0u;
+            if (stage + 1u < STAGES) {
+                const uint32_t next_stage = stage + 1u;
+                wg_nxt = opt_ldg_stream(gw_ptr + next_stage * 4u + q);
+                wu_nxt = opt_ldg_stream(uw_ptr + next_stage * 4u + q);
+                gs_nxt = __ldg(gs_ptr + next_stage);
+                us_nxt = __ldg(us_ptr + next_stage);
+            }
+            uint32_t wgk[4], wuk[4];
+            opt_moe_transpose4x4(wg_cur, wgk[0], wgk[1], wgk[2], wgk[3]);
+            opt_moe_transpose4x4(wu_cur, wuk[0], wuk[1], wuk[2], wuk[3]);
+            const uint32_t as4 = oks ? __ldg(as_ptr + stage) : 0u;
+            const uint32_t kb0 = stage * 4u;
+#pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                const uint32_t kb = kb0 + j;
+                const uint2 lo = ok0 ? __ldg(reinterpret_cast<const uint2 *>(a0_ptr + kb * 32u))
+                                     : make_uint2(0u, 0u);
+                const uint2 hi = ok1 ? __ldg(reinterpret_cast<const uint2 *>(a1_ptr + kb * 32u))
+                                     : make_uint2(0u, 0u);
+                const uint32_t af[4] = {lo.x, hi.x, lo.y, hi.y};
+                const uint32_t sfa = (as4 >> (8u * j)) & 0xFFu;
+                const uint32_t sfg = (gs_cur >> (8u * j)) & 0xFFu;
+                const uint32_t sfu = (us_cur >> (8u * j)) & 0xFFu;
+                opt_mma_e4m3_e2m1(accg, af, opt_spread_fp4(wgk[j]), opt_spread_fp4(wgk[j] >> 16u), sfa, sfg);
+                opt_mma_e4m3_e2m1(accu, af, opt_spread_fp4(wuk[j]), opt_spread_fp4(wuk[j] >> 16u), sfa, sfu);
+            }
+            wg_cur = wg_nxt;
+            wu_cur = wu_nxt;
+            gs_cur = gs_nxt;
+            us_cur = us_nxt;
+        }
+        const float w_row0 = ok0 ? weights[row0] : 0.0f;
+        const float w_row1 = ok1 ? weights[row1] : 0.0f;
+#pragma unroll
+        for (uint32_t e = 0u; e < 4u; ++e) {
+            const uint32_t r = g + 8u * (e >> 1u);
+            const uint32_t c = warp * 8u + 2u * q + (e & 1u);
+            if (r < mp) {
+                const float gv = __bfloat162float(__float2bfloat16_rn(accg[e]));
+                const float uv = __bfloat162float(__float2bfloat16_rn(accu[e]));
+                const float clamped_gate = fminf(gv, limit);
+                const float clamped_up = fminf(fmaxf(uv, -limit), limit);
+                const float activated = (clamped_gate / (1.0f + __expf(-clamped_gate))) * clamped_up;
+                s_val[r][c] = __bfloat162float(__float2bfloat16_rn(activated * ((e >> 1u) != 0u ? w_row1 : w_row0)));
+            }
+        }
+        __syncthreads();
+        for (uint32_t m = warp; m < mp; m += OPT_MOE_GUM_THREADS / 32u) {
+            const uint32_t row = __ldg(&plan_in->rows[first + m0 + m]);
+            const float value = s_val[m][lane];
+            float amax = fabsf(value);
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, offset));
+            }
+            const uint8_t scale = spark_act_quant_scale_code(amax);
+            if (lane == 0u) {
+                out_scales[(uint64_t)row * OPT_MOE_D_KB + blockIdx.x] = scale;
+            }
+            const float inv_scale = 1.0f / spark_ue8m0_decode(scale);
+            out_codes[(uint64_t)row * OPT_MOE_INTER + blockIdx.x * 32u + lane] =
+                spark_fp8_e4m3_encode(value * inv_scale);
+        }
+        __syncthreads();
+    }
+}
+
+#define OPT_MOE_GATE_UP_DEDUP_MMA_ENTRY(name, TOPK)                                                \
+    extern "C" __global__ void __launch_bounds__(OPT_MOE_GUM_THREADS) name(                        \
+        const uint64_t *__restrict__ gate_table, const uint64_t *__restrict__ up_table,           \
+        const uint32_t *__restrict__ expert_ids, const float *__restrict__ weights,               \
+        const uint8_t *__restrict__ act_fp8, const uint8_t *__restrict__ act_scales,              \
+        uint8_t *__restrict__ out_codes, uint8_t *__restrict__ out_scales, const uint32_t rows,   \
+        const uint32_t experts, const float limit, OptMoePlan *__restrict__ plan_out,             \
+        const OptMoePlan *__restrict__ plan_in) {                                                 \
+        OPT_PDL_ENTRY();                                                                          \
+        opt_moe_gate_up_dedup_mma_body<TOPK>(gate_table, up_table, expert_ids, weights, act_fp8,  \
+                                             act_scales, out_codes, out_scales, rows, experts,    \
+                                             limit, plan_out, plan_in);                           \
+    }
+
+#if defined(SPARK_INSTANCE_OPT_MOE_GATE_UP_DEDUP_MMA_SM121_HIDDEN)
+OPT_MOE_GATE_UP_DEDUP_MMA_ENTRY(opt_moe_gate_up_dedup_mma_sm121,
+                                SPARK_INSTANCE_OPT_MOE_GATE_UP_DEDUP_MMA_SM121_TOP_K)
+#endif
+#if defined(SPARK_INSTANCE_OPT_MOE_GATE_UP_DEDUP_K3_MMA_SM121_HIDDEN)
+OPT_MOE_GATE_UP_DEDUP_MMA_ENTRY(opt_moe_gate_up_dedup_k3_mma_sm121,
+                                SPARK_INSTANCE_OPT_MOE_GATE_UP_DEDUP_K3_MMA_SM121_TOP_K)
+#endif
+
+#define OPT_MOE_DDM_THREADS 256u
+#define OPT_MOE_DDM_ROWS 16u
+#define OPT_MOE_DDM_COLS 64u
+
+#if defined(SPARK_INSTANCE_OPT_MOE_DOWN_DEDUP_MMA_SM121_HIDDEN)
+extern "C" __global__ void __launch_bounds__(OPT_MOE_DDM_THREADS) opt_moe_down_dedup_mma_sm121(
+    const uint64_t *__restrict__ down_table, const OptMoePlan *__restrict__ plan,
+    const uint8_t *__restrict__ h_codes, const uint8_t *__restrict__ h_scales,
+    float *__restrict__ slot_val) {
+    OPT_PDL_ENTRY();
+    const uint32_t group = blockIdx.y;
+    if (group >= __ldg(&plan->count)) {
+        return;
+    }
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t id = plan->expert[group];
+    const uint32_t first = plan->start[group];
+    const uint32_t members = plan->start[group + 1u] - first;
+    const uint8_t *w = reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(down_table[2u * id]));
+    const uint8_t *ws = reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(down_table[2u * id + 1u]));
+    const uint32_t c0 = blockIdx.x * OPT_MOE_DDM_COLS;
+    const uint32_t g = lane >> 2u;
+    const uint32_t q = lane & 3u;
+    const uint32_t col = c0 + warp * 8u + g;
+    const uint4 *w_ptr = reinterpret_cast<const uint4 *>(w + (uint64_t)col * OPT_MOE_D_ROW);
+    const uint8_t *ws_ptr = ws + (uint64_t)col * OPT_MOE_D_KB;
+
+    for (uint32_t m0 = 0u; m0 < members; m0 += OPT_MOE_DDM_ROWS) {
+        const uint32_t mp = min(OPT_MOE_DDM_ROWS, members - m0);
+        const bool ok0 = g < mp;
+        const bool ok1 = (g + 8u) < mp;
+        const bool oks = (g + 8u * (lane & 1u)) < mp;
+        const uint32_t row0 = ok0 ? __ldg(&plan->rows[first + m0 + g]) : 0u;
+        const uint32_t row1 = ok1 ? __ldg(&plan->rows[first + m0 + g + 8u]) : 0u;
+        const uint32_t rows_idx = oks ? ((lane & 1u) != 0u ? row1 : row0) : 0u;
+        const uint8_t *a0_ptr = h_codes + (uint64_t)row0 * OPT_MOE_INTER + 8u * q;
+        const uint8_t *a1_ptr = h_codes + (uint64_t)row1 * OPT_MOE_INTER + 8u * q;
+        const uint8_t *as_ptr = h_scales + (uint64_t)rows_idx * OPT_MOE_D_KB;
+
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (uint32_t kb0 = 0u; kb0 < OPT_MOE_D_KB; kb0 += 4u) {
+            const uint32_t kbq = kb0 + q;
+            const uint4 wv = kbq < OPT_MOE_D_KB ? opt_ldg_stream(w_ptr + kbq) : make_uint4(0u, 0u, 0u, 0u);
+            const uint8_t sb_own = kbq < OPT_MOE_D_KB ? __ldg(ws_ptr + kbq) : 0u;
+            uint32_t wk[4];
+            opt_moe_transpose4x4(wv, wk[0], wk[1], wk[2], wk[3]);
+            const uint32_t live = min(4u, OPT_MOE_D_KB - kb0);
+#pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                const uint32_t sfb = __shfl_sync(0xFFFFFFFFu, (uint32_t)sb_own, (lane & ~3u) | j);
+                if (j >= live) {
+                    continue;
+                }
+                const uint32_t kb = kb0 + j;
+                const uint2 lo = ok0 ? __ldg(reinterpret_cast<const uint2 *>(a0_ptr + kb * 32u))
+                                     : make_uint2(0u, 0u);
+                const uint2 hi = ok1 ? __ldg(reinterpret_cast<const uint2 *>(a1_ptr + kb * 32u))
+                                     : make_uint2(0u, 0u);
+                const uint32_t af[4] = {lo.x, hi.x, lo.y, hi.y};
+                const uint32_t sfa = oks ? __ldg(as_ptr + kb) : 0u;
+                opt_mma_e4m3_e2m1(acc, af, opt_spread_fp4(wk[j]), opt_spread_fp4(wk[j] >> 16u), sfa, sfb);
+            }
+        }
+        const uint32_t out_c = c0 + warp * 8u + 2u * q;
+        if (ok0) {
+            *reinterpret_cast<float2 *>(slot_val + (uint64_t)row0 * OPT_MOE_HIDDEN + out_c) =
+                make_float2(acc[0], acc[1]);
+        }
+        if (ok1) {
+            *reinterpret_cast<float2 *>(slot_val + (uint64_t)row1 * OPT_MOE_HIDDEN + out_c) =
+                make_float2(acc[2], acc[3]);
+        }
+    }
+}
+#endif
 #endif

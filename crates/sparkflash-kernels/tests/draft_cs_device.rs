@@ -1,0 +1,299 @@
+// Copyright (c) 2026 Hunter L. Allen
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Device parity proof for D2 Cauchy-Schwarz certified Markov shortlisting and Jacobi collapse
+//! (`kernels/opt_draft_sm121.cu`): verifies 100% bit-identical token ID picks and close softmax
+//! probabilities against the exhaustive full-head `opt_draft_markov` + `opt_draft_fold_prob` +
+//! `opt_draft_pick_prob` reference for both greedy (`inv_t = 0`) and sampled (`inv_t > 0`) runs.
+
+use sparkflash_kernels::cuda_driver::{Cuda, Deviceptr};
+use sparkflash_kernels::m4_quant::bf16_bits;
+
+const VOCAB_SHARD: usize = 32320;
+const FULL_VOCAB: usize = VOCAB_SHARD;
+const MARKOV_RANK: usize = 256;
+const CHUNK: usize = 1024;
+const CHUNKS: usize = VOCAB_SHARD.div_ceil(CHUNK);
+
+fn rng(state: &mut u32) -> u32 {
+    let mut x = *state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *state = x;
+    x
+}
+
+fn upload(cuda: &Cuda, bytes: &[u8], total: &mut usize) -> Deviceptr {
+    let p = cuda.alloc(bytes.len().max(4), total).expect("alloc");
+    if !bytes.is_empty() {
+        cuda.copy_htod(&p, bytes).expect("htod");
+    }
+    p
+}
+
+#[test]
+#[ignore = "needs a CUDA device and SPARKFLASH_KERNEL_DIR"]
+fn d2_cauchy_schwarz_markov_and_jacobi_match_exhaustive_reference() {
+    let dir = std::path::PathBuf::from(
+        std::env::var("SPARKFLASH_KERNEL_DIR").expect("SPARKFLASH_KERNEL_DIR"),
+    );
+    let cuda = Cuda::load().expect("cuda driver");
+    let cubin = std::fs::read(dir.join("opt_draft_sm121.cubin")).expect("opt_draft cubin");
+
+    let (_m, markov_ref) = cuda.load_named(&cubin, "opt_draft_markov").unwrap();
+    let (_m, fold_ref) = cuda.load_named(&cubin, "opt_draft_fold_prob").unwrap();
+    let (_m, pick_ref) = cuda.load_named(&cubin, "opt_draft_pick_prob").unwrap();
+    let (_m, norms_k) = cuda.load_named(&cubin, "opt_draft_markov_norms").unwrap();
+    let (_m, bound_k) = cuda.load_named(&cubin, "opt_draft_markov_cs_bound").unwrap();
+    let (_m, cs_mma_k) = cuda.load_named(&cubin, "opt_draft_markov_cs_mma").unwrap();
+    let (_m, base_max_k) = cuda.load_named(&cubin, "opt_draft_base_logits_max").unwrap();
+    let (_m, pick_j0_k) = cuda.load_named(&cubin, "opt_draft_pick_jacobi_s0").unwrap();
+    let (_m, pick_jw_k) = cuda.load_named(&cubin, "opt_draft_pick_jacobi_wave").unwrap();
+
+    let mut seed = 0x1357_2468u32;
+    let k_steps = 5usize;
+    let mut head_bytes = vec![0u8; VOCAB_SHARD * MARKOV_RANK * 2];
+    for chunk in head_bytes.chunks_exact_mut(2) {
+        let v = ((rng(&mut seed) % 2001) as f32 - 1000.0) * 0.0005;
+        chunk.copy_from_slice(&bf16_bits(v).to_le_bytes());
+    }
+    let mut emb_bytes = vec![0u8; FULL_VOCAB * MARKOV_RANK * 2];
+    for chunk in emb_bytes.chunks_exact_mut(2) {
+        let v = ((rng(&mut seed) % 2001) as f32 - 1000.0) * 0.0005;
+        chunk.copy_from_slice(&bf16_bits(v).to_le_bytes());
+    }
+    // Realistic base logits with a clear high-logit top-band and sparse spikes so CS eliminates >95%.
+    let mut logits_bytes = vec![0u8; k_steps * VOCAB_SHARD * 4];
+    for s in 0..k_steps {
+        for v in 0..VOCAB_SHARD {
+            let base = if v == (s * 17 + 3) {
+                12.5
+            } else if v % 1021 == s {
+                6.0
+            } else {
+                ((rng(&mut seed) % 2000) as f32 - 1000.0) * 0.003 - 4.0
+            };
+            let off = (s * VOCAB_SHARD + v) * 4;
+            logits_bytes[off..off + 4].copy_from_slice(&base.to_le_bytes());
+        }
+    }
+
+    let mut total = 0usize;
+    let d_head = upload(&cuda, &head_bytes, &mut total);
+    let d_emb = upload(&cuda, &emb_bytes, &mut total);
+    let d_logits = upload(&cuda, &logits_bytes, &mut total);
+    let d_head_norm = cuda.alloc(VOCAB_SHARD * 4, &mut total).unwrap();
+    let d_emb_norm = cuda.alloc(FULL_VOCAB * 4, &mut total).unwrap();
+    let d_bmax = cuda.alloc(16 * CHUNKS * 4, &mut total).unwrap();
+    let d_barg = cuda.alloc(16 * CHUNKS * 4, &mut total).unwrap();
+    let d_bsum = cuda.alloc(16 * CHUNKS * 4, &mut total).unwrap();
+    let d_cbval = cuda.alloc(16 * CHUNKS * 4, &mut total).unwrap();
+    let d_cbarg = cuda.alloc(16 * CHUNKS * 4, &mut total).unwrap();
+    let d_clb = cuda.alloc(16 * CHUNKS * 4, &mut total).unwrap();
+    let d_ebval = cuda.alloc(4 * CHUNKS * 4, &mut total).unwrap();
+    let d_ebarg = cuda.alloc(4 * CHUNKS * 4, &mut total).unwrap();
+    let d_steps = upload(
+        &cuda,
+        &(0..16u32).flat_map(|i| i.to_le_bytes()).collect::<Vec<_>>(),
+        &mut total,
+    );
+    let d_tokens = cuda.alloc(64, &mut total).unwrap();
+    let d_params = cuda.alloc(16 * 16, &mut total).unwrap();
+    let d_slots = cuda.alloc(16 * 12, &mut total).unwrap();
+    let d_gather = cuda.alloc(256, &mut total).unwrap();
+    let d_done = upload(&cuda, &[0u8; 64], &mut total);
+    let d_ids_ref = cuda.alloc(64, &mut total).unwrap();
+    let d_probs_ref = cuda.alloc(64, &mut total).unwrap();
+    let d_ids_cs = cuda.alloc(64, &mut total).unwrap();
+    let d_probs_cs = cuda.alloc(64, &mut total).unwrap();
+    let d_status = cuda.alloc(16, &mut total).unwrap();
+
+    let scale_bits = u64::from(1.001f32.to_bits());
+    let eps_bits = u64::from(1e-3f32.to_bits());
+    cuda.launch(
+        norms_k,
+        (VOCAB_SHARD.div_ceil(8) as u32, 1, 1),
+        (256, 1, 1),
+        &[d_head.0, d_head_norm.0, VOCAB_SHARD as u64, scale_bits, eps_bits],
+    )
+    .unwrap();
+    cuda.launch(
+        norms_k,
+        (FULL_VOCAB.div_ceil(8) as u32, 1, 1),
+        (256, 1, 1),
+        &[d_emb.0, d_emb_norm.0, FULL_VOCAB as u64, scale_bits, eps_bits],
+    )
+    .unwrap();
+
+    for (label, inv_t, sample_seed, pos0) in [
+        ("greedy", 0.0f32, 0u64, 42u32),
+        ("sampled", 1.25f32, 0xCAFE_BABE_1234_5678u64, 99u32),
+    ] {
+        let anchor = 7u32;
+        cuda.copy_htod(&d_ids_ref, &anchor.to_le_bytes()).unwrap();
+        cuda.copy_htod(&d_ids_cs, &anchor.to_le_bytes()).unwrap();
+        let p_words = [inv_t.to_bits(), sample_seed as u32, (sample_seed >> 32) as u32, pos0];
+        let p_bytes: Vec<u8> = p_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        cuda.copy_htod(&d_params, &p_bytes).unwrap();
+
+        // Exhaustive reference over 5 steps.
+        for step in 0..k_steps {
+            cuda.launch(
+                markov_ref,
+                (CHUNKS as u32, 1, 1),
+                (512, 1, 1),
+                &[
+                    d_logits.0,
+                    d_ids_ref.0,
+                    step as u64,
+                    d_head.0,
+                    d_emb.0,
+                    d_bmax.0,
+                    d_barg.0,
+                    VOCAB_SHARD as u64,
+                    d_bsum.0,
+                    u64::from(inv_t.to_bits()),
+                    sample_seed,
+                    u64::from(pos0),
+                    0,
+                ],
+            )
+            .unwrap();
+            cuda.launch(
+                fold_ref,
+                (1, 1, 1),
+                (32, 1, 1),
+                &[d_bmax.0, d_barg.0, d_bsum.0, CHUNKS as u64, d_gather.0],
+            )
+            .unwrap();
+            cuda.launch(
+                pick_ref,
+                (1, 1, 1),
+                (32, 1, 1),
+                &[
+                    d_gather.0,
+                    1,
+                    VOCAB_SHARD as u64,
+                    d_ids_ref.0 + ((step + 1) * 4) as u64,
+                    d_probs_ref.0 + ((step + 1) * 4) as u64,
+                ],
+            )
+            .unwrap();
+        }
+
+        // D2 Cauchy-Schwarz + Jacobi pipeline.
+        let extra = k_steps - 2;
+        cuda.launch(
+            bound_k,
+            (CHUNKS as u32, 1, 1),
+            (512, 1, 1),
+            &[
+                d_logits.0, d_steps.0, d_ids_cs.0, d_head_norm.0, d_emb_norm.0, d_params.0,
+                VOCAB_SHARD as u64, 1, 0, d_cbval.0, d_cbarg.0, d_clb.0, extra as u64, 1,
+                d_ebval.0, d_ebarg.0,
+            ],
+        )
+        .unwrap();
+        cuda.launch(
+            cs_mma_k,
+            (CHUNKS as u32, 1, 1),
+            (512, 1, 1),
+            &[
+                d_logits.0, d_steps.0, d_ids_cs.0, d_head.0, d_emb.0, d_head_norm.0, d_emb_norm.0,
+                d_cbval.0, d_cbarg.0, d_clb.0, d_bmax.0, d_barg.0, d_bsum.0, VOCAB_SHARD as u64,
+                d_params.0, 1, 0, u64::from(10.0f32.to_bits()), d_slots.0, d_done.0, 0,
+            ],
+        )
+        .unwrap();
+        cuda.launch(
+            base_max_k,
+            (1, 1, 1),
+            (256, 1, 1),
+            &[d_ebval.0, d_ebarg.0, CHUNKS as u64, extra as u64, d_slots.0, d_gather.0],
+        )
+        .unwrap();
+        let stride_u32 = 3 + 2 * extra;
+        cuda.launch(
+            pick_j0_k,
+            (1, 1, 1),
+            (32, 1, 1),
+            &[
+                d_gather.0, 1, VOCAB_SHARD as u64, stride_u32 as u64, extra as u64, d_ids_cs.0,
+                d_probs_cs.0, d_tokens.0, d_slots.0, d_params.0 + 16, d_params.0,
+            ],
+        )
+        .unwrap();
+        let wave_rows = 1 + extra;
+        cuda.launch(
+            bound_k,
+            (CHUNKS as u32, 1, 1),
+            (512, 1, 1),
+            &[
+                d_logits.0, d_steps.0 + 4, d_tokens.0, d_head_norm.0, d_emb_norm.0,
+                d_params.0 + 16, VOCAB_SHARD as u64, wave_rows as u64, 0, d_cbval.0, d_cbarg.0,
+                d_clb.0, 0, 0, d_ebval.0, d_ebarg.0,
+            ],
+        )
+        .unwrap();
+        cuda.launch(
+            cs_mma_k,
+            (CHUNKS as u32, 1, 1),
+            (512, 1, 1),
+            &[
+                d_logits.0, d_steps.0 + 4, d_tokens.0, d_head.0, d_emb.0, d_head_norm.0,
+                d_emb_norm.0, d_cbval.0, d_cbarg.0, d_clb.0, d_bmax.0, d_barg.0, d_bsum.0,
+                VOCAB_SHARD as u64, d_params.0 + 16, wave_rows as u64, 0,
+                u64::from(10.0f32.to_bits()), d_gather.0, d_done.0, 1,
+            ],
+        )
+        .unwrap();
+        cuda.launch(
+            pick_jw_k,
+            (1, 1, 1),
+            (32, 1, 1),
+            &[
+                d_gather.0, 1, VOCAB_SHARD as u64, wave_rows as u64, d_tokens.0, d_ids_cs.0,
+                d_probs_cs.0, d_status.0,
+            ],
+        )
+        .unwrap();
+        cuda.synchronize().unwrap();
+        let mut st_b = [0u8; 4];
+        cuda.copy_dtoh(&mut st_b, &d_status).unwrap();
+        let next_step = u32::from_le_bytes(st_b) as usize;
+
+        let mut ref_ids_b = vec![0u8; 24];
+        let mut cs_ids_b = vec![0u8; 24];
+        let mut ref_pr_b = vec![0u8; 24];
+        let mut cs_pr_b = vec![0u8; 24];
+        cuda.copy_dtoh(&mut ref_ids_b, &d_ids_ref).unwrap();
+        cuda.copy_dtoh(&mut cs_ids_b, &d_ids_cs).unwrap();
+        cuda.copy_dtoh(&mut ref_pr_b, &d_probs_ref).unwrap();
+        cuda.copy_dtoh(&mut cs_pr_b, &d_probs_cs).unwrap();
+        let ref_ids: Vec<u32> = ref_ids_b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let cs_ids: Vec<u32> = cs_ids_b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let ref_pr: Vec<f32> = ref_pr_b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        let cs_pr: Vec<f32> = cs_pr_b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+
+        assert_eq!(next_step, k_steps, "{label}: Jacobi wave expected to finish all {k_steps} steps, got next_step={next_step}");
+        assert_eq!(cs_ids, ref_ids, "{label}: D2 CS+Jacobi IDs must match exhaustive reference bit-for-bit");
+        for s in 1..=k_steps {
+            let err = (cs_pr[s] - ref_pr[s]).abs();
+            assert!(err < 1e-4, "{label} step {s}: prob err {err}");
+        }
+        println!("D2 {label}: next_step={next_step}/{k_steps} ids={:?} prob_err_max={:.2e} PASS",
+            &cs_ids[1..], (1..=k_steps).map(|s| (cs_pr[s] - ref_pr[s]).abs()).fold(0.0f32, f32::max));
+    }
+}

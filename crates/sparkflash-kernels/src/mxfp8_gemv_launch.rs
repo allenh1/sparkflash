@@ -467,8 +467,32 @@ const OPT_DECODE_MMA_SYMBOLS: [&str; 3] = [
     "opt_gemv_mma_bf16a_bf16o_m1",
     "opt_gemv_mma_bf16a_bf16o_m2",
 ];
-/// Above this many rows a bf16 launch takes two m16 tiles a block (by sweep: wo_a at 1 to 64 rows).
-const DECODE_MMA_BF16_PAIR_ROWS: u32 = 24;
+static OPT_DECODE_MMA_FP8Q_FUNCTIONS: [std::sync::atomic::AtomicU64; 2] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+const OPT_DECODE_MMA_FP8Q_SYMBOLS: [&str; 2] = [
+    "opt_gemv_mma_bf16a_fp8q_m1",
+    "opt_gemv_mma_bf16a_fp8q_m2",
+];
+static OPT_DECODE_MMA_FP8A_F32O: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+const OPT_DECODE_MMA_FP8A_F32O_SYMBOL: &str = "opt_gemv_mma_fp8a_f32o_m1";
+static OPT_DECODE_MMA_WAVE_FUNCTIONS: [std::sync::atomic::AtomicU64; 4] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+const OPT_DECODE_MMA_WAVE_SYMBOLS: [&str; 4] = [
+    "opt_gemv_mma_fp8a_bf16o_m1_n16",
+    "opt_gemv_mma_fp8a_bf16o_m1_n8",
+    "opt_gemv_mma_dual_fp8a_bf16o_m1",
+    "opt_gemv_mma_dual_fp8a_bf16o_m1_n16",
+];
+/// Above this many rows a bf16 launch takes the 16-column double-row tile (`m2`), keeping the
+/// 16-column single-row tile (`m1`) up through 16 tokens where it fills all 48 SMs in one wave.
+const DECODE_MMA_BF16_PAIR_ROWS: u32 = 16;
 
 /// Loads the tensor-core decode forms from the opt GEMV's cubin and routes the E4M3- and bf16-row
 /// decode launches through them. The module is returned so the caller keeps it loaded for the run.
@@ -482,7 +506,172 @@ pub fn install_decode_mma(cuda: &Cuda, cubin: &[u8]) -> Result<Module, String> {
         slot.store(k.to_raw().0, std::sync::atomic::Ordering::Release);
         module = Some(m);
     }
+    for (slot, symbol) in OPT_DECODE_MMA_FP8Q_FUNCTIONS
+        .iter()
+        .zip(OPT_DECODE_MMA_FP8Q_SYMBOLS)
+    {
+        if let Ok((m, k)) = cuda.load_named(cubin, symbol) {
+            slot.store(k.to_raw().0, std::sync::atomic::Ordering::Release);
+            let _ = m;
+        }
+    }
+    for (slot, symbol) in OPT_DECODE_MMA_WAVE_FUNCTIONS
+        .iter()
+        .zip(OPT_DECODE_MMA_WAVE_SYMBOLS)
+    {
+        if let Ok((m, k)) = cuda.load_named(cubin, symbol) {
+            slot.store(k.to_raw().0, std::sync::atomic::Ordering::Release);
+            let _ = m;
+        }
+    }
+    if let Ok((m, k)) = cuda.load_named(cubin, OPT_DECODE_MMA_FP8A_F32O_SYMBOL) {
+        OPT_DECODE_MMA_FP8A_F32O.store(k.to_raw().0, std::sync::atomic::Ordering::Release);
+        let _ = m;
+    }
     module.ok_or_else(|| "opt decode mma: no symbols".to_owned())
+}
+
+/// True when `opt_gemv_mma_fp8a_f32o_m1` has been loaded into the active driver context.
+#[must_use]
+pub fn fp8a_f32o_installed() -> bool {
+    OPT_DECODE_MMA_FP8A_F32O.load(std::sync::atomic::Ordering::Acquire) != 0
+}
+
+/// Arguments for a dual concatenated MXFP8-activation MMA decode projection `[W0; W1]` sharing
+/// `(a, a_scales)` and `inner`.
+#[derive(Debug, Clone, Copy)]
+pub struct OptDualArgs {
+    pub a: u64,
+    pub a_scales: u64,
+    pub w0: u64,
+    pub ws0: u64,
+    pub out0: u64,
+    pub w1: u64,
+    pub ws1: u64,
+    pub out1: u64,
+    pub cols0: u32,
+    pub cols1: u32,
+    pub inner: u32,
+    pub tokens: u32,
+    pub a_tok_stride: u64,
+}
+
+/// Launch wave-balanced `n8` or `n16` `m1` MXFP8 MMA GEMV when loaded.
+pub fn launch_decode_mma_wave(
+    cuda: &Cuda,
+    col_step: u32,
+    args: &OptArgs,
+) -> Option<Result<(), String>> {
+    let slot = match col_step {
+        16 => 0,
+        8 => 1,
+        _ => return None,
+    };
+    if !args.cols.is_multiple_of(col_step) || args.tokens == 0 || !decode_mma_installed() {
+        return None;
+    }
+    let word = OPT_DECODE_MMA_WAVE_FUNCTIONS[slot].load(std::sync::atomic::Ordering::Acquire);
+    if word == 0 {
+        return None;
+    }
+    Some(cuda.launch(
+        Kernel::from_raw(word, OPT_DECODE_MMA_WAVE_SYMBOLS[slot]),
+        (args.cols / col_step, args.groups, args.tokens.div_ceil(16)),
+        (256, 1, 1),
+        &opt_words(args),
+    ))
+}
+
+/// Launch dual concatenated `[W0; W1]` MXFP8 MMA decode projection sharing activations and inner
+/// dimension (`n16 = true` uses 16-col tiles; `false` uses 32-col tiles).
+pub fn launch_decode_mma_dual(
+    cuda: &Cuda,
+    n16: bool,
+    args: &OptDualArgs,
+) -> Option<Result<(), String>> {
+    let (slot, col_step) = if n16 { (3, 16u32) } else { (2, 32u32) };
+    if args.tokens == 0
+        || !args.cols0.is_multiple_of(col_step)
+        || !args.cols1.is_multiple_of(col_step)
+        || !decode_mma_installed()
+    {
+        return None;
+    }
+    let word = OPT_DECODE_MMA_WAVE_FUNCTIONS[slot].load(std::sync::atomic::Ordering::Acquire);
+    if word == 0 {
+        return None;
+    }
+    let grid_x = args.cols0 / col_step + args.cols1 / col_step;
+    Some(cuda.launch(
+        Kernel::from_raw(word, OPT_DECODE_MMA_WAVE_SYMBOLS[slot]),
+        (grid_x, 1, args.tokens.div_ceil(16)),
+        (256, 1, 1),
+        &[
+            args.a,
+            args.a_scales,
+            args.w0,
+            args.ws0,
+            args.out0,
+            args.w1,
+            args.ws1,
+            args.out1,
+            u64::from(args.cols0),
+            u64::from(args.cols1),
+            u64::from(args.inner),
+            u64::from(args.tokens),
+            args.a_tok_stride,
+        ],
+    ))
+}
+
+/// Tensor-core MXFP8-activation GEMV writing f32 outputs (`opt_gemv_mma_fp8a_f32o_m1`).
+pub fn launch_decode_mma_fp8a_f32o(cuda: &Cuda, args: &OptArgs) -> Option<Result<(), String>> {
+    if !args.cols.is_multiple_of(32) || args.tokens == 0 {
+        return None;
+    }
+    let word = OPT_DECODE_MMA_FP8A_F32O.load(std::sync::atomic::Ordering::Acquire);
+    if word == 0 {
+        return None;
+    }
+    Some(cuda.launch(
+        Kernel::from_raw(word, OPT_DECODE_MMA_FP8A_F32O_SYMBOL),
+        (args.cols / 32, args.groups, args.tokens.div_ceil(16)),
+        (256, 1, 1),
+        &opt_words(args),
+    ))
+}
+
+/// Fused bf16-activation 32-column MMA GEMV with direct MXFP8 epilogue quantisation (`q_codes` +
+/// `q_scales`). Returns `None` when not installed or when `cols` is not a multiple of 32.
+pub fn launch_decode_mma_fp8q(
+    cuda: &Cuda,
+    args: &OptArgs,
+    q_codes: u64,
+    q_scales: u64,
+) -> Option<Result<(), String>> {
+    if !args.cols.is_multiple_of(32) || args.tokens == 0 {
+        return None;
+    }
+    let (slot, rows) = if args.tokens > DECODE_MMA_BF16_PAIR_ROWS {
+        (1, 32)
+    } else {
+        (0, 16)
+    };
+    let word = OPT_DECODE_MMA_FP8Q_FUNCTIONS[slot].load(std::sync::atomic::Ordering::Acquire);
+    if word == 0 {
+        return None;
+    }
+    let fused = OptArgs {
+        a_scales: q_scales,
+        out: q_codes,
+        ..*args
+    };
+    Some(cuda.launch(
+        Kernel::from_raw(word, OPT_DECODE_MMA_FP8Q_SYMBOLS[slot]),
+        (args.cols / 32, args.groups, args.tokens.div_ceil(rows)),
+        (256, 1, 1),
+        &opt_words(&fused),
+    ))
 }
 
 /// True once [`install_decode_mma`] has run.
@@ -492,8 +681,9 @@ pub fn decode_mma_installed() -> bool {
 }
 
 /// The tensor-core decode form of a GEMV launch: `None` while they are not installed or for a kind
-/// they do not serve (f32 rows stay on the FMA chain), otherwise the launch's result. Grid (cols /
-/// 32, groups, ceil(tokens / rows a block)).
+/// they do not serve (f32 rows stay on the FMA chain), otherwise the launch's result. Grid
+/// `(cols / col_step, groups, ceil(tokens / rows a block))` where `col_step` is 16 for the
+/// 16-column bf16 form and 32 for the 32-column E4M3 form.
 ///
 /// # Errors
 /// The driver's error, inside the `Some`.
@@ -501,16 +691,16 @@ pub fn launch_decode_mma(cuda: &Cuda, kind: OptKind, args: &OptArgs) -> Option<R
     if !decode_mma_installed() {
         return None;
     }
-    let (slot, rows) = match kind {
-        OptKind::Fp8aBf16o => (0, 16),
-        OptKind::Bf16aBf16o if args.tokens > DECODE_MMA_BF16_PAIR_ROWS => (2, 32),
-        OptKind::Bf16aBf16o => (1, 16),
+    let (slot, rows, col_step) = match kind {
+        OptKind::Fp8aBf16o => (0, 16, 32),
+        OptKind::Bf16aBf16o if args.tokens > DECODE_MMA_BF16_PAIR_ROWS => (2, 32, 16),
+        OptKind::Bf16aBf16o => (1, 16, 16),
         OptKind::F32aBf16o | OptKind::F32aF32o => return None,
     };
     let word = OPT_DECODE_MMA_FUNCTIONS[slot].load(std::sync::atomic::Ordering::Acquire);
     Some(cuda.launch(
         Kernel::from_raw(word, OPT_DECODE_MMA_SYMBOLS[slot]),
-        (args.cols / 32, args.groups, args.tokens.div_ceil(rows)),
+        (args.cols / col_step, args.groups, args.tokens.div_ceil(rows)),
         (256, 1, 1),
         &opt_words(args),
     ))

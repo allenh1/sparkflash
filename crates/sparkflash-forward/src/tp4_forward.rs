@@ -12007,6 +12007,9 @@ struct DeviceLayer<'a> {
         sparkflash_kernels::cuda_driver::Kernel,
         Deviceptr,
     )>,
+    /// Split stage1 (4 warps/block) + stage2 (256 threads, PDL) + mma stage1 kernels when present
+    /// in opt_router_sm121.cubin (`None` on legacy cubins).
+    pub(super) opt_router_split: Option<[sparkflash_kernels::cuda_driver::Kernel; 3]>,
     /// The multi-block mHC seams (opt_seams_sm121.cubin), unless SPARKFLASH_OPT_SEAMS=0.
     opt_seams: Option<OptSeams>,
     /// The warp-parallel CSA attention body (opt_attn_sm121.cubin), unless SPARKFLASH_OPT_ATTN=0.
@@ -12170,6 +12173,9 @@ struct DeviceLayer<'a> {
     /// take the token bodies whatever their count, so a row's bits do not depend on how many
     /// lanes share the step.
     prompt_rows: bool,
+    /// Arrival-poll fence from the most recent direct-RDMA exchange round, consumed by side-stream
+    /// L2 prefetches so they stop once peers arrive.
+    pub(super) last_fence: std::cell::Cell<Option<sparkflash_kernels::cuda_driver::ExchangeFence>>,
 }
 
 /// One position's attention window metadata, produced by `reference_seam` and `ref_select`.
@@ -12711,7 +12717,7 @@ impl<'a> DeviceLayer<'a> {
             }
             _ => None,
         };
-        let opt_router = match kernel_cubin_dir {
+        let (opt_router, opt_router_split) = match kernel_cubin_dir {
             Some(dir)
                 if sparkflash_model::active_profile()
                     .diagnostics
@@ -12720,14 +12726,26 @@ impl<'a> DeviceLayer<'a> {
             {
                 let (cubin, _sha) = cached_cubin(&dir.join("opt_router_sm121.cubin"))
                     .map_err(|error| format!("layer device opt router: {error}"))?;
-                let (module, kernel) =
-                    cuda.load_named(&cubin, crate::plan::handles().router_opt)?;
+                let sym = crate::plan::handles().router_opt;
+                let (module, kernel) = cuda.load_named(&cubin, sym)?;
+                let split = if sym == "opt_router_sm121" {
+                    cuda.load_named(&cubin, "opt_router_stage1_sm121")
+                        .and_then(|(m1, s1)| {
+                            let (m2, s2) = cuda.load_named(&cubin, "opt_router_stage2_sm121")?;
+                            let (m3, sm) = cuda.load_named(&cubin, "opt_router_mma_stage1_sm121")?;
+                            let _ = (m1, m2, m3);
+                            Ok([s1, s2, sm])
+                        })
+                        .ok()
+                } else {
+                    None
+                };
                 let mut total = 0usize;
                 let ticket = cuda.alloc(4, &mut total)?;
                 cuda.copy_htod(&ticket, &[0u8; 4])?;
-                Some((module, kernel, ticket))
+                (Some((module, kernel, ticket)), split)
             }
-            _ => None,
+            _ => (None, None),
         };
         let opt_seams = match kernel_cubin_dir {
             Some(dir)
@@ -13365,6 +13383,7 @@ impl<'a> DeviceLayer<'a> {
                 .unwrap_or(true)
                 && sparkflash_kernels::mxfp8_gemv_launch::opt_installed(),
             opt_router,
+            opt_router_split,
             opt_seams,
             opt_attn,
             opt_oneshot,
@@ -13424,6 +13443,7 @@ impl<'a> DeviceLayer<'a> {
             segs: Vec::new(),
             keep_recurrent: false,
             prompt_rows: false,
+            last_fence: std::cell::Cell::new(None),
         })
     }
 
@@ -13950,12 +13970,23 @@ impl<'a> DeviceLayer<'a> {
         rank: usize,
         world: usize,
         stage: &'static str,
-    ) -> Result<bool, String> {
+        defer_sum: bool,
+    ) -> Result<Option<rows::RankSum>, String> {
         let row_bytes = count
             .checked_mul(2)
             .ok_or_else(|| format!("layer device stage {stage}: the row byte width overflows"))?;
+        let mut deferred = None;
         let taken =
             self.exchange_round(input.device, row_bytes, rank, world, stage, |round, _| {
+                if defer_sum {
+                    deferred = Some(rows::RankSum {
+                        gather: round.set,
+                        own: input.device,
+                        rank: rank as u32,
+                        world: world as u32,
+                    });
+                    return Ok(());
+                }
                 // One round's rows are compact inside their row set, so the sum kernel's
                 // gather + peer * count * 2 addressing is the group arm's addressing.
                 let pairs = (count / 2) as u32;
@@ -13975,8 +14006,9 @@ impl<'a> DeviceLayer<'a> {
             })?;
         if taken {
             probe::count(stage);
+            return Ok(deferred.or(Some(rows::RankSum::ALREADY_SUMMED)));
         }
-        Ok(taken)
+        Ok(None)
     }
 
     /// A one-shot slot exchange through the direct-RDMA exchange instead of the NCCL group: this
@@ -14053,6 +14085,7 @@ impl<'a> DeviceLayer<'a> {
                 &format_args!("layer device stage {stage}"),
             )
             .map_err(|error| format!("layer device stage {stage}: {error}"))?;
+        self.last_fence.set(Some(round.fence(rank, world)));
         after(&round, &state)?;
         self.collectives_in_flight
             .set(self.collectives_in_flight.get().saturating_add(1));
@@ -14068,6 +14101,22 @@ impl<'a> DeviceLayer<'a> {
         output: crate::layer_device::DeviceSpan,
         rows: usize,
     ) -> Result<(), String> {
+        self.reduce_rows_for_post(stage, input, output, rows, false)
+            .map(|_| ())
+    }
+
+    /// Like [`Self::reduce_rows`], but when `defer_sum` is set and the rank-exchange path runs,
+    /// returns `Some(RankSum)` so the caller's subsequent mHC post kernel can sum ranks directly
+    /// and skip launching `opt_sum_ranks_bf16`.
+    pub(super) fn reduce_rows_for_post(
+        &self,
+        stage: &'static str,
+        input: crate::layer_device::DeviceSpan,
+        output: crate::layer_device::DeviceSpan,
+        rows: usize,
+        defer_sum: bool,
+    ) -> Result<Option<rows::RankSum>, String> {
+        self.last_fence.set(None);
         let count = self.dim;
         if rows > rows::R_MAX && rows::row_invariant_chunks() {
             // A chunk whose rows keep a step's bits (D250): a step's rows at a time, each piece
@@ -14083,7 +14132,7 @@ impl<'a> DeviceLayer<'a> {
                     };
                 self.reduce_rows(stage, span(input), span(output), piece)?;
             }
-            return Ok(());
+            return Ok(None);
         }
         let Some(reduce) = self.reduce else {
             return Err(format!(
@@ -14115,7 +14164,7 @@ impl<'a> DeviceLayer<'a> {
                 .map_err(|error| format!("layer device stage {stage}: {error}"))?;
             self.collectives_in_flight
                 .set(self.collectives_in_flight.get().saturating_add(1));
-            return Ok(());
+            return Ok(None);
         }
         if rows > 1 && !(self.opt_oneshot.is_some() && handle.has_exchange()) {
             // No predicate here, on purpose. `has_exchange` above is libnccl's symbol check
@@ -14134,8 +14183,9 @@ impl<'a> DeviceLayer<'a> {
                 .map_err(|error| format!("layer device stage {stage}: {error}"))?;
             self.collectives_in_flight
                 .set(self.collectives_in_flight.get().saturating_add(1));
-            return Ok(());
+            return Ok(None);
         }
+        let mut pending_sum = None;
         match self.opt_oneshot {
             Some((_, sum_kernel, gather))
                 if handle.has_exchange()
@@ -14150,10 +14200,10 @@ impl<'a> DeviceLayer<'a> {
                 // SPARKFLASH_EXCHANGE=rdma replaces the group with one write per peer. It is
                 // checked here, at the first collective, because the rank comes from the handle.
                 #[cfg(all(feature = "cuda", feature = "rdma"))]
-                if self.reduce_rows_through_exchange(
-                    sum_kernel, input, output, count, rank, world, stage,
+                if let Some(sum) = self.reduce_rows_through_exchange(
+                    sum_kernel, input, output, count, rank, world, stage, defer_sum,
                 )? {
-                    return Ok(());
+                    return Ok((sum.world > 0).then_some(sum));
                 }
                 // The one-shot arm above is the only path that can take the exchange. A run that
                 // named it and lands here would report an arm it never used.
@@ -14196,25 +14246,34 @@ impl<'a> DeviceLayer<'a> {
                     self.collectives_in_flight
                         .set(self.collectives_in_flight.get().saturating_add(2));
                     probe::count(stage);
-                    return Ok(());
+                    return Ok(None);
                 }
                 // SAFETY: as below; the gather buffer holds 8 ranks x R_MAX rows of hidden bf16 values.
                 unsafe { handle.exchange_bf16(input.device, gather.0, count, 0) }
                     .map_err(|error| format!("layer device stage {stage}: {error}"))?;
-                let pairs = (count / 2) as u32;
-                self.cuda.launch(
-                    sum_kernel,
-                    (pairs.div_ceil(256), 1, 1),
-                    (256, 1, 1),
-                    &[
-                        gather.0,
-                        input.device,
-                        output.device,
-                        count as u64,
-                        rank as u64,
-                        world as u64,
-                    ],
-                )?;
+                if defer_sum {
+                    pending_sum = Some(rows::RankSum {
+                        gather: gather.0,
+                        own: input.device,
+                        rank: rank as u32,
+                        world: world as u32,
+                    });
+                } else {
+                    let pairs = (count / 2) as u32;
+                    self.cuda.launch(
+                        sum_kernel,
+                        (pairs.div_ceil(256), 1, 1),
+                        (256, 1, 1),
+                        &[
+                            gather.0,
+                            input.device,
+                            output.device,
+                            count as u64,
+                            rank as u64,
+                            world as u64,
+                        ],
+                    )?;
+                }
             }
             _ => {
                 // The one-shot arm is the only one that can take the exchange, so a run that named
@@ -14233,7 +14292,7 @@ impl<'a> DeviceLayer<'a> {
         self.collectives_in_flight
             .set(self.collectives_in_flight.get().saturating_add(1));
         probe::count(stage);
-        Ok(())
+        Ok(pending_sum)
     }
 
     /// A bulk chunk's all-reduce of `rows` rows on the collective stream ([Self::open_bulk_comm]):
@@ -15144,14 +15203,15 @@ impl<'a> DeviceLayer<'a> {
     ///
     /// `latent` is the bf16 roped row; we widen it to f32 into `ring.latent_f32` before calling
     /// `compressed_append_sm121`, which reads `const float* latent`, and write into the owning
-    /// kv-source layer's `store_codes` and `store_scales`.
-    fn seam_append_group(
+    /// kv-source layer's `store_codes` and `store_scales` at `first_row`.
+    pub(super) fn seam_append_group_at(
         &self,
         layer: usize,
         position: usize,
         latent_bf16: Deviceptr,
         ratio: usize,
         owner_idx: usize,
+        first_row: usize,
     ) -> Result<(), String> {
         use sparkflash_kernels::compressed_append_launch as append;
         let kernel = self.seam_append.ok_or_else(|| {
@@ -15166,9 +15226,6 @@ impl<'a> DeviceLayer<'a> {
         if ratio == 0 {
             return Err("layer device seam append: a zero ratio has no group".to_owned());
         }
-        let first_row = position.checked_div(ratio).ok_or_else(|| {
-            format!("layer device seam append: layer {layer} position {position} cannot be divided by ratio {ratio}")
-        })?;
         let width = self.head_width as usize;
         let (store_code_bytes, store_scale_bytes) = seam_store_owner_bytes(self.max_positions)?;
         let expanded_row = first_row
@@ -15216,6 +15273,114 @@ impl<'a> DeviceLayer<'a> {
             .map_err(|error| {
                 format!("layer device seam append: layer {layer} position {position}: {error}")
             })
+    }
+
+    /// Compress `unnormed_f32` into `index_keys[target_group]` and `store_{codes,scales}[target_group * ratio]`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn seam_write_group_at(
+        &mut self,
+        layer: usize,
+        position: usize,
+        unnormed_f32: Deviceptr,
+        ratio: usize,
+        owner_idx: usize,
+        target_group: usize,
+        rope_pos: usize,
+    ) -> Result<(), String> {
+        let (Some(staged), Some(kernels), Some(ring)) =
+            (self.seam_staged, self.seam_kernels, self.seam_ring)
+        else {
+            return Err(Self::refusal("reference_seam"));
+        };
+        let (norm_weight, norm_bytes) = staged.compressor_norm.ok_or_else(|| {
+            format!(
+                "layer device stage reference_seam: layer {layer} has no staged compressor norm weight"
+            )
+        })?;
+        let latent =
+            self.seam_latent_norm(layer, position, unnormed_f32, norm_weight, norm_bytes)?;
+        let widen = self.seam_widen.ok_or_else(|| {
+            "layer device stage reference_seam: widen symbol not loaded".to_owned()
+        })?;
+        let k_norm_kernel = self.seam_k_norm.ok_or_else(|| {
+            "layer device stage reference_seam: k_norm symbol not loaded".to_owned()
+        })?;
+        let fp4_rt = self.seam_fp4_round_trip.ok_or_else(|| {
+            "layer device stage reference_seam: fp4_round_trip symbol not loaded".to_owned()
+        })?;
+        let wk_weight = staged.index_wk.ok_or_else(|| {
+            format!(
+                "layer device stage reference_seam: layer {layer} has no staged indexer.wk"
+            )
+        })?;
+        let (k_norm_weight, _) = staged.index_k_norm.ok_or_else(|| {
+            format!("layer device stage reference_seam: layer {layer} has no staged indexer.k_norm")
+        })?;
+        let width = self.head_width as usize;
+        sparkflash_kernels::engram_convert_launch::launch_widen(
+            self.cuda,
+            widen,
+            &sparkflash_kernels::engram_convert_launch::EngramConvertParams {
+                src: latent,
+                dst: ring.latent_f32,
+                count: u32::try_from(width).unwrap_or(u32::MAX),
+            },
+            &sparkflash_kernels::engram_convert_launch::EngramConvertSpans {
+                src_bytes: width * 2,
+                dst_bytes: width * 4,
+            },
+        )?;
+        launch_hostw_row(
+            self.cuda,
+            kernels[1],
+            sparkflash_kernels::hostw_gemv_launch::Mode::Bf16WeightF32Stores,
+            ring.latent_f32,
+            wk_weight,
+            ring.wk_f32,
+            u32::try_from(self.index_head_dim).unwrap_or(u32::MAX),
+            self.head_width,
+            u32::try_from(layer).unwrap_or(u32::MAX),
+        )?;
+        sparkflash_kernels::pool_group_launch::launch_k_norm(
+            self.cuda,
+            k_norm_kernel,
+            ring.wk_f32,
+            k_norm_weight,
+            ring.wk_bf16,
+            u32::try_from(self.index_head_dim).unwrap_or(u32::MAX),
+            self.eps,
+        )?;
+        let pairs = usize::try_from(self.rope_pairs).unwrap_or(0);
+        let table_bytes = self.max_positions * pairs * 4;
+        let rope_offset = rope_pos * pairs * 4;
+        let rope_span = self.buffers.workspace.rope_tables_compressed;
+        crate::layer_attention_stages::launch_forward_rope(
+            self.cuda,
+            self.kernels.rope_rows,
+            ring.wk_bf16,
+            Deviceptr(rope_span.device + rope_offset as u64),
+            Deviceptr(rope_span.device + (table_bytes + rope_offset) as u64),
+            1,
+            u32::try_from(self.index_head_dim).unwrap_or(u32::MAX),
+            self.rope_head_dim,
+            self.seam_trace_ring(),
+            u32::try_from(layer).unwrap_or(u32::MAX),
+            u64::try_from(position).unwrap_or(0),
+        )?;
+        let key_dst = Deviceptr(
+            ring.index_keys.0
+                + ((owner_idx * self.max_positions + target_group) * self.index_head_dim * 4)
+                    as u64,
+        );
+        sparkflash_kernels::pool_group_launch::launch_fp4_round_trip(
+            self.cuda,
+            fp4_rt,
+            ring.wk_bf16,
+            key_dst,
+            u32::try_from(self.index_head_dim / 32).unwrap_or(u32::MAX),
+        )?;
+        self.seam_latent_rope(layer, rope_pos, latent)?;
+        self.seam_append_group_at(layer, position, latent, ratio, owner_idx, target_group)
     }
 
     /// Copies the seam's three host-weight GEMV symbols in, once, at open.
@@ -16685,102 +16850,17 @@ impl crate::layer_device::LayerStages for DeviceLayer<'_> {
                     )?;
                     pooled
                 };
-                let (norm_weight, norm_bytes) = staged.compressor_norm.ok_or_else(|| {
-                    format!(
-                        "layer device stage reference_seam: layer {layer} has no staged compressor norm weight"
-                    )
-                })?;
-                let latent =
-                    self.seam_latent_norm(layer, position, unnormed_f32, norm_weight, norm_bytes)?;
                 let first_row = position / ratio;
                 let rope_pos = first_row * ratio;
-                // Index key path (`write_index_keys` in attention.rs:2831-2935): runs on the
-                // pre-RoPE normed latent.
-                let widen = self.seam_widen.ok_or_else(|| {
-                    "layer device stage reference_seam: widen symbol not loaded".to_owned()
-                })?;
-                let k_norm_kernel = self.seam_k_norm.ok_or_else(|| {
-                    "layer device stage reference_seam: k_norm symbol not loaded".to_owned()
-                })?;
-                let fp4_rt = self.seam_fp4_round_trip.ok_or_else(|| {
-                    "layer device stage reference_seam: fp4_round_trip symbol not loaded".to_owned()
-                })?;
-                let wk_weight = staged.index_wk.ok_or_else(|| {
-                    format!(
-                        "layer device stage reference_seam: layer {layer} has no staged indexer.wk"
-                    )
-                })?;
-                let (k_norm_weight, _) = staged.index_k_norm.ok_or_else(|| {
-                    format!("layer device stage reference_seam: layer {layer} has no staged indexer.k_norm")
-                })?;
-                let width = self.head_width as usize;
-                sparkflash_kernels::engram_convert_launch::launch_widen(
-                    self.cuda,
-                    widen,
-                    &sparkflash_kernels::engram_convert_launch::EngramConvertParams {
-                        src: latent,
-                        dst: ring.latent_f32,
-                        count: u32::try_from(width).unwrap_or(u32::MAX),
-                    },
-                    &sparkflash_kernels::engram_convert_launch::EngramConvertSpans {
-                        src_bytes: width * 2,
-                        dst_bytes: width * 4,
-                    },
+                self.seam_write_group_at(
+                    layer,
+                    position,
+                    unnormed_f32,
+                    ratio,
+                    owner_idx,
+                    first_row,
+                    rope_pos,
                 )?;
-                launch_hostw_row(
-                    self.cuda,
-                    kernels[1],
-                    sparkflash_kernels::hostw_gemv_launch::Mode::Bf16WeightF32Stores,
-                    ring.latent_f32,
-                    wk_weight,
-                    ring.wk_f32,
-                    u32::try_from(self.index_head_dim).unwrap_or(u32::MAX),
-                    self.head_width,
-                    u32::try_from(layer).unwrap_or(u32::MAX),
-                )?;
-                sparkflash_kernels::pool_group_launch::launch_k_norm(
-                    self.cuda,
-                    k_norm_kernel,
-                    ring.wk_f32,
-                    k_norm_weight,
-                    ring.wk_bf16,
-                    u32::try_from(self.index_head_dim).unwrap_or(u32::MAX),
-                    self.eps,
-                )?;
-                let pairs = usize::try_from(self.rope_pairs).unwrap_or(0);
-                let table_bytes = self.max_positions * pairs * 4;
-                let rope_offset = rope_pos * pairs * 4;
-                let rope_span = self.buffers.workspace.rope_tables_compressed;
-                crate::layer_attention_stages::launch_forward_rope(
-                    self.cuda,
-                    self.kernels.rope_rows,
-                    ring.wk_bf16,
-                    Deviceptr(rope_span.device + rope_offset as u64),
-                    Deviceptr(rope_span.device + (table_bytes + rope_offset) as u64),
-                    1,
-                    u32::try_from(self.index_head_dim).unwrap_or(u32::MAX),
-                    self.rope_head_dim,
-                    self.seam_trace_ring(),
-                    u32::try_from(layer).unwrap_or(u32::MAX),
-                    u64::try_from(position).unwrap_or(0),
-                )?;
-                let key_dst = Deviceptr(
-                    ring.index_keys.0
-                        + ((owner_idx * self.max_positions + first_row) * self.index_head_dim * 4)
-                            as u64,
-                );
-                sparkflash_kernels::pool_group_launch::launch_fp4_round_trip(
-                    self.cuda,
-                    fp4_rt,
-                    ring.wk_bf16,
-                    key_dst,
-                    u32::try_from(self.index_head_dim / 32).unwrap_or(u32::MAX),
-                )?;
-
-                // Compressed KV cache path (`write_compressed_cache` in attention.rs:2943-3007):
-                // rotates `latent` at `rope_pos = first_row * ratio`, widens to f32, and appends.
-                self.seam_latent_rope(layer, rope_pos, latent)?;
-                self.seam_append_group(layer, position, latent, ratio, owner_idx)?;
             }
         }
         let window = sparkflash_kernels::flash_mla_csa2_seq_launch::SWA_WINDOW;
@@ -19145,7 +19225,13 @@ fn run_forward_loop(
             Some(pick) if pick.kind == sparkflash_model::drafters::DraftKind::Dspark => {
                 let noise =
                     spec::gather_rows(&cuda, &inputs, &counter, &[config.dspark_noise_token_id])?;
-                Some(draft::DraftState::open(device, arena, dir, noise)?)
+                Some(draft::DraftState::open(
+                    device,
+                    arena,
+                    dir,
+                    noise,
+                    inputs.tail.shared_head_fp8t(),
+                )?)
             }
             Some(pick) => {
                 device.replicate_embedding(bind.tail.embed.0)?;

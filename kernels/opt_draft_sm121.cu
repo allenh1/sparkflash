@@ -75,6 +75,14 @@
     !defined(SPARK_INSTANCE_OPT_DRAFT_MARKOV_SEQS_MMA_HIDDEN) && \
     !defined(SPARK_INSTANCE_OPT_DRAFT_FOLD_SEQS_HIDDEN) && \
     !defined(SPARK_INSTANCE_OPT_DRAFT_PICK_SEQS_HIDDEN) && \
+    !defined(SPARK_INSTANCE_OPT_DRAFT_MARKOV_NORMS_HIDDEN) && \
+    !defined(SPARK_INSTANCE_OPT_DRAFT_MARKOV_CS_BOUND_HIDDEN) && \
+    !defined(SPARK_INSTANCE_OPT_DRAFT_MARKOV_CS_MMA_HIDDEN) && \
+    !defined(SPARK_INSTANCE_OPT_DRAFT_BASE_LOGITS_MAX_HIDDEN) && \
+    !defined(SPARK_INSTANCE_OPT_DRAFT_PICK_JACOBI_S0_HIDDEN) && \
+    !defined(SPARK_INSTANCE_OPT_DRAFT_PICK_JACOBI_WAVE_HIDDEN) && \
+    !defined(SPARK_INSTANCE_OPT_DRAFT_MARKOV_TOP2_CS_HIDDEN) && \
+    !defined(SPARK_INSTANCE_OPT_DRAFT_PICK_TOP2_HIDDEN) && \
     !defined(SPARK_INSTANCE_OPT_DRAFT_TAPS_4096H2C2T_SM121_HIDDEN)
 #error "opt_draft_sm121.cu: no instance macros; every shape is an argument from kernels/instances.toml"
 #endif
@@ -884,11 +892,51 @@ __device__ __forceinline__ void od_fold(float &best, uint32_t &best_i, float &su
     }
 }
 
+__device__ __forceinline__ void od_fold_warp(
+    const float *__restrict__ block_max,
+    const uint32_t *__restrict__ block_arg,
+    const float *__restrict__ block_sum,
+    const uint32_t chunks,
+    const uint32_t g,
+    uint32_t *__restrict__ slots) {
+    const uint32_t lane = threadIdx.x & 31u;
+    const bool live = lane < chunks;
+    const float value = live ? block_max[g * chunks + lane] : -3.402823466e38f;
+    const uint32_t arg = live ? block_arg[g * chunks + lane] : 0u;
+    const float part = live ? block_sum[g * chunks + lane] : 0.0f;
+    float best = value;
+    uint32_t at = live ? lane : 0xffffffffu;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float other = __shfl_xor_sync(0xffffffffu, best, o);
+        const uint32_t other_at = __shfl_xor_sync(0xffffffffu, at, o);
+        if (other_at != 0xffffffffu &&
+            (at == 0xffffffffu || other > best || (other == best && other_at < at))) {
+            best = other;
+            at = other_at;
+        }
+    }
+    const uint32_t index = __shfl_sync(0xffffffffu, arg, at);
+    const float scaled = live ? __expf(value - best) : 0.0f;
+    float mass = 0.0f;
+    for (uint32_t c = 0; c < chunks; ++c) {
+        mass += __shfl_sync(0xffffffffu, part, c) * __shfl_sync(0xffffffffu, scaled, c);
+    }
+    if (lane == 0u) {
+        slots[3u * g] = __float_as_uint(best);
+        slots[3u * g + 1u] = index;
+        slots[3u * g + 2u] = __float_as_uint(mass);
+    }
+}
+
 #if defined(SPARK_INSTANCE_OPT_DRAFT_MARKOV_SEQS_MMA_HIDDEN) && \
     defined(SPARK_INSTANCE_OPT_DRAFT_MARKOV_SEQS_MMA_MARKOV_RANK)
 #define OD_MARKOV_RANK SPARK_INSTANCE_OPT_DRAFT_MARKOV_SEQS_MMA_MARKOV_RANK
 static_assert(OD_MARKOV_RANK % 32u == 0u, "the MMA spans are 32 values");
-extern "C" __global__ void __launch_bounds__(OD_LM_THREADS) opt_draft_markov_seqs_mma(
+static_assert(OD_LM_WARPS >= OD_MAX_SEQS, "every sequence folds in one warp");
+
+template <bool FUSE_FOLD>
+__device__ __forceinline__ void od_markov_seqs_mma_body(
     const float *__restrict__ logits_all,          // [seqs * rows_per_seq][vocab]
     const uint32_t *__restrict__ ids,
     const uint32_t ids_stride,
@@ -902,8 +950,9 @@ extern "C" __global__ void __launch_bounds__(OD_LM_THREADS) opt_draft_markov_seq
     const uint32_t *__restrict__ params,           // [seqs][4]
     const uint32_t seqs,
     const uint32_t rows_per_seq,
-    const uint32_t id_base) {
-    OPT_PDL_ENTRY();
+    const uint32_t id_base,
+    uint32_t *__restrict__ slots_out,
+    uint32_t *__restrict__ done) {
     constexpr uint32_t SPANS = OD_MARKOV_RANK / 32u;
     constexpr uint32_t TILES = OD_LM_CHUNK / 8u / OD_LM_WARPS;  // n8 tiles a warp
     __shared__ float s_best[OD_MAX_SEQS][OD_LM_WARPS];
@@ -1002,7 +1051,72 @@ extern "C" __global__ void __launch_bounds__(OD_LM_THREADS) opt_draft_markov_seq
         block_arg[out] = idx == 0xffffffffu ? 0u : idx;
         block_sum[out] = mass;
     }
+    if constexpr (FUSE_FOLD) {
+        __syncthreads();
+        __shared__ uint32_t s_last;
+        if (t == 0u) {
+            __threadfence();
+            s_last = (atomicAdd(&done[step], 1u) == gridDim.x - 1u) ? 1u : 0u;
+        }
+        __syncthreads();
+        if (s_last != 0u) {
+            if (t == 0u) {
+                done[step] = 0u;
+            }
+            if (warp < seqs) {
+                od_fold_warp(block_max, block_arg, block_sum, gridDim.x, warp, slots_out);
+            }
+        }
+    }
 }
+
+extern "C" __global__ void __launch_bounds__(OD_LM_THREADS) opt_draft_markov_seqs_mma(
+    const float *__restrict__ logits_all,          // [seqs * rows_per_seq][vocab]
+    const uint32_t *__restrict__ ids,
+    const uint32_t ids_stride,
+    const uint32_t step,
+    const __nv_bfloat16 *__restrict__ markov_head, // [vocab][256], the rank's slice
+    const __nv_bfloat16 *__restrict__ markov_embed,// [full vocab][256]
+    float *__restrict__ block_max,                 // [seqs][chunks]
+    uint32_t *__restrict__ block_arg,              // [seqs][chunks], slice-local index
+    const uint32_t vocab,
+    float *__restrict__ block_sum,                 // [seqs][chunks]
+    const uint32_t *__restrict__ params,           // [seqs][4]
+    const uint32_t seqs,
+    const uint32_t rows_per_seq,
+    const uint32_t id_base) {
+    OPT_PDL_ENTRY();
+    od_markov_seqs_mma_body<false>(
+        logits_all, ids, ids_stride, step, markov_head, markov_embed,
+        block_max, block_arg, vocab, block_sum, params, seqs, rows_per_seq, id_base,
+        nullptr, nullptr);
+}
+
+#if defined(SPARK_INSTANCE_OPT_DRAFT_MARKOV_FOLD_SEQS_MMA_HIDDEN)
+extern "C" __global__ void __launch_bounds__(OD_LM_THREADS) opt_draft_markov_fold_seqs_mma(
+    const float *__restrict__ logits_all,
+    const uint32_t *__restrict__ ids,
+    const uint32_t ids_stride,
+    const uint32_t step,
+    const __nv_bfloat16 *__restrict__ markov_head,
+    const __nv_bfloat16 *__restrict__ markov_embed,
+    float *__restrict__ block_max,
+    uint32_t *__restrict__ block_arg,
+    const uint32_t vocab,
+    float *__restrict__ block_sum,
+    const uint32_t *__restrict__ params,
+    const uint32_t seqs,
+    const uint32_t rows_per_seq,
+    const uint32_t id_base,
+    uint32_t *__restrict__ slots_out,
+    uint32_t *__restrict__ done) {
+    OPT_PDL_ENTRY();
+    od_markov_seqs_mma_body<true>(
+        logits_all, ids, ids_stride, step, markov_head, markov_embed,
+        block_max, block_arg, vocab, block_sum, params, seqs, rows_per_seq, id_base,
+        slots_out, done);
+}
+#endif
 #undef OD_MARKOV_RANK
 #endif
 
@@ -1018,34 +1132,7 @@ extern "C" __global__ void opt_draft_fold_seqs(
     const uint32_t chunks,
     uint32_t *__restrict__ slots) {
     OPT_PDL_ENTRY();
-    const uint32_t g = blockIdx.x;
-    const uint32_t lane = threadIdx.x;
-    const bool live = lane < chunks;
-    const float value = live ? block_max[g * chunks + lane] : -3.402823466e38f;
-    const uint32_t arg = live ? block_arg[g * chunks + lane] : 0u;
-    const float part = live ? block_sum[g * chunks + lane] : 0.0f;
-    float best = value;
-    uint32_t at = live ? lane : 0xffffffffu;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-        const float other = __shfl_xor_sync(0xffffffffu, best, o);
-        const uint32_t other_at = __shfl_xor_sync(0xffffffffu, at, o);
-        if (other_at != 0xffffffffu && (at == 0xffffffffu || other > best || (other == best && other_at < at))) {
-            best = other;
-            at = other_at;
-        }
-    }
-    const uint32_t index = __shfl_sync(0xffffffffu, arg, at);
-    const float scaled = live ? __expf(value - best) : 0.0f;
-    float mass = 0.0f;
-    for (uint32_t c = 0; c < chunks; ++c) {
-        mass += __shfl_sync(0xffffffffu, part, c) * __shfl_sync(0xffffffffu, scaled, c);
-    }
-    if (lane == 0u) {
-        slots[3u * g] = __float_as_uint(best);
-        slots[3u * g + 1u] = index;
-        slots[3u * g + 2u] = __float_as_uint(mass);
-    }
+    od_fold_warp(block_max, block_arg, block_sum, chunks, blockIdx.x, slots);
 }
 #endif
 
@@ -1080,5 +1167,798 @@ extern "C" __global__ void opt_draft_pick_seqs(
     uint32_t *mine = ids + g * ids_stride;
     mine[step + 1u] = index;
     reinterpret_cast<float *>(mine)[probs_offset + step + 1u] = 1.0f / mass;
+}
+#endif
+
+// ---------------------------------------------------------------------------------------------
+// D2: Cauchy-Schwarz certified Markov shortlist + speculative Jacobi m16 multi-step collapse.
+// ---------------------------------------------------------------------------------------------
+
+#if defined(SPARK_INSTANCE_OPT_DRAFT_MARKOV_NORMS_HIDDEN) && \
+    defined(SPARK_INSTANCE_OPT_DRAFT_MARKOV_NORMS_MARKOV_RANK)
+#define OD_MARKOV_RANK SPARK_INSTANCE_OPT_DRAFT_MARKOV_NORMS_MARKOV_RANK
+static_assert(OD_MARKOV_RANK % 256u == 0u, "one warp covers 256 values per span");
+extern "C" __global__ void __launch_bounds__(256) opt_draft_markov_norms(
+    const __nv_bfloat16 *__restrict__ rows_bf16,
+    float *__restrict__ norms_out,
+    const uint32_t row_count,
+    const float guard_scale,
+    const float guard_eps) {
+    OPT_PDL_ENTRY();
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t row = blockIdx.x * 8u + warp;
+    if (row >= row_count) return;
+    constexpr uint32_t SPANS = OD_MARKOV_RANK / 256u;
+    float sq = 0.0f;
+#pragma unroll
+    for (uint32_t s = 0; s < SPANS; ++s) {
+        const uint4 v =
+            __ldg(reinterpret_cast<const uint4 *>(rows_bf16 + (uint64_t)row * OD_MARKOV_RANK) +
+                  s * 32u + lane);
+        const uint32_t w[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float lo = od_bf16lo(w[k]);
+            const float hi = od_bf16hi(w[k]);
+            sq = fmaf(lo, lo, fmaf(hi, hi, sq));
+        }
+    }
+    sq = od_warp_sum(sq);
+    if (lane == 0u) {
+        norms_out[row] = sqrtf(sq) * guard_scale + guard_eps;
+    }
+}
+#undef OD_MARKOV_RANK
+#endif
+
+// Batched Cauchy-Schwarz bound pass over up to OD_MAX_SEQS sequence rows (reading only base
+// logits + precomputed L2 row norms). Writes per-chunk [seqs][chunks] (max base utility u_top
+// and conservative lower bound max_v (b(v) - slack(v))). When extra_steps > 0, also folds
+// steps s = 1..extra_steps across block 0..chunks-1 into extra_chunk_vals/args.
+#if defined(SPARK_INSTANCE_OPT_DRAFT_MARKOV_CS_BOUND_HIDDEN) && \
+    defined(SPARK_INSTANCE_OPT_DRAFT_MARKOV_CS_BOUND_MARKOV_RANK)
+extern "C" __global__ void __launch_bounds__(OD_LM_THREADS) opt_draft_markov_cs_bound(
+    const float *__restrict__ logits_all,      // [rows][vocab]
+    const uint32_t *__restrict__ row_steps,    // [seqs] logit row index per sequence
+    const uint32_t *__restrict__ tokens,       // [seqs] prev token IDs
+    const float *__restrict__ head_norm,       // [vocab]
+    const float *__restrict__ embed_norm,      // [full_vocab]
+    const uint32_t *__restrict__ params,       // [seqs][4]: inv_t, seed_lo, seed_hi, pos0
+    const uint32_t vocab,
+    const uint32_t seqs,
+    const uint32_t id_base,
+    float *__restrict__ chunk_b_val,           // [seqs][chunks]
+    uint32_t *__restrict__ chunk_b_arg,        // [seqs][chunks]
+    float *__restrict__ chunk_lb,              // [seqs][chunks]
+    const uint32_t extra_steps,
+    const uint32_t extra_step0,
+    float *__restrict__ extra_b_val,           // [extra_steps][chunks]
+    uint32_t *__restrict__ extra_b_arg) {      // [extra_steps][chunks]
+    OPT_PDL_ENTRY();
+    const uint32_t t = threadIdx.x;
+    const uint32_t lane = t & 31u;
+    const uint32_t warp = t >> 5;
+    const uint32_t base = blockIdx.x * OD_LM_CHUNK;
+    __shared__ float s_bval[OD_MAX_SEQS][OD_LM_WARPS];
+    __shared__ uint32_t s_barg[OD_MAX_SEQS][OD_LM_WARPS];
+    __shared__ float s_lb[OD_MAX_SEQS][OD_LM_WARPS];
+    __shared__ float s_eval[4][OD_LM_WARPS];
+    __shared__ uint32_t s_earg[4][OD_LM_WARPS];
+
+    for (uint32_t g = 0; g < seqs; ++g) {
+        const float inv_t = __uint_as_float(params[4u * g]);
+        const uint64_t seed = (uint64_t)params[4u * g + 1u] | ((uint64_t)params[4u * g + 2u] << 32);
+        const uint32_t step = row_steps[g];
+        const uint32_t pos = params[4u * g + 3u] + step;
+        const float *logits = logits_all + (uint64_t)step * vocab;
+        const float e_nrm = embed_norm[tokens[g]];
+        const float eff_inv_t = inv_t == 0.0f ? 1.0f : inv_t;
+
+        float best_b = -3.402823466e38f;
+        uint32_t best_u = 0xffffffffu;
+        float best_lb = -3.402823466e38f;
+        for (uint32_t idx = base + t; idx < min(base + OD_LM_CHUNK, vocab); idx += OD_LM_THREADS) {
+            const float raw = logits[idx];
+            const float b = inv_t == 0.0f ? raw : fmaf(raw, inv_t, opt_sample_gumbel(seed, pos, id_base + idx));
+            const float slack = head_norm[idx] * e_nrm * eff_inv_t;
+            const float lb = b - slack;
+            if (best_u == 0xffffffffu || b > best_b || (b == best_b && idx < best_u)) {
+                best_b = b;
+                best_u = idx;
+            }
+            if (lb > best_lb) best_lb = lb;
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ob = __shfl_xor_sync(0xffffffffu, best_b, o);
+            const uint32_t ou = __shfl_xor_sync(0xffffffffu, best_u, o);
+            const float ol = __shfl_xor_sync(0xffffffffu, best_lb, o);
+            if (ou != 0xffffffffu && (best_u == 0xffffffffu || ob > best_b || (ob == best_b && ou < best_u))) {
+                best_b = ob;
+                best_u = ou;
+            }
+            if (ol > best_lb) best_lb = ol;
+        }
+        if (lane == 0u) {
+            s_bval[g][warp] = best_b;
+            s_barg[g][warp] = best_u;
+            s_lb[g][warp] = best_lb;
+        }
+    }
+    for (uint32_t e = 0; e < extra_steps; ++e) {
+        const float inv_t = __uint_as_float(params[0]);
+        const uint64_t seed = (uint64_t)params[1] | ((uint64_t)params[2] << 32);
+        const uint32_t step = extra_step0 + e;
+        const uint32_t pos = params[3] + step;
+        const float *logits = logits_all + (uint64_t)step * vocab;
+        float best_b = -3.402823466e38f;
+        uint32_t best_u = 0xffffffffu;
+        for (uint32_t idx = base + t; idx < min(base + OD_LM_CHUNK, vocab); idx += OD_LM_THREADS) {
+            const float raw = logits[idx];
+            const float b = inv_t == 0.0f ? raw : fmaf(raw, inv_t, opt_sample_gumbel(seed, pos, id_base + idx));
+            if (best_u == 0xffffffffu || b > best_b || (b == best_b && idx < best_u)) {
+                best_b = b;
+                best_u = idx;
+            }
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ob = __shfl_xor_sync(0xffffffffu, best_b, o);
+            const uint32_t ou = __shfl_xor_sync(0xffffffffu, best_u, o);
+            if (ou != 0xffffffffu && (best_u == 0xffffffffu || ob > best_b || (ob == best_b && ou < best_u))) {
+                best_b = ob;
+                best_u = ou;
+            }
+        }
+        if (lane == 0u) {
+            s_eval[e][warp] = best_b;
+            s_earg[e][warp] = best_u;
+        }
+    }
+    __syncthreads();
+    if (warp == 0u && lane < seqs) {
+        const uint32_t g = lane;
+        float vb = -3.402823466e38f, vl = -3.402823466e38f;
+        uint32_t vu = 0xffffffffu;
+        for (uint32_t w = 0; w < OD_LM_WARPS; ++w) {
+            const uint32_t ou = s_barg[g][w];
+            if (ou != 0xffffffffu && (vu == 0xffffffffu || s_bval[g][w] > vb || (s_bval[g][w] == vb && ou < vu))) {
+                vb = s_bval[g][w];
+                vu = ou;
+            }
+            if (s_lb[g][w] > vl) vl = s_lb[g][w];
+        }
+        const uint32_t out = g * gridDim.x + blockIdx.x;
+        chunk_b_val[out] = vb;
+        chunk_b_arg[out] = vu == 0xffffffffu ? 0u : vu;
+        chunk_lb[out] = vl;
+    }
+    if (warp == 1u && lane < extra_steps) {
+        const uint32_t e = lane;
+        float vb = -3.402823466e38f;
+        uint32_t vu = 0xffffffffu;
+        for (uint32_t w = 0; w < OD_LM_WARPS; ++w) {
+            const uint32_t ou = s_earg[e][w];
+            if (ou != 0xffffffffu && (vu == 0xffffffffu || s_eval[e][w] > vb || (s_eval[e][w] == vb && ou < vu))) {
+                vb = s_eval[e][w];
+                vu = ou;
+            }
+        }
+        const uint32_t out = e * gridDim.x + blockIdx.x;
+        extra_b_val[out] = vb;
+        extra_b_arg[out] = vu == 0xffffffffu ? 0u : vu;
+    }
+}
+#endif
+
+// Exact Cauchy-Schwarz filtered Markov scorer + fused cross-chunk fold:
+// Skips markov_head reads whenever b(v) + head_norm(v)*||e|| < LB - tail_margin, guaranteeing
+// bit-identical best and best_i across all active sequences `g < seqs`.
+#if defined(SPARK_INSTANCE_OPT_DRAFT_MARKOV_CS_MMA_HIDDEN) && \
+    defined(SPARK_INSTANCE_OPT_DRAFT_MARKOV_CS_MMA_MARKOV_RANK)
+#define OD_MARKOV_RANK SPARK_INSTANCE_OPT_DRAFT_MARKOV_CS_MMA_MARKOV_RANK
+static_assert(OD_MARKOV_RANK % 256u == 0u, "one warp covers 256 values per span");
+static_assert(OD_LM_WARPS >= OD_MAX_SEQS, "one warp per sequence");
+extern "C" __global__ void __launch_bounds__(OD_LM_THREADS) opt_draft_markov_cs_mma(
+    const float *__restrict__ logits_all,          // [rows][vocab]
+    const uint32_t *__restrict__ row_steps,        // [seqs]
+    const uint32_t *__restrict__ tokens,           // [seqs]
+    const __nv_bfloat16 *__restrict__ markov_head, // [vocab][OD_MARKOV_RANK]
+    const __nv_bfloat16 *__restrict__ markov_embed,// [full_vocab][OD_MARKOV_RANK]
+    const float *__restrict__ head_norm,           // [vocab]
+    const float *__restrict__ embed_norm,          // [full_vocab]
+    const float *__restrict__ chunk_b_val,         // [seqs][chunks]
+    const uint32_t *__restrict__ chunk_b_arg,      // [seqs][chunks]
+    const float *__restrict__ chunk_lb,            // [seqs][chunks]
+    float *__restrict__ block_max,                 // [seqs][chunks]
+    uint32_t *__restrict__ block_arg,              // [seqs][chunks]
+    float *__restrict__ block_sum,                 // [seqs][chunks]
+    const uint32_t vocab,
+    const uint32_t *__restrict__ params,           // [seqs][4]
+    const uint32_t seqs,
+    const uint32_t id_base,
+    const float tail_margin,
+    uint32_t *__restrict__ slots_out,              // [seqs][3]
+    uint32_t *__restrict__ done,
+    const uint32_t done_slot) {
+    OPT_PDL_ENTRY();
+    constexpr uint32_t SPANS = OD_MARKOV_RANK / 256u;
+    const uint32_t t = threadIdx.x;
+    const uint32_t lane = t & 31u;
+    const uint32_t warp = t >> 5;
+    const uint32_t base = blockIdx.x * OD_LM_CHUNK;
+
+    __shared__ float s_lb[OD_MAX_SEQS];
+    __shared__ float s_inv_t[OD_MAX_SEQS];
+    __shared__ uint64_t s_seed[OD_MAX_SEQS];
+    __shared__ uint32_t s_pos[OD_MAX_SEQS];
+    __shared__ uint32_t s_step[OD_MAX_SEQS];
+    __shared__ float s_e_scale[OD_MAX_SEQS];
+    __shared__ uint4 s_emb[OD_MAX_SEQS][SPANS][32];
+    __shared__ float s_w_best[OD_MAX_SEQS][OD_LM_WARPS];
+    __shared__ float s_w_sum[OD_MAX_SEQS][OD_LM_WARPS];
+    __shared__ uint32_t s_w_argi[OD_MAX_SEQS][OD_LM_WARPS];
+
+    // Step 1: reduce chunk bounds for all seqs and evaluate exact score of each seq's u_top.
+    if (warp < seqs) {
+        const uint32_t g = warp;
+        const bool active_c = lane < gridDim.x;
+        float vb = active_c ? chunk_b_val[g * gridDim.x + lane] : -3.402823466e38f;
+        uint32_t vu = active_c ? chunk_b_arg[g * gridDim.x + lane] : 0xffffffffu;
+        float vl = active_c ? chunk_lb[g * gridDim.x + lane] : -3.402823466e38f;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ob = __shfl_xor_sync(0xffffffffu, vb, o);
+            const uint32_t ou = __shfl_xor_sync(0xffffffffu, vu, o);
+            const float ol = __shfl_xor_sync(0xffffffffu, vl, o);
+            if (ou != 0xffffffffu && (vu == 0xffffffffu || ob > vb || (ob == vb && ou < vu))) {
+                vb = ob;
+                vu = ou;
+            }
+            if (ol > vl) vl = ol;
+        }
+        const uint32_t tok = tokens[g];
+        const float inv_t = __uint_as_float(params[4u * g]);
+        const uint64_t seed = (uint64_t)params[4u * g + 1u] | ((uint64_t)params[4u * g + 2u] << 32);
+        const uint32_t step = row_steps[g];
+        const uint32_t pos = params[4u * g + 3u] + step;
+        const float eff_inv_t = inv_t == 0.0f ? 1.0f : inv_t;
+        const uint4 *emb_src =
+            reinterpret_cast<const uint4 *>(markov_embed + (uint64_t)tok * OD_MARKOV_RANK);
+        const uint4 *top_src =
+            reinterpret_cast<const uint4 *>(markov_head + (uint64_t)vu * OD_MARKOV_RANK);
+        float top_dot = 0.0f;
+#pragma unroll
+        for (uint32_t s = 0; s < SPANS; ++s) {
+            const uint4 ev = __ldg(emb_src + s * 32u + lane);
+            s_emb[g][s][lane] = ev;
+            const uint4 hv = __ldg(top_src + s * 32u + lane);
+            top_dot = od_dot8(hv, ev, top_dot);
+        }
+        top_dot = od_warp_sum(top_dot);
+        if (lane == 0u) {
+            const float top_raw = logits_all[(uint64_t)step * vocab + vu] + top_dot;
+            const float top_val =
+                inv_t == 0.0f ? top_raw : fmaf(top_raw, inv_t, opt_sample_gumbel(seed, pos, id_base + vu));
+            s_lb[g] = fmaxf(vl, top_val);
+            s_inv_t[g] = inv_t;
+            s_seed[g] = seed;
+            s_pos[g] = pos;
+            s_step[g] = step;
+            s_e_scale[g] = embed_norm[tok] * eff_inv_t;
+        }
+    }
+    __syncthreads();
+
+    float best[OD_MAX_SEQS];
+    float sum[OD_MAX_SEQS];
+    uint32_t best_i[OD_MAX_SEQS];
+    for (uint32_t g = 0; g < seqs; ++g) {
+        best[g] = -3.402823466e38f;
+        sum[g] = 0.0f;
+        best_i[g] = 0xffffffffu;
+    }
+
+    // Step 2: 32-entry coalesced screen; skip markov_head cleanly unless any seq survives CS.
+    for (uint32_t g0 = base + warp * 32u; g0 < min(base + OD_LM_CHUNK, vocab); g0 += OD_LM_WARPS * 32u) {
+        const uint32_t entry = g0 + lane;
+        const bool in_range = entry < vocab;
+        const float hnorm = in_range ? head_norm[entry] : 0.0f;
+        uint32_t survive_bits = 0u;
+        for (uint32_t g = 0; g < seqs; ++g) {
+            if (in_range) {
+                const float raw = logits_all[(uint64_t)s_step[g] * vocab + entry];
+                const float inv_t = s_inv_t[g];
+                const float b = inv_t == 0.0f
+                    ? raw
+                    : fmaf(raw, inv_t, opt_sample_gumbel(s_seed[g], s_pos[g], id_base + entry));
+                const float upper = b + hnorm * s_e_scale[g];
+                if (upper >= s_lb[g] - tail_margin) {
+                    survive_bits |= (1u << g);
+                }
+            }
+        }
+        uint32_t mask = __ballot_sync(0xffffffffu, survive_bits != 0u);
+        while (mask != 0u) {
+            const uint32_t j = (uint32_t)(__ffs((int)mask) - 1);
+            mask &= mask - 1u;
+            const uint32_t e_row = g0 + j;
+            uint32_t row_bits = __shfl_sync(0xffffffffu, survive_bits, (int)j);
+            const uint4 *h_src =
+                reinterpret_cast<const uint4 *>(markov_head + (uint64_t)e_row * OD_MARKOV_RANK);
+            uint4 hv[SPANS];
+#pragma unroll
+            for (uint32_t s = 0; s < SPANS; ++s) hv[s] = od_ldw(h_src + s * 32u + lane);
+            while (row_bits != 0u) {
+                const uint32_t g = (uint32_t)(__ffs((int)row_bits) - 1);
+                row_bits &= row_bits - 1u;
+                float dot = 0.0f;
+#pragma unroll
+                for (uint32_t s = 0; s < SPANS; ++s) dot = od_dot8(hv[s], s_emb[g][s][lane], dot);
+                dot = od_warp_sum(dot);
+                if (lane == 0u) {
+                    const float logit = logits_all[(uint64_t)s_step[g] * vocab + e_row] + dot;
+                    const float inv_t = s_inv_t[g];
+                    const float value = inv_t == 0.0f
+                        ? logit
+                        : fmaf(logit, inv_t, opt_sample_gumbel(s_seed[g], s_pos[g], id_base + e_row));
+                    od_fold(best[g], best_i[g], sum[g], value, e_row, 1.0f);
+                }
+            }
+        }
+    }
+
+    if (lane == 0u) {
+        for (uint32_t g = 0; g < seqs; ++g) {
+            s_w_best[g][warp] = best[g];
+            s_w_sum[g][warp] = sum[g];
+            s_w_argi[g][warp] = best_i[g];
+        }
+    }
+    __syncthreads();
+
+    if (t < seqs) {
+        float v = -3.402823466e38f, mass = 0.0f;
+        uint32_t idx = 0xffffffffu;
+        for (uint32_t k = 0; k < OD_LM_WARPS; ++k) {
+            od_fold(v, idx, mass, s_w_best[t][k], s_w_argi[t][k], s_w_sum[t][k]);
+        }
+        const uint32_t out = t * gridDim.x + blockIdx.x;
+        block_max[out] = v;
+        block_arg[out] = idx == 0xffffffffu ? 0u : idx;
+        block_sum[out] = mass;
+    }
+    __syncthreads();
+    __shared__ uint32_t s_last;
+    if (t == 0u) {
+        __threadfence();
+        s_last = (atomicAdd(&done[done_slot], 1u) == gridDim.x - 1u) ? 1u : 0u;
+    }
+    __syncthreads();
+    if (s_last != 0u) {
+        if (t == 0u) done[done_slot] = 0u;
+        if (warp < seqs) {
+            od_fold_warp(block_max, block_arg, block_sum, gridDim.x, warp, slots_out);
+        }
+    }
+}
+#undef OD_MARKOV_RANK
+#endif
+
+// Fold extra_steps base-logit rank chunks & copy Step 0 rank slots + base guesses into
+// single gather[rank] slot so one exchange_slots transfers all guesses for Wave 1.
+#if defined(SPARK_INSTANCE_OPT_DRAFT_BASE_LOGITS_MAX_HIDDEN)
+extern "C" __global__ void opt_draft_base_logits_max(
+    const float *__restrict__ extra_b_val,
+    const uint32_t *__restrict__ extra_b_arg,
+    const uint32_t chunks,
+    const uint32_t extra_steps,
+    const uint32_t *__restrict__ s0_slot,   // [3]
+    uint32_t *__restrict__ rank_gather) {   // [3 + 2 * extra_steps] u32
+    OPT_PDL_ENTRY();
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp = threadIdx.x >> 5;
+    if (warp == 0u && lane < 3u) {
+        rank_gather[lane] = s0_slot[lane];
+    }
+    if (warp >= 1u && (warp - 1u) < extra_steps) {
+        const uint32_t e = warp - 1u;
+        const bool live = lane < chunks;
+        float vb = live ? extra_b_val[e * chunks + lane] : -3.402823466e38f;
+        uint32_t vu = live ? extra_b_arg[e * chunks + lane] : 0xffffffffu;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ob = __shfl_xor_sync(0xffffffffu, vb, o);
+            const uint32_t ou = __shfl_xor_sync(0xffffffffu, vu, o);
+            if (ou != 0xffffffffu && (vu == 0xffffffffu || ob > vb || (ob == vb && ou < vu))) {
+                vb = ob;
+                vu = ou;
+            }
+        }
+        if (lane == 0u) {
+            rank_gather[3u + 2u * e] = __float_as_uint(vb);
+            rank_gather[3u + 2u * e + 1u] = vu == 0xffffffffu ? 0u : vu;
+        }
+    }
+}
+#endif
+
+// Pick Step 0 winner (t_1) + extract speculative [hat_t2, ...] from the combined Step-0 exchange,
+// seeding Wave 1 tokens[] and steps[].
+#if defined(SPARK_INSTANCE_OPT_DRAFT_PICK_JACOBI_S0_HIDDEN)
+extern "C" __global__ void opt_draft_pick_jacobi_s0(
+    const uint32_t *__restrict__ gather,
+    const uint32_t world,
+    const uint32_t vocab,
+    const uint32_t stride_u32,         // 3 + 2 * extra_steps
+    const uint32_t extra_steps,        // k - 2 (typically 3 for k = 5)
+    uint32_t *__restrict__ ids,
+    float *__restrict__ probs,
+    uint32_t *__restrict__ j_tokens,   // [1 + extra_steps]
+    uint32_t *__restrict__ j_steps,    // [1 + extra_steps]
+    uint32_t *__restrict__ j_params,   // [1 + extra_steps][4]
+    const uint32_t *__restrict__ base_params) {
+    OPT_PDL_ENTRY();
+    if (threadIdx.x != 0u) return;
+    float best = __uint_as_float(gather[0]);
+    uint32_t index = gather[1];
+    for (uint32_t r = 1u; r < world; ++r) {
+        const float v = __uint_as_float(gather[r * stride_u32]);
+        if (v > best) {
+            best = v;
+            index = gather[r * stride_u32 + 1u] + r * vocab;
+        }
+    }
+    float mass = 0.0f;
+    for (uint32_t r = 0u; r < world; ++r) {
+        mass += __uint_as_float(gather[r * stride_u32 + 2u]) *
+                __expf(__uint_as_float(gather[r * stride_u32]) - best);
+    }
+    ids[1] = index;
+    probs[1] = 1.0f / mass;
+    j_tokens[0] = index;
+    j_steps[0] = 1u;
+    for (uint32_t e = 0; e < extra_steps; ++e) {
+        float eb = __uint_as_float(gather[3u + 2u * e]);
+        uint32_t ei = gather[3u + 2u * e + 1u];
+        for (uint32_t r = 1u; r < world; ++r) {
+            const float ev = __uint_as_float(gather[r * stride_u32 + 3u + 2u * e]);
+            if (ev > eb) {
+                eb = ev;
+                ei = gather[r * stride_u32 + 3u + 2u * e + 1u] + r * vocab;
+            }
+        }
+        j_tokens[1u + e] = ei;
+        j_steps[1u + e] = 2u + e;
+    }
+    const uint32_t rows = 1u + extra_steps;
+    for (uint32_t g = 0; g < rows; ++g) {
+        j_params[4u * g] = base_params[0];
+        j_params[4u * g + 1u] = base_params[1];
+        j_params[4u * g + 2u] = base_params[2];
+        j_params[4u * g + 3u] = base_params[3];
+    }
+}
+#endif
+
+// Reduce Wave 1 speculative results across ranks, verify contiguous matched prefix starting at
+// step 1, commit verified tokens/probs to ids/probs, and report next_step (<= k) to finish.
+#if defined(SPARK_INSTANCE_OPT_DRAFT_PICK_JACOBI_WAVE_HIDDEN)
+extern "C" __global__ void opt_draft_pick_jacobi_wave(
+    const uint32_t *__restrict__ gather,   // [world][rows][3]
+    const uint32_t world,
+    const uint32_t vocab,
+    const uint32_t rows,                   // k - 1
+    const uint32_t *__restrict__ j_tokens, // [rows]
+    uint32_t *__restrict__ ids,
+    float *__restrict__ probs,
+    uint32_t *__restrict__ status_out) {   // [1]: first unresolved step index (2..=k)
+    OPT_PDL_ENTRY();
+    if (threadIdx.x != 0u) return;
+    const uint32_t stride = 3u * rows;
+    uint32_t next_step = 1u;
+    bool prefix_alive = true;
+    for (uint32_t row = 0; row < rows; ++row) {
+        const uint32_t step = 1u + row;
+        if (row > 0u && ids[step] != j_tokens[row]) {
+            prefix_alive = false;
+        }
+        if (!prefix_alive) break;
+        const uint32_t *slot = gather + 3u * row;
+        float best = __uint_as_float(slot[0]);
+        uint32_t index = slot[1];
+        for (uint32_t r = 1u; r < world; ++r) {
+            const float v = __uint_as_float(slot[stride * r]);
+            if (v > best) {
+                best = v;
+                index = slot[stride * r + 1u] + r * vocab;
+            }
+        }
+        float mass = 0.0f;
+        for (uint32_t r = 0u; r < world; ++r) {
+            mass += __uint_as_float(slot[stride * r + 2u]) *
+                    __expf(__uint_as_float(slot[stride * r]) - best);
+        }
+        ids[step + 1u] = index;
+        probs[step + 1u] = 1.0f / mass;
+        next_step = step + 1u;
+    }
+    status_out[0] = next_step;
+}
+#endif
+
+// ---------------------------------------------------------------------------------------------
+// D1: Top-2 branch extractor over existing CS bounds (for <= 15-node speculative token tree).
+// ---------------------------------------------------------------------------------------------
+
+__device__ __forceinline__ void od_fold_top2(
+    float &b1, uint32_t &i1, float &b2, uint32_t &i2, float &sum,
+    float ov1, uint32_t oi1, float ov2, uint32_t oi2, float o_sum) {
+    auto push_one = [&](float v, uint32_t idx) {
+        if (idx == 0xffffffffu) return;
+        if (i1 == 0xffffffffu || v > b1 || (v == b1 && idx < i1)) {
+            if (i1 != 0xffffffffu && i1 != idx) {
+                b2 = b1;
+                i2 = i1;
+            }
+            b1 = v;
+            i1 = idx;
+        } else if (idx != i1 && (i2 == 0xffffffffu || v > b2 || (v == b2 && idx < i2))) {
+            b2 = v;
+            i2 = idx;
+        }
+    };
+    if (oi1 != 0xffffffffu) {
+        if (i1 == 0xffffffffu) {
+            sum = o_sum;
+        } else if (oi1 != i1 && ov1 > b1) {
+            sum = sum * __expf(b1 - ov1) + o_sum;
+        } else {
+            sum += o_sum * __expf(ov1 - b1);
+        }
+    }
+    push_one(ov1, oi1);
+    push_one(ov2, oi2);
+}
+
+#if defined(SPARK_INSTANCE_OPT_DRAFT_MARKOV_TOP2_CS_HIDDEN) && \
+    defined(SPARK_INSTANCE_OPT_DRAFT_MARKOV_TOP2_CS_MARKOV_RANK)
+#define OD_MARKOV_RANK SPARK_INSTANCE_OPT_DRAFT_MARKOV_TOP2_CS_MARKOV_RANK
+extern "C" __global__ void __launch_bounds__(OD_LM_THREADS) opt_draft_markov_top2_cs(
+    const float *__restrict__ logits_all,
+    const uint32_t *__restrict__ row_steps,
+    const uint32_t *__restrict__ tokens,
+    const __nv_bfloat16 *__restrict__ markov_head,
+    const __nv_bfloat16 *__restrict__ markov_embed,
+    const float *__restrict__ head_norm,
+    const float *__restrict__ embed_norm,
+    const float *__restrict__ chunk_b_val,
+    const uint32_t *__restrict__ chunk_b_arg,
+    const float *__restrict__ chunk_lb,
+    const uint32_t vocab,
+    const uint32_t *__restrict__ params,
+    const uint32_t seqs,
+    const uint32_t id_base,
+    const float tail_margin,
+    float *__restrict__ top2_b1,
+    uint32_t *__restrict__ top2_i1,
+    float *__restrict__ top2_b2,
+    uint32_t *__restrict__ top2_i2,
+    float *__restrict__ top2_sum,
+    uint32_t *__restrict__ slots_out,  // [seqs][5] u32
+    uint32_t *__restrict__ done,
+    const uint32_t done_slot) {
+    OPT_PDL_ENTRY();
+    constexpr uint32_t SPANS = OD_MARKOV_RANK / 256u;
+    const uint32_t t = threadIdx.x;
+    const uint32_t lane = t & 31u;
+    const uint32_t warp = t >> 5;
+    const uint32_t base = blockIdx.x * OD_LM_CHUNK;
+
+    __shared__ float s_lb[OD_MAX_SEQS];
+    __shared__ float s_inv_t[OD_MAX_SEQS];
+    __shared__ uint64_t s_seed[OD_MAX_SEQS];
+    __shared__ uint32_t s_pos[OD_MAX_SEQS];
+    __shared__ uint32_t s_step[OD_MAX_SEQS];
+    __shared__ float s_e_scale[OD_MAX_SEQS];
+    __shared__ uint4 s_emb[OD_MAX_SEQS][SPANS][32];
+    __shared__ float s_w1[OD_MAX_SEQS][OD_LM_WARPS];
+    __shared__ uint32_t s_i1[OD_MAX_SEQS][OD_LM_WARPS];
+    __shared__ float s_w2[OD_MAX_SEQS][OD_LM_WARPS];
+    __shared__ uint32_t s_i2[OD_MAX_SEQS][OD_LM_WARPS];
+    __shared__ float s_ws[OD_MAX_SEQS][OD_LM_WARPS];
+
+    if (warp < seqs) {
+        const uint32_t g = warp;
+        const bool active_c = lane < gridDim.x;
+        float vb = active_c ? chunk_b_val[g * gridDim.x + lane] : -3.402823466e38f;
+        uint32_t vu = active_c ? chunk_b_arg[g * gridDim.x + lane] : 0xffffffffu;
+        float vl = active_c ? chunk_lb[g * gridDim.x + lane] : -3.402823466e38f;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ob = __shfl_xor_sync(0xffffffffu, vb, o);
+            const uint32_t ou = __shfl_xor_sync(0xffffffffu, vu, o);
+            const float ol = __shfl_xor_sync(0xffffffffu, vl, o);
+            if (ou != 0xffffffffu && (vu == 0xffffffffu || ob > vb || (ob == vb && ou < vu))) {
+                vb = ob; vu = ou;
+            }
+            if (ol > vl) vl = ol;
+        }
+        if (vu == 0xffffffffu) vu = 0u;
+        const uint32_t tok = tokens[g];
+        const float inv_t = __uint_as_float(params[4u * g]);
+        const uint64_t seed = (uint64_t)params[4u * g + 1u] | ((uint64_t)params[4u * g + 2u] << 32);
+        const uint32_t step = row_steps[g];
+        const uint32_t pos = params[4u * g + 3u] + step;
+        const float eff_inv_t = inv_t == 0.0f ? 1.0f : inv_t;
+        const uint4 *emb_src =
+            reinterpret_cast<const uint4 *>(markov_embed + (uint64_t)tok * OD_MARKOV_RANK);
+        const uint4 *top_src =
+            reinterpret_cast<const uint4 *>(markov_head + (uint64_t)vu * OD_MARKOV_RANK);
+        float top_dot = 0.0f;
+#pragma unroll
+        for (uint32_t s = 0; s < SPANS; ++s) {
+            const uint4 ev = __ldg(emb_src + s * 32u + lane);
+            s_emb[g][s][lane] = ev;
+            const uint4 hv = __ldg(top_src + s * 32u + lane);
+            top_dot = od_dot8(hv, ev, top_dot);
+        }
+        top_dot = od_warp_sum(top_dot);
+        if (lane == 0u) {
+            const float top_raw = logits_all[(uint64_t)step * vocab + vu] + top_dot;
+            const float top_val =
+                inv_t == 0.0f ? top_raw : fmaf(top_raw, inv_t, opt_sample_gumbel(seed, pos, id_base + vu));
+            s_lb[g] = fmaxf(vl, top_val);
+            s_inv_t[g] = inv_t;
+            s_seed[g] = seed;
+            s_pos[g] = pos;
+            s_step[g] = step;
+            s_e_scale[g] = embed_norm[tok] * eff_inv_t;
+        }
+    }
+    __syncthreads();
+
+    float b1[OD_MAX_SEQS], b2[OD_MAX_SEQS], sum[OD_MAX_SEQS];
+    uint32_t i1[OD_MAX_SEQS], i2[OD_MAX_SEQS];
+    for (uint32_t g = 0; g < seqs; ++g) {
+        b1[g] = b2[g] = -3.402823466e38f;
+        sum[g] = 0.0f;
+        i1[g] = i2[g] = 0xffffffffu;
+    }
+
+    for (uint32_t g0 = base + warp * 32u; g0 < min(base + OD_LM_CHUNK, vocab); g0 += OD_LM_WARPS * 32u) {
+        const uint32_t entry = g0 + lane;
+        const bool in_range = entry < vocab;
+        const float hnorm = in_range ? head_norm[entry] : 0.0f;
+        uint32_t survive_bits = 0u;
+        for (uint32_t g = 0; g < seqs; ++g) {
+            if (in_range) {
+                const float raw = logits_all[(uint64_t)s_step[g] * vocab + entry];
+                const float inv_t = s_inv_t[g];
+                const float b = inv_t == 0.0f
+                    ? raw
+                    : fmaf(raw, inv_t, opt_sample_gumbel(s_seed[g], s_pos[g], id_base + entry));
+                if (b + hnorm * s_e_scale[g] >= s_lb[g] - tail_margin) survive_bits |= (1u << g);
+            }
+        }
+        uint32_t mask = __ballot_sync(0xffffffffu, survive_bits != 0u);
+        while (mask != 0u) {
+            const uint32_t j = (uint32_t)(__ffs((int)mask) - 1);
+            mask &= mask - 1u;
+            const uint32_t e_row = g0 + j;
+            uint32_t row_bits = __shfl_sync(0xffffffffu, survive_bits, (int)j);
+            const uint4 *h_src =
+                reinterpret_cast<const uint4 *>(markov_head + (uint64_t)e_row * OD_MARKOV_RANK);
+            uint4 hv[SPANS];
+#pragma unroll
+            for (uint32_t s = 0; s < SPANS; ++s) hv[s] = od_ldw(h_src + s * 32u + lane);
+            while (row_bits != 0u) {
+                const uint32_t g = (uint32_t)(__ffs((int)row_bits) - 1);
+                row_bits &= row_bits - 1u;
+                float dot = 0.0f;
+#pragma unroll
+                for (uint32_t s = 0; s < SPANS; ++s) dot = od_dot8(hv[s], s_emb[g][s][lane], dot);
+                dot = od_warp_sum(dot);
+                if (lane == 0u) {
+                    const float logit = logits_all[(uint64_t)s_step[g] * vocab + e_row] + dot;
+                    const float inv_t = s_inv_t[g];
+                    const float value = inv_t == 0.0f
+                        ? logit
+                        : fmaf(logit, inv_t, opt_sample_gumbel(s_seed[g], s_pos[g], id_base + e_row));
+                    od_fold_top2(b1[g], i1[g], b2[g], i2[g], sum[g], value, e_row,
+                                 -3.402823466e38f, 0xffffffffu, 1.0f);
+                }
+            }
+        }
+    }
+    if (lane == 0u) {
+        for (uint32_t g = 0; g < seqs; ++g) {
+            s_w1[g][warp] = b1[g]; s_i1[g][warp] = i1[g];
+            s_w2[g][warp] = b2[g]; s_i2[g][warp] = i2[g];
+            s_ws[g][warp] = sum[g];
+        }
+    }
+    __syncthreads();
+    if (t < seqs) {
+        float v1 = -3.402823466e38f, v2 = -3.402823466e38f, m = 0.0f;
+        uint32_t k1 = 0xffffffffu, k2 = 0xffffffffu;
+        for (uint32_t w = 0; w < OD_LM_WARPS; ++w) {
+            od_fold_top2(v1, k1, v2, k2, m, s_w1[t][w], s_i1[t][w], s_w2[t][w], s_i2[t][w], s_ws[t][w]);
+        }
+        const uint32_t out = t * gridDim.x + blockIdx.x;
+        top2_b1[out] = v1; top2_i1[out] = k1;
+        top2_b2[out] = v2; top2_i2[out] = k2;
+        top2_sum[out] = m;
+    }
+    __syncthreads();
+    __shared__ uint32_t s_last;
+    if (t == 0u) {
+        __threadfence();
+        s_last = (atomicAdd(&done[done_slot], 1u) == gridDim.x - 1u) ? 1u : 0u;
+    }
+    __syncthreads();
+    if (s_last != 0u) {
+        if (t == 0u) done[done_slot] = 0u;
+        if (warp < seqs && lane == 0u) {
+            float v1 = -3.402823466e38f, v2 = -3.402823466e38f, m = 0.0f;
+            uint32_t k1 = 0xffffffffu, k2 = 0xffffffffu;
+            for (uint32_t c = 0; c < gridDim.x; ++c) {
+                const uint32_t idx = warp * gridDim.x + c;
+                od_fold_top2(v1, k1, v2, k2, m, top2_b1[idx], top2_i1[idx], top2_b2[idx], top2_i2[idx], top2_sum[idx]);
+            }
+            uint32_t *slot = slots_out + 5u * warp;
+            slot[0] = __float_as_uint(v1);
+            slot[1] = k1 == 0xffffffffu ? 0u : k1;
+            slot[2] = __float_as_uint(v2);
+            slot[3] = k2 == 0xffffffffu ? 0u : k2;
+            slot[4] = __float_as_uint(m);
+        }
+    }
+}
+#undef OD_MARKOV_RANK
+#endif
+
+#if defined(SPARK_INSTANCE_OPT_DRAFT_PICK_TOP2_HIDDEN)
+extern "C" __global__ void opt_draft_pick_top2(
+    const uint32_t *__restrict__ gather, // [world][seqs][5]
+    const uint32_t world,
+    const uint32_t vocab,
+    const uint32_t seqs,
+    uint32_t *__restrict__ out_ids,      // [seqs][2]: global [top1, top2]
+    float *__restrict__ out_probs) {     // [seqs][2]: softmax [prob1, prob2]
+    OPT_PDL_ENTRY();
+    if (threadIdx.x != 0u) return;
+    const uint32_t g = blockIdx.x;
+    const uint32_t stride = 5u * seqs;
+    float b1 = -3.402823466e38f, b2 = -3.402823466e38f;
+    uint32_t i1 = 0xffffffffu, i2 = 0xffffffffu;
+    for (uint32_t r = 0; r < world; ++r) {
+        const uint32_t *s = gather + stride * r + 5u * g;
+        const float v1 = __uint_as_float(s[0]);
+        const uint32_t k1 = s[1] + r * vocab;
+        const float v2 = __uint_as_float(s[2]);
+        const uint32_t k2 = s[3] + r * vocab;
+        auto push = [&](float v, uint32_t idx) {
+            if (v <= -3.0e38f) return;
+            if (i1 == 0xffffffffu || v > b1 || (v == b1 && idx < i1)) {
+                if (i1 != 0xffffffffu) { b2 = b1; i2 = i1; }
+                b1 = v; i1 = idx;
+            } else if (i2 == 0xffffffffu || v > b2 || (v == b2 && idx < i2)) {
+                b2 = v; i2 = idx;
+            }
+        };
+        push(v1, k1);
+        push(v2, k2);
+    }
+    float mass = 0.0f;
+    for (uint32_t r = 0; r < world; ++r) {
+        const uint32_t *s = gather + stride * r + 5u * g;
+        mass += __uint_as_float(s[4]) * __expf(__uint_as_float(s[0]) - b1);
+    }
+    out_ids[2u * g] = i1 == 0xffffffffu ? 0u : i1;
+    out_ids[2u * g + 1u] = i2 == 0xffffffffu ? out_ids[2u * g] : i2;
+    out_probs[2u * g] = 1.0f / mass;
+    out_probs[2u * g + 1u] = (i2 == 0xffffffffu) ? 0.0f : (__expf(b2 - b1) / mass);
 }
 #endif

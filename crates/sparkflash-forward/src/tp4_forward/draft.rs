@@ -104,6 +104,103 @@ pub(super) fn local_inter() -> usize {
 /// The transport sequence range the draft argmax gathers use.
 const DRAFT_GATHER_SEQ: u64 = u64::MAX - 0xD_0000;
 
+/// Kernel handles for D2 Cauchy-Schwarz certified Markov shortlist & Jacobi collapse.
+#[derive(Clone, Copy)]
+pub(super) struct CsMarkovKernels {
+    pub(super) norms: Kernel,
+    pub(super) bound: Kernel,
+    pub(super) mma: Kernel,
+    pub(super) base_max: Kernel,
+    pub(super) pick_jacobi_s0: Kernel,
+    pub(super) pick_jacobi_wave: Kernel,
+    pub(super) top2_cs: Option<Kernel>,
+    pub(super) pick_top2: Option<Kernel>,
+}
+
+/// Device buffers for D2 Cauchy-Schwarz certified Markov shortlist, Jacobi collapse, and D1 tree.
+pub(super) struct CsMarkovState {
+    pub(super) head_norm: u64,
+    pub(super) embed_norm: u64,
+    pub(super) chunk_b_val: u64,
+    pub(super) chunk_b_arg: u64,
+    pub(super) chunk_lb: u64,
+    pub(super) extra_b_val: u64,
+    pub(super) extra_b_arg: u64,
+    pub(super) row_steps: u64,
+    pub(super) row_tokens: u64,
+    pub(super) step_params: u64,
+    pub(super) extra_slots: u64,
+    pub(super) top2_b1: u64,
+    pub(super) top2_i1: u64,
+    pub(super) top2_b2: u64,
+    pub(super) top2_i2: u64,
+    pub(super) top2_sum: u64,
+    pub(super) top2_out_ids: u64,
+    pub(super) top2_out_probs: u64,
+    pub(super) status: HostMapped,
+}
+
+/// One node in a D1 speculative token tree (parent index < self index strictly).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct TreeNode {
+    pub(super) token: u32,
+    pub(super) parent: Option<usize>,
+    pub(super) depth: usize,
+    pub(super) joint_prob: f32,
+}
+
+/// Speculative token tree of up to 15 nodes sharing one m16 MMA verification tile.
+#[derive(Clone, Debug)]
+pub(super) struct TokenTree {
+    pub(super) nodes: Vec<TreeNode>,
+    /// Row `y`, offset `off = 0..=depth[y]`: node index at depth `off` along root-to-`y` branch.
+    pub(super) anc: [u32; 256],
+}
+
+impl TokenTree {
+    /// Builds `anc` from parent pointers of `nodes` (max 16 nodes).
+    pub(super) fn from_nodes(nodes: Vec<TreeNode>) -> Self {
+        let mut anc = [0u32; 256];
+        for (y, _node) in nodes.iter().enumerate().take(16) {
+            let mut cur = Some(y);
+            while let Some(u) = cur {
+                let d = nodes[u].depth;
+                if d < 16 {
+                    anc[y * 16 + d] = u as u32;
+                }
+                cur = nodes[u].parent;
+            }
+        }
+        Self { nodes, anc }
+    }
+
+    pub(super) fn linear(anchor: u32, drafts: &[u32], probs: &[f32]) -> Self {
+        let mut nodes = Vec::with_capacity(1 + drafts.len());
+        nodes.push(TreeNode {
+            token: anchor,
+            parent: None,
+            depth: 0,
+            joint_prob: 1.0,
+        });
+        let mut joint = 1.0f32;
+        for (i, &tok) in drafts.iter().enumerate() {
+            joint *= probs.get(i).copied().unwrap_or(1.0);
+            nodes.push(TreeNode {
+                token: tok,
+                parent: Some(i),
+                depth: i + 1,
+                joint_prob: joint,
+            });
+        }
+        Self::from_nodes(nodes)
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn max_depth(&self) -> usize {
+        self.nodes.iter().map(|n| n.depth).max().unwrap_or(0)
+    }
+}
+
 pub(super) struct DraftKernels {
     pub(super) _modules: Vec<Module>,
     pub(super) taps: Kernel,
@@ -128,20 +225,24 @@ pub(super) struct DraftKernels {
     pub(super) pick_prob: Kernel,
     pub(super) embed_blocks: Kernel,
     pub(super) markov_seqs: Kernel,
+    pub(super) markov_fold_seqs_mma: Option<Kernel>,
     /// The sequences a pass takes: MAX_SEQS on the tensor-core Markov kernel, SIMT_SEQS on the
     /// warp-sum one, at most SPARKFLASH_DRAFT_SEQS.
     pub(super) pass_seqs: usize,
     pub(super) fold_seqs: Kernel,
     pub(super) pick_seqs: Kernel,
     pub(super) router: Kernel,
+    pub(super) router_split: Option<[Kernel; 2]>,
     pub(super) gate_up: Kernel,
     pub(super) down: Kernel,
     /// opt_moe_gate_up_dedup_k3, opt_moe_down_dedup, opt_moe_combine_k3: the routed FFN reading
     /// each distinct expert once for all its rows, bit-identical to gate_up + down (None under
     /// SPARKFLASH_DRAFT_MOE_DEDUP=0).
     pub(super) dedup: Option<[Kernel; 3]>,
+    pub(super) dedup_mma: Option<[Kernel; 2]>,
     /// opt_moe_plan_sm121: the hoisted grouping the dedup chain reads (None with [Self::dedup]).
     pub(super) plan: Option<Kernel>,
+    pub(super) markov_cs: Option<CsMarkovKernels>,
 }
 
 /// One stage's resident operands: arena pointers (B12x weights and their scale grids), its expert
@@ -238,6 +339,7 @@ pub(super) struct DSparkState {
     pub(super) value: u64,
     pub(super) index: u64,
     pub(super) ticket: u64,
+    pub(super) fold_done: u64,
     /// The head slice as E4M3 codes and ue8m0 scales for the draft logits (half the bf16 head's
     /// bytes), filled from the verify head at the first draft; None under
     /// SPARKFLASH_DSPARK_HEAD_FP8=0. The verify keeps the bf16 head.
@@ -263,6 +365,7 @@ pub(super) struct DSparkState {
     /// (docs/models/ds41-dfly2-b6.md): its stages are paired with target layers whose window and
     /// selected keys they attend to instead of rings of their own.
     pub(super) dfly2: Option<Box<super::dfly2::Dfly2Read>>,
+    pub(super) cs_markov: Option<CsMarkovState>,
 }
 
 impl DSparkState {
@@ -276,6 +379,7 @@ impl DSparkState {
         arena: &sparkflash_device::arena::ResidentArena,
         kernel_dir: &Path,
         noise_row: Vec<f32>,
+        shared_head_fp8t: Option<(u64, u64)>,
     ) -> Result<Self, String> {
         let cuda = device.cuda;
         let dim = device.dim;
@@ -421,14 +525,91 @@ impl DSparkState {
         let last = crate::plan::mtp_last_stage()?;
         let markov_head = ptr(crate::plan::mtp_claim(last, "markov_head.head.weight").to_owned())?
             + (device.tp_rank * vocab * markov_rank() * 2) as u64;
-        let head_fp8 = if drafter.head_fp8() {
+        let (head_fp8, head_fp8_ready) = if let Some((codes, scales)) = shared_head_fp8t
+            .filter(|_| drafter.head_fp8() && drafter.head_tiled())
+        {
+            (Some((codes, scales)), true)
+        } else if drafter.head_fp8() {
             // Whole 128-entry tiles, for the tiled copy.
             let entries = vocab.next_multiple_of(128);
-            Some((alloc(entries * dim)?, alloc(entries * dim / 32)?))
+            (Some((alloc(entries * dim)?, alloc(entries * dim / 32)?)), false)
+        } else {
+            (None, false)
+        };
+        let routed_format = open_routed_format(device, arena, kernel_dir, route_combine)?;
+        let markov_embed =
+            ptr(crate::plan::mtp_claim(last, "markov_head.embed.weight").to_owned())?;
+        let cs_markov = if let Some(cs) = kernels.markov_cs {
+            let full_vocab = crate::plan::vocab();
+            let head_norm = alloc(vocab * 4)?;
+            let embed_norm = alloc(full_vocab * 4)?;
+            let chunk_b_val = alloc(MAX_SEQS * chunks * 4)?;
+            let chunk_b_arg = alloc(MAX_SEQS * chunks * 4)?;
+            let chunk_lb = alloc(MAX_SEQS * chunks * 4)?;
+            let extra_b_val = alloc(4 * chunks * 4)?;
+            let extra_b_arg = alloc(4 * chunks * 4)?;
+            let row_steps = alloc(MAX_SEQS * 4)?;
+            let step_bytes: Vec<u8> = (0..MAX_SEQS as u32)
+                .flat_map(|s| s.to_le_bytes())
+                .collect();
+            cuda.copy_htod(&Deviceptr(row_steps), &step_bytes)?;
+            let row_tokens = alloc(MAX_SEQS * 4)?;
+            let step_params = alloc(MAX_SEQS * 16)?;
+            let extra_slots = alloc(MAX_SEQS * 20)?;
+            let top2_b1 = alloc(MAX_SEQS * chunks * 4)?;
+            let top2_i1 = alloc(MAX_SEQS * chunks * 4)?;
+            let top2_b2 = alloc(MAX_SEQS * chunks * 4)?;
+            let top2_i2 = alloc(MAX_SEQS * chunks * 4)?;
+            let top2_sum = alloc(MAX_SEQS * chunks * 4)?;
+            let top2_out_ids = alloc(MAX_SEQS * 8)?;
+            let top2_out_probs = alloc(MAX_SEQS * 8)?;
+            let status = cuda.alloc_host_mapped(16, &mut 0)?;
+            // Precompute exact L2 row norms of markov_head and markov_embed once at open with a
+            // 1.001x + 1e-3 guard so BF16/FP32 rounding never under-bounds Cauchy-Schwarz.
+            let scale_bits = u64::from(1.001f32.to_bits());
+            let eps_bits = u64::from(1e-3f32.to_bits());
+            cuda.launch(
+                cs.norms,
+                ((vocab.div_ceil(8)) as u32, 1, 1),
+                (256, 1, 1),
+                &[markov_head, head_norm, vocab as u64, scale_bits, eps_bits],
+            )?;
+            cuda.launch(
+                cs.norms,
+                ((full_vocab.div_ceil(8)) as u32, 1, 1),
+                (256, 1, 1),
+                &[
+                    markov_embed,
+                    embed_norm,
+                    full_vocab as u64,
+                    scale_bits,
+                    eps_bits,
+                ],
+            )?;
+            Some(CsMarkovState {
+                head_norm,
+                embed_norm,
+                chunk_b_val,
+                chunk_b_arg,
+                chunk_lb,
+                extra_b_val,
+                extra_b_arg,
+                row_steps,
+                row_tokens,
+                step_params,
+                extra_slots,
+                top2_b1,
+                top2_i1,
+                top2_b2,
+                top2_i2,
+                top2_sum,
+                top2_out_ids,
+                top2_out_probs,
+                status,
+            })
         } else {
             None
         };
-        let routed_format = open_routed_format(device, arena, kernel_dir, route_combine)?;
         let r = R_MAX;
         Ok(Self {
             routed_format,
@@ -439,7 +620,7 @@ impl DSparkState {
             main_norm: ptr("mtp.0.main_norm.weight".to_owned())?,
             head_norm: ptr(crate::plan::mtp_claim(last, "norm.weight").to_owned())?,
             markov_head,
-            markov_embed: ptr(crate::plan::mtp_claim(last, "markov_head.embed.weight").to_owned())?,
+            markov_embed,
             taps: alloc(r * draft_taps() * dim * 4)?,
             main_x: alloc(r * dim * 4)?,
             seed_slices: alloc(r * dim * 4)?,
@@ -459,6 +640,7 @@ impl DSparkState {
             value: alloc(4)?,
             index: alloc(4)?,
             ticket: alloc(4)?,
+            fold_done: alloc(MAX_SEQS * 4)?,
             noise: {
                 let bytes: Vec<u8> = noise_row.iter().flat_map(|v| v.to_le_bytes()).collect();
                 let noise = alloc(bytes.len())?;
@@ -469,10 +651,11 @@ impl DSparkState {
             ring_rows,
             allocations,
             head_fp8,
-            head_fp8_ready: Cell::new(false),
+            head_fp8_ready: Cell::new(head_fp8_ready),
             gathers: Cell::new(0),
             dense_bf16: false,
             dfly2: None,
+            cs_markov,
         })
     }
 
@@ -542,6 +725,7 @@ impl DSparkState {
             value: alloc(4)?,
             index: alloc(4)?,
             ticket: alloc(4)?,
+            fold_done: alloc(MAX_SEQS * 4)?,
             noise: {
                 let bytes: Vec<u8> = noise_row.iter().flat_map(|v| v.to_le_bytes()).collect();
                 let noise = alloc(bytes.len())?;
@@ -556,6 +740,7 @@ impl DSparkState {
             gathers: Cell::new(0),
             dense_bf16: true,
             dfly2: Some(Box::new(read)),
+            cs_markov: None,
         })
     }
 
@@ -593,6 +778,9 @@ impl DSparkState {
         cuda.free_buffers(&borrowed);
         cuda.free_host_mapped(&self.params);
         cuda.free_host_mapped(&self.row_tab);
+        if let Some(cs) = self.cs_markov {
+            cuda.free_host_mapped(&cs.status);
+        }
     }
 }
 
@@ -672,14 +860,21 @@ fn load_draft_kernels(
     // The Markov biases on the tensor cores, or a warp sum per sequence and entry, the
     // one-sequence kernel's bits, when the profile says not.
     let simt = !drafter.markov_mma();
-    let (markov_seqs, pass_seqs) = if simt {
+    let (markov_seqs, markov_fold_seqs_mma, pass_seqs) = if simt {
         (
             load("opt_draft_sm121.cubin", "opt_draft_markov_seqs")?,
+            None,
             SIMT_SEQS,
         )
     } else {
+        let fold = if std::env::var("SPARKFLASH_DRAFT_MARKOV_FOLD").as_deref() == Ok("0") {
+            None
+        } else {
+            load("opt_draft_sm121.cubin", "opt_draft_markov_fold_seqs_mma").ok()
+        };
         (
             load("opt_draft_sm121.cubin", "opt_draft_markov_seqs_mma")?,
+            fold,
             MAX_SEQS,
         )
     };
@@ -689,12 +884,26 @@ fn load_draft_kernels(
     let fold_seqs = load("opt_draft_sm121.cubin", "opt_draft_fold_seqs")?;
     let pick_seqs = load("opt_draft_sm121.cubin", "opt_draft_pick_seqs")?;
     let router = load("opt_router_sm121.cubin", crate::plan::handles().mtp_router)?;
+    let router_split = if crate::plan::handles().mtp_router == "opt_router_e128k3_sm121" {
+        load("opt_router_sm121.cubin", "opt_router_stage1_e128_sm121")
+            .and_then(|s1| Ok([s1, load("opt_router_sm121.cubin", "opt_router_stage2_e128k3_sm121")?]))
+            .ok()
+    } else {
+        None
+    };
     let gate_up = load("opt_moe_sm121.cubin", crate::plan::handles().mtp_gate_up)?;
     let down = load(
         "opt_moe_sm121.cubin",
         crate::plan::handles().mtp_down_combine,
     )?;
-    let (dedup, plan) = if drafter.moe_dedup() {
+    let (dedup, dedup_mma, plan) = if drafter.moe_dedup() {
+        let dedup_mma = if crate::plan::handles().mtp_gate_up_dedup == "opt_moe_gate_up_dedup_k3_sm121" {
+            load("opt_moe_sm121.cubin", "opt_moe_gate_up_dedup_k3_mma_sm121")
+                .and_then(|gu| Ok([gu, load("opt_moe_sm121.cubin", "opt_moe_down_dedup_mma_sm121")?]))
+                .ok()
+        } else {
+            None
+        };
         (
             Some([
                 load(
@@ -704,13 +913,14 @@ fn load_draft_kernels(
                 load("opt_moe_sm121.cubin", crate::plan::handles().mtp_down_dedup)?,
                 load("opt_moe_sm121.cubin", crate::plan::handles().mtp_combine)?,
             ]),
+            dedup_mma,
             Some(load(
                 "opt_moe_sm121.cubin",
                 crate::plan::handles().mtp_plan,
             )?),
         )
     } else {
-        (None, None)
+        (None, None, None)
     };
     // The format route sums its slots with the drafter's own top-k combine: the dedup chain's
     // when it runs, else loaded for the route alone (the released MXFP4 stages load none).
@@ -724,6 +934,20 @@ fn load_draft_kernels(
             crate::plan::handles().mtp_combine,
         )?)
     };
+    let markov_cs = load("opt_draft_sm121.cubin", "opt_draft_markov_norms")
+        .and_then(|norms| {
+            Ok(CsMarkovKernels {
+                norms,
+                bound: load("opt_draft_sm121.cubin", "opt_draft_markov_cs_bound")?,
+                mma: load("opt_draft_sm121.cubin", "opt_draft_markov_cs_mma")?,
+                base_max: load("opt_draft_sm121.cubin", "opt_draft_base_logits_max")?,
+                pick_jacobi_s0: load("opt_draft_sm121.cubin", "opt_draft_pick_jacobi_s0")?,
+                pick_jacobi_wave: load("opt_draft_sm121.cubin", "opt_draft_pick_jacobi_wave")?,
+                top2_cs: load("opt_draft_sm121.cubin", "opt_draft_markov_top2_cs").ok(),
+                pick_top2: load("opt_draft_sm121.cubin", "opt_draft_pick_top2").ok(),
+            })
+        })
+        .ok();
     let kernels = DraftKernels {
         _modules: modules,
         taps,
@@ -740,14 +964,18 @@ fn load_draft_kernels(
         pick_prob,
         embed_blocks,
         markov_seqs,
+        markov_fold_seqs_mma,
         pass_seqs,
         fold_seqs,
         pick_seqs,
         router,
+        router_split,
         gate_up,
         down,
         dedup,
+        dedup_mma,
         plan,
+        markov_cs,
     };
     Ok((kernels, route_combine))
 }
@@ -765,9 +993,14 @@ impl DraftState {
         arena: &sparkflash_device::arena::ResidentArena,
         kernel_dir: &Path,
         noise_row: Vec<f32>,
+        shared_head_fp8t: Option<(u64, u64)>,
     ) -> Result<Self, String> {
         Ok(Self::DSpark(Box::new(DSparkState::open(
-            device, arena, kernel_dir, noise_row,
+            device,
+            arena,
+            kernel_dir,
+            noise_row,
+            shared_head_fp8t,
         )?)))
     }
 
@@ -1781,39 +2014,65 @@ impl DeviceLayer<'_> {
         // [value, index, mass] per rank and block: 6 bf16 a block of the exchange.
         let slots = b.argmax_gather;
         for step in 0..k {
-            self.cuda.launch(
-                draft.kernels.markov_seqs,
-                (chunks as u32, 1, 1),
-                (512, 1, 1),
-                &[
-                    draft.logits,
-                    draft.ids,
-                    draft_ids_stride() as u64,
-                    step as u64,
-                    draft.markov_head,
-                    draft.markov_embed,
-                    draft.block_max,
-                    draft.block_arg,
-                    vocab as u64,
-                    draft.block_sum,
-                    noise,
-                    seqs as u64,
-                    k as u64,
-                    (rank * vocab) as u64,
-                ],
-            )?;
-            self.cuda.launch(
-                draft.kernels.fold_seqs,
-                (seqs as u32, 1, 1),
-                (32, 1, 1),
-                &[
-                    draft.block_max,
-                    draft.block_arg,
-                    draft.block_sum,
-                    chunks as u64,
-                    slots + (rank * seqs * 12) as u64,
-                ],
-            )?;
+            if let Some(markov_fold) = draft.kernels.markov_fold_seqs_mma {
+                self.cuda.launch(
+                    markov_fold,
+                    (chunks as u32, 1, 1),
+                    (512, 1, 1),
+                    &[
+                        draft.logits,
+                        draft.ids,
+                        draft_ids_stride() as u64,
+                        step as u64,
+                        draft.markov_head,
+                        draft.markov_embed,
+                        draft.block_max,
+                        draft.block_arg,
+                        vocab as u64,
+                        draft.block_sum,
+                        noise,
+                        seqs as u64,
+                        k as u64,
+                        (rank * vocab) as u64,
+                        slots + (rank * seqs * 12) as u64,
+                        draft.fold_done,
+                    ],
+                )?;
+            } else {
+                self.cuda.launch(
+                    draft.kernels.markov_seqs,
+                    (chunks as u32, 1, 1),
+                    (512, 1, 1),
+                    &[
+                        draft.logits,
+                        draft.ids,
+                        draft_ids_stride() as u64,
+                        step as u64,
+                        draft.markov_head,
+                        draft.markov_embed,
+                        draft.block_max,
+                        draft.block_arg,
+                        vocab as u64,
+                        draft.block_sum,
+                        noise,
+                        seqs as u64,
+                        k as u64,
+                        (rank * vocab) as u64,
+                    ],
+                )?;
+                self.cuda.launch(
+                    draft.kernels.fold_seqs,
+                    (seqs as u32, 1, 1),
+                    (32, 1, 1),
+                    &[
+                        draft.block_max,
+                        draft.block_arg,
+                        draft.block_sum,
+                        chunks as u64,
+                        slots + (rank * seqs * 12) as u64,
+                    ],
+                )?;
+            }
             self.exchange_slots(slots, 6 * seqs, rank, "draft argmax gather")?;
             self.cuda.launch(
                 draft.kernels.pick_seqs,
@@ -2271,26 +2530,42 @@ impl DeviceLayer<'_> {
         let dim = self.dim;
         // Each row's picks are its own. The 128-expert gate is small enough that past four rows they
         // go two (four past sixteen rows) to a block row (gridDim.y), each re-reading it from L2.
-        let groups = match n {
-            0..=4 => 1,
-            5..=16 => n.div_ceil(2),
-            _ => n.div_ceil(4),
-        };
-        self.cuda.launch(
-            draft.kernels.router,
-            ((draft_experts() / 8) as u32, groups as u32, 1),
-            (256, 1, 1),
-            &[
-                b.ffn_x,
-                stage.gate,
-                stage.bias,
-                b.moe_ids,
-                b.moe_weights,
-                b.scores,
-                n as u64,
-                draft.ticket,
-            ],
-        )?;
+        if let Some([stage1, stage2]) = draft.kernels.router_split {
+            let groups = n.div_ceil(8) as u32;
+            self.cuda.launch(
+                stage1,
+                ((draft_experts() / 4) as u32, groups, 1),
+                (128, 1, 1),
+                &[b.ffn_x, stage.gate, b.scores, n as u64],
+            )?;
+            self.cuda.launch(
+                stage2,
+                (groups, 1, 1),
+                (256, 1, 1),
+                &[b.scores, stage.bias, b.moe_ids, b.moe_weights, n as u64],
+            )?;
+        } else {
+            let groups = match n {
+                0..=4 => 1,
+                5..=16 => n.div_ceil(2),
+                _ => n.div_ceil(4),
+            };
+            self.cuda.launch(
+                draft.kernels.router,
+                ((draft_experts() / 8) as u32, groups as u32, 1),
+                (256, 1, 1),
+                &[
+                    b.ffn_x,
+                    stage.gate,
+                    stage.bias,
+                    b.moe_ids,
+                    b.moe_weights,
+                    b.scores,
+                    n as u64,
+                    draft.ticket,
+                ],
+            )?;
+        }
         let local = rows.shared_local;
         let [(w1, s1), (w3, s3), (w2, s2)] = stage.shared;
         if let Some(&route) = draft.dense.as_ref() {
@@ -2444,6 +2719,31 @@ impl DeviceLayer<'_> {
                     .launch(plan_kernel, (1, 1, 1), (128, 1, 1), &args)?;
             }
             let plan_in = if in_cta { 0 } else { draft.moe_plan };
+            let (use_gu_mma, use_down_mma) = if !in_cta {
+                sparkflash_kernels::moe_routed_device::moe_dedup_mma_flags()
+            } else {
+                (false, false)
+            };
+            let (gu_kernel, down_kernel, down_threads) = match draft.kernels.dedup_mma {
+                Some([gu_mma, down_mma]) => (
+                    if use_gu_mma { gu_mma } else { gate_up },
+                    if use_down_mma { down_mma } else { down },
+                    if use_down_mma {
+                        256
+                    } else {
+                        u32::try_from(local_inter() / 2).map_err(|_| {
+                            "draft routed: the dedup down block does not fit a launch word".to_owned()
+                        })?
+                    },
+                ),
+                None => (
+                    gate_up,
+                    down,
+                    u32::try_from(local_inter() / 2).map_err(|_| {
+                        "draft routed: the dedup down block does not fit a launch word".to_owned()
+                    })?,
+                ),
+            };
             let args: [u64; OPT_MOE_GATE_UP_DEDUP_ARGS] = [
                 stage.table,
                 stage.table + matrix,
@@ -2460,19 +2760,13 @@ impl DeviceLayer<'_> {
                 plan_in,
             ];
             self.cuda.launch(
-                gate_up,
+                gu_kernel,
                 ((local_inter() / 32) as u32, routed, 1),
                 (128, 1, 1),
                 &args,
             )?;
-            // Two 32-column tiles a block (OPT_MOE_DD_TILES), two of a tile's chunks a thread, so
-            // the block is half this rank's intermediate - the number the instance compiles its
-            // launch bounds from. Blocks past the distinct count exit.
-            let down_threads = u32::try_from(local_inter() / 2).map_err(|_| {
-                "draft routed: the dedup down block does not fit a launch word".to_owned()
-            })?;
             self.cuda.launch(
-                down,
+                down_kernel,
                 ((dim / 64) as u32, routed, 1),
                 (down_threads, 1, 1),
                 &[
@@ -2742,53 +3036,333 @@ impl DeviceLayer<'_> {
             let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
             draft.params.write_at(MAX_SEQS * 4, &bytes)?;
             let noise = draft.params.device().0 + (MAX_SEQS * 4) as u64;
-            for step in 0..k {
-                self.cuda.launch(
-                    draft.kernels.markov_seqs,
-                    (chunks as u32, 1, 1),
-                    (512, 1, 1),
-                    &[
-                        draft.logits,
-                        draft.ids,
-                        draft_ids_stride() as u64,
-                        step as u64,
-                        draft.markov_head,
-                        draft.markov_embed,
-                        draft.block_max,
-                        draft.block_arg,
-                        vocab as u64,
-                        draft.block_sum,
-                        noise,
-                        1,
-                        k as u64,
-                        (rank * vocab) as u64,
-                    ],
-                )?;
-                self.cuda.launch(
-                    draft.kernels.fold_prob,
-                    (1, 1, 1),
-                    (32, 1, 1),
-                    &[
-                        draft.block_max,
-                        draft.block_arg,
-                        draft.block_sum,
-                        chunks as u64,
-                        gather + (rank * 12) as u64,
-                    ],
-                )?;
-                self.exchange_slots(gather, 6, rank, "draft argmax gather")?;
-                self.cuda.launch(
-                    draft.kernels.pick_prob,
-                    (1, 1, 1),
-                    (32, 1, 1),
-                    &[
-                        gather,
-                        world as u64,
-                        vocab as u64,
-                        draft.ids + ((step + 1) * 4) as u64,
-                        probs + ((step + 1) * 4) as u64,
-                    ],
-                )?;
+            let use_cs = !std::env::var_os("SPARKFLASH_DRAFT_CS")
+                .is_some_and(|v| v == "0" || v == "off");
+            let use_jacobi = use_cs
+                && k > 2
+                && !std::env::var_os("SPARKFLASH_DRAFT_JACOBI")
+                    .is_some_and(|v| v == "0" || v == "off");
+            let tail_margin_bits = u64::from(
+                std::env::var("SPARKFLASH_DRAFT_CS_TAIL")
+                    .ok()
+                    .and_then(|s| s.parse::<f32>().ok())
+                    .unwrap_or(10.0f32)
+                    .to_bits(),
+            );
+            if let (Some(cs_k), Some(cs_s)) = (
+                draft.kernels.markov_cs.filter(|_| use_cs),
+                draft.cs_markov.as_ref(),
+            ) {
+                let run_cs_single = |step: usize| -> Result<(), String> {
+                    let row_steps_ptr = cs_s.row_steps + (step * 4) as u64;
+                    let tok_ptr = draft.ids + (step * 4) as u64;
+                    self.cuda.launch(
+                        cs_k.bound,
+                        (chunks as u32, 1, 1),
+                        (512, 1, 1),
+                        &[
+                            draft.logits,
+                            row_steps_ptr,
+                            tok_ptr,
+                            cs_s.head_norm,
+                            cs_s.embed_norm,
+                            noise,
+                            vocab as u64,
+                            1,
+                            (rank * vocab) as u64,
+                            cs_s.chunk_b_val,
+                            cs_s.chunk_b_arg,
+                            cs_s.chunk_lb,
+                            0,
+                            0,
+                            cs_s.extra_b_val,
+                            cs_s.extra_b_arg,
+                        ],
+                    )?;
+                    self.cuda.launch(
+                        cs_k.mma,
+                        (chunks as u32, 1, 1),
+                        (512, 1, 1),
+                        &[
+                            draft.logits,
+                            row_steps_ptr,
+                            tok_ptr,
+                            draft.markov_head,
+                            draft.markov_embed,
+                            cs_s.head_norm,
+                            cs_s.embed_norm,
+                            cs_s.chunk_b_val,
+                            cs_s.chunk_b_arg,
+                            cs_s.chunk_lb,
+                            draft.block_max,
+                            draft.block_arg,
+                            draft.block_sum,
+                            vocab as u64,
+                            noise,
+                            1,
+                            (rank * vocab) as u64,
+                            tail_margin_bits,
+                            gather + (rank * 12) as u64,
+                            draft.fold_done,
+                            step as u64,
+                        ],
+                    )?;
+                    self.exchange_slots(gather, 6, rank, "draft argmax gather")?;
+                    self.cuda.launch(
+                        draft.kernels.pick_prob,
+                        (1, 1, 1),
+                        (32, 1, 1),
+                        &[
+                            gather,
+                            world as u64,
+                            vocab as u64,
+                            draft.ids + ((step + 1) * 4) as u64,
+                            probs + ((step + 1) * 4) as u64,
+                        ],
+                    )
+                };
+                if use_jacobi {
+                    let extra_steps = (k - 2).min(4);
+                    let stride_u32 = 3 + 2 * extra_steps;
+                    self.cuda.launch(
+                        cs_k.bound,
+                        (chunks as u32, 1, 1),
+                        (512, 1, 1),
+                        &[
+                            draft.logits,
+                            cs_s.row_steps,
+                            draft.ids,
+                            cs_s.head_norm,
+                            cs_s.embed_norm,
+                            noise,
+                            vocab as u64,
+                            1,
+                            (rank * vocab) as u64,
+                            cs_s.chunk_b_val,
+                            cs_s.chunk_b_arg,
+                            cs_s.chunk_lb,
+                            extra_steps as u64,
+                            1,
+                            cs_s.extra_b_val,
+                            cs_s.extra_b_arg,
+                        ],
+                    )?;
+                    self.cuda.launch(
+                        cs_k.mma,
+                        (chunks as u32, 1, 1),
+                        (512, 1, 1),
+                        &[
+                            draft.logits,
+                            cs_s.row_steps,
+                            draft.ids,
+                            draft.markov_head,
+                            draft.markov_embed,
+                            cs_s.head_norm,
+                            cs_s.embed_norm,
+                            cs_s.chunk_b_val,
+                            cs_s.chunk_b_arg,
+                            cs_s.chunk_lb,
+                            draft.block_max,
+                            draft.block_arg,
+                            draft.block_sum,
+                            vocab as u64,
+                            noise,
+                            1,
+                            (rank * vocab) as u64,
+                            tail_margin_bits,
+                            cs_s.extra_slots,
+                            draft.fold_done,
+                            0,
+                        ],
+                    )?;
+                    self.cuda.launch(
+                        cs_k.base_max,
+                        (1, 1, 1),
+                        (256, 1, 1),
+                        &[
+                            cs_s.extra_b_val,
+                            cs_s.extra_b_arg,
+                            chunks as u64,
+                            extra_steps as u64,
+                            cs_s.extra_slots,
+                            gather + (rank * stride_u32 * 4) as u64,
+                        ],
+                    )?;
+                    self.exchange_slots(gather, stride_u32 * 2, rank, "draft jacobi s0 gather")?;
+                    self.cuda.launch(
+                        cs_k.pick_jacobi_s0,
+                        (1, 1, 1),
+                        (32, 1, 1),
+                        &[
+                            gather,
+                            world as u64,
+                            vocab as u64,
+                            stride_u32 as u64,
+                            extra_steps as u64,
+                            draft.ids,
+                            probs,
+                            cs_s.row_tokens,
+                            cs_s.extra_slots,
+                            cs_s.step_params,
+                            noise,
+                        ],
+                    )?;
+                    let wave_rows = 1 + extra_steps;
+                    let wave_steps_ptr = cs_s.row_steps + 4;
+                    self.cuda.launch(
+                        cs_k.bound,
+                        (chunks as u32, 1, 1),
+                        (512, 1, 1),
+                        &[
+                            draft.logits,
+                            wave_steps_ptr,
+                            cs_s.row_tokens,
+                            cs_s.head_norm,
+                            cs_s.embed_norm,
+                            cs_s.step_params,
+                            vocab as u64,
+                            wave_rows as u64,
+                            (rank * vocab) as u64,
+                            cs_s.chunk_b_val,
+                            cs_s.chunk_b_arg,
+                            cs_s.chunk_lb,
+                            0,
+                            0,
+                            cs_s.extra_b_val,
+                            cs_s.extra_b_arg,
+                        ],
+                    )?;
+                    self.cuda.launch(
+                        cs_k.mma,
+                        (chunks as u32, 1, 1),
+                        (512, 1, 1),
+                        &[
+                            draft.logits,
+                            wave_steps_ptr,
+                            cs_s.row_tokens,
+                            draft.markov_head,
+                            draft.markov_embed,
+                            cs_s.head_norm,
+                            cs_s.embed_norm,
+                            cs_s.chunk_b_val,
+                            cs_s.chunk_b_arg,
+                            cs_s.chunk_lb,
+                            draft.block_max,
+                            draft.block_arg,
+                            draft.block_sum,
+                            vocab as u64,
+                            cs_s.step_params,
+                            wave_rows as u64,
+                            (rank * vocab) as u64,
+                            tail_margin_bits,
+                            gather + (rank * 12 * wave_rows) as u64,
+                            draft.fold_done,
+                            1,
+                        ],
+                    )?;
+                    self.exchange_slots(gather, wave_rows * 6, rank, "draft jacobi wave gather")?;
+                    self.cuda.launch(
+                        cs_k.pick_jacobi_wave,
+                        (1, 1, 1),
+                        (32, 1, 1),
+                        &[
+                            gather,
+                            world as u64,
+                            vocab as u64,
+                            wave_rows as u64,
+                            cs_s.row_tokens,
+                            draft.ids,
+                            probs,
+                            cs_s.status.device().0,
+                        ],
+                    )?;
+                    self.cuda.synchronize()?;
+                    let mut st_bytes = [0u8; 4];
+                    cs_s.status.read_at(0, &mut st_bytes)?;
+                    let next_step = (u32::from_le_bytes(st_bytes) as usize).clamp(2, k);
+                    for step in next_step..k {
+                        run_cs_single(step)?;
+                    }
+                } else {
+                    for step in 0..k {
+                        run_cs_single(step)?;
+                    }
+                }
+            } else {
+                for step in 0..k {
+                    if let Some(markov_fold) = draft.kernels.markov_fold_seqs_mma {
+                        self.cuda.launch(
+                            markov_fold,
+                            (chunks as u32, 1, 1),
+                            (512, 1, 1),
+                            &[
+                                draft.logits,
+                                draft.ids,
+                                draft_ids_stride() as u64,
+                                step as u64,
+                                draft.markov_head,
+                                draft.markov_embed,
+                                draft.block_max,
+                                draft.block_arg,
+                                vocab as u64,
+                                draft.block_sum,
+                                noise,
+                                1,
+                                k as u64,
+                                (rank * vocab) as u64,
+                                gather + (rank * 12) as u64,
+                                draft.fold_done,
+                            ],
+                        )?;
+                    } else {
+                        self.cuda.launch(
+                            draft.kernels.markov_seqs,
+                            (chunks as u32, 1, 1),
+                            (512, 1, 1),
+                            &[
+                                draft.logits,
+                                draft.ids,
+                                draft_ids_stride() as u64,
+                                step as u64,
+                                draft.markov_head,
+                                draft.markov_embed,
+                                draft.block_max,
+                                draft.block_arg,
+                                vocab as u64,
+                                draft.block_sum,
+                                noise,
+                                1,
+                                k as u64,
+                                (rank * vocab) as u64,
+                            ],
+                        )?;
+                        self.cuda.launch(
+                            draft.kernels.fold_prob,
+                            (1, 1, 1),
+                            (32, 1, 1),
+                            &[
+                                draft.block_max,
+                                draft.block_arg,
+                                draft.block_sum,
+                                chunks as u64,
+                                gather + (rank * 12) as u64,
+                            ],
+                        )?;
+                    }
+                    self.exchange_slots(gather, 6, rank, "draft argmax gather")?;
+                    self.cuda.launch(
+                        draft.kernels.pick_prob,
+                        (1, 1, 1),
+                        (32, 1, 1),
+                        &[
+                            gather,
+                            world as u64,
+                            vocab as u64,
+                            draft.ids + ((step + 1) * 4) as u64,
+                            probs + ((step + 1) * 4) as u64,
+                        ],
+                    )?;
+                }
             }
             if let Some((embed, verify)) = verify {
                 self.embed_rows_on_device(
@@ -2812,13 +3386,13 @@ impl DeviceLayer<'_> {
                     words[4 * i + 3],
                 ])
             };
-            return Ok((
-                (1..=k).map(word).collect(),
-                (1..=k)
-                    .map(|i| f32::from_bits(word(draft_block() + 1 + i)))
-                    .collect(),
-            ));
-        }
+        return Ok((
+            (1..=k).map(word).collect(),
+            (1..=k)
+                .map(|i| f32::from_bits(word(draft_block() + 1 + i)))
+                .collect(),
+        ));
+    }
         if !sampler.is_greedy() {
             return Err(
                 "draft head: sampling needs the device exchange (SPARKFLASH_DEVICE_GATHER)"
@@ -2896,6 +3470,265 @@ impl DeviceLayer<'_> {
             ids.push(winner.1);
         }
         Ok((ids[1..].to_vec(), vec![1.0; k]))
+    }
+
+    /// Expands primary trunk `[anchor, drafts..]` into a probability-maximizing token tree of at
+    /// most 15 nodes using zero extra MTP passes (reusing `draft.logits`).
+    pub(super) fn draft_tree_expand(
+        &self,
+        rows: &RowsState,
+        draft: &DSparkState,
+        anchor: u32,
+        drafts: &[u32],
+        probs: &[f32],
+        sampler: &super::sample::Sampler,
+        index0: usize,
+    ) -> Result<TokenTree, String> {
+        let mut tree = TokenTree::linear(anchor, drafts, probs);
+        let (Some((world, rank)), Some(cs_k), Some(cs_s)) = (
+            self.device_exchange(),
+            draft.kernels.markov_cs.as_ref(),
+            draft.cs_markov.as_ref(),
+        ) else {
+            return Ok(tree);
+        };
+        let (Some(top2_cs), Some(pick_top2)) = (cs_k.top2_cs, cs_k.pick_top2) else {
+            return Ok(tree);
+        };
+        let min_joint = std::env::var("SPARKFLASH_TREE_MIN_JOINT")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .unwrap_or(0.18f32);
+        let max_nodes = std::env::var("SPARKFLASH_TREE_MAX_NODES")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(7usize)
+            .clamp(2, 15);
+        let alt1_min_joint = std::env::var("SPARKFLASH_TREE_ALT1_MIN_JOINT")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .unwrap_or(0.24f32);
+        let seqs = drafts.len().min(4);
+        if seqs == 0 || tree.nodes.len() >= max_nodes {
+            return Ok(tree);
+        }
+        // Rank-2 prob p2 satisfies p2 <= min(p1, 1 - p1); skip top-2 kernel + collective when
+        // no depth can mathematically achieve `min_joint`.
+        let can_branch = (0..seqs).any(|s| {
+            let p1 = probs[s].clamp(0.0, 1.0);
+            tree.nodes[s].joint_prob * p1.min(1.0 - p1) >= min_joint - 1e-4
+        });
+        if !can_branch {
+            return Ok(tree);
+        }
+        let vocab = crate::plan::vocab_per_rank();
+        let chunks = crate::tp4_tail::chunks_per_rank();
+        let (inv_t, seed) = sampler.draft_noise();
+        let mut parent_tokens = Vec::with_capacity(seqs);
+        parent_tokens.push(anchor);
+        parent_tokens.extend_from_slice(&drafts[..seqs - 1]);
+        let tok_bytes: Vec<u8> = parent_tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
+        self.cuda.copy_htod(&Deviceptr(cs_s.row_tokens), &tok_bytes)?;
+        let mut p_words = Vec::with_capacity(seqs * 4);
+        for _ in 0..seqs {
+            p_words.extend_from_slice(&[
+                inv_t as u32,
+                seed as u32,
+                (seed >> 32) as u32,
+                index0 as u32,
+            ]);
+        }
+        let p_bytes: Vec<u8> = p_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        self.cuda.copy_htod(&Deviceptr(cs_s.step_params), &p_bytes)?;
+        let gather = rows.b.argmax_gather;
+        let tail_margin_bits = u64::from(10.0f32.to_bits());
+        self.cuda.launch(
+            cs_k.bound,
+            (chunks as u32, 1, 1),
+            (512, 1, 1),
+            &[
+                draft.logits,
+                cs_s.row_steps,
+                cs_s.row_tokens,
+                cs_s.head_norm,
+                cs_s.embed_norm,
+                cs_s.step_params,
+                vocab as u64,
+                seqs as u64,
+                (rank * vocab) as u64,
+                cs_s.chunk_b_val,
+                cs_s.chunk_b_arg,
+                cs_s.chunk_lb,
+                0,
+                0,
+                cs_s.extra_b_val,
+                cs_s.extra_b_arg,
+            ],
+        )?;
+        self.cuda.launch(
+            top2_cs,
+            (chunks as u32, 1, 1),
+            (512, 1, 1),
+            &[
+                draft.logits,
+                cs_s.row_steps,
+                cs_s.row_tokens,
+                draft.markov_head,
+                draft.markov_embed,
+                cs_s.head_norm,
+                cs_s.embed_norm,
+                cs_s.chunk_b_val,
+                cs_s.chunk_b_arg,
+                cs_s.chunk_lb,
+                vocab as u64,
+                cs_s.step_params,
+                seqs as u64,
+                (rank * vocab) as u64,
+                tail_margin_bits,
+                cs_s.top2_b1,
+                cs_s.top2_i1,
+                cs_s.top2_b2,
+                cs_s.top2_i2,
+                cs_s.top2_sum,
+                gather + (rank * seqs * 20) as u64,
+                draft.fold_done,
+                (MAX_SEQS - 1) as u64,
+            ],
+        )?;
+        self.exchange_slots(gather, seqs * 10, rank, "draft tree top2")?;
+        self.cuda.launch(
+            pick_top2,
+            (seqs as u32, 1, 1),
+            (32, 1, 1),
+            &[
+                gather,
+                world as u64,
+                vocab as u64,
+                seqs as u64,
+                cs_s.top2_out_ids,
+                cs_s.top2_out_probs,
+            ],
+        )?;
+        let mut id_bytes = vec![0u8; seqs * 8];
+        let mut pr_bytes = vec![0u8; seqs * 8];
+        self.cuda
+            .copy_dtoh(&mut id_bytes, &Deviceptr(cs_s.top2_out_ids))?;
+        self.cuda
+            .copy_dtoh(&mut pr_bytes, &Deviceptr(cs_s.top2_out_probs))?;
+        let mut candidates = Vec::new();
+        for s in 0..seqs {
+            let i2 = u32::from_le_bytes(id_bytes[8 * s + 4..8 * s + 8].try_into().unwrap());
+            let p2 = f32::from_le_bytes(pr_bytes[8 * s + 4..8 * s + 8].try_into().unwrap());
+            if i2 != drafts[s] && p2 >= 0.02 {
+                let p_joint = tree.nodes[s].joint_prob * p2;
+                if p_joint >= min_joint {
+                    candidates.push((p_joint, s, s + 1, i2));
+                }
+            }
+        }
+        candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut alt1_child_hook: Option<(usize, u32, f32)> = None;
+        for (p_joint, parent, depth, tok) in candidates {
+            if tree.nodes.len() >= max_nodes {
+                break;
+            }
+            let idx = tree.nodes.len();
+            tree.nodes.push(TreeNode {
+                token: tok,
+                parent: Some(parent),
+                depth,
+                joint_prob: p_joint,
+            });
+            if depth == 1 && alt1_child_hook.is_none() && p_joint >= alt1_min_joint && drafts.len() >= 2 {
+                alt1_child_hook = Some((idx, tok, p_joint));
+            }
+        }
+        if let Some((parent_idx, tok, p_parent)) = alt1_child_hook
+            && tree.nodes.len() < max_nodes
+        {
+            self.cuda
+                .copy_htod(&Deviceptr(cs_s.row_tokens), &tok.to_le_bytes())?;
+            self.cuda.launch(
+                cs_k.bound,
+                (chunks as u32, 1, 1),
+                (512, 1, 1),
+                &[
+                    draft.logits,
+                    cs_s.row_steps + 4,
+                    cs_s.row_tokens,
+                    cs_s.head_norm,
+                    cs_s.embed_norm,
+                    cs_s.step_params,
+                    vocab as u64,
+                    1,
+                    (rank * vocab) as u64,
+                    cs_s.chunk_b_val,
+                    cs_s.chunk_b_arg,
+                    cs_s.chunk_lb,
+                    0,
+                    0,
+                    cs_s.extra_b_val,
+                    cs_s.extra_b_arg,
+                ],
+            )?;
+            self.cuda.launch(
+                cs_k.mma,
+                (chunks as u32, 1, 1),
+                (512, 1, 1),
+                &[
+                    draft.logits,
+                    cs_s.row_steps + 4,
+                    cs_s.row_tokens,
+                    draft.markov_head,
+                    draft.markov_embed,
+                    cs_s.head_norm,
+                    cs_s.embed_norm,
+                    cs_s.chunk_b_val,
+                    cs_s.chunk_b_arg,
+                    cs_s.chunk_lb,
+                    draft.block_max,
+                    draft.block_arg,
+                    draft.block_sum,
+                    vocab as u64,
+                    cs_s.step_params,
+                    1,
+                    (rank * vocab) as u64,
+                    tail_margin_bits,
+                    gather + (rank * 12) as u64,
+                    draft.fold_done,
+                    (MAX_SEQS - 2) as u64,
+                ],
+            )?;
+            self.exchange_slots(gather, 6, rank, "draft tree alt1 child")?;
+            self.cuda.launch(
+                draft.kernels.pick_prob,
+                (1, 1, 1),
+                (32, 1, 1),
+                &[
+                    gather,
+                    world as u64,
+                    vocab as u64,
+                    cs_s.top2_out_ids,
+                    cs_s.top2_out_probs,
+                ],
+            )?;
+            let mut c_id = [0u8; 4];
+            let mut c_pr = [0u8; 4];
+            self.cuda.copy_dtoh(&mut c_id, &Deviceptr(cs_s.top2_out_ids))?;
+            self.cuda
+                .copy_dtoh(&mut c_pr, &Deviceptr(cs_s.top2_out_probs))?;
+            let cid = u32::from_le_bytes(c_id);
+            let cpr = f32::from_le_bytes(c_pr);
+            if tree.nodes.len() < max_nodes {
+                tree.nodes.push(TreeNode {
+                    token: cid,
+                    parent: Some(parent_idx),
+                    depth: 2,
+                    joint_prob: p_parent * cpr,
+                });
+            }
+        }
+        Ok(TokenTree::from_nodes(tree.nodes))
     }
 }
 

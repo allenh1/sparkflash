@@ -243,3 +243,192 @@ OPT_ROUTER_ENTRY(opt_router_4096e256k8_sm121, SPARK_INSTANCE_OPT_ROUTER_4096E256
                  SPARK_INSTANCE_OPT_ROUTER_4096E256K8_SM121_EXPERTS,
                  SPARK_INSTANCE_OPT_ROUTER_4096E256K8_SM121_TOP_K)
 #endif
+
+// Split two-stage router (zero ticket atomic / __threadfence): Stage 1 uses 4 warps/block
+// (grid experts/4 x ceil(tokens/8) for higher SM occupancy) and Stage 2 runs 8 warps/block with PDL.
+template <uint32_t OPT_R_EXPERTS, uint32_t OPT_R_TOPK>
+__device__ __forceinline__ void opt_router_stage2_body(
+    const float *__restrict__ scores, const float *__restrict__ bias, uint32_t *__restrict__ ids,
+    float *__restrict__ weights, const uint32_t tokens) {
+    static_assert(OPT_R_EXPERTS % 32u == 0u, "whole warps of experts");
+    constexpr uint32_t PER_LANE = OPT_R_EXPERTS / 32u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t t = blockIdx.x * OPT_R_WARPS + warp;
+    if (t >= tokens) return;
+    float sc[PER_LANE], sig[PER_LANE];
+#pragma unroll
+    for (uint32_t j = 0; j < PER_LANE; ++j) {
+        const uint32_t e = lane + 32u * j;
+        sc[j] = __ldcg(scores + (uint64_t)t * OPT_R_EXPERTS + e);
+        sig[j] = __fadd_rn(sc[j], bias[e]);
+    }
+    uint32_t chosen[OPT_R_TOPK];
+    float picked[OPT_R_TOPK];
+#pragma unroll
+    for (uint32_t k = 0; k < OPT_R_TOPK; ++k) {
+        float bv = sig[0];
+        uint32_t bi = lane;
+#pragma unroll
+        for (uint32_t j = 1; j < PER_LANE; ++j) {
+            if (sig[j] > bv) { bv = sig[j]; bi = lane + 32u * j; }
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const uint32_t oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        float own = 0.0f;
+#pragma unroll
+        for (uint32_t j = 0; j < PER_LANE; ++j) {
+            if (lane + 32u * j == bi) { own = sc[j]; sig[j] = -INFINITY; }
+        }
+        chosen[k] = bi;
+        picked[k] = __shfl_sync(0xffffffffu, own, bi & 31u);
+    }
+    if (lane == 0u) {
+        float sum = 0.0f;
+#pragma unroll
+        for (uint32_t s = 0; s < OPT_R_TOPK; ++s) sum = __fadd_rn(sum, picked[s]);
+        const float den = __fadd_rn(sum, OPT_R_NORM_EPS);
+#pragma unroll
+        for (uint32_t s = 0; s < OPT_R_TOPK; ++s) {
+            ids[(uint64_t)t * OPT_R_TOPK + s] = chosen[s];
+            weights[(uint64_t)t * OPT_R_TOPK + s] = __fmul_rn(picked[s] / den, OPT_R_ROUTE_SCALE);
+        }
+    }
+}
+
+template <uint32_t OPT_R_HIDDEN, uint32_t OPT_R_EXPERTS>
+__device__ __forceinline__ void opt_router_stage1_body(
+    const __nv_bfloat16 *__restrict__ x, const __nv_bfloat16 *__restrict__ gate,
+    float *__restrict__ scores, const uint32_t tokens) {
+    constexpr uint32_t S1_WARPS = 4u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t expert = blockIdx.x * S1_WARPS + warp;
+    if (expert >= OPT_R_EXPERTS) return;
+    const uint32_t even = (tokens + gridDim.y - 1u) / gridDim.y;
+    const uint32_t per = even < OPT_R_MAX_TOKENS ? even : OPT_R_MAX_TOKENS;
+    if (gridDim.y > 1u && per > 2u) {
+        opt_router_scores<OPT_R_HIDDEN, OPT_R_EXPERTS, true>(x, gate, scores, tokens, per, lane, expert);
+    } else {
+        opt_router_scores<OPT_R_HIDDEN, OPT_R_EXPERTS, false>(x, gate, scores, tokens, per, lane, expert);
+    }
+}
+
+// Tensor-core Stage 1 for multi-token steps: 48 CTAs x 8 warps across K, NCOLS = 8 experts per CTA,
+// reading gate weights once across up to 16 tokens (MT=1) or 32 tokens (MT=2).
+template <uint32_t OPT_R_HIDDEN, uint32_t OPT_R_EXPERTS, uint32_t MT>
+__device__ __forceinline__ void opt_router_mma_stage1_body(
+    const __nv_bfloat16 *__restrict__ x, const __nv_bfloat16 *__restrict__ gate,
+    float *__restrict__ scores, const uint32_t tokens) {
+    constexpr uint32_t NCOLS = 8u;
+    constexpr uint32_t WARPS = 8u;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+    const uint32_t n0 = blockIdx.x * NCOLS;
+    const uint32_t m0 = blockIdx.y * (MT * 16u);
+    const uint32_t m_cnt = tokens > m0 ? min(MT * 16u, tokens - m0) : 0u;
+    if (n0 >= OPT_R_EXPERTS || m_cnt == 0u) return;
+    const uint32_t g = lane >> 2, q = lane & 3u;
+    float acc[MT][4];
+#pragma unroll
+    for (uint32_t mt = 0; mt < MT; ++mt)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) acc[mt][e] = 0.0f;
+
+    const uint32_t k_tiles = OPT_R_HIDDEN / 16u;
+    for (uint32_t kt = warp; kt < k_tiles; kt += WARPS) {
+        const uint32_t k0 = kt * 16u;
+        const uint32_t *bp = reinterpret_cast<const uint32_t *>(gate + (uint64_t)(n0 + g) * OPT_R_HIDDEN + k0);
+        const uint32_t b0 = __ldg(&bp[q]);
+        const uint32_t b1 = __ldg(&bp[q + 4u]);
+#pragma unroll
+        for (uint32_t mt = 0; mt < MT; ++mt) {
+            const uint32_t rb = mt * 16u;
+            if (rb >= m_cnt) continue;
+            const uint32_t *ap0 = reinterpret_cast<const uint32_t *>(
+                x + (uint64_t)(m0 + rb + (rb + g < m_cnt ? g : 0u)) * OPT_R_HIDDEN + k0);
+            const uint32_t *ap1 = reinterpret_cast<const uint32_t *>(
+                x + (uint64_t)(m0 + rb + (rb + g + 8u < m_cnt ? g + 8u : 0u)) * OPT_R_HIDDEN + k0);
+            const uint32_t a0 = (rb + g < m_cnt) ? __ldg(&ap0[q]) : 0u;
+            const uint32_t a1 = (rb + g + 8u < m_cnt) ? __ldg(&ap1[q]) : 0u;
+            const uint32_t a2 = (rb + g < m_cnt) ? __ldg(&ap0[q + 4u]) : 0u;
+            const uint32_t a3 = (rb + g + 8u < m_cnt) ? __ldg(&ap1[q + 4u]) : 0u;
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+                : "+f"(acc[mt][0]), "+f"(acc[mt][1]), "+f"(acc[mt][2]), "+f"(acc[mt][3])
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+        }
+    }
+    __shared__ float red[WARPS][MT * 16u][NCOLS];
+#pragma unroll
+    for (uint32_t mt = 0; mt < MT; ++mt)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) red[warp][mt * 16u + g + 8u * (e >> 1)][2u * q + (e & 1)] = acc[mt][e];
+    __syncthreads();
+    for (uint32_t i = tid; i < m_cnt * NCOLS; i += WARPS * 32u) {
+        const uint32_t r = i / NCOLS, c = i % NCOLS;
+        float s = 0.0f;
+#pragma unroll
+        for (uint32_t wi = 0; wi < WARPS; ++wi) s += red[wi][r][c];
+        scores[(uint64_t)(m0 + r) * OPT_R_EXPERTS + n0 + c] = opt_r_score(s);
+    }
+}
+
+#if defined(SPARK_INSTANCE_OPT_ROUTER_STAGE1_SM121_HIDDEN)
+extern "C" __global__ void __launch_bounds__(128) opt_router_stage1_sm121(
+    const __nv_bfloat16 *__restrict__ x, const __nv_bfloat16 *__restrict__ gate,
+    float *__restrict__ scores, const uint32_t tokens) {
+    OPT_PDL_ENTRY();
+    opt_router_stage1_body<SPARK_INSTANCE_OPT_ROUTER_STAGE1_SM121_HIDDEN,
+                           SPARK_INSTANCE_OPT_ROUTER_STAGE1_SM121_EXPERTS>(x, gate, scores, tokens);
+}
+#endif
+#if defined(SPARK_INSTANCE_OPT_ROUTER_STAGE2_SM121_HIDDEN)
+extern "C" __global__ void __launch_bounds__(OPT_R_THREADS) opt_router_stage2_sm121(
+    const float *__restrict__ scores, const float *__restrict__ bias, uint32_t *__restrict__ ids,
+    float *__restrict__ weights, const uint32_t tokens) {
+    OPT_PDL_ENTRY();
+    opt_router_stage2_body<SPARK_INSTANCE_OPT_ROUTER_STAGE2_SM121_EXPERTS,
+                           SPARK_INSTANCE_OPT_ROUTER_STAGE2_SM121_TOP_K>(scores, bias, ids, weights, tokens);
+}
+#endif
+#if defined(SPARK_INSTANCE_OPT_ROUTER_STAGE1_E128_SM121_HIDDEN)
+extern "C" __global__ void __launch_bounds__(128) opt_router_stage1_e128_sm121(
+    const __nv_bfloat16 *__restrict__ x, const __nv_bfloat16 *__restrict__ gate,
+    float *__restrict__ scores, const uint32_t tokens) {
+    OPT_PDL_ENTRY();
+    opt_router_stage1_body<SPARK_INSTANCE_OPT_ROUTER_STAGE1_E128_SM121_HIDDEN,
+                           SPARK_INSTANCE_OPT_ROUTER_STAGE1_E128_SM121_EXPERTS>(x, gate, scores, tokens);
+}
+#endif
+#if defined(SPARK_INSTANCE_OPT_ROUTER_STAGE2_E128K3_SM121_HIDDEN)
+extern "C" __global__ void __launch_bounds__(OPT_R_THREADS) opt_router_stage2_e128k3_sm121(
+    const float *__restrict__ scores, const float *__restrict__ bias, uint32_t *__restrict__ ids,
+    float *__restrict__ weights, const uint32_t tokens) {
+    OPT_PDL_ENTRY();
+    opt_router_stage2_body<SPARK_INSTANCE_OPT_ROUTER_STAGE2_E128K3_SM121_EXPERTS,
+                           SPARK_INSTANCE_OPT_ROUTER_STAGE2_E128K3_SM121_TOP_K>(scores, bias, ids, weights, tokens);
+}
+#endif
+#if defined(SPARK_INSTANCE_OPT_ROUTER_MMA_STAGE1_SM121_HIDDEN)
+extern "C" __global__ void __launch_bounds__(256) opt_router_mma_stage1_sm121(
+    const __nv_bfloat16 *__restrict__ x, const __nv_bfloat16 *__restrict__ gate,
+    float *__restrict__ scores, const uint32_t tokens) {
+    OPT_PDL_ENTRY();
+    if (tokens <= 16u) {
+        opt_router_mma_stage1_body<SPARK_INSTANCE_OPT_ROUTER_MMA_STAGE1_SM121_HIDDEN,
+                                   SPARK_INSTANCE_OPT_ROUTER_MMA_STAGE1_SM121_EXPERTS, 1u>(
+            x, gate, scores, tokens);
+    } else {
+        opt_router_mma_stage1_body<SPARK_INSTANCE_OPT_ROUTER_MMA_STAGE1_SM121_HIDDEN,
+                                   SPARK_INSTANCE_OPT_ROUTER_MMA_STAGE1_SM121_EXPERTS, 2u>(
+            x, gate, scores, tokens);
+    }
+}
+#endif

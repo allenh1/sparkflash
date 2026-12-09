@@ -3139,7 +3139,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             }
             // Older sequences get memory first: a step short of it preempts the newest.
             if !self.seqs[index].done {
-                self.make_room(index, pos + self.k + draft::draft_block() + 2)?;
+                self.make_room(index, pos + self.k + draft::draft_block() + 34)?;
             }
         }
         let decoding = decoding(&self.seqs);
@@ -3202,7 +3202,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             seq.pos,
             1,
             0,
-            draft::draft_block() + 1,
+            R_MAX,
             None,
         )?
         else {
@@ -3252,11 +3252,20 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             None => gather_rows(self.device.cuda, inputs, &self.counter, &[anchor])?,
         };
         // A fixed depth without a constraint knows the verify's rows before the draft: their
-        // embedding is queued behind the chain.
+        // embedding is queued behind the chain (skipped when D1 tree expansion is eligible so
+        // alternative branches can share the same m16 tile).
+        let tree_flag = !std::env::var_os("SPARKFLASH_SPEC_TREE")
+            .is_some_and(|v| v == "0" || v == "off");
         let has_constraint = self.seqs[index].constraint.is_some();
+        let allow_tree = tree_flag
+            && self.exchange.is_some()
+            && !has_constraint
+            && k > 1
+            && inputs.engram.is_none_or(|e| e.ple.is_empty())
+            && self.device.tree_eligible(rows, pos, 1, 15);
         let queued = match (
             self.exchange,
-            self.seqs[index].policy.is_adaptive() || has_constraint,
+            self.seqs[index].policy.is_adaptive() || has_constraint || allow_tree,
         ) {
             (Some(_), false) => k + 1,
             _ => 0,
@@ -3308,10 +3317,9 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             drafted[0] = next;
         }
         let t1 = Instant::now();
-        let seq = &mut self.seqs[index];
-        let mut depth = seq.policy.depth(&probs);
+        let mut depth = self.seqs[index].policy.depth(&probs);
         let mut row_constraints: Vec<sparkflash_api::constrained::TokenConstraint> = Vec::new();
-        if let Some(base_constraint) = seq.constraint.as_ref() {
+        if let Some(base_constraint) = self.seqs[index].constraint.as_ref() {
             row_constraints.reserve(depth + 1);
             row_constraints.push(base_constraint.clone());
             for (d, &token) in drafted.iter().enumerate().take(depth) {
@@ -3332,66 +3340,139 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             ));
         }
         let drafts = drafted[..depth].to_vec();
-        seq.verified += depth;
-        let n = depth + 1;
-        seq.tokens.truncate(pos + 1);
-        seq.tokens.extend_from_slice(&drafts);
-        let gather = match inputs.engram {
-            Some(reader) if self.early => self.device.engram_plan(
-                inputs.config,
-                reader,
-                &seq.tokens,
-                pos + 1,
-                depth,
-                1,
-                draft::draft_block() + 1,
-                None,
-            )?,
-            Some(reader) => self.device.engram_plan(
-                inputs.config,
-                reader,
-                &seq.tokens,
+        let token_tree = if let (true, super::draft::DraftState::DSpark(dspark)) = (
+            allow_tree && depth >= 1 && self.device.tree_eligible(rows, pos, depth, 15),
+            draft,
+        ) {
+            let expanded = self.device.draft_tree_expand(
+                rows,
+                dspark,
+                anchor,
+                &drafts,
+                &probs[..depth],
+                &sampler,
                 pos,
-                n,
-                0,
-                draft::draft_block() + 1,
-                None,
-            )?,
-            None => None,
+            )?;
+            (expanded.nodes.len() > depth + 1).then_some(expanded)
+        } else {
+            None
         };
-        if let Some(reader) = inputs.engram {
-            self.device
-                .ple_set_rows(rows, reader, &seq.tokens, (pos, n), 0)?;
+        let tree_view = token_tree
+            .as_ref()
+            .cloned()
+            .unwrap_or_else(|| super::draft::TokenTree::linear(anchor, &drafts, &probs[..depth]));
+        let verify_n = tree_view.nodes.len();
+        {
+            let seq = &mut self.seqs[index];
+            seq.verified += verify_n - 1;
+            seq.tokens.truncate(pos + 1);
+            if token_tree.is_none() {
+                seq.tokens.extend_from_slice(&drafts);
+            }
+        }
+        let gather = if let Some(ref tree) = token_tree {
+            match inputs.engram {
+                Some(reader) => self.device.engram_plan_tree(
+                    inputs.config,
+                    reader,
+                    &self.seqs[index].tokens,
+                    pos,
+                    &tree.nodes,
+                    &tree.anc,
+                    0,
+                    R_MAX,
+                    None,
+                )?,
+                None => None,
+            }
+        } else {
+            match inputs.engram {
+                Some(reader) if self.early => self.device.engram_plan(
+                    inputs.config,
+                    reader,
+                    &self.seqs[index].tokens,
+                    pos + 1,
+                    depth,
+                    1,
+                    R_MAX,
+                    None,
+                )?,
+                Some(reader) => self.device.engram_plan(
+                    inputs.config,
+                    reader,
+                    &self.seqs[index].tokens,
+                    pos,
+                    depth + 1,
+                    0,
+                    R_MAX,
+                    None,
+                )?,
+                None => None,
+            }
+        };
+        if token_tree.is_none()
+            && let Some(reader) = inputs.engram
+        {
+            self.device.ple_set_rows(
+                rows,
+                reader,
+                &self.seqs[index].tokens,
+                (pos, verify_n),
+                0,
+            )?;
         }
         let te = Instant::now();
-        match self.exchange {
-            Some(_) if queued > 0 => {
-                self.device.begin_rows_queued(rows, pos, n)?;
-            }
-            Some(exchange) => {
-                self.device.begin_rows_device(
-                    rows,
-                    pos,
-                    inputs.embed.0,
-                    draft.ids(),
-                    n,
-                    exchange,
-                )?;
-            }
-            None => {
-                let mut hidden = anchor_row.clone();
-                hidden.extend(gather_rows(
-                    self.device.cuda,
-                    inputs,
-                    &self.counter,
-                    &drafts,
-                )?);
-                self.device.begin_rows(rows, pos, &hidden)?;
+        if let Some(ref tree) = token_tree {
+            let exchange = self.exchange.ok_or("tree decode requires device exchange")?;
+            let id_bytes: Vec<u8> = tree
+                .nodes
+                .iter()
+                .flat_map(|node| node.token.to_le_bytes())
+                .collect();
+            self.device
+                .cuda
+                .copy_htod(&Deviceptr(rows.b.row_ids), &id_bytes)?;
+            self.device.begin_rows_device(
+                rows,
+                pos,
+                inputs.embed.0,
+                rows.b.row_ids,
+                verify_n,
+                exchange,
+            )?;
+            self.device.arm_rows_tree(rows, pos, &tree.nodes, &tree.anc)?;
+        } else {
+            match self.exchange {
+                Some(_) if queued > 0 => {
+                    self.device.begin_rows_queued(rows, pos, verify_n)?;
+                }
+                Some(exchange) => {
+                    self.device.begin_rows_device(
+                        rows,
+                        pos,
+                        inputs.embed.0,
+                        draft.ids(),
+                        verify_n,
+                        exchange,
+                    )?;
+                }
+                None => {
+                    let mut hidden = anchor_row.clone();
+                    hidden.extend(gather_rows(
+                        self.device.cuda,
+                        inputs,
+                        &self.counter,
+                        &drafts,
+                    )?);
+                    self.device.begin_rows(rows, pos, &hidden)?;
+                }
             }
         }
         let tl = Instant::now();
         self.device.keep_recurrent = true;
-        let waited = self.device.spec_layers_gathered(
+        let funnel_nodes = (verify_n >= 3 && row_constraints.is_empty())
+            .then_some((inputs.tail, tree_view.nodes.as_slice()));
+        let gathered = self.device.spec_layers_gathered_funnel(
             rows,
             inputs.staged,
             &inputs.config.engram_layer_ids,
@@ -3400,24 +3481,32 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             self.staging.as_ref(),
             reads,
             pos,
-            n,
+            verify_n,
+            funnel_nodes,
         );
         self.device.keep_recurrent = false;
-        let waited = waited?;
+        let (waited, kept_map, funnel_split) = gathered?;
+        let n = verify_n;
         self.send_ahead(ahead)?;
         let constraint_refs: Vec<Option<&sparkflash_api::constrained::TokenConstraint>> =
             if row_constraints.is_empty() {
-                vec![None; n]
+                vec![None; kept_map.len()]
             } else {
-                row_constraints.iter().map(Some).collect()
+                row_constraints
+                    .iter()
+                    .take(kept_map.len())
+                    .map(Some)
+                    .collect()
             };
-        let picks = self.device.head_rows_sampled_c(
+        let head_samplers: Vec<_> = kept_map
+            .iter()
+            .map(|&orig| (sampler, pos + 1 + tree_view.nodes[orig].depth))
+            .collect();
+        let picks = self.device.head_rows_multi_c(
             rows,
             inputs.tail,
             inputs.transport,
-            n,
-            &sampler,
-            pos + 1,
+            &head_samplers,
             &constraint_refs,
         )?;
         let th = Instant::now();
@@ -3429,25 +3518,47 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         seq.phase_ms[1] += (te - t1).as_secs_f64() * 1e3;
         seq.phase_ms[2] += (th - tl).as_secs_f64() * 1e3;
         seq.phase_ms[3] += waited;
-        let mut m = 0usize;
-        while m < depth && drafts[m] == picks[m].0 {
-            m += 1;
+        let (mut win_orig, mut win_compact, mut step_tokens, mut picked_chain) =
+            (vec![0usize], vec![0usize], Vec::new(), Vec::new());
+        let mut cur_orig = 0usize;
+        let mut cur_compact = 0usize;
+        loop {
+            let pick = picks[cur_compact];
+            picked_chain.push(pick);
+            let child = kept_map
+                .iter()
+                .enumerate()
+                .find(|&(_, &orig)| {
+                    orig != 0
+                        && tree_view.nodes[orig].parent == Some(cur_orig)
+                        && tree_view.nodes[orig].token == pick.0
+                });
+            if let Some((c_compact, &c_orig)) = child {
+                step_tokens.push(pick.0);
+                win_orig.push(c_orig);
+                win_compact.push(c_compact);
+                cur_orig = c_orig;
+                cur_compact = c_compact;
+            } else {
+                step_tokens.push(pick.0);
+                break;
+            }
         }
-        let bonus = picks[m].0;
-        seq.policy.observe(&probs, depth, m);
+        let m = step_tokens.len() - 1;
+        seq.policy.observe(&probs, depth, m.min(depth));
         seq.steps += 1;
         seq.accepted += m;
-        seq.reach(depth, m);
-        let mut step = drafts[..m].to_vec();
-        step.push(bonus);
-        let emitted = seq.emitted() - drafts.len();
+        seq.reach(depth, m.min(depth));
+        let mut step = step_tokens;
+        let emitted = seq.emitted() - if token_tree.is_none() { drafts.len() } else { 0 };
         let mut finish = cut_step(&mut step, emitted, seq.max_new, &seq.stop_ids, seq.exact);
         if seq.constraint.is_some() {
             // Every emitted token is its verify row's pick: the accepted drafts equal theirs, and
             // the bonus is the next row's.
-            for (row, &pick) in picks.iter().enumerate().take(step.len()) {
+            for (row, &pick) in picked_chain.iter().enumerate().take(step.len()) {
                 seq.constrain(pick);
                 if seq.refused.is_some() {
+                    let _ = rows.active_tree.take();
                     return self.refuse(index, pos, out).map(|()| n);
                 }
                 if seq.constraint.as_ref().is_some_and(|c| c.is_complete()) {
@@ -3459,15 +3570,20 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         }
         if self.print {
             println!(
-                "spec step {}: pos {pos} drafts {drafted:?} probs {probs:.3?} depth {depth} verify {:?} accepted {m} draft {:.2} ms",
+                "spec step {}: pos {pos} drafts {drafted:?} probs {probs:.3?} depth {depth} verify {:?} (nodes {verify_n} kept {}) accepted {m} draft {:.2} ms",
                 seq.steps,
                 picks.iter().map(|pick| pick.0).collect::<Vec<_>>(),
+                kept_map.len(),
                 (t1 - t0).as_secs_f64() * 1e3,
             );
         }
         seq.draft_ms += (t1 - t0).as_secs_f64() * 1e3;
         seq.tokens.truncate(pos + 1);
         seq.tokens.extend_from_slice(&step);
+        let dspark_ref = match draft {
+            super::draft::DraftState::DSpark(d) => Some(d.as_ref()),
+            super::draft::DraftState::Stated(_) => None,
+        };
         if let Some(finish) = finish {
             seq.verify_ms += t1.elapsed().as_secs_f64() * 1e3;
             // A recurrent stack keeps the anchor's row, as a step that accepted no draft does:
@@ -3477,9 +3593,11 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 if n > 1 {
                     self.device.commit_recurrent(rows, lane, 0)?;
                 }
-                self.device.rewind_rows(pos + 1);
+                self.device.commit_tree(rows, dspark_ref, pos, &[0], &[0], funnel_split)?;
                 self.device.draft_seed(rows, Some(draft), pos, 1)?;
                 valid = pos + 1;
+            } else {
+                let _ = rows.active_tree.take();
             }
             self.finish(index, finish, valid, true, step, out)?;
             return Ok(n);
@@ -3488,7 +3606,14 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         if m + 1 < n {
             self.device.commit_recurrent(rows, lane, m)?;
         }
-        self.device.rewind_rows(pos + m + 1);
+        self.device.commit_tree(
+            rows,
+            dspark_ref,
+            pos,
+            &win_orig,
+            &win_compact,
+            funnel_split,
+        )?;
         self.device.draft_seed(rows, Some(draft), pos, m + 1)?;
         self.seqs[index].pos = pos + m + 1;
         self.read_ahead(index)?;

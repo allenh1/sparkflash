@@ -2063,6 +2063,16 @@ fn graph_segment_refusal(mode: u8, op: SegmentOp) -> Option<&'static str> {
     }
 }
 
+/// Device-side arrival-poll descriptor passed to L2 prefetch kernels so they exit as soon as
+/// every peer for `seq` has arrived in `control`.
+#[derive(Debug, Clone, Copy)]
+pub struct ExchangeFence {
+    pub control: u64,
+    pub seq: u64,
+    pub poll_mask: u32,
+    pub abort_idx: u32,
+}
+
 /// A non-blocking stream beside the run's stream for hint work ([Cuda::side_launch]); it lives for
 /// the run (the context's teardown releases it).
 pub struct SideStream {
@@ -2117,12 +2127,62 @@ impl RunStream {
 /// [Cuda::host_wait]); it lives for the run, like the side stream.
 pub struct StreamEvent(CuEvent);
 
+type CtxSetCurrentFn = unsafe extern "C" fn(*mut c_void) -> CuResult;
+type CtxSyncFn = unsafe extern "C" fn() -> CuResult;
+type StreamSyncFn = unsafe extern "C" fn(CuStream) -> CuResult;
+type EventRecordFn = unsafe extern "C" fn(CuEvent, CuStream) -> CuResult;
+type StreamWaitEventFn = unsafe extern "C" fn(CuStream, CuEvent, u32) -> CuResult;
+type EventSyncFn = unsafe extern "C" fn(CuEvent) -> CuResult;
+type MemcpyDtoDAsyncFn = unsafe extern "C" fn(CuDeviceptr, CuDeviceptr, usize, CuStream) -> CuResult;
+type MemcpyHtoDAsyncFn =
+    unsafe extern "C" fn(CuDeviceptr, *const c_void, usize, CuStream) -> CuResult;
+type MemcpyDtoHAsyncFn = unsafe extern "C" fn(*mut c_void, CuDeviceptr, usize, CuStream) -> CuResult;
+type GraphLaunchFn = unsafe extern "C" fn(CuGraphExec, CuStream) -> CuResult;
+
+/// Driver entry points resolved once at [Cuda::load] time so hot launches, event waits, and
+/// stream copies avoid repeated `dlsym` lookups.
+struct DriverHotFns {
+    launch_kernel: LaunchFn,
+    launch_kernel_ex: Option<LaunchExFn>,
+    ctx_set_current: CtxSetCurrentFn,
+    ctx_synchronize: CtxSyncFn,
+    stream_synchronize: StreamSyncFn,
+    event_record: EventRecordFn,
+    stream_wait_event: StreamWaitEventFn,
+    event_synchronize: EventSyncFn,
+    memcpy_dtod_async: MemcpyDtoDAsyncFn,
+    memcpy_htod_async: MemcpyHtoDAsyncFn,
+    memcpy_dtoh_async: MemcpyDtoHAsyncFn,
+    graph_launch: Option<GraphLaunchFn>,
+}
+
+/// Executes `f` with a CUDA driver parameter-pointer array built on the stack (falling back to the
+/// heap only when a kernel takes more than 31 arguments), avoiding two heap allocations per launch.
+#[inline]
+fn with_kernel_params<R>(args: &[u64], f: impl FnOnce(*mut *mut c_void) -> R) -> R {
+    const STACK_CAP: usize = 32;
+    if args.len() < STACK_CAP {
+        let mut storage = [0u64; STACK_CAP];
+        for (slot, &arg) in storage.iter_mut().zip(args.iter()) {
+            *slot = arg;
+        }
+        let mut ptrs = [std::ptr::null_mut::<c_void>(); STACK_CAP];
+        for (ptr, slot) in ptrs.iter_mut().zip(storage.iter_mut().take(args.len())) {
+            *ptr = (slot as *mut u64).cast();
+        }
+        return f(ptrs.as_mut_ptr());
+    }
+    let (_storage, mut ptrs) = Cuda::kernel_params(args);
+    f(ptrs.as_mut_ptr())
+}
+
 /// The CUDA context and the dlopen'd driver functions this process uses.
 ///
 /// The context is the retained primary context, made current for the thread that created it, and
 /// is released by Drop on every exit path.
 pub struct Cuda {
     lib: libloading::Library,
+    hot: DriverHotFns,
     ctx: *mut c_void,
     /// The device ordinal the retained primary context belongs to.
     ///
@@ -2184,8 +2244,7 @@ impl Cuda {
     /// # Errors
     /// The driver's cuCtxSetCurrent failure code.
     pub fn make_current(&self) -> Result<(), String> {
-        let set: libloading::Symbol<unsafe extern "C" fn(*mut c_void) -> CuResult> =
-            self.sym(b"cuCtxSetCurrent")?;
+        let set = self.hot.ctx_set_current;
         // SAFETY: the symbol comes from this context's library and the pointer is the context this
         // handle retained; the call only binds it to the calling thread.
         let r = unsafe { set(self.ctx) };
@@ -2206,8 +2265,7 @@ impl Cuda {
         if let Some(refusal) = self.graph_refusal(SegmentOp::Synchronize) {
             return Err(refusal.to_string());
         }
-        let sync: libloading::Symbol<unsafe extern "C" fn() -> CuResult> =
-            self.sym(b"cuCtxSynchronize")?;
+        let sync = self.hot.ctx_synchronize;
         let metered = meter_recording();
         let started = metered.then(std::time::Instant::now);
         // SAFETY: the symbol was resolved from this context's own library and takes no arguments;
@@ -2531,8 +2589,10 @@ impl Cuda {
                 graph.0
             ));
         };
-        let launch: libloading::Symbol<unsafe extern "C" fn(CuGraphExec, CuStream) -> CuResult> =
-            self.sym(b"cuGraphLaunch")?;
+        let launch = self
+            .hot
+            .graph_launch
+            .ok_or_else(|| "cuGraphLaunch is unavailable in this CUDA driver".to_string())?;
         // SAFETY: the executable is owned by this handle and stays alive until Drop; the null
         // stream is the default stream the surrounding copies use.
         let r = unsafe { launch(exec, std::ptr::null_mut()) };
@@ -2560,13 +2620,12 @@ impl Cuda {
         if self.graph_mode.load(Ordering::Relaxed) != GRAPH_DIRECT {
             return Err("a CUDA graph segment is already active".to_string());
         }
-        let launch: libloading::Symbol<LaunchFn> = self.sym(b"cuLaunchKernel")?;
+        let launch = self.hot.launch_kernel;
         for (index, record) in records.iter().enumerate() {
-            let (_storage, mut ptrs) = Cuda::kernel_params(&record.args);
             // SAFETY: the record came from this handle's launch path, every argument is a u64 or a
             // pointer to one that outlives the call, and the function handle is still loaded (the
             // module cache owns it until Drop).
-            let r = unsafe {
+            let r = with_kernel_params(&record.args, |ptrs| unsafe {
                 launch(
                     record.function as CuFunction,
                     record.grid.0,
@@ -2577,10 +2636,10 @@ impl Cuda {
                     record.block.2,
                     record.shared_bytes,
                     std::ptr::null_mut(),
-                    ptrs.as_mut_ptr(),
+                    ptrs,
                     std::ptr::null_mut(),
                 )
-            };
+            });
             if r != 0 {
                 return Err(format!(
                     "recorded launch {index} ({}) failed: {}",
@@ -2650,12 +2709,11 @@ impl Cuda {
                 if stream.is_null() {
                     return Err("graph capture is active without a capture stream".to_string());
                 }
-                let launch: libloading::Symbol<LaunchFn> = self.sym(b"cuLaunchKernel")?;
-                let (_storage, mut ptrs) = Cuda::kernel_params(args);
+                let launch = self.hot.launch_kernel;
                 // SAFETY: the symbol comes from this context's library, every argument is a u64
                 // or a pointer to one that outlives the call, and the stream is the private
                 // capture stream; the driver records this call into the graph being built.
-                let r = unsafe {
+                let r = with_kernel_params(args, |ptrs| unsafe {
                     launch(
                         kernel.function,
                         grid.0,
@@ -2666,10 +2724,10 @@ impl Cuda {
                         block.2,
                         kernel.shared_bytes,
                         stream,
-                        ptrs.as_mut_ptr(),
+                        ptrs,
                         std::ptr::null_mut(),
                     )
-                };
+                });
                 if r != 0 {
                     return Err(format!(
                         "cuLaunchKernel failed while capturing a graph: {}",
@@ -2827,8 +2885,41 @@ impl Cuda {
                     return Err(format!("cuCtxSetCurrent failed: {r}"));
                 }
             }
+            let hot = DriverHotFns {
+                launch_kernel: *lib.get::<LaunchFn>(b"cuLaunchKernel").map_err(|e| e.to_string())?,
+                launch_kernel_ex: lib.get::<LaunchExFn>(b"cuLaunchKernelEx").ok().map(|s| *s),
+                ctx_set_current: *lib
+                    .get::<CtxSetCurrentFn>(b"cuCtxSetCurrent")
+                    .map_err(|e| e.to_string())?,
+                ctx_synchronize: *lib
+                    .get::<CtxSyncFn>(b"cuCtxSynchronize")
+                    .map_err(|e| e.to_string())?,
+                stream_synchronize: *lib
+                    .get::<StreamSyncFn>(b"cuStreamSynchronize")
+                    .map_err(|e| e.to_string())?,
+                event_record: *lib
+                    .get::<EventRecordFn>(b"cuEventRecord")
+                    .map_err(|e| e.to_string())?,
+                stream_wait_event: *lib
+                    .get::<StreamWaitEventFn>(b"cuStreamWaitEvent")
+                    .map_err(|e| e.to_string())?,
+                event_synchronize: *lib
+                    .get::<EventSyncFn>(b"cuEventSynchronize")
+                    .map_err(|e| e.to_string())?,
+                memcpy_dtod_async: *lib
+                    .get::<MemcpyDtoDAsyncFn>(b"cuMemcpyDtoDAsync_v2")
+                    .map_err(|e| e.to_string())?,
+                memcpy_htod_async: *lib
+                    .get::<MemcpyHtoDAsyncFn>(b"cuMemcpyHtoDAsync_v2")
+                    .map_err(|e| e.to_string())?,
+                memcpy_dtoh_async: *lib
+                    .get::<MemcpyDtoHAsyncFn>(b"cuMemcpyDtoHAsync_v2")
+                    .map_err(|e| e.to_string())?,
+                graph_launch: lib.get::<GraphLaunchFn>(b"cuGraphLaunch").ok().map(|s| *s),
+            };
             Ok(Cuda {
                 lib,
+                hot,
                 ctx,
                 dev,
                 modules: Mutex::new(ModuleCache::default()),
@@ -4361,7 +4452,6 @@ impl Cuda {
         block: (u32, u32, u32),
         args: &[u64],
     ) -> Result<(), String> {
-        let (_storage, mut ptrs) = Cuda::kernel_params(args);
         let programmatic = programmatic(&kernel);
         crate::launch_trace::note_launch(
             kernel.name,
@@ -4373,7 +4463,10 @@ impl Cuda {
             args,
         );
         let r = if programmatic {
-            let launch_ex: libloading::Symbol<LaunchExFn> = self.sym(b"cuLaunchKernelEx")?;
+            let launch_ex = self
+                .hot
+                .launch_kernel_ex
+                .ok_or_else(|| "cuLaunchKernelEx is unavailable in this CUDA driver".to_string())?;
             let mut attribute = CuLaunchAttribute {
                 id: CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION,
                 pad: [0; 4],
@@ -4393,20 +4486,15 @@ impl Cuda {
                 num_attrs: 1,
             };
             // SAFETY: as below; the config and its one attribute outlive the call.
-            unsafe {
-                launch_ex(
-                    &config,
-                    kernel.function,
-                    ptrs.as_mut_ptr(),
-                    std::ptr::null_mut(),
-                )
-            }
+            with_kernel_params(args, |ptrs| unsafe {
+                launch_ex(&config, kernel.function, ptrs, std::ptr::null_mut())
+            })
         } else {
-            let launch: libloading::Symbol<LaunchFn> = self.sym(b"cuLaunchKernel")?;
+            let launch = self.hot.launch_kernel;
             // SAFETY: the symbol comes from this context's library, every argument is a u64 or a
             // pointer to one that outlives the call, the kernel handle is crate-owned and the
             // stream belongs to this context.
-            unsafe {
+            with_kernel_params(args, |ptrs| unsafe {
                 launch(
                     kernel.function,
                     grid.0,
@@ -4417,10 +4505,10 @@ impl Cuda {
                     block.2,
                     kernel.shared_bytes,
                     stream,
-                    ptrs.as_mut_ptr(),
+                    ptrs,
                     std::ptr::null_mut(),
                 )
-            }
+            })
         };
         if r != 0 {
             return Err(r.to_string());
@@ -4514,10 +4602,8 @@ impl Cuda {
         if self.graph_mode.load(Ordering::Relaxed) != GRAPH_DIRECT {
             return Err("order_raw: a graph segment is active".to_owned());
         }
-        let record: libloading::Symbol<unsafe extern "C" fn(CuEvent, CuStream) -> CuResult> =
-            self.sym(b"cuEventRecord")?;
-        let wait: libloading::Symbol<unsafe extern "C" fn(CuStream, CuEvent, u32) -> CuResult> =
-            self.sym(b"cuStreamWaitEvent")?;
+        let record = self.hot.event_record;
+        let wait = self.hot.stream_wait_event;
         // SAFETY: the symbols come from this context's library, the event is live and both raw
         // handles are streams of this context (0 is its default stream).
         unsafe {
@@ -4548,9 +4634,7 @@ impl Cuda {
         src: &Deviceptr,
         bytes: usize,
     ) -> Result<(), String> {
-        let copy: libloading::Symbol<
-            unsafe extern "C" fn(CuDeviceptr, CuDeviceptr, usize, CuStream) -> CuResult,
-        > = self.sym(b"cuMemcpyDtoDAsync_v2")?;
+        let copy = self.hot.memcpy_dtod_async;
         // SAFETY: the symbol comes from this context's library, both pointers are device addresses
         // this process owns, and the stream belongs to this context.
         let r = unsafe { copy(dst.0, src.0, bytes, stream.stream) };
@@ -4571,9 +4655,7 @@ impl Cuda {
         dst: &Deviceptr,
         src: &[u8],
     ) -> Result<(), String> {
-        let copy: libloading::Symbol<
-            unsafe extern "C" fn(CuDeviceptr, *const c_void, usize, CuStream) -> CuResult,
-        > = self.sym(b"cuMemcpyHtoDAsync_v2")?;
+        let copy = self.hot.memcpy_htod_async;
         // SAFETY: both pointers are live for the call and the stream belongs to this context.
         let r = unsafe { copy(dst.0, src.as_ptr().cast(), src.len(), stream.stream) };
         if r != 0 {
@@ -4600,9 +4682,7 @@ impl Cuda {
                 src.len
             ));
         }
-        let copy: libloading::Symbol<
-            unsafe extern "C" fn(CuDeviceptr, *const c_void, usize, CuStream) -> CuResult,
-        > = self.sym(b"cuMemcpyHtoDAsync_v2")?;
+        let copy = self.hot.memcpy_htod_async;
         // SAFETY: the source range is inside the page-locked slab (checked), the destination is a
         // device address this process owns, and the stream belongs to this context.
         let r = unsafe {
@@ -4670,9 +4750,7 @@ impl Cuda {
         len: usize,
         src: &Deviceptr,
     ) -> Result<(), String> {
-        let copy: libloading::Symbol<
-            unsafe extern "C" fn(*mut c_void, CuDeviceptr, usize, CuStream) -> CuResult,
-        > = self.sym(b"cuMemcpyDtoHAsync_v2")?;
+        let copy = self.hot.memcpy_dtoh_async;
         // SAFETY: the caller keeps the destination live and the stream belongs to this context.
         let r = unsafe { copy(dst.cast(), src.0, len, stream.stream) };
         if r != 0 {
@@ -4689,8 +4767,7 @@ impl Cuda {
     /// # Errors
     /// The driver's cuStreamSynchronize failure code.
     pub fn synchronize_stream(&self, stream: &RunStream) -> Result<(), String> {
-        let sync: libloading::Symbol<unsafe extern "C" fn(CuStream) -> CuResult> =
-            self.sym(b"cuStreamSynchronize")?;
+        let sync = self.hot.stream_synchronize;
         // SAFETY: the stream belongs to this context.
         let r = unsafe { sync(stream.stream) };
         if r != 0 {
@@ -4848,10 +4925,8 @@ impl Cuda {
         if self.graph_mode.load(Ordering::Relaxed) != GRAPH_DIRECT {
             return Err("side_follow_run: a graph segment is active".to_owned());
         }
-        let record: libloading::Symbol<unsafe extern "C" fn(CuEvent, CuStream) -> CuResult> =
-            self.sym(b"cuEventRecord")?;
-        let wait: libloading::Symbol<unsafe extern "C" fn(CuStream, CuEvent, u32) -> CuResult> =
-            self.sym(b"cuStreamWaitEvent")?;
+        let record = self.hot.event_record;
+        let wait = self.hot.stream_wait_event;
         // SAFETY: the symbols come from this context's library; the event and stream belong to
         // `side` and the null stream is the run's stream.
         unsafe {
@@ -4875,8 +4950,7 @@ impl Cuda {
         if self.graph_mode.load(Ordering::Relaxed) != GRAPH_DIRECT {
             return Err("side_mark: a graph segment is active".to_owned());
         }
-        let record: libloading::Symbol<unsafe extern "C" fn(CuEvent, CuStream) -> CuResult> =
-            self.sym(b"cuEventRecord")?;
+        let record = self.hot.event_record;
         // SAFETY: the symbol comes from this context's library; both handles are live.
         let r = unsafe { record(event.0, side.stream) };
         if r != 0 {
@@ -4895,8 +4969,7 @@ impl Cuda {
         if self.graph_mode.load(Ordering::Relaxed) != GRAPH_DIRECT {
             return Err("run_mark: a graph segment is active".to_owned());
         }
-        let record: libloading::Symbol<unsafe extern "C" fn(CuEvent, CuStream) -> CuResult> =
-            self.sym(b"cuEventRecord")?;
+        let record = self.hot.event_record;
         // SAFETY: the symbol comes from this context's library; the event is live and the null
         // stream is the run's stream.
         let r = unsafe { record(event.0, std::ptr::null_mut()) };
@@ -4915,8 +4988,7 @@ impl Cuda {
         if let Some(refusal) = self.graph_refusal(SegmentOp::Synchronize) {
             return Err(refusal.to_string());
         }
-        let wait: libloading::Symbol<unsafe extern "C" fn(CuEvent) -> CuResult> =
-            self.sym(b"cuEventSynchronize")?;
+        let wait = self.hot.event_synchronize;
         // SAFETY: the symbol comes from this context's library and the event is live; the call
         // only blocks the calling thread.
         let r = unsafe { wait(event.0) };
@@ -4934,8 +5006,7 @@ impl Cuda {
         if self.graph_mode.load(Ordering::Relaxed) != GRAPH_DIRECT {
             return Err("run_wait: a graph segment is active".to_owned());
         }
-        let wait: libloading::Symbol<unsafe extern "C" fn(CuStream, CuEvent, u32) -> CuResult> =
-            self.sym(b"cuStreamWaitEvent")?;
+        let wait = self.hot.stream_wait_event;
         // SAFETY: the symbol comes from this context's library; the event is live and the null
         // stream is the run's stream.
         let r = unsafe { wait(std::ptr::null_mut(), event.0, 0) };
@@ -4953,8 +5024,7 @@ impl Cuda {
     /// # Errors
     /// The driver's cuStreamWaitEvent failure code.
     pub fn stream_wait_event(&self, stream: &RunStream, event: &StreamEvent) -> Result<(), String> {
-        let wait: libloading::Symbol<unsafe extern "C" fn(CuStream, CuEvent, u32) -> CuResult> =
-            self.sym(b"cuStreamWaitEvent")?;
+        let wait = self.hot.stream_wait_event;
         // SAFETY: the symbol comes from this context's library, the event is live and the stream
         // belongs to this context.
         let r = unsafe { wait(stream.stream, event.0, 0) };
@@ -5011,20 +5081,58 @@ impl Cuda {
         block: (u32, u32, u32),
         args: &[u64],
     ) -> Result<(), String> {
-        let record: libloading::Symbol<unsafe extern "C" fn(CuEvent, CuStream) -> CuResult> =
-            self.sym(b"cuEventRecord")?;
-        let wait: libloading::Symbol<unsafe extern "C" fn(CuStream, CuEvent, u32) -> CuResult> =
-            self.sym(b"cuStreamWaitEvent")?;
-        let launch: libloading::Symbol<LaunchFn> = self.sym(b"cuLaunchKernel")?;
-        let (_storage, mut ptrs) = Cuda::kernel_params(args);
+        self.side_record_on(after, side)?;
+        self.side_wait_and_launch(side, kernel, grid, block, args)
+    }
+
+    /// Records `side`'s gate event on the run's stream so a later [Self::side_launch_recorded]
+    /// starts once everything already queued on stream 0 completes, without waiting on work
+    /// queued after this call.
+    pub fn side_record(&self, side: &SideStream) -> Result<(), String> {
+        if self.graph_mode.load(Ordering::Relaxed) != GRAPH_DIRECT {
+            return Ok(());
+        }
+        self.side_record_on(std::ptr::null_mut(), side)
+    }
+
+    /// Queues `kernel` on `side` waiting on the event previously recorded by [Self::side_record].
+    pub fn side_launch_recorded(
+        &self,
+        side: &SideStream,
+        kernel: Kernel,
+        grid: (u32, u32, u32),
+        block: (u32, u32, u32),
+        args: &[u64],
+    ) -> Result<(), String> {
+        if self.graph_mode.load(Ordering::Relaxed) != GRAPH_DIRECT {
+            return Ok(());
+        }
+        self.side_wait_and_launch(side, kernel, grid, block, args)
+    }
+
+    fn side_record_on(&self, after: CuStream, side: &SideStream) -> Result<(), String> {
+        let record = self.hot.event_record;
+        // SAFETY: `side.event` and `after` belong to this CUDA context.
+        let r = unsafe { record(side.event, after) };
+        if r != 0 {
+            return Err(format!("cuEventRecord for the side stream failed: {r}"));
+        }
+        Ok(())
+    }
+
+    fn side_wait_and_launch(
+        &self,
+        side: &SideStream,
+        kernel: Kernel,
+        grid: (u32, u32, u32),
+        block: (u32, u32, u32),
+        args: &[u64],
+    ) -> Result<(), String> {
+        let wait = self.hot.stream_wait_event;
+        let launch = self.hot.launch_kernel;
         // SAFETY: the symbols come from this context's library, the event and stream belong to
-        // `side`, `after` is a stream of this context, and every kernel argument is a u64 or a
-        // pointer to one that outlives the call.
-        unsafe {
-            let r = record(side.event, after);
-            if r != 0 {
-                return Err(format!("cuEventRecord for the side stream failed: {r}"));
-            }
+        // `side`, and every kernel argument is a u64 or a pointer to one that outlives the call.
+        with_kernel_params(args, |ptrs| unsafe {
             let r = wait(side.stream, side.event, 0);
             if r != 0 {
                 return Err(format!("cuStreamWaitEvent for the side stream failed: {r}"));
@@ -5039,14 +5147,14 @@ impl Cuda {
                 block.2,
                 kernel.shared_bytes,
                 side.stream,
-                ptrs.as_mut_ptr(),
+                ptrs,
                 std::ptr::null_mut(),
             );
             if r != 0 {
                 return Err(format!("cuLaunchKernel on the side stream failed: {r}"));
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Launches one non-flash_mla kernel, draining the context unless the run selected async.
