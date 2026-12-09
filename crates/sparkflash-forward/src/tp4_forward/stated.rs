@@ -106,6 +106,7 @@ impl LowRankMix {
 }
 
 /// A sublayer's mix: the manifold one's or the low-rank one's.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Copy)]
 enum SublayerMix {
     Manifold(Mix),

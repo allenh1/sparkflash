@@ -647,10 +647,13 @@ fn generate() -> String {
     // ~300 full passes over ~1,000 rows, which crosses rustc's long-const-eval limit: on this
     // toolchain five sparkflash-ops test targets failed to compile before this shape.
     generated.push_str("/// Where two entry names order, byte-lexicographic.\n");
-    generated.push_str("const fn entry_name_cmp(left: &str, right: &str) -> core::cmp::Ordering {\n");
+    generated
+        .push_str("const fn entry_name_cmp(left: &str, right: &str) -> core::cmp::Ordering {\n");
     generated.push_str("    let left = left.as_bytes();\n");
     generated.push_str("    let right = right.as_bytes();\n");
-    generated.push_str("    let shorter = if left.len() < right.len() { left.len() } else { right.len() };\n");
+    generated.push_str(
+        "    let shorter = if left.len() < right.len() { left.len() } else { right.len() };\n",
+    );
     generated.push_str("    let mut index = 0;\n");
     generated.push_str("    while index < shorter {\n");
     generated.push_str("        if left[index] != right[index] {\n");
@@ -684,7 +687,9 @@ fn generate() -> String {
     generated.push_str("        match entry_name_cmp(INSTANCE_FORMATS[middle].0, entry) {\n");
     generated.push_str("            core::cmp::Ordering::Less => low = middle + 1,\n");
     generated.push_str("            core::cmp::Ordering::Greater => high = middle,\n");
-    generated.push_str("            core::cmp::Ordering::Equal => return Some(INSTANCE_FORMATS[middle].1),\n");
+    generated.push_str(
+        "            core::cmp::Ordering::Equal => return Some(INSTANCE_FORMATS[middle].1),\n",
+    );
     generated.push_str("        }\n");
     generated.push_str("    }\n");
     generated.push_str("    None\n");

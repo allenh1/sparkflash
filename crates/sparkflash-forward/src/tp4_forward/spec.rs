@@ -1978,9 +1978,8 @@ impl DeviceLayer<'_> {
         let mut pending = gather;
         let mut task = None;
         let mut current_n = n;
-        let mut active_nodes: Vec<super::draft::TreeNode> = funnel
-            .map(|(_, nodes)| nodes.to_vec())
-            .unwrap_or_default();
+        let mut active_nodes: Vec<super::draft::TreeNode> =
+            funnel.map(|(_, nodes)| nodes.to_vec()).unwrap_or_default();
         let mut kept_map: Vec<usize> = (0..n).collect();
         let mut split_used: Option<usize> = None;
         for (layer, weights) in staged.iter().enumerate() {
@@ -2015,15 +2014,8 @@ impl DeviceLayer<'_> {
             if let (Some((tail, _)), Some(split_l)) = (funnel, funnel_layer)
                 && layer == split_l
                 && current_n >= 3
-                && let Some(kept_rel) = self.funnel_step_at(
-                    rows,
-                    tail,
-                    layer,
-                    p0,
-                    current_n,
-                    &active_nodes,
-                    &kept_map,
-                )?
+                && let Some(kept_rel) =
+                    self.funnel_step_at(rows, tail, layer, p0, current_n, &active_nodes, &kept_map)?
             {
                 current_n = kept_rel.len();
                 kept_map = kept_rel.iter().map(|&r| kept_map[r]).collect();

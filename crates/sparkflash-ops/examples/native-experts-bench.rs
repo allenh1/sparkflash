@@ -403,7 +403,11 @@ fn main() -> Result<(), String> {
             .map(|word| f32::from_le_bytes(*word))
             .collect();
         if want.len() != got_mix.len() {
-            return Err(format!("{BENCH}: {path} holds {} mix values, the pass {}", want.len(), got_mix.len()));
+            return Err(format!(
+                "{BENCH}: {path} holds {} mix values, the pass {}",
+                want.len(),
+                got_mix.len()
+            ));
         }
         let (mut differ, mut gap2, mut norm2, mut worst) = (0usize, 0f64, 0f64, 0f64);
         for (a, b) in want.iter().zip(&got_mix) {

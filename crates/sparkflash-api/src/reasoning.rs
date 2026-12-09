@@ -225,10 +225,10 @@ pub fn resolve_for(
                 accepted: accepted.join(", "),
             });
         }
-        if let Some(name) = named {
-            if efforts.off.iter().any(|off| off == name) {
-                thinking = false;
-            }
+        if let Some(name) = named
+            && efforts.off.iter().any(|off| off == name)
+        {
+            thinking = false;
         }
         effort = named.and_then(effort_for_name);
     }

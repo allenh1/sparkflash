@@ -1029,9 +1029,14 @@ pub fn derive<S: WeightSource + ?Sized>(
 /// # Errors
 /// A stored name that is neither the decoder's nor beside it in the shared spelling, or one
 /// stored in a class no layout row names.
+///
+/// One entry: the stored name, the class of the row that refused it, the spelling that was
+/// tried, and the shapes those spellings would have needed.
+type BesideTheDecoder = Vec<(String, &'static str, &'static str, Vec<usize>)>;
+
 fn beside_the_decoder<S: WeightSource + ?Sized>(
     reader: &Reader<'_, S>,
-) -> Result<Vec<(String, &'static str, &'static str, Vec<usize>)>, String> {
+) -> Result<BesideTheDecoder, String> {
     let mut beside = Vec::new();
     for name in reader.source.names() {
         if reader.claimed.contains(&name) {

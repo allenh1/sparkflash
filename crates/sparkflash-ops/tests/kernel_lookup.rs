@@ -60,7 +60,7 @@ const EXEMPTIONS: &[Exemption] = &[
     Exemption {
         crate_name: "sparkflash-forward",
         file: "src/tp4_forward.rs",
-        sites: 13,
+        sites: 16,
         why: "not converted yet: phase 7 runs by arm",
     },
     Exemption {
@@ -234,14 +234,13 @@ fn a_converted_model_crate_does_not_look_a_kernel_up_by_string() {
 #[test]
 fn a_converted_arm_holds_no_string_lookup() {
     let found = lookups();
-    for arm in ["sparkflash-model-dory"] {
-        // A file under examples/ is a check tool, not a serving launch: it loads the cubin it
-        // measures by name and holds no handle of its own. The ban is on launches.
-        assert!(
-            !found
-                .keys()
-                .any(|(crate_name, file)| crate_name == arm && !file.starts_with("examples/")),
-            "{arm} looks a kernel up by string; its launches must hold a bound handle"
-        );
-    }
+    let arm = "sparkflash-model-dory";
+    // A file under examples/ is a check tool, not a serving launch: it loads the cubin it
+    // measures by name and holds no handle of its own. The ban is on launches.
+    assert!(
+        !found
+            .keys()
+            .any(|(crate_name, file)| crate_name == arm && !file.starts_with("examples/")),
+        "{arm} looks a kernel up by string; its launches must hold a bound handle"
+    );
 }

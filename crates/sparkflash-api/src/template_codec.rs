@@ -625,10 +625,10 @@ fn normalise_messages(
             );
         }
         for (alias, member) in &mapping.message_aliases {
-            if let Some(value) = message.get(alias).cloned() {
-                if !message.contains_key(member) {
-                    message.insert(member.clone(), value);
-                }
+            if let Some(value) = message.get(alias).cloned()
+                && !message.contains_key(member)
+            {
+                message.insert(member.clone(), value);
             }
         }
         if let Some(Value::Array(calls)) = message.get_mut("tool_calls") {
@@ -636,12 +636,10 @@ fn normalise_messages(
                 if let Some(arguments) = call
                     .get_mut("function")
                     .and_then(|f| f.get_mut("arguments"))
+                    && let Value::String(text) = arguments
+                    && let Ok(parsed) = serde_json::from_str::<Value>(text)
                 {
-                    if let Value::String(text) = arguments {
-                        if let Ok(parsed) = serde_json::from_str::<Value>(text) {
-                            *arguments = parsed;
-                        }
-                    }
+                    *arguments = parsed;
                 }
             }
         }
@@ -702,28 +700,26 @@ impl PromptCodec for TemplateCodec {
             .encode(text, add_special_tokens)
             .map(|encoding| encoding.get_ids().to_vec())
             .map_err(|error| PromptError::internal(format!("tokenizer: {error}")))?;
-        if add_special_tokens {
-            if let Some(config) = &self.config {
-                let id = |key: &str| {
-                    config
-                        .special_tokens
-                        .get(key)
-                        .and_then(|text| self.single_id(text))
-                };
-                match (config.add_bos_token, id("bos_token")) {
-                    (Some(true), Some(bos)) if ids.first() != Some(&bos) => ids.insert(0, bos),
-                    (Some(false), Some(bos)) if ids.first() == Some(&bos) => {
-                        ids.remove(0);
-                    }
-                    _ => {}
+        if add_special_tokens && let Some(config) = &self.config {
+            let id = |key: &str| {
+                config
+                    .special_tokens
+                    .get(key)
+                    .and_then(|text| self.single_id(text))
+            };
+            match (config.add_bos_token, id("bos_token")) {
+                (Some(true), Some(bos)) if ids.first() != Some(&bos) => ids.insert(0, bos),
+                (Some(false), Some(bos)) if ids.first() == Some(&bos) => {
+                    ids.remove(0);
                 }
-                match (config.add_eos_token, id("eos_token")) {
-                    (Some(true), Some(eos)) if ids.last() != Some(&eos) => ids.push(eos),
-                    (Some(false), Some(eos)) if ids.last() == Some(&eos) => {
-                        ids.pop();
-                    }
-                    _ => {}
+                _ => {}
+            }
+            match (config.add_eos_token, id("eos_token")) {
+                (Some(true), Some(eos)) if ids.last() != Some(&eos) => ids.push(eos),
+                (Some(false), Some(eos)) if ids.last() == Some(&eos) => {
+                    ids.pop();
                 }
+                _ => {}
             }
         }
         Ok(ids)

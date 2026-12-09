@@ -139,8 +139,13 @@ fn run() -> Result<(), String> {
         .map_err(|error| format!("checkpoint source: {error}"))?;
     let cubin = read(&args.cubins.join("centred_vision_sm121.cubin"))?;
     let started = Instant::now();
-    let tower =
-        QwenTower::load(&cuda, &geometry, &cubin, &source, &samples(&args.checkpoint)?)?;
+    let tower = QwenTower::load(
+        &cuda,
+        &geometry,
+        &cubin,
+        &source,
+        &samples(&args.checkpoint)?,
+    )?;
     println!(
         "loaded {:.0} MB of weights in {:.1} s",
         tower.device_bytes() as f64 / 1e6,

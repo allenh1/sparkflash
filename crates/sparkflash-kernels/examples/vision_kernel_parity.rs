@@ -67,9 +67,24 @@ enum Shape {
 /// Every patchify entry, the image it is checked in and the layout whose table the new build
 /// reads. The patch-16 raster entry computed the same `(v / 255 - 0.5) / 0.5` as the 14 one.
 const PATCHIFY: &[(&str, &str, &str, Shape)] = &[
-    ("opt_vision_sm121", "opt_vision_patchify", "deepseek-v41.toml", Shape::Raster(14)),
-    ("opt_vision_sm121", "opt_vision_patchify_16", "deepseek-v41.toml", Shape::Raster(16)),
-    ("opt_vision_sm121_s2", "opt_vision_patchify", "deepseek-v41.toml", Shape::Raster(14)),
+    (
+        "opt_vision_sm121",
+        "opt_vision_patchify",
+        "deepseek-v41.toml",
+        Shape::Raster(14),
+    ),
+    (
+        "opt_vision_sm121",
+        "opt_vision_patchify_16",
+        "deepseek-v41.toml",
+        Shape::Raster(16),
+    ),
+    (
+        "opt_vision_sm121_s2",
+        "opt_vision_patchify",
+        "deepseek-v41.toml",
+        Shape::Raster(14),
+    ),
     (
         "temporal_vision_sm121",
         "opt_vision_patchify_temporal",
@@ -82,7 +97,12 @@ const PATCHIFY: &[(&str, &str, &str, Shape)] = &[
         "qwen4-moe-fp8.toml",
         Shape::Temporal(16),
     ),
-    ("axial_vision_sm121", "opt_vision_patchify_padded", "inkling2.toml", Shape::Padded(20)),
+    (
+        "axial_vision_sm121",
+        "opt_vision_patchify_padded",
+        "inkling2.toml",
+        Shape::Padded(20),
+    ),
 ];
 
 /// The old towers' width and heads (every old image's attention instance).
@@ -251,7 +271,16 @@ fn run() -> Result<(), String> {
         cuda.free_buffers(&refs);
     }
     for &(image, entry, layout, shape) in PATCHIFY {
-        let (differing, words) = patchify(&cuda, &old_dir, &new_dir, image, entry, layout, shape, &mut seeded)?;
+        let (differing, words) = patchify(
+            &cuda,
+            &old_dir,
+            &new_dir,
+            image,
+            entry,
+            layout,
+            shape,
+            &mut seeded,
+        )?;
         checked += 1;
         println!("{image} {entry} ({layout}'s table): {differing} of {words} words differ");
         if differing != 0 {
@@ -309,17 +338,35 @@ fn patchify(
     let (height, width, third, items, stride) = match shape {
         Shape::Raster(patch) => {
             let (rows, columns) = (5, 7);
-            (rows * patch, columns * patch, columns, rows * columns, row(3 * patch * patch))
+            (
+                rows * patch,
+                columns * patch,
+                columns,
+                rows * columns,
+                row(3 * patch * patch),
+            )
         }
         Shape::Temporal(patch) => {
             let (cells_h, cells_w) = (5, 7);
             let tokens = 4 * cells_h * cells_w;
-            (cells_h * 2 * patch, cells_w * 2 * patch, cells_w, tokens, row(6 * patch * patch))
+            (
+                cells_h * 2 * patch,
+                cells_w * 2 * patch,
+                cells_w,
+                tokens,
+                row(6 * patch * patch),
+            )
         }
         Shape::Padded(patch) => {
             let (cells_h, cells_w) = (3, 4);
             let cell = 2 * patch;
-            (cells_h * cell - 7, cells_w * cell - 3, cells_w, 4 * cells_h * cells_w, row(3 * patch * patch))
+            (
+                cells_h * cell - 7,
+                cells_w * cell - 3,
+                cells_w,
+                4 * cells_h * cells_w,
+                row(3 * patch * patch),
+            )
         }
     };
     let mut total = 0usize;
@@ -339,7 +386,12 @@ fn patchify(
                 args.extend([height as u64, width as u64, third as u64, items as u64]);
             }
         }
-        cuda.launch(kernel, ((items * stride).div_ceil(256) as u32, 1, 1), (256, 1, 1), &args)
+        cuda.launch(
+            kernel,
+            ((items * stride).div_ceil(256) as u32, 1, 1),
+            (256, 1, 1),
+            &args,
+        )
     };
     let mut results = Vec::new();
     for (kernel, with_table) in [(kernels.old, false), (kernels.new, true)] {
@@ -349,6 +401,10 @@ fn patchify(
         results.push(download(cuda, out, initial.len() / 2)?);
     }
     cuda.free_buffers(&[&canvas, &samples, &out]);
-    let differing = results[0].iter().zip(&results[1]).filter(|(a, b)| a != b).count();
+    let differing = results[0]
+        .iter()
+        .zip(&results[1])
+        .filter(|(a, b)| a != b)
+        .count();
     Ok((differing, results[0].len()))
 }

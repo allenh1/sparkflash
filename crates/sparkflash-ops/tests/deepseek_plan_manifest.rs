@@ -202,6 +202,42 @@ fn the_plan_reproduces_the_deepseek_baseline_manifest() {
         // The drafter's norm entry that also writes the unquantised rows, for a dense class the
         // released bodies do not read (its own cubin, so the released one keeps its bytes).
         ("opt_draft_norm_quant_normed", Part::Mtp),
+        // The D1-D4 decode work (2026-12-09) added these bodies: the rows twins the multi-row
+        // path reaches instead of the per-row seam, the fp8-quantised and dual/shared GEMV and
+        // swiglu forms the D4 ablations kept, the tensor-core router stages and the Markov fold
+        // the single-pass drafter runs. The four-rank baseline predates them, so each is a named
+        // addition rather than drift.
+        ("opt_rmsnorm_quant_bf16", Part::RmsNorm),
+        ("opt_rows_kv_rope", Part::MlaAttention),
+        ("opt_rows_attn_values_rope", Part::MlaAttention),
+        ("opt_rows_shared_swiglu_fp8", Part::Activation),
+        ("opt_rows_mhc_post_partials_rb1", Part::HyperConnection),
+        ("opt_rows_mhc_post_partials_rb2", Part::HyperConnection),
+        ("opt_rows_mhc_post_partials_rb4", Part::HyperConnection),
+        ("opt_rows_mhc_post_ranks", Part::HyperConnection),
+        (
+            "opt_rows_mhc_post_partials_ranks_rb1",
+            Part::HyperConnection,
+        ),
+        (
+            "opt_rows_mhc_post_partials_ranks_rb2",
+            Part::HyperConnection,
+        ),
+        ("opt_gemv_mma_bf16a_fp8q_m1", Part::DenseGemm),
+        ("opt_gemv_mma_bf16a_fp8q_m2", Part::DenseGemm),
+        ("opt_gemv_mma_fp8a_f32o_m1", Part::DenseGemm),
+        ("opt_head_screen_fp8t_build", Part::LmHead),
+        ("opt_head_screen_fp8t_rows", Part::LmHead),
+        ("opt_head_screen_fp8t_mma", Part::LmHead),
+        ("opt_moe_gate_up_dedup_mma_sm121", Part::Moe),
+        ("opt_moe_down_dedup_mma_sm121", Part::Moe),
+        ("opt_moe_gate_up_dedup_k3_mma_sm121", Part::Moe),
+        ("opt_router_stage1_sm121", Part::MoeRouter),
+        ("opt_router_stage2_sm121", Part::MoeRouter),
+        ("opt_router_stage1_e128_sm121", Part::MoeRouter),
+        ("opt_router_stage2_e128k3_sm121", Part::MoeRouter),
+        ("opt_router_mma_stage1_sm121", Part::MoeRouter),
+        ("opt_draft_markov_fold_seqs_mma", Part::Mtp),
     ]
     .into_iter()
     .map(|(symbol, _part)| symbol)

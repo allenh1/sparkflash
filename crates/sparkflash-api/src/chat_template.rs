@@ -573,20 +573,20 @@ fn tojson(value: JinjaValue, args: Rest<JinjaValue>, kwargs: Kwargs) -> Result<J
             style.item_separator = ",".to_string();
         }
     }
-    if let Some(separators) = separators {
-        if !separators.is_none() {
-            let pair: Vec<JinjaValue> = separators.try_iter()?.collect();
-            match pair.as_slice() {
-                [item, key] if item.as_str().is_some() && key.as_str().is_some() => {
-                    style.item_separator = item.as_str().unwrap_or_default().to_string();
-                    style.key_separator = key.as_str().unwrap_or_default().to_string();
-                }
-                _ => {
-                    return Err(Error::new(
-                        ErrorKind::InvalidOperation,
-                        "tojson's separators are a pair of strings",
-                    ));
-                }
+    if let Some(separators) = separators
+        && !separators.is_none()
+    {
+        let pair: Vec<JinjaValue> = separators.try_iter()?.collect();
+        match pair.as_slice() {
+            [item, key] if item.as_str().is_some() && key.as_str().is_some() => {
+                style.item_separator = item.as_str().unwrap_or_default().to_string();
+                style.key_separator = key.as_str().unwrap_or_default().to_string();
+            }
+            _ => {
+                return Err(Error::new(
+                    ErrorKind::InvalidOperation,
+                    "tojson's separators are a pair of strings",
+                ));
             }
         }
     }

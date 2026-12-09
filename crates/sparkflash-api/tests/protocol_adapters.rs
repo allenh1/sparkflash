@@ -1149,8 +1149,7 @@ async fn completion_text_flags(extra: Value) -> Vec<bool> {
         "{}",
         String::from_utf8_lossy(&bytes)
     );
-    let flags = flags.lock().expect("codec log").clone();
-    flags
+    flags.lock().expect("codec log").clone()
 }
 
 #[tokio::test]

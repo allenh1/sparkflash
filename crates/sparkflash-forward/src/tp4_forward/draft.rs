@@ -525,14 +525,17 @@ impl DSparkState {
         let last = crate::plan::mtp_last_stage()?;
         let markov_head = ptr(crate::plan::mtp_claim(last, "markov_head.head.weight").to_owned())?
             + (device.tp_rank * vocab * markov_rank() * 2) as u64;
-        let (head_fp8, head_fp8_ready) = if let Some((codes, scales)) = shared_head_fp8t
-            .filter(|_| drafter.head_fp8() && drafter.head_tiled())
+        let (head_fp8, head_fp8_ready) = if let Some((codes, scales)) =
+            shared_head_fp8t.filter(|_| drafter.head_fp8() && drafter.head_tiled())
         {
             (Some((codes, scales)), true)
         } else if drafter.head_fp8() {
             // Whole 128-entry tiles, for the tiled copy.
             let entries = vocab.next_multiple_of(128);
-            (Some((alloc(entries * dim)?, alloc(entries * dim / 32)?)), false)
+            (
+                Some((alloc(entries * dim)?, alloc(entries * dim / 32)?)),
+                false,
+            )
         } else {
             (None, false)
         };
@@ -549,9 +552,7 @@ impl DSparkState {
             let extra_b_val = alloc(4 * chunks * 4)?;
             let extra_b_arg = alloc(4 * chunks * 4)?;
             let row_steps = alloc(MAX_SEQS * 4)?;
-            let step_bytes: Vec<u8> = (0..MAX_SEQS as u32)
-                .flat_map(|s| s.to_le_bytes())
-                .collect();
+            let step_bytes: Vec<u8> = (0..MAX_SEQS as u32).flat_map(|s| s.to_le_bytes()).collect();
             cuda.copy_htod(&Deviceptr(row_steps), &step_bytes)?;
             let row_tokens = alloc(MAX_SEQS * 4)?;
             let step_params = alloc(MAX_SEQS * 16)?;
@@ -886,7 +887,12 @@ fn load_draft_kernels(
     let router = load("opt_router_sm121.cubin", crate::plan::handles().mtp_router)?;
     let router_split = if crate::plan::handles().mtp_router == "opt_router_e128k3_sm121" {
         load("opt_router_sm121.cubin", "opt_router_stage1_e128_sm121")
-            .and_then(|s1| Ok([s1, load("opt_router_sm121.cubin", "opt_router_stage2_e128k3_sm121")?]))
+            .and_then(|s1| {
+                Ok([
+                    s1,
+                    load("opt_router_sm121.cubin", "opt_router_stage2_e128k3_sm121")?,
+                ])
+            })
             .ok()
     } else {
         None
@@ -897,13 +903,19 @@ fn load_draft_kernels(
         crate::plan::handles().mtp_down_combine,
     )?;
     let (dedup, dedup_mma, plan) = if drafter.moe_dedup() {
-        let dedup_mma = if crate::plan::handles().mtp_gate_up_dedup == "opt_moe_gate_up_dedup_k3_sm121" {
-            load("opt_moe_sm121.cubin", "opt_moe_gate_up_dedup_k3_mma_sm121")
-                .and_then(|gu| Ok([gu, load("opt_moe_sm121.cubin", "opt_moe_down_dedup_mma_sm121")?]))
-                .ok()
-        } else {
-            None
-        };
+        let dedup_mma =
+            if crate::plan::handles().mtp_gate_up_dedup == "opt_moe_gate_up_dedup_k3_sm121" {
+                load("opt_moe_sm121.cubin", "opt_moe_gate_up_dedup_k3_mma_sm121")
+                    .and_then(|gu| {
+                        Ok([
+                            gu,
+                            load("opt_moe_sm121.cubin", "opt_moe_down_dedup_mma_sm121")?,
+                        ])
+                    })
+                    .ok()
+            } else {
+                None
+            };
         (
             Some([
                 load(
@@ -2732,7 +2744,8 @@ impl DeviceLayer<'_> {
                         256
                     } else {
                         u32::try_from(local_inter() / 2).map_err(|_| {
-                            "draft routed: the dedup down block does not fit a launch word".to_owned()
+                            "draft routed: the dedup down block does not fit a launch word"
+                                .to_owned()
                         })?
                     },
                 ),
@@ -3036,8 +3049,8 @@ impl DeviceLayer<'_> {
             let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
             draft.params.write_at(MAX_SEQS * 4, &bytes)?;
             let noise = draft.params.device().0 + (MAX_SEQS * 4) as u64;
-            let use_cs = !std::env::var_os("SPARKFLASH_DRAFT_CS")
-                .is_some_and(|v| v == "0" || v == "off");
+            let use_cs =
+                !std::env::var_os("SPARKFLASH_DRAFT_CS").is_some_and(|v| v == "0" || v == "off");
             let use_jacobi = use_cs
                 && k > 2
                 && !std::env::var_os("SPARKFLASH_DRAFT_JACOBI")
@@ -3386,13 +3399,13 @@ impl DeviceLayer<'_> {
                     words[4 * i + 3],
                 ])
             };
-        return Ok((
-            (1..=k).map(word).collect(),
-            (1..=k)
-                .map(|i| f32::from_bits(word(draft_block() + 1 + i)))
-                .collect(),
-        ));
-    }
+            return Ok((
+                (1..=k).map(word).collect(),
+                (1..=k)
+                    .map(|i| f32::from_bits(word(draft_block() + 1 + i)))
+                    .collect(),
+            ));
+        }
         if !sampler.is_greedy() {
             return Err(
                 "draft head: sampling needs the device exchange (SPARKFLASH_DEVICE_GATHER)"
@@ -3474,6 +3487,7 @@ impl DeviceLayer<'_> {
 
     /// Expands primary trunk `[anchor, drafts..]` into a probability-maximizing token tree of at
     /// most 15 nodes using zero extra MTP passes (reusing `draft.logits`).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn draft_tree_expand(
         &self,
         rows: &RowsState,
@@ -3528,7 +3542,8 @@ impl DeviceLayer<'_> {
         parent_tokens.push(anchor);
         parent_tokens.extend_from_slice(&drafts[..seqs - 1]);
         let tok_bytes: Vec<u8> = parent_tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
-        self.cuda.copy_htod(&Deviceptr(cs_s.row_tokens), &tok_bytes)?;
+        self.cuda
+            .copy_htod(&Deviceptr(cs_s.row_tokens), &tok_bytes)?;
         let mut p_words = Vec::with_capacity(seqs * 4);
         for _ in 0..seqs {
             p_words.extend_from_slice(&[
@@ -3539,7 +3554,8 @@ impl DeviceLayer<'_> {
             ]);
         }
         let p_bytes: Vec<u8> = p_words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        self.cuda.copy_htod(&Deviceptr(cs_s.step_params), &p_bytes)?;
+        self.cuda
+            .copy_htod(&Deviceptr(cs_s.step_params), &p_bytes)?;
         let gather = rows.b.argmax_gather;
         let tail_margin_bits = u64::from(10.0f32.to_bits());
         self.cuda.launch(
@@ -3639,7 +3655,11 @@ impl DeviceLayer<'_> {
                 depth,
                 joint_prob: p_joint,
             });
-            if depth == 1 && alt1_child_hook.is_none() && p_joint >= alt1_min_joint && drafts.len() >= 2 {
+            if depth == 1
+                && alt1_child_hook.is_none()
+                && p_joint >= alt1_min_joint
+                && drafts.len() >= 2
+            {
                 alt1_child_hook = Some((idx, tok, p_joint));
             }
         }
@@ -3714,7 +3734,8 @@ impl DeviceLayer<'_> {
             )?;
             let mut c_id = [0u8; 4];
             let mut c_pr = [0u8; 4];
-            self.cuda.copy_dtoh(&mut c_id, &Deviceptr(cs_s.top2_out_ids))?;
+            self.cuda
+                .copy_dtoh(&mut c_id, &Deviceptr(cs_s.top2_out_ids))?;
             self.cuda
                 .copy_dtoh(&mut c_pr, &Deviceptr(cs_s.top2_out_probs))?;
             let cid = u32::from_le_bytes(c_id);

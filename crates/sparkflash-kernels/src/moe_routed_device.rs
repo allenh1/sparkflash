@@ -1577,12 +1577,14 @@ pub struct OptMoeKernels {
 /// stays default on 384-expert decode where mean members per expert <= 3 is DRAM-bound).
 pub fn moe_dedup_mma_flags() -> (bool, bool) {
     static MODE: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("SPARKFLASH_MOE_DEDUP_MMA").ok().as_deref() {
-        Some("1" | "on" | "true" | "all") => (true, true),
-        Some("gu") => (true, false),
-        Some("down") => (false, true),
-        _ => (false, false),
-    })
+    *MODE.get_or_init(
+        || match std::env::var("SPARKFLASH_MOE_DEDUP_MMA").ok().as_deref() {
+            Some("1" | "on" | "true" | "all") => (true, true),
+            Some("gu") => (true, false),
+            Some("down") => (false, true),
+            _ => (false, false),
+        },
+    )
 }
 
 impl OptMoeKernels {

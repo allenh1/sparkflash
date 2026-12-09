@@ -20,8 +20,8 @@
 //! events. A format is a grammar, not a model: several models may write the same one.
 //!
 //! * [dsml]: DeepSeek's `<｜DSML｜ calls>` blocks, parsed at the router.
-//! * [tool_call_arg_key]: `<tool_call>name<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>`.
-//! * [tool_call_function]: `<tool_call><function=name><parameter=k>v</parameter></function></tool_call>`.
+//! * [tool_call_arg_key][]: `<tool_call>name<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>`.
+//! * [tool_call_function][]: `<tool_call><function=name><parameter=k>v</parameter></function></tool_call>`.
 //! * [typed_messages]: typed model messages with a JSON invocation body.
 //!
 //! [tool_block] is the `<tool_call>` block framing the two `tool_call_*` formats share.
@@ -82,6 +82,11 @@ impl ParsedCall {
 }
 
 /// One reply format: its grammar's spellings and its whole-reply parse.
+///
+/// The engine layer a format's replies are read by: it wraps the base engine, and the flag says
+/// the wrapped engine already splits the reasoning channel (`Layer::CallsOnly`).
+pub type EngineLayer = fn(Arc<dyn InferenceEngine>, bool) -> Arc<dyn InferenceEngine>;
+
 #[derive(Debug)]
 pub struct ReplyFormat {
     /// The name a layout's `[reply] format` and the boot line use.
@@ -103,7 +108,7 @@ pub struct ReplyFormat {
     pub stream: fn(&[&str], bool) -> Result<Parsed, String>,
     /// The engine layer that reads this format's replies, or None where the router parses them.
     /// The flag says the wrapped engine already splits the reasoning channel ([Layer::CallsOnly]).
-    pub layer: Option<fn(Arc<dyn InferenceEngine>, bool) -> Arc<dyn InferenceEngine>>,
+    pub layer: Option<EngineLayer>,
     /// The text that opens a forced call to one function (an OpenAI function object), or None
     /// when the function's name cannot be written in this format (doc 11 T2).
     pub forced_call: fn(&Value) -> Option<String>,

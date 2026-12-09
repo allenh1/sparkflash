@@ -59,11 +59,17 @@ fn d1_tree_attention_matches_m1_bit_for_bit_across_all_branches() {
     let (_m, kv_ref) = cuda.load_named(&cubin, "opt_rows_kv_rope").unwrap();
     let (_m, scores_ref) = cuda.load_named(&cubin, "opt_rows_attn_scores").unwrap();
     let (_m, softmax_k) = cuda.load_named(&cubin, "opt_rows_attn_softmax").unwrap();
-    let (_m, values_ref) = cuda.load_named(&cubin, "opt_rows_attn_values_rope").unwrap();
+    let (_m, values_ref) = cuda
+        .load_named(&cubin, "opt_rows_attn_values_rope")
+        .unwrap();
 
     let (_m, tree_kv) = cuda.load_named(&cubin, "opt_rows_tree_kv_rope").unwrap();
-    let (_m, tree_scores) = cuda.load_named(&cubin, "opt_rows_tree_attn_scores").unwrap();
-    let (_m, tree_values) = cuda.load_named(&cubin, "opt_rows_tree_attn_values_rope").unwrap();
+    let (_m, tree_scores) = cuda
+        .load_named(&cubin, "opt_rows_tree_attn_scores")
+        .unwrap();
+    let (_m, tree_values) = cuda
+        .load_named(&cubin, "opt_rows_tree_attn_values_rope")
+        .unwrap();
     let (_m, commit_kv) = cuda.load_named(&cubin, "opt_rows_tree_commit_kv").unwrap();
 
     // 15-node tree parents & depths (BFS order):
@@ -71,9 +77,20 @@ fn d1_tree_attention_matches_m1_bit_for_bit_across_all_branches() {
     // 11(p7,d3), 12(p9,d3), 13(p3,d4), 14(p0,d1)
     let parents: [Option<usize>; N_NODES] = [
         None,
-        Some(0), Some(1), Some(2), Some(3), Some(4),
-        Some(0), Some(1), Some(2), Some(6), Some(6),
-        Some(7), Some(9), Some(3), Some(0),
+        Some(0),
+        Some(1),
+        Some(2),
+        Some(3),
+        Some(4),
+        Some(0),
+        Some(1),
+        Some(2),
+        Some(6),
+        Some(6),
+        Some(7),
+        Some(9),
+        Some(3),
+        Some(0),
     ];
     let mut depths = [0usize; N_NODES];
     let mut anc = [0u32; 256];
@@ -125,11 +142,19 @@ fn d1_tree_attention_matches_m1_bit_for_bit_across_all_branches() {
     let ring_codes = cuda.alloc(RING_ROWS * HEAD_WIDTH, &mut total).unwrap();
     let ring_scales = cuda.alloc(RING_ROWS * W_SCALES, &mut total).unwrap();
     let d_rotated = cuda.alloc(N_NODES * HEAD_WIDTH * 2, &mut total).unwrap();
-    let d_q = cuda.alloc(N_NODES * HEADS * HEAD_WIDTH * 2, &mut total).unwrap();
-    let d_scores = cuda.alloc(N_NODES * HEADS * MAX_ATTENDED * 4, &mut total).unwrap();
-    let d_probs = cuda.alloc(N_NODES * MAX_ATTENDED * HEADS * 4, &mut total).unwrap();
+    let d_q = cuda
+        .alloc(N_NODES * HEADS * HEAD_WIDTH * 2, &mut total)
+        .unwrap();
+    let d_scores = cuda
+        .alloc(N_NODES * HEADS * MAX_ATTENDED * 4, &mut total)
+        .unwrap();
+    let d_probs = cuda
+        .alloc(N_NODES * MAX_ATTENDED * HEADS * 4, &mut total)
+        .unwrap();
     let d_ssum = cuda.alloc(N_NODES * HEADS * 4, &mut total).unwrap();
-    let d_out = cuda.alloc(N_NODES * HEADS * HEAD_WIDTH * 2, &mut total).unwrap();
+    let d_out = cuda
+        .alloc(N_NODES * HEADS * HEAD_WIDTH * 2, &mut total)
+        .unwrap();
     let d_sel = cuda.alloc(64, &mut total).unwrap();
 
     let eps_bits = u64::from(1e-6f32.to_bits());
@@ -139,9 +164,24 @@ fn d1_tree_attention_matches_m1_bit_for_bit_across_all_branches() {
         (P0 as u32, 1, 1),
         (256, 1, 1),
         &[
-            prefix_latents.0, kv_norm.0, eps_bits, cos.0, sin.0, d_rotated.0,
-            ring_codes.0, ring_scales.0, 0, RING_ROWS as u64, RING_ROWS as u64,
-            HEAD_WIDTH as u64, ROPE_DIM as u64, 0, 0, 1, d_q.0, 0,
+            prefix_latents.0,
+            kv_norm.0,
+            eps_bits,
+            cos.0,
+            sin.0,
+            d_rotated.0,
+            ring_codes.0,
+            ring_scales.0,
+            0,
+            RING_ROWS as u64,
+            RING_ROWS as u64,
+            HEAD_WIDTH as u64,
+            ROPE_DIM as u64,
+            0,
+            0,
+            1,
+            d_q.0,
+            0,
         ],
     )
     .unwrap();
@@ -167,10 +207,24 @@ fn d1_tree_attention_matches_m1_bit_for_bit_across_all_branches() {
             ((d_y + 1) as u32, 1, 1),
             (256, 1, 1),
             &[
-                d_path_l.0, kv_norm.0, eps_bits, cos.0, sin.0, d_rotated.0,
-                ring_codes.0, ring_scales.0, 0, RING_ROWS as u64, RING_ROWS as u64,
-                HEAD_WIDTH as u64, ROPE_DIM as u64, P0 as u64, 0, 1,
-                d_path_q.0, HEADS as u64,
+                d_path_l.0,
+                kv_norm.0,
+                eps_bits,
+                cos.0,
+                sin.0,
+                d_rotated.0,
+                ring_codes.0,
+                ring_scales.0,
+                0,
+                RING_ROWS as u64,
+                RING_ROWS as u64,
+                HEAD_WIDTH as u64,
+                ROPE_DIM as u64,
+                P0 as u64,
+                0,
+                1,
+                d_path_q.0,
+                HEADS as u64,
             ],
         )
         .unwrap();
@@ -181,8 +235,19 @@ fn d1_tree_attention_matches_m1_bit_for_bit_across_all_branches() {
             (CHUNKS as u32, 1, 1),
             (256, 1, 1),
             &[
-                q_y_ptr, 0, 0, ring_codes.0, ring_scales.0, d_sel.0, d_scores.0,
-                pos_y as u64, 0, 0, 1, RING_ROWS as u64, 0,
+                q_y_ptr,
+                0,
+                0,
+                ring_codes.0,
+                ring_scales.0,
+                d_sel.0,
+                d_scores.0,
+                pos_y as u64,
+                0,
+                0,
+                1,
+                RING_ROWS as u64,
+                0,
             ],
         )
         .unwrap();
@@ -190,7 +255,16 @@ fn d1_tree_attention_matches_m1_bit_for_bit_across_all_branches() {
             softmax_k,
             (HEADS as u32, 1, 1),
             (256, 1, 1),
-            &[d_scores.0, sink.0, d_probs.0, d_ssum.0, pos_y as u64, 0, 0, 0],
+            &[
+                d_scores.0,
+                sink.0,
+                d_probs.0,
+                d_ssum.0,
+                pos_y as u64,
+                0,
+                0,
+                0,
+            ],
         )
         .unwrap();
         cuda.launch(
@@ -198,9 +272,24 @@ fn d1_tree_attention_matches_m1_bit_for_bit_across_all_branches() {
             (8, 1, 1),
             (256, 1, 1),
             &[
-                0, 0, ring_codes.0, ring_scales.0, d_sel.0, d_probs.0, d_ssum.0,
-                d_out.0, pos_y as u64, 0, 0, 1, RING_ROWS as u64, 0,
-                cos.0, sin.0, ROPE_DIM as u64, 0,
+                0,
+                0,
+                ring_codes.0,
+                ring_scales.0,
+                d_sel.0,
+                d_probs.0,
+                d_ssum.0,
+                d_out.0,
+                pos_y as u64,
+                0,
+                0,
+                1,
+                RING_ROWS as u64,
+                0,
+                cos.0,
+                sin.0,
+                ROPE_DIM as u64,
+                0,
             ],
         )
         .unwrap();
@@ -221,7 +310,10 @@ fn d1_tree_attention_matches_m1_bit_for_bit_across_all_branches() {
     }
     let d_tab = upload(
         &cuda,
-        &tab_words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>(),
+        &tab_words
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect::<Vec<_>>(),
         &mut total,
     );
     let d_anc = upload(
@@ -234,9 +326,21 @@ fn d1_tree_attention_matches_m1_bit_for_bit_across_all_branches() {
         (N_NODES as u32, 1, 1),
         (256, 1, 1),
         &[
-            tree_latents.0, kv_norm.0, eps_bits, cos.0, sin.0, d_rotated.0,
-            d_tree_c.0, d_tree_s.0, HEAD_WIDTH as u64, ROPE_DIM as u64,
-            P0 as u64, d_tab.0, 1, d_q.0, HEADS as u64,
+            tree_latents.0,
+            kv_norm.0,
+            eps_bits,
+            cos.0,
+            sin.0,
+            d_rotated.0,
+            d_tree_c.0,
+            d_tree_s.0,
+            HEAD_WIDTH as u64,
+            ROPE_DIM as u64,
+            P0 as u64,
+            d_tab.0,
+            1,
+            d_q.0,
+            HEADS as u64,
         ],
     )
     .unwrap();
@@ -245,9 +349,23 @@ fn d1_tree_attention_matches_m1_bit_for_bit_across_all_branches() {
         (CHUNKS as u32, N_NODES as u32, 1),
         (256, 1, 1),
         &[
-            d_q.0, 0, 0, ring_codes.0, ring_scales.0, d_sel.0, d_scores.0,
-            P0 as u64, 0, 0, 1, RING_ROWS as u64, d_tab.0,
-            d_tree_c.0, d_tree_s.0, d_anc.0, P0 as u64,
+            d_q.0,
+            0,
+            0,
+            ring_codes.0,
+            ring_scales.0,
+            d_sel.0,
+            d_scores.0,
+            P0 as u64,
+            0,
+            0,
+            1,
+            RING_ROWS as u64,
+            d_tab.0,
+            d_tree_c.0,
+            d_tree_s.0,
+            d_anc.0,
+            P0 as u64,
         ],
     )
     .unwrap();
@@ -255,7 +373,9 @@ fn d1_tree_attention_matches_m1_bit_for_bit_across_all_branches() {
         softmax_k,
         (HEADS as u32, N_NODES as u32, 1),
         (256, 1, 1),
-        &[d_scores.0, sink.0, d_probs.0, d_ssum.0, P0 as u64, 0, 0, d_tab.0],
+        &[
+            d_scores.0, sink.0, d_probs.0, d_ssum.0, P0 as u64, 0, 0, d_tab.0,
+        ],
     )
     .unwrap();
     cuda.launch(
@@ -263,10 +383,28 @@ fn d1_tree_attention_matches_m1_bit_for_bit_across_all_branches() {
         (8, N_NODES as u32, 1),
         (256, 1, 1),
         &[
-            0, 0, ring_codes.0, ring_scales.0, d_sel.0, d_probs.0, d_ssum.0,
-            d_out.0, P0 as u64, 0, 0, 1, RING_ROWS as u64, d_tab.0,
-            cos.0, sin.0, ROPE_DIM as u64, 0,
-            d_tree_c.0, d_tree_s.0, d_anc.0, P0 as u64,
+            0,
+            0,
+            ring_codes.0,
+            ring_scales.0,
+            d_sel.0,
+            d_probs.0,
+            d_ssum.0,
+            d_out.0,
+            P0 as u64,
+            0,
+            0,
+            1,
+            RING_ROWS as u64,
+            d_tab.0,
+            cos.0,
+            sin.0,
+            ROPE_DIM as u64,
+            0,
+            d_tree_c.0,
+            d_tree_s.0,
+            d_anc.0,
+            P0 as u64,
         ],
     )
     .unwrap();
@@ -276,7 +414,8 @@ fn d1_tree_attention_matches_m1_bit_for_bit_across_all_branches() {
     for y in 0..N_NODES {
         let slice = &tree_all[y * node_out_bytes..(y + 1) * node_out_bytes];
         assert_eq!(
-            slice, &ref_outputs[y][..],
+            slice,
+            &ref_outputs[y][..],
             "tree node {y} (depth {}) differs from sequential M=1 reference",
             depths[y]
         );
@@ -294,9 +433,17 @@ fn d1_tree_attention_matches_m1_bit_for_bit_across_all_branches() {
         (win.len() as u32, 1, 1),
         (256, 1, 1),
         &[
-            d_tree_c.0, d_tree_s.0, ring_codes.0, ring_scales.0,
-            d_win.0, d_win.0, u64::from(u32::MAX), P0 as u64,
-            RING_ROWS as u64, HEAD_WIDTH as u64, 0,
+            d_tree_c.0,
+            d_tree_s.0,
+            ring_codes.0,
+            ring_scales.0,
+            d_win.0,
+            d_win.0,
+            u64::from(u32::MAX),
+            P0 as u64,
+            RING_ROWS as u64,
+            HEAD_WIDTH as u64,
+            0,
         ],
     )
     .unwrap();
@@ -360,7 +507,12 @@ fn d3_funnel_scores_and_compact_preserve_kept_rows_bit_for_bit() {
     let d_mask = upload(&cuda, &u32_bytes(&mask_host), &mut total);
 
     // Edge 0 owned by rank 1 (tok = VOCAB_RANK + 5), Edge 1 owned by rank 2 (non-owner -> 0).
-    let edges_host = [0u32, (VOCAB_RANK + 5) as u32, 1u32, (2 * VOCAB_RANK + 7) as u32];
+    let edges_host = [
+        0u32,
+        (VOCAB_RANK + 5) as u32,
+        1u32,
+        (2 * VOCAB_RANK + 7) as u32,
+    ];
     let d_edges = upload(&cuda, &u32_bytes(&edges_host), &mut total);
     let d_scores = cuda.alloc(16, &mut total).unwrap();
     let eps = 1e-6f32;
@@ -369,8 +521,15 @@ fn d3_funnel_scores_and_compact_preserve_kept_rows_bit_for_bit() {
         (2, 1, 1),
         (256, 1, 1),
         &[
-            d_stream.0, d_norm.0, d_head.0, d_edges.0, VOCAB_RANK as u64, 1, HC as u64,
-            u64::from(eps.to_bits()), d_scores.0,
+            d_stream.0,
+            d_norm.0,
+            d_head.0,
+            d_edges.0,
+            VOCAB_RANK as u64,
+            1,
+            HC as u64,
+            u64::from(eps.to_bits()),
+            d_scores.0,
         ],
     )
     .unwrap();
@@ -398,14 +557,22 @@ fn d3_funnel_scores_and_compact_preserve_kept_rows_bit_for_bit() {
     let mut w2 = 0.0f64;
     for d in 0..DIM {
         let nx = collapsed[d] * inv_rms * 1.0;
-        let wv = f64::from(sparkflash_kernels::m4_quant::bf16_bits_to_f32(head_host[5 * DIM + d]));
+        let wv = f64::from(sparkflash_kernels::m4_quant::bf16_bits_to_f32(
+            head_host[5 * DIM + d],
+        ));
         dot += nx * wv;
         x2 += nx * nx;
         w2 += wv * wv;
     }
     let ref_cos = dot / (x2 * w2).sqrt();
-    assert!((f64::from(got_logit) - dot).abs() < 1e-2, "logit mismatch: {got_logit} vs {dot}");
-    assert!((f64::from(got_cos) - ref_cos).abs() < 1e-4, "cos mismatch: {got_cos} vs {ref_cos}");
+    assert!(
+        (f64::from(got_logit) - dot).abs() < 1e-2,
+        "logit mismatch: {got_logit} vs {dot}"
+    );
+    assert!(
+        (f64::from(got_cos) - ref_cos).abs() < 1e-4,
+        "cos mismatch: {got_cos} vs {ref_cos}"
+    );
 
     // Test opt_rows_funnel_compact in-place compaction over KEEP rows.
     let keep_u32: Vec<u32> = KEEP.iter().map(|&r| r as u32).collect();
@@ -415,9 +582,21 @@ fn d3_funnel_scores_and_compact_preserve_kept_rows_bit_for_bit() {
         (48, 1, 1),
         (256, 1, 1),
         &[
-            d_stream.0, d_mix.0, d_moe.0, d_gather.0, d_sel.0, d_mask.0, d_keep.0,
-            KEEP.len() as u64, OLD_N as u64, HC as u64, DIM as u64, MIX_ROWS as u64,
-            WORLD as u64, SEL_STRIDE as u64, MASK_WORDS as u64,
+            d_stream.0,
+            d_mix.0,
+            d_moe.0,
+            d_gather.0,
+            d_sel.0,
+            d_mask.0,
+            d_keep.0,
+            KEEP.len() as u64,
+            OLD_N as u64,
+            HC as u64,
+            DIM as u64,
+            MIX_ROWS as u64,
+            WORLD as u64,
+            SEL_STRIDE as u64,
+            MASK_WORDS as u64,
         ],
     )
     .unwrap();

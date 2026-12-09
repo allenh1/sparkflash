@@ -222,7 +222,10 @@ impl LayoutPrompt {
                     ));
                 }
                 if let Some([low, high]) = effort.range
-                    && !(low <= high)
+                    && matches!(
+                        low.partial_cmp(&high),
+                        None | Some(std::cmp::Ordering::Greater)
+                    )
                 {
                     return Err(LayoutError::invalid(
                         origin,

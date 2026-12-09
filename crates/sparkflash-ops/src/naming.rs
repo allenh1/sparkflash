@@ -438,13 +438,21 @@ impl NamingDialect {
             .iter()
             .find(|layer| matches!(&layer.ffn, Ffn::Moe(moe) if moe.selection_bias))
             .map_or(Ok(router), |layer| {
-                let held = if router == "router" { "mlp.router" } else { "mlp.gate" };
+                let held = if router == "router" {
+                    "mlp.router"
+                } else {
+                    "mlp.gate"
+                };
                 let found = pick(
                     layer.index,
                     &[held, "mlp.experts"],
                     ".e_score_correction_bias",
                 )?;
-                Ok::<_, String>(if found.ends_with("experts") { "experts" } else { router })
+                Ok::<_, String>(if found.ends_with("experts") {
+                    "experts"
+                } else {
+                    router
+                })
             })?;
         // The first layer that holds a shared expert says how it is spelled.
         let shared = architecture

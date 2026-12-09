@@ -195,10 +195,10 @@ impl ChatTemplates {
     /// default. Anything else is refused, naming the templates present.
     pub fn select(&self, requested: Option<&str>, tools: bool) -> Result<&str, ChatFilesError> {
         if let Some(name) = requested {
-            if name == "default" {
-                if let Some(default) = &self.default {
-                    return Ok(default);
-                }
+            if name == "default"
+                && let Some(default) = &self.default
+            {
+                return Ok(default);
             }
             return self.named.get(name).map(String::as_str).ok_or_else(|| {
                 ChatFilesError::Select(format!(
@@ -208,10 +208,8 @@ impl ChatTemplates {
                 ))
             });
         }
-        if tools {
-            if let Some(tool_use) = self.named.get("tool_use") {
-                return Ok(tool_use);
-            }
+        if tools && let Some(tool_use) = self.named.get("tool_use") {
+            return Ok(tool_use);
         }
         self.default.as_deref().ok_or_else(|| {
             ChatFilesError::Select(format!(

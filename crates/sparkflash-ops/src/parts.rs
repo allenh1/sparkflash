@@ -914,9 +914,22 @@ pub const CATALOGUE: &[PartKernel] = &[
             // The device reduction the forward's uncertified head path launches when the
             // certified screen is unavailable: four rank shards folded to one logit row.
             deepseek_sym("lm_head_reduce_sm121", &[Precision::F32, Precision::Bf16]),
-            deepseek_sym("opt_head_screen_fp8t_build", &[Precision::Bf16, Precision::MxFp8]),
-            deepseek_sym("opt_head_screen_fp8t_rows", &[Precision::Bf16, Precision::MxFp8]),
-            deepseek_sym("opt_head_screen_fp8t_mma", &[Precision::MxFp8, Precision::F32]),
+            deepseek_sym(
+                "opt_head_screen_fp8t_build",
+                &[Precision::Bf16, Precision::MxFp8],
+            ),
+            deepseek_sym(
+                "opt_head_screen_fp8t_rows",
+                &[Precision::Bf16, Precision::MxFp8],
+            ),
+            // The tensor-core screen decodes the same stored class as its two fp8t siblings, so
+            // its mask states the same pair: the pair it carried (MxFp8, F32) named an F32
+            // arithmetic no body of this shape serves, and omitted the BF16 every fp8t entry
+            // actually decodes.
+            deepseek_sym(
+                "opt_head_screen_fp8t_mma",
+                &[Precision::Bf16, Precision::MxFp8],
+            ),
         ],
         true,
     ),
@@ -2226,8 +2239,14 @@ pub const CATALOGUE: &[PartKernel] = &[
             ),
             deepseek_sym("opt_mma_router_dots", &[Precision::Bf16, Precision::F32]),
             deepseek_sym("opt_mma_router_topk", &[Precision::Bf16, Precision::F32]),
-            deepseek_sym("opt_router_stage1_sm121", &[Precision::Bf16, Precision::F32]),
-            deepseek_sym("opt_router_stage2_sm121", &[Precision::Bf16, Precision::F32]),
+            deepseek_sym(
+                "opt_router_stage1_sm121",
+                &[Precision::Bf16, Precision::F32],
+            ),
+            deepseek_sym(
+                "opt_router_stage2_sm121",
+                &[Precision::Bf16, Precision::F32],
+            ),
             deepseek_sym(
                 "opt_router_mma_stage1_sm121",
                 &[Precision::Bf16, Precision::F32],
@@ -2519,7 +2538,10 @@ pub const CATALOGUE: &[PartKernel] = &[
                 "opt_rows_mhc_post_partials_rb4",
                 &[Precision::F32, Precision::Bf16],
             ),
-            deepseek_sym("opt_rows_mhc_post_ranks", &[Precision::F32, Precision::Bf16]),
+            deepseek_sym(
+                "opt_rows_mhc_post_ranks",
+                &[Precision::F32, Precision::Bf16],
+            ),
             deepseek_sym(
                 "opt_rows_mhc_post_partials_ranks_rb1",
                 &[Precision::F32, Precision::Bf16],

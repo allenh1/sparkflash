@@ -993,12 +993,16 @@ mod device {
                 let x = &hidden[row * crate::plan::hidden()..(row + 1) * crate::plan::hidden()];
                 let mut best_tile = [f32::NEG_INFINITY; 2];
                 for entry in 0..sample_entries {
-                    let w_e = &w_words[entry * crate::plan::hidden()..(entry + 1) * crate::plan::hidden()];
+                    let w_e = &w_words
+                        [entry * crate::plan::hidden()..(entry + 1) * crate::plan::hidden()];
                     let mut acc = 0.0f32;
                     for (&xk, &wk) in x.iter().zip(w_e) {
                         acc = bf16_f32(xk).mul_add(bf16_f32(wk), acc);
                     }
-                    if !(u_row[entry] >= acc - 1e-3) {
+                    if matches!(
+                        u_row[entry].partial_cmp(&(acc - 1e-3)),
+                        None | Some(std::cmp::Ordering::Less)
+                    ) {
                         return Err(format!(
                             "head screen fp8 self test: row {row}, entry {entry}: upper {} < dot {acc}",
                             u_row[entry]
@@ -1010,7 +1014,12 @@ mod device {
                     }
                 }
                 for (t, &best) in best_tile.iter().enumerate() {
-                    if best.is_finite() && !(lo_row[t] <= best + 1e-3) {
+                    if best.is_finite()
+                        && matches!(
+                            lo_row[t].partial_cmp(&(best + 1e-3)),
+                            None | Some(std::cmp::Ordering::Greater)
+                        )
+                    {
                         return Err(format!(
                             "head screen fp8 self test: row {row}, tile {t}: tile_lo {} > best {best}",
                             lo_row[t]

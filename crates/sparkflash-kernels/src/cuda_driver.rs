@@ -1187,9 +1187,11 @@ fn record_gap(before: &'static str, after: &'static str, ns: u64) {
 fn stage_grid_name(kernel: &'static str, grid: (u32, u32, u32)) -> &'static str {
     static PREFIX: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     static NAMES: Mutex<BTreeMap<(&'static str, u32), &'static str>> = Mutex::new(BTreeMap::new());
-    let Some(prefix) = PREFIX
-        .get_or_init(|| std::env::var("SPARKFLASH_STAGE_GRID").ok().filter(|p| !p.is_empty()))
-    else {
+    let Some(prefix) = PREFIX.get_or_init(|| {
+        std::env::var("SPARKFLASH_STAGE_GRID")
+            .ok()
+            .filter(|p| !p.is_empty())
+    }) else {
         return kernel;
     };
     if !kernel.starts_with(prefix.as_str()) {
@@ -2133,10 +2135,12 @@ type StreamSyncFn = unsafe extern "C" fn(CuStream) -> CuResult;
 type EventRecordFn = unsafe extern "C" fn(CuEvent, CuStream) -> CuResult;
 type StreamWaitEventFn = unsafe extern "C" fn(CuStream, CuEvent, u32) -> CuResult;
 type EventSyncFn = unsafe extern "C" fn(CuEvent) -> CuResult;
-type MemcpyDtoDAsyncFn = unsafe extern "C" fn(CuDeviceptr, CuDeviceptr, usize, CuStream) -> CuResult;
+type MemcpyDtoDAsyncFn =
+    unsafe extern "C" fn(CuDeviceptr, CuDeviceptr, usize, CuStream) -> CuResult;
 type MemcpyHtoDAsyncFn =
     unsafe extern "C" fn(CuDeviceptr, *const c_void, usize, CuStream) -> CuResult;
-type MemcpyDtoHAsyncFn = unsafe extern "C" fn(*mut c_void, CuDeviceptr, usize, CuStream) -> CuResult;
+type MemcpyDtoHAsyncFn =
+    unsafe extern "C" fn(*mut c_void, CuDeviceptr, usize, CuStream) -> CuResult;
 type GraphLaunchFn = unsafe extern "C" fn(CuGraphExec, CuStream) -> CuResult;
 
 /// Driver entry points resolved once at [Cuda::load] time so hot launches, event waits, and
@@ -2886,7 +2890,9 @@ impl Cuda {
                 }
             }
             let hot = DriverHotFns {
-                launch_kernel: *lib.get::<LaunchFn>(b"cuLaunchKernel").map_err(|e| e.to_string())?,
+                launch_kernel: *lib
+                    .get::<LaunchFn>(b"cuLaunchKernel")
+                    .map_err(|e| e.to_string())?,
                 launch_kernel_ex: lib.get::<LaunchExFn>(b"cuLaunchKernelEx").ok().map(|s| *s),
                 ctx_set_current: *lib
                     .get::<CtxSetCurrentFn>(b"cuCtxSetCurrent")

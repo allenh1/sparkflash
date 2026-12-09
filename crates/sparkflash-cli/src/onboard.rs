@@ -566,6 +566,7 @@ fn gib_u128(bytes: u128) -> String {
 }
 
 #[cfg(test)]
+#[allow(clippy::duplicate_mod)]
 #[path = "../tests/support/dense_fixtures.rs"]
 mod fixtures;
 

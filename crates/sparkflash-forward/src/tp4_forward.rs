@@ -12732,7 +12732,8 @@ impl<'a> DeviceLayer<'a> {
                     cuda.load_named(&cubin, "opt_router_stage1_sm121")
                         .and_then(|(m1, s1)| {
                             let (m2, s2) = cuda.load_named(&cubin, "opt_router_stage2_sm121")?;
-                            let (m3, sm) = cuda.load_named(&cubin, "opt_router_mma_stage1_sm121")?;
+                            let (m3, sm) =
+                                cuda.load_named(&cubin, "opt_router_mma_stage1_sm121")?;
                             let _ = (m1, m2, m3);
                             Ok([s1, s2, sm])
                         })
@@ -15309,9 +15310,7 @@ impl<'a> DeviceLayer<'a> {
             "layer device stage reference_seam: fp4_round_trip symbol not loaded".to_owned()
         })?;
         let wk_weight = staged.index_wk.ok_or_else(|| {
-            format!(
-                "layer device stage reference_seam: layer {layer} has no staged indexer.wk"
-            )
+            format!("layer device stage reference_seam: layer {layer} has no staged indexer.wk")
         })?;
         let (k_norm_weight, _) = staged.index_k_norm.ok_or_else(|| {
             format!("layer device stage reference_seam: layer {layer} has no staged indexer.k_norm")

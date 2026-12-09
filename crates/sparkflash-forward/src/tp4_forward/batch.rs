@@ -3254,8 +3254,8 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         // A fixed depth without a constraint knows the verify's rows before the draft: their
         // embedding is queued behind the chain (skipped when D1 tree expansion is eligible so
         // alternative branches can share the same m16 tile).
-        let tree_flag = !std::env::var_os("SPARKFLASH_SPEC_TREE")
-            .is_some_and(|v| v == "0" || v == "off");
+        let tree_flag =
+            !std::env::var_os("SPARKFLASH_SPEC_TREE").is_some_and(|v| v == "0" || v == "off");
         let has_constraint = self.seqs[index].constraint.is_some();
         let allow_tree = tree_flag
             && self.exchange.is_some()
@@ -3413,17 +3413,14 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         if token_tree.is_none()
             && let Some(reader) = inputs.engram
         {
-            self.device.ple_set_rows(
-                rows,
-                reader,
-                &self.seqs[index].tokens,
-                (pos, verify_n),
-                0,
-            )?;
+            self.device
+                .ple_set_rows(rows, reader, &self.seqs[index].tokens, (pos, verify_n), 0)?;
         }
         let te = Instant::now();
         if let Some(ref tree) = token_tree {
-            let exchange = self.exchange.ok_or("tree decode requires device exchange")?;
+            let exchange = self
+                .exchange
+                .ok_or("tree decode requires device exchange")?;
             let id_bytes: Vec<u8> = tree
                 .nodes
                 .iter()
@@ -3440,7 +3437,8 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 verify_n,
                 exchange,
             )?;
-            self.device.arm_rows_tree(rows, pos, &tree.nodes, &tree.anc)?;
+            self.device
+                .arm_rows_tree(rows, pos, &tree.nodes, &tree.anc)?;
         } else {
             match self.exchange {
                 Some(_) if queued > 0 => {
@@ -3525,14 +3523,11 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         loop {
             let pick = picks[cur_compact];
             picked_chain.push(pick);
-            let child = kept_map
-                .iter()
-                .enumerate()
-                .find(|&(_, &orig)| {
-                    orig != 0
-                        && tree_view.nodes[orig].parent == Some(cur_orig)
-                        && tree_view.nodes[orig].token == pick.0
-                });
+            let child = kept_map.iter().enumerate().find(|&(_, &orig)| {
+                orig != 0
+                    && tree_view.nodes[orig].parent == Some(cur_orig)
+                    && tree_view.nodes[orig].token == pick.0
+            });
             if let Some((c_compact, &c_orig)) = child {
                 step_tokens.push(pick.0);
                 win_orig.push(c_orig);
@@ -3550,7 +3545,12 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         seq.accepted += m;
         seq.reach(depth, m.min(depth));
         let mut step = step_tokens;
-        let emitted = seq.emitted() - if token_tree.is_none() { drafts.len() } else { 0 };
+        let emitted = seq.emitted()
+            - if token_tree.is_none() {
+                drafts.len()
+            } else {
+                0
+            };
         let mut finish = cut_step(&mut step, emitted, seq.max_new, &seq.stop_ids, seq.exact);
         if seq.constraint.is_some() {
             // Every emitted token is its verify row's pick: the accepted drafts equal theirs, and
@@ -3593,7 +3593,8 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 if n > 1 {
                     self.device.commit_recurrent(rows, lane, 0)?;
                 }
-                self.device.commit_tree(rows, dspark_ref, pos, &[0], &[0], funnel_split)?;
+                self.device
+                    .commit_tree(rows, dspark_ref, pos, &[0], &[0], funnel_split)?;
                 self.device.draft_seed(rows, Some(draft), pos, 1)?;
                 valid = pos + 1;
             } else {
@@ -3606,14 +3607,8 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         if m + 1 < n {
             self.device.commit_recurrent(rows, lane, m)?;
         }
-        self.device.commit_tree(
-            rows,
-            dspark_ref,
-            pos,
-            &win_orig,
-            &win_compact,
-            funnel_split,
-        )?;
+        self.device
+            .commit_tree(rows, dspark_ref, pos, &win_orig, &win_compact, funnel_split)?;
         self.device.draft_seed(rows, Some(draft), pos, m + 1)?;
         self.seqs[index].pos = pos + m + 1;
         self.read_ahead(index)?;

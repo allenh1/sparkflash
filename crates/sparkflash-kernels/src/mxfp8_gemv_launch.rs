@@ -471,10 +471,8 @@ static OPT_DECODE_MMA_FP8Q_FUNCTIONS: [std::sync::atomic::AtomicU64; 2] = [
     std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
 ];
-const OPT_DECODE_MMA_FP8Q_SYMBOLS: [&str; 2] = [
-    "opt_gemv_mma_bf16a_fp8q_m1",
-    "opt_gemv_mma_bf16a_fp8q_m2",
-];
+const OPT_DECODE_MMA_FP8Q_SYMBOLS: [&str; 2] =
+    ["opt_gemv_mma_bf16a_fp8q_m1", "opt_gemv_mma_bf16a_fp8q_m2"];
 static OPT_DECODE_MMA_FP8A_F32O: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 const OPT_DECODE_MMA_FP8A_F32O_SYMBOL: &str = "opt_gemv_mma_fp8a_f32o_m1";
@@ -700,7 +698,11 @@ pub fn launch_decode_mma(cuda: &Cuda, kind: OptKind, args: &OptArgs) -> Option<R
     let word = OPT_DECODE_MMA_FUNCTIONS[slot].load(std::sync::atomic::Ordering::Acquire);
     Some(cuda.launch(
         Kernel::from_raw(word, OPT_DECODE_MMA_SYMBOLS[slot]),
-        (args.cols / col_step, args.groups, args.tokens.div_ceil(rows)),
+        (
+            args.cols / col_step,
+            args.groups,
+            args.tokens.div_ceil(rows),
+        ),
         (256, 1, 1),
         &opt_words(args),
     ))

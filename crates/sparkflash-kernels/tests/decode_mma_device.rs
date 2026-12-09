@@ -416,14 +416,18 @@ fn the_tensor_core_decode_is_batch_invariant_and_as_accurate_as_the_gemv() {
         let ref_wkv = run(&cuda, &wkv_with_wqa_a, 0, tokens, out);
         for col_step in [8u32, 16u32] {
             let bytes = tokens * wqa.row_out_bytes();
-            cuda.copy_htod(&out, &vec![0xff; bytes]).expect("clear wave");
+            cuda.copy_htod(&out, &vec![0xff; bytes])
+                .expect("clear wave");
             launch_decode_mma_wave(&cuda, col_step, &wqa.args(0, tokens, out))
                 .expect("wave kernel installed")
                 .expect("wave launch");
             cuda.synchronize().expect("sync wave");
             let mut got = vec![0u8; bytes];
             cuda.copy_dtoh(&mut got, &out).expect("dtoh wave");
-            assert_eq!(got, ref_wqa, "wq_a n{col_step} (tokens={tokens}) differs bit-for-bit from n32");
+            assert_eq!(
+                got, ref_wqa,
+                "wq_a n{col_step} (tokens={tokens}) differs bit-for-bit from n32"
+            );
         }
         for n16 in [false, true] {
             let b0 = tokens * wqa.row_out_bytes();

@@ -1980,6 +1980,7 @@ struct StageRows {
 }
 
 /// How a draft stage enters its residual.
+#[allow(clippy::large_enum_variant)]
 enum StageEntry {
     /// A widened residual's (Qwen3.8's, Qwen4's): the main row's streams normed and folded (or
     /// each projected), the next token's embedding normed, `e_proj` and `h_proj` summed and

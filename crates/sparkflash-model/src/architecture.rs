@@ -2946,7 +2946,7 @@ fn qwen2_moe_sparse(
     Ok(Some(
         !only.contains(&index)
             && routed.is_some_and(|experts| experts > 0)
-            && (index + 1) % step == 0,
+            && (index + 1).is_multiple_of(step),
     ))
 }
 
@@ -3157,19 +3157,19 @@ fn ffn(
         }
         None => routed.is_some() && index >= first_dense,
     };
-    if let Some(sparse) = qwen2_moe_sparse(text, index, routed)? {
-        if sparse != is_moe {
-            return Err(invalid(format!(
-                "layer {index} is {} by mlp_only_layers and decoder_sparse_step but {} by {}",
-                if sparse { "routed" } else { "dense" },
-                if is_moe { "routed" } else { "dense" },
-                if selected_by_name.is_some() {
-                    "mlp_layer_types"
-                } else {
-                    "first_k_dense_replace"
-                }
-            )));
-        }
+    if let Some(sparse) = qwen2_moe_sparse(text, index, routed)?
+        && sparse != is_moe
+    {
+        return Err(invalid(format!(
+            "layer {index} is {} by mlp_only_layers and decoder_sparse_step but {} by {}",
+            if sparse { "routed" } else { "dense" },
+            if is_moe { "routed" } else { "dense" },
+            if selected_by_name.is_some() {
+                "mlp_layer_types"
+            } else {
+                "first_k_dense_replace"
+            }
+        )));
     }
     if !is_moe {
         return Ok(Ffn::Dense(dense()?));

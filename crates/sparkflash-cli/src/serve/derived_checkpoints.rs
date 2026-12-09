@@ -20,12 +20,15 @@
 use std::sync::Arc;
 
 use serde_json::Value;
-use sparkflash_model::{Architecture, Capabilities, ModelBackend, ModelDescriptor};
+use sparkflash_model::{Architecture, Capabilities, ModelDescriptor};
 use sparkflash_weights::dtype::DType;
 use sparkflash_weights::weights::WeightSource;
 
 use super::dynamic_host::DynamicHostBackend;
 
+// The same fixture file is a module of the crate's tests and of `onboard`'s; the lint counts the
+// loads, and one file read as two modules is intended here.
+#[allow(clippy::duplicate_mod)]
 #[path = "../../tests/support/dense_fixtures.rs"]
 mod fixtures;
 use fixtures::*;

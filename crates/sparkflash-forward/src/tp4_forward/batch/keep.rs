@@ -261,7 +261,7 @@ impl Wire {
         (device, draft): (&DeviceLayer<'_>, Option<&StatedDraftState>),
         layout: &LaneStateLayout,
         header: [u64; HEADER_WORDS],
-    ) -> Result<(Vec<Vec<u8>>, Vec<bool>, Option<String>), String> {
+    ) -> Result<KeptLanes, String> {
         let [_, lane, a, b, ..] = header.map(|word| usize::try_from(word).unwrap_or(usize::MAX));
         let lens: Vec<usize> = self
             .shares
@@ -835,6 +835,10 @@ fn lane_word(point: &[u8]) -> usize {
             usize::try_from(u64::from_le_bytes(word)).unwrap_or(usize::MAX)
         })
 }
+
+/// A gathered export: each rank's share of the lane set, which ranks' exports failed, and this
+/// rank's own error when its export was the one that failed.
+type KeptLanes = (Vec<Vec<u8>>, Vec<bool>, Option<String>);
 
 #[cfg(test)]
 mod tests {

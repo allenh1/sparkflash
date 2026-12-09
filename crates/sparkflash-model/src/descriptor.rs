@@ -444,7 +444,20 @@ mod tests {
     /// the layouts (D231: the served id is the checkpoint's hub id): each release's card, field for field.
     #[test]
     fn the_catalogue_states_each_releases_card() {
-        let expected: &[(&str, &str, &str, &str, &str, usize, usize, bool, bool)] = &[
+        // One catalogue row: served id, id, layout, profile, family, context window, vocabulary
+        // width, whether it reasons, and whether it takes tools.
+        type Row = (
+            &'static str,
+            &'static str,
+            &'static str,
+            &'static str,
+            &'static str,
+            usize,
+            usize,
+            bool,
+            bool,
+        );
+        let expected: &[Row] = &[
             (
                 "deepseek-ai/DeepSeek-V4.1-Flash",
                 "deepseek-v4.1-flash",

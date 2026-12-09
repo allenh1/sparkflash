@@ -1213,7 +1213,14 @@ impl Builder {
                     let attention = Role::Attention;
                     if let (Some(rows), Some(g)) = (gate_rows, g) {
                         // Split by head, as the query rows it gates.
-                        self.dense_linear(stem(g)?, rows, hidden, dense, attention, LinearSplit::Rows)?;
+                        self.dense_linear(
+                            stem(g)?,
+                            rows,
+                            hidden,
+                            dense,
+                            attention,
+                            LinearSplit::Rows,
+                        )?;
                     }
                     self.dense_linear(
                         stem(q)?,

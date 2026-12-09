@@ -202,10 +202,12 @@ impl Keep {
         })
     }
 
+    /// The store this keeper writes through.
     pub fn store(&self) -> &Arc<dyn StateStore> {
         &self.store
     }
 
+    /// What the keeper has stored, resumed and refused so far.
     pub fn counts(&self) -> KeepCounts {
         self.counts
     }
@@ -215,6 +217,7 @@ impl Keep {
         self.uses.fork
     }
 
+    /// Counts a resume the store allowed (`taken`) or refused, for the run's ledger.
     pub fn resumed(&mut self, taken: bool) {
         if taken {
             self.counts.resumed += 1;

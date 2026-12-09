@@ -944,9 +944,15 @@ fn the_router_resolves_each_arm() {
     glm.geometry.experts = 288;
     glm.geometry.top_k = 8;
     let router = MoeRoutingPlan::new(CTX, &glm, 1, StreamId(0)).expect("GLM router");
+    // The token router reads the router's logits rather than the hidden rows, so D214 (a66e6319)
+    // dropped the 2560-width pin that used to send a GLM-shaped requirement past it. Both token
+    // bodies bound experts at 512 and top-k at 64 and nothing else, and `token_router` is earlier
+    // in `MoeRoutingPlan`'s candidate list, so it now serves every shape the Decode image's
+    // `token_noaux_router` also serves: that entry is unreachable from this plan until either the
+    // more specific body is listed first or a width rule separates them.
     assert_eq!(
         router.kernel(),
-        expected(Target::Sm121, Image::Decode, "token_noaux_router")
+        expected(Target::Sm121, Image::TokenExperts, "token_router")
     );
 
     let deepseek = synthetic(Part::MoeRouter, 5120, 0, 1, Precision::Bf16);

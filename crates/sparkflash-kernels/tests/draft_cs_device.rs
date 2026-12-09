@@ -56,21 +56,27 @@ fn d2_cauchy_schwarz_markov_and_jacobi_match_exhaustive_reference() {
     let (_m, fold_ref) = cuda.load_named(&cubin, "opt_draft_fold_prob").unwrap();
     let (_m, pick_ref) = cuda.load_named(&cubin, "opt_draft_pick_prob").unwrap();
     let (_m, norms_k) = cuda.load_named(&cubin, "opt_draft_markov_norms").unwrap();
-    let (_m, bound_k) = cuda.load_named(&cubin, "opt_draft_markov_cs_bound").unwrap();
+    let (_m, bound_k) = cuda
+        .load_named(&cubin, "opt_draft_markov_cs_bound")
+        .unwrap();
     let (_m, cs_mma_k) = cuda.load_named(&cubin, "opt_draft_markov_cs_mma").unwrap();
-    let (_m, base_max_k) = cuda.load_named(&cubin, "opt_draft_base_logits_max").unwrap();
+    let (_m, base_max_k) = cuda
+        .load_named(&cubin, "opt_draft_base_logits_max")
+        .unwrap();
     let (_m, pick_j0_k) = cuda.load_named(&cubin, "opt_draft_pick_jacobi_s0").unwrap();
-    let (_m, pick_jw_k) = cuda.load_named(&cubin, "opt_draft_pick_jacobi_wave").unwrap();
+    let (_m, pick_jw_k) = cuda
+        .load_named(&cubin, "opt_draft_pick_jacobi_wave")
+        .unwrap();
 
     let mut seed = 0x1357_2468u32;
     let k_steps = 5usize;
     let mut head_bytes = vec![0u8; VOCAB_SHARD * MARKOV_RANK * 2];
-    for chunk in head_bytes.chunks_exact_mut(2) {
+    for chunk in head_bytes.as_chunks_mut::<2>().0 {
         let v = ((rng(&mut seed) % 2001) as f32 - 1000.0) * 0.0005;
         chunk.copy_from_slice(&bf16_bits(v).to_le_bytes());
     }
     let mut emb_bytes = vec![0u8; FULL_VOCAB * MARKOV_RANK * 2];
-    for chunk in emb_bytes.chunks_exact_mut(2) {
+    for chunk in emb_bytes.as_chunks_mut::<2>().0 {
         let v = ((rng(&mut seed) % 2001) as f32 - 1000.0) * 0.0005;
         chunk.copy_from_slice(&bf16_bits(v).to_le_bytes());
     }
@@ -126,14 +132,26 @@ fn d2_cauchy_schwarz_markov_and_jacobi_match_exhaustive_reference() {
         norms_k,
         (VOCAB_SHARD.div_ceil(8) as u32, 1, 1),
         (256, 1, 1),
-        &[d_head.0, d_head_norm.0, VOCAB_SHARD as u64, scale_bits, eps_bits],
+        &[
+            d_head.0,
+            d_head_norm.0,
+            VOCAB_SHARD as u64,
+            scale_bits,
+            eps_bits,
+        ],
     )
     .unwrap();
     cuda.launch(
         norms_k,
         (FULL_VOCAB.div_ceil(8) as u32, 1, 1),
         (256, 1, 1),
-        &[d_emb.0, d_emb_norm.0, FULL_VOCAB as u64, scale_bits, eps_bits],
+        &[
+            d_emb.0,
+            d_emb_norm.0,
+            FULL_VOCAB as u64,
+            scale_bits,
+            eps_bits,
+        ],
     )
     .unwrap();
 
@@ -144,7 +162,12 @@ fn d2_cauchy_schwarz_markov_and_jacobi_match_exhaustive_reference() {
         let anchor = 7u32;
         cuda.copy_htod(&d_ids_ref, &anchor.to_le_bytes()).unwrap();
         cuda.copy_htod(&d_ids_cs, &anchor.to_le_bytes()).unwrap();
-        let p_words = [inv_t.to_bits(), sample_seed as u32, (sample_seed >> 32) as u32, pos0];
+        let p_words = [
+            inv_t.to_bits(),
+            sample_seed as u32,
+            (sample_seed >> 32) as u32,
+            pos0,
+        ];
         let p_bytes: Vec<u8> = p_words.iter().flat_map(|w| w.to_le_bytes()).collect();
         cuda.copy_htod(&d_params, &p_bytes).unwrap();
 
@@ -200,9 +223,22 @@ fn d2_cauchy_schwarz_markov_and_jacobi_match_exhaustive_reference() {
             (CHUNKS as u32, 1, 1),
             (512, 1, 1),
             &[
-                d_logits.0, d_steps.0, d_ids_cs.0, d_head_norm.0, d_emb_norm.0, d_params.0,
-                VOCAB_SHARD as u64, 1, 0, d_cbval.0, d_cbarg.0, d_clb.0, extra as u64, 1,
-                d_ebval.0, d_ebarg.0,
+                d_logits.0,
+                d_steps.0,
+                d_ids_cs.0,
+                d_head_norm.0,
+                d_emb_norm.0,
+                d_params.0,
+                VOCAB_SHARD as u64,
+                1,
+                0,
+                d_cbval.0,
+                d_cbarg.0,
+                d_clb.0,
+                extra as u64,
+                1,
+                d_ebval.0,
+                d_ebarg.0,
             ],
         )
         .unwrap();
@@ -211,9 +247,27 @@ fn d2_cauchy_schwarz_markov_and_jacobi_match_exhaustive_reference() {
             (CHUNKS as u32, 1, 1),
             (512, 1, 1),
             &[
-                d_logits.0, d_steps.0, d_ids_cs.0, d_head.0, d_emb.0, d_head_norm.0, d_emb_norm.0,
-                d_cbval.0, d_cbarg.0, d_clb.0, d_bmax.0, d_barg.0, d_bsum.0, VOCAB_SHARD as u64,
-                d_params.0, 1, 0, u64::from(10.0f32.to_bits()), d_slots.0, d_done.0, 0,
+                d_logits.0,
+                d_steps.0,
+                d_ids_cs.0,
+                d_head.0,
+                d_emb.0,
+                d_head_norm.0,
+                d_emb_norm.0,
+                d_cbval.0,
+                d_cbarg.0,
+                d_clb.0,
+                d_bmax.0,
+                d_barg.0,
+                d_bsum.0,
+                VOCAB_SHARD as u64,
+                d_params.0,
+                1,
+                0,
+                u64::from(10.0f32.to_bits()),
+                d_slots.0,
+                d_done.0,
+                0,
             ],
         )
         .unwrap();
@@ -221,7 +275,14 @@ fn d2_cauchy_schwarz_markov_and_jacobi_match_exhaustive_reference() {
             base_max_k,
             (1, 1, 1),
             (256, 1, 1),
-            &[d_ebval.0, d_ebarg.0, CHUNKS as u64, extra as u64, d_slots.0, d_gather.0],
+            &[
+                d_ebval.0,
+                d_ebarg.0,
+                CHUNKS as u64,
+                extra as u64,
+                d_slots.0,
+                d_gather.0,
+            ],
         )
         .unwrap();
         let stride_u32 = 3 + 2 * extra;
@@ -230,8 +291,17 @@ fn d2_cauchy_schwarz_markov_and_jacobi_match_exhaustive_reference() {
             (1, 1, 1),
             (32, 1, 1),
             &[
-                d_gather.0, 1, VOCAB_SHARD as u64, stride_u32 as u64, extra as u64, d_ids_cs.0,
-                d_probs_cs.0, d_tokens.0, d_slots.0, d_params.0 + 16, d_params.0,
+                d_gather.0,
+                1,
+                VOCAB_SHARD as u64,
+                stride_u32 as u64,
+                extra as u64,
+                d_ids_cs.0,
+                d_probs_cs.0,
+                d_tokens.0,
+                d_slots.0,
+                d_params.0 + 16,
+                d_params.0,
             ],
         )
         .unwrap();
@@ -241,9 +311,22 @@ fn d2_cauchy_schwarz_markov_and_jacobi_match_exhaustive_reference() {
             (CHUNKS as u32, 1, 1),
             (512, 1, 1),
             &[
-                d_logits.0, d_steps.0 + 4, d_tokens.0, d_head_norm.0, d_emb_norm.0,
-                d_params.0 + 16, VOCAB_SHARD as u64, wave_rows as u64, 0, d_cbval.0, d_cbarg.0,
-                d_clb.0, 0, 0, d_ebval.0, d_ebarg.0,
+                d_logits.0,
+                d_steps.0 + 4,
+                d_tokens.0,
+                d_head_norm.0,
+                d_emb_norm.0,
+                d_params.0 + 16,
+                VOCAB_SHARD as u64,
+                wave_rows as u64,
+                0,
+                d_cbval.0,
+                d_cbarg.0,
+                d_clb.0,
+                0,
+                0,
+                d_ebval.0,
+                d_ebarg.0,
             ],
         )
         .unwrap();
@@ -252,10 +335,27 @@ fn d2_cauchy_schwarz_markov_and_jacobi_match_exhaustive_reference() {
             (CHUNKS as u32, 1, 1),
             (512, 1, 1),
             &[
-                d_logits.0, d_steps.0 + 4, d_tokens.0, d_head.0, d_emb.0, d_head_norm.0,
-                d_emb_norm.0, d_cbval.0, d_cbarg.0, d_clb.0, d_bmax.0, d_barg.0, d_bsum.0,
-                VOCAB_SHARD as u64, d_params.0 + 16, wave_rows as u64, 0,
-                u64::from(10.0f32.to_bits()), d_gather.0, d_done.0, 1,
+                d_logits.0,
+                d_steps.0 + 4,
+                d_tokens.0,
+                d_head.0,
+                d_emb.0,
+                d_head_norm.0,
+                d_emb_norm.0,
+                d_cbval.0,
+                d_cbarg.0,
+                d_clb.0,
+                d_bmax.0,
+                d_barg.0,
+                d_bsum.0,
+                VOCAB_SHARD as u64,
+                d_params.0 + 16,
+                wave_rows as u64,
+                0,
+                u64::from(10.0f32.to_bits()),
+                d_gather.0,
+                d_done.0,
+                1,
             ],
         )
         .unwrap();
@@ -264,8 +364,14 @@ fn d2_cauchy_schwarz_markov_and_jacobi_match_exhaustive_reference() {
             (1, 1, 1),
             (32, 1, 1),
             &[
-                d_gather.0, 1, VOCAB_SHARD as u64, wave_rows as u64, d_tokens.0, d_ids_cs.0,
-                d_probs_cs.0, d_status.0,
+                d_gather.0,
+                1,
+                VOCAB_SHARD as u64,
+                wave_rows as u64,
+                d_tokens.0,
+                d_ids_cs.0,
+                d_probs_cs.0,
+                d_status.0,
             ],
         )
         .unwrap();
@@ -282,18 +388,49 @@ fn d2_cauchy_schwarz_markov_and_jacobi_match_exhaustive_reference() {
         cuda.copy_dtoh(&mut cs_ids_b, &d_ids_cs).unwrap();
         cuda.copy_dtoh(&mut ref_pr_b, &d_probs_ref).unwrap();
         cuda.copy_dtoh(&mut cs_pr_b, &d_probs_cs).unwrap();
-        let ref_ids: Vec<u32> = ref_ids_b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-        let cs_ids: Vec<u32> = cs_ids_b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-        let ref_pr: Vec<f32> = ref_pr_b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
-        let cs_pr: Vec<f32> = cs_pr_b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        let ref_ids: Vec<u32> = ref_ids_b
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let cs_ids: Vec<u32> = cs_ids_b
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let ref_pr: Vec<f32> = ref_pr_b
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+        let cs_pr: Vec<f32> = cs_pr_b
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
 
-        assert_eq!(next_step, k_steps, "{label}: Jacobi wave expected to finish all {k_steps} steps, got next_step={next_step}");
-        assert_eq!(cs_ids, ref_ids, "{label}: D2 CS+Jacobi IDs must match exhaustive reference bit-for-bit");
+        assert_eq!(
+            next_step, k_steps,
+            "{label}: Jacobi wave expected to finish all {k_steps} steps, got next_step={next_step}"
+        );
+        assert_eq!(
+            cs_ids, ref_ids,
+            "{label}: D2 CS+Jacobi IDs must match exhaustive reference bit-for-bit"
+        );
         for s in 1..=k_steps {
             let err = (cs_pr[s] - ref_pr[s]).abs();
             assert!(err < 1e-4, "{label} step {s}: prob err {err}");
         }
-        println!("D2 {label}: next_step={next_step}/{k_steps} ids={:?} prob_err_max={:.2e} PASS",
-            &cs_ids[1..], (1..=k_steps).map(|s| (cs_pr[s] - ref_pr[s]).abs()).fold(0.0f32, f32::max));
+        println!(
+            "D2 {label}: next_step={next_step}/{k_steps} ids={:?} prob_err_max={:.2e} PASS",
+            &cs_ids[1..],
+            (1..=k_steps)
+                .map(|s| (cs_pr[s] - ref_pr[s]).abs())
+                .fold(0.0f32, f32::max)
+        );
     }
 }

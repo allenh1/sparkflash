@@ -503,7 +503,7 @@ fn the_typed_index_scores_on_tensor_cores_hold_the_host() {
     let Some(cuda) = open() else { return };
     let (heads, dim, ratio) = (QSA_MMA_HEADS, QSA_MMA_DIM, 4usize);
     assert!(qsa_mma_takes(true, heads, dim) && !qsa_mma_takes(false, heads, dim));
-    let mut rng = Lcg(0x7173_615f_6d6d_61);
+    let mut rng = Lcg(0x0071_7361_5f6d_6d61);
     let (_, scalar) = cuda
         .load_named(Image::TokenAttention.bytes(), "token_qsa_scores")
         .expect("token_qsa_scores");

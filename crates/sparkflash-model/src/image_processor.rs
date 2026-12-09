@@ -1103,7 +1103,8 @@ mod tests {
         normalise.mean = [0.481_454_66, 0.457_827_5, 0.408_210_73];
         normalise.std = [0.268_629_54, 0.261_302_6, 0.275_777_1];
         // opt_vision_sm121.cu's literal.
-        let want = (255.0_f32 * 0.003_921_568_627_450_98 - 0.481_454_66) / 0.268_629_54;
+        // 1/255 to the f32 nearest it: the shortest decimal that round-trips to 0x3B808081.
+        let want = (255.0_f32 * 0.003_921_569 - 0.481_454_66) / 0.268_629_54;
         assert_eq!(normalise.sample(255, 0), want);
     }
 }

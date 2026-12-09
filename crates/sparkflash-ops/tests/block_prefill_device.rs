@@ -1600,10 +1600,30 @@ fn measure_the_tiled_row_gemvs() {
     let kernels = Kernels::load(&cuda).expect("packed kernels");
     let named = |name: &'static str| cuda.load_named(decode, name).expect(name).1;
     let forms = [
-        ("bf16 mma", named("token_gemv_tiled_bf16_mma_n1"), false, true),
-        ("packed mma", named("token_gemv_tiled_packed_mma_n1"), true, true),
-        ("bf16 fma", named("token_gemv_tiled_bf16_parts"), false, false),
-        ("packed fma", named("token_gemv_tiled_packed_parts"), true, false),
+        (
+            "bf16 mma",
+            named("token_gemv_tiled_bf16_mma_n1"),
+            false,
+            true,
+        ),
+        (
+            "packed mma",
+            named("token_gemv_tiled_packed_mma_n1"),
+            true,
+            true,
+        ),
+        (
+            "bf16 fma",
+            named("token_gemv_tiled_bf16_parts"),
+            false,
+            false,
+        ),
+        (
+            "packed fma",
+            named("token_gemv_tiled_packed_parts"),
+            true,
+            false,
+        ),
     ];
     let rows = 3usize;
     let bf16 = |value: f32| (value.to_bits() >> 16) as u16;
@@ -2071,7 +2091,9 @@ fn tiled_gemv_fma_against_mma_timing() {
         let tiles = outs.div_ceil(32);
         let splits = tiled_gemv_splits(tiles, columns);
         let splits8 = tiled_gemv_e4m3_splits(tiles, columns);
-        let weights: Vec<u8> = (0..outs * columns * 2).map(|_| (rng.code() & 0x3F) | 0x80).collect();
+        let weights: Vec<u8> = (0..outs * columns * 2)
+            .map(|_| (rng.code() & 0x3F) | 0x80)
+            .collect();
         let w = upload::<u8>(&cuda, &weights);
         // The E4M3 forms read normal codes (a quantised weight has next to no others), at scale
         // one.
@@ -2088,7 +2110,13 @@ fn tiled_gemv_fma_against_mma_timing() {
         for batch in [1usize, 4, 8, 16, 32, 64] {
             let mut line = format!("{outs} x {columns} rows {batch:2}:");
             let tail = [
-                input.0, out.0, outs as u64, columns as u64, batch as u64, partials.0, counters.0,
+                input.0,
+                out.0,
+                outs as u64,
+                columns as u64,
+                batch as u64,
+                partials.0,
+                counters.0,
             ];
             let parts = [outs as u64; 3];
             let n = match batch {
@@ -2108,7 +2136,10 @@ fn tiled_gemv_fma_against_mma_timing() {
             ][n];
             // Form, kernel, z-blocks, splits, arguments, bytes a weight. The tensor-core kernels
             // end on `hold`; the E4M3 FMA kernel takes `quantise` before its parts.
-            let forms: [(&str, &'static str, usize, usize, Vec<u64>, usize); 4] = [
+            // One form: its name, the body's symbol, its z-block and split counts, the
+            // concatenated argument words, and the parts a weight it reads.
+            type Form = (&'static str, &'static str, usize, usize, Vec<u64>, usize);
+            let forms: [Form; 4] = [
                 (
                     "fma",
                     "token_gemv_tiled_bf16_parts",

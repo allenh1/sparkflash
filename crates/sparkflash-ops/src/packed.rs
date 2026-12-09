@@ -46,10 +46,7 @@ pub const FORM_ENV: &str = "SPARKFLASH_WEIGHT_FORM";
 /// forwarding: every setting has one shared name); refused with a pointer to [FORM_ENV] rather than read, so an old script
 /// cannot think it chose a form. Inkling's own name is refused at boot with the other per-model
 /// names (`REFUSED_ENV`).
-const RETIRED_ENVS: [&str; 2] = [
-    "SPARKFLASH_BF16_FORM",
-    "SPARKFLASH_DENSE_WEIGHTS",
-];
+const RETIRED_ENVS: [&str; 2] = ["SPARKFLASH_BF16_FORM", "SPARKFLASH_DENSE_WEIGHTS"];
 
 /// How the dense projections are stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

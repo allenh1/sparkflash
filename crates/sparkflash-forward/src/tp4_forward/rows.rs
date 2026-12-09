@@ -2740,10 +2740,8 @@ impl DeviceLayer<'_> {
                 let win_orig_ptr = scratch.win_nodes.device().0;
                 let win_compact_ptr = win_orig_ptr + 64;
                 let split_arg = split_layer.map_or(u64::from(u32::MAX), |l| l as u64);
-                let ring_codes0 =
-                    self.kv_ring_base + self.kv_ring.codes_offset(0)? as u64;
-                let ring_scales0 =
-                    self.kv_ring_base + self.kv_ring.scales_offset(0)? as u64;
+                let ring_codes0 = self.kv_ring_base + self.kv_ring.codes_offset(0)? as u64;
+                let ring_scales0 = self.kv_ring_base + self.kv_ring.scales_offset(0)? as u64;
                 let layer_stride = if self.kv_cache.n_layers > 1 {
                     self.kv_ring.layer_offset(1) as u64
                 } else {
@@ -2833,7 +2831,8 @@ impl DeviceLayer<'_> {
                                 &Deviceptr(key_base + (src_g * key_bytes) as u64),
                                 key_bytes,
                             )?;
-                            let code_base = seam_ring.store_codes.0 + (owner * store_code_bytes) as u64;
+                            let code_base =
+                                seam_ring.store_codes.0 + (owner * store_code_bytes) as u64;
                             let code_bytes = ratio * 256;
                             self.cuda.copy_dtod(
                                 &Deviceptr(code_base + (dst_g * code_bytes) as u64),
@@ -2906,7 +2905,8 @@ impl DeviceLayer<'_> {
             .ok()
             .and_then(|s| s.parse::<f32>().ok())
             .unwrap_or(-1.0f32);
-        let (Some(funnel), Some((world, rank))) = (rows.funnel.as_ref(), self.device_exchange()) else {
+        let (Some(funnel), Some((world, rank))) = (rows.funnel.as_ref(), self.device_exchange())
+        else {
             return Ok(None);
         };
         if n < min_rows || nodes.len() != n || n > 16 || self.sp_rows(rows, n).is_some() {
@@ -2919,11 +2919,11 @@ impl DeviceLayer<'_> {
         for (compact, &orig) in orig_indices.iter().enumerate() {
             inv_orig[orig] = compact;
         }
-        for row in 1..n {
-            let parent_orig = nodes[row].parent.unwrap_or(0);
+        for node in nodes.iter().take(n).skip(1) {
+            let parent_orig = node.parent.unwrap_or(0);
             let parent_row = *inv_orig.get(parent_orig).unwrap_or(&0);
             edge_words.push(parent_row as u32);
-            edge_words.push(nodes[row].token);
+            edge_words.push(node.token);
         }
         let edge_bytes: Vec<u8> = edge_words.iter().flat_map(|w| w.to_le_bytes()).collect();
         funnel.edges.write_at(0, &edge_bytes)?;
@@ -2964,10 +2964,8 @@ impl DeviceLayer<'_> {
         for r in 0..world {
             for e in 0..n_edges {
                 let off = r * slot_bytes + e * 8;
-                edge_logits[e] +=
-                    f32::from_le_bytes(all_bytes[off..off + 4].try_into().unwrap());
-                edge_cos[e] +=
-                    f32::from_le_bytes(all_bytes[off + 4..off + 8].try_into().unwrap());
+                edge_logits[e] += f32::from_le_bytes(all_bytes[off..off + 4].try_into().unwrap());
+                edge_cos[e] += f32::from_le_bytes(all_bytes[off + 4..off + 8].try_into().unwrap());
             }
         }
         // Compute deterministic keep flags across all TP ranks identically.
@@ -2981,7 +2979,7 @@ impl DeviceLayer<'_> {
                 .or_default()
                 .push((row, edge_logits[row - 1]));
         }
-        for (_parent, children) in &by_parent {
+        for children in by_parent.values() {
             if children.len() > 1 {
                 let best_l = children
                     .iter()
@@ -3061,9 +3059,9 @@ impl DeviceLayer<'_> {
                 meta.depths[new_y] = prev_depths[old_y];
                 for off in 0..=d.min(15) {
                     let b_idx = (old_y * 16 + off) * 4;
-                    let old_anc = u32::from_le_bytes(
-                        old_anc_bytes[b_idx..b_idx + 4].try_into().unwrap(),
-                    ) as usize;
+                    let old_anc =
+                        u32::from_le_bytes(old_anc_bytes[b_idx..b_idx + 4].try_into().unwrap())
+                            as usize;
                     new_anc[new_y * 16 + off] = old_to_new[old_anc] as u32;
                 }
             }
@@ -4827,7 +4825,12 @@ impl DeviceLayer<'_> {
         };
         let fence = self.last_fence.get();
         let (ctrl, seq, poll_mask, abort_idx) = fence.map_or((0, 0, 0, 0), |f| {
-            (f.control, f.seq, u64::from(f.poll_mask), u64::from(f.abort_idx))
+            (
+                f.control,
+                f.seq,
+                u64::from(f.poll_mask),
+                u64::from(f.abort_idx),
+            )
         });
         let mut args = Vec::with_capacity(12);
         for &(address, bytes) in &spans {
@@ -5124,7 +5127,10 @@ impl DeviceLayer<'_> {
             }
             if let (Some((_, tail)), Some(post_partials)) = (
                 rows.kernels.seam_split.as_ref(),
-                rows.kernels.post_seam_split.as_ref().filter(|_| n < 16 && pending_sum.is_none()),
+                rows.kernels
+                    .post_seam_split
+                    .as_ref()
+                    .filter(|_| n < 16 && pending_sum.is_none()),
             ) {
                 let b = rows.b;
                 let (kernel, per) = match n {
@@ -5803,9 +5809,9 @@ impl DeviceLayer<'_> {
                     .unwrap_or(true)
                 && ratio > 0
                 && self.is_index_source(layer)
-                && self
-                    .seam_ring
-                    .is_some_and(|ring| !segs_probe.iter().any(|seg| seg.n + ratio > ring.rows + 1))
+                && self.seam_ring.is_some_and(|ring| {
+                    !segs_probe.iter().any(|seg| seg.n + ratio > ring.rows + 1)
+                })
                 && segs_probe
                     .iter()
                     .any(|seg| (seg.p0 + seg.n) / ratio.max(1) > 0)
@@ -6061,9 +6067,11 @@ impl DeviceLayer<'_> {
         let index_cols = heads * self.index_head_dim;
         let segs = self.step_segs(p0, n);
         let active_tree = rows.active_tree.get();
-        let tree_meta = active_tree.and_then(|_| rows.tree.as_ref().map(|t| t.meta.borrow().clone()));
+        let tree_meta =
+            active_tree.and_then(|_| rows.tree.as_ref().map(|t| t.meta.borrow().clone()));
         // Every lane's completed compressor groups at once; reference_seam then skips its chain.
-        self.seam_groups_done = prepared && active_tree.is_none() && self.rows_groups(rows, layer, &segs)?;
+        self.seam_groups_done =
+            prepared && active_tree.is_none() && self.rows_groups(rows, layer, &segs)?;
         let batched = prepared && active_tree.is_none() && self.rows_select_batched(layer, &segs);
         // With the row table the segments' selects run together after every row's seam.
         let together = batched && self.rows_select_together(rows, layer, &segs);
@@ -6073,7 +6081,9 @@ impl DeviceLayer<'_> {
                 outcome = Err(error);
                 break;
             }
-            if let (Some(tree), Some(meta), Some(scratch)) = (active_tree, tree_meta.as_ref(), rows.tree.as_ref()) {
+            if let (Some(tree), Some(meta), Some(scratch)) =
+                (active_tree, tree_meta.as_ref(), rows.tree.as_ref())
+            {
                 let ratio = self.compress_ratio.get(layer).copied().unwrap_or(0);
                 let kv_source = self.is_kv_source(layer);
                 let idx_source = self.is_index_source(layer);
@@ -6099,23 +6109,27 @@ impl DeviceLayer<'_> {
                     if let Some(ring) = self.seam_ring.as_mut() {
                         ring.candidate_mask = Deviceptr(b.masks + (row * rows.mask_bytes) as u64);
                         if prepared {
-                            ring.weights_f32 = Deviceptr(b.idx_weights_f32 + (row * heads * 4) as u64);
-                            ring.q_index_f32 = Deviceptr(b.idx_q_f32 + (row * index_cols * 4) as u64);
+                            ring.weights_f32 =
+                                Deviceptr(b.idx_weights_f32 + (row * heads * 4) as u64);
+                            ring.q_index_f32 =
+                                Deviceptr(b.idx_q_f32 + (row * index_cols * 4) as u64);
                         }
                     }
                     self.seam_rows_prepared = prepared;
                     if ratio > 0 && kv_source && (position + 1).is_multiple_of(ratio) {
                         let res = (|| -> Result<(), String> {
-                            let owner = self
-                                .owner_index_for(layer)
-                                .ok_or_else(|| format!("rows seam: layer {layer} has no kv-source owner"))?;
-                            let seam_ring = self.seam_ring.ok_or("rows seam: no compressor ring")?;
+                            let owner = self.owner_index_for(layer).ok_or_else(|| {
+                                format!("rows seam: layer {layer} has no kv-source owner")
+                            })?;
+                            let seam_ring =
+                                self.seam_ring.ok_or("rows seam: no compressor ring")?;
                             let hw = seam_ring.head_dim;
                             let row_bytes = hw * 4;
                             let tree_off = (owner * 18 * row_bytes) as u64;
                             if orig == 0 {
                                 let ring_slot = position % seam_ring.rows;
-                                let dst_off = ((owner * seam_ring.rows + ring_slot) * row_bytes) as u64;
+                                let dst_off =
+                                    ((owner * seam_ring.rows + ring_slot) * row_bytes) as u64;
                                 self.cuda.copy_dtod(
                                     &Deviceptr(seam_ring.wkv.0 + dst_off),
                                     &Deviceptr(tree.seam_wkv + tree_off),
@@ -6173,18 +6187,20 @@ impl DeviceLayer<'_> {
                                         .seam_pool
                                         .ok_or_else(|| Self::refusal("reference_seam"))?;
                                     let pooled = Deviceptr(self.buffers.workspace.seam_row.device);
-                                    let pool = sparkflash_kernels::pool_group_launch::PoolGroupParams {
-                                        kv: kv_in,
-                                        score: score_in,
-                                        dest: pooled,
-                                        ratio: u32::try_from(ratio).unwrap_or(u32::MAX),
-                                        head_dim: u32::try_from(hw).unwrap_or(u32::MAX),
-                                    };
-                                    let spans = sparkflash_kernels::pool_group_launch::PoolGroupSpans {
-                                        kv_bytes: ratio * row_bytes,
-                                        score_bytes: ratio * row_bytes,
-                                        dest_bytes: row_bytes,
-                                    };
+                                    let pool =
+                                        sparkflash_kernels::pool_group_launch::PoolGroupParams {
+                                            kv: kv_in,
+                                            score: score_in,
+                                            dest: pooled,
+                                            ratio: u32::try_from(ratio).unwrap_or(u32::MAX),
+                                            head_dim: u32::try_from(hw).unwrap_or(u32::MAX),
+                                        };
+                                    let spans =
+                                        sparkflash_kernels::pool_group_launch::PoolGroupSpans {
+                                            kv_bytes: ratio * row_bytes,
+                                            score_bytes: ratio * row_bytes,
+                                            dest_bytes: row_bytes,
+                                        };
                                     sparkflash_kernels::pool_group_launch::launch(
                                         self.cuda, kernel, &pool, &spans,
                                     )?;
@@ -6194,13 +6210,7 @@ impl DeviceLayer<'_> {
                                 let tmp_slot = base_comp + 16 + orig;
                                 let rope_pos = (position / ratio) * ratio;
                                 self.seam_write_group_at(
-                                    layer,
-                                    position,
-                                    unnormed,
-                                    ratio,
-                                    owner,
-                                    tmp_slot,
-                                    rope_pos,
+                                    layer, position, unnormed, ratio, owner, tmp_slot, rope_pos,
                                 )?;
                             }
                             Ok(())
@@ -6218,11 +6228,11 @@ impl DeviceLayer<'_> {
                     if !batch_idx && prepared {
                         let window = sparkflash_kernels::flash_mla_csa2_seq_launch::SWA_WINDOW;
                         let window_rows = (position + 1).min(window);
-                        let selected_count = if ratio > 0 {
-                            self.index_topk.min((position + 1) / ratio)
-                        } else {
-                            0
-                        };
+                        // A ratio of zero names the layers that select nothing, which is the
+                        // same answer `checked_div` gives: no selected rows.
+                        let selected_count = (position + 1)
+                            .checked_div(ratio)
+                            .map_or(0, |rows| self.index_topk.min(rows));
                         self.attn_window = super::AttentionWindow {
                             window_rows,
                             window_start: position + 1 - window_rows,
@@ -6303,14 +6313,7 @@ impl DeviceLayer<'_> {
                 }
                 if batch_idx {
                     outcome = self.rows_tree_select_batched(
-                        rows,
-                        layer,
-                        &tree,
-                        meta,
-                        scratch,
-                        seg.row0,
-                        seg.n,
-                        ratio,
+                        rows, layer, &tree, meta, scratch, seg.row0, seg.n, ratio,
                     );
                     if outcome.is_err() {
                         break 'segs;
@@ -6905,7 +6908,9 @@ impl DeviceLayer<'_> {
                     // position in its own lane's ring (the row table's offset from the first lane's).
                     self.enter_seg(first)?;
                     let ring = self.seam_ring.ok_or("rows seam: no compressor ring")?;
-                    for (&(weight, mode), base) in projections.iter().zip([ring.wkv.0, ring.wgate.0]) {
+                    for (&(weight, mode), base) in
+                        projections.iter().zip([ring.wkv.0, ring.wgate.0])
+                    {
                         let kernel = ring_kernel(mode).ok_or("rows seam: no ring projection")?;
                         cuda.launch(
                             kernel,
@@ -7373,8 +7378,12 @@ impl DeviceLayer<'_> {
                         let mut args = vec![attn_scores, sink, attn_probs, attn_ssum];
                         args.extend(geometry);
                         args.push(table.unwrap_or(0));
-                        self.cuda
-                            .launch(softmax, (attn_heads as u32, count, 1), (256, 1, 1), &args)?;
+                        self.cuda.launch(
+                            softmax,
+                            (attn_heads as u32, count, 1),
+                            (256, 1, 1),
+                            &args,
+                        )?;
                         let mut args = vec![
                             kv_fp4,
                             kv_scales,
@@ -7435,8 +7444,12 @@ impl DeviceLayer<'_> {
                         let mut args = vec![attn_scores, sink, attn_probs, attn_ssum];
                         args.extend(geometry);
                         args.push(table.unwrap_or(0));
-                        self.cuda
-                            .launch(softmax, (attn_heads as u32, count, 1), (256, 1, 1), &args)?;
+                        self.cuda.launch(
+                            softmax,
+                            (attn_heads as u32, count, 1),
+                            (256, 1, 1),
+                            &args,
+                        )?;
                         let mut args = vec![
                             kv_fp4,
                             kv_scales,
@@ -7788,10 +7801,7 @@ impl DeviceLayer<'_> {
             !std::env::var_os("SPARKFLASH_WO_A_FP8Q").is_some_and(|v| v == "0" || v == "off")
         }) {
             match sparkflash_kernels::mxfp8_gemv_launch::launch_decode_mma_fp8q(
-                self.cuda,
-                &wo_a_args,
-                b.o_codes,
-                b.o_scales,
+                self.cuda, &wo_a_args, b.o_codes, b.o_scales,
             ) {
                 Some(result) => {
                     result.map_err(|error| format!("rows wo_a: {error}"))?;
@@ -7861,14 +7871,22 @@ impl DeviceLayer<'_> {
                 let row_tile = if n <= 16 { 16 } else { 32 };
                 self.cuda.launch(
                     mma_stage1,
-                    ((self.routed_geometry.experts / 8) as u32, n.div_ceil(row_tile) as u32, 1),
+                    (
+                        (self.routed_geometry.experts / 8) as u32,
+                        n.div_ceil(row_tile) as u32,
+                        1,
+                    ),
                     (256, 1, 1),
                     &[b.ffn_x, gate.0, b.scores, n as u64],
                 )?;
             } else {
                 self.cuda.launch(
                     stage1,
-                    ((self.routed_geometry.experts / 4) as u32, n.div_ceil(8) as u32, 1),
+                    (
+                        (self.routed_geometry.experts / 4) as u32,
+                        n.div_ceil(8) as u32,
+                        1,
+                    ),
                     (128, 1, 1),
                     &[b.ffn_x, gate.0, b.scores, n as u64],
                 )?;
@@ -7998,7 +8016,11 @@ impl DeviceLayer<'_> {
         } else if use_shared_fp8 {
             let args = gate_up(b.ffn_codes, b.ffn_scales);
             let n8_res = (n <= 16 && decode_n8_enabled() && local <= 576)
-                .then(|| sparkflash_kernels::mxfp8_gemv_launch::launch_decode_mma_wave(self.cuda, 8, &args))
+                .then(|| {
+                    sparkflash_kernels::mxfp8_gemv_launch::launch_decode_mma_wave(
+                        self.cuda, 8, &args,
+                    )
+                })
                 .flatten();
             match n8_res {
                 Some(res) => res,

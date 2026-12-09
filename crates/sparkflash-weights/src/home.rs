@@ -201,10 +201,9 @@ fn sip13_zero_keys(bytes: &[u8]) -> u64 {
         0x6c79_6765_6e65_7261,
         0x7465_6462_7974_6573,
     ];
-    let chunks = bytes.chunks_exact(8);
-    let tail = chunks.remainder();
+    let (chunks, tail) = bytes.as_chunks::<8>();
     for chunk in chunks {
-        let word = u64::from_le_bytes(chunk.try_into().expect("an 8-byte chunk"));
+        let word = u64::from_le_bytes(*chunk);
         v[3] ^= word;
         round(&mut v);
         v[0] ^= word;
