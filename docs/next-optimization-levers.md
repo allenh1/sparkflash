@@ -79,6 +79,18 @@ while preserving **100% bit-exactness** relative to single-row (`M = 1`) executi
 - **Design**: Verify BF16 exactness (`(bits & 0xFFFF) == 0`) at model open, store `fn_w` as BF16 and shift `<< 16` in registers; compile `rb4`/`rb6`/`rb8` variants of `post_partials_ranks` and lift the `n < 16` cap; fold `or_seam_tail` into the final finishing CTA of each row via atomic ticket (`s_last`).
 
 ### D6. Backbone Fusion Parity + Lossy-Licenced MXFP8 `main_proj` & MXFP4 Head in DSpark
+> **Status (2026-12-10):** **partly implemented** (`18d8c1af`), unmeasured. Done: the
+> shared expert's released arm (`opt_rows_shared_swiglu_fp8` + `fp8a` down) and the two
+> fused stage boundaries (`opt_rows_mhc_post_partials_ranks` consuming a deferred rank
+> sum, in place of `opt_sum_ranks_bf16` + `rows_post` + `rows_seam`). Each is guarded and
+> falls back to the exact old sequence. Still to come: sub-item 2 (`main_proj` in
+> `Fp8aBf16o` — the dense row form has no fp8 variant and the follow-on norm reads f32,
+> and the A traffic it saves is small against the `19.7 MB` weight) and sub-item 3 (the
+> MXFP4 head — no MXFP4 head kernel exists, so it needs new CUDA, and it is the item that
+> carries most of the target: `~370 µs` of the `-1.2 to -1.6 ms/step`).
+> The window is staged: `/tmp/d6_window.sh` runs baseline and D6 alternately (A/B/A/B) on
+> the side ports over 8 diverse prompts, then the forward test suite, then restores
+> production from the recorded launch.
 - **Target impact**: `-1.4 to -1.9 ms/step`.
 - **Observation**: `draft.rs` (`draft_seed`, `draft_stages`, `draft_head`) still runs unfused `row_norm + quantise_bf16`, `rope + draft_kv`, `attn + inv_rope`, `wo_a (Bf16aBf16o) + quantise_bf16`, `swiglu_released + F32aF32o shared down`, `opt_sum_ranks_bf16 + rows_post + rows_seam`, and `F32aF32o` on `main_proj` (`19.7 MB/rank`). Meanwhile `draft_head_logits` streams `165.5 MB/rank` of FP8 head weights (`opt_mma_head_fp8t_f32o`, `759.7 µs/step`).
 - **Design**:
