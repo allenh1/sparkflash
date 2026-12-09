@@ -64,10 +64,13 @@ while preserving **100% bit-exactness** relative to single-row (`M = 1`) executi
   3. **Split-PDL Weight Prefetch**: Move `OPT_PDL_LAUNCH()` to kernel entry, issue the first `OPT_G_DEPTH` weight + scale loads (`wt`, `st`) first, and execute `OPT_PDL_WAIT()` only before reading activation pointers (`a`, `a_scales`).
 
 ### D5. Lossless BF16 Compaction of `fn_w` + Unrestricted `rb4`/`rb8` Fused `post_partials_ranks` + Single-Launch Tail
-> **Status (2026-12-09):** `D5.3` and `D5.2` were implemented, proven bit-exact and **reverted**: `-0.47%` at
-> `c=1` on both prose and code. The tail is a per-row reduction, so slicing it by column replicates the
-> reduction instead of widening the work; see [Measured & Reverted: `D5`](#measured--reverted-d5-seam-tail-widening-2026-12-09-80-cluster).
-> `D5.1` was not attempted (the `3.93 MB/layer` is already staged into L2 by `prefetch_attention`).
+> **Status (2026-12-09):** `D5.3` and `D5.2` were implemented, proven bit-exact and **reverted** (`-0.47%` at
+> `c=1`); see [Measured & Reverted: `D5`](#measured--reverted-d5-seam-tail-widening-2026-12-09-80-cluster).
+> **Challenged & revised:** `D5.3` retries are **dropped** (`opt_rows_mhc_tail`'s `35 µs` CUPTI average is ~`27.5 µs`
+> of `OPT_PDL_ENTRY()` overlap during `partials_rb2`'s tail wave + `~7.0 µs` true wall cost = `~0.60 ms/step`),
+> while **`D5.1` (standalone BF16 `fn_w` compaction) is restored** at a corrected `-0.35 to -0.55 ms/step` target
+> because 1-warp `opt_rows_prefetch_l2` (`4.0 µs` avg, `~1.1 MB` max) cannot hide `3.93 MB/layer` (`157.3 MB/step`)
+> on a `98.15%`-busy unified memory bus; see [Critical Review & Revised Plan](#critical-review-challenged-results--revised-plan-to-100-toks-prose).
 - **Target impact**: `-1.4 ms/step` at `c=1`, `-4.5 ms/step` (`4.3%`) at `c=8`.
 - **Observation**: `mHC` seams and posts take `9.17%` of `c=1` and `8.0%` of `c=8`:
   1. `hc_attn_fn` and `hc_ffn_fn` (`[24][20480]` FP32 = `3.93 MB/layer` = `157.3 MB/step`) originate from a `"dtype": "bfloat16"` model and only fill BF16-exact values, wasting `2x` DRAM bandwidth (`78.6 MB/step`).
@@ -84,11 +87,18 @@ while preserving **100% bit-exactness** relative to single-row (`M = 1`) executi
   3. Quantize DSpark's private head copy (`draft.head_fp8`) into **MXFP4 (`E2M1 × UE8M0`, `~88 MB/rank`)** using `kind::mxf8f6f4` (allowed under DSpark's lossy-drafter rule), cutting draft head bandwidth nearly in half (`~760 µs -> ~390 µs`).
 
 ### D7. Split `post` / `wait` Direct-RDMA Pipelining Around `fn_w`, Taps & Engram
+> **Status (2026-12-09):** Consumer-side wait split **deferred** (`~0.4–0.8 ms/step` ceiling vs ABI/fence risk).
+> **Challenged & revised (`D7-lite`):** Replace with 4-warp `opt_rows_prefetch_l2` + `<= 9.5 MB` span cap (drop
+> `10.49 MB` `wq_b` from `prefetch_attention` so it stops overflowing the `4–15 µs` RDMA window / evicting `fn_w + wq_a + wkv`);
+> `opt_exchange_collect`'s `116.4 µs` CUPTI duration is resolved as `OPT_PDL_ENTRY()` overlap on 1-CTA `stage`, not copy cost.
 - **Target impact**: `-1.0 to -1.5 ms/step` at `c=1`, `-2.0 ms/step` at `c=8`.
 - **Observation**: `opt_exchange_stage_bf16` (`5.18%` of `c=1`, `6.44%` of `c=8`, `~25 µs/round × 93 rounds`) stalls the compute stream spin-waiting on NIC arrival flags.
 - **Design**: Keep the exact synchronous global round ordering (`seq` queue unchanged, zero desync risk), but split staging into `opt_exchange_post` (GPU-to-slab copy + `__threadfence_system()` + `doorbell = seq`, returning in `~6 µs`) and move the `control[lane] >= seq` poll inside the consuming `or_seam_partials_rb` warp *after* issuing `opt_draft_taps`, `rows_engram` (CPU-NVMe/WKV), and loading `fn_w` (`1.97 MB`), overlapping RDMA wire latency with useful compute on all 80 layer seams.
 
-### D8. 18 MiB Hardware L2 Persistence Pinning + Submodular Expert-Collapse Batch Pricing
+### D8. Right-Sized (`4–6 MiB`) Hardware L2 Persistence Pinning + Submodular Expert-Collapse Batch Pricing
+> **Revised (2026-12-09):** Capped L2 persistence target from `18 MiB` down to **`4–6 MiB`**. Hot decode state
+> (`b.stream` `~0.57 MB` + 40-layer 128-row SWA rings `~2.95 MB` + quantized activations) is only `~3.6 MB`; pinning
+> `18 MiB` of GB10's `24 MiB` L2 would leave just `6 MiB` for `opt_moe_gate_up_dedup` sibling weight reuse and `prefetch_l2`, thrashing L2.
 - **Target impact**: `+4%` at `c=1`, `+10–15%` at `c=8..16`.
 - **Design**: Configure `CU_LIMIT_PERSISTING_L2_CACHE_SIZE` to `18 MiB` on GB10 and set `CU_ACCESS_PROPERTY_PERSISTING` windows on `b.stream`, the 40 sliding-window KV rings (`2.7 MB`), and compressed activation slabs, keeping streaming weights on `.cs` / `.nc.L1::no_allocate` so weight sweeps never evict hot activations. In `batch.rs::share_rows`, replace linear row pricing with calibrated submodular expert-collapse marginal pricing across lanes (`5.9 * rows^0.34` intra-lane vs `29.5 * rows^0.24` inter-lane).
 
@@ -304,3 +314,71 @@ the side stream *more* to do during the round (the prefetch span list) rather th
 `opt_exchange_collect`'s `116.4 us` for a `world x bytes` copy is the odd entry in this group - it performs
 no wait and moves a few tens of KB - and is worth a look before any of the above: `1.3%` of `c=1` GPU time
 for pure copies is unexplained.
+
+---
+
+## Critical Review, Challenged Results & Revised Plan to 100+ tok/s Prose
+
+Auditing the `D1`–`D4`, `D5`, and `D7` measurements against the kernel sources (`kernels/opt_rows_sm121.cu`, `kernels/opt_exchange_sm121.cuh`, `crates/sparkflash-forward/src/tp4_forward/rows.rs`, `draft.rs`) exposes six flaws in our earlier interpretations and forces a structural revision to reach **100+ tok/s on general prose**.
+
+### 1. Six Challenges to the Existing Measurements & Designs
+
+1. **PDL CUPTI Overlap Inflation (`1.67x`) Explains Both `opt_rows_mhc_tail` (`35.4 µs` avg vs `7.0 µs` min) and `opt_exchange_collect` (`116.4 µs`)**:
+   - In `nsys_tree_r0`, summed CUPTI kernel durations (`74.54 ms/step`) are **`1.67x` larger** than wall-clock step time (`44.70 ms/step`) because kernels starting with `OPT_PDL_ENTRY()` (`griddepcontrol.wait`) launch their CTAs onto idle SMs *while the upstream primary kernel is still running*.
+   - **Challenge to `D5`'s "stall-bound at `6 GB/s`" diagnosis**: `opt_rows_mhc_tail` launches `n` (`~4`) CTAs immediately behind `opt_rows_mhc_post_partials_ranks_rb2` (`160` CTAs = `3 × 48 + 16` tail wave on 48 SMs, leaving `32` SMs idle). Those `4` CTAs schedule onto 4 free SMs `~27.5 µs` early, park at `OPT_PDL_ENTRY()` (`opt_rows_sm121.cu:754`), and execute `or_seam_tail` in **`~7.0 µs`** once `partials_rb2` finishes. True critical-path wall cost is **`80 × ~7.5 µs ≈ 0.60 ms/step` (`~1.8%`)**, not `3.7%`. Widening to `8 × n = 32..56` CTAs regressed because it **overflowed the `32` idle tail-wave SMs** while multiplying L2 partial reads `8x`. Consequently, **both `D5.3` retry options above are dropped** (`< 0.4 ms/step` ceiling).
+   - **Resolution of `D7`'s "unexplained `116.4 µs` `opt_exchange_collect`"** (`opt_exchange_sm121.cuh:144-161`): `opt_exchange_stage_bf16` is a **1-CTA** kernel (`47` SMs free). `opt_exchange_collect` (`OPT_PDL_ENTRY()`, 1 CTA) dispatches concurrently onto an idle SM and waits in `griddepcontrol.wait` through `stage`'s entire cross-rank arrival skew (`80–120+ µs` on host/drafter/Engram-initiated slot gathers). CUPTI bills that wait to *both* kernels simultaneously; the copy itself takes **`< 3 µs`**. (One real minor cleanup: drafter `exchange_slots` payloads of `12 B`, `20 B`, `36 B`, `60 B` in `draft.rs` fall back to `unit = 1` byte-wise `__ldcg` and should be padded to 16 bytes so `unit = 16`).
+
+2. **Challenge to Dismissing `D5.1` (`fn_w` BF16 Compaction)**:
+   - `D5` dismissed `D5.1` assuming `prefetch_attention` already stages `3.93 MB/layer` (`157.3 MB/step`) into L2 for free.
+   - In `opt_rows_prefetch_l2` (`opt_rows_sm121.cu:3648-3682`, `rows.rs:4839`), prefetch runs as **a single warp (`(1,1,1), (32,1,1)`)** checking `if (rdma_done()) return;` every `256 KB`. Its measured average duration in the `D7` table is **`4.0 µs`** — at `273 GB/s`, `4.0 µs` can transfer at most **`1.09 MB`**, whereas `prefetch_attention` (`rows.rs:4898-4907`) requests **`21.63 MB`** (`1.97 MB attn_fn + 6.55 MB wq_a + 2.62 MB wkv + 10.49 MB wq_b`). Moreover, on a `98.15%`-utilized unified LPDDR5X bus, moving `78.6 MB/step` of zero-padded FP32 halfwords still consumes physical memory bandwidth and L2 capacity.
+   - **Revision**: Restore **`D5.1` standalone** (store verified BF16-exact `hc_attn_fn` / `hc_ffn_fn` as BF16, widen via `<< 16` in `opt_rows_sm121.cu:491,543`), with a realistic target of **`-0.35 to -0.55 ms/step` at `c=1`** (`-0.8+ ms/step` at `c=8`).
+
+3. **Challenge to `D7`'s Side-Stream Recommendation**:
+   - Deferring the consumer-side `__threadfence_system()` split is right, but giving `opt_rows_prefetch_l2` *more* spans would backfire: `21.63 MB` already approaches the entire `24 MiB` L2 cache! If `wq_b` (`10.49 MB`) finished prefetching, it would evict `attn_fn` + `wq_a` + `wkv` before Layer entry reads them.
+   - **Revision (`D7-lite`)**: Widen `opt_rows_prefetch_l2` from `1` warp to `4` warps (`128` threads) so it saturates DRAM during the actual `10–25 µs` wire wait, and **drop `wq_b` from `prefetch_attention`** so prefetched bytes stay bounded to `attn_fn + wq_a + wkv` (`10.16 MB` with BF16 `fn_w`).
+
+4. **Challenge to Our Own `D1`–`D4` Single-Prompt Prose Numbers (`79.76` vs `72.22 tok/s`)**:
+   - The exact same `d14` binary measured **`79.76 tok/s` prose / `87.70 tok/s` code** in `bench_d14.sh` (`[mid1-prose]` prefix, warm PLE) vs **`72.22 tok/s` prose / `91.87 tok/s` code** in `D5`'s order-balanced `A,B,A,B` harness (unprefixed `PROSE`, `0.06%` within-arm repeatability).
+   - A 6-character prompt tag shifted deterministic greedy acceptance on a single 256-token prose completion by **`10.4%`** (`accept ≈ 2.42 -> 2.753`).
+   - **Revision**: Every future decode claim must use an **order-balanced `A,B,A,B` multi-prompt suite (`>= 8` diverse prose prompts, explicit PLE warm-up before measurement)** so single-prompt trajectory variance is never mistaken for kernel or algorithmic progress.
+
+5. **Challenge to `D8`'s `18 MiB` L2 Persistence Window**:
+   - Hot decode working state (`b.stream` `~0.57 MB` + 40-layer 128-row SWA KV windows `~2.95 MB` + activation codes `< 0.1 MB`) is **`~3.6 MB`**, not `18 MiB`. Reserving `18 MiB` of GB10's `24 MiB` L2 would starve `opt_moe_gate_up_dedup` sibling-row expert reuse and `prefetch_l2`. Cap `CU_LIMIT_PERSISTING_L2_CACHE_SIZE` at **`4–6 MiB`**.
+
+6. **Challenge to the `100+ tok/s` Prose Budget — Latency Levers Alone Peak Around `~85–90 tok/s`**:
+   - At `72.2–79.8 tok/s` (`step ≈ 33.5–34.5 ms`, $\mathbb{E}[\text{emit}] \approx 2.45–2.75$), summing every realistic short-context latency lever left:
+     - `D6` (DSpark stage fusion + `[wq_a; wkv]` dual + `Fp8aBf16o` `main_proj` + lossy-licenced MXFP4 head): **`-1.2 to -1.6 ms/step`**
+     - `D5.1` (BF16 `fn_w`): **`-0.35 to -0.55 ms/step`**
+     - `D8` (`4–6 MiB` L2 persistence): **`-0.3 to -0.6 ms/step`**
+     - `D7-lite` (4-warp bounded prefetch): **`-0.2 to -0.4 ms/step`**
+     - `D10` (short-context prose impact): **`< 0.3 ms/step`** (attention is `3.26%` at short context; `D10` targets `64K–1M` `.247` sessions)
+   - Total latency reduction is **`~2.1–3.4 ms/step`** (`step -> ~30.5–31.8 ms`), yielding **`~83–89 tok/s`** at current prose acceptance — while `D9` (Suffix Automaton) gives near-zero lift on cold open-ended prose where prompt n-grams do not repeat. Breaking **`100+ tok/s` on general prose** requires `>= 3.05–3.15` emitted tokens/step at `~30 ms/step`, which demands two algorithmic additions (`D11` and `D12` below).
+
+---
+
+### 2. New Algorithmic Levers Required for `100+ tok/s` Prose (`D11`–`D12`)
+
+#### D11. Fused Top-2 Markov-Seeded Jacobi + Dynamic-Programming `OPT-Tree` (`depth 1..4`)
+- **Problem observed in `nsys_tree_r0`**: `opt_draft_markov_cs_mma` still executed **`4.4` calls/step (`1.45 ms/step` with `cs_bound`)** because (a) Wave 0 seeds Jacobi guesses $\hat{t}_2..\hat{t}_4$ from raw base logits *without* the Markov transition term, causing frequent Wave 1 prefix mismatches, and (b) `draft_tree_expand` launches separate `cs_bound + top2_cs + alt1` passes while only exploring depth-1 forks plus a single depth-2 twig.
+- **Design**:
+  1. Cache a tiny static top-16 Markov transition table (or top-1 bigram shift) per vocab token so Wave 0's Jacobi guesses incorporate the dominant Markov transition before Wave 1 runs.
+  2. Emit **top-2 `(id, prob)` directly from Wave 1's `cs_mma` pass** (eliminating `draft_tree_expand`'s duplicate `cs_bound + top2_cs + exchange_slots` round).
+  3. Build the candidate verification tree via **Eagle-2-style dynamic programming (`OPT-Tree`)** maximizing expected accepted tokens $\sum_{u \in T} P_{\text{joint}}(u)$ across depths `1..4` under the step's node budget.
+
+#### D12. MoE Expert-Fanout-Priced Tree Sizing
+- **Problem observed in `nsys_tree_r0`**: Expanding `c=1` verification from `~3.1` linear rows (`D2+D4`, `30.86 ms/step`) to `~4.3–5.2` tree rows (`34.51–37.29 ms/step`) added **`+3.6 to +6.4 ms/step`**, driven almost entirely by disjoint routed MoE experts (`opt_moe_gate_up_dedup` + `opt_moe_down_dedup` = `17.84 ms/step` summed).
+- **Design**: Replace the fixed `max_nodes = 7` / static `min_joint = 0.18` threshold with **online marginal throughput pricing**: add candidate tree node $u$ (sorted by $P_{\text{joint}}(u)$) iff
+  $$\frac{P_{\text{joint}}(u)}{\mathbb{E}[\text{emit}]} > \frac{\Delta \text{ms}_{\text{MoE}}(|T|)}{\mathbb{E}[\text{step\_ms}]}$$
+  calibrated online from the sequence's observed `(rows, step_ms)` curve (`~0.85–1.1 ms` marginal MoE cost per added tree node), automatically expanding to `7–9` nodes on structured forks while staying at `3–4` nodes on high-entropy or ultra-confident prose steps.
+
+---
+
+### 3. Revised Execution Plan & Priority Order
+
+| Priority | Item | Scope & Gate | Expected `c=1` Prose Impact |
+| --- | --- | --- | --- |
+| **Step 0** | **Fix 5 Stale Host CI Gates + Multi-Prompt Harness** | Fix the 5 pre-existing test failures left by `D1`–`D4` (head-screen format mask, DeepSeek symbol manifest, kernel-lookup table, CLI line-count gate, router plan) until `python3 ci/host-gates.py` is 100% green; build an 8-prompt order-balanced `A,B,A,B` prose benchmark. | **Mandatory baseline gate** (eliminates `10%` single-prompt noise) |
+| **Step 1** | **`D6` DSpark Fusion + MXFP4 Head** | In `draft.rs`, fuse `[wq_a; wkv]` dual, `rmsnorm_quant`, `kv_rope`, `wo_a_fp8q`, `shared_swiglu_fp8`, `post_partials_ranks`; fuse MXFP8 quant into `opt_draft_taps` (`Fp8aBf16o` `main_proj`); quantize private `draft.head_fp8` (`165.5 MB/rank`) to lossy-licenced MXFP4 (`~88 MB/rank`). | **`-1.2 to -1.6 ms/step`** (`+3.5–5.0 tok/s`) |
+| **Step 2** | **`D11` + `D12` Fused Top-2 `OPT-Tree` + MoE Cost Pricing** | Fold top-2 extraction into Jacobi Wave 1, warm-start Wave 0 guesses with top Markov transitions, build depth `1..4` DP `OPT-Tree` priced against online marginal MoE row cost. | **`-0.5 ms/step` + `+0.30–0.50` accepted tok/step** (`+10–16 tok/s`, crosses **100+ tok/s**) |
+| **Step 3** | **`D5.1` + `D8` (`4–6 MiB`) + `D7-lite`** | Lossless BF16 `fn_w` compaction (`78.6 MB/step` saved); `4–6 MiB` persisting L2 window for `b.stream` + SWA KV rings; 4-warp `opt_rows_prefetch_l2` without `wq_b` + 16B-padded drafter slot exchanges. | **`-0.8 to -1.4 ms/step`** (`+3–5 tok/s`) |
+| **Step 4** | **`D9` & `D10` (Workload-Targeted) + Prefill `P1, P4, P6, P3, P2`** | `D9` CPU suffix automaton for multi-turn/code/RAG; `D10` FP4 decode indexer + Tensor-Core MLA for `64K–1M` `.247` pool sessions; then staircase decoder horizon pruning (`P1`) and bulk FP8/tile fixes (`P4`, `P6`, `P3`, `P2`). | Multi-turn `+10–20%`, `64K+` decode `2.5x–6x`, prefill `1.5x–2.8x` |
