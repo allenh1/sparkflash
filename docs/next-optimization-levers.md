@@ -212,7 +212,13 @@ independent runs of the same binary, so their agreement bounds the harness's rep
 | **delta** | **`-0.47%`** | **`-0.47%`** |
 
 Within-arm agreement is `0.06%` (`A` vs `A2`) and `0.07%` (`B` vs `B2`), so the gap is ~7x the
-reproducibility: this is a real regression, not drift. An earlier single-shot `A` then `B` window had shown
+reproducibility: this is a real regression, not drift.
+
+The **absolute** numbers are prompt-dependent and must not be compared across harnesses: this table's
+prompt carries an `[abab-prose-<i>]` tag and reads `72.2 tok/s`, while the same `d14` binary on the
+`[mid1-prose]` tag of `bench_d14.sh` reads `79.76 tok/s` (`accept 2.75` vs `2.42`). A six-character
+tag moves a single 256-token greedy completion by ~`10%`, so only a same-suite `A,V,A,V` run is a
+measurement; the `A`/`B` comparison above is sound because both arms share the prompt. An earlier single-shot `A` then `B` window had shown
 the same sign, but a one-shot ordering cannot separate a code effect from monotone drift, so it was rerun
 order-balanced rather than believed.
 
@@ -247,8 +253,14 @@ From the `c=1` Nsight capture of the `d5` build (`/tmp/nsys_d5nsys_r0`), `opt_ro
 
 - The **minimum is identical**, so the kernel's arithmetic floor never moved: stage 3 was not the limiter.
 - `8x` the CTAs (`4 -> 32` blocks at `n ~ 4`) bought `+2.6%` per call instead of a speedup.
-- The kernel moves ~`0.2 MB` per row in `35 us` (`~6 GB/s`, `~2%` of the node's `273 GB/s`), and runs `5x`
-  slower than its own best case: it is **stall-bound**, and stalls are not fixed by more CTAs.
+- ~~The kernel moves ~`0.2 MB` per row in `35 us` (`~6 GB/s`, `~2%` of the node's `273 GB/s`), and runs
+  `5x` slower than its own best case: it is stall-bound.~~ **Retracted (see [Critical Review](#critical-review-challenged-results--revised-plan-to-100-toks-prose)):
+  every opt kernel launches with `CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION`, so its CTAs are
+  dispatched early and park at `griddepcontrol.wait` inside the previous kernel. The `35.4 us` CUPTI average
+  therefore bills the park, not the work; the `7.0 us` minimum is the real cost. Summed kernel durations run
+  up to `2.0x` the wall time of the same window in this capture, which is the same overlap seen as `1.67x`
+  in `nsys_tree_r0`. Nothing here is a bandwidth measurement, and the D5 verdict rests on the end-to-end
+  `A,B,A,B` numbers above, not on this bullet.**
 - At `c=8`, where the grid was already `>= 48` blocks, the same change measured `-1.2%`: pure overhead.
 
 This is the `D4` reasoning applied to the wrong kind of kernel. `D4` worked because a GEMV is a
@@ -330,7 +342,8 @@ Auditing the `D1`–`D4`, `D5`, and `D7` measurements against the kernel sources
 
 2. **Challenge to Dismissing `D5.1` (`fn_w` BF16 Compaction)**:
    - `D5` dismissed `D5.1` assuming `prefetch_attention` already stages `3.93 MB/layer` (`157.3 MB/step`) into L2 for free.
-   - In `opt_rows_prefetch_l2` (`opt_rows_sm121.cu:3648-3682`, `rows.rs:4839`), prefetch runs as **a single warp (`(1,1,1), (32,1,1)`)** checking `if (rdma_done()) return;` every `256 KB`. Its measured average duration in the `D7` table is **`4.0 µs`** — at `273 GB/s`, `4.0 µs` can transfer at most **`1.09 MB`**, whereas `prefetch_attention` (`rows.rs:4898-4907`) requests **`21.63 MB`** (`1.97 MB attn_fn + 6.55 MB wq_a + 2.62 MB wkv + 10.49 MB wq_b`). Moreover, on a `98.15%`-utilized unified LPDDR5X bus, moving `78.6 MB/step` of zero-padded FP32 halfwords still consumes physical memory bandwidth and L2 capacity.
+   - In `opt_rows_prefetch_l2` (`opt_rows_sm121.cu:3648-3682`, `rows.rs:4839`), prefetch runs as **a single warp (`(1,1,1), (32,1,1)`)** checking `if (rdma_done()) return;` every `256 KB`. Its measured average duration in the `D7` table is **`4.0 µs`**, whereas `prefetch_attention` (`rows.rs:4898-4907`) requests **`21.63 MB`** (`1.97 MB attn_fn + 6.55 MB wq_a + 2.62 MB wkv + 10.49 MB wq_b`).
+     *(Precision on the arithmetic: `cp.async.bulk.prefetch.L2` is asynchronous, so a `4.0 µs` kernel duration does not bound the bytes in flight and "at `273 GB/s`, `4.0 µs` transfers at most `1.09 MB`" does not hold. The conclusion survives on the stronger ground that the loop returns on the first `rdma_done()`, so it stops issuing long before `21.63 MB` is asked for - and what it does not issue is not staged.)* Moreover, on a `98.15%`-utilized unified LPDDR5X bus, moving `78.6 MB/step` of zero-padded FP32 halfwords still consumes physical memory bandwidth and L2 capacity.
    - **Revision**: Restore **`D5.1` standalone** (store verified BF16-exact `hc_attn_fn` / `hc_ffn_fn` as BF16, widen via `<< 16` in `opt_rows_sm121.cu:491,543`), with a realistic target of **`-0.35 to -0.55 ms/step` at `c=1`** (`-0.8+ ms/step` at `c=8`).
 
 3. **Challenge to `D7`'s Side-Stream Recommendation**:
