@@ -64,6 +64,10 @@ while preserving **100% bit-exactness** relative to single-row (`M = 1`) executi
   3. **Split-PDL Weight Prefetch**: Move `OPT_PDL_LAUNCH()` to kernel entry, issue the first `OPT_G_DEPTH` weight + scale loads (`wt`, `st`) first, and execute `OPT_PDL_WAIT()` only before reading activation pointers (`a`, `a_scales`).
 
 ### D5. Lossless BF16 Compaction of `fn_w` + Unrestricted `rb4`/`rb8` Fused `post_partials_ranks` + Single-Launch Tail
+> **Status (2026-12-09):** `D5.3` and `D5.2` were implemented, proven bit-exact and **reverted**: `-0.47%` at
+> `c=1` on both prose and code. The tail is a per-row reduction, so slicing it by column replicates the
+> reduction instead of widening the work; see [Measured & Reverted: `D5`](#measured--reverted-d5-seam-tail-widening-2026-12-09-80-cluster).
+> `D5.1` was not attempted (the `3.93 MB/layer` is already staged into L2 by `prefetch_attention`).
 - **Target impact**: `-1.4 ms/step` at `c=1`, `-4.5 ms/step` (`4.3%`) at `c=8`.
 - **Observation**: `mHC` seams and posts take `9.17%` of `c=1` and `8.0%` of `c=8`:
   1. `hc_attn_fn` and `hc_ffn_fn` (`[24][20480]` FP32 = `3.93 MB/layer` = `157.3 MB/step`) originate from a `"dtype": "bfloat16"` model and only fill BF16-exact values, wasting `2x` DRAM bandwidth (`78.6 MB/step`).
@@ -167,3 +171,136 @@ All changes were verified locally (`sm_120a`: `scripts/instances.py --check`, `s
 | `bench_serving` `c=2` (`agg / per`) | `165.91 / 83.80` | **`168.71 / 85.18 tok/s`** | **`+2.80 / +1.38 tok/s`** |
 | `bench_serving` `c=4` (`agg / per`) | `202.45 / 53.71` | **`205.12 / 54.31 tok/s`** | **`+2.67 / +0.60 tok/s`** |
 | `bench_serving` `c=8` (`agg / per`) | `283.13 / 38.49` | **`284.32 / 38.64 tok/s`** | **`+1.19 / +0.15 tok/s`** |
+
+---
+
+## Measured & Reverted: `D5` Seam-Tail Widening (`2026-12-09`, `.80` cluster)
+
+`D5.3` (split `opt_rows_mhc_tail` over 8 blocks per row) and `D5.2` (add
+`opt_rows_mhc_post_partials_ranks_rb4`) were implemented, proven bit-exact, measured, and **reverted**:
+they cost `-0.47%` at `c=1` on both prose and code. `D5.1` (`fn_w` BF16 compaction) was not attempted;
+see the ceiling note below.
+
+### Parity (bit-exact, so the revert is about speed only)
+
+Four greedy completions, `temperature 0`, `max_tokens 256` (`smoke` 400): `smoke`, `prose`, `code` and a
+multi-step `chat` prompt all came back `SAME` character for character between the baseline (`d14`) and the
+`D5` build (`d5`) on `:18000`, same checkpoint (`heretic-12d58ad0`), TP=4 over RoCE.
+
+### Measurement (order-balanced `A,B,A,B`, one window, server restarted per arm)
+
+Each arm is the median of 3 completions of 256 tokens; the two `A` arms and the two `B` arms are
+independent runs of the same binary, so their agreement bounds the harness's reproducibility.
+
+| Arm | prose `tok/s` | code `tok/s` |
+| --- | ---: | ---: |
+| `A` (`d14`) | `72.20` | `91.90` |
+| `B` (`d5`) | `71.91` | `91.41` |
+| `A2` (`d14`) | `72.24` | `91.84` |
+| `B2` (`d5`) | `71.86` | `91.45` |
+| **mean `A` vs `B`** | `72.22` vs `71.88` | `91.87` vs `91.43` |
+| **delta** | **`-0.47%`** | **`-0.47%`** |
+
+Within-arm agreement is `0.06%` (`A` vs `A2`) and `0.07%` (`B` vs `B2`), so the gap is ~7x the
+reproducibility: this is a real regression, not drift. An earlier single-shot `A` then `B` window had shown
+the same sign, but a one-shot ordering cannot separate a code effect from monotone drift, so it was rerun
+order-balanced rather than believed.
+
+### Why it failed (a logic error, not a tuning miss)
+
+`opt_rows_mhc_tail` is a **per-row global reduction followed by a broadcast**:
+
+1. sum `80 blocks x 26` partial words into 26 totals, in a fixed order;
+2. one warp turns `tot[0..24]` into the mix table (the Sinkhorn chain);
+3. scale and quantise `20,480` columns against `inverse = 1/sqrt(tot[25]/HIDDEN + eps)`.
+
+Every column consumes a value from stage 1, so **a column slice cannot compute its own part of the
+reduction**. The implementation computed all 26 totals in each of the 8 slices: `2,080 -> 16,640` partial
+loads per row (`8x` the traffic), and every slice then blocks on the same `__syncthreads()`. Only stage 3 is
+splittable, and stage 3 was already 31 warps wide in the 1024-thread launch.
+
+The split also *lowered* the memory-level parallelism it was meant to raise, because
+`PER_WARP = ceil(PER_SLICE / NORM_WARPS)` divides the **sliced** block count:
+
+| | warps/block | column-blocks/warp | loads in flight per row |
+| --- | ---: | ---: | ---: |
+| old (`1 x 1024`) | 31 | 6 | `31 x 6 = 186` |
+| new (`8 x 256`) | 7 | 3 | `8 x 7 x 3 = 168` |
+
+So the change traded `8x` more reduction traffic and the same barriers for `10%` *fewer* loads in flight.
+
+### The profile that corroborates it
+
+From the `c=1` Nsight capture of the `d5` build (`/tmp/nsys_d5nsys_r0`), `opt_rows_mhc_tail` is
+`13,454` calls, `475.69 ms`, `35.4 us` average, **`7.0 us` minimum**. The baseline build's capture
+(`/tmp/nsys_d14_r0`) is `1,628` calls, `56.2 ms`, `34.5 us` average, **`7.0 us` minimum**:
+
+- The **minimum is identical**, so the kernel's arithmetic floor never moved: stage 3 was not the limiter.
+- `8x` the CTAs (`4 -> 32` blocks at `n ~ 4`) bought `+2.6%` per call instead of a speedup.
+- The kernel moves ~`0.2 MB` per row in `35 us` (`~6 GB/s`, `~2%` of the node's `273 GB/s`), and runs `5x`
+  slower than its own best case: it is **stall-bound**, and stalls are not fixed by more CTAs.
+- At `c=8`, where the grid was already `>= 48` blocks, the same change measured `-1.2%`: pure overhead.
+
+This is the `D4` reasoning applied to the wrong kind of kernel. `D4` worked because a GEMV is a
+**throughput** kernel, where an idle SM is lost bandwidth. Here the cost was a short dependent chain, so the
+CTA count was never the lever: it is pinned by the **row** count, not by the hidden width.
+
+### Two secondary findings
+
+- **`D5`'s headline number never belonged to this work.** `opt_rows_mhc_tail` is `3.7%` of `c=1` GPU time
+  (`475.69 ms` of `~12.7 s`), so a perfect `2x` on it is under `2%` of step time. The `-1.4 ms/step` the
+  roadmap attached to `D5` belonged to **`D5.1`** (`fn_w` BF16 compaction, halving `157 MB/step`), which was
+  deferred independently: `prefetch_attention` already stages the layer's `hc_*_fn` into L2 before the seam,
+  so the compaction's saving is L2 footprint rather than the DRAM traffic the estimate assumed.
+- **`rb4` never executed.** At `c=1` a step is ~4 rows (accept `2.5` -> anchor + 3), and the selector sends
+  `2..=7` rows to `rb2`; `rb4` only fires at `8..=15`. The profile shows `opt_rows_mhc_post_partials_ranks_rb2`
+  (`10,783` calls) and no `_rb4` symbol at all, so that half of the change contributed nothing in either
+  direction and must not be credited or blamed.
+
+### What a retry would have to look like
+
+Not a thread-count change. Either
+
+1. split the dependency as it actually falls: a one-warp-per-row kernel producing the 26 totals and the mix
+   table, then a genuinely wide kernel that only scales against a precomputed `tot[25]` (removes the
+   replicated reduction, costs one launch), or
+2. fuse stage 3 into the consumer that already reads those bytes (the q/kv prologue quantise), which deletes
+   a launch and an `80 KB` round-trip instead of widening one.
+
+Both are bounded by the same `3.7%`, which is why the better next step is `D7` (the `5.0%` direct-RDMA stage
+stall) rather than another pass at the seam.
+
+---
+
+## Checked & Deferred: `D7` Direct-RDMA Stage Split (`2026-12-09`)
+
+`D7` assumes `opt_exchange_stage_bf16` (`5.0%` of `c=1` GPU time) is exposed dead time that the compute
+stream could spend on other work. Measurement says most of it is already covered, and the rest is a wire
+round-trip that cannot be shortened, only filled:
+
+| Kernel | Calls | Total | Avg |
+| --- | ---: | ---: | ---: |
+| `opt_exchange_stage_bf16` | `14,906` | `639.15 ms` | `42.9 us` |
+| `opt_rows_prefetch_l2` (runs concurrently, side stream) | `12,379` | `49.96 ms` | `4.0 us` |
+| `opt_exchange_collect` | `1,453` | `169.15 ms` | `116.4 us` |
+
+- The prefetch kernel **already polls the same control words** (`rdma_done()` in
+  `kernels/opt_rows_sm121.cu`) and returns as soon as the round lands, so the next layer's weights are
+  already being pulled through L2 *during* the wait. `D7`'s design - "move the poll into the consumer so the
+  wire latency overlaps compute" - is therefore half-landed already.
+- What the wait actually is: `42.9 us` per round minus the ~6 us copy-and-doorbell, i.e. the NIC round-trip.
+  Moving the poll into `or_seam_partials_rb` buys only the consumer's pre-work that can run before it reads
+  the slab - the `fn_w` load, ~1.97 MB - which is ~10-20 us of the ~37 us, and only for the deferred
+  rank-sum path. The realistic headroom is **~0.4-0.8 ms/step (`1.2-2.4%`)**, not the `-1.0` to
+  `-1.5 ms/step` the roadmap states.
+- It also needs an ABI change to `opt_rows_mhc_post_partials_ranks_rb{1,2}` plus a `__threadfence_system()`
+  acquire in the consumer (kernel completion is what orders the slab today), a kernel-baseline regen, and a
+  desync risk in exactly the place `docs/rdma-exchange.md` records as having changed every token of a
+  1536-token run when the fence was wrong.
+
+Verdict: **not worth a window at its measured headroom.** If it is revisited, the cheap version is to give
+the side stream *more* to do during the round (the prefetch span list) rather than to move the wait.
+
+`opt_exchange_collect`'s `116.4 us` for a `world x bytes` copy is the odd entry in this group - it performs
+no wait and moves a few tens of KB - and is worth a look before any of the above: `1.3%` of `c=1` GPU time
+for pure copies is unexplained.
