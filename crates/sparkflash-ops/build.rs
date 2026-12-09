@@ -642,20 +642,33 @@ fn generate() -> String {
     }
     generated.push_str("];\n\n");
     generated.push_str("/// Whether two entry names are the same bytes.\n");
-    generated.push_str("const fn entry_name_eq(left: &str, right: &str) -> bool {\n");
+    // The table is emitted in BTreeMap order (byte-lexicographic by entry name), so the lookup
+    // below is a binary search. The linear scan it replaces ran once per catalogue entry, i.e.
+    // ~300 full passes over ~1,000 rows, which crosses rustc's long-const-eval limit: on this
+    // toolchain five sparkflash-ops test targets failed to compile before this shape.
+    generated.push_str("/// Where two entry names order, byte-lexicographic.\n");
+    generated.push_str("const fn entry_name_cmp(left: &str, right: &str) -> core::cmp::Ordering {\n");
     generated.push_str("    let left = left.as_bytes();\n");
     generated.push_str("    let right = right.as_bytes();\n");
-    generated.push_str("    if left.len() != right.len() {\n");
-    generated.push_str("        return false;\n");
-    generated.push_str("    }\n");
+    generated.push_str("    let shorter = if left.len() < right.len() { left.len() } else { right.len() };\n");
     generated.push_str("    let mut index = 0;\n");
-    generated.push_str("    while index < left.len() {\n");
+    generated.push_str("    while index < shorter {\n");
     generated.push_str("        if left[index] != right[index] {\n");
-    generated.push_str("            return false;\n");
+    generated.push_str("            return if left[index] < right[index] {\n");
+    generated.push_str("                core::cmp::Ordering::Less\n");
+    generated.push_str("            } else {\n");
+    generated.push_str("                core::cmp::Ordering::Greater\n");
+    generated.push_str("            };\n");
     generated.push_str("        }\n");
     generated.push_str("        index += 1;\n");
     generated.push_str("    }\n");
-    generated.push_str("    true\n");
+    generated.push_str("    if left.len() == right.len() {\n");
+    generated.push_str("        core::cmp::Ordering::Equal\n");
+    generated.push_str("    } else if left.len() < right.len() {\n");
+    generated.push_str("        core::cmp::Ordering::Less\n");
+    generated.push_str("    } else {\n");
+    generated.push_str("        core::cmp::Ordering::Greater\n");
+    generated.push_str("    }\n");
     generated.push_str("}\n\n");
     generated.push_str("/// The stored format the instance that builds `entry` states.\n");
     generated.push_str("///\n");
@@ -664,12 +677,15 @@ fn generate() -> String {
     generated.push_str("/// format the catalogue states by hand.\n");
     generated.push_str("#[allow(dead_code)]\n");
     generated.push_str("pub(crate) const fn entry_format(entry: &str) -> Option<StoredFormat> {\n");
-    generated.push_str("    let mut index = 0;\n");
-    generated.push_str("    while index < INSTANCE_FORMATS.len() {\n");
-    generated.push_str("        if entry_name_eq(INSTANCE_FORMATS[index].0, entry) {\n");
-    generated.push_str("            return Some(INSTANCE_FORMATS[index].1);\n");
+    generated.push_str("    let mut low = 0;\n");
+    generated.push_str("    let mut high = INSTANCE_FORMATS.len();\n");
+    generated.push_str("    while low < high {\n");
+    generated.push_str("        let middle = (low + high) / 2;\n");
+    generated.push_str("        match entry_name_cmp(INSTANCE_FORMATS[middle].0, entry) {\n");
+    generated.push_str("            core::cmp::Ordering::Less => low = middle + 1,\n");
+    generated.push_str("            core::cmp::Ordering::Greater => high = middle,\n");
+    generated.push_str("            core::cmp::Ordering::Equal => return Some(INSTANCE_FORMATS[middle].1),\n");
     generated.push_str("        }\n");
-    generated.push_str("        index += 1;\n");
     generated.push_str("    }\n");
     generated.push_str("    None\n");
     generated.push_str("}\n");
