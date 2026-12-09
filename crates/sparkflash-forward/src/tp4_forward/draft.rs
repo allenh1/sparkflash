@@ -2192,23 +2192,55 @@ impl DeviceLayer<'_> {
         } else {
             self.draft_row_table(draft, blocks)?
         };
+        // D6: the fused post form needs the layer path's pieces, and it only exists for the
+        // one-block (`n < 16`) rows a decode step drafts. Absent any of them the sequence below
+        // is exactly the unfused one: the deferred reduce writes its output and rows_post_seam
+        // falls back to rows_post + rows_seam.
+        let fused_post = n < 16
+            && rows.kernels.seam_split.is_some()
+            && rows.kernels.post_partials_ranks.is_some()
+            && rows.kernels.post_ranks.is_some();
         for (index, stage) in draft.stages.iter().enumerate() {
-            self.rows_seam(
-                rows,
-                n,
-                b.stream,
-                b.pre_mix,
-                hc as u32,
-                stage.attn_seam,
-                b.attn_mix,
-                0,
-                b.hc_rows,
-                b.normed,
-                b.act_codes,
-                b.act_scales,
-                0,
-                1,
-            )?;
+            // A stage boundary is one fused launch (the layer path's order: the FFN post and the
+            // next attention seam, rows's `run_layer_attn_seam`). The previous stage left its
+            // rank sum deferred, so this post spends no `opt_sum_ranks_bf16` and no round trip of
+            // `moe_reduced`. `post[0]` is the residual that post would have read (the stream it
+            // wrote in place), and the seam's HC rows land in that same stream.
+            if index > 0 && fused_post {
+                self.rows_post_seam(
+                    rows,
+                    n,
+                    [b.stream, b.ffn_mix, b.moe_reduced],
+                    b.stream,
+                    b.pre_mix,
+                    hc as u32,
+                    stage.attn_seam,
+                    b.attn_mix,
+                    0,
+                    b.normed,
+                    b.act_codes,
+                    b.act_scales,
+                    0,
+                    1,
+                )?;
+            } else {
+                self.rows_seam(
+                    rows,
+                    n,
+                    b.stream,
+                    b.pre_mix,
+                    hc as u32,
+                    stage.attn_seam,
+                    b.attn_mix,
+                    0,
+                    b.hc_rows,
+                    b.normed,
+                    b.act_codes,
+                    b.act_scales,
+                    0,
+                    1,
+                )?;
+            }
             for (w, out, cols, what) in [
                 (stage.wq_a, b.q_lora, lora, "wq_a"),
                 (stage.wkv, b.kv_latent, latent, "wkv"),
@@ -2389,18 +2421,31 @@ impl DeviceLayer<'_> {
                 }
             }
             self.draft_output(rows, draft, stage, n)?;
-            self.draft_reduce("all_reduce", b.attn_out, b.reduced, n)?;
-            self.rows_post(rows, n, b.hc_rows, b.attn_mix, b.reduced, b.stream)?;
-            self.rows_seam(
+            // D6: one fused post instead of `opt_sum_ranks_bf16` then `rows_post` then
+            // `rows_seam`. The rank sum is left deferred and the post consumes it
+            // (opt_rows_mhc_post_partials_ranks), so the collective's result is never written to
+            // `reduced` and read back, and the seam's norm/quant tail still runs in the same
+            // launch. The pieces it needs are the layer path's; when any is absent the deferred
+            // reduce writes its output exactly as before and rows_post_seam falls back to the
+            // three-launch form, so the fallback is bit-identical to the old sequence.
+            if fused_post {
+                self.draft_reduce_for_post(rows, "all_reduce", b.attn_out, b.reduced, n)?;
+            } else {
+                self.draft_reduce("all_reduce", b.attn_out, b.reduced, n)?;
+            }
+            self.rows_post_seam(
                 rows,
                 n,
+                // The residual is the stream: an unfused seam copies it to `hc_rows` and
+                // leaves it alone, so the two hold the same rows here, while a fused seam
+                // writes its mix over them in place and refreshes only the stream.
+                [b.stream, b.attn_mix, b.reduced],
                 b.stream,
                 b.attn_mix,
                 24,
                 stage.ffn_seam,
                 b.ffn_mix,
                 b.pre_mix,
-                0,
                 b.seam_row,
                 b.ffn_codes,
                 b.ffn_scales,
@@ -2408,10 +2453,43 @@ impl DeviceLayer<'_> {
                 0,
             )?;
             self.draft_moe(rows, draft, stage, n)?;
-            self.draft_reduce("all_reduce_moe", b.delta_bf16, b.moe_reduced, n)?;
-            self.rows_post(rows, n, b.stream, b.ffn_mix, b.moe_reduced, b.stream)?;
+            // The last stage has no next attention seam to fuse with, so it posts plainly; every
+            // earlier stage leaves its rank sum for the next iteration's fused post to consume.
+            if fused_post && index + 1 < draft.stages.len() {
+                self.draft_reduce_for_post(rows, "all_reduce_moe", b.delta_bf16, b.moe_reduced, n)?;
+            } else {
+                self.draft_reduce("all_reduce_moe", b.delta_bf16, b.moe_reduced, n)?;
+                self.rows_post(rows, n, b.stream, b.ffn_mix, b.moe_reduced, b.stream)?;
+            }
         }
         Ok(())
+    }
+
+    /// [Self::draft_reduce], but leaving the rank sum for the post to consume: the same
+    /// collective as the layer path's ([DeviceLayer::reduce_layer_rows_for_post]) with `defer_sum`,
+    /// so [`DeviceLayer::rows_post_seam`]'s `opt_rows_mhc_post_partials_ranks` sums the ranks
+    /// while it applies the residual, and no `opt_sum_ranks_bf16` launch is spent on it.
+    fn draft_reduce_for_post(
+        &self,
+        rows: &RowsState,
+        stage: &'static str,
+        input: u64,
+        output: u64,
+        n: usize,
+    ) -> Result<(), String> {
+        // The fused post is the `n < 16` one-block form; a wider chunk keeps the plain reduce.
+        if n > R_MAX {
+            return self.draft_reduce(stage, input, output, n);
+        }
+        let bytes = n * self.dim * 2;
+        self.reduce_layer_rows_for_post(
+            rows,
+            stage,
+            span(input, bytes),
+            span(output, bytes),
+            n,
+            true,
+        )
     }
 
     /// [Self::reduce_rows] over `n` rows in pieces of at most R_MAX, so each piece takes the
@@ -2640,51 +2718,108 @@ impl DeviceLayer<'_> {
                 },
             )
             .map_err(|error| format!("draft shared gate/up: {error}"))?;
-            if released {
-                rows.swiglu_released(
+            // D6: the same fused shared-expert arm the layer path runs ([`DeviceLayer::rows_shared`]):
+            // SwiGLU straight to MXFP8 (opt_rows_shared_swiglu_fp8) and w2 reading fp8a, instead of
+            // a bf16 SwiGLU round trip plus an unscaled f32a down. The stage's shared expert is the
+            // MTP block's, so it takes w2's quantiser exactly as the layers do; the f32 arm below
+            // stays for stacks without the release arithmetic.
+            let fused = released
+                && local.is_multiple_of(32)
+                && rows.kernels.swiglu_fp8.is_some()
+                && sparkflash_kernels::mxfp8_gemv_launch::fp8a_f32o_installed();
+            if fused {
+                // codes at shared_swiglu, the block's scales one 256-aligned run past them
+                // (the buffer is d * mlp_local * 4 bytes, exactly this layout's worst case).
+                let total = n * local;
+                let codes = b.shared_swiglu;
+                let scales = b.shared_swiglu + total.next_multiple_of(256) as u64;
+                self.cuda
+                    .launch(
+                        rows.kernels
+                            .swiglu_fp8
+                            .ok_or("draft: the fused swiglu is not loaded")?,
+                        (total.div_ceil(256) as u32, 1, 1),
+                        (256, 1, 1),
+                        &[
+                            b.shared_gate,
+                            b.shared_gate + (total * 2) as u64,
+                            codes,
+                            scales,
+                            u64::from(self.swiglu_limit.to_bits()),
+                            total as u64,
+                        ],
+                    )
+                    .map_err(|error| format!("draft shared swiglu fp8: {error}"))?;
+                draft_launch(
                     self.cuda,
-                    (
-                        b.shared_gate,
-                        b.shared_gate + (n * local * 2) as u64,
-                        b.shared_swiglu,
-                    ),
-                    self.swiglu_limit,
-                    n * local,
+                    OptKind::Fp8aBf16o,
+                    &OptArgs {
+                        a: codes,
+                        a_scales: scales,
+                        w: w2,
+                        ws: s2,
+                        out: b.shared_out,
+                        cols: dim as u32,
+                        inner: local as u32,
+                        tokens: n as u32,
+                        a_tok_stride: local as u64,
+                        out_tok_stride: dim as u64,
+                        groups: 1,
+                        a_grp_stride: 0,
+                        w_grp_stride: 0,
+                        s_grp_stride: 0,
+                        out_grp_stride: 0,
+                        k_stride_blocks: (local / 32) as u32,
+                    },
                 )
+                .map_err(|error| format!("draft shared down fp8: {error}"))?;
             } else {
-                rows.swiglu(
+                if released {
+                    rows.swiglu_released(
+                        self.cuda,
+                        (
+                            b.shared_gate,
+                            b.shared_gate + (n * local * 2) as u64,
+                            b.shared_swiglu,
+                        ),
+                        self.swiglu_limit,
+                        n * local,
+                    )
+                } else {
+                    rows.swiglu(
+                        self.cuda,
+                        b.shared_gate,
+                        b.shared_gate + (n * local * 4) as u64,
+                        b.shared_swiglu,
+                        self.swiglu_limit,
+                        n * local,
+                    )
+                }
+                .map_err(|error| format!("draft shared swiglu: {error}"))?;
+                draft_launch(
                     self.cuda,
-                    b.shared_gate,
-                    b.shared_gate + (n * local * 4) as u64,
-                    b.shared_swiglu,
-                    self.swiglu_limit,
-                    n * local,
+                    OptKind::F32aF32o,
+                    &OptArgs {
+                        a: b.shared_swiglu,
+                        a_scales: 0,
+                        w: w2,
+                        ws: s2,
+                        out: b.shared_out,
+                        cols: dim as u32,
+                        inner: local as u32,
+                        tokens: n as u32,
+                        a_tok_stride: local as u64,
+                        out_tok_stride: dim as u64,
+                        groups: 1,
+                        a_grp_stride: 0,
+                        w_grp_stride: 0,
+                        s_grp_stride: 0,
+                        out_grp_stride: 0,
+                        k_stride_blocks: 0,
+                    },
                 )
+                .map_err(|error| format!("draft shared down: {error}"))?;
             }
-            .map_err(|error| format!("draft shared swiglu: {error}"))?;
-            draft_launch(
-                self.cuda,
-                OptKind::F32aF32o,
-                &OptArgs {
-                    a: b.shared_swiglu,
-                    a_scales: 0,
-                    w: w2,
-                    ws: s2,
-                    out: b.shared_out,
-                    cols: dim as u32,
-                    inner: local as u32,
-                    tokens: n as u32,
-                    a_tok_stride: local as u64,
-                    out_tok_stride: dim as u64,
-                    groups: 1,
-                    a_grp_stride: 0,
-                    w_grp_stride: 0,
-                    s_grp_stride: 0,
-                    out_grp_stride: 0,
-                    k_stride_blocks: 0,
-                },
-            )
-            .map_err(|error| format!("draft shared down: {error}"))?;
         }
         if let Some(route) = draft.routed_format.as_ref() {
             return route.run(

@@ -198,13 +198,13 @@ pub(super) struct RowsKernels {
     /// opt_rows_mhc_partials_rb{1, 2, 4} and opt_rows_mhc_tail: opt_rows_mhc_seam in two launches,
     /// bit-identical to it, the partials sharing each fn_w read across 1, 2 or 4 rows and every
     /// row's tail on its own 1024-thread block (None under SPARKFLASH_SEAM_SPLIT=0).
-    seam_split: Option<([Kernel; 3], Kernel)>,
+    pub(super) seam_split: Option<([Kernel; 3], Kernel)>,
     /// opt_rows_mhc_post_partials_rb{1, 2, 4}: opt_rows_mhc_post fused into the seam partials
     /// (zero extra stream round-trip and one fewer launch/PDL barrier per seam).
     post_seam_split: Option<[Kernel; 3]>,
     /// Rank-sum-fused variants of opt_rows_mhc_post and opt_rows_mhc_post_partials_rb{1, 2}.
-    post_ranks: Option<Kernel>,
-    post_partials_ranks: Option<[Kernel; 2]>,
+    pub(super) post_ranks: Option<Kernel>,
+    pub(super) post_partials_ranks: Option<[Kernel; 2]>,
     pub(super) post: Kernel,
     pub(super) kv: Kernel,
     kv_rope: Option<Kernel>,
@@ -249,7 +249,7 @@ pub(super) struct RowsKernels {
     /// opt_rows_prologue_bf16, opt_rows_shared_swiglu and fused opt_rmsnorm_quant_bf16.
     prologue: Kernel,
     swiglu: Kernel,
-    swiglu_fp8: Option<Kernel>,
+    pub(super) swiglu_fp8: Option<Kernel>,
     rmsnorm_quant: Option<Kernel>,
     /// opt_rows_hc_pre_collapse: hc_pre_collapse_bf16 over a grid of rows in one launch.
     pub(super) hc_collapse: Kernel,
@@ -4770,7 +4770,7 @@ impl DeviceLayer<'_> {
         self.reduce_layer_rows_for_post(rows, stage, input, output, n, false)
     }
 
-    fn reduce_layer_rows_for_post(
+    pub(super) fn reduce_layer_rows_for_post(
         &self,
         rows: &RowsState,
         stage: &'static str,
