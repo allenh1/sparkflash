@@ -5,6 +5,7 @@
 | [design.md](design.md) | How the engine is built and why: data layout, the decode step, DSpark speculation, prefill, serving, correctness rules |
 | [performance.md](performance.md) | Current measured numbers, how they were taken, and how they got here |
 | [optimization-strategy.md](optimization-strategy.md) | Making a model fast on GB10: the timing and exactness probes, kernel practice, the hardware's measured limits, strategy, and a record of what each optimisation bought |
+| [next-optimization-levers.md](next-optimization-levers.md) | The next 10 decode levers (`D1`–`D10`) and 10 prefill levers (`P1`–`P10`) to push prose decode past 100+ tok/s and accelerate prefill |
 | [thermal-fan-control.md](thermal-fan-control.md) | The GB10 fan path that actually works (EC mailbox over FF-A eSPI), the max-RPM setup on all four nodes, measured temperatures and the firmware caveat |
 | [serving.md](serving.md) | Converting weights, launching the four ranks, the HTTP API, behaviour and tuning knobs |
 | [web.md](web.md) | The `sparkflash --web` lead-node control plane: TOML, mDNS/SSH discovery, launch/convert actions and live graphs |

@@ -137,9 +137,74 @@ extern "C" __global__ void __launch_bounds__(256) opt_rmsnorm_bf16(
         }
     } else {
         for (uint32_t c = t; c < cols; c += 256u) {
-            out_row[c] = __float2bfloat16_rn(
-                __fmul_rn(__fmul_rn(__bfloat162float(x_row[c]), inv), __bfloat162float(weight[c])));
+                out_row[c] = __float2bfloat16_rn(
+                    __fmul_rn(__fmul_rn(__bfloat162float(x_row[c]), inv), __bfloat162float(weight[c])));
+            }
         }
+}
+
+// Fused RMS norm + MXFP8 block quantiser (one warp per 32-element block, bit-identical to
+// opt_rmsnorm_bf16 followed by opt_rows_prologue_bf16). `out_bf16` may be null if callers do not
+// read the unquantised normed buffer.
+extern "C" __global__ void __launch_bounds__(256) opt_rmsnorm_quant_bf16(
+    const __nv_bfloat16 *__restrict__ x,
+    const __nv_bfloat16 *__restrict__ weight,
+    __nv_bfloat16 *__restrict__ out_bf16,
+    uint8_t *__restrict__ out_codes,
+    uint8_t *__restrict__ out_scales,
+    const uint32_t rows,
+    const uint32_t cols,
+    const float eps) {
+    OPT_PDL_ENTRY();
+    __shared__ float s_part[8];
+    const uint32_t row = blockIdx.x;
+    if (row >= rows) return;
+    const __nv_bfloat16 *x_row = x + (uint64_t)row * cols;
+    const uint32_t t = threadIdx.x;
+    const uint32_t lane = t & 31u;
+    const uint32_t warp = t >> 5;
+    float sum = 0.0f;
+    const uint4 *xv = reinterpret_cast<const uint4 *>(x_row);
+    for (uint32_t c = t; c < (cols >> 3); c += 256u) {
+        const uint4 v = __ldg(xv + c);
+        const uint32_t w[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float lo = opt_m_bf16lo(w[k]), hi = opt_m_bf16hi(w[k]);
+            sum = __fadd_rn(sum, __fmul_rn(lo, lo));
+            sum = __fadd_rn(sum, __fmul_rn(hi, hi));
+        }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum = __fadd_rn(sum, __shfl_xor_sync(0xffffffffu, sum, o));
+    if (lane == 0u) s_part[warp] = sum;
+    __syncthreads();
+    float total = s_part[0];
+#pragma unroll
+    for (int w = 1; w < 8; ++w) total = __fadd_rn(total, s_part[w]);
+    const float mean = __fdiv_rn(total, (float)cols);
+    const float inv = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(mean, eps)));
+    const uint32_t blocks = cols / SPARK_M4_QUANT_BLOCK;
+    __nv_bfloat16 *out_b = out_bf16 != nullptr ? out_bf16 + (uint64_t)row * cols : nullptr;
+    uint8_t *codes_row = out_codes + (uint64_t)row * cols;
+    uint8_t *scales_row = out_scales + (uint64_t)row * blocks;
+    for (uint32_t blk = warp; blk < blocks; blk += 8u) {
+        const uint32_t col = blk * SPARK_M4_QUANT_BLOCK + lane;
+        const float raw = __fmul_rn(__fmul_rn(__bfloat162float(x_row[col]), inv), __bfloat162float(weight[col]));
+        const __nv_bfloat16 bval = __float2bfloat16_rn(raw);
+        if (out_b != nullptr) out_b[col] = bval;
+        const float qval = __bfloat162float(bval);
+        const float mag = qval < 0.0f ? -qval : qval;
+        float amax = mag > 0.0f ? mag : 0.0f;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float other = __shfl_xor_sync(0xffffffffu, amax, o);
+            amax = other > amax ? other : amax;
+        }
+        const uint8_t scale = spark_act_quant_scale_code(amax);
+        const float inverse = __fdiv_rn(1.0f, spark_ue8m0_decode(scale));
+        if (lane == 0u) scales_row[blk] = scale;
+        codes_row[col] = spark_fp8_e4m3_encode(__fmul_rn(qval, inverse));
     }
 }
 

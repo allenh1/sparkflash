@@ -47,6 +47,7 @@
 
 #include "opt_pdl_sm121.cuh"
 #include "opt_common_sm121.cuh"
+#include "m4_activation_quant_sm121.cuh"
 
 // The shared streaming load, under the name this image used.
 #define opt_g_ldw opt_ldw_cs
@@ -774,36 +775,45 @@ __device__ __forceinline__ uint2 opt_gm_ldw(const uint8_t *p) {
     return v;
 }
 
-template <bool BF16A, int MT>
-__device__ __forceinline__ void opt_gemv_mma_body(
+struct OptPdlNoop {
+    __device__ __forceinline__ void operator()() const {}
+};
+
+template <bool BF16A, int MT, bool OUT_F32 = false, int NCOLS = 32, bool SPLIT_PDL = false,
+          typename WaitFn = OptPdlNoop>
+__device__ __forceinline__ void opt_gemv_mma_tile(
     const uint8_t *__restrict__ a, const uint8_t *__restrict__ a_scales,
-    const uint8_t *__restrict__ w, const uint8_t *__restrict__ ws, __nv_bfloat16 *__restrict__ out,
+    const uint8_t *__restrict__ w, const uint8_t *__restrict__ ws, void *__restrict__ out,
     const uint32_t cols, const uint32_t inner, const uint32_t tokens,
     const uint64_t a_tok_stride, const uint64_t out_tok_stride,
     const uint64_t a_grp_stride, const uint64_t w_grp_stride, const uint64_t s_grp_stride,
-    const uint64_t out_grp_stride, const uint32_t k_stride_blocks) {
+    const uint64_t out_grp_stride, const uint32_t k_stride_blocks,
+    const uint32_t tile, const uint32_t group, const uint32_t z0,
+    WaitFn pdl_wait = OptPdlNoop{}) {
+    static_assert(NCOLS == 8 || NCOLS == 16 || NCOLS == 32, "NCOLS must be 8, 16, or 32");
+    constexpr int NT = NCOLS / 8;
     constexpr uint32_t ROWS = 16u * (uint32_t)MT;
     constexpr uint32_t EB = BF16A ? 2u : 1u;
     // Activation words per row per K block per lane: 8 bf16 or 8 E4M3.
     constexpr int AW = BF16A ? 4 : 2;
-    // One m16 tile's warp partials, [warp][accumulator register][lane].
-    __shared__ float red[OPT_G_WARPS][16][32];
+    // One m16 sub-tile's warp partials, [warp][accumulator register][lane].
+    __shared__ float red[OPT_G_WARPS][NT * 4][32];
 
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t warp = threadIdx.x >> 5;
     const uint32_t g = lane >> 2;
     const uint32_t t = lane & 3u;
-    const uint32_t lin = blockIdx.z * gridDim.x + blockIdx.x;
-    const uint32_t tile = lin / gridDim.z;
-    const uint32_t group = blockIdx.y;
     const uint32_t k_blocks = inner >> 5;
-    const uint32_t z0 = (lin - tile * gridDim.z) * ROWS;
     const uint32_t live = tokens - z0 < ROWS ? tokens - z0 : ROWS;
 
     const uint32_t k_row = k_stride_blocks != 0u ? k_stride_blocks : k_blocks;
-    // This lane's 8 bytes of weight row 8j + g (j = 0..3) of each tile: bytes 8t..8t+7.
-    const uint8_t *wt = w + group * w_grp_stride + (uint64_t)tile * k_row * 1024u + g * 32u + t * 8u;
-    const uint8_t *st = ws + group * s_grp_stride + (uint64_t)tile * k_row;
+    const uint32_t col0 = tile * (uint32_t)NCOLS;
+    const uint32_t tile32 = col0 >> 5;
+    const uint32_t col_in_32 = col0 & 31u;
+    // This lane's 8 bytes of weight row col_in_32 + 8j + g (j = 0..NT-1) of the 32-col MX tile.
+    const uint8_t *wt =
+        w + group * w_grp_stride + (uint64_t)tile32 * k_row * 1024u + (col_in_32 + g) * 32u + t * 8u;
+    const uint8_t *st = ws + group * s_grp_stride + (uint64_t)tile32 * k_row;
     const uint64_t a_base = group * a_grp_stride + (uint64_t)z0 * a_tok_stride;
 
     // The lane's rows g and g + 8 of each m16 tile, and (E4M3) the row whose scale it supplies.
@@ -824,27 +834,29 @@ __device__ __forceinline__ void opt_gemv_mma_body(
         srow[mt] = a_scales + (a_base + (uint64_t)rs * a_tok_stride) / 32u;
     }
 
-    float acc[MT][4][4];
+    float acc[MT][NT][4];
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt)
 #pragma unroll
-        for (int j = 0; j < 4; ++j)
+        for (int j = 0; j < NT; ++j)
 #pragma unroll
             for (int c = 0; c < 4; ++c) acc[mt][j][c] = 0.0f;
 
     const uint32_t mine = warp < k_blocks ? (k_blocks - warp + OPT_G_WARPS - 1u) / OPT_G_WARPS : 0u;
-    uint32_t wq[OPT_G_DEPTH][8];
+    uint32_t wq[OPT_G_DEPTH][2 * NT];
     uint32_t wsc[OPT_G_DEPTH];
     uint32_t aq[OPT_G_DEPTH][MT][2][AW];
     uint32_t asc[OPT_G_DEPTH][MT];
-    auto fetch = [&](const uint32_t d, const uint32_t kb) {
+    auto fetch_w = [&](const uint32_t d, const uint32_t kb) {
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
+        for (int j = 0; j < NT; ++j) {
             const uint2 v = opt_gm_ldw(wt + (uint64_t)kb * 1024u + (uint32_t)j * 256u);
             wq[d][2 * j] = v.x;
             wq[d][2 * j + 1] = v.y;
         }
         wsc[d] = __ldg(st + kb);
+    };
+    auto fetch_a = [&](const uint32_t d, const uint32_t kb) {
 #pragma unroll
         for (int mt = 0; mt < MT; ++mt) {
 #pragma unroll
@@ -866,9 +878,26 @@ __device__ __forceinline__ void opt_gemv_mma_body(
             if constexpr (!BF16A) asc[d][mt] = sok[mt] ? (uint32_t)__ldg(srow[mt] + kb) : 127u;
         }
     };
+    auto fetch = [&](const uint32_t d, const uint32_t kb) {
+        fetch_w(d, kb);
+        fetch_a(d, kb);
+    };
+    if constexpr (SPLIT_PDL) {
+        // Constant weight+scale loads run concurrently with the predecessor grid before OPT_PDL_WAIT().
 #pragma unroll
-    for (uint32_t d = 0; d < OPT_G_DEPTH; ++d) {
-        if (d < mine) fetch(d, warp + d * OPT_G_WARPS);
+        for (uint32_t d = 0; d < OPT_G_DEPTH; ++d) {
+            if (d < mine) fetch_w(d, warp + d * OPT_G_WARPS);
+        }
+        pdl_wait();
+#pragma unroll
+        for (uint32_t d = 0; d < OPT_G_DEPTH; ++d) {
+            if (d < mine) fetch_a(d, warp + d * OPT_G_WARPS);
+        }
+    } else {
+#pragma unroll
+        for (uint32_t d = 0; d < OPT_G_DEPTH; ++d) {
+            if (d < mine) fetch(d, warp + d * OPT_G_WARPS);
+        }
     }
 
     for (uint32_t i0 = 0; i0 < mine; i0 += OPT_G_DEPTH) {
@@ -876,9 +905,9 @@ __device__ __forceinline__ void opt_gemv_mma_body(
         for (uint32_t d = 0; d < OPT_G_DEPTH; ++d) {
             const uint32_t i = i0 + d;
             if (i < mine) {
-                uint32_t b[8];
+                uint32_t b[2 * NT];
 #pragma unroll
-                for (int q = 0; q < 8; ++q) b[q] = wq[d][q];
+                for (int q = 0; q < 2 * NT; ++q) b[q] = wq[d][q];
                 const uint32_t sfb = wsc[d];
                 uint32_t av[MT][2][AW];
                 uint32_t sfa[MT];
@@ -895,9 +924,9 @@ __device__ __forceinline__ void opt_gemv_mma_body(
                 if (nx < mine) fetch(d, warp + nx * OPT_G_WARPS);
                 if constexpr (BF16A) {
                     const float wscale = opt_ue8m0_f32((uint8_t)sfb);
-                    uint32_t bb[4][4];
+                    uint32_t bb[NT][4];
 #pragma unroll
-                    for (int j = 0; j < 4; ++j) {
+                    for (int j = 0; j < NT; ++j) {
                         bb[j][0] = ob_e4m3x2(b[2 * j], wscale);
                         bb[j][1] = ob_e4m3x2(b[2 * j] >> 16, wscale);
                         bb[j][2] = ob_e4m3x2(b[2 * j + 1], wscale);
@@ -908,7 +937,7 @@ __device__ __forceinline__ void opt_gemv_mma_body(
                         const uint32_t a0[4] = {av[mt][0][0], av[mt][1][0], av[mt][0][1], av[mt][1][1]};
                         const uint32_t a1[4] = {av[mt][0][2], av[mt][1][2], av[mt][0][3], av[mt][1][3]};
 #pragma unroll
-                        for (int j = 0; j < 4; ++j) {
+                        for (int j = 0; j < NT; ++j) {
                             ob_mma(acc[mt][j], a0, bb[j][0], bb[j][1]);
                             ob_mma(acc[mt][j], a1, bb[j][2], bb[j][3]);
                         }
@@ -918,36 +947,232 @@ __device__ __forceinline__ void opt_gemv_mma_body(
                     for (int mt = 0; mt < MT; ++mt) {
                         const uint32_t af[4] = {av[mt][0][0], av[mt][1][0], av[mt][0][1], av[mt][1][1]};
 #pragma unroll
-                        for (int j = 0; j < 4; ++j) om_mma_e4m3(acc[mt][j], af, b[2 * j], b[2 * j + 1], sfa[mt], sfb);
+                        for (int j = 0; j < NT; ++j) om_mma_e4m3(acc[mt][j], af, b[2 * j], b[2 * j + 1], sfa[mt], sfb);
                     }
                 }
             }
         }
     }
 
-    // Accumulator c of n8 tile j holds row g + 8 (c / 2), column 8j + 2t + c % 2.
+    // Accumulator c of n8 tile j holds row g + 8 (c / 2), column col0 + 8j + 2t + c % 2.
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt) {
         if ((uint32_t)mt * 16u >= live) break;
         if (mt > 0) __syncthreads();
 #pragma unroll
-        for (int r = 0; r < 16; ++r) red[warp][r][lane] = acc[mt][r >> 2][r & 3];
+        for (int r = 0; r < NT * 4; ++r) red[warp][r][lane] = acc[mt][r >> 2][r & 3];
         __syncthreads();
-        for (uint32_t idx = threadIdx.x; idx < 16u * 32u; idx += OPT_G_THREADS) {
+        for (uint32_t idx = threadIdx.x; idx < (uint32_t)NT * 4u * 32u; idx += OPT_G_THREADS) {
             const uint32_t r = idx >> 5;
             const uint32_t l = idx & 31u;
             const uint32_t row = (uint32_t)mt * 16u + (l >> 2) + 8u * ((r & 3u) >> 1);
-            const uint32_t col = tile * 32u + 8u * (r >> 2) + 2u * (l & 3u) + (r & 1u);
+            const uint32_t col = col0 + 8u * (r >> 2) + 2u * (l & 3u) + (r & 1u);
             if (row >= live || col >= cols) continue;
             float s = 0.0f;
 #pragma unroll
             for (uint32_t q = 0; q < OPT_G_WARPS; ++q) s += red[q][r][l];
-            out[group * out_grp_stride + ((uint64_t)row + z0) * out_tok_stride + col] = __float2bfloat16_rn(s);
+            const uint64_t oidx = group * out_grp_stride + ((uint64_t)row + z0) * out_tok_stride + col;
+            if constexpr (OUT_F32) {
+                reinterpret_cast<float *>(out)[oidx] = s;
+            } else {
+                reinterpret_cast<__nv_bfloat16 *>(out)[oidx] = __float2bfloat16_rn(s);
+            }
         }
     }
 }
 
-#define OPT_GEMV_MMA_ENTRY(name, BF16A, MT)                                                        \
+__device__ __forceinline__ uint32_t og_fp8x2_to_bf16x2(uint16_t pk, float sc) {
+    const uint32_t h = opt_g_e4m3x2(pk);
+    const float2 f = __half22float2(*reinterpret_cast<const __half2 *>(&h));
+    const __nv_bfloat162 b = __floats2bfloat162_rn(f.x * sc, f.y * sc);
+    uint32_t u;
+    memcpy(&u, &b, 4);
+    return u;
+}
+
+// Shared BF16xMXFP8 MMA body for wo_a decode: NCOLS=16 (MT=1,2) writes BF16 rows, and NCOLS=32
+// quantises the 32-column MX block directly into E4M3 codes + ue8m0 scale in the epilogue.
+template <uint32_t MT, uint32_t NCOLS = 16u, bool QUANT = false, bool SPLIT_PDL = false,
+          typename WaitFn = OptPdlNoop>
+__device__ void opt_gemv_mma_bf16_n16_body(
+    const __nv_bfloat16 *__restrict__ a, const uint8_t *__restrict__ w, const uint8_t *__restrict__ ws,
+    __nv_bfloat16 *__restrict__ out, const uint32_t cols, const uint32_t inner, const uint32_t tokens,
+    const uint64_t a_tok_stride, const uint64_t out_tok_stride, const uint64_t a_grp_stride,
+    const uint64_t w_grp_stride, const uint64_t s_grp_stride, const uint64_t out_grp_stride,
+    const uint32_t k_stride_blocks, uint8_t *__restrict__ q_scales = nullptr,
+    WaitFn pdl_wait = OptPdlNoop{}) {
+    constexpr uint32_t WARPS = OPT_G_WARPS;
+    constexpr uint32_t NT = NCOLS / 8u;
+    const uint32_t tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
+    const uint32_t lin = blockIdx.z * gridDim.x + blockIdx.x;
+    const uint32_t n_tile = lin / gridDim.z;
+    const uint32_t z_idx = lin - n_tile * gridDim.z;
+    const uint32_t grp = blockIdx.y, n0 = n_tile * NCOLS, m0 = z_idx * (MT * 16u);
+    const uint32_t m_cnt = tokens > m0 ? min(MT * 16u, tokens - m0) : 0u;
+    if (m_cnt == 0u || n0 >= cols) return;
+
+    const uint32_t kb_total = inner >> 5, col_in_32 = n0 & 31u;
+    const uint32_t k_row = k_stride_blocks != 0u ? k_stride_blocks : kb_total;
+    const uint8_t *wg = w + (uint64_t)grp * w_grp_stride + (uint64_t)(n0 >> 5) * k_row * 1024u;
+    const uint8_t *wsg = ws + (uint64_t)grp * s_grp_stride + (uint64_t)(n0 >> 5) * k_row;
+    const __nv_bfloat16 *ag = a + (uint64_t)grp * a_grp_stride;
+    const uint32_t g = lane >> 2, q = lane & 3u;
+
+    float sc0 = 0.0f;
+    uint2 wpk0[NT];
+    if constexpr (SPLIT_PDL) {
+        if (warp < kb_total) {
+            const uint8_t *tp0 = wg + (uint64_t)warp * 1024u;
+            sc0 = opt_g_ue8m0(__ldg(wsg + warp));
+#pragma unroll
+            for (uint32_t nt = 0; nt < NT; ++nt) {
+                wpk0[nt] = __ldcs(reinterpret_cast<const uint2 *>(tp0 + (col_in_32 + nt * 8u + g) * 32u + q * 8u));
+            }
+        }
+        pdl_wait();
+    }
+
+    float acc[MT][NT][4];
+#pragma unroll
+    for (uint32_t mt = 0; mt < MT; ++mt)
+#pragma unroll
+        for (uint32_t nt = 0; nt < NT; ++nt)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) acc[mt][nt][e] = 0.0f;
+
+    for (uint32_t kb = warp; kb < kb_total; kb += WARPS) {
+        const float sc = (SPLIT_PDL && kb == warp) ? sc0 : opt_g_ue8m0(__ldg(wsg + kb));
+        uint2 wpk[NT];
+        if (SPLIT_PDL && kb == warp) {
+#pragma unroll
+            for (uint32_t nt = 0; nt < NT; ++nt) wpk[nt] = wpk0[nt];
+        } else {
+            const uint8_t *tp = wg + (uint64_t)kb * 1024u;
+#pragma unroll
+            for (uint32_t nt = 0; nt < NT; ++nt) {
+                wpk[nt] = __ldcs(reinterpret_cast<const uint2 *>(tp + (col_in_32 + nt * 8u + g) * 32u + q * 8u));
+            }
+        }
+        uint32_t b0_0[NT], b1_0[NT], b0_1[NT], b1_1[NT];
+        const uint32_t sh = (q & 1u) * 16u;
+#pragma unroll
+        for (uint32_t nt = 0; nt < NT; ++nt) {
+            const uint32_t x0 = __shfl_sync(0xFFFFFFFFu, wpk[nt].x, (lane & ~3u) | 0u);
+            const uint32_t y0 = __shfl_sync(0xFFFFFFFFu, wpk[nt].y, (lane & ~3u) | 0u);
+            const uint32_t x1 = __shfl_sync(0xFFFFFFFFu, wpk[nt].x, (lane & ~3u) | 1u);
+            const uint32_t y1 = __shfl_sync(0xFFFFFFFFu, wpk[nt].y, (lane & ~3u) | 1u);
+            const uint32_t x2 = __shfl_sync(0xFFFFFFFFu, wpk[nt].x, (lane & ~3u) | 2u);
+            const uint32_t y2 = __shfl_sync(0xFFFFFFFFu, wpk[nt].y, (lane & ~3u) | 2u);
+            const uint32_t x3 = __shfl_sync(0xFFFFFFFFu, wpk[nt].x, (lane & ~3u) | 3u);
+            const uint32_t y3 = __shfl_sync(0xFFFFFFFFu, wpk[nt].y, (lane & ~3u) | 3u);
+            const uint32_t w0 = (q & 2u) ? y0 : x0;
+            const uint32_t w1 = (q & 2u) ? y1 : x1;
+            const uint32_t w2 = (q & 2u) ? y2 : x2;
+            const uint32_t w3 = (q & 2u) ? y3 : x3;
+            b0_0[nt] = og_fp8x2_to_bf16x2((w0 >> sh) & 0xFFFFu, sc);
+            b1_0[nt] = og_fp8x2_to_bf16x2((w1 >> sh) & 0xFFFFu, sc);
+            b0_1[nt] = og_fp8x2_to_bf16x2((w2 >> sh) & 0xFFFFu, sc);
+            b1_1[nt] = og_fp8x2_to_bf16x2((w3 >> sh) & 0xFFFFu, sc);
+        }
+#pragma unroll
+        for (uint32_t mt = 0; mt < MT; ++mt) {
+            const uint32_t rb = mt * 16u;
+            if (rb >= m_cnt) continue;
+            const uint32_t *ap0 = reinterpret_cast<const uint32_t *>(
+                ag + (uint64_t)(m0 + rb + (rb + g < m_cnt ? g : 0u)) * a_tok_stride + kb * 32u);
+            const uint32_t *ap1 = reinterpret_cast<const uint32_t *>(
+                ag + (uint64_t)(m0 + rb + (rb + g + 8u < m_cnt ? g + 8u : 0u)) * a_tok_stride + kb * 32u);
+            const uint32_t a0_0 = (rb + g < m_cnt) ? __ldg(&ap0[q]) : 0u;
+            const uint32_t a1_0 = (rb + g + 8u < m_cnt) ? __ldg(&ap1[q]) : 0u;
+            const uint32_t a2_0 = (rb + g < m_cnt) ? __ldg(&ap0[q + 4u]) : 0u;
+            const uint32_t a3_0 = (rb + g + 8u < m_cnt) ? __ldg(&ap1[q + 4u]) : 0u;
+            const uint32_t a0_1 = (rb + g < m_cnt) ? __ldg(&ap0[8u + q]) : 0u;
+            const uint32_t a1_1 = (rb + g + 8u < m_cnt) ? __ldg(&ap1[8u + q]) : 0u;
+            const uint32_t a2_1 = (rb + g < m_cnt) ? __ldg(&ap0[12u + q]) : 0u;
+            const uint32_t a3_1 = (rb + g + 8u < m_cnt) ? __ldg(&ap1[12u + q]) : 0u;
+#pragma unroll
+            for (uint32_t nt = 0; nt < NT; ++nt) {
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+                    : "+f"(acc[mt][nt][0]), "+f"(acc[mt][nt][1]), "+f"(acc[mt][nt][2]), "+f"(acc[mt][nt][3])
+                    : "r"(a0_0), "r"(a1_0), "r"(a2_0), "r"(a3_0), "r"(b0_0[nt]), "r"(b1_0[nt]));
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+                    : "+f"(acc[mt][nt][0]), "+f"(acc[mt][nt][1]), "+f"(acc[mt][nt][2]), "+f"(acc[mt][nt][3])
+                    : "r"(a0_1), "r"(a1_1), "r"(a2_1), "r"(a3_1), "r"(b0_1[nt]), "r"(b1_1[nt]));
+            }
+        }
+    }
+
+    __shared__ float red[WARPS][MT * 16u][NCOLS];
+#pragma unroll
+    for (uint32_t mt = 0; mt < MT; ++mt)
+#pragma unroll
+        for (uint32_t nt = 0; nt < NT; ++nt)
+#pragma unroll
+            for (int e = 0; e < 4; ++e)
+                red[warp][mt * 16u + g + 8u * (e >> 1)][nt * 8u + 2u * q + (e & 1)] = acc[mt][nt][e];
+    __syncthreads();
+    if constexpr (QUANT) {
+        static_assert(NCOLS == 32u, "MXFP8 epilogue requires a 32-column MX block");
+        uint8_t *q_codes = reinterpret_cast<uint8_t *>(out);
+        for (uint32_t r = warp; r < m_cnt; r += WARPS) {
+            float s = 0.0f;
+#pragma unroll
+            for (uint32_t wi = 0; wi < WARPS; ++wi) s += red[wi][r][lane];
+            const float val = __bfloat162float(__float2bfloat16_rn(s));
+            float amax = val < 0.0f ? -val : val;
+            amax = amax > 0.0f ? amax : 0.0f;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                const float other = __shfl_xor_sync(0xFFFFFFFFu, amax, o);
+                amax = other > amax ? other : amax;
+            }
+            const uint8_t scale = spark_act_quant_scale_code(amax);
+            const float inv_s = __fdiv_rn(1.0f, spark_ue8m0_decode(scale));
+            const uint64_t code_at =
+                (uint64_t)grp * out_grp_stride + (uint64_t)(m0 + r) * out_tok_stride + n0 + lane;
+            q_codes[code_at] = spark_fp8_e4m3_encode(__fmul_rn(val, inv_s));
+            if (lane == 0u) {
+                const uint64_t blk =
+                    ((uint64_t)grp * out_grp_stride + (uint64_t)(m0 + r) * out_tok_stride + n0) >> 5;
+                q_scales[blk] = scale;
+            }
+        }
+    } else {
+        for (uint32_t i = tid; i < m_cnt * NCOLS; i += WARPS * 32u) {
+            const uint32_t r = i / NCOLS, c = i % NCOLS;
+            float s = 0.0f;
+#pragma unroll
+            for (uint32_t wi = 0; wi < WARPS; ++wi) s += red[wi][r][c];
+            out[(uint64_t)grp * out_grp_stride + (uint64_t)(m0 + r) * out_tok_stride + n0 + c] =
+                __float2bfloat16_rn(s);
+        }
+    }
+}
+
+template <bool BF16A, int MT, bool OUT_F32 = false, int NCOLS = 32, bool SPLIT_PDL = false,
+          typename WaitFn = OptPdlNoop>
+__device__ __forceinline__ void opt_gemv_mma_body(
+    const uint8_t *__restrict__ a, const uint8_t *__restrict__ a_scales,
+    const uint8_t *__restrict__ w, const uint8_t *__restrict__ ws, void *__restrict__ out,
+    const uint32_t cols, const uint32_t inner, const uint32_t tokens,
+    const uint64_t a_tok_stride, const uint64_t out_tok_stride,
+    const uint64_t a_grp_stride, const uint64_t w_grp_stride, const uint64_t s_grp_stride,
+    const uint64_t out_grp_stride, const uint32_t k_stride_blocks,
+    WaitFn pdl_wait = OptPdlNoop{}) {
+    const uint32_t lin = blockIdx.z * gridDim.x + blockIdx.x;
+    const uint32_t tile = lin / gridDim.z;
+    const uint32_t z0 = (lin - tile * gridDim.z) * (16u * (uint32_t)MT);
+    opt_gemv_mma_tile<BF16A, MT, OUT_F32, NCOLS, SPLIT_PDL>(
+        a, a_scales, w, ws, out, cols, inner, tokens, a_tok_stride, out_tok_stride, a_grp_stride,
+        w_grp_stride, s_grp_stride, out_grp_stride, k_stride_blocks, tile, blockIdx.y, z0,
+        pdl_wait);
+}
+
+#define OPT_GEMV_MMA_ENTRY(name, BF16A, MT, NCOLS)                                                 \
     extern "C" __global__ void __launch_bounds__(OPT_G_THREADS) name(                              \
         const void *__restrict__ a, const uint8_t *__restrict__ a_scales,                            \
         const uint8_t *__restrict__ w, const uint8_t *__restrict__ ws, void *__restrict__ out,     \
@@ -955,15 +1180,103 @@ __device__ __forceinline__ void opt_gemv_mma_body(
         const uint64_t a_tok_stride, const uint64_t out_tok_stride, const uint64_t a_grp_stride,   \
         const uint64_t w_grp_stride, const uint64_t s_grp_stride, const uint64_t out_grp_stride,  \
         const uint32_t k_stride_blocks) {                                                          \
-        OPT_PDL_ENTRY();                                                                           \
-        opt_gemv_mma_body<BF16A, MT>(reinterpret_cast<const uint8_t *>(a), a_scales, w, ws,         \
-                                     reinterpret_cast<__nv_bfloat16 *>(out), cols, inner, tokens,  \
-                                     a_tok_stride, out_tok_stride, a_grp_stride, w_grp_stride,     \
-                                     s_grp_stride, out_grp_stride, k_stride_blocks);               \
+        OPT_PDL_LAUNCH();                                                                          \
+        auto pdl_wait = []() { OPT_PDL_WAIT(); };                                                  \
+        if constexpr (BF16A) {                                                                     \
+            opt_gemv_mma_bf16_n16_body<MT, NCOLS, false, true>(                                    \
+                reinterpret_cast<const __nv_bfloat16 *>(a), w, ws,                                 \
+                reinterpret_cast<__nv_bfloat16 *>(out), cols, inner, tokens,                       \
+                a_tok_stride, out_tok_stride, a_grp_stride, w_grp_stride, s_grp_stride,            \
+                out_grp_stride, k_stride_blocks, nullptr, pdl_wait);                               \
+        } else {                                                                                   \
+            opt_gemv_mma_body<BF16A, MT, false, NCOLS, true>(                                      \
+                reinterpret_cast<const uint8_t *>(a), a_scales, w, ws, out, cols, inner, tokens,   \
+                a_tok_stride, out_tok_stride, a_grp_stride, w_grp_stride, s_grp_stride,            \
+                out_grp_stride, k_stride_blocks, pdl_wait);                                        \
+        }                                                                                          \
     }
 
-// By sweep over the decode projections at 1 to 64 rows: E4M3 rows one m16 tile a block (more
-// re-reads the activations less but holds too many registers); bf16 rows (wo_a) two above 24 rows.
-OPT_GEMV_MMA_ENTRY(opt_gemv_mma_fp8a_bf16o_m1, false, 1)
-OPT_GEMV_MMA_ENTRY(opt_gemv_mma_bf16a_bf16o_m1, true, 1)
-OPT_GEMV_MMA_ENTRY(opt_gemv_mma_bf16a_bf16o_m2, true, 2)
+#define OPT_GEMV_MMA_F32O_ENTRY(name, MT)                                                          \
+    extern "C" __global__ void __launch_bounds__(OPT_G_THREADS) name(                              \
+        const void *__restrict__ a, const uint8_t *__restrict__ a_scales,                            \
+        const uint8_t *__restrict__ w, const uint8_t *__restrict__ ws, void *__restrict__ out,     \
+        const uint32_t cols, const uint32_t inner, const uint32_t tokens,                          \
+        const uint64_t a_tok_stride, const uint64_t out_tok_stride, const uint64_t a_grp_stride,   \
+        const uint64_t w_grp_stride, const uint64_t s_grp_stride, const uint64_t out_grp_stride,  \
+        const uint32_t k_stride_blocks) {                                                          \
+        OPT_PDL_LAUNCH();                                                                          \
+        auto pdl_wait = []() { OPT_PDL_WAIT(); };                                                  \
+        opt_gemv_mma_body<false, MT, true, 32, true>(                                              \
+            reinterpret_cast<const uint8_t *>(a), a_scales, w, ws, out, cols, inner, tokens,       \
+            a_tok_stride, out_tok_stride, a_grp_stride, w_grp_stride, s_grp_stride,                \
+            out_grp_stride, k_stride_blocks, pdl_wait);                                            \
+    }
+
+#define OPT_GEMV_MMA_FP8Q_ENTRY(name, MT)                                                          \
+    extern "C" __global__ void __launch_bounds__(OPT_G_THREADS) name(                              \
+        const void *__restrict__ a, uint8_t *__restrict__ q_scales,                                \
+        const uint8_t *__restrict__ w, const uint8_t *__restrict__ ws, void *__restrict__ q_codes, \
+        const uint32_t cols, const uint32_t inner, const uint32_t tokens,                          \
+        const uint64_t a_tok_stride, const uint64_t out_tok_stride, const uint64_t a_grp_stride,   \
+        const uint64_t w_grp_stride, const uint64_t s_grp_stride, const uint64_t out_grp_stride,  \
+        const uint32_t k_stride_blocks) {                                                          \
+        OPT_PDL_ENTRY();                                                                           \
+        opt_gemv_mma_bf16_n16_body<MT, 32u, true, false>(                                          \
+            reinterpret_cast<const __nv_bfloat16 *>(a), w, ws,                                     \
+            reinterpret_cast<__nv_bfloat16 *>(q_codes), cols, inner, tokens,                       \
+            a_tok_stride, out_tok_stride, a_grp_stride, w_grp_stride, s_grp_stride,                \
+            out_grp_stride, k_stride_blocks, q_scales);                                            \
+    }
+
+template <int NCOLS, typename WaitFn>
+__device__ __forceinline__ void opt_gemv_mma_dual_fp8a_bf16o_body(
+    const void *__restrict__ a, const uint8_t *__restrict__ a_scales,
+    const uint8_t *__restrict__ w0, const uint8_t *__restrict__ ws0, void *__restrict__ out0,
+    const uint8_t *__restrict__ w1, const uint8_t *__restrict__ ws1, void *__restrict__ out1,
+    const uint32_t cols0, const uint32_t cols1, const uint32_t inner, const uint32_t tokens,
+    const uint64_t a_tok_stride, WaitFn pdl_wait) {
+    const uint32_t lin = blockIdx.z * gridDim.x + blockIdx.x;
+    const uint32_t tile_all = lin / gridDim.z;
+    const uint32_t z0 = (lin - tile_all * gridDim.z) * 16u;
+    const uint32_t t0 = cols0 / (uint32_t)NCOLS;
+    const bool second = tile_all >= t0;
+    const uint32_t tile = second ? (tile_all - t0) : tile_all;
+    const uint8_t *w = second ? w1 : w0;
+    const uint8_t *ws = second ? ws1 : ws0;
+    void *out = second ? out1 : out0;
+    const uint32_t cols = second ? cols1 : cols0;
+    opt_gemv_mma_tile<false, 1, false, NCOLS, true>(
+        reinterpret_cast<const uint8_t *>(a), a_scales, w, ws, out, cols, inner, tokens,
+        a_tok_stride, (uint64_t)cols, 0ull, 0ull, 0ull, 0ull, 0u, tile, 0u, z0, pdl_wait);
+}
+
+#define OPT_GEMV_MMA_DUAL_ENTRY(name, NCOLS)                                                       \
+    extern "C" __global__ void __launch_bounds__(OPT_G_THREADS) name(                              \
+        const void *__restrict__ a, const uint8_t *__restrict__ a_scales,                            \
+        const uint8_t *__restrict__ w0, const uint8_t *__restrict__ ws0, void *__restrict__ out0,  \
+        const uint8_t *__restrict__ w1, const uint8_t *__restrict__ ws1, void *__restrict__ out1,  \
+        const uint32_t cols0, const uint32_t cols1, const uint32_t inner, const uint32_t tokens,   \
+        const uint64_t a_tok_stride) {                                                             \
+        OPT_PDL_LAUNCH();                                                                          \
+        auto pdl_wait = []() { OPT_PDL_WAIT(); };                                                  \
+        opt_gemv_mma_dual_fp8a_bf16o_body<NCOLS>(                                                  \
+            a, a_scales, w0, ws0, out0, w1, ws1, out1, cols0, cols1, inner, tokens, a_tok_stride,  \
+            pdl_wait);                                                                             \
+    }
+
+// By sweep over the decode projections at 1 to 64 rows: E4M3 rows use 32-col single-row tiles
+// (`m1`, reading activations fewer times without register pressure); narrow projections (`n8` = 144
+// CTAs on 576x2 shared_gate_up, `n16` = 112 CTAs on [wq_a; wkv]) wave-balance 48 SMs cleanly;
+// bf16 rows (`wo_a`) use 16-col tiles (`n16`, doubling block count to fill 48 SMs cleanly),
+// single-row (`m1`) up to 16 tokens and double-row (`m2`) above; and `fp8q` fuses 32-col
+// epilogue quantisation.
+OPT_GEMV_MMA_ENTRY(opt_gemv_mma_fp8a_bf16o_m1, false, 1, 32)
+OPT_GEMV_MMA_ENTRY(opt_gemv_mma_fp8a_bf16o_m1_n16, false, 1, 16)
+OPT_GEMV_MMA_ENTRY(opt_gemv_mma_fp8a_bf16o_m1_n8, false, 1, 8)
+OPT_GEMV_MMA_F32O_ENTRY(opt_gemv_mma_fp8a_f32o_m1, 1)
+OPT_GEMV_MMA_ENTRY(opt_gemv_mma_bf16a_bf16o_m1, true, 1, 16)
+OPT_GEMV_MMA_ENTRY(opt_gemv_mma_bf16a_bf16o_m2, true, 2, 16)
+OPT_GEMV_MMA_FP8Q_ENTRY(opt_gemv_mma_bf16a_fp8q_m1, 1)
+OPT_GEMV_MMA_FP8Q_ENTRY(opt_gemv_mma_bf16a_fp8q_m2, 2)
+OPT_GEMV_MMA_DUAL_ENTRY(opt_gemv_mma_dual_fp8a_bf16o_m1, 32)
+OPT_GEMV_MMA_DUAL_ENTRY(opt_gemv_mma_dual_fp8a_bf16o_m1_n16, 16)

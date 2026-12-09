@@ -344,7 +344,7 @@ extern "C" __global__ void __launch_bounds__(OM_THREADS) opt_mma_bf16a_fp8row_f3
 //   Grid (ceil(tokens / 64), ceil(cols / 128)), 256 threads: a column tile's row blocks are adjacent
 //   in launch order, so its codes come from DRAM about once.
 #define OH_BM 64u
-#define OH_STAGES 4u
+#define OH_STAGES 3u
 #define OH_W_BYTES (OM_BN * 32u)        // a stage's codes
 #define OH_A_BYTES (OH_BM * 32u * 2u)   // a stage's activation rows (bf16)
 
@@ -377,7 +377,7 @@ extern "C" __global__ void __launch_bounds__(OM_THREADS) opt_mma_head_fp8t_f32o(
     const __nv_bfloat16 *a_src = a + (uint64_t)(a_live ? m0 + a_row : 0u) * a_tok_stride + a_chunk * 8u;
     auto load = [&](uint32_t kb) {
         const uint32_t slot = kb % OH_STAGES;
-        om_cp16(om_smem(&s_w8[slot][tid * 16u]), w_tile + (uint64_t)kb * OH_W_BYTES + tid * 16u, true);
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(om_smem(&s_w8[slot][tid * 16u])), "l"(w_tile + (uint64_t)kb * OH_W_BYTES + tid * 16u));
         om_cp16(om_smem(&s_a[slot][om_a_off(a_row, a_chunk)]), a_src + kb * 32u, a_live);
         if (tid < OM_BN / 16u) om_cp16(om_smem(&s_s[slot][tid * 16u]), s_tile + (uint64_t)kb * OM_BN + tid * 16u, true);
     };
@@ -606,22 +606,8 @@ static_assert(OMM_TOPK > 0u, "at least one routed slot");
 #define OMM_A_ROW (OMM_KB * 32u)      // E4M3 bytes per row per stage
 #define OMM_W_ROW (OMM_KB * 16u)      // packed FP4 bytes per column per stage
 
-__device__ __forceinline__ void om_mma_e4m3_e2m1(float d[4], const uint32_t a[4], uint32_t b0, uint32_t b1,
-                                                 uint32_t sfa, uint32_t sfb) {
-    asm volatile(
-        "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0 "
-        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%11,%12},{%13},{%14,%15};\n"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sfa), "h"((uint16_t)0),
-          "h"((uint16_t)0), "r"(sfb), "h"((uint16_t)0), "h"((uint16_t)0));
-}
-
-// Four packed E2M1 values (16 bits, ascending nibbles) -> four 8-bit containers 0b00xxxx00.
-__device__ __forceinline__ uint32_t om_spread_fp4(uint32_t x) {
-    x &= 0xFFFFu;
-    const uint32_t y = (x & 0x000Fu) | ((x & 0x00F0u) << 4) | ((x & 0x0F00u) << 8) | ((x & 0xF000u) << 12);
-    return y << 2;
-}
+#define om_mma_e4m3_e2m1 opt_mma_e4m3_e2m1
+#define om_spread_fp4 opt_spread_fp4
 
 // A row of the stage holds OMM_KB 32-byte MX blocks; block j of row r lives at j ^ (r % 4).
 __device__ __forceinline__ uint32_t omm_a_off(uint32_t row, uint32_t block) {

@@ -1564,18 +1564,40 @@ pub struct OptMoeKernels {
     /// `opt_moe_gate_up_dedup_sm121`, `opt_moe_down_dedup_sm121`, `opt_moe_combine_sm121`: the
     /// multi-token path that reads each distinct expert once (bit-identical to the two above).
     pub dedup: [(Module, Kernel); 3],
+    /// `opt_moe_gate_up_dedup_mma_sm121`, `opt_moe_down_dedup_mma_sm121`: SM121 kind::mxf8f6f4
+    /// tensor-core forms of the multi-token dedup kernels (`None` on legacy test cubins).
+    pub dedup_mma: Option<[(Module, Kernel); 2]>,
     /// `opt_moe_plan_sm121`: the stage's grouping, built once for the dedup launch instead of in
     /// every dedup block (issue #20 WS1a). `diagnostics.moe_plan_in_cta` keeps the in-block build,
     /// which is the A/B arm and produces the same plan from the same two functions.
     pub plan: (Module, Kernel),
 }
 
+/// Returns `(use_gate_up_mma, use_down_mma)` for `SPARKFLASH_MOE_DEDUP_MMA` (opt-in; SIMT dedup
+/// stays default on 384-expert decode where mean members per expert <= 3 is DRAM-bound).
+pub fn moe_dedup_mma_flags() -> (bool, bool) {
+    static MODE: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("SPARKFLASH_MOE_DEDUP_MMA").ok().as_deref() {
+        Some("1" | "on" | "true" | "all") => (true, true),
+        Some("gu") => (true, false),
+        Some("down") => (false, true),
+        _ => (false, false),
+    })
+}
+
 impl OptMoeKernels {
-    /// Loads the six symbols from the opt cubin (unpinned).
+    /// Loads the routed opt symbols from the opt cubin (unpinned).
     ///
     /// # Errors
     /// The driver's load error.
     pub fn load(cuda: &Cuda, cubin: &[u8]) -> Result<Self, String> {
+        let dedup_mma = cuda
+            .load_named(cubin, "opt_moe_gate_up_dedup_mma_sm121")
+            .and_then(|gu| {
+                cuda.load_named(cubin, "opt_moe_down_dedup_mma_sm121")
+                    .map(|down| [gu, down])
+            })
+            .ok();
         Ok(Self {
             gate_up: cuda.load_named(cubin, "opt_moe_gate_up_sm121")?,
             down: cuda.load_named(cubin, "opt_moe_down_combine_sm121")?,
@@ -1584,6 +1606,7 @@ impl OptMoeKernels {
                 cuda.load_named(cubin, "opt_moe_down_dedup_sm121")?,
                 cuda.load_named(cubin, "opt_moe_combine_sm121")?,
             ],
+            dedup_mma,
             plan: cuda.load_named(cubin, "opt_moe_plan_sm121")?,
         })
     }
@@ -1959,6 +1982,31 @@ impl MoeRoutedDevice {
         };
         // A block row per distinct expert; there are at most as many as rows, or as experts.
         let groups = rows.min(self.plan.geometry().experts as u32);
+        let (use_gu_mma, use_down_mma) = if !in_cta {
+            moe_dedup_mma_flags()
+        } else {
+            (false, false)
+        };
+        let (gu_kernel, down_kernel, down_threads) = match opt.dedup_mma.as_ref() {
+            Some([gu_mma, down_mma]) => (
+                if use_gu_mma { gu_mma.1 } else { opt.dedup[0].1 },
+                if use_down_mma {
+                    down_mma.1
+                } else {
+                    opt.dedup[1].1
+                },
+                if use_down_mma {
+                    256
+                } else {
+                    self.plan.geometry().dedup_down_threads() as u32
+                },
+            ),
+            None => (
+                opt.dedup[0].1,
+                opt.dedup[1].1,
+                self.plan.geometry().dedup_down_threads() as u32,
+            ),
+        };
         let args: [u64; OPT_MOE_GATE_UP_DEDUP_ARGS] = [
             gate.0,
             up.0,
@@ -1975,7 +2023,7 @@ impl MoeRoutedDevice {
             plan_in,
         ];
         cuda.launch(
-            opt.dedup[0].1,
+            gu_kernel,
             (
                 (self.plan.geometry().local_inter() / QUANT_BLOCK) as u32,
                 groups,
@@ -1986,11 +2034,10 @@ impl MoeRoutedDevice {
         )
         .map_err(|error| format!("moe_routed dedup: gate/up: {error}"))?;
         cuda.launch(
-            opt.dedup[1].1,
-            // Two 32-column tiles per block (OPT_MOE_DD_TILES), two of a tile's local chunks a
-            // thread.
+            down_kernel,
+            // Two 32-column tiles per block (64 cols).
             ((self.plan.geometry().dim / 64) as u32, groups, 1),
-            (self.plan.geometry().dedup_down_threads() as u32, 1, 1),
+            (down_threads, 1, 1),
             &[down.0, plan, self.codes.0, self.scales.0, self.slot_acc.0],
         )
         .map_err(|error| format!("moe_routed dedup: down: {error}"))?;

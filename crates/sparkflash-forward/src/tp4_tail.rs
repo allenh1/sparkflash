@@ -303,17 +303,32 @@ mod device {
     /// the rank's head slice whose integer dot products bound every logit from both sides, so
     /// opt_rows_lm_head's arithmetic runs only over the entries a bound cannot rule out. The
     /// arg-max and its value are that kernel's bits. One a rank, built once when the tail opens.
+    fn head_screen_fp8_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            matches!(
+                std::env::var("SPARKFLASH_HEAD_SCREEN_FP8").ok().as_deref(),
+                Some("1" | "on" | "true")
+            )
+        })
+    }
+
     pub struct HeadScreen {
         modules: Vec<Module>,
         rows: Kernel,
         mma: Kernel,
         exact: Kernel,
-        /// The codes, `[screen_tiles()][160][128][32]` int8.
+        fp8_mode: bool,
+        /// The codes: `[screen_tiles()][160][128][32]` int8, or E4M3 when `fp8_mode` is set.
         codes: Deviceptr,
-        /// `[screen_tiles() * 128][4]` f32: each entry's scale and its two error coefficients.
+        /// `ue8m0` scales for `codes` when `fp8_mode` is set (`[screen_tiles()][160][128]`).
+        fp8t_scales: Option<Deviceptr>,
+        /// `[screen_tiles() * 128][4]` f32: each entry's scale/error coefficients.
         coef: Deviceptr,
-        /// A step's hidden rows as two int8 digits each, `[2 * SCREEN_ROWS][crate::plan::hidden()]`.
+        /// A step's hidden rows: two int8 digits (`2 * SCREEN_ROWS * hidden`) or E4M3 codes (`SCREEN_ROWS * hidden`).
         act: Deviceptr,
+        /// `ue8m0` scales for `act` when `fp8_mode` is set (`[SCREEN_ROWS][KB]`).
+        act_scales: Option<Deviceptr>,
         /// `[SCREEN_ROWS][4]` f32: each row's scale and its two norms.
         meta: Deviceptr,
         /// `[SCREEN_ROWS][crate::plan::vocab_per_rank()]` f32: every logit's upper bound.
@@ -352,22 +367,48 @@ mod device {
                 modules.push(module);
                 Ok(kernel)
             };
-            let build = load("opt_head_screen_build")?;
-            let rows = load("opt_head_screen_rows")?;
-            let mma = load("opt_head_screen_mma")?;
+            let fp8_mode = head_screen_fp8_enabled();
+            let build = load(if fp8_mode {
+                "opt_head_screen_fp8t_build"
+            } else {
+                "opt_head_screen_build"
+            })?;
+            let rows = load(if fp8_mode {
+                "opt_head_screen_fp8t_rows"
+            } else {
+                "opt_head_screen_rows"
+            })?;
+            let mma = load(if fp8_mode {
+                "opt_head_screen_fp8t_mma"
+            } else {
+                "opt_head_screen_mma"
+            })?;
             let exact = load("opt_head_screen_exact")?;
             let mut alloc = |bytes: usize, what: &str| {
                 cuda.alloc(bytes, allocated)
                     .map_err(|error| format!("head screen {what}: {error}"))
             };
             let entries = screen_tiles() * head_screen_ref::TILE;
+            let kb = crate::plan::hidden() / 32;
+            let (fp8t_scales, act_bytes, act_scales) = if fp8_mode {
+                (
+                    Some(alloc(entries * kb, "fp8t scales")?),
+                    SCREEN_ROWS * crate::plan::hidden(),
+                    Some(alloc(SCREEN_ROWS * kb, "fp8t act scales")?),
+                )
+            } else {
+                (None, 2 * SCREEN_ROWS * crate::plan::hidden(), None)
+            };
             let screen = Self {
+                fp8_mode,
                 codes: alloc(
                     head_screen_ref::table_bytes(crate::plan::vocab_per_rank()),
                     "codes",
                 )?,
+                fp8t_scales,
                 coef: alloc(entries * 16, "coefficients")?,
-                act: alloc(2 * SCREEN_ROWS * crate::plan::hidden(), "digits")?,
+                act: alloc(act_bytes, "digits")?,
+                act_scales,
                 meta: alloc(SCREEN_ROWS * 16, "row scales")?,
                 upper: alloc(
                     SCREEN_ROWS * crate::plan::vocab_per_rank() * 4,
@@ -382,17 +423,32 @@ mod device {
                 check,
                 tally: Cell::new(ScreenTally::default()),
             };
-            cuda.launch(
-                build,
-                (entries as u32, 1, 1),
-                (256, 1, 1),
-                &[
-                    head.0,
-                    screen.codes.0,
-                    screen.coef.0,
-                    crate::plan::vocab_per_rank() as u64,
-                ],
-            )?;
+            if let Some(scales) = screen.fp8t_scales {
+                cuda.launch(
+                    build,
+                    (entries as u32, 1, 1),
+                    (256, 1, 1),
+                    &[
+                        head.0,
+                        screen.codes.0,
+                        scales.0,
+                        screen.coef.0,
+                        crate::plan::vocab_per_rank() as u64,
+                    ],
+                )?;
+            } else {
+                cuda.launch(
+                    build,
+                    (entries as u32, 1, 1),
+                    (256, 1, 1),
+                    &[
+                        head.0,
+                        screen.codes.0,
+                        screen.coef.0,
+                        crate::plan::vocab_per_rank() as u64,
+                    ],
+                )?;
+            }
             // The read waits for the build. An entry the bound does not cover (a value that is
             // not finite, or squares that sum past the kernel's cut) is always scored, which is
             // still exact; a head holding one is not a head this path was measured on, so say so
@@ -470,32 +526,63 @@ mod device {
                     "head screen: {n} rows are outside 1..={SCREEN_ROWS}"
                 ));
             }
-            cuda.launch(
-                self.rows,
-                (n as u32, 1, 1),
-                (256, 1, 1),
-                &[hidden, self.act.0, self.meta.0],
-            )?;
-            cuda.launch(
-                self.mma,
-                (n.div_ceil(32) as u32, screen_tiles() as u32, 1),
-                (256, 1, 1),
-                &[
-                    self.act.0,
-                    self.meta.0,
-                    self.codes.0,
-                    self.coef.0,
-                    self.upper.0,
-                    self.tile_lo.0,
-                    crate::plan::vocab_per_rank() as u64,
-                    n as u64,
-                    noise[0],
-                    noise[1],
-                    noise[2],
-                    noise[3],
-                    noise[4],
-                ],
-            )?;
+            if let (Some(w_scales), Some(a_scales)) = (self.fp8t_scales, self.act_scales) {
+                cuda.launch(
+                    self.rows,
+                    (n as u32, 1, 1),
+                    (256, 1, 1),
+                    &[hidden, self.act.0, a_scales.0, self.meta.0],
+                )?;
+                cuda.launch(
+                    self.mma,
+                    (n.div_ceil(32) as u32, screen_tiles() as u32, 1),
+                    (256, 1, 1),
+                    &[
+                        self.act.0,
+                        a_scales.0,
+                        self.meta.0,
+                        self.codes.0,
+                        w_scales.0,
+                        self.coef.0,
+                        self.upper.0,
+                        self.tile_lo.0,
+                        crate::plan::vocab_per_rank() as u64,
+                        n as u64,
+                        noise[0],
+                        noise[1],
+                        noise[2],
+                        noise[3],
+                        noise[4],
+                    ],
+                )?;
+            } else {
+                cuda.launch(
+                    self.rows,
+                    (n as u32, 1, 1),
+                    (256, 1, 1),
+                    &[hidden, self.act.0, self.meta.0],
+                )?;
+                cuda.launch(
+                    self.mma,
+                    (n.div_ceil(32) as u32, screen_tiles() as u32, 1),
+                    (256, 1, 1),
+                    &[
+                        self.act.0,
+                        self.meta.0,
+                        self.codes.0,
+                        self.coef.0,
+                        self.upper.0,
+                        self.tile_lo.0,
+                        crate::plan::vocab_per_rank() as u64,
+                        n as u64,
+                        noise[0],
+                        noise[1],
+                        noise[2],
+                        noise[3],
+                        noise[4],
+                    ],
+                )?;
+            }
             if count {
                 cuda.copy_htod(&self.counts, &[0u8; SCREEN_ROWS * 4])
                     .map_err(|error| format!("head screen count reset: {error}"))?;
@@ -579,6 +666,9 @@ mod device {
             let safe = |device: f32, exact: f64, slack: f64| {
                 f64::from(device) >= exact && f64::from(device) <= exact * slack + 2e-17
             };
+            if self.fp8_mode {
+                return self.self_test_fp8(cuda, shard);
+            }
             let mut device_codes =
                 vec![0u8; head_screen_ref::table_bytes(crate::plan::vocab_per_rank())];
             cuda.copy_dtoh(&mut device_codes, &self.codes)
@@ -806,11 +896,145 @@ mod device {
             Ok(())
         }
 
+        fn self_test_fp8(&self, cuda: &Cuda, shard: &[u8]) -> Result<(), String> {
+            let (Some(w_scales), Some(a_scales)) = (self.fp8t_scales, self.act_scales) else {
+                return Err("head screen fp8 self test: missing scale buffers".to_owned());
+            };
+            let words = |bytes: &[u8]| -> Vec<u16> {
+                bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|word| u16::from_le_bytes(*word))
+                    .collect()
+            };
+            let bf16_f32 = |bits: u16| f32::from_bits(u32::from(bits) << 16);
+            let n = SCREEN_TEST_ROWS;
+            let mut state = 0x9e37_79b9_7f4a_7c15u64;
+            let mut unit = move || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                ((state >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+            };
+            let bf16 = sparkflash_kernels::m4_quant::bf16_bits;
+            let mut hidden = vec![0u16; n * crate::plan::hidden()];
+            for (row, values) in hidden.chunks_mut(crate::plan::hidden()).enumerate() {
+                let scale = 2.0f32.powi(row as i32 % 9 - 4);
+                for (k, value) in values.iter_mut().enumerate() {
+                    let v = (unit() + unit() + unit() + unit()) * 0.5 * scale;
+                    *value = match row {
+                        37 => 0,
+                        38 if k == 1234 => 0x7fc0,
+                        39 => bf16(3.0e16),
+                        40 if k % 61 != 0 => 0,
+                        _ => bf16(v),
+                    };
+                }
+            }
+            let bytes: Vec<u8> = hidden.iter().flat_map(|word| word.to_le_bytes()).collect();
+            let mut scratch = 0usize;
+            let staged = cuda
+                .alloc(bytes.len(), &mut scratch)
+                .map_err(|error| format!("head screen fp8 self test rows: {error}"))?;
+            let outcome = (|| {
+                cuda.copy_htod(&staged, &bytes)?;
+                cuda.launch(
+                    self.rows,
+                    (n as u32, 1, 1),
+                    (256, 1, 1),
+                    &[staged.0, self.act.0, a_scales.0, self.meta.0],
+                )?;
+                cuda.launch(
+                    self.mma,
+                    (n.div_ceil(32) as u32, screen_tiles() as u32, 1),
+                    (256, 1, 1),
+                    &[
+                        self.act.0,
+                        a_scales.0,
+                        self.meta.0,
+                        self.codes.0,
+                        w_scales.0,
+                        self.coef.0,
+                        self.upper.0,
+                        self.tile_lo.0,
+                        crate::plan::vocab_per_rank() as u64,
+                        n as u64,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                    ],
+                )?;
+                Ok::<_, String>((
+                    self.read_f32(cuda, self.upper, n * crate::plan::vocab_per_rank())?,
+                    self.read_f32(cuda, self.tile_lo, n * screen_tiles())?,
+                ))
+            })();
+            cuda.free_buffers(&[&staged]);
+            let (upper_all, tile_lo_all) = outcome?;
+            let vocab = crate::plan::vocab_per_rank();
+            let sample_entries = (head_screen_ref::TILE * 2).min(vocab);
+            let w_words = words(shard);
+            for row in 0..n {
+                let u_row = &upper_all[row * vocab..(row + 1) * vocab];
+                let lo_row = &tile_lo_all[row * screen_tiles()..(row + 1) * screen_tiles()];
+                if matches!(row, 38 | 39) {
+                    if !u_row.iter().all(|&v| v == f32::INFINITY)
+                        || !lo_row.iter().all(|&v| v == f32::NEG_INFINITY)
+                    {
+                        return Err(format!(
+                            "head screen fp8 self test: row {row} was not left unpruned"
+                        ));
+                    }
+                    continue;
+                }
+                let x = &hidden[row * crate::plan::hidden()..(row + 1) * crate::plan::hidden()];
+                let mut best_tile = [f32::NEG_INFINITY; 2];
+                for entry in 0..sample_entries {
+                    let w_e = &w_words[entry * crate::plan::hidden()..(entry + 1) * crate::plan::hidden()];
+                    let mut acc = 0.0f32;
+                    for (&xk, &wk) in x.iter().zip(w_e) {
+                        acc = bf16_f32(xk).mul_add(bf16_f32(wk), acc);
+                    }
+                    if !(u_row[entry] >= acc - 1e-3) {
+                        return Err(format!(
+                            "head screen fp8 self test: row {row}, entry {entry}: upper {} < dot {acc}",
+                            u_row[entry]
+                        ));
+                    }
+                    let t = entry / head_screen_ref::TILE;
+                    if acc > best_tile[t] {
+                        best_tile[t] = acc;
+                    }
+                }
+                for (t, &best) in best_tile.iter().enumerate() {
+                    if best.is_finite() && !(lo_row[t] <= best + 1e-3) {
+                        return Err(format!(
+                            "head screen fp8 self test: row {row}, tile {t}: tile_lo {} > best {best}",
+                            lo_row[t]
+                        ));
+                    }
+                }
+            }
+            eprintln!(
+                "head screen fp8 self test: {vocab} entries shared E4M3 table and {n} rows' sound bounds passed"
+            );
+            Ok(())
+        }
+
+        pub(crate) fn shared_fp8t(&self) -> Option<(u64, u64)> {
+            self.fp8_mode
+                .then(|| self.fp8t_scales.map(|scales| (self.codes.0, scales.0)))
+                .flatten()
+        }
+
         fn close(self, cuda: &Cuda) {
             if self.check {
                 self.report();
             }
-            let ptrs = [
+            let mut ptrs = vec![
                 &self.codes,
                 &self.coef,
                 &self.act,
@@ -819,6 +1043,12 @@ mod device {
                 &self.tile_lo,
                 &self.counts,
             ];
+            if let Some(s) = &self.fp8t_scales {
+                ptrs.push(s);
+            }
+            if let Some(s) = &self.act_scales {
+                ptrs.push(s);
+            }
             cuda.free_buffers(&ptrs);
             for module in self.modules {
                 cuda.free(module, &[]);
@@ -1251,6 +1481,10 @@ mod device {
                 block_max,
                 block_argmax,
             })
+        }
+
+        pub fn shared_head_fp8t(&self) -> Option<(u64, u64)> {
+            self.head_screen.as_ref().and_then(HeadScreen::shared_fp8t)
         }
 
         /// Frees the stage's buffers and unloads the two modules.

@@ -1329,6 +1329,135 @@ impl DeviceLayer<'_> {
         }))
     }
 
+    /// As [`Self::engram_plan`], for `nodes.len()` rows of a D1 speculative token tree rooted at
+    /// `p0`, where each node `row` hashes its own causal branch prefix `base_history[..p0] +
+    /// path(0..=row)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn engram_plan_tree<'r>(
+        &mut self,
+        config: &crate::plan::ModelConfig,
+        reader: &'r EngramReader,
+        base_history: &[u32],
+        p0: usize,
+        nodes: &[super::draft::TreeNode],
+        anc: &[u32; 256],
+        row0: usize,
+        cap: usize,
+        shard: Option<(usize, usize)>,
+    ) -> Result<Option<EngramGather<'r>>, String> {
+        let Some(engram) = self.engram.as_mut() else {
+            return Ok(None);
+        };
+        let n = nodes.len();
+        let by_row = engram.by_row;
+        if (!by_row && (p0 + n > engram.positions || row0 > p0))
+            || p0 > base_history.len()
+            || row0 + n > cap
+        {
+            return Err(format!(
+                "engram tree: rows {p0}..{} are outside the arena",
+                p0 + n
+            ));
+        }
+        let layout = engram.layout;
+        let (columns, head_dim, scale_width, stride) = (
+            layout.columns(),
+            layout.head_dim(),
+            layout.scale_width(),
+            layout.stride(),
+        );
+        let shard = shard
+            .map(|(world, rank)| EngramShard::of(&layout, world, rank))
+            .transpose()?;
+        let (first, share, pitch, scales_offset) = staged_row(&layout, shard);
+        let slots = engram.layer_ids.len();
+        let mut per_slot: Vec<Vec<ReadJob<'_>>> = vec![Vec::new(); slots];
+        let mut skips = Vec::with_capacity(n * slots);
+        let mut branch_hist = Vec::with_capacity(p0 + 16);
+        branch_hist.extend_from_slice(&base_history[..p0]);
+        let mut row_hashes = Vec::new();
+        for (row, node) in nodes.iter().enumerate() {
+            branch_hist.truncate(p0);
+            for d in 0..=node.depth.min(15) {
+                let anc_idx = anc[row * 16 + d] as usize;
+                branch_hist.push(nodes[anc_idx].token);
+            }
+            let pos_y = p0 + node.depth;
+            row_hashes.clear();
+            sparkflash_engine::forward::engram::ngram_hashes_mapped(
+                config,
+                Some(&reader.token_map),
+                &branch_hist,
+                pos_y,
+                &mut row_hashes,
+            )
+            .map_err(|error| format!("engram tree: {error}"))?;
+            for (slot, slot_jobs) in per_slot.iter_mut().enumerate() {
+                let layer = engram.layer_ids[slot];
+                let at = slot * columns;
+                let ids = row_hashes
+                    .get(at..at + columns)
+                    .ok_or("engram tree: short hash row")?;
+                let table_rows = config
+                    .engram_rows(layer)
+                    .ok_or("engram tree: no table height")?;
+                let skip = ids.contains(&sparkflash_engine::forward::engram::HASH_SENTINEL);
+                if !skip && let Some(&id) = ids.iter().find(|&&id| id as usize >= table_rows) {
+                    return Err(format!(
+                        "engram tree: layer {layer} position {pos_y}: bucket {id} is past the \
+                         {table_rows}-row table"
+                    ));
+                }
+                if !by_row {
+                    engram.skip[slot * engram.positions + p0 + row] = skip;
+                }
+                skips.push(skip);
+                if skip {
+                    continue;
+                }
+                let (codes, codes_at, scales, scales_at) = &reader.slots[slot];
+                let base = (slot * cap + row0 + row) * pitch;
+                for (column, &id) in ids[first..first + share].iter().enumerate() {
+                    let id = u64::from(id);
+                    slot_jobs.push((
+                        slot,
+                        codes,
+                        codes_at + id * head_dim as u64,
+                        base + column * head_dim,
+                        head_dim,
+                    ));
+                    slot_jobs.push((
+                        slot,
+                        scales,
+                        scales_at + id * scale_width as u64,
+                        base + scales_offset + column * scale_width,
+                        scale_width,
+                    ));
+                }
+            }
+        }
+        let mut dups = Vec::new();
+        if reader.dedupe {
+            dedupe_reads(&mut per_slot, &mut dups);
+        }
+        let counts = per_slot.iter().map(Vec::len).collect();
+        let jobs = per_slot.into_iter().flatten().collect();
+        Ok(Some(EngramGather {
+            reader,
+            n,
+            stride,
+            cap,
+            row0,
+            at: if by_row { 0 } else { p0 - row0 },
+            skips,
+            jobs,
+            counts,
+            cached: true,
+            shard,
+            dups,
+        }))
+    }
+
     /// The PLE tables' reads for rows p0..p0+n of `history`, staged at rows row0.. of `cap` per
     /// table (`embed` bytes a row: every head's row, in head order): the hash the host walk
     /// takes, the same windows, cache and threads as an Engram gather. None for a stack with no
@@ -1788,21 +1917,58 @@ impl DeviceLayer<'_> {
         reads: Option<&Reads<'r>>,
         gather: Option<(EngramGather<'r>, Staging)>,
         pinned: Option<&HostMapped>,
-        mut ahead: Option<Arc<GatherTask<'r>>>,
+        ahead: Option<Arc<GatherTask<'r>>>,
         p0: usize,
         n: usize,
     ) -> Result<f64, String> {
+        let (waited, _, _) = self.spec_layers_gathered_funnel(
+            rows,
+            staged,
+            engram_layers,
+            reads,
+            gather,
+            pinned,
+            ahead,
+            p0,
+            n,
+            None,
+        )?;
+        Ok(waited)
+    }
+
+    /// As [`Self::spec_layers_gathered`], optionally applying D3 Mid-Network Funnel truncation at
+    /// `SPARKFLASH_FUNNEL_LAYER` and returning `(read_wait_ms, kept_map, split_layer)` where
+    /// `kept_map` maps final compacted row indices back to the input row indices `0..n`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn spec_layers_gathered_funnel<'r>(
+        &mut self,
+        rows: &RowsState,
+        staged: &[Option<SeamStagedWeights>],
+        engram_layers: &[usize],
+        reads: Option<&Reads<'r>>,
+        gather: Option<(EngramGather<'r>, Staging)>,
+        pinned: Option<&HostMapped>,
+        mut ahead: Option<Arc<GatherTask<'r>>>,
+        p0: usize,
+        n: usize,
+        funnel: Option<(&crate::tp4_tail::TailStage, &[super::draft::TreeNode])>,
+    ) -> Result<(f64, Vec<usize>, Option<usize>), String> {
         // One pass over the weights, one ledger step: this is the only place a decode pass's row
         // count is known, and it is the denominator the ledger's per-kernel times divide by.
         sparkflash_kernels::cuda_driver::stage_timing_forward("decode", n);
+        let funnel_layer = std::env::var("SPARKFLASH_FUNNEL_LAYER")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .or_else(|| {
+                std::env::var_os("SPARKFLASH_FUNNEL")
+                    .is_some_and(|v| v == "1" || v == "on" || v == "true")
+                    .then_some(32)
+            })
+            .filter(|&l| l > 0);
         let mut waited = 0.0;
-        // The submit issues every miss inline, so it runs under the first layer (the device would
-        // otherwise idle through it) unless that layer reads Engram entries itself.
-        let submit_at = engram_layers
-            .iter()
-            .copied()
-            .min()
-            .map_or(0, |first| first.min(1));
+        // Submit background Engram reads before layer 0 so they overlap with layer 0 GPU work
+        // (including both the host dispatch and GPU execution of the first attention/MoE block).
+        let submit_at = 0;
         if let Some((gather, _)) = gather.as_ref() {
             self.engram_apply(gather)?;
         }
@@ -1811,10 +1977,23 @@ impl DeviceLayer<'_> {
         }
         let mut pending = gather;
         let mut task = None;
+        let mut current_n = n;
+        let mut active_nodes: Vec<super::draft::TreeNode> = funnel
+            .map(|(_, nodes)| nodes.to_vec())
+            .unwrap_or_default();
+        let mut kept_map: Vec<usize> = (0..n).collect();
+        let mut split_used: Option<usize> = None;
         for (layer, weights) in staged.iter().enumerate() {
             if layer == submit_at
                 && let (Some(reads), Some((gather, staging))) = (reads, pending.take())
             {
+                if gather.row0 == 0
+                    && let Some(early) = ahead.take()
+                {
+                    let started = std::time::Instant::now();
+                    reads.wait_all(&early)?;
+                    waited += started.elapsed().as_secs_f64() * 1e3;
+                }
                 task = Some(reads.submit(gather, staging, ENGRAM_READ_THREADS)?);
             }
             if let (Some(reads), Some(task), Some(pinned), Some(slot)) = (
@@ -1832,10 +2011,28 @@ impl DeviceLayer<'_> {
                 self.engram_upload(rows, &task.gather, slot, pinned)?;
             }
             self.set_seam_weights(*weights);
-            self.run_layer_rows(rows, layer, p0, n)?;
+            self.run_layer_rows(rows, layer, p0, current_n)?;
+            if let (Some((tail, _)), Some(split_l)) = (funnel, funnel_layer)
+                && layer == split_l
+                && current_n >= 3
+                && let Some(kept_rel) = self.funnel_step_at(
+                    rows,
+                    tail,
+                    layer,
+                    p0,
+                    current_n,
+                    &active_nodes,
+                    &kept_map,
+                )?
+            {
+                current_n = kept_rel.len();
+                kept_map = kept_rel.iter().map(|&r| kept_map[r]).collect();
+                active_nodes = kept_rel.iter().map(|&r| active_nodes[r]).collect();
+                split_used = Some(split_l);
+            }
         }
         self.wait_collectives()?;
-        Ok(waited)
+        Ok((waited, kept_map, split_used))
     }
 
     /// A bulk prefill chunk's layers with its Engram reads (`task`, submitted before the chunk
