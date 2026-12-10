@@ -11877,6 +11877,12 @@ struct DeviceLayer<'a> {
     /// (Self::enable_prefill_sp; SPARKFLASH_PREFILL_SP=0 turns it off), or None: every rank runs
     /// every row's.
     prefill_sp: Option<usize>,
+    /// The row pass's own high-priority stream, opened with the bulk one so a decode step's one
+    /// broadcast a layer has a stream of its own: its wait is a stream wait, not a host sync,
+    /// and the next layer's launches do not queue behind it on the run's stream.
+    slice_comm: Option<sparkflash_kernels::cuda_driver::SideStream>,
+    /// The event the run's stream waits on to read what a slice broadcast delivered.
+    slice_mark: Option<sparkflash_kernels::cuda_driver::StreamEvent>,
     /// The typed weights the stages need, resolved once at open through WEIGHT_NAMES.
     weights: LayerWeights,
     /// Every layer's mHC seam weights, resolved once at open from `weights` (same table, one path).
@@ -13345,6 +13351,8 @@ impl<'a> DeviceLayer<'a> {
             embed_table: None,
             bulk_comm: None,
             prefill_sp: None,
+            slice_comm: None,
+            slice_mark: None,
             rope_kernel: (rope_module, rope_kernel),
             max_positions,
             sequence_rows,
@@ -14047,6 +14055,68 @@ impl<'a> DeviceLayer<'a> {
     /// # Errors
     /// A launch the driver refused, or a copy kernel whose grid overflowed.
     #[cfg(all(feature = "cuda", feature = "rdma"))]
+    /// The world and this rank, for the slice broadcasts. A run with one rank is "already summed".
+    #[allow(dead_code)]
+    pub(super) fn slice_world(&self) -> Result<(usize, usize), String> {
+        let reduce = self
+            .reduce
+            .ok_or_else(|| "layer device: the run carries no reduce handle".to_owned())?;
+        let handle = reduce
+            .0
+            .try_borrow()
+            .map_err(|_| "layer device: the run's reduce handle is already borrowed".to_owned())?;
+        Ok(handle.world_rank())
+    }
+
+    /// One broadcast of `count * 2` bytes of one row from `root` on the slice's own stream: every
+    /// rank ends with the root's words, and the run's stream waits on the slice before its next
+    /// read, so the host never waits.
+    ///
+    /// This is the row pass's one collective a layer: every rank's rows sum to the same network
+    /// at the FFN seam (a rank's tail rows never enter another's sum), so rank 0's delta is the one
+    /// every rank needs, and the layer's own multiply by the world recovers the sum - the same
+    /// bits the all-reduce gave, one hop instead of two.
+    ///
+    /// # Errors
+    /// A run without the slice stream or a reduce handle, or an enqueue the library refused.
+    pub(super) fn broadcast_slice(
+        &self,
+        stage: &'static str,
+        buffer: u64,
+        bytes: usize,
+        root: usize,
+    ) -> Result<(), String> {
+        let comm = self
+            .slice_comm
+            .as_ref()
+            .ok_or_else(|| format!("layer device stage {stage}: no slice stream"))?;
+        let reduce = self.reduce.ok_or_else(|| {
+            format!("layer device stage {stage}: the run carries no reduce handle")
+        })?;
+        let mut handle = reduce.0.try_borrow_mut().map_err(|_| {
+            format!("layer device stage {stage}: the run's reduce handle is already borrowed")
+        })?;
+        self.cuda.side_follow_run(comm)?;
+        // SAFETY: the caller's buffer holds the row on every rank, the slice stream belongs to
+        // this run's context, and every rank queues the same broadcast with the same root and
+        // length in the same order (the step's shape is the same on every rank).
+        unsafe { handle.broadcast_bytes(comm.raw(), buffer, bytes, root) }
+            .map_err(|error| format!("layer device stage {stage}: {error}"))?;
+        let mark = self
+            .slice_mark
+            .as_ref()
+            .ok_or_else(|| format!("layer device stage {stage}: no slice mark"))?;
+        self.cuda
+            .side_mark(comm, mark)
+            .map_err(|error| format!("layer device stage {stage}: {error}"))?;
+        self.cuda
+            .run_wait(mark)
+            .map_err(|error| format!("layer device stage {stage}: {error}"))?;
+        self.collectives_in_flight
+            .set(self.collectives_in_flight.get().saturating_add(1));
+        Ok(())
+    }
+    #[cfg(all(feature = "cuda", feature = "rdma"))]
     pub(super) fn slots_through_exchange_batch(
         &self,
         slots: u64,
@@ -14514,6 +14584,17 @@ impl<'a> DeviceLayer<'a> {
     /// their communicator: a child of the run's on SPARKFLASH_BULK_CTAS CTAs (default 8; 0 keeps
     /// the parent's 64, which starve the chunk computing under the all-reduce). Every rank opens it
     /// at the same point of setup.
+    /// The row pass's own stream ([Self::slice_comm]): opened with the bulk one, and before it
+    /// on any arm that does not open the bulk stream, so a decode step's broadcast a layer never
+    /// shares the run's stream.
+    fn open_slice_comm(&mut self) -> Result<(), String> {
+        if self.slice_comm.is_none() {
+            self.slice_comm = Some(self.cuda.side_stream_urgent()?);
+            self.slice_mark = Some(self.cuda.stream_event()?);
+        }
+        Ok(())
+    }
+
     fn open_bulk_comm(&mut self) -> Result<(), String> {
         if self.bulk_comm.is_some() {
             return Ok(());
@@ -19412,6 +19493,10 @@ fn run_forward_loop(
                 dflare: drafter.as_ref().and_then(draft::DraftState::dflare_lane),
             })?;
         }
+        // The row pass's own stream: opened here, on every rank, whether or not the bulk half
+        // opens one, so the rank-sum broadcast a decode layer has a stream its next layer does
+        // not queue behind.
+        device.open_slice_comm()?;
         // More bulk states, so SPARKFLASH_PREFILL_WAYS chunks of a long prompt (default 3) run
         // together, their collectives under each other's launches (SPARKFLASH_PREFILL_PAIR=0 or
         // WAYS=1: one chunk at a time). Their seams split over the ranks by rows unless

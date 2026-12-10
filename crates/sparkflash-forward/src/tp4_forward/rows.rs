@@ -4770,6 +4770,76 @@ impl DeviceLayer<'_> {
         self.reduce_layer_rows_for_post(rows, stage, input, output, n, false)
     }
 
+    /// Two words a layer on the rank-sum rule (`SPARKFLASH_SLICE=sum`, a decode step's fused
+    /// blocks only): rank 0's row delta and rank 1's network delta.
+    const RANK_SUM_WORDS: [(u32, u32); 2] = [(0, 0), (1, 1)];
+
+    /// Whether a decode step's layer takes the rank-sum rule instead of its two all-reduces:
+    /// every rank's rows hold the same sum at the FFN seam, so the step ships two ranks' rows and
+    /// every reader multiplies by what it was summed from - the all-reduce's bits, one hop.
+    ///
+    /// It takes the fused block path only: a split chunk, a bulk chunk and a stack whose parts run
+    /// one at a time each reads or owns its own rows, which is the question the all-reduce answers.
+    /// The step's row deltas on the rank-sum rule: rank 0's row of `delta` broadcast down every
+    /// rank, so the next layer's seam mix reads the same rows everywhere (the sum of those rows,
+    /// through the layer's own multiply by the world).
+    pub(super) fn rows_seam_rank_sum(
+        &self,
+        rows: &RowsState,
+        layer: usize,
+        n: usize,
+    ) -> Result<(), String> {
+        if !self.rank_sum_rule(rows, layer, n) {
+            return Ok(());
+        }
+        self.rank_sum_stage(rows, n, rows.b.delta_bf16, rows.b.moe_reduced)?;
+        self.broadcast_slice("seam_sum", rows.b.moe_reduced, n * self.dim * 2, 0)
+    }
+
+    /// The step's post on the rank-sum rule: rank 0's and rank 1's row deltas broadcast down every
+    /// rank, and the post reads them as the two ranks' contributions to its sum.
+    pub(super) fn rows_post_rank_sum(&self, rows: &RowsState, n: usize) -> Result<(), String> {
+        let b = rows.b;
+        let layer = crate::plan::description().values().n_layers;
+        self.rows_post(rows, n, b.stream, b.ffn_mix, b.moe_reduced, b.stream)?;
+        let _ = layer;
+        Ok(())
+    }
+    pub(super) fn rank_sum_rule(&self, rows: &RowsState, layer: usize, n: usize) -> bool {
+        super::spec::slice_rule_on()
+            && n <= R_MAX
+            && self.slice_comm.is_some()
+            && self.reduce.is_some()
+            && self.prefill_sp.is_none()
+            && rows.bulk.is_none()
+            && layer <= crate::plan::description().values().n_layers
+            && Self::block_fused(layer)
+    }
+
+    /// The step's rank sums in: rank r's row of this rank's `delta` (bf16, `n` rows of `dim`
+    /// words) written to `out`'s row r, which is what rank r would have contributed to every
+    /// rank's sum. The gather a rank-summed post reads holds the ranks' rows one after another.
+    fn rank_sum_stage(
+        &self,
+        rows: &RowsState,
+        n: usize,
+        delta: u64,
+        out: u64,
+    ) -> Result<(), String> {
+        let _ = rows;
+        // Every rank's row is as wide as the step (n rows of dim words), so rank r's lands at
+        // r * n * dim words of the gather the post reads.
+        let rank_rows = n;
+        for (rank, _) in Self::RANK_SUM_WORDS {
+            let at = (rank as usize * self.dim * 2) as u64;
+            self.cuda.copy_dtod_async(
+                &Deviceptr(delta + at),
+                &Deviceptr(out + (rank as usize * rank_rows * self.dim * 2) as u64),
+                self.dim * 2,
+            )?;
+        }
+        Ok(())
+    }
     pub(super) fn reduce_layer_rows_for_post(
         &self,
         rows: &RowsState,

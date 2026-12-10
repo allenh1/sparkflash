@@ -1940,6 +1940,98 @@ impl DeviceLayer<'_> {
     /// `SPARKFLASH_FUNNEL_LAYER` and returning `(read_wait_ms, kept_map, split_layer)` where
     /// `kept_map` maps final compacted row indices back to the input row indices `0..n`.
     #[allow(clippy::too_many_arguments)]
+    /// One layer of the row pass up to its FFN seam, and that seam: the two pieces
+    /// [Self::spec_layers_gathered_funnel] interleaves, split so a caller can insert a rank-sum
+    /// broadcast between them. It is what lets the pass hold one collective per layer instead of
+    /// two: every rank's rows sum to the same network at the seam, so only the delta needs the
+    /// wire and the first reader multiplies by the world - the same bits, one hop.
+    ///
+    /// # Errors
+    /// The row pass's own.
+    #[allow(dead_code)]
+    pub(super) fn spec_layer_entries(
+        &mut self,
+        staged: &Option<SeamStagedWeights>,
+        layer: usize,
+        rows: &RowsState,
+        p0: usize,
+        n: usize,
+    ) -> Result<(), String> {
+        if let Some(weights) = staged.as_ref() {
+            self.set_seam_weights(Some(*weights));
+        }
+        self.run_layer_rows(rows, layer, p0, n)
+    }
+
+    /// The FFN seam of one layer, as [Self::spec_layer_entries] leaves it queued.
+    ///
+    /// # Errors
+    /// The seam's own.
+    #[allow(dead_code)]
+    pub(super) fn spec_layer_seam(
+        &mut self,
+        rows: &RowsState,
+        layer: usize,
+        n: usize,
+    ) -> Result<(), String> {
+        self.run_layer_ffn_seam(rows, layer, n)
+    }
+    /// The row pass with the rank-sum rule: every rank's rows hold the same sum at the FFN seam
+    /// (a rank's tail rows never enter another's sum), so the step ships rank 0's row delta and
+    /// rank 1's network delta, and each consumer multiplies by what it was summed from - two hops
+    /// a layer gone down to one, with the sums the all-reduce's: the same root values every rank
+    /// folded, in the same order, from the same bf16 words.
+    ///
+    /// # Errors
+    /// The row pass's own.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn spec_layers_broadcast<'r>(
+        &mut self,
+        rows: &RowsState,
+        staged: &[Option<SeamStagedWeights>],
+        engram_layers: &[usize],
+        reads: Option<&Reads<'r>>,
+        gather: Option<(EngramGather<'r>, Staging)>,
+        pinned: Option<&HostMapped>,
+        p0: usize,
+        n: usize,
+    ) -> Result<(), String> {
+        sparkflash_kernels::cuda_driver::stage_timing_forward("decode", n);
+        let submit_at = 0;
+        if let Some((gather, _)) = gather.as_ref() {
+            self.engram_apply(gather)?;
+        }
+        let mut pending = gather;
+        let mut task = None;
+        for (layer, weights) in staged.iter().enumerate() {
+            if layer == submit_at
+                && let (Some(reads), Some((gather, staging))) = (reads, pending.take())
+            {
+                task = Some(reads.submit(gather, staging, ENGRAM_READ_THREADS)?);
+            }
+            if let (Some(reads), Some(task), Some(pinned), Some(slot)) = (
+                reads,
+                task.as_deref(),
+                pinned,
+                engram_layers.iter().position(|&target| target == layer),
+            ) {
+                reads.wait(task, slot)?;
+                self.engram_upload(rows, &task.gather, slot, pinned)?;
+            }
+            self.rows_seam_rank_sum(rows, layer, n)?;
+            if let Some(weights) = weights.as_ref() {
+                self.set_seam_weights(Some(*weights));
+            }
+            self.run_layer_rows(rows, layer, p0, n)?;
+        }
+        self.rows_post_rank_sum(rows, n)
+    }
+    /// The row pass over `staged` layers with the mid-network funnel ([Args]' `funnel`: layer, tail
+    /// and the tree's nodes), and the Engram reads of `gather` in flight under it.
+    ///
+    /// # Errors
+    /// The row pass's own.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn spec_layers_gathered_funnel<'r>(
         &mut self,
         rows: &RowsState,
@@ -2009,6 +2101,9 @@ impl DeviceLayer<'_> {
                 waited += started.elapsed().as_secs_f64() * 1e3;
                 self.engram_upload(rows, &task.gather, slot, pinned)?;
             }
+            // The row-sum rule (SPARKFLASH_SLICE=sum): this layer's seam reads the rank sums the
+            // layer before it broadcast, and the step's post does the same, once.
+            self.rows_seam_rank_sum(rows, layer, current_n)?;
             self.set_seam_weights(*weights);
             self.run_layer_rows(rows, layer, p0, current_n)?;
             if let (Some((tail, _)), Some(split_l)) = (funnel, funnel_layer)
@@ -2023,6 +2118,7 @@ impl DeviceLayer<'_> {
                 split_used = Some(split_l);
             }
         }
+        self.rows_post_rank_sum(rows, current_n)?;
         self.wait_collectives()?;
         Ok((waited, kept_map, split_used))
     }
@@ -2572,6 +2668,13 @@ pub(super) fn depth_cost() -> StepCost {
 /// explanation prompts from 57.1 / 67.4 to 64.8 / 73.0, and left code at 107-112 (its drafts are
 /// accepted to the full depth); pinned to depth 5 (`speculation.min_depth = 5`) it ran as fixed,
 /// so the host read of the probabilities costs nothing.
+/// Whether a decode step takes the rank-sum rule (two ranks' rows broadcast a layer instead of
+/// the all-reduce's ring): `SPARKFLASH_SLICE` names it, a build without the exchange off by
+/// default. Resolved once.
+pub(super) fn slice_rule_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SPARKFLASH_SLICE").ok().as_deref() == Some("sum"))
+}
 pub(super) fn depth_policy(k: usize) -> DepthPolicy {
     DepthPolicy::from_profile(k, depth_cost())
 }

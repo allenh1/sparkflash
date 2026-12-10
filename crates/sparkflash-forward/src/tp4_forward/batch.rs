@@ -3470,18 +3470,41 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         self.device.keep_recurrent = true;
         let funnel_nodes = (verify_n >= 3 && row_constraints.is_empty())
             .then_some((inputs.tail, tree_view.nodes.as_slice()));
-        let gathered = self.device.spec_layers_gathered_funnel(
-            rows,
-            inputs.staged,
-            &inputs.config.engram_layer_ids,
-            self.pools.decode.as_ref(),
-            gather.zip(self.staging.as_ref().map(Staging::of)),
-            self.staging.as_ref(),
-            reads,
-            pos,
-            verify_n,
-            funnel_nodes,
-        );
+        // The row-sum rule (SPARKFLASH_SLICE=sum) rules the funnel out: the funnel prunes rows
+        // mid-pass, which is the one thing a rank's rows may not do differently from the rank the
+        // step ships them from.
+        let rank_sum = funnel_nodes.is_none() && self.device.rank_sum_rule(rows, 0, verify_n);
+        let gathered = if rank_sum {
+            self.device.keep_recurrent = true;
+            let pass = self.device.spec_layers_broadcast(
+                rows,
+                inputs.staged,
+                &inputs.config.engram_layer_ids,
+                self.pools
+                    .prefill
+                    .as_ref()
+                    .filter(|_| self.staging.is_some()),
+                gather.zip(self.staging.as_ref().map(Staging::of)),
+                self.staging.as_ref(),
+                pos,
+                verify_n,
+            );
+            self.device.keep_recurrent = false;
+            pass.map(|()| (0.0, (0..verify_n).collect::<Vec<usize>>(), None))
+        } else {
+            self.device.spec_layers_gathered_funnel(
+                rows,
+                inputs.staged,
+                &inputs.config.engram_layer_ids,
+                self.pools.decode.as_ref(),
+                gather.zip(self.staging.as_ref().map(Staging::of)),
+                self.staging.as_ref(),
+                reads,
+                pos,
+                verify_n,
+                funnel_nodes,
+            )
+        };
         self.device.keep_recurrent = false;
         let (waited, kept_map, funnel_split) = gathered?;
         let n = verify_n;

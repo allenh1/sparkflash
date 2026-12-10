@@ -137,6 +137,7 @@ pub(super) struct CsMarkovKernels {
     pub(super) pick_jacobi_wave: Kernel,
     pub(super) top2_cs: Option<Kernel>,
     /// The fold that keeps every step's slots of one pass: `step_slots` holds the k gathers.
+    #[cfg_attr(not(all(feature = "cuda", feature = "rdma")), allow(dead_code))]
     pub(super) fold_steps: Option<Kernel>,
     pub(super) pick_top2: Option<Kernel>,
 }
@@ -163,6 +164,7 @@ pub(super) struct CsMarkovState {
     pub(super) top2_out_probs: u64,
     pub(super) status: HostMapped,
     /// Sequence g's six bf16 slots of step s at `step_slots + 12 * (s * MAX_SEQS + g)`.
+    #[cfg_attr(not(all(feature = "cuda", feature = "rdma")), allow(dead_code))]
     pub(super) step_slots: u64,
 }
 
@@ -2104,9 +2106,12 @@ impl DeviceLayer<'_> {
         // as one exchange rather than one per step (each of which is a stage kernel that rings a
         // doorbell and then waits for the fabric to come back). The per-step picks then read the
         // same bits, a slice apart.
+        #[cfg(all(feature = "cuda", feature = "rdma"))]
         let cs_state = draft.cs_markov.as_ref();
         // Off with SPARKFLASH_DRAFT_BATCH_GATHER=0, which falls back to a stage round a step.
-        let batched = k > 1
+        // The batch is the direct-RDMA exchange's; a build without it gathers a step at a time.
+        #[cfg(all(feature = "cuda", feature = "rdma"))]
+        let mut batched = k > 1
             && cs_state.is_some()
             && draft
                 .kernels
@@ -2115,7 +2120,9 @@ impl DeviceLayer<'_> {
                 .is_some_and(|kernels| kernels.fold_steps.is_some())
             && !std::env::var_os("SPARKFLASH_DRAFT_BATCH_GATHER")
                 .is_some_and(|v| v == "0" || v == "off");
-        let mut batched = batched;
+        #[cfg(not(all(feature = "cuda", feature = "rdma")))]
+        let _batched = false;
+        #[cfg(all(feature = "cuda", feature = "rdma"))]
         if batched {
             // Reserve the `batch` argument out of the borrow checker's way: the slices are read
             // below, the launch only needs their addresses.
@@ -2151,8 +2158,9 @@ impl DeviceLayer<'_> {
                     ],
                 )?;
             }
-            batched =
+            let taken =
                 self.exchange_slots_batch(cs.step_slots, 6 * seqs, k, rank, "draft argmax gather")?;
+            batched = taken;
             if !batched {
                 return Err(
                     "draft: the exchange declined a batch every rank sized the same".to_owned(),
@@ -2160,6 +2168,7 @@ impl DeviceLayer<'_> {
             }
         }
         for step in 0..k {
+            #[cfg(all(feature = "cuda", feature = "rdma"))]
             if batched {
                 let cs = draft
                     .cs_markov
