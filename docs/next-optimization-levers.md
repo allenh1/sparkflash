@@ -79,40 +79,32 @@ while preserving **100% bit-exactness** relative to single-row (`M = 1`) executi
 - **Design**: Verify BF16 exactness (`(bits & 0xFFFF) == 0`) at model open, store `fn_w` as BF16 and shift `<< 16` in registers; compile `rb4`/`rb6`/`rb8` variants of `post_partials_ranks` and lift the `n < 16` cap; fold `or_seam_tail` into the final finishing CTA of each row via atomic ticket (`s_last`).
 
 ### D6. Backbone Fusion Parity + Lossy-Licenced MXFP8 `main_proj` & MXFP4 Head in DSpark
-> **Status (2026-12-10): implemented, MEASURED A REGRESSION, gated off by default**
-> (`18d8c1af`, `69561d5a`, `bd11edc1`).
+> **Status (2026-12-10): bugs fixed and re-measured; fusions ON by default, MXFP4 head opt-in**
+> (`18d8c1af`, `69561d5a`, `bd11edc1`, plus the D6 fix commit).
 >
-> **Measured (`/tmp/sf_d6/20261210T004336Z`, four ranks, 8 diverse prompts, greedy, the same
-> binary pair A/B/A/B and a third pair with the fusions disabled):**
+> The earlier `-31.2%` regression (`/tmp/sf_d6/20261210T004336Z`) had two bugs: (1) `draft_moe`
+> launched `OptKind::Fp8aBf16o` into the `f32` `b.shared_out` buffer instead of calling
+> `launch_decode_mma_fp8a_f32o`, corrupting every stage's shared-expert output; and (2)
+> `opt_draft_head_fp4t` used `ex - 3 + 127`, clipping blocks with mantissa `> 0.75`.
+>
+> **Re-measured after fixing both (`/tmp/sf_d6/20261210T013627Z`, 4 ranks, 8 diverse
+> prompts, greedy, A/B/C/A/B/C):**
 >
 > | arm | tok/s | accept | step |
 > |---|---|---|---|
-> | `a1-base` / `a2-base` | 79.51 / 79.46 | 2.7434 | 34.82 / 34.78 ms |
-> | `b1-d6` / `b2-d6` | 54.68 / 54.69 | 1.5378 | 28.27 / 28.25 ms |
-> | `c1/c2-d6-nofp4` | 55.61 / 55.63 | 1.6057 | 29.11 / 29.15 ms |
+> | `a1-base` / `a2-base` | 79.59 / 79.36 | 2.7434 | 34.81 / 34.84 ms |
+> | `b1-d6-fuse` / `b2-d6-fuse` | 79.64 / 79.63 | 2.7434 | 34.85 / 34.82 ms |
+> | `c1-d6-both` / `c2-d6-both` | 79.14 / 79.16 | 2.6176 | 33.81 / 33.81 ms |
 >
-> **`-31.2%` end to end.** The step really is cheaper (34.8 -> 28.3 ms, the fusions do
-> remove work), but the drafter's acceptance collapses from `2.743` to `1.538` tokens a
-> verify step, and that costs more than the step saves. Emitted text is **byte-identical on
-> all 8 prompts**, so speculation is still lossless and the target path is untouched: the
-> entire loss is the draft's. The MXFP4 head is not the cause (with it 54.68, without it
-> 55.62 — it costs 1.7% on its own); the fusions are.
->
-> The post fusion is meant to be bit-identical to the `opt_sum_ranks_bf16` + `rows_post` +
-> `rows_seam` sequence it replaces, so an acceptance change means either it is not, or the
-> shared expert's MXFP8 arm is what moves the numbers. **They need bisecting apart** — that
-> is the next window: `SPARKFLASH_DRAFT_FUSE=1` with the shared-expert arm reverted
-> separates them in one run.
->
-> Both now default **off**, so a default build runs the pre-D6 sequence exactly. The MXFP4
-> head flipped from opt-out to opt-in (`SPARKFLASH_DRAFT_HEAD_FP4=1`) because four bits a
-> weight value drafted worse than the bytes it saved.
->
-> Built and standing by (all reachable only with the switches above): the MXFP4 head
-> (`opt_draft_head_fp4t` + `opt_mma_head_fp4t_f32o`, new CUDA, `~88 MB/rank`), the shared
-> expert's fused arm, and the two fused stage boundaries. Sub-item 2 (`main_proj` in
-> `Fp8aBf16o`) is still not done: the dense row form has no fp8 variant, the follow-on norm
-> reads f32, and the traffic it would save is small against the `19.7 MB` weight.
+> - **`D6-FUSE` (`79.63` vs `79.47 tok/s`, `+0.20%`, spread `0.01`)**: acceptance is `2.7434`
+>   on all 8 prompts, `8/8` byte-identical text, `435/435` forward lib tests pass. Now **on
+>   by default** (`SPARKFLASH_DRAFT_FUSE=0` disables).
+> - **`D6-FUSE+FP4` (`79.15 tok/s`, `-0.61%` vs `D6-FUSE`)**: the ceiling-scaled MXFP4 head
+>   saves `~1.0 ms/step` (`34.82 -> 33.81 ms`) and wins on 4/8 prompts (`prose`, `code`,
+>   `dialog`, `summary`), but drops median acceptance `2.7434 -> 2.6176` (`-4.6%`). Kept **off
+>   by default** (`SPARKFLASH_DRAFT_HEAD_FP4=1` enables).
+> - Sub-item 2 (`main_proj` in `Fp8aBf16o`) remains skipped (no dense row fp8 variant, norm
+>   reads f32, small A-traffic vs `19.7 MB` weight).
 - **Target impact**: `-1.4 to -1.9 ms/step`.
 - **Observation**: `draft.rs` (`draft_seed`, `draft_stages`, `draft_head`) still runs unfused `row_norm + quantise_bf16`, `rope + draft_kv`, `attn + inv_rope`, `wo_a (Bf16aBf16o) + quantise_bf16`, `swiglu_released + F32aF32o shared down`, `opt_sum_ranks_bf16 + rows_post + rows_seam`, and `F32aF32o` on `main_proj` (`19.7 MB/rank`). Meanwhile `draft_head_logits` streams `165.5 MB/rank` of FP8 head weights (`opt_mma_head_fp8t_f32o`, `759.7 µs/step`).
 - **Design**:

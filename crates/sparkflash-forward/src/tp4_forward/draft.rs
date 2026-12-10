@@ -44,23 +44,26 @@ use sparkflash_kernels::moe_routed_device::{
 };
 use sparkflash_kernels::mxfp8_gemv_launch::{OptArgs, OptKind, launch_opt};
 
-/// The draft block's row count, read at open from the plan's `dspark_block_size`.
 /// Whether DSpark's D6 fusions run: the rank sum deferred into the post
 /// (`opt_rows_mhc_post_partials_ranks` in place of `opt_sum_ranks_bf16` + `rows_post` +
 /// `rows_seam`) and the shared expert's MXFP8 SwiGLU with an `fp8a` down.
 ///
-/// **Off by default.** Measured 2026-12-10 (window `/tmp/sf_d6/20261210T004336Z`, four ranks,
-/// eight diverse prompts, A/B/A/B on one binary pair): the fusions took the step from 34.8 ms to
-/// 28.3 ms but dropped the drafter's acceptance from 2.743 to 1.538 tokens a verify step, so the
-/// end-to-end rate fell 79.49 -> 54.68 tok/s (-31.2%). Emitted text was byte-identical on all
-/// eight prompts, so the target path is untouched and the loss is entirely the draft's.
-/// The post fusion is meant to be bit-identical to the sequence it replaces, so a change in
-/// acceptance means at least one of the two is not: they need bisecting apart before either runs
-/// by default. `SPARKFLASH_DRAFT_FUSE=1` turns both on for that measurement.
+/// **On by default.** The earlier `-31.2%` window (`/tmp/sf_d6/20261210T004336Z`) was caused by
+/// the shared expert's down projection calling `Fp8aBf16o` into an `f32` `b.shared_out` buffer
+/// instead of `launch_decode_mma_fp8a_f32o`. With that fixed (window
+/// `/tmp/sf_d6/20261210T013627Z`, 4 ranks, 8 prompts, A/B/C/A/B/C): acceptance is identical
+/// (`2.7434` vs `2.7434` on all 8 prompts, 8/8 byte-identical text) and throughput edges up
+/// `79.47 -> 79.63 tok/s` (`+0.20%`, spread `0.01`). `SPARKFLASH_DRAFT_FUSE=0` turns both off.
 fn draft_fuse() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("SPARKFLASH_DRAFT_FUSE").is_ok_and(|v| v != "0" && v != "off"))
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("SPARKFLASH_DRAFT_FUSE").as_deref(),
+            Ok("0") | Ok("off")
+        )
+    })
 }
+/// The draft block's row count, read at open from the plan's `dspark_block_size`.
 pub(super) fn draft_block() -> usize {
     crate::plan::active_draft_block()
 }
@@ -895,9 +898,10 @@ fn load_draft_kernels(
     };
     // The same head tiles in MXFP4: half the head's bytes a step, at the four-bit code per
     // 32-value block DSpark's lossy drafter licences.
-    // Off by default: in the same window the MXFP4 head cost acceptance, 54.68 tok/s with it
-    // against 55.62 without (-1.69%), because four bits a weight value draft worse proposals
-    // than the bytes it saved. `SPARKFLASH_DRAFT_HEAD_FP4=1` turns it on for a re-measurement.
+    // Off by default: with the ceiling scale fix (window `/tmp/sf_d6/20261210T013627Z`), the
+    // MXFP4 head saves ~1.0 ms/step (34.82 -> 33.81 ms) but drops acceptance 2.7434 -> 2.6176
+    // (-4.6%), for a net -0.61% vs D6-FUSE (79.15 vs 79.63 tok/s). `SPARKFLASH_DRAFT_HEAD_FP4=1`
+    // turns it on for further testing.
     let head_fp4_on = std::env::var("SPARKFLASH_DRAFT_HEAD_FP4").is_ok_and(|v| v == "1");
     let head_fp4 = if head_tiled.is_some() && head_fp4_on {
         load("opt_draft_sm121.cubin", "opt_draft_head_fp4t")
@@ -2785,6 +2789,7 @@ impl DeviceLayer<'_> {
             let fused = draft_fuse()
                 && released
                 && local.is_multiple_of(32)
+                && dim.is_multiple_of(32)
                 && rows.kernels.swiglu_fp8.is_some()
                 && sparkflash_kernels::mxfp8_gemv_launch::fp8a_f32o_installed();
             if fused {
@@ -2810,28 +2815,28 @@ impl DeviceLayer<'_> {
                         ],
                     )
                     .map_err(|error| format!("draft shared swiglu fp8: {error}"))?;
-                draft_launch(
-                    self.cuda,
-                    OptKind::Fp8aBf16o,
-                    &OptArgs {
-                        a: codes,
-                        a_scales: scales,
-                        w: w2,
-                        ws: s2,
-                        out: b.shared_out,
-                        cols: dim as u32,
-                        inner: local as u32,
-                        tokens: n as u32,
-                        a_tok_stride: local as u64,
-                        out_tok_stride: dim as u64,
-                        groups: 1,
-                        a_grp_stride: 0,
-                        w_grp_stride: 0,
-                        s_grp_stride: 0,
-                        out_grp_stride: 0,
-                        k_stride_blocks: (local / 32) as u32,
-                    },
+                let fp8_down = OptArgs {
+                    a: codes,
+                    a_scales: scales,
+                    w: w2,
+                    ws: s2,
+                    out: b.shared_out,
+                    cols: dim as u32,
+                    inner: local as u32,
+                    tokens: n as u32,
+                    a_tok_stride: local as u64,
+                    out_tok_stride: dim as u64,
+                    groups: 1,
+                    a_grp_stride: 0,
+                    w_grp_stride: 0,
+                    s_grp_stride: 0,
+                    out_grp_stride: 0,
+                    k_stride_blocks: 0,
+                };
+                sparkflash_kernels::mxfp8_gemv_launch::launch_decode_mma_fp8a_f32o(
+                    self.cuda, &fp8_down,
                 )
+                .ok_or("draft: fp8a_f32o is not installed")?
                 .map_err(|error| format!("draft shared down fp8: {error}"))?;
             } else {
                 if released {

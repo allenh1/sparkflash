@@ -486,10 +486,10 @@ extern "C" __global__ void __launch_bounds__(256) opt_draft_head_fp8t(
 // opt_draft_head_fp4t: opt_draft_head_fp8t's tiles in MXFP4. Entry v's codes of K block b at
 // ((v / 128 * k_blocks + b) * 128 + v % 128) * 16 -- 16 bytes, two nibbles a byte, low nibble
 // first -- and its scale at (v / 128 * k_blocks + b) * 128 + v % 128. The scale is
-// opt_bulk_fp4_pack's, 2^(E - 2) for the block's largest exponent E, so the E2M1 grid covers the
-// block exactly and the MMA's decode multiplies the quantised operands. Grid vocab rounded up to
-// 128 (the entries past the slice write zero codes and scale 0), 256 threads: one thread a
-// 32-value block, so the block's largest magnitude is a register reduction.
+// the smallest UE8M0 power of two >= amax / 6.0 so every element of the raw bf16 block fits
+// E2M1 [-6, 6] without clipping (matching opt_rows_group_keys). Grid vocab rounded up to 128
+// (the entries past the slice write zero codes and scale 0), 256 threads: one thread a 32-value
+// block, so the block's largest magnitude is a register reduction.
 #if defined(SPARK_INSTANCE_OPT_DRAFT_HEAD_FP4T_HIDDEN)
 #define OD_HIDDEN SPARK_INSTANCE_OPT_DRAFT_HEAD_FP4T_HIDDEN
 static_assert(OD_HIDDEN % 32u == 0u, "the quantiser blocks are 32 wide");
@@ -515,10 +515,14 @@ extern "C" __global__ void __launch_bounds__(256) opt_draft_head_fp4t(
             x[i] = __bfloat162float(src[i]);
             amax = fmaxf(amax, fabsf(x[i]));
         }
-        int ex = 0;
-        (void)frexpf(amax, &ex);   // amax = m 2^ex, m in [0.5, 1): the largest exponent E is ex - 1
-        const int code = amax > 0.0f ? max(1, min(254, ex - 3 + 127)) : 127;
-        const float inv = __uint_as_float((uint32_t)(254 - code) << 23);   // 2^-(code - 127)
+        const float floor_val = 6.0f * spark_bits_float(0x00800000u);
+        const float floored = amax > floor_val ? amax : floor_val;
+        const float product = floored * (1.0f / 6.0f);
+        const uint32_t pbits = spark_float_bits(product);
+        const uint32_t field = (pbits >> 23) & 0xFFu;
+        const int exponent = (int)field - 127 + ((pbits & 0x007FFFFFu) != 0u ? 1 : 0);
+        const int code = amax > 0.0f ? max(1, min(254, exponent + 127)) : 127;
+        const float inv = 1.0f / spark_ue8m0_decode((uint8_t)code);
         uint32_t packed[4];
 #pragma unroll
         for (int wd = 0; wd < 4; ++wd) {
