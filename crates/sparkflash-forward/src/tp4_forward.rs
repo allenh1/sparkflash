@@ -14026,6 +14026,87 @@ impl<'a> DeviceLayer<'a> {
     /// Returns `Ok(false)` when the run did not select the exchange or the slot is larger than a
     /// round carries, so the caller falls through to the group; every rank decides the same way,
     /// because the selection and the slot size are the same on every rank.
+    /// [`Self::slots_through_exchange`] over `count` slot exchanges of `bytes` each, submitted back
+    /// to back under one lock and waited for once.
+    ///
+    /// A round's stage kernel rings its doorbell and then waits for the peers, and a slot exchange
+    /// launches that kernel once per slot. Nine of them a step means nine waits, each one a
+    /// dispatch that does nothing while the fabric carries a few tens of bytes - ~180 launch/wait
+    /// pairs a step, most of the host time the drafter spends. Here the slots are pipelined instead:
+    /// every round's row is copied into its own row set and its doorbell rung (each wait kernel
+    /// launched on the stream runs behind the last, so the rounds reach the fabric one after
+    /// another immediately), and then one more stage launch waits for the last round's arrival.
+    /// The wait is the same kernel: with a zero row and zero length it copies nothing, rings no
+    /// doorbell and polls exactly as it does for a real round.
+    ///
+    /// Returns `Ok(None)` without submitting anything when any round or any copy is one the
+    /// exchange does not carry, so the caller falls through to the group for the whole batch;
+    /// every rank decides that the same way, because the batch's slots and sizes are the same on
+    /// every rank.
+    ///
+    /// # Errors
+    /// A launch the driver refused, or a copy kernel whose grid overflowed.
+    #[cfg(all(feature = "cuda", feature = "rdma"))]
+    pub(super) fn slots_through_exchange_batch(
+        &self,
+        slots: u64,
+        bytes: usize,
+        count: usize,
+        rank: usize,
+        world: usize,
+        what: &str,
+    ) -> Result<Option<usize>, String> {
+        let Some(shared) =
+            crate::rdma_exchange::shared(self.cuda, world, rank, self.cubin_dir.as_deref())?
+        else {
+            return Ok(None);
+        };
+        let mut state = shared.lock().map_err(|_| {
+            format!("direct-RDMA exchange {what}: the exchange is poisoned by an earlier panic")
+        })?;
+        if count == 0 || bytes == 0 || bytes > state.row_cap() {
+            return Ok(None);
+        }
+        let mut first = None;
+        for i in 0..count {
+            let mine = slots + ((i * world + rank) * bytes) as u64;
+            let round = state
+                .stage(
+                    self.cuda,
+                    mine,
+                    bytes,
+                    rank,
+                    world,
+                    &format_args!("direct-RDMA exchange {what} round {i} of {count}"),
+                )
+                .map_err(|error| format!("direct-RDMA exchange {what}: {error}"))?;
+            first.get_or_insert(round);
+        }
+        let last = first
+            .ok_or_else(|| format!("direct-RDMA exchange {what}: no round was submitted"))?
+            .advanced(count as u64 - 1);
+        state.wait_round(self.cuda, &last, rank, world)?;
+        for i in 0..count {
+            state
+                .collect_slots(
+                    self.cuda,
+                    &first.expect("submitted"),
+                    slots + (i * world * bytes) as u64,
+                    bytes,
+                    rank,
+                    world,
+                )
+                .map_err(|error| format!("direct-RDMA exchange {what}: collect: {error}"))?;
+        }
+        drop(state);
+        self.collectives_in_flight.set(
+            self.collectives_in_flight
+                .get()
+                .saturating_add(u32::try_from(count).unwrap_or(u32::MAX)),
+        );
+        Ok(Some(count))
+    }
+
     #[cfg(all(feature = "cuda", feature = "rdma"))]
     pub(super) fn slots_through_exchange(
         &self,

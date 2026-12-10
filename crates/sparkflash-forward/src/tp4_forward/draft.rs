@@ -67,6 +67,9 @@ fn draft_fuse() -> bool {
 pub(super) fn draft_block() -> usize {
     crate::plan::active_draft_block()
 }
+/// The most drafts one pass takes: the buffer of every step's slots is sized for them.
+pub(super) const MAX_STEPS: usize = 8;
+
 /// The most sequences one draft pass serves (opt_draft's OD_MAX_SEQS).
 pub(super) const MAX_SEQS: usize = 16;
 /// The most a pass serves through opt_draft_markov_seqs (OD_SIMT_SEQS), whose per-sequence state
@@ -133,6 +136,8 @@ pub(super) struct CsMarkovKernels {
     pub(super) pick_jacobi_s0: Kernel,
     pub(super) pick_jacobi_wave: Kernel,
     pub(super) top2_cs: Option<Kernel>,
+    /// The fold that keeps every step's slots of one pass: `step_slots` holds the k gathers.
+    pub(super) fold_steps: Option<Kernel>,
     pub(super) pick_top2: Option<Kernel>,
 }
 
@@ -157,6 +162,8 @@ pub(super) struct CsMarkovState {
     pub(super) top2_out_ids: u64,
     pub(super) top2_out_probs: u64,
     pub(super) status: HostMapped,
+    /// Sequence g's six bf16 slots of step s at `step_slots + 12 * (s * MAX_SEQS + g)`.
+    pub(super) step_slots: u64,
 }
 
 /// One node in a D1 speculative token tree (parent index < self index strictly).
@@ -600,6 +607,9 @@ impl DSparkState {
             let top2_b2 = alloc(MAX_SEQS * chunks * 4)?;
             let top2_i2 = alloc(MAX_SEQS * chunks * 4)?;
             let top2_sum = alloc(MAX_SEQS * chunks * 4)?;
+            // Every step's six bf16 slots of one pass, one step a slice: the drafter's collectives
+            // are one round for them all rather than one a step.
+            let step_slots = alloc(MAX_STEPS * MAX_SEQS * 12)?;
             let top2_out_ids = alloc(MAX_SEQS * 8)?;
             let top2_out_probs = alloc(MAX_SEQS * 8)?;
             let status = cuda.alloc_host_mapped(16, &mut 0)?;
@@ -645,6 +655,7 @@ impl DSparkState {
                 top2_out_ids,
                 top2_out_probs,
                 status,
+                step_slots,
             })
         } else {
             None
@@ -1017,6 +1028,7 @@ fn load_draft_kernels(
                 pick_jacobi_s0: load("opt_draft_sm121.cubin", "opt_draft_pick_jacobi_s0")?,
                 pick_jacobi_wave: load("opt_draft_sm121.cubin", "opt_draft_pick_jacobi_wave")?,
                 top2_cs: load("opt_draft_sm121.cubin", "opt_draft_markov_top2_cs").ok(),
+                fold_steps: load("opt_draft_sm121.cubin", "opt_draft_markov_fold_steps_mma").ok(),
                 pick_top2: load("opt_draft_sm121.cubin", "opt_draft_pick_top2").ok(),
             })
         })
@@ -2087,7 +2099,90 @@ impl DeviceLayer<'_> {
         self.draft_logits(rows, draft, tail, (seqs, k, draft_block()))?;
         // [value, index, mass] per rank and block: 6 bf16 a block of the exchange.
         let slots = b.argmax_gather;
+        // The whole pass's gathers in one round. Each step's fold keeps its six slots in the
+        // step's own slice of the pass buffer, so the k gathers are one contiguous set and leave
+        // as one exchange rather than one per step (each of which is a stage kernel that rings a
+        // doorbell and then waits for the fabric to come back). The per-step picks then read the
+        // same bits, a slice apart.
+        let cs_state = draft.cs_markov.as_ref();
+        // Off with SPARKFLASH_DRAFT_BATCH_GATHER=0, which falls back to a stage round a step.
+        let batched = k > 1
+            && cs_state.is_some()
+            && draft
+                .kernels
+                .markov_cs
+                .as_ref()
+                .is_some_and(|kernels| kernels.fold_steps.is_some())
+            && !std::env::var_os("SPARKFLASH_DRAFT_BATCH_GATHER")
+                .is_some_and(|v| v == "0" || v == "off");
+        let mut batched = batched;
+        if batched {
+            // Reserve the `batch` argument out of the borrow checker's way: the slices are read
+            // below, the launch only needs their addresses.
+            let cs = draft.cs_markov.as_ref().expect("checked above");
+            let fold = draft
+                .kernels
+                .markov_cs
+                .as_ref()
+                .and_then(|kernels| kernels.fold_steps)
+                .expect("checked above");
+            for step in 0..k {
+                self.cuda.launch(
+                    fold,
+                    (chunks as u32, 1, 1),
+                    (512, 1, 1),
+                    &[
+                        draft.logits,
+                        draft.ids,
+                        draft_ids_stride() as u64,
+                        step as u64,
+                        draft.markov_head,
+                        draft.markov_embed,
+                        draft.block_max,
+                        draft.block_arg,
+                        vocab as u64,
+                        draft.block_sum,
+                        noise,
+                        seqs as u64,
+                        k as u64,
+                        (rank * vocab) as u64,
+                        cs.step_slots,
+                        draft.fold_done,
+                    ],
+                )?;
+            }
+            batched =
+                self.exchange_slots_batch(cs.step_slots, 6 * seqs, k, rank, "draft argmax gather")?;
+            if !batched {
+                return Err(
+                    "draft: the exchange declined a batch every rank sized the same".to_owned(),
+                );
+            }
+        }
         for step in 0..k {
+            if batched {
+                let cs = draft
+                    .cs_markov
+                    .as_ref()
+                    .expect("batched implies a cs state");
+                let peer = cs.step_slots + (step * world * seqs * 12) as u64;
+                self.cuda.launch(
+                    draft.kernels.pick_seqs,
+                    (seqs as u32, 1, 1),
+                    (32, 1, 1),
+                    &[
+                        peer,
+                        world as u64,
+                        vocab as u64,
+                        seqs as u64,
+                        draft.ids,
+                        draft_ids_stride() as u64,
+                        (draft_block() + 1) as u64,
+                        step as u64,
+                    ],
+                )?;
+                continue;
+            }
             if let Some(markov_fold) = draft.kernels.markov_fold_seqs_mma {
                 self.cuda.launch(
                     markov_fold,

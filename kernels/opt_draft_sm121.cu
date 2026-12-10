@@ -991,7 +991,11 @@ __device__ __forceinline__ void od_fold_warp(
 static_assert(OD_MARKOV_RANK % 32u == 0u, "the MMA spans are 32 values");
 static_assert(OD_LM_WARPS >= OD_MAX_SEQS, "every sequence folds in one warp");
 
-template <bool FUSE_FOLD>
+// FUSE_FOLD folds each sequence's chunks into `slots_out` as the last block of a step leaves.
+// SLOT_STRIDE, when non-zero, puts sequence g's slots of step s at `slots_out + 3 * (s * seqs + g)`
+// instead of `3 * g`, so every step's six bf16 slots of the whole step land in one buffer and go
+// out as one exchange round rather than one round a step.
+template <bool FUSE_FOLD, uint32_t SLOT_STRIDE = 0u>
 __device__ __forceinline__ void od_markov_seqs_mma_body(
     const float *__restrict__ logits_all,          // [seqs * rows_per_seq][vocab]
     const uint32_t *__restrict__ ids,
@@ -1120,7 +1124,9 @@ __device__ __forceinline__ void od_markov_seqs_mma_body(
                 done[step] = 0u;
             }
             if (warp < seqs) {
-                od_fold_warp(block_max, block_arg, block_sum, gridDim.x, warp, slots_out);
+                od_fold_warp(
+                    block_max, block_arg, block_sum, gridDim.x, warp,
+                    slots_out + (SLOT_STRIDE == 0u ? 0u : 3u * step * SLOT_STRIDE));
             }
         }
     }
@@ -1148,7 +1154,40 @@ extern "C" __global__ void __launch_bounds__(OD_LM_THREADS) opt_draft_markov_seq
         nullptr, nullptr);
 }
 
-#if defined(SPARK_INSTANCE_OPT_DRAFT_MARKOV_FOLD_SEQS_MMA_HIDDEN)
+#if defined(SPARK_INSTANCE_OPT_DRAFT_FOLD_SEQS_HIDDEN) && \
+    defined(SPARK_INSTANCE_OPT_DRAFT_MARKOV_FOLD_SEQS_MMA_HIDDEN)
+// The same fold, but each step's slots go to their own slice of a whole-step buffer: sequence g's
+// slots of the step are at `slots_out + 3 * (step * seqs + g)`, so the k steps' gathers are one
+// contiguous set and the caller exchanges them in one round (D7-lite's drafter batch).
+extern "C" __global__ void __launch_bounds__(OD_LM_THREADS) opt_draft_markov_fold_steps_mma(
+    const float *__restrict__ logits_all,
+    const uint32_t *__restrict__ ids,
+    const uint32_t ids_stride,
+    const uint32_t step,
+    const __nv_bfloat16 *__restrict__ markov_head,
+    const __nv_bfloat16 *__restrict__ markov_embed,
+    float *__restrict__ block_max,
+    uint32_t *__restrict__ block_arg,
+    const uint32_t vocab,
+    float *__restrict__ block_sum,
+    const uint32_t *__restrict__ params,
+    const uint32_t seqs,
+    const uint32_t rows_per_seq,
+    const uint32_t id_base,
+    uint32_t *__restrict__ slots_out,
+    uint32_t *__restrict__ done) {
+    OPT_PDL_ENTRY();
+    od_markov_seqs_mma_body<true, (uint32_t)OD_MAX_SEQS>(
+        logits_all, ids, ids_stride, step, markov_head, markov_embed,
+        block_max, block_arg, vocab, block_sum, params, seqs, rows_per_seq, id_base,
+        slots_out, done);
+}
+#endif
+
+#if defined(SPARK_INSTANCE_OPT_DRAFT_FOLD_SEQS_HIDDEN) && \
+    defined(SPARK_INSTANCE_OPT_DRAFT_MARKOV_SEQS_MMA_HIDDEN) && \
+    defined(SPARK_INSTANCE_OPT_DRAFT_MARKOV_SEQS_MMA_MARKOV_RANK)
+#define OD_MARKOV_RANK SPARK_INSTANCE_OPT_DRAFT_MARKOV_SEQS_MMA_MARKOV_RANK
 extern "C" __global__ void __launch_bounds__(OD_LM_THREADS) opt_draft_markov_fold_seqs_mma(
     const float *__restrict__ logits_all,
     const uint32_t *__restrict__ ids,

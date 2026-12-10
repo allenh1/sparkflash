@@ -731,6 +731,20 @@ markov_rank = 256
 
 [[instance]]
 source = "opt_draft_sm121.cu"
+entry = "opt_draft_markov_fold_steps_mma"
+cubin = "opt_draft_sm121"
+family = "drafter"
+format = "bf16"
+catalogue = "deepseek-mtp"
+hidden = 5120
+hc = 4
+taps = 3
+latent = 512
+window = 128
+markov_rank = 256
+
+[[instance]]
+source = "opt_draft_sm121.cu"
 entry = "opt_draft_fold_seqs"
 cubin = "opt_draft_sm121"
 family = "drafter"

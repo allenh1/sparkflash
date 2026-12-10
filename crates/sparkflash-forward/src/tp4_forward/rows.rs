@@ -8390,6 +8390,40 @@ impl DeviceLayer<'_> {
         Ok(())
     }
 
+    /// Enqueues `count` back-to-back slot exchanges of one `count`-bf16 slice each, laid out
+    /// rank-major per slice, through the direct-RDMA exchange's pipelined batch: [Self::exchange_slots]
+    /// nine times over would be nine stage/wait pairs, and the batch is one.
+    ///
+    /// Returns `Ok(false)` when the exchange cannot carry the batch (no exchange on this run, or a
+    /// slice wider than a round), leaving the caller to do it slot by slot. The decision is the
+    /// same on every rank, because `count` and the slice width are the step's shape.
+    #[cfg(all(feature = "cuda", feature = "rdma"))]
+    pub(super) fn exchange_slots_batch(
+        &self,
+        gather: u64,
+        count: usize,
+        batch: usize,
+        rank: usize,
+        what: &str,
+    ) -> Result<bool, String> {
+        if batch <= 1 {
+            return Ok(false);
+        }
+        let Some(reduce) = self.reduce else {
+            return Ok(false);
+        };
+        let handle = reduce
+            .0
+            .try_borrow_mut()
+            .map_err(|_| format!("{what}: the reduce handle is already borrowed"))?;
+        let (world, _) = handle.world_rank();
+        let taken = self
+            .slots_through_exchange_batch(gather, count * 2, batch, rank, world, what)?
+            .is_some();
+        drop(handle);
+        Ok(taken)
+    }
+
     /// [Self::exchange_slots] as one ring AllGather (the same bits in the same slots), for a bulk
     /// chunk's slots: the point-to-point sends of a 2K-row embedding slot take ~110 ms.
     pub(super) fn gather_slots(

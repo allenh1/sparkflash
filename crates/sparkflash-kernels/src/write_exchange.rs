@@ -104,6 +104,19 @@ pub struct Round {
 pub use crate::cuda_driver::ExchangeFence;
 
 impl Round {
+    /// The same round, with its sequence number advanced by `offset`.
+    ///
+    /// The exchange numbers its rounds consecutively, so a caller that submits `n` rounds back to
+    /// back and wants to wait for the last of them can name it without holding the intermediate
+    /// rounds: the wait kernel takes a round's number, not its row.
+    #[must_use]
+    pub fn advanced(&self, offset: u64) -> Self {
+        Self {
+            seq: self.seq + offset,
+            ..*self
+        }
+    }
+
     /// Builds the arrival-poll descriptor watched by `opt_rows_prefetch_l2` for this round.
     #[must_use]
     pub fn fence(&self, rank: usize, world: usize) -> ExchangeFence {
@@ -278,6 +291,47 @@ impl ExchangeState {
             return Err(error);
         }
         Ok(round)
+    }
+
+    /// Waits for `round`'s arrival without staging anything.
+    ///
+    /// A caller that submits `n` rounds back to back with [`Self::stage`] (each one pipelined
+    /// behind the last, so the fabric carries them all at once) can wait for the last of them
+    /// here - `round.advanced(n - 1)` - and read every row set afterwards. The rows are already
+    /// fenced and published; this is the same wait the stage kernel would have done, once.
+    ///
+    /// # Errors
+    /// A launch the driver refused.
+    pub fn wait_round(
+        &self,
+        cuda: &Cuda,
+        round: &Round,
+        rank: usize,
+        world: usize,
+    ) -> Result<(), String> {
+        cuda.launch(
+            self.kernel,
+            (1, 1, 1),
+            (STAGE_THREADS, 1, 1),
+            &[
+                0,
+                round.row,
+                0,
+                round.control,
+                rank as u64,
+                world as u64,
+                round.seq,
+                round.rails,
+                round.lengths,
+                round.length_ring,
+            ],
+        )
+        .map_err(|error| {
+            format!(
+                "direct-RDMA exchange: wait for round {}: {error}",
+                round.seq
+            )
+        })
     }
 
     /// A slot exchange's second half: copies every peer's `bytes` out of `round`'s row set into
