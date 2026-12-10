@@ -79,18 +79,40 @@ while preserving **100% bit-exactness** relative to single-row (`M = 1`) executi
 - **Design**: Verify BF16 exactness (`(bits & 0xFFFF) == 0`) at model open, store `fn_w` as BF16 and shift `<< 16` in registers; compile `rb4`/`rb6`/`rb8` variants of `post_partials_ranks` and lift the `n < 16` cap; fold `or_seam_tail` into the final finishing CTA of each row via atomic ticket (`s_last`).
 
 ### D6. Backbone Fusion Parity + Lossy-Licenced MXFP8 `main_proj` & MXFP4 Head in DSpark
-> **Status (2026-12-10):** **partly implemented** (`18d8c1af`), unmeasured. Done: the
-> shared expert's released arm (`opt_rows_shared_swiglu_fp8` + `fp8a` down) and the two
-> fused stage boundaries (`opt_rows_mhc_post_partials_ranks` consuming a deferred rank
-> sum, in place of `opt_sum_ranks_bf16` + `rows_post` + `rows_seam`). Each is guarded and
-> falls back to the exact old sequence. Still to come: sub-item 2 (`main_proj` in
-> `Fp8aBf16o` — the dense row form has no fp8 variant and the follow-on norm reads f32,
-> and the A traffic it saves is small against the `19.7 MB` weight) and sub-item 3 (the
-> MXFP4 head — no MXFP4 head kernel exists, so it needs new CUDA, and it is the item that
-> carries most of the target: `~370 µs` of the `-1.2 to -1.6 ms/step`).
-> The window is staged: `/tmp/d6_window.sh` runs baseline and D6 alternately (A/B/A/B) on
-> the side ports over 8 diverse prompts, then the forward test suite, then restores
-> production from the recorded launch.
+> **Status (2026-12-10): implemented, MEASURED A REGRESSION, gated off by default**
+> (`18d8c1af`, `69561d5a`, `bd11edc1`).
+>
+> **Measured (`/tmp/sf_d6/20261210T004336Z`, four ranks, 8 diverse prompts, greedy, the same
+> binary pair A/B/A/B and a third pair with the fusions disabled):**
+>
+> | arm | tok/s | accept | step |
+> |---|---|---|---|
+> | `a1-base` / `a2-base` | 79.51 / 79.46 | 2.7434 | 34.82 / 34.78 ms |
+> | `b1-d6` / `b2-d6` | 54.68 / 54.69 | 1.5378 | 28.27 / 28.25 ms |
+> | `c1/c2-d6-nofp4` | 55.61 / 55.63 | 1.6057 | 29.11 / 29.15 ms |
+>
+> **`-31.2%` end to end.** The step really is cheaper (34.8 -> 28.3 ms, the fusions do
+> remove work), but the drafter's acceptance collapses from `2.743` to `1.538` tokens a
+> verify step, and that costs more than the step saves. Emitted text is **byte-identical on
+> all 8 prompts**, so speculation is still lossless and the target path is untouched: the
+> entire loss is the draft's. The MXFP4 head is not the cause (with it 54.68, without it
+> 55.62 — it costs 1.7% on its own); the fusions are.
+>
+> The post fusion is meant to be bit-identical to the `opt_sum_ranks_bf16` + `rows_post` +
+> `rows_seam` sequence it replaces, so an acceptance change means either it is not, or the
+> shared expert's MXFP8 arm is what moves the numbers. **They need bisecting apart** — that
+> is the next window: `SPARKFLASH_DRAFT_FUSE=1` with the shared-expert arm reverted
+> separates them in one run.
+>
+> Both now default **off**, so a default build runs the pre-D6 sequence exactly. The MXFP4
+> head flipped from opt-out to opt-in (`SPARKFLASH_DRAFT_HEAD_FP4=1`) because four bits a
+> weight value drafted worse than the bytes it saved.
+>
+> Built and standing by (all reachable only with the switches above): the MXFP4 head
+> (`opt_draft_head_fp4t` + `opt_mma_head_fp4t_f32o`, new CUDA, `~88 MB/rank`), the shared
+> expert's fused arm, and the two fused stage boundaries. Sub-item 2 (`main_proj` in
+> `Fp8aBf16o`) is still not done: the dense row form has no fp8 variant, the follow-on norm
+> reads f32, and the traffic it would save is small against the `19.7 MB` weight.
 - **Target impact**: `-1.4 to -1.9 ms/step`.
 - **Observation**: `draft.rs` (`draft_seed`, `draft_stages`, `draft_head`) still runs unfused `row_norm + quantise_bf16`, `rope + draft_kv`, `attn + inv_rope`, `wo_a (Bf16aBf16o) + quantise_bf16`, `swiglu_released + F32aF32o shared down`, `opt_sum_ranks_bf16 + rows_post + rows_seam`, and `F32aF32o` on `main_proj` (`19.7 MB/rank`). Meanwhile `draft_head_logits` streams `165.5 MB/rank` of FP8 head weights (`opt_mma_head_fp8t_f32o`, `759.7 µs/step`).
 - **Design**:
