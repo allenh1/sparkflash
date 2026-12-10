@@ -331,6 +331,29 @@ pub struct DeviceOutcome {
     /// Leading prompt tokens whose state the previous request left on the device (the shared
     /// prefix), so the prefill skipped them.
     pub cached_tokens: usize,
+    /// Drafting wall time summed over the request's decode steps (ms).
+    pub draft_ms: f64,
+    /// Per-step verify-side phase sums over the request (ms): embedding gather enqueue, tree +
+    /// Engram plan, 40-layer verify + LM head (to host pick), and Engram disk read wait.
+    pub phase_ms: [f64; 4],
+}
+
+impl DeviceOutcome {
+    /// Prints the per-step phase split once a request with decode steps completes.
+    pub fn log_phase(&self) {
+        let ph = &self.phase_ms;
+        if (self.draft_ms > 0.0 || ph.iter().any(|ms| *ms > 0.0)) && self.steps > 0 {
+            let steps = self.steps as f64;
+            println!(
+                "sparkflash serve: device_phase draft_ms_per_step={:.2} gather_ms_per_step={:.2} plan_ms_per_step={:.2} verify_head_ms_per_step={:.2} engram_wait_ms_per_step={:.2}",
+                self.draft_ms / steps,
+                ph[0] / steps,
+                ph[1] / steps,
+                ph[2] / steps,
+                ph[3] / steps,
+            );
+        }
+    }
 }
 
 /// Rank 0's decisions for one scheduler tick: the same on every rank.
@@ -393,13 +416,6 @@ pub trait DeviceLink: Send {
     /// after a failed step may never return (a faulted context, a collective whose peers have
     /// gone), so a serving link ends the process from here rather than after it.
     fn fail(&mut self, _error: &str) {}
-
-    /// Tells the link's peers that this epoch is over, when a stopped driver leaves them running.
-    ///
-    /// The leader's link carries it: 0 closes the workers' epoch the way a clean end does, so a
-    /// driver that is stopped (and replaced) does not take the workers with it. A link with no
-    /// peers does nothing.
-    fn end(&self) {}
 }
 
 static LINK: Mutex<Option<Box<dyn DeviceLink>>> = Mutex::new(None);
@@ -409,17 +425,6 @@ pub fn install(link: Box<dyn DeviceLink>) {
     *LINK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(link);
-}
-
-/// Tells the installed link that the epoch is over: see [DeviceLink::end]. Nothing when no link
-/// is installed.
-pub fn end_epoch() {
-    let link = LINK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(link) = link.as_ref() {
-        link.end();
-    }
 }
 
 /// Whether a link is installed (the next device epoch serves through it).

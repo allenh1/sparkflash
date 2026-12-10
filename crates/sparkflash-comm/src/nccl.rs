@@ -567,9 +567,6 @@ type AllGatherFn = unsafe extern "C" fn(
     NcclCommHandle,
     CudaStream,
 ) -> c_int;
-/// `ncclBcast(void *buff, size_t count, ncclDataType_t, int root, ncclComm_t, cudaStream_t)`.
-type BcastFn =
-    unsafe extern "C" fn(*mut c_void, usize, c_int, c_int, NcclCommHandle, CudaStream) -> c_int;
 type GroupFn = unsafe extern "C" fn() -> c_int;
 /// `ncclSend(const void *, size_t, ncclDataType_t, int peer, ncclComm_t, cudaStream_t)`.
 type SendFn =
@@ -631,8 +628,6 @@ struct RawApi {
     comm_split: Option<*mut c_void>,
     /// Optional: `ncclReduceScatter`, for the bulk prefill's sequence-parallel seams.
     reduce_scatter: Option<*mut c_void>,
-    /// Optional: `ncclBcast`, for the row pass's rank-sum broadcast.
-    broadcast: Option<*mut c_void>,
 }
 
 /// A loaded NCCL library plus its resolved entry points.
@@ -702,7 +697,6 @@ impl NcclApi {
             recv: loader.symbol("ncclRecv"),
             comm_split: loader.symbol("ncclCommSplit"),
             reduce_scatter: loader.symbol("ncclReduceScatter"),
-            broadcast: loader.symbol("ncclBcast"),
         };
         Ok(Self {
             loader,
@@ -1079,42 +1073,6 @@ impl NcclApi {
     ///
     /// # Errors
     /// Returns NcclError::Call when NCCL refuses the enqueue.
-    /// Enqueues one bf16 broadcast from `root` on a raw communicator handle: every rank's
-    /// `buffer` ends with the root's `count` values.
-    ///
-    /// # Safety
-    /// Same contract as [Self::enqueue_all_reduce_bf16], with one buffer and a root's index.
-    pub(crate) unsafe fn enqueue_broadcast_bf16(
-        &self,
-        handle: NcclCommHandle,
-        buffer: *mut c_void,
-        count: usize,
-        root: c_int,
-        stream: CudaStream,
-    ) -> Result<(), NcclError> {
-        let raw = self.raw.broadcast.ok_or(NcclError::MissingSymbol {
-            library: self.loader.library_name().to_owned(),
-            symbol: "ncclBcast",
-        })?;
-        // SAFETY: the caller upholds the handle, pointer and stream contract documented above.
-        let result = unsafe {
-            let function: BcastFn = std::mem::transmute(raw);
-            function(
-                buffer,
-                count,
-                NcclDataType::Bfloat16 as c_int,
-                root,
-                handle,
-                stream,
-            )
-        };
-        if result == NCCL_SUCCESS {
-            Ok(())
-        } else {
-            Err(self.call_error("ncclBcast", result))
-        }
-    }
-
     pub(crate) unsafe fn enqueue_all_reduce_bf16(
         &self,
         handle: NcclCommHandle,

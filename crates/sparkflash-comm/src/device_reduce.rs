@@ -854,44 +854,6 @@ impl RunReduce {
     ///
     /// # Errors
     /// As reduce_bf16.
-    /// One broadcast of `bytes` of layer bytes from `root` (ncclBcast): every rank's `buffer`
-    /// ends with the root's bytes, enqueued on `stream`. `bytes` must be a multiple of two.
-    ///
-    /// # Safety
-    /// `buffer` must point to at least `bytes` bytes on every rank's device, `stream` must belong
-    /// to this communicator's context, and every rank must call it with the same root and length.
-    ///
-    /// # Errors
-    /// NcclError::Call when the library refuses the enqueue.
-    pub unsafe fn broadcast_bytes(
-        &mut self,
-        stream: u64,
-        buffer: u64,
-        bytes: usize,
-        root: usize,
-    ) -> Result<(), NcclError> {
-        let count = bytes / 2;
-        let _ = payload_bytes(count)?;
-        // SAFETY: the caller upholds the device-address and stream contract documented above.
-        unsafe {
-            self.api.enqueue_broadcast_bf16(
-                self.comm,
-                buffer as *mut c_void,
-                count,
-                root as std::ffi::c_int,
-                stream as CudaStream,
-            )
-        }
-    }
-
-    /// One all-reduce of `rows` rows (each `count` bf16 values) in a single NCCL group.
-    ///
-    /// # Safety
-    /// As reduce_bf16: every rank must pass the same count and rows, and the spans must hold
-    /// `rows * count` bf16 values on the device.
-    ///
-    /// # Errors
-    /// As reduce_bf16.
     pub unsafe fn reduce_bf16_rows(
         &mut self,
         stream: u64,

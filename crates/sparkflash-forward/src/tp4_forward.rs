@@ -11877,12 +11877,6 @@ struct DeviceLayer<'a> {
     /// (Self::enable_prefill_sp; SPARKFLASH_PREFILL_SP=0 turns it off), or None: every rank runs
     /// every row's.
     prefill_sp: Option<usize>,
-    /// The row pass's own high-priority stream, opened with the bulk one so a decode step's one
-    /// broadcast a layer has a stream of its own: its wait is a stream wait, not a host sync,
-    /// and the next layer's launches do not queue behind it on the run's stream.
-    slice_comm: Option<sparkflash_kernels::cuda_driver::SideStream>,
-    /// The event the run's stream waits on to read what a slice broadcast delivered.
-    slice_mark: Option<sparkflash_kernels::cuda_driver::StreamEvent>,
     /// The typed weights the stages need, resolved once at open through WEIGHT_NAMES.
     weights: LayerWeights,
     /// Every layer's mHC seam weights, resolved once at open from `weights` (same table, one path).
@@ -13351,8 +13345,6 @@ impl<'a> DeviceLayer<'a> {
             embed_table: None,
             bulk_comm: None,
             prefill_sp: None,
-            slice_comm: None,
-            slice_mark: None,
             rope_kernel: (rope_module, rope_kernel),
             max_positions,
             sequence_rows,
@@ -14034,149 +14026,6 @@ impl<'a> DeviceLayer<'a> {
     /// Returns `Ok(false)` when the run did not select the exchange or the slot is larger than a
     /// round carries, so the caller falls through to the group; every rank decides the same way,
     /// because the selection and the slot size are the same on every rank.
-    /// [`Self::slots_through_exchange`] over `count` slot exchanges of `bytes` each, submitted back
-    /// to back under one lock and waited for once.
-    ///
-    /// A round's stage kernel rings its doorbell and then waits for the peers, and a slot exchange
-    /// launches that kernel once per slot. Nine of them a step means nine waits, each one a
-    /// dispatch that does nothing while the fabric carries a few tens of bytes - ~180 launch/wait
-    /// pairs a step, most of the host time the drafter spends. Here the slots are pipelined instead:
-    /// every round's row is copied into its own row set and its doorbell rung (each wait kernel
-    /// launched on the stream runs behind the last, so the rounds reach the fabric one after
-    /// another immediately), and then one more stage launch waits for the last round's arrival.
-    /// The wait is the same kernel: with a zero row and zero length it copies nothing, rings no
-    /// doorbell and polls exactly as it does for a real round.
-    ///
-    /// Returns `Ok(None)` without submitting anything when any round or any copy is one the
-    /// exchange does not carry, so the caller falls through to the group for the whole batch;
-    /// every rank decides that the same way, because the batch's slots and sizes are the same on
-    /// every rank.
-    ///
-    /// # Errors
-    /// A launch the driver refused, or a copy kernel whose grid overflowed.
-    #[cfg(all(feature = "cuda", feature = "rdma"))]
-    /// The world and this rank, for the slice broadcasts. A run with one rank is "already summed".
-    #[allow(dead_code)]
-    pub(super) fn slice_world(&self) -> Result<(usize, usize), String> {
-        let reduce = self
-            .reduce
-            .ok_or_else(|| "layer device: the run carries no reduce handle".to_owned())?;
-        let handle = reduce
-            .0
-            .try_borrow()
-            .map_err(|_| "layer device: the run's reduce handle is already borrowed".to_owned())?;
-        Ok(handle.world_rank())
-    }
-
-    /// One broadcast of `count * 2` bytes of one row from `root` on the slice's own stream: every
-    /// rank ends with the root's words, and the run's stream waits on the slice before its next
-    /// read, so the host never waits.
-    ///
-    /// This is the row pass's one collective a layer: every rank's rows sum to the same network
-    /// at the FFN seam (a rank's tail rows never enter another's sum), so rank 0's delta is the one
-    /// every rank needs, and the layer's own multiply by the world recovers the sum - the same
-    /// bits the all-reduce gave, one hop instead of two.
-    ///
-    /// # Errors
-    /// A run without the slice stream or a reduce handle, or an enqueue the library refused.
-    pub(super) fn broadcast_slice(
-        &self,
-        stage: &'static str,
-        buffer: u64,
-        bytes: usize,
-        root: usize,
-    ) -> Result<(), String> {
-        let comm = self
-            .slice_comm
-            .as_ref()
-            .ok_or_else(|| format!("layer device stage {stage}: no slice stream"))?;
-        let reduce = self.reduce.ok_or_else(|| {
-            format!("layer device stage {stage}: the run carries no reduce handle")
-        })?;
-        let mut handle = reduce.0.try_borrow_mut().map_err(|_| {
-            format!("layer device stage {stage}: the run's reduce handle is already borrowed")
-        })?;
-        self.cuda.side_follow_run(comm)?;
-        // SAFETY: the caller's buffer holds the row on every rank, the slice stream belongs to
-        // this run's context, and every rank queues the same broadcast with the same root and
-        // length in the same order (the step's shape is the same on every rank).
-        unsafe { handle.broadcast_bytes(comm.raw(), buffer, bytes, root) }
-            .map_err(|error| format!("layer device stage {stage}: {error}"))?;
-        let mark = self
-            .slice_mark
-            .as_ref()
-            .ok_or_else(|| format!("layer device stage {stage}: no slice mark"))?;
-        self.cuda
-            .side_mark(comm, mark)
-            .map_err(|error| format!("layer device stage {stage}: {error}"))?;
-        self.cuda
-            .run_wait(mark)
-            .map_err(|error| format!("layer device stage {stage}: {error}"))?;
-        self.collectives_in_flight
-            .set(self.collectives_in_flight.get().saturating_add(1));
-        Ok(())
-    }
-    #[cfg(all(feature = "cuda", feature = "rdma"))]
-    pub(super) fn slots_through_exchange_batch(
-        &self,
-        slots: u64,
-        bytes: usize,
-        count: usize,
-        rank: usize,
-        world: usize,
-        what: &str,
-    ) -> Result<Option<usize>, String> {
-        let Some(shared) =
-            crate::rdma_exchange::shared(self.cuda, world, rank, self.cubin_dir.as_deref())?
-        else {
-            return Ok(None);
-        };
-        let mut state = shared.lock().map_err(|_| {
-            format!("direct-RDMA exchange {what}: the exchange is poisoned by an earlier panic")
-        })?;
-        if count == 0 || bytes == 0 || bytes > state.row_cap() {
-            return Ok(None);
-        }
-        let mut first = None;
-        for i in 0..count {
-            let mine = slots + ((i * world + rank) * bytes) as u64;
-            let round = state
-                .stage(
-                    self.cuda,
-                    mine,
-                    bytes,
-                    rank,
-                    world,
-                    &format_args!("direct-RDMA exchange {what} round {i} of {count}"),
-                )
-                .map_err(|error| format!("direct-RDMA exchange {what}: {error}"))?;
-            first.get_or_insert(round);
-        }
-        let last = first
-            .ok_or_else(|| format!("direct-RDMA exchange {what}: no round was submitted"))?
-            .advanced(count as u64 - 1);
-        state.wait_round(self.cuda, &last, rank, world)?;
-        for i in 0..count {
-            state
-                .collect_slots(
-                    self.cuda,
-                    &first.expect("submitted"),
-                    slots + (i * world * bytes) as u64,
-                    bytes,
-                    rank,
-                    world,
-                )
-                .map_err(|error| format!("direct-RDMA exchange {what}: collect: {error}"))?;
-        }
-        drop(state);
-        self.collectives_in_flight.set(
-            self.collectives_in_flight
-                .get()
-                .saturating_add(u32::try_from(count).unwrap_or(u32::MAX)),
-        );
-        Ok(Some(count))
-    }
-
     #[cfg(all(feature = "cuda", feature = "rdma"))]
     pub(super) fn slots_through_exchange(
         &self,
@@ -14584,17 +14433,6 @@ impl<'a> DeviceLayer<'a> {
     /// their communicator: a child of the run's on SPARKFLASH_BULK_CTAS CTAs (default 8; 0 keeps
     /// the parent's 64, which starve the chunk computing under the all-reduce). Every rank opens it
     /// at the same point of setup.
-    /// The row pass's own stream ([Self::slice_comm]): opened with the bulk one, and before it
-    /// on any arm that does not open the bulk stream, so a decode step's broadcast a layer never
-    /// shares the run's stream.
-    fn open_slice_comm(&mut self) -> Result<(), String> {
-        if self.slice_comm.is_none() {
-            self.slice_comm = Some(self.cuda.side_stream_urgent()?);
-            self.slice_mark = Some(self.cuda.stream_event()?);
-        }
-        Ok(())
-    }
-
     fn open_bulk_comm(&mut self) -> Result<(), String> {
         if self.bulk_comm.is_some() {
             return Ok(());
@@ -19493,10 +19331,6 @@ fn run_forward_loop(
                 dflare: drafter.as_ref().and_then(draft::DraftState::dflare_lane),
             })?;
         }
-        // The row pass's own stream: opened here, on every rank, whether or not the bulk half
-        // opens one, so the rank-sum broadcast a decode layer has a stream its next layer does
-        // not queue behind.
-        device.open_slice_comm()?;
         // More bulk states, so SPARKFLASH_PREFILL_WAYS chunks of a long prompt (default 3) run
         // together, their collectives under each other's launches (SPARKFLASH_PREFILL_PAIR=0 or
         // WAYS=1: one chunk at a time). Their seams split over the ranks by rows unless

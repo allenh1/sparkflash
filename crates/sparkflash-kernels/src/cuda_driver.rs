@@ -1182,6 +1182,14 @@ pub fn stage_timing_set_rows(rows: usize) {
 pub fn stage_timing_forward(phase: &'static str, rows: usize) {
     // The counter moves inside the update, so a run with the probe off leaves it where it was.
     update_scope(|scope| {
+        static ATEXIT: std::sync::Once = std::sync::Once::new();
+        ATEXIT.call_once(|| {
+            extern "C" fn ledger_at_exit() {
+                print_stage_timing_if_armed();
+            }
+            // SAFETY: the handler captures nothing and only prints the armed ledger once.
+            unsafe { libc::atexit(ledger_at_exit) };
+        });
         scope.phase = phase;
         scope.step = FORWARD_STEP.fetch_add(1, Ordering::Relaxed);
         scope.rows = rows;

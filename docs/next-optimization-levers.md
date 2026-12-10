@@ -409,10 +409,10 @@ Auditing the `D1`–`D4`, `D5`, and `D7` measurements against the kernel sources
 > form.** The tree-validation design below was built and proven correct (the fused top-2 Jacobi
 > matches the exhaustive reference bit-for-bit on device,
 > `d11_fused_top2_and_warmstart_jacobi_match_reference`), but it does not pay on GB10 and is
-> **not on by default**. What shipped is the half that does: `DepthPolicy::verify_depth` reads the
-> drafted chain's joint probability, and the depth policy now fills the room a verify row leaves
-> instead of only trimming. See
-> [Measured & Reverted: `D11`/`D12` tree verification](#measured--reverted-d11d12-tree-verification-2026-12-09--2026-12-10-80-cluster).
+> **not on by default**. `DepthPolicy::verify_depth` was later removed during the 2026-12-10
+> audit: `DepthPolicy::depth` already compounds calibrated joint probabilities via `self.chain`,
+> and the committed `verify_depth` was a literal no-op (`ceiling.max(deepest)` with `deepest <= ceiling`).
+> See [Measured & Reverted: `D11`/`D12` tree verification](#measured--reverted-d11d12-tree-verification-2026-12-09--2026-12-10-80-cluster).
 
 - **Problem observed in `nsys_tree_r0`**: Expanding `c=1` verification from `~3.1` linear rows (`D2+D4`, `30.86 ms/step`) to `~4.3–5.2` tree rows (`34.51–37.29 ms/step`) added **`+3.6 to +6.4 ms/step`**, driven almost entirely by disjoint routed MoE experts (`opt_moe_gate_up_dedup` + `opt_moe_down_dedup` = `17.84 ms/step` summed).
 - **Design**: Replace the fixed `max_nodes = 7` / static `min_joint = 0.18` threshold with **online marginal throughput pricing**: add candidate tree node $u$ (sorted by $P_{\text{joint}}(u)$) iff
@@ -489,15 +489,37 @@ buys its tokens at exactly the price it pays for them, and every arm above lands
 default, as the substrate a wider-`m16` verification (see `D1`) would need; `SPARKFLASH_DRAFT_FUSED_TOP2=0`
 disables the fused top-2 capture.
 
-What **did** ship is the half of `D12` that prices rows the policy already queues.
-`DepthPolicy::verify_depth` (`crates/sparkflash-model/src/speculation.rs`) reads the drafted chain's
-joint probability - five drafts at `0.8` are a third of a chain, whatever the record says - and cuts
-the chain where the room one more row leaves stops paying it. It never narrows below what
-[`DepthPolicy::depth`] chose, so a confident drafter keeps every draft it earned. On the suite it
-removes `~1.1` of the `4.25` verify rows and `~3.0 ms` of the `34.9 ms` step for `~0.24` accepted
-tokens, which nets out at `-0.4%` to `+0.7%` median against a `±0.2%` baseline spread - it buys
-headroom on the prompts that were over-verifying (`prose`, `code`, `dialog`, `summary` each gain
-`~2%`) and gives it back on the ones that were not (`list`, `sql`, `translate`). It is left in as
-an instrument: `SPARKFLASH_DRAFT_HEAD_FP4=1` on top of it (`78.64/86.06/113.42/67.18/75.87/110.79/80.40/64.25`
-tok/s, `8/8` parity) does not move the median either, so the lever for the next step is not the
-depth rule but the `~3.3 ms` a verify row costs the routed MoE.
+On re-audit (2026-12-10), `DepthPolicy::verify_depth` was removed: `DepthPolicy::depth` already
+compounds calibrated joint probabilities via `self.chain` and stops when marginal gain falls below
+`rate * row_ms`; the `b1-r2` cut (`vrows 4.25 -> 3.25`, `-0.36%`) came only from clamping the floor
+to a hardcoded `0.55`, and the committed `verify_depth` had flipped `.min(deepest)` to
+`.max(deepest)` (making it a literal no-op). `DepthPolicy::depth` is used directly.
+
+### Audit & Reverts (2026-12-10)
+
+A forensic audit of commits landed after `2c54d015` identified and removed four flawed changes:
+
+1. **Rank-sum rule (`0ff5682f`, `a2d0ee0d`, `a9eaaab0`) — reverted**:
+   - `spec_layers_gathered_funnel` called `rows_post_rank_sum` unconditionally after Layer 39,
+     which ran a second `rows_post` reading stale `b.moe_reduced` into `b.stream` on every decode
+     step even when `SPARKFLASH_SLICE` was unset. That silently corrupted target outputs (collapsing
+     the 8-prompt suite from `79.87 tok/s, accept=2.743` to `57.32 tok/s, accept=1.442`) and
+     invalidated all measurements taken after `10:51 UTC` (`SLICE`, `LANES`, `DECODE_CONCAT`,
+     `FP4` rerun, `PREFILL_BULK_MIN`, `notree`, `sweep_phase`).
+   - `SPARKFLASH_SLICE=sum` itself never executed (`rank_sum_rule` required `rows.bulk.is_none()`
+     and `prefill_sp.is_none()`, both false in `tp4-serve`) and is mathematically invalid for TP=4
+     (distinct per-rank FFN partial sums cannot be replaced by broadcasting two ranks).
+2. **Batched drafter gather (`35df403f`) — reverted**:
+   - Dead at `c=1` (DeepSeek single-stream decode uses `draft_head` / `markov_cs` Jacobi, never
+     `draft_blocks`). On `c > 1`, it launched all `k` sequential Markov steps before exchanging or
+     picking `draft.ids`, overflowed `cs.step_slots` by `4x`, mismatched kernel vs exchange buffer
+     layouts, and passed round `0` to `collect_slots` for every step.
+3. **Leader `End` frame hack (`c5f5b47e`) — reverted**:
+   - Called `end_epoch()` before `device_chain::run` rather than on shutdown and wrote raw ASCII
+     `b"end"` instead of a framed `ControlMessage::End`.
+4. **`DepthPolicy::verify_depth` (`e68dba61`) — removed**:
+   - Redundant with `DepthPolicy::depth` and committed as a no-op (`ceiling.max(deepest)`).
+5. **`device_phase` telemetry — fixed**:
+   - Exposed `draft_ms` alongside `phase_ms` on `DeviceOutcome` and corrected the labels to
+     `draft_ms_per_step`, `gather_ms_per_step`, `plan_ms_per_step`, `verify_head_ms_per_step`,
+     `engram_wait_ms_per_step`.

@@ -74,9 +74,6 @@ const BINS: usize = CALIBRATION_EDGES.len() + 1;
 /// takes over once it has evidence. Eight is enough to move a bin's calibration off the prior and
 /// small enough that the exploration costs a sequence a few rows at most.
 const EXPLORATION_STEPS: f64 = 8.0;
-/// The draft confidence the calibration prior is pinned at while the bins are unlearned: a
-/// branch at this probability is what one more verify row has to beat before it is queued.
-const MIN_BRANCH_CONFIDENCE: f32 = 0.55;
 
 /// How many of the k drafts a step verifies. Adaptive picks the depth d that maximises
 ///
@@ -194,39 +191,6 @@ impl DepthPolicy {
         let b = Self::bin(p);
         ((self.accepted[b] + CALIBRATION_PRIOR * f64::from(p)) / (self.seen[b] + CALIBRATION_PRIOR))
             .clamp(0.0, 1.0)
-    }
-
-    /// How many of the drafts behind the anchor this step should verify, once the drafted chain's
-    /// joint probability is known.
-    ///
-    /// [`Self::depth`] answers from the record alone. The chain's joint probability is a signal
-    /// the record never sees per step: a drafter that answers "the, and, of" with the same
-    /// confidence at every width still compounds 0.8 five times to 0.33, and a step that verifies
-    /// five such rows pays five rows for a third of a chain. This rule cuts the chain at the
-    /// first draft whose joint probability falls below the room one more row leaves -
-    /// `rate * row_ms` tokens of throughput, or the calibration prior while the bins are still
-    /// unlearned - and never returns fewer than [`Self::depth`] leaves, so a confident drafter is
-    /// never narrowed below what its record already supports.
-    #[must_use]
-    pub fn verify_depth(&self, probs: &[f32]) -> usize {
-        let ceiling = self.depth(probs);
-        if !self.adaptive || ceiling <= 1 {
-            return ceiling;
-        }
-        let floor = (self.rate_tokens_per_ms() * self.cost.row_ms)
-            .max(self.calibrated_prob(MIN_BRANCH_CONFIDENCE));
-        // The joint probability of the drafts so far, as the answer the room one more row leaves
-        // would price it: the deepest width whose chain still pays for itself.
-        let mut joint = 1.0f64;
-        let mut deepest = 1;
-        for (i, p) in probs.iter().take(ceiling).enumerate() {
-            joint *= f64::from(p.clamp(0.0, 1.0));
-            if joint < floor {
-                break;
-            }
-            deepest = i + 1;
-        }
-        ceiling.max(deepest).min(probs.len().max(1))
     }
 
     fn bin(p: f32) -> usize {
@@ -467,34 +431,6 @@ mod tests {
         assert_eq!(policy.depth(&[0.01; 5]), 3);
         let policy = DepthPolicy::adaptive(5, COST).with_min_depth(9);
         assert_eq!(policy.depth(&[0.01; 5]), 5);
-    }
-
-    #[test]
-    fn verify_depth_never_narrows_the_record_and_fills_the_room_a_row_leaves() {
-        let mut policy = DepthPolicy::adaptive(5, COST);
-        // A confident chain keeps the depth the record chose.
-        assert_eq!(policy.verify_depth(&[0.97; 5]), policy.depth(&[0.97; 5]));
-        // A flat chain compounds: five drafts at 0.8 are a third of a chain, and the rule
-        // answers with the widest chain the room one more row leaves still pays for.
-        let flat = [0.8f32; 5];
-        let room = policy.rate_tokens_per_ms() * policy.cost.row_ms;
-        let mut joint = 1.0f64;
-        let mut widest = 1;
-        for (i, _) in flat.iter().enumerate() {
-            joint *= 0.8;
-            if joint < room.max(policy.calibrated_prob(0.55)) {
-                break;
-            }
-            widest = i + 1;
-        }
-        assert_eq!(policy.verify_depth(&flat), policy.depth(&flat).max(widest));
-        // A record that asks for a shallower step than the chain supports still gets that step.
-        let mut narrow = DepthPolicy::adaptive(5, COST);
-        narrow.observe(&[0.99, 0.99, 0.01, 0.01, 0.01], 3, 1);
-        assert!(narrow.verify_depth(&[0.99; 5]) >= narrow.depth(&[0.99; 5]));
-        // A pinned floor is still honoured.
-        policy = policy.with_min_depth(3);
-        assert!(policy.verify_depth(&flat) >= 3);
     }
 
     #[test]

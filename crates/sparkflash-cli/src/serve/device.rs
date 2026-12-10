@@ -39,11 +39,11 @@
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
-use std::net::{SocketAddr, TcpStream};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
@@ -1129,8 +1129,6 @@ struct ControlWriters {
     /// By worker rank (rank 0's is None): the frames its thread writes, in order.
     queues: Vec<Option<mpsc::Sender<Arc<[u8]>>>>,
     threads: Vec<std::thread::JoinHandle<()>>,
-    /// Every rank's writer after shutdown, kept so [Self::end] can still reach the workers.
-    streams: Vec<Arc<Mutex<Option<TcpStream>>>>,
 }
 
 impl ControlWriters {
@@ -1138,29 +1136,16 @@ impl ControlWriters {
     fn start(hub: Tp4ControlHub) -> Result<Self, String> {
         let mut queues = Vec::new();
         let mut threads = Vec::new();
-        let mut streams = Vec::new();
         for (rank, stream) in hub.streams.into_iter().enumerate() {
-            let Some(stream) = stream else {
+            let Some(mut stream) = stream else {
                 queues.push(None);
-                streams.push(Arc::new(Mutex::new(None)));
                 continue;
             };
-            let shared =
-                Arc::new(Mutex::new(Some(stream.try_clone().map_err(|error| {
-                    format!("rank {rank} control clone: {error}")
-                })?)));
-            let writer_stream = Arc::clone(&shared);
-            streams.push(shared);
             let (queue, frames) = mpsc::channel::<Arc<[u8]>>();
             let thread = std::thread::Builder::new()
                 .name(format!("sparkflash-ctl-r{rank}"))
                 .spawn(move || {
                     use std::io::Write as _;
-                    // Rethreaded onto the shared socket so [ControlWriters::end] can reach the
-                    // worker after this thread has stopped.
-                    let Some(mut stream) = writer_stream.lock().ok().and_then(|mut slot| slot.take()) else {
-                        return;
-                    };
                     for frame in frames {
                         if let Err(error) = stream.write_all(&frame).and_then(|()| stream.flush()) {
                             eprintln!(
@@ -1169,47 +1154,12 @@ impl ControlWriters {
                             exit_now(1);
                         }
                     }
-                    if let Ok(mut slot) = writer_stream.lock() {
-                        *slot = Some(stream);
-                    }
                 })
                 .map_err(|error| format!("rank {rank} control writer: {error}"))?;
             queues.push(Some(queue));
             threads.push(thread);
         }
-        Ok(Self {
-            queues,
-            threads,
-            streams,
-        })
-    }
-
-    /// Ends every worker's epoch: writes an `End` straight down each socket, on no thread that a
-    /// queue or a join can have stopped.
-    ///
-    /// A rank 0 that stops normally (SIGTERM, the driver's queue closed) closes its sockets after
-    /// the workers have left the epoch, and a worker's own leader watch treats that close as the
-    /// clean end. A rank 0 that is killed stops no other way: its sockets close with it, and every
-    /// worker's leader watch does what it is for - ends the worker - taking the group's ranks out
-    /// from under whoever restarts it. An operator stopping only rank 0 while the workers keep
-    /// running is not something this loop can tell apart from a crash, so the frame is the
-    /// difference: a stopped rank 0 says End, and the workers stay up to be led by the next one.
-    fn end(&self) {
-        use std::io::Write as _;
-        let frame = b"end";
-        for (rank, slot) in self.streams.iter().enumerate() {
-            let Ok(mut slot) = slot.lock() else {
-                continue;
-            };
-            let Some(stream) = slot.as_mut() else {
-                continue;
-            };
-            if let Err(error) = stream.write_all(frame).and_then(|()| stream.flush()) {
-                eprintln!(
-                    "sparkflash serve: rank {rank} end frame: {error}; the worker will see the close instead"
-                );
-            }
-        }
+        Ok(Self { queues, threads })
     }
 
     /// Queues `frame` for worker `rank`.
@@ -1403,10 +1353,6 @@ impl DeviceLink for HubLink {
     /// `/health` turns 503 and new requests are refused; the requests still on the device and the
     /// ones queued for it get the error; then the process exits (the workers follow when the
     /// control channel closes).
-    fn end(&self) {
-        self.control.end();
-    }
-
     fn fail(&mut self, error: &str) {
         self.health.fail(error);
         eprintln!(
@@ -1668,12 +1614,6 @@ unsafe fn epoch_env(device: &DeviceServeOptions) {
 }
 
 /// Runs one rank of the device serving group until its epoch ends.
-/// The device ledger a profiling run armed, for the comm layer's exits: a rank that loses a
-/// worker prints what it measured before it leaves, whichever route reached the exit.
-fn print_armed_ledger() {
-    sparkflash_kernels::cuda_driver::print_stage_timing_if_armed();
-}
-
 pub(super) fn run(
     options: &ServeOptions,
     tp4: &Tp4ServeOptions,
@@ -1681,7 +1621,6 @@ pub(super) fn run(
 ) -> ExitCode {
     // SAFETY: no thread has been started yet, so nothing reads the environment concurrently.
     unsafe { epoch_env(device) };
-    sparkflash_comm::control::install_stage_ledger(print_armed_ledger);
     if let Err(message) = device.boot_check(options.checkpoint.as_deref(), tp4.world_size) {
         eprintln!("sparkflash serve: {message}");
         return ExitCode::from(EXIT_REFUSED);
@@ -1753,9 +1692,6 @@ pub(super) fn run(
             return ExitCode::from(EXIT_REFUSED);
         }
     }
-    // Before this process goes: a leader that is stopped leaves its workers running, and they
-    // hear it as End rather than as the close that would end them.
-    crate::device_link::end_epoch();
     let code = crate::device_chain::run(args.into_iter());
     eprintln!("sparkflash serve: the device loop ended; the server cannot answer, exiting");
     code
@@ -1981,30 +1917,6 @@ mod tests {
             serve_tokenizer(Some(flag.clone()), Some(dir.path())),
             Ok(flag)
         );
-    }
-
-    #[test]
-    fn a_stopped_leader_tells_its_workers_the_epoch_ended() {
-        use std::io::Read as _;
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let client = TcpStream::connect(listener.local_addr().expect("address")).expect("connect");
-        let (mut worker, _) = listener.accept().expect("accept");
-        let hub = Tp4ControlHub {
-            streams: vec![None, Some(client)],
-            world: 2,
-            ready: true,
-        };
-        let mut control = ControlWriters::start(hub).expect("writers");
-        // A stopping leader writes End down the socket itself, after every writer thread has
-        // stopped and every queue is gone: the worker hears the epoch's end, not a close.
-        control.close();
-        control.end();
-        let mut got = [0u8; 3];
-        worker
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("timeout");
-        worker.read_exact(&mut got).expect("the worker reads End");
-        assert_eq!(&got, b"end");
     }
 
     #[test]
