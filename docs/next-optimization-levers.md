@@ -680,3 +680,31 @@ before `~3.1 ms` of RDMA round-trip latency and attention/sync work (`~29 ms` ph
   - `ctx~512`: `76.56 → 77.87 tok/s` (`+1.31 tok/s`, 100% text parity)
   - `ctx~2048`: `75.29 → 77.32 tok/s` (`+2.03 tok/s`, 100% text parity)
   - `ctx~8192`: `94.59 → 95.95 tok/s` (`+1.36 tok/s`, 100% text parity)
+
+### Closed Probes (`2026-12-10`, `.80:18000`)
+
+- **`D15` existing MMA flags**: `SPARKFLASH_ROUTER_MMA_MIN=1` (`77.08 tok/s`, `0/8` parity),
+  `SPARKFLASH_MOE_DEDUP_MMA=gu` (`76.42 tok/s`, `0/8`), `SPARKFLASH_MOE_DEDUP_MMA=1` (`75.34 tok/s`, `0/8`) vs
+  `80.70 tok/s` (`8/8`) baseline — closed.
+- **`D16` existing wave-balance flags**: `SPARKFLASH_DECODE_N8=1` (`80.57`), `+CONCAT_N16=1` (`80.15`),
+  `+PREFETCH_WQB=0` (`80.61`) vs `80.65 tok/s` (`8/8`) — neutral/slightly slower, closed.
+- **`D20` `hc_*_fn` BF16 compaction**: Verified directly in checkpoint shards (`layers.*.hc_{attn,ffn}_fn`:
+  `99.999%` of entries have nonzero low-16 mantissa bits) — lossless BF16 widening is non-viable.
+- **`D21` INT4/MXFP4 target LM head Cauchy-Schwarz screen**: Measured exact `||w - w_hat||_2` on `head.weight`
+  (`INT8` med `0.1025`, `2*bound≈3.1` logits vs `INT4`/`MXFP4` med `1.03–1.86`, `2*bound≈31–56` logits) — bound
+  exceeds logit dynamic range and defeats exact screening, closed.
+
+### `D14b` Fused Top-2 + Markov-Warm-Started Jacobi Collapse — Landed (On by Default)
+
+- Wired the existing compiled `opt_draft_base_logits_topk`, `opt_draft_pick_jacobi_s0_top2`,
+  `opt_draft_pick_jacobi_wave_top2`, and `opt_draft_markov_top2_cs` kernels in
+  `crates/sparkflash-forward/src/tp4_forward/draft.rs` (keeping `draft_tree_expand`'s exact D1 tree policy,
+  without D11's regressive OPT-Tree; `SPARKFLASH_DRAFT_FUSED_TOP2=0` disables) and bumped `argmax_gather`
+  in `rows.rs` to hold `GATHER_WORLD * 72 * 4` bytes.
+- Eliminates the redundant `draft_tree_expand` `bound + top2_cs + RDMA AllGather + pick_top2` pass and
+  warm-starts Jacobi Wave 1 with exact `markov_head_full · markov_embed` over top-8 base logits per rank.
+- Measured A/B/A on `.80:18000` (`d14b_aba_20261210T161805Z`, `8/8` bit-exact parity + `3/3` `ctx_bench` parity):
+  - `a1-off` / `a2-off` (`SPARKFLASH_DRAFT_FUSED_TOP2=0`): `79.81` / `80.48 tok/s` (`prose 79.74`, `step 34.37 ms`)
+  - `b-d14b` (default ON): **`80.89 tok/s`** (`+0.41 tok/s`, every prompt 8/8 faster: **`prose 80.19 tok/s`**,
+    `code 84.44`, `math 113.91`, `sql 112.00`, `step 34.19 ms`, `accept 2.7144`, `vrows 4.15`)
+  - `ctx_bench`: `ctx~512` `77.68 → 77.72`, `ctx~2048` `77.13 → 77.22`, `ctx~8192` `95.87 → 95.81` (`3/3` parity).

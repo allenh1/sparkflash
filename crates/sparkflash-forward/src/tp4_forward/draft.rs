@@ -134,6 +134,9 @@ pub(super) struct CsMarkovKernels {
     pub(super) pick_jacobi_wave: Kernel,
     pub(super) top2_cs: Option<Kernel>,
     pub(super) pick_top2: Option<Kernel>,
+    pub(super) base_topk: Option<Kernel>,
+    pub(super) pick_jacobi_s0_top2: Option<Kernel>,
+    pub(super) pick_jacobi_wave_top2: Option<Kernel>,
 }
 
 /// Device buffers for D2 Cauchy-Schwarz certified Markov shortlist, Jacobi collapse, and D1 tree.
@@ -157,6 +160,7 @@ pub(super) struct CsMarkovState {
     pub(super) top2_out_ids: u64,
     pub(super) top2_out_probs: u64,
     pub(super) status: HostMapped,
+    pub(super) top2_valid: Cell<bool>,
 }
 
 /// One node in a D1 speculative token tree (parent index < self index strictly).
@@ -331,6 +335,7 @@ pub(super) struct DSparkState {
     pub(super) main_proj: (u64, u64),
     pub(super) main_norm: u64,
     pub(super) head_norm: u64,
+    pub(super) markov_head_full: u64,
     pub(super) markov_head: u64,
     pub(super) markov_embed: u64,
     /// `[R_MAX][draft_taps()][dim]` f32: the rows' taps, written by the rows step's tap hook.
@@ -557,8 +562,9 @@ impl DSparkState {
         // tensors, as the host reference derives them; the stage is the plan's, not the released
         // model's three-stage index.
         let last = crate::plan::mtp_last_stage()?;
-        let markov_head = ptr(crate::plan::mtp_claim(last, "markov_head.head.weight").to_owned())?
-            + (device.tp_rank * vocab * markov_rank() * 2) as u64;
+        let markov_head_full =
+            ptr(crate::plan::mtp_claim(last, "markov_head.head.weight").to_owned())?;
+        let markov_head = markov_head_full + (device.tp_rank * vocab * markov_rank() * 2) as u64;
         let (head_fp8, head_fp8_ready) = if let Some((codes, scales)) =
             shared_head_fp8t.filter(|_| drafter.head_fp8() && drafter.head_tiled())
         {
@@ -655,6 +661,7 @@ impl DSparkState {
                 top2_out_ids,
                 top2_out_probs,
                 status,
+                top2_valid: Cell::new(false),
             })
         } else {
             None
@@ -668,6 +675,7 @@ impl DSparkState {
             main_proj: (main_proj_tiled, proj_scales),
             main_norm: ptr("mtp.0.main_norm.weight".to_owned())?,
             head_norm: ptr(crate::plan::mtp_claim(last, "norm.weight").to_owned())?,
+            markov_head_full,
             markov_head,
             markov_embed,
             taps: alloc(r * draft_taps() * dim * 4)?,
@@ -757,6 +765,7 @@ impl DSparkState {
             main_proj: (0, 0),
             main_norm: 0,
             head_norm,
+            markov_head_full: 0,
             markov_head: 0,
             markov_embed: 0,
             taps: alloc(4)?,
@@ -1048,6 +1057,14 @@ fn load_draft_kernels(
                 pick_jacobi_wave: load("opt_draft_sm121.cubin", "opt_draft_pick_jacobi_wave")?,
                 top2_cs: load("opt_draft_sm121.cubin", "opt_draft_markov_top2_cs").ok(),
                 pick_top2: load("opt_draft_sm121.cubin", "opt_draft_pick_top2").ok(),
+                base_topk: load("opt_draft_sm121.cubin", "opt_draft_base_logits_topk").ok(),
+                pick_jacobi_s0_top2: load("opt_draft_sm121.cubin", "opt_draft_pick_jacobi_s0_top2")
+                    .ok(),
+                pick_jacobi_wave_top2: load(
+                    "opt_draft_sm121.cubin",
+                    "opt_draft_pick_jacobi_wave_top2",
+                )
+                .ok(),
             })
         })
         .ok();
@@ -3328,6 +3345,9 @@ impl DeviceLayer<'_> {
         (sampler, index0): (&super::sample::Sampler, usize),
     ) -> Result<Drafts, String> {
         self.draft_logits(rows, draft, tail, (1, k, 0))?;
+        if let Some(cs_s) = draft.cs_markov.as_ref() {
+            cs_s.top2_valid.set(false);
+        }
         let vocab = crate::plan::vocab_per_rank();
         let chunks = crate::tp4_tail::chunks_per_rank();
         let (inv_t, seed) = sampler.draft_noise();
@@ -3440,7 +3460,280 @@ impl DeviceLayer<'_> {
                         ],
                     )
                 };
-                if use_jacobi {
+                let use_fused_top2 = use_jacobi
+                    && draft.markov_head_full != 0
+                    && !std::env::var_os("SPARKFLASH_DRAFT_FUSED_TOP2")
+                        .is_some_and(|v| v == "0" || v == "off");
+                if let (
+                    true,
+                    Some(top2_cs),
+                    Some(base_topk),
+                    Some(pick_s0_top2),
+                    Some(pick_wave_top2),
+                ) = (
+                    use_fused_top2,
+                    cs_k.top2_cs,
+                    cs_k.base_topk,
+                    cs_k.pick_jacobi_s0_top2,
+                    cs_k.pick_jacobi_wave_top2,
+                ) {
+                    let extra_steps = (k - 2).min(4);
+                    let stride_u32 = 5 + 16 * extra_steps;
+                    self.cuda.launch(
+                        cs_k.bound,
+                        (chunks as u32, 1, 1),
+                        (512, 1, 1),
+                        &[
+                            draft.logits,
+                            cs_s.row_steps,
+                            draft.ids,
+                            cs_s.head_norm,
+                            cs_s.embed_norm,
+                            noise,
+                            vocab as u64,
+                            1,
+                            (rank * vocab) as u64,
+                            cs_s.chunk_b_val,
+                            cs_s.chunk_b_arg,
+                            cs_s.chunk_lb,
+                            extra_steps as u64,
+                            1,
+                            cs_s.extra_b_val,
+                            cs_s.extra_b_arg,
+                        ],
+                    )?;
+                    self.cuda.launch(
+                        top2_cs,
+                        (chunks as u32, 1, 1),
+                        (512, 1, 1),
+                        &[
+                            draft.logits,
+                            cs_s.row_steps,
+                            draft.ids,
+                            draft.markov_head,
+                            draft.markov_embed,
+                            cs_s.head_norm,
+                            cs_s.embed_norm,
+                            cs_s.chunk_b_val,
+                            cs_s.chunk_b_arg,
+                            cs_s.chunk_lb,
+                            vocab as u64,
+                            noise,
+                            1,
+                            (rank * vocab) as u64,
+                            tail_margin_bits,
+                            cs_s.top2_b1,
+                            cs_s.top2_i1,
+                            cs_s.top2_b2,
+                            cs_s.top2_i2,
+                            cs_s.top2_sum,
+                            cs_s.extra_slots,
+                            draft.fold_done,
+                            0,
+                        ],
+                    )?;
+                    self.cuda.launch(
+                        base_topk,
+                        (1, 1, 1),
+                        (256, 1, 1),
+                        &[
+                            cs_s.extra_b_val,
+                            cs_s.extra_b_arg,
+                            chunks as u64,
+                            extra_steps as u64,
+                            cs_s.extra_slots,
+                            gather + (rank * stride_u32 * 4) as u64,
+                        ],
+                    )?;
+                    self.exchange_slots(
+                        gather,
+                        stride_u32 * 2,
+                        rank,
+                        "draft jacobi s0 top2 gather",
+                    )?;
+                    self.cuda.launch(
+                        pick_s0_top2,
+                        (1, 1, 1),
+                        (256, 1, 1),
+                        &[
+                            gather,
+                            world as u64,
+                            vocab as u64,
+                            stride_u32 as u64,
+                            extra_steps as u64,
+                            draft.markov_head_full,
+                            draft.markov_embed,
+                            draft.ids,
+                            probs,
+                            cs_s.top2_out_ids,
+                            cs_s.top2_out_probs,
+                            cs_s.row_tokens,
+                            cs_s.row_steps + 4,
+                            cs_s.step_params,
+                            noise,
+                        ],
+                    )?;
+                    let wave_rows = 1 + extra_steps;
+                    let wave_steps_ptr = cs_s.row_steps + 4;
+                    self.cuda.launch(
+                        cs_k.bound,
+                        (chunks as u32, 1, 1),
+                        (512, 1, 1),
+                        &[
+                            draft.logits,
+                            wave_steps_ptr,
+                            cs_s.row_tokens,
+                            cs_s.head_norm,
+                            cs_s.embed_norm,
+                            cs_s.step_params,
+                            vocab as u64,
+                            wave_rows as u64,
+                            (rank * vocab) as u64,
+                            cs_s.chunk_b_val,
+                            cs_s.chunk_b_arg,
+                            cs_s.chunk_lb,
+                            0,
+                            0,
+                            cs_s.extra_b_val,
+                            cs_s.extra_b_arg,
+                        ],
+                    )?;
+                    self.cuda.launch(
+                        top2_cs,
+                        (chunks as u32, 1, 1),
+                        (512, 1, 1),
+                        &[
+                            draft.logits,
+                            wave_steps_ptr,
+                            cs_s.row_tokens,
+                            draft.markov_head,
+                            draft.markov_embed,
+                            cs_s.head_norm,
+                            cs_s.embed_norm,
+                            cs_s.chunk_b_val,
+                            cs_s.chunk_b_arg,
+                            cs_s.chunk_lb,
+                            vocab as u64,
+                            cs_s.step_params,
+                            wave_rows as u64,
+                            (rank * vocab) as u64,
+                            tail_margin_bits,
+                            cs_s.top2_b1,
+                            cs_s.top2_i1,
+                            cs_s.top2_b2,
+                            cs_s.top2_i2,
+                            cs_s.top2_sum,
+                            gather + (rank * 20 * wave_rows) as u64,
+                            draft.fold_done,
+                            1,
+                        ],
+                    )?;
+                    self.exchange_slots(
+                        gather,
+                        wave_rows * 10,
+                        rank,
+                        "draft jacobi wave top2 gather",
+                    )?;
+                    self.cuda.launch(
+                        pick_wave_top2,
+                        (1, 1, 1),
+                        (32, 1, 1),
+                        &[
+                            gather,
+                            world as u64,
+                            vocab as u64,
+                            wave_rows as u64,
+                            1,
+                            cs_s.row_tokens,
+                            draft.ids,
+                            probs,
+                            cs_s.top2_out_ids,
+                            cs_s.top2_out_probs,
+                            cs_s.status.device().0,
+                        ],
+                    )?;
+                    self.cuda.synchronize()?;
+                    let mut st_bytes = [0u8; 4];
+                    cs_s.status.read_at(0, &mut st_bytes)?;
+                    let next_step = (u32::from_le_bytes(st_bytes) as usize).clamp(2, k);
+                    for step in next_step..k {
+                        let row_steps_ptr = cs_s.row_steps + (step * 4) as u64;
+                        let tok_ptr = draft.ids + (step * 4) as u64;
+                        self.cuda.launch(
+                            cs_k.bound,
+                            (chunks as u32, 1, 1),
+                            (512, 1, 1),
+                            &[
+                                draft.logits,
+                                row_steps_ptr,
+                                tok_ptr,
+                                cs_s.head_norm,
+                                cs_s.embed_norm,
+                                noise,
+                                vocab as u64,
+                                1,
+                                (rank * vocab) as u64,
+                                cs_s.chunk_b_val,
+                                cs_s.chunk_b_arg,
+                                cs_s.chunk_lb,
+                                0,
+                                0,
+                                cs_s.extra_b_val,
+                                cs_s.extra_b_arg,
+                            ],
+                        )?;
+                        self.cuda.launch(
+                            top2_cs,
+                            (chunks as u32, 1, 1),
+                            (512, 1, 1),
+                            &[
+                                draft.logits,
+                                row_steps_ptr,
+                                tok_ptr,
+                                draft.markov_head,
+                                draft.markov_embed,
+                                cs_s.head_norm,
+                                cs_s.embed_norm,
+                                cs_s.chunk_b_val,
+                                cs_s.chunk_b_arg,
+                                cs_s.chunk_lb,
+                                vocab as u64,
+                                noise,
+                                1,
+                                (rank * vocab) as u64,
+                                tail_margin_bits,
+                                cs_s.top2_b1,
+                                cs_s.top2_i1,
+                                cs_s.top2_b2,
+                                cs_s.top2_i2,
+                                cs_s.top2_sum,
+                                gather + (rank * 20) as u64,
+                                draft.fold_done,
+                                step as u64,
+                            ],
+                        )?;
+                        self.exchange_slots(gather, 10, rank, "draft argmax top2 gather")?;
+                        self.cuda.launch(
+                            pick_wave_top2,
+                            (1, 1, 1),
+                            (32, 1, 1),
+                            &[
+                                gather,
+                                world as u64,
+                                vocab as u64,
+                                1,
+                                step as u64,
+                                cs_s.row_tokens,
+                                draft.ids,
+                                probs,
+                                cs_s.top2_out_ids,
+                                cs_s.top2_out_probs,
+                                cs_s.status.device().0,
+                            ],
+                        )?;
+                    }
+                    cs_s.top2_valid.set(true);
+                } else if use_jacobi {
                     let extra_steps = (k - 2).min(4);
                     let stride_u32 = 3 + 2 * extra_steps;
                     self.cuda.launch(
@@ -3844,93 +4137,96 @@ impl DeviceLayer<'_> {
         let vocab = crate::plan::vocab_per_rank();
         let chunks = crate::tp4_tail::chunks_per_rank();
         let (inv_t, seed) = sampler.draft_noise();
-        let mut parent_tokens = Vec::with_capacity(seqs);
-        parent_tokens.push(anchor);
-        parent_tokens.extend_from_slice(&drafts[..seqs - 1]);
-        let tok_bytes: Vec<u8> = parent_tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
-        self.cuda
-            .copy_htod(&Deviceptr(cs_s.row_tokens), &tok_bytes)?;
-        let mut p_words = Vec::with_capacity(seqs * 4);
-        for _ in 0..seqs {
-            p_words.extend_from_slice(&[
-                inv_t as u32,
-                seed as u32,
-                (seed >> 32) as u32,
-                index0 as u32,
-            ]);
-        }
-        let p_bytes: Vec<u8> = p_words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        self.cuda
-            .copy_htod(&Deviceptr(cs_s.step_params), &p_bytes)?;
         let gather = rows.b.argmax_gather;
         let tail_margin_bits = u64::from(10.0f32.to_bits());
-        self.cuda.launch(
-            cs_k.bound,
-            (chunks as u32, 1, 1),
-            (512, 1, 1),
-            &[
-                draft.logits,
-                cs_s.row_steps,
-                cs_s.row_tokens,
-                cs_s.head_norm,
-                cs_s.embed_norm,
-                cs_s.step_params,
-                vocab as u64,
-                seqs as u64,
-                (rank * vocab) as u64,
-                cs_s.chunk_b_val,
-                cs_s.chunk_b_arg,
-                cs_s.chunk_lb,
-                0,
-                0,
-                cs_s.extra_b_val,
-                cs_s.extra_b_arg,
-            ],
-        )?;
-        self.cuda.launch(
-            top2_cs,
-            (chunks as u32, 1, 1),
-            (512, 1, 1),
-            &[
-                draft.logits,
-                cs_s.row_steps,
-                cs_s.row_tokens,
-                draft.markov_head,
-                draft.markov_embed,
-                cs_s.head_norm,
-                cs_s.embed_norm,
-                cs_s.chunk_b_val,
-                cs_s.chunk_b_arg,
-                cs_s.chunk_lb,
-                vocab as u64,
-                cs_s.step_params,
-                seqs as u64,
-                (rank * vocab) as u64,
-                tail_margin_bits,
-                cs_s.top2_b1,
-                cs_s.top2_i1,
-                cs_s.top2_b2,
-                cs_s.top2_i2,
-                cs_s.top2_sum,
-                gather + (rank * seqs * 20) as u64,
-                draft.fold_done,
-                (MAX_SEQS - 1) as u64,
-            ],
-        )?;
-        self.exchange_slots(gather, seqs * 10, rank, "draft tree top2")?;
-        self.cuda.launch(
-            pick_top2,
-            (seqs as u32, 1, 1),
-            (32, 1, 1),
-            &[
-                gather,
-                world as u64,
-                vocab as u64,
-                seqs as u64,
-                cs_s.top2_out_ids,
-                cs_s.top2_out_probs,
-            ],
-        )?;
+        let use_cached_top2 = cs_s.top2_valid.replace(false);
+        if !use_cached_top2 {
+            let mut parent_tokens = Vec::with_capacity(seqs);
+            parent_tokens.push(anchor);
+            parent_tokens.extend_from_slice(&drafts[..seqs - 1]);
+            let tok_bytes: Vec<u8> = parent_tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
+            self.cuda
+                .copy_htod(&Deviceptr(cs_s.row_tokens), &tok_bytes)?;
+            let mut p_words = Vec::with_capacity(seqs * 4);
+            for _ in 0..seqs {
+                p_words.extend_from_slice(&[
+                    inv_t as u32,
+                    seed as u32,
+                    (seed >> 32) as u32,
+                    index0 as u32,
+                ]);
+            }
+            let p_bytes: Vec<u8> = p_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            self.cuda
+                .copy_htod(&Deviceptr(cs_s.step_params), &p_bytes)?;
+            self.cuda.launch(
+                cs_k.bound,
+                (chunks as u32, 1, 1),
+                (512, 1, 1),
+                &[
+                    draft.logits,
+                    cs_s.row_steps,
+                    cs_s.row_tokens,
+                    cs_s.head_norm,
+                    cs_s.embed_norm,
+                    cs_s.step_params,
+                    vocab as u64,
+                    seqs as u64,
+                    (rank * vocab) as u64,
+                    cs_s.chunk_b_val,
+                    cs_s.chunk_b_arg,
+                    cs_s.chunk_lb,
+                    0,
+                    0,
+                    cs_s.extra_b_val,
+                    cs_s.extra_b_arg,
+                ],
+            )?;
+            self.cuda.launch(
+                top2_cs,
+                (chunks as u32, 1, 1),
+                (512, 1, 1),
+                &[
+                    draft.logits,
+                    cs_s.row_steps,
+                    cs_s.row_tokens,
+                    draft.markov_head,
+                    draft.markov_embed,
+                    cs_s.head_norm,
+                    cs_s.embed_norm,
+                    cs_s.chunk_b_val,
+                    cs_s.chunk_b_arg,
+                    cs_s.chunk_lb,
+                    vocab as u64,
+                    cs_s.step_params,
+                    seqs as u64,
+                    (rank * vocab) as u64,
+                    tail_margin_bits,
+                    cs_s.top2_b1,
+                    cs_s.top2_i1,
+                    cs_s.top2_b2,
+                    cs_s.top2_i2,
+                    cs_s.top2_sum,
+                    gather + (rank * seqs * 20) as u64,
+                    draft.fold_done,
+                    (MAX_SEQS - 1) as u64,
+                ],
+            )?;
+            self.exchange_slots(gather, seqs * 10, rank, "draft tree top2")?;
+            self.cuda.launch(
+                pick_top2,
+                (seqs as u32, 1, 1),
+                (32, 1, 1),
+                &[
+                    gather,
+                    world as u64,
+                    vocab as u64,
+                    seqs as u64,
+                    cs_s.top2_out_ids,
+                    cs_s.top2_out_probs,
+                ],
+            )?;
+        }
         let mut id_bytes = vec![0u8; seqs * 8];
         let mut pr_bytes = vec![0u8; seqs * 8];
         self.cuda

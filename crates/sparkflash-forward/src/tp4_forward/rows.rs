@@ -1769,7 +1769,7 @@ impl RowsState {
             lm_block_arg: alloc(R_MAX * chunks * 4)?,
             lm_value: alloc(R_MAX * 4)?,
             lm_index: alloc(R_MAX * 4)?,
-            argmax_gather: alloc(GATHER_WORLD * R_MAX * 8)?,
+            argmax_gather: alloc((GATHER_WORLD * R_MAX * 8).max(GATHER_WORLD * 72 * 4))?,
             lm_picks: alloc(R_MAX * 8)?,
             row_ids: alloc(r * 4)?,
             row_tab: alloc(GROUP_TAB_AT + GROUP_SLOTS * R_MAX * 16)?,
