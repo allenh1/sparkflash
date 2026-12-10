@@ -83,6 +83,8 @@
     !defined(SPARK_INSTANCE_OPT_DRAFT_PICK_JACOBI_WAVE_HIDDEN) && \
     !defined(SPARK_INSTANCE_OPT_DRAFT_MARKOV_TOP2_CS_HIDDEN) && \
     !defined(SPARK_INSTANCE_OPT_DRAFT_PICK_TOP2_HIDDEN) && \
+    !defined(SPARK_INSTANCE_OPT_DRAFT_LOGITS_TOPK_HIDDEN) && \
+    !defined(SPARK_INSTANCE_OPT_DRAFT_LOGITS_RESCORE_HIDDEN) && \
     !defined(SPARK_INSTANCE_OPT_DRAFT_TAPS_4096H2C2T_SM121_HIDDEN)
 #error "opt_draft_sm121.cu: no instance macros; every shape is an argument from kernels/instances.toml"
 #endif
@@ -2017,6 +2019,149 @@ extern "C" __global__ void opt_draft_pick_top2(
     out_probs[2u * g] = 1.0f / mass;
     out_probs[2u * g + 1u] = (i2 == 0xffffffffu) ? 0.0f : (__expf(b2 - b1) / mass);
 }
+#endif
+
+// ---------------------------------------------------------------------------------------------
+// D14: Exact BF16 top-K rescoring after MXFP4 draft head screening.
+// ---------------------------------------------------------------------------------------------
+
+#if defined(SPARK_INSTANCE_OPT_DRAFT_LOGITS_TOPK_HIDDEN)
+extern "C" __global__ void __launch_bounds__(512) opt_draft_logits_topk(
+    const float *__restrict__ logits_all, // [n][vocab]
+    const uint32_t vocab,
+    const uint32_t k_max,                 // <= 128
+    uint32_t *__restrict__ out_idx,       // [n][k_max]
+    uint32_t *__restrict__ out_count) {   // [n]
+    OPT_PDL_ENTRY();
+    const uint32_t row = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+    const float *logits = logits_all + (uint64_t)row * vocab;
+
+    float local_max = -3.402823466e38f;
+    for (uint32_t idx = tid; idx < vocab; idx += 512u) {
+        const float v = logits[idx];
+        if (isfinite(v) && v > local_max) local_max = v;
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, o));
+    }
+    __shared__ float s_wmax[16];
+    __shared__ float s_max;
+    if (lane == 0u) s_wmax[warp] = local_max;
+    __syncthreads();
+    if (warp == 0u) {
+        float v = (lane < 16u) ? s_wmax[lane] : -3.402823466e38f;
+#pragma unroll
+        for (int o = 8; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+        if (lane == 0u) s_max = v;
+    }
+    __syncthreads();
+    if (s_max <= -3.0e38f) {
+        if (tid == 0u) out_count[row] = 0u;
+        return;
+    }
+
+    __shared__ uint32_t s_hist[64];
+    __shared__ uint32_t s_cut_bin;
+    __shared__ uint32_t s_strict_cum;
+    __shared__ uint32_t s_fill;
+    __shared__ uint32_t s_cut_fill;
+    if (tid < 64u) s_hist[tid] = 0u;
+    __syncthreads();
+
+    for (uint32_t idx = tid; idx < vocab; idx += 512u) {
+        const float v = logits[idx];
+        if (isfinite(v)) {
+            const float gap = s_max - v;
+            if (gap < 15.75f) {
+                const uint32_t b = gap <= 0.0f ? 0u : min(63u, (uint32_t)(gap * 4.0f));
+                atomicAdd(&s_hist[b], 1u);
+            }
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        uint32_t cum = 0u, cut = 64u, strict = 0u;
+        for (uint32_t b = 0u; b < 64u; ++b) {
+            const uint32_t c = s_hist[b];
+            if (cum + c >= k_max) {
+                cut = b;
+                strict = cum;
+                break;
+            }
+            cum += c;
+        }
+        if (cut == 64u) strict = cum;
+        s_cut_bin = cut;
+        s_strict_cum = strict;
+        s_fill = 0u;
+        s_cut_fill = 0u;
+    }
+    __syncthreads();
+
+    uint32_t *dst = out_idx + (uint64_t)row * k_max;
+    for (uint32_t idx = tid; idx < vocab; idx += 512u) {
+        const float v = logits[idx];
+        if (isfinite(v)) {
+            const float gap = s_max - v;
+            if (gap >= 15.75f) continue;
+            const uint32_t b = gap <= 0.0f ? 0u : min(63u, (uint32_t)(gap * 4.0f));
+            if (b < s_cut_bin) {
+                const uint32_t pos = atomicAdd(&s_fill, 1u);
+                if (pos < s_strict_cum) dst[pos] = idx;
+            } else if (b == s_cut_bin && s_cut_bin < 64u) {
+                const uint32_t pos2 = atomicAdd(&s_cut_fill, 1u);
+                const uint32_t slot = s_strict_cum + pos2;
+                if (slot < k_max) dst[slot] = idx;
+            }
+        }
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        const uint32_t cut_taken = (s_cut_bin < 64u) ? min(s_cut_fill, k_max - s_strict_cum) : 0u;
+        out_count[row] = min(k_max, min(s_fill, s_strict_cum) + cut_taken);
+    }
+}
+#endif
+
+#if defined(SPARK_INSTANCE_OPT_DRAFT_LOGITS_RESCORE_HIDDEN)
+#define OD_RESCORE_HIDDEN SPARK_INSTANCE_OPT_DRAFT_LOGITS_RESCORE_HIDDEN
+extern "C" __global__ void __launch_bounds__(256) opt_draft_logits_rescore(
+    const __nv_bfloat16 *__restrict__ a,           // [n][a_tok_stride]
+    const __nv_bfloat16 *__restrict__ head_weight, // [vocab][hidden]
+    const uint32_t *__restrict__ cand_idx,         // [n][k_max]
+    const uint32_t *__restrict__ cand_count,       // [n]
+    float *__restrict__ logits_all,                // [n][vocab]
+    const uint32_t vocab,
+    const uint32_t k_max,
+    const uint64_t a_tok_stride) {
+    OPT_PDL_ENTRY();
+    const uint32_t cand = blockIdx.x;
+    const uint32_t row = blockIdx.y;
+    if (cand >= cand_count[row]) return;
+    const uint32_t tok = cand_idx[(uint64_t)row * k_max + cand];
+    if (tok >= vocab) return;
+    const uint4 *ap = reinterpret_cast<const uint4 *>(a + (uint64_t)row * a_tok_stride);
+    const uint4 *wp = reinterpret_cast<const uint4 *>(head_weight + (uint64_t)tok * OD_RESCORE_HIDDEN);
+    float acc = 0.0f;
+    for (uint32_t i = threadIdx.x; i < (OD_RESCORE_HIDDEN >> 3); i += 256u) {
+        acc = opt_dot8_fma(__ldg(wp + i), ap[i], acc);
+    }
+    acc = od_warp_sum(acc);
+    __shared__ float s_w[8];
+    if ((threadIdx.x & 31u) == 0u) s_w[threadIdx.x >> 5] = acc;
+    __syncthreads();
+    if (threadIdx.x == 0u) {
+        float total = 0.0f;
+        for (uint32_t w = 0u; w < 8u; ++w) total += s_w[w];
+        logits_all[(uint64_t)row * vocab + tok] = total;
+    }
+}
+#undef OD_RESCORE_HIDDEN
 #endif
 
 // ---------------------------------------------------------------------------------------------

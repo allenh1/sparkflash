@@ -653,3 +653,30 @@ before `~3.1 ms` of RDMA round-trip latency and attention/sync work (`~29 ms` ph
    kernel/path actually executed (`calls > 0`) before spending a full A/B/A cluster window.
 3. **Roofline-first profiling**: Measure achieved GB/s (`bytes / kernel_ns`) on `.80` before
    rewriting a kernel; run all A/B/A throughput benchmarks with `SPARKFLASH_STAGE_TIMING=0`.
+
+---
+
+## Measured: `D13` Funnel Probe (Closed) & `D14a` MXFP4 Draft Head + Top-K BF16 Rescore (`2026-12-10`, `.80` Cluster)
+
+### `D13` Early-Exit Funnel Probe — Closed / Non-Viable
+
+- Probed `13,896` edge rows across Layers `16, 18, 20, 24, 28, 32` (`/tmp/sf_d11/funnel_probe_20261210T134829Z/probe.txt`).
+- Single-token `opt_rows_funnel_scores` (`dot`/`cos` against final `head_weight`) has **AUC ≈ 0.50** at Layers 16–28
+  (Row 1 median `cos` accepted vs rejected: `0.0173 vs 0.0208` at L16, `0.0219 vs 0.0260` at L20, `0.0435 vs 0.0439` at L24).
+- Rejected DSpark drafts are plausible runner-up tokens (median `draft_p = 0.779` vs `0.992` accepted); separating rank-1
+  from rank-2 requires scoring the full vocabulary (`~0.75 ms`) + a trained mid-layer exit head, which is absent from the checkpoint.
+
+### `D14a` MXFP4 Draft Head + Exact Top-K BF16 Rescore — Landed (On by Default)
+
+- Added `opt_draft_logits_topk` (`25.7 µs`, zero tail-bin atomics) and `opt_draft_logits_rescore` (`20.4 µs` at `K=64`,
+  `opt_dot8_fma`) to `kernels/opt_draft_sm121.cu` and wired them behind `opt_mma_head_fp4t_f32o` (`411.3 µs` vs `731.3 µs` FP8)
+  in `crates/sparkflash-forward/src/tp4_forward/draft.rs` (`SPARKFLASH_DRAFT_HEAD_FP4=0` disables; `SPARKFLASH_DRAFT_HEAD_FP4_RESCORE_K`
+  defaults to `64`).
+- Two independent order-balanced A/B/A sweeps on `.80` (`d11_bench.py`, 8 prompts × 256 tokens, greedy):
+  - `a1-fp8` / `a2-fp8`: `79.99 / 80.00` (run 1) and `79.88 / 79.90 tok/s` (run 2), `accept=2.7434`, `vrows=4.25`, `step=34.72 ms`
+  - `b1-fp4-k64` / `c1-fp4-k64` / `d14a-default`: **`80.59 / 80.59 / 80.62 tok/s`** (`+0.65 tok/s` vs `79.95`), `accept=2.7144`, `vrows=4.15`, `step=34.32–34.40 ms`, **`8/8` parity**
+  - `d1-k0` (raw FP4): `79.38 tok/s` (`accept=2.6176`, regression); `K=32`: `79.73–80.15 tok/s`; `K=128`: `78.39 tok/s` (`step=34.63 ms`).
+- Context sweep (`ctx_bench.py`, `d14a-default` vs `SPARKFLASH_DRAFT_HEAD_FP4=0`):
+  - `ctx~512`: `76.56 → 77.87 tok/s` (`+1.31 tok/s`, 100% text parity)
+  - `ctx~2048`: `75.29 → 77.32 tok/s` (`+2.03 tok/s`, 100% text parity)
+  - `ctx~8192`: `94.59 → 95.95 tok/s` (`+1.36 tok/s`, 100% text parity)

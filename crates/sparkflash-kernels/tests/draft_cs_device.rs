@@ -851,3 +851,127 @@ fn d11_fused_top2_and_warmstart_jacobi_match_reference() {
         );
     }
 }
+
+#[test]
+#[ignore = "needs a CUDA device and SPARKFLASH_KERNEL_DIR"]
+fn d14a_rescore_restores_exact_bf16_topk_logits() {
+    let dir = std::path::PathBuf::from(
+        std::env::var("SPARKFLASH_KERNEL_DIR").expect("SPARKFLASH_KERNEL_DIR"),
+    );
+    let cuda = Cuda::load().expect("cuda driver");
+    let cubin = std::fs::read(dir.join("opt_draft_sm121.cubin")).expect("opt_draft cubin");
+    let (_m0, topk_k) = cuda.load_named(&cubin, "opt_draft_logits_topk").unwrap();
+    let (_m1, rescore_k) = cuda.load_named(&cubin, "opt_draft_logits_rescore").unwrap();
+
+    const HIDDEN: usize = 5120;
+    const VOCAB: usize = VOCAB_SHARD;
+    const N_ROWS: usize = 5;
+    const K_MAX: usize = 64;
+
+    let mut seed = 0x517c_c1b7u32;
+    let bf16_round = |x: f32| f32::from_bits(u32::from(bf16_bits(x)) << 16);
+    let mut a_vals = vec![0.0f32; N_ROWS * HIDDEN];
+    for v in &mut a_vals {
+        let q = ((rng(&mut seed) % 2000) as f32 - 1000.0) * 0.002;
+        *v = bf16_round(q);
+    }
+    let mut w_vals = vec![0.0f32; VOCAB * HIDDEN];
+    for v in &mut w_vals {
+        let q = ((rng(&mut seed) % 2000) as f32 - 1000.0) * 0.001;
+        *v = bf16_round(q);
+    }
+
+    // Inject deliberate near-tie candidates with inverted noisy FP4 screening order.
+    let mut logits = vec![0.0f32; N_ROWS * VOCAB];
+    let mut true_top1 = vec![0usize; N_ROWS];
+    for r in 0..N_ROWS {
+        let runner = (r * 977 + 13) % VOCAB;
+        let winner = (r * 1301 + 4099) % VOCAB;
+        true_top1[r] = winner;
+        for d in 0..HIDDEN {
+            a_vals[r * HIDDEN + d] = bf16_round(0.05);
+            w_vals[runner * HIDDEN + d] = bf16_round(0.04);
+            w_vals[winner * HIDDEN + d] = bf16_round(0.05);
+        }
+        for v in 0..VOCAB {
+            logits[r * VOCAB + v] = if v == runner {
+                12.5
+            } else if v == winner {
+                11.8
+            } else {
+                ((rng(&mut seed) % 1000) as f32 - 500.0) * 0.01
+            };
+        }
+    }
+
+    let a_bytes: Vec<u8> = a_vals
+        .iter()
+        .flat_map(|v| bf16_bits(*v).to_le_bytes())
+        .collect();
+    let w_bytes: Vec<u8> = w_vals
+        .iter()
+        .flat_map(|v| bf16_bits(*v).to_le_bytes())
+        .collect();
+    let logits_bytes: Vec<u8> = logits.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+    let mut total = 0usize;
+    let d_a = upload(&cuda, &a_bytes, &mut total);
+    let d_w = upload(&cuda, &w_bytes, &mut total);
+    let d_logits = upload(&cuda, &logits_bytes, &mut total);
+    let d_idx = cuda.alloc(N_ROWS * K_MAX * 4, &mut total).unwrap();
+    let d_cnt = cuda.alloc(N_ROWS * 4, &mut total).unwrap();
+
+    cuda.launch(
+        topk_k,
+        (N_ROWS as u32, 1, 1),
+        (512, 1, 1),
+        &[d_logits.0, VOCAB as u64, K_MAX as u64, d_idx.0, d_cnt.0],
+    )
+    .unwrap();
+    cuda.launch(
+        rescore_k,
+        (K_MAX as u32, N_ROWS as u32, 1),
+        (256, 1, 1),
+        &[
+            d_a.0,
+            d_w.0,
+            d_idx.0,
+            d_cnt.0,
+            d_logits.0,
+            VOCAB as u64,
+            K_MAX as u64,
+            HIDDEN as u64,
+        ],
+    )
+    .unwrap();
+    cuda.synchronize().unwrap();
+
+    let mut cnt_bytes = vec![0u8; N_ROWS * 4];
+    let mut idx_bytes = vec![0u8; N_ROWS * K_MAX * 4];
+    let mut out_logits_bytes = vec![0u8; N_ROWS * VOCAB * 4];
+    cuda.copy_dtoh(&mut cnt_bytes, &d_cnt).unwrap();
+    cuda.copy_dtoh(&mut idx_bytes, &d_idx).unwrap();
+    cuda.copy_dtoh(&mut out_logits_bytes, &d_logits).unwrap();
+
+    for r in 0..N_ROWS {
+        let cnt = u32::from_le_bytes(cnt_bytes[r * 4..r * 4 + 4].try_into().unwrap()) as usize;
+        assert_eq!(cnt, K_MAX, "row {r} should collect full top-{K_MAX}");
+        let row_out: Vec<f32> = out_logits_bytes[r * VOCAB * 4..(r + 1) * VOCAB * 4]
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let best = row_out
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .unwrap()
+            .0;
+        assert_eq!(best, true_top1[r], "row {r} rescore must flip winner");
+        let mut expected = 0.0f64;
+        for d in 0..HIDDEN {
+            expected += f64::from(a_vals[r * HIDDEN + d]) * f64::from(w_vals[best * HIDDEN + d]);
+        }
+        let diff = (row_out[best] as f64 - expected).abs();
+        assert!(diff < 1e-3, "row {r} dot diff {diff} too large");
+    }
+}

@@ -244,6 +244,8 @@ pub(super) struct DraftKernels {
     /// drafter is lossy-licenced, so a coarser code per 32-value block is allowed (None in an
     /// older cubin, or with SPARKFLASH_DRAFT_HEAD_FP4=0).
     pub(super) head_fp4: Option<(Kernel, Kernel)>,
+    /// Exact BF16 top-K rescoring after MXFP4 head screening: `(opt_draft_logits_topk, opt_draft_logits_rescore)`.
+    pub(super) head_rescore: Option<(Kernel, Kernel)>,
     pub(super) markov: Kernel,
     pub(super) fold_prob: Kernel,
     pub(super) pick_prob: Kernel,
@@ -374,6 +376,9 @@ pub(super) struct DSparkState {
     /// filled at the first draft when the kernels are present and the profile allows it.
     head_fp4: Option<(u64, u64)>,
     head_fp4_ready: Cell<bool>,
+    /// `[R_MAX][128]` u32 candidate indices + `[R_MAX]` u32 counts for exact BF16 top-K rescoring.
+    rescore_idx: u64,
+    rescore_count: u64,
     /// The noise token's embedding row (f32), gathered once at open, and its device copy.
     pub(super) noise_row: Vec<f32>,
     pub(super) noise: u64,
@@ -577,6 +582,11 @@ impl DSparkState {
         } else {
             None
         };
+        let (rescore_idx, rescore_count) = if head_fp4.is_some() && kernels.head_rescore.is_some() {
+            (alloc(R_MAX * 128 * 4)?, alloc(R_MAX * 4)?)
+        } else {
+            (0, 0)
+        };
         let routed_format = open_routed_format(device, arena, kernel_dir, route_combine)?;
         let markov_embed =
             ptr(crate::plan::mtp_claim(last, "markov_head.embed.weight").to_owned())?;
@@ -693,6 +703,8 @@ impl DSparkState {
             head_fp8_ready: Cell::new(head_fp8_ready),
             head_fp4,
             head_fp4_ready: Cell::new(false),
+            rescore_idx,
+            rescore_count,
             gathers: Cell::new(0),
             dense_bf16: false,
             dfly2: None,
@@ -780,6 +792,8 @@ impl DSparkState {
             head_fp8_ready: Cell::new(false),
             head_fp4: None,
             head_fp4_ready: Cell::new(false),
+            rescore_idx: 0,
+            rescore_count: 0,
             gathers: Cell::new(0),
             dense_bf16: true,
             dfly2: Some(Box::new(read)),
@@ -898,23 +912,39 @@ fn load_draft_kernels(
     };
     // The same head tiles in MXFP4: half the head's bytes a step, at the four-bit code per
     // 32-value block DSpark's lossy drafter licences.
-    // Off by default: with the ceiling scale fix (window `/tmp/sf_d6/20261210T013627Z`), the
-    // MXFP4 head saves ~1.0 ms/step (34.82 -> 33.81 ms) but drops acceptance 2.7434 -> 2.6176
-    // (-4.6%), for a net -0.61% vs D6-FUSE (79.15 vs 79.63 tok/s). `SPARKFLASH_DRAFT_HEAD_FP4=1`
-    // turns it on for further testing.
-    let head_fp4_on = std::env::var("SPARKFLASH_DRAFT_HEAD_FP4").is_ok_and(|v| v == "1");
-    let head_fp4 = if head_tiled.is_some() && head_fp4_on {
-        load("opt_draft_sm121.cubin", "opt_draft_head_fp4t")
-            .and_then(|quant| {
+    // On by default when the D14a top-K BF16 rescore kernels are present (`SPARKFLASH_DRAFT_HEAD_FP4=0`
+    // disables; `=1` forces raw FP4 even on an older cubin). Two A/B/A windows on `.80` measured
+    // 80.59 vs 79.94 tok/s (`+0.81%`, `8/8` parity) with `K=64` rescore (`20.4 us`) restoring
+    // acceptance from `2.6176` to `2.7144`.
+    let head_fp4_env = std::env::var("SPARKFLASH_DRAFT_HEAD_FP4").ok();
+    let head_fp4_off = matches!(head_fp4_env.as_deref(), Some("0" | "off"));
+    let head_fp4_force = matches!(head_fp4_env.as_deref(), Some("1" | "on"));
+    let head_rescore = if head_tiled.is_some() && !head_fp4_off {
+        load("opt_draft_sm121.cubin", "opt_draft_logits_topk")
+            .and_then(|topk| {
                 Ok((
-                    quant,
-                    load("opt_mma_sm121.cubin", "opt_mma_head_fp4t_f32o")?,
+                    topk,
+                    load("opt_draft_sm121.cubin", "opt_draft_logits_rescore")?,
                 ))
             })
             .ok()
     } else {
         None
     };
+    let head_fp4 =
+        if head_tiled.is_some() && !head_fp4_off && (head_rescore.is_some() || head_fp4_force) {
+            load("opt_draft_sm121.cubin", "opt_draft_head_fp4t")
+                .and_then(|quant| {
+                    Ok((
+                        quant,
+                        load("opt_mma_sm121.cubin", "opt_mma_head_fp4t_f32o")?,
+                    ))
+                })
+                .ok()
+        } else {
+            None
+        };
+    let head_rescore = head_rescore.filter(|_| head_fp4.is_some());
     let markov = load("opt_draft_sm121.cubin", "opt_draft_markov")?;
     let fold_prob = load("opt_draft_sm121.cubin", "opt_draft_fold_prob")?;
     let pick_prob = load("opt_draft_sm121.cubin", "opt_draft_pick_prob")?;
@@ -1033,6 +1063,7 @@ fn load_draft_kernels(
         logits_mma,
         head_tiled,
         head_fp4,
+        head_rescore,
         markov,
         fold_prob,
         pick_prob,
@@ -3107,7 +3138,7 @@ impl DeviceLayer<'_> {
                 )?;
                 draft.head_fp4_ready.set(true);
             }
-            return self.cuda.launch(
+            self.cuda.launch(
                 mma,
                 (n.div_ceil(64) as u32, vocab.div_ceil(128) as u32, 1),
                 (256, 1, 1),
@@ -3122,7 +3153,49 @@ impl DeviceLayer<'_> {
                     dim as u64,
                     vocab as u64,
                 ],
-            );
+            )?;
+            static RESCORE_K: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            let rescore_k = *RESCORE_K.get_or_init(|| {
+                std::env::var("SPARKFLASH_DRAFT_HEAD_FP4_RESCORE_K")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(64)
+                    .min(128)
+            });
+            if rescore_k > 0
+                && n <= R_MAX
+                && draft.rescore_idx != 0
+                && let Some((topk_k, rescore_k_fn)) = draft.kernels.head_rescore
+            {
+                self.cuda.launch(
+                    topk_k,
+                    (n as u32, 1, 1),
+                    (512, 1, 1),
+                    &[
+                        draft.logits,
+                        vocab as u64,
+                        rescore_k as u64,
+                        draft.rescore_idx,
+                        draft.rescore_count,
+                    ],
+                )?;
+                self.cuda.launch(
+                    rescore_k_fn,
+                    (rescore_k as u32, n as u32, 1),
+                    (256, 1, 1),
+                    &[
+                        a,
+                        tail.head_weight.0,
+                        draft.rescore_idx,
+                        draft.rescore_count,
+                        draft.logits,
+                        vocab as u64,
+                        rescore_k as u64,
+                        dim as u64,
+                    ],
+                )?;
+            }
+            return Ok(());
         }
         if let (Some((codes, scales)), Some((quant, mma))) =
             (draft.head_fp8, draft.kernels.head_tiled)
