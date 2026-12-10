@@ -393,6 +393,13 @@ pub trait DeviceLink: Send {
     /// after a failed step may never return (a faulted context, a collective whose peers have
     /// gone), so a serving link ends the process from here rather than after it.
     fn fail(&mut self, _error: &str) {}
+
+    /// Tells the link's peers that this epoch is over, when a stopped driver leaves them running.
+    ///
+    /// The leader's link carries it: 0 closes the workers' epoch the way a clean end does, so a
+    /// driver that is stopped (and replaced) does not take the workers with it. A link with no
+    /// peers does nothing.
+    fn end(&self) {}
 }
 
 static LINK: Mutex<Option<Box<dyn DeviceLink>>> = Mutex::new(None);
@@ -402,6 +409,17 @@ pub fn install(link: Box<dyn DeviceLink>) {
     *LINK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(link);
+}
+
+/// Tells the installed link that the epoch is over: see [DeviceLink::end]. Nothing when no link
+/// is installed.
+pub fn end_epoch() {
+    let link = LINK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(link) = link.as_ref() {
+        link.end();
+    }
 }
 
 /// Whether a link is installed (the next device epoch serves through it).
