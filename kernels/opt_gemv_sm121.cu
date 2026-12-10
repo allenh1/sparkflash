@@ -985,9 +985,14 @@ __device__ __forceinline__ uint32_t og_fp8x2_to_bf16x2(uint16_t pk, float sc) {
     const uint32_t h = opt_g_e4m3x2(pk);
     const float2 f = __half22float2(*reinterpret_cast<const __half2 *>(&h));
     const __nv_bfloat162 b = __floats2bfloat162_rn(f.x * sc, f.y * sc);
-    uint32_t u;
-    memcpy(&u, &b, 4);
-    return u;
+    // The bit pattern of the packed BF16x2, read through a union so the host clang CUDA probe
+    // (which compiles without the C++ headers that declare memcpy here) parses it too.
+    union {
+        __nv_bfloat162 b;
+        uint32_t u;
+    } pack;
+    pack.b = b;
+    return pack.u;
 }
 
 // Shared BF16xMXFP8 MMA body for wo_a decode: NCOLS=16 (MT=1,2) writes BF16 rows, and NCOLS=32

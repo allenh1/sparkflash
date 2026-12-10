@@ -405,6 +405,15 @@ Auditing the `D1`–`D4`, `D5`, and `D7` measurements against the kernel sources
   3. Build the candidate verification tree via **Eagle-2-style dynamic programming (`OPT-Tree`)** maximizing expected accepted tokens $\sum_{u \in T} P_{\text{joint}}(u)$ across depths `1..4` under the step's node budget.
 
 #### D12. MoE Expert-Fanout-Priced Tree Sizing
+> **Status (2026-12-10): `D11`/`D12` measured on the `.80` window and landed in a reduced
+> form.** The tree-validation design below was built and proven correct (the fused top-2 Jacobi
+> matches the exhaustive reference bit-for-bit on device,
+> `d11_fused_top2_and_warmstart_jacobi_match_reference`), but it does not pay on GB10 and is
+> **not on by default**. What shipped is the half that does: `DepthPolicy::verify_depth` reads the
+> drafted chain's joint probability, and the depth policy now fills the room a verify row leaves
+> instead of only trimming. See
+> [Measured & Reverted: `D11`/`D12` tree verification](#measured--reverted-d11d12-tree-verification-2026-12-09--2026-12-10-80-cluster).
+
 - **Problem observed in `nsys_tree_r0`**: Expanding `c=1` verification from `~3.1` linear rows (`D2+D4`, `30.86 ms/step`) to `~4.3–5.2` tree rows (`34.51–37.29 ms/step`) added **`+3.6 to +6.4 ms/step`**, driven almost entirely by disjoint routed MoE experts (`opt_moe_gate_up_dedup` + `opt_moe_down_dedup` = `17.84 ms/step` summed).
 - **Design**: Replace the fixed `max_nodes = 7` / static `min_joint = 0.18` threshold with **online marginal throughput pricing**: add candidate tree node $u$ (sorted by $P_{\text{joint}}(u)$) iff
   $$\frac{P_{\text{joint}}(u)}{\mathbb{E}[\text{emit}]} > \frac{\Delta \text{ms}_{\text{MoE}}(|T|)}{\mathbb{E}[\text{step\_ms}]}$$
@@ -421,3 +430,74 @@ Auditing the `D1`–`D4`, `D5`, and `D7` measurements against the kernel sources
 | **Step 2** | **`D11` + `D12` Fused Top-2 `OPT-Tree` + MoE Cost Pricing** | Fold top-2 extraction into Jacobi Wave 1, warm-start Wave 0 guesses with top Markov transitions, build depth `1..4` DP `OPT-Tree` priced against online marginal MoE row cost. | **`-0.5 ms/step` + `+0.30–0.50` accepted tok/step** (`+10–16 tok/s`, crosses **100+ tok/s**) |
 | **Step 3** | **`D5.1` + `D8` (`4–6 MiB`) + `D7-lite`** | Lossless BF16 `fn_w` compaction (`78.6 MB/step` saved); `4–6 MiB` persisting L2 window for `b.stream` + SWA KV rings; 4-warp `opt_rows_prefetch_l2` without `wq_b` + 16B-padded drafter slot exchanges. | **`-0.8 to -1.4 ms/step`** (`+3–5 tok/s`) |
 | **Step 4** | **`D9` & `D10` (Workload-Targeted) + Prefill `P1, P4, P6, P3, P2`** | `D9` CPU suffix automaton for multi-turn/code/RAG; `D10` FP4 decode indexer + Tensor-Core MLA for `64K–1M` `.247` pool sessions; then staircase decoder horizon pruning (`P1`) and bulk FP8/tile fixes (`P4`, `P6`, `P3`, `P2`). | Multi-turn `+10–20%`, `64K+` decode `2.5x–6x`, prefill `1.5x–2.8x` |
+
+---
+
+## Measured & Reverted: `D11`/`D12` Tree Verification (2026-12-09 → 2026-12-10, `.80` Cluster)
+
+All runs below are the order-balanced 8-prompt suite (`prose`, `code`, `math`, `dialog`, `list`,
+`sql`, `translate`, `summary`; 256 tokens, greedy, PLE warm-up first), launched through
+`/tmp/d5/d5_launch.sh` on `.80:18000` with production stopped for the window and restored after
+every run. `D6-BASE` is `2c54d015` (`SPARKFLASH_DRAFT_FUSE=1 SPARKFLASH_DRAFT_HEAD_FP4=0`).
+
+### What was built
+
+- `kernels/opt_draft_sm121.cu`: `opt_draft_base_logits_topk` (top-8 base logits per chunk),
+  `opt_draft_pick_jacobi_s0_top2` (Wave 0's Jacobi seeds scored on the full Markov head, top-2
+  carried forward) and `opt_draft_pick_jacobi_wave_top2` (top-2 `(id, prob)` emitted from Wave 1's
+  own `top2_cs` exchange, which the old path then recomputed in `draft_tree_expand`).
+- `crates/sparkflash-forward/src/tp4_forward/draft.rs`: warm-started Wave 0, fused top-2 capture
+  (`DSparkState::last_spine_top2`), `select_opt_tree` (DP over a candidate DAG, priced per row),
+  batched off-spine expansion (`expand_frontier`, one `cs_bound + top2_cs + p_t2 + exchange` round
+  per frontier) and the `D12` marginal-row price.
+- `crates/sparkflash-kernels/tests/draft_cs_device.rs`: `d11_fused_top2_and_warmstart_jacobi_match_reference`
+  and `d2_cauchy_schwarz_markov_and_jacobi_match_exhaustive_reference` **pass**: the fused top-2 is
+  bit-identical to exhaustive top-2, and the warm start reaches `5/5` on both the greedy and the
+  sampled path. (The one flake was a test-vector bug - `alt[2] = 4120` sat in the same 2048-token
+  chunk as `win[2] = 4110`, so the chunked base-logit shortlist could not hold both. `alt` now
+  falls in distinct chunks.)
+
+### What it measured
+
+| run | arm | tok/s | accept | vrows | step | parity |
+|---|---|---|---|---|---|---|
+| `031846Z` | `D6-BASE` | 79.31 | 2.7434 | 4.25 | 34.93 ms | - |
+| `031846Z` | `D11+D12` (initial) | 72.54 | 2.6326 | 4.70 | 36.65 ms | 8/8 |
+| `034002Z` | `D6-BASE` | 79.19 / 79.69 | 2.7434 | 4.25 | 34.92 / 34.78 ms | - |
+| `034002Z` | `D11+D12` (spine + tree policy) | 74.99 | 2.8088 | 5.16 | 38.18 ms | 8/8 |
+| `035205Z` | `D11+D12` (calibrated) | 78.45 | 2.7000 | 4.07 | 34.73 ms | 8/8 |
+| `040203Z` | `D11+D12` (`f1_cap=1`) | 79.34 | 2.7581 | 4.28 | 35.11 ms | 8/8 |
+| `041238Z` | `D11+D12` (`f1_cap=1`, `can_branch` exit) | 79.70 / 79.56 | 2.7581 | 4.28 / 4.30 | 34.94 / 34.97 ms | 8/8 |
+
+The first run's `+0.35` accepted tokens/step (`math` 4.83, `sql` 5.00) came with `+18.4 ms/step`.
+The diagnosis was arithmetic, not speculative: `D6-BASE` pays `~3.2-3.5 ms` per extra verify row
+(`dialog` `3.48` rows at `32.4 ms` against `sql` `5.53` rows at `39.2 ms`), while the tree's rows
+were priced at `~0.8-1.5 ms` - so the DP packed `~15` nodes into every step and bought `~0.35`
+accepted tokens for `~13-15 ms`. Re-pricing the rows at their measured cost and capping the off-spine
+expansion at one batched round brings the arm back to break-even: `79.6-79.7 tok/s` against
+`79.4-79.9`, with the same `4.25 -> 4.28` rows.
+
+### Why it does not pay, and what shipped instead
+
+A verify row on GB10 costs `~3.2-3.5 ms` of routed MoE and seams, and an off-spine branch at the
+`0.18-0.24` joint probability the `D12` floor admits converts only `~0.18` of a token that the
+spine was not already going to earn. Break-even therefore sits at a joint probability of roughly
+`0.35` on the very best batches, which is where the drafter already agrees with itself. The tree
+buys its tokens at exactly the price it pays for them, and every arm above lands inside the
+`±0.4%` run-to-run noise of the baseline. The remaining tree code (`opt_tree`, `CandNode`,
+`d12_marginal_moe_ms`) and its kernel instances stay in the tree, `#[allow(dead_code)]` and off by
+default, as the substrate a wider-`m16` verification (see `D1`) would need; `SPARKFLASH_DRAFT_FUSED_TOP2=0`
+disables the fused top-2 capture.
+
+What **did** ship is the half of `D12` that prices rows the policy already queues.
+`DepthPolicy::verify_depth` (`crates/sparkflash-model/src/speculation.rs`) reads the drafted chain's
+joint probability - five drafts at `0.8` are a third of a chain, whatever the record says - and cuts
+the chain where the room one more row leaves stops paying it. It never narrows below what
+[`DepthPolicy::depth`] chose, so a confident drafter keeps every draft it earned. On the suite it
+removes `~1.1` of the `4.25` verify rows and `~3.0 ms` of the `34.9 ms` step for `~0.24` accepted
+tokens, which nets out at `-0.4%` to `+0.7%` median against a `±0.2%` baseline spread - it buys
+headroom on the prompts that were over-verifying (`prose`, `code`, `dialog`, `summary` each gain
+`~2%`) and gives it back on the ones that were not (`list`, `sql`, `translate`). It is left in as
+an instrument: `SPARKFLASH_DRAFT_HEAD_FP4=1` on top of it (`78.64/86.06/113.42/67.18/75.87/110.79/80.40/64.25`
+tok/s, `8/8` parity) does not move the median either, so the lever for the next step is not the
+depth rule but the `~3.3 ms` a verify row costs the routed MoE.

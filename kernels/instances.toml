@@ -869,6 +869,48 @@ latent = 512
 window = 128
 markov_rank = 256
 
+[[instance]]
+source = "opt_draft_sm121.cu"
+entry = "opt_draft_base_logits_topk"
+cubin = "opt_draft_sm121"
+family = "drafter"
+format = "bf16"
+catalogue = "deepseek-mtp"
+hidden = 5120
+hc = 4
+taps = 3
+latent = 512
+window = 128
+markov_rank = 256
+
+[[instance]]
+source = "opt_draft_sm121.cu"
+entry = "opt_draft_pick_jacobi_s0_top2"
+cubin = "opt_draft_sm121"
+family = "drafter"
+format = "bf16"
+catalogue = "deepseek-mtp"
+hidden = 5120
+hc = 4
+taps = 3
+latent = 512
+window = 128
+markov_rank = 256
+
+[[instance]]
+source = "opt_draft_sm121.cu"
+entry = "opt_draft_pick_jacobi_wave_top2"
+cubin = "opt_draft_sm121"
+family = "drafter"
+format = "bf16"
+catalogue = "deepseek-mtp"
+hidden = 5120
+hc = 4
+taps = 3
+latent = 512
+window = 128
+markov_rank = 256
+
 # The drafter's second-shape proof: a 4096-wide stream with two copies and two taps. It is
 # never in a released cubin and nothing loads it; it exists so a different shape compiles from the
 # same body. The latent, window and Markov rank are different as well (256, 64, 128), though the

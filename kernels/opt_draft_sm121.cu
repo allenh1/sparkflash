@@ -2018,3 +2018,258 @@ extern "C" __global__ void opt_draft_pick_top2(
     out_probs[2u * g + 1u] = (i2 == 0xffffffffu) ? 0.0f : (__expf(b2 - b1) / mass);
 }
 #endif
+
+// ---------------------------------------------------------------------------------------------
+// D11: Fused Top-2 + Markov-warm-started Jacobi collapse.
+// ---------------------------------------------------------------------------------------------
+
+#if defined(SPARK_INSTANCE_OPT_DRAFT_BASE_LOGITS_TOPK_HIDDEN)
+extern "C" __global__ void __launch_bounds__(256) opt_draft_base_logits_topk(
+    const float *__restrict__ extra_b_val,   // [extra_steps][chunks]
+    const uint32_t *__restrict__ extra_b_arg,// [extra_steps][chunks]
+    const uint32_t chunks,
+    const uint32_t extra_steps,              // <= 4
+    const uint32_t *__restrict__ s0_slot,    // [5]: Step 0 [b1, i1, b2, i2, sum]
+    uint32_t *__restrict__ rank_gather) {    // [5 + 16 * extra_steps] u32
+    OPT_PDL_ENTRY();
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp = threadIdx.x >> 5;
+    if (warp == 0u && lane < 5u) {
+        rank_gather[lane] = s0_slot[lane];
+    }
+    if (warp >= 1u && (warp - 1u) < extra_steps) {
+        const uint32_t e = warp - 1u;
+        float vb = -3.402823466e38f;
+        uint32_t vu = 0xffffffffu;
+        for (uint32_t c = lane; c < chunks; c += 32u) {
+            const float cv = extra_b_val[e * chunks + c];
+            const uint32_t cu = extra_b_arg[e * chunks + c];
+            if (cu != 0xffffffffu && (vu == 0xffffffffu || cv > vb || (cv == vb && cu < vu))) {
+                vb = cv;
+                vu = cu;
+            }
+        }
+        bool used = (vu == 0xffffffffu);
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            float tv = used ? -3.402823466e38f : vb;
+            uint32_t tu = used ? 0xffffffffu : vu;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, tv, o);
+                const uint32_t ou = __shfl_xor_sync(0xffffffffu, tu, o);
+                if (ou != 0xffffffffu && (tu == 0xffffffffu || ov > tv || (ov == tv && ou < tu))) {
+                    tv = ov;
+                    tu = ou;
+                }
+            }
+            if (lane == 0u) {
+                rank_gather[5u + 16u * e + 2u * j] = __float_as_uint(tv);
+                rank_gather[5u + 16u * e + 2u * j + 1u] = tu;
+            }
+            if (tu != 0xffffffffu && vu == tu) {
+                used = true;
+            }
+        }
+    }
+}
+#endif
+
+#if defined(SPARK_INSTANCE_OPT_DRAFT_PICK_JACOBI_S0_TOP2_HIDDEN) && \
+    defined(SPARK_INSTANCE_OPT_DRAFT_PICK_JACOBI_S0_TOP2_MARKOV_RANK)
+#define OD_MARKOV_RANK SPARK_INSTANCE_OPT_DRAFT_PICK_JACOBI_S0_TOP2_MARKOV_RANK
+static_assert(OD_MARKOV_RANK % 256u == 0u, "one warp covers 256 values per span");
+extern "C" __global__ void __launch_bounds__(256) opt_draft_pick_jacobi_s0_top2(
+    const uint32_t *__restrict__ gather,           // [world][stride_u32]
+    const uint32_t world,
+    const uint32_t vocab,
+    const uint32_t stride_u32,                     // 5 + 16 * extra_steps
+    const uint32_t extra_steps,
+    const __nv_bfloat16 *__restrict__ markov_head_full, // [full_vocab][OD_MARKOV_RANK]
+    const __nv_bfloat16 *__restrict__ markov_embed,     // [full_vocab][OD_MARKOV_RANK]
+    uint32_t *__restrict__ ids,
+    float *__restrict__ probs,
+    uint32_t *__restrict__ top2_ids,               // [2 * k]
+    float *__restrict__ top2_probs,                // [2 * k]
+    uint32_t *__restrict__ j_tokens,               // [1 + extra_steps]
+    uint32_t *__restrict__ j_steps,                // [1 + extra_steps]
+    uint32_t *__restrict__ j_params,               // [1 + extra_steps][4]
+    const uint32_t *__restrict__ base_params) {
+    OPT_PDL_ENTRY();
+    constexpr uint32_t SPANS = OD_MARKOV_RANK / 256u;
+    const uint32_t t = threadIdx.x;
+    const uint32_t lane = t & 31u;
+    const uint32_t warp = t >> 5;
+    __shared__ uint32_t s_prev;
+    __shared__ uint4 s_emb[SPANS][32];
+    __shared__ float s_cand_v[64];
+    __shared__ uint32_t s_cand_i[64];
+
+    if (t == 0u) {
+        float b1 = -3.402823466e38f, b2 = -3.402823466e38f;
+        uint32_t i1 = 0xffffffffu, i2 = 0xffffffffu;
+        for (uint32_t r = 0u; r < world; ++r) {
+            const uint32_t *s = gather + r * stride_u32;
+            const float v1 = __uint_as_float(s[0]);
+            const uint32_t k1 = s[1] + r * vocab;
+            const float v2 = __uint_as_float(s[2]);
+            const uint32_t k2 = s[3] + r * vocab;
+            auto push = [&](float v, uint32_t idx) {
+                if (v <= -3.0e38f) return;
+                if (i1 == 0xffffffffu || v > b1 || (v == b1 && idx < i1)) {
+                    if (i1 != 0xffffffffu) { b2 = b1; i2 = i1; }
+                    b1 = v; i1 = idx;
+                } else if (i2 == 0xffffffffu || v > b2 || (v == b2 && idx < i2)) {
+                    b2 = v; i2 = idx;
+                }
+            };
+            push(v1, k1);
+            push(v2, k2);
+        }
+        float mass = 0.0f;
+        for (uint32_t r = 0u; r < world; ++r) {
+            const uint32_t *s = gather + r * stride_u32;
+            mass += __uint_as_float(s[4]) * __expf(__uint_as_float(s[0]) - b1);
+        }
+        const uint32_t out1 = (i1 == 0xffffffffu) ? 0u : i1;
+        const uint32_t out2 = (i2 == 0xffffffffu) ? out1 : i2;
+        const float p1 = 1.0f / mass;
+        const float p2 = (i2 == 0xffffffffu) ? 0.0f : (__expf(b2 - b1) / mass);
+        ids[1] = out1;
+        probs[1] = p1;
+        top2_ids[0] = out1;
+        top2_ids[1] = out2;
+        top2_probs[0] = p1;
+        top2_probs[1] = p2;
+        j_tokens[0] = out1;
+        j_steps[0] = 1u;
+        s_prev = out1;
+        const uint32_t rows = 1u + extra_steps;
+        for (uint32_t g = 0u; g < rows; ++g) {
+            j_params[4u * g] = base_params[0];
+            j_params[4u * g + 1u] = base_params[1];
+            j_params[4u * g + 2u] = base_params[2];
+            j_params[4u * g + 3u] = base_params[3];
+        }
+    }
+    __syncthreads();
+
+    const float inv_t = __uint_as_float(base_params[0]);
+    const float eff_inv_t = (inv_t == 0.0f) ? 1.0f : inv_t;
+    const uint32_t n_cand = min(world * 8u, 64u);
+    for (uint32_t e = 0u; e < extra_steps; ++e) {
+        const uint4 *emb_src = reinterpret_cast<const uint4 *>(
+            markov_embed + (uint64_t)s_prev * OD_MARKOV_RANK);
+        for (uint32_t s = warp; s < SPANS; s += 8u) {
+            s_emb[s][lane] = __ldg(emb_src + s * 32u + lane);
+        }
+        __syncthreads();
+        for (uint32_t c = warp; c < n_cand; c += 8u) {
+            const uint32_t r = c >> 3u;
+            const uint32_t j = c & 7u;
+            const uint32_t *slot = gather + r * stride_u32 + 5u + 16u * e + 2u * j;
+            const float eb = __uint_as_float(slot[0]);
+            const uint32_t local_id = slot[1];
+            if (local_id != 0xffffffffu && eb > -3.0e38f) {
+                const uint32_t gi = r * vocab + local_id;
+                const uint4 *h_src = reinterpret_cast<const uint4 *>(
+                    markov_head_full + (uint64_t)gi * OD_MARKOV_RANK);
+                float dot = 0.0f;
+#pragma unroll
+                for (uint32_t s = 0u; s < SPANS; ++s) {
+                    dot = od_dot8(__ldg(h_src + s * 32u + lane), s_emb[s][lane], dot);
+                }
+                dot = od_warp_sum(dot);
+                if (lane == 0u) {
+                    s_cand_v[c] = fmaf(dot, eff_inv_t, eb);
+                    s_cand_i[c] = gi;
+                }
+            } else if (lane == 0u) {
+                s_cand_v[c] = -3.402823466e38f;
+                s_cand_i[c] = 0xffffffffu;
+            }
+        }
+        __syncthreads();
+        if (t == 0u) {
+            float best_v = -3.402823466e38f;
+            uint32_t best_i = 0xffffffffu;
+            for (uint32_t c = 0u; c < n_cand; ++c) {
+                const float cv = s_cand_v[c];
+                const uint32_t ci = s_cand_i[c];
+                if (ci != 0xffffffffu && (best_i == 0xffffffffu || cv > best_v || (cv == best_v && ci < best_i))) {
+                    best_v = cv;
+                    best_i = ci;
+                }
+            }
+            const uint32_t pick = (best_i == 0xffffffffu) ? 0u : best_i;
+            j_tokens[1u + e] = pick;
+            j_steps[1u + e] = 2u + e;
+            s_prev = pick;
+        }
+        __syncthreads();
+    }
+}
+#undef OD_MARKOV_RANK
+#endif
+
+#if defined(SPARK_INSTANCE_OPT_DRAFT_PICK_JACOBI_WAVE_TOP2_HIDDEN)
+extern "C" __global__ void __launch_bounds__(32) opt_draft_pick_jacobi_wave_top2(
+    const uint32_t *__restrict__ gather,   // [world][rows][5]
+    const uint32_t world,
+    const uint32_t vocab,
+    const uint32_t rows,
+    const uint32_t step0,
+    const uint32_t *__restrict__ j_tokens, // [rows] when step0 == 1
+    uint32_t *__restrict__ ids,
+    float *__restrict__ probs,
+    uint32_t *__restrict__ top2_ids,       // [2 * k]
+    float *__restrict__ top2_probs,        // [2 * k]
+    uint32_t *__restrict__ status_out) {
+    OPT_PDL_ENTRY();
+    if (threadIdx.x != 0u) return;
+    const uint32_t stride = 5u * rows;
+    uint32_t next_step = step0;
+    for (uint32_t row = 0u; row < rows; ++row) {
+        const uint32_t step = step0 + row;
+        if (step0 == 1u && row > 0u && ids[step] != j_tokens[row]) {
+            break;
+        }
+        float b1 = -3.402823466e38f, b2 = -3.402823466e38f;
+        uint32_t i1 = 0xffffffffu, i2 = 0xffffffffu;
+        for (uint32_t r = 0u; r < world; ++r) {
+            const uint32_t *s = gather + stride * r + 5u * row;
+            const float v1 = __uint_as_float(s[0]);
+            const uint32_t k1 = s[1] + r * vocab;
+            const float v2 = __uint_as_float(s[2]);
+            const uint32_t k2 = s[3] + r * vocab;
+            auto push = [&](float v, uint32_t idx) {
+                if (v <= -3.0e38f) return;
+                if (i1 == 0xffffffffu || v > b1 || (v == b1 && idx < i1)) {
+                    if (i1 != 0xffffffffu) { b2 = b1; i2 = i1; }
+                    b1 = v; i1 = idx;
+                } else if (i2 == 0xffffffffu || v > b2 || (v == b2 && idx < i2)) {
+                    b2 = v; i2 = idx;
+                }
+            };
+            push(v1, k1);
+            push(v2, k2);
+        }
+        float mass = 0.0f;
+        for (uint32_t r = 0u; r < world; ++r) {
+            const uint32_t *s = gather + stride * r + 5u * row;
+            mass += __uint_as_float(s[4]) * __expf(__uint_as_float(s[0]) - b1);
+        }
+        const uint32_t out1 = (i1 == 0xffffffffu) ? 0u : i1;
+        const uint32_t out2 = (i2 == 0xffffffffu) ? out1 : i2;
+        const float p1 = 1.0f / mass;
+        const float p2 = (i2 == 0xffffffffu) ? 0.0f : (__expf(b2 - b1) / mass);
+        ids[step + 1u] = out1;
+        probs[step + 1u] = p1;
+        top2_ids[2u * step] = out1;
+        top2_ids[2u * step + 1u] = out2;
+        top2_probs[2u * step] = p1;
+        top2_probs[2u * step + 1u] = p2;
+        next_step = step + 1u;
+    }
+    status_out[0] = next_step;
+}
+#endif

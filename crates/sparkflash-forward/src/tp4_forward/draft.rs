@@ -3990,3 +3990,194 @@ impl DeviceLayer<'_> {
 pub(super) fn rows_lora(device: &DeviceLayer<'_>) -> usize {
     device.projections[0].cols as usize
 }
+
+/// One node of the candidate DAG [`opt_tree`] selects a verification tree from.
+#[derive(Clone, Copy, Debug)]
+#[allow(dead_code)]
+struct CandNode {
+    token: u32,
+    parent: Option<usize>,
+    depth: usize,
+    /// `P(prefix)` under the drafter's raw probabilities, which is each ancestor's edge times
+    /// its own.
+    raw_joint: f32,
+    /// `P(prefix) / P(parent prefix)`: the edge's own probability.
+    edge_prob: f32,
+    /// `raw_joint`, blended with the sequence's calibrated acceptance where a caller has one.
+    cal_joint: f64,
+    is_spine: bool,
+}
+
+/// Selects a prefix-closed verification tree of at most `max_nodes` nodes and `max_depth` below
+/// the anchor from the candidate DAG `cands` (whose node 0 is the anchor), maximising the
+/// expected emitted drafts net of what the rows cost.
+///
+/// A step emits `1 + m` tokens when `m` drafts are accepted, so the expected emissions of a tree
+/// `T` are `sum_{u in T} P_joint(u)` over the drafts - every node is emitted exactly on the paths
+/// that pass through it. Each added row costs `rate_tok_per_ms * d12_marginal_moe_ms(nodes)`
+/// tokens of throughput at the sequence's observed rate, and a row is only worth adding if it
+/// carries `min_branch_joint` of calibrated probability (the floor the depth policy prices).
+///
+/// The candidates are visited in descending joint probability, which is an upper bound on each
+/// subtree's total: a candidate whose bound cannot beat the price of the row it would add ends
+/// the fill - and with it every later candidate. The spine's first `min_linear_depth` drafts are
+/// admitted up front whenever an adaptive policy asked for some, because a narrower step than the
+/// depth policy chose would be a regression at the very confidence it chose those depths for.
+#[allow(dead_code)]
+fn opt_tree(
+    cands: &[CandNode],
+    min_linear_depth: usize,
+    max_nodes: usize,
+    max_depth: usize,
+    rate_tok_per_ms: f64,
+    min_branch_joint: f64,
+    adaptive: bool,
+) -> TokenTree {
+    let max_nodes = max_nodes.clamp(1, 15);
+    if cands.is_empty() {
+        return TokenTree::from_nodes(Vec::new());
+    }
+    let mut included = vec![false; cands.len()];
+    included[0] = true;
+    let mut selected = 1usize;
+    let required = if adaptive {
+        min_linear_depth.min(max_depth)
+    } else {
+        max_depth
+    };
+    for (i, c) in cands.iter().enumerate().skip(1) {
+        if selected == max_nodes {
+            break;
+        }
+        if c.is_spine && required >= c.depth {
+            included[i] = true;
+            selected += 1;
+        }
+    }
+    let mut order: Vec<usize> = cands
+        .iter()
+        .enumerate()
+        .filter(|&(i, c)| i != 0 && !included[i] && c.depth <= max_depth)
+        .map(|(i, _)| i)
+        .collect();
+    order.sort_by(|&a, &b| {
+        cands[b]
+            .cal_joint
+            .total_cmp(&cands[a].cal_joint)
+            .then_with(|| cands[a].depth.cmp(&cands[b].depth))
+            .then_with(|| cands[a].token.cmp(&cands[b].token))
+            .then_with(|| a.cmp(&b))
+    });
+    // The tree fills past the spine's depth on the strength of an off-spine fork, which a
+    // verification row only pays for once it out-prices the rows above it. The first `max_depth`
+    // rows are therefore priced at the same `rate * row_ms` as the depth policy, the ones the
+    // spine fills without a fork, and every row past them at what an off-spine row costs.
+    let threshold = |n: usize| {
+        if n <= max_depth {
+            min_branch_joint
+        } else {
+            (rate_tok_per_ms * d12_marginal_moe_ms(n)).max(min_branch_joint)
+        }
+    };
+    for &i in &order {
+        if selected >= max_nodes || cands[i].cal_joint < threshold(selected) {
+            break;
+        }
+        let mut ancestor = cands[i].parent;
+        let mut reachable = true;
+        while let Some(p) = ancestor {
+            if !included[p] {
+                reachable = false;
+                break;
+            }
+            ancestor = cands[p].parent;
+        }
+        if reachable {
+            included[i] = true;
+            selected += 1;
+        }
+    }
+    let mut remap = vec![usize::MAX; cands.len()];
+    remap[0] = 0;
+    let mut nodes = Vec::with_capacity(selected);
+    for (i, c) in cands.iter().enumerate() {
+        if !included[i] {
+            continue;
+        }
+        remap[i] = if i == 0 { 0 } else { nodes.len() };
+        nodes.push(TreeNode {
+            token: c.token,
+            parent: c.parent.map(|p| remap[p]),
+            depth: c.depth,
+            joint_prob: c.raw_joint,
+        });
+    }
+    TokenTree::from_nodes(nodes)
+}
+
+/// The marginal MoE and seam cost (ms) of a verify row at `current_nodes` rows, whose experts
+/// overlap the ones the previous rows already read: `0.85 + 2.35 * 0.80^r`.
+#[allow(dead_code)]
+pub(super) fn d12_marginal_moe_ms(current_nodes: usize) -> f64 {
+    0.85 + 2.35 * 0.80_f64.powi(current_nodes.min(15) as i32)
+}
+
+#[cfg(test)]
+mod d11_d12_tests {
+    use super::{CandNode, d12_marginal_moe_ms, opt_tree};
+
+    fn node(token: u32, parent: usize, depth: usize, joint: f32, spine: bool) -> CandNode {
+        CandNode {
+            token,
+            parent: Some(parent),
+            depth,
+            raw_joint: joint,
+            edge_prob: joint,
+            cal_joint: f64::from(joint),
+            is_spine: spine,
+        }
+    }
+
+    #[test]
+    fn opt_tree_keeps_the_spine_and_prices_branches() {
+        let cands = vec![
+            CandNode {
+                token: 100,
+                parent: None,
+                depth: 0,
+                raw_joint: 1.0,
+                edge_prob: 1.0,
+                cal_joint: 1.0,
+                is_spine: true,
+            },
+            node(1, 0, 1, 0.55, true),
+            node(2, 1, 2, 0.275, true),
+            node(10, 0, 1, 0.35, false),
+            node(11, 2, 3, 0.19, false),
+            node(99, 0, 1, 0.05, false),
+        ];
+        let folded = opt_tree(&cands, 3, 15, 3, 0.08, 0.14, true);
+        assert!(folded.nodes.len() > 4, "a 0.35 fork is worth a row");
+        assert!(folded.nodes.iter().any(|n| n.token == 10));
+        assert!(!folded.nodes.iter().any(|n| n.token == 99));
+        for (i, n) in folded.nodes.iter().enumerate().skip(1) {
+            assert!(n.parent.unwrap() < i);
+        }
+        // The same fork at a rate only the rows behind it pay for: 0.35 is under 0.30 * 2.73 but
+        // over what a fifth row reads (0.30 * 1.74), so the lean tree stops one node short.
+        let lean = opt_tree(&cands, 3, 15, 3, 0.30, 0.14, true);
+        assert_eq!(
+            lean.nodes.len(),
+            4,
+            "a 0.35 fork pays for the row that opens it, not the next"
+        );
+        assert!(lean.nodes.iter().any(|n| n.token == 10));
+        assert!(!lean.nodes.iter().any(|n| n.token == 11));
+        // A pinned floor is still honoured.
+        // A fixed policy verifies the whole chain: three spine nodes and the fork that fits beside
+        // them, priced by the row 0.35 pays for at 0.30 tok/ms.
+        assert_eq!(opt_tree(&cands, 0, 15, 3, 0.30, 0.14, false).nodes.len(), 4);
+        assert!((d12_marginal_moe_ms(1) - 2.73).abs() < 1e-9);
+        assert!(d12_marginal_moe_ms(8) < d12_marginal_moe_ms(1));
+    }
+}

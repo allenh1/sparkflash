@@ -374,12 +374,12 @@ fn the_drafter_family_has_its_released_shape_and_a_second_shape() {
         .copied()
         .filter(|row| row.cubin == "opt_draft_sm121")
         .collect();
-    // Twenty-five since D6 added the MXFP4 head quantiser (opt_draft_head_fp4t) beside the
-    // E4M3 one it mirrors.
+    // Twenty-eight since D11 added the fused top-2 + warm-start Jacobi Markov pickers
+    // (opt_draft_base_logits_topk, opt_draft_pick_jacobi_s0_top2, opt_draft_pick_jacobi_wave_top2).
     assert_eq!(
         released.len(),
-        25,
-        "the released drafter cubin carries twenty-five entries"
+        28,
+        "the released drafter cubin carries twenty-eight entries"
     );
     for row in &released {
         assert_eq!(row.shapes["hidden"], 5120);

@@ -3317,7 +3317,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             drafted[0] = next;
         }
         let t1 = Instant::now();
-        let mut depth = self.seqs[index].policy.depth(&probs);
+        let mut depth = self.seqs[index].policy.verify_depth(&probs);
         let mut row_constraints: Vec<sparkflash_api::constrained::TokenConstraint> = Vec::new();
         if let Some(base_constraint) = self.seqs[index].constraint.as_ref() {
             row_constraints.reserve(depth + 1);
