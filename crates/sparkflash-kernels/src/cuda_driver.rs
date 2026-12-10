@@ -1078,6 +1078,42 @@ static FORWARD_STEP: AtomicUsize = AtomicUsize::new(0);
 
 /// Whether SPARKFLASH_STAGE_TIMING=1 armed the bracket. Off by default: no events, no allocations
 /// and a byte-identical run when it is unset.
+/// Prints the armed ledger once, when `SPARKFLASH_STAGE_TIMING=1` armed one. Silent otherwise,
+/// and idempotent: a second call after the first prints nothing.
+///
+/// A rank can end by routes the drain never reaches - a worker lost, a rollback, a second
+/// signal - and a profiling window that armed the ledger is waiting for it either way.
+pub fn print_stage_timing_if_armed() {
+    static DUMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !stage_timing_enabled() || DUMPED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let Some(report) = stage_timing_report() else {
+        return;
+    };
+    println!(
+        "sparkflash serve: stage_timing phase=at_exit steps={} dropped={}",
+        report.steps.len(),
+        report.dropped_names
+    );
+    let mut rows: Vec<&KernelTimingRow> = report.kernels.iter().collect();
+    rows.sort_by_key(|row| std::cmp::Reverse(row.total_ns));
+    for row in rows {
+        let ns_per_row = row.total_ns.checked_div(row.rows).unwrap_or(0);
+        println!(
+            "sparkflash serve: stage_timing   phase={} kernel={} calls={} steps={} rows={} total_ns={} mean_ns={} ns_per_row={ns_per_row} max_ns={}",
+            row.phase,
+            row.kernel,
+            row.calls,
+            row.steps,
+            row.rows,
+            row.total_ns,
+            row.mean_ns,
+            row.max_ns
+        );
+    }
+}
+
 pub fn stage_timing_enabled() -> bool {
     std::env::var("SPARKFLASH_STAGE_TIMING").ok().as_deref() == Some("1")
 }

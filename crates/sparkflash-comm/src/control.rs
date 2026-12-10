@@ -793,6 +793,22 @@ impl Tp4ControlWorker {
 /// which waits for the kernels in flight, and a collective whose peer has gone never finishes:
 /// a rank whose group failed would stay up, holding its memory and its port. Rust runs no
 /// destructors on exit either, so only the standard streams need flushing.
+/// Prints the profiling run's device ledger before a rank leaves without draining, when the
+/// program running on this channel installed a printer. Nothing by default: the comm layer has no
+/// business knowing what the process above it profiles.
+static STAGE_LEDGER: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Installs the printer [crate::stage_ledger] calls. The first call wins.
+pub fn install_stage_ledger(printer: fn()) {
+    let _ = STAGE_LEDGER.set(printer);
+}
+
+fn stage_ledger() {
+    if let Some(printer) = STAGE_LEDGER.get() {
+        printer();
+    }
+}
+
 pub fn exit_now(code: i32) -> ! {
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
@@ -827,6 +843,10 @@ pub fn watch_workers(hub: &Tp4ControlHub) -> Result<(), String> {
                             eprintln!(
                                 "sparkflash serve: rank {rank} closed its control channel; the group cannot serve, exiting"
                             );
+                            // The ledger a profiling run armed is about this rank's work, and a group
+                            // that lost a worker is exactly the run whose numbers someone is waiting
+                            // for: print it here, where the exit does not go through the drain.
+                            stage_ledger();
                             exit_now(1);
                         }
                         Ok(_) => {}

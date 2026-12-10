@@ -1668,6 +1668,12 @@ unsafe fn epoch_env(device: &DeviceServeOptions) {
 }
 
 /// Runs one rank of the device serving group until its epoch ends.
+/// The device ledger a profiling run armed, for the comm layer's exits: a rank that loses a
+/// worker prints what it measured before it leaves, whichever route reached the exit.
+fn print_armed_ledger() {
+    sparkflash_kernels::cuda_driver::print_stage_timing_if_armed();
+}
+
 pub(super) fn run(
     options: &ServeOptions,
     tp4: &Tp4ServeOptions,
@@ -1675,6 +1681,7 @@ pub(super) fn run(
 ) -> ExitCode {
     // SAFETY: no thread has been started yet, so nothing reads the environment concurrently.
     unsafe { epoch_env(device) };
+    sparkflash_comm::control::install_stage_ledger(print_armed_ledger);
     if let Err(message) = device.boot_check(options.checkpoint.as_deref(), tp4.world_size) {
         eprintln!("sparkflash serve: {message}");
         return ExitCode::from(EXIT_REFUSED);
