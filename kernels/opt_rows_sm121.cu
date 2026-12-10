@@ -4218,3 +4218,174 @@ extern "C" __global__ void __launch_bounds__(32) opt_rows_hostw_f32w_f32o_ring(
     or_hostw_ring<float>(a_all, w, out_base, cols, inner, a_stride, row_tab, p0, ring_rows);
 }
 #endif
+
+// D24: multi-row B12x BF16->F32 projection reading each weight matrix ONCE for up to 8 rows per
+// pass (eliminating n-fold redundant weight reads in decode) and optionally fusing wkv + wgate
+// into one 2*n_tiles grid launch. Bit-identical to opt_rows_hostw_bf16w_f32o[_ring].
+#if defined(SPARK_INSTANCE_OPT_ROWS_HOSTW_BF16W_F32O_MR_HIDDEN)
+extern "C" __global__ void __launch_bounds__(32) opt_rows_hostw_bf16w_f32o_mr(
+    const float *__restrict__ a_all, const __nv_bfloat16 *__restrict__ w0,
+    const __nv_bfloat16 *__restrict__ w1, uint8_t *out0_base, uint8_t *out1_base,
+    const uint32_t cols, const uint32_t inner, const uint32_t a_stride, const uint32_t rows,
+    const uint64_t *row_tab, const uint32_t p0, const uint32_t ring_rows) {
+    OPT_PDL_ENTRY();
+    const uint32_t n_tiles = cols / SPARK_HW_GEMV_OUTPUTS_PER_TILE;
+    const bool second = (blockIdx.x >= n_tiles);
+    const uint32_t tile_n = second ? (blockIdx.x - n_tiles) : blockIdx.x;
+    const __nv_bfloat16 *__restrict__ w = second ? w1 : w0;
+    uint8_t *out_base = second ? out1_base : out0_base;
+    if (w == nullptr || tile_n >= n_tiles || inner % SPARK_M4_QUANT_BLOCK != 0u) return;
+    const uint32_t lane = threadIdx.x;
+    const uint32_t col = tile_n * SPARK_HW_GEMV_OUTPUTS_PER_TILE + lane;
+    const uint32_t k_blocks = inner / SPARK_M4_QUANT_BLOCK;
+    const __nv_bfloat16 *column = w + (uint64_t)tile_n * k_blocks * SPARK_HW_GEMV_TILE_VALUES +
+                                  (uint64_t)lane * SPARK_HW_GEMV_LANE_VALUES;
+    __shared__ __align__(16) float s_a[8][32];
+    for (uint32_t y0 = 0u; y0 < rows; y0 += 8u) {
+        const uint32_t live = (rows - y0 < 8u) ? (rows - y0) : 8u;
+        float acc[8];
+#pragma unroll
+        for (uint32_t y = 0u; y < 8u; ++y) acc[y] = 0.0f;
+        uint4 pre[SPARK_HW_GEMV_PIPELINE][4];
+#pragma unroll
+        for (uint32_t p = 0u; p < SPARK_HW_GEMV_PIPELINE; ++p) {
+            if (p < k_blocks) {
+                const uint4 *src = reinterpret_cast<const uint4 *>(
+                    column + (uint64_t)p * SPARK_HW_GEMV_TILE_VALUES);
+#pragma unroll
+                for (uint32_t v = 0u; v < 4u; ++v) pre[p][v] = spark_hw_gemv_load128(src + v);
+            }
+        }
+        for (uint32_t kb = 0u; kb < k_blocks; ++kb) {
+            const uint32_t p = kb & (SPARK_HW_GEMV_PIPELINE - 1u);
+            const uint32_t k_base = kb * 32u;
+            for (uint32_t y = 0u; y < live; ++y) {
+                s_a[y][lane] = __ldg(a_all + (uint64_t)(y0 + y) * a_stride + k_base + lane);
+            }
+            __syncwarp(0xffffffffu);
+            const uint32_t *words = reinterpret_cast<const uint32_t *>(pre[p]);
+#pragma unroll
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                const uint32_t word = words[i];
+                const float lo = spark_bits_float((word & 0xffffu) << 16);
+                const float hi = spark_bits_float(word & 0xffff0000u);
+#pragma unroll
+                for (uint32_t y = 0u; y < 8u; ++y) {
+                    if (y < live) {
+                        acc[y] = __fadd_rn(acc[y], __fmul_rn(s_a[y][2u * i], lo));
+                        acc[y] = __fadd_rn(acc[y], __fmul_rn(s_a[y][2u * i + 1u], hi));
+                    }
+                }
+            }
+            const uint32_t next = kb + SPARK_HW_GEMV_PIPELINE;
+            if (next < k_blocks) {
+                const uint4 *src = reinterpret_cast<const uint4 *>(
+                    column + (uint64_t)next * SPARK_HW_GEMV_TILE_VALUES);
+#pragma unroll
+                for (uint32_t v = 0u; v < 4u; ++v) pre[p][v] = spark_hw_gemv_load128(src + v);
+            }
+        }
+        for (uint32_t y = 0u; y < live; ++y) {
+            const uint64_t row_idx = (uint64_t)(y0 + y);
+            if (ring_rows != 0u) {
+                const uint64_t offset = row_tab != nullptr ? __ldg(row_tab + 2u * row_idx) : 0u;
+                const uint64_t position =
+                    row_tab != nullptr ? __ldg(row_tab + 2u * row_idx + 1u) : ((uint64_t)p0 + row_idx);
+                float *dst = reinterpret_cast<float *>(
+                    out_base + offset + (position % ring_rows) * (uint64_t)cols * 4u);
+                dst[col] = acc[y];
+            } else {
+                float *dst = reinterpret_cast<float *>(out_base) + row_idx * cols;
+                dst[col] = acc[y];
+            }
+        }
+    }
+}
+#endif
+
+// D24: 8-CTA split-K multi-row B12x BF16 weights_proj (cols == 32, rows <= 8) fused with
+// scale_index_weights_bf16_to_f32 (bf16_round(bf16_round(dot) * factor)).
+#if defined(SPARK_INSTANCE_OPT_ROWS_HOSTW_WEIGHTS_F32_HIDDEN)
+extern "C" __global__ void __launch_bounds__(32) opt_rows_hostw_weights_f32(
+    const float *__restrict__ a_all, const __nv_bfloat16 *__restrict__ w,
+    float *__restrict__ out_f32, float *__restrict__ partials, uint32_t *done_counter,
+    const uint32_t inner, const uint32_t a_stride, const uint32_t rows,
+    const uint32_t factor_bits) {
+    const uint32_t split = blockIdx.x;
+    const uint32_t lane = threadIdx.x;
+    const uint32_t k_blocks = inner / SPARK_M4_QUANT_BLOCK;
+    if (split >= 8u || rows == 0u || rows > 8u || (k_blocks & 7u) != 0u) return;
+    const uint32_t chunk = k_blocks >> 3;
+    const uint32_t kb0 = split * chunk;
+    const uint32_t kb1 = kb0 + chunk;
+    const __nv_bfloat16 *column = w + (uint64_t)lane * SPARK_HW_GEMV_LANE_VALUES;
+    __shared__ __align__(16) float s_a[8][32];
+    float acc[8];
+#pragma unroll
+    for (uint32_t y = 0u; y < 8u; ++y) acc[y] = 0.0f;
+    uint4 pre[SPARK_HW_GEMV_PIPELINE][4];
+#pragma unroll
+    for (uint32_t p = 0u; p < SPARK_HW_GEMV_PIPELINE; ++p) {
+        const uint32_t kb = kb0 + p;
+        if (kb < kb1) {
+            const uint4 *src = reinterpret_cast<const uint4 *>(
+                column + (uint64_t)kb * SPARK_HW_GEMV_TILE_VALUES);
+#pragma unroll
+            for (uint32_t v = 0u; v < 4u; ++v) pre[p][v] = spark_hw_gemv_load128(src + v);
+        }
+    }
+    for (uint32_t step = 0u; step < chunk; ++step) {
+        const uint32_t kb = kb0 + step;
+        const uint32_t p = step & (SPARK_HW_GEMV_PIPELINE - 1u);
+        const uint32_t k_base = kb * 32u;
+        for (uint32_t y = 0u; y < rows; ++y) {
+            s_a[y][lane] = __ldg(a_all + (uint64_t)y * a_stride + k_base + lane);
+        }
+        __syncwarp(0xffffffffu);
+        const uint32_t *words = reinterpret_cast<const uint32_t *>(pre[p]);
+#pragma unroll
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            const uint32_t word = words[i];
+            const float lo = spark_bits_float((word & 0xffffu) << 16);
+            const float hi = spark_bits_float(word & 0xffff0000u);
+#pragma unroll
+            for (uint32_t y = 0u; y < 8u; ++y) {
+                if (y < rows) {
+                    acc[y] = __fadd_rn(acc[y], __fmul_rn(s_a[y][2u * i], lo));
+                    acc[y] = __fadd_rn(acc[y], __fmul_rn(s_a[y][2u * i + 1u], hi));
+                }
+            }
+        }
+        const uint32_t next = kb + SPARK_HW_GEMV_PIPELINE;
+        if (next < kb1) {
+            const uint4 *src = reinterpret_cast<const uint4 *>(
+                column + (uint64_t)next * SPARK_HW_GEMV_TILE_VALUES);
+#pragma unroll
+            for (uint32_t v = 0u; v < 4u; ++v) pre[p][v] = spark_hw_gemv_load128(src + v);
+        }
+    }
+    for (uint32_t y = 0u; y < rows; ++y) {
+        partials[(split * 8u + y) * 32u + lane] = acc[y];
+    }
+    __threadfence();
+    uint32_t done = 0u;
+    if (lane == 0u) done = atomicAdd(done_counter, 1u);
+    done = __shfl_sync(0xffffffffu, done, 0);
+    if (done == 7u) {
+        const float factor = __uint_as_float(factor_bits);
+        for (uint32_t y = 0u; y < rows; ++y) {
+            float sum = 0.0f;
+#pragma unroll
+            for (uint32_t s = 0u; s < 8u; ++s) {
+                sum = __fadd_rn(sum, __ldcg(partials + (s * 8u + y) * 32u + lane));
+            }
+            const float bf = __bfloat162float(__float2bfloat16_rn(sum));
+            out_f32[(uint64_t)y * 32u + lane] =
+                __bfloat162float(__float2bfloat16_rn(__fmul_rn(bf, factor)));
+        }
+        __syncwarp(0xffffffffu);
+        if (lane == 0u) *done_counter = 0u;
+        __threadfence();
+    }
+}
+#endif

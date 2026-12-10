@@ -2535,6 +2535,28 @@ intermediate = 576
 experts = 384
 top_k = 6
 
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_hostw_bf16w_f32o_mr"
+cubin = "opt_rows_sm121"
+family = "rows"
+format = "bf16"
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_hostw_weights_f32"
+cubin = "opt_rows_sm121"
+family = "rows"
+format = "bf16"
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
 # opt_mma_sm121.cu
 [[instance]]
 source = "opt_mma_sm121.cu"
@@ -5260,6 +5282,28 @@ top_k = 4
 intermediate = 128
 
 [[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_hostw_bf16w_f32o_mr"
+cubin = "opt_rows_sm121_s2"
+family = "rows"
+format = "bf16"
+hidden = 4096
+experts = 64
+top_k = 4
+intermediate = 128
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_hostw_weights_f32"
+cubin = "opt_rows_sm121_s2"
+family = "rows"
+format = "bf16"
+hidden = 4096
+experts = 64
+top_k = 4
+intermediate = 128
+
+[[instance]]
 source = "opt_mma_sm121.cu"
 entry = "opt_mma_fp8_f32o"
 cubin = "opt_mma_sm121_s2"
@@ -7602,6 +7646,28 @@ top_k = 4
 intermediate = 512
 
 [[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_hostw_bf16w_f32o_mr"
+cubin = "opt_rows_sm121_s2w1"
+family = "rows"
+format = "bf16"
+hidden = 4096
+experts = 64
+top_k = 4
+intermediate = 512
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_hostw_weights_f32"
+cubin = "opt_rows_sm121_s2w1"
+family = "rows"
+format = "bf16"
+hidden = 4096
+experts = 64
+top_k = 4
+intermediate = 512
+
+[[instance]]
 source = "opt_mma_sm121.cu"
 entry = "opt_mma_fp8_f32o"
 cubin = "opt_mma_sm121_s2w1"
@@ -9255,6 +9321,28 @@ entry = "opt_rows_hostw_f32w_f32o_ring"
 cubin = "opt_rows_sm121_s2w2"
 family = "rows"
 format = "f32"
+hidden = 4096
+experts = 64
+top_k = 4
+intermediate = 256
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_hostw_bf16w_f32o_mr"
+cubin = "opt_rows_sm121_s2w2"
+family = "rows"
+format = "bf16"
+hidden = 4096
+experts = 64
+top_k = 4
+intermediate = 256
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_hostw_weights_f32"
+cubin = "opt_rows_sm121_s2w2"
+family = "rows"
+format = "bf16"
 hidden = 4096
 experts = 64
 top_k = 4
@@ -11475,6 +11563,28 @@ entry = "opt_rows_hostw_f32w_f32o_ring"
 cubin = "opt_rows_h4096_sm121"
 family = "rows"
 format = "f32"
+hidden = 4096
+intermediate = 512
+experts = 288
+top_k = 8
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_hostw_bf16w_f32o_mr"
+cubin = "opt_rows_h4096_sm121"
+family = "rows"
+format = "bf16"
+hidden = 4096
+intermediate = 512
+experts = 288
+top_k = 8
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_hostw_weights_f32"
+cubin = "opt_rows_h4096_sm121"
+family = "rows"
+format = "bf16"
 hidden = 4096
 intermediate = 512
 experts = 288

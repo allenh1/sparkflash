@@ -242,6 +242,9 @@ pub(super) struct RowsKernels {
     /// opt_rows_hostw_{bf16w, f32w}_f32o_ring: the compressor's projections of every lane's rows
     /// into their rings in one launch each (none in an older cubin, or SPARKFLASH_ROWS_RING=0).
     hostw_ring: Option<[Kernel; 2]>,
+    /// D24: multi-row + fused dual wkv/wgate BF16->F32 projection and 8-CTA split-K weights_proj.
+    hostw_mr: Option<Kernel>,
+    hostw_weights_f32: Option<Kernel>,
     /// A step's completed compressor groups, every lane's at once (none in an older cubin, or
     /// SPARKFLASH_ROWS_GROUPS=0).
     groups: Option<GroupKernels>,
@@ -333,6 +336,13 @@ pub(super) struct FunnelScratch {
     local_scores: u64,
 }
 
+fn rows_hostw_mr_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !std::env::var_os("SPARKFLASH_HOSTW_MR").is_some_and(|v| v == "0" || v == "off")
+    })
+}
+
 fn rows_group_fused_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -417,6 +427,8 @@ pub(super) struct RowsBuffers {
     /// trip), for ref_select to read row by row.
     pub(super) idx_weights_bf16: u64,
     pub(super) idx_weights_f32: u64,
+    /// D24 scratch: [8][8][32] f32 split-K partials followed by 8 u32 completion counters.
+    pub(super) idx_weights_partial: u64,
     pub(super) idx_query: u64,
     pub(super) idx_q_f32: u64,
     pub(super) lm_hidden: u64,
@@ -1541,6 +1553,8 @@ impl RowsState {
         } else {
             None
         };
+        let hostw_mr = load("opt_rows_hostw_bf16w_f32o_mr").ok();
+        let hostw_weights_f32 = load("opt_rows_hostw_weights_f32").ok();
         let prefetch_l2 = load("opt_rows_prefetch_l2")?;
         let prologue = load("opt_rows_prologue_bf16")?;
         let swiglu = load("opt_rows_shared_swiglu")?;
@@ -1627,6 +1641,8 @@ impl RowsState {
             rank_permute,
             hostw,
             hostw_ring,
+            hostw_mr,
+            hostw_weights_f32,
             groups,
             prefetch_l2,
             prologue,
@@ -1771,6 +1787,7 @@ impl RowsState {
             engram_slices: alloc(r * engram_out * 2)?,
             idx_weights_bf16: alloc(r * index_heads * 2)?,
             idx_weights_f32: alloc(r * index_heads * 4)?,
+            idx_weights_partial: alloc(8 * 8 * 32 * 4 + 64)?,
             idx_query: alloc(r * index_cols * 2)?,
             idx_q_f32: alloc(r * index_cols * 4)?,
             lm_hidden: alloc(d * dim * 2)?,
@@ -6925,6 +6942,10 @@ impl DeviceLayer<'_> {
                 _ => None,
             };
             let table = self.row_table(rows, &segs);
+            let use_mr = rows_hostw_mr_enabled()
+                && projections
+                    .iter()
+                    .all(|&(_, mode)| matches!(mode, Mode::Bf16WeightF32Stores));
             if let Some(tree) = rows.active_tree.get()
                 && segs.len() == 1
             {
@@ -6932,8 +6953,24 @@ impl DeviceLayer<'_> {
                 let tree_off = owner * 18 * hw * 4;
                 let tree_wkv = tree.seam_wkv + tree_off as u64;
                 let tree_wgate = tree.seam_wgate + tree_off as u64;
-                for (&(weight, mode), out) in projections.iter().zip([tree_wkv, tree_wgate]) {
-                    hostw(mode, b.normed, weight, out, hw, n)?;
+                if let (true, Some(mr)) = (use_mr && hw.is_multiple_of(32), rows.kernels.hostw_mr) {
+                    let (w1, out1, projs) = match staged.wgate {
+                        Some((wg, _)) => (wg.0, tree_wgate, 2u32),
+                        None => (0u64, 0u64, 1u32),
+                    };
+                    cuda.launch(
+                        mr,
+                        (((hw / 32) as u32) * projs, 1, 1),
+                        (32, 1, 1),
+                        &[
+                            b.normed, wkv.0, w1, tree_wkv, out1, hw as u64, dim as u64, dim as u64,
+                            n as u64, 0, 0, 0,
+                        ],
+                    )?;
+                } else {
+                    for (&(weight, mode), out) in projections.iter().zip([tree_wkv, tree_wgate]) {
+                        hostw(mode, b.normed, weight, out, hw, n)?;
+                    }
                 }
             } else {
                 let together = (table.is_some() || segs.len() == 1)
@@ -6945,26 +6982,56 @@ impl DeviceLayer<'_> {
                     // position in its own lane's ring (the row table's offset from the first lane's).
                     self.enter_seg(first)?;
                     let ring = self.seam_ring.ok_or("rows seam: no compressor ring")?;
-                    for (&(weight, mode), base) in
-                        projections.iter().zip([ring.wkv.0, ring.wgate.0])
-                    {
-                        let kernel = ring_kernel(mode).ok_or("rows seam: no ring projection")?;
+                    if let (true, Some(mr)) = (
+                        use_mr && ring.head_dim.is_multiple_of(32),
+                        rows.kernels.hostw_mr,
+                    ) {
+                        let (w1, out1, projs) = match staged.wgate {
+                            Some((wg, _)) => (wg.0, ring.wgate.0 + owner_base as u64, 2u32),
+                            None => (0u64, 0u64, 1u32),
+                        };
                         cuda.launch(
-                            kernel,
-                            ((ring.head_dim / 32) as u32, n as u32, 1),
+                            mr,
+                            (((ring.head_dim / 32) as u32) * projs, 1, 1),
                             (32, 1, 1),
                             &[
                                 b.normed,
-                                weight.0,
-                                base + owner_base as u64,
+                                wkv.0,
+                                w1,
+                                ring.wkv.0 + owner_base as u64,
+                                out1,
                                 ring.head_dim as u64,
                                 dim as u64,
                                 dim as u64,
+                                n as u64,
                                 table.unwrap_or(0),
                                 first.p0 as u64,
                                 ring.rows as u64,
                             ],
                         )?;
+                    } else {
+                        for (&(weight, mode), base) in
+                            projections.iter().zip([ring.wkv.0, ring.wgate.0])
+                        {
+                            let kernel =
+                                ring_kernel(mode).ok_or("rows seam: no ring projection")?;
+                            cuda.launch(
+                                kernel,
+                                ((ring.head_dim / 32) as u32, n as u32, 1),
+                                (32, 1, 1),
+                                &[
+                                    b.normed,
+                                    weight.0,
+                                    base + owner_base as u64,
+                                    ring.head_dim as u64,
+                                    dim as u64,
+                                    dim as u64,
+                                    table.unwrap_or(0),
+                                    first.p0 as u64,
+                                    ring.rows as u64,
+                                ],
+                            )?;
+                        }
                     }
                 } else {
                     // Otherwise each sequence's rows land in its own lane's compressor ring.
@@ -6995,23 +7062,49 @@ impl DeviceLayer<'_> {
             let fp4_round_trip = self.seam_fp4_round_trip.ok_or_else(refusal)?;
             let (heads, head_dim) = (self.index_n_heads, self.index_head_dim);
             let index_cols = heads * head_dim;
-            hostw(
-                Mode::Bf16Weight,
-                b.normed,
-                weights_proj,
-                b.idx_weights_bf16,
-                heads,
-                n,
-            )?;
             let factor = ((head_dim as f64).powf(-0.5) * (heads as f64).powf(-0.5)) as f32;
-            sparkflash_kernels::pool_group_launch::launch_scale_index_weights(
-                cuda,
-                scale_weights,
-                Deviceptr(b.idx_weights_bf16),
-                Deviceptr(b.idx_weights_f32),
-                factor,
-                (n * heads) as u32,
-            )?;
+            if let (true, Some(wk)) = (
+                rows_hostw_mr_enabled()
+                    && heads == 32
+                    && (1..=8).contains(&n)
+                    && (dim / 32).is_multiple_of(8),
+                rows.kernels.hostw_weights_f32,
+            ) {
+                let counter = b.idx_weights_partial + (8 * 8 * 32 * 4 + (layer & 7) * 4) as u64;
+                cuda.launch(
+                    wk,
+                    (8, 1, 1),
+                    (32, 1, 1),
+                    &[
+                        b.normed,
+                        weights_proj.0,
+                        b.idx_weights_f32,
+                        b.idx_weights_partial,
+                        counter,
+                        dim as u64,
+                        dim as u64,
+                        n as u64,
+                        u64::from(factor.to_bits()),
+                    ],
+                )?;
+            } else {
+                hostw(
+                    Mode::Bf16Weight,
+                    b.normed,
+                    weights_proj,
+                    b.idx_weights_bf16,
+                    heads,
+                    n,
+                )?;
+                sparkflash_kernels::pool_group_launch::launch_scale_index_weights(
+                    cuda,
+                    scale_weights,
+                    Deviceptr(b.idx_weights_bf16),
+                    Deviceptr(b.idx_weights_f32),
+                    factor,
+                    (n * heads) as u32,
+                )?;
+            }
             // ref_select quantises q_normed exactly as rows_query_kv already did into q_codes.
             let lora = rows.lora_cols;
             if let Some(route) = self.layer_dense(layer).indexer {
