@@ -5530,6 +5530,21 @@ fn run_scripted(
 /// The address printed is the one the listener actually bound. Those differ whenever the request
 /// left the port to the kernel (`--bind 127.0.0.1:0`), and an operator needs the real one.
 async fn bind_and_serve(router: axum::Router, state: AppState, requested: SocketAddr) -> ExitCode {
+    // An armed ledger is never silent for long: a rank that stops by a route other than the
+    // drain (a rollback, a second signal, an exit far from this loop) still leaves the numbers
+    // its profile was armed for. The dump is idempotent - it prints the report as it stands -
+    // and it names its phase so a reader can tell a drain's ledger from a final one.
+    if sparkflash_kernels::cuda_driver::stage_timing_enabled() {
+        static DUMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        extern "C" fn ledger_at_exit() {
+            if !DUMPED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                println!("sparkflash serve: stage_timing phase=at_exit");
+                print_stage_timing_ledger();
+            }
+        }
+        // SAFETY: the handler captures nothing and only reads the ledger it prints.
+        unsafe { libc::atexit(ledger_at_exit) };
+    }
     let listener = match tokio::net::TcpListener::bind(requested).await {
         Ok(listener) => listener,
         Err(error) => {
