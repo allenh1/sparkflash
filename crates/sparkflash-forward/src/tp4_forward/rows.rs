@@ -4799,9 +4799,16 @@ impl DeviceLayer<'_> {
     /// The fused block path only: a split chunk, a bulk chunk and a stack whose parts run one at a
     /// time each reads or owns its own rows, which is the question the all-reduce answers.
     pub(super) fn rank_sum_rule(&self, rows: &RowsState, layer: usize, n: usize) -> bool {
+        static MIN_ROWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let min_rows = *MIN_ROWS.get_or_init(|| {
+            std::env::var("SPARKFLASH_SLICE_MIN_ROWS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(2)
+        });
         super::spec::slice_rule_on()
             && n <= R_MAX
-            && n > 1
+            && n >= min_rows.max(2)
             && self.slice_comm.is_some()
             && self.reduce.is_some()
             && self.prefill_sp.is_none()
