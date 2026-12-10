@@ -482,6 +482,58 @@ extern "C" __global__ void __launch_bounds__(256) opt_draft_head_fp8t(
 #undef OD_HIDDEN
 #endif
 
+
+// opt_draft_head_fp4t: opt_draft_head_fp8t's tiles in MXFP4. Entry v's codes of K block b at
+// ((v / 128 * k_blocks + b) * 128 + v % 128) * 16 -- 16 bytes, two nibbles a byte, low nibble
+// first -- and its scale at (v / 128 * k_blocks + b) * 128 + v % 128. The scale is
+// opt_bulk_fp4_pack's, 2^(E - 2) for the block's largest exponent E, so the E2M1 grid covers the
+// block exactly and the MMA's decode multiplies the quantised operands. Grid vocab rounded up to
+// 128 (the entries past the slice write zero codes and scale 0), 256 threads: one thread a
+// 32-value block, so the block's largest magnitude is a register reduction.
+#if defined(SPARK_INSTANCE_OPT_DRAFT_HEAD_FP4T_HIDDEN)
+#define OD_HIDDEN SPARK_INSTANCE_OPT_DRAFT_HEAD_FP4T_HIDDEN
+static_assert(OD_HIDDEN % 32u == 0u, "the quantiser blocks are 32 wide");
+extern "C" __global__ void __launch_bounds__(256) opt_draft_head_fp4t(
+    const __nv_bfloat16 *__restrict__ w, uint8_t *__restrict__ codes, uint8_t *__restrict__ scales,
+    const uint32_t vocab) {
+    OPT_PDL_ENTRY();
+    const uint64_t row = blockIdx.x;
+    const uint64_t tile = row >> 7;
+    const uint32_t col = (uint32_t)row & 127u;
+    for (uint32_t b = threadIdx.x; b < OD_HIDDEN / 32u; b += 256u) {
+        const uint64_t at = (tile * (OD_HIDDEN / 32u) + b) * 128u + col;
+        if (row >= vocab) {
+            *reinterpret_cast<uint4 *>(codes + at * 16u) = make_uint4(0u, 0u, 0u, 0u);
+            scales[at] = 0u;
+            continue;
+        }
+        const __nv_bfloat16 *src = w + row * OD_HIDDEN + b * 32u;
+        float x[32];
+        float amax = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            x[i] = __bfloat162float(src[i]);
+            amax = fmaxf(amax, fabsf(x[i]));
+        }
+        int ex = 0;
+        (void)frexpf(amax, &ex);   // amax = m 2^ex, m in [0.5, 1): the largest exponent E is ex - 1
+        const int code = amax > 0.0f ? max(1, min(254, ex - 3 + 127)) : 127;
+        const float inv = __uint_as_float((uint32_t)(254 - code) << 23);   // 2^-(code - 127)
+        uint32_t packed[4];
+#pragma unroll
+        for (int wd = 0; wd < 4; ++wd) {
+            uint32_t word = 0u;
+#pragma unroll
+            for (int n = 0; n < 8; ++n)
+                word |= (uint32_t)spark_fp4_e2m1_encode_fallback(x[8 * wd + n] * inv) << (4 * n);
+            packed[wd] = word;
+        }
+        *reinterpret_cast<uint4 *>(codes + at * 16u) = make_uint4(packed[0], packed[1], packed[2], packed[3]);
+        scales[at] = (uint8_t)code;
+    }
+}
+#undef OD_HIDDEN
+#endif
 // 16 E4M3 codes dotted with 16 bf16 values (two uint4), sequential FMAs from zero.
 __device__ __forceinline__ float od_dot16_fp8(uint4 w, uint4 h0, uint4 h1) {
     const uint32_t c[4] = {w.x, w.y, w.z, w.w};

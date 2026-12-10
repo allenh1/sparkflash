@@ -374,10 +374,12 @@ fn the_drafter_family_has_its_released_shape_and_a_second_shape() {
         .copied()
         .filter(|row| row.cubin == "opt_draft_sm121")
         .collect();
+    // Twenty-five since D6 added the MXFP4 head quantiser (opt_draft_head_fp4t) beside the
+    // E4M3 one it mirrors.
     assert_eq!(
         released.len(),
-        24,
-        "the released drafter cubin carries twenty-four entries"
+        25,
+        "the released drafter cubin carries twenty-five entries"
     );
     for row in &released {
         assert_eq!(row.shapes["hidden"], 5120);

@@ -2797,6 +2797,7 @@ pub const CATALOGUE: &[PartKernel] = &[
             ),
             deepseek_sym("opt_draft_head_fp8", &[Precision::MxFp8]),
             deepseek_sym("opt_draft_head_fp8t", &[Precision::MxFp8]),
+            deepseek_sym("opt_draft_head_fp4t", &[Precision::MxFp4]),
             deepseek_sym("opt_draft_logits_fp8", &[Precision::MxFp8]),
             deepseek_sym("opt_draft_taps", &[Precision::Bf16]),
             deepseek_sym("opt_draft_norm_quant", &[Precision::Bf16, Precision::F32]),
@@ -2806,6 +2807,7 @@ pub const CATALOGUE: &[PartKernel] = &[
             ),
             deepseek_sym("opt_mma_bf16a_fp8row_f32o", &[Precision::MxFp8]),
             deepseek_sym("opt_mma_head_fp8t_f32o", &[Precision::MxFp8]),
+            deepseek_sym("opt_mma_head_fp4t_f32o", &[Precision::MxFp4]),
             // The MTP stage's routed experts are the backbone's MXFP4 arithmetic in the k3 forms
             // the draft walk launches (crates/sparkflash-forward/src/tp4_forward/
             // draft.rs names opt_moe_gate_up_dedup_k3, opt_moe_down_dedup and

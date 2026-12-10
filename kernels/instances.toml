@@ -605,6 +605,20 @@ markov_rank = 256
 
 [[instance]]
 source = "opt_draft_sm121.cu"
+entry = "opt_draft_head_fp4t"
+cubin = "opt_draft_sm121"
+family = "drafter"
+format = "mx-fp4-row"
+catalogue = "deepseek-mtp"
+hidden = 5120
+hc = 4
+taps = 3
+latent = 512
+window = 128
+markov_rank = 256
+
+[[instance]]
+source = "opt_draft_sm121.cu"
 entry = "opt_draft_logits_fp8"
 cubin = "opt_draft_sm121"
 family = "drafter"
@@ -2576,6 +2590,17 @@ top_k = 6
 
 [[instance]]
 source = "opt_mma_sm121.cu"
+entry = "opt_mma_head_fp4t_f32o"
+cubin = "opt_mma_sm121"
+family = "rows"
+format = "mx-fp4-row"
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_mma_sm121.cu"
 entry = "opt_mma_hostw_bf16w"
 cubin = "opt_mma_sm121"
 family = "rows"
@@ -4232,6 +4257,20 @@ markov_rank = 256
 
 [[instance]]
 source = "opt_draft_sm121.cu"
+entry = "opt_draft_head_fp4t"
+cubin = "opt_draft_sm121_s2"
+family = "drafter"
+format = "mx-fp4-row"
+catalogue = "deepseek-mtp"
+hidden = 4096
+hc = 4
+taps = 2
+latent = 512
+window = 128
+markov_rank = 256
+
+[[instance]]
+source = "opt_draft_sm121.cu"
 entry = "opt_draft_logits_fp8"
 cubin = "opt_draft_sm121_s2"
 family = "drafter"
@@ -5199,6 +5238,17 @@ entry = "opt_mma_head_fp8t_f32o"
 cubin = "opt_mma_sm121_s2"
 family = "rows"
 format = "mx-fp8-row"
+hidden = 4096
+experts = 64
+top_k = 4
+intermediate = 128
+
+[[instance]]
+source = "opt_mma_sm121.cu"
+entry = "opt_mma_head_fp4t_f32o"
+cubin = "opt_mma_sm121_s2"
+family = "rows"
+format = "mx-fp4-row"
 hidden = 4096
 experts = 64
 top_k = 4
@@ -7525,6 +7575,17 @@ intermediate = 512
 
 [[instance]]
 source = "opt_mma_sm121.cu"
+entry = "opt_mma_head_fp4t_f32o"
+cubin = "opt_mma_sm121_s2w1"
+family = "rows"
+format = "mx-fp4-row"
+hidden = 4096
+experts = 64
+top_k = 4
+intermediate = 512
+
+[[instance]]
+source = "opt_mma_sm121.cu"
 entry = "opt_mma_hostw_bf16w"
 cubin = "opt_mma_sm121_s2w1"
 family = "rows"
@@ -9154,6 +9215,17 @@ entry = "opt_mma_head_fp8t_f32o"
 cubin = "opt_mma_sm121_s2w2"
 family = "rows"
 format = "mx-fp8-row"
+hidden = 4096
+experts = 64
+top_k = 4
+intermediate = 256
+
+[[instance]]
+source = "opt_mma_sm121.cu"
+entry = "opt_mma_head_fp4t_f32o"
+cubin = "opt_mma_sm121_s2w2"
+family = "rows"
+format = "mx-fp4-row"
 hidden = 4096
 experts = 64
 top_k = 4
@@ -11414,6 +11486,17 @@ top_k = 8
 
 [[instance]]
 source = "opt_mma_sm121.cu"
+entry = "opt_mma_head_fp4t_f32o"
+cubin = "opt_mma_h4096_sm121"
+family = "rows"
+format = "mx-fp4-row"
+hidden = 4096
+intermediate = 512
+experts = 288
+top_k = 8
+
+[[instance]]
+source = "opt_mma_sm121.cu"
 entry = "opt_mma_hostw_bf16w"
 cubin = "opt_mma_h4096_sm121"
 family = "rows"
@@ -12714,6 +12797,20 @@ entry = "opt_draft_head_fp8t"
 cubin = "opt_draft_h4096_sm121"
 family = "drafter"
 format = "mx-fp8-row"
+catalogue = "deepseek-mtp"
+hidden = 4096
+hc = 4
+taps = 3
+latent = 512
+window = 128
+markov_rank = 256
+
+[[instance]]
+source = "opt_draft_sm121.cu"
+entry = "opt_draft_head_fp4t"
+cubin = "opt_draft_h4096_sm121"
+family = "drafter"
+format = "mx-fp4-row"
 catalogue = "deepseek-mtp"
 hidden = 4096
 hc = 4

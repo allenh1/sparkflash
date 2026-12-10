@@ -65,6 +65,11 @@ __device__ __forceinline__ void om_cp16(uint32_t dst, const void *src, bool vali
 __device__ __forceinline__ void om_cp4(uint32_t dst, const void *src, bool valid) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;" ::"r"(dst), "l"(src), "r"(valid ? 4 : 0));
 }
+// 8 bytes global -> shared through L1, zero-filled when !valid (the source is then not read).
+// A packed MXFP4 block is 16 bytes, so a half-block is the unit a decode thread reads.
+__device__ __forceinline__ void om_cp8(uint32_t dst, const void *src, bool valid) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;" ::"r"(dst), "l"(src), "r"(valid ? 8 : 0));
+}
 __device__ __forceinline__ void om_commit() { asm volatile("cp.async.commit_group;"); }
 template <int N>
 __device__ __forceinline__ void om_wait() {

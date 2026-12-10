@@ -459,6 +459,135 @@ extern "C" __global__ void __launch_bounds__(OM_THREADS) opt_mma_head_fp8t_f32o(
     }
 }
 
+
+// opt_mma_head_fp4t_f32o: opt_mma_head_fp8t_f32o over the head copy in MXFP4 instead of MXFP8
+//   (opt_draft_head_fp4t: tile t, K block kb is 2 KB of codes, [128 columns][32] at two nibbles a
+//   byte, then its 128 scale bytes in the scale copy), so a stage's weights are one contiguous read
+//   and the head costs half the bytes. The pipeline, the tile walk, the warp-to-column mapping and
+//   the epilogue are the E4M3 kernel's unchanged; only the stage's size and its decode differ --
+//   each stage's codes times their scales are decoded to bf16 in shared memory and go through
+//   opt_mma_bf16_body's MMAs in its order, so every logit is that kernel's bits on MXFP4 operands
+//   (which is the loss DSpark's drafter licences). A block owns 64 rows x 128 columns: warp w the
+//   16 columns 16 w .. 16 w + 15 of every row tile of 16 the block's rows reach.
+//   Grid (ceil(tokens / 64), ceil(cols / 128)), 256 threads: a column tile's row blocks are adjacent
+//   in launch order, so its codes come from DRAM about once.
+#define OH4_W_BYTES (OM_BN * 16u)       // a stage's codes
+
+// Eight E2M1 codes times a scale as four bf16x2 (its definition is with the FP4 bodies below,
+// which read the same decode).
+__device__ __forceinline__ void oba_e2m1x8(uint32_t word, float scale, uint32_t v[4]);
+
+extern "C" __global__ void __launch_bounds__(OM_THREADS) opt_mma_head_fp4t_f32o(
+    const __nv_bfloat16 *__restrict__ a, const uint8_t *__restrict__ w, const uint8_t *__restrict__ ws,
+    float *__restrict__ out, const uint32_t cols, const uint32_t inner, const uint32_t tokens,
+    const uint64_t a_tok_stride, const uint64_t out_tok_stride) {
+    OPT_PDL_ENTRY();
+    __shared__ __align__(16) uint8_t s_w8[OH_STAGES][OH4_W_BYTES];
+    __shared__ __align__(16) uint8_t s_a[OH_STAGES][OH_A_BYTES];
+    __shared__ __align__(16) uint8_t s_s[OH_STAGES][OM_BN];
+    __shared__ __align__(16) __nv_bfloat16 s_w[OM_BN * OB_LD];
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+    const uint32_t m0 = blockIdx.x * OH_BM;
+    const uint32_t tile = blockIdx.y;
+    const uint32_t n0 = tile * OM_BN;
+    const uint32_t k_blocks = inner >> 5;
+    const uint32_t row_tiles = min(OH_BM, tokens - m0 + 15u) >> 4;  // 16-row MMA tiles with a live row
+    const uint8_t *w_tile = w + (uint64_t)tile * k_blocks * OH4_W_BYTES;
+    const uint8_t *s_tile = ws + (uint64_t)tile * k_blocks * OM_BN;
+
+    // Thread t copies 8 bytes of codes (t of 256, 2 KB a stage), 16 bytes of activation row
+    // t / 4 (chunk t % 4, zero past the last row) and, for t < 8, 16 scale bytes.
+    const uint32_t a_row = tid >> 2;
+    const uint32_t a_chunk = tid & 3u;
+    const bool a_live = m0 + a_row < tokens;
+    const __nv_bfloat16 *a_src = a + (uint64_t)(a_live ? m0 + a_row : 0u) * a_tok_stride + a_chunk * 8u;
+    auto load = [&](uint32_t kb) {
+        const uint32_t slot = kb % OH_STAGES;
+        om_cp8(om_smem(&s_w8[slot][tid * 8u]), w_tile + (uint64_t)kb * OH4_W_BYTES + tid * 8u, true);
+        om_cp16(om_smem(&s_a[slot][om_a_off(a_row, a_chunk)]), a_src + kb * 32u, a_live);
+        if (tid < OM_BN / 16u) om_cp16(om_smem(&s_s[slot][tid * 16u]), s_tile + (uint64_t)kb * OM_BN + tid * 16u, true);
+    };
+
+    float acc[4][2][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 2; ++j)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) acc[i][j][e] = 0.0f;
+
+#pragma unroll
+    for (uint32_t kb = 0; kb + 1u < OH_STAGES; ++kb) {
+        if (kb < k_blocks) load(kb);
+        om_commit();
+    }
+    // The decode of a stage: thread t the 16 codes of column t / 2, half t % 2 -- the packed
+    // stage's bytes t % 2 * 8 .. + 7 of its column, two nibbles a byte, low nibble first.
+    const uint32_t d_col = tid >> 1;
+    const uint32_t d_half = tid & 1u;
+    for (uint32_t kb = 0; kb < k_blocks; ++kb) {
+        om_wait<OH_STAGES - 2u>();
+        __syncthreads();
+        if (kb + OH_STAGES - 1u < k_blocks) load(kb + OH_STAGES - 1u);
+        om_commit();
+        const uint32_t slot = kb % OH_STAGES;
+        {
+            const float scale = opt_ue8m0_f32(s_s[slot][d_col]);
+            const uint2 r = *reinterpret_cast<const uint2 *>(&s_w8[slot][d_col * 16u + d_half * 8u]);
+            uint32_t v[8];
+            oba_e2m1x8(r.x, scale, v);
+            oba_e2m1x8(r.y, scale, v + 4);
+            __nv_bfloat16 *dst = &s_w[d_col * OB_LD + d_half * 16u];
+            *reinterpret_cast<uint4 *>(dst) = make_uint4(v[0], v[1], v[2], v[3]);
+            *reinterpret_cast<uint4 *>(dst + 8) = make_uint4(v[4], v[5], v[6], v[7]);
+        }
+        __syncthreads();
+#pragma unroll
+        for (uint32_t ks = 0; ks < 2u; ++ks) {
+            const uint32_t k0 = ks * 16u;
+            uint32_t b[2][2];
+            {
+                const uint32_t n = warp * 16u + (lane & 7u) + 8u * (lane >> 4);
+                const uint32_t k = k0 + 8u * ((lane >> 3) & 1u);
+                om_ldsm4(om_smem(&s_w[n * OB_LD + k]), b[0][0], b[0][1], b[1][0], b[1][1]);
+            }
+#pragma unroll
+            for (uint32_t mt = 0; mt < 4u; ++mt) {
+                if (mt < row_tiles) {
+                    const uint32_t row = mt * 16u + (lane & 15u);
+                    const uint32_t chunk = (k0 >> 3) + (lane >> 4);
+                    uint32_t af[4];
+                    om_ldsm4(om_smem(&s_a[slot][om_a_off(row, chunk)]), af[0], af[1], af[2], af[3]);
+#pragma unroll
+                    for (uint32_t nt = 0; nt < 2u; ++nt) ob_mma(acc[mt][nt], af, b[nt][0], b[nt][1]);
+                }
+            }
+        }
+    }
+    om_wait<0>();
+
+    const uint32_t g = lane >> 2;
+    const uint32_t q = lane & 3u;
+#pragma unroll
+    for (uint32_t mt = 0; mt < 4u; ++mt) {
+#pragma unroll
+        for (uint32_t half = 0; half < 2u; ++half) {
+            const uint32_t token = m0 + mt * 16u + g + 8u * half;
+            if (mt >= row_tiles || token >= tokens) continue;
+#pragma unroll
+            for (uint32_t nt = 0; nt < 2u; ++nt) {
+                const uint32_t col = n0 + warp * 16u + nt * 8u + 2u * q;
+                if (col < cols) {
+                    *reinterpret_cast<float2 *>(out + (uint64_t)token * out_tok_stride + col) =
+                        make_float2(acc[mt][nt][2u * half], acc[mt][nt][2u * half + 1u]);
+                }
+            }
+        }
+    }
+}
 // opt_mma_hostw_{bf16w, bf16w_f32o, f32w_f32o}: the host-weight GEMVs (b12x_hostw_gemv_m1's three
 //   modes: an f32 activation row against bf16 or f32 weights in the B12x tiling) over many rows.
 //   Grid (ceil(cols / 128), ceil(tokens / 128)), 256 threads. f32 weights are split like the

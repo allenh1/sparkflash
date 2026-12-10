@@ -220,6 +220,11 @@ pub(super) struct DraftKernels {
     /// (None in an older cubin, with SPARKFLASH_DRAFT_LOGITS_MMA set, or with
     /// SPARKFLASH_DRAFT_HEAD_TILED=0).
     pub(super) head_tiled: Option<(Kernel, Kernel)>,
+    /// opt_draft_head_fp4t and opt_mma_head_fp4t_f32o: the head copy in MXFP4 instead of
+    /// MXFP8 -- half the bytes a step streams -- with the same tiled MMA around it. DSpark's
+    /// drafter is lossy-licenced, so a coarser code per 32-value block is allowed (None in an
+    /// older cubin, or with SPARKFLASH_DRAFT_HEAD_FP4=0).
+    pub(super) head_fp4: Option<(Kernel, Kernel)>,
     pub(super) markov: Kernel,
     pub(super) fold_prob: Kernel,
     pub(super) pick_prob: Kernel,
@@ -345,6 +350,11 @@ pub(super) struct DSparkState {
     /// SPARKFLASH_DSPARK_HEAD_FP8=0. The verify keeps the bf16 head.
     head_fp8: Option<(u64, u64)>,
     head_fp8_ready: Cell<bool>,
+    /// The same head slice in MXFP4: packed E2M1 nibbles (half the E4M3 copy's bytes) and one
+    /// ue8m0 scale a 32-value block. `head_fp4` is (quantiser, tiled MMA); the two buffers are
+    /// filled at the first draft when the kernels are present and the profile allows it.
+    head_fp4: Option<(u64, u64)>,
+    head_fp4_ready: Cell<bool>,
     /// The noise token's embedding row (f32), gathered once at open, and its device copy.
     pub(super) noise_row: Vec<f32>,
     pub(super) noise: u64,
@@ -539,6 +549,15 @@ impl DSparkState {
         } else {
             (None, false)
         };
+        // The MXFP4 copy is the drafter's own: 16 bytes a 32-value block where the E4M3 one is
+        // 32, and the same scale grid (one ue8m0 a block). It is only carved when the kernels
+        // are there, so a cubin without them costs nothing.
+        let head_fp4 = if kernels.head_fp4.is_some() && head_fp8.is_some() {
+            let entries = vocab.next_multiple_of(128);
+            Some((alloc(entries * dim / 2)?, alloc(entries * dim / 32)?))
+        } else {
+            None
+        };
         let routed_format = open_routed_format(device, arena, kernel_dir, route_combine)?;
         let markov_embed =
             ptr(crate::plan::mtp_claim(last, "markov_head.embed.weight").to_owned())?;
@@ -653,6 +672,8 @@ impl DSparkState {
             allocations,
             head_fp8,
             head_fp8_ready: Cell::new(head_fp8_ready),
+            head_fp4,
+            head_fp4_ready: Cell::new(false),
             gathers: Cell::new(0),
             dense_bf16: false,
             dfly2: None,
@@ -738,6 +759,8 @@ impl DSparkState {
             allocations,
             head_fp8,
             head_fp8_ready: Cell::new(false),
+            head_fp4: None,
+            head_fp4_ready: Cell::new(false),
             gathers: Cell::new(0),
             dense_bf16: true,
             dfly2: Some(Box::new(read)),
@@ -848,6 +871,24 @@ fn load_draft_kernels(
                 Ok((
                     quant,
                     load("opt_mma_sm121.cubin", "opt_mma_head_fp8t_f32o")?,
+                ))
+            })
+            .ok()
+    } else {
+        None
+    };
+    // The same head tiles in MXFP4: half the head's bytes a step, at the four-bit code per
+    // 32-value block DSpark's lossy drafter licences.
+    let head_fp4_off = matches!(
+        std::env::var("SPARKFLASH_DRAFT_HEAD_FP4").as_deref(),
+        Ok("0") | Ok("off")
+    );
+    let head_fp4 = if head_tiled.is_some() && !head_fp4_off {
+        load("opt_draft_sm121.cubin", "opt_draft_head_fp4t")
+            .and_then(|quant| {
+                Ok((
+                    quant,
+                    load("opt_mma_sm121.cubin", "opt_mma_head_fp4t_f32o")?,
                 ))
             })
             .ok()
@@ -971,6 +1012,7 @@ fn load_draft_kernels(
         logits_fp8,
         logits_mma,
         head_tiled,
+        head_fp4,
         markov,
         fold_prob,
         pick_prob,
@@ -3026,6 +3068,39 @@ impl DeviceLayer<'_> {
         let b = rows.b;
         let dim = self.dim;
         let vocab = crate::plan::vocab_per_rank();
+        // D6: the MXFP4 copy first. It is the same tiled pass over half the bytes, so it wins on
+        // the head's bandwidth (`~330 MB/step` across the ranks becomes `~176`) at the four-bit
+        // code a 32-value block DSpark's drafter is allowed to carry. The E4M3 form below stays
+        // for a cubin without the MXFP4 bodies, or when the profile disables it at open.
+        if let (Some((codes, scales)), Some((quant, mma))) =
+            (draft.head_fp4, draft.kernels.head_fp4)
+        {
+            if !draft.head_fp4_ready.get() {
+                self.cuda.launch(
+                    quant,
+                    (vocab.next_multiple_of(128) as u32, 1, 1),
+                    (256, 1, 1),
+                    &[tail.head_weight.0, codes, scales, vocab as u64],
+                )?;
+                draft.head_fp4_ready.set(true);
+            }
+            return self.cuda.launch(
+                mma,
+                (n.div_ceil(64) as u32, vocab.div_ceil(128) as u32, 1),
+                (256, 1, 1),
+                &[
+                    a,
+                    codes,
+                    scales,
+                    draft.logits,
+                    vocab as u64,
+                    dim as u64,
+                    n as u64,
+                    dim as u64,
+                    vocab as u64,
+                ],
+            );
+        }
         if let (Some((codes, scales)), Some((quant, mma))) =
             (draft.head_fp8, draft.kernels.head_tiled)
         {

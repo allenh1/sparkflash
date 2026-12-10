@@ -238,6 +238,11 @@ fn the_plan_reproduces_the_deepseek_baseline_manifest() {
         ("opt_router_stage2_e128k3_sm121", Part::MoeRouter),
         ("opt_router_mma_stage1_sm121", Part::MoeRouter),
         ("opt_draft_markov_fold_seqs_mma", Part::Mtp),
+        // D6 (2026-12-10) gives the drafter's head an MXFP4 copy of its own: the quantiser that
+        // writes the four-bit tiles and the tiled MMA that reads them. They halve the head's
+        // bytes a step, and the baseline predates them.
+        ("opt_draft_head_fp4t", Part::Mtp),
+        ("opt_mma_head_fp4t_f32o", Part::Mtp),
     ]
     .into_iter()
     .map(|(symbol, _part)| symbol)
