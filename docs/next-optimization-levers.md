@@ -708,3 +708,25 @@ before `~3.1 ms` of RDMA round-trip latency and attention/sync work (`~29 ms` ph
   - `b-d14b` (default ON): **`80.89 tok/s`** (`+0.41 tok/s`, every prompt 8/8 faster: **`prose 80.19 tok/s`**,
     `code 84.44`, `math 113.91`, `sql 112.00`, `step 34.19 ms`, `accept 2.7144`, `vrows 4.15`)
   - `ctx_bench`: `ctx~512` `77.68 → 77.72`, `ctx~2048` `77.13 → 77.22`, `ctx~8192` `95.87 → 95.81` (`3/3` parity).
+
+### `D23` Fused Compressed-KV Group Write (`opt_rows_group_fused`) — Landed (On by Default)
+
+- Added `opt_rows_group_fused` (`kernels/opt_misc_sm121.cu`, registered across all 5 `opt_misc_sm121*`
+  compile groups in `kernels/instances.toml`, `baseline/kernel_baseline.txt` updated) fusing a
+  compressed-KV `kv_source` layer's entire 11-kernel completed-group chain (`pool + narrow + exact
+  8-warp opt_rmsnorm_bf16 + widen + B12x wk_proj + k_norm + RoPE(key, latent) + FP4 round-trip
+  index_keys + MXFP4 compressed_append`) into one 256-thread CTA per completed group (`~3 KB` smem).
+- Wired into both linear steps (`rows_groups`, including `ratio == 1` and `ratio >= 2`) and D1 tree
+  steps (`rows_tree_groups_fused`, zero-alloc stack descriptor written into `TreeScratch::remap_buf`,
+  eliminating per-node synchronous `cuMemcpyDtoD` + `pool_group` + `seam_write_group_at`) in
+  `crates/sparkflash-forward/src/tp4_forward/rows.rs` (`SPARKFLASH_GROUP_FUSED=0` disables).
+- Activation proof (`d23prof`): eliminates 100% of decode `pool_group_f32`, `k_norm_f32_to_bf16`,
+  `compressed_append_sm121`, and `b12x_hostw_gemv_m1_bf16w_f32o_sm121` calls (`opt_rows_group_fused`:
+  `25.7 µs` mean, `90 µs/step` total vs `~590 µs/step` unfused).
+- Measured A/B/A on `.80:18000` (`d23_final_20261210T174911Z`, `8/8` frozen-reference parity + `3/3` `ctx_bench` parity):
+  - `a1-off` / `a2-off` (`SPARKFLASH_GROUP_FUSED=0`): `80.58` / `80.71 tok/s` (`prose 79.87 / 80.01`, `step 34.33 / 34.25 ms`, `verify 31.07 / 31.01 ms`)
+  - `b1-d23` (default ON): **`81.33 tok/s`** (`+0.68 tok/s` vs A-midpoint, **11/11 prompts faster**:
+    **`prose 80.50`**, `code 85.13`, `math 114.68`, `dialog 67.93`, `list 79.21`, `sql 112.71`,
+    `translate 82.16`, `summary 64.37`, `step 34.00 ms`, `verify 30.76 ms`, `accept 2.7144`, `vrows 4.15`)
+  - `ctx_bench`: `ctx~512` `77.51 → 78.16 tok/s` (`+0.66`), `ctx~2048` `77.14 → 77.75 tok/s` (`+0.61`),
+    `ctx~8192` `95.70 → 96.30 tok/s` (`+0.60`), `3/3` bit-exact parity.

@@ -333,6 +333,13 @@ pub(super) struct FunnelScratch {
     local_scores: u64,
 }
 
+fn rows_group_fused_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !std::env::var_os("SPARKFLASH_GROUP_FUSED").is_some_and(|v| v == "0" || v == "off")
+    })
+}
+
 /// opt_misc's kernels for a rows step's completed compressor groups ([DeviceLayer::rows_groups]).
 #[derive(Clone, Copy)]
 pub(super) struct GroupKernels {
@@ -344,6 +351,8 @@ pub(super) struct GroupKernels {
     keys: Kernel,
     /// opt_rows_group_append: the roped latents into their lanes' compressed stores.
     append: Kernel,
+    /// opt_rows_group_fused: fuses pool + norm + wk_proj + k_norm + RoPE + keys + append.
+    fused: Option<Kernel>,
 }
 
 /// The compressor ratios a step's group tables cover (the model's distinct ratios above one).
@@ -1582,6 +1591,7 @@ impl RowsState {
                     k_norm: load_misc("opt_k_norm_rows")?,
                     keys: load_misc("opt_rows_group_keys")?,
                     append: load_misc("opt_rows_group_append")?,
+                    fused: load_misc("opt_rows_group_fused").ok(),
                 })
             })()
             .ok()
@@ -6095,99 +6105,125 @@ impl DeviceLayer<'_> {
                         .opt_select
                         .as_ref()
                         .is_some_and(|s| s.rows.is_some() && s.rows_tab.is_some());
-                for row in seg.row0..seg.row0 + seg.n {
-                    let orig = meta.orig_node[row];
-                    let depth = meta.depths[row];
-                    let position = tree.p0 + depth;
-                    self.buffers.residual.normed = span(b.normed + (row * dim * 4) as u64, dim * 4);
-                    self.buffers.workspace.q_normed =
-                        span(b.q_normed + (row * lora * 2) as u64, lora * 2);
-                    self.buffers.workspace.selected = span(
-                        b.selected + (row * selected_stride * 4) as u64,
-                        selected_stride * 4,
-                    );
-                    if let Some(ring) = self.seam_ring.as_mut() {
-                        ring.candidate_mask = Deviceptr(b.masks + (row * rows.mask_bytes) as u64);
-                        if prepared {
-                            ring.weights_f32 =
-                                Deviceptr(b.idx_weights_f32 + (row * heads * 4) as u64);
-                            ring.q_index_f32 =
-                                Deviceptr(b.idx_q_f32 + (row * index_cols * 4) as u64);
+                let tree_groups_done = if prepared && ratio > 0 && kv_source {
+                    match self.rows_tree_groups_fused(rows, layer, seg, tree, meta, scratch, ratio)
+                    {
+                        Ok(done) => done,
+                        Err(e) => {
+                            outcome = Err(e);
+                            break 'segs;
                         }
                     }
-                    self.seam_rows_prepared = prepared;
-                    if ratio > 0 && kv_source && (position + 1).is_multiple_of(ratio) {
-                        let res = (|| -> Result<(), String> {
-                            let owner = self.owner_index_for(layer).ok_or_else(|| {
-                                format!("rows seam: layer {layer} has no kv-source owner")
-                            })?;
-                            let seam_ring =
-                                self.seam_ring.ok_or("rows seam: no compressor ring")?;
-                            let hw = seam_ring.head_dim;
-                            let row_bytes = hw * 4;
-                            let tree_off = (owner * 18 * row_bytes) as u64;
-                            if orig == 0 {
-                                let ring_slot = position % seam_ring.rows;
-                                let dst_off =
-                                    ((owner * seam_ring.rows + ring_slot) * row_bytes) as u64;
-                                self.cuda.copy_dtod(
-                                    &Deviceptr(seam_ring.wkv.0 + dst_off),
-                                    &Deviceptr(tree.seam_wkv + tree_off),
-                                    row_bytes,
-                                )?;
-                                if seam_ring.wgate.0 != 0 {
+                } else {
+                    false
+                };
+                if !(prepared && batch_idx && (ratio == 0 || !kv_source || tree_groups_done)) {
+                    for row in seg.row0..seg.row0 + seg.n {
+                        let orig = meta.orig_node[row];
+                        let depth = meta.depths[row];
+                        let position = tree.p0 + depth;
+                        self.buffers.residual.normed =
+                            span(b.normed + (row * dim * 4) as u64, dim * 4);
+                        self.buffers.workspace.q_normed =
+                            span(b.q_normed + (row * lora * 2) as u64, lora * 2);
+                        self.buffers.workspace.selected = span(
+                            b.selected + (row * selected_stride * 4) as u64,
+                            selected_stride * 4,
+                        );
+                        if let Some(ring) = self.seam_ring.as_mut() {
+                            ring.candidate_mask =
+                                Deviceptr(b.masks + (row * rows.mask_bytes) as u64);
+                            if prepared {
+                                ring.weights_f32 =
+                                    Deviceptr(b.idx_weights_f32 + (row * heads * 4) as u64);
+                                ring.q_index_f32 =
+                                    Deviceptr(b.idx_q_f32 + (row * index_cols * 4) as u64);
+                            }
+                        }
+                        self.seam_rows_prepared = prepared;
+                        if !tree_groups_done
+                            && ratio > 0
+                            && kv_source
+                            && (position + 1).is_multiple_of(ratio)
+                        {
+                            let res = (|| -> Result<(), String> {
+                                let owner = self.owner_index_for(layer).ok_or_else(|| {
+                                    format!("rows seam: layer {layer} has no kv-source owner")
+                                })?;
+                                let seam_ring =
+                                    self.seam_ring.ok_or("rows seam: no compressor ring")?;
+                                let hw = seam_ring.head_dim;
+                                let row_bytes = hw * 4;
+                                let tree_off = (owner * 18 * row_bytes) as u64;
+                                if orig == 0 {
+                                    let ring_slot = position % seam_ring.rows;
+                                    let dst_off =
+                                        ((owner * seam_ring.rows + ring_slot) * row_bytes) as u64;
                                     self.cuda.copy_dtod(
-                                        &Deviceptr(seam_ring.wgate.0 + dst_off),
-                                        &Deviceptr(tree.seam_wgate + tree_off),
+                                        &Deviceptr(seam_ring.wkv.0 + dst_off),
+                                        &Deviceptr(tree.seam_wkv + tree_off),
                                         row_bytes,
                                     )?;
-                                }
-                                self.reference_seam(layer, position)?;
-                            } else {
-                                let unnormed = if ratio == 1 {
-                                    Deviceptr(tree.seam_wkv + tree_off + (row * row_bytes) as u64)
+                                    if seam_ring.wgate.0 != 0 {
+                                        self.cuda.copy_dtod(
+                                            &Deviceptr(seam_ring.wgate.0 + dst_off),
+                                            &Deviceptr(tree.seam_wgate + tree_off),
+                                            row_bytes,
+                                        )?;
+                                    }
+                                    self.reference_seam(layer, position)?;
                                 } else {
-                                    let p_row = meta.parents[row];
-                                    let wkv_ptr = tree.seam_wkv + tree_off;
-                                    let wgate_ptr = tree.seam_wgate + tree_off;
-                                    let (kv_in, score_in) = if p_row + 1 == row {
-                                        (
-                                            Deviceptr(wkv_ptr + (p_row * row_bytes) as u64),
-                                            Deviceptr(wgate_ptr + (p_row * row_bytes) as u64),
+                                    let unnormed = if ratio == 1 {
+                                        Deviceptr(
+                                            tree.seam_wkv + tree_off + (row * row_bytes) as u64,
                                         )
                                     } else {
-                                        self.cuda.copy_dtod(
-                                            &Deviceptr(wkv_ptr + (16 * row_bytes) as u64),
-                                            &Deviceptr(wkv_ptr + (p_row * row_bytes) as u64),
-                                            row_bytes,
-                                        )?;
-                                        self.cuda.copy_dtod(
-                                            &Deviceptr(wkv_ptr + (17 * row_bytes) as u64),
-                                            &Deviceptr(wkv_ptr + (row * row_bytes) as u64),
-                                            row_bytes,
-                                        )?;
-                                        if seam_ring.wgate.0 != 0 {
+                                        let p_row = meta.parents[row];
+                                        let wkv_ptr = tree.seam_wkv + tree_off;
+                                        let wgate_ptr = tree.seam_wgate + tree_off;
+                                        let (kv_in, score_in) = if p_row + 1 == row {
+                                            (
+                                                Deviceptr(wkv_ptr + (p_row * row_bytes) as u64),
+                                                Deviceptr(wgate_ptr + (p_row * row_bytes) as u64),
+                                            )
+                                        } else {
                                             self.cuda.copy_dtod(
-                                                &Deviceptr(wgate_ptr + (16 * row_bytes) as u64),
-                                                &Deviceptr(wgate_ptr + (p_row * row_bytes) as u64),
+                                                &Deviceptr(wkv_ptr + (16 * row_bytes) as u64),
+                                                &Deviceptr(wkv_ptr + (p_row * row_bytes) as u64),
                                                 row_bytes,
                                             )?;
                                             self.cuda.copy_dtod(
-                                                &Deviceptr(wgate_ptr + (17 * row_bytes) as u64),
-                                                &Deviceptr(wgate_ptr + (row * row_bytes) as u64),
+                                                &Deviceptr(wkv_ptr + (17 * row_bytes) as u64),
+                                                &Deviceptr(wkv_ptr + (row * row_bytes) as u64),
                                                 row_bytes,
                                             )?;
-                                        }
-                                        (
-                                            Deviceptr(wkv_ptr + (16 * row_bytes) as u64),
-                                            Deviceptr(wgate_ptr + (16 * row_bytes) as u64),
-                                        )
-                                    };
-                                    let kernel = self
-                                        .seam_pool
-                                        .ok_or_else(|| Self::refusal("reference_seam"))?;
-                                    let pooled = Deviceptr(self.buffers.workspace.seam_row.device);
-                                    let pool =
+                                            if seam_ring.wgate.0 != 0 {
+                                                self.cuda.copy_dtod(
+                                                    &Deviceptr(wgate_ptr + (16 * row_bytes) as u64),
+                                                    &Deviceptr(
+                                                        wgate_ptr + (p_row * row_bytes) as u64,
+                                                    ),
+                                                    row_bytes,
+                                                )?;
+                                                self.cuda.copy_dtod(
+                                                    &Deviceptr(wgate_ptr + (17 * row_bytes) as u64),
+                                                    &Deviceptr(
+                                                        wgate_ptr + (row * row_bytes) as u64,
+                                                    ),
+                                                    row_bytes,
+                                                )?;
+                                            }
+                                            (
+                                                Deviceptr(wkv_ptr + (16 * row_bytes) as u64),
+                                                Deviceptr(wgate_ptr + (16 * row_bytes) as u64),
+                                            )
+                                        };
+                                        let kernel = self
+                                            .seam_pool
+                                            .ok_or_else(|| Self::refusal("reference_seam"))?;
+                                        let pooled =
+                                            Deviceptr(self.buffers.workspace.seam_row.device);
+                                        let pool =
                                         sparkflash_kernels::pool_group_launch::PoolGroupParams {
                                             kv: kv_in,
                                             score: score_in,
@@ -6195,119 +6231,120 @@ impl DeviceLayer<'_> {
                                             ratio: u32::try_from(ratio).unwrap_or(u32::MAX),
                                             head_dim: u32::try_from(hw).unwrap_or(u32::MAX),
                                         };
-                                    let spans =
-                                        sparkflash_kernels::pool_group_launch::PoolGroupSpans {
-                                            kv_bytes: ratio * row_bytes,
-                                            score_bytes: ratio * row_bytes,
-                                            dest_bytes: row_bytes,
-                                        };
-                                    sparkflash_kernels::pool_group_launch::launch(
-                                        self.cuda, kernel, &pool, &spans,
+                                        let spans =
+                                            sparkflash_kernels::pool_group_launch::PoolGroupSpans {
+                                                kv_bytes: ratio * row_bytes,
+                                                score_bytes: ratio * row_bytes,
+                                                dest_bytes: row_bytes,
+                                            };
+                                        sparkflash_kernels::pool_group_launch::launch(
+                                            self.cuda, kernel, &pool, &spans,
+                                        )?;
+                                        pooled
+                                    };
+                                    let base_comp = (tree.p0 + 1) / ratio;
+                                    let tmp_slot = base_comp + 16 + orig;
+                                    let rope_pos = (position / ratio) * ratio;
+                                    self.seam_write_group_at(
+                                        layer, position, unnormed, ratio, owner, tmp_slot, rope_pos,
                                     )?;
-                                    pooled
-                                };
-                                let base_comp = (tree.p0 + 1) / ratio;
-                                let tmp_slot = base_comp + 16 + orig;
-                                let rope_pos = (position / ratio) * ratio;
-                                self.seam_write_group_at(
-                                    layer, position, unnormed, ratio, owner, tmp_slot, rope_pos,
-                                )?;
+                                }
+                                Ok(())
+                            })();
+                            if let Err(e) = res {
+                                outcome = Err(e);
+                                break 'segs;
                             }
-                            Ok(())
-                        })();
-                        if let Err(e) = res {
-                            outcome = Err(e);
-                            break 'segs;
+                        } else if !prepared {
+                            outcome = self.reference_seam(layer, position);
+                            if outcome.is_err() {
+                                break 'segs;
+                            }
                         }
-                    } else if !prepared {
-                        outcome = self.reference_seam(layer, position);
-                        if outcome.is_err() {
-                            break 'segs;
+                        if !batch_idx && prepared {
+                            let window = sparkflash_kernels::flash_mla_csa2_seq_launch::SWA_WINDOW;
+                            let window_rows = (position + 1).min(window);
+                            // A ratio of zero names the layers that select nothing, which is the
+                            // same answer `checked_div` gives: no selected rows.
+                            let selected_count = (position + 1)
+                                .checked_div(ratio)
+                                .map_or(0, |rows| self.index_topk.min(rows));
+                            self.attn_window = super::AttentionWindow {
+                                window_rows,
+                                window_start: position + 1 - window_rows,
+                                selected_count,
+                            };
                         }
-                    }
-                    if !batch_idx && prepared {
-                        let window = sparkflash_kernels::flash_mla_csa2_seq_launch::SWA_WINDOW;
-                        let window_rows = (position + 1).min(window);
-                        // A ratio of zero names the layers that select nothing, which is the
-                        // same answer `checked_div` gives: no selected rows.
-                        let selected_count = (position + 1)
-                            .checked_div(ratio)
-                            .map_or(0, |rows| self.index_topk.min(rows));
-                        self.attn_window = super::AttentionWindow {
-                            window_rows,
-                            window_start: position + 1 - window_rows,
-                            selected_count,
-                        };
-                    }
-                    if !batch_idx && idx_source && ratio > 0 && (position + 1) / ratio > 0 {
-                        let base_comp = (tree.p0 + 1) / ratio;
-                        let mut extra_slots: Vec<u32> = Vec::new();
-                        for d in 0..=depth.min(15) {
-                            if (tree.p0 + d + 1).is_multiple_of(ratio) {
-                                let anc_orig = meta.anc_orig[orig * 16 + d] as usize;
-                                if anc_orig != 0 {
-                                    extra_slots.push((base_comp + 16 + anc_orig) as u32);
+                        if !batch_idx && idx_source && ratio > 0 && (position + 1) / ratio > 0 {
+                            let base_comp = (tree.p0 + 1) / ratio;
+                            let mut extra_slots: Vec<u32> = Vec::new();
+                            for d in 0..=depth.min(15) {
+                                if (tree.p0 + d + 1).is_multiple_of(ratio) {
+                                    let anc_orig = meta.anc_orig[orig * 16 + d] as usize;
+                                    if anc_orig != 0 {
+                                        extra_slots.push((base_comp + 16 + anc_orig) as u32);
+                                    }
                                 }
                             }
-                        }
-                        if !extra_slots.is_empty()
-                            && let (Some(owner), Some(seam_ring)) =
-                                (self.owner_index_for(layer), self.seam_ring)
-                        {
-                            let key_bytes = self.index_head_dim * 4;
-                            let key_base = seam_ring.index_keys.0
-                                + (owner * self.max_positions * key_bytes) as u64;
-                            for (k, &slot) in extra_slots.iter().enumerate() {
-                                if let Err(e) = self.cuda.copy_dtod(
-                                    &Deviceptr(key_base + ((base_comp + k) * key_bytes) as u64),
-                                    &Deviceptr(key_base + (slot as usize * key_bytes) as u64),
-                                    key_bytes,
+                            if !extra_slots.is_empty()
+                                && let (Some(owner), Some(seam_ring)) =
+                                    (self.owner_index_for(layer), self.seam_ring)
+                            {
+                                let key_bytes = self.index_head_dim * 4;
+                                let key_base = seam_ring.index_keys.0
+                                    + (owner * self.max_positions * key_bytes) as u64;
+                                for (k, &slot) in extra_slots.iter().enumerate() {
+                                    if let Err(e) = self.cuda.copy_dtod(
+                                        &Deviceptr(key_base + ((base_comp + k) * key_bytes) as u64),
+                                        &Deviceptr(key_base + (slot as usize * key_bytes) as u64),
+                                        key_bytes,
+                                    ) {
+                                        outcome = Err(e);
+                                        break 'segs;
+                                    }
+                                }
+                            }
+                            outcome = self.ref_select(layer, position);
+                            if outcome.is_err() {
+                                break 'segs;
+                            }
+                            if !extra_slots.is_empty() {
+                                let mut remap_table = vec![0u32; seg.n * 16];
+                                for (k, &slot) in extra_slots.iter().enumerate() {
+                                    remap_table[row * 16 + k] = slot;
+                                }
+                                let remap_bytes: Vec<u8> =
+                                    remap_table.iter().flat_map(|s| s.to_le_bytes()).collect();
+                                let slot_idx = scratch.remap_cursor.get() % 64;
+                                scratch.remap_cursor.set(slot_idx + 1);
+                                let off = slot_idx * 1024;
+                                if let Err(e) = scratch.remap_buf.write_at(off, &remap_bytes) {
+                                    outcome = Err(e);
+                                    break 'segs;
+                                }
+                                if let Err(e) = self.cuda.launch(
+                                    tree.k.remap_selected,
+                                    (1, 1, 1),
+                                    (256, 1, 1),
+                                    &[
+                                        b.selected + (row * selected_stride * 4) as u64,
+                                        selected_stride as u64,
+                                        tree.row_tab_ptr + (row * 16) as u64,
+                                        ratio as u64,
+                                        base_comp as u64,
+                                        tree.remap_ptr + (off + row * 64) as u64,
+                                        self.attn_window.selected_count as u64,
+                                    ],
                                 ) {
                                     outcome = Err(e);
                                     break 'segs;
                                 }
                             }
-                        }
-                        outcome = self.ref_select(layer, position);
-                        if outcome.is_err() {
-                            break 'segs;
-                        }
-                        if !extra_slots.is_empty() {
-                            let mut remap_table = vec![0u32; seg.n * 16];
-                            for (k, &slot) in extra_slots.iter().enumerate() {
-                                remap_table[row * 16 + k] = slot;
-                            }
-                            let remap_bytes: Vec<u8> =
-                                remap_table.iter().flat_map(|s| s.to_le_bytes()).collect();
-                            let slot_idx = scratch.remap_cursor.get() % 64;
-                            scratch.remap_cursor.set(slot_idx + 1);
-                            let off = slot_idx * 1024;
-                            if let Err(e) = scratch.remap_buf.write_at(off, &remap_bytes) {
-                                outcome = Err(e);
+                        } else if !prepared && !idx_source {
+                            outcome = self.ref_select(layer, position);
+                            if outcome.is_err() {
                                 break 'segs;
                             }
-                            if let Err(e) = self.cuda.launch(
-                                tree.k.remap_selected,
-                                (1, 1, 1),
-                                (256, 1, 1),
-                                &[
-                                    b.selected + (row * selected_stride * 4) as u64,
-                                    selected_stride as u64,
-                                    tree.row_tab_ptr + (row * 16) as u64,
-                                    ratio as u64,
-                                    base_comp as u64,
-                                    tree.remap_ptr + (off + row * 64) as u64,
-                                    self.attn_window.selected_count as u64,
-                                ],
-                            ) {
-                                outcome = Err(e);
-                                break 'segs;
-                            }
-                        }
-                    } else if !prepared && !idx_source {
-                        outcome = self.ref_select(layer, position);
-                        if outcome.is_err() {
-                            break 'segs;
                         }
                     }
                 }
@@ -7074,11 +7111,16 @@ impl DeviceLayer<'_> {
         let (Some(k), Some(first)) = (rows.kernels.groups, segs.first()) else {
             return Ok(false);
         };
-        if ratio < 2 || !self.is_kv_source(layer) {
+        let use_fused = k.fused.is_some() && rows_group_fused_enabled();
+        if ratio == 0 || (ratio < 2 && !use_fused) || !self.is_kv_source(layer) {
             return Ok(false);
         }
         let (tab, g0) = match segs {
             [seg] => (0, seg.p0 / ratio),
+            _ if ratio == 1 => match self.row_table(rows, segs) {
+                Some(tab) => (tab, 0),
+                None => return Ok(false),
+            },
             _ => match self.group_table(rows, segs, ratio) {
                 Some(tab) => (tab, 0),
                 None => return Ok(false),
@@ -7124,6 +7166,50 @@ impl DeviceLayer<'_> {
         let cuda = self.cuda;
         let b = rows.b;
         let owner_ring = (owner * ring.rows * hd * 4) as u64;
+        if let (true, Some(fused)) = (use_fused && index_dim == 128, k.fused) {
+            let pairs = self.rope_pairs as usize;
+            let table_bytes = (self.max_positions * pairs * 4) as u64;
+            let cos_base = self.buffers.workspace.rope_tables_compressed.device;
+            let sin_base = cos_base + table_bytes;
+            let keys = ring.index_keys.0 + (owner * self.max_positions * index_dim * 4) as u64;
+            let (code_bytes, scale_bytes) = super::seam_store_owner_bytes(self.max_positions)?;
+            let ring_wgate = if ring.wgate.0 != 0 {
+                ring.wgate.0 + owner_ring
+            } else {
+                0
+            };
+            cuda.launch(
+                fused,
+                (groups as u32, 1, 1),
+                (256, 1, 1),
+                &[
+                    ring.wkv.0 + owner_ring,
+                    ring_wgate,
+                    0,
+                    0,
+                    0,
+                    tab,
+                    g0 as u64,
+                    ratio as u64,
+                    ring.rows as u64,
+                    norm_weight.0,
+                    wk.0,
+                    k_norm.0,
+                    cos_base,
+                    sin_base,
+                    u64::from(self.rope_head_dim),
+                    pairs as u64,
+                    u64::from(self.eps.to_bits()),
+                    keys,
+                    ring.store_codes.0 + (owner * code_bytes) as u64,
+                    ring.store_scales.0 + (owner * scale_bytes) as u64,
+                ],
+            )?;
+            return Ok(true);
+        }
+        if ratio < 2 {
+            return Ok(false);
+        }
         cuda.launch(
             k.pool,
             (hd.div_ceil(128) as u32, groups as u32, 1),
@@ -7270,6 +7356,141 @@ impl DeviceLayer<'_> {
                 ratio as u64,
             ],
         )?;
+        Ok(true)
+    }
+
+    /// Fused completed-group write for a D1 tree step's `kv_source` layer: replaces per-node
+    /// `cuMemcpyDtoD` + `pool_group` + 10-kernel `seam_write_group_at` with one `opt_rows_group_fused`
+    /// launch (`grid = (groups, 1, 1)`, `block = 256`).
+    #[allow(clippy::too_many_arguments)]
+    fn rows_tree_groups_fused(
+        &mut self,
+        rows: &RowsState,
+        layer: usize,
+        seg: &super::lanes::Seg,
+        tree: ActiveTree,
+        meta: &TreeMeta,
+        scratch: &TreeScratch,
+        ratio: usize,
+    ) -> Result<bool, String> {
+        if !rows_group_fused_enabled() || ratio == 0 || ratio > 2 {
+            return Ok(false);
+        }
+        let Some(fused) = rows.kernels.groups.and_then(|g| g.fused) else {
+            return Ok(false);
+        };
+        let (Some(staged), Some(ring)) = (self.seam_staged, self.seam_ring) else {
+            return Ok(false);
+        };
+        let (Some((norm_weight, norm_bytes)), Some(wk), Some((k_norm, _))) =
+            (staged.compressor_norm, staged.index_wk, staged.index_k_norm)
+        else {
+            return Ok(false);
+        };
+        let hd = ring.head_dim;
+        let index_dim = self.index_head_dim;
+        if hd != self.head_width as usize
+            || hd != 512
+            || index_dim != 128
+            || norm_bytes != hd * 2
+            || !ring.rows.is_multiple_of(ratio)
+        {
+            return Ok(false);
+        }
+        let base_comp = (tree.p0 + 1) / ratio;
+        let mut desc_bytes = [0u8; R_MAX * 16];
+        let mut groups = 0usize;
+        for row in seg.row0..seg.row0 + seg.n {
+            let orig = meta.orig_node[row];
+            let position = tree.p0 + meta.depths[row];
+            if !(position + 1).is_multiple_of(ratio) {
+                continue;
+            }
+            if groups >= R_MAX {
+                return Ok(false);
+            }
+            let rope_pos = (position / ratio) * ratio;
+            let words: [u32; 4] = if orig == 0 {
+                [
+                    1,
+                    rope_pos as u32,
+                    (position % ring.rows) as u32,
+                    (position / ratio) as u32,
+                ]
+            } else {
+                let p_row = meta.parents[row];
+                [
+                    2,
+                    rope_pos as u32,
+                    ((p_row as u32) << 16) | (row as u32),
+                    (base_comp + 16 + orig) as u32,
+                ]
+            };
+            let base = groups * 16;
+            for (i, w) in words.iter().enumerate() {
+                desc_bytes[base + i * 4..base + (i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+            }
+            groups += 1;
+        }
+        if groups == 0 {
+            return Ok(true);
+        }
+        let owner = self
+            .owner_index_for(layer)
+            .ok_or("rows tree groups: layer has no kv-source owner")?;
+        let slot_idx = scratch.remap_cursor.get() % 64;
+        scratch.remap_cursor.set(slot_idx + 1);
+        let off = slot_idx * 1024;
+        scratch
+            .remap_buf
+            .write_at(off, &desc_bytes[..groups * 16])?;
+        let row_bytes = hd * 4;
+        let owner_ring = (owner * ring.rows * row_bytes) as u64;
+        let tree_off = (owner * 18 * row_bytes) as u64;
+        let ring_wgate = if ring.wgate.0 != 0 {
+            ring.wgate.0 + owner_ring
+        } else {
+            0
+        };
+        let tree_wgate = if ring.wgate.0 != 0 {
+            tree.seam_wgate + tree_off
+        } else {
+            0
+        };
+        let pairs = self.rope_pairs as usize;
+        let table_bytes = (self.max_positions * pairs * 4) as u64;
+        let cos_base = self.buffers.workspace.rope_tables_compressed.device;
+        let sin_base = cos_base + table_bytes;
+        let keys = ring.index_keys.0 + (owner * self.max_positions * index_dim * 4) as u64;
+        let (code_bytes, scale_bytes) = super::seam_store_owner_bytes(self.max_positions)?;
+        self.cuda.launch(
+            fused,
+            (groups as u32, 1, 1),
+            (256, 1, 1),
+            &[
+                ring.wkv.0 + owner_ring,
+                ring_wgate,
+                tree.seam_wkv + tree_off,
+                tree_wgate,
+                tree.remap_ptr + off as u64,
+                0,
+                0,
+                ratio as u64,
+                ring.rows as u64,
+                norm_weight.0,
+                wk.0,
+                k_norm.0,
+                cos_base,
+                sin_base,
+                u64::from(self.rope_head_dim),
+                pairs as u64,
+                u64::from(self.eps.to_bits()),
+                keys,
+                ring.store_codes.0 + (owner * code_bytes) as u64,
+                ring.store_scales.0 + (owner * scale_bytes) as u64,
+            ],
+        )?;
+        self.seam_window_only = false;
         Ok(true)
     }
 

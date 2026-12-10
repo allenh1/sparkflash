@@ -3505,6 +3505,18 @@ head_dim = 512
 ratio = 1
 positions = 2097152
 
+[[instance]]
+source = "opt_misc_sm121.cu"
+entry = "opt_rows_group_fused"
+cubin = "opt_misc_sm121"
+family = "csa2"
+format = "f32"
+catalogue = "deepseek-csa2"
+hidden = 5120
+head_dim = 512
+ratio = 1
+positions = 2097152
+
 # The Csa2Compression second shape: a narrower latent width, its own cubin and no catalogue
 # claim. It proves the append body is compiled from its instance rather than the released
 # literal, and it must not appear in the released cubin or the baseline.
@@ -6052,6 +6064,18 @@ ratio = 2
 positions = 1048576
 
 [[instance]]
+source = "opt_misc_sm121.cu"
+entry = "opt_rows_group_fused"
+cubin = "opt_misc_sm121_s2"
+family = "csa2"
+format = "f32"
+catalogue = "deepseek-csa2"
+hidden = 4096
+head_dim = 512
+ratio = 2
+positions = 1048576
+
+[[instance]]
 source = "compressed_append_sm121.cu"
 entry = "compressed_append_256_sm121"
 cubin = "compressed_append_256_sm121_s2"
@@ -8346,6 +8370,18 @@ ratio = 2
 positions = 1048576
 
 [[instance]]
+source = "opt_misc_sm121.cu"
+entry = "opt_rows_group_fused"
+cubin = "opt_misc_sm121_s2w1"
+family = "csa2"
+format = "f32"
+catalogue = "deepseek-csa2"
+hidden = 4096
+head_dim = 512
+ratio = 2
+positions = 1048576
+
+[[instance]]
 source = "b12x_mxfp8_dense_sm121.cu"
 entry = "b12x_mxfp8_dense_sm121"
 cubin = "b12x_mxfp8_dense_sm121_s2w1"
@@ -9983,6 +10019,18 @@ intermediate = 256
 [[instance]]
 source = "opt_misc_sm121.cu"
 entry = "opt_rows_group_append"
+cubin = "opt_misc_sm121_s2w2"
+family = "csa2"
+format = "f32"
+catalogue = "deepseek-csa2"
+hidden = 4096
+head_dim = 512
+ratio = 2
+positions = 1048576
+
+[[instance]]
+source = "opt_misc_sm121.cu"
+entry = "opt_rows_group_fused"
 cubin = "opt_misc_sm121_s2w2"
 family = "csa2"
 format = "f32"
@@ -12431,6 +12479,18 @@ catalogue_dims = ["hidden"]
 [[instance]]
 source = "opt_misc_sm121.cu"
 entry = "opt_rows_group_append"
+cubin = "opt_misc_h4096_sm121"
+family = "csa2"
+format = "f32"
+catalogue = "deepseek-csa2"
+hidden = 4096
+head_dim = 512
+ratio = 1
+positions = 2097152
+
+[[instance]]
+source = "opt_misc_sm121.cu"
+entry = "opt_rows_group_fused"
 cubin = "opt_misc_h4096_sm121"
 family = "csa2"
 format = "f32"
