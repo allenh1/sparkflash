@@ -45,6 +45,22 @@ use sparkflash_kernels::moe_routed_device::{
 use sparkflash_kernels::mxfp8_gemv_launch::{OptArgs, OptKind, launch_opt};
 
 /// The draft block's row count, read at open from the plan's `dspark_block_size`.
+/// Whether DSpark's D6 fusions run: the rank sum deferred into the post
+/// (`opt_rows_mhc_post_partials_ranks` in place of `opt_sum_ranks_bf16` + `rows_post` +
+/// `rows_seam`) and the shared expert's MXFP8 SwiGLU with an `fp8a` down.
+///
+/// **Off by default.** Measured 2026-12-10 (window `/tmp/sf_d6/20261210T004336Z`, four ranks,
+/// eight diverse prompts, A/B/A/B on one binary pair): the fusions took the step from 34.8 ms to
+/// 28.3 ms but dropped the drafter's acceptance from 2.743 to 1.538 tokens a verify step, so the
+/// end-to-end rate fell 79.49 -> 54.68 tok/s (-31.2%). Emitted text was byte-identical on all
+/// eight prompts, so the target path is untouched and the loss is entirely the draft's.
+/// The post fusion is meant to be bit-identical to the sequence it replaces, so a change in
+/// acceptance means at least one of the two is not: they need bisecting apart before either runs
+/// by default. `SPARKFLASH_DRAFT_FUSE=1` turns both on for that measurement.
+fn draft_fuse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SPARKFLASH_DRAFT_FUSE").is_ok_and(|v| v != "0" && v != "off"))
+}
 pub(super) fn draft_block() -> usize {
     crate::plan::active_draft_block()
 }
@@ -879,11 +895,11 @@ fn load_draft_kernels(
     };
     // The same head tiles in MXFP4: half the head's bytes a step, at the four-bit code per
     // 32-value block DSpark's lossy drafter licences.
-    let head_fp4_off = matches!(
-        std::env::var("SPARKFLASH_DRAFT_HEAD_FP4").as_deref(),
-        Ok("0") | Ok("off")
-    );
-    let head_fp4 = if head_tiled.is_some() && !head_fp4_off {
+    // Off by default: in the same window the MXFP4 head cost acceptance, 54.68 tok/s with it
+    // against 55.62 without (-1.69%), because four bits a weight value draft worse proposals
+    // than the bytes it saved. `SPARKFLASH_DRAFT_HEAD_FP4=1` turns it on for a re-measurement.
+    let head_fp4_on = std::env::var("SPARKFLASH_DRAFT_HEAD_FP4").is_ok_and(|v| v == "1");
+    let head_fp4 = if head_tiled.is_some() && head_fp4_on {
         load("opt_draft_sm121.cubin", "opt_draft_head_fp4t")
             .and_then(|quant| {
                 Ok((
@@ -2238,7 +2254,8 @@ impl DeviceLayer<'_> {
         // one-block (`n < 16`) rows a decode step drafts. Absent any of them the sequence below
         // is exactly the unfused one: the deferred reduce writes its output and rows_post_seam
         // falls back to rows_post + rows_seam.
-        let fused_post = n < 16
+        let fused_post = draft_fuse()
+            && n < 16
             && rows.kernels.seam_split.is_some()
             && rows.kernels.post_partials_ranks.is_some()
             && rows.kernels.post_ranks.is_some();
@@ -2765,7 +2782,8 @@ impl DeviceLayer<'_> {
             // a bf16 SwiGLU round trip plus an unscaled f32a down. The stage's shared expert is the
             // MTP block's, so it takes w2's quantiser exactly as the layers do; the f32 arm below
             // stays for stacks without the release arithmetic.
-            let fused = released
+            let fused = draft_fuse()
+                && released
                 && local.is_multiple_of(32)
                 && rows.kernels.swiglu_fp8.is_some()
                 && sparkflash_kernels::mxfp8_gemv_launch::fp8a_f32o_installed();
