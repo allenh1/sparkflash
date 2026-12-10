@@ -523,3 +523,133 @@ A forensic audit of commits landed after `2c54d015` identified and removed four 
    - Exposed `draft_ms` alongside `phase_ms` on `DeviceOutcome` and corrected the labels to
      `draft_ms_per_step`, `gather_ms_per_step`, `plan_ms_per_step`, `verify_head_ms_per_step`,
      `engram_wait_ms_per_step`.
+
+---
+
+## Post-Audit Baseline Roofline & Next 10 Decode Levers (`92038db0`)
+
+### Hardware Roofline & Step Budget (`92038db0`, Clean `.80` Cluster)
+
+On the clean, verified `92038db0` baseline (**`79.95 tok/s`** suite median, **`77.02 tok/s`**
+prose, **`75.01 tok/s`** at `ctx~2048`, **`94.50 tok/s`** at `ctx~8192`), the **`34.72 ms/step`**
+budget (`vrows = 4.25`, `accept = 2.743`) breaks down as:
+
+| Component | Est. DRAM / Rounds per Rank | Measured Time | Share |
+|---|---:|---:|---:|
+| **Target Routed MoE** (`~19.5` unique experts/layer × `4.70 MB` × `40` layers) | `~3.67 GB` | **`~12.5–13.5 ms`** | **38%** |
+| **Target Dense GEMVs + Shared MLP** (`40` layers) | `~2.00 GB` | **`~9.5–10.0 ms`** | **28%** |
+| **Drafter** (3 MTP layers + `165.5 MB` FP8 head + CS Markov Jacobi + 10 exchanges) | `~0.40 GB` | **`3.12 ms`** | **9%** |
+| **RDMA Collectives** (`~80` layer AR + `~10` draft/head exchanges × `~35 µs`) | `~90` rounds | **`~2.8–3.4 ms`** | **9%** |
+| **Target Attention + Router + Norms + Engram** | `~0.35 GB` | **`~3.0–3.5 ms`** | **9%** |
+| **Target mHC Seams / Posts** (`hc_attn_fn` + `hc_ffn_fn` FP32 = `157 MB`) | `~0.16 GB` | **`~1.6–2.0 ms`** | **5%** |
+| **Target LM Head** (`opt_head_screen_mma` + `exact`) | `~0.17 GB` | **`~0.8–1.0 ms`** | **2.5%** |
+| **Total** | **`~6.75 GB`** | **`34.72 ms`** | **100%** |
+
+At **273 GB/s** LPDDR5X per GB10 rank, `6.75 GB / 273 GB/s = 24.7 ms` is the pure DRAM-read floor
+before `~3.1 ms` of RDMA round-trip latency and attention/sync work (`~29 ms` physical floor for
+`4.25` full 40-layer verify rows):
+
+- Every extra unique verify row reads `~4–5` new experts/layer × `4.70 MB` × `40` layers ≈ **`850 MB`**
+  → **`~3.1 ms/row`** of hard DRAM physics.
+- Micro-tuning kernels alone while keeping `4.25` full 40-layer rows and `accept = 2.74` tops out
+  around **`~90–93 tok/s`**.
+- Breaking **`100+ tok/s`** on single-stream prose requires all three together: (1) cutting non-MoE
+  overhead (`-4.5 to -6.0 ms/step`), (2) stopping 40-layer MoE execution on doomed tail rows
+  (`-2.0 to -3.2 ms/step`), and (3) raising accepted tokens/step without paying `3.1 ms/row`
+  (`accept 2.74 → 3.1–3.5+`).
+
+### Next 10 Decode Levers (`D13`–`D22`, Ranked by ROI × Feasibility)
+
+1. **`D13` — Mid-Network Causal Prefix Pruning (Early-Exit Funnel at Layers 16–20)**
+   - *Target*: **`-2.0 to -3.2 ms/step` (`+7–11%`)**, 100% bit-exact.
+   - *Rationale*: With `vrows = 4.25` and `accept = 2.74`, `~1.5` rows/step are doomed rejected tails
+     burning `~4.6 ms/step` of routed MoE DRAM traffic. Earlier `D3` (`SPARKFLASH_FUNNEL=1`) failed
+     because it ran at Layer 32 (only 8 layers left) and paid a full vocab-wide LM head + AllReduce.
+   - *Design*: At Layer 16–20, score only the drafted token IDs (plus a small top-K competitor slice
+     or lightweight exit probe—no full 128K vocab GEMV) and drop rows past the first rejected draft
+     for the remaining 20–24 layers using a conservative calibrated margin (`< 1%` false-prune rate).
+2. **`D14` — Drafter Compression + Async Overlap (`3.12 ms → ~1.2–1.5 ms`)**
+   - *Target*: **`-1.5 to -2.2 ms/step` (`+5–7%`)**, 100% bit-exact target.
+   - *Rationale*: Fixed `device_phase` telemetry showed `draft_ms_per_step = 3.12 ms` (`9%` of the
+     step), completely serialized on the critical path after target `head_rows_multi_c`.
+   - *Design*: (a) Cauchy-Schwarz early exit in `opt_draft_markov_cs_bound` to skip
+     `opt_draft_markov_cs_mma` (`0.47 ms/step`) when `best_base_logit - second_base_logit > 2 *
+     embed_norm * max_head_norm`; (b) speculatively launch `draft_block` on a side stream for
+     high-confidence tail tokens (`P_joint(tail) > 0.5`) while target Layer 39 + `head_rows_multi_c`
+     runs, discarding on mismatch; (c) fuse MTP MoE/down/combine and test MXFP4 screening +
+     selective FP8 top-64 rescoring to recover the `-1.0 ms/step` speed of `DRAFT_HEAD_FP4=1` without
+     losing acceptance (`2.743 → 2.618`).
+3. **`D15` — Tensor-Core `mxf8f6f4` MMA + Fused Down-Combine in Routed MoE (`kernels/opt_moe_sm121.cu`)**
+   - *Target*: **`-1.2 to -2.0 ms/step` (`+4–6%`)**, 100% bit-exact.
+   - *Rationale*: `opt_moe_gate_up_dedup_sm121` and `opt_moe_down_dedup_sm121` still run SIMT
+     FP16, write intermediate `slot_val` partials to global memory, and launch `opt_moe_combine_sm121`
+     40 times/step.
+   - *Design*: Fuse `opt_moe_down_dedup` + `opt_moe_combine` deterministically into `delta_bf16`,
+     dispatch `opt_moe_gate_up_dedup_mma_sm121` / `opt_moe_down_dedup_mma_sm121` (`m16n8k64`
+     `mxf8f6f4`) for deduped expert groups with `members >= 2` (keeping SIMT/split-K for
+     `members == 1`), and verify zero wasted DRAM reads on `intermediate=576` vs `padded=640`.
+4. **`D16` — Dense GEMV 48-SM Wave Alignment + Epilogue Fusion (`kernels/opt_gemv_sm121.cu`)**
+   - *Target*: **`-1.0 to -1.6 ms/step` (`+3–5%`)**, 100% bit-exact.
+   - *Rationale*: Dense GEMVs + shared MLP take `~9.8 ms/step` on `~2.0 GB/step` (`~204 GB/s` vs
+     `273 GB/s` peak = `75%` bandwidth efficiency), with grids like `56` CTAs (`dual`) and `36` CTAs
+     (`shared_gate_up`) suffering tail-wave underutilization on 48 SMs.
+   - *Design*: Profile per-projection achieved GB/s, align CTA grids to multiples of `48` (split-K
+     where `N`-tiles `< 48`), fuse `opt_rows_shared_swiglu_fp8` (`~0.5 ms/step`) into the
+     `shared_gate_up` epilogue, and fuse `opt_rmsnorm_quant_bf16` into `wq_a`/`wkv` where safe.
+5. **`D17` — Overlap & Compress RoCEv2 Collective Latency (`crates/sparkflash-kernels/src/write_exchange.rs`)**
+   - *Target*: **`-1.0 to -1.8 ms/step` (`+3–5.5%`)**, 100% bit-exact.
+   - *Rationale*: `~90` RDMA rounds/step cost `~3.0 ms/step` (`~35 µs/round`), whereas `40 KB` at
+     `200 GbE` is only `1.6 µs` of wire serialization—`95%` is doorbell/fence/poll overhead.
+   - *Design*: Fuse `opt_exchange_stage_bf16` into preceding producer epilogues (`wo_b` /
+     `moe_down_combine` writing directly to registered RDMA send buffers), cut host/IB fence
+     latency, and split FFN work (`shared_down` or Wave-0 `routed_down`) so Wave 0 is in flight on
+     RoCE while Wave 1 computes on GPU.
+6. **`D18` — TMA L2 Prefetch During RDMA Idle Gaps + Bounded L2 Persistence**
+   - *Target*: **`-0.8 to -1.5 ms/step` (`+2.5–4.5%`)**, 100% bit-exact.
+   - *Rationale*: During each `~35 µs` RoCEv2 wait (`80` times/step), LPDDR5X sits idle (`9.5 MB`
+     of free bandwidth per wait). Earlier `D5` failed by prefetching `10.5 MB` `wq_b` and
+     thrashing the `24 MiB` L2.
+   - *Design*: Issue single-instruction `cp.async.bulk.prefetch.L2` for only `4–6 MB` of immediately
+     upcoming weights (`wq_a` + `wkv` during FFN AR; `router` + `shared_gate_up` during Attn AR)
+     and mark streaming MoE weight loads with `L2::evict_first` while pinning hot KV/head/activations
+     (`4–8 MiB` `CU_ACCESS_PROPERTY_PERSISTING`).
+7. **`D19` — Prompt/History Suffix Automaton (`D9`) + Dynamic Horizon `k = 7..8`**
+   - *Target*: **`+8–20%` on `ctx~2048..8192` / code / RAG / summaries; `+3–6%` on open prose**, 100% bit-exact.
+   - *Design*: Run a CPU Suffix Automaton (`< 10 µs/step`) on prompt + history; on exact matches
+     of length `>= 4`, bypass DSpark completely (saving `3.12 ms`) and verify `k = 6..8` tokens.
+     On non-suffix high-confidence steps (`p_4 > 0.85`), allow `k = 7` governed by
+     `DepthPolicy::depth`.
+8. **`D20` — Compact mHC Seam Weights (`hc_attn_fn` / `hc_ffn_fn` FP32 → BF16) + Fused `rmsnorm_quant + router`**
+   - *Target*: **`-0.8 to -1.3 ms/step` (`+2.5–4%`)**.
+   - *Design*: Convert `hc_attn_fn` and `hc_ffn_fn` (`157.3 MB/step` FP32 → `78.6 MB/step` BF16,
+     gated on `8/8` parity vs frozen reference) and fuse `opt_rmsnorm_quant_bf16` with
+     `opt_router_stage1_sm121` across all 40 layers.
+9. **`D21` — Provably Exact MXFP4 Coarse Screening for Target LM Head**
+   - *Target*: **`-0.35 to -0.55 ms/step` (`+1–2%`)**, 100% bit-exact.
+   - *Design*: Store the coarse screening table in MXFP4 (`~170 MB → ~85 MB`) and add a rigorous
+     per-row quantization error bound `eps` to the screening threshold so `opt_head_screen_exact`
+     receives every candidate that could possibly win.
+10. **`D22` — Re-enable Priced Speculative Trees Once MoE Row Cost < `2.0 ms/row` + Audit Engram Gate**
+    - *Target*: **`+8–15%` on prose** (unlocked after `D13` & `D15`), 100% bit-exact.
+    - *Design*: Audit the `inputs.engram.is_none_or(|e| e.ple.is_empty())` tree gate in
+      `crates/sparkflash-forward/src/tp4_forward/batch.rs`, and re-enable priced off-spine branches
+      (`P_joint = 0.20–0.28`) once `D13` + `D15` cut marginal MoE row cost below `~1.8–2.0 ms/row`.
+
+### Concrete Path to `100+ tok/s`
+
+| Stage | Levers Applied | Target `step_ms` (prose / suite / `ctx8192`) | Target `accept` | Projected `tok/s` (prose / suite / `ctx8192`) |
+|---|---|---:|---:|---:|
+| **Baseline (`92038db0`)** | Clean `D1`+`D2`+`D4`+`D6-FUSE` | `34.3 / 34.7 / 36.8 ms` | `2.64 / 2.74 / 3.47` | **`77.0 / 80.0 / 94.5`** |
+| **Phase 1: Low-risk bandwidth & drafter wins** | `D14` + `D15` + `D16` + `D18` | `29.3 / 29.7 / 31.8 ms` (`-5.0 ms`) | `2.64 / 2.74 / 3.47` | **`90.1 / 92.3 / 109.1`** |
+| **Phase 2: Prune wasted MoE + hide RDMA** | `D13` + `D17` + `D20` + `D21` | `25.0 / 25.4 / 27.4 ms` (`-4.3 ms`) | `2.60 / 2.70 / 3.45` | **`104.0 / 106.3 / 125.9`** |
+| **Phase 3: Acceptance multipliers** | `D19` + `D22` | `26.2 / 26.7 / 28.2 ms` | `3.05 / 3.20 / 4.10` | **`116.4 / 119.9 / 145.4`** |
+
+### Non-Negotiable Execution Discipline
+
+1. **Frozen-reference parity gate**: Every cluster window checks `8/8` byte-identical greedy text
+   against the frozen clean baseline (`/tmp/sf_d11/20261210T061723Z/arm_a1-d6/bench.json`), never
+   only A vs. B of the same binary.
+2. **Activation proof before benchmarking**: Verify via `stage_timing` or counters that a new
+   kernel/path actually executed (`calls > 0`) before spending a full A/B/A cluster window.
+3. **Roofline-first profiling**: Measure achieved GB/s (`bytes / kernel_ns`) on `.80` before
+   rewriting a kernel; run all A/B/A throughput benchmarks with `SPARKFLASH_STAGE_TIMING=0`.
