@@ -940,3 +940,35 @@ checks" at the end of this section. The rest are still open.
     the drift check they owe (a held-out perplexity or drift record against `f167958d`) was
     never taken.
 
+
+## Closed by Records: `D17` and `D18` (`2026-12-11`)
+
+Both were checked against the code and `docs/rdma-exchange.md` before any build. Neither has the
+headroom its entry gives it, so neither was built.
+
+- **`D18`'s prefetch has already landed.**
+  - `D4` added `opt_rows_prefetch_l2`, which polls the exchange's arrival flags and returns when
+    the round lands.
+  - During the attention exchange it prefetches the FFN seam's mix weights, the router gate and
+    the shared gate/up slices (`prefetch_ffn`).
+  - During the MoE exchange it prefetches the next layer's mix weights, `wq_a`, `wkv` and `wq_b`
+    (`prefetch_attention`).
+  - Only the cache-policy half is new: evict-first hints on streamed expert weights, and a pinned
+    `4-6 MiB` L2 window. No kernel uses either today.
+  - What a step reuses across layers is about `3 MB` of sliding-window KV plus the activations.
+    Keeping it in L2 saves `~10-50 us` a step (`< 0.2%`). The `+2.5-4.5%` estimate assumed the
+    prefetch did not exist.
+- **`D17`'s round is already at its floor.**
+  - `docs/rdma-exchange.md` breaks a c1 round into:
+    - the wire: `11.3 us`, both rails busy;
+    - the spread of the ranks' compute: `10.7 us`, not a transport cost;
+    - the system fence: `6 us`. The bit-exact gate shows it cannot be weakened.
+    - the first read of NIC-written rows: `5 us`, which the collective group pays too.
+  - Already measured and retired:
+    - a two-shot split (ceiling a fraction of 1%);
+    - waiting on the host (`-1%` at c16);
+    - post order (no change).
+  - The one untried piece is letting the producer write into the send slot, which deletes the
+    stage copy. That is `~1-3 us x ~80` rounds, `0.3-0.7%` of a step. That is inside the A/B noise
+    band, and it needs a system-scope fence in every producer variant.
+  - The entry's "`95%` doorbell/fence/poll overhead" is not what the pump's trace measured.
