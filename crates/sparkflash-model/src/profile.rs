@@ -206,6 +206,9 @@ pub struct PrefillProfile {
     pub bulk_ctas: Option<usize>,
     /// Merge the routed rows of a bulk chunk's states.
     pub moe_merge: Option<bool>,
+    /// Whether each decoder layer of a split bulk chunk runs its projections, attention and
+    /// experts only on the rows the prompt's state still needs from it (on by default).
+    pub decoder_stair: Option<bool>,
     /// Shortest uncached prompt the bulk prefill takes.
     pub bulk_min: Option<usize>,
     /// Concurrent bulk chunks.
@@ -882,6 +885,7 @@ pub const ENV_OVERRIDES: &[(&str, &str)] = &[
     ("SPARKFLASH_PREFILL_READ_THREADS", "prefill.read_threads"),
     ("SPARKFLASH_BULK_CTAS", "prefill.bulk_ctas"),
     ("SPARKFLASH_PREFILL_MOE_MERGE", "prefill.moe_merge"),
+    ("SPARKFLASH_PREFILL_DECODER_STAIR", "prefill.decoder_stair"),
     ("SPARKFLASH_PREFILL_BULK_MIN", "prefill.bulk_min"),
     ("SPARKFLASH_PREFILL_WAYS", "prefill.ways"),
     ("SPARKFLASH_PREFILL_PAIR", "prefill.pair"),
@@ -1192,6 +1196,7 @@ const BOOL_FIELDS: &[(&str, BoolField)] = &[
     ("prefill.exact", |p| &mut p.prefill.exact),
     ("prefill.row_invariant", |p| &mut p.prefill.row_invariant),
     ("prefill.moe_merge", |p| &mut p.prefill.moe_merge),
+    ("prefill.decoder_stair", |p| &mut p.prefill.decoder_stair),
     ("prefill.warmup", |p| &mut p.prefill.warmup),
     ("prefill.tick_ahead", |p| &mut p.prefill.tick_ahead),
     ("prefill.tensor_cores", |p| &mut p.prefill.tensor_cores),

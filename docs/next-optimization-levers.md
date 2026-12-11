@@ -1015,3 +1015,34 @@ count: `1.75 GB` a rank, about `2x` the DRAM floor. Cutting rows does not shrink
   - A 32K prompt makes `82` passes at `ways = 3`.
   - The bit-neutral form is a tick that carries several virtual ticks of `ways` chunks.
   - `MAX_BULK_SEGMENTS = 4` caps a merged pass today.
+
+## Built, Cluster A/B Owed: `P1` Exact Decoder Staircase (`2026-12-11`)
+
+The exact form keeps the split seams and narrows only the middle of each decoder layer.
+
+- **What runs narrowed:** in a split bulk chunk that runs the decoder, decoder layer `k` runs its
+  projections, attention, routed experts and shared expert only from chunk row `skip_k` on.
+  - `skip_k = start + k(W-1) - p0`, rounded down to a `64`-row step, at most `2,240` rows, and
+    leaving the split's rank shares valid.
+  - The rows are placed at row 0 of the layer's buffers, so every kernel sees an ordinary
+    shorter chunk.
+- **What stays over the whole chunk:** the seams (`mhc` pre/post, norms) and the collectives.
+  - The all-gather writes the whole chunk `skip_k` rows ahead of `ffn_x`, into headroom carved in
+    front of it.
+  - The reduce-scatters read `attn_out` and `delta_bf16` from the same offset. Their headroom is
+    zero, so a skipped row's residual is carried unchanged.
+- **Layers that are not narrowed:** layers that own keys (kv or index sources, `24/28/32/36`
+  among the decoder), Engram layers, and layers off the fused block path.
+  - The index layers therefore still write selections and candidate masks for every chunk row.
+    Narrowed layers read their selections from row `skip_k`.
+  - This keeps the index pack's scope bookkeeping on the chunk's own `(p0, n)`.
+- **Why bits stay:** every narrowed kernel is row-independent: one attention block per row,
+  MMA GEMMs, FP8 scales per row block. The last `W` rows of every layer, which decode and the
+  drafter read, are computed from the same inputs as today.
+- **Switch:** `prefill.decoder_stair` / `SPARKFLASH_PREFILL_DECODER_STAIR`, on by default.
+  - An explicit `true` is refused when the decoder skip or the split seams are off.
+- **Checked so far:** the release build, and the `batch` unit tests on a worker (`16/16`,
+  including the per-layer skip bounds).
+- **Owed, in one window:** arms off/on/off of the same binary on the private port.
+  - Uncached prompts of 2.6K to 32K, three each, compared on TTFT and text.
+  - The decode prompt set, compared on text.

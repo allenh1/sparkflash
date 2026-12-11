@@ -173,6 +173,60 @@ pub(super) fn decoder_warm() -> usize {
     (window - 1) * decoder_layers + window
 }
 
+/// Whether a split bulk chunk's decoder layers skip the rows the prompt's state no longer needs
+/// from them ([DeviceLayer::stair_rows]): the profile's `prefill.decoder_stair` (on by default)
+/// where the decoder skip is on. The rows past each layer's skip keep their values.
+///
+/// # Errors
+/// A profile that asks for the staircase without the decoder skip, or without split seams:
+/// refused by name, not ignored.
+fn prefill_decoder_stair(decoder_skip: bool) -> Result<bool, String> {
+    let profile = sparkflash_model::active_profile();
+    let asked = profile.prefill.decoder_stair;
+    if asked == Some(true) && !decoder_skip {
+        return Err(
+            "prefill.decoder_stair: the staircase narrows the decoder layers' rows past the \
+             decoder skip, which is off (unset prefill.decoder_stair or enable the skip)"
+                .to_owned(),
+        );
+    }
+    if asked == Some(true) && profile.diagnostics.prefill_sp == Some(false) {
+        return Err(
+            "prefill.decoder_stair: only a split chunk's decoder layers narrow, and \
+             diagnostics.prefill_sp is off (unset prefill.decoder_stair or the split)"
+                .to_owned(),
+        );
+    }
+    Ok(decoder_skip && asked.unwrap_or(true))
+}
+
+/// The rows a bulk rows state carves ahead of its staircase buffers ([DeviceLayer::stair_rows]):
+/// the most any decoder layer skips, none when the staircase is off.
+pub(super) fn stair_room() -> usize {
+    let profile = sparkflash_model::active_profile();
+    if profile.prefill.decoder_stair == Some(false)
+        || profile.diagnostics.prefill_decoder_skip == Some(false)
+    {
+        return 0;
+    }
+    let window = sparkflash_kernels::flash_mla_csa2_seq_launch::SWA_WINDOW;
+    let decoder_layers = crate::plan::n_layers().saturating_sub(encoder_layers());
+    (window - 1) * decoder_layers.saturating_sub(1) / super::rows::STAIR_ALIGN
+        * super::rows::STAIR_ALIGN
+}
+
+/// The rows from the front of a chunk of `n` rows at `p0` that decoder layer `k` skips
+/// ([DeviceLayer::stair_rows]), before the split's own bound: those below the position `needed +
+/// k(W - 1)` (`needed`: the prompt's end less [decoder_warm]), a whole number of
+/// [super::rows::STAIR_ALIGN] steps, at most `room` and leaving more than a rows step.
+pub(super) fn stair_skip(p0: usize, needed: isize, k: usize, room: usize, n: usize) -> usize {
+    let align = super::rows::STAIR_ALIGN;
+    let window = sparkflash_kernels::flash_mla_csa2_seq_launch::SWA_WINDOW;
+    let first = needed + (k * (window - 1)) as isize - p0 as isize;
+    let most = room.min(n.saturating_sub(R_MAX + 1));
+    usize::try_from(first).unwrap_or(0).min(most) / align * align
+}
+
 /// The stack's first recurrent block among the decoder layers ([encoder_layers] on), if any: its
 /// state is the fold of every row before it, so a prompt row that stopped after the encoder would
 /// leave it wrong.
@@ -699,6 +753,9 @@ pub(super) struct Batch<'b, 'a, 'r> {
     exact_prefill: bool,
     /// The prompt rows before the last [`decoder_warm`] stop after the encoder layers.
     decoder_skip: bool,
+    /// The decoder layers of a split bulk chunk skip the rows the prompt no longer needs
+    /// ([`prefill_decoder_stair`]).
+    decoder_stair: bool,
     busy_chunk: usize,
     busy_exact_steps: usize,
     /// The shared speculative step's draft floor ([`batch_spec_floor`]); None: the plain step.
@@ -753,6 +810,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             .max_positions
             .saturating_sub(k + draft::draft_block() + 2);
         let decoder_skip = prefill_decoder_skip()?;
+        let decoder_stair = prefill_decoder_stair(decoder_skip)?;
         Ok(Self {
             device,
             rows,
@@ -784,6 +842,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 .exact
                 .unwrap_or(false),
             decoder_skip,
+            decoder_stair,
             busy_chunk: busy_chunk(),
             busy_exact_steps: busy_exact_steps(),
             spec_floor: batch_spec_floor(),
@@ -2124,6 +2183,16 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         }
     }
 
+    /// Notes on `state`, whose bulk chunk p..p+n of a prefill to `target` has just begun, where
+    /// its decoder layers' rows start to matter ([DeviceLayer::stair_rows]).
+    fn stair(&self, state: &RowsState, p: usize, n: usize, target: usize) {
+        let warm = decoder_warm();
+        state.stair_from.set(
+            (self.decoder_stair && runs_decoder(p, n, target, warm))
+                .then(|| (p, target as isize - warm as isize)),
+        );
+    }
+
     /// Sequence `index`, about to prefill from its position, takes the state of the positions it
     /// shares with another lane when that lane holds more of them than its own (sequences that
     /// share a system prompt, admitted together, prefill it once): the rows are copied, not run
@@ -2713,6 +2782,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 n,
                 exchange,
             )?;
+            self.stair(state, p, n, target);
             let after = p + n;
             if let (Some(reader), Some(pool)) = (inputs.engram, ple_reads)
                 && after < target
@@ -2861,6 +2931,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 n,
                 exchange,
             )?;
+            self.stair(state, p, n, target);
         }
         // The chunks before the last decoder_warm() rows stop after the encoder layers; the ones
         // after them run every layer.
@@ -3026,6 +3097,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 n,
                 exchange,
             )?;
+            self.stair(state, p, n, target);
             slots.push((index, state, lane, p, n, target, current, staging));
         }
         for &(index, _, _, p, n, target, ..) in &slots {
@@ -4241,7 +4313,7 @@ mod tests {
     use super::{
         DecodeShare, R_MAX, bulk_rows, common_prefix, constraint_refusal, decoder_resume,
         decoder_skip_rule, decoder_warm, encoder_layers, first_tokens, reusable_shared,
-        runs_decoder, share_rows, skip_end_after,
+        runs_decoder, share_rows, skip_end_after, stair_room, stair_skip,
     };
     use sparkflash_api::constrained::TokenConstraint;
     use sparkflash_api::vocab::TokenBytes;
@@ -4433,6 +4505,40 @@ mod tests {
         assert!(runs_decoder(0, 1001, 1000 + warm, warm));
         // A prompt shorter than that runs every layer.
         assert!(runs_decoder(0, 64, warm, warm));
+    }
+
+    #[test]
+    fn each_decoder_layer_skips_only_rows_the_prompt_no_longer_needs() {
+        let warm = decoder_warm();
+        let room = stair_room();
+        // 19 decoder layers: the last one starts 18 windows in, a whole number of row steps.
+        assert_eq!(room, 18 * 127 / R_MAX * R_MAX);
+        for (target, p0, n) in [
+            // The decoder chunk a long prompt's tick splits off: exactly the warm rows.
+            (40_000, 40_000 - warm, warm),
+            // A chunk that reaches a little before them.
+            (6_000, 2_000, 4_000),
+            // A prompt shorter than the warm rows, in one chunk.
+            (1_500, 0, 1_500),
+        ] {
+            let needed = target as isize - warm as isize;
+            let mut last = 0;
+            for k in 0..19 {
+                let skip = stair_skip(p0, needed, k, room, n);
+                // Every row the layer needs runs: none at or past needed + k(W - 1) is skipped.
+                assert!((p0 + skip) as isize <= (needed + (k * 127) as isize).max(p0 as isize));
+                assert_eq!(skip % R_MAX, 0);
+                assert!(skip >= last && skip <= room && n - skip > R_MAX);
+                // The last W rows, which decode's windows and the drafter read, always run.
+                assert!(n - skip >= 128);
+                last = skip;
+            }
+        }
+        // The split-off chunk's layer 0 runs every row and its last layer skips the most.
+        assert_eq!(stair_skip(40_000 - warm, 40_000 - warm as isize, 0, room, warm), 0);
+        assert_eq!(stair_skip(40_000 - warm, 40_000 - warm as isize, 18, room, warm), room);
+        // A short prompt's early decoder layers have nothing to skip.
+        assert_eq!(stair_skip(0, 1_500 - warm as isize, 8, room, 1_500), 0);
     }
 
     #[test]

@@ -380,6 +380,9 @@ pub(super) struct GroupKernels {
 /// The compressor ratios a step's group tables cover (the model's distinct ratios above one).
 const GROUP_SLOTS: usize = 2;
 
+/// The step a decoder layer's skipped rows come in ([DeviceLayer::stair_rows]): a rows step's.
+pub(super) const STAIR_ALIGN: usize = R_MAX;
+
 /// The byte offset of the group tables in the row table buffer: after the rows and the pieces.
 const GROUP_TAB_AT: usize = R_MAX * 16 + R_MAX * 8;
 
@@ -530,6 +533,15 @@ pub(super) struct RowsState {
     post_after_ar: Cell<bool>,
     /// A bulk state's place in the routed-expert rows the interleaved states share (None: its own).
     pub(super) moe_way: Option<super::bulk::MoeWay>,
+    /// The decoder staircase of the chunk begun on this state ([DeviceLayer::stair_rows]): its
+    /// first position and the position from which decoder layer 0 has rows the prompt keeps
+    /// (the prompt's end less [super::batch::decoder_warm], below zero for a short prompt). None:
+    /// every layer runs every row. Each begin clears it; the batch sets it for a bulk chunk.
+    pub(super) stair_from: Cell<Option<(usize, isize)>>,
+    /// Rows carved ahead of ffn_x, attn_out and delta_bf16 (zero, and never written but by a
+    /// staircase gather), so a split chunk's collectives can place row `skip` of the chunk at row
+    /// 0 of those buffers ([super::batch::stair_room]).
+    pub(super) stair_room: usize,
     /// The head's per-row noise when one step's rows sample under several requests' samplers:
     /// `[R_MAX][4]` u32 for opt_rows_lm_head, then `[R_MAX][4]` for opt_rows_topc.
     pub(super) head_params: sparkflash_kernels::cuda_driver::HostMapped,
@@ -1725,6 +1737,13 @@ impl RowsState {
         // writes over another buffer.
         let lean =
             r > R_MAX && stated && crate::plan::description().values().block_residual.is_some();
+        let stair_room = if r > R_MAX && !stated {
+            super::batch::stair_room().min(r)
+        } else {
+            0
+        };
+        // ffn_x, attn_out and delta_bf16 begin `stair_room` rows into their carve.
+        let room = |row_bytes: usize| (stair_room * row_bytes) as u64;
         let b = RowsBuffers {
             stream: alloc(d * hc_width * 4)?,
             hc_rows: if lean { 0 } else { alloc(d * hc_width * 4)? },
@@ -1745,7 +1764,7 @@ impl RowsState {
             attn_lo: alloc(d * lo_cols * 2)?,
             o_codes: alloc(d * lo_cols)?,
             o_scales: alloc(d * lo_cols / 32)?,
-            attn_out: alloc(d * dim * 2)?,
+            attn_out: alloc((stair_room + d) * dim * 2)? + room(dim * 2),
             reduced: alloc(d * dim * 2)?,
             seam_row: if lean { 0 } else { alloc(d * dim * 4)? },
             ffn_codes: match shared {
@@ -1756,7 +1775,7 @@ impl RowsState {
                 Some(rows) => rows.act_scales,
                 None => alloc(d * dim / 32)?,
             },
-            ffn_x: alloc(d * dim * 2)?,
+            ffn_x: alloc((stair_room + d) * dim * 2)? + room(dim * 2),
             moe_ids: match shared {
                 Some(rows) => rows.ids,
                 None => alloc(d * top_k * 4)?,
@@ -1767,7 +1786,7 @@ impl RowsState {
             },
             scores: alloc(d * experts * 4)?,
             delta_f32: if lean { 0 } else { alloc(d * dim * 4)? },
-            delta_bf16: alloc(d * dim * 2)?,
+            delta_bf16: alloc((stair_room + d) * dim * 2)? + room(dim * 2),
             moe_reduced: alloc(d * dim * 2)?,
             shared_gate: alloc(2 * d * mlp_local * 4)?,
             shared_swiglu: alloc(d * mlp_local * 4)?,
@@ -1962,6 +1981,8 @@ impl RowsState {
             ar_pending: Cell::new(false),
             post_after_ar: Cell::new(false),
             moe_way,
+            stair_from: Cell::new(None),
+            stair_room,
         })
     }
 
@@ -2644,6 +2665,7 @@ impl DeviceLayer<'_> {
         }
         self.cuda.copy_htod(&Deviceptr(rows.b.stream), &stream)?;
         self.cuda.copy_htod(&Deviceptr(rows.b.pre_mix), &seed)?;
+        rows.stair_from.set(None);
         self.positions_begun = p0 + n;
         self.attn_window = AttentionWindow::default();
         Ok(n)
@@ -2662,6 +2684,7 @@ impl DeviceLayer<'_> {
     ) -> Result<usize, String> {
         self.check_begin(p0, n, rows.cap)?;
         self.embed_rows_on_device(rows, embed, ids, n, n, 0, exchange, true)?;
+        rows.stair_from.set(None);
         self.positions_begun = p0 + n;
         self.attn_window = AttentionWindow::default();
         Ok(n)
@@ -2676,6 +2699,7 @@ impl DeviceLayer<'_> {
         n: usize,
     ) -> Result<usize, String> {
         self.check_begin(p0, n, rows.cap)?;
+        rows.stair_from.set(None);
         self.positions_begun = p0 + n;
         self.attn_window = AttentionWindow::default();
         Ok(n)
@@ -4212,6 +4236,9 @@ impl DeviceLayer<'_> {
         let sp = self.sp_rows(rows, n);
         let (first, count) = sp.map_or((0, n), |sp| (sp.first, sp.count));
         let own = |base: u64, row_bytes: usize| base + (first * row_bytes) as u64;
+        // A staircase layer's projections read the gathered rows from the chunk's row `skip` at
+        // row 0 of ffn_x ([Self::stair_rows]): the gather places them there.
+        let gathered = b.ffn_x - (self.stair_rows(rows, layer, n) * dim * 2) as u64;
         let (stream_bytes, pre_bytes, mix_bytes) =
             (self.hc_mult * dim * 4, self.hc_mult * 4, MIX_ROWS * 4);
         // The previous layer's FFN post, when it was left to this seam (a step that failed midway
@@ -4277,7 +4304,7 @@ impl DeviceLayer<'_> {
                 0,
                 0,
                 0,
-                own(b.ffn_x, dim * 2),
+                own(gathered, dim * 2),
             ],
             None => [b.attn_mix, 0, b.normed, b.act_codes, b.act_scales, 0],
         };
@@ -4327,8 +4354,8 @@ impl DeviceLayer<'_> {
                 rows,
                 "all_gather",
                 true,
-                own(b.ffn_x, dim * 2),
-                b.ffn_x,
+                own(gathered, dim * 2),
+                gathered,
                 sp.part * dim,
             )?;
         }
@@ -4350,27 +4377,33 @@ impl DeviceLayer<'_> {
         let sp = self.sp_rows(rows, n);
         if sp.is_some() {
             self.rows_ar_wait(rows, n)?;
-            self.sp_derive(rows, b.ffn_x, 0, b.act_codes, b.act_scales, n)?;
+        }
+        // A staircase layer runs the rows from the chunk's row `skip` on, at row 0 of its buffers.
+        let skip = self.stair_rows(rows, layer, n);
+        let (p0, rows_n) = (p0 + skip, n - skip);
+        if sp.is_some() {
+            self.sp_derive(rows, b.ffn_x, 0, b.act_codes, b.act_scales, rows_n)?;
         }
         let weights = self.seam_layer(layer, "rows entry")?;
-        let idx_query_ready = self.rows_query_kv(rows, layer, p0, n)?;
-        match rows.bulk.as_ref().filter(|_| n > R_MAX) {
-            Some(bulk) => self.bulk_seam_select(rows, bulk, layer, p0, n)?,
-            None => self.rows_seam_select(rows, layer, p0, n, idx_query_ready)?,
+        let idx_query_ready = self.rows_query_kv(rows, layer, p0, rows_n)?;
+        match rows.bulk.as_ref().filter(|_| rows_n > R_MAX) {
+            Some(bulk) => self.bulk_seam_select(rows, bulk, layer, p0, rows_n)?,
+            None => self.rows_seam_select(rows, layer, p0, rows_n, idx_query_ready)?,
         }
-        self.rows_attention(rows, layer, p0, n)?;
-        self.rows_output(rows, layer, n)?;
+        self.rows_attention(rows, layer, (p0, rows_n), skip)?;
+        self.rows_output(rows, layer, rows_n)?;
         if let Some(side) = rows.side.as_ref() {
             self.cuda.side_record(side)?;
         }
         match sp {
             Some(sp) => {
                 self.last_fence.set(None);
+                // The skipped rows sum the carve's zero rows ahead of attn_out.
                 self.sp_collective(
                     rows,
                     "reduce_scatter",
                     false,
-                    b.attn_out,
+                    b.attn_out - (skip * dim * 2) as u64,
                     b.reduced + (sp.first * dim * 2) as u64,
                     sp.part * dim,
                 )?;
@@ -4415,6 +4448,9 @@ impl DeviceLayer<'_> {
         let sp = self.sp_rows(rows, n);
         let (first, count) = sp.map_or((0, n), |sp| (sp.first, sp.count));
         let own = |base: u64, row_bytes: usize| base + (first * row_bytes) as u64;
+        // A staircase layer's projections read the gathered rows from the chunk's row `skip` at
+        // row 0 of ffn_x ([Self::stair_rows]): the gather places them there.
+        let gathered = b.ffn_x - (self.stair_rows(rows, layer, n) * dim * 2) as u64;
         let (stream_bytes, pre_bytes, mix_bytes) =
             (self.hc_mult * dim * 4, self.hc_mult * 4, MIX_ROWS * 4);
         let weights = self.seam_layer(layer, "rows ffn")?;
@@ -4452,7 +4488,7 @@ impl DeviceLayer<'_> {
             },
             codes,
             scales,
-            own(b.ffn_x, dim * 2),
+            own(gathered, dim * 2),
             0,
         )?;
         if let Some(sp) = sp {
@@ -4460,8 +4496,8 @@ impl DeviceLayer<'_> {
                 rows,
                 "all_gather",
                 true,
-                own(b.ffn_x, dim * 2),
-                b.ffn_x,
+                own(gathered, dim * 2),
+                gathered,
                 sp.part * dim,
             )?;
         }
@@ -4509,7 +4545,8 @@ impl DeviceLayer<'_> {
             )?;
         } else {
             self.ffn_rest_inputs(rows, layer, n)?;
-            self.rows_moe_routed(rows, layer, p0, n)?;
+            let skip = self.stair_rows(rows, layer, n);
+            self.rows_moe_routed(rows, layer, p0 + skip, n - skip)?;
         }
         self.ffn_rest_tail(rows, layer, n)
     }
@@ -4523,11 +4560,12 @@ impl DeviceLayer<'_> {
         n: usize,
     ) -> Result<(), String> {
         let b = rows.b;
+        let rows_n = n - self.stair_rows(rows, layer, n);
         if self.sp_rows(rows, n).is_some() {
             self.rows_ar_wait(rows, n)?;
-            self.sp_derive(rows, b.ffn_x, 0, b.ffn_codes, b.ffn_scales, n)?;
+            self.sp_derive(rows, b.ffn_x, 0, b.ffn_codes, b.ffn_scales, rows_n)?;
         }
-        self.rows_moe_inputs(rows, layer, n)
+        self.rows_moe_inputs(rows, layer, rows_n)
     }
 
     /// The routed experts of several bulk chunks' rows (`(state, rows)` of ways of one
@@ -4565,7 +4603,7 @@ impl DeviceLayer<'_> {
                     way.way
                 ));
             }
-            counts[way.way] = n;
+            counts[way.way] = n - self.stair_rows(state, layer, n);
             used = used.max(way.way + 1);
         }
         device.run_bulk_rows(
@@ -4587,6 +4625,7 @@ impl DeviceLayer<'_> {
     pub(super) fn rows_moe_merged_combine(
         &mut self,
         rows: &RowsState,
+        layer: usize,
         n: usize,
     ) -> Result<(), String> {
         let device = self
@@ -4607,7 +4646,7 @@ impl DeviceLayer<'_> {
             self.cuda,
             &bulk.moe,
             way.way * way.stride,
-            n,
+            n - self.stair_rows(rows, layer, n),
             b.moe_ids,
             0,
             b.delta_bf16,
@@ -4649,7 +4688,7 @@ impl DeviceLayer<'_> {
                     rows,
                     "reduce_scatter_moe",
                     false,
-                    b.delta_bf16,
+                    b.delta_bf16 - (self.stair_rows(rows, layer, n) * dim * 2) as u64,
                     b.moe_reduced + (sp.first * dim * 2) as u64,
                     sp.part * dim,
                 )?;
@@ -4681,6 +4720,42 @@ impl DeviceLayer<'_> {
             Some(sp) => self.sp_post(rows, sp),
             None => self.rows_post(rows, n, b.stream, b.ffn_mix, b.moe_reduced, b.stream),
         }
+    }
+
+    /// The rows from the front of bulk chunk `rows` (of `n`) that decoder layer `layer`'s
+    /// projections, attention and experts skip (prefill.decoder_stair). Decoder layer k's rows
+    /// below the decoder extent's row k(W - 1) feed nothing the prompt keeps: every row at or past
+    /// it reads its window only from rows at or past it, and the next layer starts W - 1 rows
+    /// later ([super::batch::decoder_warm]). Every row a layer runs keeps its values: it is the
+    /// same row arithmetic over the same rows, a step of [STAIR_ALIGN] rows coarser.
+    ///
+    /// Only a split chunk ([Self::sp_rows]) skips rows: its seams and collectives keep every row
+    /// (each rank's rows stay its own), and only the parts between them narrow, reading the
+    /// gathered rows at row 0 of ffn_x and writing their sums at row 0 of attn_out and delta_bf16
+    /// (the gathers and reduces offset by the skip, into the state's `stair_room`). A layer that
+    /// owns compressed keys or an index, an Engram layer and a block run by parts keep every row,
+    /// as does a skip that would leave the narrowed rows unsplit.
+    pub(super) fn stair_rows(&self, rows: &RowsState, layer: usize, n: usize) -> usize {
+        let Some((p0, needed)) = rows.stair_from.get() else {
+            return 0;
+        };
+        let encoder = super::batch::encoder_layers();
+        let owns_keys = self.compress_ratio.get(layer).copied().unwrap_or(0) != 0
+            && (self.is_kv_source(layer) || self.is_index_source(layer));
+        if layer < encoder
+            || rows.stair_room == 0
+            || owns_keys
+            || self.engram_rows.contains(&layer)
+            || !Self::block_fused(layer)
+            || self.sp_rows(rows, n).is_none()
+        {
+            return 0;
+        }
+        let mut skip = super::batch::stair_skip(p0, needed, layer - encoder, rows.stair_room, n);
+        while skip > 0 && self.sp_rows(rows, n - skip).is_none() {
+            skip -= STAIR_ALIGN;
+        }
+        skip
     }
 
     /// The rows of a bulk chunk of `n` rows this rank posts and seams when the device splits them
@@ -7628,12 +7703,16 @@ impl DeviceLayer<'_> {
 
     /// The attention body over the rows (window and selected count from each row's position),
     /// then the inverse rope.
+    ///
+    /// `skip`: the rows a staircase layer skips ([Self::stair_rows]). The selections stay at
+    /// their chunk rows (an index layer wrote them for the whole chunk), so its rows read theirs
+    /// from row `skip` on.
     fn rows_attention(
         &mut self,
         rows: &RowsState,
         layer: usize,
-        p0: usize,
-        n: usize,
+        (p0, n): (usize, usize),
+        skip: usize,
     ) -> Result<(), String> {
         let b = rows.b;
         let selected_stride = crate::plan::selected_stride();
@@ -7690,7 +7769,7 @@ impl DeviceLayer<'_> {
                 )
             };
             let (row0, count) = (seg.row0 as u64, seg.n as u32);
-            let selected = b.selected + row0 * (selected_stride * 4) as u64;
+            let selected = b.selected + (skip as u64 + row0) * (selected_stride * 4) as u64;
             let attn_body = b.attn_body + row0 * q_row;
             let geometry = [seg.p0 as u64, ratio as u64, self.index_topk as u64];
             let ring = [selected_stride as u64, self.kv_ring.rows() as u64];

@@ -2198,7 +2198,7 @@ impl DeviceLayer<'_> {
                     // A chunk's reduce goes out behind its own combine, under the next chunk's.
                     for &(rows, lane, _, n, _) in chunks {
                         self.enter_lane(lane)?;
-                        self.rows_moe_merged_combine(rows, n)?;
+                        self.rows_moe_merged_combine(rows, layer, n)?;
                         self.ffn_rest_tail(rows, layer, n)?;
                     }
                     continue;
