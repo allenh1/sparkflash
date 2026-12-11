@@ -791,8 +791,9 @@ The probe stays as the template for any future host-weight batching claim.
 
 These findings come from reading `D1`, `D2`, `D3`, `D4`, `D6`, `D14a`, `D14b` and `D23` at
 `079fd15d`. Nothing below was built or run. None of them can change greedy text on the
-default serving path (one sequence, DSpark, lanes on, default diagnostics). Every one is still
-open.
+default serving path (one sequence, DSpark, lanes on, default diagnostics). The `D1` span
+guard, the `D23` bounds check and both `D14a` defects are fixed in `a2ac724c`; see "Fixes and
+checks" at the end of this section. The rest are still open.
 
 ### Target arithmetic changed without a check (`D4`, `06d1ffef`)
 
@@ -895,3 +896,47 @@ open.
 - **`D23`:** pool, norm, RoPE and FP4 stages against the kernels they replace, with linear and tree
   placement.
 - **`D1`:** the tree masks, row tables, index-score extras, commit and rewind.
+
+### Fixes and checks (`a2ac724c`, `b06e4ba3`, `.80` cluster)
+
+- **`D1` span guard.**
+  - `tree_eligible` now asks `tree_scratch_fits`, which checks the tree's positions and every
+    compressed-group scratch slot (`(p0 + 1) / ratio + 16 + orig`) at each layer's ratio against
+    the owner's index keys (`max_positions` groups) and store (`seam_store_owner_bytes` rows).
+    The old check compared against the lanes' 512-row token cache.
+  - `arm_rows_tree` refuses a tree that does not fit.
+- **`D23` bounds check.** The fused tree writer checks each non-root slot with the same helper
+  (`check_group_slot`) and refuses one past the spans, as `seam_append_group_at` did.
+- **`D14a`, two fixes.**
+  - The cut bin fills lowest vocab index first, from a per-pass block prefix over warp ballots
+    (one barrier a 512-index pass, only until the bin is full).
+  - The rescore scratch holds a full multi-lane pass (`draft_rows()`), and a pass past it is
+    refused. The rescore takes its row width from the launch.
+  - The new device test `d14a_topk_cut_bin_fills_lowest_index_first` returns the same window on 20
+    launches over 300 exact ties, and over a cut bin under 20 strict winners. All four
+    `draft_cs_device` tests pass.
+- **Cluster A/B against `d24_aba_20261211T153512Z/arm_a1-off`** (same harness, private port,
+  heretic overlay):
+
+  | Bench | Base tok/s | Base vrows | Base accept | Fix tok/s | Fix vrows | Fix accept | Text |
+  |---|---|---|---|---|---|---|---|
+  | `d11` median | `80.44` | | | `81.68` | | | `8/8` vs the frozen reference |
+  | ctx `512` | `77.42` | `3.81` | `2.667` | `76.29` | `4.75` | `2.824` | identical |
+  | ctx `2048` | `76.86` | `4.13` | `2.743` | `78.38` | `4.88` | `2.954` | identical |
+  | ctx `8192` | `95.51` | `4.33` | `3.537` | `95.26` | `5.00` | `3.673` | identical |
+
+  - The tree now runs at long context: verify rows rise by about 0.7 and acceptance by 4-8%,
+    with identical text.
+  - Throughput moves within the A/B noise band (-1.5% to +2%). The extra accepted tokens pay
+    for the wider verify, and no more.
+- **`D4` arithmetic, kernel probe against the pre-`D4` build (`f167958d`).** Inputs are
+  deterministic, run through the launch routing the decode step takes.
+  - **`wo_a` (bf16 tensor-core form):** about 1 output in 6,000 differs. The largest difference is
+    12 bf16 ulp, and the largest difference over the largest `|output|` is `1.8e-3`. At 1-2 rows,
+    two of three operand sets are byte-identical.
+  - **`shared_down`:** the FP8 tensor-core form and the f32 FMA chain it replaced disagree on about
+    70% of f32 outputs, the reduction order showing in the low bits.
+  - So `D4` did change target arithmetic. Tensor-core forms are allowed without a ruling, but
+    the drift check they owe (a held-out perplexity or drift record against `f167958d`) was
+    never taken.
+
