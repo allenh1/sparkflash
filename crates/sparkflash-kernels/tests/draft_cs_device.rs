@@ -975,3 +975,79 @@ fn d14a_rescore_restores_exact_bf16_topk_logits() {
         assert!(diff < 1e-3, "row {r} dot diff {diff} too large");
     }
 }
+
+/// D14a's top-K window is the same set every run: bins below the cut are taken whole and the cut
+/// bin fills lowest vocab index first, never by which thread arrives first.
+#[test]
+#[ignore = "needs a CUDA device and SPARKFLASH_KERNEL_DIR"]
+fn d14a_topk_cut_bin_fills_lowest_index_first() {
+    let dir = std::path::PathBuf::from(
+        std::env::var("SPARKFLASH_KERNEL_DIR").expect("SPARKFLASH_KERNEL_DIR"),
+    );
+    let cuda = Cuda::load().expect("cuda driver");
+    let cubin = std::fs::read(dir.join("opt_draft_sm121.cubin")).expect("opt_draft cubin");
+    let (_m0, topk_k) = cuda.load_named(&cubin, "opt_draft_logits_topk").unwrap();
+
+    const VOCAB: usize = VOCAB_SHARD;
+    const K_MAX: usize = 64;
+    // Row 0: 300 exact ties at the max (all in bin 0, the cut bin). Row 1: 20 tokens at the max
+    // (bin 0, below the cut), then 150 ties 0.4 under it (bin 1, the cut bin).
+    let mut seed = 0x2f6b_1d03u32;
+    let mut logits = vec![0.0f32; 2 * VOCAB];
+    for v in logits.iter_mut() {
+        *v = -20.0 + ((rng(&mut seed) % 1000) as f32) * 0.001;
+    }
+    // Spread over the row (every 512-index pass sees some); the two row-1 sets never collide
+    // (one even, one odd).
+    let row0: Vec<usize> = (0..300).map(|i| i * 107 + 3).collect();
+    let row1_top: Vec<usize> = (0..20).map(|i| i * 1616 + 4).collect();
+    let row1_cut: Vec<usize> = (0..150).map(|i| i * 200 + 2001).collect();
+    for &v in &row0 {
+        logits[v] = 10.0;
+    }
+    for &v in &row1_top {
+        logits[VOCAB + v] = 10.0;
+    }
+    for &v in &row1_cut {
+        logits[VOCAB + v] = 9.6;
+    }
+    let mut expect0: Vec<u32> = row0.iter().map(|&v| v as u32).collect();
+    expect0.sort_unstable();
+    expect0.truncate(K_MAX);
+    let mut cut1: Vec<u32> = row1_cut.iter().map(|&v| v as u32).collect();
+    cut1.sort_unstable();
+    let mut expect1: Vec<u32> = row1_top.iter().map(|&v| v as u32).collect();
+    expect1.extend_from_slice(&cut1[..K_MAX - row1_top.len()]);
+    expect1.sort_unstable();
+
+    let logits_bytes: Vec<u8> = logits.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let mut total = 0usize;
+    let d_logits = upload(&cuda, &logits_bytes, &mut total);
+    let d_idx = cuda.alloc(2 * K_MAX * 4, &mut total).unwrap();
+    let d_cnt = cuda.alloc(2 * 4, &mut total).unwrap();
+    for run in 0..20 {
+        cuda.copy_htod(&d_idx, &vec![0xff; 2 * K_MAX * 4]).unwrap();
+        cuda.launch(
+            topk_k,
+            (2, 1, 1),
+            (512, 1, 1),
+            &[d_logits.0, VOCAB as u64, K_MAX as u64, d_idx.0, d_cnt.0],
+        )
+        .unwrap();
+        cuda.synchronize().unwrap();
+        let mut cnt = vec![0u8; 8];
+        let mut idx = vec![0u8; 2 * K_MAX * 4];
+        cuda.copy_dtoh(&mut cnt, &d_cnt).unwrap();
+        cuda.copy_dtoh(&mut idx, &d_idx).unwrap();
+        for (row, expect) in [&expect0, &expect1].into_iter().enumerate() {
+            let count = u32::from_le_bytes(cnt[row * 4..row * 4 + 4].try_into().unwrap()) as usize;
+            assert_eq!(count, K_MAX, "run {run} row {row}: count");
+            let mut got: Vec<u32> = idx[row * K_MAX * 4..(row + 1) * K_MAX * 4]
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            got.sort_unstable();
+            assert_eq!(&got, expect, "run {run} row {row}: the window is not the lowest indices");
+        }
+    }
+}
