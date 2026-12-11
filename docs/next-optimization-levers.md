@@ -1016,7 +1016,7 @@ count: `1.75 GB` a rank, about `2x` the DRAM floor. Cutting rows does not shrink
   - The bit-neutral form is a tick that carries several virtual ticks of `ways` chunks.
   - `MAX_BULK_SEGMENTS = 4` caps a merged pass today.
 
-## Built, Cluster A/B Owed: `P1` Exact Decoder Staircase (`2026-12-11`)
+## Landed: `P1` Exact Decoder Staircase (`2026-12-11`, `.80` Cluster)
 
 The exact form keeps the split seams and narrows only the middle of each decoder layer.
 
@@ -1043,6 +1043,22 @@ The exact form keeps the split seams and narrows only the middle of each decoder
   - An explicit `true` is refused when the decoder skip or the split seams are off.
 - **Checked so far:** the release build, and the `batch` unit tests on a worker (`16/16`,
   including the per-layer skip bounds).
-- **Owed, in one window:** arms off/on/off of the same binary on the private port.
-  - Uncached prompts of 2.6K to 32K, three each, compared on TTFT and text.
-  - The decode prompt set, compared on text.
+- **First window attempt refused at warm-up:** `rows kv` checks that a layer's cache holds
+  exactly the rows before the step. A narrowed layer now counts its skipped rows as appended,
+  as `skip_rows` does for a decoder-skipped chunk (`60f7ac8e`).
+- **Cluster A/B (`60f7ac8e`, binary `afbaa7ba5f19`):** one binary, arms off/on/off on the
+  private port, uncached prompts, three of each size. Median TTFT:
+
+| Prompt | off | on | off | Change | Text |
+|---|---:|---:|---:|---:|---|
+| 2.6K | `1.076 s` | `0.950 s` | `1.076 s` | `-11.7%` | `9/9` identical |
+| 4K | `1.295 s` | `1.143 s` | `1.306 s` | `-12.1%` | `9/9` |
+| 8K | `2.028 s` | `1.880 s` | `2.043 s` | `-7.6%` | `9/9` |
+| 16K | `3.925 s` | `3.559 s` | `3.985 s` | `-10.0%` | `9/9` |
+| 32K | `7.022 s` | `6.603 s` | `7.122 s` | `-6.6%` | `9/9` |
+
+- The decode prompt set is identical on vs off (`8/8`), and decode speed is unchanged
+  (`81.18` vs `81.11 tok/s`).
+- The gain at 16K-32K is above the estimate (`~2%` at 32K). A long prompt's decoder chunk
+  shares its tick with other chunks, so its rows also lengthen the merged expert passes and
+  the collectives the whole tick waits on.
