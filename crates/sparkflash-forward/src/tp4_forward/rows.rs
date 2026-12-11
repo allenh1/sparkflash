@@ -4380,6 +4380,16 @@ impl DeviceLayer<'_> {
         }
         // A staircase layer runs the rows from the chunk's row `skip` on, at row 0 of its buffers.
         let skip = self.stair_rows(rows, layer, n);
+        if skip > 0 {
+            // The skipped rows count as appended without running, as a decoder-skipped chunk's
+            // do ([Self::skip_rows]): their window rows stay stale, and only rows this layer
+            // leaves wrong read them. A count off the chunk's start still refuses in rows_query_kv.
+            if let Some(count) = self.appended_rows.get_mut(layer)
+                && *count == p0
+            {
+                *count = p0 + skip;
+            }
+        }
         let (p0, rows_n) = (p0 + skip, n - skip);
         if sp.is_some() {
             self.sp_derive(rows, b.ffn_x, 0, b.act_codes, b.act_scales, rows_n)?;
