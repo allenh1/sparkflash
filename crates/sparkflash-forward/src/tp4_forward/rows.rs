@@ -336,10 +336,14 @@ pub(super) struct FunnelScratch {
     local_scores: u64,
 }
 
+/// D24's fused host-weight projections, off by default: the measured A/B/A on `.80` put the
+/// multi-row form `-7.1%` behind the per-row launches (`75.00` against `80.70 tok/s`), because
+/// one CTA per weight tile serving every row runs `n` times the work on `1/n` the blocks. It
+/// stays for a reader to retry with the grid the other way round.
 fn rows_hostw_mr_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        !std::env::var_os("SPARKFLASH_HOSTW_MR").is_some_and(|v| v == "0" || v == "off")
+        std::env::var_os("SPARKFLASH_HOSTW_MR").is_some_and(|v| v == "1" || v == "on")
     })
 }
 
@@ -427,8 +431,6 @@ pub(super) struct RowsBuffers {
     /// trip), for ref_select to read row by row.
     pub(super) idx_weights_bf16: u64,
     pub(super) idx_weights_f32: u64,
-    /// D24 scratch: [8][8][32] f32 split-K partials followed by 8 u32 completion counters.
-    pub(super) idx_weights_partial: u64,
     pub(super) idx_query: u64,
     pub(super) idx_q_f32: u64,
     pub(super) lm_hidden: u64,
@@ -1787,7 +1789,6 @@ impl RowsState {
             engram_slices: alloc(r * engram_out * 2)?,
             idx_weights_bf16: alloc(r * index_heads * 2)?,
             idx_weights_f32: alloc(r * index_heads * 4)?,
-            idx_weights_partial: alloc(8 * 8 * 32 * 4 + 64)?,
             idx_query: alloc(r * index_cols * 2)?,
             idx_q_f32: alloc(r * index_cols * 4)?,
             lm_hidden: alloc(d * dim * 2)?,
@@ -7064,23 +7065,17 @@ impl DeviceLayer<'_> {
             let index_cols = heads * head_dim;
             let factor = ((head_dim as f64).powf(-0.5) * (heads as f64).powf(-0.5)) as f32;
             if let (true, Some(wk)) = (
-                rows_hostw_mr_enabled()
-                    && heads == 32
-                    && (1..=8).contains(&n)
-                    && (dim / 32).is_multiple_of(8),
+                rows_hostw_mr_enabled() && heads == 32 && n <= 64,
                 rows.kernels.hostw_weights_f32,
             ) {
-                let counter = b.idx_weights_partial + (8 * 8 * 32 * 4 + (layer & 7) * 4) as u64;
                 cuda.launch(
                     wk,
-                    (8, 1, 1),
+                    (n as u32, 1, 1),
                     (32, 1, 1),
                     &[
                         b.normed,
                         weights_proj.0,
                         b.idx_weights_f32,
-                        b.idx_weights_partial,
-                        counter,
                         dim as u64,
                         dim as u64,
                         n as u64,
