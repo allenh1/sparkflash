@@ -1059,6 +1059,6 @@ The exact form keeps the split seams and narrows only the middle of each decoder
 
 - The decode prompt set is identical on vs off (`8/8`), and decode speed is unchanged
   (`81.18` vs `81.11 tok/s`).
-- The gain at 16K-32K is above the estimate (`~2%` at 32K). A long prompt's decoder chunk
-  shares its tick with other chunks, so its rows also lengthen the merged expert passes and
-  the collectives the whole tick waits on.
+- The gain at 16K-32K is above the estimate (`~2%` at 32K) and was not profiled. A likely
+  cause: a long prompt's decoder chunk shares its tick with other chunks, so its rows also
+  lengthened the merged expert passes and the collectives the whole tick waits on.
