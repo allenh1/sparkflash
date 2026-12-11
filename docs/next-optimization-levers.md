@@ -972,3 +972,46 @@ headroom its entry gives it, so neither was built.
     stage copy. That is `~1-3 us x ~80` rounds, `0.3-0.7%` of a step. That is inside the A/B noise
     band, and it needs a system-scope fence in every producer variant.
   - The entry's "`95%` doorbell/fence/poll overhead" is not what the pump's trace measured.
+
+## Prefill Levers Checked Against Records (`2026-12-11`)
+
+The cost basis is the stage ledger from `2026-11-10`: rank 0, `SPARKFLASH_STAGE_TIMING=1`, one 8K
+and one 32K prompt, `6.3 s` of prefill kernels. Its largest items:
+
+| Kernels | ms | Share |
+|---|---:|---:|
+| `opt_mma_moe_gate_up` + `down` + `combine` | `2,430` | `39%` |
+| `opt_mma_fp8_bf16o` (dense FP8) | `621` | `10%` |
+| `opt_bulk_mhc_post_partials` | `579` | `9%` |
+| `opt_bulk_attn` | `530` | `8.5%` |
+| `opt_mma_bf16a_f32o` + `bf16a_bf16o` | `480` | `7.5%` |
+| `opt_mma_f32a_f32o` (bulk `shared_down`) | `186` | `3%` |
+
+The routed MoE passes are byte-bound. Each pass reads nearly every expert's slice whatever its row
+count: `1.75 GB` a rank, about `2x` the DRAM floor. Cutting rows does not shrink them.
+
+- **`P1` staircase:** bit-identical by construction.
+  - Decoder layer `k` (0-based from the first decoder layer) only has correct inputs from row
+    `start + k(W-1)` on. Rows below that feed nothing the prompt keeps.
+  - Running each layer from there cuts the decoder's token-layers by `45%` (`127 x 171` of
+    `19 x 2,541`).
+  - Only the non-MoE work shrinks. That is about `10%` of TTFT at `~2.5K`, `~6%` at 8K and `~2%` at
+    32K, not `1.35-1.55x`.
+  - Split seams (`prefill_sp`, on whenever `ways > 1`) keep each rank's slice of the chunk's rows
+    between layers. A per-layer row range inside one chunk therefore moves rows between ranks.
+  - The cheaper form splits the decoder extent into up to four chunks, each running a prefix of
+    the decoder layers, with their routed experts merged into one pass. It moves chunk boundaries,
+    so its text is not today's: the same class of change as the `2026-11-02` decoder split.
+- **`P4`:** bulk `shared_down` is already an MMA (`opt_mma_f32a_f32o`, `3%`).
+  - FP8 codes would save part of that `3%`, and move the arithmetic to a different tensor-core
+    form, which needs a drift check.
+  - Using FP8 activations for `wo_a` would add a quantisation decode does not have, so it is out
+    (D124).
+- **`P5`:** combine is `5.7%` of prefill. A fused down+combine saves part of that and part of
+  down's slot writes, which is `~3-6%`, not `12-18%`.
+- **`P8`:** Engram reads are exposed only on the first Engram layer. Dedupe and `io_uring` were
+  measured null in `2026-11` (`docs/optimization-strategy.md`, "Measured and not kept").
+- **Not on the list, with the strongest evidence: more rows per routed-expert pass.**
+  - A 32K prompt makes `82` passes at `ways = 3`.
+  - The bit-neutral form is a tick that carries several virtual ticks of `ways` chunks.
+  - `MAX_BULK_SEGMENTS = 4` caps a merged pass today.
