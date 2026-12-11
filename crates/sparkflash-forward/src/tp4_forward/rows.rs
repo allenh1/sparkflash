@@ -336,10 +336,12 @@ pub(super) struct FunnelScratch {
     local_scores: u64,
 }
 
-/// D24's fused host-weight projections, off by default: the measured A/B/A on `.80` put the
-/// multi-row form `-7.1%` behind the per-row launches (`75.00` against `80.70 tok/s`), because
-/// one CTA per weight tile serving every row runs `n` times the work on `1/n` the blocks. It
-/// stays for a reader to retry with the grid the other way round.
+/// D24's fused host-weight projections, off by default. The measured A/B/A on `.80` put the
+/// multi-row form `-7.1%` behind the per-row launches (`75.00` against `80.70 tok/s`): its K loop
+/// stages each row's activations with one dependent scalar load a block, which costs `~135 us` a
+/// row on the compressor pair. A corrected form (scripts/probes/gb10-hostw-multirow.cu) is
+/// bit-identical but saves only `~0.1 ms/step`, because per-row launches already read the shared
+/// tile from L2. See docs/next-optimization-levers.md, "Audited: D24".
 fn rows_hostw_mr_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {

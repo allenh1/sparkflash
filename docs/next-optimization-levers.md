@@ -730,3 +730,59 @@ before `~3.1 ms` of RDMA round-trip latency and attention/sync work (`~29 ms` ph
     `translate 82.16`, `summary 64.37`, `step 34.00 ms`, `verify 30.76 ms`, `accept 2.7144`, `vrows 4.15`)
   - `ctx_bench`: `ctx~512` `77.51 → 78.16 tok/s` (`+0.66`), `ctx~2048` `77.14 → 77.75 tok/s` (`+0.61`),
     `ctx~8192` `95.70 → 96.30 tok/s` (`+0.60`), `3/3` bit-exact parity.
+
+## Audited: `D24` Multi-Row Host-Weight Projections (`2026-12-11`, `.80` Cluster)
+
+`D24` replaced the compressor's per-row `wkv`/`wgate` launches (`opt_rows_hostw_bf16w_f32o_ring`, grid
+`cols/32 x rows`) with one launch that reads each weight tile once for every verify row
+(`opt_rows_hostw_bf16w_f32o_mr`), and fused the indexer's `weights_proj` with its scale. The A/B/A
+(`d24_aba_20261211T153512Z`) read `80.44 / 75.00 / 80.96 tok/s` with `8/8` parity, the same
+acceptance on every prompt and `+2.49 ms/step` (`34.30 -> 36.79 ms`). The kernels stay in, off by
+default (`SPARKFLASH_HOSTW_MR=1` enables them).
+
+### The regression is an implementation defect
+
+`scripts/probes/gb10-hostw-multirow.cu` times the two kernels at the real shapes (`inner 5120`,
+`512` columns each, L2 flushed before each launch) on one GB10, together with a corrected multi-row
+kernel. Every variant is bit-identical to today's path:
+
+| rows | today (`m1`, 2 launches) | `D24` as committed | `D24` corrected (`P=8`) | DRAM floor |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | `147.5 us` | `387.1 us` | `107.5 us` | `58.5 us` |
+| 2 | `149.1 us` | `528.1 us` | `110.5 us` | |
+| 4 | `149.5 us` | `800.8 us` | `122.6 us` | |
+| 5 | `151.4 us` | `940.0 us` | `151.4 us` | |
+| 8 | `151.7 us` | `1292.3 us` | `169.0 us` | |
+
+The committed kernel adds `~135 us` per row. The `y` loop that stages each K block's activations
+issues one scalar `__ldg` per row, stores it to shared memory and only then moves on. That puts
+`rows` dependent L2 round trips in front of each of the `160` K blocks, on a warp that has nothing
+else to run. The M = 1 body stages its whole activation row once with 16 B loads, and the corrected
+kernel stages a 32-block chunk of every row the same way.
+
+The profile counts confirm the arithmetic. `nsys_tree_r0` shows `7.6` compressor projections a step
+(`572` calls over `75` steps), that is `3.8` `wkv`+`wgate` pairs. `3.8 x (800.8 - 149.5) us = 2.48 ms`
+against the `+2.49 ms/step` measured. The commit's stated reason ("`n` times the work on `1/n` the
+blocks") does not hold: the corrected kernel uses the same grid and beats today's path.
+
+### The ceiling of a correct `D24` is about `0.1 ms/step`
+
+- **The saving is L2 traffic, not DRAM traffic.** Today's per-row CTAs read the same tile at about
+  the same moment, so rows after the first are L2 hits; one launch a row costs DRAM once either way.
+  On its own, the corrected kernel saves `27 us` a pair at 4 rows, which is `~0.10 ms/step`
+  (`0.3%`), and nothing from 5 rows up.
+- **Bit-exactness caps parallelism.** Each output column is one ascending-K chain of `10,240`
+  rounded multiply-adds, so parallelism exists only across columns and rows: `32` warps for the
+  pair in one launch. A dependent `__fadd_rn` chain that long is `~17-20 us` on its own, and
+  `16-64` single-warp CTAs cannot keep enough bytes in flight to reach the `58 us` DRAM floor. Both
+  paths sit about `2x` above it.
+  - A deeper weight pipeline (`P=16`) is slower than `P=8` on both paths (`164-180 us` for today's
+    path).
+  - Split-K would reach the floor but re-associates the chain, so it is excluded. The committed
+    `weights_proj` split-K was dropped for the same reason.
+- **`weights_proj` gains nothing.** Its final form is one warp a row in the M = 1 order. The only
+  saving is the scale launch, `1.1 us x ~8` a step.
+
+**Verdict:** the measured `-7.1%` was an implementation defect, and a correct `D24` is worth
+`~0.3%`, inside the A/B noise band. It is closed; `rows.rs` keeps the kernels off and records why.
+The probe stays as the template for any future host-weight batching claim.
