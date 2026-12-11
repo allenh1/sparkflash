@@ -786,3 +786,112 @@ blocks") does not hold: the corrected kernel uses the same grid and beats today'
 **Verdict:** the measured `-7.1%` was an implementation defect, and a correct `D24` is worth
 `~0.3%`, inside the A/B noise band. It is closed; `rows.rs` keeps the kernels off and records why.
 The probe stays as the template for any future host-weight batching claim.
+
+## Audited: Landed Levers `D1`-`D23` (`2026-12-11`, Code Reading)
+
+These findings come from reading `D1`, `D2`, `D3`, `D4`, `D6`, `D14a`, `D14b` and `D23` at
+`079fd15d`. Nothing below was built or run. None of them can change greedy text on the
+default serving path (one sequence, DSpark, lanes on, default diagnostics). Every one is still
+open.
+
+### Target arithmetic changed without a check (`D4`, `06d1ffef`)
+
+- **`shared_down` moved from the FMA chain to an FP8 MMA.**
+  - `use_shared_fp8` (`rows.rs`, `SPARKFLASH_SHARED_FP8`, default on) runs `w2` on E4M3 codes
+    through `opt_gemv_mma_fp8a_f32o_m1`. Before, it took the dequantised f32 activation down the
+    `F32aF32o` FMA chain.
+  - The quantiser is unchanged, so only the reduction order differs. `shared_out` bits change, and
+    so does every later layer.
+- **The bf16 MMA body regroups K for `wo_a`.**
+  - `opt_gemv_mma_bf16_n16_body` feeds k `0..15` to the first `m16n8k16` and k `16..31` to the
+    second. The old `opt_gemv_mma_tile` lane load fed k `{0-3, 8-11, 16-19, 24-27}` first.
+  - Tensor-core accumulation does not reassociate exactly, so `wo_a` (and `o_codes`, `wo_b`) may
+    differ in the last bit.
+- **Neither change is wrong at M = 1.** Every row count still agrees with its own M = 1 run. But
+  the `8/8` text gate cannot see last-bit drift, and no bit record or drift check was taken against
+  the pre-`06d1ffef` build.
+- **Owed:** a bit record of both paths against the parent build, then either a ruling or a
+  restore.
+- **Latent:** if `launch_decode_mma_fp8a_f32o` declines, the fallback is `OptKind::Fp8aBf16o`,
+  which writes bf16 into the f32 `shared_out`. It cannot be reached at `dim % 32 == 0` today, and
+  it should refuse instead.
+
+### `D1` tree verification
+
+- **The tree is off past about `472` tokens.**
+  - `tree_eligible` refuses when `pos + 40 > capacity_rows`. With lanes planned, `capacity_rows` is
+    `EXPANDED_ROWS.min(max_positions) = 512`, and the tree needs `kv_cache_off`, which only lanes
+    set.
+  - So every `ctx_bench` row at `ctx >= 512` ran linear. Those rows say nothing about `D1`.
+  - The guard also measures the wrong span. The tree's scratch writes reach `pos + 61` (ratio 2,
+    15 nodes; see `D23` below), so swapping in `max_positions` with the same `+40` would let them
+    overflow into the next owner's store near the end of the context.
+- **Diagnostics switches give wrong tokens instead of refusing.** `tree_eligible` checks neither
+  `rows.kernels.attn_split` nor whether the seam prepare will run.
+  - `diagnostics.attn_split=false`: tree rows take `opt_rows_attn` without the row table, so they
+    use positions `p0+row` and a KV ring that holds no tree KV.
+  - `diagnostics.rows_indexer=false`: completing groups pool stale scratch, and `reference_seam`
+    writes sibling nodes into the canonical ring.
+- **The ratio guard checks only the largest ratio.** For a stack such as `{4, 128}`, ratio-4 groups
+  could complete inside a tree. The fused path then declines (ratio > 2) and the fallback pools the
+  wrong rows. DeepSeek-V4.1 ratios are `{0, 1, 2}`, so this is not live.
+- **The `D3` funnel with a split at or before layer 20 breaks the tree.** The compaction does not
+  remap `meta.parents`, and `commit_rows` reads `win_orig`. It is opt-in only; the default split,
+  layer 32, comes after every kv-source layer.
+- **The sampled top-2 uses the wrong noise position on the recompute path.**
+  - `batch.rs` passes `pos` as `draft_tree_expand`'s `index0`, but the chain drafts at `pos + 1`.
+  - Since `D14b` the cached top-2 uses the chain's own noise, so this bites only where the cache is
+    off (`k <= 2`, `SPARKFLASH_DRAFT_FUSED_TOP2=0`, older cubins). At `temperature > 0` that makes
+    fused-on and fused-off trees differ. Acceptance only.
+
+### `D23` fused group write (`62f8aecf`)
+
+- **Tree scratch writes have no bounds check.**
+  - Non-root rows write `(base_comp + 16 + orig) * ratio`, up to about `p0 + 63`.
+  - The replaced `seam_append_group_at` refused an overflow of the owner span. The fused kernel
+    writes unchecked, and the only host guard is `p0 + n <= max_positions`.
+  - Today the `D1` guard above hides this.
+- **The tree path skips the rmsnorm-mode check.** With `SPARKFLASH_OPT_MISC=0`,
+  `rows_tree_groups_fused` still runs the tree-reduction rmsnorm, while the unfused chain falls
+  back to the serial `rmsnorm_sm121`. That is a diagnostic configuration only.
+- **`SPARKFLASH_GROUP_FUSED` misreads off values.** It is turned off only by `0`/`off`; `false` and
+  `no` leave it on.
+
+### `D14a` FP4 head rescore
+
+- **The rescored set is nondeterministic.** In `opt_draft_logits_topk`, tokens in the cut bin race
+  on `atomicAdd(&s_cut_fill)` for the remaining slots. A different subset gets exact BF16 values
+  from run to run, so draft probabilities (and with them verify depth) vary between identical runs.
+  The ranks still agree. Owed: a lowest-index tie-break in the cut bin.
+- **Rescore is skipped above 64 draft rows.** The guard is `n <= R_MAX` and the buffers are sized
+  `R_MAX * 128`, but the FP4 head still runs. Multi-lane passes with 13 or more lanes at `k = 5`
+  therefore draft on raw FP4 logits, the configuration measured at `2.6176` acceptance against
+  `2.7144`. Nothing logs it.
+- **The rescore width is compiled in and never checked.** `OD_RESCORE_HIDDEN` (5120) is used, and
+  the runtime `dim` is never compared with it. Not live: the 4096-wide cubin has no rescore entry.
+  Owed: an assert at load time.
+
+### `D2` and `D14b` drafter probabilities (acceptance only)
+
+- **The `D2` mass leaves out pruned entries.**
+  - `opt_draft_markov_cs_mma` folds the softmax mass only over entries that survive the bound.
+  - Each pruned entry is at most `e^-10`, but about `32k` of them on a flat row can add up to order
+    1.
+  - So `prob = 1/mass` reads high and pushes verify depth deeper.
+- **`D14b` probabilities are not bit-identical to the old path.** The draft ids match, but the mass
+  folds in a different order (`od_fold_top2` against `od_fold_warp`). A rare depth or tree choice
+  near a threshold can therefore differ between fused-on and fused-off.
+- **Doc fix:** the cache flag is `CsMarkovState::top2_valid`. `DSparkState::last_spine_top2` does
+  not exist.
+
+### Checked and clean
+
+- **`D6`:** the fused post and the shared-expert `fp8a` down layout.
+- **MXFP4:** encode and decode (nibble order, scale rule, padding).
+- **`D2`:** bound validity and argument lists. Jacobi is lossless against sequential CS.
+- **`D3`:** inert when off.
+- **`D4`:** the dual linearisation, the `n8`/`n16` tiles and split-PDL ordering.
+- **`D14b`:** gather layouts and cross-rank merges.
+- **`D23`:** pool, norm, RoPE and FP4 stages against the kernels they replace, with linear and tree
+  placement.
+- **`D1`:** the tree masks, row tables, index-score extras, commit and rewind.
