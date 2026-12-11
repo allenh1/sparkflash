@@ -66,6 +66,12 @@ impl RankSum {
 /// read, and the step's fixed part (the dense weights, the head, the collectives) is spread over
 /// more of them.
 pub(crate) const R_MAX: usize = 64;
+/// The most nodes a D1 tree step verifies (root included).
+pub(super) const TREE_NODES: usize = 15;
+/// A D1 tree step's compressed-group scratch past its first group `(p0 + 1) / ratio`: the
+/// isolated index keys of the nodes' extra ancestors at `+ 0..16`, then each non-root node's
+/// completed group at `+ 16 + orig` (`orig < TREE_NODES`).
+const TREE_GROUP_SLOTS: usize = 16 + TREE_NODES;
 // The Engram post takes a step's live rows as one 64-bit launch word.
 const _: () = assert!(R_MAX <= 64);
 
@@ -2687,13 +2693,47 @@ impl DeviceLayer<'_> {
             || !self.kv_cache_off
             || self.has_recurrent()
             || n_nodes == 0
-            || n_nodes > 15
-            || pos + 40 > self.capacity_rows
+            || n_nodes > TREE_NODES
+            || self.tree_scratch_fits(pos).is_err()
         {
             return false;
         }
         let ratio_max = self.compress_ratio.iter().copied().max().unwrap_or(0);
         ratio_max <= 2 || (pos % ratio_max) + depth + 1 < ratio_max
+    }
+
+    /// Refuses a compressed-group slot outside this run's spans: an owner's index keys hold
+    /// `max_positions` groups and its store `seam_store_owner_bytes(max_positions)` rows.
+    fn check_group_slot(&self, slot: usize, ratio: usize) -> Result<(), String> {
+        let (code_bytes, _) = super::seam_store_owner_bytes(self.max_positions)?;
+        let store_rows = code_bytes / sparkflash_kernels::compressed_cache_ref::CODE_BYTES;
+        if slot >= self.max_positions || (slot + 1) * ratio > store_rows {
+            return Err(format!(
+                "rows tree: compressed group slot {slot} at ratio {ratio} passes the run's spans \
+                 ({} index keys, {store_rows} store rows)",
+                self.max_positions
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether a D1 tree step at `p0` fits the run: its rows' positions `p0..p0 + TREE_NODES`,
+    /// and every compressed-group scratch slot (`TREE_GROUP_SLOTS` past the step's first group)
+    /// at each compressed layer's ratio.
+    fn tree_scratch_fits(&self, p0: usize) -> Result<(), String> {
+        if p0 + TREE_NODES > self.max_positions {
+            return Err(format!(
+                "rows tree: positions {p0}..{} pass the {}-position run",
+                p0 + TREE_NODES,
+                self.max_positions
+            ));
+        }
+        for &ratio in &self.compress_ratio {
+            if ratio > 0 {
+                self.check_group_slot((p0 + 1) / ratio + TREE_GROUP_SLOTS - 1, ratio)?;
+            }
+        }
+        Ok(())
     }
 
     /// Arms D1 tree verification on `rows`, writing causal ancestor map and per-node position
@@ -2708,9 +2748,10 @@ impl DeviceLayer<'_> {
         let Some(scratch) = rows.tree.as_ref() else {
             return Ok(false);
         };
-        if !self.kv_cache_off || nodes.is_empty() || nodes.len() > 15 {
+        if !self.kv_cache_off || nodes.is_empty() || nodes.len() > TREE_NODES {
             return Ok(false);
         }
+        self.tree_scratch_fits(p0)?;
         let anc_bytes: Vec<u8> = anc.iter().flat_map(|v| v.to_le_bytes()).collect();
         scratch.anc.write_at(0, &anc_bytes)?;
         let mut tab_words = Vec::with_capacity(nodes.len() * 2);
@@ -7509,6 +7550,7 @@ impl DeviceLayer<'_> {
                 ]
             } else {
                 let p_row = meta.parents[row];
+                self.check_group_slot(base_comp + 16 + orig, ratio)?;
                 [
                     2,
                     rope_pos as u32,

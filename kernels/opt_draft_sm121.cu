@@ -2068,7 +2068,6 @@ extern "C" __global__ void __launch_bounds__(512) opt_draft_logits_topk(
     __shared__ uint32_t s_cut_bin;
     __shared__ uint32_t s_strict_cum;
     __shared__ uint32_t s_fill;
-    __shared__ uint32_t s_cut_fill;
     if (tid < 64u) s_hist[tid] = 0u;
     __syncthreads();
 
@@ -2099,56 +2098,83 @@ extern "C" __global__ void __launch_bounds__(512) opt_draft_logits_topk(
         s_cut_bin = cut;
         s_strict_cum = strict;
         s_fill = 0u;
-        s_cut_fill = 0u;
     }
     __syncthreads();
 
+    // Bins below the cut are taken whole (a fixed set; slot order is free). The cut bin fills the
+    // remaining slots lowest vocab index first, so the rescored set is the same every run: each
+    // 512-index pass ranks its cut-bin hits by a block prefix over warp ballots.
+    __shared__ uint32_t s_wcut[2][16];
     uint32_t *dst = out_idx + (uint64_t)row * k_max;
-    for (uint32_t idx = tid; idx < vocab; idx += 512u) {
-        const float v = logits[idx];
-        if (isfinite(v)) {
+    const uint32_t cut_bin = s_cut_bin;
+    const uint32_t strict_cum = s_strict_cum;
+    const uint32_t need = cut_bin < 64u ? k_max - strict_cum : 0u;
+    uint32_t cut_seen = 0u; // block-uniform: every thread sums the same counts
+    uint32_t pass = 0u;
+    for (uint32_t base = 0u; base < vocab; base += 512u, ++pass) {
+        const uint32_t idx = base + tid;
+        bool in_cut = false;
+        if (idx < vocab) {
+            const float v = logits[idx];
             const float gap = s_max - v;
-            if (gap >= 15.75f) continue;
-            const uint32_t b = gap <= 0.0f ? 0u : min(63u, (uint32_t)(gap * 4.0f));
-            if (b < s_cut_bin) {
-                const uint32_t pos = atomicAdd(&s_fill, 1u);
-                if (pos < s_strict_cum) dst[pos] = idx;
-            } else if (b == s_cut_bin && s_cut_bin < 64u) {
-                const uint32_t pos2 = atomicAdd(&s_cut_fill, 1u);
-                const uint32_t slot = s_strict_cum + pos2;
-                if (slot < k_max) dst[slot] = idx;
+            if (isfinite(v) && gap < 15.75f) {
+                const uint32_t b = gap <= 0.0f ? 0u : min(63u, (uint32_t)(gap * 4.0f));
+                if (b < cut_bin) {
+                    const uint32_t pos = atomicAdd(&s_fill, 1u);
+                    if (pos < strict_cum) dst[pos] = idx;
+                } else if (b == cut_bin) {
+                    in_cut = true;
+                }
             }
+        }
+        if (cut_seen < need) {
+            const uint32_t ballot = __ballot_sync(0xffffffffu, in_cut);
+            uint32_t *wcut = s_wcut[pass & 1u];
+            if (lane == 0u) wcut[warp] = __popc(ballot);
+            __syncthreads();
+            uint32_t before = 0u, total = 0u;
+#pragma unroll
+            for (uint32_t w = 0u; w < 16u; ++w) {
+                const uint32_t c = wcut[w];
+                before += w < warp ? c : 0u;
+                total += c;
+            }
+            if (in_cut) {
+                const uint32_t rank = cut_seen + before + __popc(ballot & ((1u << lane) - 1u));
+                if (rank < need) dst[strict_cum + rank] = idx;
+            }
+            cut_seen += total;
         }
     }
     __syncthreads();
     if (tid == 0u) {
-        const uint32_t cut_taken = (s_cut_bin < 64u) ? min(s_cut_fill, k_max - s_strict_cum) : 0u;
-        out_count[row] = min(k_max, min(s_fill, s_strict_cum) + cut_taken);
+        out_count[row] = min(k_max, min(s_fill, strict_cum) + min(cut_seen, need));
     }
 }
 #endif
 
 #if defined(SPARK_INSTANCE_OPT_DRAFT_LOGITS_RESCORE_HIDDEN)
-#define OD_RESCORE_HIDDEN SPARK_INSTANCE_OPT_DRAFT_LOGITS_RESCORE_HIDDEN
+// The row width comes from the launch, not the instance: one cubin name serves every hidden width.
 extern "C" __global__ void __launch_bounds__(256) opt_draft_logits_rescore(
-    const __nv_bfloat16 *__restrict__ a,           // [n][a_tok_stride]
+    const __nv_bfloat16 *__restrict__ a,           // [n][hidden]
     const __nv_bfloat16 *__restrict__ head_weight, // [vocab][hidden]
     const uint32_t *__restrict__ cand_idx,         // [n][k_max]
     const uint32_t *__restrict__ cand_count,       // [n]
     float *__restrict__ logits_all,                // [n][vocab]
     const uint32_t vocab,
     const uint32_t k_max,
-    const uint64_t a_tok_stride) {
+    const uint64_t hidden) {                       // a multiple of 8
     OPT_PDL_ENTRY();
     const uint32_t cand = blockIdx.x;
     const uint32_t row = blockIdx.y;
     if (cand >= cand_count[row]) return;
     const uint32_t tok = cand_idx[(uint64_t)row * k_max + cand];
     if (tok >= vocab) return;
-    const uint4 *ap = reinterpret_cast<const uint4 *>(a + (uint64_t)row * a_tok_stride);
-    const uint4 *wp = reinterpret_cast<const uint4 *>(head_weight + (uint64_t)tok * OD_RESCORE_HIDDEN);
+    const uint4 *ap = reinterpret_cast<const uint4 *>(a + (uint64_t)row * hidden);
+    const uint4 *wp = reinterpret_cast<const uint4 *>(head_weight + (uint64_t)tok * hidden);
     float acc = 0.0f;
-    for (uint32_t i = threadIdx.x; i < (OD_RESCORE_HIDDEN >> 3); i += 256u) {
+    const uint32_t blocks = (uint32_t)(hidden >> 3);
+    for (uint32_t i = threadIdx.x; i < blocks; i += 256u) {
         acc = opt_dot8_fma(__ldg(wp + i), ap[i], acc);
     }
     acc = od_warp_sum(acc);
@@ -2161,7 +2187,6 @@ extern "C" __global__ void __launch_bounds__(256) opt_draft_logits_rescore(
         logits_all[(uint64_t)row * vocab + tok] = total;
     }
 }
-#undef OD_RESCORE_HIDDEN
 #endif
 
 // ---------------------------------------------------------------------------------------------

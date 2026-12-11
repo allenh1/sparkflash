@@ -76,6 +76,11 @@ const SIMT_SEQS: usize = 8;
 pub(super) fn draft_rows() -> usize {
     MAX_SEQS * draft_block()
 }
+/// The rows the FP4 head's rescore scratch holds: every row a head pass can score (a rows step's
+/// R_MAX, or a full multi-lane pass).
+fn rescore_rows() -> usize {
+    draft_rows().max(R_MAX)
+}
 /// u32 words between two sequences' ids: `[block + 1]` ids, then `[block + 1]` f32 probabilities.
 fn draft_ids_stride() -> usize {
     2 * (draft_block() + 1)
@@ -381,7 +386,8 @@ pub(super) struct DSparkState {
     /// filled at the first draft when the kernels are present and the profile allows it.
     head_fp4: Option<(u64, u64)>,
     head_fp4_ready: Cell<bool>,
-    /// `[R_MAX][128]` u32 candidate indices + `[R_MAX]` u32 counts for exact BF16 top-K rescoring.
+    /// `[rescore_rows()][128]` u32 candidate indices + `[rescore_rows()]` u32 counts for exact
+    /// BF16 top-K rescoring.
     rescore_idx: u64,
     rescore_count: u64,
     /// The noise token's embedding row (f32), gathered once at open, and its device copy.
@@ -589,7 +595,7 @@ impl DSparkState {
             None
         };
         let (rescore_idx, rescore_count) = if head_fp4.is_some() && kernels.head_rescore.is_some() {
-            (alloc(R_MAX * 128 * 4)?, alloc(R_MAX * 4)?)
+            (alloc(rescore_rows() * 128 * 4)?, alloc(rescore_rows() * 4)?)
         } else {
             (0, 0)
         };
@@ -3180,10 +3186,15 @@ impl DeviceLayer<'_> {
                     .min(128)
             });
             if rescore_k > 0
-                && n <= R_MAX
                 && draft.rescore_idx != 0
                 && let Some((topk_k, rescore_k_fn)) = draft.kernels.head_rescore
             {
+                if n > rescore_rows() {
+                    return Err(format!(
+                        "draft head: {n} rows pass the {}-row FP4 rescore scratch",
+                        rescore_rows()
+                    ));
+                }
                 self.cuda.launch(
                     topk_k,
                     (n as u32, 1, 1),
