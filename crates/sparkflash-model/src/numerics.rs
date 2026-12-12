@@ -74,6 +74,7 @@ pub const ARITHMETIC_FIELDS: &[&str] = &[
     "prefill.moe_merge",
     "prefill.bulk_min",
     "prefill.ways",
+    "prefill.decoder_stair",
     "prefill.pair",
     "decode.tensor_cores",
     "attention.latent_cache",
