@@ -1392,3 +1392,56 @@ Its proxy needs the served tokenizer applied to replies and prompts. The lead ha
 library, and its absence was not worth an install overnight. The check stays as written in
 `docs/decode-math.tex`.
 
+
+## Landed: `P2` Seam Row Split (`2026-12-12`, `.80` Cluster)
+
+Built on `levers/p2-seam-split` (`cf4a3fa9`, binary `706d815fb546`, cubins `3d747462f2bc`) behind
+`diagnostics.seam_row_split` / `SPARKFLASH_SEAM_ROW_SPLIT`, default off. Production sets it.
+
+- **What runs:** each mHC seam's stream predictor has `24` rows. With the switch on, rank `r` takes
+  rows `6r` to `6r + 5` of each decode seam and computes its six dots and the stream's sum of
+  squares. The eight floats ride behind the rank's rows in the exchange the seam already waits on
+  (`16` bf16 values a row).
+  - The post after that exchange gathers the `24` dots in rank order and runs the coefficient map
+    (`or_coefficient_tail_warp`, the tail's own) in one warp a row. Then it expands the stream as
+    before.
+  - Every dot keeps its butterfly order, so every rank sees the full seam's sums bit for bit.
+  - Prefill chunks, sequence-parallel chunks and posts that do not fold the ranks keep the whole
+    seam. A split seam's mixes that reach any other path stop the run with an error.
+- **Kill test** (`6` of `24` rows loaded, wrong text by design): `opt_rows_mhc_post_partials_ranks_rb2`
+  went from `11.9` to `7.2 us` a call, and the seam kernels from `1.795` to `1.366 ms` a step. The
+  coefficient map costs `4593` cycles (`1.90 us`) a row on one warp.
+- **First boot faulted (CUDA 700) in `opt_rows_mhc_post_partials_ranks_splitin_rb2`.**
+  - `compute-sanitizer` showed a 2-byte read at an address below `4 GiB`.
+  - The SASS showed the cause. nvcc `13.0.88` folded `gather_all + 2 * gather_stride` into a 32-bit
+    uniform `ULEA` with a zero high word when the stride was a `uint32_t` parameter, so the
+    pointer's high half was dropped.
+  - The stride is now a 64-bit parameter (`cf4a3fa9`); the host already passed it in a 64-bit
+    cell. The rebuilt kernel forms each peer address with `LEA`/`LEA.HI.X`.
+- **Per kernel** (stage timing, `334K` prompt, `/tmp/sf_d11/p2s2_ab_20261212T102100Z` on the lead):
+
+| Kernel | off, ms/step | on, ms/step |
+|---|---:|---:|
+| `opt_rows_mhc_post_partials_ranks_rb2` → `_split_rb2` | `0.919` (76 calls) | `0.839` (65 calls) |
+| `opt_rows_mhc_tail` → `_tail_split` | `0.776` (86 calls) | `0.545` (73 calls) |
+| `opt_exchange_stage_bf16` | `2.776` | `2.977` |
+| all kernels | `41.71` | `41.78` |
+
+  - The seam saves about `0.3 ms` a step. The exchange stage, whose time includes waiting for the
+    slowest rank, grows by `0.2 ms`.
+  - The kernel sum hides the overlap. End to end the split is faster.
+- **Cluster A/B** (same binary in every arm, production's config, `/tmp/p2s2-go.out` on the lead):
+
+| Reply | off | on | off |
+|---|---:|---:|---:|
+| `8K` prompt (8,339 tokens) | `83.72` | `84.34` | `83.80` |
+| `87K` prompt (86,765 tokens) | `82.90` | `83.28` | `83.09` |
+| `334K` prompt (334,439 tokens) | `79.33` | `79.84` | `79.38` |
+| Context replies, median | `119.10` | `120.06` | `119.94` |
+| 5 context replies together, aggregate | `192.01` | `192.17` | `190.26` |
+
+- **Output text:** identical to the first off arm in every arm and reply, the context replies
+  alone and together included.
+- **Verdict:** kept. It is `+0.3` to `+0.7%` on every reply, above both off arms each time, which is
+  the `0.5-0.8%` the kill test and the coefficient map's cost predicted. Production runs it with
+  the switch on (binary `706d815fb546`; rollback: the `P1` build, `/tmp/deploy-p1-cmds.sh`).
