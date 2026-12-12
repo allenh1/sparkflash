@@ -1737,6 +1737,34 @@ score_blocks = 384
 
 [[instance]]
 source = "opt_select_sm121.cu"
+entry = "opt_select_rows_seg"
+cubin = "opt_select_sm121"
+family = "select"
+format = "mx-fp8-tiled"
+catalogue = "deepseek-indexer"
+hidden = 5120
+index_heads = 32
+index_head_dim = 128
+index_topk = 512
+positions = 2097152
+score_blocks = 384
+
+[[instance]]
+source = "opt_select_sm121.cu"
+entry = "opt_select_rows_merge"
+cubin = "opt_select_sm121"
+family = "select"
+format = "mx-fp8-tiled"
+catalogue = "deepseek-indexer"
+hidden = 5120
+index_heads = 32
+index_head_dim = 128
+index_topk = 512
+positions = 2097152
+score_blocks = 384
+
+[[instance]]
+source = "opt_select_sm121.cu"
 entry = "opt_select_rows_bf16"
 cubin = "opt_select_sm121"
 family = "select"

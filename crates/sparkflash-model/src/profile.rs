@@ -607,6 +607,10 @@ pub struct DiagnosticsProfile {
     /// top bit set stored in 56 bits, the rest raw. Built after the boot warm-up for every plane it
     /// launched, each read back through the kernels' reader and compared with its plane.
     pub dense_seven_bit: Option<bool>,
+    /// Split the decode rows' index select of a row longer than one segment (4096 compressed
+    /// positions) over segments, each keeping its own top-k, then merge (decode-math Proposal 5).
+    /// The same positions in the same slots; not for the candidate-source layer.
+    pub select_segments: Option<bool>,
     /// Use the rows indexer kernel.
     pub rows_indexer: Option<bool>,
     /// Use the row-index table.
@@ -972,6 +976,7 @@ pub const ENV_OVERRIDES: &[(&str, &str)] = &[
         "diagnostics.moe_scale_records",
     ),
     ("SPARKFLASH_DENSE_SEVEN_BIT", "diagnostics.dense_seven_bit"),
+    ("SPARKFLASH_SELECT_SEGMENTS", "diagnostics.select_segments"),
     ("SPARKFLASH_ROWS_INDEXER", "diagnostics.rows_indexer"),
     ("SPARKFLASH_ROW_TABLE", "diagnostics.row_table"),
     ("SPARKFLASH_PREFIX_CACHE", "diagnostics.prefix_cache"),
@@ -1300,6 +1305,9 @@ const BOOL_FIELDS: &[(&str, BoolField)] = &[
     }),
     ("diagnostics.dense_seven_bit", |p| {
         &mut p.diagnostics.dense_seven_bit
+    }),
+    ("diagnostics.select_segments", |p| {
+        &mut p.diagnostics.select_segments
     }),
     ("diagnostics.rows_indexer", |p| {
         &mut p.diagnostics.rows_indexer

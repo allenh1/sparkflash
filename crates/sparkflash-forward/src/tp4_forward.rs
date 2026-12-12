@@ -12355,6 +12355,12 @@ struct OptSelect {
         sparkflash_kernels::cuda_driver::Kernel,
         sparkflash_kernels::cuda_driver::Kernel,
     )>,
+    /// opt_select_rows_seg and opt_select_rows_merge (diagnostics.select_segments): the rows
+    /// select of a long row split over segments, then merged (decode-math Proposal 5).
+    rows_seg: Option<(
+        sparkflash_kernels::cuda_driver::Kernel,
+        sparkflash_kernels::cuda_driver::Kernel,
+    )>,
     /// The f32 scores `scores_out` holds and the u32 words `scratch` holds.
     scores_floats: usize,
     scratch_words: usize,
@@ -12858,6 +12864,34 @@ impl<'a> DeviceLayer<'a> {
                         .ok(),
                     None => None,
                 };
+                let rows_seg = if sparkflash_model::active_profile()
+                    .diagnostics
+                    .select_segments
+                    .unwrap_or(false)
+                {
+                    if rows.is_none() {
+                        return Err(
+                            "diagnostics.select_segments needs the rows select, which the \
+                                    rank form (SPARKFLASH_SELECT_RANK) replaces"
+                                .to_owned(),
+                        );
+                    }
+                    let (_m8, seg) =
+                        cuda.load_named(&cubin, "opt_select_rows_seg")
+                            .map_err(|error| {
+                                format!("diagnostics.select_segments: opt_select_rows_seg: {error}")
+                            })?;
+                    let (_m9, merge) =
+                        cuda.load_named(&cubin, "opt_select_rows_merge")
+                            .map_err(|error| {
+                                format!(
+                                    "diagnostics.select_segments: opt_select_rows_merge: {error}"
+                                )
+                            })?;
+                    Some((seg, merge))
+                } else {
+                    None
+                };
                 let mut total = 0usize;
                 let table = max_positions.max(sparkflash_kernels::ref_select_launch::MAX_POSITIONS);
                 // A rows step's R_MAX rows of scores and select scratch (n + n / 4 words a row),
@@ -12885,6 +12919,7 @@ impl<'a> DeviceLayer<'a> {
                     scratch,
                     rows,
                     rows_tab,
+                    rows_seg,
                     scores_floats,
                     scratch_words,
                     index_mma,

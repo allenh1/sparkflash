@@ -531,7 +531,9 @@ fn p7_whole(args: &OptArgs) -> bool {
 fn p7_note(w: u64, cols: u32, inner: u32) {
     if P7_NOTING.load(std::sync::atomic::Ordering::Relaxed) {
         let bytes = u64::from(cols) * u64::from(inner);
-        let mut noted = P7_NOTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut noted = P7_NOTED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = noted.entry((w, inner)).or_insert(0);
         *entry = (*entry).max(bytes);
     }
@@ -554,7 +556,8 @@ fn p7_word(slot: usize) -> u64 {
 pub fn note_seven_bit_planes() -> Result<(), String> {
     if (0..OPT_P7_SYMBOLS.len()).any(|slot| p7_word(slot) == 0) {
         return Err(
-            "dense seven-bit: the opt GEMV cubin lacks the seven-bit forms (opt_gemv_*_p7)".to_owned(),
+            "dense seven-bit: the opt GEMV cubin lacks the seven-bit forms (opt_gemv_*_p7)"
+                .to_owned(),
         );
     }
     if P7_IMAGES.get().is_some() {
@@ -783,7 +786,10 @@ fn launch_p7(
     p7_note(args.w, args.cols, args.inner);
     let (records, dir) = p7_image(args.w, args.inner)?;
     let mut words = [0u64; 16];
-    words[..15].copy_from_slice(&opt_words(&OptArgs { w: records, ..*args }));
+    words[..15].copy_from_slice(&opt_words(&OptArgs {
+        w: records,
+        ..*args
+    }));
     words[15] = dir;
     Some(cuda.launch(
         Kernel::from_raw(p7_word(slot), OPT_P7_SYMBOLS[slot]),

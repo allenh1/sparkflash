@@ -6825,30 +6825,53 @@ impl DeviceLayer<'_> {
                 ],
             )?;
         }
-        self.cuda.launch(
-            select_rows,
-            (n as u32, 1, 1),
-            (1024, 1, 1),
-            &[
+        let segmented = self.select_segments(
+            select,
+            n,
+            reach,
+            mask_mode,
+            [
                 scores_out,
                 table,
                 b.selected,
                 if mask_mode == 1 { b.masks } else { 0 },
-                if mask_mode == 2 { b.masks } else { 0 },
                 select_scratch,
-                n as u64,
                 0,
                 ratio as u64,
                 self.index_topk as u64,
                 mask_mode,
-                self.candidate_topk_blocks as u64,
-                self.candidate_block_size as u64,
                 stride as u64,
                 selected_stride as u64,
                 (rows.mask_bytes / 4) as u64,
                 (reach + reach.div_ceil(4)) as u64,
             ],
         )?;
+        if !segmented {
+            self.cuda.launch(
+                select_rows,
+                (n as u32, 1, 1),
+                (1024, 1, 1),
+                &[
+                    scores_out,
+                    table,
+                    b.selected,
+                    if mask_mode == 1 { b.masks } else { 0 },
+                    if mask_mode == 2 { b.masks } else { 0 },
+                    select_scratch,
+                    n as u64,
+                    0,
+                    ratio as u64,
+                    self.index_topk as u64,
+                    mask_mode,
+                    self.candidate_topk_blocks as u64,
+                    self.candidate_block_size as u64,
+                    stride as u64,
+                    selected_stride as u64,
+                    (rows.mask_bytes / 4) as u64,
+                    (reach + reach.div_ceil(4)) as u64,
+                ],
+            )?;
+        }
         if let Some(last) = segs.last() {
             self.attn_window.selected_count = self.index_topk.min((last.p0 + last.n) / ratio);
         }
@@ -7182,31 +7205,95 @@ impl DeviceLayer<'_> {
                 ],
             )?;
         }
-        self.cuda.launch(
-            select_rows,
-            (seg.n as u32, 1, 1),
-            (1024, 1, 1),
-            &[
+        let segmented = self.select_segments(
+            select,
+            seg.n,
+            reach,
+            mask_mode,
+            [
                 scores_out,
+                0,
                 b.selected + (row0 * selected_stride * 4) as u64,
                 if mask_mode == 1 { masks } else { 0 },
-                if mask_mode == 2 { masks } else { 0 },
                 select_scratch,
-                seg.n as u64,
                 seg.p0 as u64,
                 ratio as u64,
                 self.index_topk as u64,
                 mask_mode,
-                self.candidate_topk_blocks as u64,
-                self.candidate_block_size as u64,
                 stride as u64,
                 selected_stride as u64,
                 (rows.mask_bytes / 4) as u64,
                 (reach + reach.div_ceil(4)) as u64,
             ],
         )?;
+        if !segmented {
+            self.cuda.launch(
+                select_rows,
+                (seg.n as u32, 1, 1),
+                (1024, 1, 1),
+                &[
+                    scores_out,
+                    b.selected + (row0 * selected_stride * 4) as u64,
+                    if mask_mode == 1 { masks } else { 0 },
+                    if mask_mode == 2 { masks } else { 0 },
+                    select_scratch,
+                    seg.n as u64,
+                    seg.p0 as u64,
+                    ratio as u64,
+                    self.index_topk as u64,
+                    mask_mode,
+                    self.candidate_topk_blocks as u64,
+                    self.candidate_block_size as u64,
+                    stride as u64,
+                    selected_stride as u64,
+                    (rows.mask_bytes / 4) as u64,
+                    (reach + reach.div_ceil(4)) as u64,
+                ],
+            )?;
+        }
         self.attn_window.selected_count = self.index_topk.min((seg.p0 + seg.n) / ratio);
         Ok(())
+    }
+
+    /// The rows select through opt_select_rows_seg and opt_select_rows_merge (decode-math
+    /// Proposal 5, diagnostics.select_segments): `rows` rows reaching at most `reach` compressed
+    /// positions, `words` the two kernels' arguments. False, launching nothing, when the switch is
+    /// off, no row reaches past one segment, or this is the candidate-source layer (mask_mode 2,
+    /// whose candidate mask the whole-row select builds).
+    ///
+    /// # Errors
+    /// Refuses a top-k wider than a segment or a scratch row too small for the candidates.
+    fn select_segments(
+        &self,
+        select: &super::OptSelect,
+        rows: usize,
+        reach: usize,
+        mask_mode: u64,
+        words: [u64; 13],
+    ) -> Result<bool, String> {
+        // kernels/opt_select_sm121.cu's SEL_SEG (MAX_POS).
+        const SEGMENT: usize = 4096;
+        let Some((seg, merge)) = select.rows_seg else {
+            return Ok(false);
+        };
+        if mask_mode == 2 || reach <= SEGMENT || rows == 0 {
+            return Ok(false);
+        }
+        let segments = reach.div_ceil(SEGMENT);
+        let scratch_words = words[12] as usize;
+        if self.index_topk > SEGMENT || 2 * segments * self.index_topk > scratch_words {
+            return Err(format!(
+                "diagnostics.select_segments: top-k {} over {segments} segments needs {} scratch \
+                 words a row, {scratch_words} there",
+                self.index_topk,
+                2 * segments * self.index_topk
+            ));
+        }
+        self.cuda
+            .launch(seg, (segments as u32, rows as u32, 1), (1024, 1, 1), &words)?;
+        self.cuda
+            .launch(merge, (rows as u32, 1, 1), (1024, 1, 1), &words)?;
+        Ok(true)
     }
 
     /// Batched index-source select across all active D1 tree rows in `seg.row0..seg.row0+n`:

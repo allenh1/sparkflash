@@ -582,6 +582,116 @@ extern "C" __global__ void __launch_bounds__(FAST_BLOCK) opt_select_rows_bf16(
 }
 #endif
 
+// docs/decode-math.tex Proposal 5: opt_select_rows split over segments, so a long row's select is
+// spread over the SMs instead of one block. Row y (position and n as in select_rows_body, mask_in
+// only for mask_mode 1, never mask_mode 2) is cut into segments of SEL_SEG positions.
+//   opt_select_rows_seg   - grid (segments, rows), 1024 threads: segment s keeps its own top-k by
+//                           (key descending, position ascending), keys staged in shared memory. A
+//                           row of one segment is finished here; a longer row's kept keys and
+//                           positions go to its scratch, segment s at s * topk, in position order.
+//   opt_select_rows_merge - grid (rows), 1024 threads: the row's top-k of those candidates, again
+//                           by (key descending, candidate ascending).
+// Exact: a position chosen over the whole row has fewer than topk positions ahead of it in that
+// order, so fewer in its segment, so its segment keeps it. The candidates sit in position order
+// (every segment but the last is longer than topk and keeps exactly topk), so the merge breaks
+// ties as the whole-row select does and emits the same positions in the same slots.
+// The host gives scratch_words >= 2 * ceil(n / SEL_SEG) * topk and topk <= SEL_SEG.
+constexpr uint32_t SEL_SEG = static_cast<uint32_t>(MAX_POS);
+
+__device__ __forceinline__ uint32_t sel_seg_row_n(const uint64_t* __restrict__ row_tab, uint32_t y,
+                                                  uint32_t p0, uint32_t ratio) {
+    const uint32_t position = row_tab != nullptr ? static_cast<uint32_t>(row_tab[2u * y + 1u]) : p0 + y;
+    const uint32_t n = (position + 1u) / ratio;
+    return n < FAST_MAX_POS ? n : FAST_MAX_POS;
+}
+
+template <typename T>
+__device__ __forceinline__ void select_rows_seg_body(
+    const T* __restrict__ scores, const uint64_t* __restrict__ row_tab,
+    uint32_t* __restrict__ selected, const uint32_t* __restrict__ mask_in,
+    uint32_t* __restrict__ scratch, uint32_t p0, uint32_t ratio, uint32_t topk, uint32_t mask_mode,
+    uint32_t score_stride, uint32_t selected_stride, uint32_t mask_stride, uint32_t scratch_words) {
+    __shared__ uint32_t s_keys[SEL_SEG];
+    __shared__ uint32_t s_hist[RADIX_BINS];
+    __shared__ uint32_t s_warp[33];
+    __shared__ uint32_t s_var[2];
+    __shared__ uint32_t s_cnt[2 * FAST_WARPS];
+    const uint32_t y = blockIdx.y, seg = blockIdx.x;
+    const uint32_t n = sel_seg_row_n(row_tab, y, p0, ratio);
+    const uint32_t segs = (n + SEL_SEG - 1u) / SEL_SEG;
+    if (seg >= segs) return;
+    const uint32_t lo = seg * SEL_SEG;
+    const uint32_t len = n - lo < SEL_SEG ? n - lo : SEL_SEG;
+    const ScoreKey<T> key{scores + static_cast<size_t>(y) * score_stride,
+                          mask_mode == 1u ? mask_in + static_cast<size_t>(y) * mask_stride : nullptr, n};
+    for (uint32_t i = threadIdx.x; i < len; i += FAST_BLOCK) s_keys[i] = key(lo + i);
+    __syncthreads();
+    const uint32_t keep = topk < len ? topk : len;
+    if (segs == 1u) {
+        uint32_t* out = selected + static_cast<size_t>(y) * selected_stride;
+        choose_largest(StoredKey{s_keys}, len, keep, s_hist, s_var, s_warp, s_cnt,
+                       [&](uint32_t i, uint32_t, uint32_t slot) { out[slot] = i * ratio; });
+        return;
+    }
+    uint32_t* cand_key = scratch + static_cast<size_t>(y) * scratch_words;
+    uint32_t* cand_pos = cand_key + segs * topk;
+    const uint32_t base = seg * topk;
+    choose_largest(StoredKey{s_keys}, len, keep, s_hist, s_var, s_warp, s_cnt,
+                   [&](uint32_t i, uint32_t k, uint32_t slot) {
+                       cand_key[base + slot] = k;
+                       cand_pos[base + slot] = lo + i;
+                   });
+}
+
+__device__ __forceinline__ void select_rows_merge_body(
+    const uint64_t* __restrict__ row_tab, uint32_t* __restrict__ selected,
+    const uint32_t* __restrict__ scratch, uint32_t p0, uint32_t ratio, uint32_t topk,
+    uint32_t selected_stride, uint32_t scratch_words) {
+    __shared__ uint32_t s_hist[RADIX_BINS];
+    __shared__ uint32_t s_warp[33];
+    __shared__ uint32_t s_var[2];
+    __shared__ uint32_t s_cnt[2 * FAST_WARPS];
+    const uint32_t y = blockIdx.x;
+    const uint32_t n = sel_seg_row_n(row_tab, y, p0, ratio);
+    const uint32_t segs = (n + SEL_SEG - 1u) / SEL_SEG;
+    if (segs < 2u) return;
+    const uint32_t last = n - (segs - 1u) * SEL_SEG;
+    const uint32_t total = (segs - 1u) * topk + (topk < last ? topk : last);
+    const uint32_t keep = topk < n ? topk : n;
+    const uint32_t* cand_key = scratch + static_cast<size_t>(y) * scratch_words;
+    const uint32_t* cand_pos = cand_key + segs * topk;
+    uint32_t* out = selected + static_cast<size_t>(y) * selected_stride;
+    choose_largest(StoredKey{cand_key}, total, keep, s_hist, s_var, s_warp, s_cnt,
+                   [&](uint32_t i, uint32_t, uint32_t slot) { out[slot] = cand_pos[i] * ratio; });
+}
+
+#define OPT_SELECT_SEG_PARAMS                                                                       \
+    const float *__restrict__ scores, const uint64_t *__restrict__ row_tab,                         \
+        uint32_t *__restrict__ selected, const uint32_t *__restrict__ mask_in,                      \
+        uint32_t *__restrict__ scratch, uint32_t p0, uint32_t ratio, uint32_t topk,                 \
+        uint32_t mask_mode, uint32_t score_stride, uint32_t selected_stride, uint32_t mask_stride,  \
+        uint32_t scratch_words
+
+#if defined(SPARK_INSTANCE_OPT_SELECT_ROWS_SEG_HIDDEN)
+extern "C" __global__ void __launch_bounds__(FAST_BLOCK) opt_select_rows_seg(OPT_SELECT_SEG_PARAMS) {
+    OPT_PDL_ENTRY();
+    select_rows_seg_body(scores, row_tab, selected, mask_in, scratch, p0, ratio, topk, mask_mode,
+                         score_stride, selected_stride, mask_stride, scratch_words);
+}
+#endif
+
+#if defined(SPARK_INSTANCE_OPT_SELECT_ROWS_MERGE_HIDDEN)
+extern "C" __global__ void __launch_bounds__(FAST_BLOCK) opt_select_rows_merge(OPT_SELECT_SEG_PARAMS) {
+    OPT_PDL_ENTRY();
+    (void)scores;
+    (void)mask_in;
+    (void)mask_mode;
+    (void)score_stride;
+    (void)mask_stride;
+    select_rows_merge_body(row_tab, selected, scratch, p0, ratio, topk, selected_stride, scratch_words);
+}
+#endif
+
 // opt_select_rows over a step's rows from several sequences, each row's position from `row_tab`
 // (p0 unused).
 #if defined(SPARK_INSTANCE_OPT_SELECT_ROWS_TAB_HIDDEN)
