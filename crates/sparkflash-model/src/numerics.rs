@@ -207,6 +207,8 @@ pub const NEUTRAL_FIELDS: &[&str] = &[
     "diagnostics.prefetch_wqb",
     "diagnostics.rows_select",
     "diagnostics.select_together",
+    "diagnostics.index_mma",
+    "diagnostics.index_mma_check",
     "diagnostics.rows_indexer",
     "diagnostics.row_table",
     "diagnostics.engram_ahead",

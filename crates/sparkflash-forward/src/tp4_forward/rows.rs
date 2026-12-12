@@ -2525,6 +2525,103 @@ impl<L: RowsLinear> sparkflash_ops::roles::DeviceCx for RowsCx<'_, L> {
     }
 }
 
+/// The decode rows' tensor-core index scorer (kernels/opt_mma_sm121.cu): opt_bulk_fp4_pack in
+/// its verifying form packs the lanes' f32 index keys (once each, up to the lane's
+/// [super::lanes::LaneHost::index_packed]) and a step's queries, and opt_mma_index_scores_cert
+/// scores them, the scalar scorers' scores bit for bit (its exact-sum certificate, and the scalar
+/// chain for a key past it).
+pub(super) struct IndexMma {
+    _modules: [Module; 2],
+    pack: Kernel,
+    score: Kernel,
+    /// [R_MAX] rows of 32 heads' packed queries: 64 code bytes a head, then 4 ue8m0 a head.
+    q_codes: Deviceptr,
+    q_scales: Deviceptr,
+    /// The keys the certificate sent to the scalar chain, counted with diagnostics.index_mma_check.
+    fallbacks: Deviceptr,
+    /// diagnostics.index_mma_check: the scalar scorer's scores beside the tensor cores', and the
+    /// running (scores compared, scores that differ, fallback keys, selects).
+    check: Option<Deviceptr>,
+    tally: std::cell::Cell<(u64, u64, u64, u64)>,
+}
+
+/// opt_mma_index_scores_cert's heads and head width.
+const INDEX_MMA_HEADS: usize = 32;
+const INDEX_MMA_DIM: usize = 128;
+/// opt_mma_index_scores_cert's rows a block (a warp each) and the blocks a launch aims for.
+const INDEX_MMA_ROWS: usize = 8;
+const INDEX_MMA_BLOCKS: usize = 96;
+
+impl IndexMma {
+    /// Loads the scorer when diagnostics.index_mma asks for it (off by default). Refuses an asked
+    /// scorer the run cannot serve: another indexer shape, no rows select, or a cubin without it.
+    pub(super) fn open(
+        cuda: &Cuda,
+        dir: &Path,
+        heads: usize,
+        head_dim: usize,
+        rows_select: bool,
+        scores_floats: usize,
+    ) -> Result<Option<Self>, String> {
+        let diagnostics = &sparkflash_model::active_profile().diagnostics;
+        if diagnostics.index_mma != Some(true) {
+            if diagnostics.index_mma_check == Some(true) {
+                return Err(
+                    "diagnostics.index_mma_check checks the tensor-core index scorer, which \
+                     diagnostics.index_mma leaves off"
+                        .to_owned(),
+                );
+            }
+            return Ok(None);
+        }
+        if heads != INDEX_MMA_HEADS || head_dim != INDEX_MMA_DIM || !rows_select {
+            return Err(format!(
+                "diagnostics.index_mma: the tensor-core index scorer serves {INDEX_MMA_HEADS} heads \
+                 of {INDEX_MMA_DIM} with the rows select; this run has {heads} of {head_dim}{}",
+                if rows_select {
+                    ""
+                } else {
+                    " without the rows select"
+                }
+            ));
+        }
+        let (cubin, _sha) = cached_cubin(&crate::rows_family::path(dir, crate::rows_family::MMA))
+            .map_err(|error| format!("diagnostics.index_mma: {error}"))?;
+        let (pack_module, pack) = cuda.load_named(&cubin, "opt_bulk_fp4_pack")?;
+        let (score_module, score) = cuda
+            .load_named(&cubin, "opt_mma_index_scores_cert")
+            .map_err(|error| format!("diagnostics.index_mma: {error}"))?;
+        let mut total = 0usize;
+        let q_codes = cuda.alloc(R_MAX * heads * head_dim / 2, &mut total)?;
+        let q_scales = cuda.alloc(R_MAX * heads * head_dim / 32, &mut total)?;
+        let fallbacks = cuda.alloc(4, &mut total)?;
+        cuda.memset_d8_async(fallbacks, 0, 4)?;
+        let check = if diagnostics.index_mma_check == Some(true) {
+            Some(cuda.alloc(scores_floats * 4, &mut total)?)
+        } else {
+            None
+        };
+        eprintln!(
+            "rows select: index keys scored on the tensor cores from packed copies{}",
+            if check.is_some() {
+                ", each select checked against the scalar scorer"
+            } else {
+                ""
+            }
+        );
+        Ok(Some(Self {
+            _modules: [pack_module, score_module],
+            pack,
+            score,
+            q_codes,
+            q_scales,
+            fallbacks,
+            check,
+            tally: std::cell::Cell::new((0, 0, 0, 0)),
+        }))
+    }
+}
+
 /// The pieces opt_select_scores_segs scores a step's segments in: each segment's rows in runs of
 /// at most SELECT_SEG_ROWS, as (first step row, rows). At most R_MAX of them.
 fn select_pieces(segs: &[super::lanes::Seg]) -> impl Iterator<Item = (usize, usize)> + '_ {
@@ -3335,6 +3432,9 @@ impl DeviceLayer<'_> {
         for count in &mut self.appended_rows {
             *count = (*count).min(next);
         }
+        for packed in &mut self.index_packed {
+            *packed = (*packed).min(next);
+        }
     }
 
     /// Counts positions ..`end` as appended to the caches of layers `from..` without running those
@@ -3344,6 +3444,8 @@ impl DeviceLayer<'_> {
         for count in self.appended_rows.iter_mut().skip(from) {
             *count = end;
         }
+        // The skipped layers' keys are written later (or never): pack every owner's again.
+        self.index_packed.iter_mut().for_each(|packed| *packed = 0);
     }
 
     /// The latest position at or before `next` the rows can resume from over the state a longer
@@ -6649,6 +6751,7 @@ impl DeviceLayer<'_> {
         else {
             return Err(Self::refusal("rows select"));
         };
+        let (scores_out, select_scratch) = (select.scores_out.0, select.scratch.0);
         let b = rows.b;
         let selected_stride = crate::plan::selected_stride();
         let n: usize = segs.iter().map(|seg| seg.n).sum();
@@ -6660,40 +6763,77 @@ impl DeviceLayer<'_> {
             std::cmp::Ordering::Equal => 2,
             std::cmp::Ordering::Greater => 1,
         };
+        // On the tensor cores each segment scores in its own lane, the first entered again after.
+        let mut on_tensor_cores = self.index_mma_served();
+        if on_tensor_cores {
+            for seg in segs {
+                self.enter_seg(seg)?;
+                let masks = if mask_mode == 1 {
+                    b.masks + (seg.row0 * rows.mask_bytes) as u64
+                } else {
+                    0
+                };
+                let scored = self.rows_index_mma(
+                    rows,
+                    owner,
+                    ratio,
+                    seg.p0,
+                    seg.row0,
+                    seg.n,
+                    0,
+                    scores_out + (seg.row0 * stride * 4) as u64,
+                    stride,
+                    masks,
+                )?;
+                if !scored {
+                    on_tensor_cores = false;
+                    if seg.row0 != first.row0 {
+                        return Err(format!(
+                            "rows select: lane {} has no packed index keys beside lanes that do",
+                            seg.lane
+                        ));
+                    }
+                    break;
+                }
+            }
+            self.enter_seg(first)?;
+        }
         let cap = seg_blocks();
         let pieces = select_pieces(segs).count();
-        self.cuda.launch(
-            scores_segs,
-            (
-                reach.div_ceil(SELECT_SEG_TILE).min(cap) as u32,
-                pieces as u32,
-                1,
-            ),
-            ((64 * SELECT_SEG_ROWS) as u32, 1, 1),
-            &[
-                b.idx_q_f32,
-                keys,
-                b.idx_weights_f32,
-                select.scores_out.0,
-                if mask_mode == 1 { b.masks } else { 0 },
-                table,
-                table + (R_MAX * 16) as u64,
-                ratio as u64,
-                stride as u64,
-                (rows.mask_bytes / 4) as u64,
-            ],
-        )?;
+        if !on_tensor_cores {
+            self.cuda.launch(
+                scores_segs,
+                (
+                    reach.div_ceil(SELECT_SEG_TILE).min(cap) as u32,
+                    pieces as u32,
+                    1,
+                ),
+                ((64 * SELECT_SEG_ROWS) as u32, 1, 1),
+                &[
+                    b.idx_q_f32,
+                    keys,
+                    b.idx_weights_f32,
+                    scores_out,
+                    if mask_mode == 1 { b.masks } else { 0 },
+                    table,
+                    table + (R_MAX * 16) as u64,
+                    ratio as u64,
+                    stride as u64,
+                    (rows.mask_bytes / 4) as u64,
+                ],
+            )?;
+        }
         self.cuda.launch(
             select_rows,
             (n as u32, 1, 1),
             (1024, 1, 1),
             &[
-                select.scores_out.0,
+                scores_out,
                 table,
                 b.selected,
                 if mask_mode == 1 { b.masks } else { 0 },
                 if mask_mode == 2 { b.masks } else { 0 },
-                select.scratch.0,
+                select_scratch,
                 n as u64,
                 0,
                 ratio as u64,
@@ -6711,6 +6851,239 @@ impl DeviceLayer<'_> {
             self.attn_window.selected_count = self.index_topk.min((last.p0 + last.n) / ratio);
         }
         Ok(())
+    }
+
+    /// Whether the lanes lay out packed index keys: the tensor-core index scorer is loaded.
+    pub(super) fn index_mma_served(&self) -> bool {
+        self.opt_select
+            .as_ref()
+            .is_some_and(|select| select.index_mma.is_some())
+    }
+
+    /// Scores step rows `row0..row0 + n` (positions `p0..`, row y reaching `(p0 + y + 1) / ratio`
+    /// keys, or `cap` when it is nonzero) against owner `owner`'s index keys in the selected lane on
+    /// the tensor cores ([IndexMma]), into `scores` (`stride` f32 a row; `masks` the rows'
+    /// consumed candidate masks, or 0): opt_select_scores_seg's scores for every key it would
+    /// score. First packs the keys below the rows' reach the lane's copy lacks, then the rows'
+    /// queries. `false`, with nothing launched, when the run has no scorer or the selected state
+    /// no packed keys: the caller scores with the scalar kernels.
+    #[allow(clippy::too_many_arguments)]
+    fn rows_index_mma(
+        &mut self,
+        rows: &RowsState,
+        owner: usize,
+        ratio: usize,
+        p0: usize,
+        row0: usize,
+        n: usize,
+        cap: usize,
+        scores: u64,
+        stride: usize,
+        masks: u64,
+    ) -> Result<bool, String> {
+        let Some(ring) = self.seam_ring else {
+            return Ok(false);
+        };
+        let packed_bytes = self
+            .lanes
+            .as_ref()
+            .map_or(0, |lanes| lanes.index_packed_bytes());
+        let Some(mma) = self
+            .opt_select
+            .as_ref()
+            .and_then(|select| select.index_mma.as_ref())
+        else {
+            return Ok(false);
+        };
+        if packed_bytes == 0 || ring.index_codes.0 == 0 || ratio == 0 || n == 0 {
+            return Ok(false);
+        }
+        let reach = if cap > 0 { cap } else { (p0 + n) / ratio };
+        if reach == 0 {
+            return Ok(true);
+        }
+        let b = rows.b;
+        let (heads, dim) = (INDEX_MMA_HEADS, INDEX_MMA_DIM);
+        let keys = ring.index_keys.0 + (owner * self.max_positions * dim * 4) as u64;
+        let codes = ring.index_codes.0 + (owner * packed_bytes) as u64;
+        let key_scales = ring.index_scales.0 + (owner * packed_bytes / 16) as u64;
+        let packed =
+            self.index_packed.get(owner).copied().ok_or_else(|| {
+                format!("rows select: owner {owner} has no packed index keys' count")
+            })?;
+        // The keys the copy lacks: every forward starts at or above `packed`, so the keys below
+        // it are the f32 keys as they stand.
+        let have = packed / ratio;
+        if have < reach {
+            let blocks = (reach - have) * dim / 32;
+            self.cuda.launch(
+                mma.pack,
+                (blocks.div_ceil(256) as u32, 1, 1),
+                (256, 1, 1),
+                &[
+                    keys + (have * dim * 4) as u64,
+                    codes + (have * dim / 2) as u64,
+                    key_scales + (have * dim / 32) as u64,
+                    blocks as u64,
+                    3,
+                ],
+            )?;
+        }
+        let q_blocks = n * heads * dim / 32;
+        let q_codes = mma.q_codes.0 + (row0 * heads * dim / 2) as u64;
+        let q_scales = mma.q_scales.0 + (row0 * heads * dim / 32) as u64;
+        self.cuda.launch(
+            mma.pack,
+            (q_blocks.div_ceil(256) as u32, 1, 1),
+            (256, 1, 1),
+            &[
+                b.idx_q_f32 + (row0 * heads * dim * 4) as u64,
+                q_codes,
+                q_scales,
+                q_blocks as u64,
+                2,
+            ],
+        )?;
+        let tiles = reach.div_ceil(128);
+        let row_blocks = n.div_ceil(INDEX_MMA_ROWS);
+        let per_block = tiles
+            .div_ceil((INDEX_MMA_BLOCKS / row_blocks).max(1))
+            .max(1);
+        self.cuda.launch(
+            mma.score,
+            (row_blocks as u32, tiles.div_ceil(per_block) as u32, 1),
+            (256, 1, 1),
+            &[
+                q_codes,
+                q_scales,
+                codes,
+                key_scales,
+                b.idx_weights_f32 + (row0 * heads * 4) as u64,
+                scores,
+                n as u64,
+                p0 as u64,
+                ratio as u64,
+                stride as u64,
+                per_block as u64,
+                masks,
+                (rows.mask_bytes / 4) as u64,
+                b.idx_q_f32 + (row0 * heads * dim * 4) as u64,
+                keys,
+                cap as u64,
+                if mma.check.is_some() {
+                    mma.fallbacks.0
+                } else {
+                    0
+                },
+            ],
+        )?;
+        if let Some(check) = mma.check {
+            let scores_seg = self
+                .opt_select
+                .as_ref()
+                .and_then(|select| select.rows)
+                .map(|(_, _, scores_seg)| scores_seg)
+                .ok_or("diagnostics.index_mma_check: no scalar scorer to check against")?;
+            let mut off = 0;
+            while off < n {
+                let chunk = (n - off).min(SELECT_SEG_ROWS);
+                let (chunk_p0, chunk_ratio) = if cap > 0 {
+                    (cap * 16, 16)
+                } else {
+                    (p0 + off, ratio)
+                };
+                self.cuda.launch(
+                    scores_seg,
+                    (
+                        reach.div_ceil(SELECT_SEG_TILE).min(seg_blocks()) as u32,
+                        1,
+                        1,
+                    ),
+                    ((64 * chunk * (4 / chunk).max(1)) as u32, 1, 1),
+                    &[
+                        b.idx_q_f32 + ((row0 + off) * heads * dim * 4) as u64,
+                        keys,
+                        b.idx_weights_f32 + ((row0 + off) * heads * 4) as u64,
+                        check.0 + (off * stride * 4) as u64,
+                        if masks != 0 {
+                            masks + (off * rows.mask_bytes) as u64
+                        } else {
+                            0
+                        },
+                        chunk_p0 as u64,
+                        chunk_ratio as u64,
+                        stride as u64,
+                        (rows.mask_bytes / 4) as u64,
+                        chunk as u64,
+                    ],
+                )?;
+                off += chunk;
+            }
+            self.cuda.synchronize()?;
+            let read = |at: u64, bytes: usize| -> Result<Vec<u8>, String> {
+                let mut host = vec![0u8; bytes];
+                self.cuda.copy_dtoh(&mut host, &Deviceptr(at))?;
+                Ok(host)
+            };
+            let got = read(scores, n * stride * 4)?;
+            let want = read(check.0, n * stride * 4)?;
+            let mask_words = if masks != 0 {
+                read(masks, n * rows.mask_bytes)?
+            } else {
+                Vec::new()
+            };
+            let fallbacks =
+                u32::from_le_bytes(read(mma.fallbacks.0, 4)?[..4].try_into().unwrap_or([0; 4]));
+            self.cuda.memset_d8_async(mma.fallbacks, 0, 4)?;
+            let word = |bytes: &[u8], at: usize| {
+                u32::from_le_bytes(bytes[at * 4..at * 4 + 4].try_into().unwrap_or([0; 4]))
+            };
+            let (mut compared, mut differ) = (0u64, 0u64);
+            for y in 0..n {
+                let reach_y = if cap > 0 { cap } else { (p0 + y + 1) / ratio };
+                for key in 0..reach_y {
+                    if masks != 0 {
+                        let at = y * rows.mask_bytes / 4 + key / 32;
+                        if (word(&mask_words, at) >> (key % 32)) & 1 == 0 {
+                            continue;
+                        }
+                    }
+                    compared += 1;
+                    let (g, w) = (word(&got, y * stride + key), word(&want, y * stride + key));
+                    if g != w {
+                        differ += 1;
+                        if differ <= 4 {
+                            eprintln!(
+                                "index_mma_check: owner {owner} row {} key {key} of {reach_y}: \
+                                 tensor cores {} scalar {}",
+                                row0 + y,
+                                f32::from_bits(g),
+                                f32::from_bits(w)
+                            );
+                        }
+                    }
+                }
+            }
+            let (c, d, f, selects) = mma.tally.get();
+            let tally = (
+                c + compared,
+                d + differ,
+                f + u64::from(fallbacks),
+                selects + 1,
+            );
+            mma.tally.set(tally);
+            if differ > 0 || tally.3.is_multiple_of(2000) {
+                eprintln!(
+                    "index_mma_check: {} selects, {} scores compared, {} differ, {} keys past the \
+                     certificate",
+                    tally.3, tally.0, tally.1, tally.2
+                );
+            }
+        }
+        if have < reach {
+            self.index_packed[owner] = reach * ratio;
+        }
+        Ok(true)
     }
 
     /// One segment's index-source select, batched: opt_select_scores_rows scores every row's
@@ -6737,6 +7110,7 @@ impl DeviceLayer<'_> {
         let Some((scores_rows, select_rows, scores_seg)) = select.rows else {
             return Err(Self::refusal("rows select"));
         };
+        let (scores_out, select_scratch) = (select.scores_out.0, select.scratch.0);
         let b = rows.b;
         let selected_stride = crate::plan::selected_stride();
         let heads = self.index_n_heads;
@@ -6751,7 +7125,21 @@ impl DeviceLayer<'_> {
             std::cmp::Ordering::Greater => 1,
         };
         let masks = b.masks + (row0 * rows.mask_bytes) as u64;
-        if heads == SELECT_SEG_HEADS && seg.n <= SELECT_SEG_ROWS {
+        let on_tensor_cores = self.rows_index_mma(
+            rows,
+            owner,
+            ratio,
+            seg.p0,
+            row0,
+            seg.n,
+            0,
+            scores_out,
+            stride,
+            if mask_mode == 1 { masks } else { 0 },
+        )?;
+        if on_tensor_cores {
+            // Scored on the tensor cores.
+        } else if heads == SELECT_SEG_HEADS && seg.n <= SELECT_SEG_ROWS {
             // The segment's rows share each key tile; a consumed mask skips what no row needs.
             let tiles = reach.div_ceil(SELECT_SEG_TILE);
             let cap = seg_blocks();
@@ -6764,7 +7152,7 @@ impl DeviceLayer<'_> {
                     b.idx_q_f32 + (row0 * index_cols * 4) as u64,
                     keys,
                     b.idx_weights_f32 + (row0 * heads * 4) as u64,
-                    select.scores_out.0,
+                    scores_out,
                     if mask_mode == 1 { masks } else { 0 },
                     seg.p0 as u64,
                     ratio as u64,
@@ -6784,7 +7172,7 @@ impl DeviceLayer<'_> {
                     b.idx_q_f32 + (row0 * index_cols * 4) as u64,
                     keys,
                     b.idx_weights_f32 + (row0 * heads * 4) as u64,
-                    select.scores_out.0,
+                    scores_out,
                     seg.p0 as u64,
                     ratio as u64,
                     stride as u64,
@@ -6797,11 +7185,11 @@ impl DeviceLayer<'_> {
             (seg.n as u32, 1, 1),
             (1024, 1, 1),
             &[
-                select.scores_out.0,
+                scores_out,
                 b.selected + (row0 * selected_stride * 4) as u64,
                 if mask_mode == 1 { masks } else { 0 },
                 if mask_mode == 2 { masks } else { 0 },
-                select.scratch.0,
+                select_scratch,
                 seg.n as u64,
                 seg.p0 as u64,
                 ratio as u64,
@@ -6862,6 +7250,7 @@ impl DeviceLayer<'_> {
         else {
             return Err(Self::refusal("rows select"));
         };
+        let (scores_out, select_scratch) = (select.scores_out.0, select.scratch.0);
         let b = rows.b;
         let selected_stride = crate::plan::selected_stride();
         let heads = self.index_n_heads;
@@ -6875,7 +7264,24 @@ impl DeviceLayer<'_> {
             std::cmp::Ordering::Greater => 1,
         };
         let base_comp = (tree.p0 + 1) / ratio;
-        if base_comp > 0 {
+        let on_tensor_cores = base_comp > 0
+            && self.rows_index_mma(
+                rows,
+                owner,
+                ratio,
+                tree.p0,
+                row0,
+                n,
+                base_comp,
+                scores_out,
+                stride,
+                if mask_mode == 1 {
+                    b.masks + (row0 * rows.mask_bytes) as u64
+                } else {
+                    0
+                },
+            )?;
+        if base_comp > 0 && !on_tensor_cores {
             let tiles = base_comp.div_ceil(SELECT_SEG_TILE);
             let cap = seg_blocks();
             let fake_p0 = (base_comp * 16) as u64;
@@ -6892,7 +7298,7 @@ impl DeviceLayer<'_> {
                         b.idx_q_f32 + (chunk_start * index_cols * 4) as u64,
                         keys,
                         b.idx_weights_f32 + (chunk_start * heads * 4) as u64,
-                        select.scores_out.0 + ((chunk_start - row0) * stride * 4) as u64,
+                        scores_out + ((chunk_start - row0) * stride * 4) as u64,
                         if mask_mode == 1 { masks } else { 0 },
                         fake_p0,
                         16,
@@ -6938,7 +7344,7 @@ impl DeviceLayer<'_> {
                     b.idx_q_f32 + (row0 * index_cols * 4) as u64,
                     keys,
                     b.idx_weights_f32 + (row0 * heads * 4) as u64,
-                    select.scores_out.0,
+                    scores_out,
                     tree.row_tab_ptr + (row0 * 16) as u64,
                     extra_dev,
                     ratio as u64,
@@ -6955,12 +7361,12 @@ impl DeviceLayer<'_> {
             (n as u32, 1, 1),
             (1024, 1, 1),
             &[
-                select.scores_out.0,
+                scores_out,
                 tree.row_tab_ptr + (row0 * 16) as u64,
                 b.selected + (row0 * selected_stride * 4) as u64,
                 if mask_mode == 1 { masks } else { 0 },
                 if mask_mode == 2 { masks } else { 0 },
-                select.scratch.0,
+                select_scratch,
                 n as u64,
                 0,
                 ratio as u64,

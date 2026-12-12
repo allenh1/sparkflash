@@ -118,6 +118,17 @@ struct Offsets {
     index_keys: usize,
     /// The index keys' bytes over every owner (each owner's region the same length).
     index_key_span: usize,
+    /// The packed index keys (opt_bulk_fp4_pack's fragment order, 64 bytes a key, and one ue8m0 a
+    /// 32, 4 bytes a key), each owner's codes `index_packed_bytes` long and its scales a sixteenth
+    /// of that: a copy of the f32 keys the decode scorer reads (opt_mma_index_scores_cert),
+    /// packed on demand up to each lane's [LaneHost::index_packed]. Derived, so a state store
+    /// carries none of it; 0 bytes without an indexer the scorer serves.
+    index_codes: usize,
+    index_scales: usize,
+    /// Each owner's packed codes' bytes (its scales' are a sixteenth): 0 when none are laid out.
+    index_packed_bytes: usize,
+    /// Where the packed scales end: the packed keys' regions are `index_codes..index_packed_end`.
+    index_packed_end: usize,
     /// Each drafter stage's (codes, scales) ring.
     draft: Vec<(usize, usize)>,
     /// Per layer, a grouped-query block's BF16 (keys, values) cache, position-addressed; `None`
@@ -199,6 +210,9 @@ pub(super) struct LanePointers {
     pub(super) store_codes: u64,
     pub(super) store_scales: u64,
     pub(super) index_keys: u64,
+    /// The packed index keys' codes and scales ([Offsets::index_codes]), 0 when none.
+    pub(super) index_codes: u64,
+    pub(super) index_scales: u64,
     pub(super) draft: Vec<(u64, u64)>,
     pub(super) grouped: Vec<Option<(u64, u64)>>,
     pub(super) grouped_index: Vec<Option<u64>>,
@@ -367,8 +381,10 @@ fn kept_layout(
     let mut recent = Vec::new();
     let mut rings_left = false;
     let mut sharded = false;
+    let packed = o.index_codes..o.index_packed_end;
     for region in shape.regions.iter().filter(|region| region.len > 0) {
-        if region.state || drafted.contains(&region.offset) {
+        // The packed index keys are a copy of the f32 keys: a restored lane packs them again.
+        if region.state || drafted.contains(&region.offset) || packed.contains(&region.offset) {
             continue;
         }
         if (region.row_bytes == 0 && (region.offset == o.wkv || region.offset == o.wgate))
@@ -476,6 +492,12 @@ fn kept_layout(
 pub(super) struct LaneHost {
     pub(super) positions_begun: usize,
     pub(super) appended_rows: Vec<usize>,
+    /// Per kv-source owner, the positions whose index keys the packed copy holds: the keys
+    /// `0..index_packed / ratio` are packed from the f32 keys as they stand. A rewind lowers it to
+    /// the rewind's position and anything that writes keys below it without a forward (a release,
+    /// a prefix copy, an import) sets it to 0; every forward starts at `positions_begun`, at or
+    /// above it, so a packed key is never stale ([DeviceLayer::index_mma_scores]).
+    pub(super) index_packed: Vec<usize>,
 }
 
 /// One sequence's rows in a rows step that serves several: step rows `row0..row0 + n` are
@@ -604,6 +626,16 @@ impl Lanes<'_> {
             store_codes: at(o.store_codes),
             store_scales: at(o.store_scales),
             index_keys: at(o.index_keys),
+            index_codes: if o.index_packed_bytes > 0 {
+                at(o.index_codes)
+            } else {
+                0
+            },
+            index_scales: if o.index_packed_bytes > 0 {
+                at(o.index_scales)
+            } else {
+                0
+            },
             draft: o
                 .draft
                 .iter()
@@ -692,6 +724,12 @@ impl Lanes<'_> {
     /// Lane `lane`'s checkpoint, when the stack has recurrent blocks.
     fn checkpoint(&self, lane: usize) -> Option<&Checkpoint> {
         self.checkpoints.get(lane)
+    }
+
+    /// Each owner's packed index key codes' bytes ([Offsets::index_packed_bytes]; its scales' are a
+    /// sixteenth): 0 when the lanes lay none out.
+    pub(super) fn index_packed_bytes(&self) -> usize {
+        self.offsets.index_packed_bytes
     }
 
     /// The rows lane `lane` has backed.
@@ -830,6 +868,7 @@ impl Lanes<'_> {
         if let Some(host) = self.host.get_mut(lane) {
             host.positions_begun = 0;
             host.appended_rows.iter_mut().for_each(|count| *count = 0);
+            host.index_packed.iter_mut().for_each(|packed| *packed = 0);
         }
         // The device is idle: nothing reads the table, which no launch reads while it is empty.
         if let Some(words) = self.rotary_words.get_mut(lane) {
@@ -1124,6 +1163,28 @@ impl<'a> DeviceLayer<'a> {
         };
         let index_keys = owner_parts(key_bytes, self.index_head_dim * 4, 0);
         let index_key_span = owners * key_bytes;
+        // The packed copy of the index keys the decode scorer reads: 64 bytes of codes and 4 of
+        // scales a key, a key every `ratio` positions at the owners' smallest ratio.
+        let packed_ratio = self
+            .kv_source_layers
+            .iter()
+            .map(|&layer| self.compress_ratio.get(layer).copied().unwrap_or(0))
+            .filter(|&ratio| ratio > 0)
+            .min();
+        let index_packed_bytes = match packed_ratio {
+            Some(ratio) if compressed && self.index_mma_served() => {
+                self.max_positions.div_ceil(ratio).next_multiple_of(8) * 64
+            }
+            _ => 0,
+        };
+        let packed_row = packed_ratio.map_or(0, |ratio| 64usize.div_ceil(ratio));
+        let index_codes = owner_parts(index_packed_bytes, packed_row, 0);
+        let index_scales = owner_parts(
+            index_packed_bytes / 16,
+            packed_ratio.map_or(0, |ratio| 4usize.div_ceil(ratio)),
+            0,
+        );
+        let index_packed_end = index_scales + owners * (index_packed_bytes / 16);
         groups.push(("compressor rings and stores", layout.regions()));
         let mut draft = vec![(0usize, 0usize); crate::plan::n_mtp_layers()];
         let draft_rows = geometry.draft_ring_rows.max(1);
@@ -1379,6 +1440,10 @@ impl<'a> DeviceLayer<'a> {
             store_scales,
             index_keys,
             index_key_span,
+            index_codes,
+            index_scales,
+            index_packed_bytes,
+            index_packed_end,
             draft,
             grouped,
             grouped_index,
@@ -1440,6 +1505,7 @@ impl<'a> DeviceLayer<'a> {
                 LaneHost {
                     positions_begun: 0,
                     appended_rows: vec![0; layers],
+                    index_packed: vec![0; owners],
                 };
                 count
             ],
@@ -1522,6 +1588,7 @@ impl<'a> DeviceLayer<'a> {
         self.lanes = Some(Box::new(lanes));
         self.positions_begun = 0;
         self.appended_rows.iter_mut().for_each(|count| *count = 0);
+        self.index_packed = vec![0; owners];
         self.select_lane(0)
     }
 
@@ -1629,10 +1696,12 @@ impl<'a> DeviceLayer<'a> {
         if let Some(host) = lanes.host.get_mut(lanes.selected) {
             host.positions_begun = self.positions_begun;
             std::mem::swap(&mut host.appended_rows, &mut self.appended_rows);
+            std::mem::swap(&mut host.index_packed, &mut self.index_packed);
         }
         let host = &mut lanes.host[lane];
         self.positions_begun = host.positions_begun;
         std::mem::swap(&mut host.appended_rows, &mut self.appended_rows);
+        std::mem::swap(&mut host.index_packed, &mut self.index_packed);
         lanes.selected = lane;
         let pointers = lanes.pointers(lane);
         self.kv_ring_base = pointers.kv_ring;
@@ -1642,6 +1711,8 @@ impl<'a> DeviceLayer<'a> {
             ring.store_codes = Deviceptr(pointers.store_codes);
             ring.store_scales = Deviceptr(pointers.store_scales);
             ring.index_keys = Deviceptr(pointers.index_keys);
+            ring.index_codes = Deviceptr(pointers.index_codes);
+            ring.index_scales = Deviceptr(pointers.index_scales);
         }
         self.draft_rings = Some(pointers.draft);
         self.attn_window = AttentionWindow::default();
@@ -1815,6 +1886,7 @@ impl<'a> DeviceLayer<'a> {
         if lanes.selected == lane {
             self.positions_begun = 0;
             self.appended_rows.iter_mut().for_each(|count| *count = 0);
+            self.index_packed.iter_mut().for_each(|packed| *packed = 0);
         }
         Ok(())
     }
@@ -1965,14 +2037,17 @@ impl<'a> DeviceLayer<'a> {
         .iter()
         .map(|&count| count.min(rows))
         .collect();
+        // The copied f32 keys are the source's: the destination packs its keys again.
         if lanes.selected == dst {
             self.positions_begun = rows;
             self.appended_rows = counts;
+            self.index_packed.iter_mut().for_each(|packed| *packed = 0);
             self.attn_window = AttentionWindow::default();
         } else {
             let host = &mut lanes.host[dst];
             host.positions_begun = rows;
             host.appended_rows = counts;
+            host.index_packed.iter_mut().for_each(|packed| *packed = 0);
         }
         Ok(true)
     }
@@ -2175,18 +2250,21 @@ impl<'a> DeviceLayer<'a> {
             draft.import_kept_point(self, lane, rows, drafted)?;
         }
         let lanes = self.lanes.as_mut().ok_or("lanes: none attached")?;
+        // The imported f32 keys are the store's: the lane packs its keys again.
         if lanes.selected == lane {
             self.attn_window = AttentionWindow::default();
             self.positions_begun = rows;
             self.appended_rows
                 .iter_mut()
                 .for_each(|count| *count = rows);
+            self.index_packed.iter_mut().for_each(|packed| *packed = 0);
         } else {
             let host = &mut lanes.host[lane];
             host.positions_begun = rows;
             host.appended_rows
                 .iter_mut()
                 .for_each(|count| *count = rows);
+            host.index_packed.iter_mut().for_each(|packed| *packed = 0);
         }
         Ok(true)
     }
@@ -2527,6 +2605,10 @@ mod tests {
             store_scales: 0,
             index_keys: 0,
             index_key_span: 0,
+            index_codes: 0,
+            index_scales: 0,
+            index_packed_bytes: 0,
+            index_packed_end: 0,
             draft: Vec::new(),
             grouped: Vec::new(),
             grouped_index: Vec::new(),

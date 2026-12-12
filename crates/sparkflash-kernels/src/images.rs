@@ -809,6 +809,7 @@ impl Image {
                 "opt_mma_hostw_bf16w_f32o",
                 "opt_mma_hostw_f32w_f32o",
                 "opt_mma_index_scores",
+                "opt_mma_index_scores_cert",
                 "opt_mma_moe_combine",
                 "opt_mma_moe_down",
                 "opt_mma_moe_gate_up",

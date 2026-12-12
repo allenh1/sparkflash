@@ -592,6 +592,11 @@ pub struct DiagnosticsProfile {
     pub rows_select: Option<bool>,
     /// Select together in one kernel.
     pub select_together: Option<bool>,
+    /// Score the decode rows' index keys on the tensor cores from a packed copy of each lane's
+    /// keys (opt_mma_index_scores_cert), the scalar scorers' scores bit for bit.
+    pub index_mma: Option<bool>,
+    /// Score every decode select with the scalar scorer as well and report any score that differs.
+    pub index_mma_check: Option<bool>,
     /// Use the rows indexer kernel.
     pub rows_indexer: Option<bool>,
     /// Use the row-index table.
@@ -950,6 +955,8 @@ pub const ENV_OVERRIDES: &[(&str, &str)] = &[
     ("SPARKFLASH_PREFETCH_WQB", "diagnostics.prefetch_wqb"),
     ("SPARKFLASH_ROWS_SELECT", "diagnostics.rows_select"),
     ("SPARKFLASH_SELECT_TOGETHER", "diagnostics.select_together"),
+    ("SPARKFLASH_INDEX_MMA", "diagnostics.index_mma"),
+    ("SPARKFLASH_INDEX_MMA_CHECK", "diagnostics.index_mma_check"),
     ("SPARKFLASH_ROWS_INDEXER", "diagnostics.rows_indexer"),
     ("SPARKFLASH_ROW_TABLE", "diagnostics.row_table"),
     ("SPARKFLASH_PREFIX_CACHE", "diagnostics.prefix_cache"),
@@ -1268,6 +1275,10 @@ const BOOL_FIELDS: &[(&str, BoolField)] = &[
     }),
     ("diagnostics.select_together", |p| {
         &mut p.diagnostics.select_together
+    }),
+    ("diagnostics.index_mma", |p| &mut p.diagnostics.index_mma),
+    ("diagnostics.index_mma_check", |p| {
+        &mut p.diagnostics.index_mma_check
     }),
     ("diagnostics.rows_indexer", |p| {
         &mut p.diagnostics.rows_indexer

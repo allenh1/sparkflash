@@ -2839,6 +2839,17 @@ top_k = 6
 
 [[instance]]
 source = "opt_mma_sm121.cu"
+entry = "opt_mma_index_scores_cert"
+cubin = "opt_mma_sm121"
+family = "rows"
+format = "mx-fp8-tiled"
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_mma_sm121.cu"
 entry = "opt_bulk_attn"
 cubin = "opt_mma_sm121"
 family = "rows"
@@ -5528,6 +5539,17 @@ intermediate = 128
 
 [[instance]]
 source = "opt_mma_sm121.cu"
+entry = "opt_mma_index_scores_cert"
+cubin = "opt_mma_sm121_s2"
+family = "rows"
+format = "mx-fp8-tiled"
+hidden = 4096
+experts = 64
+top_k = 4
+intermediate = 128
+
+[[instance]]
+source = "opt_mma_sm121.cu"
 entry = "opt_bulk_attn"
 cubin = "opt_mma_sm121_s2"
 family = "rows"
@@ -7892,6 +7914,17 @@ intermediate = 512
 
 [[instance]]
 source = "opt_mma_sm121.cu"
+entry = "opt_mma_index_scores_cert"
+cubin = "opt_mma_sm121_s2w1"
+family = "rows"
+format = "mx-fp8-tiled"
+hidden = 4096
+experts = 64
+top_k = 4
+intermediate = 512
+
+[[instance]]
+source = "opt_mma_sm121.cu"
 entry = "opt_bulk_attn"
 cubin = "opt_mma_sm121_s2w1"
 family = "rows"
@@ -9563,6 +9596,17 @@ intermediate = 256
 [[instance]]
 source = "opt_mma_sm121.cu"
 entry = "opt_mma_index_scores"
+cubin = "opt_mma_sm121_s2w2"
+family = "rows"
+format = "mx-fp8-tiled"
+hidden = 4096
+experts = 64
+top_k = 4
+intermediate = 256
+
+[[instance]]
+source = "opt_mma_sm121.cu"
+entry = "opt_mma_index_scores_cert"
 cubin = "opt_mma_sm121_s2w2"
 family = "rows"
 format = "mx-fp8-tiled"
@@ -11861,6 +11905,17 @@ top_k = 8
 [[instance]]
 source = "opt_mma_sm121.cu"
 entry = "opt_mma_index_scores"
+cubin = "opt_mma_h4096_sm121"
+family = "rows"
+format = "mx-fp8-tiled"
+hidden = 4096
+intermediate = 512
+experts = 288
+top_k = 8
+
+[[instance]]
+source = "opt_mma_sm121.cu"
+entry = "opt_mma_index_scores_cert"
 cubin = "opt_mma_h4096_sm121"
 family = "rows"
 format = "mx-fp8-tiled"

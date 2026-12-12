@@ -1097,6 +1097,9 @@ extern "C" __global__ void __launch_bounds__(256) opt_mma_moe_combine(
 //   row-major (16 bytes per block: the queries); frag = 1 writes 128-wide rows (the keys) in MMA
 //   fragment order: eight keys per 512 bytes, the 16 bytes lane l of a warp loads at l * 16, i.e.
 //   key 8 G + g's dimensions 32 c + 8 q .. + 7 at G * 512 + (4 g + q) * 16 + 4 c.
+//   frag bit 0 is that layout choice; frag bit 1 (the decode scorer's packs) also checks that
+//   every value is its code times the scale and writes the scale 0xFF (ue8m0 NaN) for a block
+//   where one is not, so opt_mma_index_scores_cert scores no key the code does not hold exactly.
 extern "C" __global__ void __launch_bounds__(256) opt_bulk_fp4_pack(
     const float *__restrict__ src, uint8_t *__restrict__ codes, uint8_t *__restrict__ scales,
     const uint32_t blocks, const uint32_t frag) {
@@ -1118,14 +1121,20 @@ extern "C" __global__ void __launch_bounds__(256) opt_bulk_fp4_pack(
     const int code = amax > 0.0f ? max(1, min(254, ex - 3 + 127)) : 127;
     const float inv = __uint_as_float((uint32_t)(254 - code) << 23);   // 2^-(code - 127)
     uint32_t packed[4];
+    bool exact = true;
+    const float scale = __uint_as_float((uint32_t)code << 23);   // 2^(code - 127)
 #pragma unroll
     for (int w = 0; w < 4; ++w) {
         uint32_t word = 0u;
 #pragma unroll
-        for (int n = 0; n < 8; ++n) word |= (uint32_t)spark_fp4_e2m1_encode_fallback(x[8 * w + n] * inv) << (4 * n);
+        for (int n = 0; n < 8; ++n) {
+            const uint8_t nibble = spark_fp4_e2m1_encode_fallback(x[8 * w + n] * inv);
+            word |= (uint32_t)nibble << (4 * n);
+            if ((frag & 2u) != 0u) exact &= spark_fp4_e2m1_decode(nibble) * scale == x[8 * w + n];
+        }
         packed[w] = word;
     }
-    if (frag == 0u) {
+    if ((frag & 1u) == 0u) {
         *reinterpret_cast<uint4 *>(codes + (uint64_t)blk * 16u) = make_uint4(packed[0], packed[1], packed[2], packed[3]);
     } else {
         const uint32_t key = blk >> 2, c = blk & 3u;
@@ -1133,7 +1142,7 @@ extern "C" __global__ void __launch_bounds__(256) opt_bulk_fp4_pack(
 #pragma unroll
         for (int w = 0; w < 4; ++w) base[w * 4] = packed[w];
     }
-    scales[blk] = (uint8_t)code;
+    scales[blk] = exact ? (uint8_t)code : (uint8_t)0xFFu;
 }
 
 __device__ __forceinline__ void om_mma_nvf4(float d[4], const uint32_t a[4], uint32_t b0, uint32_t b1,
@@ -1203,20 +1212,59 @@ __device__ __forceinline__ void ois_fold(float &lo, float &hi, uint32_t pair) {
 #define OIS_ROWS 8u
 #define OIS_PASS 64u
 #define OIS_QROW 64u   // packed bytes per head (and per key)
-extern "C" __global__ void __launch_bounds__(OM_THREADS, 2) opt_mma_index_scores(
+// The certificate's spread bound (P4): 10 is the proof's, 9 keeps a bit spare.
+#define OIS_CERT_SPREAD 9u
+// The certificate's exponent window: a block scale 2^s with |s| <= 50 (ue8m0 77 ..= 177), so a
+// product's unit 2^(s_q + s_k - 2) is a normal binary32 and no sum of 128 products reaches 2^128.
+#define OIS_CERT_LO 77u
+#define OIS_CERT_HI 177u
+// The spread (largest minus smallest) of a word's four ue8m0 exponents; 255 when one is outside
+// the window (0xFF, a block that is not its codes, among them).
+__device__ __forceinline__ uint32_t ois_spread(uint32_t w) {
+    const uint32_t b0 = w & 0xFFu, b1 = (w >> 8) & 0xFFu, b2 = (w >> 16) & 0xFFu, b3 = w >> 24;
+    const uint32_t hi = max(max(b0, b1), max(b2, b3)), lo = min(min(b0, b1), min(b2, b3));
+    if (lo < OIS_CERT_LO || hi > OIS_CERT_HI) return 255u;
+    return hi - lo;
+}
+// One head's dot over 128 f32 dimensions in the scalar scorers' order (opt_select_sm121.cu's
+// scores_seg_body): eighth e's four chains m, each fma over i of dimension 32 i + 8 m + e, summed
+// (c0 + c2) + (c1 + c3); then the eighths' transposed xor tree, ((t0 + t4) + (t2 + t6)) +
+// ((t1 + t5) + (t3 + t7)).
+__device__ __forceinline__ float ois_scalar_dot(const float *__restrict__ q, const float *__restrict__ k) {
+    float t[8];
+#pragma unroll
+    for (uint32_t e = 0; e < 8u; ++e) {
+        float c[4];
+#pragma unroll
+        for (uint32_t m = 0; m < 4u; ++m) {
+            c[m] = fmaf(__ldg(q + 8u * m + e), __ldg(k + 8u * m + e), 0.0f);
+#pragma unroll
+            for (uint32_t i = 1; i < 4u; ++i)
+                c[m] = fmaf(__ldg(q + 32u * i + 8u * m + e), __ldg(k + 32u * i + 8u * m + e), c[m]);
+        }
+        t[e] = __fadd_rn(__fadd_rn(c[0], c[2]), __fadd_rn(c[1], c[3]));
+    }
+    return __fadd_rn(__fadd_rn(__fadd_rn(t[0], t[4]), __fadd_rn(t[2], t[6])),
+                     __fadd_rn(__fadd_rn(t[1], t[5]), __fadd_rn(t[3], t[7])));
+}
+// The scorer's body. kCert is opt_mma_index_scores_cert's form (the decode rows'): f32 scores, a
+// reach cap, and the exact-sum certificate with the scalar chain's fallback (see that entry).
+template <bool kCert, typename Score>
+__device__ __forceinline__ void ois_body(
     const uint8_t *__restrict__ q_codes, const uint8_t *__restrict__ q_scales,
     const uint8_t *__restrict__ k_frag, const uint8_t *__restrict__ k_scales,
-    const float *__restrict__ weights, uint16_t *__restrict__ scores, const uint32_t tokens,
+    const float *__restrict__ weights, Score *__restrict__ scores, const uint32_t tokens,
     const uint32_t p0, const uint32_t ratio, const uint32_t score_stride, const uint32_t tiles_per_block,
-    const uint32_t *__restrict__ mask_in, const uint32_t mask_stride) {
-    OPT_PDL_ENTRY();
+    const uint32_t *__restrict__ mask_in, const uint32_t mask_stride, const float *__restrict__ q_f32,
+    const float *__restrict__ k_f32, const uint32_t reach_cap, uint32_t *__restrict__ fallbacks) {
     __shared__ __align__(16) uint32_t s_t[OIS_ROWS][32u * 32u];
 
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t warp = threadIdx.x >> 5;
     const uint32_t y = blockIdx.x * OIS_ROWS + warp;
     if (y >= tokens) return;   // no barriers below
-    const uint32_t n_row = (p0 + y + 1u) / ratio;
+    const uint32_t n_reach = (p0 + y + 1u) / ratio;
+    const uint32_t n_row = kCert && reach_cap != 0u ? min(n_reach, reach_cap) : n_reach;
     const uint32_t key_begin = blockIdx.y * tiles_per_block * 128u;
     const uint32_t key_end = min(key_begin + tiles_per_block * 128u, n_row);
     if (key_begin >= key_end) return;
@@ -1251,6 +1299,18 @@ extern "C" __global__ void __launch_bounds__(OM_THREADS, 2) opt_mma_index_scores
         }
     }
     const uint32_t *mrow = mask_in != nullptr ? mask_in + (uint64_t)y * mask_stride : nullptr;
+    // kCert: the row's widest block-exponent spread over its heads (255 when a block of the row is
+    // not its codes exactly), and lane h's head: its weight and its f32 query for the fallback.
+    uint32_t q_spread = 0u;
+    float w_mine = 0.0f;
+    const float *q_mine = nullptr;
+    if constexpr (kCert) {
+        const uint32_t sw = __ldg(reinterpret_cast<const uint32_t *>(q_scales) + (uint64_t)y * 32u + lane);
+        q_spread = ois_spread(sw);
+        q_spread = __reduce_max_sync(0xFFFFFFFFu, q_spread);
+        w_mine = __ldg(weights + (uint64_t)y * 32u + lane);
+        q_mine = q_f32 + ((uint64_t)y * 32u + lane) * 128u;
+    }
     // The eight-key groups of the 64 keys at kbase that are computed (bit nt).
     const auto pass_groups = [&](uint32_t kbase) -> uint32_t {
         if (mrow == nullptr) return 0xFFu;
@@ -1303,6 +1363,45 @@ extern "C" __global__ void __launch_bounds__(OM_THREADS, 2) opt_mma_index_scores
                     st[(nt * 4u + q) * 32u + ((mt * 16u + 8u * hh + g) ^ swz)] = ois_mul_bf16x2(raw, w2[mt][hh]);
                 }
         __syncwarp();
+        if constexpr (kCert) {
+            // Lane l folds keys 2 l and 2 l + 1: it certifies them. A wanted key past the
+            // certificate gets its 32 head terms from the scalar chain, a head a lane, over the f32
+            // store, written over the MMA's in the transposed table.
+            uint32_t want[2];
+#pragma unroll
+            for (uint32_t e = 0; e < 2u; ++e) {
+                const uint32_t key = kbase + 2u * lane + e;
+                bool need = key < n_row;
+                if (need && mrow != nullptr) need = ((__ldg(mrow + key / 32u) >> (key % 32u)) & 1u) != 0u;
+                if (need) {
+                    const uint32_t k_spread = ois_spread(__ldg(reinterpret_cast<const uint32_t *>(k_scales) + key));
+                    need = q_spread + k_spread > OIS_CERT_SPREAD;
+                }
+                want[e] = __ballot_sync(0xFFFFFFFFu, need);
+            }
+            if ((want[0] | want[1]) != 0u) {
+                if (fallbacks != nullptr && lane == 0u)
+                    atomicAdd(fallbacks, (uint32_t)(__popc(want[0]) + __popc(want[1])));
+                uint16_t *st16 = reinterpret_cast<uint16_t *>(st);
+#pragma unroll
+                for (uint32_t e = 0; e < 2u; ++e) {
+                    uint32_t m = want[e];
+                    while (m != 0u) {
+                        const uint32_t p = (uint32_t)(__ffs(m) - 1);
+                        m &= m - 1u;
+                        const uint32_t key = kbase + 2u * p + e;
+                        const float dot = ois_scalar_dot(q_mine, k_f32 + (uint64_t)key * 128u);
+                        const float raw = __bfloat162float(__float2bfloat16_rn(dot));
+                        const float term = raw > 0.0f
+                            ? __bfloat162float(__float2bfloat16_rn(__fmul_rn(raw, w_mine)))
+                            : 0.0f;
+                        const uint32_t swz = ((p & 3u) << 3) | (((p >> 2) & 1u) << 2);
+                        st16[(p * 32u + (lane ^ swz)) * 2u + e] = __bfloat16_as_ushort(__float2bfloat16_rn(term));
+                    }
+                }
+                __syncwarp();
+            }
+        }
         const uint32_t here = kbase;
         // The next 64 keys with a candidate (a consumed mask can leave whole runs without one).
         uint32_t groups = 0u;
@@ -1321,14 +1420,62 @@ extern "C" __global__ void __launch_bounds__(OM_THREADS, 2) opt_mma_index_scores
         }
         const uint32_t key = here + 2u * lane;
         const uint32_t out = ois_bf16x2(lo, hi);
-        uint16_t *dst = scores + (uint64_t)y * score_stride + key;
-        if (key + 1u < n_row) *reinterpret_cast<uint32_t *>(dst) = out;
-        else if (key < n_row) *dst = (uint16_t)(out & 0xFFFFu);
+        Score *dst = scores + (uint64_t)y * score_stride + key;
+        if constexpr (kCert) {
+            if (key + 1u < n_row) {
+                *reinterpret_cast<float2 *>(dst) =
+                    make_float2(__uint_as_float(out << 16), __uint_as_float(out & 0xFFFF0000u));
+            } else if (key < n_row) {
+                *dst = __uint_as_float(out << 16);
+            }
+        } else {
+            if (key + 1u < n_row) *reinterpret_cast<uint32_t *>(dst) = out;
+            else if (key < n_row) *dst = (uint16_t)(out & 0xFFFFu);
+        }
         __syncwarp();
     }
 }
 
 // ---------------------------------------------------------------------------------------------
+
+extern "C" __global__ void __launch_bounds__(OM_THREADS, 2) opt_mma_index_scores(
+    const uint8_t *__restrict__ q_codes, const uint8_t *__restrict__ q_scales,
+    const uint8_t *__restrict__ k_frag, const uint8_t *__restrict__ k_scales,
+    const float *__restrict__ weights, uint16_t *__restrict__ scores, const uint32_t tokens,
+    const uint32_t p0, const uint32_t ratio, const uint32_t score_stride, const uint32_t tiles_per_block,
+    const uint32_t *__restrict__ mask_in, const uint32_t mask_stride) {
+    OPT_PDL_ENTRY();
+    ois_body<false>(q_codes, q_scales, k_frag, k_scales, weights, scores, tokens, p0, ratio,
+                    score_stride, tiles_per_block, mask_in, mask_stride, nullptr, nullptr, 0u, nullptr);
+}
+
+// opt_mma_index_scores_cert: opt_mma_index_scores for the decode rows, bit for bit the scalar
+//   scorers' (opt_select_scores_seg/_segs) scores, which it replaces. The operands are packed with
+//   opt_bulk_fp4_pack's verifying form (frag bit 1), so a block's scale is 0xFF unless its values
+//   are its codes times 2^s exactly. Exact-sum certificate (docs/decode-math.tex, P4): with s_q,b
+//   and s_k,b a head's and a key's block exponents, every product of block b is a multiple of
+//   2^(s_q,b + s_k,b - 2) below 2^(s_q,b + s_k,b + 6), so with the spread max_b - min_b of
+//   s_q,b + s_k,b at most OIS_CERT_SPREAD every partial sum of the 128 products is an integer
+//   multiple of one unit below 2^24 of them: every order of binary32 adds (the MMA's, the scalar
+//   chain's) gives the exact dot. The row's widest head spread plus the key's spread bounds that
+//   spread (scripts/probes/gb10-hmma-exact.cu: zero misses through 12 on GB10). A wanted key past
+//   the bound (or with a 0xFF block) takes ois_scalar_dot, the scalar scorers' own order, over the
+//   f32 store `k_f32` with the f32 queries `q_f32`. Scores land as f32 (bf16 values), written for
+//   the keys of the 64-key runs the mask leaves; reach_cap (or 0) caps every row's reach (the tree
+//   rows' committed keys). fallbacks (or null) counts the keys the fallback scored.
+extern "C" __global__ void __launch_bounds__(OM_THREADS, 2) opt_mma_index_scores_cert(
+    const uint8_t *__restrict__ q_codes, const uint8_t *__restrict__ q_scales,
+    const uint8_t *__restrict__ k_frag, const uint8_t *__restrict__ k_scales,
+    const float *__restrict__ weights, float *__restrict__ scores, const uint32_t tokens,
+    const uint32_t p0, const uint32_t ratio, const uint32_t score_stride, const uint32_t tiles_per_block,
+    const uint32_t *__restrict__ mask_in, const uint32_t mask_stride, const float *__restrict__ q_f32,
+    const float *__restrict__ k_f32, const uint32_t reach_cap, uint32_t *__restrict__ fallbacks) {
+    OPT_PDL_ENTRY();
+    ois_body<true>(q_codes, q_scales, k_frag, k_scales, weights, scores, tokens, p0, ratio,
+                   score_stride, tiles_per_block, mask_in, mask_stride, q_f32, k_f32, reach_cap,
+                   fallbacks);
+}
+
 // opt_bulk_attn: the chunk's sparse attention (opt_rows_attn's keys and softmax) with the rank's 16
 //   heads as the M of bf16 m16n8k16 MMAs. One block per row y (position p0 + y): the window keys
 //   (E4M3 x ue8m0, the layer's linear ring) then the selected compressed keys (E2M1 x E4M3), 32 at

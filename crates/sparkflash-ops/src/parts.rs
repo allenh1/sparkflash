@@ -1094,6 +1094,7 @@ pub const CATALOGUE: &[PartKernel] = &[
         with_dense_format![
             deepseek_sym("opt_ref_select_fast", &[Precision::MxFp8]),
             deepseek_sym("opt_mma_index_scores", &[Precision::MxFp8]),
+            deepseek_sym("opt_mma_index_scores_cert", &[Precision::MxFp8]),
             deepseek_sym("opt_select_scores", &[Precision::MxFp8]),
             deepseek_sym("opt_select_scores_rows", &[Precision::MxFp8]),
             deepseek_sym("opt_select_scores_seg", &[Precision::MxFp8]),

@@ -6624,6 +6624,10 @@ struct SeamRing {
     store_codes: Deviceptr,
     store_scales: Deviceptr,
     index_keys: Deviceptr,
+    /// The selected lane's packed index keys (codes, scales), 0 without them (the single
+    /// sequence's state, or no scorer to read them).
+    index_codes: Deviceptr,
+    index_scales: Deviceptr,
     latent_f32: Deviceptr,
     wk_f32: Deviceptr,
     wk_bf16: Deviceptr,
@@ -11926,6 +11930,9 @@ struct DeviceLayer<'a> {
     /// must equal `position`, which is what makes `kv_append_rule` a real check instead of a
     /// tautology: a skipped or doubled append refuses here rather than writing the wrong slot.
     appended_rows: Vec<usize>,
+    /// Per kv-source owner, the positions whose index keys the selected lane's packed copy holds
+    /// ([super::lanes::LaneHost::index_packed]).
+    index_packed: Vec<usize>,
     /// comm-lead's fused `kv_norm_rope_bf16` (task-26). None until the kv image carries it, and
     /// while it is None `kv_path` refuses rather than write a ring row without the kv_norm.
     kv_norm_rope: Option<(
@@ -12351,6 +12358,9 @@ struct OptSelect {
     /// The f32 scores `scores_out` holds and the u32 words `scratch` holds.
     scores_floats: usize,
     scratch_words: usize,
+    /// The decode rows' tensor-core scorer over the lanes' packed index keys
+    /// (diagnostics.index_mma), with its query scratch.
+    index_mma: Option<rows::IndexMma>,
 }
 
 /// The lanes a DSpark epoch serves from: the profile's `runtime.concurrency`, else 32 when it
@@ -12857,6 +12867,14 @@ impl<'a> DeviceLayer<'a> {
                 let scratch_words = (rows_cap * (table + table.div_ceil(4) + 1)).max(2 * table);
                 let scores_out = cuda.alloc(scores_floats * 4, &mut total)?;
                 let scratch = cuda.alloc(scratch_words * 4, &mut total)?;
+                let index_mma = rows::IndexMma::open(
+                    cuda,
+                    dir,
+                    config.index_n_heads,
+                    config.index_head_dim,
+                    rows.is_some(),
+                    scores_floats,
+                )?;
                 Some(OptSelect {
                     _module: module,
                     scores,
@@ -12869,6 +12887,7 @@ impl<'a> DeviceLayer<'a> {
                     rows_tab,
                     scores_floats,
                     scratch_words,
+                    index_mma,
                 })
             }
             _ => None,
@@ -13429,6 +13448,7 @@ impl<'a> DeviceLayer<'a> {
             runs: crate::layer_device::StageRuns::default(),
             positions_begun: 0,
             appended_rows: vec![0; n_layers],
+            index_packed: Vec::new(),
             kv_norm_rope: Some((norm_rope_module, norm_rope_kernel)),
             kv_ring_bytes: ring_bytes,
             seam_trace,
@@ -15460,6 +15480,8 @@ impl<'a> DeviceLayer<'a> {
             store_codes,
             store_scales,
             index_keys,
+            index_codes: Deviceptr(0),
+            index_scales: Deviceptr(0),
             latent_f32,
             wk_f32,
             wk_bf16,
