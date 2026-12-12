@@ -309,7 +309,7 @@ launches on it take the `_p7` entries, which read the copy.
 
 Read at `crates/sparkflash-forward/src/tp4_forward.rs` (the opt select's load) and
 `crates/sparkflash-forward/src/tp4_forward/rows.rs` (`select_segments`). A decode rows select whose
-rows reach past 4096 compressed positions runs as `opt_select_rows_seg` and `opt_select_rows_merge`
+rows reach past 12,288 compressed positions (three segments) runs as `opt_select_rows_seg` and `opt_select_rows_merge`
 (`kernels/opt_select_sm121.cu`) instead of one block a row (`opt_select_rows`, `opt_select_rows_tab`).
 - Each 4096-position segment keeps its own top-k by (key descending, position ascending). The merge
   takes the row's top-k of those candidates in the same order.

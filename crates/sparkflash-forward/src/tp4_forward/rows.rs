@@ -7258,7 +7258,8 @@ impl DeviceLayer<'_> {
     /// The rows select through opt_select_rows_seg and opt_select_rows_merge (decode-math
     /// Proposal 5, diagnostics.select_segments): `rows` rows reaching at most `reach` compressed
     /// positions, `words` the two kernels' arguments. False, launching nothing, when the switch is
-    /// off, no row reaches past one segment, or this is the candidate-source layer (mask_mode 2,
+    /// off, no row reaches past three segments (below that the whole-row select is as fast:
+    /// scripts/probes/gb10-select-segments.cu), or this is the candidate-source layer (mask_mode 2,
     /// whose candidate mask the whole-row select builds).
     ///
     /// # Errors
@@ -7276,7 +7277,7 @@ impl DeviceLayer<'_> {
         let Some((seg, merge)) = select.rows_seg else {
             return Ok(false);
         };
-        if mask_mode == 2 || reach <= SEGMENT || rows == 0 {
+        if mask_mode == 2 || reach <= 3 * SEGMENT || rows == 0 {
             return Ok(false);
         }
         let segments = reach.div_ceil(SEGMENT);
