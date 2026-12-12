@@ -1154,11 +1154,20 @@ modelled ms beat the drafter's rate.
 | `extract` | `120.31` (5.15) | `121.48` (5.15) | `123.89` (5.15) | `0%` |
 | Context median | `108.68` | `121.48` | `111.84` | `+10%` |
 | 8 open prompts, median | `78.08` | `79.96` | `80.67` | `0%` |
-| 5 context replies together, aggregate | `193.83` | `192.78` | `197.89` | `-1%` |
+| 5 context replies together, mean per stream | `46.7` | `56.8` | `47.7` | `+21%` |
+| 5 together, all tokens / time the last one finished | `193.83` | `192.78` | `197.89` | `-1%` |
+
+- **Five replies together, per stream:** the replies that copy finish sooner (`code_edit` `11.5` →
+  `8.0 s`, `rewrite` `15.9` → `9.7 s`, at `73.3` and `79.3 tok/s` against `49-50`). Those that
+  don't copy run `0-6%` slower (`extract` `53.9`/`55.0` → `50.8`, `quote_qa` `45.3`/`46.2` →
+  `44.2`), because the copy rows lengthen the shared steps. The aggregate line above is flat only
+  because it divides by the time the last stream, `quote_qa`, finished, and that stream doesn't
+  copy.
 
 - **Output text:** identical to the first off arm in every arm (`8/8` open, `5/5` alone, `5/5`
   together).
-- **Verdict:** a large gain where the reply repeats its context, and no loss elsewhere at one
-  stream. There is no gain yet with several streams together: the shared step still drafts the
-  sequences that don't copy, and its row share was not tuned for copies. The binary is built on
-  `levers/m7`, not deployed.
+- **Verdict:** kept. A large gain where the reply repeats its context, and no loss at one stream
+  elsewhere. With several streams the copying streams gain and the others pay a few percent.
+- **Deployed** on production `2026-12-12` (binary `eeced6d13633`, built on `levers/m7`, with
+  `SPARKFLASH_SPEC_ECHOES=1`). The smoke reply (`rewrite`) ran at `184-189 tok/s` (`12.3-12.5`
+  tokens a step), with text identical to the previous build's.
