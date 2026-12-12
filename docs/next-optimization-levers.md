@@ -1122,3 +1122,43 @@ staircase on in every arm. Neither is merged.
   (`80.42` vs `80.14 tok/s`).
 - **Verdict:** not kept. The kernel's isolated gain does not survive in the serve. The cause was
   not profiled.
+
+## Measured: `P10` Echoes, a Copied Continuation in the Drafter's Place (`2026-12-12`, `.80` Cluster)
+
+`docs/decode-math.tex` Proposal 10 (open levers D9/D19). When a decoding sequence's last eight
+tokens occurred earlier in its prompt or reply, a step may verify up to 15 of the tokens that
+followed that occurrence, instead of drafting. It does so when the copy's expected tokens per
+modelled ms beat the drafter's rate.
+
+- **Switch:** `speculation.echoes` / `SPARKFLASH_SPEC_ECHOES`, off by default. Only the DSpark
+  chain accepts it; other drafters refuse it at start.
+- **Premise check, from token logs** (13 production replies at temperature 0):
+  - Replies that quote, edit or extract from their prompt had a match on `41-96%` of positions.
+    The copy continued `0.84-0.99` of the time.
+  - Open-ended prompts had a match on `1-21%` of positions, and the copy continued `0-0.83` of the
+    time.
+- **First cluster run** (`42d89298`): only `code_edit` copied (`+33%`). The rule started from an
+  estimate of `0.8`, which a drafter keeping 4-5 tokens a step always beat, so no other reply
+  ever tried a copy and learnt its real rate. The estimate now starts at `0.95` (`ab391440`); one
+  copy that breaks at once is enough to go back to the drafter.
+- **Cluster A/B** (`ab391440`, binary `eeced6d13633`): one binary, arms off/on/off on the private
+  port, temperature 0. Context-heavy replies are up to 768 tokens with the prompt cached; the
+  number in brackets is tokens a step.
+
+| Reply | off | on | off | Change vs mean off |
+|---|---:|---:|---:|---:|
+| `code_edit` | `122.12` (5.14) | `169.04` (10.75) | `123.65` (5.14) | `+37%` |
+| `rewrite` | `108.68` (4.49) | `185.63` (12.27) | `111.84` (4.49) | `+68%` |
+| `revise` | `107.77` (4.10) | `115.10` (4.81) | `108.96` (4.10) | `+6%` |
+| `quote_qa` | `102.10` (4.21) | `104.01` (4.46) | `104.90` (4.21) | `0%` |
+| `extract` | `120.31` (5.15) | `121.48` (5.15) | `123.89` (5.15) | `0%` |
+| Context median | `108.68` | `121.48` | `111.84` | `+10%` |
+| 8 open prompts, median | `78.08` | `79.96` | `80.67` | `0%` |
+| 5 context replies together, aggregate | `193.83` | `192.78` | `197.89` | `-1%` |
+
+- **Output text:** identical to the first off arm in every arm (`8/8` open, `5/5` alone, `5/5`
+  together).
+- **Verdict:** a large gain where the reply repeats its context, and no loss elsewhere at one
+  stream. There is no gain yet with several streams together: the shared step still drafts the
+  sequences that don't copy, and its row share was not tuned for copies. The binary is built on
+  `levers/m7`, not deployed.
