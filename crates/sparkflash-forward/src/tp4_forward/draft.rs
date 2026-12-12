@@ -40,7 +40,7 @@ use sparkflash_kernels::dense_format::{
     DenseFormat, DenseGroups, DenseIo, DenseMatrix, DenseRows, RowForm,
 };
 use sparkflash_kernels::moe_routed_device::{
-    OPT_MOE_GATE_UP_DEDUP_ARGS, OPT_MOE_PLAN_ARGS, plan_in_cta_from,
+    OPT_MOE_DOWN_DEDUP_ARGS, OPT_MOE_GATE_UP_DEDUP_ARGS, OPT_MOE_PLAN_ARGS, plan_in_cta_from,
 };
 use sparkflash_kernels::mxfp8_gemv_launch::{OptArgs, OptKind, launch_opt};
 
@@ -3025,6 +3025,9 @@ impl DeviceLayer<'_> {
                 u64::from(self.swiglu_limit.to_bits()),
                 draft.moe_plan,
                 plan_in,
+                // The drafter's experts read their raw scale planes (no scale records).
+                0,
+                0,
             ];
             self.cuda.launch(
                 gu_kernel,
@@ -3036,13 +3039,14 @@ impl DeviceLayer<'_> {
                 down_kernel,
                 ((dim / 64) as u32, routed, 1),
                 (down_threads, 1, 1),
-                &[
+                &<[u64; OPT_MOE_DOWN_DEDUP_ARGS]>::from([
                     stage.table + 2 * matrix,
                     draft.moe_plan,
                     draft.h_codes,
                     draft.h_scales,
                     draft.slot_val,
-                ],
+                    0,
+                ]),
             )?;
             return self.cuda.launch(
                 combine,

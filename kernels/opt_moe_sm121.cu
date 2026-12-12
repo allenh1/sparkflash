@@ -79,6 +79,32 @@ static_assert(OPT_MOE_PADDED >= OPT_MOE_INTER, "the padded routed width covers t
 static_assert((OPT_MOE_GU_THREADS / 32u) * OPT_MOE_GU_COLS_PER_WARP == 32u, "a block owns 32 columns");
 static_assert(OPT_MOE_D_ROW == OPT_MOE_D_KB * 16u, "one 16-byte chunk per down K block");
 
+// Scale records (decode-math Proposal 1). An expert matrix's ue8m0 scale plane, one row of ROW_LEN
+// codes per weight row, is also held as row records: a base byte per row (the row's largest code)
+// and, per code, the two-bit difference base - code, four to a byte. A row whose codes span more
+// than four values, or whose largest code is 0xFF, stores the base 0xFF and is read from the raw
+// plane, which stays resident (the prefill kernels and the single-row path read it). The record of
+// a matrix with R rows is the R x ceil(ROW_LEN / 4) difference bytes, then the R base bytes.
+// Decoding returns the raw byte exactly: the records change the bytes read, not a value.
+#define OPT_MOE_REC_ESCAPE 0xFFu
+
+__device__ __forceinline__ uint32_t opt_moe_rec_dbytes(uint32_t row_len) { return (row_len + 3u) / 4u; }
+
+// The scale code at (row, block) of a matrix with `rows` rows of `row_len` codes: from its records
+// when `rec` is not null, else from the raw plane.
+__device__ __forceinline__ uint8_t opt_moe_scale_at(const uint8_t *__restrict__ raw, const uint8_t *__restrict__ rec,
+                                                    uint32_t rows, uint32_t row_len, uint32_t row, uint32_t block) {
+    if (rec != nullptr) {
+        const uint32_t db = opt_moe_rec_dbytes(row_len);
+        const uint32_t base = __ldg(rec + (uint64_t)rows * db + row);
+        if (base != OPT_MOE_REC_ESCAPE) {
+            const uint32_t d = (uint32_t(__ldg(rec + (uint64_t)row * db + (block >> 2))) >> (2u * (block & 3u))) & 3u;
+            return static_cast<uint8_t>(base - d);
+        }
+    }
+    return __ldg(raw + (uint64_t)row * row_len + block);
+}
+
 __device__ __forceinline__ uint4 opt_ldg_stream(const uint4 *p) {
     uint4 v;
     asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
@@ -631,8 +657,9 @@ static_assert((OPT_MOE_GU_THREADS / 32u) * 32u * OPT_MOE_GD_STRIDE >= OPT_MOE_PL
 // back instead of each waiting on its predecessor. Every chain keeps its own order and roundings.
 template <uint32_t MB, uint32_t CG>
 __device__ __forceinline__ void opt_moe_gd_terms(
-    const uint4 (&w)[OPT_MOE_GU_COLS_PER_WARP], const uint8_t *__restrict__ scales, uint32_t col0,
-    uint32_t block, const __half2_raw (&ah)[OPT_MOE_GD_MB][16], const float (&as)[OPT_MOE_GD_MB],
+    const uint4 (&w)[OPT_MOE_GU_COLS_PER_WARP], const uint8_t *__restrict__ scales,
+    const uint8_t *__restrict__ rec, uint32_t col0, uint32_t block,
+    const __half2_raw (&ah)[OPT_MOE_GD_MB][16], const float (&as)[OPT_MOE_GD_MB],
     float (*terms)[OPT_MOE_GD_STRIDE]) {
     static_assert(OPT_MOE_GU_COLS_PER_WARP % CG == 0u, "whole column groups");
     const uint32_t lane = threadIdx.x & 31u;
@@ -643,7 +670,8 @@ __device__ __forceinline__ void opt_moe_gd_terms(
         float p[CG][MB];
 #pragma unroll
         for (uint32_t c = 0u; c < CG; ++c) {
-            sw[c] = spark_ue8m0_decode(__ldg(scales + (uint64_t)(col0 + c0 + c) * OPT_MOE_GU_SCALE_ROW + block));
+            sw[c] = spark_ue8m0_decode(
+                opt_moe_scale_at(scales, rec, OPT_MOE_INTER, OPT_MOE_GU_SCALE_ROW, col0 + c0 + c, block));
             opt_w_halves(w[c0 + c], wh[c]);
 #pragma unroll
             for (uint32_t m = 0u; m < MB; ++m) p[c][m] = 0.0f;
@@ -679,22 +707,22 @@ __device__ __forceinline__ void opt_moe_gd_terms(
 // mb is the same for the whole block, so the dispatch does not diverge. Fewer members take more
 // columns at a time, so every form has at least four chains in flight.
 __device__ __forceinline__ void opt_moe_gd_segment(
-    const uint4 (&w)[OPT_MOE_GU_COLS_PER_WARP], const uint8_t *__restrict__ scales, uint32_t col0,
-    uint32_t block, uint32_t mb, const __half2_raw (&ah)[OPT_MOE_GD_MB][16], const float (&as)[OPT_MOE_GD_MB],
+    const uint4 (&w)[OPT_MOE_GU_COLS_PER_WARP], const uint8_t *__restrict__ scales,
+    const uint8_t *__restrict__ rec, uint32_t col0, uint32_t block, uint32_t mb, const __half2_raw (&ah)[OPT_MOE_GD_MB][16], const float (&as)[OPT_MOE_GD_MB],
     float (*terms)[OPT_MOE_GD_STRIDE], float &acc) {
     const uint32_t lane = threadIdx.x & 31u;
     switch (mb) {
     case 1u:
-        opt_moe_gd_terms<1u, 4u>(w, scales, col0, block, ah, as, terms);
+        opt_moe_gd_terms<1u, 4u>(w, scales, rec, col0, block, ah, as, terms);
         break;
     case 2u:
-        opt_moe_gd_terms<2u, 2u>(w, scales, col0, block, ah, as, terms);
+        opt_moe_gd_terms<2u, 2u>(w, scales, rec, col0, block, ah, as, terms);
         break;
     case 3u:
-        opt_moe_gd_terms<3u, 2u>(w, scales, col0, block, ah, as, terms);
+        opt_moe_gd_terms<3u, 2u>(w, scales, rec, col0, block, ah, as, terms);
         break;
     default:
-        opt_moe_gd_terms<4u, 2u>(w, scales, col0, block, ah, as, terms);
+        opt_moe_gd_terms<4u, 2u>(w, scales, rec, col0, block, ah, as, terms);
         break;
     }
     __syncwarp();
@@ -716,7 +744,8 @@ __device__ __forceinline__ void opt_moe_gate_up_dedup_body(
     const uint8_t *__restrict__ act_fp8, const uint8_t *__restrict__ act_scales,
     uint8_t *__restrict__ out_codes, uint8_t *__restrict__ out_scales, const uint32_t rows,
     const uint32_t experts, const float limit, OptMoePlan *__restrict__ plan_out,
-    const OptMoePlan *__restrict__ plan_in) {
+    const OptMoePlan *__restrict__ plan_in, const uint64_t *__restrict__ gate_rec,
+    const uint64_t *__restrict__ up_rec) {
     __shared__ OptMoePlan plan;
     // Per warp, one matrix's 32 chains of segment terms; before that, the plan's scratch.
     __shared__ __align__(16) float s_terms[OPT_MOE_GU_THREADS / 32u][32u][OPT_MOE_GD_STRIDE];
@@ -760,6 +789,11 @@ __device__ __forceinline__ void opt_moe_gate_up_dedup_body(
     const uint8_t *gs = reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(gate_table[2u * id + 1u]));
     const uint8_t *uw = reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(up_table[2u * id]));
     const uint8_t *us = reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(up_table[2u * id + 1u]));
+    // The scale records of the two matrices (Proposal 1), or null to read the raw planes.
+    const uint8_t *gr = gate_rec == nullptr ? nullptr
+                                            : reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(gate_rec[2u * id]));
+    const uint8_t *ur = up_rec == nullptr ? nullptr
+                                          : reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(up_rec[2u * id]));
     const uint32_t col0 = blockIdx.x * 32u + warp * OPT_MOE_GU_COLS_PER_WARP;
     // The chain pair this lane folds: member lane / 8 of each four, column lane % 8 of the warp's.
     const uint32_t own_m = lane / OPT_MOE_GU_COLS_PER_WARP;
@@ -805,8 +839,8 @@ __device__ __forceinline__ void opt_moe_gate_up_dedup_body(
                             as[m] = spark_ue8m0_decode(act_scales[(uint64_t)token * OPT_MOE_GU_SCALE_ROW + block]);
                         }
                     }
-                    opt_moe_gd_segment(wg, gs, col0, block, mb, ah, as, terms, accg[b]);
-                    opt_moe_gd_segment(wu, us, col0, block, mb, ah, as, terms, accu[b]);
+                    opt_moe_gd_segment(wg, gs, gr, col0, block, mb, ah, as, terms, accg[b]);
+                    opt_moe_gd_segment(wu, us, ur, col0, block, mb, ah, as, terms, accu[b]);
                 }
             }
         }
@@ -851,11 +885,12 @@ __device__ __forceinline__ void opt_moe_gate_up_dedup_body(
         const uint8_t *__restrict__ act_fp8, const uint8_t *__restrict__ act_scales,              \
         uint8_t *__restrict__ out_codes, uint8_t *__restrict__ out_scales, const uint32_t rows,   \
         const uint32_t experts, const float limit, OptMoePlan *__restrict__ plan_out,             \
-        const OptMoePlan *__restrict__ plan_in) {                                                 \
+        const OptMoePlan *__restrict__ plan_in, const uint64_t *__restrict__ gate_rec,            \
+        const uint64_t *__restrict__ up_rec) {                                                    \
         OPT_PDL_ENTRY();                                                                          \
         opt_moe_gate_up_dedup_body<TOPK>(gate_table, up_table, expert_ids, weights, act_fp8,      \
                                          act_scales, out_codes, out_scales, rows, experts, limit, \
-                                         plan_out, plan_in);                                      \
+                                         plan_out, plan_in, gate_rec, up_rec);                    \
     }
 
 #if defined(SPARK_INSTANCE_OPT_MOE_GATE_UP_DEDUP_SM121_HIDDEN)
@@ -885,7 +920,7 @@ template <uint32_t TILES>
 __device__ __forceinline__ void opt_moe_down_dedup_tiles_body(
     const uint64_t *__restrict__ down_table, const OptMoePlan *__restrict__ plan,
     const uint8_t *__restrict__ h_codes, const uint8_t *__restrict__ h_scales,
-    float *__restrict__ slot_val) {
+    float *__restrict__ slot_val, const uint64_t *__restrict__ down_rec) {
     __shared__ __align__(16) uint32_t s_h[OPT_MOE_DD_MB][OPT_MOE_D_KB * OPT_MOE_DD_ASTRIDE];
     __shared__ float s_hs[OPT_MOE_DD_MB][OPT_MOE_D_KB];
     __shared__ float s_terms[OPT_MOE_DD_MB][OPT_MOE_D_TILE][OPT_MOE_D_KB + 1u];
@@ -899,6 +934,8 @@ __device__ __forceinline__ void opt_moe_down_dedup_tiles_body(
     const uint32_t members = plan->start[group + 1u] - first;
     const uint8_t *w = reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(down_table[2u * id]));
     const uint8_t *ws = reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(down_table[2u * id + 1u]));
+    const uint8_t *wr = down_rec == nullptr ? nullptr
+                                            : reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(down_rec[2u * id]));
     const uint32_t tile0 = blockIdx.x * TILES;
     uint32_t col[2], blk[2];
     uint4 wv[2];
@@ -909,7 +946,7 @@ __device__ __forceinline__ void opt_moe_down_dedup_tiles_body(
         col[h] = q / OPT_MOE_D_KB;
         blk[h] = q % OPT_MOE_D_KB;
         wv[h] = opt_ldg_stream(reinterpret_cast<const uint4 *>(w + (uint64_t)tile0 * OPT_MOE_D_TILE * OPT_MOE_D_ROW) + q);
-        sb[h] = __ldg(ws + (uint64_t)tile0 * OPT_MOE_D_TILE * OPT_MOE_D_KB + q);
+        sb[h] = opt_moe_scale_at(ws, wr, OPT_MOE_HIDDEN, OPT_MOE_D_KB, tile0 * OPT_MOE_D_TILE + col[h], blk[h]);
     }
     auto stage = [&](uint32_t m0, uint32_t mb) {
         for (uint32_t i = tid; i < mb * (OPT_MOE_INTER / 16u); i += OPT_MOE_DD_THREADS) {
@@ -956,7 +993,7 @@ __device__ __forceinline__ void opt_moe_down_dedup_tiles_body(
             for (uint32_t h = 0u; h < 2u; ++h) {
                 const uint32_t q = tid + h * OPT_MOE_DD_THREADS;
                 wv[h] = opt_ldg_stream(reinterpret_cast<const uint4 *>(w + (uint64_t)(tile + 1u) * OPT_MOE_D_TILE * OPT_MOE_D_ROW) + q);
-                sb[h] = __ldg(ws + (uint64_t)(tile + 1u) * OPT_MOE_D_TILE * OPT_MOE_D_KB + q);
+                sb[h] = opt_moe_scale_at(ws, wr, OPT_MOE_HIDDEN, OPT_MOE_D_KB, (tile + 1u) * OPT_MOE_D_TILE + col[h], blk[h]);
             }
         }
         for (uint32_t m0 = 0u; m0 < members; m0 += OPT_MOE_DD_MB) {
@@ -1006,13 +1043,81 @@ __device__ __forceinline__ void opt_moe_down_dedup_tiles_body(
     extern "C" __global__ void __launch_bounds__(OPT_MOE_DD_THREADS, 2) name(                      \
         const uint64_t *__restrict__ down_table, const OptMoePlan *__restrict__ plan,             \
         const uint8_t *__restrict__ h_codes, const uint8_t *__restrict__ h_scales,                \
-        float *__restrict__ slot_val) {                                                           \
+        float *__restrict__ slot_val, const uint64_t *__restrict__ down_rec) {                    \
         OPT_PDL_ENTRY();                                                                          \
-        opt_moe_down_dedup_tiles_body<TILES>(down_table, plan, h_codes, h_scales, slot_val);      \
+        opt_moe_down_dedup_tiles_body<TILES>(down_table, plan, h_codes, h_scales, slot_val,       \
+                                             down_rec);                                           \
     }
 
 #if defined(SPARK_INSTANCE_OPT_MOE_DOWN_DEDUP_SM121_HIDDEN)
 OPT_MOE_DOWN_TILES_ENTRY(opt_moe_down_dedup_sm121, OPT_MOE_DD_TILES)
+#endif
+
+// Builds or checks one (layer, matrix) slice of scale records (Proposal 1), once at load. `table`
+// is the slice of the expert pointer table (weights, scales per expert); `rec_table` is the same
+// slice of the record table, whose even word per expert this writes (build) or reads (check).
+// Expert e's record starts at rec + e * stride. A thread owns one row.
+//   check == 0: writes the records and adds the escaped rows to counts[0].
+//   check == 1: decodes every code through opt_moe_scale_at, the dedup kernels' reader, and adds
+//               the codes that differ from the raw plane to counts[1]. The host refuses any.
+#if defined(SPARK_INSTANCE_OPT_MOE_SCALE_RECORDS_SM121_HIDDEN)
+extern "C" __global__ void __launch_bounds__(128) opt_moe_scale_records_sm121(
+    const uint64_t *__restrict__ table, const uint32_t experts, const uint32_t rows,
+    const uint32_t row_len, uint8_t *__restrict__ rec, const uint64_t stride,
+    uint64_t *__restrict__ rec_table, unsigned long long *__restrict__ counts, const uint32_t check) {
+    const uint32_t e = blockIdx.y;
+    if (e >= experts) {
+        return;
+    }
+    const uint8_t *raw = reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(table[2u * e + 1u]));
+    const uint32_t row = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t db = opt_moe_rec_dbytes(row_len);
+    if (check != 0u) {
+        const uint8_t *mine = reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(rec_table[2u * e]));
+        if (row >= rows) {
+            return;
+        }
+        unsigned long long bad = 0ull;
+        for (uint32_t b = 0u; b < row_len; ++b) {
+            bad += opt_moe_scale_at(raw, mine, rows, row_len, row, b) != raw[(uint64_t)row * row_len + b] ? 1ull : 0ull;
+        }
+        if (bad != 0ull) {
+            atomicAdd(&counts[1], bad);
+        }
+        return;
+    }
+    uint8_t *out = rec + (uint64_t)e * stride;
+    if (blockIdx.x == 0u && threadIdx.x == 0u) {
+        rec_table[2u * e] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(out));
+        rec_table[2u * e + 1u] = 0ull;
+    }
+    if (row >= rows) {
+        return;
+    }
+    const uint8_t *src = raw + (uint64_t)row * row_len;
+    uint32_t hi = 0u, lo = 0xFFu;
+    for (uint32_t b = 0u; b < row_len; ++b) {
+        const uint32_t v = src[b];
+        hi = v > hi ? v : hi;
+        lo = v < lo ? v : lo;
+    }
+    const bool escape = hi == OPT_MOE_REC_ESCAPE || hi - lo > 3u;
+    uint8_t *diff = out + (uint64_t)row * db;
+    for (uint32_t i = 0u; i < db; ++i) {
+        uint32_t byte = 0u;
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            const uint32_t b = 4u * i + j;
+            if (!escape && b < row_len) {
+                byte |= (hi - uint32_t(src[b])) << (2u * j);
+            }
+        }
+        diff[i] = static_cast<uint8_t>(byte);
+    }
+    out[(uint64_t)rows * db + row] = static_cast<uint8_t>(escape ? OPT_MOE_REC_ESCAPE : hi);
+    if (escape) {
+        atomicAdd(&counts[0], 1ull);
+    }
+}
 #endif
 
 template <uint32_t TOPK>

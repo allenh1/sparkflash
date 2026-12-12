@@ -276,6 +276,20 @@ It runs the scalar scorer beside the tensor cores on every select and compares t
 host. The scalar scores go to a buffer of their own, and the select reads the tensor cores'
 scores either way.
 
+### `diagnostics.moe_scale_records`
+
+Read at `crates/sparkflash-forward/src/tp4_forward.rs` (`attach_moe_routed`). It builds, at load,
+row records of every routed expert's ue8m0 scale planes (`opt_moe_scale_records_sm121`,
+`kernels/opt_moe_sm121.cu`), and the multi-row routed kernels `opt_moe_gate_up_dedup` and
+`opt_moe_down_dedup` read their scale codes through them (`opt_moe_scale_at`).
+- A record holds a row's largest code and each code's two-bit difference from it. A row whose codes
+  span more than four values, or whose largest code is `0xFF`, is marked and read from the raw
+  plane, which stays resident.
+- Decoding is integer arithmetic on the stored code bytes, so each kernel multiplies by the same
+  `spark_ue8m0_decode` value as before. Weights, activations, products and folds are unchanged.
+- At load every code is read back through `opt_moe_scale_at` and compared with the raw plane. The
+  run refuses to start if any code differs.
+
 ## Drafter
 
 ### `drafter.row_table`

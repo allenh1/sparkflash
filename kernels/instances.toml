@@ -251,6 +251,20 @@ plan_rows = 384
 
 [[instance]]
 source = "opt_moe_sm121.cu"
+entry = "opt_moe_scale_records_sm121"
+cubin = "opt_moe_sm121"
+family = "routed"
+    format = "bf16"
+catalogue = "deepseek-moe"
+hidden = 5120
+intermediate = 576
+padded = 640
+experts = 384
+top_k = 6
+plan_rows = 384
+
+[[instance]]
+source = "opt_moe_sm121.cu"
 entry = "opt_moe_gate_up_k3_sm121"
 cubin = "opt_moe_sm121"
 family = "routed"

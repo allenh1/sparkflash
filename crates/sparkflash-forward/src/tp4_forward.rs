@@ -14713,6 +14713,17 @@ impl<'a> DeviceLayer<'a> {
         };
         let mut device = MoeRoutedDevice::open(self.cuda, plan, &table, kernels, options)?;
         device.set_opt(self.moe_opt_kernels);
+        // The dedup kernels' scale records (decode-math Proposal 1): off unless asked for.
+        if profile.diagnostics.moe_scale_records == Some(true) {
+            let records = device.build_scale_records(self.cuda, &table)?;
+            eprintln!(
+                "sparkflash serve: moe scale records: {:.2} GB, {} of {} rows stored raw ({:.2}%)",
+                records.bytes as f64 / 1e9,
+                records.escaped_rows,
+                records.rows,
+                100.0 * records.escaped_rows as f64 / records.rows.max(1) as f64
+            );
+        }
         self.moe_routed_device = Some(device);
         Ok(())
     }

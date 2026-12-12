@@ -2021,6 +2021,8 @@ pub const CATALOGUE: &[PartKernel] = &[
             deepseek_sym("routed_gate_up_sm121", &[Precision::MxFp4]),
             deepseek_sym("opt_moe_gate_up_dedup_sm121", &[Precision::MxFp4]),
             deepseek_sym("opt_moe_gate_up_dedup_k3_sm121", &[Precision::MxFp4]),
+            // The dedup kernels' scale records (decode-math Proposal 1), built once at load.
+            deepseek_sym("opt_moe_scale_records_sm121", &[Precision::MxFp4]),
             // The pre-padded A8 routed combine the forward's single-node path launches: E2M1
             // codes over the 640-K row layout, one rank's selected slots.
             deepseek_sym("b12x_mxfp4_moe_sm121", &[Precision::MxFp4]),

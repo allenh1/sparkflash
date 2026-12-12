@@ -598,6 +598,10 @@ pub struct DiagnosticsProfile {
     pub index_mma: Option<bool>,
     /// Score every decode select with the scalar scorer as well and report any score that differs.
     pub index_mma_check: Option<bool>,
+    /// Give the multi-row routed kernels (opt_moe_gate_up_dedup, opt_moe_down_dedup) row records of
+    /// the expert scale planes, a base byte and two-bit differences a row (decode-math Proposal 1),
+    /// built and checked against the raw planes at load. The same scale bytes, fewer read.
+    pub moe_scale_records: Option<bool>,
     /// Use the rows indexer kernel.
     pub rows_indexer: Option<bool>,
     /// Use the row-index table.
@@ -958,6 +962,10 @@ pub const ENV_OVERRIDES: &[(&str, &str)] = &[
     ("SPARKFLASH_SELECT_TOGETHER", "diagnostics.select_together"),
     ("SPARKFLASH_INDEX_MMA", "diagnostics.index_mma"),
     ("SPARKFLASH_INDEX_MMA_CHECK", "diagnostics.index_mma_check"),
+    (
+        "SPARKFLASH_MOE_SCALE_RECORDS",
+        "diagnostics.moe_scale_records",
+    ),
     ("SPARKFLASH_ROWS_INDEXER", "diagnostics.rows_indexer"),
     ("SPARKFLASH_ROW_TABLE", "diagnostics.row_table"),
     ("SPARKFLASH_PREFIX_CACHE", "diagnostics.prefix_cache"),
@@ -1280,6 +1288,9 @@ const BOOL_FIELDS: &[(&str, BoolField)] = &[
     ("diagnostics.index_mma", |p| &mut p.diagnostics.index_mma),
     ("diagnostics.index_mma_check", |p| {
         &mut p.diagnostics.index_mma_check
+    }),
+    ("diagnostics.moe_scale_records", |p| {
+        &mut p.diagnostics.moe_scale_records
     }),
     ("diagnostics.rows_indexer", |p| {
         &mut p.diagnostics.rows_indexer
