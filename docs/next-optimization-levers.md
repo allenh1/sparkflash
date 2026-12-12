@@ -1214,3 +1214,41 @@ copy (the keys are FP4 values already, so the copy loses nothing).
 - **Output text:** identical to the first off arm in every arm and reply; tokens per step unchanged
   (`3.17` at 8K, `3.31` at 87K).
 - **Verdict:** kept. Exact, and the gain grows with context, as the profile predicted.
+
+## Measured: `P1` Expert Scale Planes as Row Records (`2026-12-12`, `.80` Cluster)
+
+`docs/decode-math.tex` Proposal 1. The multi-row routed kernels (`opt_moe_gate_up_dedup`,
+`opt_moe_down_dedup`) read one ue8m0 scale byte per 32 weights. Those bytes are about `5.9%` of an
+expert's bytes, and the codes of one row rarely span more than four values.
+
+- **Records:** at load, `opt_moe_scale_records_sm121` stores each row as its largest code and every
+  code's two-bit difference from it: `41 B` for a gate or up row of 160 codes, `6 B` for a down row
+  of 18 codes, instead of 160 and 18.
+  - A row whose codes span more than four values, or whose largest code is `0xFF`, is marked. The
+    kernels read it from the raw plane, which stays resident because the prefill and single-row
+    kernels read it.
+  - The same kernel then reads every code back through `opt_moe_scale_at`, the dedup kernels'
+    reader, and compares it with the raw plane. The run refuses to start on any difference.
+- **What it costs:** `1.20 GB` per rank for 40 layers x 384 experts x 3 matrices. Only about
+  `3,000` of `96,337,920` rows per rank are marked raw.
+  - The memory does not fit beside production's `15872 MiB` lane budget on the rank with the least
+    free memory. That rank refused at start with the budget check's own message. Production now
+    runs at `14592 MiB`, which still backs one sequence of 1,048,592 positions (`4412 MiB`).
+- **Switch:** `diagnostics.moe_scale_records` / `SPARKFLASH_MOE_SCALE_RECORDS`, off by default
+  because of the memory. Production turns it on. The drafter keeps its raw planes. Bit-neutral.
+- **Cluster A/B** (`93368be2`, binary `29a6ee0376f9`): off/on/off on the private port, with
+  production's config in every arm (echoes, the tensor-core index scorer, `14592 MiB` lanes).
+  Prompts cached, 600-token replies.
+
+| Reply | off | on | off | Change vs mean off |
+|---|---:|---:|---:|---:|
+| `8K` prompt (8,339 tokens) | `79.98` | `82.18` | `80.35` | `+2.6%` |
+| `87K` prompt (86,765 tokens) | `79.58` | `82.32` | `79.89` | `+3.3%` |
+| Context replies, median | `113.13` | `116.50` | `114.44` | `+2.4%` |
+| 5 context replies together, aggregate | `182.00` | `190.60` | `181.91` | `+4.8%` |
+
+- **Output text:** identical to the first off arm in every arm and reply; tokens per step unchanged.
+- **Window-to-window drift:** the off arms here are `4-6%` below the `P4` window's on arm, the same
+  build and config, hours earlier. Only the comparison inside a window counts.
+- **Verdict:** kept and deployed. The gain is larger than the proposal's estimate of about 2%;
+  why was not measured.
