@@ -297,9 +297,12 @@ const ECHO_EDGES: [usize; 2] = [16, 32];
 const ECHO_LOOKBACK: usize = 64;
 /// The prior continuation probability of an echo and its pseudo-count. Replies that quote,
 /// edit or extract from their prompt continued an 8-token match 0.84-0.99 of the time, open prose
-/// 0.5-0.77 (13 production replies, 2026-12-11); the prior sits between and the sequence's own
-/// echoes take over after a few steps.
-const ECHO_PRIOR: f64 = 0.8;
+/// 0.5-0.77 (13 production replies, 2026-12-11). The prior is the top of that range on purpose:
+/// an echo is learnt only by verifying one, and a prior the drafter beats is never tested - at 0.8
+/// a drafter keeping 4.5 tokens a step never let a reply that continued its matches 0.99 of the
+/// time copy once (cluster A/B, 2026-12-12). One echo that breaks at once brings the bin to 0.76,
+/// below such a drafter, so a sequence whose echoes do not hold pays about one step per bin.
+const ECHO_PRIOR: f64 = 0.95;
 const ECHO_PRIOR_COUNT: f64 = 4.0;
 
 /// A copied continuation: the tokens that followed the history's end where it occurred before.
@@ -665,14 +668,21 @@ mod tests {
             matched: 40,
         };
         let mut echoes = Echoes::default();
-        // A drafter at 3 tokens a 39 ms step (0.077/ms): the prior 0.8 echo beats it, deeper.
+        // A drafter at 3 tokens a 39 ms step (0.077/ms): the prior echo beats it, deep.
         let start = echoes.depth(&echo, cost, 3.0 / 39.0);
-        assert!(start >= 4, "depth {start}");
-        // A sequence whose echoes keep every token verifies them deeper still.
+        assert!(start >= 8, "depth {start}");
+        // A drafter keeping 4.5 tokens a 47 ms step is no reason not to try the first echo: an
+        // untried echo never learns (the 2026-12-12 A/B's rewrite and extract replies).
+        assert!(echoes.depth(&echo, cost, 5.5 / 47.0) > 0);
+        // A sequence whose echoes keep every token verifies them to the end.
         for _ in 0..40 {
             echoes.observe(40, 10, 10);
         }
-        assert!(echoes.depth(&echo, cost, 3.0 / 39.0) > start);
+        assert_eq!(echoes.depth(&echo, cost, 5.5 / 47.0), ECHO_MOST);
+        // One echo that breaks at once is enough to go back to such a drafter.
+        let mut missed = Echoes::default();
+        missed.observe(40, ECHO_MOST, 0);
+        assert_eq!(missed.depth(&echo, cost, 5.5 / 47.0), 0);
         // A drafter at 6 tokens a 47 ms step against echoes that go on half the time: draft.
         let mut poor = Echoes::default();
         for _ in 0..40 {
