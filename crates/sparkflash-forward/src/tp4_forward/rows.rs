@@ -6754,6 +6754,7 @@ impl DeviceLayer<'_> {
             return Err(Self::refusal("rows select"));
         };
         let (scores_out, select_scratch) = (select.scores_out.0, select.scratch.0);
+        let rows_seg = select.rows_seg;
         let b = rows.b;
         let selected_stride = crate::plan::selected_stride();
         let n: usize = segs.iter().map(|seg| seg.n).sum();
@@ -6826,7 +6827,7 @@ impl DeviceLayer<'_> {
             )?;
         }
         let segmented = self.select_segments(
-            select,
+            rows_seg,
             n,
             reach,
             mask_mode,
@@ -7136,6 +7137,7 @@ impl DeviceLayer<'_> {
             return Err(Self::refusal("rows select"));
         };
         let (scores_out, select_scratch) = (select.scores_out.0, select.scratch.0);
+        let rows_seg = select.rows_seg;
         let b = rows.b;
         let selected_stride = crate::plan::selected_stride();
         let heads = self.index_n_heads;
@@ -7206,7 +7208,7 @@ impl DeviceLayer<'_> {
             )?;
         }
         let segmented = self.select_segments(
-            select,
+            rows_seg,
             seg.n,
             reach,
             mask_mode,
@@ -7266,7 +7268,7 @@ impl DeviceLayer<'_> {
     /// Refuses a top-k wider than a segment or a scratch row too small for the candidates.
     fn select_segments(
         &self,
-        select: &super::OptSelect,
+        kernels: Option<(Kernel, Kernel)>,
         rows: usize,
         reach: usize,
         mask_mode: u64,
@@ -7274,7 +7276,7 @@ impl DeviceLayer<'_> {
     ) -> Result<bool, String> {
         // kernels/opt_select_sm121.cu's SEL_SEG (MAX_POS).
         const SEGMENT: usize = 4096;
-        let Some((seg, merge)) = select.rows_seg else {
+        let Some((seg, merge)) = kernels else {
             return Ok(false);
         };
         if mask_mode == 2 || reach <= 3 * SEGMENT || rows == 0 {
