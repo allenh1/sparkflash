@@ -1172,6 +1172,42 @@ modelled ms beat the drafter's rate.
   `SPARKFLASH_SPEC_ECHOES=1`). The smoke reply (`rewrite`) ran at `184-189 tok/s` (`12.3-12.5`
   tokens a step), with text identical to the previous build's.
 
+### Cost fixes: a short first copy, and a cap on a copy's shared rows (`41634b5c`)
+
+Two changes to how many echo tokens a step verifies. Neither changes which tokens are emitted.
+
+- **Short first copy:** at a match length with no copy outcome yet, a step verifies at most
+  `ECHO_FIRST` (4) tokens of the echo. Whether to copy is still decided on the whole echo; once
+  that match length has an outcome, the full depth applies.
+- **Cap on shared rows:** in a batched step, the copying sequences' rows beyond `ECHO_FIRST` are
+  trimmed, deepest first, until the step's modelled time is at most `ECHO_SHARE_GROWTH` (5%) above
+  the same step with every copy held to `ECHO_FIRST` (`share::cap_rows`).
+- **Cluster A/B:** arms on the private port, in this order: the fix binary with echoes off, the
+  production binary (`706d815fb546`), the fix binary (`88ecbcc437d8`), then the production binary
+  again. Each arm runs the same five context replies alone (mean below) and all five together
+  (all tokens / wall time).
+
+| Mode | off | before | fixed | before (again) |
+|---|---:|---:|---:|---:|
+| Temperature 0, alone | `112.5` | `139.0` | `137.9` | `138.9` |
+| Temperature 0, together | `198.3` | `187.0` | `201.2` | `192.8` |
+| Temperature 1, alone | `110.1` | `133.9` | `137.5` | `137.7` |
+| Temperature 1, together | `187.6` | `186.4` | `185.1` | `182.2` |
+| Temperature 1 with thinking, alone | `87.3` | `94.8` | `107.1` | `85.7` |
+| Temperature 1 with thinking, together | `169.7` | `160.0` | `178.5` | `162.9` |
+
+- **Alone:** the copying replies keep their gain (`code_edit` `169.2` vs `169.5-169.7`,
+  `rewrite` `181.6` vs `186.1`). The others are unchanged.
+- **Together, temperature 0:** the copying streams run at `51.4`/`58.0 tok/s`, down from
+  `68.1-77.8`; the non-copying streams run at `34.2`/`52.8`/`47.0`, against `37.2`/`55.2`/`46.3`
+  with echoes off. The aggregate returns to the echoes-off level.
+- **Thinking rows:** these vary with the sampled text. In the fixed arm, `extract` reasoning
+  quoted its prompt and ran at `164.9 tok/s`; in the other arms the same case ran at `80-123`. The
+  thinking rows are not evidence for or against the fixes.
+- **Output text:** at temperature 0, identical between the fixed and production binaries (`5/5`).
+- **Verdict:** kept. Deployed on production `2026-12-12` (binary `88ecbcc437d8`, cubins
+  unchanged, `SPARKFLASH_SPEC_ECHOES=1`), with the KV pool on rank 0.
+
 ## Measured: `P4` Index Keys Scored on the Tensor Cores (`2026-12-12`, `.80` Cluster)
 
 `docs/decode-math.tex` Proposal 4. The decode select scored every row against every index key
