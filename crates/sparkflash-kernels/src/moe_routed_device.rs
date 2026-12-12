@@ -2207,19 +2207,20 @@ impl MoeRoutedDevice {
             &args,
         )
         .map_err(|error| format!("moe_routed dedup: gate/up: {error}"))?;
+        let down_args: [u64; OPT_MOE_DOWN_DEDUP_ARGS] = [
+            down.0,
+            plan,
+            self.codes.0,
+            self.scales.0,
+            self.slot_acc.0,
+            rec(down),
+        ];
         cuda.launch(
             down_kernel,
             // Two 32-column tiles per block (64 cols).
             ((self.plan.geometry().dim / 64) as u32, groups, 1),
             (down_threads, 1, 1),
-            &<[u64; OPT_MOE_DOWN_DEDUP_ARGS]>::from([
-                down.0,
-                plan,
-                self.codes.0,
-                self.scales.0,
-                self.slot_acc.0,
-                rec(down),
-            ]),
+            &down_args,
         )
         .map_err(|error| format!("moe_routed dedup: down: {error}"))?;
         cuda.launch(

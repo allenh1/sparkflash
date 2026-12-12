@@ -3035,18 +3035,19 @@ impl DeviceLayer<'_> {
                 (128, 1, 1),
                 &args,
             )?;
+            let down_args: [u64; OPT_MOE_DOWN_DEDUP_ARGS] = [
+                stage.table + 2 * matrix,
+                draft.moe_plan,
+                draft.h_codes,
+                draft.h_scales,
+                draft.slot_val,
+                0,
+            ];
             self.cuda.launch(
                 down_kernel,
                 ((dim / 64) as u32, routed, 1),
                 (down_threads, 1, 1),
-                &<[u64; OPT_MOE_DOWN_DEDUP_ARGS]>::from([
-                    stage.table + 2 * matrix,
-                    draft.moe_plan,
-                    draft.h_codes,
-                    draft.h_scales,
-                    draft.slot_val,
-                    0,
-                ]),
+                &down_args,
             )?;
             return self.cuda.launch(
                 combine,
