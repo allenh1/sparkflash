@@ -1250,5 +1250,18 @@ expert's bytes, and the codes of one row rarely span more than four values.
 - **Output text:** identical to the first off arm in every arm and reply; tokens per step unchanged.
 - **Window-to-window drift:** the off arms here are `4-6%` below the `P4` window's on arm, the same
   build and config, hours earlier. Only the comparison inside a window counts.
-- **Verdict:** kept and deployed. The gain is larger than the proposal's estimate of about 2%;
-  why was not measured.
+- **Per kernel** (stage timing, the same 8K prompt, records off/on/off in one window,
+  `/tmp/prof_20261212T073452Z` on the lead):
+
+| Kernel, ms per step | off | on | off |
+|---|---:|---:|---:|
+| `opt_moe_gate_up_dedup_sm121` | `12.51` | `10.80` | `12.55` |
+| `opt_moe_down_dedup_sm121` | `5.68` | `5.63` | `5.68` |
+| all decode kernels | `41.35` | `39.64` | `41.41` |
+
+  - The gate/up kernel is `13.8%` faster although scales are about `6%` of its bytes: its scale
+    loads, not its byte count, were what held it back.
+  - The down records gain under `1%` of their kernel and hold about `0.47 GB` of the `1.20 GB`.
+    Dropping them would give back most of that memory for about `0.05 ms` a step.
+- **Verdict:** kept and deployed. The gain is larger than the proposal's estimate of about 2%, for
+  the reason in the per-kernel table.
