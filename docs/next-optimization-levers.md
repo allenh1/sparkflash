@@ -1312,3 +1312,83 @@ the eight-code groups are regular.
     the `40,960` outputs differs.
   - Rounds: `-5.33%`, `-5.29%`, `-7.62%`, `-6.90%`, `-6.42%`; the ideal is `-8.8%`.
 - The kill criterion (at least 3% on the kernel) holds. The engine build is `levers/p3-seven-bit`.
+
+## Measured & Not Kept: `P3` Seven-Bit Dense Planes and `P5` Segmented Select (`2026-12-12`, `.80` Cluster)
+
+Both are built on `levers/p3-seven-bit` (`0252f802`, binary `1940add6c8a8`) behind switches that
+default off: `diagnostics.dense_seven_bit` / `SPARKFLASH_DENSE_SEVEN_BIT` and
+`diagnostics.select_segments` / `SPARKFLASH_SELECT_SEGMENTS`. Each arm used production's config
+(echoes, the tensor-core index scorer, expert scale records), prompts were cached and replies were
+600 tokens.
+
+### `P3`: identical output, no faster end to end, slower per kernel
+
+- **Copies:** after warm-up each rank builds layout-B2 records for every whole dense E4M3 decode
+  plane: `183` planes, `1.236 GB` of `1.347 GB`. The build reads every group back and refuses to
+  start on any difference.
+- **Memory:** the copies stay resident, so production's `14592 MiB` lane budget no longer fits on
+  the rank with the least free memory. That rank refused with the budget check's own message (at
+  most `14274 MiB`), and the arm ran at `12288 MiB`.
+- **Cluster A/B** (binary `5b2033edd587`, `/tmp/p3-go.log` on the lead):
+
+| Reply | off | on | off |
+|---|---:|---:|---:|
+| `8K` prompt (8,339 tokens) | `84.08` | `84.09` | `81.09` |
+| `87K` prompt (86,765 tokens) | `83.63` | `83.48` | `83.46` |
+| Context replies, median | `120.66` | `120.36` | `120.59` |
+| 5 context replies together, aggregate | `192.22` | `189.40` | `192.81` |
+
+- **Output text:** identical to the first off arm in every arm and reply.
+- **Per kernel** (stage timing, `334K` prompt, `/tmp/sf_d11/p5_ab_20261212T084058Z` on the lead):
+
+| Kernel | off, ms/step | on, ms/step | us a call, off → on |
+|---|---:|---:|---:|
+| `opt_gemv_mma_fp8a_bf16o_m1` (+ `_p7`), planes with copies | `4.03` | `4.11` | `46.9` → `47.9` |
+| the same kernel, planes without copies | `1.41` | `1.41` | `31.9` |
+| `opt_gemv_mma_dual_fp8a_bf16o_m1` (+ `_p7`) | `2.20` | `2.42` | `45.9` → `50.5` |
+| `opt_gemv_mma_fp8a_f32o_m1` (+ `_p7`) | `0.88` | `0.88` | `20.4` → `20.5` |
+
+- **Why the probe's `-6%` did not carry over:** the copies save `8.6%` of the plane bytes, but the
+  real decode GEMVs are not at the DRAM floor the probe was built to reach. At `46.9 us` a
+  `10.5 MB`-class plane runs well under the bandwidth bound, so staging the record through shared
+  memory and decoding it adds more time than the bytes save. The dual form, with two planes in
+  flight per warp, pays the staging twice.
+- **Verdict:** not kept. The switch stays off by default, and the copies' `1.24 GB` stays free for
+  lanes.
+
+### `P5`: identical output, `0.04 ms` a step at `334K`
+
+- **What runs:** a row whose reach is over `12288` positions is split into `4096`-position
+  segments. `opt_select_rows_seg` takes a top-K per segment, then `opt_select_rows_merge` takes the
+  top-K of the candidates. Shorter rows keep `opt_select_rows`. Layer 20's candidate pass
+  (mask mode 2) and the verify tree's `opt_select_rows_tab` are unchanged.
+- **Device probe** (`scripts/probes/gb10-select-segments.cu`): `54` cases, `0` differing slots. A
+  lone `83,500`-position row goes from `110.6` to `34.2 us`.
+- **Per kernel at `334K`:** the select kernels the switch touches go from `0.263` to `0.223 ms` a
+  step. That is `1.6` long rows at about `98 → 75 us`, plus `2.4` short rows unchanged. The index
+  group goes from `1.435` to `1.401 ms` of `41.7 ms`.
+  - In a decode step the long rows are no longer lone rows on an idle GPU. The merge's `22 us` and
+    the segment launch take most of what the probe saved.
+  - The tree path's `opt_select_rows_tab`, at `0.27 ms` a step, is now the larger select cost.
+    Moving it too would save under `0.1 ms` (`0.2%`).
+- **Cluster A/B** (binary `1940add6c8a8`, `/tmp/p5-go2.log` on the lead), with the seven-bit copies
+  off in every arm:
+
+| Reply | off | on | off |
+|---|---:|---:|---:|
+| `8K` prompt (8,339 tokens) | `83.23` | `83.89` | `84.12` |
+| `87K` prompt (86,765 tokens) | `81.79` | `83.37` | `83.44` |
+| `334K` prompt (334,439 tokens) | `79.89` | `79.87` | `79.81` |
+| Context replies, median | `120.44` | `120.13` | `120.33` |
+| 5 context replies together, aggregate | `192.47` | `193.08` | `192.12` |
+
+- **Output text:** identical to the first off arm in every arm and reply, the `334K` reply included.
+- **Verdict:** not kept. A `0.1%` gain at `334K` and nothing below `12288` positions does not pay
+  for two more kernels on the decode path. The switch stays off by default.
+
+### `P9`'s token-only check: not run
+
+Its proxy needs the served tokenizer applied to replies and prompts. The lead has no tokenizer
+library, and its absence was not worth an install overnight. The check stays as written in
+`docs/decode-math.tex`.
+
