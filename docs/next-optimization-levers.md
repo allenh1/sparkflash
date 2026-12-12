@@ -1265,3 +1265,50 @@ expert's bytes, and the codes of one row rarely span more than four values.
     Dropping them would give back most of that memory for about `0.05 ms` a step.
 - **Verdict:** kept and deployed. The gain is larger than the proposal's estimate of about 2%, for
   the reason in the per-kernel table.
+
+## Checked Before Building: Decode-Math Proposals 3, 5 and 6 (`2026-12-12`)
+
+### Proposal 5, the index select: survives its kill check
+
+Stage timing with production's build and config (`levers/p1-scale-records`), one cached prompt per
+context, 600-token replies (`/tmp/prof_20261212T072755Z` on the lead). The index group is every
+decode kernel whose name has `index`, `select`, `topk_idx` or `idx`.
+
+| Context | All decode kernels, ms/step | Index group, ms/step | Share |
+|---|---:|---:|---:|
+| `8K` | `39.64` | `0.29` | `0.7%` |
+| `87K` | `40.92` | `0.92` | `2.3%` |
+| `334K` | `42.45` | `2.16` | `5.1%` |
+
+- At `334K` the group is the scorer `0.64`, `opt_select_rows` `0.54`, the table `0.45` and
+  `opt_select_scores` `0.41` ms a step. At `87K` the scorer, `select_rows` and the table are
+  `0.24` each.
+- The kill criterion (over 2% of a step from `10^5` positions on) holds. Since the tensor-core
+  scorer landed, the selection costs more than the scoring.
+- **Next:** one 1024-thread block selects a whole row. With about five rows a step, most of the
+  48 SMs idle (`opt_select_rows` `127 us` a call at `334K`, `61 us` at `87K`). The step to build is
+  a segmented select on the rank: a top-K per segment, then a merge. It is exact by the same lemma,
+  with no collective. Estimate: `0.8%` at `87K`, `1.8%` at `334K`, nothing at short contexts.
+
+### Proposal 6: not built
+
+It applies only while a context is under 1,025 tokens. Production contexts pass that within their
+first turn, so the gain would not reach the replies that matter.
+
+### Proposal 3, seven-bit dense planes: passes its kill check in layout B2
+
+`scripts/probes/gb10-fp8-seven-bit.cu` on one GB10 beside idle production. One dense E4M3 decode
+GEMV (10240 columns, inner 1024, 4 tokens) reads a `10.49 MB` plane from ten rotating copies, so no
+launch hits L2. Synthetic codes follow the exponent histogram of `docs/decode-math.tex`: `87.89%` of
+the eight-code groups are regular.
+
+- **Layout B, dependent loads:** `7.28` bits a weight and bit-exact output, but `5.7-11.5%` slower
+  than the 8-bit tiles. Each lane needed its record's flags before it could find its group.
+- **Layout B2, warp-staged:**
+  - Format: each 32x32 tile becomes a record of 16 flag bytes, then its 128 groups in order.
+  - Read path: a warp loads its whole record coalesced into shared memory, and each lane finds its
+    group from the flags' population count.
+  - Result: `9.565 MB` against `10.486 MB` (`7.33` bits a weight with the directory), and none of
+    the `40,960` outputs differs.
+  - Rounds: `-5.33%`, `-5.29%`, `-7.62%`, `-6.90%`, `-6.42%`; the ideal is `-8.8%`.
+- The kill criterion (at least 3% on the kernel) holds. The engine build is `levers/p3-seven-bit`.
