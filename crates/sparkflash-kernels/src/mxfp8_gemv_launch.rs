@@ -625,9 +625,9 @@ pub fn build_seven_bit_images(cuda: &Cuda) -> Result<SevenBitImages, String> {
             cuda.copy_dtoh(&mut lengths, &len16)?;
             let mut dir = Vec::with_capacity((records + 1) * 4);
             let mut at = 0u32;
-            for length in lengths.chunks_exact(4) {
+            for length in lengths.as_chunks::<4>().0 {
                 dir.extend_from_slice(&at.to_le_bytes());
-                at += u32::from_le_bytes(length.try_into().expect("four bytes"));
+                at += u32::from_le_bytes(*length);
             }
             dir.extend_from_slice(&at.to_le_bytes());
             let mut kept = 0usize;
