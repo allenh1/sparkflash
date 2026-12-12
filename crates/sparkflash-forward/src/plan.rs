@@ -2429,6 +2429,92 @@ mod tests {
     }
 
     #[test]
+    fn the_positional_handles_name_their_kernels() {
+        // KernelHandles::from_plan reads these handles by position in a part's catalogue list
+        // (symbol_at). A symbol inserted mid-list moves a position onto another kernel: the
+        // forward then launches the wrong body, or the serve refuses at boot because the shifted
+        // name is not in the cubin it opens. Each position is pinned to the kernel it names, so
+        // a catalogue edit that moves one fails here rather than on the cluster. New symbols are
+        // appended. Needs no checkpoint: handles() falls back to the embedded released plan.
+        let handles = handles();
+        for (role, symbol, kernel) in [
+            ("moe_router", handles.moe_router, "moe_router_sm121"),
+            ("router_opt", handles.router_opt, "opt_router_sm121"),
+            ("mtp_router", handles.mtp_router, "opt_router_e128k3_sm121"),
+            (
+                "stored_combine",
+                handles.stored_combine,
+                "b12x_mxfp4_moe_stored_sm121",
+            ),
+            (
+                "mtp_gate_up",
+                handles.mtp_gate_up,
+                "opt_moe_gate_up_k3_sm121",
+            ),
+            (
+                "mtp_down_combine",
+                handles.mtp_down_combine,
+                "opt_moe_down_combine_k3_sm121",
+            ),
+            (
+                "mtp_down_dedup",
+                handles.mtp_down_dedup,
+                "opt_moe_down_dedup_sm121",
+            ),
+            (
+                "routed_gate_up",
+                handles.routed_gate_up,
+                "routed_gate_up_sm121",
+            ),
+            (
+                "mtp_gate_up_dedup",
+                handles.mtp_gate_up_dedup,
+                "opt_moe_gate_up_dedup_k3_sm121",
+            ),
+            ("swiglu", handles.swiglu, "swiglu_mxfp8_quant_sm121"),
+            (
+                "weighted_swiglu",
+                handles.weighted_swiglu,
+                "swiglu_mxfp8_quant_weighted_sm121",
+            ),
+            ("lm_head", handles.lm_head, "cert_lm_head_sm121"),
+            ("rmsnorm", handles.rmsnorm, "rmsnorm_sm121"),
+            (
+                "wo_a_native",
+                handles.wo_a_native,
+                "b12x_bf16a_mxfp8w_wo_a_sm121",
+            ),
+            ("gemv", handles.gemv, "b12x_mxfp8_gemv_m1_sm121"),
+            (
+                "flash_mla_seq",
+                handles.flash_mla_seq,
+                "flash_mla_csa2_seq_sm121",
+            ),
+            ("engram_embed", handles.engram_embed, "engram_embed_sm121"),
+            (
+                "engram_gate_write",
+                handles.engram_gate_write,
+                "engram_gate_write_sm121",
+            ),
+            ("engram_wkv", handles.engram_wkv, "engram_wkv_sm121"),
+            ("ref_select", handles.ref_select, "ref_select_sm121"),
+            (
+                "mtp_combine",
+                handles.mtp_combine,
+                "opt_moe_combine_k3_sm121",
+            ),
+            ("mtp_plan", handles.mtp_plan, "opt_moe_plan_sm121"),
+            (
+                "compressed_append",
+                handles.compressed_append,
+                "compressed_append_sm121",
+            ),
+        ] {
+            assert_eq!(symbol, kernel, "the {role} handle moved off its kernel");
+        }
+    }
+
+    #[test]
     fn the_per_layer_branches_read_part_facts() {
         let Some(description) = released() else {
             eprintln!("skipping: the released checkpoint is not on this host");
