@@ -1062,3 +1062,63 @@ The exact form keeps the split seams and narrows only the middle of each decoder
 - The gain at 16K-32K is above the estimate (`~2%` at 32K) and was not profiled. A likely
   cause: a long prompt's decoder chunk shares its tick with other chunks, so its rows also
   lengthened the merged expert passes and the collectives the whole tick waits on.
+
+## Measured & Not Kept: Virtual Ticks and `P5` Fused Down+Combine (`2026-12-11`, `.80` Cluster)
+
+Both levers were built on their own branches over `P1` and A/B'd in one window with the
+staircase on in every arm. Neither is merged.
+
+### First boot refused: catalogue order
+
+- **What happened:** both binaries refused at boot with `cuModuleGetFunction(...)` not finding a
+  kernel that was in its cubin.
+- **Cause:** `KernelHandles::from_plan` reads 23 handles by their position in a part's catalogue
+  list (`symbol_at`), and each branch inserted its new symbol mid-list.
+  - Virtual ticks put `moe_plan_wide` before `opt_moe_plan_sm121`, so the drafter's plan handle
+    named `moe_plan_wide` and was looked up in a cubin that lacks it.
+  - The fused combine put `opt_mma_moe_down_combine` before `moe_expert_stage_sm121`, which moved
+    the `Moe` handles at positions 8, 9 and 11.
+- **Fix:** append new symbols at the end of the list (`levers/pf-moe-ticks` `7782c871`,
+  `levers/pf-down-combine` `39f44f19`).
+- **Guard:** `the_positional_handles_name_their_kernels` (`de3d8d35`) pins every positional handle
+  to its exact kernel name against the embedded released plan, so it needs no checkpoint.
+  - The older check only asked that a handle be some `_sm121` catalogue symbol, so it would have
+    missed the fused-combine shift.
+  - With either old insert put back, the pin fails (`mtp_plan` for ticks, `mtp_down_dedup` for
+    the fused combine).
+
+### Virtual ticks: never more than one group on this cluster
+
+- **Switch:** `prefill.virtual_ticks` / `SPARKFLASH_PREFILL_VIRTUAL_TICKS`. When unset, boot sizes
+  it from the memory left free.
+- **Measured at production settings** (8 lanes, `15,872 MiB` lane memory): the sizing chose
+  `1` group a tick, which is the same as off.
+  - The first group of 3 states of `4,096` rows took about `23.7 GB` on rank 0 (`41.3` →
+    `17.6 GB` available), about `7.9 GB` a state.
+  - A second group would need another `23.7 GB` past the lanes' unmapped `15.5 GB` and the
+    `6 GiB` reserve. That is more than the node holds free even with no lane memory at all.
+- **Verdict:** the lever cannot run here as built. Merging more chunks per routed pass would need
+  a state that does not carry a full chunk's buffers.
+- The A/B was cut after the off arm and the on arm's boot, because both arms ran the same
+  configuration.
+
+### `P5` fused down+combine: identical output, `1-2%` slower
+
+- **Switch:** `prefill.moe_down_combine_fused` / `SPARKFLASH_PREFILL_MOE_DOWN_COMBINE_FUSED`.
+- **Isolated kernel test:** bytes identical over 3 runs, `1-9%` faster.
+- **Cluster A/B** (`39f44f19`, binary `a371a3e09648`): one binary, arms off/on/off on the private
+  port, uncached prompts, three of each size. Median TTFT:
+
+| Prompt | off | on | off | Change | Text vs first off |
+|---|---:|---:|---:|---:|---|
+| 2.6K | `0.949 s` | `0.949 s` | `0.949 s` | `0.0%` | `6/6` identical |
+| 8K | `1.868 s` | `1.893 s` | `1.873 s` | `+1.2%` | `6/6` |
+| 32K | `6.724 s` | `6.739 s` | `6.626 s` | `+1.0%` | `6/6` |
+| 64K | `11.775 s` | `11.921 s` | `11.644 s` | `+1.8%` | `6/6` |
+| 128K | `23.244 s` | `23.748 s` | `23.280 s` | `+2.1%` | `6/6` |
+
+- Both off arms are faster than the on arm at every size from 8K up, so the loss is not drift.
+- The decode prompt set is identical on vs off (`8/8`), and decode speed is unchanged
+  (`80.42` vs `80.14 tok/s`).
+- **Verdict:** not kept. The kernel's isolated gain does not survive in the serve. The cause was
+  not profiled.
