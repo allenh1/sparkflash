@@ -66,7 +66,9 @@ use crate::device_link::{DeviceFinish, DeviceJob};
 use sparkflash_api::VisionImage;
 use sparkflash_engine::forward::engram::HASH_SENTINEL;
 use sparkflash_kernels::cuda_driver::HostMapped;
-use sparkflash_model::speculation::{DepthPolicy, ECHO_MOST, Echo, Echoes, Openings};
+use sparkflash_model::speculation::{
+    DepthPolicy, ECHO_FIRST, ECHO_MOST, ECHO_SHARE_GROWTH, Echo, Echoes, Openings,
+};
 use sparkflash_model::vision::ImageSpan;
 use sparkflash_runtime::tick::{
     ADOPT_MIN, Decision, DecodePlan, DecodeShare, LaneCandidate, QUEUE, SAVE_AT_START_ROWS,
@@ -4067,7 +4069,17 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             })
             .collect();
         let model = super::spec::batch_step_cost();
-        let depths = share_rows(&chains, R_MAX - group.len(), floor, model);
+        let mut depths = share_rows(&chains, R_MAX - group.len(), floor, model);
+        // A copying sequence's rows past its first few lengthen every sequence's step: they may
+        // slow the shared step by [ECHO_SHARE_GROWTH] at most.
+        let copying: Vec<bool> = echoes.iter().map(Option::is_some).collect();
+        sparkflash_runtime::cap_rows(
+            &mut depths,
+            &copying,
+            ECHO_FIRST,
+            ECHO_SHARE_GROWTH,
+            &super::spec::band(model),
+        );
         for ((&index, (drafts, _)), &depth) in group.iter().zip(&drafted).zip(&depths) {
             let seq = &mut self.seqs[index];
             let pos = seq.pos;

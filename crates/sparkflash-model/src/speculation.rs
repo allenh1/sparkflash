@@ -304,6 +304,15 @@ const ECHO_LOOKBACK: usize = 64;
 /// below such a drafter, so a sequence whose echoes do not hold pays about one step per bin.
 const ECHO_PRIOR: f64 = 0.95;
 const ECHO_PRIOR_COUNT: f64 = 4.0;
+/// The most tokens of an echo a sequence verifies at a match length it has not tried yet. The
+/// prior alone would verify the whole echo, and a first echo that breaks at once then costs the
+/// step's deepest verify for one token. The probe's own outcome sets the bin's estimate, so an
+/// echo that holds goes deep from its second step.
+pub const ECHO_FIRST: usize = 4;
+/// How much longer a shared step may run for its copying sequences' rows past [ECHO_FIRST]
+/// each: the rows a deep echo adds lengthen every sequence's step, and the sequences that do not
+/// copy gain nothing from them.
+pub const ECHO_SHARE_GROWTH: f64 = 0.05;
 
 /// A copied continuation: the tokens that followed the history's end where it occurred before.
 #[derive(Debug, Clone, PartialEq)]
@@ -388,7 +397,8 @@ impl Echoes {
     ///
     /// when that is positive - that is, when the echo's tokens per ms beat the drafter's
     /// (`rate`, [DepthPolicy::rate_tokens_per_ms]). The parametric rule of the decode-math
-    /// document's Proposal 10, on the depth policy's own cost model.
+    /// document's Proposal 10, on the depth policy's own cost model. At a match length the
+    /// sequence has not tried, the depth is at most [ECHO_FIRST].
     #[must_use]
     pub fn depth(&self, echo: &Echo, cost: StepCost, rate: f64) -> usize {
         let p = self.continues(echo.matched);
@@ -401,7 +411,12 @@ impl Echoes {
                 (best, best_score) = (d, score);
             }
         }
-        best
+        // Whether to copy is the whole echo's call; an untried bin verifies only the first few.
+        if self.tried(echo.matched) {
+            best
+        } else {
+            best.min(ECHO_FIRST)
+        }
     }
 
     /// The probability that echo tokens 0..=j are all kept, for each of `echo`'s tokens: the
@@ -423,6 +438,12 @@ impl Echoes {
         let b = Self::bin(matched);
         self.continued[b] += kept.min(depth) as f64;
         self.seen[b] += (kept + 1).min(depth) as f64;
+    }
+
+    /// Whether the sequence verified an echo of `matched`'s length bin before.
+    #[must_use]
+    pub fn tried(&self, matched: usize) -> bool {
+        self.seen[Self::bin(matched)] > 0.0
     }
 
     fn bin(matched: usize) -> usize {
@@ -668,12 +689,20 @@ mod tests {
             matched: 40,
         };
         let mut echoes = Echoes::default();
-        // A drafter at 3 tokens a 39 ms step (0.077/ms): the prior echo beats it, deep.
-        let start = echoes.depth(&echo, cost, 3.0 / 39.0);
+        // A drafter at 3 tokens a 39 ms step (0.077/ms): the prior echo beats it, but an untried
+        // bin verifies only the short first copy.
+        assert_eq!(echoes.depth(&echo, cost, 3.0 / 39.0), ECHO_FIRST);
+        // A first copy that held lets the next echo of that length go deep.
+        let mut held = Echoes::default();
+        held.observe(40, ECHO_FIRST, ECHO_FIRST);
+        let start = held.depth(&echo, cost, 3.0 / 39.0);
         assert!(start >= 8, "depth {start}");
+        // The probe is per bin: a short match is still untried.
+        assert!(!held.tried(8));
         // A drafter keeping 4.5 tokens a 47 ms step is no reason not to try the first echo: an
-        // untried echo never learns (the 2026-12-12 A/B's rewrite and extract replies).
-        assert!(echoes.depth(&echo, cost, 5.5 / 47.0) > 0);
+        // untried echo never learns (the 2026-12-12 A/B's rewrite and extract replies). The try
+        // is the short first copy too.
+        assert_eq!(echoes.depth(&echo, cost, 5.5 / 47.0), ECHO_FIRST);
         // A sequence whose echoes keep every token verifies them to the end.
         for _ in 0..40 {
             echoes.observe(40, 10, 10);

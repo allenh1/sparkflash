@@ -86,7 +86,7 @@ pub use resume::{
 pub use rounds::{JOINT_ROUNDS_ENV, Opened, RoundArm, joint_rounds, run_round};
 pub use runtime::{Part, Runtime, RuntimeSession, RuntimeSlot, StepMode, ledger_for};
 pub use serve::{Place, Serving, WalkArm, lane_limit, mirror, serve, serve_group};
-pub use share::{BandWall, DraftBudget, ExpertUnionWall, StepWall, share_rows};
+pub use share::{BandWall, DraftBudget, ExpertUnionWall, StepWall, cap_rows, share_rows};
 pub use tick::{PREFILL_BYPASS_MAX_TOKENS, PREFILL_DECODE_INTERVAL};
 pub use walk::{
     Absent, ComputeDeclaration, Draft, Drafter, HeadInput, HeadRow, Hidden, NoVision,
