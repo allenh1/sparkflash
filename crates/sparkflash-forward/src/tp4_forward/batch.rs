@@ -66,7 +66,7 @@ use crate::device_link::{DeviceFinish, DeviceJob};
 use sparkflash_api::VisionImage;
 use sparkflash_engine::forward::engram::HASH_SENTINEL;
 use sparkflash_kernels::cuda_driver::HostMapped;
-use sparkflash_model::speculation::{DepthPolicy, Openings};
+use sparkflash_model::speculation::{DepthPolicy, ECHO_MOST, Echo, Echoes, Openings};
 use sparkflash_model::vision::ImageSpan;
 use sparkflash_runtime::tick::{
     ADOPT_MIN, Decision, DecodePlan, DecodeShare, LaneCandidate, QUEUE, SAVE_AT_START_ROWS,
@@ -352,6 +352,30 @@ fn share_rows(
     sparkflash_runtime::share_rows(chains, budget, floor, &super::spec::band(model))
 }
 
+/// Whether the profile turns echoes on (`speculation.echoes`, unset: off). Refused for a drafter
+/// that keeps state of its own across steps: a step that verifies an echo runs no draft, and only
+/// the DSpark chain, whose rings the verify rows seed, comes out of such a step as it went in.
+fn echoes_on(draft: Option<&DraftState>) -> Result<bool, String> {
+    if !sparkflash_model::active_profile()
+        .speculation
+        .echoes
+        .unwrap_or(false)
+    {
+        return Ok(false);
+    }
+    match draft {
+        Some(DraftState::DSpark(dspark)) if dspark.dfly2.is_none() => Ok(true),
+        Some(_) => Err(
+            "speculation.echoes: this drafter keeps state that a step without its \
+                        draft would skip; only the DSpark chain takes echoes"
+                .to_owned(),
+        ),
+        None => Err(
+            "speculation.echoes: a release without a drafter decodes on the plain step".to_owned(),
+        ),
+    }
+}
+
 /// Exact prefill rows per tick while no sequence decodes: a long prompt runs over many ticks, so
 /// its lane grows as it goes and the window rows behind it slide back to the pool.
 const EXACT_TICK_ROWS: usize = SLIDE_STEP;
@@ -397,6 +421,11 @@ struct Seq {
     pos: usize,
     phase: Phase,
     policy: DepthPolicy,
+    /// The history's earlier occurrences, for steps that verify a copy of what followed one
+    /// (`speculation.echoes`); None: every step drafts.
+    echoes: Option<Echoes>,
+    /// The steps that verified an echo, and the echo tokens they kept.
+    echoed: (usize, usize),
     /// Ended this tick: dropped at its end.
     done: bool,
     admitted: Instant,
@@ -472,6 +501,8 @@ impl Seq {
             pos: 0,
             phase: Phase::Waiting,
             policy,
+            echoes: None,
+            echoed: (0, 0),
             done: false,
             admitted: Instant::now(),
             prefill_ms: 0.0,
@@ -763,6 +794,9 @@ pub(super) struct Batch<'b, 'a, 'r> {
     /// What followed each reply's first token last time, for a reply's first speculative step
     /// (`speculation.opening_memo`); None: every first draft is the drafter's.
     openings: Option<Openings>,
+    /// Whether decoding sequences may verify a copied continuation in the drafter's place
+    /// (`speculation.echoes`).
+    echoes: bool,
     share: DecodeShare,
     /// This rank's clock for [`DecodeShare`].
     share_clock: ShareClock,
@@ -851,6 +885,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 .opening_memo
                 .unwrap_or(true)
                 .then(Openings::default),
+            echoes: echoes_on(draft)?,
             share: decode_share_from_env(),
             share_clock: ShareClock::default(),
             tick_started: Instant::now(),
@@ -1245,6 +1280,11 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             exact,
             policy,
         ));
+        if self.echoes
+            && let Some(seq) = self.seqs.last_mut()
+        {
+            seq.echoes = Some(Echoes::default());
+        }
         self.keep_awake();
         Ok(())
     }
@@ -1735,13 +1775,16 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 .collect();
             println!(
                 "spec request {id}: {} steps, {:.3} tokens a step, {:.2} drafts verified a step, \
-                 draft {:.2} ms a step, verify {:.2} ms a step, taken by depth % {}",
+                 draft {:.2} ms a step, verify {:.2} ms a step, taken by depth % {}, \
+                 echoes {} steps kept {}",
                 seq.steps,
                 (seq.accepted + seq.steps) as f64 / seq.steps as f64,
                 per(seq.verified as f64),
                 per(seq.draft_ms),
                 per(seq.verify_ms),
                 by_depth.join("/"),
+                seq.echoed.0,
+                seq.echoed.1,
             );
         }
         let parked = if let Some(index_lane) = seq.lane.take() {
@@ -3256,6 +3299,33 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         Ok(rows)
     }
 
+    /// The most echo tokens a step of `seqs` sequences may verify after the anchor at `pos`:
+    /// within the step's rows and the run.
+    fn echo_room(&self, pos: usize, seqs: usize) -> usize {
+        ECHO_MOST
+            .min(self.rows.cap.min(R_MAX).saturating_sub(seqs))
+            .min(self.device.max_positions.saturating_sub(pos + 2))
+    }
+
+    /// Sequence `index`'s echo, at most `most` tokens, cut to the depth at which it beats the
+    /// drafter ([Echoes::depth]), with the probability each token goes on; None when its history's
+    /// end did not occur before, it is constrained, or the drafter is the better source.
+    fn echo(&mut self, index: usize, most: usize) -> Option<(Echo, f64)> {
+        let seq = &mut self.seqs[index];
+        if seq.constraint.is_some() {
+            return None;
+        }
+        let echoes = seq.echoes.as_mut()?;
+        let mut echo = echoes.find(&seq.tokens[..=seq.pos], most, HASH_SENTINEL)?;
+        let depth = echoes.depth(&echo, seq.policy.cost(), seq.policy.rate_tokens_per_ms());
+        if depth == 0 {
+            return None;
+        }
+        echo.tokens.truncate(depth);
+        let p = echoes.continues(echo.matched);
+        Some((echo, p))
+    }
+
     /// Starts the Engram reads of sequence `index`'s anchor row, to run under its draft.
     fn read_ahead(&mut self, index: usize) -> Result<(), String> {
         let (Some(reader), Some(reads), Some(staging), true) = (
@@ -3329,7 +3399,11 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         let tree_flag =
             !std::env::var_os("SPARKFLASH_SPEC_TREE").is_some_and(|v| v == "0" || v == "off");
         let has_constraint = self.seqs[index].constraint.is_some();
-        let allow_tree = tree_flag
+        // A copy of what followed the history's end where it occurred before, when it is expected
+        // to beat the drafter (`speculation.echoes`): the step drafts nothing and verifies it.
+        let echo = self.echo(index, self.echo_room(pos, 1));
+        let allow_tree = echo.is_none()
+            && tree_flag
             && self.exchange.is_some()
             && !has_constraint
             && k > 1
@@ -3337,7 +3411,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             && self.device.tree_eligible(rows, pos, 1, 15);
         let queued = match (
             self.exchange,
-            self.seqs[index].policy.is_adaptive() || has_constraint || allow_tree,
+            self.seqs[index].policy.is_adaptive() || has_constraint || allow_tree || echo.is_some(),
         ) {
             (Some(_), false) => k + 1,
             _ => 0,
@@ -3353,32 +3427,38 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         let keep = |probs: &[f32]| policy.depth(probs) >= probs.len();
         let more: super::draft::KeepDrafting<'_> =
             (queued == 0 && policy.is_adaptive()).then_some(&keep as &dyn Fn(&[f32]) -> bool);
-        let (mut drafted, probs) = self.device.draft_block(
-            rows,
-            draft,
-            inputs.tail,
-            inputs.transport,
-            pos,
-            anchor,
-            match self.exchange {
-                Some(exchange) => AnchorRow::Device {
-                    embed: inputs.embed.0,
-                    exchange,
+        let (mut drafted, probs) = match &echo {
+            Some((echo, p)) => (echo.tokens.clone(), vec![*p as f32; echo.tokens.len()]),
+            None => self.device.draft_block(
+                rows,
+                draft,
+                inputs.tail,
+                inputs.transport,
+                pos,
+                anchor,
+                match self.exchange {
+                    Some(exchange) => AnchorRow::Device {
+                        embed: inputs.embed.0,
+                        exchange,
+                    },
+                    None => AnchorRow::Host(&anchor_row),
                 },
-                None => AnchorRow::Host(&anchor_row),
-            },
-            k,
-            queued,
-            &sampler,
-            more,
-        )?;
+                k,
+                queued,
+                &sampler,
+                more,
+            )?,
+        };
         // A reply's first step: the drafter's own first draft, and in its place the token that
         // followed the reply's first token last time when the drafter missed it then (verify
         // rows queued behind the chain already hold the drafter's).
-        let opening = (pos == self.seqs[index].prompt_len && queued == 0 && !has_constraint)
-            .then(|| drafted.first().copied())
-            .flatten()
-            .filter(|_| self.openings.is_some());
+        let opening = (pos == self.seqs[index].prompt_len
+            && queued == 0
+            && !has_constraint
+            && echo.is_none())
+        .then(|| drafted.first().copied())
+        .flatten()
+        .filter(|_| self.openings.is_some());
         if let Some(own) = opening
             && let Some(next) = self
                 .openings
@@ -3389,7 +3469,10 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             drafted[0] = next;
         }
         let t1 = Instant::now();
-        let mut depth = self.seqs[index].policy.depth(&probs);
+        let mut depth = match echo {
+            Some(_) => drafted.len(),
+            None => self.seqs[index].policy.depth(&probs),
+        };
         let mut row_constraints: Vec<sparkflash_api::constrained::TokenConstraint> = Vec::new();
         if let Some(base_constraint) = self.seqs[index].constraint.as_ref() {
             row_constraints.reserve(depth + 1);
@@ -3517,11 +3600,22 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                     self.device.begin_rows_queued(rows, pos, verify_n)?;
                 }
                 Some(exchange) => {
+                    // An echo's ids are the host's; a draft's are where its chain wrote them.
+                    let ids = match echo {
+                        Some(_) => {
+                            let ids = upload_ids(&self.seqs[index].tokens[pos..pos + verify_n]);
+                            self.device
+                                .cuda
+                                .copy_htod(&Deviceptr(rows.b.row_ids), &ids)?;
+                            rows.b.row_ids
+                        }
+                        None => draft.ids(),
+                    };
                     self.device.begin_rows_device(
                         rows,
                         pos,
                         inputs.embed.0,
-                        draft.ids(),
+                        ids,
                         verify_n,
                         exchange,
                     )?;
@@ -3612,7 +3706,14 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             }
         }
         let m = step_tokens.len() - 1;
-        seq.policy.observe(&probs, depth, m.min(depth));
+        match (&echo, seq.echoes.as_mut()) {
+            (Some((echo, _)), Some(echoes)) => {
+                echoes.observe(echo.matched, depth, m.min(depth));
+                seq.echoed.0 += 1;
+                seq.echoed.1 += m.min(depth);
+            }
+            _ => seq.policy.observe(&probs, depth, m.min(depth)),
+        }
         seq.steps += 1;
         seq.accepted += m;
         seq.reach(depth, m.min(depth));
@@ -3642,8 +3743,9 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         }
         if self.print {
             println!(
-                "spec step {}: pos {pos} drafts {drafted:?} probs {probs:.3?} depth {depth} verify {:?} (nodes {verify_n} kept {}) accepted {m} draft {:.2} ms",
+                "spec step {}: pos {pos} {} {drafted:?} probs {probs:.3?} depth {depth} verify {:?} (nodes {verify_n} kept {}) accepted {m} draft {:.2} ms",
                 seq.steps,
+                if echo.is_some() { "echo" } else { "drafts" },
                 picks.iter().map(|pick| pick.0).collect::<Vec<_>>(),
                 kept_map.len(),
                 (t1 - t0).as_secs_f64() * 1e3,
@@ -3893,15 +3995,44 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         // The step's reads land in the decode staging.
         self.wait_ahead()?;
         let t0 = Instant::now();
+        // Each sequence's echo where it beats the drafter ([Self::spec_step]): the drafter drafts
+        // the others, and runs not at all when every sequence copies.
+        let mut echoes = Vec::with_capacity(group.len());
+        for &index in group {
+            let most = self.echo_room(self.seqs[index].pos, group.len());
+            echoes.push(self.echo(index, most));
+        }
+        let drafting: Vec<usize> = group
+            .iter()
+            .zip(&echoes)
+            .filter(|(_, echo)| echo.is_none())
+            .map(|(&index, _)| index)
+            .collect();
         // No sequence can take more draft rows than the anchors leave, so none drafts deeper.
-        let mut drafted = self.draft_group(group, k.min(R_MAX - group.len()))?;
+        let mut fresh = if drafting.is_empty() {
+            Vec::new()
+        } else {
+            self.draft_group(&drafting, k.min(R_MAX - group.len()))?
+        }
+        .into_iter();
+        let mut drafted = Vec::with_capacity(group.len());
+        for echo in &echoes {
+            drafted.push(match echo {
+                Some((echo, p)) => (echo.tokens.clone(), vec![*p as f32; echo.tokens.len()]),
+                None => fresh
+                    .next()
+                    .ok_or("decode: the draft pass answered fewer blocks than it drafted")?,
+            });
+        }
         // A reply's first step: its first token and the drafter's own first draft, and in the
         // draft's place the token that followed last time when the drafter missed it then.
         let mut opened: Vec<Option<(u32, u32)>> = vec![None; group.len()];
         if let Some(seen) = self.openings.as_ref() {
-            for ((&index, (drafts, _)), opened) in group.iter().zip(&mut drafted).zip(&mut opened) {
+            for (((&index, (drafts, _)), opened), echo) in
+                group.iter().zip(&mut drafted).zip(&mut opened).zip(&echoes)
+            {
                 let seq = &self.seqs[index];
-                if seq.pos != seq.prompt_len || seq.constraint.is_some() {
+                if seq.pos != seq.prompt_len || seq.constraint.is_some() || echo.is_some() {
                     continue;
                 }
                 let Some(&own) = drafts.first() else {
@@ -3918,7 +4049,14 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         let chains: Vec<Vec<f64>> = group
             .iter()
             .zip(&drafted)
-            .map(|(&index, (_, probs))| self.seqs[index].policy.chain(probs))
+            .zip(&echoes)
+            .map(|((&index, (_, probs)), echo)| {
+                let seq = &self.seqs[index];
+                match (echo, seq.echoes.as_ref()) {
+                    (Some((echo, _)), Some(echoes)) => echoes.chain(echo),
+                    _ => seq.policy.chain(probs),
+                }
+            })
             .collect();
         let model = super::spec::batch_step_cost();
         let depths = share_rows(&chains, R_MAX - group.len(), floor, model);
@@ -3941,7 +4079,9 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             (t1 - t0).as_secs_f64() * 1e3,
             t1.elapsed().as_secs_f64() * 1e3,
         );
-        for ((&index, (drafts, probs)), seg) in group.iter().zip(&drafted).zip(&segs) {
+        for (((&index, (drafts, probs)), seg), echo) in
+            group.iter().zip(&drafted).zip(&segs).zip(&echoes)
+        {
             let depth = seg.n - 1;
             let seq = &mut self.seqs[index];
             let pos = seq.pos;
@@ -3949,7 +4089,14 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             while m < depth && drafts[m] == picks[seg.row0 + m].0 {
                 m += 1;
             }
-            seq.policy.observe(probs, depth, m);
+            match (echo, seq.echoes.as_mut()) {
+                (Some((echo, _)), Some(echoes)) => {
+                    echoes.observe(echo.matched, depth, m);
+                    seq.echoed.0 += 1;
+                    seq.echoed.1 += m;
+                }
+                _ => seq.policy.observe(probs, depth, m),
+            }
             seq.steps += 1;
             seq.accepted += m;
             seq.reach(depth, m);
@@ -4535,8 +4682,14 @@ mod tests {
             }
         }
         // The split-off chunk's layer 0 runs every row and its last layer skips the most.
-        assert_eq!(stair_skip(40_000 - warm, 40_000 - warm as isize, 0, room, warm), 0);
-        assert_eq!(stair_skip(40_000 - warm, 40_000 - warm as isize, 18, room, warm), room);
+        assert_eq!(
+            stair_skip(40_000 - warm, 40_000 - warm as isize, 0, room, warm),
+            0
+        );
+        assert_eq!(
+            stair_skip(40_000 - warm, 40_000 - warm as isize, 18, room, warm),
+            room
+        );
         // A short prompt's early decoder layers have nothing to skip.
         assert_eq!(stair_skip(0, 1_500 - warm as isize, 8, room, 1_500), 0);
     }

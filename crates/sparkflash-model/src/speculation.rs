@@ -282,6 +282,181 @@ impl DepthPolicy {
     }
 }
 
+/// The tokens an earlier occurrence must share with the history's end before [Echoes] copies
+/// what followed it.
+pub const ECHO_GRAM: usize = 8;
+/// The most drafts an echo offers: the verify's rows past the anchor that the step's counters
+/// (sixteen draft positions) and the drafter seed rows hold.
+pub const ECHO_MOST: usize = 15;
+/// The drafter's share of a step (ms), which a step that verifies an echo does not run: 3.12 ms
+/// of a 34.7 ms c=1 step at the recorded operating point (docs/decode-math.tex, Proposal 10).
+pub const ECHO_DRAFT_MS: f64 = 3.12;
+/// The match lengths the continuation estimate counts in: [ECHO_GRAM].., 16.., 32...
+const ECHO_EDGES: [usize; 2] = [16, 32];
+/// The longest match measured; a longer one counts in the last bin.
+const ECHO_LOOKBACK: usize = 64;
+/// The prior continuation probability of an echo and its pseudo-count. Replies that quote,
+/// edit or extract from their prompt continued an 8-token match 0.84-0.99 of the time, open prose
+/// 0.5-0.77 (13 production replies, 2026-12-11); the prior sits between and the sequence's own
+/// echoes take over after a few steps.
+const ECHO_PRIOR: f64 = 0.8;
+const ECHO_PRIOR_COUNT: f64 = 4.0;
+
+/// A copied continuation: the tokens that followed the history's end where it occurred before.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Echo {
+    /// The tokens that followed the earlier occurrence, at most the asked-for number.
+    pub tokens: Vec<u32>,
+    /// How many tokens the earlier occurrence shares with the history's end ([ECHO_GRAM] or
+    /// more, measured up to 64).
+    pub matched: usize,
+}
+
+/// A second source of drafts beside the drafter: when the history's last [ECHO_GRAM] tokens
+/// occurred before (in the prompt or the reply), the tokens that followed their latest earlier
+/// occurrence. Replies that quote, edit or extract repeat their context, and a copied chain runs
+/// deeper than the drafter's at no drafting cost.
+///
+/// An echo is a draft like any other, kept only as far as the verify rows pick it, so it moves
+/// acceptance and never an emitted token. Every input is the sequence's tokens and its own echoes'
+/// acceptances, the same on every rank, so every rank copies the same chain.
+///
+/// The index maps a hash of every [ECHO_GRAM] tokens of the history to the position after their
+/// latest occurrence; a hash collision is caught by comparing the tokens, and costs a miss.
+#[derive(Debug, Clone, Default)]
+pub struct Echoes {
+    ends: std::collections::HashMap<u64, u32, std::hash::BuildHasherDefault<GramHasher>>,
+    /// The history positions below which every gram's end is in `ends`.
+    indexed: usize,
+    continued: [f64; ECHO_EDGES.len() + 1],
+    seen: [f64; ECHO_EDGES.len() + 1],
+}
+
+impl Echoes {
+    /// The continuation of the history `tokens` (its last token the anchor of the step) at its
+    /// latest earlier occurrence, at most `most` tokens: None when its last [ECHO_GRAM] tokens
+    /// did not occur before. Positions holding `skip` (an image span's placeholder) are never
+    /// matched or copied. Learns every gram of the history first.
+    pub fn find(&mut self, tokens: &[u32], most: usize, skip: u32) -> Option<Echo> {
+        let len = tokens.len();
+        // A gram whose end is the history's end has nothing after it yet: grams end below it.
+        for end in self.indexed.max(ECHO_GRAM)..len {
+            let gram = &tokens[end - ECHO_GRAM..end];
+            if !gram.contains(&skip) {
+                self.ends.insert(gram_hash(gram), end as u32);
+            }
+        }
+        self.indexed = self.indexed.max(len);
+        if len <= ECHO_GRAM || most == 0 {
+            return None;
+        }
+        let gram = &tokens[len - ECHO_GRAM..];
+        let end = *self.ends.get(&gram_hash(gram))? as usize;
+        if tokens[end - ECHO_GRAM..end] != *gram {
+            return None;
+        }
+        let matched = (ECHO_GRAM..ECHO_LOOKBACK.min(end))
+            .take_while(|&back| tokens[end - back - 1] == tokens[len - back - 1])
+            .count()
+            + ECHO_GRAM;
+        let copied: Vec<u32> = tokens[end..len.min(end + most)]
+            .iter()
+            .copied()
+            .take_while(|&token| token != skip)
+            .collect();
+        (!copied.is_empty()).then_some(Echo {
+            tokens: copied,
+            matched,
+        })
+    }
+
+    /// The estimated probability that an echo of a `matched`-token match goes on one more token,
+    /// given that it went on so far: the prior, then the sequence's own echoes of that length.
+    #[must_use]
+    pub fn continues(&self, matched: usize) -> f64 {
+        let b = Self::bin(matched);
+        (self.continued[b] + ECHO_PRIOR * ECHO_PRIOR_COUNT) / (self.seen[b] + ECHO_PRIOR_COUNT)
+    }
+
+    /// How many of `echo`'s tokens to verify in place of drafting, 0 to draft: the depth d that
+    /// maximises the expected tokens of the step less what the step costs at the drafter's rate,
+    ///
+    ///   1 + p + ... + p^d  -  rate * (cost.ms(d) - [ECHO_DRAFT_MS]),
+    ///
+    /// when that is positive - that is, when the echo's tokens per ms beat the drafter's
+    /// (`rate`, [DepthPolicy::rate_tokens_per_ms]). The parametric rule of the decode-math
+    /// document's Proposal 10, on the depth policy's own cost model.
+    #[must_use]
+    pub fn depth(&self, echo: &Echo, cost: StepCost, rate: f64) -> usize {
+        let p = self.continues(echo.matched);
+        let (mut best, mut best_score, mut tokens, mut chain) = (0usize, 0.0f64, 1.0f64, 1.0f64);
+        for d in 1..=echo.tokens.len() {
+            chain *= p;
+            tokens += chain;
+            let score = tokens - rate * (cost.ms(d) - ECHO_DRAFT_MS);
+            if score > best_score {
+                (best, best_score) = (d, score);
+            }
+        }
+        best
+    }
+
+    /// The probability that echo tokens 0..=j are all kept, for each of `echo`'s tokens: the
+    /// chain a shared step's row share weighs, as [DepthPolicy::chain] is for drafts.
+    #[must_use]
+    pub fn chain(&self, echo: &Echo) -> Vec<f64> {
+        let p = self.continues(echo.matched);
+        (1..=echo.tokens.len())
+            .scan(1.0f64, |chain, _| {
+                *chain *= p;
+                Some(*chain)
+            })
+            .collect()
+    }
+
+    /// A step verified `depth` tokens of an echo of a `matched`-token match and kept the first
+    /// `kept`: each kept token went on, and the first one not kept (when verified) did not.
+    pub fn observe(&mut self, matched: usize, depth: usize, kept: usize) {
+        let b = Self::bin(matched);
+        self.continued[b] += kept.min(depth) as f64;
+        self.seen[b] += (kept + 1).min(depth) as f64;
+    }
+
+    fn bin(matched: usize) -> usize {
+        ECHO_EDGES
+            .iter()
+            .take_while(|edge| matched >= **edge)
+            .count()
+    }
+}
+
+/// FNV-1a over a gram's tokens: the key of [Echoes]'s index, compared token by token on a hit.
+fn gram_hash(gram: &[u32]) -> u64 {
+    gram.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, &token| {
+        (hash ^ u64::from(token)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// The identity hasher for keys that are already hashes ([gram_hash]).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GramHasher(u64);
+
+impl std::hash::Hasher for GramHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = value;
+    }
+}
+
 /// The most first tokens [Openings] remembers.
 const OPENINGS: usize = 64;
 
@@ -443,5 +618,72 @@ mod tests {
         assert!((policy.rate_tokens_per_ms() - 3.0 / 33.0).abs() < 1e-12);
         assert!(policy.calibrated_prob(0.85) > 0.85);
         assert!(policy.calibrated_prob(0.40) < 0.40);
+    }
+    #[test]
+    fn an_echo_copies_what_followed_the_latest_earlier_occurrence() {
+        let mut echoes = Echoes::default();
+        // 1..=10 twice with different continuations, then the gram again: the latest one wins.
+        let mut tokens: Vec<u32> = (1..=10).chain([50, 51]).collect();
+        tokens.extend((1..=10).chain([60, 61, 62]));
+        tokens.extend(3..=10);
+        let echo = echoes
+            .find(&tokens, 4, u32::MAX)
+            .expect("the gram occurred before");
+        assert_eq!(echo.tokens, vec![60, 61, 62, 3]);
+        assert_eq!(echo.matched, 8);
+        // Asked again one token on (the history grew by what the step kept), it follows on.
+        tokens.push(60);
+        let echo = echoes.find(&tokens, 2, u32::MAX).expect("still matched");
+        assert_eq!((echo.tokens, echo.matched), (vec![61, 62], 9));
+        // A history whose end never occurred before has no echo.
+        tokens.push(99);
+        assert_eq!(echoes.find(&tokens, 4, u32::MAX), None);
+    }
+
+    #[test]
+    fn an_echo_never_matches_or_copies_a_placeholder() {
+        let mut echoes = Echoes::default();
+        let skip = u32::MAX;
+        let mut tokens: Vec<u32> = (1..=8).chain([7, skip, 9]).collect();
+        tokens.extend(1..=8);
+        let echo = echoes.find(&tokens, 4, skip).expect("matched");
+        assert_eq!(echo.tokens, vec![7], "the copy stops at the placeholder");
+        let mut placeholders = vec![skip; 12];
+        placeholders.extend([skip; 8]);
+        assert_eq!(Echoes::default().find(&placeholders, 4, skip), None);
+    }
+
+    #[test]
+    fn an_echo_is_verified_only_while_it_beats_the_drafter() {
+        let cost = StepCost {
+            step_ms: 27.0,
+            row_ms: 4.0,
+            prior_tokens_per_ms: 0.06,
+        };
+        let echo = Echo {
+            tokens: (0..ECHO_MOST as u32).collect(),
+            matched: 40,
+        };
+        let mut echoes = Echoes::default();
+        // A drafter at 3 tokens a 39 ms step (0.077/ms): the prior 0.8 echo beats it, deeper.
+        let start = echoes.depth(&echo, cost, 3.0 / 39.0);
+        assert!(start >= 4, "depth {start}");
+        // A sequence whose echoes keep every token verifies them deeper still.
+        for _ in 0..40 {
+            echoes.observe(40, 10, 10);
+        }
+        assert!(echoes.depth(&echo, cost, 3.0 / 39.0) > start);
+        // A drafter at 6 tokens a 47 ms step against echoes that go on half the time: draft.
+        let mut poor = Echoes::default();
+        for _ in 0..40 {
+            poor.observe(40, 4, 1);
+        }
+        assert!(poor.continues(40) < 0.6);
+        assert_eq!(poor.depth(&echo, cost, 6.0 / 47.0), 0);
+        // The bins are by match length: the short matches' record is their own.
+        assert!((poor.continues(8) - ECHO_PRIOR).abs() < 1e-12);
+        let chain = echoes.chain(&echo);
+        assert_eq!(chain.len(), ECHO_MOST);
+        assert!(chain.windows(2).all(|pair| pair[1] < pair[0]));
     }
 }

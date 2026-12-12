@@ -442,6 +442,15 @@ there that time. It replaces one proposal with another; the verify row for it is
 the acceptance loop is the one every draft goes through. Gate: the `verdict` rule above (a
 drafted turn's ids equal the plain turn's).
 
+### `speculation.echoes`
+
+Read at `crates/sparkflash-forward/src/tp4_forward/batch.rs` (`Echoes`). On, a decoding sequence
+whose last eight tokens occurred earlier in its prompt or reply may verify the tokens that followed
+that occurrence in place of the drafter's drafts, when the copy is expected to beat the drafter's
+rate. It replaces one proposal chain with another; the verify rows are the target's, and the
+acceptance loop is the one every draft goes through. Gate: the `verdict` rule above (a drafted
+turn's ids equal the plain turn's).
+
 ### `speculation.dspark_k`
 
 Read at `crates/sparkflash-deepseek-forward/src/tp4_forward.rs:17214`. It is the number of

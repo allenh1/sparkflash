@@ -375,6 +375,11 @@ pub struct SpeculationProfile {
     /// reply's first step, when the drafter's own first draft missed there last time (unset: on).
     /// A draft is verified whoever offers it, so this moves acceptance, never an emitted token.
     pub opening_memo: Option<bool>,
+    /// Verify the tokens that followed an earlier occurrence of the history's end in place of the
+    /// drafter's, when that copy is expected to beat the drafter ([crate::speculation::Echoes];
+    /// unset: off). A copied token is verified as any draft is, so this moves acceptance, never an
+    /// emitted token.
+    pub echoes: Option<bool>,
 }
 
 /// Which kernel the drafter's head logits take.
@@ -920,6 +925,7 @@ pub const ENV_OVERRIDES: &[(&str, &str)] = &[
     ("SPARKFLASH_DRAFTER", "speculation.drafter"),
     ("SPARKFLASH_DRAFT_WINDOW", "speculation.draft_window"),
     ("SPARKFLASH_SPEC_OPENING", "speculation.opening_memo"),
+    ("SPARKFLASH_SPEC_ECHOES", "speculation.echoes"),
     ("SPARKFLASH_PROF", "diagnostics.profile"),
     ("SPARKFLASH_SEQUENCE_PARALLEL", "sequence.parallel"),
     ("SPARKFLASH_PLAN_THREADS", "plan.threads"),
@@ -1209,6 +1215,7 @@ const BOOL_FIELDS: &[(&str, BoolField)] = &[
     ("speculation.opening_memo", |p| {
         &mut p.speculation.opening_memo
     }),
+    ("speculation.echoes", |p| &mut p.speculation.echoes),
     ("sequence.parallel", |p| &mut p.sequence.parallel),
     ("sequence.overlap", |p| &mut p.sequence.overlap),
     ("diagnostics.profile", |p| &mut p.diagnostics.profile),
