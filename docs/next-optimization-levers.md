@@ -1445,3 +1445,21 @@ Built on `levers/p2-seam-split` (`cf4a3fa9`, binary `706d815fb546`, cubins `3d74
 - **Verdict:** kept. It is `+0.3` to `+0.7%` on every reply, above both off arms each time, which is
   the `0.5-0.8%` the kill test and the coefficient map's cost predicted. Production runs it with
   the switch on (binary `706d815fb546`; rollback: the `P1` build, `/tmp/deploy-p1-cmds.sh`).
+
+## The Night's Full Battery (`2026-12-12`, jackson)
+
+The deployed tip (`44f3841b`) ran the whole workspace's tests with the forward's CUDA and RDMA
+features: 217 suites passed and 9 failed.
+- **The stack's own**, fixed in `e164fb1f`:
+  - `P4`'s certified scorer moved the `ref_select` handle's position.
+  - `P1`'s scale-records instance stated bf16 under an MxFp4 mask.
+  - The baseline manifest did not name `P4`'s and `P1`'s new symbols.
+  - Six rebuilt cubins were not yet in the kernel baseline. Every membar count is unchanged.
+  - `P5`'s segment was a shape literal.
+  - Four lever kernels are loaded by name past the lookup exemptions.
+  - After the fix each of these targets passes, and clippy shows no errors.
+- **Red at the stack's base as well** (m7/main `0992eaed`, the same targets rerun there):
+  - `serve_http`'s 8 (the drain test among them);
+  - the engine boundary's layer-17 `wo_a` delta;
+  - web's three fit and HF tests;
+  - the forward's source inventory. Its counts at the tip are the base's line for line.
