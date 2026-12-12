@@ -549,7 +549,7 @@ __device__ __forceinline__ void or_seam_partials_rb(const float *stream_all, con
                                                     const uint32_t rank = 0u, const uint32_t world = 1u,
                                                     const float *__restrict__ hc_base = nullptr,
                                                     const float *__restrict__ hc_scale = nullptr,
-                                                    const uint32_t gather_stride = 0u, const uint32_t iterations = 0u,
+                                                    const uint64_t gather_stride = 0u, const uint32_t iterations = 0u,
                                                     const float norm_eps = 0.0f, const float hc_eps = 0.0f) {
     static_assert(!SPLIT_IN || (POST && RANKS), "the split's mixes come through the rank exchange");
     OPT_PDL_LAUNCH();
@@ -574,7 +574,9 @@ __device__ __forceinline__ void or_seam_partials_rb(const float *stream_all, con
             w[r] = __ldg(fn_w + (uint64_t)r * OR_S_WIDTH + index);
     }
     OPT_PDL_WAIT();
-    const uint64_t peer_stride = SPLIT_IN ? (uint64_t)gather_stride : (uint64_t)rows * OR_S_HIDDEN;
+    // gather_stride is a 64-bit parameter on purpose: as a uint32_t, nvcc 13.0 (sm_121a) folded
+    // gather_all + 2 * gather_stride into a 32-bit uniform add that dropped the pointer's high half.
+    const uint64_t peer_stride = SPLIT_IN ? gather_stride : (uint64_t)rows * OR_S_HIDDEN;
     if constexpr (SPLIT_IN) {
         // The last RB warps (the first two sum the ranks' rows below): warp WARPS - 1 - j maps row j.
         const uint32_t j = OR_S_WARPS - 1u - warp;
@@ -805,7 +807,7 @@ __device__ __forceinline__ void or_seam_partials_rb(const float *stream_all, con
         const uint32_t native_bf16, const uint32_t in_pre_stride, const uint32_t mix_stride,             \
         const uint32_t rows, const uint32_t rank, const uint32_t world,                                  \
         const float *__restrict__ hc_base, const float *__restrict__ hc_scale,                           \
-        const uint32_t gather_stride, const uint32_t iterations, const float norm_eps,                   \
+        const uint64_t gather_stride, const uint32_t iterations, const float norm_eps,                   \
         const float hc_eps) {                                                                            \
         or_seam_partials_rb<RB, true, true, true, OUT>(                                                  \
             residual_all, in_pre_all, fn_w, nullptr, partials_all, row_buf_all, mix_all, nullptr,       \
