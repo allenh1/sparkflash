@@ -1,0 +1,3201 @@
+% The algebra of the decode path.
+% Plain article class and the AMS packages only, so that a minimal TeX installation builds it:
+%   pdflatex decode-math.tex   (twice, for the cross-references)
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[margin=2.3cm]{geometry}
+\usepackage{amsmath,amssymb,amsthm,amscd,mathtools}
+\usepackage{booktabs,array}
+\usepackage{enumitem}
+\usepackage[colorlinks=true,linkcolor=blue,citecolor=blue,urlcolor=blue]{hyperref}
+
+\theoremstyle{plain}
+\newtheorem{theorem}{Theorem}[section]
+\newtheorem{proposition}[theorem]{Proposition}
+\newtheorem{lemma}[theorem]{Lemma}
+\newtheorem{corollary}[theorem]{Corollary}
+\newtheorem{proposal}{Proposal}
+\theoremstyle{definition}
+\newtheorem{definition}[theorem]{Definition}
+\newtheorem{assumption}[theorem]{Assumption}
+\newtheorem{example}[theorem]{Example}
+\theoremstyle{remark}
+\newtheorem{remark}[theorem]{Remark}
+
+% Sets, categories, formats.
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\Z}{\mathbb{Z}}
+\newcommand{\N}{\mathbb{N}}
+\newcommand{\cat}[1]{\mathbf{#1}}
+\newcommand{\Para}{\cat{Para}}
+\newcommand{\Tok}{\mathsf{Tok}}
+\newcommand{\fmt}[1]{\mathsf{#1}}
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\semR}[1]{[\![ #1 ]\!]_{\R}}
+\newcommand{\semF}[1]{[\![ #1 ]\!]_{\fmt{fl}}}
+\newcommand{\cls}[1]{\textbf{#1}}
+\newcommand{\tagged}[1]{\textsf{[#1]}}
+
+% Operators.
+\DeclareMathOperator{\topk}{top}
+\DeclareMathOperator*{\argmax}{arg\,max}
+\DeclareMathOperator{\softmax}{softmax}
+\DeclareMathOperator{\silu}{silu}
+\DeclareMathOperator{\softplus}{softplus}
+\DeclareMathOperator{\relu}{relu}
+\DeclareMathOperator{\rms}{rms}
+\DeclareMathOperator{\Sink}{Sink}
+\DeclareMathOperator{\vecop}{vec}
+\DeclareMathOperator{\diag}{diag}
+\DeclareMathOperator{\sgn}{sgn}
+\DeclareMathOperator{\clamp}{clamp}
+\DeclareMathOperator{\Rot}{Rot}
+\DeclareMathOperator{\dec}{dec}
+\DeclareMathOperator{\enc}{enc}
+\DeclareMathOperator{\rnd}{rnd}
+\DeclareMathOperator{\Lin}{Lin}
+\DeclareMathOperator{\bytes}{bytes}
+\DeclareMathOperator{\id}{id}
+\DeclareMathOperator{\fwd}{fwd}
+\DeclareMathOperator{\spr}{spread}
+\DeclareMathOperator{\gen}{gen}
+\DeclareMathOperator{\cov}{cov}
+\DeclarePairedDelimiter{\abs}{\lvert}{\rvert}
+\DeclarePairedDelimiter{\norm}{\lVert}{\rVert}
+\DeclarePairedDelimiter{\ceil}{\lceil}{\rceil}
+\DeclarePairedDelimiter{\floor}{\lfloor}{\rfloor}
+\newcommand{\ip}[2]{\langle #1,\,#2\rangle}
+
+% Units. One MB is 10^6 bytes and one GB is 10^9 bytes throughout.
+\newcommand{\MB}{\,\mathrm{MB}}
+\newcommand{\GB}{\,\mathrm{GB}}
+\newcommand{\KB}{\,\mathrm{KB}}
+\newcommand{\us}{\,\mu\mathrm{s}}
+\newcommand{\ms}{\,\mathrm{ms}}
+
+\setlist{leftmargin=2em}
+\setlength{\parskip}{0.35em}
+
+\title{The algebra of the decode path\\[0.4em]
+\large DeepSeek-V4.1-Flash, tensor-parallel over four ranks:\\
+a categorical map, a byte ledger, and ten bandwidth simplifications}
+\author{sparkflash engine notes}
+\date{2026-12-11}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+A decode step of this engine is bound by how many bytes of weights each rank must pull through its
+memory bus, not by arithmetic. This document writes the step down as mathematics, so that the
+question ``which of those bytes are necessary?'' has a precise answer. Part~I sets up the
+language: programs as morphisms with two semantics (exact reals and machine floats), weights as
+parameter objects, quantisers as split idempotents, the four ranks as a biproduct, generation as
+the unfolding of a coalgebra, and a cost functional that counts bytes. Part~II maps every stage of
+the step (stream mixing, attention with its compressor and indexer, the mixture of experts, the
+Engram memory, the head, the drafter) in that language, with the shapes read from the served
+checkpoint. Part~III is the byte ledger and the structural result that follows from it: about
+$84\%$ of the bytes of a step are weight planes whose codes every exact evaluation must read, and
+they are stored within $3\%$ (the experts) and $18\%$ (the dense planes) of their first-order
+entropy. Part~IV proposes ten simplifications. Each is stated as an equation
+between morphisms, proved, assigned an exactness class, priced in bytes from the ledger, and given
+the measurement that would kill it. Part~V lists what was considered and rejected, with the proof
+or the measurement that rejects it. The honest total is small. Two low-risk bit-exact changes
+remove a little over $4\%$ of a step's bytes at short context, and the exact changes together
+remove $7$ to $8\%$ if a seven-bit code for the dense planes survives its kernel benchmark. At
+long context the scan of the index keys, about a sixth of a step's bytes at one million tokens,
+shrinks $7.5$-fold and can then be split over the ranks. Changes on the drafter's side add $1.7$
+to $2.5\%$ if acceptance holds. Nothing here has been built or timed.
+\end{abstract}
+
+\tableofcontents
+
+%======================================================================
+\section{How to read this document}
+%======================================================================
+
+\paragraph{Status of every claim.}
+Numbers and facts carry one of the following tags. Nothing is asserted without one.
+\begin{description}[leftmargin=2em,style=nextline]
+\item[\tagged{checkpoint}] Read from the tensor headers of the served checkpoint (48 files,
+  96{,}085 tensors) on 2026-12-11.
+\item[\tagged{reference}] The reference implementation's arithmetic, as transcribed with line
+  numbers in \code{docs/engine/01-forward-order.md} and \code{docs/architecture/01}--\code{05}.
+\item[\tagged{engine}] Verified in the engine's source on branch \code{levers/m7}
+  (kernels, \code{tp4\_forward/rows.rs}, \code{draft.rs}, the layout file).
+\item[\tagged{record}] Measured earlier and recorded in \code{docs/performance.md} or
+  \code{docs/next-optimization-levers.md}.
+\item[\tagged{measured}] New read-only statistics on the checkpoint, taken for this document on
+  2026-12-11 and collected in Section~\ref{sec:measurements}.
+\item[\tagged{derived}] Arithmetic on the above.
+\item[\tagged{premise}] Not measured. A proposal that rests on a premise says so and names the
+  measurement.
+\end{description}
+Nothing in this document has been built, and no proposal has been run on the cluster. A proposal
+is a proved equation plus an estimate; the estimate is only as good as its premises.
+
+\paragraph{Two naming conventions.}
+``Lever'' identifiers such as ``decode lever D10'' refer to the list in
+\code{docs/next-optimization-levers.md} and are always given with a description. Rulings from the
+decision register are cited by what they decided, with the register number in parentheses.
+
+\paragraph{Exactness classes.}
+Every rewrite of the program is placed in exactly one of four classes, defined in
+Section~\ref{sec:semantics}:
+\cls{B} (the machine semantics is unchanged, bit for bit),
+\cls{R} (the ideal semantics is unchanged; machine results may differ by reassociation, so the
+register's ruling that reorders are allowed with a drift check (D125) applies),
+\cls{C} (a certified shortcut whose observable result is recomputed with the original arithmetic,
+hence bit-identical at the observation), and
+\cls{D} (a change confined to the drafter, which cannot change the emitted tokens at all, by
+Theorem~\ref{thm:spec}).
+
+%======================================================================
+\section{Setting and constants}\label{sec:setting}
+%======================================================================
+
+The machine is four nodes, one GPU each (48 SMs, a 24~MiB L2 cache, $128\GB$ of unified memory
+with a peak stream rate of $273\GB/\mathrm{s}$, of which the expert kernels achieve $194$ to
+$231\GB/\mathrm{s}$ \tagged{record}). The model is served tensor-parallel at world size $W=4$:
+every rank $\rho\in\{0,1,2,3\}$ runs the same program on its own shard of the weights, and the
+ranks meet in \emph{collectives} (exchanges over the network).
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{@{}llr@{}}
+\toprule
+Symbol & Meaning & Value \\
+\midrule
+$d$ & model width & 5120 \\
+$n$ & stream copies (\code{hc\_mult}) & 4 \\
+$L$ & backbone layers; sublayers $M=2L$ & 40; 80 \\
+$V$ & vocabulary & 129{,}280 \\
+$H,\ d_h$ & attention heads; head width & 64; 512 \\
+$d_q$ & query bottleneck (\code{q\_lora\_rank}) & 1280 \\
+$d_\theta$ & rotary dimensions (the last ones of each head) & 64 \\
+$w$ & sliding window of uncompressed keys & 128 \\
+$K$ & selected compressed keys (\code{index\_topk}) & 512 \\
+$G,\ d_g$ & output groups; group output width & 8; 1024 \\
+$H_I,\ d_I$ & indexer heads; indexer head width & 32; 128 \\
+$r_\ell$ & compression ratio of layer $\ell$ & 0 ($\ell\le1$), 2 ($2\le\ell\le19$), 1 ($\ell\ge20$) \\
+$E,\ k$ & routed experts per layer; experts per token & 384; 6 \\
+$d_e$ & expert intermediate width & $2304 = 4\cdot 576 = 4\cdot 18\cdot 32$ \\
+$\lambda,\ c$ & route scale; SwiGLU clamp & 1.5; 10 \\
+$E',\ k'$ & drafter experts per stage; per token & 128; 3 \\
+\bottomrule
+\end{tabular}
+\caption{Constants of the served model \tagged{checkpoint}, \tagged{reference}.}
+\label{tab:constants}
+\end{table}
+
+\paragraph{Number formats.}
+$\fmt{f32}$ and $\fmt{bf16}$ are the IEEE binary32 format and its 16-bit truncation.
+$\fmt{e4m3}$ is the 8-bit float (sign, four exponent bits, three mantissa bits; largest magnitude
+448). $\fmt{e2m1}$ is the 4-bit float with magnitudes
+$\{0,\tfrac12,1,\tfrac32,2,3,4,6\}$. $\fmt{e8m0}$ is an 8-bit power-of-two scale. A
+\emph{block-scaled} tensor stores a plane of codes and a plane of scales, one scale per block of
+codes; its value is $\dec(\text{code})\cdot\text{scale}$. Throughout, ``FP8'' means $\fmt{e4m3}$
+codes with $\fmt{e8m0}$ scales and ``FP4'' means $\fmt{e2m1}$ codes with the scale format stated.
+
+%======================================================================
+\part{The language}
+%======================================================================
+
+\section{Programs, two semantics, and four exactness classes}\label{sec:semantics}
+
+\subsection{The syntactic category}
+
+Fix a signature $\Sigma$ whose sorts are typed tensor shapes (for example
+$\fmt{bf16}^{5120}$ or $\fmt{e2m1}^{576\times5120}$) and whose operations are the engine's
+primitive kernels (a quantised matrix-vector product, a norm, a top-$k$, an exchange, and so on).
+Let $\mathcal{P}$ be the free \emph{cartesian} category on $\Sigma$: objects are finite products of
+sorts, and morphisms are string diagrams built from the primitives by sequential composition
+$g\circ f$, parallel composition $f\times g$, the symmetry, the copy map
+$\Delta_A\colon A\to A\times A$ and the discard map $!_A\colon A\to 1$. A decode step is one
+morphism of $\mathcal{P}$. A \emph{rewrite} is a pair of morphisms $p,p'$ of the same type. The
+graphical calculus is sound and complete for this kind of category
+\cite{selinger}: two diagrams that differ by sliding boxes along wires, by copying a box through
+$\Delta$ or by deleting a box before $!$ denote the same morphism in \emph{every} cartesian
+interpretation in which the boxes are interpreted as total deterministic functions. That one
+sentence is the licence for every order change in Part~IV, so we record it.
+
+\begin{lemma}[Laws of a cartesian interpretation]\label{lem:cartesian}
+Let $[\![-]\!]\colon\mathcal{P}\to\cat{Set}$ be a product-preserving functor. For all morphisms
+$f\colon A\to B$ and $g\colon C\to D$ of $\mathcal{P}$:
+\begin{align}
+(f\times \id_D)\circ(\id_A\times g) &= (\id_B\times g)\circ(f\times\id_C)
+   &&\text{(interchange)}\label{eq:interchange}\\
+\Delta_B\circ f &= (f\times f)\circ\Delta_A &&\text{(copy)}\label{eq:copy}\\
+!_B\circ f &= {!_A} &&\text{(discard)}\label{eq:discard}
+\end{align}
+hold after applying $[\![-]\!]$.
+\end{lemma}
+\begin{proof}
+In $\cat{Set}$ with its cartesian product, both sides of \eqref{eq:interchange} send $(a,c)$ to
+$(f(a),g(c))$; both sides of \eqref{eq:copy} send $a$ to $(f(a),f(a))$; both sides of
+\eqref{eq:discard} are the unique map to the one-point set. A product-preserving functor carries
+the structural maps of $\mathcal{P}$ to those of $\cat{Set}$.
+\end{proof}
+
+\subsection{The two interpretations}
+
+\begin{definition}[Machine and ideal semantics]\label{def:semantics}
+The \emph{machine semantics} $\semF{-}\colon\mathcal{P}\to\cat{Set}$ interprets a sort as the
+finite set of bit patterns of its format and a kernel as the function it computes, including the
+order in which it accumulates sums and every rounding it performs. The \emph{ideal semantics}
+$\semR{-}\colon\mathcal{P}\to\cat{Set}$ interprets a sort as the set of real tensors of its shape;
+it interprets additions, multiplications and fused multiply-adds exactly, and it interprets every
+\emph{declared rounding point} (a quantiser, or a cast to the storage type the model's producer
+uses) as the real function ``round to that grid''. Both are product-preserving, so
+Lemma~\ref{lem:cartesian} applies to both.
+\end{definition}
+
+The ideal semantics is not ``the model without quantisation''. The model was trained with its
+quantisers, and the register's ruling that a model keeps its own arithmetic (D124) makes them part
+of the specification. The ideal semantics forgets only what the specification does not fix: the
+rounding of intermediate $\fmt{f32}$ sums, and therefore their order.
+
+\begin{definition}[Exactness classes]\label{def:classes}
+Let $p,p'\colon A\to B$ be morphisms of $\mathcal{P}$.
+\begin{description}[leftmargin=2em]
+\item[Class \cls{B}] $\semF{p}=\semF{p'}$.
+\item[Class \cls{R}] $\semR{p}=\semR{p'}$. Every \cls{B} law of Lemma~\ref{lem:cartesian} is also
+  an \cls{R} law; the converse fails exactly at reassociations of floating-point sums.
+\item[Class \cls{C}] There are an observation $o\colon B\to O$ and a predicate (the
+  \emph{certificate}) $\chi$ on $A$, decidable at run time, such that
+  $\semF{o\circ p}(a)=\semF{o\circ p'}(a)$ whenever $\chi(a)$ holds, and $p'$ falls back to $p$
+  when it does not.
+\item[Class \cls{D}] $p$ and $p'$ differ only inside the proposer of the speculation scheme
+  (Definition~\ref{def:spec}).
+\end{description}
+\end{definition}
+
+\subsection{Weights as parameters: \texorpdfstring{$\Para$}{Para}}
+
+A layer is not a function $X\to Y$ but a function $P\times X\to Y$ together with a point of $P$
+(the weights). The standard way to make such things compose is the $\Para$ construction
+\cite{fong,cruttwell,gavranovic}: a morphism $X\to Y$ of $\Para(\mathcal{C})$ is a pair
+$(P,f\colon P\times X\to Y)$; composition multiplies the parameter objects,
+\[
+(Q,g)\circ(P,f)=\bigl(P\times Q,\ (p,q,x)\mapsto g(q,f(p,x))\bigr),
+\]
+and a \emph{reparametrisation} $r\colon P'\to P$ is a 2-cell
+$(P,f)\Rightarrow(P',f\circ(r\times\id_X))$.
+
+Reparametrisations are the precise meaning of ``representation change''. Storing a weight plane
+in another encoding is a pair of maps $\enc\colon P\to P'$ and $\dec\colon P'\to P$; the kernel
+$f'=f\circ(\dec\times\id)$ reads the new encoding. If $\dec\circ\enc=\id$ on the set of planes
+that actually occur, then $f'(\enc(p),x)=f(p,x)$ in the machine semantics: a \cls{B} rewrite
+whose only effect is on the cost. Proposals~\ref{prop:scale}, \ref{prop:fp8}
+and~\ref{prop:indexkeys} are of this kind.
+
+\subsection{Rows: batching is copying the parameter}
+
+A decode step evaluates $R$ \emph{rows} at once (the positions being verified this step; see
+Section~\ref{sec:coalgebra}). For a kernel $\kappa\colon P\times X\to Y$ its $R$-row version is
+\begin{equation}\label{eq:rowfunctor}
+\kappa^{(R)} \;=\; (\kappa\times\cdots\times\kappa)\circ\sigma\circ(\Delta^{(R)}_P\times\id_{X^R})
+\colon\; P\times X^R\to Y^R ,
+\end{equation}
+where $\Delta^{(R)}_P\colon P\to P^R$ is the $R$-fold copy and $\sigma$ the evident shuffle.
+
+\begin{assumption}[Batch invariance]\label{ass:batch}
+The engine's batched kernels satisfy \eqref{eq:rowfunctor} in the machine semantics: every row of
+an $R$-row launch carries the bits of the corresponding single-row launch. \tagged{engine}: the
+row kernels are written so that ``each row's chain is the single-row kernel's'', and the bit gate
+checks it.
+\end{assumption}
+
+Equation~\eqref{eq:rowfunctor} is why speculation pays on this machine. The copy $\Delta_P$ costs
+no bytes: a kernel that serves $R$ rows reads each weight once. Arithmetic is additive in $R$;
+reading is \emph{idempotent}. The next subsection makes that a definition.
+
+\subsection{The byte functional}\label{sec:bytes}
+
+\begin{definition}[Footprint and bytes]\label{def:bytes}
+An \emph{atom} is one stored byte of a parameter plane. For a kernel $\kappa$ and an input $x$,
+the \emph{footprint} $\Phi(\kappa;x)$ is the set of atoms $\kappa$ reads on $x$. For a program,
+footprints compose as follows:
+\begin{align*}
+\Phi(\kappa^{(R)};x_1,\dots,x_R) &= \textstyle\bigcup_{i}\Phi(\kappa;x_i)
+   &&\text{(one launch: union)}\\
+\bytes(q\circ p;x) &= \bytes(p;x)+\bytes(q;\,p(x)) &&\text{(successive launches: sum)}
+\end{align*}
+and $\bytes(\kappa;x)=\abs{\Phi(\kappa;x)}$.
+\end{definition}
+
+The second rule encodes a fact about the machine, not about mathematics: between two launches that
+touch the same atoms, more than the L2 cache's 24~MiB of other data flows past (one layer's
+footprint is about $150\MB$ per rank), so nothing stays resident and a second launch pays again.
+The first rule is the union because one launch streams its planes once whatever the number of
+rows. Hence $\bytes$ is \emph{sub-additive} under parallel composition and additive under
+sequential composition, and a step's time on rank $\rho$ obeys
+\begin{equation}\label{eq:floor}
+T_\rho \;\ge\; \frac{\bytes_\rho}{\beta},\qquad \beta\le 273\GB/\mathrm{s},
+\end{equation}
+with the step time $T=\max_\rho T_\rho$ because the ranks meet at every collective.
+
+A footprint is \emph{dense} if it does not depend on $x$ (every projection of the attention path)
+and \emph{routed} if it does (the experts a row selects). Dense bytes are independent of $R$;
+routed bytes grow with the number of distinct experts the rows select, which is a coverage
+function of the row set (Section~\ref{sec:ledger}).
+
+\subsection{Exchange rates}\label{sec:rates}
+
+Three resources are spent in a step, and a rewrite usually trades one for another. Their measured
+prices fix the exchange rates used throughout Part~IV.
+\begin{itemize}
+\item \emph{Stream bytes.} $1\MB$ costs $3.7$ to $4.9\us$ ($273$ down to $204\GB/\mathrm{s}$)
+  \tagged{record}.
+\item \emph{A collective round.} $25\us$ of arrival wait at one stream with a $38\KB$ payload; of
+  this about $2\us$ is transfer and the rest doorbell, wake-up and completion latency. The
+  marginal payload rate is $6.2\GB/\mathrm{s}$. With its fences a round is recorded at about
+  $33\us$ \tagged{record}. A round is therefore worth $5$ to $9\MB$ of stream.
+\item \emph{A kernel launch.} $5$ to $7\us$ at the least \tagged{record}, worth $1$ to $2\MB$.
+\end{itemize}
+A step has about $90$ rounds \tagged{record}: two per layer (eighty), and a dozen or so for the
+Engram projections, the head, the embedding and the drafter.
+
+%======================================================================
+\section{Quantisers are split idempotents with a small symmetry group}\label{sec:quant}
+%======================================================================
+
+\subsection{Split idempotents}
+
+Every quantiser of the model has the same shape. There is a finite set $F$ of codes (a code plane
+and a scale plane), a decoding $\iota\colon F\to\R^m$ and an encoding $\varrho\colon\R^m\to F$ with
+$\varrho\circ\iota=\id_F$. The quantiser is $q=\iota\circ\varrho\colon\R^m\to\R^m$. It is
+idempotent, $q\circ q=q$, and $(F,\iota,\varrho)$ is a \emph{splitting} of it: $F$ is the retract
+through which $q$ factors,
+\[
+\begin{CD}
+\R^m @>{\varrho}>> F @>{\iota}>> \R^m ,
+\end{CD}
+\qquad \varrho\circ\iota=\id_F ,\qquad \iota\circ\varrho=q .
+\]
+Two consequences are used repeatedly.
+\begin{itemize}
+\item \emph{Store the retract, not its image.} Any value known to lie in the image of $q$ can be
+  kept as its code in $F$ and decoded on use without changing a bit, because
+  $\iota\circ\varrho$ is the identity on the image. $F$ is the smallest faithful container: this is
+  the register's rule that a value is stored no wider than its producer made it.
+\item \emph{$q$ is not linear}, so linear algebra cannot be pushed through it. The exact extent of
+  what \emph{can} be pushed through is Proposition~\ref{prop:stabiliser}.
+\end{itemize}
+
+The model's quantisers \tagged{reference}, with $a=\max_i\abs{x_i}$ over the block:
+\begin{align*}
+Q^{8}_{32} &: \text{blocks of 32, $\fmt{e4m3}$ codes, scale } 2^{\ceil{\log_2(\max(a,10^{-4})/448)}}
+   && \text{(activation of every quantised product; window keys)}\\
+Q^{4}_{32} &: \text{blocks of 32, $\fmt{e2m1}$ codes, scale } 2^{\ceil{\log_2(a/6)}}
+   && \text{(indexer keys and queries)}\\
+Q^{4}_{16} &: \text{blocks of 16, $\fmt{e2m1}$ codes, scale } \rnd_{\fmt{e4m3}}(a/6)
+   && \text{(compressed keys)}
+\end{align*}
+and the weight planes: FP8 with one $\fmt{e8m0}$ scale per $32\times32$ block (dense projections
+and the shared expert); FP4 with one $\fmt{e8m0}$ scale per output row and 32 input columns
+(routed and drafter experts) \tagged{checkpoint}.
+
+A quantised linear map with weight plane $W$ is written
+\begin{equation}\label{eq:lin}
+\Lin_W(x) \;=\; \widetilde W\cdot Q^{8}_{32}(x),\qquad \widetilde W=\iota(W),
+\end{equation}
+where the product is accumulated in $\fmt{f32}$ in the kernel's fixed order and the result is cast
+to the type the reference returns. Every quantised product quantises \emph{its own} input: the
+routed experts are FP4 weights against FP8 activations \tagged{reference}.
+
+\subsection{What commutes with a quantiser}
+
+\begin{proposition}[Stabiliser of a power-of-two block quantiser]\label{prop:stabiliser}
+Let $q$ be $Q^{4}_{32}$ or $Q^{8}_{32}$ on $\R^m$, with blocks $B_1,\dots,B_t$, and ignore exponent
+overflow.
+\begin{enumerate}[label=(\alph*)]
+\item $q$ commutes with every \emph{block-monomial} map: $q(Dx)=D\,q(x)$ and $q(\Pi x)=\Pi\,q(x)$,
+  where $D$ is diagonal with entries $\pm2^{k_j}$, the exponent $k_j$ constant on each block, and
+  $\Pi$ is a permutation that maps every block onto a block.
+\item Conversely, if $M$ is an invertible linear map with $q\circ M=M\circ q$ on all of $\R^m$,
+  then $M$ is monomial with entries $\pm 2^{k}$: every row and every column of $M$ has exactly one
+  non-zero entry, and it is a signed power of two.
+\end{enumerate}
+\end{proposition}
+\begin{proof}
+(a) The scale of a block is a function of $\max_i\abs{x_i}$ over the block, which is invariant
+under signs and under permutations inside the block, is carried along by a permutation of whole
+blocks, and is multiplied by $2^{k}$ when the block is. Rounding to nearest with ties to even is an
+odd function and commutes with exact multiplication by a power of two. Hence each code is carried
+to the corresponding code.
+
+(b) Write $S\subset\R$ for the set of values a single coordinate can take in the image of $q$. For
+$Q^4_{32}$, $S=\{0\}\cup\{\pm2^{a},\pm3\cdot2^{a}:a\in\Z\}$; for $Q^8_{32}$,
+$S=\{0\}\cup\{\pm o\cdot2^{a}: o \text{ odd},\ 1\le o\le15,\ a\in\Z\}$. Let $G=\{x:q(x)=x\}$ be
+the fixed-point set. If $x\in G$ then $q(Mx)=M q(x)=Mx$, so $M(G)\subseteq G$, and every
+coordinate of a point of $G$ lies in $S$.
+
+\emph{Entries are signed powers of two.} For $c\in S$ and a unit vector $e_j$, the point $c\,e_j$
+lies in $G$ (its block has one non-zero entry, whose mantissa after scaling is representable).
+Therefore $c\,M_{ij}\in S$ for every $c\in S$. Taking $c=1$ gives $M_{ij}\in S$. For $Q^4_{32}$,
+taking $c=3$ excludes $M_{ij}=\pm3\cdot2^{a}$, because $9\cdot2^{a}\notin S$. For $Q^8_{32}$,
+taking $c=15$ forces the odd part $o$ of $M_{ij}$ to satisfy $15\,o\le15$, so $o=1$. In both
+cases $M_{ij}\in\{0\}\cup\{\pm2^{a}\}$.
+
+\emph{At most one entry per row.} Suppose row $i$ has non-zero entries
+$M_{ij}=\epsilon\,2^{a}$ and $M_{ik}=\epsilon'\,2^{b}$ with $j\neq k$ and $b\ge a$. Let $s=2$ for
+$Q^4_{32}$ and $s=4$ for $Q^8_{32}$, and put
+\[
+x \;=\; \epsilon\,2^{-a}\,e_j \;+\; \epsilon'\,2^{-b}\,2^{\,b-a+s}\,e_k .
+\]
+The two non-zero coordinates of $x$ have ratio $2^{s}$ (4, respectively 16), so they are jointly
+representable with one block scale if $j$ and $k$ share a block, and trivially otherwise; thus
+$x\in G$. But $(Mx)_i = 1+2^{\,b-a+s}$ is an odd integer larger than $3$ (respectively larger
+than $15$), which is not in $S$. So $Mx\notin G$, a contradiction. Since $M$ is invertible, every
+row and every column has exactly one non-zero entry.
+\end{proof}
+
+\begin{corollary}[No linear fold through a quantiser]\label{cor:nofold}
+Let $A,B$ be linear maps and $q$ a quantiser as above. The composite $B\circ q\circ A$ equals
+$B'\circ q\circ A'$ for the reparametrisation $A'=MA$, $B'=BM^{-1}$ only when $M$ is monomial with
+signed power-of-two entries. In particular two linear maps separated by a quantiser cannot be
+merged into one, and a dense linear map cannot be moved from one side of a quantiser to the other,
+in class \cls{B} or in class \cls{R}.
+\end{corollary}
+\begin{proof}
+$B M^{-1} q M A = B q A$ for all $A,B$ requires $M^{-1}qM=q$ on the range of all $A$, which is all
+of $\R^m$; apply Proposition~\ref{prop:stabiliser}(b). The statement holds in class \cls{R} because
+the quantiser is a declared rounding point and is therefore present in the ideal semantics.
+\end{proof}
+
+The corollary closes a whole family of tempting ideas at once (Part~V): folding a norm weight into
+the next projection across the activation quantiser, pre-multiplying two projections of the query
+path, moving the router gate behind the all-reduce by linearity. What remains free is the
+monomial \emph{gauge group} of part~(a), which does not change the number of bytes.
+
+%======================================================================
+\section{Four ranks are a biproduct}\label{sec:biproduct}
+%======================================================================
+
+\subsection{Row splits, column splits, and the one collective}
+
+In the ideal semantics a sharded space is a direct sum
+$\R^{m}=\bigoplus_{\rho=0}^{3}\R^{m/4}$ with injections $\iota_\rho$ and projections $\pi_\rho$
+satisfying
+\begin{equation}\label{eq:biproduct}
+\pi_\rho\iota_{\rho'}=\delta_{\rho\rho'}\,\id,\qquad \textstyle\sum_\rho \iota_\rho\pi_\rho=\id .
+\end{equation}
+The second identity is a \emph{resolution of the identity}; inserting it on one side or the other
+of a linear map $W\colon\R^k\to\R^m$ gives the two ways to shard $W$.
+
+\begin{proposition}[The two splits]\label{prop:splits}
+\begin{enumerate}[label=(\alph*)]
+\item \emph{Row split.} $W=\sum_\rho\iota_\rho(\pi_\rho W)$. Rank $\rho$ computes
+  $\pi_\rho Wx$ from the whole of $x$ and a quarter of the rows of $W$. Reassembly is the
+  canonical isomorphism $\prod_\rho\R^{m/4}\cong\R^m$, a \emph{gather}: it moves bits and performs
+  no arithmetic, so a row split is class \cls{B} with respect to the unsharded kernel.
+\item \emph{Column split.} $W=\sum_\rho (W\iota_\rho)\pi_\rho$. Rank $\rho$ computes
+  $W\iota_\rho(\pi_\rho x)$ from a quarter of $x$ and a quarter of the columns of $W$. Reassembly
+  is the codiagonal $\nabla\colon(\R^m)^4\to\R^m$, a \emph{sum}: an all-reduce. In the machine
+  semantics the result depends on the order of the four-term sum; the engine fixes it (each row's
+  reduce is the single-row order \tagged{engine}), and with the order fixed a column split is
+  again a definite machine function.
+\item \emph{One collective per sublayer.} Let a sublayer be $f=B\circ\varphi\circ A$ with $A$ row
+  split, $B$ column split along the same decomposition of the hidden space
+  $\mathcal{H}=\bigoplus_\rho \mathcal{H}_\rho$, and $\varphi=\bigoplus_\rho\varphi_\rho$ block
+  diagonal. Then
+  \begin{equation}\label{eq:onecollective}
+  f \;=\; \nabla\circ\Bigl(\textstyle\bigoplus_\rho\, B\iota_\rho\circ\varphi_\rho\circ\pi_\rho A\Bigr)\circ\Delta ,
+  \end{equation}
+  with $\Delta$ the four-fold copy of the input. Each rank works inside its own summand from the
+  copy to the codiagonal.
+\end{enumerate}
+\end{proposition}
+\begin{proof}
+(a) and (b) are \eqref{eq:biproduct} composed with $W$ on the left and on the right. For (c),
+$B\varphi A=\sum_{\rho,\rho'}B\iota_\rho\pi_\rho\varphi\iota_{\rho'}\pi_{\rho'}A$ and
+$\pi_\rho\varphi\iota_{\rho'}=\delta_{\rho\rho'}\varphi_\rho$ because $\varphi$ is block diagonal.
+\end{proof}
+
+Equation~\eqref{eq:onecollective} is the shape of both sublayers of this model, and the block
+structure is fine enough for it to hold with the quantisers in place:
+\begin{itemize}
+\item \emph{Attention.} $A$ is the query expansion ($64$ heads, $16$ per rank); $\varphi$ is the
+  attention itself and the grouped output projection ($8$ groups, $2$ per rank), both of which
+  act head by head or group by group; $B$ is the last projection, split by columns.
+\item \emph{Experts.} $A$ is the pair of up-projections; $\varphi$ is the SwiGLU non-linearity
+  followed by the activation quantiser; $B$ is the down-projection. The hidden width splits as
+  $2304=4\cdot576$ and $576=18\cdot32$, so a rank boundary never cuts a quantiser block of $32$
+  and $\varphi$ is block diagonal \emph{including} $Q^8_{32}$.
+\end{itemize}
+
+\begin{corollary}[Two rounds per layer are necessary for this placement]\label{cor:tworounds}
+If no rank holds all columns of the last projection of a sublayer, and the next sublayer consumes
+the output whole, then every exact evaluation needs at least one collective per sublayer.
+\end{corollary}
+\begin{proof}
+The output is $\sum_\rho y_\rho$ with $y_\rho$ depending on columns only rank $\rho$ holds; no
+rank's local data determines it, and the next sublayer's first operation (a norm over all $d$
+coordinates) is not block diagonal.
+\end{proof}
+
+\subsection{What must be replicated, and when replication is right}
+
+Formula~\eqref{eq:onecollective} begins with a copy: the sublayer input is whole on every rank.
+Anything computed \emph{from} that input and consumed by a map that is \emph{not} block diagonal
+(a norm over all coordinates, a top-$k$ over all experts, a Sinkhorn normalisation) must also be
+whole on every rank before it is consumed. There are two ways to get it there.
+
+\begin{proposition}[Replicate or gather]\label{prop:replicate}
+Let $A$ be a linear plane of $\abs{A}$ bytes whose output feeds a map that is not block diagonal.
+\begin{enumerate}[label=(\alph*)]
+\item \emph{Replicate}: every rank reads all of $A$. Cost per rank: $\abs{A}$ bytes.
+\item \emph{Split and gather}: every rank reads a quarter of the rows and the outputs are
+  gathered. Cost per rank: $\abs{A}/4$ bytes and one round.
+\end{enumerate}
+With a round worth $c_{\mathrm{round}}$ bytes (Section~\ref{sec:rates}), (b) is cheaper if and
+only if $\tfrac34\abs{A}>c_{\mathrm{round}}$. If the gather can be carried by a round that already
+exists, $c_{\mathrm{round}}=0$ and (b) is always cheaper.
+\end{proposition}
+
+With $c_{\mathrm{round}}$ between $5$ and $9\MB$, the threshold is $\abs{A}$ between $7$ and
+$12\MB$. Table~\ref{tab:replicate} applies it. The engine's layout agrees with the criterion in
+every row but one, and that row is Proposal~\ref{prop:predictor}.
+
+\begin{table}[ht]
+\centering
+\small
+\begin{tabular}{@{}lrrll@{}}
+\toprule
+Plane (per layer) & $\abs{A}$ & $\tfrac34\abs{A}$ & Engine & Criterion \\
+\midrule
+query bottleneck \code{wq\_a} & $6.55\MB$ & $4.9\MB$ & replicated & replicate (below threshold) \\
+window key \code{wkv} & $2.62\MB$ & $2.0\MB$ & replicated & replicate \\
+router gate & $3.93\MB$ & $2.9\MB$ & replicated & replicate \\
+stream predictor, per seam & $1.97\MB$ & $1.5\MB$ & replicated & \textbf{split: a free round exists} \\
+Engram projection & $157\MB$ & $118\MB$ & split, own round & split \\
+drafter \code{main\_proj} & $78.6\MB$ & $59\MB$ & split, own round & split \\
+\bottomrule
+\end{tabular}
+\caption{Replicate-or-gather for the planes whose consumer is not block diagonal
+\tagged{checkpoint}, \tagged{engine}, \tagged{derived}. The first two rows share an input, so a
+joint split would save $6.9\MB$ for one round: inside the uncertainty of the exchange rate at one
+stream, and a loss at higher concurrency where a round costs $57\us$ \tagged{record}.}
+\label{tab:replicate}
+\end{table}
+
+%======================================================================
+\section{Generation is a coalgebra; speculation is a homomorphism}\label{sec:coalgebra}
+%======================================================================
+
+\subsection{The base machine}
+
+Let $\Tok$ be the vocabulary, $\mathcal{L}$ the set of machine logit vectors and $\mathcal{K}$ the
+set of cache states (rings, compressed stores, index keys, the position). The model is a function
+\[
+\fwd\colon\mathcal{K}\times\Tok\to\mathcal{K}\times\mathcal{L}
+\]
+which consumes one token and returns the updated cache and the logits for the next position. The
+sampler is a family $\sigma_p\colon\mathcal{L}\to\Tok$ indexed by the position; in this engine
+$\sigma_p(\ell)=\argmax_v(\ell_v/\tau+\gamma_{p,v})$, where the Gumbel noise $\gamma_{p,v}$ is a
+function of the request's seed, the position and the token id, and the first maximal index wins.
+So $\sigma_p$ is a \emph{deterministic} function of $(\ell,p)$. On $\mathcal{G}=\mathcal{K}\times\Tok$ define
+\begin{equation}\label{eq:base}
+\beta\colon\mathcal{G}\to\Tok\times\mathcal{G},\qquad
+\beta(\kappa,t)=\bigl(t',(\kappa',t')\bigr),\quad (\kappa',\ell)=\fwd(\kappa,t),\quad
+t'=\sigma_{p(\kappa')}(\ell).
+\end{equation}
+$(\mathcal{G},\beta)$ is a coalgebra for the functor $F(Z)=\Tok\times Z$ on $\cat{Set}$. The final
+$F$-coalgebra is the set $\Tok^{\omega}$ of streams, and the unique homomorphism
+$\gen\colon\mathcal{G}\to\Tok^\omega$ is the generated text \cite{rutten}. Write $\beta^{(j)}$ for
+the $j$-fold iterate, which emits a word of length $j$.
+
+\subsection{The speculative machine}
+
+\begin{definition}[Speculative step]\label{def:spec}
+A \emph{proposal} for a state $g=(\kappa,t)$ is a finite rooted tree $D$ whose non-root nodes are
+labelled by tokens, siblings carrying distinct labels. For a node $v$ with path labels
+$d_1\cdots d_j$ from the root define
+\[
+(\kappa_{v_0},\ell_{v_0})=\fwd(\kappa,t),\qquad
+(\kappa_v,\ell_v)=\fwd(\kappa_{\mathrm{parent}(v)},d_j),\qquad
+y_v=\sigma_{p(\kappa_v)}(\ell_v).
+\]
+The \emph{walk} starts at the root $v_0$ and emits $y_{v_0}$; while the current node $v$ has a
+child labelled $y_v$ it moves to that child $c$ and emits $y_c$. If it stops at $v^\ast$ having
+emitted the word $e\in\Tok^{+}$, the step returns
+$\delta_D(g)=\bigl(e,(\kappa_{v^\ast},y_{v^\ast})\bigr)$. A \emph{proposer} is any function
+that supplies $D$ from whatever it likes (the drafter's weights, the history, a suffix automaton).
+\end{definition}
+
+The rows of a decode step are the nodes of $D$: each row is one application of $\fwd$, and all of
+them are evaluated in one batched pass by \eqref{eq:rowfunctor}.
+
+\begin{theorem}[Lossless speculation]\label{thm:spec}
+For every state $g$ and every proposal $D$, if $\delta_D(g)=(e,g')$ then
+$(e,g')=\beta^{(\abs{e})}(g)$. Consequently the stream obtained by concatenating the words of
+successive speculative steps is $\gen(g)$, whatever the proposer.
+\end{theorem}
+\begin{proof}
+Let $g_0=g$ and $(x_{i+1},g_{i+1})=\beta(g_i)$, so $g_i=(\bar\kappa_i,x_i)$ with $x_0=t$. We show
+by induction on the walk that the $j$-th node $v$ it visits (counting the root as $j=0$) has
+$\kappa_v=\bar\kappa_{j+1}$ and $y_v=x_{j+1}$. For the root,
+$(\kappa_{v_0},\ell_{v_0})=\fwd(\bar\kappa_0,x_0)$ is exactly the computation of $\beta(g_0)$, so
+$\kappa_{v_0}=\bar\kappa_1$ and $y_{v_0}=x_1$. If the walk moves from $v$ to a child $c$, then
+$c$ is labelled $y_v=x_{j+1}$, so $(\kappa_c,\ell_c)=\fwd(\bar\kappa_{j+1},x_{j+1})$ is the
+computation of $\beta(g_{j+1})$, giving $\kappa_c=\bar\kappa_{j+2}$ and $y_c=x_{j+2}$. Hence the
+emitted word is $x_1\cdots x_{\abs e}$ and the final state is
+$(\bar\kappa_{\abs e},x_{\abs e})=g_{\abs e}$. The statement about streams follows because
+$\gen$ is determined by $\beta$.
+\end{proof}
+
+In categorical terms, $\delta_D$ is a coalgebra for $F^{+}(Z)=\Tok^{+}\times Z$, and the theorem
+says it factors through the iterates of $\beta$; composing with the flattening
+$\Tok^{+}\times\Tok^{\omega}\to\Tok^{\omega}$ makes $\gen$ a homomorphism for $\delta_D$ as well.
+The square
+\[
+\begin{CD}
+\mathcal{G} @>{\delta_D}>> \Tok^{+}\times\mathcal{G}\\
+@V{\gen}VV @VV{\id\times\gen}V\\
+\Tok^{\omega} @<<{\text{flatten}}< \Tok^{+}\times\Tok^{\omega}
+\end{CD}
+\]
+commutes for every $D$: the verification is \emph{natural in the proposer}.
+
+\begin{corollary}[Class \cls{D}]\label{cor:classD}
+Any change to the proposer (the drafter's weights or formats, its routing, its vocabulary, its
+depth, the source of proposals) leaves the emitted token stream unchanged in the machine
+semantics. It changes only the lengths $\abs e$ and the cost of a step.
+\end{corollary}
+
+Two machine-level hypotheses are hidden in the proof and are properties of the engine, not of the
+mathematics: Assumption~\ref{ass:batch} (the batched row for node $v$ carries the bits of the
+single application of $\fwd$), and \emph{state locality} (the cache writes of rows the walk does
+not visit leave no trace in $\kappa_{v^\ast}$; the engine writes them to scratch slots
+\tagged{engine}).
+
+\subsection{What a step is worth}
+
+Let $\pi_v$ be the probability that the walk visits node $v$, so $\pi_{v_0}=1$, $\pi$ decreases
+along paths and $\sum_{c\in\mathrm{children}(v)}\pi_c\le\pi_v$ because sibling labels are
+distinct. For a verify set $S$ (a set of nodes closed under taking parents) the expected number of
+emitted tokens is
+\begin{equation}\label{eq:tokens}
+\mathcal{A}(S)=\sum_{v\in S}\pi_v ,
+\end{equation}
+because the walk emits one token per visited node. This function is \emph{modular} (additive) in
+$S$. The throughput of a policy is the ratio
+\begin{equation}\label{eq:throughput}
+\Theta=\frac{\mathbb{E}\,\mathcal{A}}{\mathbb{E}\,T}.
+\end{equation}
+
+\begin{lemma}[Price of a change]\label{lem:price}
+A change that multiplies the expected step time by $(1-s)$ and the expected tokens per step by
+$(1+\alpha)$ raises $\Theta$ if and only if $\alpha>-s$.
+\end{lemma}
+\begin{proof}
+$\Theta'=\Theta\,(1+\alpha)/(1-s)$ and $(1+\alpha)/(1-s)>1\iff\alpha>-s$.
+\end{proof}
+
+At the recorded operating point (one stream, prose) a step takes $T=34.7\ms$, verifies $4.25$ rows
+and emits $a=2.74$ tokens, so $\Theta=0.079$ tokens per millisecond \tagged{record}.
+
+%======================================================================
+\section{Four lemmas used by the proposals}\label{sec:lemmas}
+%======================================================================
+
+\subsection{Slack}
+
+\begin{definition}[Slack]\label{def:slack}
+In the diagram of a step, a box $g$ has \emph{slack across} a collective $c$ if every input of
+$g$ is produced before $c$ starts and every consumer of an output of $g$ also depends on $c$.
+\end{definition}
+
+\begin{lemma}[Slack and pasting]\label{lem:slack}
+Let $g$ have slack across $c$.
+\begin{enumerate}[label=(\alph*)]
+\item Any schedule that runs $g$ between the availability of its inputs and the completion of $c$
+  computes the same machine function (class \cls{B}).
+\item If $g=\gamma\circ\bigl(\prod_\rho g_\rho\bigr)\circ\Delta$ is a row split followed by a
+  gather $\gamma$, then $\gamma$ and $c$ can be performed in one round whose payload is the
+  concatenation of the two payloads (class \cls{B}).
+\end{enumerate}
+\end{lemma}
+\begin{proof}
+(a) is the interchange law \eqref{eq:interchange} applied in $\semF{-}$: $g$ and the boxes between
+its inputs and $c$ act on different wires. (b) A round delivers to every rank the tuple of all
+ranks' payloads; the pair of payloads is a payload, the gather is a projection of the delivered
+tuple (Proposition~\ref{prop:splits}(a)), and the sum $c$ is a function of the other projection.
+\end{proof}
+
+\subsection{Dead boxes}
+
+\begin{lemma}[Discard]\label{lem:discard}
+If on a set of inputs the only consumer of a box $g$ ignores its output, that is, the consumer
+restricted to those inputs factors through $!$, then deleting $g$ on those inputs is class \cls{B}.
+\end{lemma}
+\begin{proof}
+Equation~\eqref{eq:discard} in $\semF{-}$; $g$ is a total function without side effects.
+\end{proof}
+
+\subsection{Certified candidate sets}
+
+\begin{lemma}[Candidates for a top-$k$]\label{lem:candidates}
+Let $s\in\R^{E}$ and let $l,u\in\R^{E}$ satisfy $l_e\le s_e\le u_e$ for all $e$. Let $\theta$ be
+the $k$-th largest entry of $l$ and $C=\{e:u_e\ge\theta\}$. Then, for every tie-breaking rule, the
+top-$k$ set of $s$ is contained in $C$ and equals the top-$k$ set of the restriction $s|_C$ under
+the same rule. If $\phi$ is non-decreasing, the bounds $\phi(l)\le\phi(s)\le\phi(u)$ may be used
+for $\phi(s)$, and adding a known vector to all three preserves them.
+\end{lemma}
+\begin{proof}
+At least $k$ indices have $s_e\ge l_e\ge\theta$, so the $k$-th largest entry of $s$ is at least
+$\theta$. An index outside $C$ has $s_e\le u_e<\theta$, which is strictly below the $k$-th largest
+entry, so no tie-breaking rule can select it. Removing indices that cannot be selected does not
+change the selection among the rest.
+\end{proof}
+
+A \emph{screen} is a cheap computation of $l$ and $u$ (an interval abstraction of the score in the
+sense of abstract interpretation \cite{cousot}). Recomputing $s$ on $C$ with the original kernel
+arithmetic and selecting there reproduces the original selection \emph{and} the original selected
+values bit for bit: class \cls{C} with an observation that is the whole output. The engine already
+uses the pattern twice, for the verifier's head and for the drafter's Markov head
+\tagged{engine}. Its yield is governed by one number, the width $u-l$ relative to the spread of
+the scores.
+
+\subsection{Sums that no order can change}
+
+\begin{lemma}[Exact-sum domain]\label{lem:exactsum}
+Let $t_i=n_i2^{e_i}$ for $i=1,\dots,N$ with integers $n_i$, let $e_{\min}=\min_ie_i$ and suppose
+\begin{equation}\label{eq:exactsum}
+\sum_{i=1}^{N}\abs{n_i}\,2^{\,e_i-e_{\min}}\;\le\;2^{24}
+\end{equation}
+with all exponents in the normal range of binary32. Then every way of adding the $t_i$ in binary32
+(any order, any tree, with or without fused multiply-adds whose products are themselves of this
+form) returns the exact real sum.
+\end{lemma}
+\begin{proof}
+Every partial sum over a subset is an integer multiple of $2^{e_{\min}}$ whose magnitude is at
+most $2^{24}\cdot2^{e_{\min}}$, by \eqref{eq:exactsum} and the triangle inequality. Every such
+number is representable in binary32, whose significand has 24 bits. Rounding to nearest is the
+identity on representable numbers, so by induction on the summation tree no operation rounds.
+\end{proof}
+
+When \eqref{eq:exactsum} holds, a reassociation that would ordinarily be class \cls{R} is class
+\cls{B}. The condition is a certificate that can be checked from scale exponents alone, before
+any arithmetic. It holds for dot products of two FP4 vectors with power-of-two scales and modest
+exponent spread (Proposal~\ref{prop:indexkeys}); it does \emph{not} hold for the expert products,
+where FP8 activations of unrelated scales meet across $5120$ terms.
+
+\subsection{Sensitivity and the entropy floor}
+
+\begin{lemma}[Necessary atoms]\label{lem:necessary}
+Let $f\colon P\times X\to Y$ and let $x\in X$. Call an atom $\alpha$ of $P$ \emph{sensitive at
+$x$} if there are $p,p'\in P$ that differ only in $\alpha$ with $f(p,x)\neq f(p',x)$. Any program
+that computes $f(\cdot,x)$ correctly for all parameters reads every atom that is sensitive at
+$x$. For a quantised linear map \eqref{eq:lin}, every code of every row is sensitive at every $x$
+whose quantised coordinate in that column is non-zero.
+\end{lemma}
+\begin{proof}
+A program that does not read $\alpha$ returns the same output on $p$ and $p'$. For the linear map,
+changing one code changes one term $\widetilde W_{ij}\,Q(x)_j$ of one output coordinate.
+\end{proof}
+
+The lemma bounds the \emph{number} of atoms; the \emph{size} of an atom is bounded by coding
+theory. A code that encodes each symbol separately, with or without an escape to a side table,
+has an average length of at least the first-order entropy of the plane's symbol histogram
+\cite{shannon}. A code that encodes several symbols jointly is bounded by their joint entropy
+instead, which can be lower. For adjacent pairs of expert codes it is $3.883$ bits per code
+against $3.896$ \tagged{measured}, so nothing is to be had there.
+Section~\ref{sec:measurements} measures the first-order entropies: $3.90$ of $4$ bits for the
+expert codes, $6.55$ of $8$ bits for the FP8 codes, and $0.99$ of $8$ bits for the expert scale
+plane. The first is at the floor. The second is above it: Proposal~\ref{prop:fp8} reaches about
+half of that headroom, and the rest is out of reach (Section~\ref{sec:rejected}). The third is
+Proposal~\ref{prop:scale}.
+
+%======================================================================
+\part{The map}
+%======================================================================
+
+This part writes every stage of one row of a decode step as a morphism, in the order in which the
+reference executes it. For each stage we record three things: the function, the parameter planes
+it reads with their sizes per rank, and its \emph{algebraic type} (linear, block diagonal, a global
+reduction, a rounding point), because the type decides which rewrites of Part~IV are available.
+The reference arithmetic is from \code{docs/engine/01-forward-order.md} and
+\code{docs/architecture/01}--\code{05} \tagged{reference}; shapes are from the checkpoint
+\tagged{checkpoint}; the split of each plane over the ranks is from the engine's layout file
+\tagged{engine}.
+
+Two building blocks recur. The \emph{RMS normalisation} with weight $g\in\R^{m}$ is
+\[
+N_g(u)=g\odot u\cdot\bigl(\tfrac1m\textstyle\sum_iu_i^2+\varepsilon_N\bigr)^{-1/2},\qquad
+\varepsilon_N=10^{-20}\ \text{(in the stream predictor and the Engram gate)},
+\]
+a \emph{global reduction} over all $m$ coordinates followed by a diagonal map; its output is cast
+to $\fmt{bf16}$, a declared rounding point. The \emph{quantised linear map} $\Lin_W$ is
+\eqref{eq:lin}.
+
+%----------------------------------------------------------------------
+\section{The stream and its mixers}\label{sec:mhc}
+%----------------------------------------------------------------------
+
+\subsection{The stream object}
+
+The residual stream of one row is not a vector but $n=4$ copies of one:
+\[
+X\in\mathcal{S}=\R^{n}\otimes\R^{d}\cong\R^{4\times5120},\qquad X=(X[0],\dots,X[3]) .
+\]
+The tensor decomposition is the algebraic content of the design. Sublayers (attention, experts)
+act on the feature factor $\R^d$. \emph{Mixers} act on the copy factor $\R^n$. A linear map on one
+factor commutes with a linear map on the other,
+$(M\otimes\id)(\id\otimes L)=(\id\otimes L)(M\otimes\id)$, which is the interchange law
+\eqref{eq:interchange} inside the monoidal category of vector spaces. What does \emph{not} respect
+the decomposition is the predictor below, a functional on the whole of $\mathcal{S}$, and every
+normalisation, a non-linear map of $\R^d$.
+
+There are $M=80$ sublayers, indexed $m=0,\dots,79$; sublayer $2\ell$ is the attention of layer
+$\ell$ and sublayer $2\ell+1$ its expert mixture. Write $X_m$ for the stream entering sublayer
+$m$ and $f_m\colon\R^d\to\R^d$ for the sublayer's map (Sections~\ref{sec:attention}
+and~\ref{sec:moe}).
+
+\subsection{The predictor}
+
+Each sublayer owns a predictor with parameters $F_m\in\fmt{f32}^{24\times20480}$,
+$\beta_m\in\fmt{f32}^{24}$, $s_m\in\fmt{f32}^{3}$ \tagged{checkpoint}. On the flattened stream
+$\vecop X\in\R^{20480}$ it computes, entirely in $\fmt{f32}$,
+\begin{equation}\label{eq:mixes}
+\mu \;=\; F_m\,\vecop X\cdot\Bigl(\tfrac{1}{nd}\norm{\vecop X}^2+\varepsilon_N\Bigr)^{-1/2}\in\R^{24},
+\end{equation}
+one global statistic for the whole stream of the row, and from $\mu$ three coefficient sets
+($\sigma$ is the logistic function, $\varepsilon=10^{-6}$):
+\begin{align}
+a_j &= \sigma\bigl(s_{m,0}\,\mu_j+\beta_j\bigr)+\varepsilon, & j&=0,\dots,3
+   &&\text{(the \emph{pre} mix, a vector in $\R^n$)}\label{eq:pre}\\
+b_j &= 2\,\sigma\bigl(s_{m,1}\,\mu_{4+j}+\beta_{4+j}\bigr), & j&=0,\dots,3
+   &&\text{(the \emph{post} mix, a vector in $\R^n$)}\label{eq:post}\\
+C &= \Sink\bigl(\,[\,s_{m,2}\,\mu_{8+4j+k}+\beta_{8+4j+k}\,]_{j,k}\bigr), & j,k&=0,\dots,3
+   &&\text{(the \emph{comb} mix, a matrix in $\R^{n\times n}$).}\label{eq:comb}
+\end{align}
+$\Sink$ is a fixed schedule of forty normalisation passes: a softmax of every row, the addition of
+$\varepsilon$ to every entry, a column pass $C\leftarrow C\,\diag(\mathbf{1}^{\!\top}C+\varepsilon)^{-1}$,
+and then nineteen times a row pass $C\leftarrow\diag(C\mathbf{1}+\varepsilon)^{-1}C$ followed by a
+column pass \cite{sinkhorn}. The last pass is a column pass, so
+\begin{equation}\label{eq:colstochastic}
+\mathbf{1}^{\!\top}C \;=\; \Bigl(\frac{\sigma_k}{\sigma_k+\varepsilon}\Bigr)_{k}
+\quad\text{with }\sigma_k\text{ the column sums before the last pass:}\quad
+\textstyle\sum_jC_{jk}=1-O(\varepsilon).
+\end{equation}
+Write $P_m\colon\mathcal{S}\to\R^n\times\R^n\times\R^{n\times n}$, $X\mapsto(a,b,C)$ for the
+whole predictor. Its algebraic type: twenty-four linear functionals (the only part that reads
+weights, $1.966\MB$), one global reduction (the norm), and a non-linear map on twenty-four
+numbers (register arithmetic, no bytes).
+
+\subsection{Collapse and expansion}
+
+Two bilinear maps connect the stream with the single vector a sublayer works on:
+\begin{align}
+\text{collapse (\code{hc\_pre})}\colon&& u&=a^{\!\top}X=\sum_ca_c\,X[c]\in\R^d,\label{eq:hcpre}\\
+\text{expansion (\code{hc\_post})}\colon&& X^{+}[k]&=b_k\,y+\sum_jC_{jk}\,X[j],
+\qquad\text{that is}\quad X^{+}=b\otimes y+(C^{\!\top}\otimes\id)\,X .\label{eq:hcpost}
+\end{align}
+
+\subsection{The shifted schedule}
+
+The reference threads the coefficients through the sublayers with a shift of one: the pre mix that
+a predictor produces is used by the \emph{next} sublayer \tagged{reference}. With
+$a_{-1}=(1,0,0,0)$:
+\begin{equation}\label{eq:schedule}
+\begin{aligned}
+(a_m,b_m,C_m)&=P_m(X_m), & u_m&=a_{m-1}^{\!\top}X_m, \\
+y_m&=f_m(u_m), & X_{m+1}&=b_m\otimes y_m+(C_m^{\!\top}\otimes\id)\,X_m ,
+\end{aligned}
+\end{equation}
+and the vector handed to the head is $h=a_{79}^{\!\top}X_{80}$.
+
+\begin{proposition}[Dependency structure of a sublayer]\label{prop:seamdeps}
+In \eqref{eq:schedule}:
+\begin{enumerate}[label=(\alph*)]
+\item $P_m$ and $u_m$ depend only on $X_m$ and $a_{m-1}$, both available when sublayer $m$ starts.
+\item The outputs of $P_m$ have exactly three consumers: $b_m$ and $C_m$ are consumed by the
+  expansion that forms $X_{m+1}$, and $a_m$ by the collapse that forms $u_{m+1}$. All three also
+  consume $y_m$ or $X_{m+1}$, hence depend on the collective of sublayer $m$.
+\item Consequently $P_m$ has slack across the collective of sublayer $m$
+  (Definition~\ref{def:slack}).
+\end{enumerate}
+\end{proposition}
+\begin{proof}
+Read off \eqref{eq:schedule}: $X_{m+1}$ contains $y_m$, which is the output of the sublayer's
+collective by \eqref{eq:onecollective}, and $u_{m+1}=a_m^{\!\top}X_{m+1}$.
+\end{proof}
+
+\begin{proposition}[One-step elimination]\label{prop:eliminate}
+In the ideal semantics,
+\begin{equation}\label{eq:eliminate}
+u_{m+1} \;=\; \ip{a_m}{b_m}\,y_m \;+\; (C_ma_m)^{\!\top}X_m .
+\end{equation}
+\end{proposition}
+\begin{proof}
+$u_{m+1}=a_m^{\!\top}\bigl(b_m\otimes y_m+(C_m^{\!\top}\otimes\id)X_m\bigr)
+=(a_m^{\!\top}b_m)\,y_m+(a_m^{\!\top}C_m^{\!\top}\otimes\id)X_m$.
+\end{proof}
+
+Equation~\eqref{eq:eliminate} says that the next sublayer's input needs only one scalar and one
+vector of $\R^n$ from the predictor. It involves activations only, so it saves no weight bytes;
+we record it because it shows \emph{what forces the engine's two-kernel seam}. The seam between two
+sublayers must compute the collapse $u_{m+1}$, normalise it, and broadcast the norm to every
+coordinate before the first quantised product can start. The norm is a global reduction, so a
+reduce launch and a broadcast launch are needed whatever the predictor does. The predictor is not
+on that critical chain at all, by Proposition~\ref{prop:seamdeps}; this is what
+Proposal~\ref{prop:predictor} exploits.
+
+\begin{remark}[The first seam]\label{rem:firstseam}
+At $m=0$ the four copies are equal, $X_0=\mathbf{1}\otimes e$ with $e$ the token embedding. Then
+$F_0\vecop X_0=\bigl(\sum_cF_0^{(c)}\bigr)e$ with $F_0^{(c)}$ the four column blocks of $F_0$, and
+$X_1[k]=b_k\,y_0+\bigl(\sum_jC_{jk}\bigr)e=b_k\,y_0+(1-O(\varepsilon))\,e$ by
+\eqref{eq:colstochastic}: the Sinkhorn matrix enters the first expansion only through its column
+sums. These are class~\cls{R} identities worth $1.5\MB$ once per step; they are noted for
+completeness and are not proposed.
+\end{remark}
+
+\paragraph{Planes and bytes.} $F_m$: $24\times20480$ $\fmt{f32}$, $1{,}966{,}080$ bytes, whole on
+every rank. Eighty seams: $157\MB$ per step per rank, plus six seams in the drafter
+\tagged{checkpoint}, \tagged{engine}. Narrowing $F$ to $\fmt{bf16}$ was examined and is not
+available: the producer computes \eqref{eq:mixes} in $\fmt{f32}$ from $\fmt{f32}$ weights
+\tagged{record}.
+
+%----------------------------------------------------------------------
+\section{Attention}\label{sec:attention}
+%----------------------------------------------------------------------
+
+Fix a layer $\ell$ and a row at position $p$. The sublayer input is $x=N_{g}(u)\in\fmt{bf16}^{d}$.
+
+\subsection{The query path: a rank-1280 bottleneck}
+
+\begin{align}
+q_r &= N_{g_q}\bigl(\Lin_{W_{qa}}(x)\bigr)\in\R^{d_q}, & W_{qa}&\in\fmt{e4m3}^{1280\times5120}
+   &&\text{(whole, $6.55\MB$)}\label{eq:qr}\\
+q &= \Lin_{W_{qb}}(q_r)\in\R^{H\times d_h}, & W_{qb}&\in\fmt{e4m3}^{32768\times1280}
+   &&\text{(row split, $16$ heads, $10.49\MB$)}\label{eq:q}\\
+\tilde q_h &= \Rot_p(q_h), & h&=1,\dots,64. &&\label{eq:qrot}
+\end{align}
+$\Rot_p$ rotates the last $d_\theta=64$ coordinates of a head by the rotary angles of position $p$
+and leaves the first $448$ alone. It is orthogonal and block diagonal ($2\times2$ blocks), with
+$\Rot_p\Rot_{p'}=\Rot_{p+p'}$: a representation of $(\Z,+)$ on $\R^{d_h}$. The norm in
+\eqref{eq:qr} is the reason $W_{qa}$ is whole on every rank: it is a global reduction over the
+$1280$ outputs (Proposition~\ref{prop:replicate}).
+
+\subsection{Three kinds of key}
+
+The model keeps \emph{one} vector of width $d_h=512$ per attended position, shared by all heads
+and serving as both key and value.
+
+\paragraph{Window keys.} Every layer writes
+\begin{equation}\label{eq:windowkey}
+\kappa_p \;=\; Q^{8}_{32}\Bigl(\Rot_p\bigl(N_{g_{kv}}(\Lin_{W_{kv}}(x))\bigr)\Bigr)\in\R^{512},
+\qquad W_{kv}\in\fmt{e4m3}^{512\times5120}\ \text{(whole, $2.62\MB$)},
+\end{equation}
+into slot $p\bmod w$ of a ring of $w=128$ slots. The stored object is the code of the retract
+(Section~\ref{sec:quant}): $528$ bytes.
+
+\paragraph{Compressed keys.} Layers $2$, $8$, $14$ (ratio $r=2$) and $20$ (ratio $r=1$) are
+\emph{key sources}. With $W^{c}_{kv},W^{c}_{g}\in\fmt{bf16}^{512\times5120}$ (whole, $5.24\MB$
+each; the gate plane exists only where $r=2$), the row computes in $\fmt{f32}$
+\[
+v_p=W^{c}_{kv}\,x,\qquad s_p=W^{c}_{g}\,x ,
+\]
+and when a group of $r$ positions completes, that is when $(p+1)\bmod r=0$, the group
+$\{p-r+1,\dots,p\}$ is pooled coordinate by coordinate with a softmax over the group and
+normalised:
+\begin{equation}\label{eq:compress}
+\lambda_j \;=\; N_{g_c}\Bigl(\sum_{i\in\text{group }j}\softmax_i(s_i)\odot v_i\Bigr),\qquad
+j=\floor{p/r};\qquad \lambda_j=N_{g_c}(v_p)\ \text{when } r=1 .
+\end{equation}
+The stored compressed key is
+\begin{equation}\label{eq:compkey}
+c_j \;=\; Q^{4}_{16}\bigl(\Rot_{jr}(\lambda_j)\bigr)\in\R^{512}\qquad(288\text{ bytes}),
+\end{equation}
+rotated at the first position of its group. Layers between two sources \emph{reuse} the store of
+the last source: layers $3$--$7$ read layer~$2$'s store, and so on.
+
+\paragraph{Index keys.} From the unrotated latent the same four layers publish a second, narrower
+key for the selection:
+\begin{equation}\label{eq:indexkey}
+k_j \;=\; Q^{4}_{32}\Bigl(\Rot_{jr}\bigl(N_{g_k}(W_k\lambda_j)\bigr)\Bigr)\in\R^{d_I},\qquad
+W_k\in\fmt{bf16}^{128\times512},
+\end{equation}
+whose code is $64$ bytes of $\fmt{e2m1}$ nibbles and $4$ scale bytes: $68$ bytes
+\tagged{reference}. The engine's decode path currently keeps $\iota(k_j)$, the decoded image, as
+$128$ $\fmt{f32}$ values: $512$ bytes per key \tagged{engine}.
+
+\subsection{Selection: the indexer}
+
+Eight layers are \emph{index sources}: the four key sources and layers $24,28,32,36$, which
+re-score layer~$20$'s index keys with their own query. An index source computes, from the
+\emph{same} bottleneck $q_r$ as the attention,
+\begin{align}
+q^{I} &= Q^{4}_{32}\Bigl(\Rot_p\bigl(\Lin_{W^{I}_{qb}}(q_r)\bigr)\Bigr)\in\R^{H_I\times d_I},
+ & W^{I}_{qb}&\in\fmt{e4m3}^{4096\times1280}\ \text{(whole, $5.24\MB$)}\label{eq:indexq}\\
+\omega &= (d_IH_I)^{-1/2}\;W_{\omega}\,x\in\R^{H_I},
+ & W_{\omega}&\in\fmt{bf16}^{32\times5120}\ \text{(whole, $0.33\MB$)}\label{eq:indexw}
+\end{align}
+and scores every reachable compressed position $j<\nu(p)=\floor{(p+1)/r}$:
+\begin{equation}\label{eq:indexscore}
+\varsigma_j \;=\; \sum_{h=1}^{H_I}\omega_h\,\relu\bigl(\ip{q^{I}_h}{k_j}\bigr).
+\end{equation}
+This is the ideal form. The machine form rounds to $\fmt{bf16}$ in three places: after each inner
+product (before the rectifier), after each product with $\omega_h$, and after every addition of
+the fold over the heads \tagged{engine}.
+The selection is the sorted top-$K$ set, padded with the null index:
+\begin{equation}\label{eq:select}
+I \;=\; \operatorname{sort}\Bigl(\topk\nolimits_{\min(K,\nu(p))}\bigl\{\varsigma_j: j<\nu(p)\bigr\}\Bigr),
+\qquad K=512 .
+\end{equation}
+
+\paragraph{The candidate pool.} Layer $20$ additionally partitions the positions into blocks of
+eight, scores a block by the maximum of its $\varsigma_j$, pins the newest block, and keeps the
+best $2048$ blocks: a \emph{pool} of at most $16{,}384$ positions. Layers $24$--$36$ apply
+\eqref{eq:indexscore} and \eqref{eq:select} inside the pool only. In the engine their score kernel
+skips every tile of keys that no row's pool touches \tagged{engine}.
+
+\paragraph{Algebraic type.} $\varsigma$ is a sum over heads of rectified bilinear forms: a
+two-layer network in $k_j$ with weights $q^I$, $\omega$. Its top-$K$ is a global reduction over
+all reachable positions and the only part of the model whose footprint grows with the context
+length $T$: per step, the three ratio-2 sources scan $T/2$ keys each and layer~$20$ scans $T$,
+\begin{equation}\label{eq:scan}
+\bytes_{\text{scan}}(T)\;=\;\beta_k\cdot\bigl(2.5\,T+4\,\min(T,\,\text{pool union})\bigr),
+\qquad\beta_k=512\ \text{bytes today}.
+\end{equation}
+
+\subsection{The attention itself}
+
+Let $J$ be the attended list: the ring slots written so far (at most $128$) followed by the
+selected compressed positions (at most $512$), with values $\xi_j\in\R^{512}$ decoded from their
+codes ($\xi_j=\kappa_j$ or $c_j$; a null index is a zero row with weight zero). With one learned
+\emph{sink} logit $z_h$ per head \tagged{reference}:
+\begin{align}
+s_{hj} &= d_h^{-1/2}\,\ip{\tilde q_h}{\xi_j}, &
+\alpha_{hj} &= \frac{e^{\,s_{hj}}}{\sum_{j'\in J}e^{\,s_{hj'}}+e^{\,z_h}}, &
+o_h &= \Rot_{-p}\Bigl(\sum_{j\in J}\alpha_{hj}\,\xi_j\Bigr).\label{eq:attn}
+\end{align}
+The sink appears in the denominator only: the weights of a head sum to less than one, and the
+window and the compressed entries are normalised together. The reference evaluates the sums
+online over blocks of $64$ entries with a running maximum.
+
+Each head's output is a sub-convex combination of at most $640$ vectors of the cache. No weight
+plane is read here; the bytes are the keys, $128\cdot528+512\cdot288\approx215\KB$ per layer.
+Algebraically, \eqref{eq:attn} is block diagonal over heads.
+
+\subsection{The output path}
+
+The heads are grouped in $G=8$ groups of eight. With
+$W_{oa}\in\fmt{e4m3}^{8192\times4096}$ read as eight blocks $W_{oa}^{(g)}\in\R^{1024\times4096}$
+(row split, two groups per rank, $8.39\MB$) and $W_{ob}\in\fmt{e4m3}^{5120\times8192}$ (column
+split, $10.49\MB$):
+\begin{equation}\label{eq:attnout}
+z_g \;=\; \widetilde{W}_{oa}^{(g)}\,\vecop\bigl(o_{8g},\dots,o_{8g+7}\bigr)\in\R^{1024},
+\qquad
+y \;=\; \Lin_{W_{ob}}\bigl(z_0,\dots,z_7\bigr)\in\R^{d}.
+\end{equation}
+The grouped product is applied to the attention output as it is, without an activation quantiser;
+the last projection quantises its own input \tagged{reference}. Since $2048=64\cdot32$, a rank's
+two groups cover whole quantiser blocks, so the composite from \eqref{eq:q} to \eqref{eq:attnout}
+has exactly the form \eqref{eq:onecollective}:
+\[
+\begin{CD}
+x @>{\Delta}>> \prod_\rho x @>{\ \prod_\rho(\text{heads }16\rho..16\rho+15,\ \text{groups }2\rho,2\rho+1)\ }>> \prod_\rho y_\rho @>{\nabla}>> y .
+\end{CD}
+\]
+
+\paragraph{Planes and bytes per layer per rank.} $6.55+2.62+10.49+8.39+10.49=38.5\MB$, every byte
+of it dense (independent of the input and of the number of rows), plus on key-source layers the
+compressor planes ($10.49\MB$ at ratio $2$, $5.24\MB$ at layer $20$) and on index-source layers
+the indexer planes ($5.57\MB$).
+
+%----------------------------------------------------------------------
+\section{The mixture of experts}\label{sec:moe}
+%----------------------------------------------------------------------
+
+The sublayer input is $x=N_g(u)\in\fmt{bf16}^d$.
+
+\subsection{The router}
+
+With $\Gamma\in\fmt{bf16}^{384\times5120}$ (whole, $3.93\MB$; an unquantised product in
+$\fmt{f32}$) and a selection bias $\theta\in\R^{384}$:
+\begin{equation}\label{eq:router}
+s=\Gamma x,\qquad \phi(s)=\sqrt{\softplus(s)},\qquad
+I=\topk\nolimits_6\bigl(\phi(s)+\theta\bigr),\qquad
+\hat w_e=\lambda\,\frac{\phi(s_e)}{\sum_{e'\in I}\phi(s_{e'})+10^{-20}}\quad(e\in I),
+\end{equation}
+with $\lambda=1.5$. The bias takes part in the selection only; the weights are computed from the
+unbiased scores \tagged{reference}. Algebraic type: $384$ linear functionals, a monotone map, a
+global reduction (the top-$k$). The reduction is why $\Gamma$ is whole on every rank.
+
+\subsection{An expert}
+
+Expert $e$ has $W^{e}_1,W^{e}_3\in\fmt{e2m1}^{2304\times5120}$ and
+$W^{e}_2\in\fmt{e2m1}^{5120\times2304}$, each with one $\fmt{e8m0}$ scale per row and $32$ columns
+\tagged{checkpoint}. With $c=10$:
+\begin{align}
+g &= \Lin_{W^{e}_1}(x), \qquad v=\Lin_{W^{e}_3}(x), \label{eq:expertup}\\
+\eta_e &= \hat w_e\cdot\silu\bigl(\min(g,c)\bigr)\odot\clamp(v,-c,c)\in\R^{2304},\label{eq:experthidden}\\
+y_e &= \Lin_{W^{e}_2}(\eta_e)=\widetilde{W}^{e}_2\,Q^{8}_{32}(\eta_e).\label{eq:expertdown}
+\end{align}
+Three points matter for the algebra.
+\begin{itemize}
+\item Both up-projections read the same quantised input $Q^8_{32}(x)$: 4-bit weights against
+  8-bit activations.
+\item The routing weight $\hat w_e$ is applied \emph{before} the quantiser of
+  \eqref{eq:expertdown}. By Proposition~\ref{prop:stabiliser} a scalar commutes with $Q^8_{32}$
+  only when it is a power of two, so $\hat w_e$ cannot be factored out of the down-projection,
+  and the six experts of a row cannot share one down-projection pass over a summed hidden vector.
+\item $\eta_e\mapsto y_e$ is block diagonal for the decomposition $2304=4\cdot576$
+  (Section~\ref{sec:biproduct}).
+\end{itemize}
+
+\subsection{The mixture}
+
+\begin{equation}\label{eq:moe}
+y \;=\; \sum_{e\in I}y_e \;+\; y_{\mathrm{sh}},
+\end{equation}
+where $y_{\mathrm{sh}}$ is the same map \eqref{eq:expertup}--\eqref{eq:expertdown} without a
+routing weight, for the \emph{shared} expert, whose planes are FP8
+($W_1,W_3\in\fmt{e4m3}^{2304\times5120}$, $W_2\in\fmt{e4m3}^{5120\times2304}$).
+
+\paragraph{The split.} The reference gives each rank $96$ whole experts. The engine instead
+splits every expert's hidden width \tagged{engine}: rank $\rho$ holds rows
+$576\rho,\dots,576\rho+575$ of $W_1^e$ and $W_3^e$ and the matching columns of $W_2^e$, for every
+expert. By \eqref{eq:onecollective} the mixture then needs one all-reduce, and \emph{every} rank
+reads the same number of bytes whatever the routing: the whole-expert split would give rank
+$\rho$ the bytes of the selected experts it happens to own, and the step time is the maximum over
+ranks.
+
+\paragraph{Planes and bytes per rank.}
+\begin{center}
+\begin{tabular}{@{}lrl@{}}
+\toprule
+Plane & Bytes per rank & Footprint \\
+\midrule
+router $\Gamma$ & $3{,}932{,}160$ & dense \\
+shared expert ($W_1,W_3$ rows; $W_2$ columns) & $8{,}847{,}360$ & dense \\
+one routed expert: codes $3\times1{,}474{,}560$ & $4{,}423{,}680$ & routed \\
+one routed expert: scales $3\times92{,}160$ & $276{,}480$ & routed \\
+\bottomrule
+\end{tabular}
+\end{center}
+A routed expert slice is therefore $4{,}700{,}160$ bytes, of which the scale planes are $5.88\%$.
+The engine's kernel reads one scale byte per row and $32$ columns \tagged{engine}.
+
+%----------------------------------------------------------------------
+\section{The Engram memory}\label{sec:engram}
+%----------------------------------------------------------------------
+
+Layers $1$ and $14$ add, to the stream entering the layer, a vector retrieved from a table by a
+hash of the last few tokens.
+
+\subsection{The address map}
+
+Let $\chi\colon\Tok\to\{0,\dots,99091\}$ be the fixed map that merges tokens which normalise alike
+\tagged{reference}. For the row at position $p$, an order $n\in\{2,3,4\}$ and a head
+$\eta\in\{0,\dots,7\}$, the address is
+\begin{equation}\label{eq:engramhash}
+\mathrm{adr}_{\ell,n,\eta}(t_{p-3},\dots,t_p)\;=\;\mathrm{off}_{\ell,n}+
+\Bigl(\bigoplus_{i=0}^{n-1}\chi(t_{p-i})\cdot m_{\ell,i}\Bigr)\bmod\pi_{\ell,n,\eta},
+\end{equation}
+where $\oplus$ is the bitwise exclusive or of 64-bit integers, the $m_{\ell,i}$ are four odd
+multipliers per layer and the $\pi_{\ell,n,\eta}$ are $48$ distinct primes just above
+$1.6\cdot10^{7}$. There are $3\cdot8=24$ addresses per row and layer. Each addresses a table row
+of $256$ $\fmt{e4m3}$ codes and $8$ scales ($264$ bytes); the table of a layer has about
+$3.84\cdot10^{8}$ rows.
+
+\subsection{Projection and gate}
+
+Let $\epsilon\in\R^{6144}$ be the concatenation of the $24$ decoded rows. With
+$W_E\in\fmt{e4m3}^{25600\times6144}$ (row split, $39.3\MB$ per rank):
+\begin{equation}\label{eq:engramkv}
+(\mathsf{K},\mathsf{v}) \;=\; \Lin_{W_E}(\epsilon),\qquad
+\mathsf{K}\in\R^{n\times d}\ \text{(one key per stream copy)},\quad \mathsf{v}\in\R^{d}\ \text{(one value)},
+\end{equation}
+and with a gate weight $\psi\in\fmt{f32}^{n\times d}$ (the product of two stored planes), for each
+copy $c$:
+\begin{align}
+\delta_c &= d^{-1/2}\,\frac{\sum_i X[c]_i\,\psi_{c,i}\,\mathsf{K}[c]_i}
+   {\rms(X[c])\,\rms(\mathsf{K}[c])}, &
+\gamma_c &= \sigma\bigl(\sgn(\delta_c)\sqrt{\max(\abs{\delta_c},10^{-6})}\bigr), &
+X[c] &\leftarrow X[c]+\gamma_c\,\mathsf{v}.\label{eq:engramgate}
+\end{align}
+
+\subsection{The factorisation that matters}
+
+\begin{proposition}[Engram retrieval factors through the tokens]\label{prop:engramfactor}
+For each Engram layer $\ell$ there is a function $E_\ell\colon\Tok^{4}\to\R^{n\times d}\times\R^d$
+such that $(\mathsf{K},\mathsf{v})=E_\ell(t_{p-3},\dots,t_p)$. In the diagram of a step, the box
+$E_\ell$ has no input wire from the stream: its only inputs are the token wires, which exist at
+step entry for every row. Its only consumer is the gate \eqref{eq:engramgate} at the input of
+layer $\ell$.
+\end{proposition}
+\begin{proof}
+The addresses \eqref{eq:engramhash} are functions of the four tokens; the fetch, the
+concatenation and \eqref{eq:engramkv} are functions of the addresses and of parameters.
+\end{proof}
+
+So $E_1$ has slack across every collective of layer $0$, and $E_{14}$ across every collective of
+layers $0$ to $13$. Within $E_\ell$, the quantiser of \eqref{eq:engramkv} acts on blocks of $32$
+and each fetched row is $256=8\cdot32$ wide, so $Q^8_{32}(\epsilon)$ is the concatenation of the
+quantised rows: the projection is a sum of $24$ products, one per address,
+$\Lin_{W_E}(\epsilon)=\sum_{a=1}^{24}\widetilde W_E^{(a)}Q^8_{32}(\epsilon_a)$ in the ideal
+semantics.
+
+\paragraph{Planes and bytes.} $W_E$: $157.3\MB$, a quarter per rank, twice per step: $78.6\MB$
+per rank. Table rows: $24\cdot264$ bytes per row and layer, a negligible volume (though each is a
+random access). The engine gathers the row-split projection in a collective of its own
+\tagged{engine}.
+
+%----------------------------------------------------------------------
+\section{The head and the sampler}\label{sec:head}
+%----------------------------------------------------------------------
+
+With $\mathsf{H}\in\fmt{bf16}^{V\times d}$ (row split: $32{,}320$ vocabulary rows per rank,
+$331\MB$ per rank) and the final norm weight $g_f$:
+\begin{equation}\label{eq:head}
+h=a_{79}^{\!\top}X_{80},\qquad \ell=\mathsf{H}\,N_{g_f}(h)\in\R^{V},\qquad
+y=\sigma_p(\ell)=\argmax_{v}\bigl(\ell_v/\tau+\gamma_{p,v}\bigr),
+\end{equation}
+where $\gamma_{p,v}$ is Gumbel noise \cite{maddison} computed from the request's seed, the position
+and the token id, and $\gamma\equiv0$ at temperature zero \tagged{engine}. Since $\gamma$ is a
+function of data known before the step, $\sigma_p$ is a deterministic function of the logits, as
+Section~\ref{sec:coalgebra} requires.
+
+The observation is one index, so the head is the ideal place for a certified screen
+(Lemma~\ref{lem:candidates} with $k=1$). The engine has one \tagged{engine}, \tagged{record}: an
+8-bit copy of $\mathsf{H}$ ($165.5\MB$ per rank, half the bytes) yields intervals for every
+logit, and the few candidates are rescored from the original rows. A 4-bit screen was tried and
+closed: its intervals are wider than the spread of the logits, so nearly every row is a candidate
+\tagged{record}.
+
+%----------------------------------------------------------------------
+\section{The drafter}\label{sec:drafter}
+%----------------------------------------------------------------------
+
+The proposer of Definition~\ref{def:spec} is a small model with three stages
+\tagged{reference}.
+
+\paragraph{Input.} From the row at which the walk stops, the drafter receives the \emph{taps}:
+the plain mean over copies of the stream entering layers $37$, $38$, $39$,
+$\tau_\ell=\tfrac1n\sum_cX_{2\ell}[c]$. One projection folds them:
+\begin{equation}\label{eq:mainx}
+x_{\mathrm{main}}=N_{g_m}\bigl(\Lin_{W_m}(\tau_{37},\tau_{38},\tau_{39})\bigr)\in\R^{d},
+\qquad W_m\in\fmt{e4m3}^{5120\times15360}\ \text{(row split, $19.7\MB$ per rank)}.
+\end{equation}
+
+\paragraph{The block.} The draft block has five positions. Position $0$ embeds the token just
+emitted; positions $1$ to $4$ embed one fixed noise token. Each of the three stages is an
+ordinary layer in the sense of Sections~\ref{sec:mhc}--\ref{sec:moe}, with these differences: its
+attention has no compressed keys; it writes the key of $x_{\mathrm{main}}$ into its own ring; the
+five positions attend to that ring and to all five of their own keys with no causal mask; and its
+mixture has $E'=128$ experts with $k'=3$ per position.
+
+\paragraph{The head.} The stages share the backbone's head $\mathsf{H}$. With a rank-$256$
+transition $\mathsf{M}_{\mathrm{out}}\mathsf{M}_{\mathrm{in}}^{\!\top}$,
+$\mathsf{M}_{\mathrm{in}},\mathsf{M}_{\mathrm{out}}\in\fmt{bf16}^{V\times256}$ (the \emph{Markov
+head}), the five draft tokens are produced sequentially from logits computed in parallel:
+\begin{equation}\label{eq:markov}
+\ell^{(i)}=\mathsf{H}\,N(h^{(i)})+\mathsf{M}_{\mathrm{out}}\,\mathsf{M}_{\mathrm{in}}[d_i],\qquad
+d_{i+1}=\sigma\bigl(\ell^{(i)}\bigr),\qquad i=0,\dots,4,
+\end{equation}
+with $d_0$ the emitted token. A \emph{confidence head} maps
+$(h^{(i)},\mathsf{M}_{\mathrm{in}}[d_i])$ to one real number per position, which the engine's
+depth policy uses to decide how many of the five proposals to verify.
+
+\paragraph{Algebraic type.} The drafter is a morphism
+$\Pi\colon\text{taps}\times\Tok\to\Tok^{5}\times\R^{5}$. By Corollary~\ref{cor:classD} it is
+invisible to the output: any $\Pi'$ of the same type gives the same text. The engine already uses
+this freedom \tagged{engine}: its drafter head reads a 4-bit copy of $\mathsf{H}$ ($82.7\MB$ per
+rank), the Markov term is evaluated on a certified shortlist rather than on all $V$ rows, and the
+proposal is a tree rather than a chain.
+
+\paragraph{Bytes per step per rank.} About $0.40\GB$ \tagged{record}: three stages of dense
+planes ($3\times52.6\MB$, including two seams and a $1.3\MB$ router each), the routed drafter
+experts (about ten distinct expert slices per stage, $140\MB$), the projection $W_m$
+($19.7\MB$) and the 4-bit head ($82.7\MB$).
+
+%----------------------------------------------------------------------
+\section{The whole step as one morphism}\label{sec:whole}
+%----------------------------------------------------------------------
+
+Putting the pieces together, a decode step with verify set $S$, $\abs S=R$, is
+\begin{equation}\label{eq:whole}
+\mathrm{step}\;=\;\Pi\circ\mathrm{walk}\circ\sigma^{(R)}\circ\mathsf{H}^{(R)}\circ
+\Bigl(\prod_{m=79}^{0}\ \mathrm{expand}_m\circ\bigl(\id\times f_m^{(R)}\bigr)\circ\mathrm{seam}_m\Bigr)
+\circ\mathrm{entry}^{(R)} ,
+\end{equation}
+where the product is a composition in decreasing $m$ (sublayer $0$ acts first),
+$\mathrm{entry}$ embeds the tokens, makes four copies and computes the Engram addresses,
+$\mathrm{seam}_m$ is the pair $(P_m,\ u_m=a_{m-1}^{\!\top}X_m)$, $f_m$ is
+\eqref{eq:onecollective} for attention or experts, $\mathrm{expand}_m$ is \eqref{eq:hcpost}, and
+the Engram gates sit in front of $m=2$ and $m=28$. Every factor with a superscript $(R)$ is a
+batched kernel in the sense of \eqref{eq:rowfunctor}: it copies its parameters to the rows for
+free. Rows interact in exactly one place, the cache: row $v$ reads the keys written by its
+ancestors in $D$ within the same launch.
+
+\paragraph{Where the ranks meet.} Each $f_m$ contains one codiagonal: $80$ rounds. The Engram
+projections add two gathers, the head one, the embedding one, and the drafter about ten. A step
+has roughly ninety rounds \tagged{derived}.
+
+\paragraph{Where the bytes are.} Every factor of \eqref{eq:whole} reads parameters. The next part
+adds them up.
+
+%======================================================================
+\part{The ledger}
+%======================================================================
+
+\section{Bytes of one step}\label{sec:ledger}
+
+Table~\ref{tab:ledger} is the footprint of one step on one rank at the recorded single-stream
+operating point: $4.25$ rows verified per step, $2.74$ tokens emitted, $34.7\ms$, $80$ tokens per
+second \tagged{record}. The record's later changes to the drafter's head (a four-bit copy with
+exact re-scoring) moved the point to $34.2\ms$, $4.15$ rows and $2.71$ tokens \tagged{record}.
+The ledger keeps the earlier point, at which the routing statistics were recorded, and counts the
+drafter's head at its present size.
+
+\begin{table}[ht]
+\centering
+\small
+\begin{tabular}{@{}lrrll@{}}
+\toprule
+Component & Bytes per step & Share & Footprint & Depends on \\
+\midrule
+routed experts ($19.5$ distinct per layer) & $3.67\GB$ & $54\%$ & routed & rows, routing \\
+dense attention, shared expert, compressor, indexer & $2.00\GB$ & $30\%$ & dense & nothing \\
+drafter & $0.40\GB$ & $6\%$ & mixed & draft routing \\
+router, Engram projections, norms, keys & $0.35\GB$ & $5\%$ & dense & context (keys) \\
+head screen and rescoring & $0.17\GB$ & $2.5\%$ & dense & nothing \\
+stream predictors & $0.16\GB$ & $2.3\%$ & dense & nothing \\
+\midrule
+total & $6.75\GB$ & & & \\
+\bottomrule
+\end{tabular}
+\caption{Parameter bytes read by one rank in one decode step \tagged{record}, \tagged{derived}.
+At the peak stream rate the total is a floor of $24.7\ms$ by \eqref{eq:floor}; the measured step
+is $34.7\ms$.}
+\label{tab:ledger}
+\end{table}
+
+\subsection{The structure of the routed term}
+
+Let $I_v^{\ell}\subset\{1,\dots,384\}$ be the six experts row $v$ selects in layer $\ell$. By
+Definition~\ref{def:bytes} the routed bytes of a verify set $S$ are a \emph{coverage function},
+\begin{equation}\label{eq:coverage}
+\bytes_{\mathrm{routed}}(S)=\beta_e\sum_{\ell=0}^{39}U_\ell(S),\qquad
+U_\ell(S)=\Bigl\lvert\bigcup_{v\in S}I_v^{\ell}\Bigr\rvert,\qquad \beta_e=4.70\MB,
+\end{equation}
+monotone and submodular in $S$: a row costs less the more of its experts are already covered.
+The record shows the overlap is real. Independent uniform selections would give
+$384\,(1-(1-\tfrac{6}{384})^{R})=24.9$ distinct experts at $R=4.25$; the measured value is
+$19.5$, and $22$ at $5.6$ rows where independence would give $32.4$ \tagged{record},
+\tagged{derived}. The marginal row therefore costs about $0.85\GB$, or $3.1\ms$ \tagged{record}.
+
+With \eqref{eq:tokens}, the choice of the verify set is the fractional programme
+\begin{equation}\label{eq:dinkelbach}
+\max_{S}\ \frac{\sum_{v\in S}\pi_v}{T_0+\tau_e\sum_\ell U_\ell(S)},
+\end{equation}
+the ratio of a modular function and an affine function of a submodular one, which is solved by
+Dinkelbach's parametric method \cite{dinkelbach}: $S$ is optimal exactly when it maximises
+$\sum_{v\in S}\pi_v-\Theta^{\ast}\,T(S)$ for the optimal ratio $\Theta^{\ast}$, that is, when
+every included row has $\pi_v\ge\Theta^\ast\cdot(\text{its marginal time})$. At
+$\Theta=0.079$ tokens per millisecond and $3.1\ms$ per row the threshold is $\pi_v\ge0.245$. The
+engine's depth rule is of this form and the record shows it sits at the optimum: forcing a deeper
+chain is $13\%$ slower, and re-pricing a row at its measured cost changes nothing
+\tagged{record}. \emph{The verify-set policy is therefore not among the proposals.}
+
+\subsection{Why most of the ledger cannot move}
+
+\begin{theorem}[Rigidity of the dense and routed terms]\label{thm:rigid}
+Consider any program that computes the reference's machine function for the planes it is given
+(class \cls{B}), or its ideal function (class \cls{R}), for all parameter values.
+\begin{enumerate}[label=(\alph*)]
+\item It reads every code of every dense plane of Table~\ref{tab:ledger}, and every code of every
+  selected expert slice, on every step in which the corresponding quantised activation
+  coordinate is non-zero.
+\item It cannot merge two planes that are separated by a quantiser or a norm into one plane, nor
+  move a non-monomial linear map across a quantiser.
+\item With the planes stored in a code that encodes each symbol separately, its bytes per
+  weight are at least the first-order entropy of the plane's symbols.
+\end{enumerate}
+\end{theorem}
+\begin{proof}
+(a) is Lemma~\ref{lem:necessary}; (b) is Corollary~\ref{cor:nofold} together with the fact that a
+norm is a non-linear global reduction; (c) is the source-coding bound \cite{shannon}.
+\end{proof}
+
+\begin{corollary}[What is left]\label{cor:left}
+Bandwidth can be reduced only by
+\begin{enumerate}[label=(\roman*)]
+\item \emph{recoding} a plane towards its entropy (a reparametrisation; class \cls{B});
+\item \emph{changing the split} of a plane whose replication is not forced
+  (Proposition~\ref{prop:replicate}; class \cls{B});
+\item \emph{storing a retract} where the engine stores its image (Section~\ref{sec:quant}; class
+  \cls{B});
+\item \emph{deleting a box} whose output is discarded (Lemma~\ref{lem:discard}; class \cls{B});
+\item \emph{screening} a global reduction (Lemma~\ref{lem:candidates}; class \cls{C});
+\item \emph{changing the proposer} (Corollary~\ref{cor:classD}; class \cls{D});
+\item \emph{raising the tokens per step}, which divides every dense byte by a larger number
+  (Lemma~\ref{lem:price}).
+\end{enumerate}
+\end{corollary}
+
+The measured headroom of route (i) is in Table~\ref{tab:entropy}. The expert codes, which are
+$51\%$ of all bytes, are within $2.6\%$ of their entropy: they are incompressible for practical
+purposes. The two planes with real slack are the FP8 codes and, proportionally far more, the
+expert scale plane.
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{@{}lrrrl@{}}
+\toprule
+Plane & Stored & Entropy & Headroom & Share of step \\
+\midrule
+expert codes ($\fmt{e2m1}$) & $4$ bits & $3.896$ bits & $2.6\%$ & $51\%$ \\
+expert scales ($\fmt{e8m0}$) & $8$ bits & $0.989$ bits & $87.6\%$ & $3.2\%$ \\
+dense codes ($\fmt{e4m3}$) & $8$ bits & $6.548$ bits & $18.1\%$ & about $32\%$ \\
+\bottomrule
+\end{tabular}
+\caption{First-order entropy of the stored symbols \tagged{measured}. The headroom is an upper
+bound for any code that encodes each symbol separately; Proposals~\ref{prop:scale}
+and~\ref{prop:fp8} say how much of it a kernel can reach.}
+\label{tab:entropy}
+\end{table}
+
+%======================================================================
+\part{Ten simplifications}
+%======================================================================
+
+\section{The form of a proposal}\label{sec:form}
+
+Corollary~\ref{cor:left} leaves seven routes by which the bytes of a step can fall. The ten
+proposals of this part take them in turn: two recodings (Proposals~\ref{prop:scale}
+and~\ref{prop:fp8}), two changes of split (\ref{prop:predictor} and~\ref{prop:scansplit}), one
+stored retract (\ref{prop:indexkeys}), one deleted box (\ref{prop:elide}), one screen
+(\ref{prop:router}) and three changes of the proposer (\ref{prop:budget}, \ref{prop:shortlist}
+and~\ref{prop:sources}), the last of which also takes the seventh route. Every proposal is
+presented in the same form.
+\begin{description}[leftmargin=2em,style=nextline]
+\item[Statement] A rewrite $p\rightsquigarrow p'$ of the step, with its route and its exactness
+  class.
+\item[Categorical form] The equation or diagram of Part~I that the rewrite instantiates.
+\item[Proof of the class] A reference to the lemma that makes $p'$ equal to $p$ in the sense of
+  the class, together with the hypotheses about the engine that the lemma needs.
+\item[Bytes] Per step and per rank, against the $6.75\GB$ of Table~\ref{tab:ledger} (the recorded
+  operating point: one stream, $4.25$ rows, short context) unless a context length is stated.
+\item[Time] The bytes converted at the exchange rates of Section~\ref{sec:rates}, or at the
+  recorded rate of the kernel concerned. These are estimates. A byte removed from a kernel that
+  is not bound by the memory bus buys nothing, and the text says where that is a risk.
+\item[Premises] What the estimate rests on, each premise tagged as measured or not.
+\item[What kills it] The cheapest measurement that would refute the proposal, and the threshold.
+\item[Provenance] Whether the idea is new here or stands in the record of levers.
+\end{description}
+
+\paragraph{Bytes per token.} The quantity that the machine pays for is not the bytes of a step
+but the bytes per emitted token, $\bytes/\mathcal{A}$ in the notation of
+\eqref{eq:tokens}; at the recorded operating point it is $6.75\GB/2.74=2.46\GB$ per token.
+Proposals~\ref{prop:scale} to~\ref{prop:router} lower the numerator and leave the denominator
+alone, because they do not change a single bit of the step's result.
+Proposals~\ref{prop:budget} and~\ref{prop:shortlist} lower the numerator and may lower the
+denominator; Lemma~\ref{lem:price} is their test. Proposal~\ref{prop:sources} raises both and
+wins, when it wins, on the ratio.
+
+\paragraph{The recoding lemma.} Three proposals change the stored form of a plane and nothing
+else. Their common proof is one line, and its hypotheses are where the engineering lies, so we
+state it once.
+
+\begin{lemma}[Recoding]\label{lem:recoding}
+Let $(P,f\colon P\times X\to Y)$ be a parametric kernel, $P_0\subseteq P$ a set of planes,
+$\enc\colon P_0\to P'$ and $\dec\colon P'\to P$ maps with $\dec\circ\enc=\id_{P_0}$, and $f'$ a
+kernel whose machine function is $\semF{f'}=\semF{f}\circ(\dec\times\id_X)$. Then
+\[
+\semF{f'}\bigl(\enc(p),x\bigr)=\semF{f}(p,x)\qquad\text{for all }p\in P_0\text{ and }x\in X .
+\]
+In $\Para$, $\dec$ is a reparametrisation $(P,f)\Rightarrow(P',f')$, and the pointed morphisms
+$(P,f,p)$ and $(P',f',\enc(p))$ denote the same function $X\to Y$.
+\end{lemma}
+\begin{proof}
+$\semF{f'}(\enc(p),x)=\semF{f}\bigl(\dec(\enc(p)),x\bigr)=\semF{f}(p,x)$.
+\end{proof}
+\[
+\begin{CD}
+P_0\times X @>{\enc\times\id}>> P'\times X\\
+@V{\subseteq}VV @VV{f'}V\\
+P\times X @>{f}>> Y
+\end{CD}
+\]
+The square commutes in $\semF{-}$, so the rewrite is class~\cls{B}. The lemma hides three
+obligations, and each recoding proposal must discharge all three.
+\begin{enumerate}[label=(\roman*)]
+\item \emph{Substitution before arithmetic.} ``$\semF{f'}=\semF{f}\circ(\dec\times\id)$'' means
+  that the new kernel presents to its arithmetic the operand bits the old kernel presented, in
+  the same order. The decoding must finish before the first operation that touches the weight.
+\item \emph{Membership.} The plane actually served must lie in $P_0$. This is a property of one
+  checkpoint, so the converter checks it for every plane it recodes and \emph{refuses} the
+  recoding of a plane outside $P_0$; it does not alter the plane to make it fit.
+\item \emph{Locality.} The bytes that $\dec$ needs for one weight must sit at addresses computable
+  from the weight's index with a bounded amount of work. Otherwise the kernel's loads wait on its
+  own arithmetic and the bus sits idle: fewer bytes, but no less time.
+\end{enumerate}
+
+%----------------------------------------------------------------------
+\section{Proposal 1: the expert scale planes as a two-bit delta code}\label{sec:p-scale}
+%----------------------------------------------------------------------
+
+\begin{proposal}[Scale planes of the experts]\label{prop:scale}
+Store the $\fmt{e8m0}$ scale plane of every routed expert plane row by row: one \emph{base} byte,
+the largest scale code of the row, followed by one two-bit field per scale that holds the
+difference between the base and that scale. A row whose scales span more than three codes is
+stored raw in a patch area, and its record carries the reserved base \code{0xFF} and the offset
+of the patch. The expert kernels compute the scale of a block as base minus field. For the
+down-projection planes of the drafter's experts the fields are four bits wide.
+Route~(i) of Corollary~\ref{cor:left}; class~\cls{B}.
+\end{proposal}
+
+\paragraph{What is stored today.} Each expert plane has one scale per output row and $32$ input
+columns (Section~\ref{sec:moe}). On one rank an expert slice holds $576\times160$ scales for each
+of $W_1$ and $W_3$ and $5120\times18$ scales for its columns of $W_2$: $276{,}480$ bytes, $5.88\%$
+of the $4{,}700{,}160$ bytes of the slice. The kernel reads one scale byte for every row and
+block of $32$ codes \tagged{engine}.
+
+\paragraph{What the checkpoint contains.} The scale planes of all $40\times384\times3=46{,}080$
+routed expert planes were read in full ($1.7\cdot10^{10}$ scale bytes; Section~\ref{sec:measurements}).
+Only eleven of the $256$ codes occur ($117$ to $127$), two of them carry $99.9\%$ of the mass
+($120$: $58.70\%$, $121$: $41.21\%$), the first-order entropy is $0.989$ bits, and the byte
+\code{0xFF} never occurs \tagged{measured}. More important than the entropy is where the
+redundancy sits: \emph{within a row the scales hardly move}. Write
+$\spr(s)=\max_is_i-\min_is_i$ for the spread of a row $s$ of scale codes.
+Table~\ref{tab:scalecensus} gives its distribution.
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{@{}lrr@{}}
+\toprule
+ & rows of $W_1$, $W_3$ & rank rows of $W_2$ \\
+ & ($160$ scales) & ($18$ scales) \\
+\midrule
+rows in the checkpoint & $70{,}778{,}880$ & $314{,}572{,}800$ \\
+$\spr\ge1$ & $100.00\%$ & $99.96\%$ \\
+$\spr\ge2$ & $8.47\%$ & $1.01\%$ \\
+$\spr\ge4$ & $0.0025\%$ ($1{,}753$ rows) & $0.0035\%$ ($10{,}946$ rows) \\
+largest $\spr$ & $6$ & $6$ \\
+shares of $\delta=0,1,2,3$ & $39.8,\ 59.2,\ 1.0,\ 0.02\,\%$ & $41.1,\ 58.7,\ 0.21,\ 0.008\,\%$ \\
+entropy of $\delta$ & $1.046$ bits & $0.998$ bits \\
+\bottomrule
+\end{tabular}
+\caption{Spread of the scale codes within a row, over every routed expert of the checkpoint
+\tagged{measured}. A \emph{rank row} of $W_2$ is the part of a row that one rank holds: $18$
+blocks of $32$ columns. $\delta$ is the distance of a scale below the largest scale of its row.
+The rows with $\spr\ge4$ are concentrated in the last layers: layer $39$ has $9{,}865$ of them
+among its $9{,}633{,}792$ rows ($0.102\%$), layer $38$ has $1{,}137$, and no other layer has more
+than $285$.}
+\label{tab:scalecensus}
+\end{table}
+
+\paragraph{The code.} Let $s=(s_1,\dots,s_N)$ be the scale codes of a row ($N=160$ or $18$), let
+$b(s)=\max_is_i$ and $\delta_i=b(s)-s_i\ge0$, and fix a field width $w$ (two bits here). Define
+\[
+\enc_w(s)=\begin{cases}
+\bigl(b(s);\ \delta_1,\dots,\delta_N\bigr) & \text{if }\spr(s)<2^{w},\\[0.2em]
+\bigl(\code{0xFF};\ \text{offset of a raw copy of }s\text{ in the patch area}\bigr)
+   & \text{otherwise,}
+\end{cases}
+\qquad
+\dec(b;\delta)=\begin{cases}
+(b-\delta_i)_{i} & b\ne\code{0xFF},\\
+\text{the raw copy} & b=\code{0xFF}.
+\end{cases}
+\]
+A record has the fixed length $1+\ceil{Nw/8}$ bytes, $41$ for a row of $W_1$ or $W_3$ and $6$ for
+a rank row of $W_2$, so the record of row $i$ sits at $i$ times the record length: $\dec$ is local
+in the sense of obligation~(iii). An escaped record has room for its offset in both cases (four
+bytes after the base). $\dec\circ\enc_w$ is the identity on every row that does not contain the
+byte \code{0xFF}, since $b-(b-s_i)=s_i$ and a row of larger spread is copied.
+
+\paragraph{Categorical form and proof of the class.} This is Lemma~\ref{lem:recoding} with $P$ the
+set of scale planes, $P_0$ the planes in which \code{0xFF} does not occur, $P'$ the set of record
+planes with their patch areas, and $f$ either expert kernel. Obligation~(ii) holds for this
+checkpoint by the census: \code{0xFF} occurs in none of the $46{,}080$ routed planes and in none of
+the $1{,}152$ drafter planes \tagged{measured}; the microscaling convention from which the
+format comes reserves that code for not-a-number, so no finite scale should use it. The converter
+repeats the census on what it converts
+and refuses a plane that contains the byte. Obligation~(i): the kernel already forms the block
+scale in a register before it hands the block to the tensor-core instruction
+\tagged{engine}; computing that register as $b-\delta$ instead of loading it changes no operand
+bit. Hence class~\cls{B}.
+
+\paragraph{Bytes.} With $w=2$ a slice's scale planes take
+$2\cdot576\cdot41+5120\cdot6=77{,}952$ bytes in place of $276{,}480$. Including the raw copies of
+the escaped rows the measured mean is $77{,}960$ bytes \tagged{measured}. The saving is
+$198{,}520$ bytes per slice, $4.22\%$ of the slice. A step reads $19.5\times40=780$ routed slices
+per rank (Table~\ref{tab:ledger}): $154.9\MB$.
+
+The drafter's experts need separate treatment, and the census is what shows it. Their scale
+planes use seventeen codes ($111$ to $127$, entropy $1.857$ bits). Rows of $W_1$ and $W_3$ never
+spread beyond $3$, so two bits suffice with no escape at all. The rank rows of $W_2$ are wider:
+$8.6\%$ of them spread beyond $3$ (almost all of these in the third stage, where a quarter of the
+rank rows do), and the largest spread is $10$ \tagged{measured}. For those planes the field is
+four bits (a record of $1+9$ bytes, never escaped because $10<16$). A drafter slice then takes
+$47{,}232+51{,}200=98{,}432$ bytes and saves $178{,}048$; with about thirty drafter slices in a
+step that is $5.3\MB$. Two-bit fields with escapes would be $12.5\KB$ smaller per slice
+(Table~\ref{tab:draftercensus}) and would put a quarter of the third stage's rank rows on the
+escape path. In total
+\[
+\Delta\bytes \;=\; -\,160\MB \;=\; -\,2.4\%\ \text{of the step.}
+\]
+
+\paragraph{Why two bits.} Table~\ref{tab:scalecodes} compares the obvious alternatives on the
+measured planes. The two-bit code captures $82\%$ of the distance between the stored form and the
+entropy bound with a fixed-stride record and an escape rate of three rows in a hundred thousand.
+One bit would save a further $16.8\KB$ per slice ($0.36\%$ of it) and would send $8.5\%$ of the
+rows of $W_1$ and $W_3$ down the escape path, which is a data-dependent branch in the inner loop;
+it is not proposed.
+
+\begin{table}[ht]
+\centering
+\small
+\begin{tabular}{@{}lrrl@{}}
+\toprule
+Code for the scales of one slice & Bytes & Of raw & Rows escaped \\
+\midrule
+raw, one byte per scale (today) & $276{,}480$ & $100\%$ & none \\
+one nibble per scale, a table of sixteen codes & $138{,}240$ & $50.0\%$ & none (eleven codes occur) \\
+three-bit deltas against the row base & $111{,}232$ & $40.2\%$ & none (largest spread is $6$) \\
+\textbf{two-bit deltas against the row base} & $\mathbf{77{,}960}$ & $\mathbf{28.2\%}$ & $0.0025\%$ and $0.0035\%$ \\
+one-bit deltas against the row base & $61{,}210$ & $22.1\%$ & $8.47\%$ and $1.01\%$ \\
+first-order entropy bound ($0.989$ bits) & $34{,}180$ & $12.4\%$ & \\
+\bottomrule
+\end{tabular}
+\caption{Sizes of candidate codes for the scale planes of one routed expert slice, raw copies of
+escaped rows included \tagged{measured}. The two escape rates are for rows of $W_1$, $W_3$ and
+for rank rows of $W_2$.}
+\label{tab:scalecodes}
+\end{table}
+
+\paragraph{Time.} The expert kernels achieve $194$ to $231\GB/\mathrm{s}$ \tagged{record}. If they
+stay at that rate, $160\MB$ are worth $0.69$ to $0.83\ms$, that is $2.0$ to $2.4\%$ of the
+$34.7\ms$ step. The decoding adds a shift, a mask and a subtraction per block of $32$ codes and
+one comparison per row; the scales fall from $5.9\%$ to $1.7\%$ of what these kernels read.
+
+\paragraph{Premises.} The spread statistics are a census of the whole checkpoint, not a sample
+\tagged{measured}. Not measured: that the kernels' time follows their bytes at this granularity.
+
+\paragraph{What kills it.} (a) The converter finds a layer in which more than $0.5\%$ of the rows
+escape (the worst layer of this checkpoint is at $0.102\%$). (b) A microbenchmark of the two
+expert launches on recorded routing shows less than half of the predicted gain, that is, less
+than $2\%$ of the launch time.
+
+\paragraph{Provenance.} New in this document. It needs a converter pass and a change of a few
+lines where the two expert kernels fetch a scale.
+
+%----------------------------------------------------------------------
+\section{Proposal 2: the stream predictor split by rows}\label{sec:p-predictor}
+%----------------------------------------------------------------------
+
+\begin{proposal}[Row-split predictor]\label{prop:predictor}
+At every seam (eighty in the backbone, six in the drafter) replace the predictor that every rank
+evaluates in full by its row split: rank $\rho$ evaluates the six mixes
+$\mu_{6\rho},\dots,\mu_{6\rho+5}$ of \eqref{eq:mixes} from rows $6\rho,\dots,6\rho+5$ of $F_m$; the
+twenty-four numbers are gathered in the round of the sublayer's own collective; and the
+coefficient maps \eqref{eq:pre}--\eqref{eq:comb} are evaluated after that round.
+Route~(ii) of Corollary~\ref{cor:left}; class~\cls{B}.
+\end{proposal}
+
+\paragraph{What is there today.} $F_m$ is $24\times20480$ in $\fmt{f32}$, $1{,}966{,}080$ bytes,
+and every rank reads all of it at every seam \tagged{engine}: $157\MB$ per step in the backbone
+and $11.8\MB$ in the drafter. In Table~\ref{tab:replicate} this is the one plane whose replication
+the criterion of Proposition~\ref{prop:replicate} does not support.
+
+\paragraph{Categorical form.} Factor the predictor as $P_m=\zeta\circ\mu_m$, where
+$\mu_m\colon\mathcal{S}\to\R^{24}$ is \eqref{eq:mixes} (twenty-four linear functionals times one
+scalar that depends on the stream only) and
+$\zeta\colon\R^{24}\to\R^{n}\times\R^{n}\times\R^{n\times n}$ is the coefficient map
+\eqref{eq:pre}--\eqref{eq:comb} (eight logistic functions and the Sinkhorn schedule; no weights
+beyond twenty-seven scalars). Decompose $\R^{24}=\bigoplus_{\rho}\R^{6}$. By
+Proposition~\ref{prop:splits}(a),
+\[
+\begin{CD}
+\mathcal{S} @>{\Delta}>> \textstyle\prod_\rho\mathcal{S} @>{\prod_\rho\pi_\rho\mu_m}>>
+ \textstyle\prod_\rho\R^{6} @>{\cong}>> \R^{24} @>{\zeta}>> \R^{n}\times\R^{n}\times\R^{n\times n},
+\end{CD}
+\]
+where the isomorphism is the gather. By Proposition~\ref{prop:seamdeps}(c) the whole of $P_m$ has
+slack across the collective $c_m$ of sublayer $m$: its input $X_m$ exists when the sublayer
+starts, and its three consumers (the expansion that forms $X_{m+1}$, which uses $b_m$ and $C_m$,
+and the next collapse, which uses $a_m$) all wait for $c_m$. By Lemma~\ref{lem:slack}(b), the
+gather and $c_m$ are then one round whose payload is the concatenation of the two payloads.
+
+\paragraph{Proof of the class.} Four steps, each of which preserves the machine function.
+\begin{enumerate}[label=(\arabic*)]
+\item \emph{The split.} Each mix is an inner product of one row of $F_m$ with the stream. The
+  engine's seam kernels keep one accumulator per mix: the partial sums of the twenty-four mixes
+  over a column block are formed side by side, and the tail folds the eighty partials of each mix
+  on its own \tagged{engine}. The bits of $\mu_j$ therefore do not depend on which other mixes
+  the launch computes, and Proposition~\ref{prop:splits}(a) applies in $\semF{-}$.
+\item \emph{The same input on every rank.} The stream is bit-identical on the four ranks: the
+  kernel that follows a collective sums the four gathered payloads in rank order on every rank
+  \tagged{engine}. So ``rank $\rho$ computes $\mu_j$'' and ``every rank computes $\mu_j$'' are the
+  same function of the same bits, and the scalar factor of \eqref{eq:mixes}, which reads no
+  weights, has the same bits wherever it is formed.
+\item \emph{The gather.} Lemma~\ref{lem:slack}(b); a gather moves bits and performs no arithmetic.
+\item \emph{The coefficients.} $\zeta$ is a deterministic function of twenty-four numbers that
+  are now identical on all ranks; evaluating it after the round instead of before is
+  Lemma~\ref{lem:slack}(a).
+\end{enumerate}
+The schedule on which step (3) rests is the reference's: the pre mix produced at sublayer $m$ is
+consumed at sublayer $m+1$ \tagged{reference}, as written in \eqref{eq:schedule}. Had the
+reference used each predictor's pre mix in its own sublayer, the predictor would sit on the
+critical chain and this proposal would not exist.
+
+\paragraph{Bytes.} A rank reads six rows of $F_m$, $491{,}520$ bytes, kept as a plane of their
+own so that they are contiguous, in place of $1{,}966{,}080$: $1{,}474{,}560$ bytes fewer at each
+seam,
+\[
+\Delta\bytes \;=\; -(80+6)\times1.4746\MB \;=\; -\,126.8\MB \;=\; -\,1.9\%\ \text{of the step,}
+\]
+and three quarters of the predictor's multiply-adds disappear with them. The payload of each
+collective grows by $24$ bytes per row and rank, on $10{,}240$.
+
+\paragraph{Time, stated carefully.} The bytes are certain; the time is not, for a reason the
+record documents. The seam kernels issue the loads of $F_m$ \emph{before} their dependent-launch
+wait, and the prefetch that runs during each collective pulls the next seam's mix weights into the
+L2 cache \tagged{engine}, \tagged{record}. Part of $F_m$ therefore already travels while the rank
+waits for the network. The same record shows why that does not make the bytes free: the two
+prefetch windows are asked for $11.8\MB$ and $21.6\MB$ against a capacity of at most about
+$9.5\MB$ per wait \tagged{record}. A window that is over-subscribed turns every byte removed from
+its demand into a byte of the next kernel's weights that arrives early. The ceiling of the gain is therefore
+$1.47\MB$ of stream per seam, $5.4$ to $7.2\us$, or $0.43$ to $0.58\ms$ per step over the eighty
+backbone seams ($1.2$ to $1.7\%$). The seam kernels are bound by latency and launch overhead more
+than by bandwidth (the record's estimate of their time, $1.6$ to $2.0\ms$ for $157\MB$,
+corresponds to $80$ to $100\GB/\mathrm{s}$ \tagged{record}), so the honest expectation is between
+a half and the whole of that ceiling: $0.6$ to $1.7\%$.
+
+One cost must be kept at zero. $\zeta$ moves from the seam's tail to the head of the kernel that
+follows the collective. It must be evaluated \emph{inside} that kernel, by every block, from the
+twenty-four gathered numbers; a launch of its own would cost $5$ to $7\us$, which is the whole
+gain. The work is a few hundred dependent floating-point operations per row and leaves the
+critical chain unchanged in length, because the tail it leaves was on that chain already.
+
+\paragraph{Premises.} Measured or verified: the shapes \tagged{checkpoint}; the per-mix
+accumulators, the rank-ordered sum and the preloads \tagged{engine}; the over-subscription of the
+windows \tagged{record}. Not measured: the realised fraction of the ceiling.
+
+\paragraph{What kills it.} One A/B window at one stream. The proposal is dropped if the step does
+not improve by at least $0.5\%$, or if the bit gate fails (which would contradict step~(1) and
+would be worth knowing in itself).
+
+\paragraph{The variant that is not proposed.} Splitting $F_m$ by \emph{columns} (rank $\rho$ takes
+the part of each functional that reads stream copy $\rho$, and the partial results are summed)
+saves the same bytes, but the sum reassociates each inner product: class~\cls{R}, with a drift
+check, for no additional gain.
+
+\paragraph{Provenance.} New in this document. The record's seam levers were of a different kind:
+a wider tail (built and reverted), a narrower number format for $F$ (not available, since
+$99.999\%$ of its entries need more than sixteen bits \tagged{record}), and a pipelining of the
+exchange around the loads of $F$ (checked and deferred).
+
+%----------------------------------------------------------------------
+\section{Proposal 3: the dense FP8 planes in a seven-bit code}\label{sec:p-fp8}
+%----------------------------------------------------------------------
+
+\begin{proposal}[Seven-bit dense codes]\label{prop:fp8}
+Store every dense $\fmt{e4m3}$ plane (the five attention projections, the shared expert, the
+indexer's query expansion, the Engram projection, the drafter's planes of the same kinds) with
+seven bits per weight wherever the top bit of the exponent field is set, and with the original
+eight bits elsewhere, in a layout whose addresses a kernel can compute. Two layouts are given
+below. Route~(i) of Corollary~\ref{cor:left}; class~\cls{B}.
+\end{proposal}
+
+\paragraph{What the checkpoint contains.} An $\fmt{e4m3}$ byte is a sign, a four-bit exponent
+field $e$ and a three-bit mantissa. Every $32\times32$ tile of a dense plane has its own
+power-of-two scale, chosen so that the largest weight of the tile lands in the top binades.
+Table~\ref{tab:fp8exp} shows what that does to the exponent field: below the mode each step down
+halves the mass, the signature of a weight density that is flat near zero, and the fields below
+$8$ together hold as much as field $8$ alone. Over the sampled dense planes $98.13\%$ of the
+codes have $e\ge8$ \tagged{measured}. The first-order entropy of the codes is $6.55$ bits
+(Table~\ref{tab:entropy}), so the plane is $18\%$ larger than any code that encodes each weight
+separately could make it.
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{@{}lrrrrrrrrr@{}}
+\toprule
+exponent field $e$ & $15$ & $14$ & $13$ & $12$ & $11$ & $10$ & $9$ & $8$ & $\le7$ \\
+\midrule
+share of the codes (\%) & $1.1$ & $19.2$ & $32.0$ & $22.6$ & $12.4$ & $6.4$ & $3.2$ & $1.6$ & $1.6$ \\
+\bottomrule
+\end{tabular}
+
+\medskip
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Planes sampled & $e\ge8$ & exceptions $\varepsilon$ \\
+\midrule
+eighteen dense planes of layers $2$, $14$, $30$ & $98.13\%$ & $1.87\%$ \\
+the drafter's input projection $W_m$ & $98.13\%$ & $1.87\%$ \\
+the indexer's query expansion, layer $20$ & $97.46\%$ & $2.54\%$ \\
+the Engram projection, layer $1$ & $95.45\%$ & $4.55\%$ \\
+\bottomrule
+\end{tabular}
+\caption{Top: exponent-field histogram of one dense plane (the query bottleneck of layer $14$).
+Bottom: share of codes whose exponent field has its top bit set \tagged{measured}. The two
+not-a-number patterns \code{0x7F} and \code{0xFF} occur in none of these planes.}
+\label{tab:fp8exp}
+\end{table}
+
+\paragraph{The seven-bit word.} For a code with $e\ge8$ write $e=8+e'$ with $e'\in\{0,\dots,7\}$
+and store the seven bits (sign, $e'$, mantissa). Decoding is three bit operations,
+\[
+\dec_7(c)\;=\;\bigl((c\mathbin{\&}\code{0x40})\ll1\bigr)\;\big|\;\code{0x40}\;\big|\;
+\bigl(c\mathbin{\&}\code{0x3F}\bigr),
+\]
+which re-inserts the exponent's top bit. No table is involved. The seven-bit words
+$(\pm,7,7)$ decode to the bytes \code{0x7F} and \code{0xFF}, the format's two not-a-number
+patterns, which no weight uses \tagged{measured}; they are therefore free to mean something
+else.
+
+\paragraph{Layout A: an in-band escape.} Every weight has a seven-bit slot at a fixed stride
+(eight weights in seven bytes). A weight with $e<8$ puts the free word in its slot and its true
+byte in a side stream, in order. A directory holds, for every group of $256$ weights, the
+sixteen-bit position of the group's first exception. The rate is
+\[
+7+8\varepsilon+\tfrac{16}{256}\ \text{bits per weight}
+\;=\;7.21\ \text{bits at }\varepsilon=1.87\%,\qquad 7.43\ \text{bits at }\varepsilon=4.55\% .
+\]
+To patch an exception a lane needs the number of exceptions before its own within the group,
+which is a prefix count across the lanes of the warp that hold the tile. If the count is stored
+instead (one byte per $32$ weights) the rate is $7.46$ bits.
+
+\paragraph{Layout B: regular and raw groups.} The dense kernels load eight consecutive codes of a
+row at a time \tagged{engine}. Call such a group \emph{regular} if all eight codes have $e\ge8$.
+A regular group is stored as $56$ bits and any other group raw, as $64$. A tile of $128$ groups
+carries a $128$-bit vector of flags, and a directory gives each tile's offset. The position of a
+group inside its tile is seven times its index plus the number of raw groups before it, a
+population count over at most four words. Of the aligned groups of eight, $86.04\%$ are regular
+\tagged{measured}, so the rate is
+\[
+\frac{0.8604\cdot56+0.1396\cdot64+1}{8}+\frac{32}{1024}\;=\;7.30\ \text{bits per weight.}
+\]
+There is no per-weight patching: a lane either unpacks $56$ bits into eight bytes (a fixed
+sequence of shifts and masks followed by $\dec_7$ on all eight bytes at once) or loads eight raw
+bytes, and a select chooses.
+
+\paragraph{Categorical form and proof of the class.} Lemma~\ref{lem:recoding} with $P$ the set of
+$\fmt{e4m3}$ planes, $P_0$ the planes without a not-a-number byte (layout~A) or all planes
+(layout~B, which needs no reserved word), and $f$ any dense kernel. Obligation~(ii) for layout~A
+is the absence of \code{0x7F} and \code{0xFF}, measured on the sampled planes and to be checked
+by the converter on every plane, with refusal otherwise. Obligation~(i): the kernels hand the
+loaded bytes to the tensor-core instruction unchanged \tagged{engine}; after the recoding they
+hand it the decoded bytes, which are the same bytes. Obligation~(iii) is the purpose of the two
+layouts.
+
+\paragraph{Why seven bits and not six.} A six-bit word keeps two exponent bits. The best window of
+four exponent values in Table~\ref{tab:fp8exp} is $11$ to $14$, which covers $86\%$ of the codes;
+the rate would be $6+8\cdot0.14=7.1$ bits before any directory, no better than seven bits with a
+seventh of the exceptions. A word chosen by frequency (the $128$ most frequent bytes cover
+$98.6\%$) would need a table lookup per weight. Seven bits with a structured word is the sweet
+spot of this histogram.
+
+\paragraph{Bytes.} The dense $\fmt{e4m3}$ planes of a step are, per rank: forty layers of
+attention and shared expert at $47.4\MB$, eight indexer expansions at $5.24\MB$, two Engram
+projections at $39.3\MB$, and the drafter's three stages and input projection ($161.8\MB$):
+$2.18\GB$, a third of the step. The saving is
+\[
+\Delta\bytes \;=\; -\,212\MB\ \text{(layout A)},\qquad
+-\,190\MB\ \text{(layout B)},\qquad
+-\,136\MB\ \text{(if a realised layout needs }7.5\text{ bits)},
+\]
+with the Engram and indexer planes counted at their own exception rates: between $2.0$ and
+$3.1\%$ of the step. It reaches about half of the entropy headroom of
+Table~\ref{tab:entropy}; the other half needs codes of variable length
+(Section~\ref{sec:rejected}).
+
+\paragraph{Time, and the risk.} At the dense kernels' recorded $204\GB/\mathrm{s}$ the saving is
+worth $0.67$ to $1.04\ms$ ($1.9$ to $3.0\%$), \emph{if} the decoding fits into the kernels'
+slack. That is a real ``if''. Today the inner loop of these kernels is one eight-byte load per
+lane straight into a tensor-core operand, with no arithmetic on the weights at all
+\tagged{engine}, and the kernels run at three quarters of the bus's peak rate \tagged{record}.
+The recoding inserts some fifteen integer operations per operand word (layout~B; an estimate)
+into the kernels that take $9.8\ms$ of the $34.7\ms$ step \tagged{record}. Whether the bus or the added
+instructions bind afterwards cannot be read off the algebra. Of the ten proposals this is the
+one most likely to fail its benchmark, and it is the largest of the bit-exact ones; both facts
+belong in the same sentence.
+
+\paragraph{Premises.} Measured: the exponent statistics, the absence of the not-a-number bytes
+and the share of regular groups, on a sample of planes (three layers, the Engram projection of
+one layer, one indexer plane, the drafter's input projection). Not measured: every other plane
+(the converter measures them), and the kernel's time.
+
+\paragraph{What kills it.} A microbenchmark of one dense launch on the largest plane (the query
+expansion, $10.49\MB$ per rank) in layout~B. The proposal is dropped if the launch is not at
+least $3\%$ faster than today's; the ideal is $8.8\%$.
+
+\paragraph{Provenance.} New in this document.
+
+%----------------------------------------------------------------------
+\section{Proposal 4: index keys as their retract, scored on tensor cores}\label{sec:p-indexkeys}
+%----------------------------------------------------------------------
+
+\begin{proposal}[Packed index keys]\label{prop:indexkeys}
+Keep every index key \eqref{eq:indexkey} in the decode cache as the code its quantiser produces
+($64$ bytes of $\fmt{e2m1}$ codes and four scale bytes) and not as its decoded image ($512$
+bytes). Score the packed keys with the tensor-core kernel that the prefill path already has,
+whenever a certificate on the scale exponents holds; otherwise decode and score with the present
+kernel. Route~(iii) of Corollary~\ref{cor:left}; class~\cls{B}.
+\end{proposal}
+
+\paragraph{What is there today.} Every rank holds, for every key source, the whole store of index
+keys as $128$ $\fmt{f32}$ values per key, and the scoring kernel of the decode path reads them in
+that form \tagged{engine}. This is the only footprint of a step that grows with the context
+length $T$, by \eqref{eq:scan}: $512$ bytes for each of $2.5\,T+4\min(T,16{,}384)$ keys when the
+rows of the step share one pool. At one million tokens it is $1.31\GB$ per step and rank, a sixth
+of everything the step then reads \tagged{derived}.
+
+\paragraph{Step one: store the retract.} The key is $k_j=\iota(\varrho(\cdot))$ for the splitting
+$(F,\iota,\varrho)$ of the idempotent $Q^4_{32}$ (Section~\ref{sec:quant}). The kernel that writes
+a key has the code $\varrho(\cdot)\in F$ in hand before it decodes it. Storing the code and
+composing every reader with $\iota$,
+\[
+\begin{CD}
+\R^{128} @>{\varrho}>> F @>{\iota}>> \R^{128} @>{\ \text{score}(q^I,\omega;\,-)\ }>> \R ,
+\end{CD}
+\qquad\text{cache holds }F\text{ instead of }\iota(F),
+\]
+is Lemma~\ref{lem:recoding} with the cache in the role of the parameter: $P_0=\iota(F)$,
+$\enc=\iota^{-1}$, $\dec=\iota$. Membership is by construction (what is stored today \emph{is}
+$\iota$ of a code); locality holds because a record has a fixed length of $68$ bytes. This step
+alone is class~\cls{B} with the present arithmetic, and it already removes $444$ of every $512$
+bytes. It leaves the kernel with a decode per key and the same $128\times32$ scalar products per
+key and row.
+
+\paragraph{Step two: the bilinear form on codes.} The present kernel forms each head's inner
+product $\ip{q^I_h}{k_j}$ as a sum of $128$ products in $\fmt{f32}$ in one fixed order. A
+tensor-core instruction forms the same $128$ exact products and adds them in an order of its own.
+In general that is a reassociation, class~\cls{R}. It is class~\cls{B} on a domain that can be
+recognised before any arithmetic.
+
+Both operands are images of $Q^4_{32}$. A coordinate of such a vector is $n\cdot2^{s-1}$, where
+$n\in\{0,\pm1,\pm2,\pm3,\pm4,\pm6,\pm8,\pm12\}$ is twice an $\fmt{e2m1}$ value and $s$ is the scale
+exponent of the coordinate's block of $32$. Write $s^{q}_{h,b}$ and $s^{k}_{j,b}$, $b=1,\dots,4$,
+for the block exponents of the query head and of the key, leaving out every block in which one of
+the two operands is entirely zero, and put
+\[
+\Delta_{h,j}\;=\;\max_{b}\bigl(s^{q}_{h,b}+s^{k}_{j,b}\bigr)-\min_{b}\bigl(s^{q}_{h,b}+s^{k}_{j,b}\bigr).
+\]
+
+\begin{proposition}[Exact-sum certificate for index scores]\label{prop:indexcert}
+If $\Delta_{h,j}\le10$, then every partial sum of the $128$ products of $\ip{q^I_h}{k_j}$, over any
+subset of the terms, is an integer multiple of $2^{e_{\min}}$, with
+$e_{\min}=\min_b(s^{q}_{h,b}+s^{k}_{j,b})-2$, of magnitude strictly less than
+$2^{24}\cdot2^{e_{\min}}$. Consequently every evaluation in binary32, in any order and with any
+grouping, returns the exact value of the inner product. A sufficient condition that separates the
+two operands is
+\[
+\Delta^{q}_{h}+\Delta^{k}_{j}\le10,\qquad
+\Delta^{q}_{h}=\max_bs^{q}_{h,b}-\min_bs^{q}_{h,b},\quad
+\Delta^{k}_{j}=\max_bs^{k}_{j,b}-\min_bs^{k}_{j,b}.
+\]
+\end{proposition}
+\begin{proof}
+A product of two coordinates in block $b$ is $n\,n'\cdot2^{s^{q}_{h,b}+s^{k}_{j,b}-2}$ with
+$\abs{n\,n'}\le12\cdot12=144$. One block has the exponent $e_{\min}$ and the other three exceed it
+by at most $\Delta_{h,j}$, so the left side of \eqref{eq:exactsum} is at most
+\[
+32\cdot144\cdot\bigl(1+3\cdot2^{\Delta_{h,j}}\bigr)\;\le\;4608\cdot3073\;=\;14{,}160{,}384\;<\;2^{24}=16{,}777{,}216 .
+\]
+Lemma~\ref{lem:exactsum} applies, and the bound is strict. For the sufficient condition,
+$\max_b(s^q_b+s^k_b)\le\max_bs^q_b+\max_bs^k_b$ and
+$\min_b(s^q_b+s^k_b)\ge\min_bs^q_b+\min_bs^k_b$.
+\end{proof}
+
+In the language of Part~I: floating-point addition is not associative, so ``the sum'' is not a
+function on multisets of terms, only on lists of them. On the exact-sum domain it is. There the
+machine sum factors through the free commutative monoid,
+\[
+\begin{CD}
+\mathrm{List}(\mathcal{E}) @>{\text{forget the order}}>> \mathrm{Bag}(\mathcal{E}) @>{\ \Sigma\ }>> \fmt{f32},
+\end{CD}
+\]
+and every accumulation order is a section of the first map; all sections give the same composite.
+The certificate decides membership in $\mathcal{E}$ from exponents alone.
+
+\paragraph{From the inner product to the score.} Everything after the inner product is the chain
+the two kernels already share \tagged{engine}: the inner product is rounded to $\fmt{bf16}$ and
+rectified, multiplied by the head's weight and rounded again, the heads are folded in ascending
+order with a rounding after every addition, and the result is rounded once more.
+Equation~\eqref{eq:indexscore} is the ideal form of that chain. Equal inner products therefore
+give equal scores, bit for bit.
+
+\paragraph{Three hypotheses, stated so that they can be tested.}
+\begin{enumerate}[label=(H\arabic*)]
+\item \emph{The instruction keeps what binary32 keeps.} The tensor-core accumulator must not
+  discard a bit of weight $2^{e_{\min}}$ or more. By the proposition no partial sum reaches
+  $2^{24}$ units, so an accumulator that aligns its operands to the largest of them and keeps $24$
+  significant bits loses nothing, whether it rounds or truncates what it shifts out. The kernel's
+  source asserts exact products and binary32 accumulation, and a test of the engine's device suite
+  asserts that the prefill scorer returns the decode kernel's bits \tagged{engine}. That is
+  evidence on the tested inputs, not a proof about the instruction. The test that would settle it
+  places operands at $\Delta=10$ with all products of one sign. Requiring $\Delta\le9$ instead
+  leaves one whole spare bit (the bound becomes $4608\cdot1537<2^{23}$).
+\item \emph{Signed zeros.} Two exact evaluations of a sum that is exactly zero can differ in the
+  sign of the zero. The rectifier sends either zero to a zero, the head's term is then a zero, and
+  a zero term changes no non-zero partial sum; the score can differ only when every head's term is
+  a zero, and then only in the sign of a zero score. The selection must compare scores as numbers
+  at that point, or the new kernel must reproduce the old kernel's zero. The existing bit test
+  covers this on its inputs.
+\item \emph{The spread is small on live data.} Not measured. The checkpoint gives a hint for the
+  key side: the largest entries of the key norm's weight differ between the four blocks by at
+  most $1.43$ binades in the four key-source layers \tagged{measured}, and a rotation changes a
+  block's largest entry by at most a factor $\sqrt2$. A spread of ten binades would need every
+  coordinate of one block to be a thousand times smaller than the largest of another.
+\end{enumerate}
+
+\paragraph{The certificate costs nothing per key.} $\Delta^{k}_{j}$ is known when the key is
+written; the store keeps its running maximum, one integer per source. $\Delta^{q}_{h}$ is known
+when the query is quantised. A row is certified when the sum of the two maxima is at most $10$,
+which is one comparison per row and source. A row that fails takes the fallback of step one for
+the whole scan. Both paths compute the same bits, so the choice is invisible.
+
+\paragraph{Bytes.}
+\[
+\Delta\bytes(T)\;=\;-\,444\cdot\bigl(2.5\,T+4\min(T,16{,}384)\bigr)\ \text{bytes}:
+\qquad
+\begin{array}{@{}lrrr@{}}
+T & 10^{4} & 10^{5} & 10^{6}\\
+\text{scan today} & 33\MB & 162\MB & 1.31\GB\\
+\text{scan after} & 4.4\MB & 21\MB & 0.17\GB\\
+\text{saved} & 29\MB & 140\MB & 1.14\GB
+\end{array}
+\]
+per step and rank. At the short context of Table~\ref{tab:ledger} the saving is nil. The resident
+size of the store falls by the same factor of $7.5$, from $1.28\GB$ to $0.17\GB$ per rank at one
+million tokens.
+
+\paragraph{Time.} At stream rates $1.14\GB$ are $4.2$ to $5.6\ms$. That understates the gain,
+because today's scan is not bound by the bus: it performs $128\times32$ scalar multiply-adds for
+every key and every row, and the tensor cores take over that work as well. The record lists this
+lever as open, with an expected $2.5$- to $6$-fold faster step at contexts between $64{,}000$ and
+one million tokens \tagged{record}.
+
+\paragraph{Premises.} (H1) to (H3). The step-one fallback is free of all three.
+
+\paragraph{What kills it.} A histogram of $\max_h\Delta^q_h+\max_j\Delta^k_j$ on live long-context
+rows. If more than a few percent of rows fail the certificate the tensor-core path is not worth
+its second kernel and step one stands alone. An adversarial bit test at $\Delta=10$ that fails
+lowers the threshold to the largest $\Delta$ that passes.
+
+\paragraph{Provenance.} Open decode lever D10 of the record (packed keys and the prefill scorer on
+the decode path). This document adds the condition under which the reassociation is exact, with
+its proof, and the fallback that makes the change class~\cls{B} unconditionally.
+
+%----------------------------------------------------------------------
+\section{Proposal 5: the index scan split over the ranks}\label{sec:p-scansplit}
+%----------------------------------------------------------------------
+
+\begin{proposal}[Split scan]\label{prop:scansplit}
+At each of the four key sources, when the reach exceeds a threshold, let rank $\rho$ score only
+the keys whose block of eight positions has index congruent to $\rho$ modulo $4$, select its
+local best $K$, and gather the four local lists (score and position) in one additional round;
+every rank then merges the four lists with the selection's own order. At layer~$20$ the local
+best $2048$ blocks are gathered in the same round. Below the threshold the scan stays as it is.
+Route~(ii) of Corollary~\ref{cor:left}; class~\cls{B}.
+\end{proposal}
+
+\paragraph{What is there today.} The selection \eqref{eq:select} is computed by every rank, on a
+store that every rank holds whole; no exchange takes part in it \tagged{engine}. Each rank
+therefore scans all $2.5\,T$ keys of the four key sources at every step, although the result is
+the same list on all four.
+
+\paragraph{Categorical form: top-$K$ is a homomorphism.}
+
+\begin{lemma}[Selection distributes over unions]\label{lem:topk}
+Let $\mathcal{X}$ be a set with a strict total order $\prec$ (``is better than''), $K\ge1$, and for
+a finite $A\subset\mathcal{X}$ let $\topk_K(A)$ be the set of the $K$ best elements of $A$, or $A$
+itself if $\abs A\le K$. For finite $A,B\subset\mathcal{X}$:
+\begin{enumerate}[label=(\alph*)]
+\item $\topk_K(A\cup B)=\topk_K\bigl(\topk_K(A)\cup\topk_K(B)\bigr)$;
+\item the operation $A\oplus B=\topk_K(A\cup B)$ on sets of at most $K$ elements is associative,
+  commutative and idempotent with unit $\emptyset$, and
+  $\topk_K\colon(\mathcal{P}_{\mathrm{fin}}(\mathcal{X}),\cup,\emptyset)\to
+  (\mathcal{P}_{\le K}(\mathcal{X}),\oplus,\emptyset)$ is a homomorphism of monoids;
+\item for $m\ge1$ and $x\in A$: $\topk_m(A\setminus\{x\})\subseteq\topk_{m+1}(A)$.
+\end{enumerate}
+\end{lemma}
+\begin{proof}
+(a) Let $x\in\topk_K(A\cup B)$ and say $x\in A$. The elements of $A$ better than $x$ are among the
+elements of $A\cup B$ better than $x$, so there are fewer than $K$ of them and $x\in\topk_K(A)$.
+Hence $\topk_K(A\cup B)\subseteq S\subseteq A\cup B$ with $S=\topk_K(A)\cup\topk_K(B)$. Whenever
+$\topk_K(U)\subseteq S\subseteq U$, the $K$ best elements of $U$ lie in $S$ and nothing in $S$ is
+better than they are that was not already in $U$, so $\topk_K(S)=\topk_K(U)$.
+(b) By (a) and $\topk_K(C)=C$ for $\abs C\le K$,
+$(A\oplus B)\oplus C=\topk_K(\topk_K(A\cup B)\cup C)=\topk_K(A\cup B\cup C)$, which is symmetric
+in the three sets; the other laws are immediate, and (a) is the homomorphism property.
+(c) An element of $\topk_m(A\setminus\{x\})$ has fewer than $m$ better elements in
+$A\setminus\{x\}$, hence fewer than $m+1$ in $A$.
+\end{proof}
+
+A function on finite sets that factors as a monoid homomorphism after an element-wise map is a
+\emph{list homomorphism} in the sense of Bird, and can be evaluated over any partition of its
+input with a final reduction \cite{bird}. The scan is such a function: the element-wise map sends
+a position $j$ to the pair $(\varsigma_j,j)$, and the order $\prec$ is the selection's own
+(larger score first, smaller position first among equal scores \tagged{engine}), which is total
+because positions are distinct. Let $A_\rho=\{j:\floor{j/8}\equiv\rho\pmod 4\}$. Then
+\begin{equation}\label{eq:scansplit}
+\topk\nolimits_K\bigl\{(\varsigma_j,j):j<\nu(p)\bigr\}\;=\;
+\bigoplus_{\rho=0}^{3}\ \topk\nolimits_K\bigl\{(\varsigma_j,j):j\in A_\rho,\ j<\nu(p)\bigr\},
+\end{equation}
+\[
+\begin{CD}
+\prod_\rho\mathcal{P}_{\mathrm{fin}}(A_\rho) @>{\ \prod_\rho\topk_K\circ\,\mathrm{score}\ }>>
+\prod_\rho\mathcal{P}_{\le K}(\mathcal{X}) @>{\ \text{gather}\ }>> \mathcal{P}_{\le K}(\mathcal{X})^{4}
+@>{\ \oplus\ }>> \mathcal{P}_{\le K}(\mathcal{X}).
+\end{CD}
+\]
+The maximum of a block of eight scores is the case $K=1$, and the best $2048$ blocks are the case
+$K=2048$ on pairs (block maximum, block index). Because $A_\rho$ is a union of whole blocks, a
+rank computes the maxima of its own blocks without help. The pinned newest block is added after
+the merge, as it is today; by part~(c) of the lemma the local lists of length $2048$ contain
+every block the rule can keep.
+
+\paragraph{Proof of the class.} (1) The score $\varsigma_j$ is a function of the query, the head
+weights and the single key $k_j$ by \eqref{eq:indexscore}; the kernel evaluates each key's chain
+on its own, and the query and the head weights are computed from planes that are whole on every
+rank, so they carry the same bits everywhere. The bits of $\varsigma_j$ therefore do not depend
+on which rank computes them or on which other keys it scores. (2) Equation~\eqref{eq:scansplit}
+is an identity of sets for any total order, in particular for the order the engine's selection
+uses, whatever that order does with equal or zero scores, provided the local selections and the
+merge use the same one. (3) The gather moves bits (Proposition~\ref{prop:splits}(a)). (4) The
+merge is deterministic and its inputs are identical on the four ranks. The selected set, and with
+it the sorted and padded list \eqref{eq:select}, is the one the unsplit kernel returns.
+
+\paragraph{Why this needs a round of its own.} The scan has no slack
+(Definition~\ref{def:slack}): the index query is computed from the input of the same sublayer
+whose attention consumes the selection, so the gather lies between two consecutive collectives
+and cannot ride on either. By Proposition~\ref{prop:replicate} the split pays when three quarters
+of the scanned bytes exceed the price of a round, $c_{\mathrm{round}}=5$ to $9\MB$. A ratio-$2$
+source scans $T/2$ keys and layer~$20$ scans $T$, so with $\beta_k$ bytes per key the split of
+one source pays when
+\[
+\tfrac34\,\beta_k\,\tfrac T2>c_{\mathrm{round}}\ \ (\text{layers }2,8,14),\qquad
+\tfrac34\,\beta_k\,T>c_{\mathrm{round}}\ \ (\text{layer }20).
+\]
+\begin{center}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Break-even context length & ratio-$2$ source & layer $20$ \\
+\midrule
+keys as today ($\beta_k=512$) & $26{,}000$ to $47{,}000$ & $13{,}000$ to $23{,}000$ \\
+keys packed by Proposal~\ref{prop:indexkeys} ($\beta_k=68$) & $196{,}000$ to $353{,}000$ & $98{,}000$ to $176{,}000$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+These are for one stream. At higher concurrency a round is recorded at $57\us$ \tagged{record} and
+the thresholds roughly double. The decision is taken per source from the reach, which all ranks
+know; both branches return the same bits, so the threshold is a tuning constant and not a
+correctness condition.
+
+\paragraph{Bytes.} Above the thresholds each rank scans a quarter of the keys of the four key
+sources:
+\[
+\Delta\bytes(T)=-\tfrac34\,\beta_k\cdot2.5\,T:\qquad
+\begin{array}{@{}lrr@{}}
+ & T=10^{5} & T=10^{6}\\
+\beta_k=512 & -96\MB & -960\MB\\
+\beta_k=68 & (\text{below break-even}) & -128\MB
+\end{array}
+\]
+The payload of the new round is $512\times6$ bytes per row and rank (a $\fmt{bf16}$ score and a
+four-byte position), and $2048\times6$ bytes more at layer~$20$. The four pool layers $24$ to
+$36$ are not split: they scan at most $16{,}384$ keys. Together with Proposal~\ref{prop:indexkeys}
+the scan of a step at one million tokens falls from $1.31\GB$ to $47\MB$ per rank.
+
+\paragraph{Time.} Four rounds cost $0.1$ to $0.13\ms$ at one stream. Against that stand the bytes
+above and, more important at long context, a four-fold cut of the scoring arithmetic on every
+rank, which grows as rows times heads times keys. How large the scan is in a long-context step
+after Proposal~\ref{prop:indexkeys} has not been measured; that number decides the value of this
+proposal.
+
+\paragraph{Premises.} Verified: no exchange in the row-selection functions, and a whole key store
+on every rank \tagged{engine}. Not measured: the scan's share of a long-context step.
+
+\paragraph{What kills it.} A profile of one decode step at a context of $10^{5}$ and of $10^{6}$
+tokens with packed keys. If the scan is below $2\%$ of the step at both, the four rounds are not
+worth the code.
+
+\paragraph{Provenance.} New in this document. It leaves the store whole on every rank; splitting
+the store as well would save resident memory and would force the pool layers to gather too.
+
+%----------------------------------------------------------------------
+\section{Proposal 6: no indexer below the selection threshold}\label{sec:p-elide}
+%----------------------------------------------------------------------
+
+\begin{proposal}[Indexer elision]\label{prop:elide}
+At an index source, when every row of the launch has a reach of at most $K=512$, skip the whole
+query side of the indexer (the head weights \eqref{eq:indexw}, the index query \eqref{eq:indexq}
+and the scores \eqref{eq:indexscore}) and emit the selection directly: the list
+$0,1,\dots,\nu(p)-1$ padded with the null index. Route~(iv) of Corollary~\ref{cor:left};
+class~\cls{B}.
+\end{proposal}
+
+\paragraph{Categorical form.} When $\nu(p)\le K$, \eqref{eq:select} selects
+$\min(K,\nu(p))=\nu(p)$ of $\nu(p)$ candidates: all of them, whatever their scores. The selection
+restricted to such rows factors through the terminal object,
+\[
+\begin{CD}
+(\text{scores},\ p) @>{\ !\,\times\,\id\ }>> 1\times\N @>{\ \text{identity list of length }\nu(p)\ }>> I ,
+\end{CD}
+\]
+so by Lemma~\ref{lem:discard} every box whose only consumer is the score may be deleted on these
+rows. Those boxes are the two products \eqref{eq:indexq} and \eqref{eq:indexw}, the rotation and
+quantisation of the index query, and the scoring itself. The same holds for the candidate pool of
+layer~$20$, which keeps every block as long as there are at most $2048$ of them, and for the pool
+layers $24$ to $36$, whose pool then has at most $K$ members.
+
+\paragraph{Proof of the class.} Lemma~\ref{lem:discard}, with two hypotheses about the model and
+one about the engine. The scores have no consumer other than the selection and the pool
+\tagged{reference}: the attention \eqref{eq:attn} uses the selected keys, not their scores. The
+selection sorts its result by position, so the list it emits for $\nu(p)\le K$ is the identity
+list in the reference as well. And the key side must keep running: the index keys
+\eqref{eq:indexkey} are written at every position, because later positions will score them.
+
+\paragraph{When it applies.} With $\nu(p)=\floor{(p+1)/r}$:
+\begin{center}
+\begin{tabular}{@{}lll@{}}
+\toprule
+Sources & Condition & Planes no longer read \\
+\midrule
+layers $2$, $8$, $14$ (ratio $2$) & $p+1\le1025$ & $3\times5.57\MB$ \\
+layers $20$, $24$, $28$, $32$, $36$ (ratio $1$) & $p+1\le512$ & $5\times5.57\MB$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\paragraph{Bytes.} $-44.6\MB$ per step and rank ($0.66\%$) while the context is at most $512$
+tokens, $-16.7\MB$ up to $1025$ tokens, nothing beyond.
+
+\paragraph{Time.} The bytes are worth $0.17$ to $0.22\ms$; the skipped launches (two products, a
+rotation with its quantiser, a scoring and a selection at each of eight layers) are worth at
+least as much again. About $1\%$ of a step at short context.
+
+\paragraph{Premises.} The engine has an early exit for a reach of zero and none for a reach
+between $1$ and $K$ \tagged{engine}; the identity list needs a small path of its own. That the
+scores have no other consumer is read from the reference's forward order.
+
+\paragraph{What kills it.} Nothing in the algebra. The objection is one of honesty: the gain
+exists only in the first thousand tokens of a context. It flatters a short-prompt benchmark more
+than it helps a long conversation, and it should be reported that way.
+
+\paragraph{Provenance.} New in this document.
+
+%----------------------------------------------------------------------
+\section{Proposal 7: a certified eight-bit screen for the router}\label{sec:p-router}
+%----------------------------------------------------------------------
+
+\begin{proposal}[Router screen]\label{prop:router}
+Compute the router's $384$ scores first from an eight-bit copy of the gate with one scale per row
+and $32$ columns, together with a certified half-width for each score; form the candidate set of
+Lemma~\ref{lem:candidates} for the best six; evaluate the original product \eqref{eq:router} for
+the candidate rows only; and select among them. Route~(v) of Corollary~\ref{cor:left};
+class~\cls{C}, with the whole output (selected experts and their weights) as the observation.
+\end{proposal}
+
+\paragraph{What is there today.} The gate $\Gamma$ is $384\times5120$ in $\fmt{bf16}$, $3.93\MB$,
+whole on every rank and read in full at each of the forty mixtures \tagged{engine}: $157\MB$ per
+step. Replication is forced (the top-six is a global reduction and the plane is below the
+threshold of Proposition~\ref{prop:replicate}), and the codes are necessary for the scores
+(Lemma~\ref{lem:necessary}). What is \emph{not} necessary is to know all $384$ scores exactly:
+the observation is six indices and six weights.
+
+\paragraph{The screen.} Let $\hat\Gamma$ be the copy: $\hat\Gamma_{e,i}=c_{e,i}\,h_{e,b(i)}$
+with integer codes $\abs{c_{e,i}}\le127$ and $h_{e,b}=\max_{i\in b}\abs{\Gamma_{e,i}}/127$
+for each block $b$ of $32$ columns; $1.97\MB$ of codes and $61{,}440$ scales ($0.12\MB$ in
+$\fmt{bf16}$). Let
+$D=\Gamma-\hat\Gamma$ and $\hat s=\hat\Gamma x$, and let $g$ be the weight of the sublayer's norm.
+The input is $x_i=g_i\,z_i\,(1+\delta_i)$, where $z=u/\rms(u)$ has $\norm{z}_2\le\sqrt d$ and
+$\abs{\delta_i}\le2^{-7}$ covers the rounding of $x$ to $\fmt{bf16}$ and of the norm. By the
+Cauchy--Schwarz inequality, for every expert $e$,
+\begin{equation}\label{eq:routerbound}
+\abs{s_e-\hat s_e}\;=\;\Bigl\lvert\sum_iD_{e,i}\,g_i\,z_i\,(1+\delta_i)\Bigr\rvert
+\;\le\;(1+2^{-7})\,\norm{D_e\odot g}_2\,\norm{z}_2\;\le\;\varepsilon_e:=\sqrt d\,(1+2^{-7})\,\norm{D_e\odot g}_2 ,
+\end{equation}
+a constant per expert, computed when the copy is made. The natural unit for it is the spread of
+the score itself: for $z$ uniform on the sphere of radius $\sqrt d$ the score $s_e$ has standard
+deviation $\mathrm{sd}_e=\norm{\Gamma_e\odot g}_2$.
+
+\paragraph{Categorical form.} A \emph{screen} for a kernel $f\colon P\times X\to\R^{E}$ is a
+kernel $\hat f\colon\hat P\times X\to\mathbb{I}^{E}$ into intervals together with a map
+$a\colon P\to\hat P$ such that $f(p,x)\in\hat f(a(p),x)$ for all $p$ and $x$: a sound abstraction
+of $f$ in the sense of abstract interpretation \cite{cousot}, and in $\Para$ a lax triangle
+\[
+\begin{CD}
+P\times X @>{a\times\id}>> \hat P\times X @>{\hat f}>> \mathbb{I}^{E}
+\end{CD}
+\qquad\text{with}\qquad f\in\hat f\circ(a\times\id)\ \text{pointwise}.
+\]
+Lemma~\ref{lem:candidates} is the statement that the top-$k$ factors through any sound screen
+followed by the exact kernel on the candidates. Here $a$ is the quantisation of the gate with its
+table of $\varepsilon_e$, and $\hat f$ returns $[\hat s_e-w_e,\ \hat s_e+w_e]$.
+
+\paragraph{Proof of the class.} The certificate must hold for the \emph{machine} score, the
+number the original kernel returns, because that is what the candidates are re-scored with. Three
+terms separate it from the machine value of the screen: the rounding of the original product, the
+bound \eqref{eq:routerbound}, and the rounding of the screen's own product. A sum of $n=5120$
+products in binary32, in any order, is within $\gamma_n\sum_i\abs{\Gamma_{e,i}x_i}$ of its exact
+value, with $\gamma_n=nu/(1-nu)$ and $u=2^{-24}$ \cite{higham}; applying the Cauchy--Schwarz
+inequality again, both rounding terms are at most $\gamma_n\sqrt d\,(1+2^{-7})$ times the
+corresponding norm. Hence
+\[
+w_e\;=\;\varepsilon_e+\eta_e,\qquad
+\eta_e\;=\;\gamma_n\sqrt d\,(1+2^{-7})\bigl(\norm{\Gamma_e\odot g}_2+\norm{\hat\Gamma_e\odot g}_2\bigr)
+\;\approx\;0.044\,\mathrm{sd}_e
+\]
+is a half-width valid for machine values, and it is a per-expert constant. (If the screen's own
+product runs on tensor cores, whose accumulator may truncate where binary32 rounds, its term is
+taken with $u=2^{-23}$, and $\eta_e$ stays below $0.07\,\mathrm{sd}_e$.) The selection is taken
+on $\phi(s)+\theta$ with $\phi=\sqrt{\softplus}$. By the last sentence of
+Lemma~\ref{lem:candidates} the interval may be carried through $\phi$ and the bias, provided the
+\emph{implemented} $\phi$ is non-decreasing on binary32 (addition of a constant always is). That
+is a finite statement about one function of one variable. It can be verified once and for all by
+evaluating the device's $\phi$ on all $2^{32}$ inputs; failing that, the interval is widened by
+the implementation's error bound. With the candidate set $C$ so obtained, the original kernel's
+rows $\Gamma_e$, $e\in C$, are evaluated in the original order, and the selection and the weights
+\eqref{eq:router} are computed from those scores: the same bits as today. Class~\cls{C}; the
+certificate never fails, it only grows $C$.
+
+\paragraph{The width, measured.} For the gates of layers $2$, $14$ and $30$ the median of
+$\varepsilon_e/\mathrm{sd}_e$ over the experts is $0.381$, $0.383$ and $0.380$ with a scale per
+block of $32$; it is $0.63$ to $0.71$ with one scale per row; and with four-bit codes it is $11$
+to $13$, which is no screen at all \tagged{measured}. So $w_e\approx0.42\,\mathrm{sd}_e$.
+
+\paragraph{The yield, modelled.} If the standardised scores of a row behaved like $384$
+independent standard normal numbers, the sixth largest would lie near $2.15$, and the candidates
+would be the experts above $2.15-2w$: about $31$ for $w=0.38$ and $36$ for $w=0.42$. Over the
+rows of a step, whose selections overlap (Section~\ref{sec:ledger}), the union is perhaps $80$ to
+$110$ rows of $\Gamma$, each $10{,}240$ bytes. This is a model \tagged{premise}; trained routers
+are not Gaussian, and the bias $\theta$ moves the threshold.
+
+\paragraph{Bytes.} Per mixture: $1.97\MB$ of codes, $0.12\MB$ of scales and $0.8$ to $1.1\MB$ of
+re-scored rows, against $3.93\MB$:
+\[
+\Delta\bytes\;=\;-(0.74\text{ to }1.04)\MB\times40\;=\;-\,30\text{ to }-42\MB\;\approx\;-\,0.5\%\ \text{of the step.}
+\]
+
+\paragraph{Time, and why this is the weakest of the exact proposals.} The saving per mixture is
+worth $3$ to $5\us$, which is less than one kernel launch. The screen pays only if it adds no
+launch and does not delay the moment at which the selected experts are known, since the expert
+prefetch starts there. The router already runs as two launches \tagged{record}; the screen would
+have to replace the product in the first and the re-scoring would have to precede the selection
+inside the second.
+
+\paragraph{Premises.} Measured: the widths. Not measured: the number of candidates on live
+activations, and the monotonicity of the device's $\phi$.
+
+\paragraph{What kills it.} A histogram of candidate counts from recorded router inputs, which
+needs no timing. If the union over a step's rows exceeds about $150$ gate rows, less than
+$0.3\MB$ per mixture is left ($0.2\%$ of the step) and the proposal is dropped; at $180$ rows the
+saving is zero.
+
+\paragraph{Provenance.} New here as applied to the router. The pattern is the engine's own: its
+head and its Markov head are screened this way \tagged{engine}, and the record closes the
+four-bit variant of the head screen for the reason given above.
+
+%----------------------------------------------------------------------
+\section{Proposal 8: a budget on the drafter's experts}\label{sec:p-budget}
+%----------------------------------------------------------------------
+
+The remaining three proposals change the proposer. By Corollary~\ref{cor:classD} none of them can
+change the text. Each is judged by Lemma~\ref{lem:price} alone: it pays if and only if the
+relative loss of tokens per step is smaller than the relative gain in step time.
+
+\begin{proposal}[Budgeted drafter routing]\label{prop:budget}
+In each of the drafter's three stages, let the five positions route as today if their selections
+together name at most $m$ experts. Otherwise restrict the routing of the stage to a set $C$ of
+$m$ experts, chosen greedily to retain the largest mass of selection scores, and let every
+position take its best three inside $C$. Route~(vi) of Corollary~\ref{cor:left};
+class~\cls{D}.
+\end{proposal}
+
+\paragraph{What is there today.} A stage has $E'=128$ experts and each of its five positions
+selects three. The five selections overlap only in part: a stage reads about ten distinct expert
+slices, $47\MB$, and the three stages together about $140\MB$ per step and rank \tagged{record}.
+That is a third of the drafter's bytes, spent on a model whose output is a guess.
+
+\paragraph{Categorical form.} The routed bytes of a stage are the coverage function
+\eqref{eq:coverage} of the five selections, $\beta_e\,\abs{\bigcup_iI_i}$. A budget is a
+cardinality constraint on the union. Let $\sigma_{i,e}$ be the score by which position $i$ ranks
+expert $e$ (the biased score $\phi(s)+\theta$ of \eqref{eq:router}), shifted by a constant per
+position so that $\sigma_{i,e}\ge0$. The shift changes no ranking, and at each step of the greedy
+rule below it adds the same amount to the gain of every candidate, so it changes no choice either.
+Define the retained mass of a set $C$ of experts by
+\[
+f(C)\;=\;\sum_{i=0}^{4}\ r_i(C),\qquad
+r_i(C)=\max\Bigl\{\sum_{e\in S}\sigma_{i,e}\;:\;S\subseteq C,\ \abs S\le3\Bigr\}.
+\]
+Each $r_i$ is the weighted rank function of the uniform matroid of rank three. The proposer with
+budget $m$ is $\Pi_m=\Pi\circ(\text{restrict the routing to }C)$, and it is a proposer in the
+sense of Definition~\ref{def:spec} for every choice of $C$.
+
+\begin{proposition}[Greedy budget]\label{prop:greedybudget}
+\begin{enumerate}[label=(\alph*)]
+\item $f$ is monotone and submodular, and $f(\emptyset)=0$.
+\item The greedy rule, which $m$ times adds the expert of largest marginal gain, returns a set
+  $C_g$ with $f(C_g)\ge(1-1/\mathrm{e})\max_{\abs C\le m}f(C)$, where $\mathrm{e}$ is the base of
+  the natural logarithm.
+\item On every step in which the five unrestricted selections name at most $m$ experts, the rule
+  of Proposal~\ref{prop:budget} leaves the routing as it is: $\Pi_m=\Pi$ there.
+\end{enumerate}
+\end{proposition}
+\begin{proof}
+(a) For one position with scores $\sigma\ge0$ let $t_3(C)$ be the third largest score in $C$, or
+$0$ if $\abs C<3$. For $e\notin C$, $r(C\cup\{e\})-r(C)=\max\bigl(0,\,\sigma_e-t_3(C)\bigr)$. This
+is non-negative, so $r$ is monotone; and $t_3$ is non-decreasing in $C$, so the gain is
+non-increasing in $C$, which is submodularity. Sums preserve both properties.
+(b) is the theorem of Nemhauser, Wolsey and Fisher for a monotone submodular function under a
+cardinality constraint \cite{nemhauser}.
+(c) holds by the first sentence of the proposal: the greedy rule is not consulted on those steps.
+It would not do to rely on (b) instead, since a greedy set of the right size need not contain the
+unrestricted selections.
+\end{proof}
+
+The selection inside $C$ uses the biased score as today, and the weights are renormalised over the
+three selected experts by the formula of \eqref{eq:router}. The greedy rule costs $m$ passes over
+$5\times128$ numbers and reads no parameter bytes.
+
+\paragraph{Bytes.} $\Delta\bytes=-3\,(10-m)\times4.70\MB$:
+\begin{center}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+budget $m$ per stage & $6$ & $4$ & $3$ \\
+\midrule
+bytes saved per step and rank & $56\MB$ & $85\MB$ & $99\MB$ \\
+share of the step's bytes & $0.8\%$ & $1.3\%$ & $1.5\%$ \\
+time at stream rates & $0.21$--$0.28\ms$ & $0.31$--$0.41\ms$ & $0.36$--$0.48\ms$ \\
+tokens per step that may be lost & $0.6$--$0.8\%$ & $0.9$--$1.2\%$ & $1.0$--$1.4\%$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+The last row is Lemma~\ref{lem:price}: of $2.74$ tokens per step the budget $m=6$ may cost at most
+$0.02$.
+
+\paragraph{The prior is against it.} The one recorded experiment of this kind is discouraging:
+reading the draft head in four bits saved $1.0\ms$ and cost $4.6\%$ of the acceptance, a net loss
+until an exact re-scoring of the best candidates was added \tagged{record}. A drafter is a small
+model working at the edge of its accuracy, and its acceptance has so far been more sensitive to
+perturbation than its bytes are large. Of the ten proposals this has the weakest prior.
+
+\paragraph{A ruling is needed first.} The proposal makes the drafter depart from the routing it
+was trained with. The text cannot change, but whether the register's rule that a model keeps its
+own arithmetic (D124) extends to the proposer is for the owner to say. The record already admits
+a lossy draft head under a rule for the drafter \tagged{record}; whether that rule covers the
+drafter's routing is not something this document presumes.
+
+\paragraph{Premises.} Not measured: the retained mass $f(C_g)/f(\text{all})$ on live steps, and
+the acceptance.
+
+\paragraph{What kills it.} A replay of recorded draft inputs with the budget, compared against the
+recorded emitted tokens. It measures tokens only and needs no timing. The proposal is dropped if
+the tokens per step fall by more than the last row of the table.
+
+\paragraph{Provenance.} New in this document.
+
+%----------------------------------------------------------------------
+\section{Proposal 9: a vocabulary shortlist for the draft head}\label{sec:p-shortlist}
+%----------------------------------------------------------------------
+
+\begin{proposal}[Draft-vocabulary shortlist]\label{prop:shortlist}
+Evaluate the drafter's four-bit head on a shortlist $\mathcal{V}_s\subset\Tok$ only: on every rank
+the $4096$ most frequent tokens of the quarter of the vocabulary that the rank holds, kept as a
+compact plane of their own, together with the rows of the distinct tokens of the current context.
+The proposals are the best tokens of the shortlist. Route~(vi) of Corollary~\ref{cor:left};
+class~\cls{D}.
+\end{proposal}
+
+\paragraph{What is there today.} The drafter's head reads a four-bit copy of all $V/4=32{,}320$
+head rows of the rank, $82.7\MB$, for its five positions, re-scores the best candidates
+(sixty-four by default) from the original rows and adds the Markov term on a certified shortlist
+\tagged{engine}, \tagged{record}. It is a fifth of the drafter's bytes, and the launch runs at
+$201\GB/\mathrm{s}$ ($411\us$ \tagged{record}): it is bound by the bus.
+
+\paragraph{Categorical form and the bound.} A node of the proposal tree at depth $i$ computes
+draft logits that are a function of the step's inputs, of $i$ and of the node's own label (the
+Markov term of \eqref{eq:markov}); its children are labelled with the best tokens of those logits.
+The shortlist replaces ``the best of $\Tok$'' by ``the best of $\mathcal{V}_s$''. By the first
+step of the proof of Lemma~\ref{lem:topk}(a), every one of the $b$ best tokens of $\Tok$ that lies
+in $\mathcal{V}_s$ is among the $b$ best of $\mathcal{V}_s$: restricting a selection to a subset
+keeps every selected element that the subset contains. That gives a bound on the loss in terms of
+one observable quantity.
+
+\begin{proposition}[Loss of a shortlist]\label{prop:shortlistloss}
+Let the proposal tree have a fixed shape in which every node at depth $i$ has $b_i$ children,
+labelled with the $b_i$ best tokens of that node's draft logits, and let the shortlist proposer
+differ from the full one only in taking the best tokens within $\mathcal{V}_s$. Suppose that for
+every node $v$ of the shape and each of the $\mathrm{depth}(v)$ tokens emitted on the way to $v$,
+the probability that the token lies outside $\mathcal{V}_s$, given that the full proposer's walk
+visits $v$, is at most $\varepsilon$. Then the expected number of tokens of a step with the
+shortlist, taken from the same states, satisfies
+\[
+\mathcal{A}_s\;\ge\;\sum_{v}\pi_v\,\bigl(1-\varepsilon\cdot\mathrm{depth}(v)\bigr)
+\;=\;\mathcal{A}\,(1-\varepsilon\,\bar D),\qquad
+\bar D=\frac{\sum_v\pi_v\,\mathrm{depth}(v)}{\sum_v\pi_v},
+\]
+with $\pi_v$ and $\mathcal{A}$ those of the full proposer \eqref{eq:tokens}.
+\end{proposition}
+\begin{proof}
+Suppose the full proposer's walk visits a node $v$ at depth $k$ through
+$v_0,v_1,\dots,v_k=v$. The walk advances from $v_{j-1}$ to $v_j$ because the label of $v_j$ is the
+token emitted at $v_{j-1}$, so the labels on the path are the $k$ tokens emitted on the way.
+Suppose all of them lie in $\mathcal{V}_s$. We show by induction on $j$ that the shortlist's tree
+has a node at depth $j$ with the same labels on its path. For $j=0$ it is the root. If it holds
+for $j-1$, the two nodes carry the same label at the same depth and therefore compute the same
+logits; the label of $v_j$ is among the $b_{j-1}$ best tokens of those logits and lies in
+$\mathcal{V}_s$, so it is among the $b_{j-1}$ best of $\mathcal{V}_s$ and labels a child in the
+shortlist's tree. The tokens emitted along a path do not depend on the proposer
+(Theorem~\ref{thm:spec}), so the shortlist's walk follows that path and emits a token at its end.
+Distinct nodes of the full tree have distinct label paths. Hence the shortlist's walk emits at
+least one token for every node $v$ the full walk visits, except when one of the
+$\mathrm{depth}(v)$ tokens emitted on the way to $v$ lies outside $\mathcal{V}_s$. By the union
+bound the exception has probability at most $\pi_v\,\varepsilon\,\mathrm{depth}(v)$. Sum over the
+nodes and use \eqref{eq:tokens}.
+\end{proof}
+
+The statement has three limits. First, it compares single steps taken from the same state; over a
+whole text the two proposers start their steps at different positions. Second, the engine's tree
+does not have a fixed shape: the confidence head decides its depth and where an alternate is
+added \tagged{engine}. Along a path whose labels agree the two proposers feed that head the same
+inputs, but a budget shared between branches is not covered by the proof. Third, $\varepsilon$ is
+conditional on the walk reaching the node. What token logs give directly is the unconditional
+share of emitted tokens outside the shortlist. It is a proxy; the conditional figure needs a
+replay of the drafter.
+
+For a chain of five nodes with a geometric profile that emits $2.74$ tokens per step, the weighted
+depth $\bar D$ is about $1.3$ \tagged{derived}. With Lemma~\ref{lem:price}, the shortlist pays
+whenever $1.3\,\varepsilon<s$.
+
+\paragraph{Bytes.} A head row is $2560$ bytes of four-bit codes. The fixed part is $4096$ rows
+per rank, $10.5\MB$; the context part is on average a quarter of the distinct context tokens,
+between $1.3\MB$ (two thousand distinct tokens) and $12.8\MB$ (twenty thousand):
+\[
+\Delta\bytes\;=\;-(59\text{ to }71)\MB\;=\;-\,0.9\text{ to }-1.05\%\ \text{of the step.}
+\]
+The exact re-scoring and the Markov term are unchanged, and both stay on the rank that owns the
+row. That is why the fixed part is chosen per rank: the most frequent tokens of the whole
+vocabulary need not be spread evenly over the head's row split, and the step time is the maximum
+over the ranks. The context part is uneven for the same reason, and a rank may hold more than a
+quarter of it.
+
+\paragraph{Time and the threshold.} At the launch's own rate the bytes are worth $0.30$ to
+$0.35\ms$: $s$ is $0.85$ to $1.0\%$, and the shortlist pays if $\varepsilon<0.65$ to $0.8\%$. The
+launch's arithmetic falls with its rows as well, from $32{,}320$ to between $4{,}600$ and
+$9{,}100$ per rank.
+
+\paragraph{Premises.} Not measured: $\varepsilon$. Its proxy is the share of emitted tokens that
+are neither among the frequent tokens of the fixed part nor present earlier in the context. For
+multilingual output the fixed part would have to be larger, and the saving smaller in proportion.
+
+\paragraph{What kills it.} The proxy can be computed from token logs alone, with no model and no
+cluster. The proposal is dropped if the proxy exceeds $0.8\%$ on the workloads that matter.
+Between $0.4$ and $0.8\%$ the size of the fixed part is the tuning knob, and the conditional
+$\varepsilon$ from a replay decides.
+
+\paragraph{Provenance.} New in this document. It composes with the record's landed changes to the
+same launch (the four-bit head with exact re-scoring, the certified Markov shortlist).
+
+%----------------------------------------------------------------------
+\section{Proposal 10: a second source of proposals}\label{sec:p-sources}
+%----------------------------------------------------------------------
+
+\begin{proposal}[Proposal sources as a coproduct]\label{prop:sources}
+Maintain a suffix automaton of the token history (prompt and emitted text). When the current
+suffix of length at least four has occurred before, propose the tokens that followed the earlier
+occurrence, as a chain of $R-1$ tokens, and do not run the drafter in that step. Otherwise run
+the drafter as today. Choose between the two sources, and choose $R$, by the parametric rule of
+\eqref{eq:dinkelbach}. Routes~(vi) and~(vii) of Corollary~\ref{cor:left}; class~\cls{D}.
+\end{proposal}
+
+\paragraph{Categorical form.} Definition~\ref{def:spec} lets a proposer be \emph{any} function
+into proposal trees, and the square of Theorem~\ref{thm:spec} commutes for every tree. The
+proposers are therefore closed under case analysis: for proposers $\Pi_1,\Pi_2$ and any predicate
+that splits the states into two parts, the copairing
+\[
+\begin{CD}
+\mathcal{G}\times\mathcal{C}\;\cong\;(\mathcal{G}\times\mathcal{C})_{1}+(\mathcal{G}\times\mathcal{C})_{2}
+@>{\ [\Pi_1,\Pi_2]\ }>> \mathrm{Tree}
+\end{CD}
+\]
+is again a proposer, with $\mathcal{C}$ the side information (here the history). Nothing has to
+be proved about the suffix source for the text to be unchanged; Corollary~\ref{cor:classD} names
+``the source of proposals'' explicitly. What has to be decided is only when the second source is
+the better one, and that is a statement about the ratio \eqref{eq:throughput}.
+
+\paragraph{The model.} A step without the drafter that verifies $R$ rows costs, at the recorded
+operating point,
+\[
+T_s(R)\;=\;T_b+\tau R,\qquad \tau=3.1\ms,\qquad T_b=34.7-3.12-4.25\cdot3.1=18.4\ms
+\quad\text{\tagged{record}, \tagged{derived}},
+\]
+and reads $6.75-0.40+0.85\,(R-4.25)\GB$. If each proposed token is right with probability $p$
+given that its predecessors were, the chain emits $\mathcal{A}_s(R)=(1-p^{R})/(1-p)$ tokens.
+Table~\ref{tab:sources} gives the best depth and the resulting ratio.
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{@{}rrrrrrr@{}}
+\toprule
+$p$ & best $R$ & tokens & step & $\Theta$ & against $0.079$ & bytes per token \\
+\midrule
+$0.65$ & $4$ & $2.35$ & $30.8\ms$ & $0.0762$ & $-3.5\%$ & $2.61\GB$ \\
+$0.68$ & $4$ & $2.46$ & $30.8\ms$ & $0.0798$ & $+1\%$ & $2.50\GB$ \\
+$0.70$ & $4$ & $2.53$ & $30.8\ms$ & $0.0822$ & $+4\%$ & $2.42\GB$ \\
+$0.75$ & $5$ & $3.05$ & $33.9\ms$ & $0.0900$ & $+14\%$ & $2.29\GB$ \\
+$0.80$ & $6$ & $3.69$ & $37.0\ms$ & $0.0997$ & $+26\%$ & $2.12\GB$ \\
+$0.90$ & $9$ & $6.13$ & $46.3\ms$ & $0.1323$ & $+68\%$ & $1.70\GB$ \\
+\bottomrule
+\end{tabular}
+\caption{A step that verifies a copied continuation instead of running the drafter, as a function
+of the probability $p$ that the copy continues \tagged{derived}. Today's step emits $2.74$
+tokens in $34.7\ms$ from $6.75\GB$: $\Theta=0.079$ tokens per millisecond and $2.46\GB$ per
+token. The break-even is $p\approx0.67$.}
+\label{tab:sources}
+\end{table}
+
+\paragraph{The rule.} By the parametric form of \eqref{eq:dinkelbach}, with $\Theta^{\ast}$ the
+throughput being achieved, a step should use the suffix source at depth $R$ exactly when
+\[
+\frac{1-\hat p^{\,R}}{1-\hat p}-\Theta^{\ast}\,(T_b+\tau R)\;>\;
+\mathcal{A}_{\text{drafter}}-\Theta^{\ast}\,T_{\text{drafter}},
+\]
+where $\hat p$ is the estimated continuation probability for the match at hand and the right-hand
+side is zero when the drafter alone defines $\Theta^{\ast}$. The estimate $\hat p$ as a function
+of the match length is the one thing to be learned from data.
+
+\paragraph{Bytes.} On a matched step the drafter's $0.40\GB$ are not read at all ($5.9\%$ of the
+step), and the time saved is spent on deeper verification, where the $2.7\GB$ of the step that do
+not depend on the number of rows are divided by more tokens (route~(vii)). At $p=0.9$ a token
+costs $1.70\GB$ instead of $2.46\GB$.
+
+\paragraph{Caveats of the model.} The row price $\tau$ is the measured marginal price of a row in
+the drafter's trees; a chain of nine consecutive positions may share fewer experts between its
+rows than a tree does, and the price would then be higher. The probability $p$ is assumed
+constant along the chain. And the whole gain is weighted by the share of steps with a match,
+which is high for code, extraction and retrieval-augmented prompts and low for open prose.
+
+\paragraph{Premises.} Not measured here: $\hat p$ by match length, and the share of matched
+steps.
+
+\paragraph{What kills it.} Both premises can be computed from token logs alone: for every position
+with a suffix match of length $L\ge4$, record whether the next emitted token continued the earlier
+occurrence. The proposal is dropped for a workload if $\hat p<0.7$ at every match length that
+occurs often enough to matter.
+
+\paragraph{Provenance.} Open decode levers D9 (proposals from a suffix automaton, as an extension
+or as a second branch) and D19 (skip the drafter on exact matches) of the record, with a recorded
+target of $8$ to $20\%$ on context-heavy workloads \tagged{record}. This document adds the
+break-even probability, the depth rule and the accounting in bytes per token.
+
+%----------------------------------------------------------------------
+\section{An order change that saves rounds, not bytes}\label{sec:rounds}
+%----------------------------------------------------------------------
+
+\begin{remark}[The Engram gathers can ride existing collectives]\label{rem:engramslack}
+By Proposition~\ref{prop:engramfactor} the Engram projection $E_\ell$ has no input from the
+stream. $E_1$ therefore has slack across both collectives of layer~$0$, and $E_{14}$ across every
+collective of layers $0$ to $13$ (Definition~\ref{def:slack}). The engine gathers each row-split
+projection in a round of its own \tagged{engine}. By Lemma~\ref{lem:slack}(b) either gather can
+be pasted onto a collective that already exists, in class~\cls{B}. The payload has to travel
+either way; what disappears is the fixed part of two rounds, at most $50$ to $66\us$ together, or
+$0.15$ to $0.2\%$ of a step. The bytes of the projection ($78.6\MB$ per rank and step) do not
+change, which is why this is a remark and not one of the ten.
+\end{remark}
+
+%----------------------------------------------------------------------
+\section{The ten together}\label{sec:together}
+%----------------------------------------------------------------------
+
+\begin{table}[ht]
+\centering
+\small
+\begin{tabular}{@{}rp{3.5cm}llp{4.2cm}p{3.4cm}@{}}
+\toprule
+ & Change & Route & Class & Bytes per step and rank & Open premise \\
+\midrule
+\ref{prop:scale} & expert scale planes as two-bit deltas & (i) & \cls{B} & $-160\MB$ ($2.4\%$) &
+  kernel time follows bytes \\
+\ref{prop:predictor} & stream predictor split by rows & (ii) & \cls{B} & $-127\MB$ ($1.9\%$) &
+  share of the prefetch windows realised \\
+\ref{prop:fp8} & dense planes in seven bits & (i) & \cls{B} & $-136$ to $-212\MB$ ($2.0$--$3.1\%$) &
+  decode fits the kernels' slack \\
+\ref{prop:indexkeys} & index keys packed, tensor cores & (iii) & \cls{B} &
+  $-140\MB$ at $10^{5}$ tokens, $-1.14\GB$ at $10^{6}$ & exponent spread; the instruction \\
+\ref{prop:scansplit} & index scan split over ranks & (ii) & \cls{B} &
+  $-128\MB$ at $10^{6}$ tokens after \ref{prop:indexkeys}; four rounds & scan's share of a long step \\
+\ref{prop:elide} & no indexer below the threshold & (iv) & \cls{B} &
+  $-44.6\MB$ ($0.66\%$) up to $512$ tokens & none; short contexts only \\
+\ref{prop:router} & eight-bit router screen & (v) & \cls{C} & $-30$ to $-42\MB$ ($0.5\%$) &
+  candidate counts \\
+\ref{prop:budget} & budget on drafter experts & (vi) & \cls{D} & $-56$ to $-99\MB$ ($0.8$--$1.5\%$) &
+  acceptance; a ruling \\
+\ref{prop:shortlist} & draft-vocabulary shortlist & (vi) & \cls{D} & $-59$ to $-71\MB$ ($1\%$) &
+  emitted tokens outside it \\
+\ref{prop:sources} & suffix source of proposals & (vi), (vii) & \cls{D} &
+  $-0.40\GB$ on matched steps; $-31\%$ per token at $p=0.9$ & continuation probability \\
+\bottomrule
+\end{tabular}
+\caption{The ten proposals. Shares are of the $6.75\GB$ of Table~\ref{tab:ledger}.}
+\label{tab:ten}
+\end{table}
+
+\paragraph{What adds up, and to how much.}
+\begin{itemize}
+\item \emph{Exact and low-risk.} Proposals~\ref{prop:scale} and~\ref{prop:predictor}: $287\MB$,
+  a little over $4\%$ of a step's bytes, bit for bit the same result, with a converter pass and
+  small kernel changes. In time, $2.6$ to $4.1\%$ by the two estimates above.
+\item \emph{Exact, with kernel risk.} Proposal~\ref{prop:fp8} adds $2.0$ to $3.1\%$ and
+  Proposal~\ref{prop:router} about $0.5\%$, for a total of $7$ to $8\%$. Either can fail its
+  benchmark.
+\item \emph{Exact, at long context.} Proposals~\ref{prop:indexkeys} and~\ref{prop:scansplit}
+  remove a term that is nil at the benchmark's context and a sixth of the step at one million
+  tokens: $1.31\GB$ becomes $47\MB$.
+\item \emph{Exact, at short context only.} Proposal~\ref{prop:elide}: $0.66\%$ in the first $512$
+  tokens.
+\item \emph{Drafter side.} Proposals~\ref{prop:budget} and~\ref{prop:shortlist}: $115$ to
+  $170\MB$, $1.7$ to $2.5\%$, if the acceptance holds; the record says to expect that it may not.
+\item \emph{Tokens per step.} Proposal~\ref{prop:sources} is the only one that can move the
+  throughput by tens of percent, and only where the text repeats its context.
+\end{itemize}
+
+\paragraph{What the algebra says about larger gains.} Theorem~\ref{thm:rigid} is the reason the
+exact total is single-digit. Of the $6.75\GB$ a step reads, $5.67\GB$ ($84\%$) are the routed and
+dense planes of that theorem, whose weight atoms every exact evaluation must read
+(Lemma~\ref{lem:necessary}), and their codes are stored within $2.6\%$ (experts) and $18\%$
+(dense) of their first-order entropy. No reordering, refactoring or change of split touches them.
+A step time well below today's therefore cannot come from an exact rewrite of the step at a fixed
+number of rows. It can only come from the denominator of \eqref{eq:throughput}, tokens per step,
+or from a change of the model's arithmetic, which the register's rule that a model keeps its own
+arithmetic (D124) excludes. The ten proposals are what is left once that is accepted.
+
+%======================================================================
+\part{What was rejected, and what was measured}
+%======================================================================
+
+\section{Considered and rejected}\label{sec:rejected}
+
+The ten proposals are what survived. This section lists what did not, grouped by the result that
+rejects it. ``Rejected'' means one of three things, and each entry says which: the rewrite is
+not an equation (it changes the function in every class), it is an equation that saves no bytes,
+or it saves fewer bytes than it costs at the exchange rates of Section~\ref{sec:rates}. An entry
+that rests on a measurement or on the record carries the tag.
+
+\subsection{Rejected by entropy}
+
+These are recodings (route~(i)) that Theorem~\ref{thm:rigid}(c) bounds.
+
+\paragraph{Entropy coding of the expert codes.} The $\fmt{e2m1}$ codes of the experts have a
+first-order entropy of $3.896$ bits, and adjacent pairs have $3.883$ bits per code
+\tagged{measured}. The whole headroom is $2.6\%$ of the plane, $1.3\%$ of the step, and reaching
+it needs a code of variable length inside the two kernels that run closest to the bus's peak
+rate. The price is certain and the gain is at most about half of Proposal~\ref{prop:scale}'s.
+
+\paragraph{Packing the expert codes in radix fifteen.} The code has sixteen patterns, two of which
+are the zeros $+0$ and $-0$; merging them leaves fifteen symbols and $\log_215=3.907$ bits. A
+fixed-length packing of $k$ symbols into $b$ bits needs $15^{k}\le2^{b}$:
+\[
+15^{8}<2^{32}<15^{9},\qquad 15^{16}<2^{64}<15^{17},\qquad 15^{32}<2^{128}<15^{33},\qquad
+15^{65}<2^{256}<15^{66}.
+\]
+At word sizes of $32$, $64$ and $128$ bits the packing holds exactly as many symbols as nibbles
+do: no gain at all. At $256$ bits it gains one symbol in sixty-five, $1.5\%$, for a division of a
+$256$-bit integer per group. Merging the zeros is moreover not class~\cls{B}: a negative zero
+weight is $5.8\%$ of the codes \tagged{measured}, and the sign of a zero product can decide the
+sign of a zero sum.
+
+\paragraph{Variable-length codes for the dense planes.} A Huffman, arithmetic or
+asymmetric-numeral code would reach the $6.55$ bits of Table~\ref{tab:entropy}, about $0.7$ bits
+per weight better than Proposal~\ref{prop:fp8}, or another $190\MB$. Its decoding is sequential:
+the position of a weight depends on the lengths of all weights before it. A kernel whose lanes
+each need a different part of the plane at the same time cannot address such a stream, and
+restart points fine enough to let it (one per lane and tile) cost more than the code saves.
+Proposal~\ref{prop:fp8} is the part of this headroom that has computable addresses.
+
+\paragraph{Dead units.} If an expert had rows of $W_1$ and $W_3$, or columns of $W_2$, that are
+entirely zero, the unit could be dropped from the stored planes. On the $36$ sampled expert
+planes there is no all-zero row of $W_1$ or $W_3$, no all-zero block of $32$ codes, and no
+all-zero column among the columns of $W_2$ that were checked, which were every second one
+\tagged{measured}.
+
+\paragraph{Other codes for the scale planes.} Table~\ref{tab:scalecodes}: a nibble per scale and
+three-bit deltas are dominated by two-bit deltas, and one-bit deltas buy $0.36\%$ of a slice for
+an escape branch on one row in twelve of $W_1$ and $W_3$.
+
+\subsection{Rejected by the stabiliser}
+
+These are attempts to merge or move linear maps (Proposition~\ref{prop:stabiliser},
+Corollary~\ref{cor:nofold}). None of them is an equation, in class~\cls{B} or in class~\cls{R}.
+
+\paragraph{Folding a norm weight into the next projection.} $N_g$ ends in the diagonal map
+$\diag(g)$, and the next operation is the activation quantiser of a quantised product. Moving
+$\diag(g)$ across $Q^8_{32}$ requires $g$ to be constant on blocks with signed power-of-two
+values, which a learned weight is not. And the fold would save almost no weight bytes: $g$ is at
+most $20\KB$.
+
+\paragraph{One projection for the query path.} $W_{qb}W_{qa}$ would replace two planes
+($6.55+41.9\MB$ in total over the ranks) by one of $32768\times5120$, which is larger than both;
+and between the two stand a norm and a quantiser. Rejected twice.
+
+\paragraph{The routing weight after the down-projection.} If $\hat w_e$ could be applied after
+\eqref{eq:expertdown}, the six experts of a row could share one pass. It is applied before the
+quantiser \tagged{reference} and commutes with it only when it is a power of two
+(Section~\ref{sec:moe}).
+
+\paragraph{The router behind the all-reduce.} The gate is linear, but its input is the output of
+a norm, a global reduction that needs the summed stream; there is nothing to commute it with.
+
+\paragraph{Attention on the key side.} Writing
+$\ip{\widetilde W_{qb,h}\,Q(q_r)}{\xi_j}=\ip{Q(q_r)}{\widetilde W_{qb,h}^{\top}\xi_j}$ moves the
+query expansion ($10.49\MB$ per rank and layer) to the moment a key is written. The adjoint key
+is $64\times1280$ numbers where the key is $512$: a store $160$ times larger. The rotation by the
+query's position stands between the expansion and the inner product, so the adjoint would also
+have to be recomputed for every query position.
+
+\subsection{Rejected by the replicate-or-gather criterion}
+
+These are changes of split (route~(ii)) for which Proposition~\ref{prop:replicate} gives the
+answer once the price of a round is known: $c_{\mathrm{round}}=5$ to $9\MB$ at one stream.
+
+\begin{center}
+\begin{tabular}{@{}p{5.4cm}rp{6.4cm}@{}}
+\toprule
+Split and gather & Bytes saved per rank & Why not \\
+\midrule
+query bottleneck alone & $4.9\MB$ per layer & below $c_{\mathrm{round}}$; no round with slack \\
+window key projection alone & $2.0\MB$ per layer & below $c_{\mathrm{round}}$ \\
+router gate & $2.9\MB$ per layer & below $c_{\mathrm{round}}$; its input is the output of the
+  attention's collective, so no existing round can carry it \\
+bottleneck and window key together & $6.9\MB$ per layer & equal to $c_{\mathrm{round}}$ within
+  its uncertainty \\
+the same with the compressor, at the four key sources ($3\times14.7+10.8\MB$) & $55\MB$ per step & four
+  rounds, $20$ to $36\MB$: a gain of $0.3$ to $0.5\%$ at one stream and none at higher
+  concurrency, where a round costs $57\us$ \tagged{record} \\
+\bottomrule
+\end{tabular}
+\end{center}
+The last row is the closest call in this document. It is not proposed because its sign depends on
+the exchange rate, and the exchange rate depends on the load.
+
+\paragraph{Whole experts per rank.} The reference's placement gives each rank $96$ whole experts.
+A rank then reads four slices ($18.8\MB$) for every selected expert it owns, and the step waits
+for the busiest rank at every layer. With $19.5$ distinct experts per layer the number a rank
+owns has mean $4.9$ and standard deviation $1.9$, and the expected maximum over four ranks is
+about $6.8$: the routed term would grow by some $40\%$ \tagged{derived}. In general
+$\mathbb{E}\max_\rho\ge\max_\rho\mathbb{E}$, with equality only when the load does not depend on
+the routing. The engine's split of every expert's hidden width achieves exactly that: it is the
+minimax placement.
+
+\paragraph{A pipeline instead of a biproduct.} Giving each rank ten whole layers removes every
+replicated plane (about $9\%$ of a rank's bytes) and every collective. But a token then crosses
+the four ranks one after another, each reading its layers whole: the time per token is the
+\emph{sum} of the ranks' times instead of their maximum, about $3.6$ times today's at one stream
+\tagged{derived}.
+
+\subsection{Rejected for lack of slack, or because successive launches add}
+
+\paragraph{A deferred compressor.} At ratio $2$ the compressed key of a group needs the
+compressor's products for both positions, and it is consumed, by the row that closes the group,
+in the same sublayer. Deferring the products of the opening row to the launch of the closing row
+would halve the reads only if launches held one position each. A step verifies consecutive
+positions, and any two consecutive positions contain a closing one.
+
+\paragraph{One head pass for drafter and verifier.} The verifier's screen and the drafter's head
+read different copies of $\mathsf{H}$, and the drafter's input depends on the verifier's result.
+They are successive launches, their bytes add (Definition~\ref{def:bytes}), and neither copy fits
+the L2 cache.
+
+\paragraph{Re-planning what the idle windows prefetch, and overlapping the collectives.} Both are
+closed in the record. The prefetch already fills the waits of both collectives with the planes of
+the next kernels and is over-subscribed; the round is at its measured floor of wire time, rank
+skew and fences \tagged{record}. Proposal~\ref{prop:predictor} relies on exactly this state of
+affairs.
+
+\paragraph{Memoising the Engram projection.} $E_\ell$ is a pure function of four tokens
+(Proposition~\ref{prop:engramfactor}), so its results could be kept and reused, in
+class~\cls{B}. A launch skips the projection only if \emph{every} one of its rows hits, an entry
+is $51\KB$ per layer, and a store for a context of $10^{5}$ tokens would take $10\GB$ on each
+rank. The idea composes with Proposal~\ref{prop:sources} (a copied span repeats its 4-grams) and
+is not worth its memory otherwise.
+
+\paragraph{Folded Engram tables.} Storing each table row already multiplied by its block of $W_E$
+turns $264$ bytes into $51\KB$ for each of $3.8\cdot10^{8}$ rows.
+
+\subsection{Rejected by necessity}
+
+\paragraph{Reading only part of the Engram projection.} Four fifths of $W_E$ produce the keys
+$\mathsf{K}$, whose only use is the gate \eqref{eq:engramgate}. The gate is a logistic function
+and never exactly zero, so the value rows are always needed; and the gate needs every key row.
+Lemma~\ref{lem:necessary} applies to all of $W_E$.
+
+\paragraph{Skipping columns of the down-projection.} Lemma~\ref{lem:necessary} exempts exactly
+the columns whose quantised activation is zero. Under $Q^8_{32}$ a coordinate is quantised to
+zero only below about $2^{-19}$ of the largest coordinate of its block of $32$, which a SwiGLU
+output reaches only for strongly negative gates. This is argued, not measured; and a kernel that
+skipped single columns would trade a stream for a gather.
+
+\subsection{Screens that are wider than the spread}
+
+A screen pays when its intervals are narrow against the spread of the scores
+(Lemma~\ref{lem:candidates}).
+
+\paragraph{Four-bit screens.} For the head: measured and closed, the certified width of $31$ to
+$56$ logits exceeds the range of the logits \tagged{record}. For the router: the half-width is
+$11$ to $13$ standard deviations of the score \tagged{measured}.
+
+\paragraph{A seven-bit head screen.} It saves at most $20.7\MB$ ($0.3\%$ of the step) and doubles
+every half-width, which multiplies the rows to be re-scored at $10\KB$ each.
+
+\paragraph{Cluster, low-rank and sketch screens for the head.} Each bounds
+$\abs{\ip{h_v-\hat h_v}{x}}$ by the Cauchy--Schwarz inequality. That bound is attained only when
+$x$ is parallel to the residual; for a typical $x$ the deviation is smaller by a factor
+$\sqrt d\approx72$. A certificate seventy times wider than the error it certifies selects
+everything. The eight-bit screens escape this only because their residual is small in every
+coordinate.
+
+\paragraph{A certificate from the largest coordinates.} If a few coordinates of the final norm's
+weight carried most of its energy, a partial inner product over them would nearly determine a
+logit. They do not: the largest $256$ of the $5120$ coordinates hold $6.5\%$ of the squared
+weight and the largest $1024$ hold $23.6\%$ \tagged{measured}.
+
+\paragraph{Hierarchical screens for the index scan.} An upper bound for the best score in a block
+of keys from the coordinate-wise hull of the block is wider than the scores by a factor of order
+$\sqrt{d_I}$ for normalised keys, by the same argument. Argued, not measured.
+
+\subsection{Closed by the record}
+
+\paragraph{The stream predictor in sixteen bits.} $99.999\%$ of the entries of $F$ use the low
+sixteen bits of their significand \tagged{record}; the producer's arithmetic is $\fmt{f32}$.
+
+\paragraph{Pruning rows at mid-depth.} A probe that scores a row's stream against the head at
+layers $16$ to $28$ does not separate accepted from rejected rows (area under the curve $0.50$);
+an early exit would need a trained head, which the checkpoint does not have \tagged{record}.
+
+\paragraph{Re-pricing rows in the depth rule.} Section~\ref{sec:ledger}: the rule sits at the
+optimum of \eqref{eq:dinkelbach} \tagged{record}.
+
+\paragraph{Narrower planes for the drafter.} Class~\cls{D}. The one recorded experiment of the
+kind, the draft head in four bits without re-scoring, lost $4.6\%$ of the acceptance for $1.0\ms$
+and was a net loss \tagged{record}.
+
+\subsection{Exact, and worth nothing}
+
+\paragraph{The column split of the predictor.} The same bytes as Proposal~\ref{prop:predictor},
+in class~\cls{R} instead of class~\cls{B}.
+
+\paragraph{The identities of the first seam.} Remark~\ref{rem:firstseam}: $1.5\MB$ once per step.
+
+\paragraph{One-step elimination.} Proposition~\ref{prop:eliminate} removes a product of
+activations and no weight.
+
+%----------------------------------------------------------------------
+\section{Measurements}\label{sec:measurements}
+%----------------------------------------------------------------------
+
+\subsection{Method}
+
+Everything tagged \tagged{measured} was computed on 2026-12-11 from the checkpoint the cluster
+serves, on one of the serving nodes, by a script that parses the tensor headers and reads planes
+with positional reads at the lowest scheduling priority, asking the kernel to drop the pages it
+had read. Production kept serving throughout and its health check answered before and after. No
+plane was written and nothing was built.
+
+There are two kinds of statistic. A \emph{census} covers every plane of its kind. A \emph{sample}
+covers the planes listed with it, and a proposal that rests on a sample asks the converter to
+repeat the measurement on what it converts.
+
+\subsection{Scale planes of the experts (census)}
+
+All $46{,}080$ scale planes of the routed experts ($40$ layers, $384$ experts, three planes each)
+and all $1{,}152$ of the drafter's ($3$ stages, $128$ experts). A plane has $368{,}640$ scales. A
+\emph{row} is the scales of one output row ($160$ for $W_1$ and $W_3$); a \emph{rank row} of $W_2$
+is the $18$ scales of one output row that belong to one rank's columns. The \emph{spread} of a
+row is its largest code minus its smallest; $\delta$ is the distance of a scale below the largest
+of its row; a row is \emph{escaped} by a code of width $w$ if its spread is $2^{w}$ or more. The
+encoded sizes count one base byte and the $w$-bit fields for every row, and a raw copy for every
+escaped row. The routed planes are in Tables~\ref{tab:scalecensus} and~\ref{tab:scalecodes}; the
+drafter's are in Table~\ref{tab:draftercensus}.
+
+\begin{table}[ht]
+\centering
+\small
+\begin{tabular}{@{}lrr@{}}
+\toprule
+ & routed experts & drafter experts \\
+\midrule
+scale planes & $46{,}080$ & $1{,}152$ \\
+codes in use & $117$ to $127$ (eleven) & $111$ to $127$ (seventeen) \\
+most frequent codes & $120$: $58.7\%$,\ \ $121$: $41.2\%$ & $121$: $67.5\%$,\ \ $122$: $7.8\%$,\ \ $120$: $6.6\%$ \\
+first-order entropy & $0.989$ bits & $1.857$ bits \\
+occurrences of \code{0xFF} & $0$ & $0$ \\
+\midrule
+rows of $W_1$, $W_3$: spread $\ge2$ & $8.47\%$ & $63.96\%$ \\
+rows of $W_1$, $W_3$: spread $\ge4$ & $0.0025\%$ & $0$ \\
+rows of $W_1$, $W_3$: largest spread & $6$ & $3$ \\
+rank rows of $W_2$: spread $\ge2$ & $1.01\%$ & $34.05\%$ \\
+rank rows of $W_2$: spread $\ge4$ & $0.0035\%$ & $8.61\%$ \\
+rank rows of $W_2$: spread $\ge8$ & $0$ & $0.57\%$ \\
+rank rows of $W_2$: largest spread & $6$ & $10$ \\
+\midrule
+slice in one-bit deltas & $61{,}210$ bytes & $193{,}950$ bytes \\
+slice in two-bit deltas & $77{,}960$ bytes & $85{,}884$ bytes \\
+slice in three-bit deltas & $111{,}232$ bytes & $111{,}756$ bytes \\
+slice raw & $276{,}480$ bytes & $276{,}480$ bytes \\
+\bottomrule
+\end{tabular}
+\caption{Census of the experts' scale planes \tagged{measured}. In the drafter the wide rank rows
+of $W_2$ are concentrated in the third stage, where a quarter of them spread beyond $3$; this is
+why Proposal~\ref{prop:scale} uses four-bit fields there ($98{,}432$ bytes per slice and no
+escapes, against $85{,}884$ bytes with two-bit fields and escapes).}
+\label{tab:draftercensus}
+\end{table}
+
+\subsection{Codes of the experts (sample)}
+
+Thirty-six planes: layers $2$, $14$ and $30$, experts $0$, $77$, $200$ and $383$, three planes
+each.
+\begin{center}
+\begin{tabular}{@{}lrrrrrrrr@{}}
+\toprule
+magnitude & $0$ & $\tfrac12$ & $1$ & $\tfrac32$ & $2$ & $3$ & $4$ & $6$ \\
+\midrule
+share, positive sign (\%) & $5.82$ & $7.05$ & $10.17$ & $4.96$ & $8.53$ & $6.29$ & $5.09$ & $2.08$ \\
+share, negative sign (\%) & $5.83$ & $7.05$ & $10.17$ & $4.96$ & $8.53$ & $6.29$ & $5.09$ & $2.08$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+First-order entropy $3.896$ bits per code; entropy of a byte (two adjacent codes) $7.765$ bits,
+that is $3.883$ per code. Zero magnitude: $11.65\%$ of the codes, half of them with the negative
+sign. All-zero blocks of $32$ codes and all-zero rows of $W_1$ and $W_3$: none. All-zero columns
+of $W_2$: none among the columns checked, which were every second one. One drafter expert sampled
+the same way has $3.875$ bits per code.
+
+\subsection{Codes of the dense planes (sample)}
+
+Entropy: the eight dense planes of an attention and a shared expert in layers $2$, $14$ and $30$
+(twenty-four planes, up to $24$~MiB of each): $6.548$ bits per code; the $128$ most frequent
+bytes cover $98.61\%$ and the $64$ most frequent $84.70\%$. Exponent fields: Table~\ref{tab:fp8exp}.
+Exceptions and runs: six of those planes per layer (eighteen planes, the first $16$~MiB of each).
+An \emph{exception} is a code whose exponent field is below $8$; a \emph{run} of length $g$ is $g$
+consecutive codes of a stored row, aligned to a multiple of $g$, without an exception.
+\begin{center}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+run length $g$ & $8$ & $16$ & $32$ & $64$ \\
+\midrule
+share of aligned runs without exception & $86.04\%$ & $74.16\%$ & $55.34\%$ & $30.94\%$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+Exceptions are $1.87\%$ of the codes. For independent exceptions at that rate the shares would be
+$86.0$, $73.9$, $54.6$ and $29.8\%$: the exceptions are very nearly independent along a row. The
+bytes \code{0x7F} and \code{0xFF} occur in none of the eighteen planes, nor in the three single
+planes of Table~\ref{tab:fp8exp}.
+
+\subsection{Router gates and norm weights (sample)}
+
+Layers $2$, $14$ and $30$. With $g$ the weight of the norm in front of the mixture,
+$\mathrm{sd}_e=\norm{\Gamma_e\odot g}_2$ and $\varepsilon_e=\sqrt d\,\norm{(\Gamma_e-\hat\Gamma_e)\odot g}_2$
+for a copy $\hat\Gamma$ rounded to the stated number of levels with the stated scale (the factor
+$1+2^{-7}$ of \eqref{eq:routerbound} is left out here; it adds $0.8\%$):
+\begin{center}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+ & layer $2$ & layer $14$ & layer $30$ \\
+\midrule
+median of $\mathrm{sd}_e$ & $0.38$ & $0.68$ & $1.42$ \\
+median $\varepsilon_e/\mathrm{sd}_e$, eight bits, one scale per $32$ columns & $0.381$ & $0.383$ & $0.380$ \\
+median $\varepsilon_e/\mathrm{sd}_e$, eight bits, one scale per row & $0.625$ & $0.634$ & $0.713$ \\
+largest $\varepsilon_e/\mathrm{sd}_e$, eight bits, one scale per row & $1.12$ & $1.30$ & $1.27$ \\
+median $\varepsilon_e/\mathrm{sd}_e$, four bits, one scale per row & $11.35$ & $11.47$ & $12.89$ \\
+norm weight, smallest & $0.05$ & $0.07$ & $0.28$ \\
+norm weight, median & $0.14$ & $0.26$ & $0.49$ \\
+norm weight, largest & $0.16$ & $0.31$ & $1.47$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+The weight of the final norm (in front of the head) lies between $0.009$ and $0.393$ with median
+$0.273$; its largest $8$, $16$, $64$, $256$ and $1024$ coordinates hold $0.3$, $0.5$, $1.8$,
+$6.5$ and $23.6\%$ of the squared weight.
+
+\subsection{The weight of the index-key norm}
+
+For the four key sources, the largest absolute entry of the key norm's weight in each of the four
+blocks of $32$ coordinates:
+\begin{center}
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+layer & block $1$ & block $2$ & block $3$ & block $4$ & $\log_2$ of largest over smallest \\
+\midrule
+$2$ & $0.461$ & $0.457$ & $1.172$ & $0.914$ & $1.36$ \\
+$8$ & $0.602$ & $0.703$ & $1.625$ & $1.141$ & $1.43$ \\
+$14$ & $0.727$ & $0.762$ & $1.859$ & $1.047$ & $1.36$ \\
+$20$ & $0.914$ & $0.895$ & $0.777$ & $1.094$ & $0.49$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+This bounds nothing by itself (the key also depends on the activations); it is the reason to
+expect a small exponent spread on the key side in hypothesis~(H3) of
+Proposal~\ref{prop:indexkeys}.
+
+\subsection{What was not measured}
+
+Every premise of Part~IV, with the measurement that settles it.
+\begin{center}
+\begin{tabular}{@{}rp{6.4cm}p{7.2cm}@{}}
+\toprule
+ & Premise & Settled by \\
+\midrule
+\ref{prop:scale} & the expert kernels' time follows their bytes & microbenchmark of the two expert launches \\
+\ref{prop:predictor} & share of the prefetch windows realised & one A/B window at one stream \\
+\ref{prop:fp8} & the decode fits the dense kernels' slack; every plane is free of the reserved bytes &
+  microbenchmark of one dense launch; converter census \\
+\ref{prop:indexkeys} & exponent spread of live queries and keys; the accumulator at the bound &
+  histogram on long-context rows; adversarial bit test \\
+\ref{prop:scansplit} & the scan's share of a long-context step & profile at $10^{5}$ and $10^{6}$ tokens \\
+\ref{prop:router} & candidates per row; monotone device $\phi$ & replay of recorded router inputs; exhaustive evaluation \\
+\ref{prop:budget} & retained gate mass; acceptance & replay of recorded draft inputs \\
+\ref{prop:shortlist} & share of emitted tokens outside the shortlist, given that the walk reaches them &
+  token logs (the unconditional proxy); replay of recorded draft inputs \\
+\ref{prop:sources} & continuation probability by match length; share of matched steps & token logs \\
+\bottomrule
+\end{tabular}
+\end{center}
+Three of these need no engine at all: the converter census and the two statistics from token
+logs. The replays need one instrumented run to record their inputs, and no timing. The rest need a
+benchmark or an A/B window. Proposal~\ref{prop:elide} rests on no measurement: its hypotheses are
+read from the reference and from the engine's source.
+
+%======================================================================
+\begin{thebibliography}{13}
+\bibitem{selinger} P.~Selinger. A survey of graphical languages for monoidal categories. In
+  \emph{New Structures for Physics}, Lecture Notes in Physics 813, Springer, 2011.
+\bibitem{fong} B.~Fong, D.~Spivak, R.~Tuy\'eras. Backprop as functor: a compositional perspective
+  on supervised learning. \emph{LICS}, 2019.
+\bibitem{cruttwell} G.~Cruttwell, B.~Gavranovi\'c, N.~Ghani, P.~Wilson, F.~Zanasi. Categorical
+  foundations of gradient-based learning. \emph{ESOP}, 2022.
+\bibitem{gavranovic} B.~Gavranovi\'c et al. Position: categorical deep learning is an algebraic
+  theory of all architectures. \emph{ICML}, 2024.
+\bibitem{rutten} J.~Rutten. Universal coalgebra: a theory of systems. \emph{Theoretical Computer
+  Science} 249:3--80, 2000.
+\bibitem{cousot} P.~Cousot, R.~Cousot. Abstract interpretation: a unified lattice model for static
+  analysis of programs by construction or approximation of fixpoints. \emph{POPL}, 1977.
+\bibitem{shannon} C.~Shannon. A mathematical theory of communication. \emph{Bell System Technical
+  Journal} 27, 1948.
+\bibitem{sinkhorn} R.~Sinkhorn, P.~Knopp. Concerning nonnegative matrices and doubly stochastic
+  matrices. \emph{Pacific Journal of Mathematics} 21:343--348, 1967.
+\bibitem{maddison} C.~Maddison, D.~Tarlow, T.~Minka. A* sampling. \emph{NeurIPS}, 2014.
+\bibitem{dinkelbach} W.~Dinkelbach. On nonlinear fractional programming. \emph{Management
+  Science} 13:492--498, 1967.
+\bibitem{bird} R.~Bird. An introduction to the theory of lists. In \emph{Logic of Programming and
+  Calculi of Discrete Design}, NATO ASI Series F 36, Springer, 1987, pp.~5--42.
+\bibitem{higham} N.~Higham. \emph{Accuracy and Stability of Numerical Algorithms}, 2nd edition.
+  SIAM, 2002.
+\bibitem{nemhauser} G.~Nemhauser, L.~Wolsey, M.~Fisher. An analysis of approximations for
+  maximizing submodular set functions---I. \emph{Mathematical Programming} 14:265--294, 1978.
+\end{thebibliography}
+
+\end{document}
