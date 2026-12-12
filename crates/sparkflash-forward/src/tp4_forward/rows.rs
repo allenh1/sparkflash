@@ -2553,8 +2553,9 @@ const INDEX_MMA_ROWS: usize = 8;
 const INDEX_MMA_BLOCKS: usize = 96;
 
 impl IndexMma {
-    /// Loads the scorer when diagnostics.index_mma asks for it (off by default). Refuses an asked
-    /// scorer the run cannot serve: another indexer shape, no rows select, or a cubin without it.
+    /// Loads the scorer unless diagnostics.index_mma turns it off (on by default). A run it cannot
+    /// serve (another indexer shape, no rows select) scores with the scalar kernels, unless the
+    /// switch asked for it: then it is refused. A cubin without it is refused either way.
     pub(super) fn open(
         cuda: &Cuda,
         dir: &Path,
@@ -2564,17 +2565,18 @@ impl IndexMma {
         scores_floats: usize,
     ) -> Result<Option<Self>, String> {
         let diagnostics = &sparkflash_model::active_profile().diagnostics;
-        if diagnostics.index_mma != Some(true) {
+        let servable = heads == INDEX_MMA_HEADS && head_dim == INDEX_MMA_DIM && rows_select;
+        if diagnostics.index_mma == Some(false) || (diagnostics.index_mma.is_none() && !servable) {
             if diagnostics.index_mma_check == Some(true) {
                 return Err(
                     "diagnostics.index_mma_check checks the tensor-core index scorer, which \
-                     diagnostics.index_mma leaves off"
+                     this run does not load"
                         .to_owned(),
                 );
             }
             return Ok(None);
         }
-        if heads != INDEX_MMA_HEADS || head_dim != INDEX_MMA_DIM || !rows_select {
+        if !servable {
             return Err(format!(
                 "diagnostics.index_mma: the tensor-core index scorer serves {INDEX_MMA_HEADS} heads \
                  of {INDEX_MMA_DIM} with the rows select; this run has {heads} of {head_dim}{}",

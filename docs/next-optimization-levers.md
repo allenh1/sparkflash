@@ -1171,3 +1171,46 @@ modelled ms beat the drafter's rate.
 - **Deployed** on production `2026-12-12` (binary `eeced6d13633`, built on `levers/m7`, with
   `SPARKFLASH_SPEC_ECHOES=1`). The smoke reply (`rewrite`) ran at `184-189 tok/s` (`12.3-12.5`
   tokens a step), with text identical to the previous build's.
+
+## Measured: `P4` Index Keys Scored on the Tensor Cores (`2026-12-12`, `.80` Cluster)
+
+`docs/decode-math.tex` Proposal 4. The decode select scored every row against every index key
+with a scalar dot product over the f32 keys (`opt_select_scores_seg`). At `87K` context this cost
+`2.0 ms` of a `41.7 ms` step, and it grows with the context.
+`opt_mma_index_scores_cert` scores the same keys on the tensor cores instead, from a packed FP4
+copy (the keys are FP4 values already, so the copy loses nothing).
+
+- **How the copy is kept:** each lane packs its keys on first use, above a per-lane watermark of
+  positions already packed. Rewinding a lane lowers the watermark. Releasing, attaching or
+  importing a lane, copying a prefix, or skipping rows resets it to 0. Every forward starts at or
+  above the watermark, so a packed key is never stale.
+  - Packing checks that every value is exactly its code times the block scale. A block that is not
+    gets the scale `0xFF`.
+  - The packed copy costs `17 B` a position per owner, against `512 B` for the f32 keys. A lane
+    state store does not carry it; a restored lane packs again.
+- **Exact sums:** a key's 512 products are summed exactly in binary32 when its block exponents
+  differ by at most 9 (exponents within `±50`).
+  - This was proved by bounding the spread, and confirmed on GB10 for the bf16 and nvf4 MMA
+    (`scripts/probes/gb10-hmma-exact.cu`): no misses up to spread 12.
+  - Keys outside the bound get their score from the scalar kernel's own chain of operations.
+- **Switches:** `diagnostics.index_mma` / `SPARKFLASH_INDEX_MMA`, on by default since the A/B
+  where the indexer is the 32-head, 128-wide one with the rows select (`SPARKFLASH_INDEX_MMA=0`
+  turns it off; asking for it on a run it cannot serve is refused).
+  `diagnostics.index_mma_check` / `SPARKFLASH_INDEX_MMA_CHECK` also runs the scalar scorer on
+  every select and compares the two on the host. Both are bit-neutral.
+- **Check arm** (`0270feb9`, binary `f45c30728a9d`, echoes on): 8000 selects on every rank, across
+  8K and 87K replies and five streams together. `138,655,951` scores compared, `0` differ, and `5`
+  keys took the scalar chain.
+- **Cluster A/B:** off/on/off on the private port, echoes on in every arm, prompts cached,
+  600-token replies.
+
+| Reply | off | on | off | Change vs mean off |
+|---|---:|---:|---:|---:|
+| `8K` prompt (8,339 tokens) | `83.77` | `85.22` | `83.98` | `+1.6%` |
+| `87K` prompt (86,765 tokens) | `78.75` | `84.03` | `79.25` | `+6.4%` |
+| Context replies, median | `120.93` | `121.50` | `120.87` | `0%` |
+| 5 context replies together, aggregate | `194.70` | `193.90` | `192.51` | `0%` |
+
+- **Output text:** identical to the first off arm in every arm and reply; tokens per step unchanged
+  (`3.17` at 8K, `3.31` at 87K).
+- **Verdict:** kept. Exact, and the gain grows with context, as the profile predicted.

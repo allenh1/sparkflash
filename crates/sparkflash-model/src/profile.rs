@@ -593,7 +593,8 @@ pub struct DiagnosticsProfile {
     /// Select together in one kernel.
     pub select_together: Option<bool>,
     /// Score the decode rows' index keys on the tensor cores from a packed copy of each lane's
-    /// keys (opt_mma_index_scores_cert), the scalar scorers' scores bit for bit.
+    /// keys (opt_mma_index_scores_cert), the scalar scorers' scores bit for bit. On by default
+    /// where the indexer is the 32-head, 128-wide one with the rows select.
     pub index_mma: Option<bool>,
     /// Score every decode select with the scalar scorer as well and report any score that differs.
     pub index_mma_check: Option<bool>,

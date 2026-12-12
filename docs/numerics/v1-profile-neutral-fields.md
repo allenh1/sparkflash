@@ -254,6 +254,28 @@ fold; `opt_select_sm121.cu:1-38`), and `fast_select` is a rank over the same tot
 those kernel comments and the shared bodies; the switch moves where the score is computed, not
 the operations.
 
+### `diagnostics.index_mma`
+
+Read in `IndexMma::open` (`crates/sparkflash-forward/src/tp4_forward/rows.rs`). On, the decode
+selects score their keys with `opt_mma_index_scores_cert` (`kernels/opt_mma_sm121.cu`) from a
+packed FP4 copy of each lane's index keys, not with `opt_select_scores_seg(s)`.
+- Packing checks that every value is exactly its E2M1 code times the block's ue8m0 scale
+  (`opt_bulk_fp4_pack`, frag bit 1), so the MMA's products are the f32 products.
+- A key whose query and key block-exponent spreads sum to at most 9 (codes in `[77, 177]`) has an
+  exact 512-term sum in binary32. That is a bound on the partial sums, confirmed on GB10 by
+  `scripts/probes/gb10-hmma-exact.cu`. An exact sum equals the scalar chain's sum, so the bf16
+  rounds, weight product and ascending head fold that follow are the reference's.
+- Every other key's terms come from `ois_scalar_dot`, the scalar kernel's own chain.
+
+Gate: `diagnostics.index_mma_check` on the cluster (`docs/next-optimization-levers.md`, P4):
+`138,655,951` scores compared, `0` differ.
+
+### `diagnostics.index_mma_check`
+
+It runs the scalar scorer beside the tensor cores on every select and compares the two on the
+host. The scalar scores go to a buffer of their own, and the select reads the tensor cores'
+scores either way.
+
 ## Drafter
 
 ### `drafter.row_table`
