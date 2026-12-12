@@ -7581,8 +7581,8 @@ impl DeviceLayer<'_> {
         mask_mode: u64,
         words: [u64; 13],
     ) -> Result<bool, String> {
-        // kernels/opt_select_sm121.cu's SEL_SEG (MAX_POS).
-        const SEGMENT: usize = 4096;
+        // kernels/opt_select_sm121.cu's SEL_SEG: one CTA's score table, the select window.
+        const SEGMENT: usize = sparkflash_kernels::ref_select_launch::MAX_POSITIONS;
         let Some((seg, merge)) = kernels else {
             return Ok(false);
         };

@@ -833,7 +833,7 @@ impl KernelHandles {
             engram_embed: symbol_at(None, Part::Engram, 0)?,
             engram_gate_write: symbol_at(None, Part::Engram, 1)?,
             engram_wkv: symbol_at(None, Part::Engram, 2)?,
-            ref_select: symbol_at(None, Part::SparseIndexer, 19)?,
+            ref_select: symbol_at(None, Part::SparseIndexer, 20)?,
             mtp_router: symbol_at(None, Part::MoeRouter, 3)?,
             mtp_gate_up: symbol_at(None, Part::Moe, 2)?,
             mtp_down_combine: symbol_at(None, Part::Moe, 4)?,

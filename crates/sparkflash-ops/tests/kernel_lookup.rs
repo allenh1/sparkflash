@@ -60,14 +60,16 @@ const EXEMPTIONS: &[Exemption] = &[
     Exemption {
         crate_name: "sparkflash-forward",
         file: "src/tp4_forward.rs",
-        sites: 16,
-        why: "not converted yet: phase 7 runs by arm",
+        sites: 18,
+        why: "not converted yet: phase 7 runs by arm (the two past 16 are the segmented select's \
+              opt_select_rows_seg and opt_select_rows_merge, diagnostics.select_segments)",
     },
     Exemption {
         crate_name: "sparkflash-forward",
         file: "src/tp4_forward/rows.rs",
-        sites: 2,
-        why: "not converted yet: phase 7 runs by arm",
+        sites: 4,
+        why: "not converted yet: phase 7 runs by arm (the two past 2 are the seven-bit planes' \
+              opt_bulk_fp4_pack and the certified index scorer opt_mma_index_scores_cert)",
     },
     Exemption {
         crate_name: "sparkflash-forward",
