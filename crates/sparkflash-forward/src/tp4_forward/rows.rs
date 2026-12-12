@@ -4893,7 +4893,6 @@ impl DeviceLayer<'_> {
     ) -> Result<(), String> {
         let b = rows.b;
         let dim = self.dim;
-        let bulk = rows.bulk.is_some() && n > R_MAX;
         let sp = self.sp_rows(rows, n);
         let last = self.seam_layer(layer + 1, "rows post").is_err();
         let defer = self.ffn_post_defers(rows, layer, n);
