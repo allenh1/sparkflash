@@ -488,6 +488,189 @@ const OPT_DECODE_MMA_WAVE_SYMBOLS: [&str; 4] = [
     "opt_gemv_mma_dual_fp8a_bf16o_m1",
     "opt_gemv_mma_dual_fp8a_bf16o_m1_n16",
 ];
+/// The seven-bit forms (decode-math Proposal 3, layout B, kernels/opt_gemv_sm121.cu): slots
+/// fp8a m1, fp8a f32o m1, dual m1, then the three load-time builders. Only the 32-column forms.
+static OPT_P7_FUNCTIONS: [std::sync::atomic::AtomicU64; 6] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+const OPT_P7_SYMBOLS: [&str; 6] = [
+    "opt_gemv_mma_fp8a_bf16o_m1_p7",
+    "opt_gemv_mma_fp8a_f32o_m1_p7",
+    "opt_gemv_mma_dual_fp8a_bf16o_m1_p7",
+    "opt_gemv_p7_flags",
+    "opt_gemv_p7_write",
+    "opt_gemv_p7_check",
+];
+const P7_M1: usize = 0;
+const P7_F32O: usize = 1;
+const P7_DUAL: usize = 2;
+const P7_FLAGS: usize = 3;
+const P7_WRITE: usize = 4;
+const P7_CHECK: usize = 5;
+
+/// While true, the E4M3-activation tensor-core launches note the planes they read.
+static P7_NOTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The noted planes: (weight address, reduction length) to the most bytes a launch read from it.
+static P7_NOTED: std::sync::Mutex<std::collections::BTreeMap<(u64, u32), u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+/// The built copies: (weight address, reduction length) to (records, directory), set once.
+static P7_IMAGES: std::sync::OnceLock<std::collections::BTreeMap<(u64, u32), (u64, u64)>> =
+    std::sync::OnceLock::new();
+
+/// A launch on a whole plane (one group, the plane's own tile-row stride) is one a seven-bit copy
+/// can serve: its records are the plane's tiles in order from `w`.
+fn p7_whole(args: &OptArgs) -> bool {
+    args.groups == 1 && (args.k_stride_blocks == 0 || args.k_stride_blocks == args.inner / 32)
+}
+
+fn p7_note(w: u64, cols: u32, inner: u32) {
+    if P7_NOTING.load(std::sync::atomic::Ordering::Relaxed) {
+        let bytes = u64::from(cols) * u64::from(inner);
+        let mut noted = P7_NOTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = noted.entry((w, inner)).or_insert(0);
+        *entry = (*entry).max(bytes);
+    }
+}
+
+/// The copy of the plane at `w` read with reduction `inner`, when one was built.
+fn p7_image(w: u64, inner: u32) -> Option<(u64, u64)> {
+    P7_IMAGES.get()?.get(&(w, inner)).copied()
+}
+
+fn p7_word(slot: usize) -> u64 {
+    OPT_P7_FUNCTIONS[slot].load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Starts noting the planes the E4M3-activation tensor-core launches read (before the boot
+/// warm-up), for [build_seven_bit_images].
+///
+/// # Errors
+/// Refuses when the opt GEMV cubin carries no seven-bit forms, or the copies were already built.
+pub fn note_seven_bit_planes() -> Result<(), String> {
+    if (0..OPT_P7_SYMBOLS.len()).any(|slot| p7_word(slot) == 0) {
+        return Err(
+            "dense seven-bit: the opt GEMV cubin lacks the seven-bit forms (opt_gemv_*_p7)".to_owned(),
+        );
+    }
+    if P7_IMAGES.get().is_some() {
+        return Err("dense seven-bit: the copies are built already".to_owned());
+    }
+    P7_NOTING.store(true, std::sync::atomic::Ordering::Release);
+    Ok(())
+}
+
+/// What [build_seven_bit_images] made.
+#[derive(Debug, Clone, Copy)]
+pub struct SevenBitImages {
+    /// Planes copied.
+    pub planes: usize,
+    /// The planes' bytes.
+    pub plane_bytes: u64,
+    /// The copies' bytes, directories included.
+    pub bytes: u64,
+}
+
+/// Builds a seven-bit copy of every plane noted since [note_seven_bit_planes], checks every group
+/// of every copy read back through the kernels' reader against its plane, and routes later launches
+/// on those planes to the `_p7` forms.
+///
+/// # Errors
+/// Refuses without noting first, when nothing was noted, on any group that reads back different
+/// from its plane, and on any driver failure.
+pub fn build_seven_bit_images(cuda: &Cuda) -> Result<SevenBitImages, String> {
+    if !P7_NOTING.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        return Err("dense seven-bit: build without noting the planes first".to_owned());
+    }
+    let noted: Vec<((u64, u32), u64)> = P7_NOTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .map(|(&key, &bytes)| (key, bytes))
+        .collect();
+    if noted.is_empty() {
+        return Err("dense seven-bit: the warm-up launched no plane to copy".to_owned());
+    }
+    let kernel = |slot: usize| Kernel::from_raw(p7_word(slot), OPT_P7_SYMBOLS[slot]);
+    cuda.synchronize()?;
+    let mut images = std::collections::BTreeMap::new();
+    let mut made = SevenBitImages {
+        planes: 0,
+        plane_bytes: 0,
+        bytes: 0,
+    };
+    for ((w, inner), bytes) in noted {
+        let records = usize::try_from(bytes / 1024).map_err(|error| error.to_string())?;
+        let grid = (records.div_ceil(8) as u32, 1, 1);
+        let mut scratch_bytes = 0usize;
+        let flags = cuda.alloc(records * 16, &mut scratch_bytes)?;
+        let len16 = cuda.alloc(records * 4, &mut scratch_bytes)?;
+        let counts = cuda.alloc(8, &mut scratch_bytes)?;
+        let result = (|| -> Result<(u64, u64, u64), String> {
+            cuda.launch(
+                kernel(P7_FLAGS),
+                grid,
+                (256, 1, 1),
+                &[w, records as u64, flags.0, len16.0],
+            )?;
+            cuda.synchronize()?;
+            let mut lengths = vec![0u8; records * 4];
+            cuda.copy_dtoh(&mut lengths, &len16)?;
+            let mut dir = Vec::with_capacity((records + 1) * 4);
+            let mut at = 0u32;
+            for length in lengths.chunks_exact(4) {
+                dir.extend_from_slice(&at.to_le_bytes());
+                at += u32::from_le_bytes(length.try_into().expect("four bytes"));
+            }
+            dir.extend_from_slice(&at.to_le_bytes());
+            let mut kept = 0usize;
+            let dir_dev = cuda.alloc(dir.len(), &mut kept)?;
+            cuda.copy_htod(&dir_dev, &dir)?;
+            // The stage reads up to 16 bytes past a record's end.
+            let packed = cuda.alloc(at as usize * 16 + 64, &mut kept)?;
+            cuda.copy_htod(&counts, &[0u8; 8])?;
+            cuda.launch(
+                kernel(P7_WRITE),
+                grid,
+                (256, 1, 1),
+                &[w, records as u64, flags.0, dir_dev.0, packed.0],
+            )?;
+            cuda.synchronize()?;
+            cuda.launch(
+                kernel(P7_CHECK),
+                grid,
+                (256, 1, 1),
+                &[w, records as u64, dir_dev.0, packed.0, counts.0],
+            )?;
+            cuda.synchronize()?;
+            let mut differ = [0u8; 8];
+            cuda.copy_dtoh(&mut differ, &counts)?;
+            let differ = u64::from_le_bytes(differ);
+            if differ != 0 {
+                cuda.free_buffers(&[&dir_dev, &packed]);
+                return Err(format!(
+                    "dense seven-bit: {differ} groups of the plane at {w:#x} read back different from it"
+                ));
+            }
+            Ok((packed.0, dir_dev.0, kept as u64))
+        })();
+        cuda.free_buffers(&[&flags, &len16, &counts]);
+        let (packed, dir, kept) = result?;
+        images.insert((w, inner), (packed, dir));
+        made.planes += 1;
+        made.plane_bytes += bytes;
+        made.bytes += kept;
+    }
+    P7_IMAGES
+        .set(images)
+        .map_err(|_| "dense seven-bit: the copies were built twice".to_owned())?;
+    Ok(made)
+}
+
 /// Above this many rows a bf16 launch takes the 16-column double-row tile (`m2`), keeping the
 /// 16-column single-row tile (`m1`) up through 16 tokens where it fills all 48 SMs in one wave.
 const DECODE_MMA_BF16_PAIR_ROWS: u32 = 16;
@@ -525,6 +708,12 @@ pub fn install_decode_mma(cuda: &Cuda, cubin: &[u8]) -> Result<Module, String> {
     if let Ok((m, k)) = cuda.load_named(cubin, OPT_DECODE_MMA_FP8A_F32O_SYMBOL) {
         OPT_DECODE_MMA_FP8A_F32O.store(k.to_raw().0, std::sync::atomic::Ordering::Release);
         let _ = m;
+    }
+    for (slot, symbol) in OPT_P7_FUNCTIONS.iter().zip(OPT_P7_SYMBOLS) {
+        if let Ok((m, k)) = cuda.load_named(cubin, symbol) {
+            slot.store(k.to_raw().0, std::sync::atomic::Ordering::Release);
+            let _ = m;
+        }
     }
     module.ok_or_else(|| "opt decode mma: no symbols".to_owned())
 }
@@ -580,6 +769,30 @@ pub fn launch_decode_mma_wave(
     ))
 }
 
+/// The seven-bit form `slot` of a whole-plane launch whose plane has a copy (noting the plane
+/// while [note_seven_bit_planes] is on); `None` sends the launch to the tile form.
+fn launch_p7(
+    cuda: &Cuda,
+    slot: usize,
+    grid: (u32, u32, u32),
+    args: &OptArgs,
+) -> Option<Result<(), String>> {
+    if !p7_whole(args) {
+        return None;
+    }
+    p7_note(args.w, args.cols, args.inner);
+    let (records, dir) = p7_image(args.w, args.inner)?;
+    let mut words = [0u64; 16];
+    words[..15].copy_from_slice(&opt_words(&OptArgs { w: records, ..*args }));
+    words[15] = dir;
+    Some(cuda.launch(
+        Kernel::from_raw(p7_word(slot), OPT_P7_SYMBOLS[slot]),
+        grid,
+        (256, 1, 1),
+        &words,
+    ))
+}
+
 /// Launch dual concatenated `[W0; W1]` MXFP8 MMA decode projection sharing activations and inner
 /// dimension (`n16 = true` uses 16-col tiles; `false` uses 32-col tiles).
 pub fn launch_decode_mma_dual(
@@ -600,6 +813,38 @@ pub fn launch_decode_mma_dual(
         return None;
     }
     let grid_x = args.cols0 / col_step + args.cols1 / col_step;
+    if !n16 {
+        p7_note(args.w0, args.cols0, args.inner);
+        p7_note(args.w1, args.cols1, args.inner);
+    }
+    if let (false, Some((r0, d0)), Some((r1, d1))) = (
+        n16,
+        p7_image(args.w0, args.inner),
+        p7_image(args.w1, args.inner),
+    ) {
+        return Some(cuda.launch(
+            Kernel::from_raw(p7_word(P7_DUAL), OPT_P7_SYMBOLS[P7_DUAL]),
+            (grid_x, 1, args.tokens.div_ceil(16)),
+            (256, 1, 1),
+            &[
+                args.a,
+                args.a_scales,
+                r0,
+                args.ws0,
+                args.out0,
+                r1,
+                args.ws1,
+                args.out1,
+                u64::from(args.cols0),
+                u64::from(args.cols1),
+                u64::from(args.inner),
+                u64::from(args.tokens),
+                args.a_tok_stride,
+                d0,
+                d1,
+            ],
+        ));
+    }
     Some(cuda.launch(
         Kernel::from_raw(word, OPT_DECODE_MMA_WAVE_SYMBOLS[slot]),
         (grid_x, 1, args.tokens.div_ceil(16)),
@@ -631,9 +876,13 @@ pub fn launch_decode_mma_fp8a_f32o(cuda: &Cuda, args: &OptArgs) -> Option<Result
     if word == 0 {
         return None;
     }
+    let grid = (args.cols / 32, args.groups, args.tokens.div_ceil(16));
+    if let Some(launched) = launch_p7(cuda, P7_F32O, grid, args) {
+        return Some(launched);
+    }
     Some(cuda.launch(
         Kernel::from_raw(word, OPT_DECODE_MMA_FP8A_F32O_SYMBOL),
-        (args.cols / 32, args.groups, args.tokens.div_ceil(16)),
+        grid,
         (256, 1, 1),
         &opt_words(args),
     ))
@@ -696,13 +945,19 @@ pub fn launch_decode_mma(cuda: &Cuda, kind: OptKind, args: &OptArgs) -> Option<R
         OptKind::F32aBf16o | OptKind::F32aF32o => return None,
     };
     let word = OPT_DECODE_MMA_FUNCTIONS[slot].load(std::sync::atomic::Ordering::Acquire);
+    let grid = (
+        args.cols / col_step,
+        args.groups,
+        args.tokens.div_ceil(rows),
+    );
+    if slot == 0
+        && let Some(launched) = launch_p7(cuda, P7_M1, grid, args)
+    {
+        return Some(launched);
+    }
     Some(cuda.launch(
         Kernel::from_raw(word, OPT_DECODE_MMA_SYMBOLS[slot]),
-        (
-            args.cols / col_step,
-            args.groups,
-            args.tokens.div_ceil(rows),
-        ),
+        grid,
         (256, 1, 1),
         &opt_words(args),
     ))

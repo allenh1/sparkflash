@@ -1537,6 +1537,14 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
     ///
     /// # Errors
     /// A step failed.
+    /// Builds the dense seven-bit copies of the planes noted since
+    /// [sparkflash_kernels::mxfp8_gemv_launch::note_seven_bit_planes] on this rank's device.
+    pub(super) fn build_seven_bit(
+        &self,
+    ) -> Result<sparkflash_kernels::mxfp8_gemv_launch::SevenBitImages, String> {
+        sparkflash_kernels::mxfp8_gemv_launch::build_seven_bit_images(self.device.cuda)
+    }
+
     pub(super) fn warm_up(&mut self) -> Result<(), String> {
         let greedy = Sampler::GREEDY;
         for (index, len) in [bulk_min().max(1024), 40].into_iter().enumerate() {

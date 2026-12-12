@@ -779,8 +779,75 @@ struct OptPdlNoop {
     __device__ __forceinline__ void operator()() const {}
 };
 
+// docs/decode-math.tex Proposal 3, layout B: a dense E4M3 plane in seven-bit groups. Record r of a
+// plane is its r-th 32x32 tile (tile32 * k_blocks + kb, the raw plane's order) and holds the tile's
+// 128 groups of eight codes, group 32 j + l being row 8 j + l / 4, bytes 8 (l % 4) .. + 7: the
+// group a lane of opt_gemv_mma_tile loads. A group whose eight codes all have the exponent field's
+// top bit set (bit 6) is regular and stored in 56 bits, code i as bits 7 i .. 7 i + 6 holding
+// (sign, the exponent's low three bits, mantissa); any other group is stored raw in 64. The record
+// is 16 bytes of flags (bit 32 j + l set: group 32 j + l raw), then the groups in order, padded to
+// 16 bytes; dir[r] is its offset in 16-byte units and dir[r + 1] - dir[r] its length. Decoding a
+// regular code puts the exponent's top bit back, so the MMA receives the plane's own bytes.
+#define OG7_STAGE_WORDS 264u
+
+__device__ __forceinline__ uint4 opt_gm_ldw4(const uint4 *p) {
+    uint4 v;
+    asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p));
+    return v;
+}
+
+// Four seven-bit codes (bits 0..27) spread to the low seven bits of four bytes.
+__device__ __forceinline__ uint32_t og7_spread4(uint32_t y) {
+    return (y & 0x7Fu) | ((y << 1) & 0x7F00u) | ((y << 2) & 0x7F0000u) | ((y << 3) & 0x7F000000u);
+}
+
+// Four seven-bit codes, one a byte, back to their E4M3 bytes: the sign to bit 7, bit 6 set.
+__device__ __forceinline__ uint32_t og7_dec4(uint32_t r) {
+    return ((r & 0x40404040u) << 1) | 0x40404040u | (r & 0x3F3F3F3Fu);
+}
+
+// Group idx of a record staged as words at st: its eight E4M3 bytes as two words, low byte first.
+__device__ __forceinline__ uint2 og7_group(const uint32_t *st, uint32_t idx) {
+    const uint32_t jf = idx >> 5;
+    const uint32_t l = idx & 31u;
+    uint32_t before = __popc(st[jf] & ((1u << l) - 1u));
+#pragma unroll
+    for (uint32_t k = 0; k < 3u; ++k) before += k < jf ? __popc(st[k]) : 0u;
+    const bool raw = ((st[jf] >> l) & 1u) != 0u;
+    const uint32_t pos = 16u + 7u * idx + before;
+    const uint32_t q = pos >> 2;
+    const uint32_t sh = (pos & 3u) * 8u;
+    const uint32_t b0 = __funnelshift_r(st[q], st[q + 1u], sh);
+    const uint32_t b1 = __funnelshift_r(st[q + 1u], st[q + 2u], sh);
+    if (raw) return make_uint2(b0, b1);
+    return make_uint2(og7_dec4(og7_spread4(b0 & 0x0FFFFFFFu)),
+                      og7_dec4(og7_spread4(__funnelshift_r(b0, b1, 28) & 0x0FFFFFFFu)));
+}
+
+// The record at w + dir[rec] (16-byte units) into the warp's stage, coalesced, 16 bytes a lane.
+__device__ __forceinline__ void og7_stage_load(const uint4 *w, uint32_t off, uint32_t len, uint32_t lane,
+                                               uint4 v[3]) {
+#pragma unroll
+    for (uint32_t r = 0; r < 3u; ++r) {
+        const uint32_t i = r * 32u + lane;
+        v[r] = i < len ? opt_gm_ldw4(w + off + i) : make_uint4(0u, 0u, 0u, 0u);
+    }
+}
+
+__device__ __forceinline__ void og7_stage_store(uint32_t *st, uint32_t len, uint32_t lane, const uint4 v[3]) {
+#pragma unroll
+    for (uint32_t r = 0; r < 3u; ++r) {
+        const uint32_t i = r * 32u + lane;
+        if (i < len) reinterpret_cast<uint4 *>(st)[i] = v[r];
+    }
+}
+
+// P7: w is a plane's seven-bit records and wdir their directory (one group, k_stride_blocks 0 or
+// k_blocks, 32 columns a block); the bytes handed to the MMA are the raw plane's.
 template <bool BF16A, int MT, bool OUT_F32 = false, int NCOLS = 32, bool SPLIT_PDL = false,
-          typename WaitFn = OptPdlNoop>
+          typename WaitFn = OptPdlNoop, bool P7 = false>
 __device__ __forceinline__ void opt_gemv_mma_tile(
     const uint8_t *__restrict__ a, const uint8_t *__restrict__ a_scales,
     const uint8_t *__restrict__ w, const uint8_t *__restrict__ ws, void *__restrict__ out,
@@ -789,7 +856,9 @@ __device__ __forceinline__ void opt_gemv_mma_tile(
     const uint64_t a_grp_stride, const uint64_t w_grp_stride, const uint64_t s_grp_stride,
     const uint64_t out_grp_stride, const uint32_t k_stride_blocks,
     const uint32_t tile, const uint32_t group, const uint32_t z0,
-    WaitFn pdl_wait = OptPdlNoop{}) {
+    WaitFn pdl_wait = OptPdlNoop{}, const uint32_t *__restrict__ wdir = nullptr) {
+    static_assert(!(P7 && BF16A), "seven-bit records serve the E4M3-activation forms");
+    static_assert(!P7 || NCOLS == 32, "seven-bit records serve the 32-column blocks");
     static_assert(NCOLS == 8 || NCOLS == 16 || NCOLS == 32, "NCOLS must be 8, 16, or 32");
     constexpr int NT = NCOLS / 8;
     constexpr uint32_t ROWS = 16u * (uint32_t)MT;
@@ -798,6 +867,7 @@ __device__ __forceinline__ void opt_gemv_mma_tile(
     constexpr int AW = BF16A ? 4 : 2;
     // One m16 sub-tile's warp partials, [warp][accumulator register][lane].
     __shared__ float red[OPT_G_WARPS][NT * 4][32];
+    __shared__ __align__(16) uint32_t og7_st[P7 ? OPT_G_WARPS : 1u][P7 ? OG7_STAGE_WORDS : 4u];
 
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t warp = threadIdx.x >> 5;
@@ -844,15 +914,24 @@ __device__ __forceinline__ void opt_gemv_mma_tile(
 
     const uint32_t mine = warp < k_blocks ? (k_blocks - warp + OPT_G_WARPS - 1u) / OPT_G_WARPS : 0u;
     uint32_t wq[OPT_G_DEPTH][2 * NT];
+    uint4 wv[P7 ? OPT_G_DEPTH : 1u][3];
+    uint32_t wl[P7 ? OPT_G_DEPTH : 1u];
     uint32_t wsc[OPT_G_DEPTH];
     uint32_t aq[OPT_G_DEPTH][MT][2][AW];
     uint32_t asc[OPT_G_DEPTH][MT];
+    const uint32_t rec0 = tile32 * k_row;
     auto fetch_w = [&](const uint32_t d, const uint32_t kb) {
+        if constexpr (P7) {
+            const uint32_t off = __ldg(wdir + rec0 + kb);
+            wl[d] = __ldg(wdir + rec0 + kb + 1u) - off;
+            og7_stage_load(reinterpret_cast<const uint4 *>(w), off, wl[d], lane, wv[d]);
+        } else {
 #pragma unroll
-        for (int j = 0; j < NT; ++j) {
-            const uint2 v = opt_gm_ldw(wt + (uint64_t)kb * 1024u + (uint32_t)j * 256u);
-            wq[d][2 * j] = v.x;
-            wq[d][2 * j + 1] = v.y;
+            for (int j = 0; j < NT; ++j) {
+                const uint2 v = opt_gm_ldw(wt + (uint64_t)kb * 1024u + (uint32_t)j * 256u);
+                wq[d][2 * j] = v.x;
+                wq[d][2 * j + 1] = v.y;
+            }
         }
         wsc[d] = __ldg(st + kb);
     };
@@ -906,8 +985,14 @@ __device__ __forceinline__ void opt_gemv_mma_tile(
             const uint32_t i = i0 + d;
             if (i < mine) {
                 uint32_t b[2 * NT];
+                if constexpr (P7) {
+                    __syncwarp();
+                    og7_stage_store(og7_st[warp], wl[d], lane, wv[d]);
+                    __syncwarp();
+                } else {
 #pragma unroll
-                for (int q = 0; q < 2 * NT; ++q) b[q] = wq[d][q];
+                    for (int q = 0; q < 2 * NT; ++q) b[q] = wq[d][q];
+                }
                 const uint32_t sfb = wsc[d];
                 uint32_t av[MT][2][AW];
                 uint32_t sfa[MT];
@@ -922,6 +1007,14 @@ __device__ __forceinline__ void opt_gemv_mma_tile(
                 // Refill this slot DEPTH blocks ahead before the arithmetic.
                 const uint32_t nx = i + OPT_G_DEPTH;
                 if (nx < mine) fetch(d, warp + nx * OPT_G_WARPS);
+                if constexpr (P7) {
+#pragma unroll
+                    for (int j = 0; j < NT; ++j) {
+                        const uint2 v = og7_group(og7_st[warp], 32u * ((col_in_32 >> 3) + (uint32_t)j) + lane);
+                        b[2 * j] = v.x;
+                        b[2 * j + 1] = v.y;
+                    }
+                }
                 if constexpr (BF16A) {
                     const float wscale = opt_ue8m0_f32((uint8_t)sfb);
                     uint32_t bb[NT][4];
@@ -1159,7 +1252,7 @@ __device__ void opt_gemv_mma_bf16_n16_body(
 }
 
 template <bool BF16A, int MT, bool OUT_F32 = false, int NCOLS = 32, bool SPLIT_PDL = false,
-          typename WaitFn = OptPdlNoop>
+          typename WaitFn = OptPdlNoop, bool P7 = false>
 __device__ __forceinline__ void opt_gemv_mma_body(
     const uint8_t *__restrict__ a, const uint8_t *__restrict__ a_scales,
     const uint8_t *__restrict__ w, const uint8_t *__restrict__ ws, void *__restrict__ out,
@@ -1167,14 +1260,14 @@ __device__ __forceinline__ void opt_gemv_mma_body(
     const uint64_t a_tok_stride, const uint64_t out_tok_stride,
     const uint64_t a_grp_stride, const uint64_t w_grp_stride, const uint64_t s_grp_stride,
     const uint64_t out_grp_stride, const uint32_t k_stride_blocks,
-    WaitFn pdl_wait = OptPdlNoop{}) {
+    WaitFn pdl_wait = OptPdlNoop{}, const uint32_t *__restrict__ wdir = nullptr) {
     const uint32_t lin = blockIdx.z * gridDim.x + blockIdx.x;
     const uint32_t tile = lin / gridDim.z;
     const uint32_t z0 = (lin - tile * gridDim.z) * (16u * (uint32_t)MT);
-    opt_gemv_mma_tile<BF16A, MT, OUT_F32, NCOLS, SPLIT_PDL>(
+    opt_gemv_mma_tile<BF16A, MT, OUT_F32, NCOLS, SPLIT_PDL, WaitFn, P7>(
         a, a_scales, w, ws, out, cols, inner, tokens, a_tok_stride, out_tok_stride, a_grp_stride,
         w_grp_stride, s_grp_stride, out_grp_stride, k_stride_blocks, tile, blockIdx.y, z0,
-        pdl_wait);
+        pdl_wait, wdir);
 }
 
 #define OPT_GEMV_MMA_ENTRY(name, BF16A, MT, NCOLS)                                                 \
@@ -1233,13 +1326,14 @@ __device__ __forceinline__ void opt_gemv_mma_body(
             out_grp_stride, k_stride_blocks, q_scales);                                            \
     }
 
-template <int NCOLS, typename WaitFn>
+template <int NCOLS, typename WaitFn, bool P7 = false>
 __device__ __forceinline__ void opt_gemv_mma_dual_fp8a_bf16o_body(
     const void *__restrict__ a, const uint8_t *__restrict__ a_scales,
     const uint8_t *__restrict__ w0, const uint8_t *__restrict__ ws0, void *__restrict__ out0,
     const uint8_t *__restrict__ w1, const uint8_t *__restrict__ ws1, void *__restrict__ out1,
     const uint32_t cols0, const uint32_t cols1, const uint32_t inner, const uint32_t tokens,
-    const uint64_t a_tok_stride, WaitFn pdl_wait) {
+    const uint64_t a_tok_stride, WaitFn pdl_wait, const uint32_t *__restrict__ wdir0 = nullptr,
+    const uint32_t *__restrict__ wdir1 = nullptr) {
     const uint32_t lin = blockIdx.z * gridDim.x + blockIdx.x;
     const uint32_t tile_all = lin / gridDim.z;
     const uint32_t z0 = (lin - tile_all * gridDim.z) * 16u;
@@ -1250,9 +1344,10 @@ __device__ __forceinline__ void opt_gemv_mma_dual_fp8a_bf16o_body(
     const uint8_t *ws = second ? ws1 : ws0;
     void *out = second ? out1 : out0;
     const uint32_t cols = second ? cols1 : cols0;
-    opt_gemv_mma_tile<false, 1, false, NCOLS, true>(
+    opt_gemv_mma_tile<false, 1, false, NCOLS, true, WaitFn, P7>(
         reinterpret_cast<const uint8_t *>(a), a_scales, w, ws, out, cols, inner, tokens,
-        a_tok_stride, (uint64_t)cols, 0ull, 0ull, 0ull, 0ull, 0u, tile, 0u, z0, pdl_wait);
+        a_tok_stride, (uint64_t)cols, 0ull, 0ull, 0ull, 0ull, 0u, tile, 0u, z0, pdl_wait,
+        second ? wdir1 : wdir0);
 }
 
 #define OPT_GEMV_MMA_DUAL_ENTRY(name, NCOLS)                                                       \
@@ -1285,3 +1380,129 @@ OPT_GEMV_MMA_FP8Q_ENTRY(opt_gemv_mma_bf16a_fp8q_m1, 1)
 OPT_GEMV_MMA_FP8Q_ENTRY(opt_gemv_mma_bf16a_fp8q_m2, 2)
 OPT_GEMV_MMA_DUAL_ENTRY(opt_gemv_mma_dual_fp8a_bf16o_m1, 32)
 OPT_GEMV_MMA_DUAL_ENTRY(opt_gemv_mma_dual_fp8a_bf16o_m1_n16, 16)
+
+// The seven-bit forms of the E4M3-activation entries (layout B above): the same words, then the
+// records' directory (two for the dual forms), with w (w0, w1) the records instead of the tiles.
+#define OPT_GEMV_MMA_P7_ENTRY(name, OUTF32, NCOLS)                                                 \
+    extern "C" __global__ void __launch_bounds__(OPT_G_THREADS) name(                              \
+        const void *__restrict__ a, const uint8_t *__restrict__ a_scales,                            \
+        const uint8_t *__restrict__ w, const uint8_t *__restrict__ ws, void *__restrict__ out,     \
+        const uint32_t cols, const uint32_t inner, const uint32_t tokens,                          \
+        const uint64_t a_tok_stride, const uint64_t out_tok_stride, const uint64_t a_grp_stride,   \
+        const uint64_t w_grp_stride, const uint64_t s_grp_stride, const uint64_t out_grp_stride,  \
+        const uint32_t k_stride_blocks, const uint32_t *__restrict__ wdir) {                       \
+        OPT_PDL_LAUNCH();                                                                          \
+        auto pdl_wait = []() { OPT_PDL_WAIT(); };                                                  \
+        opt_gemv_mma_body<false, 1, OUTF32, NCOLS, true, decltype(pdl_wait), true>(               \
+            reinterpret_cast<const uint8_t *>(a), a_scales, w, ws, out, cols, inner, tokens,       \
+            a_tok_stride, out_tok_stride, a_grp_stride, w_grp_stride, s_grp_stride,                \
+            out_grp_stride, k_stride_blocks, pdl_wait, wdir);                                      \
+    }
+#define OPT_GEMV_MMA_DUAL_P7_ENTRY(name, NCOLS)                                                    \
+    extern "C" __global__ void __launch_bounds__(OPT_G_THREADS) name(                              \
+        const void *__restrict__ a, const uint8_t *__restrict__ a_scales,                            \
+        const uint8_t *__restrict__ w0, const uint8_t *__restrict__ ws0, void *__restrict__ out0,  \
+        const uint8_t *__restrict__ w1, const uint8_t *__restrict__ ws1, void *__restrict__ out1,  \
+        const uint32_t cols0, const uint32_t cols1, const uint32_t inner, const uint32_t tokens,   \
+        const uint64_t a_tok_stride, const uint32_t *__restrict__ wdir0,                           \
+        const uint32_t *__restrict__ wdir1) {                                                      \
+        OPT_PDL_LAUNCH();                                                                          \
+        auto pdl_wait = []() { OPT_PDL_WAIT(); };                                                  \
+        opt_gemv_mma_dual_fp8a_bf16o_body<NCOLS, decltype(pdl_wait), true>(                       \
+            a, a_scales, w0, ws0, out0, w1, ws1, out1, cols0, cols1, inner, tokens, a_tok_stride,  \
+            pdl_wait, wdir0, wdir1);                                                               \
+    }
+// Only the 32-column forms: a 16- or 8-column block would stage a whole record to use half or a
+// quarter of it.
+OPT_GEMV_MMA_P7_ENTRY(opt_gemv_mma_fp8a_bf16o_m1_p7, false, 32)
+OPT_GEMV_MMA_P7_ENTRY(opt_gemv_mma_fp8a_f32o_m1_p7, true, 32)
+OPT_GEMV_MMA_DUAL_P7_ENTRY(opt_gemv_mma_dual_fp8a_bf16o_m1_p7, 32)
+
+// The records of a plane of `records` 32x32 tiles, built at load in three launches, each a warp a
+// record (grid ceil(records / 8), 256 threads):
+//   opt_gemv_p7_flags  - each group's flag word and each record's length in 16-byte units (len16);
+//   opt_gemv_p7_write  - after the host's prefix sum of len16 into dir, the records themselves;
+//   opt_gemv_p7_check  - every group read back through og7_group, the kernels' reader, against the
+//                        tile; counts[0] += the groups that differ.
+extern "C" __global__ void __launch_bounds__(256) opt_gemv_p7_flags(const uint8_t *__restrict__ w,
+                                                                    const uint32_t records,
+                                                                    uint32_t *__restrict__ flags,
+                                                                    uint32_t *__restrict__ len16) {
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t rec = blockIdx.x * 8u + (threadIdx.x >> 5);
+    if (rec >= records) return;
+    const uint8_t *src = w + (uint64_t)rec * 1024u;
+    uint32_t raws = 0u;
+#pragma unroll
+    for (uint32_t j = 0; j < 4u; ++j) {
+        const uint2 v = *reinterpret_cast<const uint2 *>(src + (8u * j + (lane >> 2)) * 32u + (lane & 3u) * 8u);
+        const bool regular = (v.x & 0x40404040u) == 0x40404040u && (v.y & 0x40404040u) == 0x40404040u;
+        const uint32_t raw = __ballot_sync(0xFFFFFFFFu, !regular);
+        if (lane == 0u) flags[rec * 4u + j] = raw;
+        raws += __popc(raw);
+    }
+    if (lane == 0u) len16[rec] = (16u + 7u * 128u + raws + 15u) / 16u;
+}
+
+extern "C" __global__ void __launch_bounds__(256) opt_gemv_p7_write(const uint8_t *__restrict__ w,
+                                                                    const uint32_t records,
+                                                                    const uint32_t *__restrict__ flags,
+                                                                    const uint32_t *__restrict__ dir,
+                                                                    uint8_t *__restrict__ packed) {
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t rec = blockIdx.x * 8u + (threadIdx.x >> 5);
+    if (rec >= records) return;
+    const uint8_t *src = w + (uint64_t)rec * 1024u;
+    uint8_t *dst = packed + (uint64_t)dir[rec] * 16u;
+    const uint32_t end = (dir[rec + 1u] - dir[rec]) * 16u;
+    const uint32_t f[4] = {flags[rec * 4u], flags[rec * 4u + 1u], flags[rec * 4u + 2u], flags[rec * 4u + 3u]};
+    if (lane < 4u) reinterpret_cast<uint32_t *>(dst)[lane] = f[lane];
+    uint32_t before = 0u;
+    uint32_t used = 16u;
+#pragma unroll
+    for (uint32_t j = 0; j < 4u; ++j) {
+        const uint32_t idx = 32u * j + lane;
+        const uint32_t pos = 16u + 7u * idx + before + __popc(f[j] & ((1u << lane) - 1u));
+        const uint8_t *grp = src + (8u * j + (lane >> 2)) * 32u + (lane & 3u) * 8u;
+        if ((f[j] >> lane) & 1u) {
+            for (uint32_t i = 0; i < 8u; ++i) dst[pos + i] = grp[i];
+        } else {
+            uint64_t v = 0u;
+            for (uint32_t i = 0; i < 8u; ++i) {
+                const uint32_t c = grp[i];
+                v |= (uint64_t)(((c >> 1) & 0x40u) | (c & 0x3Fu)) << (7u * i);
+            }
+            for (uint32_t i = 0; i < 7u; ++i) dst[pos + i] = (uint8_t)(v >> (8u * i));
+        }
+        before += __popc(f[j]);
+    }
+    used += 7u * 128u + before;
+    for (uint32_t i = used + lane; i < end; i += 32u) dst[i] = 0u;
+}
+
+extern "C" __global__ void __launch_bounds__(256) opt_gemv_p7_check(const uint8_t *__restrict__ w,
+                                                                    const uint32_t records,
+                                                                    const uint32_t *__restrict__ dir,
+                                                                    const uint8_t *__restrict__ packed,
+                                                                    unsigned long long *__restrict__ counts) {
+    __shared__ __align__(16) uint32_t stage[8][OG7_STAGE_WORDS];
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t rec = blockIdx.x * 8u + warp;
+    if (rec >= records) return;
+    uint4 v[3];
+    const uint32_t off = dir[rec];
+    const uint32_t len = dir[rec + 1u] - off;
+    og7_stage_load(reinterpret_cast<const uint4 *>(packed), off, len, lane, v);
+    og7_stage_store(stage[warp], len, lane, v);
+    __syncwarp();
+    const uint8_t *src = w + (uint64_t)rec * 1024u;
+    uint32_t differ = 0u;
+#pragma unroll
+    for (uint32_t j = 0; j < 4u; ++j) {
+        const uint2 want = *reinterpret_cast<const uint2 *>(src + (8u * j + (lane >> 2)) * 32u + (lane & 3u) * 8u);
+        const uint2 got = og7_group(stage[warp], 32u * j + lane);
+        differ += (got.x != want.x || got.y != want.y) ? 1u : 0u;
+    }
+    if (differ != 0u) atomicAdd(counts, (unsigned long long)differ);
+}

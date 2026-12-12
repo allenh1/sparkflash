@@ -2826,11 +2826,27 @@ fn serve_ticks(
     // Before rank 0 binds HTTP, so the first client does not pay the lazy module loads and
     // first-use collective setup (a warm 2K prompt's prefill is ~0.3 s faster than a cold
     // one's). SPARKFLASH_WARMUP=0 skips it.
-    if sparkflash_model::active_profile()
+    let warmup = sparkflash_model::active_profile()
         .prefill
         .warmup
-        .unwrap_or(true)
-    {
+        .unwrap_or(true);
+    // decode-math Proposal 3: the warm-up's launches name the dense planes to copy, and the copies
+    // are built before the lanes are sized, so the backing check counts them.
+    let seven_bit = sparkflash_model::active_profile()
+        .diagnostics
+        .dense_seven_bit
+        .unwrap_or(false);
+    if seven_bit {
+        if !warmup {
+            return Err(
+                "sparkflash serve: diagnostics.dense_seven_bit needs the boot warm-up \
+                 (prefill.warmup), whose launches name the planes to copy"
+                    .to_owned(),
+            );
+        }
+        sparkflash_kernels::mxfp8_gemv_launch::note_seven_bit_planes()?;
+    }
+    if warmup {
         let started = std::time::Instant::now();
         batch.warm_up()?;
         if inputs.rank == 0 {
@@ -2839,6 +2855,18 @@ fn serve_ticks(
                 started.elapsed().as_secs_f64() * 1e3
             );
         }
+    }
+    if seven_bit {
+        let made = batch.build_seven_bit()?;
+        println!(
+            "sparkflash serve: rank {} dense seven-bit copies: {} planes, {:.3} GB of {:.3} GB \
+             (+{:.3} GB resident)",
+            inputs.rank,
+            made.planes,
+            made.bytes as f64 / 1e9,
+            made.plane_bytes as f64 / 1e9,
+            made.bytes as f64 / 1e9
+        );
     }
     batch.size_lanes()?;
     batch.open_keep()?;

@@ -290,6 +290,21 @@ row records of every routed expert's ue8m0 scale planes (`opt_moe_scale_records_
 - At load every code is read back through `opt_moe_scale_at` and compared with the raw plane. The
   run refuses to start if any code differs.
 
+### `diagnostics.dense_seven_bit`
+
+Read at `crates/sparkflash-forward/src/tp4_forward/spec.rs` (`serve_ticks`). During the boot warm-up
+the E4M3-activation tensor-core GEMVs (`kernels/opt_gemv_sm121.cu`: the 32-, 16- and 8-column
+forms, the f32-output form and the dual form) note every whole plane they launch. After the warm-up
+each noted plane gets a seven-bit copy (`opt_gemv_p7_flags`, `opt_gemv_p7_write`), and later
+launches on it take the `_p7` entries, which read the copy.
+- A group of eight codes whose exponent fields all have their top bit set is stored in 56 bits,
+  each code without that bit. Any other group is stored as its eight bytes.
+- The kernels put the bit back (`og7_group`) and hand the MMA the plane's own bytes, so the
+  products, folds and roundings are unchanged.
+- At build time every group of every copy is read back through `og7_group` (`opt_gemv_p7_check`)
+  and compared with the plane. The run refuses to start if any group differs.
+- The switch needs the warm-up. With `prefill.warmup` off, asking for it is refused.
+
 ## Drafter
 
 ### `drafter.row_table`

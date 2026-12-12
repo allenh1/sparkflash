@@ -602,6 +602,11 @@ pub struct DiagnosticsProfile {
     /// the expert scale planes, a base byte and two-bit differences a row (decode-math Proposal 1),
     /// built and checked against the raw planes at load. The same scale bytes, fewer read.
     pub moe_scale_records: Option<bool>,
+    /// Give the decode's E4M3-activation dense GEMVs seven-bit copies of the planes they read
+    /// (decode-math Proposal 3, layout B): groups of eight codes whose exponent fields all have their
+    /// top bit set stored in 56 bits, the rest raw. Built after the boot warm-up for every plane it
+    /// launched, each read back through the kernels' reader and compared with its plane.
+    pub dense_seven_bit: Option<bool>,
     /// Use the rows indexer kernel.
     pub rows_indexer: Option<bool>,
     /// Use the row-index table.
@@ -966,6 +971,7 @@ pub const ENV_OVERRIDES: &[(&str, &str)] = &[
         "SPARKFLASH_MOE_SCALE_RECORDS",
         "diagnostics.moe_scale_records",
     ),
+    ("SPARKFLASH_DENSE_SEVEN_BIT", "diagnostics.dense_seven_bit"),
     ("SPARKFLASH_ROWS_INDEXER", "diagnostics.rows_indexer"),
     ("SPARKFLASH_ROW_TABLE", "diagnostics.row_table"),
     ("SPARKFLASH_PREFIX_CACHE", "diagnostics.prefix_cache"),
@@ -1291,6 +1297,9 @@ const BOOL_FIELDS: &[(&str, BoolField)] = &[
     }),
     ("diagnostics.moe_scale_records", |p| {
         &mut p.diagnostics.moe_scale_records
+    }),
+    ("diagnostics.dense_seven_bit", |p| {
+        &mut p.diagnostics.dense_seven_bit
     }),
     ("diagnostics.rows_indexer", |p| {
         &mut p.diagnostics.rows_indexer
