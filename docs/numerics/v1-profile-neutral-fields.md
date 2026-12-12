@@ -319,6 +319,27 @@ rows reach past 12,288 compressed positions (three segments) runs as `opt_select
 - The candidate-source layer (mask_mode 2) keeps the whole-row select, which builds its candidate
   mask.
 
+### `diagnostics.seam_row_split`
+
+Read at `crates/sparkflash-forward/src/tp4_forward/rows.rs` (`seam_row_split_rows`, `rows_seam`,
+`rows_post_seam`, `seam_split_tail`) and `crates/sparkflash-forward/src/tp4_forward.rs`
+(`reduce_rows_for_post`'s `tail`). A decode seam of under 16 rows whose sublayer's post is the
+fused rank-sum post splits its stream predictor by rows (decode-math Proposal 2):
+- Each rank reads six of the 24 rows of the seam's mix plane (`opt_rows_mhc_partials_split_rb*`,
+  or the split form of the post before it). Each of its six mixes is summed in the full kernel's
+  order, so it has the full seam's bits for that row.
+- The tail (`opt_rows_mhc_tail_split`) writes the six mixes and the stream's sum of squares (the
+  same on every rank) behind the rows the sublayer exchanges. The norm and the codes are
+  unchanged.
+- The exchange carries them unsummed. The post after it
+  (`opt_rows_mhc_post_partials_ranks_split*` / `_splitin*`) puts the 24 mixes back in row order and
+  runs the tail's own coefficient map (`or_coefficient_tail_warp`) on them. The table is the one the
+  whole seam's tail would have written. Block 0 writes the table and the pre mix to their buffers
+  for later readers.
+- The last layer's FFN seam, a split or bulk chunk, the drafter, and any seam whose post is not the
+  fused rank-sum post keep the whole predictor. An exchange that would sum the mixes refuses. So
+  does a world other than four.
+
 ## Drafter
 
 ### `drafter.row_table`

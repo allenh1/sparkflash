@@ -611,6 +611,12 @@ pub struct DiagnosticsProfile {
     /// positions each) over segments, each keeping its own top-k, then merge (decode-math Proposal 5).
     /// The same positions in the same slots; not for the candidate-source layer.
     pub select_segments: Option<bool>,
+    /// Split the decode seams' stream predictor by its rows (decode-math Proposal 2): each rank
+    /// reads six of the 24 rows of a seam's mix plane and folds its six mixes, which travel behind
+    /// the sublayer's own exchange; the kernel that sums the ranks after it evaluates the
+    /// coefficient map. Only where that kernel is the fused rank-sum post (rows under 16 through
+    /// the direct exchange); every other seam keeps the whole predictor.
+    pub seam_row_split: Option<bool>,
     /// Use the rows indexer kernel.
     pub rows_indexer: Option<bool>,
     /// Use the row-index table.
@@ -977,6 +983,7 @@ pub const ENV_OVERRIDES: &[(&str, &str)] = &[
     ),
     ("SPARKFLASH_DENSE_SEVEN_BIT", "diagnostics.dense_seven_bit"),
     ("SPARKFLASH_SELECT_SEGMENTS", "diagnostics.select_segments"),
+    ("SPARKFLASH_SEAM_ROW_SPLIT", "diagnostics.seam_row_split"),
     ("SPARKFLASH_ROWS_INDEXER", "diagnostics.rows_indexer"),
     ("SPARKFLASH_ROW_TABLE", "diagnostics.row_table"),
     ("SPARKFLASH_PREFIX_CACHE", "diagnostics.prefix_cache"),
@@ -1308,6 +1315,9 @@ const BOOL_FIELDS: &[(&str, BoolField)] = &[
     }),
     ("diagnostics.select_segments", |p| {
         &mut p.diagnostics.select_segments
+    }),
+    ("diagnostics.seam_row_split", |p| {
+        &mut p.diagnostics.seam_row_split
     }),
     ("diagnostics.rows_indexer", |p| {
         &mut p.diagnostics.rows_indexer

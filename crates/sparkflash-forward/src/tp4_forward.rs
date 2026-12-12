@@ -14157,13 +14157,17 @@ impl<'a> DeviceLayer<'a> {
         output: crate::layer_device::DeviceSpan,
         rows: usize,
     ) -> Result<(), String> {
-        self.reduce_rows_for_post(stage, input, output, rows, false)
+        self.reduce_rows_for_post(stage, input, output, rows, false, 0)
             .map(|_| ())
     }
 
     /// Like [`Self::reduce_rows`], but when `defer_sum` is set and the rank-exchange path runs,
     /// returns `Some(RankSum)` so the caller's subsequent mHC post kernel can sum ranks directly
     /// and skip launching `opt_sum_ranks_bf16`.
+    ///
+    /// `tail` bf16 values behind the rows travel with them unsummed (a split seam's mixes,
+    /// diagnostics.seam_row_split): only the one-shot exchange left for the post carries them, and
+    /// any other path refuses.
     pub(super) fn reduce_rows_for_post(
         &self,
         stage: &'static str,
@@ -14171,9 +14175,19 @@ impl<'a> DeviceLayer<'a> {
         output: crate::layer_device::DeviceSpan,
         rows: usize,
         defer_sum: bool,
+        tail: usize,
     ) -> Result<Option<rows::RankSum>, String> {
         self.last_fence.set(None);
         let count = self.dim;
+        let refuse_tail = || {
+            Err(format!(
+                "layer device stage {stage}: a split seam's mixes ride this exchange, but {rows} \
+                 rows take a path that sums every value (diagnostics.seam_row_split)"
+            ))
+        };
+        if tail > 0 && (!defer_sum || rows > rows::R_MAX) {
+            return refuse_tail();
+        }
         if rows > rows::R_MAX && rows::row_invariant_chunks() {
             // A chunk whose rows keep a step's bits (D250): a step's rows at a time, each piece
             // summed per element in the step's order.
@@ -14198,7 +14212,10 @@ impl<'a> DeviceLayer<'a> {
         let needed = count
             .checked_mul(2 * rows)
             .ok_or_else(|| format!("layer device stage {stage}: the row byte width overflows"))?;
-        for (name, span) in [("input", input), ("output", output)] {
+        for (name, span, needed) in [
+            ("input", input, needed + tail * 2),
+            ("output", output, needed),
+        ] {
             if span.len < needed {
                 return Err(format!(
                     "layer device stage {stage}: the {name} span is {} B but {count} bf16 elements need {needed} B",
@@ -14223,6 +14240,9 @@ impl<'a> DeviceLayer<'a> {
             return Ok(None);
         }
         if rows > 1 && !(self.opt_oneshot.is_some() && handle.has_exchange()) {
+            if tail > 0 {
+                return refuse_tail();
+            }
             // No predicate here, on purpose. `has_exchange` above is libnccl's symbol check
             // (ncclSend and ncclRecv resolved), not the direct-RDMA exchange, so it is not the
             // question this branch is about; and asking whether the exchange is *open* is narrower
@@ -14252,7 +14272,7 @@ impl<'a> DeviceLayer<'a> {
             {
                 // The rows travel as one block: the sum is per element in rank order, so each
                 // row's arithmetic is the single-row exchange's.
-                let count = count * rows;
+                let count = count * rows + tail;
                 // SPARKFLASH_EXCHANGE=rdma replaces the group with one write per peer. It is
                 // checked here, at the first collective, because the rank comes from the handle.
                 #[cfg(all(feature = "cuda", feature = "rdma"))]
@@ -14267,7 +14287,8 @@ impl<'a> DeviceLayer<'a> {
                 if let Some(reason) = crate::rdma_exchange::refusal_here() {
                     return Err(reason);
                 }
-                if self.two_shot_rows > 0
+                if tail == 0
+                    && self.two_shot_rows > 0
                     && rows >= self.two_shot_rows
                     && world > 1
                     && count.is_multiple_of(2 * world)
@@ -14332,6 +14353,9 @@ impl<'a> DeviceLayer<'a> {
                 }
             }
             _ => {
+                if tail > 0 {
+                    return refuse_tail();
+                }
                 // The one-shot arm is the only one that can take the exchange, so a run that named
                 // it and lands here would report an arm it never used.
                 #[cfg(all(feature = "cuda", feature = "rdma"))]

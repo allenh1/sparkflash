@@ -118,6 +118,11 @@ static_assert(SPARK_INSTANCE_OPT_ROWS_MHC_PARTIALS_RB1_HIDDEN == OR_ROWS_HIDDEN,
 #define OR_S_BLOCKS (OR_S_HIDDEN / OR_S_COLS)
 #define OR_S_PART 26u
 #define OR_S_PART_STRIDE 32u
+// The seam row split (decode-math Proposal 2): a rank's share of the 24 mix rows, and the floats a
+// row's share takes behind the sublayer's exchanged rows (six mixes, the stream's sum of squares,
+// one pad).
+#define OR_S_SPLIT (OR_S_ROWS / 4u)
+#define OR_S_SPLIT_FLOATS 8u
 #define OR_S_QBLOCKS (OR_S_HIDDEN / 32u)
 
 
@@ -336,7 +341,7 @@ __device__ __forceinline__ void or_seam_partials(const float *in_pre,
 // tail on the last warp (mix_table, pre_mix_out), and the norm (and the FP8 quantise) of row_buf on
 // the others. `tail_warp_done` runs on the last warp after its tail (the ticket reset). THREADS is
 // the block's: more warps share the norm and the totals, with the same arithmetic per value.
-template <uint32_t THREADS = OR_S_THREADS, typename Done>
+template <uint32_t THREADS = OR_S_THREADS, bool SPLIT = false, typename Done>
 __device__ __forceinline__ void or_seam_tail(const float *partials, const float *row_buf, const float *__restrict__ hc_base,
                                              const float *__restrict__ hc_scale, const uint8_t *__restrict__ norm_w,
                                              float *mix_table, float *pre_mix_out, float *__restrict__ normed,
@@ -395,6 +400,15 @@ __device__ __forceinline__ void or_seam_tail(const float *partials, const float 
     __syncthreads();
 
     if (warp == WARPS - 1u) {
+        if constexpr (SPLIT) {
+            // The rank's six mixes and the stream's sum of squares go behind its exchanged rows
+            // (mix_table is that row's slot here); the kernel after the exchange maps them.
+            if (lane < OR_S_SPLIT) mix_table[lane] = tot[lane];
+            else if (lane == OR_S_SPLIT) mix_table[lane] = tot[24];
+            else if (lane == OR_S_SPLIT + 1u) mix_table[lane] = 0.0f;
+            tail_warp_done(lane);
+            return;
+        }
 #ifdef OR_SERIAL_TAIL
         if (lane == 0u)
             or_coefficient_tail(tot, tot[24], hc_scale, hc_base, norm_eps, hc_eps, sinkhorn_iterations,
@@ -515,7 +529,13 @@ extern "C" __global__ void __launch_bounds__(OR_S_THREADS) opt_rows_mhc_seam(
 // together (one fn_w read from L2 per RB rows, and the 25 RB warp sums in one or_warp_sum_many).
 // opt_rows_mhc_tail: grid (rows), 256 threads; or_seam_tail per row over its 80 partials, every
 // row's tail on its own block at once. No tickets.
-template <uint32_t RB, bool POST = false, bool RANKS = false>
+// SPLIT_OUT: the block reads only rows OR_S_SPLIT rank.. of fn_w and computes those mixes (the
+// other slots hold zero). SPLIT_IN (with POST and RANKS): the mixes of the seam whose sublayer was
+// just exchanged travel behind each rank's rows (OR_S_SPLIT_FLOATS a row at gather_stride - rows *
+// hidden bf16 past the rows); a warp a row gathers the 24 in rank order and evaluates the
+// coefficient map (or_coefficient_tail_warp, the tail's own) into shared memory, which the post
+// and the collapse read in place of mix_all and in_pre_all. Block 0 also writes the tables there.
+template <uint32_t RB, bool POST = false, bool RANKS = false, bool SPLIT_IN = false, bool SPLIT_OUT = false>
 __device__ __forceinline__ void or_seam_partials_rb(const float *stream_all, const float *in_pre_all,
                                                     const float *__restrict__ fn_w, float *__restrict__ hc_rows_all,
                                                     float *partials_all, float *row_buf_all,
@@ -526,9 +546,16 @@ __device__ __forceinline__ void or_seam_partials_rb(const float *stream_all, con
                                                     const uint32_t mix_stride, const uint32_t rows,
                                                     const __nv_bfloat16 *__restrict__ gather_all = nullptr,
                                                     const __nv_bfloat16 *__restrict__ own_all = nullptr,
-                                                    const uint32_t rank = 0u, const uint32_t world = 1u) {
+                                                    const uint32_t rank = 0u, const uint32_t world = 1u,
+                                                    const float *__restrict__ hc_base = nullptr,
+                                                    const float *__restrict__ hc_scale = nullptr,
+                                                    const uint32_t gather_stride = 0u, const uint32_t iterations = 0u,
+                                                    const float norm_eps = 0.0f, const float hc_eps = 0.0f) {
+    static_assert(!SPLIT_IN || (POST && RANKS), "the split's mixes come through the rank exchange");
     OPT_PDL_LAUNCH();
     __shared__ float xs[RB][OR_S_THREADS];
+    __shared__ float s_mix[SPLIT_IN ? RB : 1u][SPLIT_IN ? 32u : 1u];
+    __shared__ float s_raw[SPLIT_IN ? RB : 1u][SPLIT_IN ? 32u : 1u];
     __shared__ float red[RB][OR_S_WARPS][OR_S_PART_STRIDE];
     __shared__ __nv_bfloat16 s_delta[RANKS ? RB : 1u][RANKS ? OR_S_COLS : 1u];
     const uint32_t t = threadIdx.x;
@@ -540,8 +567,41 @@ __device__ __forceinline__ void or_seam_partials_rb(const float *stream_all, con
     const uint32_t index = (t / OR_S_COLS) * OR_S_HIDDEN + bx * OR_S_COLS + (t % OR_S_COLS);
     float w[OR_S_ROWS];
 #pragma unroll
-    for (uint32_t r = 0; r < OR_S_ROWS; ++r) w[r] = __ldg(fn_w + (uint64_t)r * OR_S_WIDTH + index);
+    for (uint32_t r = 0; r < OR_S_ROWS; ++r) {
+        if constexpr (SPLIT_OUT)
+            w[r] = r < OR_S_SPLIT ? __ldg(fn_w + (uint64_t)(OR_S_SPLIT * rank + r) * OR_S_WIDTH + index) : 0.0f;
+        else
+            w[r] = __ldg(fn_w + (uint64_t)r * OR_S_WIDTH + index);
+    }
     OPT_PDL_WAIT();
+    const uint64_t peer_stride = SPLIT_IN ? (uint64_t)gather_stride : (uint64_t)rows * OR_S_HIDDEN;
+    if constexpr (SPLIT_IN) {
+        // The last RB warps (the first two sum the ranks' rows below): warp WARPS - 1 - j maps row j.
+        const uint32_t j = OR_S_WARPS - 1u - warp;
+        if (j < n) {
+            const uint32_t y = y0 + j;
+            const float *own_mix = reinterpret_cast<const float *>(own_all + (uint64_t)rows * OR_S_HIDDEN);
+            if (lane < OR_S_ROWS) {
+                const uint32_t r = lane / OR_S_SPLIT;
+                const float *slot = r == rank
+                    ? own_mix
+                    : reinterpret_cast<const float *>(gather_all + (uint64_t)r * peer_stride + (uint64_t)rows * OR_S_HIDDEN);
+                s_raw[j][lane] = __ldcg(slot + (uint64_t)y * OR_S_SPLIT_FLOATS + lane % OR_S_SPLIT);
+            } else if (lane == OR_S_ROWS) {
+                s_raw[j][lane] = __ldcg(own_mix + (uint64_t)y * OR_S_SPLIT_FLOATS + OR_S_SPLIT);
+            }
+            __syncwarp();
+            or_coefficient_tail_warp(s_raw[j], s_raw[j][OR_S_ROWS], hc_scale, hc_base, norm_eps, hc_eps, iterations,
+                                     s_mix[j], nullptr);
+            __syncwarp();
+            if (bx == 0u) {
+                float *mix_out = const_cast<float *>(mix_all) + (uint64_t)y * mix_stride;
+                float *pre_out = const_cast<float *>(in_pre_all) + (uint64_t)y * in_pre_stride;
+                if (lane < OR_S_ROWS) mix_out[lane] = s_mix[j][lane];
+                if (lane < OR_S_HC) pre_out[lane] = s_mix[j][lane];
+            }
+        }
+    }
     float x[RB];
     if constexpr (POST) {
 #pragma unroll
@@ -554,7 +614,7 @@ __device__ __forceinline__ void or_seam_partials_rb(const float *stream_all, con
                     for (uint32_t r = 0; r < world; ++r) {
                         const float v = __bfloat162float(
                             r == rank ? __ldg(own_all + off)
-                                      : __ldcg(gather_all + (uint64_t)r * rows * OR_S_HIDDEN + off));
+                                      : __ldcg(gather_all + (uint64_t)r * peer_stride + off));
                         sum = __fadd_rn(sum, v);
                     }
                     s_delta[j][t] = __float2bfloat16_rn(sum);
@@ -568,7 +628,7 @@ __device__ __forceinline__ void or_seam_partials_rb(const float *stream_all, con
 #pragma unroll
         for (uint32_t j = 0; j < RB; ++j) {
             if (j < n) {
-                const float *mix_table = mix_all + (uint64_t)(y0 + j) * mix_stride;
+                const float *mix_table = SPLIT_IN ? &s_mix[SPLIT_IN ? j : 0u][0] : mix_all + (uint64_t)(y0 + j) * mix_stride;
                 const float d = RANKS
                     ? __bfloat162float(s_delta[j][col_in_blk])
                     : __bfloat162float(delta_all[(uint64_t)(y0 + j) * OR_S_HIDDEN + col]);
@@ -616,7 +676,7 @@ __device__ __forceinline__ void or_seam_partials_rb(const float *stream_all, con
     if constexpr (RB == 1u) {
         float v[32];
 #pragma unroll
-        for (uint32_t r = 0; r < OR_S_ROWS; ++r) v[r] = __fmul_rn(w[r], x[0]);
+        for (uint32_t r = 0; r < OR_S_ROWS; ++r) v[r] = SPLIT_OUT && r >= OR_S_SPLIT ? 0.0f : __fmul_rn(w[r], x[0]);
         v[24] = __fmul_rn(x[0], x[0]);
 #pragma unroll
         for (uint32_t r = 25; r < 32u; ++r) v[r] = 0.0f;
@@ -634,7 +694,9 @@ __device__ __forceinline__ void or_seam_partials_rb(const float *stream_all, con
             const float send = upper ? x[j] : x[j + H];
 #pragma unroll
             for (uint32_t r = 0; r < OR_S_ROWS; ++r)
-                v[j * 32u + r] = __fadd_rn(__fmul_rn(w[r], keep), __shfl_xor_sync(0xFFFFFFFFu, __fmul_rn(w[r], send), 16));
+                v[j * 32u + r] = SPLIT_OUT && r >= OR_S_SPLIT
+                    ? 0.0f
+                    : __fadd_rn(__fmul_rn(w[r], keep), __shfl_xor_sync(0xFFFFFFFFu, __fmul_rn(w[r], send), 16));
             v[j * 32u + 24u] = __fadd_rn(__fmul_rn(keep, keep), __shfl_xor_sync(0xFFFFFFFFu, __fmul_rn(send, send), 16));
 #pragma unroll
             for (uint32_t r = 25; r < 32u; ++r) v[j * 32u + r] = 0.0f;
@@ -653,7 +715,7 @@ __device__ __forceinline__ void or_seam_partials_rb(const float *stream_all, con
         for (uint32_t j = 0; j < RB; ++j) {
             float accumulated = 0.0f;
             if (j < n) {
-                const float *in_pre = in_pre_all + (uint64_t)(y0 + j) * in_pre_stride;
+                const float *in_pre = SPLIT_IN ? &s_mix[SPLIT_IN ? j : 0u][0] : in_pre_all + (uint64_t)(y0 + j) * in_pre_stride;
 #pragma unroll
                 for (uint32_t c = 0; c < OR_S_HC; ++c) {
                     accumulated = __fadd_rn(__fmul_rn(in_pre[c], xs[j][c * OR_S_COLS + t]), accumulated);
@@ -718,6 +780,59 @@ __device__ __forceinline__ void or_seam_partials_rb(const float *stream_all, con
                                             in_pre_stride, mix_stride, rows, gather_all, own_all, rank,  \
                                             world);                                                      \
     }
+// The seam row split's instantiations (decode-math Proposal 2): opt_rows_mhc_partials_split_rb1,
+// opt_rows_mhc_partials_split_rb2 and opt_rows_mhc_partials_split_rb4 (the rank's six rows of fn_w);
+// opt_rows_mhc_post_partials_ranks_split_rb1 and opt_rows_mhc_post_partials_ranks_split_rb2 (the
+// mixes of the exchanged seam mapped in the kernel, then the next seam's six rows); and
+// opt_rows_mhc_post_partials_ranks_splitin_rb1 and opt_rows_mhc_post_partials_ranks_splitin_rb2
+// (mapped in the kernel, then all 24 rows).
+#define OR_SEAM_PARTIALS_SPLIT_RB(RB)                                                                    \
+    extern "C" __global__ void __launch_bounds__(OR_S_THREADS) opt_rows_mhc_partials_split_rb##RB(       \
+        const float *__restrict__ stream_all, const float *in_pre_all, const float *__restrict__ fn_w,   \
+        float *__restrict__ hc_rows_all, float *partials_all, float *row_buf_all,                        \
+        const uint32_t native_bf16, const uint32_t in_pre_stride, const uint32_t rows,                   \
+        const uint32_t rank) {                                                                           \
+        or_seam_partials_rb<RB, false, false, false, true>(stream_all, in_pre_all, fn_w, hc_rows_all,    \
+                                                           partials_all, row_buf_all, nullptr, nullptr,  \
+                                                           nullptr, native_bf16, in_pre_stride, 0u,      \
+                                                           rows, nullptr, nullptr, rank, 1u);            \
+    }
+#define OR_SEAM_POST_PARTIALS_RANKS_SPLIT_RB(RB, NAME, OUT)                                              \
+    extern "C" __global__ void __launch_bounds__(OR_S_THREADS) NAME(                                     \
+        const float *residual_all, float *mix_all, const __nv_bfloat16 *__restrict__ gather_all,         \
+        const __nv_bfloat16 *__restrict__ own_all, float *stream_out_all, float *in_pre_all,             \
+        const float *__restrict__ fn_w, float *partials_all, float *row_buf_all,                         \
+        const uint32_t native_bf16, const uint32_t in_pre_stride, const uint32_t mix_stride,             \
+        const uint32_t rows, const uint32_t rank, const uint32_t world,                                  \
+        const float *__restrict__ hc_base, const float *__restrict__ hc_scale,                           \
+        const uint32_t gather_stride, const uint32_t iterations, const float norm_eps,                   \
+        const float hc_eps) {                                                                            \
+        or_seam_partials_rb<RB, true, true, true, OUT>(                                                  \
+            residual_all, in_pre_all, fn_w, nullptr, partials_all, row_buf_all, mix_all, nullptr,       \
+            stream_out_all, native_bf16, in_pre_stride, mix_stride, rows, gather_all, own_all, rank,     \
+            world, hc_base, hc_scale, gather_stride, iterations, norm_eps, hc_eps);                      \
+    }
+#if defined(SPARK_INSTANCE_OPT_ROWS_MHC_PARTIALS_SPLIT_RB1_HIDDEN)
+OR_SEAM_PARTIALS_SPLIT_RB(1)
+#endif
+#if defined(SPARK_INSTANCE_OPT_ROWS_MHC_PARTIALS_SPLIT_RB2_HIDDEN)
+OR_SEAM_PARTIALS_SPLIT_RB(2)
+#endif
+#if defined(SPARK_INSTANCE_OPT_ROWS_MHC_PARTIALS_SPLIT_RB4_HIDDEN)
+OR_SEAM_PARTIALS_SPLIT_RB(4)
+#endif
+#if defined(SPARK_INSTANCE_OPT_ROWS_MHC_POST_PARTIALS_RANKS_SPLIT_RB1_HIDDEN)
+OR_SEAM_POST_PARTIALS_RANKS_SPLIT_RB(1, opt_rows_mhc_post_partials_ranks_split_rb1, true)
+#endif
+#if defined(SPARK_INSTANCE_OPT_ROWS_MHC_POST_PARTIALS_RANKS_SPLIT_RB2_HIDDEN)
+OR_SEAM_POST_PARTIALS_RANKS_SPLIT_RB(2, opt_rows_mhc_post_partials_ranks_split_rb2, true)
+#endif
+#if defined(SPARK_INSTANCE_OPT_ROWS_MHC_POST_PARTIALS_RANKS_SPLITIN_RB1_HIDDEN)
+OR_SEAM_POST_PARTIALS_RANKS_SPLIT_RB(1, opt_rows_mhc_post_partials_ranks_splitin_rb1, false)
+#endif
+#if defined(SPARK_INSTANCE_OPT_ROWS_MHC_POST_PARTIALS_RANKS_SPLITIN_RB2_HIDDEN)
+OR_SEAM_POST_PARTIALS_RANKS_SPLIT_RB(2, opt_rows_mhc_post_partials_ranks_splitin_rb2, false)
+#endif
 #if defined(SPARK_INSTANCE_OPT_ROWS_MHC_PARTIALS_RB1_HIDDEN)
 OR_SEAM_PARTIALS_RB(1)
 #endif
@@ -757,6 +872,29 @@ extern "C" __global__ void __launch_bounds__(OR_S_TAIL_THREADS) opt_rows_mhc_tai
     or_seam_tail<OR_S_TAIL_THREADS>(partials_all + (uint64_t)y * OR_S_BLOCKS * OR_S_PART_STRIDE, row_buf_all + (uint64_t)y * OR_S_HIDDEN,
                  hc_base, hc_scale, norm_w, mix_table_all + (uint64_t)y * mix_stride,
                  pre_mix_out_all != nullptr ? pre_mix_out_all + (uint64_t)y * OR_S_HC : nullptr,
+                 normed_all + (uint64_t)y * OR_S_HIDDEN, codes_all != nullptr ? codes_all + (uint64_t)y * OR_S_HIDDEN : nullptr,
+                 scales_all != nullptr ? scales_all + (uint64_t)y * OR_S_QBLOCKS : nullptr,
+                 x_bf16_all != nullptr ? x_bf16_all + (uint64_t)y * OR_S_HIDDEN : nullptr, norm_bf16, native_bf16,
+                 quant_narrow, sinkhorn_iterations, norm_eps, hc_eps, tot, OR_S_BLOCKS, [](uint32_t) {});
+}
+#endif
+
+// opt_rows_mhc_tail_split: opt_rows_mhc_tail for a split seam. The same totals and norm; the last
+// warp writes the rank's six mixes and the stream's sum of squares to mix_table_all + y *
+// mix_stride (the slot behind the row's exchanged rows) in place of the coefficient map.
+#if defined(SPARK_INSTANCE_OPT_ROWS_MHC_TAIL_SPLIT_HIDDEN)
+extern "C" __global__ void __launch_bounds__(OR_S_TAIL_THREADS) opt_rows_mhc_tail_split(
+    const float *__restrict__ hc_base, const float *__restrict__ hc_scale, const uint8_t *__restrict__ norm_w,
+    float *mix_table_all, float *pre_mix_out_all, float *__restrict__ normed_all, uint8_t *__restrict__ codes_all,
+    uint8_t *__restrict__ scales_all, __nv_bfloat16 *__restrict__ x_bf16_all, const float *partials_all,
+    const float *row_buf_all, const uint32_t norm_bf16, const uint32_t native_bf16, const uint32_t quant_narrow,
+    const uint32_t sinkhorn_iterations, const float norm_eps, const float hc_eps, const uint32_t mix_stride) {
+    OPT_PDL_ENTRY();
+    __shared__ float tot[OR_S_PART_STRIDE];
+    const uint32_t y = blockIdx.x;
+    (void)pre_mix_out_all;
+    or_seam_tail<OR_S_TAIL_THREADS, true>(partials_all + (uint64_t)y * OR_S_BLOCKS * OR_S_PART_STRIDE, row_buf_all + (uint64_t)y * OR_S_HIDDEN,
+                 hc_base, hc_scale, norm_w, mix_table_all + (uint64_t)y * mix_stride, nullptr,
                  normed_all + (uint64_t)y * OR_S_HIDDEN, codes_all != nullptr ? codes_all + (uint64_t)y * OR_S_HIDDEN : nullptr,
                  scales_all != nullptr ? scales_all + (uint64_t)y * OR_S_QBLOCKS : nullptr,
                  x_bf16_all != nullptr ? x_bf16_all + (uint64_t)y * OR_S_HIDDEN : nullptr, norm_bf16, native_bf16,

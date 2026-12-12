@@ -212,6 +212,7 @@ pub const NEUTRAL_FIELDS: &[&str] = &[
     "diagnostics.moe_scale_records",
     "diagnostics.dense_seven_bit",
     "diagnostics.select_segments",
+    "diagnostics.seam_row_split",
     "diagnostics.rows_indexer",
     "diagnostics.row_table",
     "diagnostics.engram_ahead",

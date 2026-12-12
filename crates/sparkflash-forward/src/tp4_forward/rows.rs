@@ -198,6 +198,25 @@ pub(super) struct SpRows {
     pub(super) part: usize,
 }
 
+/// The seam row split's kernels (decode-math Proposal 2, diagnostics.seam_row_split): a split
+/// seam reads only its rank's six rows of the mix plane and its tail leaves those six mixes (and
+/// the stream's sum of squares) behind the rows its sublayer exchanges; the post after the
+/// exchange gathers the four ranks' mixes and maps them itself.
+pub(super) struct SeamRowSplit {
+    /// opt_rows_mhc_partials_split_rb{1, 2, 4}: a standalone split seam's partials.
+    partials: [Kernel; 3],
+    /// opt_rows_mhc_tail_split: a split seam's tail.
+    tail: Kernel,
+    /// opt_rows_mhc_post_partials_ranks_split_rb{1, 2}: the post of a split seam, then a split seam.
+    post_split: [Kernel; 2],
+    /// opt_rows_mhc_post_partials_ranks_splitin_rb{1, 2}: the post of a split seam, then a whole one.
+    post_whole: [Kernel; 2],
+}
+
+/// The f32 values a row of a split seam leaves behind its exchanged rows (six mixes, the
+/// stream's sum of squares, one pad): kernels/opt_rows_sm121.cu's OR_S_SPLIT_FLOATS.
+const SEAM_SPLIT_FLOATS: usize = 8;
+
 pub(super) struct RowsKernels {
     _modules: Vec<Module>,
     pub(super) seam: Kernel,
@@ -211,6 +230,8 @@ pub(super) struct RowsKernels {
     /// Rank-sum-fused variants of opt_rows_mhc_post and opt_rows_mhc_post_partials_rb{1, 2}.
     pub(super) post_ranks: Option<Kernel>,
     pub(super) post_partials_ranks: Option<[Kernel; 2]>,
+    /// The seam row split's kernels (diagnostics.seam_row_split; None when it is off).
+    pub(super) seam_row_split: Option<SeamRowSplit>,
     pub(super) post: Kernel,
     pub(super) kv: Kernel,
     kv_rope: Option<Kernel>,
@@ -496,6 +517,12 @@ pub(super) struct RowsState {
     post_pending: Cell<Option<usize>>,
     /// Un-summed exchange output waiting to be folded by the next mHC post / post-seam kernel.
     pending_sum: Cell<Option<RankSum>>,
+    /// Where the next seam launched leaves its six mixes when it splits (the slot behind the rows
+    /// its sublayer exchanges; diagnostics.seam_row_split), set by its caller.
+    split_behind: Cell<Option<u64>>,
+    /// The hc_base and hc_scale of the split seam whose mixes ride behind the rows in exchange:
+    /// the post after the exchange maps them.
+    mixes_behind: Cell<Option<[u64; 2]>>,
     /// The segments whose row table `b.row_tab` holds (empty: none).
     row_tab_for: std::cell::RefCell<Vec<super::lanes::Seg>>,
     /// The ratio of each group table the row table holds (0: none).
@@ -1520,6 +1547,47 @@ impl RowsState {
         let post_partials_ranks = load("opt_rows_mhc_post_partials_ranks_rb1")
             .and_then(|rb1| Ok([rb1, load("opt_rows_mhc_post_partials_ranks_rb2")?]))
             .ok();
+        let seam_row_split = if sparkflash_model::active_profile()
+            .diagnostics
+            .seam_row_split
+            .unwrap_or(false)
+        {
+            if seam_split.is_none() || post_ranks.is_none() || post_partials_ranks.is_none() {
+                return Err(
+                    "rows: diagnostics.seam_row_split needs the split seam and the rank-sum posts \
+                     (diagnostics.seam_split on and an image that carries them)"
+                        .to_owned(),
+                );
+            }
+            if crate::plan::world() != 4 {
+                return Err(format!(
+                    "rows: diagnostics.seam_row_split splits the 24 mix rows over four ranks; this \
+                     run has {}",
+                    crate::plan::world()
+                ));
+            }
+            let mut split = |name: &'static str| {
+                load(name).map_err(|error| format!("rows: diagnostics.seam_row_split: {error}"))
+            };
+            Some(SeamRowSplit {
+                partials: [
+                    split("opt_rows_mhc_partials_split_rb1")?,
+                    split("opt_rows_mhc_partials_split_rb2")?,
+                    split("opt_rows_mhc_partials_split_rb4")?,
+                ],
+                tail: split("opt_rows_mhc_tail_split")?,
+                post_split: [
+                    split("opt_rows_mhc_post_partials_ranks_split_rb1")?,
+                    split("opt_rows_mhc_post_partials_ranks_split_rb2")?,
+                ],
+                post_whole: [
+                    split("opt_rows_mhc_post_partials_ranks_splitin_rb1")?,
+                    split("opt_rows_mhc_post_partials_ranks_splitin_rb2")?,
+                ],
+            })
+        } else {
+            None
+        };
         let kv = load("opt_rows_kv")?;
         let kv_rope = load("opt_rows_kv_rope").ok();
         let attn = load("opt_rows_attn")?;
@@ -1641,6 +1709,7 @@ impl RowsState {
             post_seam_split,
             post_ranks,
             post_partials_ranks,
+            seam_row_split,
             post,
             kv,
             kv_rope,
@@ -1942,6 +2011,8 @@ impl RowsState {
             gathers: Cell::new(0),
             post_pending: Cell::new(None),
             pending_sum: Cell::new(None),
+            split_behind: Cell::new(None),
+            mixes_behind: Cell::new(None),
             row_tab_for: std::cell::RefCell::new(Vec::new()),
             group_ratios: Cell::new([0; GROUP_SLOTS]),
             taps: None,
@@ -4358,7 +4429,18 @@ impl DeviceLayer<'_> {
         };
         if !pending {
             rows.pending_sum.set(None);
+            if rows.mixes_behind.take().is_some() && layer > 0 {
+                return Err(format!(
+                    "rows layer {layer}: layer {}'s split FFN seam left its mixes for a post that \
+                     never ran",
+                    layer - 1
+                ));
+            }
         }
+        rows.split_behind.set(
+            (Self::block_fused(layer) && self.seam_row_split_rows(rows, n))
+                .then(|| b.attn_out + (n * dim * 2) as u64),
+        );
         if let Some((kernel, taps, layers)) = rows.taps.as_ref()
             && let Some(tap) = layers.iter().position(|&target| target == layer)
         {
@@ -4568,6 +4650,10 @@ impl DeviceLayer<'_> {
         let (stream_bytes, pre_bytes, mix_bytes) =
             (self.hc_mult * dim * 4, self.hc_mult * 4, MIX_ROWS * 4);
         let weights = self.seam_layer(layer, "rows ffn")?;
+        rows.split_behind.set(
+            (self.seam_row_split_rows(rows, n) && self.ffn_post_defers(rows, layer, n))
+                .then(|| b.delta_bf16 + (n * dim * 2) as u64),
+        );
         let (seam_row, codes, scales) = match sp {
             Some(_) => (0, 0, 0),
             None => (b.seam_row, b.ffn_codes, b.ffn_scales),
@@ -4767,6 +4853,37 @@ impl DeviceLayer<'_> {
         )
     }
 
+    /// Whether layer `layer`'s FFN post is left to the next layer's attention seam, which fuses it
+    /// ([Self::ffn_rest_tail]).
+    fn ffn_post_defers(&self, rows: &RowsState, layer: usize, n: usize) -> bool {
+        let bulk = rows.bulk.is_some() && n > R_MAX;
+        let next = layer + 1;
+        (bulk
+            || (n < 16
+                && self.sp_rows(rows, n).is_none()
+                && rows.kernels.post_seam_split.is_some()))
+            && self.seam_layer(next, "rows post").is_ok()
+            && Self::block_fused(next)
+            && !self.engram_rows.contains(&next)
+            && rows.dflash_tap.is_none()
+            && rows.dflare_tap.is_none()
+            && !rows
+                .taps
+                .as_ref()
+                .is_some_and(|(_, _, layers)| layers.contains(&next))
+    }
+
+    /// Whether a seam of `n` rows may split its predictor by rows (decode-math Proposal 2,
+    /// diagnostics.seam_row_split): a step's rows, not a split or bulk chunk, on the one-shot
+    /// exchange whose sum the next post folds. The caller adds that its sublayer's post is that
+    /// post; [Self::reduce_rows_for_post] refuses an exchange that would sum the mixes.
+    fn seam_row_split_rows(&self, rows: &RowsState, n: usize) -> bool {
+        rows.kernels.seam_row_split.is_some()
+            && n < 16
+            && self.sp_rows(rows, n).is_none()
+            && self.opt_oneshot.is_some()
+    }
+
     /// [Self::run_layer_ffn_rest] past the routed experts: the queued MoE reduce and the post.
     pub(super) fn ffn_rest_tail(
         &mut self,
@@ -4778,18 +4895,8 @@ impl DeviceLayer<'_> {
         let dim = self.dim;
         let bulk = rows.bulk.is_some() && n > R_MAX;
         let sp = self.sp_rows(rows, n);
-        let next = layer + 1;
-        let last = self.seam_layer(next, "rows post").is_err();
-        let defer = (bulk || (n < 16 && sp.is_none() && rows.kernels.post_seam_split.is_some()))
-            && !last
-            && Self::block_fused(next)
-            && !self.engram_rows.contains(&next)
-            && rows.dflash_tap.is_none()
-            && rows.dflare_tap.is_none()
-            && !rows
-                .taps
-                .as_ref()
-                .is_some_and(|(_, _, layers)| layers.contains(&next));
+        let last = self.seam_layer(layer + 1, "rows post").is_err();
+        let defer = self.ffn_post_defers(rows, layer, n);
         let fuse_rank_sum = rows.kernels.post_ranks.is_some()
             && (!defer || rows.kernels.post_partials_ranks.is_some());
         if let Some(side) = rows.side.as_ref() {
@@ -5040,6 +5147,21 @@ impl DeviceLayer<'_> {
         defer_sum: bool,
     ) -> Result<(), String> {
         rows.pending_sum.set(None);
+        // A split seam's mixes ride behind the rows, to the post that maps them.
+        let tail = rows
+            .mixes_behind
+            .get()
+            .map_or(0, |_| n * 2 * SEAM_SPLIT_FLOATS);
+        let input = crate::layer_device::DeviceSpan {
+            device: input.device,
+            len: input.len + tail * 2,
+        };
+        if tail > 0 && (!defer_sum || n > R_MAX) {
+            return Err(format!(
+                "rows {stage}: a split seam's mixes ride this exchange, but its post does not \
+                 fold the ranks (diagnostics.seam_row_split)"
+            ));
+        }
         match rows
             .ar_done
             .as_ref()
@@ -5052,7 +5174,14 @@ impl DeviceLayer<'_> {
                 Ok(())
             }
             None => {
-                let pending = self.reduce_rows_for_post(stage, input, output, n, defer_sum)?;
+                let pending =
+                    self.reduce_rows_for_post(stage, input, output, n, defer_sum, tail)?;
+                if tail > 0 && pending.is_none() {
+                    return Err(format!(
+                        "rows {stage}: a split seam's mixes went out on an exchange that left no \
+                         ranks for the post (diagnostics.seam_row_split)"
+                    ));
+                }
                 rows.pending_sum.set(pending);
                 Ok(())
             }
@@ -5192,6 +5321,42 @@ impl DeviceLayer<'_> {
         quant_narrow: u32,
     ) -> Result<(), String> {
         let b = rows.b;
+        let behind = rows.split_behind.take();
+        if let (Some(at), Some(split)) = (behind, rows.kernels.seam_row_split.as_ref()) {
+            let (kernel, per) = match n {
+                0..=1 => (split.partials[0], 1),
+                2..=7 => (split.partials[1], 2),
+                _ => (split.partials[2], 4),
+            };
+            self.cuda.launch(
+                kernel,
+                ((self.dim / SEAM_COLS) as u32, n.div_ceil(per) as u32, 1),
+                (256, 1, 1),
+                &[
+                    stream,
+                    in_pre,
+                    w[0],
+                    hc_rows,
+                    b.seam_partials,
+                    b.seam_row_buf,
+                    u64::from(self.native_bf16),
+                    u64::from(in_pre_stride),
+                    n as u64,
+                    self.tp_rank as u64,
+                ],
+            )?;
+            return self.seam_split_tail(
+                rows,
+                n,
+                w,
+                at,
+                [normed, codes, scales, x_bf16],
+                quant_narrow,
+            );
+        }
+        if behind.is_some() {
+            return Err("rows seam: a split seam was asked for without its kernels".to_owned());
+        }
         if let Some(bulk) = rows.bulk.as_ref().filter(|_| n > R_MAX) {
             // A bulk chunk: the partials with each fn_w column held across 32 rows, then the
             // tails one block a row (no tickets).
@@ -5324,6 +5489,10 @@ impl DeviceLayer<'_> {
         quant_narrow: u32,
     ) -> Result<(), String> {
         let pending_sum = rows.pending_sum.take();
+        // A split seam's post maps its mixes here; the seam it then runs splits when asked to and
+        // that post has a split form (otherwise it is whole).
+        let behind = rows.split_behind.take();
+        let mixes = rows.mixes_behind.take();
         let Some(bulk) = rows.bulk.as_ref().filter(|_| n > R_MAX) else {
             if let Some(sum) = pending_sum {
                 if let (Some((_, tail)), Some(post_partials_ranks)) = (
@@ -5331,6 +5500,82 @@ impl DeviceLayer<'_> {
                     rows.kernels.post_partials_ranks.as_ref().filter(|_| n < 16),
                 ) {
                     let b = rows.b;
+                    if let (Some([base, scale]), Some(split)) =
+                        (mixes, rows.kernels.seam_row_split.as_ref())
+                    {
+                        let kernels = if behind.is_some() {
+                            &split.post_split
+                        } else {
+                            &split.post_whole
+                        };
+                        let (kernel, per) = match n {
+                            0..=1 => (kernels[0], 1),
+                            _ => (kernels[1], 2),
+                        };
+                        self.cuda.launch(
+                            kernel,
+                            ((self.dim / SEAM_COLS) as u32, n.div_ceil(per) as u32, 1),
+                            (256, 1, 1),
+                            &[
+                                post[0],
+                                post[1],
+                                sum.gather,
+                                sum.own,
+                                stream,
+                                in_pre,
+                                w[0],
+                                b.seam_partials,
+                                b.seam_row_buf,
+                                u64::from(self.native_bf16),
+                                u64::from(in_pre_stride),
+                                MIX_ROWS as u64,
+                                n as u64,
+                                u64::from(sum.rank),
+                                u64::from(sum.world),
+                                base,
+                                scale,
+                                (n * (self.dim + 2 * SEAM_SPLIT_FLOATS)) as u64,
+                                u64::from(self.sinkhorn_iters),
+                                u64::from(self.eps.to_bits()),
+                                u64::from(self.hc_eps.to_bits()),
+                            ],
+                        )?;
+                        if let Some(at) = behind {
+                            return self.seam_split_tail(
+                                rows,
+                                n,
+                                w,
+                                at,
+                                [normed, codes, scales, x_bf16],
+                                quant_narrow,
+                            );
+                        }
+                        return self.cuda.launch(
+                            *tail,
+                            (n as u32, 1, 1),
+                            (1024, 1, 1),
+                            &[
+                                w[1],
+                                w[2],
+                                w[3],
+                                mix,
+                                pre_mix_out,
+                                normed,
+                                codes,
+                                scales,
+                                x_bf16,
+                                b.seam_partials,
+                                b.seam_row_buf,
+                                u64::from(SEAM_NORM_BF16),
+                                u64::from(self.native_bf16),
+                                u64::from(quant_narrow),
+                                u64::from(self.sinkhorn_iters),
+                                u64::from(self.eps.to_bits()),
+                                u64::from(self.hc_eps.to_bits()),
+                                MIX_ROWS as u64,
+                            ],
+                        );
+                    }
                     let (kernel, per) = match n {
                         0..=1 => (post_partials_ranks[0], 1),
                         _ => (post_partials_ranks[1], 2),
@@ -5384,6 +5629,12 @@ impl DeviceLayer<'_> {
                     );
                 }
                 rows.pending_sum.set(Some(sum));
+            }
+            if mixes.is_some() {
+                return Err(format!(
+                    "rows post: a split seam's mixes reached a post of {n} rows that does not map \
+                     them (diagnostics.seam_row_split)"
+                ));
             }
             if let (Some((_, tail)), Some(post_partials)) = (
                 rows.kernels.seam_split.as_ref(),
@@ -5461,6 +5712,9 @@ impl DeviceLayer<'_> {
                 quant_narrow,
             );
         };
+        if mixes.is_some() {
+            return Err("rows post: a split seam's mixes reached a bulk post".to_owned());
+        }
         let b = rows.b;
         self.cuda.launch(
             bulk.k.post_partials,
@@ -5489,6 +5743,54 @@ impl DeviceLayer<'_> {
             [mix, pre_mix_out, normed, codes, scales, x_bf16],
             quant_narrow,
         )
+    }
+
+    /// opt_rows_mhc_tail_split over a split seam's rows once its partials are in: the norm into
+    /// `out` (normed, codes, scales, x_bf16) and the rank's six mixes at `at` (the slot behind the
+    /// rows its sublayer exchanges), whose map the post after the exchange runs with this seam's
+    /// hc_base and hc_scale.
+    fn seam_split_tail(
+        &self,
+        rows: &RowsState,
+        n: usize,
+        w: [u64; 4],
+        at: u64,
+        out: [u64; 4],
+        quant_narrow: u32,
+    ) -> Result<(), String> {
+        let split = rows
+            .kernels
+            .seam_row_split
+            .as_ref()
+            .ok_or("rows seam: a split tail without the split kernels")?;
+        let b = rows.b;
+        self.cuda.launch(
+            split.tail,
+            (n as u32, 1, 1),
+            (1024, 1, 1),
+            &[
+                w[1],
+                w[2],
+                w[3],
+                at,
+                0,
+                out[0],
+                out[1],
+                out[2],
+                out[3],
+                b.seam_partials,
+                b.seam_row_buf,
+                u64::from(SEAM_NORM_BF16),
+                u64::from(self.native_bf16),
+                u64::from(quant_narrow),
+                u64::from(self.sinkhorn_iters),
+                u64::from(self.eps.to_bits()),
+                u64::from(self.hc_eps.to_bits()),
+                SEAM_SPLIT_FLOATS as u64,
+            ],
+        )?;
+        rows.mixes_behind.set(Some([w[1], w[2]]));
+        Ok(())
     }
 
     /// opt_bulk_mhc_tail over the chunk's rows once the partials are in: `out` is (mix,
@@ -5540,6 +5842,12 @@ impl DeviceLayer<'_> {
         delta: u64,
         out: u64,
     ) -> Result<(), String> {
+        if rows.mixes_behind.get().is_some() {
+            return Err(format!(
+                "rows post: a split seam's mixes reached a post of {n} rows that does not map them \
+                 (diagnostics.seam_row_split)"
+            ));
+        }
         if let Some(sum) = rows.pending_sum.take()
             && let Some(post_ranks) = rows.kernels.post_ranks
         {

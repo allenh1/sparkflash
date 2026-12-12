@@ -1904,6 +1904,17 @@ top_k = 6
 
 [[instance]]
 source = "opt_rows_sm121.cu"
+entry = "opt_rows_mhc_partials_split_rb1"
+cubin = "opt_rows_sm121"
+family = "rows"
+format = "f32"
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_rows_sm121.cu"
 entry = "opt_rows_mhc_partials_rb2"
 cubin = "opt_rows_sm121"
 family = "rows"
@@ -1915,7 +1926,29 @@ top_k = 6
 
 [[instance]]
 source = "opt_rows_sm121.cu"
+entry = "opt_rows_mhc_partials_split_rb2"
+cubin = "opt_rows_sm121"
+family = "rows"
+format = "f32"
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_rows_sm121.cu"
 entry = "opt_rows_mhc_partials_rb4"
+cubin = "opt_rows_sm121"
+family = "rows"
+format = "f32"
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_mhc_partials_split_rb4"
 cubin = "opt_rows_sm121"
 family = "rows"
 format = "f32"
@@ -1970,6 +2003,28 @@ top_k = 6
 
 [[instance]]
 source = "opt_rows_sm121.cu"
+entry = "opt_rows_mhc_post_partials_ranks_split_rb1"
+cubin = "opt_rows_sm121"
+family = "rows"
+format = "f32"
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_mhc_post_partials_ranks_splitin_rb1"
+cubin = "opt_rows_sm121"
+family = "rows"
+format = "f32"
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_rows_sm121.cu"
 entry = "opt_rows_mhc_post_partials_ranks_rb2"
 cubin = "opt_rows_sm121"
 family = "rows"
@@ -1981,7 +2036,40 @@ top_k = 6
 
 [[instance]]
 source = "opt_rows_sm121.cu"
+entry = "opt_rows_mhc_post_partials_ranks_split_rb2"
+cubin = "opt_rows_sm121"
+family = "rows"
+format = "f32"
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_mhc_post_partials_ranks_splitin_rb2"
+cubin = "opt_rows_sm121"
+family = "rows"
+format = "f32"
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_rows_sm121.cu"
 entry = "opt_rows_mhc_tail"
+cubin = "opt_rows_sm121"
+family = "rows"
+format = "bf16"
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_mhc_tail_split"
 cubin = "opt_rows_sm121"
 family = "rows"
 format = "bf16"
