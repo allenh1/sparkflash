@@ -362,6 +362,17 @@ impl AppState {
         self.tokenizer.as_ref()
     }
 
+    /// Numeric reasoning-effort alias table of the attached prompt codec, or the protocol-level
+    /// V4.1-1017 default when no codec is attached.
+    #[must_use]
+    pub fn reasoning_effort_table(&self) -> sparkflash_model::ReasoningEffortTable {
+        self.tokenizer
+            .as_ref()
+            .map_or_else(sparkflash_model::ReasoningEffortTable::default, |codec| {
+                codec.reasoning_effort_table()
+            })
+    }
+
     /// Pins the `created`/`created_at` timestamp so tests can assert exact bytes.
     #[must_use]
     pub fn with_fixed_time(mut self, unix_seconds: u64) -> Self {

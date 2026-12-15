@@ -13,6 +13,7 @@
 | [agent-setup.md](agent-setup.md) | Step-by-step instructions for an AI agent to build, configure, stage and launch a four-node cluster (or one local Qwen server) |
 | [rdma-exchange.md](rdma-exchange.md) | The direct-RDMA exchange: the hardware gate, the four-rank measurements, the two wait bugs, the A/B that returned 2% and not 20%, and why |
 | [DECISIONS.md](DECISIONS.md) | The decision register: one row per hard-to-reverse choice, cited from source comments as `Dnn` |
+| [models/deepseek-v41-flash-1214.md](models/deepseek-v41-flash-1214.md) | DeepSeek-V4.1-Flash-1214: reasoning-effort revision detection, conversion, and TP=4 serving notes |
 | [models/qwen38-flash-next-nvfp4.md](models/qwen38-flash-next-nvfp4.md) | Qwen3.8-Flash-Next (NVFP4): architecture, quantisation, the PLE n-gram table on the Engram paging path, and the TP=1 device arm |
 | [models/glm53-flash.md](models/glm53-flash.md) | GLM-5.3-Flash (FP8, TP=4): the released architecture, its serving frontend (backend, prompt codec, descriptor), the tiny-fixture run, and what the arm does not serve yet |
 | [models/dory1-4b-bf16.md](models/dory1-4b-bf16.md) | NVIDIA Nemotron Labs Dory1.0-4B (BF16): looped nGPT arithmetic, the 507-name tensor plan, the TP=1 device arm and the CPU host reference |

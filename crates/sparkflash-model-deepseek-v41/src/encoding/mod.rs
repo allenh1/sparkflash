@@ -36,9 +36,13 @@ pub use case::{
 };
 pub use render::{DEFAULT_EFFORT_SCORE, render_single_message};
 pub use seam::{
+    EncodingRevision, TEMPLATE_EFFORT_1214_DEFAULT, TEMPLATE_EFFORT_1214_HIGH,
+    TEMPLATE_EFFORT_1214_LOW, TEMPLATE_EFFORT_1214_MAX, TEMPLATE_EFFORT_1214_XHIGH,
     TEMPLATE_EFFORT_DEFAULT, TEMPLATE_EFFORT_HIGH, TEMPLATE_EFFORT_LOW, TEMPLATE_EFFORT_MAX,
-    TEMPLATE_EFFORT_XHIGH, TokenizerSeam, TokenizerSeamError,
+    TEMPLATE_EFFORT_XHIGH, TokenizerSeam, TokenizerSeamError, detect_effort_table_in_dir,
+    detect_encoding_revision, parse_chat_template_effort_table, parse_encoding_py_effort_table,
 };
+pub use sparkflash_model::ReasoningEffortTable;
 
 use case::process_image_messages_lenient;
 
@@ -127,26 +131,39 @@ impl ReasoningEffortSpec {
     }
 }
 
-fn default_effort_spec(error: Option<ReasoningEffortError>) -> ReasoningEffortSpec {
+fn default_effort_spec(
+    table: ReasoningEffortTable,
+    error: Option<ReasoningEffortError>,
+) -> ReasoningEffortSpec {
     ReasoningEffortSpec {
         thinking: true,
         effort: Some(ReasoningEffort::High),
-        score: Some(DEFAULT_EFFORT_SCORE),
+        score: Some(table.default_score()),
         error,
     }
 }
 
-/// Resolve the reasoning effort of a request.
+/// Resolve the reasoning effort of a request using the 1017 V4.1 alias table.
 ///
 /// Accepts an integer in 1..=100, the aliases low=25, high/medium=50, xhigh=75,
 /// and max=100, or the whole request object (whose reasoning_effort field is used).
-/// Absent values default to 50 (`high`) while thinking, matching the released
+/// Absent values default to 50 (`high`) while thinking, matching the 1017
 /// V4.1 encoder. With thinking disabled no effort line is rendered. Out-of-range
 /// integers are clamped into 1..=100 and reported through
 /// `ReasoningEffortSpec::error`.
 pub fn resolve_reasoning_effort(
     request_value: Option<&Value>,
     thinking: bool,
+) -> ReasoningEffortSpec {
+    resolve_reasoning_effort_with_table(request_value, thinking, ReasoningEffortTable::V41_1017)
+}
+
+/// Resolve the reasoning effort of a request against a specific checkpoint
+/// revision's [`ReasoningEffortTable`].
+pub fn resolve_reasoning_effort_with_table(
+    request_value: Option<&Value>,
+    thinking: bool,
+    table: ReasoningEffortTable,
 ) -> ReasoningEffortSpec {
     if !thinking {
         return ReasoningEffortSpec {
@@ -157,7 +174,7 @@ pub fn resolve_reasoning_effort(
         };
     }
     let Some(value) = request_value else {
-        return default_effort_spec(None);
+        return default_effort_spec(table, None);
     };
     let value = match value {
         Value::Object(map) => {
@@ -171,16 +188,18 @@ pub fn resolve_reasoning_effort(
             }
             match map.get("reasoning_effort") {
                 Some(inner) => inner,
-                None => return default_effort_spec(Some(ReasoningEffortError::UnsupportedType)),
+                None => {
+                    return default_effort_spec(table, Some(ReasoningEffortError::UnsupportedType));
+                }
             }
         }
         other => other,
     };
     match value {
-        Value::Null => default_effort_spec(None),
+        Value::Null => default_effort_spec(table, None),
         Value::Number(number) => {
             let Some(integer) = number.as_i64() else {
-                return default_effort_spec(Some(ReasoningEffortError::UnsupportedType));
+                return default_effort_spec(table, Some(ReasoningEffortError::UnsupportedType));
             };
             if (1..=100).contains(&integer) {
                 ReasoningEffortSpec {
@@ -202,32 +221,33 @@ pub fn resolve_reasoning_effort(
             "low" | "minimal" => ReasoningEffortSpec {
                 thinking: true,
                 effort: Some(ReasoningEffort::Low),
-                score: Some(TEMPLATE_EFFORT_LOW),
+                score: Some(table.low),
                 error: None,
             },
             "high" | "medium" => ReasoningEffortSpec {
                 thinking: true,
                 effort: Some(ReasoningEffort::High),
-                score: Some(TEMPLATE_EFFORT_HIGH),
+                score: Some(table.high),
                 error: None,
             },
             "xhigh" => ReasoningEffortSpec {
                 thinking: true,
                 effort: Some(ReasoningEffort::Xhigh),
-                score: Some(TEMPLATE_EFFORT_XHIGH),
+                score: Some(table.xhigh),
                 error: None,
             },
             "max" => ReasoningEffortSpec {
                 thinking: true,
                 effort: Some(ReasoningEffort::Max),
-                score: Some(TEMPLATE_EFFORT_MAX),
+                score: Some(table.max),
                 error: None,
             },
-            other => {
-                default_effort_spec(Some(ReasoningEffortError::UnknownAlias(other.to_owned())))
-            }
+            other => default_effort_spec(
+                table,
+                Some(ReasoningEffortError::UnknownAlias(other.to_owned())),
+            ),
         },
-        _ => default_effort_spec(Some(ReasoningEffortError::UnsupportedType)),
+        _ => default_effort_spec(table, Some(ReasoningEffortError::UnsupportedType)),
     }
 }
 
@@ -606,12 +626,29 @@ impl std::fmt::Debug for SparkV41Encoding {
 /// Tokenizer adapter over the HuggingFace tokenizers crate.
 pub struct HfTokenizerEncoder {
     tokenizer: tokenizers::Tokenizer,
+    effort_table: Option<ReasoningEffortTable>,
 }
 
 impl HfTokenizerEncoder {
     /// Wrap a loaded tokenizer.
     pub fn new(tokenizer: tokenizers::Tokenizer) -> Self {
-        Self { tokenizer }
+        Self {
+            tokenizer,
+            effort_table: None,
+        }
+    }
+
+    /// Attach a checkpoint reasoning-effort table detected from disk.
+    #[must_use]
+    pub fn with_effort_table(mut self, effort_table: ReasoningEffortTable) -> Self {
+        self.effort_table = Some(effort_table);
+        self
+    }
+
+    /// Checkpoint reasoning-effort table detected beside `tokenizer.json`, if any.
+    #[must_use]
+    pub fn effort_table(&self) -> Option<ReasoningEffortTable> {
+        self.effort_table
     }
 
     /// Borrow the wrapped tokenizer.
@@ -629,7 +666,8 @@ impl TokenizerEncoder for HfTokenizerEncoder {
     }
 }
 
-/// Load a HuggingFace tokenizer.json from disk.
+/// Load a HuggingFace tokenizer.json from disk, detecting the checkpoint's reasoning-effort table
+/// from sibling `encoding/encoding.py` or `chat_template.jinja` when present.
 ///
 /// # Errors
 ///
@@ -637,7 +675,11 @@ impl TokenizerEncoder for HfTokenizerEncoder {
 pub fn load_hf_tokenizer(path: &Path) -> anyhow::Result<HfTokenizerEncoder> {
     let tokenizer = tokenizers::Tokenizer::from_file(path)
         .map_err(|error| anyhow::anyhow!("failed to load tokenizer {}: {error}", path.display()))?;
-    Ok(HfTokenizerEncoder::new(tokenizer))
+    let mut encoder = HfTokenizerEncoder::new(tokenizer);
+    if let Some(table) = path.parent().and_then(detect_effort_table_in_dir) {
+        encoder = encoder.with_effort_table(table);
+    }
+    Ok(encoder)
 }
 
 /// The vendored tokenizer's location relative to a deployed directory.

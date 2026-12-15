@@ -107,7 +107,7 @@ pub use profile::{
     DepthMode, DraftLogitsKernel, DrafterProfile, ModelProfile, PlanProfile, ProfileError,
     active as active_profile, install_active, peek as peek_profile,
 };
-pub use prompt::{PromptCodec, PromptError};
+pub use prompt::{PromptCodec, PromptError, ReasoningEffortTable};
 pub use prompt_ranks::{MergedAlternative, MergedPosition};
 pub use sampler::{Sampler, SamplerMark, argmax};
 pub use spec::{Pending, Queue, Speculator, kept_to_end, lookup_draft, verdict};

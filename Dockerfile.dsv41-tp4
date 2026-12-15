@@ -1,0 +1,70 @@
+# syntax=docker/dockerfile:1
+# Copyright (c) 2026 Sky Moore
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# SparkFlash TP=4 device image for DGX Spark (GB10, sm_121a), linux/arm64.
+# Builder: CUDA 13 devel (nvcc compiles sm_121a cubins without a GPU). Runtime: CUDA 13 runtime +
+# rdma-core user libs; libcuda comes from the host driver through the NVIDIA container runtime.
+# Contents: /opt/sparkflash/bin/sparkflash, /opt/sparkflash/cubins, /opt/sparkflash/nccl/libnccl.so.2
+ARG CUDA_VERSION=13.0.2
+FROM nvidia/cuda:${CUDA_VERSION}-devel-ubuntu24.04 AS builder
+ARG DEBIAN_FRONTEND=noninteractive
+# Includes file(1) for fetch-nccl.sh and libibverbs-dev/rdma-core so the rdma feature (pulled in by
+# tp4-serve) sees <infiniband/verbs.h> at build time; without it ibv_post_send/recv/poll_cq compile
+# as ENOSYS stubs and the direct-RDMA exchange fails at runtime.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential pkg-config python3 curl ca-certificates unzip git xz-utils \
+      file libibverbs-dev rdma-core \
+ && rm -rf /var/lib/apt/lists/*
+ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin:/usr/local/cuda/bin:$PATH
+WORKDIR /src
+COPY rust-toolchain.toml .
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal \
+ && rustup show
+# Kernels and NCCL first: they depend only on kernels/ and scripts/, so a Rust-only patch keeps
+# these layers. The cubin script compiles one nvcc job at a time (sm_121a, no GPU needed).
+COPY kernels kernels
+COPY scripts scripts
+ENV SPARKFLASH_CUDA_ARCH=sm_121a
+RUN scripts/build-cubins.sh /opt/sparkflash/cubins
+RUN scripts/fetch-nccl.sh /opt/sparkflash/nccl
+# Names the include root explicitly so sparkflash-comm's build script (rerun-if-env-changed) always
+# rebuilds against <infiniband/verbs.h> even when the cached target dir holds a prior stub build.
+ENV SPARKFLASH_RDMA_INCLUDE=/usr/include
+COPY . .
+ARG BUILD_JOBS=8
+ENV CARGO_BUILD_JOBS=${BUILD_JOBS}
+RUN --mount=type=cache,target=/opt/cargo/registry \
+    --mount=type=cache,target=/opt/cargo/git \
+    --mount=type=cache,target=/src/target,id=sparkflash-target \
+    cargo build --release -p sparkflash-cli --features cuda,tp4-serve \
+ && cp target/release/sparkflash /usr/local/bin/sparkflash
+
+FROM nvidia/cuda:${CUDA_VERSION}-runtime-ubuntu24.04 AS runtime
+ARG DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      python3 curl ca-certificates libibverbs1 ibverbs-providers librdmacm1 libnuma1 iproute2 procps \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /usr/local/bin/sparkflash /opt/sparkflash/bin/sparkflash
+COPY --from=builder /opt/sparkflash/cubins /opt/sparkflash/cubins
+COPY --from=builder /opt/sparkflash/nccl /opt/sparkflash/nccl
+ENV PATH=/opt/sparkflash/bin:$PATH \
+    SPARKFLASH_CUBINS=/opt/sparkflash/cubins \
+    SPARKFLASH_NCCL_LIB=/opt/sparkflash/nccl \
+    LD_LIBRARY_PATH=/opt/sparkflash/nccl
+WORKDIR /opt/sparkflash
+EXPOSE 8000
+ENTRYPOINT ["/opt/sparkflash/bin/sparkflash"]
+LABEL org.opencontainers.image.source="https://github.com/allenh1/sparkflash" \
+      org.opencontainers.image.licenses="Apache-2.0"

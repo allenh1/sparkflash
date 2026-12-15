@@ -31,7 +31,9 @@ use sparkflash_api::engine::{Capabilities, ClusterStatsSnapshot, MockEngine};
 use sparkflash_api::server::router;
 use sparkflash_api::state::AppState;
 use sparkflash_model_deepseek_v41::encoding::{
-    TokenizerSeam, TokenizerSeamError, reference_tokenizer_path,
+    EncodingRevision, ReasoningEffortTable, TokenizerSeam, TokenizerSeamError,
+    detect_effort_table_in_dir, detect_encoding_revision, parse_chat_template_effort_table,
+    parse_encoding_py_effort_table, reference_tokenizer_path,
 };
 use tower::ServiceExt as _;
 
@@ -734,4 +736,275 @@ async fn without_a_seam_the_placeholder_path_is_unchanged() {
     assert_eq!(status, StatusCode::OK, "{body}");
     // Four characters per token heuristic: 13 characters -> 4 estimated tokens.
     assert_eq!(body["usage"]["prompt_tokens"], 4, "{body}");
+}
+
+async fn get(app: Router, path: &str) -> (StatusCode, Value) {
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(path)
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("router responds");
+    let status = response.status();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, value)
+}
+
+struct RecordingEngine {
+    inner: MockEngine,
+    efforts: Arc<std::sync::Mutex<Vec<Option<u8>>>>,
+    prompt_ids: Arc<std::sync::Mutex<Vec<Vec<u32>>>>,
+}
+
+impl sparkflash_api::engine::InferenceEngine for RecordingEngine {
+    fn model_id(&self) -> &str {
+        self.inner.model_id()
+    }
+
+    fn generate(
+        &self,
+        request: sparkflash_api::engine::EngineRequest,
+    ) -> futures::stream::BoxStream<'static, sparkflash_api::engine::EngineEvent> {
+        self.efforts
+            .lock()
+            .expect("lock efforts")
+            .push(request.reasoning_effort);
+        self.prompt_ids
+            .lock()
+            .expect("lock prompt_ids")
+            .push(request.prompt_tokens.clone());
+        self.inner.generate(request)
+    }
+
+    fn cluster_stats(&self) -> ClusterStatsSnapshot {
+        self.inner.cluster_stats()
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+}
+
+fn fixture_1214_encoding_py_seam() -> (tempfile::TempDir, TokenizerSeam) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::copy(
+        reference_tokenizer_path(),
+        dir.path().join("tokenizer.json"),
+    )
+    .expect("copy reference tokenizer.json");
+    std::fs::create_dir_all(dir.path().join("encoding")).expect("encoding dir");
+    std::fs::write(
+        dir.path().join("encoding/encoding.py"),
+        "REASONING_EFFORT_MAPPINGS: Dict[str, int] = {\n    \"low\": 50,\n    \"high\": 75,\n    \"max\": 100,\n}\n",
+    )
+    .expect("write 1214 encoding.py");
+    let seam = TokenizerSeam::from_path(&dir.path().join("tokenizer.json"))
+        .expect("load 1214 fixture seam");
+    (dir, seam)
+}
+
+#[test]
+fn checkpoint_1214_fixture_selects_1214_effort_table_and_aliases_xhigh() {
+    // 1017 reference checkpoint stays unchanged (25/50/75/100, default 50).
+    let seam_1017 = seam();
+    assert_eq!(seam_1017.revision(), EncodingRevision::Rev1017);
+    assert_eq!(seam_1017.effort_table(), ReasoningEffortTable::V41_1017);
+
+    // 1214 fixture detects 50/75/100 (default 75) and keeps xhigh as an alias of high.
+    let (_dir, seam_1214) = fixture_1214_encoding_py_seam();
+    assert_eq!(seam_1214.revision(), EncodingRevision::Rev1214);
+    assert_eq!(seam_1214.effort_table(), ReasoningEffortTable::V41_1214);
+
+    let encode_effort = |seam: &TokenizerSeam, effort: Option<Value>| {
+        let mut req = json!({"messages": [{"role": "user", "content": "Hello"}]});
+        if let Some(value) = effort {
+            req["reasoning_effort"] = value;
+        }
+        seam.encode_chat(&req).expect("renders")
+    };
+
+    // 1214: default, "high", and "xhigh" all render identical tokens to numeric 75.
+    let ids_75 = encode_effort(&seam_1214, Some(json!(75)));
+    assert_eq!(encode_effort(&seam_1214, None), ids_75);
+    assert_eq!(encode_effort(&seam_1214, Some(json!("high"))), ids_75);
+    assert_eq!(encode_effort(&seam_1214, Some(json!("xhigh"))), ids_75);
+    assert_eq!(
+        encode_effort(&seam_1214, Some(json!("low"))),
+        encode_effort(&seam_1214, Some(json!(50)))
+    );
+    assert_eq!(
+        encode_effort(&seam_1214, Some(json!("max"))),
+        encode_effort(&seam_1214, Some(json!(100)))
+    );
+    let rendered_default = seam_1214.decode(&ids_75).expect("decode 1214 default");
+    assert!(
+        rendered_default.contains("Reasoning Effort: 75 "),
+        "expected budget 75 in 1214 prompt: {rendered_default}"
+    );
+
+    // 1017: default and "high" render 50, "low" renders 25, "xhigh" renders 75.
+    assert_eq!(
+        encode_effort(&seam_1017, None),
+        encode_effort(&seam_1017, Some(json!(50)))
+    );
+    assert_eq!(
+        encode_effort(&seam_1017, Some(json!("low"))),
+        encode_effort(&seam_1017, Some(json!(25)))
+    );
+    assert_eq!(
+        encode_effort(&seam_1017, Some(json!("xhigh"))),
+        encode_effort(&seam_1017, Some(json!(75)))
+    );
+}
+
+#[tokio::test]
+async fn router_with_1214_seam_resolves_and_advertises_1214_effort_table() {
+    // 1017 router advertises default 50 on /v1/models.
+    let (status_1017, models_1017) = get(app_with_seam(), "/v1/models").await;
+    assert_eq!(status_1017, StatusCode::OK, "{models_1017}");
+    assert_eq!(
+        models_1017["data"][0]["capabilities"]["reasoning_effort"]["default"],
+        50
+    );
+
+    // 1214 fixture with chat_template.jinja only (no encoding/encoding.py).
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::copy(
+        reference_tokenizer_path(),
+        dir.path().join("tokenizer.json"),
+    )
+    .expect("copy reference tokenizer.json");
+    std::fs::write(
+        dir.path().join("chat_template.jinja"),
+        "{%- set effort_map = {\"none\": 75, \"minimal\": 50, \"low\": 50, \"medium\": 75, \"high\": 75, \"xhigh\": 75, \"max\": 100} -%}\n",
+    )
+    .expect("write chat_template.jinja");
+    let seam_1214 = TokenizerSeam::from_path(&dir.path().join("tokenizer.json"))
+        .expect("load 1214 jinja fixture seam");
+    let seam_1214_arc = Arc::new(seam_1214);
+
+    let efforts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let prompt_ids = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let engine = RecordingEngine {
+        inner: MockEngine::new(MODEL)
+            .with_cluster_stats(ClusterStatsSnapshot::default())
+            .with_capabilities(Capabilities::ALL)
+            .content(&["ok"]),
+        efforts: Arc::clone(&efforts),
+        prompt_ids: Arc::clone(&prompt_ids),
+    };
+    let app = router(
+        AppState::new(Arc::new(engine))
+            .with_fixed_time(FIXED_TIME)
+            .with_tokenizer(Arc::clone(&seam_1214_arc) as Arc<dyn sparkflash_model::PromptCodec>),
+    );
+
+    // /v1/models advertises default 75 for 1214.
+    let (status, models) = get(app.clone(), "/v1/models").await;
+    assert_eq!(status, StatusCode::OK, "{models}");
+    assert_eq!(
+        models["data"][0]["capabilities"]["reasoning_effort"]["default"],
+        75
+    );
+
+    for (effort_json, expected_score) in [
+        (None, 75_u8),
+        (Some(json!("low")), 50),
+        (Some(json!("high")), 75),
+        (Some(json!("xhigh")), 75),
+        (Some(json!("max")), 100),
+    ] {
+        let mut body = json!({
+            "model": MODEL,
+            "messages": [{"role": "user", "content": "Hello"}],
+            "max_tokens": 1
+        });
+        if let Some(value) = effort_json {
+            body["reasoning_effort"] = value;
+        }
+        let (status, resp) = post(app.clone(), "/v1/chat/completions", body).await;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+        assert_eq!(
+            efforts.lock().expect("lock").last().copied().flatten(),
+            Some(expected_score)
+        );
+        let rendered = seam_1214_arc
+            .decode(prompt_ids.lock().expect("lock").last().expect("prompt ids"))
+            .expect("decode prompt");
+        assert!(
+            rendered.contains(&format!("Reasoning Effort: {expected_score} ")),
+            "expected budget {expected_score} in prompt: {rendered}"
+        );
+    }
+}
+
+#[test]
+fn revision_detection_parses_encoding_py_and_jinja_and_defaults_empty_dir_to_1017() {
+    assert_eq!(
+        parse_encoding_py_effort_table(
+            "REASONING_EFFORT_MAPPINGS: Dict[str, int] = {\"low\": 25, \"high\": 50, \"xhigh\": 75, \"max\": 100}"
+        ),
+        Some(ReasoningEffortTable::V41_1017)
+    );
+    assert_eq!(
+        parse_encoding_py_effort_table(
+            "REASONING_EFFORT_MAPPINGS: Dict[str, int] = {\"low\": 50, \"high\": 75, \"max\": 100}"
+        ),
+        Some(ReasoningEffortTable::V41_1214)
+    );
+    assert_eq!(
+        parse_chat_template_effort_table(
+            "{%- set effort_map = {\"none\": 75, \"minimal\": 50, \"low\": 50, \"medium\": 75, \"high\": 75, \"xhigh\": 75, \"max\": 100} -%}"
+        ),
+        Some(ReasoningEffortTable::V41_1214)
+    );
+    assert_eq!(
+        parse_encoding_py_effort_table(
+            "REASONING_EFFORT_MAPPINGS = {\"low\": 0, \"high\": 75, \"max\": 100}"
+        ),
+        None
+    );
+
+    let ref_dir = reference_tokenizer_path()
+        .parent()
+        .expect("reference parent")
+        .to_path_buf();
+    assert_eq!(
+        detect_effort_table_in_dir(&ref_dir),
+        Some(ReasoningEffortTable::V41_1017)
+    );
+    assert_eq!(
+        detect_encoding_revision(&ref_dir),
+        EncodingRevision::Rev1017
+    );
+
+    let empty = tempfile::tempdir().expect("empty dir");
+    assert_eq!(detect_effort_table_in_dir(empty.path()), None);
+    assert_eq!(
+        detect_encoding_revision(empty.path()),
+        EncodingRevision::Rev1017
+    );
+
+    // Explicit checkpoint_dir overrides tokenizer parent when the two differ.
+    let ckpt_1214 = tempfile::tempdir().expect("ckpt 1214 dir");
+    std::fs::create_dir_all(ckpt_1214.path().join("encoding")).expect("encoding dir");
+    std::fs::write(
+        ckpt_1214.path().join("encoding/encoding.py"),
+        "REASONING_EFFORT_MAPPINGS = {\"low\": 50, \"high\": 75, \"max\": 100}\n",
+    )
+    .expect("write encoding.py");
+    let seam = TokenizerSeam::from_checkpoint_dir(ckpt_1214.path(), &reference_tokenizer_path())
+        .expect("load from checkpoint dir");
+    assert_eq!(seam.revision(), EncodingRevision::Rev1214);
+    assert_eq!(seam.effort_table(), ReasoningEffortTable::V41_1214);
 }

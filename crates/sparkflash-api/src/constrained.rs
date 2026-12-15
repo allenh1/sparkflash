@@ -1218,6 +1218,18 @@ enum ValueOutcome {
     Ended,
 }
 
+/// Maximum number of consecutive JSON structural whitespace bytes (` `, `\t`, `\n`, `\r`) admitted
+/// before the root value or between structural tokens.
+///
+/// Unbounded JSON whitespace lets a model that prefers newlines or spaces loop in the whitespace
+/// state until `max_tokens` without ever emitting the document (the same failure mode that
+/// `llguidance` and `xgrammar` bound). Thirty-two bytes comfortably covers pretty-printed JSON
+/// (a newline plus up to 15 levels of 2-space or 7 levels of 4-space indentation) while forcing
+/// the sampler out of runaway whitespace runs. Whitespace inside JSON string literals is string
+/// content and is not subject to this cap; trailing whitespace after a completed root value is
+/// disallowed altogether so end-of-sequence is the only continuation.
+pub const MAX_WHITESPACE_RUN: usize = 32;
+
 /// An incremental JSON-Schema byte automaton.
 ///
 /// Feed it the bytes of the document being generated, querying [`SchemaConstraint::allowed_bytes`]
@@ -1230,6 +1242,7 @@ pub struct SchemaConstraint {
     value: Option<ValueState>,
     finished: bool,
     position: usize,
+    whitespace_run: usize,
 }
 
 impl SchemaConstraint {
@@ -1245,6 +1258,7 @@ impl SchemaConstraint {
             value: None,
             finished: false,
             position: 0,
+            whitespace_run: 0,
         })
     }
 
@@ -1252,7 +1266,7 @@ impl SchemaConstraint {
     #[must_use]
     pub fn allowed_bytes(&self) -> ByteMask {
         if self.finished {
-            return whitespace_mask();
+            return ByteMask::EMPTY;
         }
         if let Some(value) = &self.value {
             let mut mask = self.value_mask(value);
@@ -1369,10 +1383,6 @@ impl SchemaConstraint {
 
     fn feed_inner(&mut self, byte: u8) -> Result<(), ()> {
         if self.finished {
-            if is_whitespace(byte) {
-                self.position += 1;
-                return Ok(());
-            }
             return Err(());
         }
         if self.value.is_none() {
@@ -1403,17 +1413,25 @@ impl SchemaConstraint {
     }
 
     fn feed_structural(&mut self, byte: u8) -> Result<(), ()> {
-        if is_whitespace(byte) {
-            self.position += 1;
-            return Ok(());
-        }
-        // A completed document cannot start a second value: the earlier value's last byte already
-        // closed it, and only trailing whitespace may follow.
+        // A completed document admits no further bytes (not even trailing whitespace), so
+        // end-of-sequence is the only continuation.
         if self.finished {
             return Err(());
         }
+        if is_whitespace(byte) {
+            if self.whitespace_run >= MAX_WHITESPACE_RUN {
+                return Err(());
+            }
+            self.whitespace_run += 1;
+            self.position += 1;
+            return Ok(());
+        }
         match self.step(byte) {
-            Some(step) => self.apply(step, byte),
+            Some(step) => {
+                self.apply(step, byte)?;
+                self.whitespace_run = 0;
+                Ok(())
+            }
             None => Err(()),
         }
     }
@@ -1869,12 +1887,26 @@ impl SchemaConstraint {
         }
     }
 
+    /// Structural whitespace bytes allowed in the current state (empty once the run reaches
+    /// [`MAX_WHITESPACE_RUN`]).
+    fn structural_whitespace_mask(&self) -> ByteMask {
+        if self.whitespace_run < MAX_WHITESPACE_RUN {
+            whitespace_mask()
+        } else {
+            ByteMask::EMPTY
+        }
+    }
+
     /// Bytes that may follow the pending scalar value once it ends.
     fn after_value_mask(&self) -> ByteMask {
-        let mut mask = whitespace_mask();
-        match self.stack.last() {
-            None => {}
-            Some(Frame::Object(object)) => {
+        let Some(frame) = self.stack.last() else {
+            // Ending the root value completes the document; no trailing bytes (including
+            // whitespace) are admitted afterwards.
+            return ByteMask::EMPTY;
+        };
+        let mut mask = self.structural_whitespace_mask();
+        match frame {
+            Frame::Object(object) => {
                 if object.has_unseen() {
                     mask.insert(b',');
                 }
@@ -1882,7 +1914,7 @@ impl SchemaConstraint {
                     mask.insert(b'}');
                 }
             }
-            Some(Frame::Array(array)) => {
+            Frame::Array(array) => {
                 let count = array.count + 1;
                 if array.max_items.is_none_or(|max| count < max) {
                     mask.insert(b',');
@@ -1896,7 +1928,7 @@ impl SchemaConstraint {
     }
 
     fn structural_mask(&self) -> ByteMask {
-        let mut mask = whitespace_mask();
+        let mut mask = self.structural_whitespace_mask();
         let Some(frame) = self.stack.last() else {
             start_mask(&self.root, &mut mask);
             return mask;
@@ -2193,7 +2225,7 @@ mod tests {
         );
         assert_mask_matches_feed(&schema, r#"{"city":"Beijing","days":3}"#);
         assert_mask_matches_feed(&schema, r#"{"city":""}"#);
-        assert_mask_matches_feed(&schema, "  { \"city\" : \"x\" }  ");
+        assert_mask_matches_feed(&schema, "  { \"city\" : \"x\" }");
     }
 
     #[test]
@@ -2366,10 +2398,150 @@ mod tests {
         assert!(constraint.allows_end());
         assert!(constraint.finish_document());
         assert!(constraint.is_complete());
+        assert!(constraint.allowed_bytes().is_empty());
         assert!(constraint.clone().feed(b'x').is_err());
-        constraint.feed(b' ').expect("trailing whitespace is fine");
-        constraint.feed(b'\n').expect("trailing whitespace is fine");
-        assert!(constraint.clone().feed(b'x').is_err());
+        for byte in *b" \t\n\r" {
+            assert!(
+                constraint.clone().feed(byte).is_err(),
+                "trailing whitespace {byte:#04x} must be refused once complete"
+            );
+        }
+
+        // A root-level number ends lazily, so trailing whitespace is also refused there.
+        let number_schema = serde_json::json!({"type": "integer"});
+        let mut num = SchemaConstraint::new(&number_schema).expect("compiles");
+        num.feed_str(b"42").expect("a valid integer");
+        assert!(num.allows_end());
+        for byte in *b" \t\n\r" {
+            assert!(!num.allowed_bytes().contains(byte));
+            assert!(num.clone().feed(byte).is_err());
+        }
+        assert!(num.finish_document());
+        assert!(num.allowed_bytes().is_empty());
+    }
+
+    #[test]
+    fn whitespace_runs_are_bounded_before_root_and_between_tokens() {
+        let schema = object_schema(
+            serde_json::json!({"n": {"type": "integer"}}),
+            serde_json::json!(["n"]),
+        );
+        let mut constraint = SchemaConstraint::new(&schema).expect("compiles");
+        let cycle = *b" \t\n\r";
+
+        // Before the root value: up to MAX_WHITESPACE_RUN bytes are accepted; one more is refused.
+        for i in 0..MAX_WHITESPACE_RUN {
+            let byte = cycle[i % cycle.len()];
+            assert!(constraint.allowed_bytes().contains(byte));
+            constraint.feed(byte).expect("within whitespace cap");
+        }
+        let at_cap = constraint.allowed_bytes();
+        for byte in cycle {
+            assert!(
+                !at_cap.contains(byte),
+                "whitespace byte {byte:#04x} must leave allowed_bytes at cap"
+            );
+            assert!(
+                constraint.clone().feed(byte).is_err(),
+                "whitespace byte {byte:#04x} must be refused past cap"
+            );
+        }
+        assert!(at_cap.contains(b'{'));
+        constraint.feed(b'{').expect("non-whitespace resets cap");
+
+        // Between structural tokens: the counter reset on `{`, so a fresh full run is accepted.
+        for i in 0..MAX_WHITESPACE_RUN {
+            let byte = cycle[i % cycle.len()];
+            assert!(constraint.allowed_bytes().contains(byte));
+            constraint.feed(byte).expect("within whitespace cap");
+        }
+        for byte in cycle {
+            assert!(!constraint.allowed_bytes().contains(byte));
+            assert!(constraint.clone().feed(byte).is_err());
+        }
+        constraint.feed_str(br#""n":1"#).expect("key and value");
+
+        // After a lazily-ended number inside an object: up to MAX_WHITESPACE_RUN bytes are fine.
+        for i in 0..MAX_WHITESPACE_RUN {
+            let byte = cycle[i % cycle.len()];
+            assert!(constraint.allowed_bytes().contains(byte));
+            constraint
+                .feed(byte)
+                .expect("whitespace after nested number within cap");
+        }
+        for byte in cycle {
+            assert!(!constraint.allowed_bytes().contains(byte));
+            assert!(constraint.clone().feed(byte).is_err());
+        }
+        assert!(constraint.allowed_bytes().contains(b'}'));
+        constraint.feed(b'}').expect("closing brace finishes");
+        assert!(constraint.is_complete());
+        assert!(constraint.allowed_bytes().is_empty());
+    }
+
+    #[test]
+    fn whitespace_inside_strings_is_not_bounded_by_structural_cap() {
+        let spaces = " ".repeat(MAX_WHITESPACE_RUN * 4);
+        let schema = object_schema(
+            serde_json::json!({"text": {"type": "string"}}),
+            serde_json::json!(["text"]),
+        );
+        let document = format!(r#"{{"text":"{spaces}"}}"#);
+        assert_mask_matches_feed(&schema, &document);
+
+        // Open-object keys are also string content and must not trigger the structural cap.
+        let open_schema = serde_json::json!({"type": "object"});
+        let open_doc = format!(r#"{{"{spaces}":"{spaces}"}}"#);
+        assert_mask_matches_feed(&open_schema, &open_doc);
+    }
+
+    #[test]
+    fn pretty_printed_json_is_accepted() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "service": {"type": "string"},
+                "items": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string"},
+                            "meta": {
+                                "type": "object",
+                                "properties": {
+                                    "count": {"type": "integer"},
+                                    "tags": {
+                                        "type": "array",
+                                        "items": {"type": "string"},
+                                    },
+                                },
+                                "required": ["count", "tags"],
+                                "additionalProperties": false,
+                            },
+                        },
+                        "required": ["name", "meta"],
+                        "additionalProperties": false,
+                    },
+                },
+            },
+            "required": ["service", "items"],
+            "additionalProperties": false,
+        });
+        let value = serde_json::json!({
+            "service": "sparkflash",
+            "items": [
+                {
+                    "name": "alpha",
+                    "meta": {
+                        "count": 2,
+                        "tags": ["fast", "clean"],
+                    },
+                },
+            ],
+        });
+        let pretty = serde_json::to_string_pretty(&value).expect("serializes");
+        assert_mask_matches_feed(&schema, &pretty);
     }
 
     #[test]
@@ -2543,7 +2715,8 @@ mod tests {
 
     /// Every literal of up to `len` bytes over the number alphabet is accepted exactly when it is a
     /// JSON number of the schema's kind within `[min, max]` (a negative literal also needs
-    /// `min < 0`), and no prefix the automaton accepts is left without an admissible byte.
+    /// `min < 0`), and no prefix the automaton accepts is left without an admissible byte or
+    /// end-of-document.
     fn assert_bounds_exact(integer: bool, min: Option<f64>, max: Option<f64>, len: usize) {
         let mut schema = serde_json::json!({"type": if integer { "integer" } else { "number" }});
         if let Some(min) = min {
@@ -2561,10 +2734,10 @@ mod tests {
             let mut next = Vec::new();
             for (text, constraint) in &frontier {
                 let mask = constraint.as_ref().map(SchemaConstraint::allowed_bytes);
-                if let Some(mask) = &mask {
+                if let (Some(c), Some(mask)) = (constraint, &mask) {
                     assert!(
-                        !mask.is_empty(),
-                        "{schema}: no byte is admissible after {:?}",
+                        !mask.is_empty() || c.allows_end(),
+                        "{schema}: no byte or end is admissible after {:?}",
                         String::from_utf8_lossy(text)
                     );
                 }
@@ -2952,5 +3125,81 @@ mod token_constraint_tests {
             .feed_str(b"{\"any_key\":[1,true,null,{\"nested\":\"ok\"}]}")
             .expect("open object accepts arbitrary JSON properties");
         assert!(open_c.is_complete());
+    }
+
+    #[test]
+    fn completed_document_admits_only_the_end_token() {
+        let spellings = ["{", "}", "\"", "a", ":", "x", " ", "\n", "\t", "  ", "}\n"];
+        let end = spellings.len() as u32;
+        let vocab = Arc::new(TokenBytes::from_pairs(
+            spellings
+                .iter()
+                .enumerate()
+                .map(|(id, text)| (id as u32, (*text).to_owned())),
+        ));
+        let mut constraint = TokenConstraint::new(&object_schema(), Arc::clone(&vocab), Some(end))
+            .expect("the schema compiles");
+        for spelling in ["{", "\"", "a", "\"", ":", "\"", "x", "\""] {
+            constraint
+                .advance(id_of(&vocab, spelling))
+                .expect("extends document");
+        }
+        // Closing the root with trailing whitespace in the same token is refused; `}` alone works.
+        assert!(!constraint.admits(id_of(&vocab, "}\n")));
+        assert!(constraint.admits(id_of(&vocab, "}")));
+        constraint
+            .advance(id_of(&vocab, "}"))
+            .expect("closes document");
+
+        assert!(constraint.is_complete());
+        assert!(constraint.allows_end());
+        assert_eq!(constraint.allowed_ids(), vec![end]);
+        for ws in [" ", "\n", "\t", "  "] {
+            assert!(
+                !constraint.admits(id_of(&vocab, ws)),
+                "whitespace token {ws:?} must not be admitted after completion"
+            );
+        }
+    }
+
+    #[test]
+    fn whitespace_cap_masks_out_whitespace_tokens_in_token_constraint() {
+        let spellings = ["{", "}", "\"", "a", ":", "x", " ", "\n", "    ", "  {"];
+        let end = spellings.len() as u32;
+        let vocab = Arc::new(TokenBytes::from_pairs(
+            spellings
+                .iter()
+                .enumerate()
+                .map(|(id, text)| (id as u32, (*text).to_owned())),
+        ));
+        let mut constraint = TokenConstraint::new(&object_schema(), Arc::clone(&vocab), Some(end))
+            .expect("the schema compiles");
+        let space = id_of(&vocab, " ");
+        let newline = id_of(&vocab, "\n");
+        let four_spaces = id_of(&vocab, "    ");
+        let two_spaces_brace = id_of(&vocab, "  {");
+        let brace = id_of(&vocab, "{");
+
+        for _ in 0..(MAX_WHITESPACE_RUN - 2) {
+            assert!(constraint.admits(space));
+            constraint.advance(space).expect("within cap");
+        }
+        // Two bytes remain before the cap: 4 spaces would overflow, while `  {` fits and resets.
+        assert!(!constraint.admits(four_spaces));
+        assert!(constraint.admits(two_spaces_brace));
+        assert!(constraint.admits(space));
+
+        constraint.advance(space).expect("1 byte below cap");
+        constraint.advance(space).expect("at cap");
+        assert!(!constraint.admits(space));
+        assert!(!constraint.admits(newline));
+        assert!(!constraint.admits(four_spaces));
+        assert!(!constraint.admits(two_spaces_brace));
+        assert_eq!(constraint.allowed_ids(), vec![brace]);
+
+        // Consuming `{` resets the run so interior whitespace is admissible again.
+        constraint.advance(brace).expect("opens object");
+        assert!(constraint.admits(space));
+        assert!(constraint.admits(newline));
     }
 }

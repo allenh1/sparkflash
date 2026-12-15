@@ -121,6 +121,74 @@ pub fn message_role(message: &Value) -> Option<&str> {
         .map(template_role)
 }
 
+/// Numeric scores (1..=100) a model's chat template assigns to the named
+/// `reasoning_effort` spellings.
+///
+/// DeepSeek-V4.1-Flash's 1017 encoder maps `low=25`, `high=50` (default),
+/// `xhigh=75`, `max=100`. The 1214 encoder maps `low=50`, `high=75` (default),
+/// `max=100`, dropping `xhigh`; SparkFlash keeps `xhigh` as an alias of `high`
+/// (75) so existing clients are not refused. Carrying the table on
+/// [`PromptCodec`] keeps the HTTP layer and the prompt seam aligned per loaded
+/// checkpoint without changing 1017 globally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReasoningEffortTable {
+    /// Score for `"low"` and `"minimal"`.
+    pub low: u8,
+    /// Score for `"high"`, `"medium"`, and an absent or null effort.
+    pub high: u8,
+    /// Score for `"xhigh"`.
+    pub xhigh: u8,
+    /// Score for `"max"`.
+    pub max: u8,
+}
+
+impl ReasoningEffortTable {
+    /// DeepSeek-V4.1-Flash 1017 table: low 25, high 50 (default), xhigh 75, max 100.
+    pub const V41_1017: Self = Self {
+        low: 25,
+        high: 50,
+        xhigh: 75,
+        max: 100,
+    };
+
+    /// DeepSeek-V4.1-Flash 1214 table: low 50, high 75 (default), xhigh 75 (alias of high),
+    /// max 100.
+    pub const V41_1214: Self = Self {
+        low: 50,
+        high: 75,
+        xhigh: 75,
+        max: 100,
+    };
+
+    /// Score used when effort is absent or null (`high`).
+    #[must_use]
+    pub const fn default_score(self) -> u8 {
+        self.high
+    }
+
+    /// Maps a named effort spelling onto its numeric score.
+    ///
+    /// Matching is case-insensitive and ignores surrounding whitespace. Returns `None` for
+    /// unrecognised spellings.
+    #[must_use]
+    pub fn score_for_name(self, name: &str) -> Option<u8> {
+        let normalized = name.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "low" | "minimal" => Some(self.low),
+            "medium" | "high" => Some(self.high),
+            "xhigh" => Some(self.xhigh),
+            "max" => Some(self.max),
+            _ => None,
+        }
+    }
+}
+
+impl Default for ReasoningEffortTable {
+    fn default() -> Self {
+        Self::V41_1017
+    }
+}
+
 /// What the HTTP surface needs from a model's prompt handling.
 pub trait PromptCodec: Send + Sync {
     /// Render a chat-completion request body and tokenize it.
@@ -190,5 +258,13 @@ pub trait PromptCodec: Send + Sync {
     /// at startup; a model without vision returns None.
     fn vision_codec(&self) -> Option<Arc<dyn crate::vision::VisionCodec>> {
         None
+    }
+
+    /// Numeric reasoning-effort alias table used by this codec's chat template.
+    ///
+    /// Defaults to [`ReasoningEffortTable::V41_1017`]. A checkpoint-aware codec overrides this so
+    /// the HTTP layer resolves the same numeric budget the template renders.
+    fn reasoning_effort_table(&self) -> ReasoningEffortTable {
+        ReasoningEffortTable::default()
     }
 }
