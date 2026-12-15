@@ -109,8 +109,10 @@
 //! the window is closed; the released image's tokenizer code is the oracle
 //! recorded here.
 
+use std::path::Path;
+
 use serde_json::{Map, Value};
-use sparkflash_model::{PromptCodec, PromptError};
+use sparkflash_model::{PromptCodec, PromptError, ReasoningEffortTable};
 
 use super::render::encode_messages_text;
 use super::{
@@ -118,21 +120,221 @@ use super::{
     OpenAiToolCall, ThinkingMode, load_hf_tokenizer,
 };
 
-/// Alias budgets of the official V4.1 encoder (encoding.py): low 25, high 50,
+/// Alias budgets of the official V4.1 1017 encoder (encoding.py): low 25, high 50,
 /// xhigh 75, max 100. This is NOT the recipe-scale surface table in
 /// crate::reasoning; the chat template renders this scale because that is what
 /// the released server renders.
 pub const TEMPLATE_EFFORT_LOW: u8 = 25;
-/// Numeric budget for "high", the encoder's default.
+/// Numeric budget for "high", the 1017 encoder's default.
 pub const TEMPLATE_EFFORT_HIGH: u8 = 50;
-/// Numeric budget for "xhigh".
+/// Numeric budget for "xhigh" (1017).
 pub const TEMPLATE_EFFORT_XHIGH: u8 = 75;
 /// Numeric budget for "max".
 pub const TEMPLATE_EFFORT_MAX: u8 = 100;
 
-/// The default template budget, "high", used when the request does not name an
+/// The default 1017 template budget, "high", used when the request does not name an
 /// effort.
 pub const TEMPLATE_EFFORT_DEFAULT: u8 = TEMPLATE_EFFORT_HIGH;
+
+/// Alias budgets of the DeepSeek-V4.1-Flash-1214 encoder (`encoding/encoding.py`):
+/// low 50, high 75 (default), max 100. 1214 dropped `xhigh`, which is kept as an
+/// alias of `high` (75) so existing clients are not refused.
+pub const TEMPLATE_EFFORT_1214_LOW: u8 = 50;
+/// Numeric budget for "high", the 1214 encoder's default.
+pub const TEMPLATE_EFFORT_1214_HIGH: u8 = 75;
+/// Numeric budget for "xhigh" on 1214 (alias of "high").
+pub const TEMPLATE_EFFORT_1214_XHIGH: u8 = TEMPLATE_EFFORT_1214_HIGH;
+/// Numeric budget for "max" on 1214.
+pub const TEMPLATE_EFFORT_1214_MAX: u8 = 100;
+/// The default 1214 template budget, "high" (75).
+pub const TEMPLATE_EFFORT_1214_DEFAULT: u8 = TEMPLATE_EFFORT_1214_HIGH;
+
+/// Checkpoint encoding revision, which selects the named `reasoning_effort` budget table.
+///
+/// `config.json`, `tokenizer.json`, and `tokenizer_config.json` are byte-identical across
+/// DeepSeek-V4.1-Flash revisions. A checkpoint declares its reasoning-effort table in
+/// `encoding/encoding.py` (`REASONING_EFFORT_MAPPINGS`), with `chat_template.jinja`
+/// (`effort_map`) carrying the same scale when `encoding/encoding.py` is absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EncodingRevision {
+    /// Early / 1017 encoder (low 25, high 50 default, xhigh 75, max 100).
+    #[default]
+    Rev1017,
+    /// 1214 encoder (low 50, high 75 default, max 100; `xhigh` aliased to `high`).
+    Rev1214,
+}
+
+impl EncodingRevision {
+    /// Reasoning-effort alias table for this checkpoint revision.
+    #[must_use]
+    pub const fn effort_table(self) -> ReasoningEffortTable {
+        match self {
+            Self::Rev1017 => ReasoningEffortTable {
+                low: TEMPLATE_EFFORT_LOW,
+                high: TEMPLATE_EFFORT_HIGH,
+                xhigh: TEMPLATE_EFFORT_XHIGH,
+                max: TEMPLATE_EFFORT_MAX,
+            },
+            Self::Rev1214 => ReasoningEffortTable {
+                low: TEMPLATE_EFFORT_1214_LOW,
+                high: TEMPLATE_EFFORT_1214_HIGH,
+                xhigh: TEMPLATE_EFFORT_1214_XHIGH,
+                max: TEMPLATE_EFFORT_1214_MAX,
+            },
+        }
+    }
+
+    /// Classify a parsed reasoning-effort table into its checkpoint revision.
+    #[must_use]
+    pub const fn from_effort_table(table: ReasoningEffortTable) -> Self {
+        if table.low == TEMPLATE_EFFORT_1214_LOW && table.high == TEMPLATE_EFFORT_1214_HIGH {
+            Self::Rev1214
+        } else {
+            Self::Rev1017
+        }
+    }
+}
+
+/// Detect the reasoning-effort alias table declared by a checkpoint directory.
+///
+/// Reads `encoding/encoding.py` (`REASONING_EFFORT_MAPPINGS`) first, then falls back to
+/// `chat_template.jinja` (`effort_map`). Returns `None` when neither file exists or neither
+/// declares a valid table, so callers can keep the 1017 default.
+#[must_use]
+pub fn detect_effort_table_in_dir(dir: &Path) -> Option<ReasoningEffortTable> {
+    let encoding_py = dir.join("encoding").join("encoding.py");
+    if let Ok(source) = std::fs::read_to_string(&encoding_py)
+        && let Some(table) = parse_encoding_py_effort_table(&source)
+    {
+        return Some(table);
+    }
+    let chat_template = dir.join("chat_template.jinja");
+    if let Ok(source) = std::fs::read_to_string(&chat_template)
+        && let Some(table) = parse_chat_template_effort_table(&source)
+    {
+        return Some(table);
+    }
+    None
+}
+
+/// Detect the V4.1 encoding revision from a checkpoint directory.
+///
+/// Defaults to [`EncodingRevision::Rev1017`] when the directory carries no encoding metadata.
+#[must_use]
+pub fn detect_encoding_revision(dir: &Path) -> EncodingRevision {
+    detect_effort_table_in_dir(dir).map_or(
+        EncodingRevision::Rev1017,
+        EncodingRevision::from_effort_table,
+    )
+}
+
+/// Parse `REASONING_EFFORT_MAPPINGS = { ... }` from a checkpoint's `encoding/encoding.py`.
+#[must_use]
+pub fn parse_encoding_py_effort_table(source: &str) -> Option<ReasoningEffortTable> {
+    extract_assigned_dict(source, "REASONING_EFFORT_MAPPINGS").and_then(parse_effort_dict_body)
+}
+
+/// Parse `effort_map = { ... }` from a checkpoint's `chat_template.jinja`.
+#[must_use]
+pub fn parse_chat_template_effort_table(source: &str) -> Option<ReasoningEffortTable> {
+    extract_assigned_dict(source, "effort_map").and_then(parse_effort_dict_body)
+}
+
+/// Find `<ident> [: ...] = { <body> }` in `source` and return `<body>`.
+fn extract_assigned_dict<'a>(source: &'a str, ident: &str) -> Option<&'a str> {
+    let mut offset = 0;
+    while let Some(pos) = source[offset..].find(ident) {
+        let start = offset + pos;
+        let after_ident = start + ident.len();
+        offset = after_ident;
+
+        // Require identifier boundaries so substrings do not match.
+        let prev_ok = source[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
+        let next_ok = source[after_ident..]
+            .chars()
+            .next()
+            .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
+        if !prev_ok || !next_ok {
+            continue;
+        }
+
+        let rest = &source[after_ident..];
+        let Some(eq_idx) = rest.find('=') else {
+            continue;
+        };
+        // Only an optional Python type annotation (`: Dict[str, int]`) and whitespace may sit
+        // between the identifier and `=`, all on the same line.
+        let between = &rest[..eq_idx];
+        if between.contains('\n') {
+            continue;
+        }
+        let trimmed_between = between.trim();
+        if !trimmed_between.is_empty() && !trimmed_between.starts_with(':') {
+            continue;
+        }
+        let after_eq = rest[eq_idx + 1..].trim_start();
+        let Some(after_brace) = after_eq.strip_prefix('{') else {
+            continue;
+        };
+        let Some(close_idx) = after_brace.find('}') else {
+            continue;
+        };
+        return Some(&after_brace[..close_idx]);
+    }
+    None
+}
+
+/// Parse `"key": <u8>` entries from a Python/Jinja dict body into a [`ReasoningEffortTable`].
+///
+/// Requires valid `1..=100` entries for `"low"`, `"high"`, and `"max"`. When `"xhigh"` is omitted
+/// (as in 1214's `encoding/encoding.py`), it aliases `"high"` so existing clients are not refused.
+fn parse_effort_dict_body(body: &str) -> Option<ReasoningEffortTable> {
+    let mut cleaned = String::with_capacity(body.len());
+    for line in body.lines() {
+        let without_comment = line.split('#').next().unwrap_or(line);
+        cleaned.push_str(without_comment);
+        cleaned.push('\n');
+    }
+
+    let mut low = None;
+    let mut high = None;
+    let mut xhigh = None;
+    let mut max = None;
+
+    for entry in cleaned.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let (raw_key, raw_value) = entry.split_once(':')?;
+        let key = raw_key
+            .trim()
+            .trim_matches(|c| c == '"' || c == '\'')
+            .trim();
+        let value: u8 = raw_value.trim().parse().ok()?;
+        if !(1..=100).contains(&value) {
+            return None;
+        }
+        match key {
+            "low" => low = Some(value),
+            "high" => high = Some(value),
+            "xhigh" => xhigh = Some(value),
+            "max" => max = Some(value),
+            _ => {}
+        }
+    }
+
+    let high = high?;
+    Some(ReasoningEffortTable {
+        low: low?,
+        high,
+        xhigh: xhigh.unwrap_or(high),
+        max: max?,
+    })
+}
 
 /// Why the tokenizer seam could not produce prompt ids.
 #[derive(Debug, thiserror::Error)]
@@ -206,6 +408,8 @@ pub struct TokenizerSeam {
     chat_tokenizer: tokenizers::Tokenizer,
     /// The image placeholder's id, when the vocabulary has one.
     image_id: Option<u32>,
+    /// Reasoning-effort alias table for the loaded checkpoint revision.
+    effort_table: ReasoningEffortTable,
 }
 
 impl std::fmt::Debug for TokenizerSeam {
@@ -216,14 +420,26 @@ impl std::fmt::Debug for TokenizerSeam {
                 "vocabulary",
                 &self.tokenizer.tokenizer().get_vocab_size(true),
             )
+            .field("effort_table", &self.effort_table)
             .finish()
     }
 }
 
 impl TokenizerSeam {
-    /// Wrap an already loaded checkpoint tokenizer.
+    /// Wrap an already loaded checkpoint tokenizer, using any reasoning-effort table detected
+    /// alongside it on disk (falling back to the 1017 table when constructed in memory).
     #[must_use]
     pub fn new(tokenizer: HfTokenizerEncoder) -> Self {
+        let effort_table = tokenizer.effort_table().unwrap_or_default();
+        Self::with_effort_table(tokenizer, effort_table)
+    }
+
+    /// Wrap an already loaded checkpoint tokenizer with an explicit reasoning-effort table.
+    #[must_use]
+    pub fn with_effort_table(
+        tokenizer: HfTokenizerEncoder,
+        effort_table: ReasoningEffortTable,
+    ) -> Self {
         let image_id = tokenizer.tokenizer().token_to_id(IMAGE_PLACEHOLDER);
         let chat_tokenizer = without_added_token(tokenizer.tokenizer(), IMAGE_PLACEHOLDER)
             .unwrap_or_else(|| tokenizer.tokenizer().clone());
@@ -231,16 +447,53 @@ impl TokenizerSeam {
             tokenizer,
             chat_tokenizer,
             image_id,
+            effort_table,
         }
     }
 
-    /// Load the seam from a tokenizer.json path.
+    /// Wrap an already loaded checkpoint tokenizer for an explicit V4.1 encoding revision.
+    #[must_use]
+    pub fn with_revision(tokenizer: HfTokenizerEncoder, revision: EncodingRevision) -> Self {
+        Self::with_effort_table(tokenizer, revision.effort_table())
+    }
+
+    /// Load the seam from a tokenizer.json path, detecting the revision's reasoning-effort table
+    /// from sibling `encoding/encoding.py` or `chat_template.jinja` when present.
     ///
     /// # Errors
     ///
     /// Propagates the loader's error, which names the path.
     pub fn from_path(path: &std::path::Path) -> anyhow::Result<Self> {
         Ok(Self::new(load_hf_tokenizer(path)?))
+    }
+
+    /// Load the seam from a tokenizer.json path while checking `checkpoint_dir` first for the
+    /// checkpoint's reasoning-effort table.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the loader's error, which names the tokenizer path.
+    pub fn from_checkpoint_dir(
+        checkpoint_dir: &std::path::Path,
+        tokenizer_path: &std::path::Path,
+    ) -> anyhow::Result<Self> {
+        let tokenizer = load_hf_tokenizer(tokenizer_path)?;
+        let effort_table = detect_effort_table_in_dir(checkpoint_dir)
+            .or_else(|| tokenizer.effort_table())
+            .unwrap_or_default();
+        Ok(Self::with_effort_table(tokenizer, effort_table))
+    }
+
+    /// The reasoning-effort alias table active on this seam.
+    #[must_use]
+    pub fn effort_table(&self) -> ReasoningEffortTable {
+        self.effort_table
+    }
+
+    /// The V4.1 encoding revision active on this seam.
+    #[must_use]
+    pub fn revision(&self) -> EncodingRevision {
+        EncodingRevision::from_effort_table(self.effort_table)
     }
 
     /// Tokenize raw completion prompt text the way vLLM tokenizes it.
@@ -336,7 +589,7 @@ impl TokenizerSeam {
         let kwargs = apply_chat_template_kwargs(request)?;
         let thinking = resolve_thinking(&kwargs);
         let drop_thinking = kwargs.get("drop_thinking").is_none_or(python_truthy);
-        let effort = resolve_effort(&kwargs, thinking)?;
+        let effort = resolve_effort(&kwargs, thinking, self.effort_table)?;
 
         let mode = if effort.thinking {
             ThinkingMode::Thinking
@@ -612,6 +865,7 @@ fn resolve_thinking(kwargs: &Map<String, Value>) -> bool {
 fn resolve_effort(
     kwargs: &Map<String, Value>,
     mut thinking: bool,
+    table: ReasoningEffortTable,
 ) -> Result<ResolvedEffort, TokenizerSeamError> {
     let raw = kwargs
         .get("reasoning_effort")
@@ -624,12 +878,12 @@ fn resolve_effort(
         raw
     };
     let score = match &effective {
-        Value::Null => TEMPLATE_EFFORT_DEFAULT,
+        Value::Null => table.default_score(),
         Value::String(name) => match name.as_str() {
-            "low" => TEMPLATE_EFFORT_LOW,
-            "high" => TEMPLATE_EFFORT_HIGH,
-            "xhigh" => TEMPLATE_EFFORT_XHIGH,
-            "max" => TEMPLATE_EFFORT_MAX,
+            "low" => table.low,
+            "high" => table.high,
+            "xhigh" => table.xhigh,
+            "max" => table.max,
             _ => return Err(TokenizerSeamError::InvalidReasoningEffort),
         },
         Value::Number(number) => {
@@ -708,5 +962,155 @@ impl PromptCodec for TokenizerSeam {
 
     fn vision_codec(&self) -> Option<std::sync::Arc<dyn sparkflash_model::vision::VisionCodec>> {
         Some(std::sync::Arc::new(*crate::vision::codec()))
+    }
+
+    fn reasoning_effort_table(&self) -> ReasoningEffortTable {
+        self.effort_table
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn unique_temp_dir(name: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "sparkflash-dsv41-{name}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp fixture dir");
+        dir
+    }
+
+    #[test]
+    fn parses_1017_and_1214_encoding_py_effort_tables() {
+        let py_1017 = r#"
+REASONING_EFFORT_MAPPINGS: Dict[str, int] = {
+    "low": 25,
+    "high": 50,
+    "xhigh": 75,
+    "max": 100,
+}
+"#;
+        let table_1017 = parse_encoding_py_effort_table(py_1017).expect("1017 table");
+        assert_eq!(table_1017, ReasoningEffortTable::V41_1017);
+        assert_eq!(
+            EncodingRevision::from_effort_table(table_1017),
+            EncodingRevision::Rev1017
+        );
+
+        let py_1214 = r#"
+REASONING_EFFORT_MAPPINGS: Dict[str, int] = {
+    "low": 50,
+    "high": 75,
+    "max": 100,
+}
+"#;
+        let table_1214 = parse_encoding_py_effort_table(py_1214).expect("1214 table");
+        assert_eq!(table_1214, ReasoningEffortTable::V41_1214);
+        assert_eq!(table_1214.xhigh, table_1214.high);
+        assert_eq!(
+            EncodingRevision::from_effort_table(table_1214),
+            EncodingRevision::Rev1214
+        );
+    }
+
+    #[test]
+    fn parses_1214_chat_template_effort_map_fallback() {
+        let jinja = r#"
+{%- if reasoning_effort is not defined or reasoning_effort is none -%}{%- set reasoning_effort = "high" -%}{%- endif -%}
+{%- set effort_map = {"none": 75, "minimal": 50, "low": 50, "medium": 75, "high": 75, "xhigh": 75, "max": 100} -%}
+"#;
+        let table = parse_chat_template_effort_table(jinja).expect("jinja table");
+        assert_eq!(table, ReasoningEffortTable::V41_1214);
+        assert_eq!(
+            EncodingRevision::from_effort_table(table),
+            EncodingRevision::Rev1214
+        );
+    }
+
+    #[test]
+    fn vendored_reference_checkpoint_detects_as_1017() {
+        let ref_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../reference");
+        assert_eq!(
+            detect_effort_table_in_dir(&ref_dir),
+            Some(ReasoningEffortTable::V41_1017)
+        );
+        assert_eq!(
+            detect_encoding_revision(&ref_dir),
+            EncodingRevision::Rev1017
+        );
+    }
+
+    #[test]
+    fn detects_revision_from_checkpoint_fixture_directories() {
+        // 1214 fixture with encoding/encoding.py
+        let dir_1214 = unique_temp_dir("rev1214-py");
+        std::fs::create_dir_all(dir_1214.join("encoding")).expect("encoding dir");
+        std::fs::write(
+            dir_1214.join("encoding/encoding.py"),
+            "REASONING_EFFORT_MAPPINGS: Dict[str, int] = {\n    \"low\": 50,\n    \"high\": 75,\n    \"max\": 100,\n}\n",
+        )
+        .expect("write encoding.py");
+        assert_eq!(
+            detect_effort_table_in_dir(&dir_1214),
+            Some(ReasoningEffortTable::V41_1214)
+        );
+        assert_eq!(
+            detect_encoding_revision(&dir_1214),
+            EncodingRevision::Rev1214
+        );
+        let _ = std::fs::remove_dir_all(&dir_1214);
+
+        // 1214 fixture with chat_template.jinja only (no encoding/encoding.py)
+        let dir_jinja = unique_temp_dir("rev1214-jinja");
+        std::fs::write(
+            dir_jinja.join("chat_template.jinja"),
+            "{%- set effort_map = {\"none\": 75, \"minimal\": 50, \"low\": 50, \"medium\": 75, \"high\": 75, \"xhigh\": 75, \"max\": 100} -%}\n",
+        )
+        .expect("write chat_template.jinja");
+        assert_eq!(
+            detect_effort_table_in_dir(&dir_jinja),
+            Some(ReasoningEffortTable::V41_1214)
+        );
+        assert_eq!(
+            detect_encoding_revision(&dir_jinja),
+            EncodingRevision::Rev1214
+        );
+        let _ = std::fs::remove_dir_all(&dir_jinja);
+
+        // Empty directory defaults cleanly to 1017
+        let dir_empty = unique_temp_dir("empty");
+        assert_eq!(detect_effort_table_in_dir(&dir_empty), None);
+        assert_eq!(
+            detect_encoding_revision(&dir_empty),
+            EncodingRevision::Rev1017
+        );
+        let _ = std::fs::remove_dir_all(&dir_empty);
+    }
+
+    #[test]
+    fn rejects_malformed_or_out_of_range_effort_tables() {
+        assert_eq!(
+            parse_encoding_py_effort_table(
+                "REASONING_EFFORT_MAPPINGS = {\"low\": 0, \"high\": 75, \"max\": 100}"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_encoding_py_effort_table(
+                "REASONING_EFFORT_MAPPINGS = {\"low\": 50, \"high\": 101, \"max\": 100}"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_encoding_py_effort_table("REASONING_EFFORT_MAPPINGS = {\"low\": 50}"),
+            None
+        );
     }
 }

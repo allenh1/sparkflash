@@ -25,11 +25,15 @@
 //! 3. `enable_thinking` (bool)
 //! 4. the default: thinking on.
 //!
-//! The numeric table is the protocol-level default (low/minimal 25, medium/high 50,
-//! xhigh 75, max 100, absent 50). A model pack may expose the same aliases through its
-//! encoding surface; a test pins the two tables against each other so they cannot drift.
+//! The numeric table defaults to the 1017 V4.1 protocol table (low/minimal 25,
+//! medium/high 50, xhigh 75, max 100, absent 50). A loaded checkpoint's `PromptCodec`
+//! supplies its own [`ReasoningEffortTable`] (for example 1214's low/minimal 50,
+//! medium/high 75, xhigh 75 as an alias of high, max 100, absent 75) via
+//! [`resolve_with_table`]. A test pins both tables against the model pack's encoding
+//! surface so they cannot drift.
 
 use serde_json::Value;
+pub use sparkflash_model::ReasoningEffortTable;
 use thiserror::Error;
 
 /// Lowest accepted reasoning effort score.
@@ -102,34 +106,34 @@ pub enum ReasoningError {
     },
 }
 
-/// Maps a named effort spelling onto its numeric score.
+/// Maps a named effort spelling onto its numeric score using the default 1017 table.
 ///
-/// Delegates the score to `crate::encoding::resolve_reasoning_effort`; matching
-/// is case-insensitive and ignores surrounding whitespace. Returns `None` for
+/// Matching is case-insensitive and ignores surrounding whitespace. Returns `None` for
 /// unrecognised spellings.
 #[must_use]
 pub fn effort_for_name(name: &str) -> Option<u8> {
-    let normalized = name.trim().to_ascii_lowercase();
-    match normalized.as_str() {
-        "low" | "minimal" => Some(EFFORT_LOW),
-        "medium" | "high" => Some(EFFORT_HIGH),
-        "xhigh" => Some(EFFORT_XHIGH),
-        "max" => Some(EFFORT_MAX_SCORE),
-        _ => None,
-    }
+    effort_for_name_with_table(name, ReasoningEffortTable::default())
 }
 
-/// Scores a string spelling through the canonical encoding table, translating its error
-/// into this module's typed error.
-fn alias_score(text: &str) -> Result<Option<u8>, ReasoningError> {
-    effort_for_name(text)
+/// Maps a named effort spelling onto its numeric score using a checkpoint revision's table.
+///
+/// Matching is case-insensitive and ignores surrounding whitespace. Returns `None` for
+/// unrecognised spellings.
+#[must_use]
+pub fn effort_for_name_with_table(name: &str, table: ReasoningEffortTable) -> Option<u8> {
+    table.score_for_name(name)
+}
+
+/// Scores a string spelling through `table`, translating its error into this module's typed error.
+fn alias_score(text: &str, table: ReasoningEffortTable) -> Result<Option<u8>, ReasoningError> {
+    effort_for_name_with_table(text, table)
         .map(Some)
         .ok_or_else(|| ReasoningError::UnknownEffort {
             value: text.to_owned(),
         })
 }
 
-/// Resolves the reasoning configuration of a request body.
+/// Resolves the reasoning configuration of a request body against the default 1017 table.
 ///
 /// The body is the raw OpenAI/Anthropic JSON document; unknown members are ignored.
 ///
@@ -138,7 +142,21 @@ fn alias_score(text: &str) -> Result<Option<u8>, ReasoningError> {
 /// recognised spelling, or when a thinking flag is neither a boolean nor
 /// "thinking"/"non-thinking".
 pub fn resolve(body: &Value) -> Result<ReasoningSpec, ReasoningError> {
-    let effort = parse_effort(body.get("reasoning_effort"))?;
+    resolve_with_table(body, ReasoningEffortTable::default())
+}
+
+/// Resolves the reasoning configuration of a request body against a specific checkpoint
+/// revision's [`ReasoningEffortTable`].
+///
+/// # Errors
+/// Returns ReasoningError when reasoning_effort is not an integer in 1..=100 nor a
+/// recognised spelling, or when a thinking flag is neither a boolean nor
+/// "thinking"/"non-thinking".
+pub fn resolve_with_table(
+    body: &Value,
+    table: ReasoningEffortTable,
+) -> Result<ReasoningSpec, ReasoningError> {
+    let effort = parse_effort(body.get("reasoning_effort"), table)?;
     let thinking = resolve_thinking(body)?;
     Ok(ReasoningSpec {
         thinking,
@@ -146,9 +164,12 @@ pub fn resolve(body: &Value) -> Result<ReasoningSpec, ReasoningError> {
     })
 }
 
-fn parse_effort(value: Option<&Value>) -> Result<Option<u8>, ReasoningError> {
+fn parse_effort(
+    value: Option<&Value>,
+    table: ReasoningEffortTable,
+) -> Result<Option<u8>, ReasoningError> {
     match value {
-        None | Some(Value::Null) => Ok(Some(EFFORT_DEFAULT)),
+        None | Some(Value::Null) => Ok(Some(table.default_score())),
         Some(Value::Number(number)) => {
             let score = number
                 .as_i64()
@@ -165,7 +186,7 @@ fn parse_effort(value: Option<&Value>) -> Result<Option<u8>, ReasoningError> {
                 }
                 return Ok(Some(score as u8));
             }
-            alias_score(text)
+            alias_score(text, table)
         }
         Some(other) => Err(ReasoningError::InvalidEffortType {
             kind: json_kind(other),
@@ -242,7 +263,9 @@ fn render(value: &Value) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
-    use sparkflash_model_deepseek_v41::encoding::resolve_reasoning_effort;
+    use sparkflash_model_deepseek_v41::encoding::{
+        EncodingRevision, resolve_reasoning_effort, resolve_reasoning_effort_with_table,
+    };
 
     #[test]
     fn absent_and_null_effort_default_to_50() {
@@ -290,8 +313,17 @@ mod tests {
 
     #[test]
     fn alias_table_matches_the_v41_encoding_surface() {
-        // Drift guard: if the model pack changes a score, this fails instead of silently
-        // producing two different API tables.
+        // Drift guard per revision: if the model pack changes a score for either 1017 or 1214,
+        // this fails instead of silently producing two different API tables.
+        assert_eq!(
+            EncodingRevision::Rev1017.effort_table(),
+            ReasoningEffortTable::V41_1017
+        );
+        assert_eq!(
+            EncodingRevision::Rev1214.effort_table(),
+            ReasoningEffortTable::V41_1214
+        );
+
         for (name, score) in [
             ("low", EFFORT_LOW),
             ("minimal", EFFORT_LOW),
@@ -301,13 +333,77 @@ mod tests {
             ("max", EFFORT_MAX_SCORE),
         ] {
             let spec = resolve_reasoning_effort(Some(&json!(name)), true);
-            assert_eq!(spec.score, Some(score), "encoding score for {name}");
-            assert_eq!(spec.error, None, "encoding error for {name}");
+            assert_eq!(spec.score, Some(score), "1017 encoding score for {name}");
+            assert_eq!(spec.error, None, "1017 encoding error for {name}");
         }
         let default = resolve_reasoning_effort(None, true);
         assert_eq!(default.score, Some(EFFORT_DEFAULT));
         assert_eq!(default.error, None);
         assert_eq!(resolve_reasoning_effort(None, false).score, None);
+
+        for (revision, api_table) in [
+            (EncodingRevision::Rev1017, ReasoningEffortTable::V41_1017),
+            (EncodingRevision::Rev1214, ReasoningEffortTable::V41_1214),
+        ] {
+            let pack_table = revision.effort_table();
+            assert_eq!(api_table, pack_table, "table mismatch for {revision:?}");
+            for name in ["low", "minimal", "medium", "high", "xhigh", "max"] {
+                let api = resolve_with_table(&json!({"reasoning_effort": name}), api_table)
+                    .expect("known effort");
+                let pack =
+                    resolve_reasoning_effort_with_table(Some(&json!(name)), true, pack_table);
+                assert_eq!(
+                    api.effort, pack.score,
+                    "revision {revision:?} score mismatch for {name}"
+                );
+                assert_eq!(pack.error, None, "revision {revision:?} error for {name}");
+            }
+            let api_default = resolve_with_table(&json!({}), api_table).expect("default");
+            let pack_default = resolve_reasoning_effort_with_table(None, true, pack_table);
+            assert_eq!(
+                api_default.effort, pack_default.score,
+                "revision {revision:?} default mismatch"
+            );
+            assert_eq!(
+                resolve_reasoning_effort_with_table(None, false, pack_table).score,
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn v41_1214_table_maps_50_75_100_and_aliases_xhigh_to_high() {
+        let table = ReasoningEffortTable::V41_1214;
+        assert_eq!(
+            resolve_with_table(&json!({}), table).expect("absent"),
+            ReasoningSpec {
+                thinking: true,
+                effort: Some(75),
+            }
+        );
+        assert_eq!(
+            resolve_with_table(&json!({"reasoning_effort": null}), table).expect("null"),
+            ReasoningSpec {
+                thinking: true,
+                effort: Some(75),
+            }
+        );
+        for (name, score) in [
+            ("low", 50),
+            ("minimal", 50),
+            ("medium", 75),
+            ("high", 75),
+            ("xhigh", 75),
+            ("max", 100),
+        ] {
+            let spec =
+                resolve_with_table(&json!({"reasoning_effort": name}), table).expect("1214 effort");
+            assert_eq!(spec.effort, Some(score), "1214 effort {name}");
+        }
+        assert_eq!(effort_for_name_with_table("LOW", table), Some(50));
+        assert_eq!(effort_for_name_with_table("XHIGH", table), Some(75));
+        assert_eq!(effort_for_name_with_table(" Max ", table), Some(100));
+        assert_eq!(effort_for_name_with_table("extreme", table), None);
     }
 
     #[test]

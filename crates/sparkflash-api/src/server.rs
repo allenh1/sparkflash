@@ -1086,7 +1086,8 @@ fn device_token_response(
     response
 }
 
-fn resolve_reasoning(value: &Value) -> Result<ReasoningSpec, ApiError> {
+fn resolve_reasoning(state: &AppState, value: &Value) -> Result<ReasoningSpec, ApiError> {
+    let table = state.reasoning_effort_table();
     // The Responses API nests the effort in `reasoning.effort`; everything else uses the
     // top-level `reasoning_effort` that crate::reasoning understands.
     if value.get("reasoning_effort").is_none()
@@ -1101,9 +1102,10 @@ fn resolve_reasoning(value: &Value) -> Result<ReasoningSpec, ApiError> {
                 synthetic.insert(key.to_owned(), flag.clone());
             }
         }
-        return reasoning::resolve(&Value::Object(synthetic)).map_err(ApiError::from);
+        return reasoning::resolve_with_table(&Value::Object(synthetic), table)
+            .map_err(ApiError::from);
     }
-    reasoning::resolve(value).map_err(ApiError::from)
+    reasoning::resolve_with_table(value, table).map_err(ApiError::from)
 }
 
 fn resolve_model(state: &AppState, requested: Option<&str>) -> Result<String, ApiError> {
@@ -2155,7 +2157,7 @@ async fn chat_completions(
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let value = parse_json(&body)?;
-    let spec = resolve_reasoning(&value)?;
+    let spec = resolve_reasoning(&state, &value)?;
     let image_carrier = find_image_carrier(&value);
     // The chat template reads the raw body (chat_template_kwargs and the top-level
     // reasoning_effort decide thinking and the rendered budget), so keep a copy only when a
@@ -3265,7 +3267,7 @@ async fn completions(
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let value = parse_json(&body)?;
-    let spec = resolve_reasoning(&value)?;
+    let spec = resolve_reasoning(&state, &value)?;
     let image_carrier = find_image_carrier(&value);
     let request: CompletionRequest = serde_json::from_value(value).map_err(invalid_body)?;
     let model = resolve_model(&state, request.model.as_deref())?;
@@ -6047,7 +6049,7 @@ async fn responses(
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let value = parse_json(&body)?;
-    let spec = resolve_reasoning(&value)?;
+    let spec = resolve_reasoning(&state, &value)?;
     let image_carrier = find_image_carrier(&value);
     let request: ResponsesRequest = serde_json::from_value(value.clone()).map_err(invalid_body)?;
     // A text-only engine cannot serve an image on any route, and the refusal must not depend on
@@ -6782,7 +6784,7 @@ async fn messages(
             Some("invalid_messages".to_owned()),
         ));
     }
-    let spec = resolve_reasoning(&bridge.chat)?;
+    let spec = resolve_reasoning(&state, &bridge.chat)?;
     let model = resolve_model(&state, request.model.as_deref())?;
     let trace = trace_context(&headers)?;
     let (mut summary, _prompt_ids) = bridge_prompt_summary(&state, &bridge)?;
@@ -7008,7 +7010,7 @@ fn model_card(state: &AppState, created: u64) -> Value {
             "type": "integer",
             "min": 1,
             "max": 100,
-            "default": 75,
+            "default": state.reasoning_effort_table().default_score(),
             "names": ["low", "minimal", "medium", "high", "xhigh", "max"],
         });
     }
