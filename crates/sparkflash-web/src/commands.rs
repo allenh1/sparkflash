@@ -42,6 +42,17 @@ pub struct CommandSpec {
     pub kind: String,
 }
 
+/// Whether a variable's value is a secret by its name: a key, token, secret or password, but
+/// not the path of a file that holds one.
+#[must_use]
+pub fn names_a_secret(variable: &str) -> bool {
+    let name = variable.to_ascii_uppercase();
+    !name.ends_with("_FILE")
+        && ["KEY", "TOKEN", "SECRET", "PASSWORD"]
+            .iter()
+            .any(|word| name.contains(word))
+}
+
 impl CommandSpec {
     /// A single line for the UI and the logs.
     #[must_use]
@@ -50,7 +61,12 @@ impl CommandSpec {
         for (key, value) in &self.env {
             line.push_str(key);
             line.push('=');
-            line.push_str(&shell_quote(value));
+            // The line is shown in the job list and kept in its log; a secret is not.
+            if names_a_secret(key) {
+                line.push_str("***");
+            } else {
+                line.push_str(&shell_quote(value));
+            }
             line.push(' ');
         }
         line.push_str(&shell_quote(&self.program));

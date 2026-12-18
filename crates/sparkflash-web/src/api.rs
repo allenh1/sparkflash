@@ -24,6 +24,7 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::commands::{
     CommandSpec, ServeAction, SyncTarget, SyncWhat, convert_command, download_command,
@@ -518,6 +519,14 @@ fn sync_targets(web: &WebState, config: &SparkConfig) -> Vec<SyncTarget> {
         .collect()
 }
 
+/// The reader of rank 0's telemetry for `config`, presenting the serving node's key when one is
+/// configured and readable. An unreadable key file is reported where a launch is asked for; the
+/// readings then go without it and say what rank 0 answers.
+#[must_use]
+pub fn telemetry_source(config: &SparkConfig) -> TelemetrySource {
+    TelemetrySource::new(&config.web.serve_url).with_key(config.serve_key().ok().flatten())
+}
+
 /// Builds the web router.
 pub fn router(state: WebState) -> Router {
     Router::new()
@@ -528,6 +537,7 @@ pub fn router(state: WebState) -> Router {
         .route("/api/state", get(state_snapshot))
         .route("/api/config", get(get_config).put(put_config))
         .route("/api/config/reload", post(reload_config))
+        .route("/api/config/schema", get(config_schema))
         .route("/api/discover", post(discover))
         .route("/api/inspect", post(inspect_nodes))
         .route("/api/network/apply", post(apply_network))
@@ -553,7 +563,11 @@ pub fn router(state: WebState) -> Router {
 /// Refuses a request whose `Host` this listener does not answer to (a DNS-rebound page), and a
 /// state-changing request without [`ACTION_HEADER`] (a cross-site form or `fetch`).
 async fn guard(State(web): State<WebState>, request: Request, next: Next) -> Response {
-    let allowed = web.config().web.allowed_hosts;
+    let config = web.config();
+    if let Some(refusal) = agent_refusal(&config, &request) {
+        return refusal;
+    }
+    let allowed = config.web.allowed_hosts;
     if let Some(host) = request_host(request.headers())
         && !host_allowed(host, &web.hostname, &allowed)
     {
@@ -573,6 +587,52 @@ async fn guard(State(web): State<WebState>, request: Request, next: Next) -> Res
         );
     }
     next.run(request).await
+}
+
+/// The header the console presents the agent's secret in.
+pub const AGENT_SECRET_HEADER: &str = "x-sparkflash-agent-secret";
+
+/// Why an agent does not answer `request`: `None` when this listener is not an agent
+/// (`web.agent_secret_file` is empty) or the request presents the secret.
+///
+/// An agent answers nothing without the secret: not its health, and not the built-in page,
+/// which could not present one. A secret file that cannot be used refuses every call instead of
+/// opening the listener.
+fn agent_refusal(config: &SparkConfig, request: &Request) -> Option<Response> {
+    let secret = match config.agent_secret() {
+        Ok(None) => return None,
+        Ok(Some(secret)) => secret,
+        Err(error) => {
+            return Some(api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("this agent cannot check its callers: {}", error.message),
+            ));
+        }
+    };
+    if !request.uri().path().starts_with("/api/") {
+        return Some(api_error(
+            StatusCode::NOT_FOUND,
+            "this listener is the console's agent; open the console instead",
+        ));
+    }
+    let presented = request
+        .headers()
+        .get(AGENT_SECRET_HEADER)
+        .map(axum::http::HeaderValue::as_bytes)
+        .unwrap_or_default();
+    // Digests of both, compared whole, so the time taken says nothing about the secret.
+    let differing = Sha256::digest(presented)
+        .iter()
+        .zip(Sha256::digest(secret.as_bytes()).iter())
+        .fold(0u8, |sum, (left, right)| sum | (left ^ right));
+    (differing != 0).then(|| {
+        api_error(
+            StatusCode::UNAUTHORIZED,
+            format!(
+                "this agent answers only its console: present the secret in {AGENT_SECRET_HEADER}"
+            ),
+        )
+    })
 }
 
 /// The request's host name without its port; `None` when it sent no usable `Host`.
@@ -817,6 +877,17 @@ async fn get_config(State(web): State<WebState>) -> Json<ConfigView> {
     })
 }
 
+/// What the console draws the cluster's settings from: the schema, the facts that hold for the
+/// saved configuration, and the defaults a reset returns to.
+async fn config_schema(State(web): State<WebState>) -> Json<serde_json::Value> {
+    let config = web.config();
+    Json(serde_json::json!({
+        "schema": crate::schema::SCHEMA,
+        "facts": crate::schema::facts(&config),
+        "defaults": SparkConfig::default(),
+    }))
+}
+
 async fn put_config(State(web): State<WebState>, Json(body): Json<serde_json::Value>) -> Response {
     let config_value = body.get("config").cloned().unwrap_or(body);
     let config: SparkConfig = match serde_json::from_value(config_value) {
@@ -865,8 +936,7 @@ fn save_and_adopt(web: &WebState, config: SparkConfig) -> Result<(), (StatusCode
         state.load_error = None;
         state.exists = true;
     }
-    *web.telemetry.write().expect("telemetry lock") =
-        Arc::new(TelemetrySource::new(&config.web.serve_url));
+    *web.telemetry.write().expect("telemetry lock") = Arc::new(telemetry_source(&config));
     Ok(())
 }
 
@@ -879,8 +949,7 @@ async fn reload_config(State(web): State<WebState>) -> Response {
                 state.load_error = None;
                 state.exists = true;
             }
-            *web.telemetry.write().expect("telemetry lock") =
-                Arc::new(TelemetrySource::new(&config.web.serve_url));
+            *web.telemetry.write().expect("telemetry lock") = Arc::new(telemetry_source(&config));
             Json(ConfigView {
                 path: web.config_path.display().to_string(),
                 exists: true,
@@ -1722,6 +1791,10 @@ async fn swap(State(web): State<WebState>, Json(request): Json<ModelRequest>) ->
             format!("{} is already the selected model", model.id),
         );
     }
+    if let Err(error) = target.serve_key() {
+        // The swap ends in a launch, which is never started without its configured key.
+        return api_error(StatusCode::CONFLICT, error.message);
+    }
     if let Some(id) = web.jobs.running_in(&[
         "swap",
         "launch",
@@ -2019,6 +2092,12 @@ async fn start_action(web: &WebState, action: ServeAction) -> Response {
         Ok(config) => config,
         Err(message) => return api_error(StatusCode::CONFLICT, message),
     };
+    if action == ServeAction::Launch
+        && let Err(error) = config.serve_key()
+    {
+        // Never started without the key it was configured with: it would answer anyone.
+        return api_error(StatusCode::CONFLICT, error.message);
+    }
     let command = serve_action_command(&config, action);
     // Launch and stop exclude each other (and a second of themselves), and a launch waits for
     // every copy and conversion; status runs alongside.
@@ -3460,6 +3539,176 @@ mod tests {
                 .unwrap_or_default()
                 .contains("still being prepared"),
             "{body}"
+        );
+    }
+
+    fn secret_file(dir: &std::path::Path, name: &str, secret: &str) -> String {
+        let path = dir.join(name);
+        std::fs::write(&path, format!("{secret}\n")).expect("secret file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                .expect("owner-only");
+        }
+        path.display().to_string()
+    }
+
+    #[tokio::test]
+    async fn an_agent_answers_only_a_caller_that_presents_its_secret() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let file = secret_file(dir.path(), "agent.secret", "correct horse");
+        state
+            .config
+            .write()
+            .expect("config lock")
+            .config
+            .web
+            .agent_secret_file = file.clone();
+        let app = test_router(state);
+        let get = |path: &str, secret: Option<&str>| {
+            let mut request = Request::builder().uri(path);
+            if let Some(secret) = secret {
+                request = request.header(AGENT_SECRET_HEADER, secret);
+            }
+            request.body(Body::empty()).expect("request")
+        };
+        for (path, secret, expected) in [
+            ("/api/health", None, StatusCode::UNAUTHORIZED),
+            ("/api/health", Some("wrong"), StatusCode::UNAUTHORIZED),
+            ("/api/health", Some("correct horse"), StatusCode::OK),
+            ("/api/state", Some("correct horse"), StatusCode::OK),
+            // The built-in page could not present a secret, so an agent does not serve it.
+            ("/", None, StatusCode::NOT_FOUND),
+            (
+                "/assets/app.js",
+                Some("correct horse"),
+                StatusCode::NOT_FOUND,
+            ),
+        ] {
+            assert_eq!(
+                status_of(app.clone(), get(path, secret)).await,
+                expected,
+                "{path} with {secret:?}"
+            );
+        }
+        // A secret that can no longer be read closes the agent; it never opens it.
+        std::fs::remove_file(&file).expect("remove the secret");
+        assert_eq!(
+            status_of(app.clone(), get("/api/health", Some("correct horse"))).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_secret_other_accounts_can_read_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let file = secret_file(dir.path(), "agent.secret", "correct horse");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).expect("mode");
+        state
+            .config
+            .write()
+            .expect("config lock")
+            .config
+            .web
+            .agent_secret_file = file;
+        let response = test_router(state)
+            .oneshot(
+                Request::builder()
+                    .uri("/api/health")
+                    .header(AGENT_SECRET_HEADER, "correct horse")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = body_json(response).await;
+        assert!(
+            body["error"].as_str().expect("error").contains("chmod 600"),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_settings_schema_is_served_with_the_plans_facts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let app = test_router(test_state(dir.path()));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/config/schema")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        let settings = body["schema"]["settings"].as_array().expect("settings");
+        assert!(settings.iter().all(|setting| {
+            setting["help"]
+                .as_str()
+                .is_some_and(|help| !help.is_empty())
+                && setting["advice"]
+                    .as_str()
+                    .is_some_and(|advice| !advice.is_empty())
+        }));
+        assert!(
+            body["facts"]
+                .as_array()
+                .expect("facts")
+                .contains(&serde_json::json!("rank0_local")),
+            "{}",
+            body["facts"]
+        );
+        assert_eq!(body["defaults"]["web"]["agent_secret_file"], "");
+    }
+
+    #[test]
+    fn a_launch_carries_the_serving_key_and_never_shows_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = SparkConfig::default();
+        config.web.serve_key_file = secret_file(dir.path(), "serve.key", "sk-rank0");
+        let launch = serve_action_command(&config, ServeAction::Launch);
+        assert_eq!(launch.env[crate::config::SERVE_KEY_ENV], "sk-rank0");
+        let line = launch.display();
+        assert!(line.contains("SPARKFLASH_SERVE_API_KEY=***"), "{line}");
+        assert!(!line.contains("sk-rank0"), "{line}");
+        // The same key named twice is refused rather than one source winning.
+        config
+            .network
+            .env
+            .insert(crate::config::SERVE_KEY_ENV.to_owned(), "other".to_owned());
+        let error = config.validate().expect_err("two sources");
+        assert!(
+            error.message.contains("web.serve_key_file"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[tokio::test]
+    async fn a_launch_is_refused_when_its_key_cannot_be_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        state
+            .config
+            .write()
+            .expect("config lock")
+            .config
+            .web
+            .serve_key_file = dir.path().join("missing.key").display().to_string();
+        let config = state.config();
+        assert!(config.serve_key().is_err());
+        assert!(
+            !config
+                .launch_env()
+                .contains_key(crate::config::SERVE_KEY_ENV)
         );
     }
 }

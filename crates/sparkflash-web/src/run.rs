@@ -27,7 +27,7 @@ use crate::commands::local_hostname;
 use crate::config::{LEGACY_CONFIG_PATH, SparkConfig, default_release};
 use crate::discovery::{CommandSshProbe, DiscoveredNode, MdnsDiscovery, NodeDiscovery};
 use crate::jobs::JobManager;
-use crate::stats::{StatsStore, TelemetrySource, now_ms};
+use crate::stats::{StatsStore, now_ms};
 
 /// Options accepted after `sparkflash --web` (or `sparkflash web`).
 #[derive(Debug, Parser)]
@@ -211,7 +211,7 @@ async fn serve(
         None
     };
     let stats = Arc::new(StatsStore::new(&config.stats, config.stats_path()));
-    let telemetry = Arc::new(TelemetrySource::new(&config.web.serve_url));
+    let telemetry = Arc::new(crate::api::telemetry_source(&config));
     let jobs = Arc::new(JobManager::new());
     let state = WebState::new(WebStateInit {
         config: config.clone(),

@@ -44,6 +44,7 @@ pub mod hf;
 pub mod inspect;
 pub mod jobs;
 mod run;
+pub mod schema;
 pub mod stats;
 
 pub use api::{WebState, WebStateInit, router};

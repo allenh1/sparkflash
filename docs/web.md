@@ -47,6 +47,23 @@ ssh -N -L 8790:127.0.0.1:8790 user@node0
 # then open http://127.0.0.1:8790
 ```
 
+### As the console's agent
+
+With the [console](console.md) in use, the lead keeps this process but not its page. Set
+
+```toml
+[web]
+agent_secret_file = "/etc/sparkflash/agent.secret"   # owner-only file, the same text on the console
+serve_key_file    = "/etc/sparkflash/serve.key"      # optional: rank 0 then answers only the gateway
+```
+
+and every `/api/` route needs the header `x-sparkflash-agent-secret`, the built-in page is off,
+and the console becomes the one way in: it has users, API tokens and an audit log, where this
+listener alone has none. `GET /api/config/schema` publishes every setting of `sparkflash.toml`
+with its help text and the condition under which it matters; the console draws its **Cluster**
+settings from it. A secret file that is missing, empty or readable by other accounts refuses
+every call (or the launch, for the serving key) rather than leaving the listener open.
+
 Two guards protect the listener from other pages in the operator's browser:
 
 - Every request that changes something (`PUT`, `POST`) must carry `x-sparkflash-web: 1`. The UI
@@ -453,6 +470,7 @@ fresh control plane does not draw everything served so far as a one-sample spike
 | `GET /api/state` | Config summary, latest sample, totals, jobs, cached discovery, advertised name |
 | `GET /api/config` | `{path, exists, load_error, config}` |
 | `PUT /api/config` | Validate and atomically save `{config: …}` |
+| `GET /api/config/schema` | Every setting: section, label, kind, help, advice, when it applies and when it is relevant |
 | `POST /api/config/reload` | Re-read the file (an invalid file leaves the running config in place) |
 | `GET /api/health` | `200 ok` once the console is up (the setup script waits for it) |
 | `POST /api/discover` | mDNS browse + concurrent SSH probes |

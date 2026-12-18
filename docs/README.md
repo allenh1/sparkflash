@@ -9,6 +9,7 @@
 | [thermal-fan-control.md](thermal-fan-control.md) | The GB10 fan path that actually works (EC mailbox over FF-A eSPI), the max-RPM setup on all four nodes, measured temperatures and the firmware caveat |
 | [serving.md](serving.md) | Converting weights, launching the four ranks, the HTTP API, behaviour and tuning knobs |
 | [web.md](web.md) | The `sparkflash --web` lead-node control plane: TOML, mDNS/SSH discovery, launch/convert actions and live graphs |
+| [console.md](console.md) | The `sparkflash-console` web interface and token gateway: users, API tokens, per-call usage and cache records in PostgreSQL, settings, alerts |
 | [adding-a-model.md](adding-a-model.md) | Adding a model without a crate: the scan, the layout file, kernel shapes, a new part, the proofs, and serving; what works today |
 | [arm-reference.md](arm-reference.md) | The released arms' internals: the one stack, typed ops and the execution plan, the serving contract, profiles and switches, parity, shared homes, the dynamic Hugging Face path |
 | [agent-setup.md](agent-setup.md) | Step-by-step instructions for an AI agent to build, configure, stage and launch a four-node cluster (or one local Qwen server) |

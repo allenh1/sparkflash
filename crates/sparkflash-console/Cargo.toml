@@ -1,0 +1,56 @@
+# Copyright (c) 2026 Hunter L. Allen
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+[package]
+name = "sparkflash-console"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "The SparkFlash console: API tokens, a metering gateway and the cluster's web interface"
+
+[[bin]]
+name = "sparkflash-console"
+path = "src/main.rs"
+
+[dependencies]
+sparkflash-settings = { workspace = true }
+axum = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+sha2 = { workspace = true }
+rand = { workspace = true }
+bytes = { workspace = true }
+futures = { workspace = true }
+http = { workspace = true }
+http-body-util = { workspace = true }
+clap = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+tokio-postgres = { version = "0.7", features = ["with-serde_json-1"] }
+deadpool-postgres = { version = "0.14", default-features = false, features = ["rt_tokio_1"] }
+subtle = "2"
+
+# The pool's own client reads its counters. It is a Linux crate (O_DIRECT tiers), and so is the
+# pool; elsewhere the console builds without it and reports the pool as not readable.
+[target.'cfg(target_os = "linux")'.dependencies]
+sparkflash-kv = { workspace = true }
+
+[dev-dependencies]
+tower = { workspace = true }
+tempfile = { workspace = true }

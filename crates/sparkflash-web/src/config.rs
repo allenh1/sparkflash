@@ -52,6 +52,9 @@ pub const GROUP_LANES: usize = sparkflash_model::GROUP_LANES;
 /// rows are a launch's grid rows.
 pub const MAX_PREFILL_CHUNK: usize = 65_535;
 
+/// The variable rank 0 reads its API key from.
+pub const SERVE_KEY_ENV: &str = "SPARKFLASH_SERVE_API_KEY";
+
 /// The default config path: the node's shared cache, so every checkout runs against the same
 /// environment ([sparkflash_weights::home]).
 pub const DEFAULT_CONFIG_PATH: &str = sparkflash_weights::home::CONFIG_FILE;
@@ -424,6 +427,14 @@ pub struct WebConfig {
     /// own name, e.g. the name a reverse proxy forwards. Any other `Host` is refused, so a web
     /// page cannot rebind its own name to this listener.
     pub allowed_hosts: Vec<String>,
+    /// The file holding the secret the console presents with every call. Set, this listener is
+    /// the console's agent: every `/api/` route needs the secret and the built-in page is off.
+    /// Empty leaves the listener open to its network, as it was before the console existed.
+    pub agent_secret_file: String,
+    /// The file holding the serving node's API key. Set, a launch hands the key to rank 0
+    /// (`SPARKFLASH_SERVE_API_KEY`), which then answers only callers that present it (the
+    /// console's gateway), and this process presents it for its own readings.
+    pub serve_key_file: String,
 }
 
 impl Default for WebConfig {
@@ -435,6 +446,8 @@ impl Default for WebConfig {
             ssh_timeout_secs: 5,
             advertise: true,
             allowed_hosts: Vec::new(),
+            agent_secret_file: String::new(),
+            serve_key_file: String::new(),
         }
     }
 }
@@ -672,6 +685,14 @@ impl SparkConfig {
                     "network.env key {key:?} is not an environment variable name"
                 )));
             }
+        }
+        if !self.web.serve_key_file.trim().is_empty()
+            && self.network.env.contains_key(SERVE_KEY_ENV)
+        {
+            return Err(ConfigError::new(format!(
+                "web.serve_key_file and network.env's {SERVE_KEY_ENV} both name the serving \
+                 node's key: keep the file and remove the variable"
+            )));
         }
         for host in &self.web.allowed_hosts {
             if host.trim().is_empty()
@@ -1502,6 +1523,11 @@ impl SparkConfig {
         for (key, value) in &self.network.env {
             env.insert(key.clone(), value.clone());
         }
+        // A key that cannot be read is refused where the launch is asked for
+        // ([`SparkConfig::serve_key`]), never dropped here.
+        if let Ok(Some(key)) = self.serve_key() {
+            env.insert(SERVE_KEY_ENV.to_owned(), key);
+        }
         env
     }
 
@@ -1580,7 +1606,43 @@ impl SparkConfig {
         for (key, value) in &self.network.env {
             env.insert(key.clone(), value.clone());
         }
+        // A key that cannot be read is refused where the launch is asked for
+        // ([`SparkConfig::serve_key`]), never dropped here.
+        if let Ok(Some(key)) = self.serve_key() {
+            env.insert(SERVE_KEY_ENV.to_owned(), key);
+        }
         env
+    }
+
+    /// The secret the console must present, when this listener is its agent
+    /// (`web.agent_secret_file`); `None` when it is not.
+    ///
+    /// # Errors
+    /// A file that is set and cannot be used: the listener then refuses every call rather than
+    /// answering without the secret.
+    pub fn agent_secret(&self) -> Result<Option<String>, ConfigError> {
+        self.secret_file("web.agent_secret_file", &self.web.agent_secret_file)
+    }
+
+    /// The serving node's API key (`web.serve_key_file`); `None` when the node serves without
+    /// one.
+    ///
+    /// # Errors
+    /// A file that is set and cannot be used: a launch is then refused rather than started
+    /// without the key.
+    pub fn serve_key(&self) -> Result<Option<String>, ConfigError> {
+        self.secret_file("web.serve_key_file", &self.web.serve_key_file)
+    }
+
+    /// Reads a secret from a file only its owner can read. Empty `value` is no secret.
+    fn secret_file(&self, field: &str, value: &str) -> Result<Option<String>, ConfigError> {
+        if value.trim().is_empty() {
+            return Ok(None);
+        }
+        let path = self.node_path(value.trim());
+        sparkflash_settings::read_secret_file(&path)
+            .map(Some)
+            .map_err(|reason| ConfigError::new(format!("{field}: {reason}")))
     }
 
     /// The SSH destination for `rank`, `user@host` or just `host`.
