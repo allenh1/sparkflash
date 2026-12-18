@@ -249,6 +249,15 @@ pub trait ModelSession: Send {
         0
     }
 
+    /// How many of [`Self::cached_tokens`] the last [`Self::prefill`] took from a state store
+    /// (the KV pool) and not from what the sequence held itself.
+    ///
+    /// `None`, the default, is a session with no state store: it has no such count to report,
+    /// which is not the same as a store that answered nothing.
+    fn stored_tokens(&self) -> Option<usize> {
+        None
+    }
+
     /// Says the request is over and the adapter keeps the session for a later one: whatever the
     /// sequence holds may be given up for another sequence that needs the memory, after which
     /// [`Self::reusable_prefix`] no longer names it. The default does nothing, for a session that

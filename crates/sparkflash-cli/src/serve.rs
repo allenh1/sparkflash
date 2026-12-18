@@ -2206,6 +2206,7 @@ fn finished_event_with_fabric(
                 cached_tokens: summary.cached_tokens,
                 uma_cached_tokens: summary.cached_tokens,
                 nvme_cached_tokens: 0,
+                pool_cached_tokens: None,
                 image_tokens: 0,
             },
             completion_tokens_details: CompletionTokensDetails {

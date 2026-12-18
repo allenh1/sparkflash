@@ -212,6 +212,7 @@ impl ModelBackend for PrefixBackend {
             consumed: Vec::new(),
             images: Vec::new(),
             cached: 0,
+            stored: None,
             boundary: None,
         }))
     }
@@ -225,6 +226,8 @@ struct PrefixSession {
     /// The last prompt's images, which its end (the rewind point) holds too.
     images: Vec<ImageSpan>,
     cached: usize,
+    /// What the last prompt took from the recorder's store; `None` when it has no store.
+    stored: Option<usize>,
     /// The last prompt's end, when the recorder's sessions rewind.
     boundary: Option<usize>,
 }
@@ -277,6 +280,7 @@ impl ModelSession for PrefixSession {
             let _ = gate.recv();
         }
         // A fresh sequence takes up the longest stored state its prompt goes past.
+        self.stored = (!self.recorder.stored.is_empty()).then_some(0);
         if self.consumed.is_empty()
             && !self.recorder.stored_left
             && let Some(state) = self
@@ -287,6 +291,7 @@ impl ModelSession for PrefixSession {
                 .max_by_key(|state| state.len())
         {
             self.consumed.clone_from(state);
+            self.stored = Some(state.len());
         }
         // The driver only hands a kept sequence a prompt that extends it, or one that goes past
         // its rewind point; anything else is a backend contract violation, as it is on the real
@@ -391,6 +396,10 @@ impl ModelSession for PrefixSession {
         self.cached
     }
 
+    fn stored_tokens(&self) -> Option<usize> {
+        self.stored
+    }
+
     fn park(&mut self) {
         std::thread::sleep(self.recorder.park);
     }
@@ -429,12 +438,15 @@ struct Answer {
     cached: usize,
     usage_cached: usize,
     usage_miss: usize,
+    /// The hit's two shares as the usage block reports them: this node's memory, and the pool.
+    usage_split: (usize, Option<usize>),
     text: String,
 }
 
 async fn answer(driver: &HostDriver, request: EngineRequest) -> Answer {
     let mut events = driver.generate(request);
     let (mut cached, mut usage_cached, mut usage_miss) = (None, None, None);
+    let mut usage_split = (0, None);
     let mut text = String::new();
     while let Some(event) = events.next().await {
         match event {
@@ -443,6 +455,10 @@ async fn answer(driver: &HostDriver, request: EngineRequest) -> Answer {
             EngineEvent::Finished { usage, .. } => {
                 usage_cached = Some(usage.prompt_tokens_details.cached_tokens);
                 usage_miss = Some(usage.prompt_cache_miss_tokens);
+                usage_split = (
+                    usage.prompt_tokens_details.uma_cached_tokens,
+                    usage.prompt_tokens_details.pool_cached_tokens,
+                );
             }
             _ => {}
         }
@@ -451,6 +467,7 @@ async fn answer(driver: &HostDriver, request: EngineRequest) -> Answer {
         cached: cached.expect("every request starts"),
         usage_cached: usage_cached.expect("every request finishes"),
         usage_miss: usage_miss.expect("every request finishes"),
+        usage_split,
         text,
     }
 }
@@ -510,6 +527,11 @@ async fn a_fresh_sequence_spells_its_prompt_with_a_stored_states_ids() {
         "the prompt's ids the stored ones stand for"
     );
     assert_eq!(answered.usage_miss, third.len() - 6);
+    assert_eq!(
+        answered.usage_split,
+        (0, Some(6)),
+        "the whole hit is the store's, and none of it this node's memory"
+    );
 
     // A store whose state the sequence leaves where it is costs the hit and nothing else: the
     // conversation's own spelling is forwarded whole.
@@ -525,6 +547,11 @@ async fn a_fresh_sequence_spells_its_prompt_with_a_stored_states_ids() {
         vec![vec![5, 40, 41, 41, 43, 9, 40, 41, 41, 43, 8]]
     );
     assert_eq!((answered.cached, answered.usage_cached), (0, 0));
+    assert_eq!(
+        answered.usage_split,
+        (0, Some(0)),
+        "a store that gave nothing says so"
+    );
 
     // Off, the prompt is forwarded as it was written.
     let recorder = Arc::new(Recorder {
@@ -605,6 +632,11 @@ async fn a_chat_turn_prefills_only_the_text_it_added() {
     assert_eq!(second.cached, held, "the prompt and the whole reply");
     assert_eq!(second.usage_cached, held);
     assert_eq!(second.usage_miss, next_prompt.len() - held);
+    assert_eq!(
+        second.usage_split,
+        (held, None),
+        "a serve with no store reports no pool count, and its hit is this node's memory"
+    );
 
     assert_eq!(
         recorder.prefills(),

@@ -32,6 +32,11 @@ pub struct PromptTokensDetails {
     pub uma_cached_tokens: usize,
     /// Extended breakdown: tokens restored from the NVMe 72-hour persistent Global KV store.
     pub nvme_cached_tokens: usize,
+    /// Extended breakdown: tokens resumed from the KV pool server and not from this node's own
+    /// memory. Absent from a serve with no pool, which has no such count; `uma_cached_tokens`
+    /// is then the whole hit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_cached_tokens: Option<usize>,
     /// Number of image visual tokens after 3x3 pixel-unshuffle.
     ///
     /// Never derived by division; a request with no images reports `0`.
@@ -381,6 +386,7 @@ mod tests {
                 cached_tokens: 28672,
                 uma_cached_tokens: 28672,
                 nvme_cached_tokens: 0,
+                pool_cached_tokens: None,
                 image_tokens: 0,
             },
             completion_tokens_details: CompletionTokensDetails {

@@ -1108,6 +1108,7 @@ impl MockEngine {
                 cached_tokens: plan.global_kv_cached_tokens,
                 uma_cached_tokens: plan.uma_hit_tokens,
                 nvme_cached_tokens: plan.nvme_restored_tokens,
+                pool_cached_tokens: None,
                 // The prepared spans' positions, which a vision engine reports; unprepared parts are
                 // refused by validate_request and never counted.
                 image_tokens: crate::vision::image_tokens(&request.vision),
@@ -1402,6 +1403,7 @@ mod tests {
                             cached_tokens: 0,
                             uma_cached_tokens: 0,
                             nvme_cached_tokens: 0,
+                            pool_cached_tokens: None,
                             image_tokens: 0,
                         },
                         completion_tokens_details: CompletionTokensDetails {

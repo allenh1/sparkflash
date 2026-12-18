@@ -3603,6 +3603,12 @@ fn add_prompt_usage(total: &mut OpenAiUsageWithCache, usage: &OpenAiUsageWithCac
     total.prompt_tokens_details.uma_cached_tokens += usage.prompt_tokens_details.uma_cached_tokens;
     total.prompt_tokens_details.nvme_cached_tokens +=
         usage.prompt_tokens_details.nvme_cached_tokens;
+    if let Some(pool) = usage.prompt_tokens_details.pool_cached_tokens {
+        *total
+            .prompt_tokens_details
+            .pool_cached_tokens
+            .get_or_insert(0) += pool;
+    }
     total.prompt_tokens_details.image_tokens += usage.prompt_tokens_details.image_tokens;
 }
 

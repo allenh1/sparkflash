@@ -478,6 +478,7 @@ mod tests {
                     cached_tokens: 64,
                     uma_cached_tokens: 64,
                     nvme_cached_tokens: 0,
+                    pool_cached_tokens: None,
                     image_tokens: 0,
                 },
                 completion_tokens_details: Default::default(),

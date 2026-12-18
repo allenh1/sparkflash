@@ -2235,6 +2235,7 @@ where
             fresh: true,
             fed: Vec::new(),
             kept: Kept::default(),
+            stored: None,
             run: VecDeque::new(),
             next: None,
         })
@@ -2275,6 +2276,9 @@ pub struct TickSession<W: Walk> {
     fed: Vec<u32>,
     /// What the request held after this handle's last job.
     kept: Kept,
+    /// The positions the last prompt took from the state store, past what the lane held itself.
+    /// `None` when the engine has no store that resumes.
+    stored: Option<usize>,
     /// The rest of the last decode's run, answered here while the caller feeds the token each
     /// answer chose.
     run: VecDeque<StepOutput>,
@@ -2399,6 +2403,13 @@ where
         self.fresh = false;
         self.drop_run();
         let (Resumed { state, fork }, held) = self.pooled(tokens, images);
+        // What the store's state adds to what the lane already held: the request's pool hit.
+        let stored = held.map(|held| {
+            state
+                .as_ref()
+                .map_or(0, |state| state.position.saturating_sub(held))
+        });
+        self.stored = None;
         // What this prompt forwards itself, when the engine could say what it held.
         let forwarded = held.map(|held| {
             let kept = state
@@ -2428,6 +2439,7 @@ where
             self.fed.clear();
             self.fed.extend_from_slice(tokens);
             self.next = step.next_token;
+            self.stored = stored;
         }
         answer
     }
@@ -2494,6 +2506,11 @@ where
 
     fn cached_tokens(&self) -> usize {
         self.kept.cached
+    }
+
+    fn stored_tokens(&self) -> Option<usize> {
+        // Never more than the hit the lane reports: a state the walk did not take up is no hit.
+        self.stored.map(|stored| stored.min(self.kept.cached))
     }
 
     fn park(&mut self) {

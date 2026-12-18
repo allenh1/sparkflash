@@ -511,6 +511,8 @@ struct HostSummary {
     speculation: Speculation,
     /// Prompt tokens the session already held, from [ModelSession::cached_tokens].
     cached_tokens: usize,
+    /// How many of those came from a state store, from [ModelSession::stored_tokens].
+    stored_tokens: Option<usize>,
     /// The ids the request generated, reported as [EngineEvent::TokenIds] before the finish.
     token_ids: Vec<u32>,
 }
@@ -1293,6 +1295,13 @@ fn serve_request(
         timing,
         speculation,
         cached_tokens: cached,
+        // A request that resumed its own held step prefilled nothing, so it took nothing from
+        // the store either.
+        stored_tokens: if plan.resume {
+            session.stored_tokens().map(|_| 0)
+        } else {
+            session.stored_tokens()
+        },
         token_ids: generated,
     });
     (Ok(summary), Some(step))
@@ -1482,11 +1491,14 @@ fn finished_event(prompt_tokens: usize, summary: HostSummary, fabric: &str) -> E
     let completion_tokens = summary.completion_tokens;
     let speculation = summary.speculation;
     let cached = summary.cached_tokens.min(prompt_tokens);
+    // The pool's share of the hit; the rest is what this node's own memory held.
+    let pooled = summary.stored_tokens.map(|stored| stored.min(cached));
+    let held = cached - pooled.unwrap_or(0);
     let stats = DeepSeekSparkRequestStats {
         kv_cache: PrefixMatchPlan {
             total_prompt_tokens: prompt_tokens,
             global_kv_cached_tokens: cached,
-            uma_hit_tokens: cached,
+            uma_hit_tokens: held,
             nvme_restored_tokens: 0,
             swa_tail_hit: false,
             encoder_swa_replay_tokens: 0,
@@ -1525,8 +1537,9 @@ fn finished_event(prompt_tokens: usize, summary: HostSummary, fabric: &str) -> E
             total_tokens: prompt_tokens + completion_tokens,
             prompt_tokens_details: PromptTokensDetails {
                 cached_tokens: cached,
-                uma_cached_tokens: cached,
+                uma_cached_tokens: held,
                 nvme_cached_tokens: 0,
+                pool_cached_tokens: pooled,
                 image_tokens: 0,
             },
             completion_tokens_details: CompletionTokensDetails {

@@ -568,6 +568,11 @@ fn served_sessions_fork_where_their_prompts_part() {
         let step = session.prefill(&second).expect("the prompt");
         assert_eq!(step.next_token, Some(pick(*second.last().expect("ids"))));
         assert_eq!(session.cached_tokens(), 0);
+        assert_eq!(
+            session.stored_tokens(),
+            Some(0),
+            "the store was asked and gave nothing"
+        );
         assert_eq!(store.positions(), [4 * STATE_PAGE_TOKENS, first.len()]);
         session.park();
         wait_for("the recording", || store.positions().len() == 3);
@@ -579,6 +584,7 @@ fn served_sessions_fork_where_their_prompts_part() {
     let step = session.prefill(&third).expect("the prompt");
     assert_eq!(step.next_token, Some(pick(*third.last().expect("ids"))));
     assert_eq!(session.cached_tokens(), 4 * STATE_PAGE_TOKENS);
+    assert_eq!(session.stored_tokens(), Some(4 * STATE_PAGE_TOKENS));
     assert_eq!(store.positions().len(), 3);
 }
 
@@ -655,14 +661,33 @@ fn a_served_session_records_at_its_park_and_the_next_process_resumes() {
     let step = session.prefill(&next).expect("the prompt");
     assert_eq!(step.next_token, Some(pick(*next.last().expect("ids"))));
     assert_eq!(session.cached_tokens(), 500);
+    assert_eq!(
+        session.stored_tokens(),
+        Some(500),
+        "the whole hit came from the store"
+    );
 
     // A second session of the same conversation finds the first one's lane busy and takes
     // the state from the store as well; a session with nothing in the store starts cold.
     let mut other = serve.open().expect("a session");
     other.prefill(&next).expect("the prompt");
     assert_eq!(other.cached_tokens(), 500);
+    assert_eq!(other.stored_tokens(), Some(500));
     drop(other);
     let mut cold = serve.open().expect("a session");
     cold.prefill(&ids(11, 300)).expect("the prompt");
     assert_eq!(cold.cached_tokens(), 0);
+    assert_eq!(cold.stored_tokens(), Some(0));
+
+    // The first session asked again holds the conversation itself: the hit is the lane's own
+    // memory, and none of it is the store's.
+    let mut longer = next.clone();
+    longer.extend(ids(9, 32));
+    session.prefill(&longer).expect("the prompt");
+    assert!(
+        session.cached_tokens() >= 500,
+        "{}",
+        session.cached_tokens()
+    );
+    assert_eq!(session.stored_tokens(), Some(0));
 }
