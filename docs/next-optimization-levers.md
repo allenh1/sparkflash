@@ -1482,7 +1482,7 @@ Built on `levers/p2-seam-split` (`cf4a3fa9`, binary `706d815fb546`, cubins `3d74
   the `0.5-0.8%` the kill test and the coefficient map's cost predicted. Production runs it with
   the switch on (binary `706d815fb546`; rollback: the `P1` build, `/tmp/deploy-p1-cmds.sh`).
 
-## The Night's Full Battery (`2026-12-12`, jackson)
+## The Night's Full Battery (`2026-12-12`)
 
 The deployed tip (`44f3841b`) ran the whole workspace's tests with the forward's CUDA and RDMA
 features: 217 suites passed and 9 failed.
