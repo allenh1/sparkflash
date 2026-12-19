@@ -1956,15 +1956,18 @@ impl DeviceLayer<'_> {
         // One pass over the weights, one ledger step: this is the only place a decode pass's row
         // count is known, and it is the denominator the ledger's per-kernel times divide by.
         sparkflash_kernels::cuda_driver::stage_timing_forward("decode", n);
-        let funnel_layer = std::env::var("SPARKFLASH_FUNNEL_LAYER")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .or_else(|| {
-                std::env::var_os("SPARKFLASH_FUNNEL")
-                    .is_some_and(|v| v == "1" || v == "on" || v == "true")
-                    .then_some(32)
-            })
-            .filter(|&l| l > 0);
+        static FUNNEL_LAYER: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        let funnel_layer = *FUNNEL_LAYER.get_or_init(|| {
+            std::env::var("SPARKFLASH_FUNNEL_LAYER")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .or_else(|| {
+                    std::env::var_os("SPARKFLASH_FUNNEL")
+                        .is_some_and(|v| v == "1" || v == "on" || v == "true")
+                        .then_some(32)
+                })
+                .filter(|&l| l > 0)
+        });
         let mut waited = 0.0;
         // Submit background Engram reads before layer 0 so they overlap with layer 0 GPU work
         // (including both the host dispatch and GPU execution of the first attention/MoE block).
@@ -2010,10 +2013,20 @@ impl DeviceLayer<'_> {
                 self.engram_upload(rows, &task.gather, slot, pinned)?;
             }
             self.set_seam_weights(*weights);
-            self.run_layer_rows(rows, layer, p0, current_n)?;
-            if let (Some((tail, _)), Some(split_l)) = (funnel, funnel_layer)
-                && layer == split_l
+            let will_funnel = funnel.is_some()
+                && funnel_layer == Some(layer)
                 && current_n >= 3
+                && Self::funnel_wants_flush(&active_nodes);
+            if will_funnel {
+                rows.funnel_flush_layer.set(Some(layer));
+            }
+            let layer_res = self.run_layer_rows(rows, layer, p0, current_n);
+            if will_funnel {
+                rows.funnel_flush_layer.set(None);
+            }
+            layer_res?;
+            if will_funnel
+                && let (Some((tail, _)), Some(split_l)) = (funnel, funnel_layer)
                 && let Some(kept_rel) =
                     self.funnel_step_at(rows, tail, layer, p0, current_n, &active_nodes, &kept_map)?
             {

@@ -1533,6 +1533,8 @@ pub struct MoeRoutedDevice {
     /// An f32 [tokens][5120] row the opt combine adds after the routed slots (the rank's shared
     /// expert partial), or 0 for none.
     addend: std::cell::Cell<u64>,
+    /// True when the router's stage 2 already built the hoisted OptMoePlan in `gate_out`.
+    plan_ready: std::cell::Cell<bool>,
     /// The plan's accumulator: [PLAN_STATS_BYTES] (an eight-word reserved pair, then each row-count
     /// band's `(sum of the plan's counts, number of launches)` pair), or 0 when the profile has
     /// `diagnostics.moe_plan_stats` off. [MoeRoutedDevice::read_plan_stats] reads it at drain.
@@ -1877,6 +1879,7 @@ impl MoeRoutedDevice {
                 kernels,
                 opt: None,
                 addend: std::cell::Cell::new(0),
+                plan_ready: std::cell::Cell::new(false),
                 plan_stats: stats_ptr,
                 options,
                 records: None,
@@ -1948,7 +1951,11 @@ impl MoeRoutedDevice {
         let present: Vec<usize> = (0..layers)
             .filter(|&layer| table.entry(layer, RoutedMatrix::Gate, 0).1 != 0)
             .collect();
-        let per_layer: usize = RoutedMatrix::ALL.iter().map(|&m| stride(m) * experts).sum();
+        // Gate and up scale rows are 160 bytes wide (4x compression, -14% kernel time); down scale
+        // rows are only 18 bytes wide (1 cache sector), where raw coalesced loads are both faster
+        // and save ~470 MB/rank of VRAM.
+        const RECORD_MATRICES: [RoutedMatrix; 2] = [RoutedMatrix::Gate, RoutedMatrix::Up];
+        let per_layer: usize = RECORD_MATRICES.iter().map(|&m| stride(m) * experts).sum();
         let bytes = per_layer * present.len();
         let table_bytes = table.words().len() * 8;
         let mut allocated = 0usize;
@@ -1968,7 +1975,7 @@ impl MoeRoutedDevice {
         let launch_all = |check: u64| -> Result<(), String> {
             let mut offset = 0usize;
             for &layer in &present {
-                for matrix in RoutedMatrix::ALL {
+                for matrix in RECORD_MATRICES {
                     let (rows, row_len) = shape(matrix);
                     let words = self.plan.table_word_offset(layer, matrix) * 8;
                     cuda.launch(
@@ -2019,7 +2026,7 @@ impl MoeRoutedDevice {
                 "moe_routed device: {differ} scale codes read back from the records differ from the raw planes"
             )));
         }
-        let rows: u64 = RoutedMatrix::ALL
+        let rows: u64 = RECORD_MATRICES
             .iter()
             .map(|&m| (shape(m).0 * experts * present.len()) as u64)
             .sum();
@@ -2036,6 +2043,22 @@ impl MoeRoutedDevice {
     /// Sets the f32 row the opt combine adds into the delta (0 = none). Only the opt path reads it.
     pub fn set_addend(&self, addend: u64) {
         self.addend.set(addend);
+    }
+
+    /// Marks whether the hoisted OptMoePlan in `gate_out` was already built by router stage 2.
+    pub fn set_plan_ready(&self, ready: bool) {
+        self.plan_ready.set(ready);
+    }
+
+    /// Returns `(plan_ptr, plan_max, plan_stats_ptr)` when the hoisted dedup plan buffer is ready
+    /// to be populated directly by router stage 2.
+    #[must_use]
+    pub fn hoisted_plan_target(&self) -> Option<(u64, usize, u64)> {
+        if self.opt.is_some() && self.options.dedup && !self.options.plan_in_cta {
+            Some((self.gate_out.0, DEDUP_MAX_ROWS, self.plan_stats.0))
+        } else {
+            None
+        }
     }
 
     /// True when the fused opt kernels serve this device (the only path that reads the addend).
@@ -2071,6 +2094,7 @@ impl MoeRoutedDevice {
         if tokens > 1 && rows <= DEDUP_MAX_ROWS && self.options.dedup {
             return self.run_dedup(cuda, opt, (gate, up, down), tokens_u32, rows_u32, operands);
         }
+        self.plan_ready.set(false);
         let gate_up_args = [
             gate.0,
             up.0,
@@ -2138,8 +2162,11 @@ impl MoeRoutedDevice {
         // The stage's grouping: one block builds it for the whole grid, or every block builds its
         // own when the A/B arm is on (diagnostics.moe_plan_in_cta=1). Both produce the same plan.
         let in_cta = self.options.plan_in_cta;
+        let prebuilt = self.plan_ready.replace(false);
         let plan_in = if in_cta {
             0
+        } else if prebuilt {
+            plan
         } else {
             let args: [u64; OPT_MOE_PLAN_ARGS] = [
                 operands.ids.device.0,
@@ -2196,6 +2223,7 @@ impl MoeRoutedDevice {
             rec(gate),
             rec(up),
         ];
+        let gu_threads = if use_gu_mma { 128 } else { 256 };
         cuda.launch(
             gu_kernel,
             (
@@ -2203,7 +2231,7 @@ impl MoeRoutedDevice {
                 groups,
                 1,
             ),
-            (128, 1, 1),
+            (gu_threads, 1, 1),
             &args,
         )
         .map_err(|error| format!("moe_routed dedup: gate/up: {error}"))?;
@@ -2213,11 +2241,11 @@ impl MoeRoutedDevice {
             self.codes.0,
             self.scales.0,
             self.slot_acc.0,
-            rec(down),
+            0,
         ];
+        // Two 32-column tiles per block (64 cols) for both SIMT and MMA down_dedup.
         cuda.launch(
             down_kernel,
-            // Two 32-column tiles per block (64 cols).
             ((self.plan.geometry().dim / 64) as u32, groups, 1),
             (down_threads, 1, 1),
             &down_args,

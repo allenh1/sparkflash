@@ -67,7 +67,7 @@ use sparkflash_api::VisionImage;
 use sparkflash_engine::forward::engram::HASH_SENTINEL;
 use sparkflash_kernels::cuda_driver::HostMapped;
 use sparkflash_model::speculation::{
-    DepthPolicy, ECHO_FIRST, ECHO_MOST, ECHO_SHARE_GROWTH, Echo, Echoes, Openings,
+    DepthPolicy, ECHO_FIRST, ECHO_MOST, ECHO_SHARE_GROWTH, Echo, Echoes, GlobalEchoes, Openings,
 };
 use sparkflash_model::vision::ImageSpan;
 use sparkflash_runtime::tick::{
@@ -799,6 +799,9 @@ pub(super) struct Batch<'b, 'a, 'r> {
     /// Whether decoding sequences may verify a copied continuation in the drafter's place
     /// (`speculation.echoes`).
     echoes: bool,
+    /// Cross-request deterministic n-gram memory shared identically across all ranks
+    /// (`SPARKFLASH_GLOBAL_ECHOES=0` disables).
+    global_echoes: Option<GlobalEchoes>,
     share: DecodeShare,
     /// This rank's clock for [`DecodeShare`].
     share_clock: ShareClock,
@@ -815,6 +818,170 @@ pub(super) struct Batch<'b, 'a, 'r> {
     preemptions: usize,
     /// The process's state store, when rank 0 has one ([Self::open_keep]).
     keep: Option<GroupKeep>,
+}
+
+/// D19: CPU prompt/history suffix matcher extending DSpark's linear draft chain when the tail
+/// (`[history, drafts]`) matches an earlier exact n-gram in the prompt or generated history
+/// (`SPARKFLASH_SUFFIX_SPEC=0` disables). Purely extends speculative proposals — verification
+/// remains 100% bit-exact under deterministic Gumbel-max matching.
+fn suffix_spec_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var_os("SPARKFLASH_SUFFIX_SPEC").is_some_and(|v| v == "0" || v == "off")
+    })
+}
+
+fn suffix_spec_min_match() -> usize {
+    static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("SPARKFLASH_SUFFIX_MIN_MATCH")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .map_or(6, |v| v.clamp(2, 16))
+    })
+}
+
+fn suffix_spec_max_depth() -> usize {
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("SPARKFLASH_SUFFIX_MAX_DEPTH")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .map_or(7, |v| v.clamp(1, 14))
+    })
+}
+
+fn global_echoes_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var_os("SPARKFLASH_GLOBAL_ECHOES").is_some_and(|v| v == "0" || v == "off")
+    })
+}
+
+/// Hybrid Echo-as-Tree-Branch (opt-in via `SPARKFLASH_TREE_ECHO_BRANCH=1`): when an exact n-gram
+/// echo off `history[..=pos]` disagrees with `drafts[0]`, graft up to `tree_echo_branch_len()`
+/// tokens directly off node 0 (`anchor`) into the same m16 MMA verification tile.
+fn tree_echo_branch_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("SPARKFLASH_TREE_ECHO_BRANCH")
+            .is_some_and(|v| v == "1" || v == "on" || v == "true")
+    })
+}
+
+fn tree_echo_branch_min_match() -> usize {
+    static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("SPARKFLASH_TREE_ECHO_MIN_MATCH")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .map_or(8, |v| v.clamp(4, 32))
+    })
+}
+
+fn tree_echo_branch_len() -> usize {
+    static LEN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LEN.get_or_init(|| {
+        std::env::var("SPARKFLASH_TREE_ECHO_LEN")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .map_or(4, |v| v.clamp(1, 6))
+    })
+}
+
+/// Grafts an echo continuation off root node `0` (`anchor`) into `nodes` without creating
+/// duplicate siblings, stopping at `max_nodes` or when `allow_depth(depth, next_len)` is false.
+/// Returns the number of newly added nodes.
+fn graft_echo_branch(
+    nodes: &mut Vec<super::draft::TreeNode>,
+    echo_cont: &[u32],
+    max_nodes: usize,
+    mut allow_depth: impl FnMut(usize, usize) -> bool,
+) -> usize {
+    let mut parent = 0usize;
+    let mut depth = 1usize;
+    let mut added = 0usize;
+    for &tok in echo_cont {
+        if let Some(existing) = nodes
+            .iter()
+            .position(|n| n.parent == Some(parent) && n.depth == depth && n.token == tok)
+        {
+            parent = existing;
+            depth += 1;
+            continue;
+        }
+        let next_len = nodes.len() + 1;
+        if next_len > max_nodes || !allow_depth(depth, next_len) {
+            break;
+        }
+        let idx = nodes.len();
+        nodes.push(super::draft::TreeNode {
+            token: tok,
+            parent: Some(parent),
+            depth,
+            joint_prob: 0.25,
+        });
+        parent = idx;
+        depth += 1;
+        added += 1;
+    }
+    added
+}
+
+/// Searches `history` backwards (up to the most recent 16K tokens) for the longest exact match
+/// (at least `min_match` tokens) of the suffix of `[history, drafts]` ending strictly before the
+/// end of `history`, returning `(matched_len, continuation_tokens)`.
+fn suffix_extend_matched(
+    history: &[u32],
+    drafts: &[u32],
+    max_extra: usize,
+    min_match: usize,
+) -> (usize, Vec<u32>) {
+    const TAIL_HIST: usize = 16;
+    const SCAN_WINDOW: usize = 16_384;
+    if max_extra == 0 || min_match < 2 || history.len() <= min_match {
+        return (0, Vec::new());
+    }
+    let hist_take = history.len().min(TAIL_HIST);
+    let draft_take = drafts.len().min(16);
+    let tail_len = hist_take + draft_take;
+    if tail_len < min_match {
+        return (0, Vec::new());
+    }
+    let mut tail = [0u32; 32];
+    tail[..hist_take].copy_from_slice(&history[history.len() - hist_take..]);
+    tail[hist_take..tail_len].copy_from_slice(&drafts[..draft_take]);
+    let last = tail[tail_len - 1];
+    let prev = tail[tail_len - 2];
+    let start = history.len().saturating_sub(SCAN_WINDOW).max(min_match - 1);
+    let mut best_len = min_match - 1;
+    let mut best_m = 0usize;
+    let mut m = history.len() - 2;
+    loop {
+        if history[m] == last && history[m - 1] == prev {
+            let max_l = tail_len.min(m + 1);
+            let mut len = 2usize;
+            while len < max_l && history[m - len] == tail[tail_len - 1 - len] {
+                len += 1;
+            }
+            if len > best_len {
+                best_len = len;
+                best_m = m;
+                if best_len == tail_len {
+                    break;
+                }
+            }
+        }
+        if m == start {
+            break;
+        }
+        m -= 1;
+    }
+    if best_len < min_match {
+        return (0, Vec::new());
+    }
+    let cont = &history[best_m + 1..];
+    (best_len, cont[..cont.len().min(max_extra)].to_vec())
 }
 
 impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
@@ -888,6 +1055,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 .unwrap_or(true)
                 .then(Openings::default),
             echoes: echoes_on(draft)?,
+            global_echoes: global_echoes_enabled().then(GlobalEchoes::default),
             share: decode_share_from_env(),
             share_clock: ShareClock::default(),
             tick_started: Instant::now(),
@@ -1270,6 +1438,9 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             ),
             None => None,
         };
+        if let Some(ge) = self.global_echoes.as_mut() {
+            ge.learn(&tokens, HASH_SENTINEL);
+        }
         self.seqs.push(Seq::waiting(
             id,
             tokens,
@@ -1930,6 +2101,9 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         tokens: Vec<u32>,
         out: &mut Vec<Emission>,
     ) -> Result<(), String> {
+        if let Some(ge) = self.global_echoes.as_mut() {
+            ge.learn(&self.seqs[index].tokens, HASH_SENTINEL);
+        }
         let outcome = self.end(index, finish, valid, settled)?;
         out.push(Emission {
             seq: self.seqs[index].id,
@@ -3326,7 +3500,16 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             return None;
         }
         let echoes = seq.echoes.as_mut()?;
-        let mut echo = echoes.find(&seq.tokens[..=seq.pos], most, HASH_SENTINEL)?;
+        let mut echo = echoes.find(&seq.tokens[..=seq.pos], most, HASH_SENTINEL).or_else(|| {
+            self.global_echoes.as_ref().and_then(|ge| {
+                ge.find(
+                    &seq.tokens[..=seq.pos],
+                    most,
+                    sparkflash_model::speculation::ECHO_GRAM,
+                    HASH_SENTINEL,
+                )
+            })
+        })?;
         let depth = echoes.depth(&echo, seq.policy.cost(), seq.policy.rate_tokens_per_ms());
         if depth == 0 {
             return None;
@@ -3504,9 +3687,56 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 "decode: {queued} verify rows queued for depth {depth}"
             ));
         }
-        let drafts = drafted[..depth].to_vec();
-        let token_tree = if let (true, super::draft::DraftState::DSpark(dspark)) = (
-            allow_tree && depth >= 1 && self.device.tree_eligible(rows, pos, depth, 15),
+        let dspark_depth = depth;
+        let mut drafts = drafted[..dspark_depth].to_vec();
+        let suffix_extra = if echo.is_none()
+            && suffix_spec_enabled()
+            && queued == 0
+            && !has_constraint
+            && self.exchange.is_some()
+        {
+            let cap_total = rows
+                .cap
+                .saturating_sub(1)
+                .min(self.device.max_positions.saturating_sub(pos + 1));
+            // Allow up to 10 total drafts on long (>= 16 token) exact verbatim matches;
+            // keep the tighter suffix_spec_max_depth() (default 7) for shorter matches so
+            // short boilerplate phrases do not add rejected verify rows.
+            let strong_max_total = suffix_spec_max_depth().max(10).min(cap_total);
+            let max_extra = strong_max_total.saturating_sub(dspark_depth);
+            if max_extra > 0 {
+                let min_match = suffix_spec_min_match();
+                let history = &self.seqs[index].tokens[..=pos];
+                let (local_m, local_cont) =
+                    suffix_extend_matched(history, &drafts, max_extra, min_match);
+                let global_hit = self.global_echoes.as_ref().and_then(|ge| {
+                    let h_take = history.len().min(64);
+                    let mut tail = Vec::with_capacity(h_take + drafts.len());
+                    tail.extend_from_slice(&history[history.len() - h_take..]);
+                    tail.extend_from_slice(&drafts);
+                    ge.find(&tail, max_extra, min_match, HASH_SENTINEL)
+                });
+                let (matched, mut cont) = match global_hit {
+                    Some(g) if g.matched > local_m => (g.matched, g.tokens),
+                    _ => (local_m, local_cont),
+                };
+                let allowed_total = if matched >= 16 {
+                    strong_max_total
+                } else {
+                    suffix_spec_max_depth().min(cap_total)
+                };
+                cont.truncate(allowed_total.saturating_sub(dspark_depth));
+                cont
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        let mut token_tree = if let (true, super::draft::DraftState::DSpark(dspark)) = (
+            allow_tree
+                && dspark_depth >= 1
+                && self.device.tree_eligible(rows, pos, dspark_depth, 15),
             draft,
         ) {
             let expanded = self.device.draft_tree_expand(
@@ -3514,18 +3744,132 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 dspark,
                 anchor,
                 &drafts,
-                &probs[..depth],
+                &probs[..dspark_depth],
                 &sampler,
                 pos,
             )?;
-            (expanded.nodes.len() > depth + 1).then_some(expanded)
+            (expanded.nodes.len() > dspark_depth + 1).then_some(expanded)
         } else {
             None
         };
-        let tree_view = token_tree
-            .as_ref()
-            .cloned()
-            .unwrap_or_else(|| super::draft::TokenTree::linear(anchor, &drafts, &probs[..depth]));
+        let mut suffix_extended = false;
+        if !suffix_extra.is_empty() {
+            if let Some(ref mut tree) = token_tree {
+                let mut parent = dspark_depth;
+                let base_joint = tree.nodes[dspark_depth].joint_prob;
+                for (step, &tok) in suffix_extra.iter().enumerate() {
+                    let node_depth = dspark_depth + 1 + step;
+                    let next_len = tree.nodes.len() + 1;
+                    if next_len > 15 || !self.device.tree_eligible(rows, pos, node_depth, next_len)
+                    {
+                        break;
+                    }
+                    let idx = tree.nodes.len();
+                    tree.nodes.push(super::draft::TreeNode {
+                        token: tok,
+                        parent: Some(parent),
+                        depth: node_depth,
+                        joint_prob: base_joint,
+                    });
+                    parent = idx;
+                }
+                *tree = super::draft::TokenTree::from_nodes(std::mem::take(&mut tree.nodes));
+            } else {
+                drafts.extend_from_slice(&suffix_extra);
+                depth = drafts.len();
+                suffix_extended = true;
+            }
+        }
+        // Hybrid Echo-as-Tree-Branch: if an exact >= 8-token local or global echo off `anchor`
+        // disagrees with `drafts[0]`, graft up to 4 echo tokens off node 0 into the same m16 tile.
+        if allow_tree
+            && dspark_depth >= 1
+            && queued == 0
+            && !has_constraint
+            && tree_echo_branch_enabled()
+        {
+            let cap_total = rows
+                .cap
+                .saturating_sub(1)
+                .min(self.device.max_positions.saturating_sub(pos + 1));
+            let echo_len = tree_echo_branch_len().min(cap_total);
+            let min_match = tree_echo_branch_min_match();
+            if echo_len > 0 {
+                let history = &self.seqs[index].tokens[..=pos];
+                let (local_m, local_cont) = suffix_extend_matched(history, &[], echo_len, min_match);
+                let global_hit = self.global_echoes.as_ref().and_then(|ge| {
+                    let h_take = history.len().min(64);
+                    ge.find(
+                        &history[history.len() - h_take..],
+                        echo_len,
+                        min_match,
+                        HASH_SENTINEL,
+                    )
+                });
+                let (matched, echo_cont) = match global_hit {
+                    Some(g) if g.matched > local_m => (g.matched, g.tokens),
+                    _ => (local_m, local_cont),
+                };
+                if matched >= min_match
+                    && !echo_cont.is_empty()
+                    && echo_cont[0] != drafts[0]
+                {
+                    if let Some(ref mut tree) = token_tree {
+                        let added = graft_echo_branch(
+                            &mut tree.nodes,
+                            &echo_cont,
+                            15,
+                            |node_depth, next_len| {
+                                node_depth <= cap_total
+                                    && self.device.tree_eligible(rows, pos, node_depth, next_len)
+                            },
+                        );
+                        if added > 0 {
+                            *tree =
+                                super::draft::TokenTree::from_nodes(std::mem::take(&mut tree.nodes));
+                        }
+                    } else {
+                        let trunk_depth = drafts.len();
+                        let base_nodes = trunk_depth + 1;
+                        if base_nodes < 15
+                            && self.device.tree_eligible(
+                                rows,
+                                pos,
+                                trunk_depth.max(1),
+                                base_nodes + 1,
+                            )
+                        {
+                            let mut tree = super::draft::TokenTree::linear(
+                                anchor,
+                                &drafts,
+                                &probs[..dspark_depth],
+                            );
+                            let added = graft_echo_branch(
+                                &mut tree.nodes,
+                                &echo_cont,
+                                15,
+                                |node_depth, next_len| {
+                                    node_depth <= cap_total
+                                        && self.device.tree_eligible(
+                                            rows,
+                                            pos,
+                                            node_depth.max(trunk_depth),
+                                            next_len,
+                                        )
+                                },
+                            );
+                            if added > 0 {
+                                token_tree = Some(super::draft::TokenTree::from_nodes(tree.nodes));
+                                suffix_extended = false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let tree_view = token_tree.as_ref().cloned().unwrap_or_else(|| {
+            super::draft::TokenTree::linear(anchor, &drafts, &probs[..dspark_depth])
+        });
         let verify_n = tree_view.nodes.len();
         {
             let seq = &mut self.seqs[index];
@@ -3610,16 +3954,16 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                     self.device.begin_rows_queued(rows, pos, verify_n)?;
                 }
                 Some(exchange) => {
-                    // An echo's ids are the host's; a draft's are where its chain wrote them.
-                    let ids = match echo {
-                        Some(_) => {
-                            let ids = upload_ids(&self.seqs[index].tokens[pos..pos + verify_n]);
-                            self.device
-                                .cuda
-                                .copy_htod(&Deviceptr(rows.b.row_ids), &ids)?;
-                            rows.b.row_ids
-                        }
-                        None => draft.ids(),
+                    // An echo's or suffix-extended draft's ids are the host's; a plain draft's
+                    // are where its chain wrote them.
+                    let ids = if echo.is_some() || suffix_extended {
+                        let ids = upload_ids(&self.seqs[index].tokens[pos..pos + verify_n]);
+                        self.device
+                            .cuda
+                            .copy_htod(&Deviceptr(rows.b.row_ids), &ids)?;
+                        rows.b.row_ids
+                    } else {
+                        draft.ids()
                     };
                     self.device.begin_rows_device(
                         rows,
@@ -3722,11 +4066,13 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 seq.echoed.0 += 1;
                 seq.echoed.1 += m.min(depth);
             }
-            _ => seq.policy.observe(&probs, depth, m.min(depth)),
+            _ => seq
+                .policy
+                .observe(&probs, dspark_depth, m.min(dspark_depth)),
         }
         seq.steps += 1;
         seq.accepted += m;
-        seq.reach(depth, m.min(depth));
+        seq.reach(dspark_depth, m.min(dspark_depth));
         let mut step = step_tokens;
         let emitted = seq.emitted()
             - if token_tree.is_none() {
@@ -4863,5 +5209,59 @@ mod tests {
         );
         assert_eq!(super::spec::batch_step_ms(flat, 10), flat.0 + 10.0 * flat.1);
         assert_eq!(super::spec::batch_step_ms(flat, 40), flat.0 + 40.0 * flat.1);
+    }
+
+    #[test]
+    fn suffix_extend_picks_longest_and_most_recent_match() {
+        let history = [
+            1, 10, 20, 30, 40, 99, 98, 2, 5, 10, 20, 30, 40, 50, 60, 70, 80, 3, 5, 10,
+        ];
+        let (m1, extra) = super::suffix_extend_matched(&history, &[20, 30, 40], 4, 4);
+        assert_eq!(m1, 5);
+        assert_eq!(extra, vec![50, 60, 70, 80]);
+
+        let hist2 = [1, 2, 3, 4, 100, 101, 9, 1, 2, 3, 4, 200, 201, 8, 1];
+        let (m2, extra2) = super::suffix_extend_matched(&hist2, &[2, 3, 4], 2, 4);
+        assert_eq!(m2, 4);
+        assert_eq!(extra2, vec![200, 201]);
+
+        let (m3, extra3) = super::suffix_extend_matched(&hist2, &[2, 3, 999], 2, 4);
+        assert_eq!(m3, 0);
+        assert!(extra3.is_empty());
+    }
+
+    #[test]
+    fn graft_echo_branch_adds_branch_and_dedups_existing_alt() {
+        let mut tree = super::super::draft::TokenTree::linear(10, &[20, 30, 40], &[0.9, 0.8, 0.7]);
+        let added = super::graft_echo_branch(&mut tree.nodes, &[50, 60, 70], 15, |d, n| {
+            d <= 4 && n <= 15
+        });
+        assert_eq!(added, 3);
+        assert_eq!(tree.nodes.len(), 7);
+        assert_eq!(tree.nodes[4].parent, Some(0));
+        assert_eq!(tree.nodes[4].depth, 1);
+        assert_eq!(tree.nodes[4].token, 50);
+        assert_eq!(tree.nodes[6].parent, Some(5));
+        assert_eq!(tree.nodes[6].depth, 3);
+        assert_eq!(tree.nodes[6].token, 70);
+
+        // Grafting overlapping [50, 60, 80, 90] reuses nodes 4 & 5 and only appends 80, 90.
+        let added2 =
+            super::graft_echo_branch(&mut tree.nodes, &[50, 60, 80, 90], 15, |d, n| {
+                d <= 4 && n <= 15
+            });
+        assert_eq!(added2, 2);
+        assert_eq!(tree.nodes.len(), 9);
+        assert_eq!(tree.nodes[7].parent, Some(5));
+        assert_eq!(tree.nodes[7].depth, 3);
+        assert_eq!(tree.nodes[7].token, 80);
+        assert_eq!(tree.nodes[8].parent, Some(7));
+        assert_eq!(tree.nodes[8].depth, 4);
+        assert_eq!(tree.nodes[8].token, 90);
+
+        // Respects max_nodes cap.
+        let added3 = super::graft_echo_branch(&mut tree.nodes, &[99, 100, 101], 10, |_, _| true);
+        assert_eq!(added3, 1);
+        assert_eq!(tree.nodes.len(), 10);
     }
 }

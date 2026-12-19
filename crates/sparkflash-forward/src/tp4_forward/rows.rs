@@ -151,15 +151,48 @@ fn decode_concat_enabled() -> bool {
 fn decode_concat_n16_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        std::env::var_os("SPARKFLASH_DECODE_CONCAT_N16").is_some_and(|v| v == "1" || v == "on")
+        !std::env::var_os("SPARKFLASH_DECODE_CONCAT_N16").is_some_and(|v| v == "0" || v == "off")
     })
 }
 
 fn decode_n8_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        std::env::var_os("SPARKFLASH_DECODE_N8").is_some_and(|v| v == "1" || v == "on")
+        !std::env::var_os("SPARKFLASH_DECODE_N8").is_some_and(|v| v == "0" || v == "off")
     })
+}
+
+fn parse_wave_col_step(var: &str, default: u32) -> u32 {
+    match std::env::var(var)
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok())
+    {
+        Some(8) => 8,
+        Some(16) => 16,
+        Some(32) => 32,
+        _ => default,
+    }
+}
+
+/// Column tile width (`32`, `16`, or `8`) for `wo_b` (`cols = 5120`; default `32` on GB10).
+/// Bit-identical across tile widths.
+fn decode_wob_n() -> u32 {
+    static STEP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *STEP.get_or_init(|| parse_wave_col_step("SPARKFLASH_DECODE_WOB_N", 32))
+}
+
+/// Column tile width (`32`, `16`, or `8`) for `wq_b` (`cols = 8192` / `[wq_b; indexer_wq_b]`;
+/// default `32` on GB10). Bit-identical across tile widths.
+fn decode_wqb_n() -> u32 {
+    static STEP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *STEP.get_or_init(|| parse_wave_col_step("SPARKFLASH_DECODE_WQB_N", 32))
+}
+
+/// Column tile width (`32`, `16`, or `8`) for `shared_down` (`cols = 5120`, `fp8a_f32o`;
+/// default `32` on GB10). Bit-identical across tile widths.
+fn decode_shdn_n() -> u32 {
+    static STEP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *STEP.get_or_init(|| parse_wave_col_step("SPARKFLASH_DECODE_SHDN_N", 32))
 }
 
 pub(super) fn launch_opt_rows(
@@ -280,7 +313,7 @@ pub(super) struct RowsKernels {
     prologue: Kernel,
     swiglu: Kernel,
     pub(super) swiglu_fp8: Option<Kernel>,
-    rmsnorm_quant: Option<Kernel>,
+    pub(super) rmsnorm_quant: Option<Kernel>,
     /// opt_rows_hc_pre_collapse: hc_pre_collapse_bf16 over a grid of rows in one launch.
     pub(super) hc_collapse: Kernel,
     /// D1 Speculative Token-Tree kernels (from opt_rows_sm121).
@@ -360,7 +393,6 @@ pub(super) struct FunnelScratch {
     k: FunnelKernels,
     edges: sparkflash_kernels::cuda_driver::HostMapped,
     kept_map: sparkflash_kernels::cuda_driver::HostMapped,
-    local_scores: u64,
 }
 
 /// D24's fused host-weight projections, off by default. The measured A/B/A on `.80` put the
@@ -373,6 +405,15 @@ fn rows_hostw_mr_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         std::env::var_os("SPARKFLASH_HOSTW_MR").is_some_and(|v| v == "1" || v == "on")
+    })
+}
+
+fn rows_hostw_weights_mr_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| match std::env::var("SPARKFLASH_HOSTW_WEIGHTS_MR").as_deref() {
+        Ok("1") | Ok("on") => true,
+        Ok("0") | Ok("off") => false,
+        _ => true,
     })
 }
 
@@ -583,6 +624,10 @@ pub(super) struct RowsState {
     pub(super) active_tree: Cell<Option<ActiveTree>>,
     /// D3 Mid-Network Funnel Verification scratch (decode state only).
     pub(super) funnel: Option<FunnelScratch>,
+    /// When set to `Some(layer)`, forces `ffn_post_defers` to return `false` on `layer` so that
+    /// `b.stream` holds the finished post-FFN hidden state (with no pending deferred sum or
+    /// `mixes_behind`) before `funnel_step_at` inspects and compacts active rows.
+    pub(super) funnel_flush_layer: Cell<Option<usize>>,
 }
 
 /// A grouped-query block's body on the rows path ([sparkflash_ops::roles::GqaLayer]): the shared
@@ -1967,7 +2012,6 @@ impl RowsState {
                 k: fk,
                 edges: cuda.alloc_host_mapped(32 * 8, &mut 0)?,
                 kept_map: cuda.alloc_host_mapped(R_MAX * 4, &mut 0)?,
-                local_scores: alloc(32 * 8)?,
             })
         } else {
             None
@@ -2000,6 +2044,7 @@ impl RowsState {
             tree,
             active_tree: Cell::new(None),
             funnel,
+            funnel_flush_layer: Cell::new(None),
             q_cols,
             lora_cols,
             kv_cols,
@@ -3037,32 +3082,27 @@ impl DeviceLayer<'_> {
                     let hd = seam_ring.head_dim;
                     let src_stride = (18 * hd) as u64;
                     let dst_stride = (seam_ring.rows * hd) as u64;
-                    self.cuda.launch(
-                        tree.k.commit_rows,
-                        (kv_src as u32, 1, 1),
-                        (256, 1, 1),
-                        &[
-                            tree.seam_wkv,
-                            seam_ring.wkv.0,
-                            win_orig_ptr,
-                            win_len as u64,
-                            hd as u64,
-                            src_stride,
-                            dst_stride,
-                            pos as u64,
-                            seam_ring.rows as u64,
-                            1,
-                        ],
-                    )?;
-                    if seam_ring.wgate.0 != 0 {
+                    let split_owner = split_layer.map_or(kv_src, |s| {
+                        self.kv_source_layers.partition_point(|&l| l <= s)
+                    });
+                    for (start, end, nodes_ptr) in [
+                        (0usize, split_owner, win_orig_ptr),
+                        (split_owner, kv_src, win_compact_ptr),
+                    ] {
+                        let count = end.saturating_sub(start);
+                        if count == 0 {
+                            continue;
+                        }
+                        let src_off = (start as u64) * src_stride * 4;
+                        let dst_off = (start as u64) * dst_stride * 4;
                         self.cuda.launch(
                             tree.k.commit_rows,
-                            (kv_src as u32, 1, 1),
+                            (count as u32, 1, 1),
                             (256, 1, 1),
                             &[
-                                tree.seam_wgate,
-                                seam_ring.wgate.0,
-                                win_orig_ptr,
+                                tree.seam_wkv + src_off,
+                                seam_ring.wkv.0 + dst_off,
+                                nodes_ptr,
                                 win_len as u64,
                                 hd as u64,
                                 src_stride,
@@ -3072,6 +3112,25 @@ impl DeviceLayer<'_> {
                                 1,
                             ],
                         )?;
+                        if seam_ring.wgate.0 != 0 {
+                            self.cuda.launch(
+                                tree.k.commit_rows,
+                                (count as u32, 1, 1),
+                                (256, 1, 1),
+                                &[
+                                    tree.seam_wgate + src_off,
+                                    seam_ring.wgate.0 + dst_off,
+                                    nodes_ptr,
+                                    win_len as u64,
+                                    hd as u64,
+                                    src_stride,
+                                    dst_stride,
+                                    pos as u64,
+                                    seam_ring.rows as u64,
+                                    1,
+                                ],
+                            )?;
+                        }
                     }
                     let (store_code_bytes, store_scale_bytes) =
                         super::seam_store_owner_bytes(self.max_positions)?;
@@ -3143,6 +3202,48 @@ impl DeviceLayer<'_> {
         Ok(())
     }
 
+    /// Cached D3 Mid-Network Funnel configuration (`min_rows`, `branch_margin`, `trunk_cos`).
+    fn funnel_config() -> (usize, f32, f32) {
+        static CFG: std::sync::OnceLock<(usize, f32, f32)> = std::sync::OnceLock::new();
+        *CFG.get_or_init(|| {
+            let min_rows = std::env::var("SPARKFLASH_FUNNEL_MIN_ROWS")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(6usize)
+                .max(3);
+            let branch_margin = std::env::var("SPARKFLASH_FUNNEL_BRANCH_MARGIN")
+                .ok()
+                .and_then(|s| s.parse::<f32>().ok())
+                .unwrap_or(6.0f32);
+            let trunk_cos = std::env::var("SPARKFLASH_FUNNEL_TRUNK_COS")
+                .ok()
+                .and_then(|s| s.parse::<f32>().ok())
+                .unwrap_or(-1.0f32);
+            (min_rows, branch_margin, trunk_cos)
+        })
+    }
+
+    /// Whether `funnel_step_at` will actually inspect `nodes` (so the caller should flush the
+    /// split layer's FFN post synchronously before calling `funnel_step_at`).
+    pub(super) fn funnel_wants_flush(nodes: &[super::draft::TreeNode]) -> bool {
+        let (min_rows, _branch_margin, trunk_cos) = Self::funnel_config();
+        if nodes.len() < min_rows || nodes.len() > 16 {
+            return false;
+        }
+        if trunk_cos > -1.0 {
+            return true;
+        }
+        let mut seen_parents = 0u32;
+        for node in nodes.iter().skip(1) {
+            let bit = 1u32 << (node.parent.unwrap_or(0) & 31);
+            if (seen_parents & bit) != 0 {
+                return true;
+            }
+            seen_parents |= bit;
+        }
+        false
+    }
+
     /// D3 Mid-Network Funnel Verification: scores speculative edges at `funnel_layer`, prunes
     /// dominated tree branches (or weak non-anchor suffixes if configured), compacts active row
     /// state across all TP ranks identically, and returns updated `kept_map` when compacted.
@@ -3157,24 +3258,17 @@ impl DeviceLayer<'_> {
         nodes: &[super::draft::TreeNode],
         orig_indices: &[usize],
     ) -> Result<Option<Vec<usize>>, String> {
-        let min_rows = std::env::var("SPARKFLASH_FUNNEL_MIN_ROWS")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(7usize)
-            .max(3);
-        let branch_margin = std::env::var("SPARKFLASH_FUNNEL_BRANCH_MARGIN")
-            .ok()
-            .and_then(|s| s.parse::<f32>().ok())
-            .unwrap_or(6.0f32);
-        let trunk_cos = std::env::var("SPARKFLASH_FUNNEL_TRUNK_COS")
-            .ok()
-            .and_then(|s| s.parse::<f32>().ok())
-            .unwrap_or(-1.0f32);
+        let (min_rows, branch_margin, trunk_cos) = Self::funnel_config();
         let (Some(funnel), Some((world, rank))) = (rows.funnel.as_ref(), self.device_exchange())
         else {
             return Ok(None);
         };
-        if n < min_rows || nodes.len() != n || n > 16 || self.sp_rows(rows, n).is_some() {
+        if n < min_rows
+            || nodes.len() != n
+            || n > 16
+            || self.sp_rows(rows, n).is_some()
+            || !Self::funnel_wants_flush(nodes)
+        {
             return Ok(None);
         }
         // Build edge list (parent_row, child_token) for rows 1..n (row 0 = anchor is always kept).
@@ -3195,6 +3289,9 @@ impl DeviceLayer<'_> {
         let Some(norm_w) = tail.norm_weight else {
             return Ok(None);
         };
+        let count_bf16 = n_edges * 4;
+        let gather = rows.b.argmax_gather;
+        let slot_bytes = n_edges * 8;
         self.cuda.launch(
             funnel.k.scores,
             (n_edges as u32, 1, 1),
@@ -3208,18 +3305,8 @@ impl DeviceLayer<'_> {
                 rank as u64,
                 self.hc_mult as u64,
                 u64::from(self.eps.to_bits()),
-                funnel.local_scores,
+                gather + (rank * slot_bytes) as u64,
             ],
-        )?;
-        let count_bf16 = n_edges * 4;
-        let gather = rows.b.argmax_gather;
-        let slot_bytes = n_edges * 8;
-        let mut local_bytes = vec![0u8; slot_bytes];
-        self.cuda
-            .copy_dtoh(&mut local_bytes, &Deviceptr(funnel.local_scores))?;
-        self.cuda.copy_htod(
-            &Deviceptr(gather + (rank * slot_bytes) as u64),
-            &local_bytes,
         )?;
         self.exchange_slots(gather, count_bf16, rank, "funnel edge scores")?;
         let mut all_bytes = vec![0u8; world * slot_bytes];
@@ -3272,8 +3359,12 @@ impl DeviceLayer<'_> {
         }
         self.wait_collectives()?;
         self.rows_ar_wait(rows, n)?;
-        let _pending_layer = rows.post_pending.get();
-        let sum = rows.pending_sum.get();
+        if rows.post_pending.get().is_some()
+            || rows.pending_sum.get().is_some()
+            || rows.mixes_behind.get().is_some()
+        {
+            return Err("funnel_step_at: deferred FFN post must be flushed before compaction".into());
+        }
         let map_bytes: Vec<u8> = kept_rows
             .iter()
             .flat_map(|&r| (r as u32).to_le_bytes())
@@ -3288,7 +3379,7 @@ impl DeviceLayer<'_> {
                 b.stream,
                 b.ffn_mix,
                 b.moe_reduced,
-                sum.map_or(0, |s| s.gather),
+                0,
                 b.selected,
                 b.masks,
                 funnel.kept_map.device().0,
@@ -3297,14 +3388,38 @@ impl DeviceLayer<'_> {
                 self.hc_mult as u64,
                 self.dim as u64,
                 MIX_ROWS as u64,
-                sum.map_or(0, |s| u64::from(s.world)),
+                0,
                 crate::plan::selected_stride() as u64,
                 (rows.mask_bytes / 4) as u64,
             ],
         )?;
-        // Remap active_tree descriptors (row_tab & anc) and TreeMeta to compacted indices 0..keep_n.
+        // Remap active_tree descriptors (row_tab & anc), TreeMeta, and any pre-split DSpark taps
+        // to compacted indices 0..keep_n.
         if let (Some(mut tree), Some(scratch)) = (rows.active_tree.get(), rows.tree.as_ref()) {
             let keep_n = kept_rows.len();
+            if let Some((_, taps_ptr, tap_layers)) = rows.taps.as_ref()
+                && !tap_layers.is_empty()
+                && tap_layers.iter().any(|&l| l <= layer)
+            {
+                let row_floats = tap_layers.len() * self.dim;
+                self.cuda.launch(
+                    tree.k.commit_rows,
+                    (1, 1, 1),
+                    (256, 1, 1),
+                    &[
+                        *taps_ptr,
+                        *taps_ptr,
+                        funnel.kept_map.device().0,
+                        keep_n as u64,
+                        row_floats as u64,
+                        0,
+                        0,
+                        0,
+                        1,
+                        0,
+                    ],
+                )?;
+            }
             let mut old_to_new = vec![0usize; n];
             for (new_i, &old_r) in kept_rows.iter().enumerate() {
                 old_to_new[old_r] = new_i;
@@ -3316,12 +3431,14 @@ impl DeviceLayer<'_> {
             let mut meta = scratch.meta.borrow_mut();
             let prev_orig = meta.orig_node;
             let prev_depths = meta.depths;
+            let prev_parents = meta.parents;
             for (new_y, &old_y) in kept_rows.iter().enumerate() {
                 let d = nodes[old_y].depth;
                 new_tab.push(0u64);
                 new_tab.push((tree.p0 + d) as u64);
                 meta.orig_node[new_y] = prev_orig[old_y];
                 meta.depths[new_y] = prev_depths[old_y];
+                meta.parents[new_y] = old_to_new[prev_parents[old_y]];
                 for off in 0..=d.min(15) {
                     let b_idx = (old_y * 16 + off) * 4;
                     let old_anc =
@@ -3338,7 +3455,7 @@ impl DeviceLayer<'_> {
             tree.n_nodes = keep_n;
             rows.active_tree.set(Some(tree));
         }
-        let _ = (layer, p0);
+        let _ = p0;
         Ok(Some(kept_rows))
     }
 
@@ -4871,6 +4988,7 @@ impl DeviceLayer<'_> {
                 .taps
                 .as_ref()
                 .is_some_and(|(_, _, layers)| layers.contains(&next))
+            && rows.funnel_flush_layer.get() != Some(layer)
     }
 
     /// Whether a seam of `n` rows may split its predictor by rows (decode-math Proposal 2,
@@ -5220,6 +5338,15 @@ impl DeviceLayer<'_> {
                 u64::from(f.abort_idx),
             )
         });
+        let blocks = {
+            static BLOCKS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+            *BLOCKS.get_or_init(|| {
+                std::env::var("SPARKFLASH_PREFETCH_BLOCKS")
+                    .ok()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .map_or(1, |v| v.clamp(1, 16))
+            })
+        };
         let mut args = Vec::with_capacity(12);
         for &(address, bytes) in &spans {
             args.push(address);
@@ -5227,7 +5354,23 @@ impl DeviceLayer<'_> {
         }
         args.extend([ctrl, seq, poll_mask, abort_idx]);
         self.cuda
-            .side_launch_recorded(side, rows.kernels.prefetch_l2, (1, 1, 1), (32, 1, 1), &args)
+            .side_launch_recorded(side, rows.kernels.prefetch_l2, (blocks, 1, 1), (32, 1, 1), &args)
+    }
+
+    /// Byte span of `fn_w` this rank actually reads: all 24 rows when unsplit, or only this rank's
+    /// 6 contiguous rows (`492 KB` instead of `1.97 MB`) when `P2` seam row split is active.
+    fn prefetch_fn_span(&self, rows: &RowsState, fn_base: u64, hc_width: usize) -> (u64, usize) {
+        let row_bytes = hc_width * 4;
+        if rows.kernels.seam_row_split.is_some()
+            && self.routed_geometry.world == 4
+            && MIX_ROWS.is_multiple_of(4)
+        {
+            let split_rows = MIX_ROWS / 4;
+            let off = (self.tp_rank * split_rows * row_bytes) as u64;
+            (fn_base + off, split_rows * row_bytes)
+        } else {
+            (fn_base, MIX_ROWS * row_bytes)
+        }
     }
 
     /// During the attention all-reduce: what the FFN half reads first, the FFN seam's mix weights,
@@ -5261,12 +5404,18 @@ impl DeviceLayer<'_> {
             });
         self.prefetch_l2(
             rows,
-            [(weights.ffn_fn.0, MIX_ROWS * hc_width * 4), gate, w1, w3],
+            [
+                self.prefetch_fn_span(rows, weights.ffn_fn.0, hc_width),
+                gate,
+                w1,
+                w3,
+            ],
         )
     }
 
     /// During the MoE all-reduce: what layer `layer` (the next one) reads first, its entry seam's
-    /// mix weights, wq_a and wkv, then wq_b (off under SPARKFLASH_PREFETCH_WQB=0).
+    /// mix weights, wq_a and wkv (and optionally wq_b under SPARKFLASH_PREFETCH_WQB=1; off by
+    /// default so the prefetch span stays <= 9.7 MB and does not evict fn_w + wq_a + wkv from L2).
     fn prefetch_attention(&self, rows: &RowsState, layer: usize) -> Result<(), String> {
         static WQB: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let wqb = *WQB.get_or_init(|| {
@@ -5287,7 +5436,7 @@ impl DeviceLayer<'_> {
         self.prefetch_l2(
             rows,
             [
-                (weights.attn_fn.0, MIX_ROWS * hc_width * 4),
+                self.prefetch_fn_span(rows, weights.attn_fn.0, hc_width),
                 matrix("wq_a", rows.lora_cols),
                 matrix("wkv", rows.kv_cols),
                 self.weights
@@ -6263,30 +6412,35 @@ impl DeviceLayer<'_> {
                     )
                     .map_err(|error| format!("rows {name}: {error}"));
             }
-            launch_opt_rows(
-                self.cuda,
-                OptKind::Fp8aBf16o,
-                &OptArgs {
-                    a,
-                    a_scales,
-                    w: w.0,
-                    ws: ws.0,
-                    out,
-                    cols: cols as u32,
-                    inner: inner as u32,
-                    tokens,
-                    a_tok_stride: inner as u64,
-                    out_tok_stride: cols as u64,
-                    groups: 1,
-                    a_grp_stride: 0,
-                    w_grp_stride: 0,
-                    s_grp_stride: 0,
-                    out_grp_stride: 0,
-                    k_stride_blocks: 0,
-                },
-                R_MAX,
-            )
-            .map_err(|error| format!("rows {name}: {error}"))
+            let args = OptArgs {
+                a,
+                a_scales,
+                w: w.0,
+                ws: ws.0,
+                out,
+                cols: cols as u32,
+                inner: inner as u32,
+                tokens,
+                a_tok_stride: inner as u64,
+                out_tok_stride: cols as u64,
+                groups: 1,
+                a_grp_stride: 0,
+                w_grp_stride: 0,
+                s_grp_stride: 0,
+                out_grp_stride: 0,
+                k_stride_blocks: 0,
+            };
+            if name == "wq_b"
+                && n <= 16
+                && let col_step @ (8 | 16) = decode_wqb_n()
+                && let Some(res) = sparkflash_kernels::mxfp8_gemv_launch::launch_decode_mma_wave(
+                    self.cuda, col_step, &args,
+                )
+            {
+                return res.map_err(|error| format!("rows {name}: {error}"));
+            }
+            launch_opt_rows(self.cuda, OptKind::Fp8aBf16o, &args, R_MAX)
+                .map_err(|error| format!("rows {name}: {error}"))
         };
         let lora = rows.lora_cols;
         let (act, act_scales) = if dense.is_some() {
@@ -6394,7 +6548,7 @@ impl DeviceLayer<'_> {
                     .map_err(|error| format!("rows wq_b: {error}"))?;
                 if let Some(res) = sparkflash_kernels::mxfp8_gemv_launch::launch_decode_mma_dual(
                     self.cuda,
-                    false,
+                    n <= 16 && decode_wqb_n() <= 16,
                     &sparkflash_kernels::mxfp8_gemv_launch::OptDualArgs {
                         a: b.q_codes,
                         a_scales: b.q_scales,
@@ -7998,13 +8152,13 @@ impl DeviceLayer<'_> {
             let index_cols = heads * head_dim;
             let factor = ((head_dim as f64).powf(-0.5) * (heads as f64).powf(-0.5)) as f32;
             if let (true, Some(wk)) = (
-                rows_hostw_mr_enabled() && heads == 32 && n <= 64,
+                rows_hostw_weights_mr_enabled() && heads == 32 && n <= 64,
                 rows.kernels.hostw_weights_f32,
             ) {
                 cuda.launch(
                     wk,
                     (n as u32, 1, 1),
-                    (32, 1, 1),
+                    (256, 1, 1),
                     &[
                         b.normed,
                         weights_proj.0,
@@ -9064,30 +9218,34 @@ impl DeviceLayer<'_> {
                 .map_err(|error| format!("rows wo_a: {error}"))?;
             rows.quantise_bf16(self.cuda, b.attn_lo, b.o_codes, b.o_scales, lo, n)?;
         }
-        launch_opt_rows(
-            self.cuda,
-            OptKind::Fp8aBf16o,
-            &OptArgs {
-                a: b.o_codes,
-                a_scales: b.o_scales,
-                w: wo_b.0.0,
-                ws: wo_b.1.0,
-                out: b.attn_out,
-                cols: geometry.hidden as u32,
-                inner: lo as u32,
-                tokens,
-                a_tok_stride: lo as u64,
-                out_tok_stride: geometry.hidden as u64,
-                groups: 1,
-                a_grp_stride: 0,
-                w_grp_stride: 0,
-                s_grp_stride: 0,
-                out_grp_stride: 0,
-                k_stride_blocks: 0,
-            },
-            R_MAX,
-        )
-        .map_err(|error| format!("rows wo_b: {error}"))
+        let wo_b_args = OptArgs {
+            a: b.o_codes,
+            a_scales: b.o_scales,
+            w: wo_b.0.0,
+            ws: wo_b.1.0,
+            out: b.attn_out,
+            cols: geometry.hidden as u32,
+            inner: lo as u32,
+            tokens,
+            a_tok_stride: lo as u64,
+            out_tok_stride: geometry.hidden as u64,
+            groups: 1,
+            a_grp_stride: 0,
+            w_grp_stride: 0,
+            s_grp_stride: 0,
+            out_grp_stride: 0,
+            k_stride_blocks: 0,
+        };
+        if n <= 16
+            && let col_step @ (8 | 16) = decode_wob_n()
+            && let Some(res) = sparkflash_kernels::mxfp8_gemv_launch::launch_decode_mma_wave(
+                self.cuda, col_step, &wo_b_args,
+            )
+        {
+            return res.map_err(|error| format!("rows wo_b: {error}"));
+        }
+        launch_opt_rows(self.cuda, OptKind::Fp8aBf16o, &wo_b_args, R_MAX)
+            .map_err(|error| format!("rows wo_b: {error}"))
     }
 
     /// The router and the rank-split shared expert over the rows (the fused routed experts are
@@ -9138,11 +9296,55 @@ impl DeviceLayer<'_> {
                     &[b.ffn_x, gate.0, b.scores, n as u64],
                 )?;
             }
+            static ROUTER_FUSE_PLAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let fuse_plan_enabled = *ROUTER_FUSE_PLAN.get_or_init(|| {
+                !std::env::var_os("SPARKFLASH_ROUTER_FUSE_PLAN")
+                    .is_some_and(|v| v == "0" || v == "off")
+            });
+            let vision_active = self
+                .vision
+                .as_ref()
+                .is_some_and(|v| v.current.is_some());
+            let plan_target = if fuse_plan_enabled
+                && n > 1
+                && n <= 8
+                && !vision_active
+                && self.routed_format.is_none()
+            {
+                self.moe_routed_device
+                    .as_ref()
+                    .and_then(|d| d.hoisted_plan_target())
+            } else {
+                None
+            };
+            let (plan_ptr, plan_max, plan_stats) = match plan_target {
+                Some((p, m, s)) => {
+                    if let Some(d) = self.moe_routed_device.as_ref() {
+                        d.set_plan_ready(true);
+                    }
+                    (p, m as u64, s)
+                }
+                None => {
+                    if let Some(d) = self.moe_routed_device.as_ref() {
+                        d.set_plan_ready(false);
+                    }
+                    (0, 0, 0)
+                }
+            };
             self.cuda.launch(
                 stage2,
                 (n.div_ceil(8) as u32, 1, 1),
                 (256, 1, 1),
-                &[b.scores, bias.0, b.moe_ids, b.moe_weights, n as u64],
+                &[
+                    b.scores,
+                    bias.0,
+                    b.moe_ids,
+                    b.moe_weights,
+                    n as u64,
+                    plan_ptr,
+                    plan_max,
+                    plan_stats,
+                ],
             )?;
             self.vision_route(layer, b.scores, false, b.moe_ids, b.moe_weights)?;
         } else {
@@ -9262,41 +9464,85 @@ impl DeviceLayer<'_> {
                 .map_err(|error| format!("rows shared down: {error}"))
         } else if use_shared_fp8 {
             let args = gate_up(b.ffn_codes, b.ffn_scales);
-            let n8_res = (n <= 16 && decode_n8_enabled() && local <= 576)
+            let codes_ptr = b.shared_swiglu;
+            let scales_ptr = b.shared_swiglu + (n * local).next_multiple_of(256) as u64;
+            static SHARED_FUSED_SWIGLU: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let use_fused_swiglu = n <= 8
+                && local.is_multiple_of(32)
+                && local / 32 <= R_MAX
+                && *SHARED_FUSED_SWIGLU.get_or_init(|| {
+                    !std::env::var_os("SPARKFLASH_SHARED_FUSED_SWIGLU")
+                        .is_some_and(|v| v == "0" || v == "off")
+                });
+            let fused_res = use_fused_swiglu
                 .then(|| {
-                    sparkflash_kernels::mxfp8_gemv_launch::launch_decode_mma_wave(
-                        self.cuda, 8, &args,
+                    sparkflash_kernels::mxfp8_gemv_launch::launch_decode_mma_fp8a_swiglu_fp8o(
+                        self.cuda,
+                        args.a,
+                        args.a_scales,
+                        args.w,
+                        args.ws,
+                        args.w.wrapping_add(args.w_grp_stride),
+                        args.ws.wrapping_add(args.s_grp_stride),
+                        b.shared_gate,
+                        b.seam_tickets,
+                        codes_ptr,
+                        scales_ptr,
+                        args.cols,
+                        args.inner,
+                        args.tokens,
+                        args.a_tok_stride,
+                        args.k_stride_blocks,
+                        self.swiglu_limit,
                     )
                 })
                 .flatten();
-            match n8_res {
-                Some(res) => res,
-                None => launch_opt_rows(self.cuda, OptKind::Fp8aBf16o, &args, R_MAX),
+            if let Some(res) = fused_res {
+                res.map_err(|error| format!("rows shared fused gate/up swiglu fp8: {error}"))?;
+            } else {
+                let n8_res = (n <= 16 && decode_n8_enabled() && local <= 576)
+                    .then(|| {
+                        sparkflash_kernels::mxfp8_gemv_launch::launch_decode_mma_wave(
+                            self.cuda, 8, &args,
+                        )
+                    })
+                    .flatten();
+                match n8_res {
+                    Some(res) => res,
+                    None => launch_opt_rows(self.cuda, OptKind::Fp8aBf16o, &args, R_MAX),
+                }
+                .map_err(|error| format!("rows shared gate/up: {error}"))?;
+                let total = n * local;
+                self.cuda
+                    .launch(
+                        rows.kernels.swiglu_fp8.unwrap(),
+                        (total.div_ceil(256) as u32, 1, 1),
+                        (256, 1, 1),
+                        &[
+                            b.shared_gate,
+                            b.shared_gate + (total * 2) as u64,
+                            codes_ptr,
+                            scales_ptr,
+                            u64::from(self.swiglu_limit.to_bits()),
+                            total as u64,
+                        ],
+                    )
+                    .map_err(|error| format!("rows shared swiglu fp8: {error}"))?;
             }
-            .map_err(|error| format!("rows shared gate/up: {error}"))?;
-            let codes_ptr = b.shared_swiglu;
-            let scales_ptr = b.shared_swiglu + (n * local).next_multiple_of(256) as u64;
-            let total = n * local;
-            self.cuda
-                .launch(
-                    rows.kernels.swiglu_fp8.unwrap(),
-                    (total.div_ceil(256) as u32, 1, 1),
-                    (256, 1, 1),
-                    &[
-                        b.shared_gate,
-                        b.shared_gate + (total * 2) as u64,
-                        codes_ptr,
-                        scales_ptr,
-                        u64::from(self.swiglu_limit.to_bits()),
-                        total as u64,
-                    ],
-                )
-                .map_err(|error| format!("rows shared swiglu fp8: {error}"))?;
             let fp8_down = OptArgs {
                 a: codes_ptr,
                 a_scales: scales_ptr,
                 ..down_base
             };
+            if n <= 16
+                && let col_step @ (8 | 16) = decode_shdn_n()
+                && let Some(res) =
+                    sparkflash_kernels::mxfp8_gemv_launch::launch_decode_mma_fp8a_f32o_wave(
+                        self.cuda, col_step, &fp8_down,
+                    )
+            {
+                return res.map_err(|error| format!("rows shared down fp8: {error}"));
+            }
             if n <= R_MAX
                 && let Some(res) =
                     sparkflash_kernels::mxfp8_gemv_launch::launch_decode_mma_fp8a_f32o(

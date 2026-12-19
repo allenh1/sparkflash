@@ -644,34 +644,72 @@ extern "C" __global__ void __launch_bounds__(OPT_MOE_GU_THREADS) opt_moe_plan_sm
 }
 #endif
 
-#define OPT_MOE_GD_MB 4u       // members a fold serves: a warp's 8 columns x 4 members are its 32 lanes' chains
+#define OPT_MOE_GD_THREADS 256u
+#define OPT_MOE_GD_COLS 4u
+#define OPT_MOE_GD_MB 4u       // members a fold serves: a warp's 4 columns x 4 members = 16 chains
 #define OPT_MOE_GD_MP 16u      // members per pass over the weights
 #define OPT_MOE_GD_STRIDE 36u  // a chain's 32 segment terms, padded so 8 lanes' 16-byte reads hit distinct banks
-static_assert(OPT_MOE_GD_MB * OPT_MOE_GU_COLS_PER_WARP == 32u, "one gate/up chain pair per lane");
+static_assert((OPT_MOE_GD_THREADS / 32u) * OPT_MOE_GD_COLS == 32u, "a block owns 32 columns");
+static_assert(OPT_MOE_GD_MB * OPT_MOE_GD_COLS == 16u, "16 gate/up chain pairs per warp");
 static_assert(OPT_MOE_GD_MP % OPT_MOE_GD_MB == 0u, "a pass is whole folds");
-static_assert((OPT_MOE_GU_THREADS / 32u) * 32u * OPT_MOE_GD_STRIDE >= OPT_MOE_PLAN_SCRATCH,
+static_assert((OPT_MOE_GD_THREADS / 32u) * 16u * OPT_MOE_GD_STRIDE >= OPT_MOE_PLAN_SCRATCH,
               "the plan's scratch fits in the terms");
+
+// Preloads all K_SEGS = OPT_MOE_KB / 32 two-bit scale deltas + base byte for one (col, lane) into
+// a single u32 register (bit 31 = 1 marks escaped/raw fallback, bits 0..7 = base, bits 8+2k..9+2k =
+// delta for segment k). Keeps scales out of the inner FMA loop with zero stack frame.
+#define OPT_MOE_GU_K_SEGS (OPT_MOE_KB / 32u)
+static_assert(OPT_MOE_KB % 32u == 0u && OPT_MOE_GU_K_SEGS <= 11u, "k segments fit in u32 scale word");
+
+__device__ __forceinline__ uint32_t opt_moe_pack_scales(
+    const uint8_t *__restrict__ rec, uint32_t col, uint32_t lane) {
+    if (rec == nullptr) {
+        return 0x80000000u;
+    }
+    constexpr uint32_t db = (OPT_MOE_GU_SCALE_ROW + 3u) / 4u;
+    const uint32_t base = __ldg(rec + (uint64_t)OPT_MOE_INTER * db + col);
+    if (base == OPT_MOE_REC_ESCAPE) {
+        return 0x80000000u;
+    }
+    const uint8_t *drow = rec + (uint64_t)col * db;
+    const uint32_t shift = 2u * (lane & 3u);
+    const uint32_t byte_off = lane >> 2u;
+    uint32_t packed = base;
+#pragma unroll
+    for (uint32_t k = 0u; k < OPT_MOE_GU_K_SEGS; ++k) {
+        const uint32_t d = (uint32_t(__ldg(drow + byte_off + 8u * k)) >> shift) & 3u;
+        packed |= d << (8u + 2u * k);
+    }
+    return packed;
+}
+
+__device__ __forceinline__ float opt_moe_unpack_scale(
+    uint32_t packed, const uint8_t *__restrict__ raw, uint32_t col, uint32_t block, uint32_t k_seg) {
+    const uint8_t code = (packed & 0x80000000u) == 0u
+        ? static_cast<uint8_t>((packed & 0xFFu) - ((packed >> (8u + 2u * k_seg)) & 3u))
+        : __ldg(raw + (uint64_t)col * OPT_MOE_GU_SCALE_ROW + block);
+    return spark_ue8m0_decode(code);
+}
 
 // The terms of MB members (MB <= OPT_MOE_GD_MB) for CG columns at a time: the CG * MB block partials
 // are opt_dot_halves chains, interleaved product by product so that independent fmas issue back to
 // back instead of each waiting on its predecessor. Every chain keeps its own order and roundings.
 template <uint32_t MB, uint32_t CG>
 __device__ __forceinline__ void opt_moe_gd_terms(
-    const uint4 (&w)[OPT_MOE_GU_COLS_PER_WARP], const uint8_t *__restrict__ scales,
-    const uint8_t *__restrict__ rec, uint32_t col0, uint32_t block,
+    const uint4 (&w)[OPT_MOE_GD_COLS], const uint32_t (&psc)[OPT_MOE_GD_COLS],
+    const uint8_t *__restrict__ scales, uint32_t col0, uint32_t block, uint32_t k_seg,
     const __half2_raw (&ah)[OPT_MOE_GD_MB][16], const float (&as)[OPT_MOE_GD_MB],
     float (*terms)[OPT_MOE_GD_STRIDE]) {
-    static_assert(OPT_MOE_GU_COLS_PER_WARP % CG == 0u, "whole column groups");
+    static_assert(OPT_MOE_GD_COLS % CG == 0u, "whole column groups");
     const uint32_t lane = threadIdx.x & 31u;
 #pragma unroll
-    for (uint32_t c0 = 0u; c0 < OPT_MOE_GU_COLS_PER_WARP; c0 += CG) {
+    for (uint32_t c0 = 0u; c0 < OPT_MOE_GD_COLS; c0 += CG) {
         float sw[CG];
         __half2_raw wh[CG][16];
         float p[CG][MB];
 #pragma unroll
         for (uint32_t c = 0u; c < CG; ++c) {
-            sw[c] = spark_ue8m0_decode(
-                opt_moe_scale_at(scales, rec, OPT_MOE_INTER, OPT_MOE_GU_SCALE_ROW, col0 + c0 + c, block));
+            sw[c] = opt_moe_unpack_scale(psc[c0 + c], scales, col0 + c0 + c, block, k_seg);
             opt_w_halves(w[c0 + c], wh[c]);
 #pragma unroll
             for (uint32_t m = 0u; m < MB; ++m) p[c][m] = 0.0f;
@@ -697,36 +735,36 @@ __device__ __forceinline__ void opt_moe_gd_terms(
         for (uint32_t c = 0u; c < CG; ++c) {
 #pragma unroll
             for (uint32_t m = 0u; m < MB; ++m) {
-                terms[m * OPT_MOE_GU_COLS_PER_WARP + c0 + c][lane] = __fmul_rn(__fmul_rn(p[c][m], as[m]), sw[c]);
+                terms[m * OPT_MOE_GD_COLS + c0 + c][lane] = __fmul_rn(__fmul_rn(p[c][m], as[m]), sw[c]);
             }
         }
     }
 }
 
-// A segment's terms for the 32 chains of one matrix (gate or up) and the fold of each lane's chain.
-// mb is the same for the whole block, so the dispatch does not diverge. Fewer members take more
-// columns at a time, so every form has at least four chains in flight.
+// A segment's terms for the 16 chains of one matrix (gate or up) and the fold of each lane's chain.
+// mb is the same for the whole block, so the dispatch does not diverge.
 __device__ __forceinline__ void opt_moe_gd_segment(
-    const uint4 (&w)[OPT_MOE_GU_COLS_PER_WARP], const uint8_t *__restrict__ scales,
-    const uint8_t *__restrict__ rec, uint32_t col0, uint32_t block, uint32_t mb, const __half2_raw (&ah)[OPT_MOE_GD_MB][16], const float (&as)[OPT_MOE_GD_MB],
+    const uint4 (&w)[OPT_MOE_GD_COLS], const uint32_t (&psc)[OPT_MOE_GD_COLS],
+    const uint8_t *__restrict__ scales, uint32_t col0, uint32_t block, uint32_t k_seg, uint32_t mb,
+    const __half2_raw (&ah)[OPT_MOE_GD_MB][16], const float (&as)[OPT_MOE_GD_MB],
     float (*terms)[OPT_MOE_GD_STRIDE], float &acc) {
     const uint32_t lane = threadIdx.x & 31u;
     switch (mb) {
     case 1u:
-        opt_moe_gd_terms<1u, 4u>(w, scales, rec, col0, block, ah, as, terms);
+        opt_moe_gd_terms<1u, 2u>(w, psc, scales, col0, block, k_seg, ah, as, terms);
         break;
     case 2u:
-        opt_moe_gd_terms<2u, 2u>(w, scales, rec, col0, block, ah, as, terms);
+        opt_moe_gd_terms<2u, 2u>(w, psc, scales, col0, block, k_seg, ah, as, terms);
         break;
     case 3u:
-        opt_moe_gd_terms<3u, 2u>(w, scales, rec, col0, block, ah, as, terms);
+        opt_moe_gd_terms<3u, 2u>(w, psc, scales, col0, block, k_seg, ah, as, terms);
         break;
     default:
-        opt_moe_gd_terms<4u, 2u>(w, scales, rec, col0, block, ah, as, terms);
+        opt_moe_gd_terms<4u, 2u>(w, psc, scales, col0, block, k_seg, ah, as, terms);
         break;
     }
     __syncwarp();
-    if (lane / OPT_MOE_GU_COLS_PER_WARP < mb) {
+    if (lane < 16u && lane / OPT_MOE_GD_COLS < mb) {
         const float4 *t = reinterpret_cast<const float4 *>(terms[lane]);
 #pragma unroll
         for (uint32_t j = 0u; j < 8u; ++j) {
@@ -747,8 +785,8 @@ __device__ __forceinline__ void opt_moe_gate_up_dedup_body(
     const OptMoePlan *__restrict__ plan_in, const uint64_t *__restrict__ gate_rec,
     const uint64_t *__restrict__ up_rec) {
     __shared__ OptMoePlan plan;
-    // Per warp, one matrix's 32 chains of segment terms; before that, the plan's scratch.
-    __shared__ __align__(16) float s_terms[OPT_MOE_GU_THREADS / 32u][32u][OPT_MOE_GD_STRIDE];
+    // Per warp, one matrix's 16 chains of segment terms; before that, the plan's scratch.
+    __shared__ __align__(16) float s_terms[OPT_MOE_GD_THREADS / 32u][16u][OPT_MOE_GD_STRIDE];
     __shared__ float s_val[OPT_MOE_GD_MP][32];
     if (rows > OPT_MOE_PLAN_MAX) {
         return;
@@ -794,11 +832,19 @@ __device__ __forceinline__ void opt_moe_gate_up_dedup_body(
                                             : reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(gate_rec[2u * id]));
     const uint8_t *ur = up_rec == nullptr ? nullptr
                                           : reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(up_rec[2u * id]));
-    const uint32_t col0 = blockIdx.x * 32u + warp * OPT_MOE_GU_COLS_PER_WARP;
-    // The chain pair this lane folds: member lane / 8 of each four, column lane % 8 of the warp's.
-    const uint32_t own_m = lane / OPT_MOE_GU_COLS_PER_WARP;
-    const uint32_t own_c = lane % OPT_MOE_GU_COLS_PER_WARP;
+    const uint32_t col0 = blockIdx.x * 32u + warp * OPT_MOE_GD_COLS;
+    // The chain pair this lane folds (lanes 0..15): member lane / 4 of each four, column lane % 4.
+    const uint32_t own_m = lane / OPT_MOE_GD_COLS;
+    const uint32_t own_c = lane % OPT_MOE_GD_COLS;
     float(*terms)[OPT_MOE_GD_STRIDE] = s_terms[warp];
+
+    // Hoist and pack every column's scale record deltas into one u32 register before the K-loop.
+    uint32_t gsc[OPT_MOE_GD_COLS], usc[OPT_MOE_GD_COLS];
+#pragma unroll
+    for (uint32_t c = 0u; c < OPT_MOE_GD_COLS; ++c) {
+        gsc[c] = opt_moe_pack_scales(gr, col0 + c, lane);
+        usc[c] = opt_moe_pack_scales(ur, col0 + c, lane);
+    }
 
     for (uint32_t m0 = 0u; m0 < members; m0 += OPT_MOE_GD_MP) {
         const uint32_t mp = min(OPT_MOE_GD_MP, members - m0);
@@ -810,18 +856,18 @@ __device__ __forceinline__ void opt_moe_gate_up_dedup_body(
         }
         // Segment k holds K blocks 32k .. 32k + 31, lane l block 32k + l: every lane's terms for
         // a segment go to shared memory, then each lane adds its chain's 32 in ascending block
-        // order. Segment by segment that is the reference's ascending 160-term fold. A segment's
-        // weights are read once for the pass's members, four at a time.
+        // order. Ping-pong pipeline loads wu(k) while computing wg(k) and wg(k+1) while computing
+        // wu(k), hiding LPDDR5X latency with half the weight registers of full double-buffering.
+        uint4 wg[OPT_MOE_GD_COLS], wu[OPT_MOE_GD_COLS];
+#pragma unroll
+        for (uint32_t c = 0u; c < OPT_MOE_GD_COLS; ++c) {
+            wg[c] = opt_ldg_stream(reinterpret_cast<const uint4 *>(gw + (uint64_t)(col0 + c) * OPT_MOE_GU_ROW) + lane);
+        }
 #pragma unroll 1
-        for (uint32_t k = 0u; k < 5u; ++k) {
+        for (uint32_t k = 0u; k < OPT_MOE_GU_K_SEGS; ++k) {
             const uint32_t block = lane + 32u * k;
-            uint4 wg[OPT_MOE_GU_COLS_PER_WARP], wu[OPT_MOE_GU_COLS_PER_WARP];
 #pragma unroll
-            for (uint32_t c = 0u; c < OPT_MOE_GU_COLS_PER_WARP; ++c) {
-                wg[c] = opt_ldg_stream(reinterpret_cast<const uint4 *>(gw + (uint64_t)(col0 + c) * OPT_MOE_GU_ROW) + block);
-            }
-#pragma unroll
-            for (uint32_t c = 0u; c < OPT_MOE_GU_COLS_PER_WARP; ++c) {
+            for (uint32_t c = 0u; c < OPT_MOE_GD_COLS; ++c) {
                 wu[c] = opt_ldg_stream(reinterpret_cast<const uint4 *>(uw + (uint64_t)(col0 + c) * OPT_MOE_GU_ROW) + block);
             }
 #pragma unroll
@@ -839,27 +885,37 @@ __device__ __forceinline__ void opt_moe_gate_up_dedup_body(
                             as[m] = spark_ue8m0_decode(act_scales[(uint64_t)token * OPT_MOE_GU_SCALE_ROW + block]);
                         }
                     }
-                    opt_moe_gd_segment(wg, gs, gr, col0, block, mb, ah, as, terms, accg[b]);
-                    opt_moe_gd_segment(wu, us, ur, col0, block, mb, ah, as, terms, accu[b]);
+                    opt_moe_gd_segment(wg, gsc, gs, col0, block, k, mb, ah, as, terms, accg[b]);
+                    if ((b + 1u) * OPT_MOE_GD_MB >= mp && k + 1u < OPT_MOE_GU_K_SEGS) {
+                        const uint32_t nblk = lane + 32u * (k + 1u);
+#pragma unroll
+                        for (uint32_t c = 0u; c < OPT_MOE_GD_COLS; ++c) {
+                            wg[c] = opt_ldg_stream(
+                                reinterpret_cast<const uint4 *>(gw + (uint64_t)(col0 + c) * OPT_MOE_GU_ROW) + nblk);
+                        }
+                    }
+                    opt_moe_gd_segment(wu, usc, us, col0, block, k, mb, ah, as, terms, accu[b]);
                 }
             }
         }
+        if (lane < 16u) {
 #pragma unroll
-        for (uint32_t b = 0u; b < OPT_MOE_GD_MP / OPT_MOE_GD_MB; ++b) {
-            const uint32_t m = b * OPT_MOE_GD_MB + own_m;
-            if (m < mp) {
-                const uint32_t row = p->rows[first + m0 + m];
-                const float g = __bfloat162float(__float2bfloat16_rn(accg[b]));
-                const float u = __bfloat162float(__float2bfloat16_rn(accu[b]));
-                const float clamped_gate = fminf(g, limit);
-                const float clamped_up = fminf(fmaxf(u, -limit), limit);
-                const float activated = (clamped_gate / (1.0f + __expf(-clamped_gate))) * clamped_up;
-                s_val[m][warp * OPT_MOE_GU_COLS_PER_WARP + own_c] =
-                    __bfloat162float(__float2bfloat16_rn(activated * weights[row]));
+            for (uint32_t b = 0u; b < OPT_MOE_GD_MP / OPT_MOE_GD_MB; ++b) {
+                const uint32_t m = b * OPT_MOE_GD_MB + own_m;
+                if (m < mp) {
+                    const uint32_t row = p->rows[first + m0 + m];
+                    const float g = __bfloat162float(__float2bfloat16_rn(accg[b]));
+                    const float u = __bfloat162float(__float2bfloat16_rn(accu[b]));
+                    const float clamped_gate = fminf(g, limit);
+                    const float clamped_up = fminf(fmaxf(u, -limit), limit);
+                    const float activated = (clamped_gate / (1.0f + __expf(-clamped_gate))) * clamped_up;
+                    s_val[m][warp * OPT_MOE_GD_COLS + own_c] =
+                        __bfloat162float(__float2bfloat16_rn(activated * weights[row]));
+                }
             }
         }
         __syncthreads();
-        for (uint32_t m = warp; m < mp; m += OPT_MOE_GU_THREADS / 32u) {
+        for (uint32_t m = warp; m < mp; m += OPT_MOE_GD_THREADS / 32u) {
             const uint32_t row = p->rows[first + m0 + m];
             const float value = s_val[m][lane];
             float amax = fabsf(value);
@@ -879,7 +935,7 @@ __device__ __forceinline__ void opt_moe_gate_up_dedup_body(
 }
 
 #define OPT_MOE_GATE_UP_DEDUP_ENTRY(name, TOPK)                                                    \
-    extern "C" __global__ void __launch_bounds__(OPT_MOE_GU_THREADS) name(                         \
+    extern "C" __global__ void __launch_bounds__(OPT_MOE_GD_THREADS) name(                         \
         const uint64_t *__restrict__ gate_table, const uint64_t *__restrict__ up_table,           \
         const uint32_t *__restrict__ expert_ids, const float *__restrict__ weights,               \
         const uint8_t *__restrict__ act_fp8, const uint8_t *__restrict__ act_scales,              \

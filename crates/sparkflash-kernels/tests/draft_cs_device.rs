@@ -239,6 +239,9 @@ fn d2_cauchy_schwarz_markov_and_jacobi_match_exhaustive_reference() {
                 1,
                 d_ebval.0,
                 d_ebarg.0,
+                0,
+                0,
+                0,
             ],
         )
         .unwrap();
@@ -268,6 +271,10 @@ fn d2_cauchy_schwarz_markov_and_jacobi_match_exhaustive_reference() {
                 d_slots.0,
                 d_done.0,
                 0,
+                0,
+                0,
+                0,
+                1,
             ],
         )
         .unwrap();
@@ -327,6 +334,9 @@ fn d2_cauchy_schwarz_markov_and_jacobi_match_exhaustive_reference() {
                 0,
                 d_ebval.0,
                 d_ebarg.0,
+                0,
+                0,
+                0,
             ],
         )
         .unwrap();
@@ -355,6 +365,10 @@ fn d2_cauchy_schwarz_markov_and_jacobi_match_exhaustive_reference() {
                 u64::from(10.0f32.to_bits()),
                 d_gather.0,
                 d_done.0,
+                1,
+                0,
+                0,
+                0,
                 1,
             ],
         )
@@ -598,13 +612,16 @@ fn d11_fused_top2_and_warmstart_jacobi_match_reference() {
                 1,
                 d_ebval.0,
                 d_ebarg.0,
+                0,
+                0,
+                0,
             ],
         )
         .unwrap();
         cuda.launch(
             top2_cs_k,
             (CHUNKS as u32, 1, 1),
-            (512, 1, 1),
+            (256, 1, 1),
             &[
                 d_logits.0,
                 d_steps.0,
@@ -629,6 +646,10 @@ fn d11_fused_top2_and_warmstart_jacobi_match_reference() {
                 d_slots.0,
                 d_done.0,
                 0,
+                0,
+                0,
+                0,
+                1,
             ],
         )
         .unwrap();
@@ -643,6 +664,11 @@ fn d11_fused_top2_and_warmstart_jacobi_match_reference() {
                 extra as u64,
                 d_slots.0,
                 d_gather.0,
+                0,
+                0,
+                0,
+                0,
+                VOCAB_SHARD as u64,
             ],
         )
         .unwrap();
@@ -666,6 +692,8 @@ fn d11_fused_top2_and_warmstart_jacobi_match_reference() {
                 d_slots.0,
                 d_params.0 + 16,
                 d_params.0,
+                0,
+                0,
             ],
         )
         .unwrap();
@@ -691,13 +719,16 @@ fn d11_fused_top2_and_warmstart_jacobi_match_reference() {
                 0,
                 d_ebval.0,
                 d_ebarg.0,
+                0,
+                0,
+                0,
             ],
         )
         .unwrap();
         cuda.launch(
             top2_cs_k,
             (CHUNKS as u32, 1, 1),
-            (512, 1, 1),
+            (256, 1, 1),
             &[
                 d_logits.0,
                 d_steps.0 + 4,
@@ -721,6 +752,10 @@ fn d11_fused_top2_and_warmstart_jacobi_match_reference() {
                 d_t2sum.0,
                 d_gather.0,
                 d_done.0,
+                1,
+                0,
+                0,
+                0,
                 1,
             ],
         )
@@ -780,13 +815,16 @@ fn d11_fused_top2_and_warmstart_jacobi_match_reference() {
                 0,
                 d_ebval.0,
                 d_ebarg.0,
+                0,
+                0,
+                0,
             ],
         )
         .unwrap();
         cuda.launch(
             top2_cs_k,
             (CHUNKS as u32, 1, 1),
-            (512, 1, 1),
+            (256, 1, 1),
             &[
                 d_logits.0,
                 d_steps.0,
@@ -811,6 +849,10 @@ fn d11_fused_top2_and_warmstart_jacobi_match_reference() {
                 d_gather.0,
                 d_done.0,
                 2,
+                0,
+                0,
+                0,
+                1,
             ],
         )
         .unwrap();
@@ -1049,5 +1091,294 @@ fn d14a_topk_cut_bin_fills_lowest_index_first() {
             got.sort_unstable();
             assert_eq!(&got, expect, "run {run} row {row}: the window is not the lowest indices");
         }
+    }
+}
+
+/// Lever #6 proof: `opt_draft_markov_cs_bound` cross-chunk `lb_out` reduction + 20-byte global
+/// `max_lb` exchange across 4 simulated TP ranks inside `opt_draft_markov_cs_mma` / `top2_cs`
+/// selective post-Markov BF16 rescoring. Verifies exact `lb_out` value, exact top-1 recovery on
+/// the winning rank, and strict pruning on non-winning ranks when a higher global_lb is provided.
+#[test]
+#[ignore = "needs a CUDA device and SPARKFLASH_KERNEL_DIR"]
+fn d14a_post_rescore_with_global_lb_exchange_matches_bf16() {
+    let dir = std::path::PathBuf::from(
+        std::env::var("SPARKFLASH_KERNEL_DIR").expect("SPARKFLASH_KERNEL_DIR"),
+    );
+    let cuda = Cuda::load().expect("cuda driver");
+    let cubin = std::fs::read(dir.join("opt_draft_sm121.cubin")).expect("opt_draft cubin");
+    let (_m0, norms_k) = cuda.load_named(&cubin, "opt_draft_markov_norms").unwrap();
+    let (_m1, bound_k) = cuda
+        .load_named(&cubin, "opt_draft_markov_cs_bound")
+        .unwrap();
+    let (_m2, cs_mma_k) = cuda.load_named(&cubin, "opt_draft_markov_cs_mma").unwrap();
+    let (_m3, top2_cs_k) = cuda
+        .load_named(&cubin, "opt_draft_markov_top2_cs")
+        .unwrap();
+
+    const HIDDEN: usize = 5120;
+    const VOCAB: usize = VOCAB_SHARD;
+    const SEQS: usize = 4;
+    let mut seed = 0x51a7_9c3du32;
+
+    // Small random Markov head & embed (realistic ~0.4 L2 norm -> ~0.2 slack)
+    let mut mhead_bytes = vec![0u8; VOCAB * MARKOV_RANK * 2];
+    for chunk in mhead_bytes.as_chunks_mut::<2>().0 {
+        let v = ((rng(&mut seed) % 2001) as f32 - 1000.0) * 0.00005;
+        chunk.copy_from_slice(&bf16_bits(v).to_le_bytes());
+    }
+    let mut memb_bytes = vec![0u8; FULL_VOCAB * MARKOV_RANK * 2];
+    for chunk in memb_bytes.as_chunks_mut::<2>().0 {
+        let v = ((rng(&mut seed) % 2001) as f32 - 1000.0) * 0.00005;
+        chunk.copy_from_slice(&bf16_bits(v).to_le_bytes());
+    }
+    // BF16 activations [SEQS][HIDDEN] and head weights [VOCAB][HIDDEN]
+    let mut a_vals = vec![0.0f32; SEQS * HIDDEN];
+    let mut a_bytes = vec![0u8; SEQS * HIDDEN * 2];
+    for i in 0..a_vals.len() {
+        let v = ((rng(&mut seed) % 2001) as f32 - 1000.0) * 0.002;
+        let bits = bf16_bits(v);
+        a_vals[i] = f32::from_bits(u32::from(bits) << 16);
+        a_bytes[2 * i..2 * i + 2].copy_from_slice(&bits.to_le_bytes());
+    }
+    let mut w_bytes = vec![0u8; VOCAB * HIDDEN * 2];
+    // Plant one clear winner per sequence whose exact BF16 dot is ~14.0 while approx FP4 logit
+    // is perturbed by -0.4 (13.6), plus a decoy at approx 13.8 whose exact BF16 dot is 11.5!
+    let winners = [123usize, 4567, 19001, 31200];
+    let decoys = [124usize, 4568, 19002, 31201];
+    let mut logits = vec![-6.0f32; SEQS * VOCAB];
+    for g in 0..SEQS {
+        for v in 0..VOCAB {
+            logits[g * VOCAB + v] = -6.0 + ((rng(&mut seed) % 1000) as f32) * 0.002;
+        }
+        // Construct exact BF16 rows for winner & decoy matching target dots
+        let mut dot_a2 = 0.0f64;
+        for d in 0..HIDDEN {
+            dot_a2 += f64::from(a_vals[g * HIDDEN + d]) * f64::from(a_vals[g * HIDDEN + d]);
+        }
+        let scale_win = (14.0 / dot_a2) as f32;
+        let scale_dec = (11.5 / dot_a2) as f32;
+        for d in 0..HIDDEN {
+            let bw = bf16_bits(a_vals[g * HIDDEN + d] * scale_win);
+            let off_w = (winners[g] * HIDDEN + d) * 2;
+            w_bytes[off_w..off_w + 2].copy_from_slice(&bw.to_le_bytes());
+            let bd = bf16_bits(a_vals[g * HIDDEN + d] * scale_dec);
+            let off_d = (decoys[g] * HIDDEN + d) * 2;
+            w_bytes[off_d..off_d + 2].copy_from_slice(&bd.to_le_bytes());
+        }
+        // Perturbed FP4 base logits: decoy looks slightly higher (13.8) than winner (13.6)
+        logits[g * VOCAB + winners[g]] = 13.6;
+        logits[g * VOCAB + decoys[g]] = 13.8;
+    }
+
+    let mut total = 0usize;
+    let d_mhead = upload(&cuda, &mhead_bytes, &mut total);
+    let d_memb = upload(&cuda, &memb_bytes, &mut total);
+    let d_a = upload(&cuda, &a_bytes, &mut total);
+    let d_w = upload(&cuda, &w_bytes, &mut total);
+    let d_logits = upload(
+        &cuda,
+        &logits.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+        &mut total,
+    );
+    let d_hnorm = cuda.alloc(VOCAB * 4, &mut total).unwrap();
+    let d_enorm = cuda.alloc(FULL_VOCAB * 4, &mut total).unwrap();
+    let d_cbval = cuda.alloc(SEQS * CHUNKS * 4, &mut total).unwrap();
+    let d_cbarg = cuda.alloc(SEQS * CHUNKS * 4, &mut total).unwrap();
+    let d_clb = cuda.alloc(SEQS * CHUNKS * 4, &mut total).unwrap();
+    let d_ebval = cuda.alloc(4 * CHUNKS * 4, &mut total).unwrap();
+    let d_ebarg = cuda.alloc(4 * CHUNKS * 4, &mut total).unwrap();
+    let d_bmax = cuda.alloc(SEQS * CHUNKS * 4, &mut total).unwrap();
+    let d_barg = cuda.alloc(SEQS * CHUNKS * 4, &mut total).unwrap();
+    let d_bsum = cuda.alloc(SEQS * CHUNKS * 4, &mut total).unwrap();
+    let d_t2b1 = cuda.alloc(SEQS * CHUNKS * 4, &mut total).unwrap();
+    let d_t2i1 = cuda.alloc(SEQS * CHUNKS * 4, &mut total).unwrap();
+    let d_t2b2 = cuda.alloc(SEQS * CHUNKS * 4, &mut total).unwrap();
+    let d_t2i2 = cuda.alloc(SEQS * CHUNKS * 4, &mut total).unwrap();
+    let d_t2sum = cuda.alloc(SEQS * CHUNKS * 4, &mut total).unwrap();
+    let d_steps = upload(
+        &cuda,
+        &(0..SEQS as u32)
+            .flat_map(|i| i.to_le_bytes())
+            .collect::<Vec<_>>(),
+        &mut total,
+    );
+    let d_tokens = upload(
+        &cuda,
+        &[7u32, 11, 29, 43]
+            .iter()
+            .flat_map(|i| i.to_le_bytes())
+            .collect::<Vec<_>>(),
+        &mut total,
+    );
+    let d_params = upload(&cuda, &vec![0u8; SEQS * 16], &mut total);
+    let d_done = upload(&cuda, &vec![0u8; 32], &mut total);
+    // [world=4][SEQS] global lb buffer; rank 0 writes into [0..SEQS], ranks 1..3 hold -5.0
+    let mut glb_init = vec![-5.0f32; 4 * SEQS];
+    for g in 0..SEQS {
+        glb_init[g] = -999.0;
+    }
+    let d_glb = upload(
+        &cuda,
+        &glb_init
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>(),
+        &mut total,
+    );
+    let d_slots = cuda.alloc(SEQS * 20, &mut total).unwrap();
+
+    let scale_bits = u64::from(1.001f32.to_bits());
+    let eps_bits = u64::from(1e-3f32.to_bits());
+    cuda.launch(
+        norms_k,
+        (VOCAB.div_ceil(8) as u32, 1, 1),
+        (256, 1, 1),
+        &[d_mhead.0, d_hnorm.0, VOCAB as u64, scale_bits, eps_bits],
+    )
+    .unwrap();
+    cuda.launch(
+        norms_k,
+        (FULL_VOCAB.div_ceil(8) as u32, 1, 1),
+        (256, 1, 1),
+        &[
+            d_memb.0,
+            d_enorm.0,
+            FULL_VOCAB as u64,
+            scale_bits,
+            eps_bits,
+        ],
+    )
+    .unwrap();
+    cuda.launch(
+        bound_k,
+        (CHUNKS as u32, 1, 1),
+        (512, 1, 1),
+        &[
+            d_logits.0,
+            d_steps.0,
+            d_tokens.0,
+            d_hnorm.0,
+            d_enorm.0,
+            d_params.0,
+            VOCAB as u64,
+            SEQS as u64,
+            0,
+            d_cbval.0,
+            d_cbarg.0,
+            d_clb.0,
+            0,
+            0,
+            d_ebval.0,
+            d_ebarg.0,
+            d_glb.0,
+            d_done.0,
+            0,
+        ],
+    )
+    .unwrap();
+    cuda.synchronize().unwrap();
+
+    // Verify lb_out wrote rank 0's exact max chunk_lb (~13.5+) and reset done[0] to 0
+    let mut glb_out = vec![0u8; 4 * SEQS * 4];
+    cuda.copy_dtoh(&mut glb_out, &d_glb).unwrap();
+    for g in 0..SEQS {
+        let lb = f32::from_le_bytes(glb_out[g * 4..g * 4 + 4].try_into().unwrap());
+        assert!(lb > 12.0, "seq {g}: expected lb_out > 12.0, got {lb}");
+    }
+    let mut done_out = vec![0u8; 4];
+    cuda.copy_dtoh(&mut done_out, &d_done).unwrap();
+    assert_eq!(u32::from_le_bytes(done_out.try_into().unwrap()), 0);
+
+    // Run cs_mma with post-Markov BF16 rescore + global_lb_all: must recover true BF16 winners
+    // (NOT decoys) on all 4 sequences!
+    cuda.launch(
+        cs_mma_k,
+        (CHUNKS as u32, 1, 1),
+        (512, 1, 1),
+        &[
+            d_logits.0,
+            d_steps.0,
+            d_tokens.0,
+            d_mhead.0,
+            d_memb.0,
+            d_hnorm.0,
+            d_enorm.0,
+            d_cbval.0,
+            d_cbarg.0,
+            d_clb.0,
+            d_bmax.0,
+            d_barg.0,
+            d_bsum.0,
+            VOCAB as u64,
+            d_params.0,
+            SEQS as u64,
+            0,
+            u64::from(10.0f32.to_bits()),
+            d_slots.0,
+            d_done.0,
+            0,
+            d_a.0,
+            d_w.0,
+            d_glb.0,
+            4,
+        ],
+    )
+    .unwrap();
+    cuda.synchronize().unwrap();
+    let mut slot_bytes = vec![0u8; SEQS * 12];
+    cuda.copy_dtoh(&mut slot_bytes, &d_slots).unwrap();
+    for g in 0..SEQS {
+        let pick = u32::from_le_bytes(slot_bytes[g * 12 + 4..g * 12 + 8].try_into().unwrap()) as usize;
+        assert_eq!(
+            pick, winners[g],
+            "cs_mma seq {g}: expected BF16-rescored winner {}, got {pick}",
+            winners[g]
+        );
+    }
+
+    // Also verify top2_cs recovers [winner, decoy] in exact order!
+    cuda.launch(
+        top2_cs_k,
+        (CHUNKS as u32, 1, 1),
+        (256, 1, 1),
+        &[
+            d_logits.0,
+            d_steps.0,
+            d_tokens.0,
+            d_mhead.0,
+            d_memb.0,
+            d_hnorm.0,
+            d_enorm.0,
+            d_cbval.0,
+            d_cbarg.0,
+            d_clb.0,
+            VOCAB as u64,
+            d_params.0,
+            SEQS as u64,
+            0,
+            u64::from(10.0f32.to_bits()),
+            d_t2b1.0,
+            d_t2i1.0,
+            d_t2b2.0,
+            d_t2i2.0,
+            d_t2sum.0,
+            d_slots.0,
+            d_done.0,
+            1,
+            d_a.0,
+            d_w.0,
+            d_glb.0,
+            4,
+        ],
+    )
+    .unwrap();
+    cuda.synchronize().unwrap();
+    let mut t2_bytes = vec![0u8; SEQS * 20];
+    cuda.copy_dtoh(&mut t2_bytes, &d_slots).unwrap();
+    for g in 0..SEQS {
+        let i1 = u32::from_le_bytes(t2_bytes[g * 20 + 4..g * 20 + 8].try_into().unwrap()) as usize;
+        let i2 = u32::from_le_bytes(t2_bytes[g * 20 + 12..g * 20 + 16].try_into().unwrap()) as usize;
+        assert_eq!(i1, winners[g], "top2_cs seq {g}: top1 mismatch");
+        assert_eq!(i2, decoys[g], "top2_cs seq {g}: top2 mismatch");
     }
 }

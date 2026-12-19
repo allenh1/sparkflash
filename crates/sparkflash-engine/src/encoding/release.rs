@@ -35,6 +35,11 @@ pub const V41_ENCODER_SHA256: &str =
 pub const V41_1017_ENCODER_SHA256: &str =
     "13231c592e958fb39e2af6001dae69d90e7a36b265702b9b390236fb387599e2";
 
+/// sha256 of the 1214-compatible upstream `encoding/encoding.py` (`_Prompt` span-tracking wrapper,
+/// identical prompt text to 1017).
+pub const V41_1214_ENCODER_SHA256: &str =
+    "bd194ea0bb5f65f0ceb16d9c7264edcc78e7abfee39b3722d943813626c5487f";
+
 /// A DeepSeek-V4.1 encoder release.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Release {
@@ -52,7 +57,7 @@ impl Release {
     pub fn from_sha256(digest: &str) -> Option<Self> {
         match digest {
             V41_ENCODER_SHA256 => Some(Self::V41),
-            V41_1017_ENCODER_SHA256 => Some(Self::V41_1017),
+            V41_1017_ENCODER_SHA256 | V41_1214_ENCODER_SHA256 => Some(Self::V41_1017),
             _ => None,
         }
     }

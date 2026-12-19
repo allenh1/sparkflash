@@ -276,7 +276,7 @@ pub(super) struct VisionState {
     slots: Vec<Deviceptr>,
     /// The chunk being run, between [`DeviceLayer::vision_begin`] and [`DeviceLayer::vision_end`]:
     /// its span rows in `rows` (every rank) and `table` (the tower rank).
-    current: Option<usize>,
+    pub(super) current: Option<usize>,
     /// When every rank runs the tower: the chunk's image rows as runs of consecutive chunk rows
     /// out of one encoded image, each indexing its slot's rows by `ids` (u32, `cap` of them).
     runs: Vec<ImageRun>,

@@ -454,6 +454,118 @@ impl Echoes {
     }
 }
 
+/// The gram width indexed by [`GlobalEchoes`] across requests: 6 tokens captures repeated
+/// system prompts, tool-call JSON schemas, code idioms, and multi-turn edits while keeping hash
+/// collisions rare.
+pub const GLOBAL_ECHO_GRAM: usize = 6;
+/// The rolling token history capacity of [`GlobalEchoes`] (128K tokens ≈ 512 KB per rank).
+const GLOBAL_ECHO_CAP: usize = 1 << 17;
+
+/// Cross-request deterministic n-gram memory shared identically across all TP ranks (no comms).
+///
+/// Every rank feeds the exact same admitted prompts and finished replies in identical order,
+/// separated by a `skip` sentinel so matches never bleed across request boundaries. Used as a
+/// fallback behind per-sequence [`Echoes`] (at `min_match = ECHO_GRAM`) and behind mid-draft
+/// suffix grafting (at `min_match >= GLOBAL_ECHO_GRAM`). Purely alters speculative proposals
+/// (Class D): target verification remains bit-exact.
+#[derive(Debug, Clone, Default)]
+pub struct GlobalEchoes {
+    buf: Vec<u32>,
+    ends: std::collections::HashMap<u64, u32, std::hash::BuildHasherDefault<GramHasher>>,
+}
+
+impl GlobalEchoes {
+    /// Appends `tokens` to the rolling history (terminated by `skip`) and indexes every
+    /// [`GLOBAL_ECHO_GRAM`]-gram that contains no `skip`. When the buffer exceeds
+    /// [`GLOBAL_ECHO_CAP`], compacts to the most recent half and rebuilds the index so memory
+    /// stays strictly bounded.
+    pub fn learn(&mut self, tokens: &[u32], skip: u32) {
+        if tokens.len() < GLOBAL_ECHO_GRAM {
+            return;
+        }
+        // Cap single-append size to half the buffer so one huge prompt never evicts everything.
+        let slice = if tokens.len() > GLOBAL_ECHO_CAP / 2 {
+            &tokens[tokens.len() - GLOBAL_ECHO_CAP / 2..]
+        } else {
+            tokens
+        };
+        if self.buf.len() + slice.len() + 1 > GLOBAL_ECHO_CAP {
+            let keep = GLOBAL_ECHO_CAP / 2;
+            let drop_n = self.buf.len().saturating_sub(keep);
+            self.buf.drain(..drop_n);
+            self.rebuild(skip);
+        }
+        let start = self.buf.len();
+        self.buf.extend_from_slice(slice);
+        self.buf.push(skip);
+        let end_limit = self.buf.len() - 1;
+        let first_end = (start + GLOBAL_ECHO_GRAM).min(end_limit);
+        for end in first_end..end_limit {
+            let gram = &self.buf[end - GLOBAL_ECHO_GRAM..end];
+            if !gram.contains(&skip) {
+                self.ends.insert(gram_hash(gram), end as u32);
+            }
+        }
+    }
+
+    fn rebuild(&mut self, skip: u32) {
+        self.ends.clear();
+        if self.buf.len() <= GLOBAL_ECHO_GRAM {
+            return;
+        }
+        for end in GLOBAL_ECHO_GRAM..self.buf.len() {
+            let gram = &self.buf[end - GLOBAL_ECHO_GRAM..end];
+            if !gram.contains(&skip) {
+                self.ends.insert(gram_hash(gram), end as u32);
+            }
+        }
+    }
+
+    /// Finds the latest occurrence of `tail`'s trailing [`GLOBAL_ECHO_GRAM`] tokens in the
+    /// cross-request buffer, extends backwards up to 64 tokens, and returns up to `most`
+    /// continuation tokens when `matched >= min_match` and the match is not immediately followed
+    /// by a `skip` boundary.
+    #[must_use]
+    pub fn find(&self, tail: &[u32], most: usize, min_match: usize, skip: u32) -> Option<Echo> {
+        let min_m = min_match.max(GLOBAL_ECHO_GRAM);
+        let tlen = tail.len();
+        if tlen < min_m || most == 0 || self.buf.len() <= GLOBAL_ECHO_GRAM {
+            return None;
+        }
+        let gram = &tail[tlen - GLOBAL_ECHO_GRAM..];
+        if gram.contains(&skip) {
+            return None;
+        }
+        let end = *self.ends.get(&gram_hash(gram))? as usize;
+        if end < GLOBAL_ECHO_GRAM || end >= self.buf.len() {
+            return None;
+        }
+        if self.buf[end - GLOBAL_ECHO_GRAM..end] != *gram {
+            return None;
+        }
+        let max_back = ECHO_LOOKBACK.min(end).min(tlen);
+        let matched = (GLOBAL_ECHO_GRAM..max_back)
+            .take_while(|&back| {
+                let b = self.buf[end - back - 1];
+                b != skip && b == tail[tlen - back - 1]
+            })
+            .count()
+            + GLOBAL_ECHO_GRAM;
+        if matched < min_m {
+            return None;
+        }
+        let copied: Vec<u32> = self.buf[end..self.buf.len().min(end + most)]
+            .iter()
+            .copied()
+            .take_while(|&tok| tok != skip)
+            .collect();
+        (!copied.is_empty()).then_some(Echo {
+            tokens: copied,
+            matched,
+        })
+    }
+}
+
 /// FNV-1a over a gram's tokens: the key of [Echoes]'s index, compared token by token on a hit.
 fn gram_hash(gram: &[u32]) -> u64 {
     gram.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, &token| {
@@ -724,5 +836,31 @@ mod tests {
         let chain = echoes.chain(&echo);
         assert_eq!(chain.len(), ECHO_MOST);
         assert!(chain.windows(2).all(|pair| pair[1] < pair[0]));
+    }
+
+    #[test]
+    fn global_echoes_matches_across_requests_and_respects_boundaries() {
+        let skip = u32::MAX;
+        let mut ge = GlobalEchoes::default();
+        // Request 1: [10..20] followed by [100, 101, 102]
+        let req1: Vec<u32> = (10..20).chain([100, 101, 102]).collect();
+        ge.learn(&req1, skip);
+        // Request 2 shares the 6-token suffix 14..20: recovers [100, 101, 102].
+        let tail6: Vec<u32> = (14..20).collect();
+        let hit = ge.find(&tail6, 8, GLOBAL_ECHO_GRAM, skip).expect("6-gram hit");
+        assert_eq!(hit.tokens, vec![100, 101, 102]);
+        assert_eq!(hit.matched, 6);
+        // Asking for min_match = 8 rejects a 6-token tail.
+        assert_eq!(ge.find(&tail6, 8, ECHO_GRAM, skip), None);
+        // An 8-token tail succeeds at min_match = 8 and stops cleanly at the request sentinel.
+        let tail8: Vec<u32> = (12..20).collect();
+        let hit8 = ge.find(&tail8, 8, ECHO_GRAM, skip).expect("8-gram hit");
+        assert_eq!(hit8.tokens, vec![100, 101, 102]);
+        assert_eq!(hit8.matched, 8);
+        // Request 3 updates the continuation of 12..20: latest wins, and sentinel prevents bleed.
+        let req3: Vec<u32> = (12..20).chain([200, 201]).collect();
+        ge.learn(&req3, skip);
+        let hit_new = ge.find(&tail8, 8, ECHO_GRAM, skip).expect("updated hit");
+        assert_eq!(hit_new.tokens, vec![200, 201]);
     }
 }

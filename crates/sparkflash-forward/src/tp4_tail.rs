@@ -317,6 +317,7 @@ mod device {
         modules: Vec<Module>,
         rows: Kernel,
         mma: Kernel,
+        mma_m8: Option<Kernel>,
         exact: Kernel,
         fp8_mode: bool,
         /// The codes: `[screen_tiles()][160][128][32]` int8, or E4M3 when `fp8_mode` is set.
@@ -383,6 +384,11 @@ mod device {
             } else {
                 "opt_head_screen_mma"
             })?;
+            let mma_m8 = if fp8_mode {
+                None
+            } else {
+                load("opt_head_screen_mma_m8").ok()
+            };
             let exact = load("opt_head_screen_exact")?;
             let mut alloc = |bytes: usize, what: &str| {
                 cuda.alloc(bytes, allocated)
@@ -419,6 +425,7 @@ mod device {
                 modules,
                 rows,
                 mma,
+                mma_m8,
                 exact,
                 check,
                 tally: Cell::new(ScreenTally::default()),
@@ -562,9 +569,21 @@ mod device {
                     (256, 1, 1),
                     &[hidden, self.act.0, self.meta.0],
                 )?;
+                static HEAD_SCREEN_M8: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let use_m8 = n <= 8
+                    && self.mma_m8.is_some()
+                    && *HEAD_SCREEN_M8.get_or_init(|| {
+                        !std::env::var_os("SPARKFLASH_HEAD_SCREEN_M8")
+                            .is_some_and(|v| v == "0" || v == "off")
+                    });
+                let (mma_kernel, grid_x) = if use_m8 {
+                    (self.mma_m8.unwrap(), 1u32)
+                } else {
+                    (self.mma, n.div_ceil(32) as u32)
+                };
                 cuda.launch(
-                    self.mma,
-                    (n.div_ceil(32) as u32, screen_tiles() as u32, 1),
+                    mma_kernel,
+                    (grid_x, screen_tiles() as u32, 1),
                     (256, 1, 1),
                     &[
                         self.act.0,

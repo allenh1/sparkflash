@@ -2823,6 +2823,17 @@ top_k = 6
 
 [[instance]]
 source = "opt_mma_sm121.cu"
+entry = "opt_mma_head_fp4t_m16_f32o"
+cubin = "opt_mma_sm121"
+family = "rows"
+format = "mx-fp4-row"
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_mma_sm121.cu"
 entry = "opt_mma_hostw_bf16w"
 cubin = "opt_mma_sm121"
 family = "rows"
@@ -3383,6 +3394,32 @@ top_k = 6
 [[instance]]
 source = "opt_gemv_sm121.cu"
 entry = "opt_gemv_mma_fp8a_f32o_m1"
+cubin = "opt_gemv_sm121"
+family = "rows"
+format = "mx-fp8-tiled"
+catalogue = "deepseek-rows-gemm"
+catalogue_dims = ["hidden"]
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_gemv_sm121.cu"
+entry = "opt_gemv_mma_fp8a_f32o_m1_n16"
+cubin = "opt_gemv_sm121"
+family = "rows"
+format = "mx-fp8-tiled"
+catalogue = "deepseek-rows-gemm"
+catalogue_dims = ["hidden"]
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_gemv_sm121.cu"
+entry = "opt_gemv_mma_fp8a_f32o_m1_n8"
 cubin = "opt_gemv_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
@@ -5591,6 +5628,17 @@ intermediate = 128
 [[instance]]
 source = "opt_mma_sm121.cu"
 entry = "opt_mma_head_fp4t_f32o"
+cubin = "opt_mma_sm121_s2"
+family = "rows"
+format = "mx-fp4-row"
+hidden = 4096
+experts = 64
+top_k = 4
+intermediate = 128
+
+[[instance]]
+source = "opt_mma_sm121.cu"
+entry = "opt_mma_head_fp4t_m16_f32o"
 cubin = "opt_mma_sm121_s2"
 family = "rows"
 format = "mx-fp4-row"
@@ -7976,6 +8024,17 @@ intermediate = 512
 
 [[instance]]
 source = "opt_mma_sm121.cu"
+entry = "opt_mma_head_fp4t_m16_f32o"
+cubin = "opt_mma_sm121_s2w1"
+family = "rows"
+format = "mx-fp4-row"
+hidden = 4096
+experts = 64
+top_k = 4
+intermediate = 512
+
+[[instance]]
+source = "opt_mma_sm121.cu"
 entry = "opt_mma_hostw_bf16w"
 cubin = "opt_mma_sm121_s2w1"
 family = "rows"
@@ -9658,6 +9717,17 @@ intermediate = 256
 [[instance]]
 source = "opt_mma_sm121.cu"
 entry = "opt_mma_head_fp4t_f32o"
+cubin = "opt_mma_sm121_s2w2"
+family = "rows"
+format = "mx-fp4-row"
+hidden = 4096
+experts = 64
+top_k = 4
+intermediate = 256
+
+[[instance]]
+source = "opt_mma_sm121.cu"
+entry = "opt_mma_head_fp4t_m16_f32o"
 cubin = "opt_mma_sm121_s2w2"
 family = "rows"
 format = "mx-fp4-row"
@@ -11967,6 +12037,17 @@ top_k = 8
 [[instance]]
 source = "opt_mma_sm121.cu"
 entry = "opt_mma_head_fp4t_f32o"
+cubin = "opt_mma_h4096_sm121"
+family = "rows"
+format = "mx-fp4-row"
+hidden = 4096
+intermediate = 512
+experts = 288
+top_k = 8
+
+[[instance]]
+source = "opt_mma_sm121.cu"
+entry = "opt_mma_head_fp4t_m16_f32o"
 cubin = "opt_mma_h4096_sm121"
 family = "rows"
 format = "mx-fp4-row"

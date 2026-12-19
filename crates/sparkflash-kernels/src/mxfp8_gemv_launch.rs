@@ -476,17 +476,24 @@ const OPT_DECODE_MMA_FP8Q_SYMBOLS: [&str; 2] =
 static OPT_DECODE_MMA_FP8A_F32O: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 const OPT_DECODE_MMA_FP8A_F32O_SYMBOL: &str = "opt_gemv_mma_fp8a_f32o_m1";
-static OPT_DECODE_MMA_WAVE_FUNCTIONS: [std::sync::atomic::AtomicU64; 4] = [
+static OPT_DECODE_MMA_SWIGLU_FP8O: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+const OPT_DECODE_MMA_SWIGLU_FP8O_SYMBOL: &str = "opt_gemv_mma_fp8a_swiglu_fp8o_m1";
+static OPT_DECODE_MMA_WAVE_FUNCTIONS: [std::sync::atomic::AtomicU64; 6] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
 ];
-const OPT_DECODE_MMA_WAVE_SYMBOLS: [&str; 4] = [
+const OPT_DECODE_MMA_WAVE_SYMBOLS: [&str; 6] = [
     "opt_gemv_mma_fp8a_bf16o_m1_n16",
     "opt_gemv_mma_fp8a_bf16o_m1_n8",
     "opt_gemv_mma_dual_fp8a_bf16o_m1",
     "opt_gemv_mma_dual_fp8a_bf16o_m1_n16",
+    "opt_gemv_mma_fp8a_f32o_m1_n16",
+    "opt_gemv_mma_fp8a_f32o_m1_n8",
 ];
 /// The seven-bit forms (decode-math Proposal 3, layout B, kernels/opt_gemv_sm121.cu): slots
 /// fp8a m1, fp8a f32o m1, dual m1, then the three load-time builders. Only the 32-column forms.
@@ -712,6 +719,10 @@ pub fn install_decode_mma(cuda: &Cuda, cubin: &[u8]) -> Result<Module, String> {
         OPT_DECODE_MMA_FP8A_F32O.store(k.to_raw().0, std::sync::atomic::Ordering::Release);
         let _ = m;
     }
+    if let Ok((m, k)) = cuda.load_named(cubin, OPT_DECODE_MMA_SWIGLU_FP8O_SYMBOL) {
+        OPT_DECODE_MMA_SWIGLU_FP8O.store(k.to_raw().0, std::sync::atomic::Ordering::Release);
+        let _ = m;
+    }
     for (slot, symbol) in OPT_P7_FUNCTIONS.iter().zip(OPT_P7_SYMBOLS) {
         if let Ok((m, k)) = cuda.load_named(cubin, symbol) {
             slot.store(k.to_raw().0, std::sync::atomic::Ordering::Release);
@@ -757,7 +768,98 @@ pub fn launch_decode_mma_wave(
         8 => 1,
         _ => return None,
     };
-    if !args.cols.is_multiple_of(col_step) || args.tokens == 0 || !decode_mma_installed() {
+    if !args.cols.is_multiple_of(col_step)
+        || args.tokens == 0
+        || !decode_mma_installed()
+        || (p7_whole(args)
+            && (P7_NOTING.load(std::sync::atomic::Ordering::Relaxed)
+                || p7_image(args.w, args.inner).is_some()))
+    {
+        return None;
+    }
+    let word = OPT_DECODE_MMA_WAVE_FUNCTIONS[slot].load(std::sync::atomic::Ordering::Acquire);
+    if word == 0 {
+        return None;
+    }
+    Some(cuda.launch(
+        Kernel::from_raw(word, OPT_DECODE_MMA_WAVE_SYMBOLS[slot]),
+        (args.cols / col_step, args.groups, args.tokens.div_ceil(16)),
+        (256, 1, 1),
+        &opt_words(args),
+    ))
+}
+
+/// Launch fused MXFP8 gate+up + SwiGLU + MXFP8 quantisation for decode shared expert (`tokens <= 8`).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_decode_mma_fp8a_swiglu_fp8o(
+    cuda: &Cuda,
+    a: u64,
+    a_scales: u64,
+    w1: u64,
+    ws1: u64,
+    w3: u64,
+    ws3: u64,
+    scratch: u64,
+    ticket: u64,
+    codes_out: u64,
+    scales_out: u64,
+    cols: u32,
+    inner: u32,
+    tokens: u32,
+    a_tok_stride: u64,
+    k_stride_blocks: u32,
+    limit: f32,
+) -> Option<Result<(), String>> {
+    if !cols.is_multiple_of(32) || tokens == 0 || tokens > 8 || !decode_mma_installed() {
+        return None;
+    }
+    let word = OPT_DECODE_MMA_SWIGLU_FP8O.load(std::sync::atomic::Ordering::Acquire);
+    if word == 0 {
+        return None;
+    }
+    Some(cuda.launch(
+        Kernel::from_raw(word, OPT_DECODE_MMA_SWIGLU_FP8O_SYMBOL),
+        (cols / 16, 4, 1),
+        (128, 1, 1),
+        &[
+            a,
+            a_scales,
+            w1,
+            ws1,
+            w3,
+            ws3,
+            scratch,
+            ticket,
+            codes_out,
+            scales_out,
+            u64::from(cols),
+            u64::from(inner),
+            u64::from(tokens),
+            a_tok_stride,
+            u64::from(k_stride_blocks),
+            u64::from(limit.to_bits()),
+        ],
+    ))
+}
+
+/// Launch wave-balanced `n8` or `n16` `m1` MXFP8 MMA GEMV writing f32 outputs when loaded.
+pub fn launch_decode_mma_fp8a_f32o_wave(
+    cuda: &Cuda,
+    col_step: u32,
+    args: &OptArgs,
+) -> Option<Result<(), String>> {
+    let slot = match col_step {
+        16 => 4,
+        8 => 5,
+        _ => return None,
+    };
+    if !args.cols.is_multiple_of(col_step)
+        || args.tokens == 0
+        || !fp8a_f32o_installed()
+        || (p7_whole(args)
+            && (P7_NOTING.load(std::sync::atomic::Ordering::Relaxed)
+                || p7_image(args.w, args.inner).is_some()))
+    {
         return None;
     }
     let word = OPT_DECODE_MMA_WAVE_FUNCTIONS[slot].load(std::sync::atomic::Ordering::Acquire);

@@ -588,6 +588,138 @@ extern "C" __global__ void __launch_bounds__(OM_THREADS) opt_mma_head_fp4t_f32o(
         }
     }
 }
+
+// opt_mma_head_fp4t_m16_f32o: decode-specialised (tokens <= 16) MXFP4 draft head over the exact
+//   same opt_draft_head_fp4t weight/scale layout. 32 columns/CTA, 8 split-K warps (256 threads),
+//   register-only E2M1->BF16 decode (zero shared-memory weight staging, zero __syncthreads() in
+//   the K-loop), and Split-PDL weight prefetch. Grid (ceil(cols / 32), 1, 1), 256 threads.
+extern "C" __global__ void __launch_bounds__(256) opt_mma_head_fp4t_m16_f32o(
+    const __nv_bfloat16 *__restrict__ a, const uint8_t *__restrict__ w, const uint8_t *__restrict__ ws,
+    float *__restrict__ out, const uint32_t cols, const uint32_t inner, const uint32_t tokens,
+    const uint64_t a_tok_stride, const uint64_t out_tok_stride) {
+    OPT_PDL_LAUNCH();
+    constexpr uint32_t NCOLS = 32u;
+    constexpr uint32_t NT = 4u;
+    constexpr uint32_t WARPS = 8u;
+    constexpr uint32_t DEPTH = 2u;
+    __shared__ float red[WARPS][NT * 4u][32];
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+    const uint32_t g = lane >> 2;
+    const uint32_t t = lane & 3u;
+    const uint32_t col0 = blockIdx.x * NCOLS;
+    if (col0 >= cols) {
+        OPT_PDL_WAIT();
+        return;
+    }
+    const uint32_t k_blocks = inner >> 5;
+    const uint32_t tile128 = col0 >> 7;
+    const uint32_t col_in_128 = col0 & 127u;
+    const uint8_t *w_tile = w + (uint64_t)tile128 * k_blocks * OH4_W_BYTES + (col_in_128 + g) * 16u + t * 4u;
+    const uint8_t *s_tile = ws + (uint64_t)tile128 * k_blocks * OM_BN + col_in_128 + g;
+    const __nv_bfloat16 *arow0 = a + (uint64_t)g * a_tok_stride;
+    const __nv_bfloat16 *arow1 = a + (uint64_t)(g + 8u) * a_tok_stride;
+    const bool ok0 = g < tokens;
+    const bool ok1 = (g + 8u) < tokens;
+
+    float acc[NT][4];
+#pragma unroll
+    for (uint32_t j = 0u; j < NT; ++j)
+#pragma unroll
+        for (uint32_t c = 0u; c < 4u; ++c) acc[j][c] = 0.0f;
+
+    const uint32_t mine = warp < k_blocks ? (k_blocks - warp + WARPS - 1u) / WARPS : 0u;
+    uint32_t wq[DEPTH][NT];
+    uint8_t wsc[DEPTH][NT];
+    uint32_t aq0[DEPTH][4], aq1[DEPTH][4];
+
+    auto fetch_w = [&](uint32_t d, uint32_t kb) {
+#pragma unroll
+        for (uint32_t j = 0u; j < NT; ++j) {
+            wq[d][j] = __ldcs(reinterpret_cast<const uint32_t *>(w_tile + (uint64_t)kb * OH4_W_BYTES + j * 128u));
+            wsc[d][j] = __ldg(s_tile + (uint64_t)kb * OM_BN + j * 8u);
+        }
+    };
+    auto fetch_a = [&](uint32_t d, uint32_t kb) {
+        const uint32_t kbase = kb * 32u;
+        aq0[d][0] = ok0 ? __ldg(reinterpret_cast<const uint32_t *>(arow0 + kbase + 2u * t)) : 0u;
+        aq0[d][1] = ok1 ? __ldg(reinterpret_cast<const uint32_t *>(arow1 + kbase + 2u * t)) : 0u;
+        aq0[d][2] = ok0 ? __ldg(reinterpret_cast<const uint32_t *>(arow0 + kbase + 2u * t + 8u)) : 0u;
+        aq0[d][3] = ok1 ? __ldg(reinterpret_cast<const uint32_t *>(arow1 + kbase + 2u * t + 8u)) : 0u;
+        aq1[d][0] = ok0 ? __ldg(reinterpret_cast<const uint32_t *>(arow0 + kbase + 2u * t + 16u)) : 0u;
+        aq1[d][1] = ok1 ? __ldg(reinterpret_cast<const uint32_t *>(arow1 + kbase + 2u * t + 16u)) : 0u;
+        aq1[d][2] = ok0 ? __ldg(reinterpret_cast<const uint32_t *>(arow0 + kbase + 2u * t + 24u)) : 0u;
+        aq1[d][3] = ok1 ? __ldg(reinterpret_cast<const uint32_t *>(arow1 + kbase + 2u * t + 24u)) : 0u;
+    };
+
+#pragma unroll
+    for (uint32_t d = 0u; d < DEPTH; ++d) {
+        if (d < mine) fetch_w(d, warp + d * WARPS);
+    }
+    OPT_PDL_WAIT();
+#pragma unroll
+    for (uint32_t d = 0u; d < DEPTH; ++d) {
+        if (d < mine) fetch_a(d, warp + d * WARPS);
+    }
+
+    const uint32_t qbase = lane & ~3u;
+    const uint32_t sh = t * 8u;
+    for (uint32_t i0 = 0u; i0 < mine; i0 += DEPTH) {
+#pragma unroll
+        for (uint32_t d = 0u; d < DEPTH; ++d) {
+            const uint32_t i = i0 + d;
+            if (i < mine) {
+                uint32_t ww[NT];
+                uint8_t sc[NT];
+#pragma unroll
+                for (uint32_t j = 0u; j < NT; ++j) {
+                    ww[j] = wq[d][j];
+                    sc[j] = wsc[d][j];
+                }
+                const uint32_t af0[4] = {aq0[d][0], aq0[d][1], aq0[d][2], aq0[d][3]};
+                const uint32_t af1[4] = {aq1[d][0], aq1[d][1], aq1[d][2], aq1[d][3]};
+                const uint32_t nx = i + DEPTH;
+                if (nx < mine) {
+                    fetch_w(d, warp + nx * WARPS);
+                    fetch_a(d, warp + nx * WARPS);
+                }
+#pragma unroll
+                for (uint32_t j = 0u; j < NT; ++j) {
+                    const float fsc = opt_ue8m0_f32(sc[j]);
+                    const uint32_t w0 = __shfl_sync(0xffffffffu, ww[j], qbase + 0u);
+                    const uint32_t w1 = __shfl_sync(0xffffffffu, ww[j], qbase + 1u);
+                    const uint32_t w2 = __shfl_sync(0xffffffffu, ww[j], qbase + 2u);
+                    const uint32_t w3 = __shfl_sync(0xffffffffu, ww[j], qbase + 3u);
+                    const uint32_t packed = ((w0 >> sh) & 0xffu)
+                        | (((w1 >> sh) & 0xffu) << 8)
+                        | (((w2 >> sh) & 0xffu) << 16)
+                        | (((w3 >> sh) & 0xffu) << 24);
+                    uint32_t bv[4];
+                    oba_e2m1x8(packed, fsc, bv);
+                    ob_mma(acc[j], af0, bv[0], bv[1]);
+                    ob_mma(acc[j], af1, bv[2], bv[3]);
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (uint32_t r = 0u; r < NT * 4u; ++r) red[warp][r][lane] = acc[r >> 2][r & 3u];
+    __syncthreads();
+    for (uint32_t idx = tid; idx < NT * 128u; idx += WARPS * 32u) {
+        const uint32_t r = idx >> 5;
+        const uint32_t l = idx & 31u;
+        const uint32_t row = (l >> 2) + 8u * ((r & 3u) >> 1);
+        const uint32_t col = col0 + 8u * (r >> 2) + 2u * (l & 3u) + (r & 1u);
+        if (row >= tokens || col >= cols) continue;
+        float s = 0.0f;
+#pragma unroll
+        for (uint32_t q = 0u; q < WARPS; ++q) s += red[q][r][l];
+        out[(uint64_t)row * out_tok_stride + col] = s;
+    }
+}
 // opt_mma_hostw_{bf16w, bf16w_f32o, f32w_f32o}: the host-weight GEMVs (b12x_hostw_gemv_m1's three
 //   modes: an f32 activation row against bf16 or f32 weights in the B12x tiling) over many rows.
 //   Grid (ceil(cols / 128), ceil(tokens / 128)), 256 threads. f32 weights are split like the

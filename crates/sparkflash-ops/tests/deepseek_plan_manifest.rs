@@ -243,6 +243,7 @@ fn the_plan_reproduces_the_deepseek_baseline_manifest() {
         // bytes a step, and the baseline predates them.
         ("opt_draft_head_fp4t", Part::Mtp),
         ("opt_mma_head_fp4t_f32o", Part::Mtp),
+        ("opt_mma_head_fp4t_m16_f32o", Part::Mtp),
         // The decode-math levers (2026-12-12): the index scorer on the tensor cores under an
         // exact-sum certificate (Proposal 4), and the expert scale planes rewritten as row
         // records for the dedup kernels (Proposal 1). Both are switches; the baseline predates

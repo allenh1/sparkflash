@@ -54,6 +54,30 @@ use sparkflash_kernels::mxfp8_gemv_launch::{OptArgs, OptKind, launch_opt};
 /// `/tmp/sf_d6/20261210T013627Z`, 4 ranks, 8 prompts, A/B/C/A/B/C): acceptance is identical
 /// (`2.7434` vs `2.7434` on all 8 prompts, 8/8 byte-identical text) and throughput edges up
 /// `79.47 -> 79.63 tok/s` (`+0.20%`, spread `0.01`). `SPARKFLASH_DRAFT_FUSE=0` turns both off.
+/// D14a (opt-in): selective post-Markov BF16 `<a, head_weight>` rescoring inside Cauchy-Schwarz
+/// Markov survivors paired with a 20-byte global `max_lb` exchange across TP=4 ranks so non-winning
+/// ranks prune against Rank 0's true global lower bound (`SPARKFLASH_DRAFT_HEAD_FP4_POST_RESCORE=1`).
+fn draft_fp4_post_rescore() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("SPARKFLASH_DRAFT_HEAD_FP4_POST_RESCORE").as_deref(),
+            Ok("1") | Ok("on")
+        )
+    })
+}
+
+fn draft_fp4_rescore_k() -> usize {
+    static RESCORE_K: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *RESCORE_K.get_or_init(|| {
+        std::env::var("SPARKFLASH_DRAFT_HEAD_FP4_RESCORE_K")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(64)
+            .min(128)
+    })
+}
+
 fn draft_fuse() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -154,9 +178,11 @@ pub(super) struct CsMarkovState {
     pub(super) extra_b_val: u64,
     pub(super) extra_b_arg: u64,
     pub(super) row_steps: u64,
+    pub(super) tree_steps: u64,
     pub(super) row_tokens: u64,
     pub(super) step_params: u64,
     pub(super) extra_slots: u64,
+    pub(super) jacobi_cand: u64,
     pub(super) top2_b1: u64,
     pub(super) top2_i1: u64,
     pub(super) top2_b2: u64,
@@ -253,6 +279,8 @@ pub(super) struct DraftKernels {
     /// drafter is lossy-licenced, so a coarser code per 32-value block is allowed (None in an
     /// older cubin, or with SPARKFLASH_DRAFT_HEAD_FP4=0).
     pub(super) head_fp4: Option<(Kernel, Kernel)>,
+    /// opt_mma_head_fp4t_m16_f32o: decode-specialised (tokens <= 16) register-decoded MXFP4 head.
+    pub(super) head_fp4_m16: Option<Kernel>,
     /// Exact BF16 top-K rescoring after MXFP4 head screening: `(opt_draft_logits_topk, opt_draft_logits_rescore)`.
     pub(super) head_rescore: Option<(Kernel, Kernel)>,
     pub(super) markov: Kernel,
@@ -390,6 +418,12 @@ pub(super) struct DSparkState {
     /// BF16 top-K rescoring.
     rescore_idx: u64,
     rescore_count: u64,
+    /// Last BF16 LM head weight device address seen by `draft_head_logits` (for fused post-Markov
+    /// BF16 rescoring inside `opt_draft_markov_cs_mma` / `opt_draft_markov_top2_cs`).
+    head_weight_bf16: Cell<u64>,
+    /// When set by `draft_head`, skips pre-Markov `opt_draft_logits_topk + rescore` because
+    /// post-Markov BF16 rescoring runs directly inside `cs_mma` / `top2_cs`.
+    skip_pre_rescore: Cell<bool>,
     /// The noise token's embedding row (f32), gathered once at open, and its device copy.
     pub(super) noise_row: Vec<f32>,
     pub(super) noise: u64,
@@ -614,14 +648,17 @@ impl DSparkState {
             let row_steps = alloc(MAX_SEQS * 4)?;
             let step_bytes: Vec<u8> = (0..MAX_SEQS as u32).flat_map(|s| s.to_le_bytes()).collect();
             cuda.copy_htod(&Deviceptr(row_steps), &step_bytes)?;
+            let tree_steps = alloc(MAX_SEQS * 4)?;
             let row_tokens = alloc(MAX_SEQS * 4)?;
             let step_params = alloc(MAX_SEQS * 16)?;
             let extra_slots = alloc(MAX_SEQS * 20)?;
-            let top2_b1 = alloc(MAX_SEQS * chunks * 4)?;
-            let top2_i1 = alloc(MAX_SEQS * chunks * 4)?;
-            let top2_b2 = alloc(MAX_SEQS * chunks * 4)?;
-            let top2_i2 = alloc(MAX_SEQS * chunks * 4)?;
-            let top2_sum = alloc(MAX_SEQS * chunks * 4)?;
+            let jacobi_cand = alloc(16 * (5 + 16 * 4) * 4)?;
+            let top2_chunks = chunks.max(96);
+            let top2_b1 = alloc(MAX_SEQS * top2_chunks * 4)?;
+            let top2_i1 = alloc(MAX_SEQS * top2_chunks * 4)?;
+            let top2_b2 = alloc(MAX_SEQS * top2_chunks * 4)?;
+            let top2_i2 = alloc(MAX_SEQS * top2_chunks * 4)?;
+            let top2_sum = alloc(MAX_SEQS * top2_chunks * 4)?;
             let top2_out_ids = alloc(MAX_SEQS * 8)?;
             let top2_out_probs = alloc(MAX_SEQS * 8)?;
             let status = cuda.alloc_host_mapped(16, &mut 0)?;
@@ -656,9 +693,11 @@ impl DSparkState {
                 extra_b_val,
                 extra_b_arg,
                 row_steps,
+                tree_steps,
                 row_tokens,
                 step_params,
                 extra_slots,
+                jacobi_cand,
                 top2_b1,
                 top2_i1,
                 top2_b2,
@@ -719,6 +758,8 @@ impl DSparkState {
             head_fp4_ready: Cell::new(false),
             rescore_idx,
             rescore_count,
+            head_weight_bf16: Cell::new(0),
+            skip_pre_rescore: Cell::new(false),
             gathers: Cell::new(0),
             dense_bf16: false,
             dfly2: None,
@@ -809,6 +850,8 @@ impl DSparkState {
             head_fp4_ready: Cell::new(false),
             rescore_idx: 0,
             rescore_count: 0,
+            head_weight_bf16: Cell::new(0),
+            skip_pre_rescore: Cell::new(false),
             gathers: Cell::new(0),
             dense_bf16: true,
             dfly2: Some(Box::new(read)),
@@ -959,6 +1002,11 @@ fn load_draft_kernels(
         } else {
             None
         };
+    let head_fp4_m16 = if head_fp4.is_some() {
+        load("opt_mma_sm121.cubin", "opt_mma_head_fp4t_m16_f32o").ok()
+    } else {
+        None
+    };
     let head_rescore = head_rescore.filter(|_| head_fp4.is_some());
     let markov = load("opt_draft_sm121.cubin", "opt_draft_markov")?;
     let fold_prob = load("opt_draft_sm121.cubin", "opt_draft_fold_prob")?;
@@ -1086,6 +1134,7 @@ fn load_draft_kernels(
         logits_mma,
         head_tiled,
         head_fp4,
+        head_fp4_m16,
         head_rescore,
         markov,
         fold_prob,
@@ -2358,57 +2407,91 @@ impl DeviceLayer<'_> {
                     1,
                 )?;
             }
-            for (w, out, cols, what) in [
-                (stage.wq_a, b.q_lora, lora, "wq_a"),
-                (stage.wkv, b.kv_latent, latent, "wkv"),
-            ] {
-                if let Some(route) = draft.dense.as_ref() {
-                    self.draft_dense(
-                        route,
-                        DenseIo::new(RowForm::F32, RowForm::Bf16),
-                        w,
-                        (b.normed, dim),
-                        (out, cols),
-                        (cols, dim),
-                        n,
-                        DenseGroups::ONE,
-                    )
-                } else {
-                    self.draft_gemv(
-                        OptKind::Fp8aBf16o,
-                        b.act_codes,
-                        b.act_scales,
-                        w,
-                        out,
-                        cols,
-                        dim,
-                        n,
-                    )
+            let dual_qkv_ran = if draft_fuse()
+                && draft.dense.is_none()
+                && n <= R_MAX
+                && lora.is_multiple_of(32)
+                && latent.is_multiple_of(32)
+            {
+                match sparkflash_kernels::mxfp8_gemv_launch::launch_decode_mma_dual(
+                    self.cuda,
+                    n <= 16,
+                    &sparkflash_kernels::mxfp8_gemv_launch::OptDualArgs {
+                        a: b.act_codes,
+                        a_scales: b.act_scales,
+                        w0: stage.wq_a.0,
+                        ws0: stage.wq_a.1,
+                        out0: b.q_lora,
+                        w1: stage.wkv.0,
+                        ws1: stage.wkv.1,
+                        out1: b.kv_latent,
+                        cols0: lora as u32,
+                        cols1: latent as u32,
+                        inner: dim as u32,
+                        tokens: n as u32,
+                        a_tok_stride: dim as u64,
+                    },
+                ) {
+                    Some(res) => {
+                        res.map_err(|error| format!("draft [wq_a; wkv]: {error}"))?;
+                        true
+                    }
+                    None => false,
                 }
-                .map_err(|error| format!("draft {what}: {error}"))?;
-            }
-            self.row_norm(
-                span(b.q_lora, n * lora * 2),
-                span(stage.q_norm, lora * 2),
-                span(b.q_normed, n * lora * 2),
-                n as u32,
-                lora as u32,
-                0,
-                d as u64,
-            )?;
-            if let Some(route) = draft.dense.as_ref() {
-                self.draft_dense(
-                    route,
-                    DenseIo::new(RowForm::Bf16, RowForm::Bf16),
-                    stage.wq_b,
-                    (b.q_normed, lora),
-                    (b.q, q_cols),
-                    (q_cols, lora),
-                    n,
-                    DenseGroups::ONE,
-                )
             } else {
-                rows.quantise_bf16(self.cuda, b.q_normed, b.q_codes, b.q_scales, lora, n)?;
+                false
+            };
+            if !dual_qkv_ran {
+                for (w, out, cols, what) in [
+                    (stage.wq_a, b.q_lora, lora, "wq_a"),
+                    (stage.wkv, b.kv_latent, latent, "wkv"),
+                ] {
+                    if let Some(route) = draft.dense.as_ref() {
+                        self.draft_dense(
+                            route,
+                            DenseIo::new(RowForm::F32, RowForm::Bf16),
+                            w,
+                            (b.normed, dim),
+                            (out, cols),
+                            (cols, dim),
+                            n,
+                            DenseGroups::ONE,
+                        )
+                    } else {
+                        self.draft_gemv(
+                            OptKind::Fp8aBf16o,
+                            b.act_codes,
+                            b.act_scales,
+                            w,
+                            out,
+                            cols,
+                            dim,
+                            n,
+                        )
+                    }
+                    .map_err(|error| format!("draft {what}: {error}"))?;
+                }
+            }
+            if draft_fuse()
+                && draft.dense.is_none()
+                && lora.is_multiple_of(32)
+                && let Some(rmsnorm_quant) = rows.kernels.rmsnorm_quant
+            {
+                self.cuda.launch(
+                    rmsnorm_quant,
+                    (n as u32, 1, 1),
+                    (256, 1, 1),
+                    &[
+                        b.q_lora,
+                        stage.q_norm,
+                        b.q_normed,
+                        b.q_codes,
+                        b.q_scales,
+                        n as u64,
+                        lora as u64,
+                        u64::from(self.eps.to_bits()),
+                    ],
+                )?;
                 self.draft_gemv(
                     OptKind::Fp8aBf16o,
                     b.q_codes,
@@ -2419,8 +2502,43 @@ impl DeviceLayer<'_> {
                     lora,
                     n,
                 )
+                .map_err(|error| format!("draft wq_b: {error}"))?;
+            } else {
+                self.row_norm(
+                    span(b.q_lora, n * lora * 2),
+                    span(stage.q_norm, lora * 2),
+                    span(b.q_normed, n * lora * 2),
+                    n as u32,
+                    lora as u32,
+                    0,
+                    d as u64,
+                )?;
+                if let Some(route) = draft.dense.as_ref() {
+                    self.draft_dense(
+                        route,
+                        DenseIo::new(RowForm::Bf16, RowForm::Bf16),
+                        stage.wq_b,
+                        (b.q_normed, lora),
+                        (b.q, q_cols),
+                        (q_cols, lora),
+                        n,
+                        DenseGroups::ONE,
+                    )
+                } else {
+                    rows.quantise_bf16(self.cuda, b.q_normed, b.q_codes, b.q_scales, lora, n)?;
+                    self.draft_gemv(
+                        OptKind::Fp8aBf16o,
+                        b.q_codes,
+                        b.q_scales,
+                        stage.wq_b,
+                        b.q,
+                        q_cols,
+                        lora,
+                        n,
+                    )
+                }
+                .map_err(|error| format!("draft wq_b: {error}"))?;
             }
-            .map_err(|error| format!("draft wq_b: {error}"))?;
             if let (Some(table), Some(first)) = (table, blocks.first()) {
                 let ring = self.seg_draft_ring(stage, index, first);
                 self.cuda.launch(
@@ -2687,31 +2805,43 @@ impl DeviceLayer<'_> {
                 )
                 .map_err(|error| format!("draft wo_b: {error}"));
         }
-        draft_launch(
-            self.cuda,
-            OptKind::Bf16aBf16o,
-            &OptArgs {
-                a: b.attn_body,
-                a_scales: 0,
-                w: stage.wo_a.0,
-                ws: stage.wo_a.1,
-                out: b.attn_lo,
-                cols: cols as u32,
-                inner: inner as u32,
-                tokens: n as u32,
-                a_tok_stride: inner * groups,
-                out_tok_stride: cols * groups,
-                groups: groups as u32,
-                a_grp_stride: inner,
-                w_grp_stride: cols * inner,
-                s_grp_stride: (cols / 32) * (inner / 32),
-                out_grp_stride: cols,
-                k_stride_blocks: 0,
-            },
-        )
-        .map_err(|error| format!("draft wo_a: {error}"))?;
+        let wo_a_args = OptArgs {
+            a: b.attn_body,
+            a_scales: 0,
+            w: stage.wo_a.0,
+            ws: stage.wo_a.1,
+            out: b.attn_lo,
+            cols: cols as u32,
+            inner: inner as u32,
+            tokens: n as u32,
+            a_tok_stride: inner * groups,
+            out_tok_stride: cols * groups,
+            groups: groups as u32,
+            a_grp_stride: inner,
+            w_grp_stride: cols * inner,
+            s_grp_stride: (cols / 32) * (inner / 32),
+            out_grp_stride: cols,
+            k_stride_blocks: 0,
+        };
         let lo = (cols * groups) as usize;
-        rows.quantise_bf16(self.cuda, b.attn_lo, b.o_codes, b.o_scales, lo, n)?;
+        let fp8q_done = if draft_fuse() {
+            match sparkflash_kernels::mxfp8_gemv_launch::launch_decode_mma_fp8q(
+                self.cuda, &wo_a_args, b.o_codes, b.o_scales,
+            ) {
+                Some(result) => {
+                    result.map_err(|error| format!("draft wo_a: {error}"))?;
+                    true
+                }
+                None => false,
+            }
+        } else {
+            false
+        };
+        if !fp8q_done {
+            draft_launch(self.cuda, OptKind::Bf16aBf16o, &wo_a_args)
+                .map_err(|error| format!("draft wo_a: {error}"))?;
+            rows.quantise_bf16(self.cuda, b.attn_lo, b.o_codes, b.o_scales, lo, n)?;
+        }
         self.draft_gemv(
             OptKind::Fp8aBf16o,
             b.o_codes,
@@ -2737,6 +2867,7 @@ impl DeviceLayer<'_> {
         let dim = self.dim;
         // Each row's picks are its own. The 128-expert gate is small enough that past four rows they
         // go two (four past sixteen rows) to a block row (gridDim.y), each re-reading it from L2.
+        let mut draft_plan_fused = false;
         if let Some([stage1, stage2]) = draft.kernels.router_split {
             let groups = n.div_ceil(8) as u32;
             self.cuda.launch(
@@ -2745,11 +2876,39 @@ impl DeviceLayer<'_> {
                 (128, 1, 1),
                 &[b.ffn_x, stage.gate, b.scores, n as u64],
             )?;
+            let in_cta = plan_in_cta_from(
+                sparkflash_model::active_profile()
+                    .diagnostics
+                    .moe_plan_in_cta
+                    .as_deref(),
+            );
+            let fuse_plan = n > 1
+                && n <= 8
+                && !in_cta
+                && draft.routed_format.is_none()
+                && draft.kernels.dedup.is_some()
+                && !std::env::var_os("SPARKFLASH_ROUTER_FUSE_PLAN")
+                    .is_some_and(|v| v == "0" || v == "off");
+            let (plan_ptr, plan_max) = if fuse_plan {
+                draft_plan_fused = true;
+                (draft.moe_plan, moe_plan_max() as u64)
+            } else {
+                (0, 0)
+            };
             self.cuda.launch(
                 stage2,
                 (groups, 1, 1),
                 (256, 1, 1),
-                &[b.scores, stage.bias, b.moe_ids, b.moe_weights, n as u64],
+                &[
+                    b.scores,
+                    stage.bias,
+                    b.moe_ids,
+                    b.moe_weights,
+                    n as u64,
+                    plan_ptr,
+                    plan_max,
+                    0,
+                ],
             )?;
         } else {
             let groups = match n {
@@ -2808,67 +2967,112 @@ impl DeviceLayer<'_> {
             // and up read the FFN rows' act_quant codes and write BF16, and the SwiGLU rounds to
             // BF16 and takes w2's quantiser. Any other stack's drafter keeps its f32 arm.
             let released = crate::plan::release_arithmetic();
-            draft_launch(
-                self.cuda,
-                if released {
-                    OptKind::Fp8aBf16o
-                } else {
-                    OptKind::F32aF32o
-                },
-                &OptArgs {
-                    a: if released { b.ffn_codes } else { b.seam_row },
-                    a_scales: if released { b.ffn_scales } else { 0 },
-                    w: w1,
-                    ws: s1,
-                    out: b.shared_gate,
-                    cols: local as u32,
-                    inner: dim as u32,
-                    tokens: n as u32,
-                    a_tok_stride: dim as u64,
-                    out_tok_stride: local as u64,
-                    groups: 2,
-                    a_grp_stride: 0,
-                    w_grp_stride: w3.wrapping_sub(w1),
-                    s_grp_stride: s3.wrapping_sub(s1),
-                    out_grp_stride: (n * local) as u64,
-                    k_stride_blocks: 0,
-                },
-            )
-            .map_err(|error| format!("draft shared gate/up: {error}"))?;
-            // D6: the same fused shared-expert arm the layer path runs ([`DeviceLayer::rows_shared`]):
-            // SwiGLU straight to MXFP8 (opt_rows_shared_swiglu_fp8) and w2 reading fp8a, instead of
-            // a bf16 SwiGLU round trip plus an unscaled f32a down. The stage's shared expert is the
-            // MTP block's, so it takes w2's quantiser exactly as the layers do; the f32 arm below
-            // stays for stacks without the release arithmetic.
             let fused = draft_fuse()
                 && released
                 && local.is_multiple_of(32)
                 && dim.is_multiple_of(32)
                 && rows.kernels.swiglu_fp8.is_some()
                 && sparkflash_kernels::mxfp8_gemv_launch::fp8a_f32o_installed();
+            static DRAFT_SHARED_FUSED_SWIGLU: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let use_fused_swiglu = fused
+                && n <= 8
+                && local / 32 <= R_MAX
+                && *DRAFT_SHARED_FUSED_SWIGLU.get_or_init(|| {
+                    !std::env::var_os("SPARKFLASH_SHARED_FUSED_SWIGLU")
+                        .is_some_and(|v| v == "0" || v == "off")
+                });
+            let fused_done = if use_fused_swiglu {
+                let total = n * local;
+                let codes = b.shared_swiglu;
+                let scales = b.shared_swiglu + total.next_multiple_of(256) as u64;
+                if let Some(res) =
+                    sparkflash_kernels::mxfp8_gemv_launch::launch_decode_mma_fp8a_swiglu_fp8o(
+                        self.cuda,
+                        b.ffn_codes,
+                        b.ffn_scales,
+                        w1,
+                        s1,
+                        w3,
+                        s3,
+                        b.shared_gate,
+                        b.seam_tickets,
+                        codes,
+                        scales,
+                        local as u32,
+                        dim as u32,
+                        n as u32,
+                        dim as u64,
+                        0,
+                        self.swiglu_limit,
+                    )
+                {
+                    res.map_err(|error| format!("draft shared fused gate/up swiglu fp8: {error}"))?;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if !fused_done {
+                draft_launch(
+                    self.cuda,
+                    if released {
+                        OptKind::Fp8aBf16o
+                    } else {
+                        OptKind::F32aF32o
+                    },
+                    &OptArgs {
+                        a: if released { b.ffn_codes } else { b.seam_row },
+                        a_scales: if released { b.ffn_scales } else { 0 },
+                        w: w1,
+                        ws: s1,
+                        out: b.shared_gate,
+                        cols: local as u32,
+                        inner: dim as u32,
+                        tokens: n as u32,
+                        a_tok_stride: dim as u64,
+                        out_tok_stride: local as u64,
+                        groups: 2,
+                        a_grp_stride: 0,
+                        w_grp_stride: w3.wrapping_sub(w1),
+                        s_grp_stride: s3.wrapping_sub(s1),
+                        out_grp_stride: (n * local) as u64,
+                        k_stride_blocks: 0,
+                    },
+                )
+                .map_err(|error| format!("draft shared gate/up: {error}"))?;
+            }
+            // D6: the same fused shared-expert arm the layer path runs ([`DeviceLayer::rows_shared`]):
+            // SwiGLU straight to MXFP8 (opt_rows_shared_swiglu_fp8) and w2 reading fp8a, instead of
+            // a bf16 SwiGLU round trip plus an unscaled f32a down. The stage's shared expert is the
+            // MTP block's, so it takes w2's quantiser exactly as the layers do; the f32 arm below
+            // stays for stacks without the release arithmetic.
             if fused {
                 // codes at shared_swiglu, the block's scales one 256-aligned run past them
                 // (the buffer is d * mlp_local * 4 bytes, exactly this layout's worst case).
                 let total = n * local;
                 let codes = b.shared_swiglu;
                 let scales = b.shared_swiglu + total.next_multiple_of(256) as u64;
-                self.cuda
-                    .launch(
-                        rows.kernels
-                            .swiglu_fp8
-                            .ok_or("draft: the fused swiglu is not loaded")?,
-                        (total.div_ceil(256) as u32, 1, 1),
-                        (256, 1, 1),
-                        &[
-                            b.shared_gate,
-                            b.shared_gate + (total * 2) as u64,
-                            codes,
-                            scales,
-                            u64::from(self.swiglu_limit.to_bits()),
-                            total as u64,
-                        ],
-                    )
-                    .map_err(|error| format!("draft shared swiglu fp8: {error}"))?;
+                if !fused_done {
+                    self.cuda
+                        .launch(
+                            rows.kernels
+                                .swiglu_fp8
+                                .ok_or("draft: the fused swiglu is not loaded")?,
+                            (total.div_ceil(256) as u32, 1, 1),
+                            (256, 1, 1),
+                            &[
+                                b.shared_gate,
+                                b.shared_gate + (total * 2) as u64,
+                                codes,
+                                scales,
+                                u64::from(self.swiglu_limit.to_bits()),
+                                total as u64,
+                            ],
+                        )
+                        .map_err(|error| format!("draft shared swiglu fp8: {error}"))?;
+                }
                 let fp8_down = OptArgs {
                     a: codes,
                     a_scales: scales,
@@ -2969,7 +3173,7 @@ impl DeviceLayer<'_> {
                     .moe_plan_in_cta
                     .as_deref(),
             );
-            if !in_cta {
+            if !in_cta && !draft_plan_fused {
                 let plan_kernel = draft
                     .kernels
                     .plan
@@ -3029,10 +3233,11 @@ impl DeviceLayer<'_> {
                 0,
                 0,
             ];
+            let gu_threads = if use_gu_mma { 128 } else { 256 };
             self.cuda.launch(
                 gu_kernel,
                 ((local_inter() / 32) as u32, routed, 1),
-                (128, 1, 1),
+                (gu_threads, 1, 1),
                 &args,
             )?;
             let down_args: [u64; OPT_MOE_DOWN_DEDUP_ARGS] = [
@@ -3157,6 +3362,7 @@ impl DeviceLayer<'_> {
         if let (Some((codes, scales)), Some((quant, mma))) =
             (draft.head_fp4, draft.kernels.head_fp4)
         {
+            draft.head_weight_bf16.set(tail.head_weight.0);
             if !draft.head_fp4_ready.get() {
                 self.cuda.launch(
                     quant,
@@ -3166,31 +3372,46 @@ impl DeviceLayer<'_> {
                 )?;
                 draft.head_fp4_ready.set(true);
             }
-            self.cuda.launch(
-                mma,
-                (n.div_ceil(64) as u32, vocab.div_ceil(128) as u32, 1),
-                (256, 1, 1),
-                &[
-                    a,
-                    codes,
-                    scales,
-                    draft.logits,
-                    vocab as u64,
-                    dim as u64,
-                    n as u64,
-                    dim as u64,
-                    vocab as u64,
-                ],
-            )?;
-            static RESCORE_K: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-            let rescore_k = *RESCORE_K.get_or_init(|| {
-                std::env::var("SPARKFLASH_DRAFT_HEAD_FP4_RESCORE_K")
-                    .ok()
-                    .and_then(|v| v.parse::<usize>().ok())
-                    .unwrap_or(64)
-                    .min(128)
-            });
+            if n <= 16
+                && let Some(mma_m16) = draft.kernels.head_fp4_m16
+            {
+                self.cuda.launch(
+                    mma_m16,
+                    (vocab.div_ceil(32) as u32, 1, 1),
+                    (256, 1, 1),
+                    &[
+                        a,
+                        codes,
+                        scales,
+                        draft.logits,
+                        vocab as u64,
+                        dim as u64,
+                        n as u64,
+                        dim as u64,
+                        vocab as u64,
+                    ],
+                )?;
+            } else {
+                self.cuda.launch(
+                    mma,
+                    (n.div_ceil(64) as u32, vocab.div_ceil(128) as u32, 1),
+                    (256, 1, 1),
+                    &[
+                        a,
+                        codes,
+                        scales,
+                        draft.logits,
+                        vocab as u64,
+                        dim as u64,
+                        n as u64,
+                        dim as u64,
+                        vocab as u64,
+                    ],
+                )?;
+            }
+            let rescore_k = draft_fp4_rescore_k();
             if rescore_k > 0
+                && !draft.skip_pre_rescore.get()
                 && draft.rescore_idx != 0
                 && let Some((topk_k, rescore_k_fn)) = draft.kernels.head_rescore
             {
@@ -3244,22 +3465,43 @@ impl DeviceLayer<'_> {
             }
             // A pipelined pass over the tiles: the head's bytes once at any row count, faster than
             // the CUDA-core form even for one sequence's block.
-            self.cuda.launch(
-                mma,
-                (n.div_ceil(64) as u32, vocab.div_ceil(128) as u32, 1),
-                (256, 1, 1),
-                &[
-                    a,
-                    codes,
-                    scales,
-                    draft.logits,
-                    vocab as u64,
-                    dim as u64,
-                    n as u64,
-                    dim as u64,
-                    vocab as u64,
-                ],
-            )?;
+            if n <= 16
+                && let Some(mma_m16) = draft.kernels.head_fp4_m16
+            {
+                self.cuda.launch(
+                    mma_m16,
+                    (vocab.div_ceil(32) as u32, 1, 1),
+                    (256, 1, 1),
+                    &[
+                        a,
+                        codes,
+                        scales,
+                        draft.logits,
+                        vocab as u64,
+                        dim as u64,
+                        n as u64,
+                        dim as u64,
+                        vocab as u64,
+                    ],
+                )?;
+            } else {
+                self.cuda.launch(
+                    mma,
+                    (n.div_ceil(64) as u32, vocab.div_ceil(128) as u32, 1),
+                    (256, 1, 1),
+                    &[
+                        a,
+                        codes,
+                        scales,
+                        draft.logits,
+                        vocab as u64,
+                        dim as u64,
+                        n as u64,
+                        dim as u64,
+                        vocab as u64,
+                    ],
+                )?;
+            }
             return Ok(());
         }
         if let Some((codes, scales)) = draft.head_fp8 {
@@ -3360,7 +3602,23 @@ impl DeviceLayer<'_> {
         verify: Option<(u64, usize)>,
         (sampler, index0): (&super::sample::Sampler, usize),
     ) -> Result<Drafts, String> {
-        self.draft_logits(rows, draft, tail, (1, k, 0))?;
+        let want_post_rescore = draft_fp4_post_rescore()
+            && draft.head_fp4.is_some()
+            && draft.kernels.head_fp4.is_some()
+            && self.device_exchange().is_some()
+            && draft.kernels.markov_cs.is_some()
+            && draft.cs_markov.is_some()
+            && !std::env::var_os("SPARKFLASH_DRAFT_CS").is_some_and(|v| v == "0" || v == "off");
+        draft.skip_pre_rescore.set(want_post_rescore);
+        let logits_res = self.draft_logits(rows, draft, tail, (1, k, 0));
+        draft.skip_pre_rescore.set(false);
+        logits_res?;
+        let (post_a, post_w) = if want_post_rescore {
+            (rows.b.lm_normed, draft.head_weight_bf16.get())
+        } else {
+            (0u64, 0u64)
+        };
+        let use_global_lb = want_post_rescore && post_w != 0;
         if let Some(cs_s) = draft.cs_markov.as_ref() {
             cs_s.top2_valid.set(false);
         }
@@ -3432,8 +3690,18 @@ impl DeviceLayer<'_> {
                             0,
                             cs_s.extra_b_val,
                             cs_s.extra_b_arg,
+                            if use_global_lb {
+                                gather + (rank * 4) as u64
+                            } else {
+                                0
+                            },
+                            if use_global_lb { draft.fold_done } else { 0 },
+                            step as u64,
                         ],
                     )?;
+                    if use_global_lb {
+                        self.exchange_slots(gather, 2, rank, "draft cs global lb single")?;
+                    }
                     self.cuda.launch(
                         cs_k.mma,
                         (chunks as u32, 1, 1),
@@ -3460,6 +3728,10 @@ impl DeviceLayer<'_> {
                             gather + (rank * 12) as u64,
                             draft.fold_done,
                             step as u64,
+                            post_a,
+                            post_w,
+                            if use_global_lb { gather } else { 0 },
+                            world as u64,
                         ],
                     )?;
                     self.exchange_slots(gather, 6, rank, "draft argmax gather")?;
@@ -3516,12 +3788,23 @@ impl DeviceLayer<'_> {
                             1,
                             cs_s.extra_b_val,
                             cs_s.extra_b_arg,
+                            if use_global_lb {
+                                gather + (rank * 4) as u64
+                            } else {
+                                0
+                            },
+                            if use_global_lb { draft.fold_done } else { 0 },
+                            0,
                         ],
                     )?;
+                    if use_global_lb {
+                        self.exchange_slots(gather, 2, rank, "draft cs global lb s0")?;
+                    }
+                    let top2_grid = if vocab >= 96 * 32 { 96u32 } else { chunks as u32 };
                     self.cuda.launch(
                         top2_cs,
-                        (chunks as u32, 1, 1),
-                        (512, 1, 1),
+                        (top2_grid, 1, 1),
+                        (256, 1, 1),
                         &[
                             draft.logits,
                             cs_s.row_steps,
@@ -3546,8 +3829,18 @@ impl DeviceLayer<'_> {
                             cs_s.extra_slots,
                             draft.fold_done,
                             0,
+                            post_a,
+                            post_w,
+                            if use_global_lb { gather } else { 0 },
+                            world as u64,
                         ],
                     )?;
+                    let use_rescore_topk = inv_t == 0
+                        && !want_post_rescore
+                        && !draft.skip_pre_rescore.get()
+                        && draft.rescore_idx != 0
+                        && draft.rescore_count != 0
+                        && draft_fp4_rescore_k() > 0;
                     self.cuda.launch(
                         base_topk,
                         (1, 1, 1),
@@ -3559,6 +3852,23 @@ impl DeviceLayer<'_> {
                             extra_steps as u64,
                             cs_s.extra_slots,
                             gather + (rank * stride_u32 * 4) as u64,
+                            if use_rescore_topk { draft.logits } else { 0 },
+                            if use_rescore_topk {
+                                draft.rescore_idx
+                            } else {
+                                0
+                            },
+                            if use_rescore_topk {
+                                draft.rescore_count
+                            } else {
+                                0
+                            },
+                            if use_rescore_topk {
+                                draft_fp4_rescore_k() as u64
+                            } else {
+                                0
+                            },
+                            vocab as u64,
                         ],
                     )?;
                     self.exchange_slots(
@@ -3584,9 +3894,11 @@ impl DeviceLayer<'_> {
                             cs_s.top2_out_ids,
                             cs_s.top2_out_probs,
                             cs_s.row_tokens,
-                            cs_s.row_steps + 4,
+                            cs_s.tree_steps,
                             cs_s.step_params,
                             noise,
+                            cs_s.jacobi_cand,
+                            0,
                         ],
                     )?;
                     let wave_rows = 1 + extra_steps;
@@ -3612,12 +3924,27 @@ impl DeviceLayer<'_> {
                             0,
                             cs_s.extra_b_val,
                             cs_s.extra_b_arg,
+                            if use_global_lb {
+                                gather + (rank * wave_rows * 4) as u64
+                            } else {
+                                0
+                            },
+                            if use_global_lb { draft.fold_done } else { 0 },
+                            1,
                         ],
                     )?;
+                    if use_global_lb {
+                        self.exchange_slots(
+                            gather,
+                            wave_rows * 2,
+                            rank,
+                            "draft cs global lb wave",
+                        )?;
+                    }
                     self.cuda.launch(
                         top2_cs,
-                        (chunks as u32, 1, 1),
-                        (512, 1, 1),
+                        (top2_grid, 1, 1),
+                        (256, 1, 1),
                         &[
                             draft.logits,
                             wave_steps_ptr,
@@ -3642,6 +3969,10 @@ impl DeviceLayer<'_> {
                             gather + (rank * 20 * wave_rows) as u64,
                             draft.fold_done,
                             1,
+                            post_a,
+                            post_w,
+                            if use_global_lb { gather } else { 0 },
+                            world as u64,
                         ],
                     )?;
                     self.exchange_slots(
@@ -3671,7 +4002,137 @@ impl DeviceLayer<'_> {
                     self.cuda.synchronize()?;
                     let mut st_bytes = [0u8; 4];
                     cs_s.status.read_at(0, &mut st_bytes)?;
-                    let next_step = (u32::from_le_bytes(st_bytes) as usize).clamp(2, k);
+                    let mut next_step = (u32::from_le_bytes(st_bytes) as usize).clamp(2, k);
+                    if next_step + 1 < k {
+                        // Batched Wave-2 Jacobi: warm-start remaining steps next_step..k from
+                        // ids[next_step] using the saved top-8/rank candidates, collapsing 2-3
+                        // serial tail passes into one batched bound + top2_cs + exchange.
+                        let w2_rows = k - next_step;
+                        let w2_steps_ptr = cs_s.row_steps + (next_step * 4) as u64;
+                        self.cuda.launch(
+                            pick_s0_top2,
+                            (1, 1, 1),
+                            (256, 1, 1),
+                            &[
+                                cs_s.jacobi_cand,
+                                world as u64,
+                                vocab as u64,
+                                stride_u32 as u64,
+                                extra_steps as u64,
+                                draft.markov_head_full,
+                                draft.markov_embed,
+                                draft.ids,
+                                probs,
+                                cs_s.top2_out_ids,
+                                cs_s.top2_out_probs,
+                                cs_s.row_tokens,
+                                cs_s.tree_steps,
+                                cs_s.step_params,
+                                noise,
+                                0,
+                                next_step as u64,
+                            ],
+                        )?;
+                        self.cuda.launch(
+                            cs_k.bound,
+                            (chunks as u32, 1, 1),
+                            (512, 1, 1),
+                            &[
+                                draft.logits,
+                                w2_steps_ptr,
+                                cs_s.row_tokens,
+                                cs_s.head_norm,
+                                cs_s.embed_norm,
+                                cs_s.step_params,
+                                vocab as u64,
+                                w2_rows as u64,
+                                (rank * vocab) as u64,
+                                cs_s.chunk_b_val,
+                                cs_s.chunk_b_arg,
+                                cs_s.chunk_lb,
+                                0,
+                                0,
+                                cs_s.extra_b_val,
+                                cs_s.extra_b_arg,
+                                if use_global_lb {
+                                    gather + (rank * w2_rows * 4) as u64
+                                } else {
+                                    0
+                                },
+                                if use_global_lb { draft.fold_done } else { 0 },
+                                2,
+                            ],
+                        )?;
+                        if use_global_lb {
+                            self.exchange_slots(
+                                gather,
+                                w2_rows * 2,
+                                rank,
+                                "draft cs global lb wave2",
+                            )?;
+                        }
+                        self.cuda.launch(
+                            top2_cs,
+                            (top2_grid, 1, 1),
+                            (256, 1, 1),
+                            &[
+                                draft.logits,
+                                w2_steps_ptr,
+                                cs_s.row_tokens,
+                                draft.markov_head,
+                                draft.markov_embed,
+                                cs_s.head_norm,
+                                cs_s.embed_norm,
+                                cs_s.chunk_b_val,
+                                cs_s.chunk_b_arg,
+                                cs_s.chunk_lb,
+                                vocab as u64,
+                                cs_s.step_params,
+                                w2_rows as u64,
+                                (rank * vocab) as u64,
+                                tail_margin_bits,
+                                cs_s.top2_b1,
+                                cs_s.top2_i1,
+                                cs_s.top2_b2,
+                                cs_s.top2_i2,
+                                cs_s.top2_sum,
+                                gather + (rank * 20 * w2_rows) as u64,
+                                draft.fold_done,
+                                2,
+                                post_a,
+                                post_w,
+                                if use_global_lb { gather } else { 0 },
+                                world as u64,
+                            ],
+                        )?;
+                        self.exchange_slots(
+                            gather,
+                            w2_rows * 10,
+                            rank,
+                            "draft jacobi wave2 top2 gather",
+                        )?;
+                        self.cuda.launch(
+                            pick_wave_top2,
+                            (1, 1, 1),
+                            (32, 1, 1),
+                            &[
+                                gather,
+                                world as u64,
+                                vocab as u64,
+                                w2_rows as u64,
+                                next_step as u64,
+                                cs_s.row_tokens,
+                                draft.ids,
+                                probs,
+                                cs_s.top2_out_ids,
+                                cs_s.top2_out_probs,
+                                cs_s.status.device().0,
+                            ],
+                        )?;
+                        self.cuda.synchronize()?;
+                        cs_s.status.read_at(0, &mut st_bytes)?;
+                        next_step = (u32::from_le_bytes(st_bytes) as usize).clamp(next_step + 1, k);
+                    }
                     for step in next_step..k {
                         let row_steps_ptr = cs_s.row_steps + (step * 4) as u64;
                         let tok_ptr = draft.ids + (step * 4) as u64;
@@ -3696,12 +4157,22 @@ impl DeviceLayer<'_> {
                                 0,
                                 cs_s.extra_b_val,
                                 cs_s.extra_b_arg,
+                                if use_global_lb {
+                                    gather + (rank * 4) as u64
+                                } else {
+                                    0
+                                },
+                                if use_global_lb { draft.fold_done } else { 0 },
+                                step as u64,
                             ],
                         )?;
+                        if use_global_lb {
+                            self.exchange_slots(gather, 2, rank, "draft cs global lb tail")?;
+                        }
                         self.cuda.launch(
                             top2_cs,
-                            (chunks as u32, 1, 1),
-                            (512, 1, 1),
+                            (top2_grid, 1, 1),
+                            (256, 1, 1),
                             &[
                                 draft.logits,
                                 row_steps_ptr,
@@ -3726,6 +4197,10 @@ impl DeviceLayer<'_> {
                                 gather + (rank * 20) as u64,
                                 draft.fold_done,
                                 step as u64,
+                                post_a,
+                                post_w,
+                                if use_global_lb { gather } else { 0 },
+                                world as u64,
                             ],
                         )?;
                         self.exchange_slots(gather, 10, rank, "draft argmax top2 gather")?;
@@ -3773,8 +4248,18 @@ impl DeviceLayer<'_> {
                             1,
                             cs_s.extra_b_val,
                             cs_s.extra_b_arg,
+                            if use_global_lb {
+                                gather + (rank * 4) as u64
+                            } else {
+                                0
+                            },
+                            if use_global_lb { draft.fold_done } else { 0 },
+                            0,
                         ],
                     )?;
+                    if use_global_lb {
+                        self.exchange_slots(gather, 2, rank, "draft cs global lb jacobi s0")?;
+                    }
                     self.cuda.launch(
                         cs_k.mma,
                         (chunks as u32, 1, 1),
@@ -3801,6 +4286,10 @@ impl DeviceLayer<'_> {
                             cs_s.extra_slots,
                             draft.fold_done,
                             0,
+                            post_a,
+                            post_w,
+                            if use_global_lb { gather } else { 0 },
+                            world as u64,
                         ],
                     )?;
                     self.cuda.launch(
@@ -3858,8 +4347,23 @@ impl DeviceLayer<'_> {
                             0,
                             cs_s.extra_b_val,
                             cs_s.extra_b_arg,
+                            if use_global_lb {
+                                gather + (rank * wave_rows * 4) as u64
+                            } else {
+                                0
+                            },
+                            if use_global_lb { draft.fold_done } else { 0 },
+                            1,
                         ],
                     )?;
+                    if use_global_lb {
+                        self.exchange_slots(
+                            gather,
+                            wave_rows * 2,
+                            rank,
+                            "draft cs global lb jacobi wave",
+                        )?;
+                    }
                     self.cuda.launch(
                         cs_k.mma,
                         (chunks as u32, 1, 1),
@@ -3886,6 +4390,10 @@ impl DeviceLayer<'_> {
                             gather + (rank * 12 * wave_rows) as u64,
                             draft.fold_done,
                             1,
+                            post_a,
+                            post_w,
+                            if use_global_lb { gather } else { 0 },
+                            world as u64,
                         ],
                     )?;
                     self.exchange_slots(gather, wave_rows * 6, rank, "draft jacobi wave gather")?;
@@ -4124,28 +4632,100 @@ impl DeviceLayer<'_> {
         let (Some(top2_cs), Some(pick_top2)) = (cs_k.top2_cs, cs_k.pick_top2) else {
             return Ok(tree);
         };
-        let min_joint = std::env::var("SPARKFLASH_TREE_MIN_JOINT")
-            .ok()
-            .and_then(|s| s.parse::<f32>().ok())
-            .unwrap_or(0.18f32);
-        let max_nodes = std::env::var("SPARKFLASH_TREE_MAX_NODES")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(7usize)
-            .clamp(2, 15);
-        let alt1_min_joint = std::env::var("SPARKFLASH_TREE_ALT1_MIN_JOINT")
-            .ok()
-            .and_then(|s| s.parse::<f32>().ok())
-            .unwrap_or(0.24f32);
-        let seqs = drafts.len().min(4);
+        #[derive(Clone, Copy)]
+        struct TreeConfig {
+            adaptive: bool,
+            multi_depth: bool,
+            min_joint: f32,
+            max_nodes: usize,
+            alt1_min_joint: f32,
+            row_ms: f32,
+            max_thresh: f32,
+            max_seqs: usize,
+            w1_discount: f32,
+            w2_discount: f32,
+        }
+        static CFG: std::sync::OnceLock<TreeConfig> = std::sync::OnceLock::new();
+        let cfg = *CFG.get_or_init(|| {
+            let adaptive = std::env::var_os("SPARKFLASH_TREE_ADAPTIVE")
+                .is_some_and(|v| v == "1" || v == "on" || v == "true");
+            let multi_depth = !std::env::var_os("SPARKFLASH_TREE_MULTI_DEPTH")
+                .is_some_and(|v| v == "0" || v == "off" || v == "false");
+            let min_joint = std::env::var("SPARKFLASH_TREE_MIN_JOINT")
+                .ok()
+                .and_then(|s| s.parse::<f32>().ok())
+                .unwrap_or(0.18f32);
+            let max_nodes = std::env::var("SPARKFLASH_TREE_MAX_NODES")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(if adaptive { 9usize } else { 7usize })
+                .clamp(2, 15);
+            let alt1_min_joint = std::env::var("SPARKFLASH_TREE_ALT1_MIN_JOINT")
+                .ok()
+                .and_then(|s| s.parse::<f32>().ok())
+                .unwrap_or(0.24f32);
+            let row_ms = std::env::var("SPARKFLASH_TREE_ROW_MS")
+                .ok()
+                .and_then(|s| s.parse::<f32>().ok())
+                .unwrap_or(2.4f32);
+            let max_thresh = std::env::var("SPARKFLASH_TREE_MAX_THRESH")
+                .ok()
+                .and_then(|s| s.parse::<f32>().ok())
+                .unwrap_or(0.28f32)
+                .clamp(0.11, 0.40);
+            let max_seqs = std::env::var("SPARKFLASH_TREE_SEQS")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(4usize)
+                .clamp(1, 5);
+            let w1_discount = std::env::var("SPARKFLASH_TREE_W1_DISCOUNT")
+                .ok()
+                .and_then(|s| s.parse::<f32>().ok())
+                .unwrap_or(1.0f32)
+                .clamp(0.2, 1.0);
+            let w2_discount = std::env::var("SPARKFLASH_TREE_W2_DISCOUNT")
+                .ok()
+                .and_then(|s| s.parse::<f32>().ok())
+                .unwrap_or(1.0f32)
+                .clamp(0.2, 1.0);
+            TreeConfig {
+                adaptive,
+                multi_depth,
+                min_joint,
+                max_nodes,
+                alt1_min_joint,
+                row_ms,
+                max_thresh,
+                max_seqs,
+                w1_discount,
+                w2_discount,
+            }
+        });
+        let adaptive = cfg.adaptive;
+        let min_joint = cfg.min_joint;
+        let max_nodes = cfg.max_nodes;
+        let alt1_min_joint = cfg.alt1_min_joint;
+        let row_ms = cfg.row_ms;
+        let max_thresh = cfg.max_thresh;
+        const BASE_STEP_MS: f32 = 22.8;
+        let mut e_acc = 1.0f32 + tree.nodes[1..].iter().map(|n| n.joint_prob).sum::<f32>();
+        let ev_threshold = |acc: f32, vrows: usize| -> f32 {
+            (row_ms * acc / (BASE_STEP_MS + row_ms * vrows as f32)).clamp(0.11, max_thresh)
+        };
+        let gate_min_joint = if adaptive {
+            ev_threshold(e_acc, tree.nodes.len())
+        } else {
+            min_joint
+        };
+        let seqs = drafts.len().min(cfg.max_seqs);
         if seqs == 0 || tree.nodes.len() >= max_nodes {
             return Ok(tree);
         }
         // Rank-2 prob p2 satisfies p2 <= min(p1, 1 - p1); skip top-2 kernel + collective when
-        // no depth can mathematically achieve `min_joint`.
+        // no depth can mathematically achieve `gate_min_joint`.
         let can_branch = (0..seqs).any(|s| {
             let p1 = probs[s].clamp(0.0, 1.0);
-            tree.nodes[s].joint_prob * p1.min(1.0 - p1) >= min_joint - 1e-4
+            tree.nodes[s].joint_prob * p1.min(1.0 - p1) >= gate_min_joint - 1e-4
         });
         if !can_branch {
             return Ok(tree);
@@ -4196,12 +4776,16 @@ impl DeviceLayer<'_> {
                     0,
                     cs_s.extra_b_val,
                     cs_s.extra_b_arg,
+                    0,
+                    0,
+                    0,
                 ],
             )?;
+            let top2_grid = if vocab >= 96 * 32 { 96u32 } else { chunks as u32 };
             self.cuda.launch(
                 top2_cs,
-                (chunks as u32, 1, 1),
-                (512, 1, 1),
+                (top2_grid, 1, 1),
+                (256, 1, 1),
                 &[
                     draft.logits,
                     cs_s.row_steps,
@@ -4226,6 +4810,10 @@ impl DeviceLayer<'_> {
                     gather + (rank * seqs * 20) as u64,
                     draft.fold_done,
                     (MAX_SEQS - 1) as u64,
+                    0,
+                    0,
+                    0,
+                    world as u64,
                 ],
             )?;
             self.exchange_slots(gather, seqs * 10, rank, "draft tree top2")?;
@@ -4255,15 +4843,28 @@ impl DeviceLayer<'_> {
             let p2 = f32::from_le_bytes(pr_bytes[8 * s + 4..8 * s + 8].try_into().unwrap());
             if i2 != drafts[s] && p2 >= 0.02 {
                 let p_joint = tree.nodes[s].joint_prob * p2;
-                if p_joint >= min_joint {
+                if p_joint >= gate_min_joint {
                     candidates.push((p_joint, s, s + 1, i2));
                 }
             }
         }
-        candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+        candidates.sort_by(|a, b| {
+            b.0.total_cmp(&a.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.3.cmp(&b.3))
+        });
         let mut alt1_child_hook: Option<(usize, u32, f32)> = None;
+        let mut added_alts: Vec<(usize, u32, usize, f32)> = Vec::new();
         for (p_joint, parent, depth, tok) in candidates {
             if tree.nodes.len() >= max_nodes {
+                break;
+            }
+            let req = if adaptive {
+                ev_threshold(e_acc, tree.nodes.len())
+            } else {
+                min_joint
+            };
+            if p_joint < req {
                 break;
             }
             let idx = tree.nodes.len();
@@ -4273,17 +4874,287 @@ impl DeviceLayer<'_> {
                 depth,
                 joint_prob: p_joint,
             });
+            e_acc += p_joint;
+            if depth < drafts.len() {
+                added_alts.push((idx, tok, depth, p_joint));
+            }
+            let alt1_req = if adaptive {
+                (req + 0.04).min(max_thresh)
+            } else {
+                alt1_min_joint
+            };
             if depth == 1
                 && alt1_child_hook.is_none()
-                && p_joint >= alt1_min_joint
+                && p_joint >= alt1_req
                 && drafts.len() >= 2
             {
                 alt1_child_hook = Some((idx, tok, p_joint));
             }
         }
-        if let Some((parent_idx, tok, p_parent)) = alt1_child_hook
+        // Batched multi-step top-2 evaluation for up to 4 heterogeneous-depth tree parents in ONE
+        // CS-Markov + collective pass (zero extra MTP passes).
+        let eval_wave_top2 = |parents: &[(usize, u32, usize, f32)],
+                              done_slot: u64,
+                              tag: &str|
+         -> Result<Vec<(u32, f32, u32, f32)>, String> {
+            let m = parents.len();
+            let step_bytes: Vec<u8> = parents
+                .iter()
+                .flat_map(|&(_, _, depth, _)| (depth as u32).to_le_bytes())
+                .collect();
+            let tok_bytes: Vec<u8> = parents
+                .iter()
+                .flat_map(|&(_, tok, _, _)| tok.to_le_bytes())
+                .collect();
+            let mut p_words = Vec::with_capacity(m * 4);
+            for _ in 0..m {
+                p_words.extend_from_slice(&[
+                    inv_t as u32,
+                    seed as u32,
+                    (seed >> 32) as u32,
+                    index0 as u32,
+                ]);
+            }
+            let p_bytes: Vec<u8> = p_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            self.cuda
+                .copy_htod(&Deviceptr(cs_s.tree_steps), &step_bytes)?;
+            self.cuda
+                .copy_htod(&Deviceptr(cs_s.row_tokens), &tok_bytes)?;
+            self.cuda
+                .copy_htod(&Deviceptr(cs_s.step_params), &p_bytes)?;
+            self.cuda.launch(
+                cs_k.bound,
+                (chunks as u32, 1, 1),
+                (512, 1, 1),
+                &[
+                    draft.logits,
+                    cs_s.tree_steps,
+                    cs_s.row_tokens,
+                    cs_s.head_norm,
+                    cs_s.embed_norm,
+                    cs_s.step_params,
+                    vocab as u64,
+                    m as u64,
+                    (rank * vocab) as u64,
+                    cs_s.chunk_b_val,
+                    cs_s.chunk_b_arg,
+                    cs_s.chunk_lb,
+                    0,
+                    0,
+                    cs_s.extra_b_val,
+                    cs_s.extra_b_arg,
+                    0,
+                    0,
+                    0,
+                ],
+            )?;
+            let top2_grid = if vocab >= 96 * 32 { 96u32 } else { chunks as u32 };
+            self.cuda.launch(
+                top2_cs,
+                (top2_grid, 1, 1),
+                (256, 1, 1),
+                &[
+                    draft.logits,
+                    cs_s.tree_steps,
+                    cs_s.row_tokens,
+                    draft.markov_head,
+                    draft.markov_embed,
+                    cs_s.head_norm,
+                    cs_s.embed_norm,
+                    cs_s.chunk_b_val,
+                    cs_s.chunk_b_arg,
+                    cs_s.chunk_lb,
+                    vocab as u64,
+                    cs_s.step_params,
+                    m as u64,
+                    (rank * vocab) as u64,
+                    tail_margin_bits,
+                    cs_s.top2_b1,
+                    cs_s.top2_i1,
+                    cs_s.top2_b2,
+                    cs_s.top2_i2,
+                    cs_s.top2_sum,
+                    gather + (rank * m * 20) as u64,
+                    draft.fold_done,
+                    done_slot,
+                    0,
+                    0,
+                    0,
+                    world as u64,
+                ],
+            )?;
+            self.exchange_slots(gather, m * 10, rank, tag)?;
+            self.cuda.launch(
+                pick_top2,
+                (m as u32, 1, 1),
+                (32, 1, 1),
+                &[
+                    gather,
+                    world as u64,
+                    vocab as u64,
+                    m as u64,
+                    cs_s.top2_out_ids,
+                    cs_s.top2_out_probs,
+                ],
+            )?;
+            let mut w_ids = vec![0u8; m * 8];
+            let mut w_prs = vec![0u8; m * 8];
+            self.cuda
+                .copy_dtoh(&mut w_ids, &Deviceptr(cs_s.top2_out_ids))?;
+            self.cuda
+                .copy_dtoh(&mut w_prs, &Deviceptr(cs_s.top2_out_probs))?;
+            let mut out = Vec::with_capacity(m);
+            for i in 0..m {
+                let i1 = u32::from_le_bytes(w_ids[8 * i..8 * i + 4].try_into().unwrap());
+                let i2 = u32::from_le_bytes(w_ids[8 * i + 4..8 * i + 8].try_into().unwrap());
+                let p1 = f32::from_le_bytes(w_prs[8 * i..8 * i + 4].try_into().unwrap());
+                let p2 = f32::from_le_bytes(w_prs[8 * i + 4..8 * i + 8].try_into().unwrap());
+                out.push((i1, p1, i2, p2));
+            }
+            Ok(out)
+        };
+        if cfg.multi_depth {
+            if tree.nodes.len() < max_nodes && !added_alts.is_empty() {
+                let req_now = if adaptive {
+                    ev_threshold(e_acc, tree.nodes.len())
+                } else {
+                    min_joint
+                };
+                // Upper-bound prune with off-trunk discount: child p_joint <= p_parent * w1_discount.
+                let mut wave1: Vec<(usize, u32, usize, f32)> = added_alts
+                    .into_iter()
+                    .filter(|&(_, _, depth, p_parent)| {
+                        depth < drafts.len() && p_parent * cfg.w1_discount >= req_now
+                    })
+                    .collect();
+                wave1.sort_by(|a, b| b.3.total_cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
+                wave1.truncate(4);
+                if !wave1.is_empty() {
+                    let top2 = eval_wave_top2(&wave1, (MAX_SEQS - 2) as u64, "draft tree wave1")?;
+                    let mut child_cands: Vec<(f32, usize, usize, u32)> = Vec::new();
+                    for (&(parent_idx, _, parent_depth, p_parent), (i1, p1, i2, p2)) in
+                        wave1.iter().zip(top2)
+                    {
+                        if p1 >= 0.02 {
+                            let pj1 = p_parent * p1 * cfg.w1_discount;
+                            if pj1 >= req_now {
+                                child_cands.push((pj1, parent_idx, parent_depth + 1, i1));
+                            }
+                        }
+                        if i2 != i1 && p2 >= 0.02 {
+                            let pj2 = p_parent * p2 * cfg.w1_discount;
+                            if pj2 >= req_now {
+                                child_cands.push((pj2, parent_idx, parent_depth + 1, i2));
+                            }
+                        }
+                    }
+                    child_cands.sort_by(|a, b| {
+                        b.0.total_cmp(&a.0)
+                            .then_with(|| a.1.cmp(&b.1))
+                            .then_with(|| a.3.cmp(&b.3))
+                    });
+                    let mut wave2_pool: Vec<(usize, u32, usize, f32)> = Vec::new();
+                    for (pj, parent_idx, depth, tok) in child_cands {
+                        if tree.nodes.len() >= max_nodes {
+                            break;
+                        }
+                        let req = if adaptive {
+                            ev_threshold(e_acc, tree.nodes.len())
+                        } else {
+                            min_joint
+                        };
+                        if pj < req {
+                            break;
+                        }
+                        let idx = tree.nodes.len();
+                        tree.nodes.push(TreeNode {
+                            token: tok,
+                            parent: Some(parent_idx),
+                            depth,
+                            joint_prob: pj,
+                        });
+                        e_acc += pj;
+                        if depth < drafts.len() {
+                            wave2_pool.push((idx, tok, depth, pj));
+                        }
+                    }
+                    if tree.nodes.len() < max_nodes && !wave2_pool.is_empty() {
+                        let req2_now = if adaptive {
+                            ev_threshold(e_acc, tree.nodes.len())
+                        } else {
+                            min_joint
+                        };
+                        wave2_pool.retain(|&(_, _, depth, pj)| {
+                            depth < drafts.len() && pj * cfg.w2_discount >= req2_now
+                        });
+                        wave2_pool.sort_by(|a, b| b.3.total_cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
+                        wave2_pool.truncate(4);
+                        if !wave2_pool.is_empty() {
+                            let top2_w2 = eval_wave_top2(
+                                &wave2_pool,
+                                (MAX_SEQS - 3) as u64,
+                                "draft tree wave2",
+                            )?;
+                            let mut grand_cands: Vec<(f32, usize, usize, u32)> = Vec::new();
+                            for (&(parent_idx, _, parent_depth, p_parent), (i1, p1, i2, p2)) in
+                                wave2_pool.iter().zip(top2_w2)
+                            {
+                                if p1 >= 0.02 {
+                                    let pj1 = p_parent * p1 * cfg.w2_discount;
+                                    if pj1 >= req2_now {
+                                        grand_cands.push((pj1, parent_idx, parent_depth + 1, i1));
+                                    }
+                                }
+                                if i2 != i1 && p2 >= 0.02 {
+                                    let pj2 = p_parent * p2 * cfg.w2_discount;
+                                    if pj2 >= req2_now {
+                                        grand_cands.push((pj2, parent_idx, parent_depth + 1, i2));
+                                    }
+                                }
+                            }
+                            grand_cands.sort_by(|a, b| {
+                                b.0.total_cmp(&a.0)
+                                    .then_with(|| a.1.cmp(&b.1))
+                                    .then_with(|| a.3.cmp(&b.3))
+                            });
+                            for (pj, parent_idx, depth, tok) in grand_cands {
+                                if tree.nodes.len() >= max_nodes {
+                                    break;
+                                }
+                                let req = if adaptive {
+                                    ev_threshold(e_acc, tree.nodes.len())
+                                } else {
+                                    min_joint
+                                };
+                                if pj < req {
+                                    break;
+                                }
+                                tree.nodes.push(TreeNode {
+                                    token: tok,
+                                    parent: Some(parent_idx),
+                                    depth,
+                                    joint_prob: pj,
+                                });
+                                e_acc += pj;
+                            }
+                        }
+                    }
+                }
+            }
+        } else if let Some((parent_idx, tok, p_parent)) = alt1_child_hook
             && tree.nodes.len() < max_nodes
         {
+            if use_cached_top2 {
+                let p_words = [
+                    inv_t as u32,
+                    seed as u32,
+                    (seed >> 32) as u32,
+                    index0 as u32,
+                ];
+                let p_bytes: Vec<u8> = p_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                self.cuda
+                    .copy_htod(&Deviceptr(cs_s.step_params), &p_bytes)?;
+            }
             self.cuda
                 .copy_htod(&Deviceptr(cs_s.row_tokens), &tok.to_le_bytes())?;
             self.cuda.launch(
@@ -4307,6 +5178,9 @@ impl DeviceLayer<'_> {
                     0,
                     cs_s.extra_b_val,
                     cs_s.extra_b_arg,
+                    0,
+                    0,
+                    0,
                 ],
             )?;
             self.cuda.launch(
@@ -4335,6 +5209,10 @@ impl DeviceLayer<'_> {
                     gather + (rank * 12) as u64,
                     draft.fold_done,
                     (MAX_SEQS - 2) as u64,
+                    0,
+                    0,
+                    0,
+                    world as u64,
                 ],
             )?;
             self.exchange_slots(gather, 6, rank, "draft tree alt1 child")?;
