@@ -210,6 +210,7 @@ pub(super) fn install(options: &ServeOptions, arm: &str, directory: &Path) -> Re
     let section = section(arm, directory, &pool.namespace)?;
     let mut config = PoolStateConfig::new(pool.config(section)?);
     config.uses = pool.uses;
+    config.fork_named = pool.uses_named && pool.uses.fork;
     config.queue_bytes = pool.queue_bytes;
     config.always = pool.always;
     let store = Arc::new(PoolStateStore::new(config));
@@ -230,41 +231,18 @@ pub(super) fn install(options: &ServeOptions, arm: &str, directory: &Path) -> Re
 }
 
 /// [install] for rank 0 of a device group of `world` ranks, whose scheduler keeps every rank's
-/// share of its lanes through rank 0. It does not stop a prompt at a fork: a pool given no
-/// `--kv-pool-uses` is used for everything else, and one that names fork is refused.
+/// share of its lanes through rank 0. A scheduler that can leave no state at a fork (a recurrent
+/// stack's, or one whose drafter keeps a lane state of its own) uses the pool without, and
+/// refuses one whose `--kv-pool-uses` names fork.
 ///
 /// # Errors
-/// A named fork, or [install]'s refusal.
+/// [install]'s refusal.
 pub(super) fn install_group(
     options: &ServeOptions,
     world: usize,
     directory: &Path,
 ) -> Result<(), String> {
-    let Some(pool) = options.kv_pool.as_ref() else {
-        return Ok(());
-    };
-    if pool.uses.fork {
-        if pool.uses_named {
-            return Err(
-                "--kv-pool-uses names fork, and a device group does not stop a prompt at a fork: \
-                 name resume, record and spill only"
-                    .to_owned(),
-            );
-        }
-        eprintln!(
-            "sparkflash serve: kv pool uses resume, record and spill: a device group does not \
-             stop a prompt at a fork"
-        );
-    }
-    let mut options = options.clone();
-    if let Some(pool) = options.kv_pool.as_mut() {
-        pool.uses.fork = false;
-    }
-    install(
-        &options,
-        &format!("base device group of {world}"),
-        directory,
-    )
+    install(options, &format!("base device group of {world}"), directory)
 }
 
 /// Refuses a serve that was given a pool and started no engine that uses it.

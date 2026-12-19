@@ -302,6 +302,14 @@ What the fork is worth depends on the arm:
   rows (`Keep::fork`): the pages under it are in the pool by definition, so nothing else is
   sent. The prompt then goes on, and its rewind point moves to its end as always. The next
   prompt that begins the same way finds that tail by name, like any recorded turn.
+* A device group is not cut at the fork (D258: a group leaves its state at a chunk end). Every
+  rank leaves the prompt's state at the last position its own chunks end at before the fork,
+  with the rows past the last whole page in the tail: the prompt that leaves it runs the chunks
+  it would have, and the one that takes it up runs the rest in those same chunks. Its point is
+  the window rows before the position, so this holds for a stack with no recurrent block and no
+  drafter with a lane state of its own (DeepSeek); the others use the pool without forks. A
+  state left in mid-prompt has no decoder windows, so a prompt that ends fewer rows past it than
+  the decoder layers need is answered from the next shorter state.
 
 A waypoint costs the prompt that leaves it one part boundary (the chunks before and after it
 are the sizes they would have been, cut once) and one export of the point, and the pool one
@@ -313,7 +321,7 @@ is committed and the point kept there holds the rings a resumed prompt drafts fr
 
 Nothing forks where it could not help. A conversation's next turn shares its pages up to its
 own recorded tail, so it has no fork past it. A prompt forwarded whole in one pass, one with
-images, and a group's prompts leave none. A fork whose tail would be slower to fetch than its
+images leave none. A fork whose tail would be slower to fetch than its
 positions are to forward is not left once both rates are measured (the size of the last tail
 seen stands for the one to come), so a link on which no state pays costs at most the first
 waypoint of a process. `--kv-pool-uses resume,record,spill` turns forks off.

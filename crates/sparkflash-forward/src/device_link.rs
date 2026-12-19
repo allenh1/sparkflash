@@ -259,6 +259,10 @@ pub struct DeviceJob {
     pub state_at: Option<usize>,
     /// That state itself, on rank 0 only: it hands each worker its share when the lane takes it.
     pub state: Option<Arc<sparkflash_model::state::StateImage>>,
+    /// Where the prompt parts from the sequences rank 0's state store has pages of, when no
+    /// state is held there ([sparkflash_model::state::Resumed::fork]): the prompt leaves its
+    /// state at the last chunk end before it, the same one on every rank.
+    pub fork: Option<usize>,
 }
 
 /// The positions each of rank 0's scheduler lanes holds, as it last published them, for a
@@ -282,6 +286,37 @@ pub fn lanes_hold(prompt: &[u32]) -> usize {
         })
         .max()
         .unwrap_or(0)
+}
+
+/// Where a state's word stands in its point and the decoder rows a prompt past it needs, on a
+/// stack whose prefill skips its decoder layers for a prompt's early rows ([state_resumes]).
+static STATE_WORD: Mutex<Option<(usize, usize)>> = Mutex::new(None);
+
+/// Whether rank 0's scheduler takes `state` up for a prompt of `target` ids. A state left in the
+/// middle of a prompt has no decoder windows of its own, so a prompt that ends close behind it is
+/// answered from a shorter state instead. True when the scheduler has no such rule.
+#[must_use]
+pub fn state_resumes(state: &sparkflash_model::state::StateImage, target: usize) -> bool {
+    let Some((end, warm)) = STATE_WORD.lock().ok().and_then(|word| *word) else {
+        return true;
+    };
+    let word = end
+        .checked_sub(8)
+        .and_then(|from| state.point.get(from..end))
+        .and_then(|bytes| bytes.try_into().ok())
+        .map_or(0, u64::from_le_bytes);
+    let word = usize::try_from(word).unwrap_or(usize::MAX);
+    state.position < target
+        && sparkflash_runtime::tick::decoder_resume(word, state.position, target, warm)
+            == state.position
+}
+
+/// Rank 0's scheduler resumes a state by the word that ends the point's first `end` bytes, its
+/// decoder layers needing `warm` rows; None when it keeps no word ([state_resumes]).
+pub(crate) fn state_word(word: Option<(usize, usize)>) {
+    if let Ok(mut held) = STATE_WORD.lock() {
+        *held = word;
+    }
 }
 
 /// Rank 0's scheduler has `lanes` lanes, holding nothing yet.

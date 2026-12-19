@@ -561,7 +561,8 @@ Serving cannot lose its model dispatch while a released model still serves from 
     every serve use the pool. The base's `Keep` now carries an absorbed MLA block's latents,
     scales and pooled keys (GLM-5.3-Flash), a relative-attention block's caches, key tables and
     window rows (Inkling), and the MTP drafter's rows and its hidden at the point; nothing a
-    served stack holds is refused any more but fork. The parity gate's pool leg asks each fixture
+    served stack holds is refused any more but fork (since D258 a stack with no recurrent block
+    and no stated drafter forks too). The parity gate's pool leg asks each fixture
     twice and requires the resumed answer to equal the cold one, and `onboard-gate.sh` refuses
     to apply without it.
   * **C5b's proof, recorded 2026-12-05 (windows c2n-c2p at e8f6b518 and 17a6e819).** Every

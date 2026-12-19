@@ -339,6 +339,9 @@ pub(super) enum KeepCall {
     Overwriting(usize, usize),
     /// A turn's share of the pending job ([Keep::pump]), up to the bytes.
     Pump(usize),
+    /// The lane's prompt stands at the position, the last its chunks end at before its fork
+    /// ([Keep::fork]).
+    Forked(usize, usize),
 }
 
 /// What rank 0's [Keep] reads a lane through: each copy is the group's, every rank's share
@@ -352,6 +355,8 @@ struct GroupSource<'s, 'a> {
     lane: usize,
     history: &'s [u32],
     point: Option<usize>,
+    /// Where the lane's prompt stands when it leaves a state there ([KeepCall::Forked]).
+    waypoint: Option<usize>,
     /// The lane's word ([LANE_WORD]).
     word: usize,
 }
@@ -399,9 +404,8 @@ impl KeptSource for GroupSource<'_, '_> {
         self.point
     }
 
-    /// The scheduler does not stop a prompt at a fork.
     fn waypoint(&self) -> Option<usize> {
-        None
+        self.waypoint
     }
 
     fn export_point(&mut self, at: usize) -> Result<Vec<u8>, BackendError> {
@@ -561,6 +565,9 @@ impl GroupKeep {
         }
         if rank == 0 {
             crate::device_link::lanes_held_reset(lanes);
+            crate::device_link::state_word(
+                lane_word.then(|| (wire.stored()[0].1, super::decoder_warm())),
+            );
         }
         Ok(Some(Self {
             keep,
@@ -568,6 +575,20 @@ impl GroupKeep {
             layout,
             page_rows: STATE_PAGE_TOKENS,
         }))
+    }
+
+    /// Backs lane `lane`, which holds nothing, for a state of `at` positions
+    /// ([DeviceLayer::back_state]); false when the budget cannot.
+    ///
+    /// # Errors
+    /// A driver failure.
+    pub(super) fn back(
+        &self,
+        device: &mut DeviceLayer<'_>,
+        lane: usize,
+        at: usize,
+    ) -> Result<bool, String> {
+        device.back_state(&self.layout, lane, at)
     }
 
     /// Rank 0's keep.
@@ -607,7 +628,9 @@ impl GroupKeep {
             return Self::follow(wire, transport, (device, draft), layout);
         };
         let lane = match call {
-            KeepCall::Parked(lane) | KeepCall::Overwriting(lane, _) => Some(lane),
+            KeepCall::Parked(lane) | KeepCall::Overwriting(lane, _) | KeepCall::Forked(lane, _) => {
+                Some(lane)
+            }
             KeepCall::Pump(_) => keep.pumped(),
         };
         if let Some(lane) = lane {
@@ -621,12 +644,17 @@ impl GroupKeep {
                 lane,
                 history,
                 point,
+                waypoint: match call {
+                    KeepCall::Forked(_, at) => Some(at),
+                    _ => None,
+                },
                 word,
             };
             match call {
                 KeepCall::Parked(_) => keep.parked(lane, &mut source),
                 KeepCall::Overwriting(_, at) => keep.overwriting(lane, &mut source, at),
                 KeepCall::Pump(budget) => keep.pump(lane, Some(&mut source), budget),
+                KeepCall::Forked(_, at) => keep.fork(lane, &mut source, at),
             }
         }
         if let Some(fatal) = wire.fatal.take() {
@@ -819,6 +847,14 @@ impl GroupKeep {
                 seconds(handed),
                 seconds(own),
                 seconds(started.elapsed()),
+            );
+        }
+        if wire.rank == 0
+            && let Some(rank) = oks.iter().position(|ok| !ok)
+        {
+            eprintln!(
+                "sparkflash state: rank {rank} could not take lane {lane}'s {at} positions: the \
+                 prompt is forwarded from its start"
             );
         }
         Ok(oks.iter().all(|ok| *ok).then_some(word))

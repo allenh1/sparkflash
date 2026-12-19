@@ -277,17 +277,9 @@ impl Keep {
         {
             return;
         }
-        let whole = at / STATE_PAGE_TOKENS * STATE_PAGE_TOKENS;
-        let mut partial = vec![0u8; (at - whole) * self.shape.row_bytes];
-        let taken = source.export_point(at).and_then(|point| {
-            if at > whole {
-                source.export_rows(whole, at - whole, &mut partial)?;
-            }
-            Ok(point)
-        });
-        match taken {
-            Ok(point) => {
-                kept.job = Some(Job {
+        match self.tail(source, at) {
+            Ok((partial, point)) => {
+                self.lanes[lane].job = Some(Job {
                     tokens,
                     next_page: known,
                     tier,
@@ -302,6 +294,21 @@ impl Keep {
         }
     }
 
+    /// The tail of `source`'s state at `at`: its rows past the last whole page, and its point.
+    fn tail(
+        &self,
+        source: &mut impl KeptSource,
+        at: usize,
+    ) -> Result<(Vec<u8>, Vec<u8>), BackendError> {
+        let whole = at / STATE_PAGE_TOKENS * STATE_PAGE_TOKENS;
+        let mut partial = vec![0u8; (at - whole) * self.shape.row_bytes];
+        let point = source.export_point(at)?;
+        if at > whole {
+            source.export_rows(whole, at - whole, &mut partial)?;
+        }
+        Ok((partial, point))
+    }
+
     /// A request on `lane` ended: its state is recorded, a few pages a turn.
     pub fn parked(&mut self, lane: usize, source: &mut impl KeptSource) {
         if self.uses.record {
@@ -309,24 +316,34 @@ impl Keep {
         }
     }
 
-    /// `source`'s prompt has reached `at`, the fork the store named ([Resumed::fork]), and
-    /// stands there with its rewind point kept ([KeptSource::waypoint]): the recurrent state is
+    /// `source`'s prompt has reached `at`, the fork the store named ([Resumed::fork]) or a
+    /// position before it, and stands there with its rewind point kept
+    /// ([KeptSource::waypoint]): the rows past the last whole page and the recurrent state are
     /// handed over as that position's tail, and the prompt goes on. The pages are not sent.
     /// The store answered that it holds every one below the fork, and it withholds a tail
     /// whose pages have gone since ([StateStore::lost]).
     pub fn fork(&mut self, lane: usize, source: &mut impl KeptSource, at: usize) {
-        if !self.uses.fork || !at.is_multiple_of(STATE_PAGE_TOKENS) || source.waypoint() != Some(at)
+        if !self.uses.fork || at < STATE_PAGE_TOKENS || source.waypoint() != Some(at) {
+            return;
+        }
+        let tokens: Arc<[u32]> = Arc::from(&source.history()[..at]);
+        let kept = &self.lanes[lane];
+        if kept.whole == Some(at)
+            && kept
+                .sent
+                .as_ref()
+                .is_some_and(|(held, _)| held.len() >= at && held[..at] == tokens[..])
         {
+            // The state the prompt took up, or the lane's last: the store has it.
             return;
         }
         let began = std::time::Instant::now();
-        let handed = source.export_point(at).map(|point| {
-            let tokens: Arc<[u32]> = Arc::from(&source.history()[..at]);
-            let bytes = point.len();
+        let handed = self.tail(source, at).map(|(partial, point)| {
+            let bytes = partial.len() + point.len();
             let handed = bytes <= self.store.room()
                 && self
                     .store
-                    .put_tail(&tokens, Vec::new(), point, StateTier::Durable);
+                    .put_tail(&tokens, partial, point, StateTier::Durable);
             (handed, tokens, bytes)
         });
         match handed {

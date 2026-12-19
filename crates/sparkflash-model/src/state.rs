@@ -33,8 +33,9 @@
 //! own names, and the position they end at is a fork. An arm whose state is its rows alone
 //! ([StateShape::rows_alone]) resumes there from the pages. Any other needs its recurrent state
 //! at that position, which nobody kept, so the store names the fork ([Resumed::fork]) and the
-//! engine stops its prompt there once, to hand a tail out for the next prompt that parts at
-//! the same place.
+//! engine hands a tail out as its prompt passes it, for the next prompt that parts at the same
+//! place: exactly there when the engine ends a part of the prompt at the fork, or at the last
+//! position before it where the prompt's own chunks end.
 //!
 //! Two rules bound what a store may do. It can only lose hits: a state it does not hold, or
 //! cannot fetch, is a prompt forwarded from the start, never an error and never other bytes.
@@ -190,6 +191,19 @@ pub trait StateStore: Send + Sync {
 
     /// What the store is used for.
     fn uses(&self) -> StateUses;
+
+    /// The engine leaves no state at a fork, for the reason `why`: the store names none from
+    /// here on, and [Self::uses] says so.
+    ///
+    /// # Errors
+    /// The operator asked for the use by name: it is refused, not dropped.
+    fn refuse_forks(&self, why: &str) -> Result<(), String> {
+        if self.uses().fork {
+            Err(why.to_owned())
+        } else {
+            Ok(())
+        }
+    }
 
     /// The bytes of pages and tails the store takes now without dropping them.
     fn room(&self) -> usize;

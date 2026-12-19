@@ -82,6 +82,9 @@ pub const DEFAULT_CONNECTIONS: usize = 8;
 /// Positions a pooled state must be ahead of what the engine already holds to be fetched.
 pub const DEFAULT_MIN_GAIN: usize = 256;
 
+/// Positions a prompt is left to forward from which a lookup says what the pool held of it.
+const REPORT_LEFT: usize = 16_384;
+
 /// Recorded positions of one prompt a resume tries, highest first, before it gives up.
 const RESUME_TRIES: usize = 4;
 
@@ -100,6 +103,9 @@ pub struct PoolStateConfig {
     pub pool: PoolConfig,
     /// What the pool is used for.
     pub uses: StateUses,
+    /// The operator asked for `uses.fork` by name: an engine that leaves no state at a fork is
+    /// refused instead of served without it.
+    pub fork_named: bool,
     /// Bytes of pages and tails that may wait to be written.
     pub queue_bytes: usize,
     /// Connections a resume fetches pages over.
@@ -119,6 +125,7 @@ impl PoolStateConfig {
         Self {
             pool,
             uses: StateUses::ALL,
+            fork_named: false,
             queue_bytes: DEFAULT_QUEUE_BYTES,
             connections: DEFAULT_CONNECTIONS,
             min_gain: DEFAULT_MIN_GAIN,
@@ -345,6 +352,8 @@ pub struct PoolStateStore {
     writer: Mutex<Option<JoinHandle<()>>>,
     telemetry: Arc<PoolStateTelemetry>,
     lost: Arc<AtomicBool>,
+    /// The engine leaves no state at a fork ([StateStore::refuse_forks]).
+    forks_refused: AtomicBool,
     rates: Rates,
 }
 
@@ -504,6 +513,7 @@ impl PoolStateStore {
             writer: Mutex::new(None),
             telemetry: Arc::new(PoolStateTelemetry::default()),
             lost: Arc::new(AtomicBool::new(false)),
+            forks_refused: AtomicBool::new(false),
             rates: Rates::default(),
         }
     }
@@ -1049,7 +1059,21 @@ impl StateStore for PoolStateStore {
     }
 
     fn uses(&self) -> StateUses {
-        self.config.uses
+        let mut uses = self.config.uses;
+        uses.fork &= !self.forks_refused.load(Ordering::Relaxed);
+        uses
+    }
+
+    fn refuse_forks(&self, why: &str) -> Result<(), String> {
+        if !self.uses().fork {
+            return Ok(());
+        }
+        if self.config.fork_named {
+            return Err(format!("{why}: name the pool's uses without fork"));
+        }
+        self.forks_refused.store(true, Ordering::Relaxed);
+        eprintln!("sparkflash pool: used without fork: {why}");
+        Ok(())
     }
 
     fn room(&self) -> usize {
@@ -1103,7 +1127,7 @@ impl StateStore for PoolStateStore {
     }
 
     fn resume(&self, prompt: &[u32], above: usize) -> Resumed {
-        let uses = self.config.uses;
+        let uses = self.uses();
         let (Some(bound), Some(limit)) = (self.bound.get(), prompt.len().checked_sub(1)) else {
             return Resumed::NOTHING;
         };
@@ -1140,6 +1164,14 @@ impl StateStore for PoolStateStore {
             // A shorter state of the same prompt costs as much a position, and one left at
             // the fork would cost more than this one did.
             self.telemetry.resume_skips.fetch_add(1, Ordering::Relaxed);
+            if limit - above >= REPORT_LEFT {
+                eprintln!(
+                    "sparkflash pool: left a state at {} of {} positions ({above} held by the \
+                     engine): forwarding was estimated the faster",
+                    highest.unwrap_or(0),
+                    prompt.len()
+                );
+            }
             return Resumed::NOTHING;
         }
         let page_bytes = bound.shape.page_bytes();
@@ -1206,9 +1238,20 @@ impl StateStore for PoolStateStore {
             self.telemetry.forks.fetch_add(1, Ordering::Relaxed);
             eprintln!(
                 "sparkflash pool: {} holds the pages of {fork} of {} positions and no state \
-                 past {reached}: the prompt leaves one at {fork} as it passes",
+                 past {reached}: the prompt leaves one by {fork} as it passes",
                 self.config.pool.addr,
                 prompt.len(),
+            );
+        } else if (uses.fork || rows_alone) && limit - reached >= REPORT_LEFT {
+            // What a long prompt forwards, and how much of it the pool has pages of: pages
+            // without a state say that prompts part there, and none that the text is new to
+            // the pool or given up by it.
+            eprintln!(
+                "sparkflash pool: {} of {} positions to forward: the engine holds {above}, the \
+                 pool a state at {} and pages to {shared}",
+                limit - reached,
+                prompt.len(),
+                state.as_ref().map_or(0, |image| image.position),
             );
         }
         Resumed { state, fork }

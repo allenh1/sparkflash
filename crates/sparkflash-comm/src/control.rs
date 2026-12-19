@@ -335,6 +335,11 @@ pub struct Tp4DeviceAdmit {
     /// state's bytes reach the workers through the group's own gathers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_at: Option<u64>,
+    /// The position rank 0's state store named as the prompt's fork
+    /// (`sparkflash_model::state::Resumed::fork`): every rank's scheduler leaves the prompt's
+    /// state there alike.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork: Option<u64>,
 }
 
 /// One image span of an admission: where it sits in the prompt and the canvas it is made from.

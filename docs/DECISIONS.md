@@ -134,3 +134,4 @@ live in commit messages, the milestone documents under `docs/engine/` and the nu
 | D252 | Rotary base of Laguna's DFlash drafter's sliding layers | The release's top-level base (500,000). *Unreviewed* |
 | D254 | Where DeepSeek's served paths round | At the released checkpoint's own five BF16/fp8 boundaries, and the native rounding defaults to the model's (amends D39). *Owner's directive* |
 | D257 | What DeepSeek-V4.1-Flash's numerics are held to | Logprobs evidence on the official checkpoint, anchored on the release's own `inference/model.py` and `engram.py` run on the CPU; the text exemption ends with version 2. *Unreviewed* |
+| D258 | Where a device group leaves a pool state when prompts part | At the last chunk end at or before the fork, on every rank alike, so no prompt is cut and its arithmetic stands; a stack with a recurrent block or a stated drafter leaves none, and a fork named there is refused (amends D208). *Owner's direction* |

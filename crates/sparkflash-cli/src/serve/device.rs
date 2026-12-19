@@ -499,6 +499,7 @@ impl ApiInferenceEngine for DeviceDriver {
             scored: request.logprobs.wants_sample(),
             state_at: None,
             state: None,
+            fork: None,
         };
         let (events, answers) = tokio::sync::mpsc::unbounded_channel();
         let pending = Pending {
@@ -559,12 +560,12 @@ impl ApiInferenceEngine for DeviceDriver {
             let prompt = pending.job.prompt.clone();
             let found = tokio::task::spawn_blocking(move || {
                 let held = crate::device_link::lanes_hold(&prompt);
-                store.resume(&prompt, held).state
+                find_state(store.as_ref(), &prompt, held)
             })
             .await
-            .ok()
-            .flatten();
-            if let Some(state) = found {
+            .unwrap_or_default();
+            pending.job.fork = found.fork;
+            if let Some(state) = found.state {
                 pending.job.state_at = Some(state.position);
                 pending.job.state = Some(Arc::new(state));
             }
@@ -981,6 +982,34 @@ fn pool_store(job: &DeviceJob) -> Option<Arc<dyn sparkflash_model::state::StateS
         .then_some(store)
 }
 
+/// States a lookup fetches for one prompt before it gives up: the ones that end too close to the
+/// prompt's end for the scheduler to resume at.
+const STATE_TRIES: usize = 3;
+
+/// What `store` holds of `prompt` past the `held` positions the lanes do: the longest state the
+/// scheduler takes up ([crate::device_link::state_resumes]), and the prompt's fork.
+fn find_state(
+    store: &dyn sparkflash_model::state::StateStore,
+    prompt: &[u32],
+    held: usize,
+) -> sparkflash_model::state::Resumed {
+    let mut found = store.resume(prompt, held);
+    for tried in 1..=STATE_TRIES {
+        let Some(state) = found.state.take() else {
+            break;
+        };
+        if crate::device_link::state_resumes(&state, prompt.len()) {
+            found.state = Some(state);
+            break;
+        }
+        if tried < STATE_TRIES {
+            // Only a state below this one is left to ask for.
+            found.state = store.resume(&prompt[..state.position], held).state;
+        }
+    }
+    found
+}
+
 /// Queues `pending` for the device loop: the refusal to stream instead when it cannot be.
 fn enqueue(
     jobs: &mpsc::SyncSender<Pending>,
@@ -1034,6 +1063,7 @@ fn admit_frame(seq: u64, job: &DeviceJob) -> Tp4DeviceAdmit {
         forced_tokens: job.forced_tokens.clone(),
         scored: job.scored,
         state_at: job.state_at.map(|at| at as u64),
+        fork: job.fork.map(|at| at as u64),
     }
 }
 
@@ -1113,6 +1143,9 @@ fn admitted_job(
                 .state_at
                 .map(|at| usize::try_from(at).unwrap_or(usize::MAX)),
             state: None,
+            fork: admit
+                .fork
+                .map(|at| usize::try_from(at).unwrap_or(usize::MAX)),
         },
     ))
 }
@@ -2028,6 +2061,7 @@ mod tests {
             scored: true,
             state_at: None,
             state: None,
+            fork: None,
         };
         let frame = Tp4ControlFrame::DeviceTick {
             admit: vec![admit_frame(9, &job)],
@@ -2069,6 +2103,7 @@ mod tests {
             scored: false,
             state_at: None,
             state: None,
+            fork: None,
         };
         let wire = serde_json::to_string(&admit_frame(3, &job)).unwrap();
         assert!(!wire.contains("min_p"), "{wire}");
@@ -2144,6 +2179,7 @@ mod tests {
             scored: false,
             state_at: None,
             state: None,
+            fork: None,
         };
         assert_eq!(bad_spans(&job.prompt, &job.images, Some(PLACEHOLDER)), None);
         let wire = serde_json::to_vec(&admit_frame(3, &job)).unwrap();
@@ -2273,6 +2309,7 @@ mod tests {
             scored: false,
             state_at: None,
             state: None,
+            fork: None,
         };
         let pending = Pending {
             job,

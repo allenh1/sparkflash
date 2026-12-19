@@ -460,6 +460,19 @@ struct Seq {
     state_at: Option<usize>,
     /// That state, on rank 0.
     state: Option<Arc<sparkflash_model::state::StateImage>>,
+    /// Where the prompt parts from the sequences the store has pages of ([DeviceJob::fork]),
+    /// until it has left its state before it.
+    fork: Option<usize>,
+}
+
+/// What became of a state the store handed a waiting sequence ([Batch::take_state]).
+enum Taken {
+    /// The lane holds it.
+    Held,
+    /// The lane could not take it and holds nothing.
+    Refused,
+    /// There is no room for the sequence yet: it waits, its state with it.
+    NoRoom,
 }
 
 impl Seq {
@@ -525,6 +538,7 @@ impl Seq {
             walk_bulk_end: None,
             state_at: None,
             state: None,
+            fork: None,
         }
     }
 
@@ -666,6 +680,10 @@ fn kept_point(device: &DeviceLayer<'_>, held: &Lane, lane: usize) -> Option<usiz
         .or_else(|| skipped.filter(held_at))
         .or_else(|| Some(end).filter(whole))
 }
+
+/// Marks the last use of a lane a waiting sequence goes on from ([Batch::wanted_lanes]): no
+/// tick count reaches it.
+const WANTED: u64 = 1 << 63;
 
 /// A lane as the scheduler sees it.
 #[derive(Default)]
@@ -1343,6 +1361,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         if self.keep.is_some() && job.images.is_empty() {
             seq.state_at = job.state_at;
             seq.state.clone_from(&job.state);
+            seq.fork = job.fork;
         }
         Ok(())
     }
@@ -1781,6 +1800,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
     /// The refusal, or the transport failed.
     pub(super) fn open_keep(&mut self) -> Result<(), String> {
         let attached = self.attached;
+        let recurrent = self.device.has_recurrent();
         let stated = self.draft.and_then(DeviceLayer::stated_draft);
         let keep = GroupKeep::open(
             self.inputs.transport,
@@ -1796,12 +1816,12 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                             .to_owned(),
                     );
                 }
-                if uses.fork {
-                    return Some(
-                        "this scheduler does not stop a prompt at a fork: name --kv-pool-uses \
-                         without fork"
-                            .to_owned(),
-                    );
+                if uses.fork && (recurrent || stated.is_some()) {
+                    // A recurrent state and a stated drafter's are kept at points of their own,
+                    // not wherever a prompt's chunk ends.
+                    return store
+                        .refuse_forks("this scheduler leaves no state in the middle of a prompt")
+                        .err();
                 }
                 None
             },
@@ -1821,6 +1841,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 (uses.resume, "resume"),
                 (uses.record, "record"),
                 (uses.spill, "spill"),
+                (uses.fork, "fork"),
             ]
             .into_iter()
             .filter_map(|(on, name)| on.then_some(name))
@@ -1857,19 +1878,43 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
     /// ([GroupKeep::import]) for a prompt to `target`: what the lane held goes first, handed to
     /// the store. Under the decoder skip the state's word is the lane's skip end, and a state
     /// the lane would not resume at itself ([decoder_resume]: its decoder windows not whole, the
-    /// prompt's rest too short to warm them) is not taken. True when every rank took it; the
-    /// lane then holds those positions and their recurrent point.
+    /// prompt's rest too short to warm them) is not taken. Held when every rank took it; the
+    /// lane then holds those positions and their recurrent point. The state is taken only once
+    /// the sequence can be placed on it, idle lanes giving their memory back first: one taken
+    /// before that stood on an idle lane, the first whose memory a running sequence took.
     fn take_state(
         &mut self,
         index: usize,
         lane: usize,
         at: usize,
         target: usize,
-    ) -> Result<bool, String> {
-        let image = self.seqs[index].state.take();
+    ) -> Result<Taken, String> {
+        let bulk = self.bulk_from(target, at);
+        let end = target + draft::draft_block() + self.k + 2;
+        if self.device.lane_fits(end, self.lane_ahead(bulk)) && !self.admits(end, bulk) {
+            return Ok(Taken::NoRoom);
+        }
         self.forget(lane)?;
+        loop {
+            let Some(group) = self.keep.as_ref() else {
+                return Ok(Taken::Refused);
+            };
+            if group.back(self.device, lane, at)? {
+                break;
+            }
+            if !self.reclaim(lane)? {
+                self.device.release_lane(lane)?;
+                let running = self.seqs.iter().any(|seq| !seq.done && seq.lane.is_some());
+                return Ok(if running {
+                    Taken::NoRoom
+                } else {
+                    Taken::Refused
+                });
+            }
+        }
+        let image = self.seqs[index].state.clone();
         let Some(group) = self.keep.as_mut() else {
-            return Ok(false);
+            return Ok(Taken::Refused);
         };
         let decoder_skip = self.decoder_skip;
         let stated = self.draft.and_then(DeviceLayer::stated_draft);
@@ -1906,15 +1951,45 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         if !taken {
             // A share some rank could not take leaves the lane's memory as it stands.
             self.forget(lane)?;
-            return Ok(false);
+            return Ok(Taken::Refused);
         }
         group.publish(lane, &ids);
         self.lanes[lane].resident = ids;
+        self.lanes[lane].used = self.ticks;
         self.lanes[lane].skip_end = word.unwrap_or(0).min(at);
         if let Some(draft) = self.draft {
             self.device.draft_forget(draft, lane);
         }
-        Ok(true)
+        Ok(Taken::Held)
+    }
+
+    /// Sequence `index`, on `lane` and about to run up to `ahead` rows of its prompt, leaves its
+    /// state in the store where it stands when those rows may run past its fork: the next prompt
+    /// that parts from the store's sequences there resumes from it. The prompt is not cut at the
+    /// fork, so its own rows run in the chunks they would have, and a prompt resumed here runs
+    /// the rest in those same chunks.
+    fn leave_fork(&mut self, index: usize, lane: usize, ahead: usize) -> Result<(), String> {
+        let seq = &mut self.seqs[index];
+        let at = seq.pos;
+        if seq.fork.is_none_or(|fork| at + ahead <= fork) {
+            return Ok(());
+        }
+        let past = seq.fork.take().is_some_and(|fork| at > fork);
+        if past || at == 0 || self.device.resume_boundary(at) != at {
+            return Ok(());
+        }
+        let Some(group) = self.keep.as_mut() else {
+            return Ok(());
+        };
+        let device: &DeviceLayer<'_> = self.device;
+        let stated = self.draft.and_then(DeviceLayer::stated_draft);
+        let (tokens, word) = (&self.seqs[index].tokens, self.lanes[lane].skip_end);
+        group.call(
+            self.inputs.transport,
+            (device, stated),
+            KeepCall::Forked(lane, at),
+            |_| (&tokens[..at], None, word),
+        )
     }
 
     /// Points the device at lane `lane` for a step of its own.
@@ -2155,6 +2230,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             let wanted = &self.seqs[index].tokens[..target];
             let images = &self.seqs[index].images;
             let free = (0..self.lanes.len()).filter(|&lane| self.lanes[lane].seq.is_none());
+            let wanted_by_others = self.wanted_lanes(Some(index));
             // The longest shared prefix, else the least recently used lane. A short match against
             // a lane holding a long prefix keeps the prefix: that lane is passed over (the least
             // recently used empty lane takes the sequence) so the next turn that does share the
@@ -2175,7 +2251,12 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                         held.resident.len(),
                         self.prefix_reuse_min_rows,
                     ),
-                    used: held.used,
+                    // One a later sequence waits for goes after every other.
+                    used: if wanted_by_others[lane] {
+                        held.used | WANTED
+                    } else {
+                        held.used
+                    },
                 }
             })) else {
                 return Ok(());
@@ -2217,19 +2298,25 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             }
             // A state from the store that is ahead of what the lane resumes from by itself is
             // taken up instead (the same decision on every rank), and the prompt's last row
-            // still runs.
-            if let Some(at) = self.seqs[index].state_at.take()
+            // still runs. The sequence keeps the state until it is placed.
+            if let Some(at) = self.seqs[index].state_at
                 && at > start
                 && at < target
             {
-                start = if self.take_state(index, lane, at, target)? {
-                    self.seqs[index].stored = at - start;
-                    at
-                } else {
-                    0
+                start = match self.take_state(index, lane, at, target)? {
+                    Taken::Held => {
+                        self.seqs[index].stored = at - start;
+                        at
+                    }
+                    Taken::Refused => {
+                        self.seqs[index].state_at = None;
+                        self.seqs[index].state = None;
+                        0
+                    }
+                    // It waits for a running sequence's memory.
+                    Taken::NoRoom => return Ok(()),
                 };
             }
-            self.seqs[index].state = None;
             let bulk = self.bulk_from(target, start);
             // A long prompt's lane grows a tick's rows at a time as it prefills (its window rows
             // sliding back behind it), so placing it backs the first tick only; one that cannot
@@ -2320,6 +2407,8 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 .collect();
             self.device.set_lane_rotary(lane, &spans)?;
             let seq = &mut self.seqs[index];
+            seq.state_at = None;
+            seq.state = None;
             seq.lane = Some(lane);
             seq.pos = start;
             seq.reused.get_or_insert(start);
@@ -2567,18 +2656,60 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             if self.device.ensure_lane(lane, rows)? {
                 return Ok(true);
             }
-            let idle = (0..self.lanes.len())
-                .filter(|&other| {
-                    other != lane
-                        && self.lanes[other].seq.is_none()
-                        && self.device.lane_backed(other) > 0
-                })
-                .min_by_key(|&other| (self.lanes[other].used, other));
-            let Some(idle) = idle else {
+            if !self.reclaim(lane)? {
                 return Ok(false);
-            };
-            self.forget(idle)?;
+            }
         }
+    }
+
+    /// Takes the memory of one free lane besides `lane` back: the least recently used, and one a
+    /// waiting sequence goes on from only after every other. False when no free lane holds any.
+    fn reclaim(&mut self, lane: usize) -> Result<bool, String> {
+        let wanted = self.wanted_lanes(None);
+        let idle = (0..self.lanes.len())
+            .filter(|&other| {
+                other != lane
+                    && self.lanes[other].seq.is_none()
+                    && self.device.lane_backed(other) > 0
+            })
+            .min_by_key(|&other| (wanted[other], self.lanes[other].used, other));
+        let Some(idle) = idle else {
+            return Ok(false);
+        };
+        self.forget(idle)?;
+        Ok(true)
+    }
+
+    /// The free lanes the waiting sequences (all but `except`) would go on from: for each, the
+    /// one that shares most of it, when that is a match a placement credits.
+    fn wanted_lanes(&self, except: Option<usize>) -> Vec<bool> {
+        let mut wanted = vec![false; self.lanes.len()];
+        if !self.reuse {
+            return wanted;
+        }
+        for (index, seq) in self.seqs.iter().enumerate() {
+            if seq.done || seq.phase != Phase::Waiting || Some(index) == except {
+                continue;
+            }
+            let best = (0..self.lanes.len())
+                .filter(|&lane| self.lanes[lane].seq.is_none())
+                .map(|lane| {
+                    let held = &self.lanes[lane];
+                    let tokens = &seq.tokens[..seq.target()];
+                    (
+                        common_prefix(&held.resident, &held.spans, tokens, &seq.images),
+                        lane,
+                    )
+                })
+                .max();
+            if let Some((shared, lane)) = best
+                && shared > 0
+                && shared >= self.prefix_reuse_min_rows
+            {
+                wanted[lane] = true;
+            }
+        }
+        wanted
     }
 
     /// Backs sequence `index`'s lane for its next step, preempting the newest running sequences
@@ -2678,6 +2809,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             // Preempted: it waits for a lane again.
             return Ok(());
         }
+        self.leave_fork(index, lane, ahead)?;
         self.enter(lane)?;
         let first = if bulk {
             self.prefill_bulk(index, target, decoding)?
@@ -3283,6 +3415,15 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         picked: &[usize],
         out: &mut Vec<Emission>,
     ) -> Result<usize, String> {
+        for &index in picked {
+            if let Some(lane) = self.seqs[index].lane {
+                self.leave_fork(
+                    index,
+                    lane,
+                    self.seqs[index].target() - self.seqs[index].pos,
+                )?;
+            }
+        }
         let (inputs, draft) = (self.inputs, self.draft);
         let exchange = self
             .exchange

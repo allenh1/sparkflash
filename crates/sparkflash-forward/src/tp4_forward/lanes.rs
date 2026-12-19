@@ -2163,6 +2163,28 @@ impl<'a> DeviceLayer<'a> {
         Ok(point)
     }
 
+    /// Backs lane `lane`, which holds nothing, for a state of `rows` positions
+    /// ([Self::import_lane]); false when the budget cannot.
+    ///
+    /// # Errors
+    /// No lanes, or a driver failure.
+    pub(super) fn back_state(
+        &mut self,
+        layout: &LaneStateLayout,
+        lane: usize,
+        rows: usize,
+    ) -> Result<bool, String> {
+        if !layout.recent.is_empty() {
+            // The rows below the window rows are never read: nothing backs them.
+            self.cuda.synchronize()?;
+            self.lanes
+                .as_mut()
+                .ok_or("lanes: none attached")?
+                .slide(lane, rows.saturating_sub(layout.recent_rows))?;
+        }
+        self.ensure_lane(lane, rows)
+    }
+
     /// Makes lane `lane` the one that ran `rows` positions whose state is `pages` (whole
     /// [Self::export_lane_rows] blocks of `page_rows` positions, one after another), `partial`
     /// (the rows past them) and `point` ([Self::export_lane_point]'s at `rows`): it backs them,
@@ -2208,15 +2230,7 @@ impl<'a> DeviceLayer<'a> {
         }
         let (recurrent, rest) = point.split_at(layout.checkpoint_bytes);
         let (recent, drafted) = rest.split_at(layout.recent_bytes());
-        if !layout.recent.is_empty() {
-            // The rows below the window rows are never read: nothing backs them.
-            self.cuda.synchronize()?;
-            self.lanes
-                .as_mut()
-                .ok_or("lanes: none attached")?
-                .slide(lane, rows.saturating_sub(layout.recent_rows))?;
-        }
-        if !self.ensure_lane(lane, rows)? {
+        if !self.back_state(layout, lane, rows)? {
             return Ok(false);
         }
         self.cuda.synchronize()?;
