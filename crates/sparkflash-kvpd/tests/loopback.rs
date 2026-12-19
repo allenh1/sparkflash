@@ -1489,7 +1489,8 @@ fn the_ram_tier_holds_pages_until_it_fills_and_then_moves_the_oldest_to_disk() {
     assert!(stat.ram_used_bytes <= (SMALL_PAGE * 4) as u64);
     assert_eq!(stat.demotions, (9 - in_ram) as u64);
     assert_eq!(stat.section_pages, 9);
-    for (uid, sent) in &pages {
+    // The newest first: a page read from disk comes up, and the oldest in memory gives way.
+    for (uid, sent) in pages.iter().rev() {
         assert_eq!(
             pool.get(&[*uid]).expect("get")[0].as_deref(),
             Some(sent.as_slice())
@@ -1522,6 +1523,27 @@ fn the_ram_tier_holds_pages_until_it_fills_and_then_moves_the_oldest_to_disk() {
             Some(sent.as_slice())
         );
     }
+    // What was read last has a copy in memory, and so has a page stored on disk; dropping the
+    // copies to make room writes nothing.
+    let before = pool.stat().expect("stat");
+    assert_eq!(
+        pool.probe_tiers(&[uid(8)]).expect("probe"),
+        vec![Some(PoolTier::Ram)]
+    );
+    let stored = payload(50, SMALL_PAGE);
+    assert_eq!(
+        pool.put_to(PoolTier::Disk, &[(uid(50), stored.as_slice())])
+            .expect("put"),
+        vec![PutStatus::Stored]
+    );
+    assert_eq!(
+        pool.probe_tiers(&[uid(50)]).expect("probe"),
+        vec![Some(PoolTier::Ram)]
+    );
+    let stat = pool.stat().expect("stat");
+    assert!(stat.ram_used_bytes <= (SMALL_PAGE * 4) as u64);
+    assert_eq!(stat.demotions, 0);
+    assert_eq!(stat.section_pages, before.section_pages + 1);
     server.shutdown();
 
     // A pool with no RAM tier stores a page sent to it on disk rather than refusing it.

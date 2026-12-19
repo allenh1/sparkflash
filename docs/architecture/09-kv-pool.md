@@ -123,9 +123,11 @@ where a framed stream over several connections runs at the link's rate (section 
 ```
 
 **Two tiers, one budget each across every model.** The RAM tier is a map from uid to bytes. It
-is where a spill lands and what a read is quickest from. When it is over `ram_bytes` the pool's
-least recently used RAM pages, whichever model they belong to, are written to the disk tier and
-dropped from memory. The disk tier is slab files of fixed-size slots; `disk_bytes` counts the
+is what a read is quickest from, and it holds what was used last: a spill lands there alone,
+and a page stored on disk or read from it leaves a copy there (a recording goes to disk at
+once, so without the copies the tier stays empty). When it is over `ram_bytes` the pool's least
+recently used RAM pages, whichever model they belong to, are dropped from memory, those the disk
+tier does not hold once they are written to it. The disk tier is slab files of fixed-size slots; `disk_bytes` counts the
 slots that hold pages. When a put needs a slot and the budget is spent, the pool's least
 recently used disk page gives way, again whichever model it belongs to. A slot freed in one
 section is handed back to the filesystem (a hole is punched in the slab file) so another

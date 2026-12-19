@@ -24,11 +24,13 @@
 //!
 //! # The two tiers
 //!
-//! The RAM tier is a map from uid to bytes, under one budget for the whole pool. It is where a
-//! spill lands and what a read is quickest from. When it is over its budget the pool's least
-//! recently used RAM pages, whichever model they belong to, are written to the disk tier and
-//! dropped from memory. A pool that is stopped with a signal moves all of it down first; a
-//! pool that dies loses it, and that is a cache miss.
+//! The RAM tier is a map from uid to bytes, under one budget for the whole pool. It is what a
+//! read is quickest from, and it holds what was used last: a spill lands there alone, and a
+//! page stored on disk or read from it leaves a copy there. When it is over its budget the
+//! pool's least recently used RAM pages, whichever model they belong to, are dropped from
+//! memory, those the disk tier does not hold once they are written to it. A pool that is
+//! stopped with a signal moves all of it down first; a pool that dies loses what was in RAM
+//! alone, and that is a cache miss.
 //!
 //! The disk tier is slab files of fixed-size slots, admitted through a manifest. Its budget
 //! counts the slots that hold pages. When a put needs a slot and the budget is spent, the
@@ -1026,9 +1028,11 @@ impl PoolStore {
             Some(Held::Ram(digest, payload)) => Ok(Some((digest, PageBytes::Ram(payload)))),
             Some(Held::Disk(disk)) => {
                 let mut payload = vec![0u8; disk.page_bytes];
-                Ok(self
-                    .read_disk(fingerprint, uid, &disk, &mut payload)?
-                    .then_some((disk.entry.digest, PageBytes::Disk(payload))))
+                if !self.read_disk(fingerprint, uid, &disk, &mut payload)? {
+                    return Ok(None);
+                }
+                self.keep_in_ram(fingerprint, &[(uid, disk.entry.digest, &payload)]);
+                Ok(Some((disk.entry.digest, PageBytes::Disk(payload))))
             }
         }
     }
@@ -1063,11 +1067,67 @@ impl PoolStore {
                 if disk.page_bytes != out.len() {
                     return Err(wrong(disk.page_bytes));
                 }
-                Ok(self
-                    .read_disk(fingerprint, uid, &disk, out)?
-                    .then_some((disk.entry.digest, PoolTier::Disk)))
+                if !self.read_disk(fingerprint, uid, &disk, out)? {
+                    return Ok(None);
+                }
+                self.keep_in_ram(fingerprint, &[(uid, disk.entry.digest, out)]);
+                Ok(Some((disk.entry.digest, PoolTier::Disk)))
             }
         }
+    }
+
+    /// Leaves copies of disk pages in the RAM tier, the pool's least recently used giving way.
+    /// A page the disk tier has given up meanwhile is left out, and one already in RAM is
+    /// marked used. Returns how many copies were made: none in a pool whose RAM tier cannot
+    /// hold one page.
+    fn keep_in_ram(
+        &self,
+        fingerprint: ModelFingerprint,
+        pages: &[(PageUid, PageDigest, &[u8])],
+    ) -> u64 {
+        if pages
+            .iter()
+            .all(|(_, _, payload)| payload.len() as u64 > self.options.ram_bytes)
+        {
+            return 0;
+        }
+        let mut made = 0u64;
+        // Copied before the lock is taken.
+        let copies: Vec<Arc<[u8]>> = pages
+            .iter()
+            .map(|(_, _, payload)| (*payload).into())
+            .collect();
+        {
+            let mut guard = self.state.lock();
+            let state = &mut *guard;
+            let Some(section) = state.sections.get_mut(&fingerprint) else {
+                return 0;
+            };
+            for ((uid, digest, _), payload) in pages.iter().zip(copies) {
+                if section.pages.get(uid).map(|held| held.digest) != Some(*digest) {
+                    continue;
+                }
+                state.clock += 1;
+                let stamp = state.clock;
+                if section.ram.contains_key(uid) {
+                    section.touch_ram(*uid, stamp);
+                    continue;
+                }
+                state.ram_used += payload.len() as u64;
+                section.ram.insert(
+                    *uid,
+                    RamEntry {
+                        digest: *digest,
+                        payload,
+                        stamp,
+                    },
+                );
+                section.ram_lru.insert(stamp, *uid);
+                made += 1;
+            }
+        }
+        self.make_ram_room(self.options.ram_bytes);
+        made
     }
 
     /// Where a page is held, under the lock: a RAM tier page's bytes, or a disk page's slot.
@@ -1141,8 +1201,9 @@ impl PoolStore {
     /// Stores a batch of pages in the tier asked for.
     ///
     /// A put into the RAM tier of a pool that has none, or of a page larger than that tier,
-    /// goes to disk. Every page answered [PutStatus::Stored] is in the pool on return; under
-    /// [Durability::Strict] a page stored on disk is durable as well.
+    /// goes to disk. A put to disk leaves a copy in the RAM tier. Every page answered
+    /// [PutStatus::Stored] is in the pool on return; under [Durability::Strict] a page stored
+    /// on disk is durable as well.
     ///
     /// # Errors
     /// Returns `NotFound` when the section was never opened, `InvalidInput` for a payload of
@@ -1173,7 +1234,15 @@ impl PoolStore {
             self.make_ram_room(self.options.ram_bytes);
             statuses
         } else {
-            self.put_disk(fingerprint, pages, None)?
+            let statuses = self.put_disk(fingerprint, pages, None)?;
+            let held: Vec<_> = pages
+                .iter()
+                .zip(&statuses)
+                .filter(|(_, status)| matches!(status, PutStatus::Stored | PutStatus::Exists))
+                .map(|(page, _)| (page.uid, page.digest, page.payload))
+                .collect();
+            self.keep_in_ram(fingerprint, &held);
+            statuses
         };
         for status in &statuses {
             let counter = match status {
@@ -1231,8 +1300,9 @@ impl PoolStore {
         Ok(statuses)
     }
 
-    /// Moves the least recently used RAM pages down to disk until the tier holds at most
-    /// `budget` bytes. Returns how many pages left the RAM tier.
+    /// Drops the least recently used RAM pages until the tier holds at most `budget` bytes,
+    /// those that are in RAM alone once they are written to disk. Returns how many pages left
+    /// the RAM tier.
     ///
     /// A page stays readable from memory until its disk copy is admitted. A page the disk
     /// tier will not take is dropped all the same: the pool can only lose cache hits.
@@ -1244,25 +1314,41 @@ impl PoolStore {
         // Go a little under the budget, so not every put that follows demotes again.
         let target = budget - budget / 16;
         let mut moved = 0u64;
+        let mut written = 0u64;
         loop {
-            let victims = {
+            let (victims, down) = {
                 let state = self.state.lock();
                 if state.ram_used <= budget {
                     break;
                 }
-                state.oldest_ram(state.ram_used - target)
+                let victims = state.oldest_ram(state.ram_used - target);
+                let down: Vec<usize> = victims
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, victim)| {
+                        !state.sections[&victim.fingerprint]
+                            .pages
+                            .contains_key(&victim.uid)
+                    })
+                    .map(|(index, _)| index)
+                    .collect();
+                (victims, down)
             };
             if victims.is_empty() {
                 break;
             }
+            written += down.len() as u64;
             let mut at = 0;
-            while at < victims.len() {
-                let fingerprint = victims[at].fingerprint;
-                let run = victims[at..]
+            while at < down.len() {
+                let fingerprint = victims[down[at]].fingerprint;
+                let run = down[at..]
                     .iter()
-                    .take_while(|victim| victim.fingerprint == fingerprint)
+                    .take_while(|&&index| victims[index].fingerprint == fingerprint)
                     .count();
-                let batch = &victims[at..at + run];
+                let batch: Vec<&Demotion> = down[at..at + run]
+                    .iter()
+                    .map(|&index| &victims[index])
+                    .collect();
                 let pages: Vec<PutPage<'_>> = batch
                     .iter()
                     .map(|victim| PutPage {
@@ -1294,7 +1380,9 @@ impl PoolStore {
                 }
             }
         }
-        self.counters.demotions.fetch_add(moved, Ordering::Relaxed);
+        self.counters
+            .demotions
+            .fetch_add(written, Ordering::Relaxed);
         moved
     }
 
@@ -1576,32 +1664,8 @@ impl PoolStore {
                 // Left for the next get to find and remove.
                 continue;
             }
-            let mut guard = self.state.lock();
-            let state = &mut *guard;
-            let Some(section) = state.sections.get_mut(&fingerprint) else {
-                break;
-            };
-            // Still the page that was read, and not brought up by someone else meanwhile.
-            if section.pages.get(&uid).map(|held| held.slot) != Some(entry.slot)
-                || section.ram.contains_key(&uid)
-            {
-                continue;
-            }
-            state.clock += 1;
-            let stamp = state.clock;
-            state.ram_used += payload.len() as u64;
-            section.ram.insert(
-                uid,
-                RamEntry {
-                    digest: entry.digest,
-                    payload: payload.into(),
-                    stamp,
-                },
-            );
-            section.ram_lru.insert(stamp, uid);
-            warmed += 1;
+            warmed += self.keep_in_ram(fingerprint, &[(uid, entry.digest, &payload)]);
         }
-        self.make_ram_room(self.options.ram_bytes);
         Ok(warmed)
     }
 
