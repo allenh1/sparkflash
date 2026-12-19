@@ -267,6 +267,9 @@ rank_env() {
     # cubins are compiled for the fixture's shapes and staged under the released names, so they are
     # not the bytes the baseline pins. It must reach every rank (a rank that refused the staged
     # cubin while its peers loaded it is the same split as a rank that stood down).
+    # The decode levers' names (SEAM, SUFFIX, PREFETCH, TREE, HOSTW, ROUTER, SHARED_FUSED) choose
+    # the kernels a step launches and the tokens it verifies: one rank without them is a different
+    # program from its peers.
     # RUST_BACKTRACE is a diagnostic: a rank's open refusal that panics names its frames.
     # SPARKFLASH_ACTIVATIONS (the experts' activation rule, D127: activations follow the release's recipe) changes a rank's bits, so a
     # value one rank alone took would split the group's sums.
@@ -276,7 +279,7 @@ rank_env() {
     # SPARKFLASH_VISION decides whether an epoch opens the vision path, and the tower rank binds
     # the tower's weights when it does: a value that reached rank 0 alone left the tower rank
     # binding a tower the synthetic second-shape checkpoint does not store.
-    for knob in $(compgen -e | grep -E '^SPARKFLASH_(PREFILL|BATCH|DECODE|ENGRAM|DENSE_DEVICE|WEIGHT_FORM|MTP_FOLD|PROF|PROBE|TRACE|SPEC|DRAFT|RAIL_DEVICES|DEVICE_GATHER|TWO_SHOT_ROWS|ONESHOT|HEAD_SCREEN|MOE|INDEX|LANE_MEMORY_MB|JOINT_ROUNDS|REUSE_BY_TEXT|TICK_TRACE|GROUP_TRACE|LAUNCH_TRACE|OPEN_MANIFEST|SETUP_TRACE|NUMERICS|UNPINNED_SECOND_SHAPE|ACTIVATIONS|ROWS_DUMP|WARMUP|VISION)' || true) $(compgen -e | grep -x RUST_BACKTRACE || true); do
+    for knob in $(compgen -e | grep -E '^SPARKFLASH_(PREFILL|BATCH|DECODE|ENGRAM|DENSE_DEVICE|WEIGHT_FORM|MTP_FOLD|PROF|PROBE|TRACE|SPEC|DRAFT|RAIL_DEVICES|DEVICE_GATHER|TWO_SHOT_ROWS|ONESHOT|HEAD_SCREEN|MOE|INDEX|SEAM|SUFFIX|PREFETCH|TREE|HOSTW|ROUTER|SHARED_FUSED|LANE_MEMORY_MB|JOINT_ROUNDS|REUSE_BY_TEXT|TICK_TRACE|GROUP_TRACE|LAUNCH_TRACE|OPEN_MANIFEST|SETUP_TRACE|NUMERICS|UNPINNED_SECOND_SHAPE|ACTIVATIONS|ROWS_DUMP|WARMUP|VISION)' || true) $(compgen -e | grep -x RUST_BACKTRACE || true); do
         printf ' %s=%q' "$knob" "${!knob}"
     done
     return 0
