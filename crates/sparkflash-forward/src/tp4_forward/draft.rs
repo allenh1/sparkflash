@@ -2973,7 +2973,8 @@ impl DeviceLayer<'_> {
                 && dim.is_multiple_of(32)
                 && rows.kernels.swiglu_fp8.is_some()
                 && sparkflash_kernels::mxfp8_gemv_launch::fp8a_f32o_installed();
-            static DRAFT_SHARED_FUSED_SWIGLU: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            static DRAFT_SHARED_FUSED_SWIGLU: std::sync::OnceLock<bool> =
+                std::sync::OnceLock::new();
             let use_fused_swiglu = fused
                 && n <= 8
                 && local / 32 <= R_MAX
@@ -3800,7 +3801,11 @@ impl DeviceLayer<'_> {
                     if use_global_lb {
                         self.exchange_slots(gather, 2, rank, "draft cs global lb s0")?;
                     }
-                    let top2_grid = if vocab >= 96 * 32 { 96u32 } else { chunks as u32 };
+                    let top2_grid = if vocab >= 96 * 32 {
+                        96u32
+                    } else {
+                        chunks as u32
+                    };
                     self.cuda.launch(
                         top2_cs,
                         (top2_grid, 1, 1),
@@ -4781,7 +4786,11 @@ impl DeviceLayer<'_> {
                     0,
                 ],
             )?;
-            let top2_grid = if vocab >= 96 * 32 { 96u32 } else { chunks as u32 };
+            let top2_grid = if vocab >= 96 * 32 {
+                96u32
+            } else {
+                chunks as u32
+            };
             self.cuda.launch(
                 top2_cs,
                 (top2_grid, 1, 1),
@@ -4883,11 +4892,7 @@ impl DeviceLayer<'_> {
             } else {
                 alt1_min_joint
             };
-            if depth == 1
-                && alt1_child_hook.is_none()
-                && p_joint >= alt1_req
-                && drafts.len() >= 2
-            {
+            if depth == 1 && alt1_child_hook.is_none() && p_joint >= alt1_req && drafts.len() >= 2 {
                 alt1_child_hook = Some((idx, tok, p_joint));
             }
         }
@@ -4948,7 +4953,11 @@ impl DeviceLayer<'_> {
                     0,
                 ],
             )?;
-            let top2_grid = if vocab >= 96 * 32 { 96u32 } else { chunks as u32 };
+            let top2_grid = if vocab >= 96 * 32 {
+                96u32
+            } else {
+                chunks as u32
+            };
             self.cuda.launch(
                 top2_cs,
                 (top2_grid, 1, 1),

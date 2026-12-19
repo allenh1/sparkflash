@@ -847,7 +847,9 @@ mod tests {
         ge.learn(&req1, skip);
         // Request 2 shares the 6-token suffix 14..20: recovers [100, 101, 102].
         let tail6: Vec<u32> = (14..20).collect();
-        let hit = ge.find(&tail6, 8, GLOBAL_ECHO_GRAM, skip).expect("6-gram hit");
+        let hit = ge
+            .find(&tail6, 8, GLOBAL_ECHO_GRAM, skip)
+            .expect("6-gram hit");
         assert_eq!(hit.tokens, vec![100, 101, 102]);
         assert_eq!(hit.matched, 6);
         // Asking for min_match = 8 rejects a 6-token tail.

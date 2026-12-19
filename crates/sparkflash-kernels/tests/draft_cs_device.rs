@@ -1089,7 +1089,10 @@ fn d14a_topk_cut_bin_fills_lowest_index_first() {
                 .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
                 .collect();
             got.sort_unstable();
-            assert_eq!(&got, expect, "run {run} row {row}: the window is not the lowest indices");
+            assert_eq!(
+                &got, expect,
+                "run {run} row {row}: the window is not the lowest indices"
+            );
         }
     }
 }
@@ -1111,9 +1114,7 @@ fn d14a_post_rescore_with_global_lb_exchange_matches_bf16() {
         .load_named(&cubin, "opt_draft_markov_cs_bound")
         .unwrap();
     let (_m2, cs_mma_k) = cuda.load_named(&cubin, "opt_draft_markov_cs_mma").unwrap();
-    let (_m3, top2_cs_k) = cuda
-        .load_named(&cubin, "opt_draft_markov_top2_cs")
-        .unwrap();
+    let (_m3, top2_cs_k) = cuda.load_named(&cubin, "opt_draft_markov_top2_cs").unwrap();
 
     const HIDDEN: usize = 5120;
     const VOCAB: usize = VOCAB_SHARD;
@@ -1177,7 +1178,10 @@ fn d14a_post_rescore_with_global_lb_exchange_matches_bf16() {
     let d_w = upload(&cuda, &w_bytes, &mut total);
     let d_logits = upload(
         &cuda,
-        &logits.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+        &logits
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>(),
         &mut total,
     );
     let d_hnorm = cuda.alloc(VOCAB * 4, &mut total).unwrap();
@@ -1240,13 +1244,7 @@ fn d14a_post_rescore_with_global_lb_exchange_matches_bf16() {
         norms_k,
         (FULL_VOCAB.div_ceil(8) as u32, 1, 1),
         (256, 1, 1),
-        &[
-            d_memb.0,
-            d_enorm.0,
-            FULL_VOCAB as u64,
-            scale_bits,
-            eps_bits,
-        ],
+        &[d_memb.0, d_enorm.0, FULL_VOCAB as u64, scale_bits, eps_bits],
     )
     .unwrap();
     cuda.launch(
@@ -1328,7 +1326,8 @@ fn d14a_post_rescore_with_global_lb_exchange_matches_bf16() {
     let mut slot_bytes = vec![0u8; SEQS * 12];
     cuda.copy_dtoh(&mut slot_bytes, &d_slots).unwrap();
     for g in 0..SEQS {
-        let pick = u32::from_le_bytes(slot_bytes[g * 12 + 4..g * 12 + 8].try_into().unwrap()) as usize;
+        let pick =
+            u32::from_le_bytes(slot_bytes[g * 12 + 4..g * 12 + 8].try_into().unwrap()) as usize;
         assert_eq!(
             pick, winners[g],
             "cs_mma seq {g}: expected BF16-rescored winner {}, got {pick}",
@@ -1377,7 +1376,8 @@ fn d14a_post_rescore_with_global_lb_exchange_matches_bf16() {
     cuda.copy_dtoh(&mut t2_bytes, &d_slots).unwrap();
     for g in 0..SEQS {
         let i1 = u32::from_le_bytes(t2_bytes[g * 20 + 4..g * 20 + 8].try_into().unwrap()) as usize;
-        let i2 = u32::from_le_bytes(t2_bytes[g * 20 + 12..g * 20 + 16].try_into().unwrap()) as usize;
+        let i2 =
+            u32::from_le_bytes(t2_bytes[g * 20 + 12..g * 20 + 16].try_into().unwrap()) as usize;
         assert_eq!(i1, winners[g], "top2_cs seq {g}: top1 mismatch");
         assert_eq!(i2, decoys[g], "top2_cs seq {g}: top2 mismatch");
     }

@@ -496,5 +496,7 @@ fn the_tensor_core_decode_is_batch_invariant_and_as_accurate_as_the_gemv() {
             );
         }
     }
-    println!("D4 wave (n8, n16), f32o wave (n8, n16), and dual concat ([wq_a; wkv]) bit-exact parity: PASS");
+    println!(
+        "D4 wave (n8, n16), f32o wave (n8, n16), and dual concat ([wq_a; wkv]) bit-exact parity: PASS"
+    );
 }

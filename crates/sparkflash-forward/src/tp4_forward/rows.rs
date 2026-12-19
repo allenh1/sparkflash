@@ -163,10 +163,7 @@ fn decode_n8_enabled() -> bool {
 }
 
 fn parse_wave_col_step(var: &str, default: u32) -> u32 {
-    match std::env::var(var)
-        .ok()
-        .and_then(|s| s.parse::<u32>().ok())
-    {
+    match std::env::var(var).ok().and_then(|s| s.parse::<u32>().ok()) {
         Some(8) => 8,
         Some(16) => 16,
         Some(32) => 32,
@@ -410,11 +407,13 @@ fn rows_hostw_mr_enabled() -> bool {
 
 fn rows_hostw_weights_mr_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| match std::env::var("SPARKFLASH_HOSTW_WEIGHTS_MR").as_deref() {
-        Ok("1") | Ok("on") => true,
-        Ok("0") | Ok("off") => false,
-        _ => true,
-    })
+    *ENABLED.get_or_init(
+        || match std::env::var("SPARKFLASH_HOSTW_WEIGHTS_MR").as_deref() {
+            Ok("1") | Ok("on") => true,
+            Ok("0") | Ok("off") => false,
+            _ => true,
+        },
+    )
 }
 
 fn rows_group_fused_enabled() -> bool {
@@ -3363,7 +3362,9 @@ impl DeviceLayer<'_> {
             || rows.pending_sum.get().is_some()
             || rows.mixes_behind.get().is_some()
         {
-            return Err("funnel_step_at: deferred FFN post must be flushed before compaction".into());
+            return Err(
+                "funnel_step_at: deferred FFN post must be flushed before compaction".into(),
+            );
         }
         let map_bytes: Vec<u8> = kept_rows
             .iter()
@@ -5353,8 +5354,13 @@ impl DeviceLayer<'_> {
             args.push(bytes as u64);
         }
         args.extend([ctrl, seq, poll_mask, abort_idx]);
-        self.cuda
-            .side_launch_recorded(side, rows.kernels.prefetch_l2, (blocks, 1, 1), (32, 1, 1), &args)
+        self.cuda.side_launch_recorded(
+            side,
+            rows.kernels.prefetch_l2,
+            (blocks, 1, 1),
+            (32, 1, 1),
+            &args,
+        )
     }
 
     /// Byte span of `fn_w` this rank actually reads: all 24 rows when unsplit, or only this rank's
@@ -9301,10 +9307,7 @@ impl DeviceLayer<'_> {
                 !std::env::var_os("SPARKFLASH_ROUTER_FUSE_PLAN")
                     .is_some_and(|v| v == "0" || v == "off")
             });
-            let vision_active = self
-                .vision
-                .as_ref()
-                .is_some_and(|v| v.current.is_some());
+            let vision_active = self.vision.as_ref().is_some_and(|v| v.current.is_some());
             let plan_target = if fuse_plan_enabled
                 && n > 1
                 && n <= 8
