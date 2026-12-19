@@ -926,9 +926,10 @@ impl Live {
                     outcome.drafts_accepted,
                 );
                 println!(
-                    "sparkflash serve: device_request epoch_ms={} prompt_tokens={prompt_tokens} cached_tokens={} completion_tokens={} reasoning_tokens={} finish={finish_reason:?} prefill_ms={:.1} ttft_ms={:.1} decode_tok_s={:.2} steps={} accept_length={:.3}",
+                    "sparkflash serve: device_request epoch_ms={} prompt_tokens={prompt_tokens} cached_tokens={} pool_tokens={} completion_tokens={} reasoning_tokens={} finish={finish_reason:?} prefill_ms={:.1} ttft_ms={:.1} decode_tok_s={:.2} steps={} accept_length={:.3}",
                     epoch_millis(),
                     outcome.cached_tokens,
+                    outcome.stored_tokens.unwrap_or(0),
                     self.completion_tokens,
                     self.reasoning_tokens,
                     outcome.prefill_ms,
@@ -944,8 +945,8 @@ impl Live {
                         finish_reason,
                         timing,
                         dspark,
-                        // The driver patches this request's prefix count into the event below.
-                        cached_tokens: 0,
+                        cached_tokens: outcome.cached_tokens,
+                        pool_tokens: outcome.stored_tokens,
                     },
                     DEVICE_FABRIC,
                 );
@@ -953,12 +954,8 @@ impl Live {
                 self.send(EngineEvent::TokenIds(ids));
                 if let EngineEvent::Finished { usage, .. } = &mut event {
                     usage.completion_tokens_details.reasoning_tokens = self.reasoning_tokens;
-                    usage.prompt_tokens_details.cached_tokens = outcome.cached_tokens;
                     usage.prompt_tokens_details.image_tokens =
                         sparkflash_api::vision::image_tokens(&self.pending.job.images);
-                    usage.prompt_cache_hit_tokens = outcome.cached_tokens;
-                    usage.prompt_cache_miss_tokens =
-                        prompt_tokens.saturating_sub(outcome.cached_tokens);
                 }
                 self.send(event);
             }

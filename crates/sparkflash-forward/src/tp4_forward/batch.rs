@@ -443,6 +443,8 @@ struct Seq {
     verify_ms: f64,
     phase_ms: [f64; 4],
     reused: Option<usize>,
+    /// The positions a state store gave this sequence's lane past what the lane held itself.
+    stored: usize,
     /// The lane's recurrent point was saved at the row this prompt resumed from
     /// ([saves_at_start]): its prefill saves nothing and is not cut before the prompt's end.
     saved: bool,
@@ -517,6 +519,7 @@ impl Seq {
             verify_ms: 0.0,
             phase_ms: [0.0; 4],
             reused: None,
+            stored: 0,
             saved: false,
             outgrew: None,
             walk_bulk_end: None,
@@ -1993,7 +1996,13 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             }
             self.keep_call(KeepCall::Parked(lane))?;
         }
+        let resumes = self
+            .keep
+            .as_ref()
+            .and_then(GroupKeep::keep)
+            .is_some_and(|keep| keep.store().uses().resume);
         let seq = &self.seqs[index];
+        let reused = seq.reused.unwrap_or(0);
         Ok(SpecOutcome {
             emitted: seq.tokens[seq.prompt_len..].to_vec(),
             finish,
@@ -2008,7 +2017,8 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             verify_ms: seq.verify_ms,
             phase: seq.phase_ms,
             adaptive: seq.policy.is_adaptive(),
-            reused: seq.reused.unwrap_or(0),
+            reused,
+            stored: resumes.then_some(seq.stored.min(reused)),
         })
     }
 
@@ -2213,6 +2223,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 && at < target
             {
                 start = if self.take_state(index, lane, at, target)? {
+                    self.seqs[index].stored = at - start;
                     at
                 } else {
                     0
@@ -2619,6 +2630,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         // Its prefix was dropped with the lane, so the next placement is a fresh start: the
         // packed-key store must be forgotten at its first chunk, not appended to.
         seq.reused = None;
+        seq.stored = 0;
         self.lanes[lane].seq = None;
         self.lanes[lane].used = self.ticks;
         self.forget(lane)?;
@@ -3500,16 +3512,18 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             return None;
         }
         let echoes = seq.echoes.as_mut()?;
-        let mut echo = echoes.find(&seq.tokens[..=seq.pos], most, HASH_SENTINEL).or_else(|| {
-            self.global_echoes.as_ref().and_then(|ge| {
-                ge.find(
-                    &seq.tokens[..=seq.pos],
-                    most,
-                    sparkflash_model::speculation::ECHO_GRAM,
-                    HASH_SENTINEL,
-                )
-            })
-        })?;
+        let mut echo = echoes
+            .find(&seq.tokens[..=seq.pos], most, HASH_SENTINEL)
+            .or_else(|| {
+                self.global_echoes.as_ref().and_then(|ge| {
+                    ge.find(
+                        &seq.tokens[..=seq.pos],
+                        most,
+                        sparkflash_model::speculation::ECHO_GRAM,
+                        HASH_SENTINEL,
+                    )
+                })
+            })?;
         let depth = echoes.depth(&echo, seq.policy.cost(), seq.policy.rate_tokens_per_ms());
         if depth == 0 {
             return None;
@@ -3796,7 +3810,8 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             let min_match = tree_echo_branch_min_match();
             if echo_len > 0 {
                 let history = &self.seqs[index].tokens[..=pos];
-                let (local_m, local_cont) = suffix_extend_matched(history, &[], echo_len, min_match);
+                let (local_m, local_cont) =
+                    suffix_extend_matched(history, &[], echo_len, min_match);
                 let global_hit = self.global_echoes.as_ref().and_then(|ge| {
                     let h_take = history.len().min(64);
                     ge.find(
@@ -3810,10 +3825,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                     Some(g) if g.matched > local_m => (g.matched, g.tokens),
                     _ => (local_m, local_cont),
                 };
-                if matched >= min_match
-                    && !echo_cont.is_empty()
-                    && echo_cont[0] != drafts[0]
-                {
+                if matched >= min_match && !echo_cont.is_empty() && echo_cont[0] != drafts[0] {
                     if let Some(ref mut tree) = token_tree {
                         let added = graft_echo_branch(
                             &mut tree.nodes,
@@ -3825,8 +3837,9 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                             },
                         );
                         if added > 0 {
-                            *tree =
-                                super::draft::TokenTree::from_nodes(std::mem::take(&mut tree.nodes));
+                            *tree = super::draft::TokenTree::from_nodes(std::mem::take(
+                                &mut tree.nodes,
+                            ));
                         }
                     } else {
                         let trunk_depth = drafts.len();
@@ -5233,9 +5246,8 @@ mod tests {
     #[test]
     fn graft_echo_branch_adds_branch_and_dedups_existing_alt() {
         let mut tree = super::super::draft::TokenTree::linear(10, &[20, 30, 40], &[0.9, 0.8, 0.7]);
-        let added = super::graft_echo_branch(&mut tree.nodes, &[50, 60, 70], 15, |d, n| {
-            d <= 4 && n <= 15
-        });
+        let added =
+            super::graft_echo_branch(&mut tree.nodes, &[50, 60, 70], 15, |d, n| d <= 4 && n <= 15);
         assert_eq!(added, 3);
         assert_eq!(tree.nodes.len(), 7);
         assert_eq!(tree.nodes[4].parent, Some(0));
@@ -5246,10 +5258,9 @@ mod tests {
         assert_eq!(tree.nodes[6].token, 70);
 
         // Grafting overlapping [50, 60, 80, 90] reuses nodes 4 & 5 and only appends 80, 90.
-        let added2 =
-            super::graft_echo_branch(&mut tree.nodes, &[50, 60, 80, 90], 15, |d, n| {
-                d <= 4 && n <= 15
-            });
+        let added2 = super::graft_echo_branch(&mut tree.nodes, &[50, 60, 80, 90], 15, |d, n| {
+            d <= 4 && n <= 15
+        });
         assert_eq!(added2, 2);
         assert_eq!(tree.nodes.len(), 9);
         assert_eq!(tree.nodes[7].parent, Some(5));

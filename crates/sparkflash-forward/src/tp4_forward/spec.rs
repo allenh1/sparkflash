@@ -2624,6 +2624,8 @@ pub(super) struct SpecOutcome {
     pub(super) adaptive: bool,
     /// Prompt positions the prefill did not run (a prefix a lane still held).
     pub(super) reused: usize,
+    /// How many of those a state store gave back; None without a store that resumes.
+    pub(super) stored: Option<usize>,
 }
 
 impl SpecOutcome {
@@ -2637,6 +2639,7 @@ impl SpecOutcome {
             drafts_verified: self.verified_total,
             drafts_accepted: self.accepted_total,
             cached_tokens: self.reused,
+            stored_tokens: self.stored,
             draft_ms: self.draft_ms,
             phase_ms: self.phase,
         }

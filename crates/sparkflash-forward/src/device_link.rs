@@ -331,6 +331,9 @@ pub struct DeviceOutcome {
     /// Leading prompt tokens whose state the previous request left on the device (the shared
     /// prefix), so the prefill skipped them.
     pub cached_tokens: usize,
+    /// How many of [`Self::cached_tokens`] were taken up from the state store (the KV pool), past
+    /// what the lane held itself. `None` on a group with no store that resumes.
+    pub stored_tokens: Option<usize>,
     /// Drafting wall time summed over the request's decode steps (ms).
     pub draft_ms: f64,
     /// Per-step verify-side phase sums over the request (ms): embedding gather enqueue, tree +

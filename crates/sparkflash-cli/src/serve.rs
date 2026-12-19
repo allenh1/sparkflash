@@ -2184,6 +2184,11 @@ fn finished_event_with_fabric(
 ) -> EngineEvent {
     let completion_tokens = summary.completion_tokens;
     let dspark = summary.dspark;
+    // The pool's share of the hit; the rest is what the lane itself held.
+    let pooled = summary
+        .pool_tokens
+        .map(|pooled| pooled.min(summary.cached_tokens));
+    let held = summary.cached_tokens - pooled.unwrap_or(0);
     let mut stats = request_stats_with_fabric(
         prompt_tokens,
         summary.timing,
@@ -2193,6 +2198,7 @@ fn finished_event_with_fabric(
     // The reference driver counts the engine's real MTP drafts against the target tokens it
     // actually emitted; the TP=4 driver has no draft source yet and carries the default zero.
     stats.dspark_speculative = dspark;
+    stats.kv_cache.uma_hit_tokens = held.min(prompt_tokens);
     EngineEvent::Finished {
         finish_reason: summary.finish_reason,
         usage: OpenAiUsageWithCache {
@@ -2200,13 +2206,13 @@ fn finished_event_with_fabric(
             completion_tokens,
             total_tokens: prompt_tokens + completion_tokens,
             prompt_tokens_details: PromptTokensDetails {
-                // This process has no KV pool and no persistent tier, so nothing was served from a
-                // cache, and the host paths refuse images. These zeros are the state of the world,
-                // not a missing measurement; the device driver sets its prefix and image counts.
+                // This process has no persistent tier of its own, and the host paths refuse images.
+                // These zeros are the state of the world, not a missing measurement; the device
+                // driver sets its image count.
                 cached_tokens: summary.cached_tokens,
-                uma_cached_tokens: summary.cached_tokens,
+                uma_cached_tokens: held,
                 nvme_cached_tokens: 0,
-                pool_cached_tokens: None,
+                pool_cached_tokens: pooled,
                 image_tokens: 0,
             },
             completion_tokens_details: CompletionTokensDetails {
@@ -2373,6 +2379,8 @@ struct RunSummary {
     /// Prompt tokens the request found already in the rank's window. Zero except on the packed
     /// four-rank path, whose window outlives a request.
     cached_tokens: usize,
+    /// How many of those the KV pool gave back; `None` in a process with no pool to resume from.
+    pool_tokens: Option<usize>,
 }
 
 /// Counts the real DSpark acceptance rule over the MTP drafts this driver produced.
@@ -2832,6 +2840,7 @@ impl BatchedRequest {
                 timing,
                 dspark: self.dspark.stats(),
                 cached_tokens: 0,
+                pool_tokens: None,
             })))
             .map_err(|_| "the client stopped reading this response".to_owned())?;
         Ok(BatchAdvance::Done)
@@ -3489,6 +3498,7 @@ fn run_request(
             timing,
             dspark: dspark.stats(),
             cached_tokens: 0,
+            pool_tokens: None,
         })))
         .map_err(|_| "the client stopped reading this response".to_owned())?;
     Ok(())
@@ -4333,6 +4343,7 @@ fn run_tp4_request(
         // The window's reuse is real state, not a telemetry default: a chat turn that extends the
         // last one runs only its new rows.
         cached_tokens: cached_tokens.min(job.prompt_tokens.len()),
+        pool_tokens: None,
     })));
     Ok(())
 }
@@ -7838,6 +7849,35 @@ mod tests {
             "a rate that is not a number is not a measurement: {:?}",
             stats.timing
         );
+    }
+
+    #[test]
+    fn a_reply_says_how_much_of_its_hit_the_pool_gave_back() {
+        let finished = |cached_tokens, pool_tokens| {
+            let event = finished_event(
+                1000,
+                RunSummary {
+                    completion_tokens: 1,
+                    finish_reason: FinishReason::Stop,
+                    timing: RequestTiming::default(),
+                    dspark: DSparkStepStats::default(),
+                    cached_tokens,
+                    pool_tokens,
+                },
+            );
+            let EngineEvent::Finished { usage, stats, .. } = event else {
+                panic!("a finished event");
+            };
+            let details = usage.prompt_tokens_details;
+            assert_eq!(details.cached_tokens, cached_tokens);
+            assert_eq!(stats.kv_cache.global_kv_cached_tokens, cached_tokens);
+            assert_eq!(stats.kv_cache.uma_hit_tokens, details.uma_cached_tokens);
+            (details.uma_cached_tokens, details.pool_cached_tokens)
+        };
+        assert_eq!(finished(896, Some(512)), (384, Some(512)));
+        assert_eq!(finished(896, Some(0)), (896, Some(0)));
+        assert_eq!(finished(896, None), (896, None));
+        assert_eq!(finished(0, Some(0)), (0, Some(0)));
     }
 
     #[tokio::test]
