@@ -66,8 +66,13 @@ use crate::device_link::{DeviceFinish, DeviceJob};
 use sparkflash_api::VisionImage;
 use sparkflash_engine::forward::engram::HASH_SENTINEL;
 use sparkflash_kernels::cuda_driver::HostMapped;
+use sparkflash_model::copies::{
+    COPY_COST, COPY_MOST, COPY_SHARE_GROWTH, Copies, Copy, CopyOdds, CopyParts, Pace, Plan, beside,
+    settled,
+};
 use sparkflash_model::speculation::{
-    DepthPolicy, ECHO_FIRST, ECHO_MOST, ECHO_SHARE_GROWTH, Echo, Echoes, GlobalEchoes, Openings,
+    DepthPolicy, ECHO_DRAFT_MS, ECHO_FIRST, ECHO_MOST, ECHO_SHARE_GROWTH, Echo, Echoes,
+    GlobalEchoes, Openings, StepCost,
 };
 use sparkflash_model::vision::ImageSpan;
 use sparkflash_runtime::tick::{
@@ -354,27 +359,46 @@ fn share_rows(
     sparkflash_runtime::share_rows(chains, budget, floor, &super::spec::band(model))
 }
 
-/// Whether the profile turns echoes on (`speculation.echoes`, unset: off). Refused for a drafter
-/// that keeps state of its own across steps: a step that verifies an echo runs no draft, and only
-/// the DSpark chain, whose rings the verify rows seed, comes out of such a step as it went in.
+/// Whether the profile turns echoes on (`speculation.echoes`, unset: off).
 fn echoes_on(draft: Option<&DraftState>) -> Result<bool, String> {
-    if !sparkflash_model::active_profile()
+    let on = sparkflash_model::active_profile()
         .speculation
         .echoes
-        .unwrap_or(false)
-    {
-        return Ok(false);
+        .unwrap_or(false);
+    if on {
+        takes_undrafted_steps(draft, "speculation.echoes")?;
     }
+    Ok(on)
+}
+
+/// The parts of the copies the profile turns on (`speculation.copies`, unset: none).
+fn copies_on(draft: Option<&DraftState>) -> Result<Option<CopyParts>, String> {
+    let profile = sparkflash_model::active_profile();
+    let parts = CopyParts::parse(profile.speculation.copies.as_deref().unwrap_or("off"))?;
+    if parts.is_some() {
+        takes_undrafted_steps(draft, "speculation.copies")?;
+        if profile.speculation.echoes.unwrap_or(false) {
+            return Err(
+                "speculation.copies takes the place of speculation.echoes: turn one off".to_owned(),
+            );
+        }
+    }
+    Ok(parts)
+}
+
+/// Refuses `switch` for a drafter that keeps state of its own across steps: a step that verifies
+/// a copy alone runs no draft, and only the DSpark chain, whose rings the verify rows seed, comes
+/// out of such a step as it went in.
+fn takes_undrafted_steps(draft: Option<&DraftState>, switch: &str) -> Result<(), String> {
     match draft {
-        Some(DraftState::DSpark(dspark)) if dspark.dfly2.is_none() => Ok(true),
-        Some(_) => Err(
-            "speculation.echoes: this drafter keeps state that a step without its \
-                        draft would skip; only the DSpark chain takes echoes"
-                .to_owned(),
-        ),
-        None => Err(
-            "speculation.echoes: a release without a drafter decodes on the plain step".to_owned(),
-        ),
+        Some(DraftState::DSpark(dspark)) if dspark.dfly2.is_none() => Ok(()),
+        Some(_) => Err(format!(
+            "{switch}: this drafter keeps state that a step without its draft would skip; only \
+             the DSpark chain takes such steps"
+        )),
+        None => Err(format!(
+            "{switch}: a release without a drafter decodes on the plain step"
+        )),
     }
 }
 
@@ -426,7 +450,9 @@ struct Seq {
     /// The history's earlier occurrences, for steps that verify a copy of what followed one
     /// (`speculation.echoes`); None: every step drafts.
     echoes: Option<Echoes>,
-    /// The steps that verified an echo, and the echo tokens they kept.
+    /// The copies its steps may verify (`speculation.copies`); None: off, or constrained.
+    copies: Option<Copies>,
+    /// The steps that verified an echo or a copy, and the copied tokens they kept.
     echoed: (usize, usize),
     /// Ended this tick: dropped at its end.
     done: bool,
@@ -476,6 +502,34 @@ enum Taken {
 }
 
 impl Seq {
+    /// The drafter's probabilities as the acceptances seen so far calibrate them.
+    fn sure(&self, probs: &[f32]) -> Vec<f64> {
+        probs
+            .iter()
+            .map(|&p| self.policy.calibrated_prob(p))
+            .collect()
+    }
+
+    /// Learns from a step whose tokens were `kept`: of the drafter's `drafts` (none when it did
+    /// not run), of the copy at the history's `end` and of the one inside the `plan` it verified.
+    fn learn_copies(
+        &mut self,
+        (drafts, probs): (&[u32], &[f32]),
+        end: Option<&Copy>,
+        plan: &Plan,
+        kept: &[u32],
+    ) {
+        let (seen, agreed) = settled(drafts, kept);
+        self.policy.observe(probs, seen, agreed);
+        if let Some(copies) = self.copies.as_mut() {
+            copies.observe(end, plan, kept);
+        }
+        if plan.copied() > 0 {
+            self.echoed.0 += 1;
+            self.echoed.1 += settled(&plan.tokens, kept).1.saturating_sub(plan.drafted);
+        }
+    }
+
     /// Counts a step that verified `depth` drafts and took the first `taken`.
     fn reach(&mut self, depth: usize, taken: usize) {
         for (at, (reached, took)) in self.reached.iter_mut().enumerate().take(depth) {
@@ -519,6 +573,7 @@ impl Seq {
             phase: Phase::Waiting,
             policy,
             echoes: None,
+            copies: None,
             echoed: (0, 0),
             done: false,
             admitted: Instant::now(),
@@ -820,6 +875,13 @@ pub(super) struct Batch<'b, 'a, 'r> {
     /// Whether decoding sequences may verify a copied continuation in the drafter's place
     /// (`speculation.echoes`).
     echoes: bool,
+    /// The parts of `speculation.copies` that are on; None: the switch is off.
+    copies: Option<CopyParts>,
+    /// What the sequence that ended last learnt of the drafter and of its copies, for the next
+    /// one to start from (`warm`).
+    learnt: Option<(DepthPolicy, CopyOdds)>,
+    /// The token rate of the shared steps, all their sequences' tokens together.
+    pace: Pace,
     /// Cross-request deterministic n-gram memory shared identically across all ranks
     /// (`SPARKFLASH_GLOBAL_ECHOES=0` disables).
     global_echoes: Option<GlobalEchoes>,
@@ -1076,6 +1138,9 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 .unwrap_or(true)
                 .then(Openings::default),
             echoes: echoes_on(draft)?,
+            copies: copies_on(draft)?,
+            learnt: None,
+            pace: Pace::default(),
             global_echoes: global_echoes_enabled().then(GlobalEchoes::default),
             share: decode_share_from_env(),
             share_clock: ShareClock::default(),
@@ -1479,6 +1544,18 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             && let Some(seq) = self.seqs.last_mut()
         {
             seq.echoes = Some(Echoes::default());
+        }
+        if let Some(parts) = self.copies
+            && let Some(seq) = self.seqs.last_mut()
+            && seq.constraint.is_none()
+        {
+            seq.copies = Some(match self.learnt.as_ref().filter(|_| parts.warm) {
+                Some((policy, odds)) => {
+                    seq.policy = seq.policy.clone().warmed(policy);
+                    Copies::warmed(odds.clone())
+                }
+                None => Copies::default(),
+            });
         }
         self.keep_awake();
         Ok(())
@@ -2188,6 +2265,12 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
     ) -> Result<(), String> {
         if let Some(ge) = self.global_echoes.as_mut() {
             ge.learn(&self.seqs[index].tokens, HASH_SENTINEL);
+        }
+        let seq = &self.seqs[index];
+        if seq.steps > 0
+            && let Some(copies) = seq.copies.as_ref()
+        {
+            self.learnt = Some((seq.policy.clone(), copies.odds.clone()));
         }
         let outcome = self.end(index, finish, valid, settled)?;
         out.push(Emission {
@@ -3674,6 +3757,64 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         Some((echo, p))
     }
 
+    /// The copy that follows sequence `index`'s end, for a step of `seqs` sequences; None when the
+    /// switch is off for it or its end did not occur before.
+    fn copy_at_end(&mut self, index: usize, seqs: usize) -> Option<Copy> {
+        let most = self.echo_room(self.seqs[index].pos, seqs).min(COPY_MOST);
+        let seq = &mut self.seqs[index];
+        let copies = seq.copies.as_mut()?;
+        copies.at_end(&seq.tokens[..=seq.pos], most, HASH_SENTINEL)
+    }
+
+    /// The step cost and token rate sequence `index`'s copies are weighed at: the group's when
+    /// `shared`.
+    fn copy_price(&self, index: usize, shared: bool) -> (f64, StepCost) {
+        let seq = &self.seqs[index];
+        if !self.copies.is_some_and(|parts| parts.cost) {
+            return (seq.policy.rate_tokens_per_ms(), seq.policy.cost());
+        }
+        let pace = match &seq.copies {
+            Some(copies) if !shared => copies.pace,
+            _ => self.pace,
+        };
+        (pace.rate(COPY_COST.prior_tokens_per_ms), COPY_COST)
+    }
+
+    /// What sequence `index` verifies after its anchor: the most worthwhile of the drafter's
+    /// tokens and the copies that follow them ([Copies::plan]).
+    fn copy_plan(
+        &self,
+        index: usize,
+        seqs: usize,
+        (drafts, probs): (&[u32], &[f32]),
+        end: Option<&Copy>,
+        parts: CopyParts,
+    ) -> Option<Plan> {
+        let seq = &self.seqs[index];
+        let copies = seq.copies.as_ref()?;
+        let sure = seq.sure(probs);
+        let mut plan = copies.plan(
+            &seq.tokens[..=seq.pos],
+            drafts,
+            &sure,
+            end,
+            parts,
+            self.copy_price(index, seqs > 1),
+            self.echo_room(seq.pos, seqs).min(COPY_MOST),
+            HASH_SENTINEL,
+        );
+        // A drafter never verified is never learnt ([DepthPolicy::depth]).
+        if plan.tokens.is_empty() && seq.policy.needs_exploration() && !drafts.is_empty() {
+            plan = Plan {
+                tokens: drafts[..1].to_vec(),
+                odds: sure[..1].to_vec(),
+                drafted: 1,
+                matched: 0,
+            };
+        }
+        Some(plan)
+    }
+
     /// Starts the Engram reads of sequence `index`'s anchor row, to run under its draft.
     fn read_ahead(&mut self, index: usize) -> Result<(), String> {
         let (Some(reader), Some(reads), Some(staging), true) = (
@@ -3749,7 +3890,25 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         let has_constraint = self.seqs[index].constraint.is_some();
         // A copy of what followed the history's end where it occurred before, when it is expected
         // to beat the drafter (`speculation.echoes`): the step drafts nothing and verifies it.
-        let echo = self.echo(index, self.echo_room(pos, 1));
+        let copying = self.copies.filter(|_| self.seqs[index].copies.is_some());
+        let copy_end = self.copy_at_end(index, 1);
+        let lead = match (copying, &copy_end, &self.seqs[index].copies) {
+            (Some(parts), Some(end), Some(copies)) if parts.lead => {
+                let (rate, cost) = self.copy_price(index, false);
+                copies.lead(end, rate, cost)
+            }
+            _ => None,
+        };
+        let echo = match &lead {
+            Some(plan) => Some((
+                Echo {
+                    tokens: plan.tokens.clone(),
+                    matched: plan.matched,
+                },
+                plan.odds[0],
+            )),
+            None => self.echo(index, self.echo_room(pos, 1)),
+        };
         let allow_tree = echo.is_none()
             && tree_flag
             && self.exchange.is_some()
@@ -3817,9 +3976,17 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             drafted[0] = next;
         }
         let t1 = Instant::now();
-        let mut depth = match echo {
-            Some(_) => drafted.len(),
-            None => self.seqs[index].policy.depth(&probs),
+        let plan = match (lead, copying) {
+            (Some(lead), _) => Some(lead),
+            (None, Some(parts)) if echo.is_none() && queued == 0 => {
+                self.copy_plan(index, 1, (&drafted, &probs), copy_end.as_ref(), parts)
+            }
+            _ => None,
+        };
+        let mut depth = match (&echo, &plan) {
+            (Some(_), _) => drafted.len(),
+            (None, Some(plan)) => plan.drafted,
+            (None, None) => self.seqs[index].policy.depth(&probs),
         };
         let mut row_constraints: Vec<sparkflash_api::constrained::TokenConstraint> = Vec::new();
         if let Some(base_constraint) = self.seqs[index].constraint.as_ref() {
@@ -3844,7 +4011,9 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         }
         let dspark_depth = depth;
         let mut drafts = drafted[..dspark_depth].to_vec();
-        let suffix_extra = if echo.is_none()
+        let suffix_extra = if let Some(plan) = plan.as_ref().filter(|_| echo.is_none()) {
+            plan.tokens[plan.drafted..].to_vec()
+        } else if echo.is_none()
             && suffix_spec_enabled()
             && queued == 0
             && !has_constraint
@@ -3933,6 +4102,39 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 drafts.extend_from_slice(&suffix_extra);
                 depth = drafts.len();
                 suffix_extended = true;
+            }
+        }
+        // Where the draft and the copy differ, the one the plan left out runs beside it when it
+        // pays for its rows.
+        if allow_tree
+            && let Some(plan) = plan.as_ref()
+            && copying.is_some_and(|parts| parts.branch)
+            && let Some(end) = copy_end.as_ref()
+        {
+            let (rate, cost) = self.copy_price(index, false);
+            let seq = &self.seqs[index];
+            let odds = seq
+                .copies
+                .as_ref()
+                .map_or_else(Vec::new, |c| c.odds.each(end.matched, end.tokens.len()));
+            let mut path = beside(plan, &end.tokens, &odds, rate, cost);
+            if path.is_empty() {
+                path = beside(plan, &drafted, &seq.sure(&probs), rate, cost);
+            }
+            if !path.is_empty() {
+                let grown = token_tree.is_some();
+                let mut tree = token_tree.take().unwrap_or_else(|| {
+                    super::draft::TokenTree::linear(anchor, &drafts, &probs[..dspark_depth])
+                });
+                let deepest = drafts.len();
+                let added = graft_echo_branch(&mut tree.nodes, &path, 15, |depth, nodes| {
+                    self.device
+                        .tree_eligible(rows, pos, depth.max(deepest), nodes)
+                });
+                if grown || added > 0 {
+                    token_tree = Some(super::draft::TokenTree::from_nodes(tree.nodes));
+                    suffix_extended = false;
+                }
             }
         }
         // Hybrid Echo-as-Tree-Branch: if an exact >= 8-token local or global echo off `anchor`
@@ -4215,6 +4417,19 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         }
         let m = step_tokens.len() - 1;
         match (&echo, seq.echoes.as_mut()) {
+            _ if plan.is_some() => {
+                let own: (&[u32], &[f32]) = match &echo {
+                    Some(_) => (&[], &[]),
+                    None => (&drafted, &probs),
+                };
+                let plan = plan.as_ref().expect("the guard's");
+                seq.learn_copies(own, copy_end.as_ref(), plan, &step_tokens);
+                if let Some(copies) = seq.copies.as_mut() {
+                    let undrafted = if echo.is_some() { ECHO_DRAFT_MS } else { 0.0 };
+                    let ms = COPY_COST.ms(verify_n - 1) - undrafted;
+                    copies.pace.observe(step_tokens.len(), ms);
+                }
+            }
             (Some((echo, _)), Some(echoes)) => {
                 echoes.observe(echo.matched, depth, m.min(depth));
                 seq.echoed.0 += 1;
@@ -4508,9 +4723,32 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         // Each sequence's echo where it beats the drafter ([Self::spec_step]): the drafter drafts
         // the others, and runs not at all when every sequence copies.
         let mut echoes = Vec::with_capacity(group.len());
+        let sharing = self.copies.filter(|parts| parts.shared);
+        let mut ends = Vec::with_capacity(group.len());
         for &index in group {
+            let end = match sharing {
+                Some(_) => self.copy_at_end(index, group.len()),
+                None => None,
+            };
+            let lead = match (sharing, &end, &self.seqs[index].copies) {
+                (Some(parts), Some(end), Some(copies)) if parts.lead => {
+                    let (rate, cost) = self.copy_price(index, true);
+                    copies.lead(end, rate, cost)
+                }
+                _ => None,
+            };
+            ends.push(end);
             let most = self.echo_room(self.seqs[index].pos, group.len());
-            echoes.push(self.echo(index, most));
+            echoes.push(match lead {
+                Some(lead) => Some((
+                    Echo {
+                        tokens: lead.tokens,
+                        matched: lead.matched,
+                    },
+                    lead.odds[0],
+                )),
+                None => self.echo(index, most),
+            });
         }
         let drafting: Vec<usize> = group
             .iter()
@@ -4556,30 +4794,83 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             }
         }
         let t1 = Instant::now();
+        // What each sequence offers the step: its lead copy as it stands, or the drafter's tokens
+        // and the copy that follows them. The drafter's own block stays in `drafted`, to learn from.
+        let mut plans: Vec<Option<Plan>> = vec![None; group.len()];
+        let mut own = vec![None; group.len()];
+        if let Some(parts) = sharing {
+            for (at, &index) in group.iter().enumerate() {
+                let Some(copies) = self.seqs[index].copies.as_ref() else {
+                    continue;
+                };
+                let plan = match &echoes[at] {
+                    Some((echo, _)) => Some(Plan {
+                        odds: copies.odds.each(echo.matched, echo.tokens.len()),
+                        tokens: echo.tokens.clone(),
+                        drafted: 0,
+                        matched: echo.matched,
+                    }),
+                    None => {
+                        let (drafts, probs) = &drafted[at];
+                        self.copy_plan(
+                            index,
+                            group.len(),
+                            (drafts, probs),
+                            ends[at].as_ref(),
+                            parts,
+                        )
+                    }
+                };
+                if let Some(plan) = &plan {
+                    let tokens = std::mem::replace(&mut drafted[at].0, plan.tokens.clone());
+                    own[at] = echoes[at].is_none().then_some(tokens);
+                }
+                plans[at] = plan;
+            }
+        }
         let chains: Vec<Vec<f64>> = group
             .iter()
             .zip(&drafted)
             .zip(&echoes)
-            .map(|((&index, (_, probs)), echo)| {
+            .zip(&plans)
+            .map(|(((&index, (_, probs)), echo), plan)| {
                 let seq = &self.seqs[index];
-                match (echo, seq.echoes.as_ref()) {
-                    (Some((echo, _)), Some(echoes)) => echoes.chain(echo),
+                match (plan, echo, seq.echoes.as_ref()) {
+                    (Some(plan), ..) => plan.chain(),
+                    (None, Some((echo, _)), Some(echoes)) => echoes.chain(echo),
                     _ => seq.policy.chain(probs),
                 }
             })
             .collect();
-        let model = super::spec::batch_step_cost();
+        let model = if sharing.is_some_and(|parts| parts.cost) {
+            super::spec::copy_step_cost()
+        } else {
+            super::spec::batch_step_cost()
+        };
         let mut depths = share_rows(&chains, R_MAX - group.len(), floor, model);
         // A copying sequence's rows past its first few lengthen every sequence's step: they may
         // slow the shared step by [ECHO_SHARE_GROWTH] at most.
-        let copying: Vec<bool> = echoes.iter().map(Option::is_some).collect();
+        let copying: Vec<bool> = echoes
+            .iter()
+            .zip(&plans)
+            .map(|(echo, plan)| echo.is_some() || plan.as_ref().is_some_and(|p| p.copied() > 0))
+            .collect();
+        let growth = match sharing {
+            Some(_) => COPY_SHARE_GROWTH,
+            None => ECHO_SHARE_GROWTH,
+        };
         sparkflash_runtime::cap_rows(
             &mut depths,
             &copying,
             ECHO_FIRST,
-            ECHO_SHARE_GROWTH,
+            growth,
             &super::spec::band(model),
         );
+        for (plan, &depth) in plans.iter_mut().zip(&depths) {
+            if let Some(plan) = plan {
+                plan.cut(depth);
+            }
+        }
         for ((&index, (drafts, _)), &depth) in group.iter().zip(&drafted).zip(&depths) {
             let seq = &mut self.seqs[index];
             let pos = seq.pos;
@@ -4599,8 +4890,13 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             (t1 - t0).as_secs_f64() * 1e3,
             t1.elapsed().as_secs_f64() * 1e3,
         );
-        for (((&index, (drafts, probs)), seg), echo) in
-            group.iter().zip(&drafted).zip(&segs).zip(&echoes)
+        let mut told = 0;
+        for (at, (((&index, (drafts, probs)), seg), echo)) in group
+            .iter()
+            .zip(&drafted)
+            .zip(&segs)
+            .zip(&echoes)
+            .enumerate()
         {
             let depth = seg.n - 1;
             let seq = &mut self.seqs[index];
@@ -4609,7 +4905,18 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             while m < depth && drafts[m] == picks[seg.row0 + m].0 {
                 m += 1;
             }
+            let mut step = drafts[..m].to_vec();
+            step.push(picks[seg.row0 + m].0);
+            told += step.len();
             match (echo, seq.echoes.as_mut()) {
+                _ if plans[at].is_some() => {
+                    let own: (&[u32], &[f32]) = match &own[at] {
+                        Some(drafts) => (drafts, probs),
+                        None => (&[], &[]),
+                    };
+                    let plan = plans[at].as_ref().expect("the guard's");
+                    seq.learn_copies(own, ends[at].as_ref(), plan, &step);
+                }
                 (Some((echo, _)), Some(echoes)) => {
                     echoes.observe(echo.matched, depth, m);
                     seq.echoed.0 += 1;
@@ -4622,8 +4929,6 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             seq.reach(depth, m);
             seq.draft_ms += draft_ms;
             seq.verify_ms += verify_ms;
-            let mut step = drafts[..m].to_vec();
-            step.push(picks[seg.row0 + m].0);
             let emitted = seq.emitted() - depth;
             let finish = cut_step(&mut step, emitted, seq.max_new, &seq.stop_ids, seq.exact);
             if self.print {
@@ -4652,6 +4957,11 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 tokens: step,
                 done: None,
             });
+        }
+        if sharing.is_some() {
+            use sparkflash_runtime::StepWall as _;
+            let ms = super::spec::band(model).ms(group.len(), n);
+            self.pace.observe(told, ms);
         }
         Ok(n)
     }

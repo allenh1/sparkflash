@@ -1499,3 +1499,78 @@ features: 217 suites passed and 9 failed.
   - the engine boundary's layer-17 `wo_a` delta;
   - web's three fit and HF tests;
   - the forward's source inventory. Its counts at the tip are the base's line for line.
+
+## Landed: the Compressor Ring's Rows and Copies From the Whole History (`2026-12-22`, TP=4 Cluster)
+
+Ten decode levers, picked from two days of served requests (11,759: agent sessions, contexts of
+`570K` tokens typical, replies of 500-600). Five are on in production, one of them (5)
+without a gain that can be told from noise; five are built and off.
+
+| # | Lever | Result | Production |
+|---|---|---|---|
+| 1 | Compressor ring `16` → `128` rows | an `87`-row tail at `121K`: `1,050` → `255 ms` to the first token | on |
+| 2 | An index of the whole history's 4-token ends, for copies | with 3, `+4 to 5%` alone | on |
+| 3 | Learnt odds of a copy by match length, depth by tokens a ms | see 2 | on |
+| 4 | Copies in steps of several sequences (`shared`) | `+7 to 8%` with 2, 3 or 5 together | on |
+| 5 | Row price and the reply's recent token rate (`cost`) | within noise (`0 to +0.5%`) | on |
+| 6 | A copy after any prefix of the draft (`splice`) | `-1 to 2%` | off |
+| 7 | No draft where a copy is nearly sure (`lead`) | null | off |
+| 8 | Draft and copy that agree raise each other's odds (`fuse`) | null | off |
+| 9 | The path the plan leaves out, beside it in the tree (`branch`) | null | off |
+| 10 | Start from what the last sequence learnt (`warm`) | null | off |
+
+### The ring: a tail of more than 15 rows scanned the index a row at a time
+
+`rows_seam_prepare` refuses a segment that would lap the compressor ring, and the ring held `16`
+rows. A step of more than `15` rows (compress ratio 2) then took the per-row compressor and select, each row
+scanning the context's index alone. In the production log (4,978 prompts with under 96 uncached
+tokens) that is `7 ms` a row under `50K` tokens, `23` at `275K` and `41-48` at `550K` and up:
+`57` rows at `571,859` tokens took `2,381 ms`. An agent's turn often ends in such a tail.
+
+First token after a cached `121K` context, one binary, each arm from a fresh boot:
+
+| Uncached rows | 16-row ring | 128-row ring |
+|---:|---:|---:|
+| `14` | `85 ms` | `86 ms` |
+| `26` | `353 ms` | `117 ms` |
+| `42` | `530 ms` | `145 ms` |
+| `62` | `752 ms` | `184 ms` |
+| `87` | `1,057 ms` | `255 ms` |
+
+- **It changes a long tail's numbers.** Against the 16-row ring, `3` of `5` tails were identical and
+  two differed (first logprob by `0.03` and `0.08`; one reply's text split after `16` tokens). Two
+  boots of the 16-row ring were identical, so this is the ring and not noise.
+- **What it changes them to is decode's own arithmetic.** Ten tails of `14-87` rows, run whole and
+  run in steps of at most `15` rows (which every build has batched), gave the same `48` tokens and
+  logprobs to the bit. The path that differed was the per-row one, which only these tails took. It
+  computes the index query with the scalar GEMV where the batched path uses the tensor cores; that
+  this is the difference was read from the code, not isolated by a run.
+- Not measured: the gain at `500K` tokens and up on this build.
+
+### Copies (`speculation.copies` / `SPARKFLASH_SPEC_COPIES`, off by default)
+
+`on` is the index, its odds, `shared` and `cost`; `all` is every part; a comma list names parts, and
+`-part` takes one off `all`. It takes the place of the suffix search and of `echoes`.
+
+One binary, a `121K` context of source files, temperature 0 unless said, `tok/s`:
+
+| Replies | off | on | off | Change vs mean off |
+|---|---:|---:|---:|---:|
+| 12 tasks alone, mean | `99.6` | `105.4` | `101.2` | `+5.0%` |
+| the same at temperature 1 | `93.9` | `98.8` | `95.1` | `+4.6%` |
+| 2 together, repeats | `174.1` | `185.4` | `173.1` | `+6.8%` |
+| 3 together, repeats | `195.8` | `212.7` | `197.4` | `+8.2%` |
+| 5 together, repeats | `227.1` | `243.6` | `227.1` | `+7.2%` |
+| 5 together at temperature 1 | `226.6` | `244.8` | `225.6` | `+8.3%` |
+
+- Alone, the gain is in replies that repeat their context: an edit `127` → `172` (`+35%`), moving a
+  function `132` → `158` (`+19%`), doc comments `102` → `114`. Reasoning, review and prose move by
+  `-1 to +4%`.
+- The first run of a group size after a boot is slow in either arm (5 together: `201` off, `192`
+  on, then `227` and `244`), so those rows leave the first pass out.
+- **Output text:** identical to the first off arm in every arm, alone and together, at both
+  temperatures.
+- **Parts, each left out in turn** (`all` less `splice`, `104.7-105.1`): less `branch` `105.7`, less
+  `lead` `105.4`, less `fuse` `105.2`, less `warm` `105.9`. None pays, so `on` leaves them out.
+  Less `cost`, with 2 and 5 together: `190.2` and `245.5`, against `190.2` and `246.0` with it.
+  `all` itself is `103.5`.

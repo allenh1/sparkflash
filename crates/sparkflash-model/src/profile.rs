@@ -380,6 +380,11 @@ pub struct SpeculationProfile {
     /// unset: off). A copied token is verified as any draft is, so this moves acceptance, never an
     /// emitted token.
     pub echoes: Option<bool>,
+    /// Copies of what followed earlier occurrences of the reply's end, drafted with, after or in
+    /// place of the drafter's tokens ([crate::copies::CopyParts::parse]: `on`, `all`, `off`, or its
+    /// parts by name; unset: off). Takes the place of the suffix search and of `echoes`. A copied token
+    /// is verified as any draft is, so this moves acceptance, never an emitted token.
+    pub copies: Option<String>,
 }
 
 /// Which kernel the drafter's head logits take.
@@ -951,6 +956,7 @@ pub const ENV_OVERRIDES: &[(&str, &str)] = &[
     ("SPARKFLASH_DRAFT_WINDOW", "speculation.draft_window"),
     ("SPARKFLASH_SPEC_OPENING", "speculation.opening_memo"),
     ("SPARKFLASH_SPEC_ECHOES", "speculation.echoes"),
+    ("SPARKFLASH_SPEC_COPIES", "speculation.copies"),
     ("SPARKFLASH_PROF", "diagnostics.profile"),
     ("SPARKFLASH_SEQUENCE_PARALLEL", "sequence.parallel"),
     ("SPARKFLASH_PLAN_THREADS", "plan.threads"),
@@ -1469,6 +1475,7 @@ const TEXT_FIELDS: &[(&str, TextField)] = &[
         &mut p.speculation.batch_spec_cost
     }),
     ("speculation.row_ms", |p| &mut p.speculation.row_ms),
+    ("speculation.copies", |p| &mut p.speculation.copies),
     ("diagnostics.layer_device", |p| {
         &mut p.diagnostics.layer_device
     }),
@@ -1698,6 +1705,9 @@ impl ModelProfile {
             return Err(ProfileError::Invalid(format!(
                 "speculation.mtp_fold_scale {scale} is not a positive finite number"
             )));
+        }
+        if let Some(text) = self.speculation.copies.as_deref() {
+            crate::copies::CopyParts::parse(text).map_err(ProfileError::Invalid)?;
         }
         // The two WS4 model knobs are text so one env value can carry the whole model; an
         // out-of-domain value is refused here rather than silently falling back to the engine's
@@ -2293,6 +2303,8 @@ probe = "hash"
             || F64_FIELDS.iter().any(|(candidate, _)| *candidate == field)
         {
             "1"
+        } else if field == "speculation.copies" {
+            "on"
         } else if field == "speculation.row_ms" {
             "1.5"
         } else if field == "speculation.batch_spec_cost" {

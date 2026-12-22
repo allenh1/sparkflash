@@ -74,6 +74,8 @@ const BINS: usize = CALIBRATION_EDGES.len() + 1;
 /// takes over once it has evidence. Eight is enough to move a bin's calibration off the prior and
 /// small enough that the exploration costs a sequence a few rows at most.
 const EXPLORATION_STEPS: f64 = 8.0;
+/// The most past drafts a calibration bin starts from ([DepthPolicy::warmed]).
+const WARM_COUNT: f64 = 24.0;
 
 /// How many of the k drafts a step verifies. Adaptive picks the depth d that maximises
 ///
@@ -191,6 +193,18 @@ impl DepthPolicy {
         let b = Self::bin(p);
         ((self.accepted[b] + CALIBRATION_PRIOR * f64::from(p)) / (self.seen[b] + CALIBRATION_PRIOR))
             .clamp(0.0, 1.0)
+    }
+
+    /// This policy with what `past`, a policy of an earlier sequence, learnt of the drafter's
+    /// probabilities, at the weight of at most [WARM_COUNT] drafts a bin.
+    #[must_use]
+    pub fn warmed(mut self, past: &Self) -> Self {
+        for b in 0..BINS {
+            let weight = (WARM_COUNT / past.seen[b].max(1.0)).min(1.0);
+            self.seen[b] = past.seen[b] * weight;
+            self.accepted[b] = past.accepted[b] * weight;
+        }
+        self
     }
 
     fn bin(p: f32) -> usize {

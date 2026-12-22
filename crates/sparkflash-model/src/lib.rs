@@ -35,6 +35,7 @@ pub mod capabilities;
 pub mod chat_files;
 pub mod compose;
 pub mod config;
+pub mod copies;
 pub mod coverage;
 pub mod defaults;
 pub mod descriptor;

@@ -183,6 +183,7 @@ pub const NEUTRAL_FIELDS: &[&str] = &[
     "speculation.draft_window",
     "speculation.opening_memo",
     "speculation.echoes",
+    "speculation.copies",
     "diagnostics.profile",
     "diagnostics.probe",
     "diagnostics.trace",

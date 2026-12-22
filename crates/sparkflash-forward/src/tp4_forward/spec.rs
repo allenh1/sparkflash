@@ -2533,6 +2533,24 @@ pub(super) fn batch_step_cost() -> StepModel {
     )
 }
 
+/// The shared step's cost model where copies weigh rows at their own cost
+/// ([sparkflash_model::copies::COPY_COST]): the profile's when it names one, else that lone step's
+/// curve over the step's rows, the draft's share out of it as [batch_step_cost_from] does.
+#[must_use]
+pub(super) fn copy_step_cost() -> StepModel {
+    let cost = sparkflash_model::copies::COPY_COST;
+    let named = sparkflash_model::active_profile()
+        .speculation
+        .batch_spec_cost
+        .as_deref()
+        .is_some_and(|text| !text.trim().is_empty());
+    if named {
+        return batch_step_cost();
+    }
+    let fixed = cost.step_ms - cost.row_ms;
+    (fixed, cost.row_ms, fixed, cost.row_ms, SEQ_MS)
+}
+
 /// The depth policy's per-row cost, from `SPARKFLASH_SPEC_ROW_MS` when it names a non-negative
 /// number, else [STEP_COST]'s.
 ///

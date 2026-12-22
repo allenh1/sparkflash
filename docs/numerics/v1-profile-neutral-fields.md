@@ -537,6 +537,15 @@ rate. It replaces one proposal chain with another; the verify rows are the targe
 acceptance loop is the one every draft goes through. Gate: the `verdict` rule above (a drafted
 turn's ids equal the plain turn's).
 
+### `speculation.copies`
+
+Read at `crates/sparkflash-forward/src/tp4_forward/batch.rs` (`Copies`, `CopyParts`). On, a
+decoding sequence may verify, after any prefix of the drafter's tokens or in their place, the
+tokens that followed the longest earlier occurrence of its end; the depth is where a further row
+stops paying at the sequence's token rate. The tokens, their order and their number are proposals:
+the verify rows are the target's, and the acceptance loop is the one every draft goes through.
+Gate: the `verdict` rule above (a drafted turn's ids equal the plain turn's).
+
 ### `speculation.dspark_k`
 
 Read at `crates/sparkflash-deepseek-forward/src/tp4_forward.rs:17214`. It is the number of

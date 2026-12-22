@@ -6611,9 +6611,12 @@ pub struct SeamStagedWeights {
     pub compressor_norm: Option<(Deviceptr, usize)>,
 }
 
-/// The compressor ring's rows per owner (see `attach_seam_ring`).
+/// The compressor ring's rows per owner (see `attach_seam_ring`). A segment's rows select together
+/// only when they and the open group before them fit the ring (`rows_seam_prepare`), so it holds
+/// a whole exact step (R_MAX rows) at every ratio; past it each row scans the context's index on
+/// its own, 48 ms a row at 570K tokens.
 #[cfg(feature = "cuda")]
-const SEAM_RING_ROWS: usize = 16;
+const SEAM_RING_ROWS: usize = 128;
 
 /// The device arm's per-owner compressor rings, compressed KV stores, index-key stores, and scratch.
 #[cfg(feature = "cuda")]
@@ -15484,7 +15487,7 @@ impl<'a> DeviceLayer<'a> {
             return Ok(());
         }
         // Rows are slotted by position modulo the ring, not modulo the ratio: a verify step writes
-        // up to eight speculative positions, and a rejected one must not overwrite an accepted
+        // speculative positions, and a rejected one must not overwrite an accepted
         // position's still-open group. Every ratio divides the ring, so a group never wraps.
         let rows = SEAM_RING_ROWS;
         if self
