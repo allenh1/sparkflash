@@ -1,3 +1,17 @@
+// Copyright (c) 2026 Hunter L. Allen
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! Each carried profile against what the device serve installed before S3b (doc 11 S3a, D228: a profile states only what the serve applies).
 //!
 //! The device group serves every base model. Before S3b its epoch read
@@ -46,6 +60,11 @@ const PROFILES: &[(&str, &str, bool)] = &[
     (
         "qwen4_35b_a3b_fp8",
         include_str!("../../../models/profiles/qwen4_35b_a3b_fp8.toml"),
+        true,
+    ),
+    (
+        "laguna_s_2_1",
+        include_str!("../../../models/profiles/laguna_s_2_1.toml"),
         true,
     ),
 ];
@@ -125,9 +144,18 @@ fn each_profile_departs_from_the_served_defaults_only_where_listed() {
             ],
         ),
         ("qwen36_35b_a3b_fp8", &[]),
-        ("qwen38_flash_next_fp8", &[]),
-        ("qwen38_flash_next_nvfp4", &[]),
+        (
+            "qwen38_flash_next_fp8",
+            &["speculation.drafter = \"dflash2\""],
+        ),
+        (
+            "qwen38_flash_next_nvfp4",
+            &["speculation.drafter = \"dflash2\""],
+        ),
         ("qwen4_35b_a3b_fp8", &[]),
+        // Laguna is created after S3b, so its carried prefill was always installed; its DFlash
+        // drafter is the profile's explicit pick.
+        ("laguna_s_2_1", &["speculation.drafter = \"dflash\""]),
     ];
     let mut report = String::new();
     for (name, toml, takes_prefill) in PROFILES {

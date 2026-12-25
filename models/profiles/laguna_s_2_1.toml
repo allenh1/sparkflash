@@ -1,10 +1,9 @@
 # Laguna-S-2.1 (BF16) runtime profile (milestone 7, docs/engine/12-laguna.md).
 #
 # Every setting here is installed whole at boot (doc 11 S3). The file states only what the device
-# serve applies (D228). Nothing about Laguna has been measured on the device yet, so it states the
-# release's window and leaves every other field at its default. The release's DFlash drafter is
-# milestone 7's L7; until it serves, the stack does not draft. The environment variables in
-# sparkflash_model::profile::ENV_OVERRIDES still override a field.
+# serve applies (D228): the release's window, its row-invariant chunks and its DFlash drafter
+# (milestone 7's L7). The environment variables in sparkflash_model::profile::ENV_OVERRIDES still
+# override a field.
 
 model = "poolside/Laguna-S-2.1"
 family = "laguna"
@@ -19,13 +18,17 @@ context_tokens = 1048576
 row_invariant = true
 
 [speculation]
-enabled = false
+enabled = true
+# The release's DFlash block drafter (docs/engine/12-laguna.md L7): the cached snapshot is selected
+# by kind, and a missing drafter is refused by name. SPARKFLASH_DRAFTER overrides it; set
+# SPARKFLASH_DRAFT=0 for a serve with no drafter.
+drafter = "dflash"
 
 # generation_config.json states four keys only vLLM reads. `tool_call_parser` and
 # `reasoning_parser` name vLLM's parsers: the serve finds the reply format by probing the template
 # (tool_call_arg_key) and the reasoning by its think tags. `default_chat_template_kwargs` sets
 # `enable_thinking = true`, which is the template's own default (`enable_thinking | default(true)`),
-# so the prompt is the same without it. `speculative_config` names the DFlash drafter, which L7
-# reads; until then the stack does not draft.
+# so the prompt is the same without it. `speculative_config` names the DFlash drafter, which the
+# `[speculation]` section names by kind.
 [sampling]
 ignore_generation_keys = ["tool_call_parser", "reasoning_parser", "default_chat_template_kwargs", "speculative_config"]

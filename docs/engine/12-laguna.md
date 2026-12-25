@@ -266,6 +266,8 @@ bits, in one window.
   * Its sliding layers take the release's top-level rotary base, 500,000, as vLLM serves them.
     The greedy walk over version 1's free capture accepts 2.43 drafts a step at 500,000 and 2.13
     at 10,000 (Laguna's own sliding base, which a transformers read of the file would give).
+  * The carried profile names it by kind (`speculation.drafter = "dflash"`) and enables
+    drafting; a missing cached drafter is refused by name.
   * Lossless: drafted greedy text captures of the numerics corpus (no logprobs, since a scored
     request takes the plain step) equal version 1 on every prompt, at both bases, and again on a
     prompt resumed from the pool. The undrafted serve on the same build answers version 1's

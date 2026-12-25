@@ -44,9 +44,11 @@ target/release/sparkflash serve --model qwen3.8-flash-next-nvfp4 \
 
 With no `--checkpoint`, the server resolves the canonical snapshot in the Hugging Face cache
 (`models--nvidia--Qwen3.8-Flash-Next-NVFP4/snapshots/<refs/main>`) and its `tokenizer.json`.
-`--checkpoint` and `--tokenizer` still override that. The DFlash 2 drafter follows the same rule:
-`hf download incoai/Qwen3.8-Flash-Next-DFlash2` is enough; unset `SPARKFLASH_DRAFTER` picks
-up the canonical cache snapshot, and setting it to a path or repo id overrides the choice.
+`--checkpoint` and `--tokenizer` still override that. The Qwen3.8 profile names the DFlash 2
+drafter by kind: `hf download incoai/Qwen3.8-Flash-Next-DFlash2` is enough for unset
+`SPARKFLASH_DRAFTER` to pick up the canonical cache snapshot. A missing snapshot is refused by
+name (set `SPARKFLASH_DRAFTER` to `mtp` for the checkpoint's own MTP head, or `SPARKFLASH_DRAFT=0`
+to turn drafting off), and setting `SPARKFLASH_DRAFTER` to a path or repo id overrides the choice.
 
 ## Benchmarks
 

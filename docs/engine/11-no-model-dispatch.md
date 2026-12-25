@@ -836,7 +836,7 @@ Serving cannot lose its model dispatch while a released model still serves from 
   with no fitting drafter lists every one the cache holds of that kind and why it does not fit.
   `drafter_order` was not added (one value covers every launch). The Qwen crate's lookup went
   with the crate, so the spec's D2c is void; a model profile's `[speculation]` reaches the base
-  with S3, and until then a launch names Qwen3.8's DFlash 2 by kind.
+  with S3, which names Qwen3.8's DFlash 2 by kind in its profile.
 
 ### W. Weights follow the description (L)
 

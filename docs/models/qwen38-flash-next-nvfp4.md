@@ -53,8 +53,8 @@ from the checkpoint.
 | PLE | layer 2 (index 1): 16 hashed heads (8 bigram + 8 trigram), 160 dims each, 320,001,536 rows |
 | Vocabulary | 248,320 |
 | Context | 262,144 native |
-| MTP | 1 layer, the speculative drafter when no DFlash 2 drafter is named (72% of its drafts accepted) |
-| DFlash 2 drafter | [incoai/Qwen3.8-Flash-Next-DFlash2](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2), loaded separately: 5 layers, block 8, reads target layers 5/15/25/35/45 |
+| MTP | 1 layer, the speculative drafter when `SPARKFLASH_DRAFTER=mtp` selects it (72% of its drafts accepted) |
+| DFlash 2 drafter | [incoai/Qwen3.8-Flash-Next-DFlash2](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2), named by the profile by kind and loaded separately: 5 layers, block 8, reads target layers 5/15/25/35/45 |
 | Vision | 27-layer tower in the checkpoint; host front end and reference tower in the pack, device prefill not wired |
 
 ## Storage, and what is device-resident
@@ -271,10 +271,11 @@ stream stays as it is.
 
 ### Speculative decode with DFlash 2
 
-`SPARKFLASH_DRAFTER` loads the drafter beside the target and replaces the MTP head. It is
-optional: unset, the canonical `incoai/Qwen3.8-Flash-Next-DFlash2` cache snapshot is used when
-present, so `hf download incoai/Qwen3.8-Flash-Next-DFlash2` is the normal setup. Set the variable
-to a path or a repo id only to override that choice. DFlash drafts a whole block at once: the token
+The profile names the DFlash 2 drafter by kind (`speculation.drafter = "dflash2"`), so the
+canonical `incoai/Qwen3.8-Flash-Next-DFlash2` cache snapshot is used when present and
+`hf download incoai/Qwen3.8-Flash-Next-DFlash2` is the normal setup. A missing snapshot is refused
+by name; `SPARKFLASH_DRAFTER=mtp` selects the checkpoint's own MTP head, `SPARKFLASH_DRAFT=0` turns
+drafting off, and setting `SPARKFLASH_DRAFTER` to a path or repo id overrides the choice. DFlash drafts a whole block at once: the token
 the target just chose
 and seven mask positions run through the drafter's five non-causal layers, whose keys and values
 for the committed context come from the target's own hidden states at layers 5, 15, 25, 35 and 45.
@@ -317,7 +318,7 @@ drafter's block, 8.4 ms a verified draft on an RTX Spark).
 
 | variable | effect |
 | :-- | :-- |
-| `SPARKFLASH_DRAFTER=DIR\|REPO_ID` | override the drafter; unset uses the canonical cache snapshot, and no cache entry serves the MTP head |
+| `SPARKFLASH_DRAFTER=DIR\|REPO_ID\|KIND` | override the profile's `dflash2` choice (`mtp` selects the checkpoint's own MTP head); unset uses the cached snapshot the profile's kind finds, and a missing snapshot is refused by name |
 | `SPARKFLASH_DRAFT_POLICY=adaptive\|fixed` | adaptive (the default) or always all seven drafts |
 | `SPARKFLASH_DRAFT_MIN_DEPTH=N` | the fewest drafts an adaptive step verifies |
 | `SPARKFLASH_DRAFT=0` | no drafter at all |
@@ -1237,4 +1238,3 @@ resident size, and the server is the largest such task by construction. Two cons
 measurement as well as for serving: any compile, build or page-cache-heavy job moves decode
 throughput by 30-40% (15.5 tok/s idle against 8.3 contended) because both the PLE `pread` and the
 memory system are shared, and a benchmark taken during one is not comparable to one taken idle.
-

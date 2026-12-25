@@ -13,4 +13,9 @@ weights = "qwen3.8-flash-next-fp8"
 context_tokens = 262144
 
 [speculation]
+# The profile carries the NVFP4 release's drafter choice too: the same architecture's DFlash 2
+# block drafter is selected by kind from the cache, with a missing drafter refused by name.
+# SPARKFLASH_DRAFTER=mtp selects the checkpoint's own MTP head, and SPARKFLASH_DRAFT=0 turns
+# drafting off.
 enabled = true
+drafter = "dflash2"

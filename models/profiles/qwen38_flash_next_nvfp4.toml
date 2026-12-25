@@ -19,4 +19,8 @@ chunk = 8192
 measured = "docs/engine/09-qwen-inkling-dense-on-the-base.md"
 
 [speculation]
+# The profile names the release's DFlash 2 block drafter (doc 11 D2, D210): the cached canonical
+# snapshot is selected by kind, and a missing drafter is refused by name. SPARKFLASH_DRAFTER=mtp
+# selects the checkpoint's own MTP head instead, and SPARKFLASH_DRAFT=0 turns drafting off.
 enabled = true
+drafter = "dflash2"
