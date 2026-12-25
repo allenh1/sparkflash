@@ -3,7 +3,7 @@
 
 function needsAgent(view) {
   if (S.me.console.agent) return false;
-  put(view.body, 
+  put(view.body,
     card(null, null, emptyState("No lead agent is set", "Launching, stopping and configuring the cluster goes through an agent on the lead node. Give this console the agent's address and secret file under Settings.", h("button", { class: "btn primary", onclick: () => go("settings/console") }, "Open settings")))
   );
   return true;
@@ -372,7 +372,7 @@ async function pageModels(view) {
       const data = await agent("/api/models/search" + query({ q: text, limit: 12 }));
       clear(results);
       if (data.error) put(results, banner("warning", data.error));
-      put(results, 
+      put(results,
         table(
           [
             { title: "Model", cell: (model) => h("div", null, h("span", { class: "mono" }, model.id), h("div", { class: "sub" }, [model.family, model.context_tokens ? F.compact(model.context_tokens) + " window" : null, model.downloads ? F.compact(model.downloads) + " downloads" : null].filter(Boolean).join(" · "))) },
@@ -403,7 +403,7 @@ async function pageModels(view) {
     if (!view.alive()) return;
     const shelf = data.shelf || [];
     const others = (data.models || []).filter((model) => !shelf.some((item) => item.id === model.id));
-    put(clear(box), 
+    put(clear(box),
       data.error ? banner("warning", data.error) : "",
       h(
         "section",
@@ -604,7 +604,7 @@ async function pagePlayground(view) {
     return null;
   };
 
-  put(view.body, 
+  put(view.body,
     h(
       "div",
       { class: "grid", style: "grid-template-columns:minmax(0,1fr) 300px;align-items:start" },

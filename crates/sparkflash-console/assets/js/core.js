@@ -531,7 +531,7 @@ function copyButton(text, label = "Copy") {
 function segmented(options, value, onChange, label) {
   const group = h("div", { class: "seg", role: "group", "aria-label": label });
   for (const option of options) {
-    put(group, 
+    put(group,
       h(
         "button",
         {

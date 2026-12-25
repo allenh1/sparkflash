@@ -13,7 +13,7 @@ function showTip(x, y, title, rows) {
     tipNode = h("div", { class: "tip", role: "status" });
     layer().append(tipNode);
   }
-  put(clear(tipNode), 
+  put(clear(tipNode),
     h("div", { class: "tip-title" }, title),
     ...rows.map((row) => h("div", { class: "tip-row" }, row.color ? h("span", { class: "tip-key", style: "background:" + row.color }) : null, h("b", null, row.value), h("span", { class: "muted" }, row.label)))
   );

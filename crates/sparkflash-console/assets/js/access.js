@@ -217,7 +217,7 @@ async function tokenTelemetry(token, actions) {
     const now = data.summary;
     const state = tokenState(token);
     const item = (name, value) => [h("dt", null, name), h("dd", null, value)];
-    put(clear(body), 
+    put(clear(body),
       h(
         "div",
         { class: "stack", style: "gap:16px" },
@@ -356,7 +356,7 @@ async function pageTokens(view) {
       { title: "This month", num: true, cell: (token) => usageCell(token.used_month, token.monthly_token_limit) },
       { title: "All time", num: true, wide: true, cell: (token) => h("div", null, F.compact(token.tokens_total), h("div", { class: "sub" }, F.compact(token.requests_total) + " calls")) },
     ].filter(Boolean);
-    put(clear(box), 
+    put(clear(box),
       !S.me.console.gateway ? banner("warning", h("b", null, "The gateway is off. "), "Tokens are checked by the gateway; while it is off nothing here guards the model. Turn it on under Settings.") : "",
       h(
         "div",
@@ -542,7 +542,7 @@ async function pageUsers(view) {
   };
 
   const draw = () => {
-    put(clear(box), 
+    put(clear(box),
       h(
         "section",
         { class: "card" },
@@ -610,7 +610,7 @@ async function pageAlerts(view) {
     if (!view.alive()) return;
     S.alerts = data.alerts.filter((alert) => !alert.resolved_ms);
     drawNavCounts();
-    put(clear(box), 
+    put(clear(box),
       h(
         "section",
         { class: "card" },
@@ -674,7 +674,7 @@ async function pageAudit(view) {
     );
   };
   const draw = () => {
-    put(clear(box), 
+    put(clear(box),
       h(
         "div",
         { class: "card-body flush" },

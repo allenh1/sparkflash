@@ -318,7 +318,7 @@ async function pageRequests(view) {
   const params = (extra = {}) => query({ range: S.range, status: filter.status, model: filter.model, token: filter.token, user: filter.user, ...extra });
 
   const drawFilters = () => {
-    put(clear(filters), 
+    put(clear(filters),
       rangePicker(() => load(true)),
       select(
         [
@@ -346,7 +346,7 @@ async function pageRequests(view) {
   };
 
   const draw = () => {
-    put(clear(box), 
+    put(clear(box),
       h(
         "div",
         { class: "card-body flush" },

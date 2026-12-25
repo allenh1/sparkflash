@@ -240,7 +240,7 @@ The scan only labels draft stacks (`scan_report.rs:1041`). The ledger's per-mode
   and two others:
   * the Qwen crate's walk (`qwen4-exp/src/convert.rs`, the default for `qwen4_exp`);
   * the `Converter::Walk` writer (`convert.rs:408`). It writes a file no serve path reads.
-  
+
   The CLI picks one through `Converter` (`arms.rs:110`, five variants), taken from the family
   registry. An unregistered family falls back to `Dense.conversion()`.
 * **Classification is by name, not by layout role.** The base converter compares no family string,

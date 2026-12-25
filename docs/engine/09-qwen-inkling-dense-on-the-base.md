@@ -30,7 +30,7 @@ base; every operation the base has uses the base's body; the model's own parts c
 shared part kinds; the crate is deleted. Qwen moves first, because it supplies most of what
 Inkling's move reuses (section 4); dense moves last, because by then it has nothing of its own.
 
-## 1. Decisions taken for this milestone 
+## 1. Decisions taken for this milestone
 
 They are recorded in `docs/DECISIONS.md`.
 

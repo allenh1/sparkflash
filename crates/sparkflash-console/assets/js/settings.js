@@ -316,7 +316,7 @@ function settingsForm(spec) {
             entry[1] = value.value;
             store(entries);
           });
-          put(box, 
+          put(box,
             h(
               "div",
               { class: "kv-edit" },
@@ -341,7 +341,7 @@ function settingsForm(spec) {
           );
         });
         if (!entries.length) put(box, h("div", { class: "faint", style: "margin-bottom:8px;font-size:12.5px" }, "None."));
-        put(box, 
+        put(box,
           h(
             "button",
             {
@@ -387,7 +387,7 @@ function settingsForm(spec) {
             node.local = local.checked;
             store();
           });
-          put(box, 
+          put(box,
             h(
               "div",
               { class: "node-edit" },
@@ -413,7 +413,7 @@ function settingsForm(spec) {
           );
         });
         if (!nodes.length) put(box, h("div", { class: "faint", style: "margin-bottom:8px;font-size:12.5px" }, "No nodes yet."));
-        put(box, 
+        put(box,
           h(
             "button",
             {
@@ -501,7 +501,7 @@ function settingsForm(spec) {
       const visible = all.filter((setting) => relevant(setting) && matches(setting));
       if (!visible.length) continue;
       const changed = visible.filter(isChanged).length;
-      put(nav, 
+      put(nav,
         h(
           "button",
           {
@@ -527,7 +527,7 @@ function settingsForm(spec) {
     if (bar.hidden) return;
     const later = changed.filter((setting) => setting.applies !== "live");
     const problem = errors.size ? [...errors.values()][0] : null;
-    put(bar, 
+    put(bar,
       h(
         "div",
         { class: "grow" },
@@ -596,7 +596,7 @@ function settingsForm(spec) {
     if (elsewhere.length) {
       const count = elsewhere.reduce((sum, entry) => sum + entry.hidden.length, 0);
       const open = shown.has("*");
-      put(body, 
+      put(body,
         h(
           "section",
           { class: "card set-section" },
@@ -700,7 +700,7 @@ async function pageSettings(view, rest) {
   }
 
   if (!S.me.console.agent) {
-    put(clear(box), 
+    put(clear(box),
       card(null, null, emptyState("No lead agent is set", "The cluster's settings live on the lead node. Give this console the agent's address and secret file under Console and gateway, then come back.", h("button", { class: "btn primary", onclick: () => go("settings/console") }, "Open the console settings")))
     );
     return;
