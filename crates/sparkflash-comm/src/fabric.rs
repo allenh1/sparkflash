@@ -66,10 +66,73 @@ pub const SPEC_RAIL1_INTERFACE: &str = "roceP2p1s0f0";
 pub const SYSFS_INFINIBAND_ROOT: &str = "/sys/class/infiniband";
 /// Environment variable that pins the rails, for example SPARKFLASH_RAIL_DEVICES=rocep1s0f1,roceP2p1s0f1.
 pub const RAIL_OVERRIDE_ENV: &str = "SPARKFLASH_RAIL_DEVICES";
+/// Environment variable selecting the fabric topology (`switched` or `ring4`).
+pub const TOPOLOGY_ENV: &str = "SPARK_COMM_TOPOLOGY";
+/// Environment variable pinning the two physical ports' RDMA devices in switchless ring4 mode,
+/// formatted as `port0_rail0,port0_rail1;port1_rail0,port1_rail1` (or `port0_rail0;port1_rail0`
+/// for single-rail per link).
+pub const RING_OVERRIDE_ENV: &str = "SPARKFLASH_RING_PORT_DEVICES";
 /// Lowest negotiated rate a rail may report, in Gb/s (200GbE HDR per the spec).
 pub const MIN_RAIL_RATE_GBPS: u32 = 200;
 /// Number of rails the RoCEnante one-shot path drives in parallel.
 pub const RAIL_COUNT: usize = 2;
+
+/// Physical fabric topology of the cluster.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExchangeTopology {
+    /// Every rank reaches every other rank through a switch (one cabled port per node).
+    #[default]
+    Switched,
+    /// Four ranks cabled directly in a switchless ring (`0 <-> 1 <-> 2 <-> 3 <-> 0`), with both
+    /// physical QSFP ports active on every node and opposite ranks reached via 2-hop relay.
+    Ring4,
+}
+
+impl ExchangeTopology {
+    /// Stable lowercase name for logs, environment variables, and telemetry.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Switched => "switched",
+            Self::Ring4 => "ring4",
+        }
+    }
+
+    /// Parses a topology name from configuration or `SPARK_COMM_TOPOLOGY`.
+    ///
+    /// Empty or `"switched"` selects [`Self::Switched`]; `"ring4"`, `"ring"`, or
+    /// `"switchless-ring"` selects [`Self::Ring4`]. Any other value is refused.
+    ///
+    /// # Errors
+    /// Returns [`CommError::InvalidLayout`] for an unknown topology name.
+    pub fn parse(value: &str) -> Result<Self, CommError> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" | "switched" => Ok(Self::Switched),
+            "ring4" | "ring" | "switchless-ring" | "switchless" => Ok(Self::Ring4),
+            other => Err(CommError::InvalidLayout(format!(
+                "{TOPOLOGY_ENV}={other:?} is not a known topology; expected \"switched\" or \"ring4\""
+            ))),
+        }
+    }
+
+    /// Reads the topology from `SPARK_COMM_TOPOLOGY`, defaulting to [`Self::Switched`].
+    ///
+    /// # Errors
+    /// Returns [`CommError::InvalidLayout`] when the variable is set to an unknown value.
+    pub fn from_env() -> Result<Self, CommError> {
+        match std::env::var(TOPOLOGY_ENV) {
+            Ok(value) => Self::parse(&value),
+            Err(_) => Ok(Self::Switched),
+        }
+    }
+}
+
+impl fmt::Display for ExchangeTopology {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
 
 /// Link state of one RDMA port, as sysfs reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -632,6 +695,264 @@ fn function_index(name: &str) -> u32 {
     }
 }
 
+/// An operator's explicit port-pair pinning for a switchless 4-node ring.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RingOverride {
+    /// RDMA device names for the first physical port (1 or 2 rails on distinct PCIe roots).
+    pub port0: Vec<String>,
+    /// RDMA device names for the second physical port (1 or 2 rails on distinct PCIe roots).
+    pub port1: Vec<String>,
+}
+
+impl RingOverride {
+    /// Pins both physical ports' RDMA devices by name.
+    #[must_use]
+    pub fn new(port0: Vec<String>, port1: Vec<String>) -> Self {
+        Self { port0, port1 }
+    }
+
+    /// Parses `SPARKFLASH_RING_PORT_DEVICES`, formatted as `port0_devs;port1_devs` where each side
+    /// is a comma-separated list of 1 or 2 RDMA device names (same count on both ports).
+    ///
+    /// # Errors
+    /// Returns [`CommError::FabricUnavailable`] when the value does not contain two `;`-separated
+    /// non-empty device lists of equal length (1 or 2).
+    pub fn parse(value: &str) -> Result<Self, CommError> {
+        let sides: Vec<&str> = value.split(';').map(str::trim).collect();
+        let [left, right] = sides.as_slice() else {
+            return Err(CommError::FabricUnavailable(format!(
+                "{RING_OVERRIDE_ENV} must separate the two physical ports with ';', e.g. rocep1s0f0,roceP2p1s0f0;rocep1s0f1,roceP2p1s0f1, got {value:?}"
+            )));
+        };
+        let parse_side = |side: &str| -> Vec<String> {
+            side.split(',')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
+        let port0 = parse_side(left);
+        let port1 = parse_side(right);
+        if port0.is_empty() || port0.len() > RAIL_COUNT || port1.len() != port0.len() {
+            return Err(CommError::FabricUnavailable(format!(
+                "{RING_OVERRIDE_ENV} must name 1 or {RAIL_COUNT} RDMA devices per port with the same count on both sides, got {} and {} ({value:?})",
+                port0.len(),
+                port1.len()
+            )));
+        }
+        Ok(Self { port0, port1 })
+    }
+
+    /// Reads the ring port pinning from `SPARKFLASH_RING_PORT_DEVICES`, if set.
+    ///
+    /// # Errors
+    /// Returns [`CommError::FabricUnavailable`] when the variable is set but malformed.
+    pub fn from_env() -> Result<Option<Self>, CommError> {
+        match std::env::var(RING_OVERRIDE_ENV) {
+            Ok(value) if !value.trim().is_empty() => Self::parse(&value).map(Some),
+            _ => Ok(None),
+        }
+    }
+}
+
+/// The two physical QSFP ports resolved for a switchless 4-node ring host.
+///
+/// Each port carries `rail_count` (1 or 2) ACTIVE >= 200 Gb/s RDMA devices on distinct PCIe roots
+/// (`card_prefix`), and the two ports sit on distinct physical functions (`function_index`) so each
+/// port corresponds to a separate direct cable to a ring neighbor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RingPortSelection {
+    /// How the two ports were chosen.
+    pub source: RailSelectionSource,
+    /// Physical port 0 (e.g. `f0`) and physical port 1 (e.g. `f1`), each holding `rail_count` rails.
+    pub ports: [Vec<SelectedRail>; 2],
+}
+
+impl RingPortSelection {
+    /// Resolves and validates both physical ports for switchless ring operation.
+    ///
+    /// Without an override, usable ACTIVE >= 200 Gb/s devices are grouped by physical function
+    /// index (`f0`, `f1`, ...). Two distinct functions must each expose at least `rail_count`
+    /// devices on distinct cards (`card_prefix`). With an override, every named device is validated
+    /// against the same ACTIVE, rate, distinct-card, and distinct-port rules.
+    ///
+    /// # Errors
+    /// Returns [`CommError::FabricUnavailable`] when `rail_count` is outside `1..=2`, when fewer
+    /// than two distinct physical ports are ACTIVE at >= 200 Gb/s, or when a pinned port violates
+    /// the card or port distinctness rules.
+    pub fn resolve(
+        view: &FabricView,
+        rail_count: usize,
+        pinned: Option<&RingOverride>,
+    ) -> Result<Self, CommError> {
+        if !matches!(rail_count, 1..=RAIL_COUNT) {
+            return Err(CommError::FabricUnavailable(format!(
+                "switchless ring rail_count must be 1 or {RAIL_COUNT}, got {rail_count}"
+            )));
+        }
+        match pinned {
+            Some(pinned) => {
+                if pinned.port0.len() != rail_count || pinned.port1.len() != rail_count {
+                    return Err(CommError::FabricUnavailable(format!(
+                        "{RING_OVERRIDE_ENV} pinned {} and {} devices, but rail_count is {rail_count}",
+                        pinned.port0.len(),
+                        pinned.port1.len()
+                    )));
+                }
+                let p0 = validate_ring_port(0, view, &pinned.port0)?;
+                let p1 = validate_ring_port(1, view, &pinned.port1)?;
+                for d0 in &p0 {
+                    for d1 in &p1 {
+                        if d0.name() == d1.name() {
+                            return Err(CommError::FabricUnavailable(format!(
+                                "switchless ring ports 0 and 1 both name {}; each ring port must be a separate cable. The host reports: {}",
+                                d0.name(),
+                                view.summary()
+                            )));
+                        }
+                    }
+                }
+                let f0 = function_index(p0[0].name());
+                let f1 = function_index(p1[0].name());
+                if f0 == f1 {
+                    return Err(CommError::FabricUnavailable(format!(
+                        "switchless ring ports 0 ({}) and 1 ({}) share physical port function f{f0}; a switchless ring needs two separately cabled ports. The host reports: {}",
+                        p0[0].name(),
+                        p1[0].name(),
+                        view.summary()
+                    )));
+                }
+                Ok(Self {
+                    source: RailSelectionSource::Override,
+                    ports: [p0, p1],
+                })
+            }
+            None => {
+                let mut by_func: std::collections::BTreeMap<u32, Vec<&RdmaDevice>> =
+                    std::collections::BTreeMap::new();
+                for device in view.usable_devices() {
+                    by_func
+                        .entry(function_index(&device.name))
+                        .or_default()
+                        .push(device);
+                }
+                let mut resolved_ports: Vec<Vec<SelectedRail>> = Vec::new();
+                for (_func, mut devs) in by_func {
+                    devs.sort_by_key(|device| selection_key(device));
+                    let mut chosen: Vec<SelectedRail> = Vec::with_capacity(rail_count);
+                    let mut cards: Vec<String> = Vec::with_capacity(rail_count);
+                    for device in devs {
+                        let card = card_prefix(&device.name).to_owned();
+                        if cards.contains(&card) {
+                            continue;
+                        }
+                        cards.push(card);
+                        chosen.push(selected_rail(chosen.len(), device.clone()));
+                        if chosen.len() == rail_count {
+                            break;
+                        }
+                    }
+                    if chosen.len() == rail_count {
+                        resolved_ports.push(chosen);
+                        if resolved_ports.len() == 2 {
+                            break;
+                        }
+                    }
+                }
+                if resolved_ports.len() < 2 {
+                    return Err(CommError::FabricUnavailable(format!(
+                        "switchless ring4 requires 2 distinct ACTIVE physical ports with {rail_count} usable >= {MIN_RAIL_RATE_GBPS} Gb/s rail(s) each, found {}; check that both QSFP cables are plugged in. The host reports: {}",
+                        resolved_ports.len(),
+                        view.summary()
+                    )));
+                }
+                let mut iter = resolved_ports.into_iter();
+                let port0 = iter.next().unwrap_or_default();
+                let port1 = iter.next().unwrap_or_default();
+                Ok(Self {
+                    source: RailSelectionSource::Discovered,
+                    ports: [port0, port1],
+                })
+            }
+        }
+    }
+
+    /// Rails on physical port `index` (0 or 1).
+    #[must_use]
+    pub fn port(&self, index: usize) -> Option<&[SelectedRail]> {
+        self.ports.get(index).map(Vec::as_slice)
+    }
+
+    /// All selected RDMA device names across both physical ports.
+    #[must_use]
+    pub fn names(&self) -> Vec<&str> {
+        self.ports
+            .iter()
+            .flat_map(|port| port.iter().map(SelectedRail::name))
+            .collect()
+    }
+
+    /// Startup report naming both physical ports and their rails.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        let fmt_port = |port: &[SelectedRail]| -> String {
+            port.iter()
+                .map(|rail| rail.device.summary())
+                .collect::<Vec<_>>()
+                .join(" + ")
+        };
+        format!(
+            "ring4 ({}): port0 [{}]; port1 [{}]",
+            self.source.as_str(),
+            fmt_port(&self.ports[0]),
+            fmt_port(&self.ports[1])
+        )
+    }
+}
+
+impl fmt::Display for RingPortSelection {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.summary())
+    }
+}
+
+/// Validates the devices pinned to one physical port of a switchless ring.
+fn validate_ring_port(
+    port_index: usize,
+    view: &FabricView,
+    names: &[String],
+) -> Result<Vec<SelectedRail>, CommError> {
+    let mut rails = Vec::with_capacity(names.len());
+    let mut cards: Vec<String> = Vec::with_capacity(names.len());
+    let mut expected_func: Option<u32> = None;
+    for (rail_index, name) in names.iter().enumerate() {
+        let rail = validate_rail(rail_index, view, name)?;
+        let card = card_prefix(rail.name()).to_owned();
+        if cards.contains(&card) {
+            return Err(CommError::FabricUnavailable(format!(
+                "switchless ring port {port_index} pins {} on the same card ({card}) as an earlier rail; rails on one port must sit on distinct PCIe roots. The host reports: {}",
+                rail.name(),
+                view.summary()
+            )));
+        }
+        let func = function_index(rail.name());
+        match expected_func {
+            Some(prev) if prev != func => {
+                return Err(CommError::FabricUnavailable(format!(
+                    "switchless ring port {port_index} mixes physical port functions f{prev} and f{func} ({}); all rails of one ring port must share one cable. The host reports: {}",
+                    rail.name(),
+                    view.summary()
+                )));
+            }
+            None => expected_func = Some(func),
+            Some(_) => {}
+        }
+        cards.push(card);
+        rails.push(rail);
+    }
+    Ok(rails)
+}
+
 /// Serializable per-rail device report that travels with the collective telemetry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FabricTelemetrySnapshot {
@@ -1104,5 +1425,108 @@ mod tests {
         assert!(snapshot.rails[0].deviates_from_spec);
         assert_eq!(snapshot.rails[1].device, "roceP2p1s0f1");
         assert_eq!(snapshot.rails[1].netdev, "enP2p1s0f1np1");
+    }
+
+    /// A synthetic switchless ring host where both physical QSFP ports (f0 and f1) are ACTIVE at
+    /// 200 Gb/s across both PCIe roots.
+    fn ring4_like_view() -> FabricView {
+        FabricView::new(vec![
+            RdmaDevice {
+                name: "roceP2p1s0f0".to_owned(),
+                netdev: "enP2p1s0f0np0".to_owned(),
+                state: DeviceState::Active,
+                rate_gbps: 200,
+            },
+            RdmaDevice {
+                name: "roceP2p1s0f1".to_owned(),
+                netdev: "enP2p1s0f1np1".to_owned(),
+                state: DeviceState::Active,
+                rate_gbps: 200,
+            },
+            RdmaDevice {
+                name: "rocep1s0f0".to_owned(),
+                netdev: "enp1s0f0np0".to_owned(),
+                state: DeviceState::Active,
+                rate_gbps: 200,
+            },
+            RdmaDevice {
+                name: "rocep1s0f1".to_owned(),
+                netdev: "enp1s0f1np1".to_owned(),
+                state: DeviceState::Active,
+                rate_gbps: 200,
+            },
+        ])
+    }
+
+    #[test]
+    fn topology_parses_switched_and_ring4_and_refuses_unknown() {
+        assert_eq!(
+            ExchangeTopology::parse("").unwrap(),
+            ExchangeTopology::Switched
+        );
+        assert_eq!(
+            ExchangeTopology::parse("switched").unwrap(),
+            ExchangeTopology::Switched
+        );
+        assert_eq!(
+            ExchangeTopology::parse("ring4").unwrap(),
+            ExchangeTopology::Ring4
+        );
+        assert_eq!(
+            ExchangeTopology::parse("ring").unwrap(),
+            ExchangeTopology::Ring4
+        );
+        assert_eq!(
+            ExchangeTopology::parse("switchless-ring").unwrap(),
+            ExchangeTopology::Ring4
+        );
+        assert!(ExchangeTopology::parse("torus").is_err());
+    }
+
+    #[test]
+    fn ring_port_selection_discovers_both_physical_ports_with_dual_rails() {
+        let view = ring4_like_view();
+        let selection = RingPortSelection::resolve(&view, 2, None)
+            .unwrap_or_else(|error| panic!("ring4 resolution failed: {error}"));
+        assert_eq!(selection.source, RailSelectionSource::Discovered);
+        assert_eq!(
+            selection.names(),
+            vec!["rocep1s0f0", "roceP2p1s0f0", "rocep1s0f1", "roceP2p1s0f1"]
+        );
+    }
+
+    #[test]
+    fn ring_port_selection_refuses_single_cabled_switched_host() {
+        let view = live_like_view();
+        match RingPortSelection::resolve(&view, 2, None) {
+            Err(CommError::FabricUnavailable(message)) => {
+                assert!(
+                    message.contains("2 distinct ACTIVE physical ports"),
+                    "{message}"
+                );
+            }
+            other => {
+                panic!("a switched single-port host must be refused in ring4 mode, got {other:?}")
+            }
+        }
+    }
+
+    #[test]
+    fn ring_override_parses_and_validates_distinct_ports_and_cards() {
+        let parsed = RingOverride::parse("rocep1s0f1,roceP2p1s0f1;rocep1s0f0,roceP2p1s0f0")
+            .unwrap_or_else(|error| panic!("parse failed: {error}"));
+        let view = ring4_like_view();
+        let selection = RingPortSelection::resolve(&view, 2, Some(&parsed))
+            .unwrap_or_else(|error| panic!("override resolution failed: {error}"));
+        assert_eq!(selection.source, RailSelectionSource::Override);
+        assert_eq!(
+            selection.names(),
+            vec!["rocep1s0f1", "roceP2p1s0f1", "rocep1s0f0", "roceP2p1s0f0"]
+        );
+
+        let same_port = RingOverride::parse("rocep1s0f0;roceP2p1s0f0")
+            .unwrap_or_else(|error| panic!("parse failed: {error}"));
+        assert!(RingPortSelection::resolve(&view, 1, Some(&same_port)).is_err());
+        assert!(RingOverride::parse("rocep1s0f0,roceP2p1s0f0").is_err());
     }
 }

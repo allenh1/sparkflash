@@ -303,5 +303,64 @@ class RefusalTests(unittest.TestCase):
         self.assertNotIn("ssh -n", result.stdout)
 
 
+class Ring4TopologyTests(unittest.TestCase):
+    """Switchless ring4 launches set ring-safe NCCL defaults on every rank."""
+
+    def test_ring4_defaults_reach_every_rank(self) -> None:
+        result = run_script("print", env=base_env(SPARK_COMM_TOPOLOGY="ring4"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for assignment in (
+            "SPARK_COMM_TOPOLOGY=ring4",
+            "NCCL_ALGO=Ring",
+            "NCCL_IB_SUBNET_AWARE_ROUTING=1",
+            "NCCL_IB_SUBNET_PREFIX_LEN=24",
+            "NCCL_IB_ADDR_FAMILY=AF_INET",
+            "NCCL_PAT_ENABLE=0",
+        ):
+            self.assertEqual(result.stdout.count(assignment), 4, result.stdout)
+
+    def test_ring4_operator_nccl_values_win_over_defaults(self) -> None:
+        result = run_script(
+            "print",
+            env=base_env(
+                SPARK_COMM_TOPOLOGY="ring4",
+                NCCL_ALGO="Tree",
+                NCCL_IB_SUBNET_PREFIX_LEN="30",
+            ),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.count("NCCL_ALGO=Tree"), 4, result.stdout)
+        self.assertEqual(result.stdout.count("NCCL_IB_SUBNET_PREFIX_LEN=30"), 4)
+        self.assertNotIn("NCCL_ALGO=Ring", result.stdout)
+
+    def test_ring4_port_override_reaches_every_rank(self) -> None:
+        result = run_script(
+            "print",
+            env=base_env(
+                SPARK_COMM_TOPOLOGY="ring4",
+                SPARKFLASH_RING_PORT_DEVICES="rocep1s0f0;rocep1s0f1",
+            ),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.count("SPARKFLASH_RING_PORT_DEVICES="), 4, result.stdout)
+
+    def test_ring4_requires_four_ranks(self) -> None:
+        result = run_script(
+            "print",
+            env=base_env(
+                SPARK_COMM_TOPOLOGY="ring4",
+                SPARK_WORLD="2",
+                SPARK_NODES="10.0.0.1 10.0.0.2",
+            ),
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("requires SPARK_WORLD=4", result.stderr)
+
+    def test_unknown_topology_is_refused(self) -> None:
+        result = run_script("print", env=base_env(SPARK_COMM_TOPOLOGY="torus"))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("SPARK_COMM_TOPOLOGY must be switched or ring4", result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -61,6 +61,9 @@
 #   SPARKFLASH_GROUP_FORM  tp4, the only form: every group, GLM's and Inkling's on the base
 #                          included, is a `--tp4-rank` group. `rank` formed the retired Inkling
 #                          device group and is refused by name
+#   SPARK_COMM_TOPOLOGY    fabric topology: switched (default) or ring4 (switchless 4-node ring;
+#                          sets safe ring-only NCCL defaults unless explicitly overridden)
+#   SPARKFLASH_RING_PORT_DEVICES  optional explicit ring4 port devices (`port0_r0,port0_r1;port1_r0,port1_r1`)
 #   NCCL_*                 every NCCL_ variable set here is passed to every rank (NCCL_IB_HCA,
 #                          NCCL_SOCKET_IFNAME, NCCL_IB_GID_INDEX, ...)
 # Options:
@@ -174,6 +177,38 @@ if [ -z "${SPARK_COMM_PEERS:-}" ]; then
     export SPARK_COMM_PEERS
 fi
 
+# Switchless 4-node ring defaults: when SPARK_COMM_TOPOLOGY selects ring4, require world 4 and
+# populate ring-safe NCCL defaults (without overriding anything the operator already exported) so
+# NCCL never attempts to connect non-neighbor Tree/PAT links across opposite ranks.
+case "${SPARK_COMM_TOPOLOGY:-switched}" in
+    ""|switched) ;;
+    ring4|ring|switchless-ring|switchless)
+        [ "$WORLD" -eq 4 ] || die "SPARK_COMM_TOPOLOGY=${SPARK_COMM_TOPOLOGY} requires SPARK_WORLD=4, got '$WORLD'"
+        export NCCL_ALGO="${NCCL_ALGO:-Ring}"
+        export NCCL_CUMEM_ENABLE="${NCCL_CUMEM_ENABLE:-1}"
+        export NCCL_CUMEM_HOST_ENABLE="${NCCL_CUMEM_HOST_ENABLE:-0}"
+        export NCCL_RUNTIME_CONNECT="${NCCL_RUNTIME_CONNECT:-1}"
+        export NCCL_PAT_ENABLE="${NCCL_PAT_ENABLE:-0}"
+        export NCCL_NVLS_ENABLE="${NCCL_NVLS_ENABLE:-0}"
+        export NCCL_COLLNET_ENABLE="${NCCL_COLLNET_ENABLE:-0}"
+        export NCCL_MNNVL_ENABLE="${NCCL_MNNVL_ENABLE:-0}"
+        export NCCL_RMA_DISABLE="${NCCL_RMA_DISABLE:-1}"
+        export NCCL_GIN_ENABLE="${NCCL_GIN_ENABLE:-0}"
+        export NCCL_NET="${NCCL_NET:-IB}"
+        export NCCL_IB_DISABLE="${NCCL_IB_DISABLE:-0}"
+        export NCCL_IB_MERGE_NICS="${NCCL_IB_MERGE_NICS:-1}"
+        export NCCL_IB_SUBNET_AWARE_ROUTING="${NCCL_IB_SUBNET_AWARE_ROUTING:-1}"
+        export NCCL_IB_SUBNET_PREFIX_LEN="${NCCL_IB_SUBNET_PREFIX_LEN:-24}"
+        export NCCL_IB_ADDR_FAMILY="${NCCL_IB_ADDR_FAMILY:-AF_INET}"
+        export NCCL_IB_ROCE_VERSION_NUM="${NCCL_IB_ROCE_VERSION_NUM:-2}"
+        export NCCL_P2P_DISABLE="${NCCL_P2P_DISABLE:-1}"
+        export NCCL_SHM_DISABLE="${NCCL_SHM_DISABLE:-1}"
+        ;;
+    *)
+        die "SPARK_COMM_TOPOLOGY must be switched or ring4, got '${SPARK_COMM_TOPOLOGY}'"
+        ;;
+esac
+
 # The environment every rank starts with. The drain knobs only matter on rank 0, which owns the
 # HTTP surface, but exporting them uniformly keeps the four command lines identical apart from the
 # rank-specific flags.
@@ -279,7 +314,7 @@ rank_env() {
     # SPARKFLASH_VISION decides whether an epoch opens the vision path, and the tower rank binds
     # the tower's weights when it does: a value that reached rank 0 alone left the tower rank
     # binding a tower the synthetic second-shape checkpoint does not store.
-    for knob in $(compgen -e | grep -E '^SPARKFLASH_(PREFILL|BATCH|DECODE|ENGRAM|DENSE_DEVICE|WEIGHT_FORM|MTP_FOLD|PROF|PROBE|TRACE|SPEC|DRAFT|RAIL_DEVICES|DEVICE_GATHER|TWO_SHOT_ROWS|ONESHOT|HEAD_SCREEN|MOE|INDEX|SEAM|SUFFIX|PREFETCH|TREE|HOSTW|ROUTER|SHARED_FUSED|LANE_MEMORY_MB|JOINT_ROUNDS|REUSE_BY_TEXT|TICK_TRACE|GROUP_TRACE|LAUNCH_TRACE|OPEN_MANIFEST|SETUP_TRACE|NUMERICS|UNPINNED_SECOND_SHAPE|ACTIVATIONS|ROWS_DUMP|WARMUP|VISION)' || true) $(compgen -e | grep -x RUST_BACKTRACE || true); do
+    for knob in $(compgen -e | grep -E '^SPARKFLASH_(PREFILL|BATCH|DECODE|ENGRAM|DENSE_DEVICE|WEIGHT_FORM|MTP_FOLD|PROF|PROBE|TRACE|SPEC|DRAFT|RAIL_DEVICES|RING_PORT_DEVICES|DEVICE_GATHER|TWO_SHOT_ROWS|ONESHOT|HEAD_SCREEN|MOE|INDEX|SEAM|SUFFIX|PREFETCH|TREE|HOSTW|ROUTER|SHARED_FUSED|LANE_MEMORY_MB|JOINT_ROUNDS|REUSE_BY_TEXT|TICK_TRACE|GROUP_TRACE|LAUNCH_TRACE|OPEN_MANIFEST|SETUP_TRACE|NUMERICS|UNPINNED_SECOND_SHAPE|ACTIVATIONS|ROWS_DUMP|WARMUP|VISION)' || true) $(compgen -e | grep -x RUST_BACKTRACE || true); do
         printf ' %s=%q' "$knob" "${!knob}"
     done
     return 0

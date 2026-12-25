@@ -383,10 +383,23 @@ impl Default for PathsConfig {
     }
 }
 
+/// Physical fabric topology selected in `[network]`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkTopology {
+    /// Four Sparks connected through a 200 GbE RoCE switch (default).
+    #[default]
+    Switched,
+    /// Four Sparks cabled directly in a switchless ring (`0 <-> 1 <-> 2 <-> 3 <-> 0`).
+    Ring4,
+}
+
 /// NCCL variables and an escape hatch for extra rank environment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct NetworkConfig {
+    /// Physical fabric topology (`switched` or `ring4`).
+    pub topology: NetworkTopology,
     /// The RoCE device name (`NCCL_IB_HCA`), empty to leave NCCL's default.
     pub nccl_ib_hca: String,
     /// The netdev carrying that device (`NCCL_SOCKET_IFNAME`), empty to leave the default.
@@ -400,6 +413,7 @@ pub struct NetworkConfig {
 impl Default for NetworkConfig {
     fn default() -> Self {
         Self {
+            topology: NetworkTopology::Switched,
             nccl_ib_hca: String::new(),
             nccl_socket_ifname: String::new(),
             nccl_ib_gid_index: Some(3),
@@ -1519,6 +1533,32 @@ impl SparkConfig {
         }
         if let Some(index) = self.network.nccl_ib_gid_index {
             env.insert("NCCL_IB_GID_INDEX".to_owned(), index.to_string());
+        }
+        if self.network.topology == NetworkTopology::Ring4 {
+            env.insert("SPARK_COMM_TOPOLOGY".to_owned(), "ring4".to_owned());
+            for (key, value) in [
+                ("NCCL_ALGO", "Ring"),
+                ("NCCL_CUMEM_ENABLE", "1"),
+                ("NCCL_CUMEM_HOST_ENABLE", "0"),
+                ("NCCL_RUNTIME_CONNECT", "1"),
+                ("NCCL_PAT_ENABLE", "0"),
+                ("NCCL_NVLS_ENABLE", "0"),
+                ("NCCL_COLLNET_ENABLE", "0"),
+                ("NCCL_MNNVL_ENABLE", "0"),
+                ("NCCL_RMA_DISABLE", "1"),
+                ("NCCL_GIN_ENABLE", "0"),
+                ("NCCL_NET", "IB"),
+                ("NCCL_IB_DISABLE", "0"),
+                ("NCCL_IB_MERGE_NICS", "1"),
+                ("NCCL_IB_SUBNET_AWARE_ROUTING", "1"),
+                ("NCCL_IB_SUBNET_PREFIX_LEN", "24"),
+                ("NCCL_IB_ADDR_FAMILY", "AF_INET"),
+                ("NCCL_IB_ROCE_VERSION_NUM", "2"),
+                ("NCCL_P2P_DISABLE", "1"),
+                ("NCCL_SHM_DISABLE", "1"),
+            ] {
+                env.insert(key.to_owned(), value.to_owned());
+            }
         }
         for (key, value) in &self.network.env {
             env.insert(key.clone(), value.clone());
@@ -2805,5 +2845,26 @@ pub(crate) mod tests {
         assert!(!env.contains_key("NCCL_IB_HCA"));
         assert!(!env.contains_key("NCCL_SOCKET_IFNAME"));
         assert!(!env.contains_key("NCCL_IB_GID_INDEX"));
+        assert!(!env.contains_key("SPARK_COMM_TOPOLOGY"));
+    }
+
+    #[test]
+    fn ring4_topology_emits_switchless_env_and_respects_overrides() {
+        let mut config = SparkConfig::default();
+        config.network.topology = NetworkTopology::Ring4;
+        config
+            .network
+            .env
+            .insert("NCCL_IB_SUBNET_PREFIX_LEN".to_owned(), "30".to_owned());
+        let env = config.launch_env();
+        assert_eq!(env["SPARK_COMM_TOPOLOGY"], "ring4");
+        assert_eq!(env["NCCL_ALGO"], "Ring");
+        assert_eq!(env["NCCL_IB_SUBNET_AWARE_ROUTING"], "1");
+        assert_eq!(env["NCCL_PAT_ENABLE"], "0");
+        assert_eq!(env["NCCL_IB_SUBNET_PREFIX_LEN"], "30");
+
+        let parsed: SparkConfig =
+            toml::from_str("[network]\ntopology = \"ring4\"\n").expect("parse ring4 toml");
+        assert_eq!(parsed.network.topology, NetworkTopology::Ring4);
     }
 }

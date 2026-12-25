@@ -58,10 +58,14 @@ pub(crate) const QPINFO_KIND_ENDPOINTS: u8 = 1;
 pub(crate) const QPINFO_KIND_READY: u8 = 2;
 /// Control message kind: every rank has, so the fabric may carry traffic.
 pub(crate) const QPINFO_KIND_GO: u8 = 3;
+/// Control message kind: per-port endpoint records for a switchless 4-node ring.
+pub(crate) const QPINFO_KIND_RING_ENDPOINTS: u8 = 4;
 /// The arm a record belongs to: the general-purpose transport backend.
 pub(crate) const ARM_TRANSPORT: u8 = 0;
 /// The arm a record belongs to: the direct-RDMA exchange (`write_exchange`).
 pub(crate) const ARM_EXCHANGE: u8 = 1;
+/// The arm a record belongs to: the switchless 4-node ring direct-RDMA exchange.
+pub(crate) const ARM_EXCHANGE_RING4: u8 = 2;
 /// Body of a ready or go message: the rank that sent it.
 const SIGNAL_BODY_BYTES: usize = 4;
 /// Largest control message this codec will allocate for (the table is small; the cap is a guard).
@@ -985,6 +989,519 @@ fn read_exact(
         })
 }
 
+/// Everything one rank publishes about its two physical QSFP ports in a switchless 4-node ring.
+///
+/// Each physical port carries `rail_count` (1 or 2) rails and connects to exactly one ring
+/// neighbor, so each [`RailEndpoint::qpns`] holds a single QP number (`len == 1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RingRankEndpoints {
+    /// The publishing rank (`0..4`).
+    pub(crate) rank: usize,
+    /// Largest row payload this rank's slab accepts.
+    pub(crate) frame_cap: u32,
+    /// Total slab bytes.
+    pub(crate) slot_bytes: u64,
+    /// Rails opened per physical port (1 or 2).
+    pub(crate) rail_count: u8,
+    /// Collective arm (`ARM_EXCHANGE_RING4`).
+    pub(crate) arm: u8,
+    /// Two physical ports (`ports[0]` and `ports[1]`), each with up to 2 rails.
+    pub(crate) ports: [[RailEndpoint; 2]; 2],
+}
+
+/// The merged 4-rank switchless ring endpoint table, in ascending rank order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RingQpTable {
+    /// Number of ranks (4 for switchless ring4).
+    pub(crate) world: usize,
+    /// One entry per rank.
+    pub(crate) entries: Vec<RingRankEndpoints>,
+}
+
+impl RingQpTable {
+    /// The ring endpoints published by `rank`.
+    pub(crate) fn rank(&self, rank: usize) -> Result<&RingRankEndpoints, CommError> {
+        self.entries.get(rank).ok_or(CommError::RankOutOfRange {
+            rank,
+            world_size: self.world,
+        })
+    }
+
+    /// Bytes one rank's ring record occupies on the wire.
+    pub(crate) fn rank_record_bytes() -> usize {
+        // rank(4) + frame_cap(4) + slot_bytes(8) + rail_count(1) + arm(1) + reserved(2)
+        // + 2 ports * 2 rails * (gid(16) + gid_index(1) + active_mtu(2) + mr_addr(8) + rkey(4) + qpn(4))
+        4 + 4 + 8 + 1 + 1 + 2 + 4 * (16 + 1 + 2 + 8 + 4 + 4)
+    }
+
+    /// Largest frame payload every rank in this table published.
+    pub(crate) fn frame_cap(&self) -> u32 {
+        self.entries.first().map_or(0, |entry| entry.frame_cap)
+    }
+
+    /// Slab size every rank in this table published.
+    pub(crate) fn slot_bytes(&self) -> u64 {
+        self.entries.first().map_or(0, |entry| entry.slot_bytes)
+    }
+
+    /// Rails per physical port every rank opened.
+    pub(crate) fn rail_count(&self) -> u8 {
+        self.entries.first().map_or(0, |entry| entry.rail_count)
+    }
+
+    /// Encodes the merged ring table as one control message.
+    pub(crate) fn encode(&self) -> Result<Vec<u8>, CommError> {
+        encode_ring_message(self.world, &self.entries)
+    }
+
+    /// Decodes a full ring table, requiring `expected_world` ranks in ascending order.
+    pub(crate) fn decode(bytes: &[u8], expected_world: usize) -> Result<Self, CommError> {
+        let (world, entries) = decode_ring_message(bytes, expected_world)?;
+        if entries.len() != world {
+            return Err(CommError::Protocol(format!(
+                "ring QP-info message carries {} rank records but declares world {world}",
+                entries.len()
+            )));
+        }
+        Ok(Self { world, entries })
+    }
+}
+
+fn encode_ring_message(world: usize, entries: &[RingRankEndpoints]) -> Result<Vec<u8>, CommError> {
+    if world != 4 {
+        return Err(CommError::Protocol(format!(
+            "ring4 QP-info requires world 4, got {world}"
+        )));
+    }
+    let record_bytes = RingQpTable::rank_record_bytes();
+    let body_bytes = 4 + 4 + entries.len() * record_bytes;
+    let mut out = Vec::with_capacity(QPINFO_HEADER_BYTES + body_bytes);
+    out.extend_from_slice(&QPINFO_MAGIC.to_le_bytes());
+    out.extend_from_slice(&QPINFO_VERSION.to_le_bytes());
+    out.push(QPINFO_KIND_RING_ENDPOINTS);
+    out.push(0);
+    out.extend_from_slice(&(body_bytes as u32).to_le_bytes());
+    out.extend_from_slice(&(world as u32).to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    if let Some(first) = entries.first() {
+        if first.frame_cap == 0
+            || first.slot_bytes < u64::from(first.frame_cap)
+            || !matches!(first.rail_count, 1 | 2)
+        {
+            return Err(CommError::Protocol(format!(
+                "rank {} publishes an unusable ring4 staging geometry: frame cap {}, slot {} bytes, {} rails",
+                first.rank, first.frame_cap, first.slot_bytes, first.rail_count
+            )));
+        }
+        for entry in entries {
+            if entry.frame_cap != first.frame_cap
+                || entry.slot_bytes != first.slot_bytes
+                || entry.rail_count != first.rail_count
+                || entry.arm != first.arm
+            {
+                return Err(CommError::Protocol(format!(
+                    "rank {} publishes ring4 geometry (cap {}, slot {}, {} rails, arm {}) that disagrees with rank {}",
+                    entry.rank,
+                    entry.frame_cap,
+                    entry.slot_bytes,
+                    entry.rail_count,
+                    entry.arm,
+                    first.rank
+                )));
+            }
+        }
+    }
+    for entry in entries {
+        if entry.rank >= world {
+            return Err(CommError::RankOutOfRange {
+                rank: entry.rank,
+                world_size: world,
+            });
+        }
+        out.extend_from_slice(&(entry.rank as u32).to_le_bytes());
+        out.extend_from_slice(&entry.frame_cap.to_le_bytes());
+        out.extend_from_slice(&entry.slot_bytes.to_le_bytes());
+        out.push(entry.rail_count);
+        out.push(entry.arm);
+        out.extend_from_slice(&[0u8; 2]);
+        for port in &entry.ports {
+            for (rail_index, rail) in port.iter().enumerate() {
+                if rail_index >= usize::from(entry.rail_count) {
+                    if !rail.is_unused() || rail.qpns.len() != 1 {
+                        return Err(CommError::Protocol(format!(
+                            "rank {} publishes a non-zero record for unopened ring4 rail {rail_index}",
+                            entry.rank
+                        )));
+                    }
+                    out.extend_from_slice(&[0u8; 16 + 1 + 2 + 8 + 4 + 4]);
+                    continue;
+                }
+                if rail.is_unused() || rail.qpns.len() != 1 || rail.qpns[0] == 0 {
+                    return Err(CommError::Protocol(format!(
+                        "rank {} opened ring4 rail {rail_index} with an invalid endpoint or QP number",
+                        entry.rank
+                    )));
+                }
+                out.extend_from_slice(&rail.gid.raw);
+                out.push(rail.gid_index);
+                out.extend_from_slice(&rail.active_mtu.to_le_bytes());
+                out.extend_from_slice(&rail.mr_addr.to_le_bytes());
+                out.extend_from_slice(&rail.rkey.to_le_bytes());
+                out.extend_from_slice(&rail.qpns[0].to_le_bytes());
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn decode_ring_message(
+    bytes: &[u8],
+    expected_world: usize,
+) -> Result<(usize, Vec<RingRankEndpoints>), CommError> {
+    if bytes.len() < QPINFO_HEADER_BYTES {
+        return Err(CommError::Protocol(format!(
+            "ring4 QP-info message needs a {QPINFO_HEADER_BYTES}-byte header, got {} bytes",
+            bytes.len()
+        )));
+    }
+    let magic = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    if magic != QPINFO_MAGIC {
+        return Err(CommError::Protocol(format!(
+            "bad QP-info magic 0x{magic:08x}, expected 0x{QPINFO_MAGIC:08x}"
+        )));
+    }
+    let version = u16::from_le_bytes([bytes[4], bytes[5]]);
+    if version != QPINFO_VERSION {
+        return Err(CommError::Protocol(format!(
+            "unsupported QP-info version {version}, expected {QPINFO_VERSION}"
+        )));
+    }
+    if bytes[6] != QPINFO_KIND_RING_ENDPOINTS {
+        return Err(CommError::Protocol(format!(
+            "expected switchless ring4 QP-info kind {QPINFO_KIND_RING_ENDPOINTS}, got {} (check that every rank sets SPARK_COMM_TOPOLOGY=ring4)",
+            bytes[6]
+        )));
+    }
+    let body_bytes = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    if bytes.len() != QPINFO_HEADER_BYTES + body_bytes || body_bytes > MAX_CONTROL_MESSAGE_BYTES {
+        return Err(CommError::Protocol(format!(
+            "ring4 QP-info body length {body_bytes} is invalid for {} supplied bytes",
+            bytes.len() - QPINFO_HEADER_BYTES
+        )));
+    }
+    let body = &bytes[QPINFO_HEADER_BYTES..];
+    let mut cursor = 0;
+    let world = read_u32(body, &mut cursor)? as usize;
+    if world != expected_world || world != 4 {
+        return Err(CommError::Protocol(format!(
+            "ring4 QP-info describes world {world}, expected {expected_world}"
+        )));
+    }
+    let count = read_u32(body, &mut cursor)? as usize;
+    let wanted = 8 + count * RingQpTable::rank_record_bytes();
+    if body.len() != wanted {
+        return Err(CommError::Protocol(format!(
+            "ring4 QP-info body for {count} records must be {wanted} bytes, got {}",
+            body.len()
+        )));
+    }
+    let mut entries = Vec::with_capacity(count);
+    let mut geometry: Option<(u32, u64, u8, u8)> = None;
+    for index in 0..count {
+        let rank = read_u32(body, &mut cursor)? as usize;
+        if count == world && rank != index {
+            return Err(CommError::Protocol(format!(
+                "ring4 QP-info table lists rank {rank} at slot {index}"
+            )));
+        }
+        if rank >= world {
+            return Err(CommError::Protocol(format!(
+                "ring4 QP-info record claims rank {rank} in world {world}"
+            )));
+        }
+        let frame_cap = read_u32(body, &mut cursor)?;
+        let slot_bytes = read_u64(body, &mut cursor)?;
+        let rail_count = read_bytes(body, &mut cursor, 1)?[0];
+        let arm = read_bytes(body, &mut cursor, 1)?[0];
+        let reserved = read_bytes(body, &mut cursor, 2)?;
+        if reserved != [0u8; 2] || arm != ARM_EXCHANGE_RING4 || !matches!(rail_count, 1 | 2) {
+            return Err(CommError::Protocol(format!(
+                "rank {rank} ring4 record has invalid header (arm {arm}, rail_count {rail_count})"
+            )));
+        }
+        match geometry {
+            None => geometry = Some((frame_cap, slot_bytes, rail_count, arm)),
+            Some(expected) if expected != (frame_cap, slot_bytes, rail_count, arm) => {
+                return Err(CommError::Protocol(format!(
+                    "rank {rank} ring4 geometry disagrees with an earlier rank"
+                )));
+            }
+            Some(_) => {}
+        }
+        let mut parsed_ports: Vec<[RailEndpoint; 2]> = Vec::with_capacity(2);
+        for port_index in 0..2 {
+            let mut rails: [Option<RailEndpoint>; 2] = [None, None];
+            for (rail_index, rail_slot) in rails.iter_mut().enumerate() {
+                let mut raw_gid = [0u8; 16];
+                raw_gid.copy_from_slice(read_bytes(body, &mut cursor, 16)?);
+                let gid = IbvGid { raw: raw_gid };
+                let gid_index = read_bytes(body, &mut cursor, 1)?[0];
+                let active_mtu = read_u16(body, &mut cursor)?;
+                let mr_addr = read_u64(body, &mut cursor)?;
+                let rkey = read_u32(body, &mut cursor)?;
+                let qpn = read_u32(body, &mut cursor)?;
+                let endpoint = RailEndpoint {
+                    gid,
+                    gid_index,
+                    active_mtu,
+                    mr_addr,
+                    rkey,
+                    qpns: vec![qpn],
+                };
+                if rail_index >= usize::from(rail_count) {
+                    if !endpoint.is_unused() {
+                        return Err(CommError::Protocol(format!(
+                            "rank {rank} port {port_index} rail {rail_index} is non-zero for rail_count {rail_count}"
+                        )));
+                    }
+                } else if endpoint.gid.kind() == super::abi::GidKind::Unspecified
+                    || mtu::bytes(c_int_of(active_mtu)).is_none()
+                    || mr_addr == 0
+                    || qpn == 0
+                {
+                    return Err(CommError::Protocol(format!(
+                        "rank {rank} port {port_index} rail {rail_index} published an invalid endpoint"
+                    )));
+                }
+                *rail_slot = Some(endpoint);
+            }
+            let [Some(r0), Some(r1)] = rails else {
+                return Err(CommError::Protocol("missing ring4 rail".to_owned()));
+            };
+            parsed_ports.push([r0, r1]);
+        }
+        let Ok(ports) = <[[RailEndpoint; 2]; 2]>::try_from(parsed_ports) else {
+            return Err(CommError::Protocol("missing ring4 port".to_owned()));
+        };
+        entries.push(RingRankEndpoints {
+            rank,
+            frame_cap,
+            slot_bytes,
+            rail_count,
+            arm,
+            ports,
+        });
+    }
+    Ok((world, entries))
+}
+
+/// Runs the star rendezvous for a switchless 4-node ring and keeps the star open for [`Star::ready`].
+pub(crate) fn open_ring_star(
+    config: &ControlConfig,
+    own: RingRankEndpoints,
+) -> Result<(RingQpTable, Star), CommError> {
+    if config.world != 4 || config.rank >= config.world {
+        return Err(CommError::RankOutOfRange {
+            rank: config.rank,
+            world_size: config.world,
+        });
+    }
+    if own.rank != config.rank {
+        return Err(CommError::Protocol(format!(
+            "this process is rank {} but its ring4 record claims rank {}",
+            config.rank, own.rank
+        )));
+    }
+    if config.peers.len() != config.world {
+        return Err(CommError::InvalidLayout(format!(
+            "the control plane needs {} peer addresses, got {}",
+            config.world,
+            config.peers.len()
+        )));
+    }
+    let root = resolve_address(&config.peers[0], config.port)?;
+    let deadline = Instant::now() + config.timeout;
+    let star = |streams| Star {
+        rank: config.rank,
+        world: config.world,
+        timeout: config.timeout,
+        streams,
+    };
+    if config.rank == 0 {
+        let listener = TcpListener::bind(root)?;
+        listener.set_nonblocking(true)?;
+        let mut streams = Vec::with_capacity(config.world - 1);
+        while streams.len() < config.world - 1 {
+            let stream = accept_retry(&listener, deadline, config.timeout)?;
+            stream.set_nonblocking(false)?;
+            stream.set_read_timeout(Some(config.timeout))?;
+            stream.set_write_timeout(Some(config.timeout))?;
+            streams.push(stream);
+        }
+        let mut entries: Vec<Option<RingRankEndpoints>> = (0..config.world).map(|_| None).collect();
+        entries[0] = Some(own);
+        for stream in &mut streams {
+            let message = read_message(stream, config.timeout).map_err(|error| {
+                control_error(
+                    error,
+                    "rank 0 failed to read a peer ring4 record".to_owned(),
+                )
+            })?;
+            let (_world, mut records) = decode_ring_message(&message, config.world)?;
+            if records.len() != 1 {
+                return Err(CommError::Protocol(format!(
+                    "expected 1 ring4 rank record, got {}",
+                    records.len()
+                )));
+            }
+            let record = records.remove(0);
+            if record.rank == 0 || entries[record.rank].replace(record.clone()).is_some() {
+                return Err(CommError::Protocol(format!(
+                    "rank {} sent a duplicate or invalid ring4 record",
+                    record.rank
+                )));
+            }
+        }
+        let table = RingQpTable {
+            world: config.world,
+            entries: entries
+                .into_iter()
+                .enumerate()
+                .map(|(rank, entry)| {
+                    entry.ok_or_else(|| {
+                        CommError::Protocol(format!("missing ring4 record for rank {rank}"))
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+        };
+        let encoded = table.encode()?;
+        for stream in &mut streams {
+            write_message(stream, &encoded)?;
+        }
+        Ok((table, star(streams)))
+    } else {
+        let mut stream = connect_retry(root, deadline, config.timeout)?;
+        stream.set_read_timeout(Some(config.timeout))?;
+        stream.set_write_timeout(Some(config.timeout))?;
+        let message = encode_ring_message(config.world, std::slice::from_ref(&own))?;
+        write_message(&mut stream, &message)?;
+        let table_bytes = read_message(&mut stream, config.timeout).map_err(|error| {
+            control_error(
+                error,
+                format!("rank {} failed to read the merged ring4 table", config.rank),
+            )
+        })?;
+        let table = RingQpTable::decode(&table_bytes, config.world)?;
+        Ok((table, star(vec![stream])))
+    }
+}
+
+/// Resolved physical port pairing between this rank and one direct ring neighbor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RingNeighborMatch {
+    /// Neighbor rank (`prev` or `next`).
+    pub(crate) peer: usize,
+    /// This rank's physical port index (`0` or `1`) cabled to `peer`.
+    pub(crate) local_port: usize,
+    /// `peer`'s physical port index (`0` or `1`) cabled back to this rank.
+    pub(crate) remote_port: usize,
+}
+
+/// Both direct neighbor port pairings for one rank in a switchless 4-node ring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RingPortMatch {
+    /// Counter-clockwise neighbor `(rank + 3) % 4`.
+    pub(crate) prev: RingNeighborMatch,
+    /// Clockwise neighbor `(rank + 1) % 4`.
+    pub(crate) next: RingNeighborMatch,
+}
+
+/// Matches this rank's two physical ports (`0` and `1`) to its ring neighbors `prev` and `next`
+/// using the RoCEv2 IPv4 `/24` subnets published in `table`.
+///
+/// Because physical cables may be plugged into either QSFP port (`f0` or `f1`) on either end,
+/// matching by point-to-point subnet removes any need for per-rank port-order environment
+/// variables. When all ports use IPv6 link-local GIDs (no IPv4 subnet to match), port 0 connects
+/// to `prev`'s port 1 and port 1 connects to `next`'s port 0.
+pub(crate) fn match_ring_ports(
+    table: &RingQpTable,
+    rank: usize,
+) -> Result<RingPortMatch, CommError> {
+    let world = table.world;
+    let prev_rank = (rank + world - 1) % world;
+    let next_rank = (rank + 1) % world;
+    let own = table.rank(rank)?;
+    let prev_entry = table.rank(prev_rank)?;
+    let next_entry = table.rank(next_rank)?;
+
+    let port_ipv4 = |entry: &RingRankEndpoints, port: usize| -> Option<[u8; 4]> {
+        match entry.ports[port][0].gid.kind() {
+            super::abi::GidKind::RoceV2Ipv4(octets) => Some(octets),
+            _ => None,
+        }
+    };
+
+    let own_ips = [port_ipv4(own, 0), port_ipv4(own, 1)];
+    if own_ips[0].is_none() && own_ips[1].is_none() {
+        return Ok(RingPortMatch {
+            prev: RingNeighborMatch {
+                peer: prev_rank,
+                local_port: 0,
+                remote_port: 1,
+            },
+            next: RingNeighborMatch {
+                peer: next_rank,
+                local_port: 1,
+                remote_port: 0,
+            },
+        });
+    }
+
+    let find_pair = |peer_rank: usize,
+                     peer_entry: &RingRankEndpoints|
+     -> Result<RingNeighborMatch, CommError> {
+        let mut matches = Vec::new();
+        for (lp, local_ip) in own_ips.iter().enumerate() {
+            let Some(a) = local_ip else { continue };
+            for rp in 0..2 {
+                let Some(b) = port_ipv4(peer_entry, rp) else {
+                    continue;
+                };
+                if a[0..3] == b[0..3] && a[3] != b[3] {
+                    matches.push(RingNeighborMatch {
+                        peer: peer_rank,
+                        local_port: lp,
+                        remote_port: rp,
+                    });
+                }
+            }
+        }
+        match matches.as_slice() {
+            [only] => Ok(*only),
+            [] => Err(CommError::Protocol(format!(
+                "rank {rank} has no physical port sharing a /24 RoCEv2 IPv4 subnet with ring neighbor rank {peer_rank} (rank {rank} GIDs: {:?}, {:?}; rank {peer_rank} GIDs: {:?}, {:?})",
+                own.ports[0][0].gid.describe(),
+                own.ports[1][0].gid.describe(),
+                peer_entry.ports[0][0].gid.describe(),
+                peer_entry.ports[1][0].gid.describe()
+            ))),
+            many => Err(CommError::Protocol(format!(
+                "rank {rank} has ambiguous port matches ({many:?}) with ring neighbor rank {peer_rank}: each point-to-point ring cable must use a distinct /24 subnet"
+            ))),
+        }
+    };
+
+    let prev = find_pair(prev_rank, prev_entry)?;
+    let next = find_pair(next_rank, next_entry)?;
+    if prev.local_port == next.local_port {
+        return Err(CommError::Protocol(format!(
+            "rank {rank} matched both ring neighbors ({prev_rank} and {next_rank}) to local port {}: each neighbor must be on its own QSFP cable and subnet",
+            prev.local_port
+        )));
+    }
+    Ok(RingPortMatch { prev, next })
+}
+
 /// Keeps a timeout a timeout while adding context to every other control-plane error.
 fn control_error(error: CommError, context: String) -> CommError {
     match error {
@@ -1332,5 +1849,134 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn ipv4_gid(a: u8, b: u8, c: u8, d: u8) -> IbvGid {
+        let mut raw = [0u8; 16];
+        raw[10] = 0xff;
+        raw[11] = 0xff;
+        raw[12] = a;
+        raw[13] = b;
+        raw[14] = c;
+        raw[15] = d;
+        IbvGid { raw }
+    }
+
+    fn ring_rail(gid: IbvGid, qpn: u32) -> RailEndpoint {
+        RailEndpoint {
+            gid,
+            gid_index: 3,
+            active_mtu: mtu::MTU_4096 as u16,
+            mr_addr: 0x1000_0000,
+            rkey: 0xdead_beef,
+            qpns: vec![qpn],
+        }
+    }
+
+    #[test]
+    fn ring_table_round_trips_and_matches_arbitrary_cabling_ports() {
+        // Cable 0-1: 10.200.1.x (rank 0 port 1 <-> rank 1 port 0)
+        // Cable 1-2: 10.200.2.x (rank 1 port 1 <-> rank 2 port 1)
+        // Cable 2-3: 10.200.3.x (rank 2 port 0 <-> rank 3 port 0)
+        // Cable 3-0: 10.200.4.x (rank 3 port 1 <-> rank 0 port 0)
+        let make = |rank: usize, p0_ip: (u8, u8), p1_ip: (u8, u8)| RingRankEndpoints {
+            rank,
+            frame_cap: 65536,
+            slot_bytes: 1_048_576,
+            rail_count: 2,
+            arm: ARM_EXCHANGE_RING4,
+            ports: [
+                [
+                    ring_rail(ipv4_gid(10, 200, p0_ip.0, p0_ip.1), 100 + rank as u32),
+                    ring_rail(ipv4_gid(10, 200, p0_ip.0, p0_ip.1 + 10), 200 + rank as u32),
+                ],
+                [
+                    ring_rail(ipv4_gid(10, 200, p1_ip.0, p1_ip.1), 300 + rank as u32),
+                    ring_rail(ipv4_gid(10, 200, p1_ip.0, p1_ip.1 + 10), 400 + rank as u32),
+                ],
+            ],
+        };
+        let table = RingQpTable {
+            world: 4,
+            entries: vec![
+                make(0, (4, 1), (1, 1)),
+                make(1, (1, 2), (2, 1)),
+                make(2, (3, 1), (2, 2)),
+                make(3, (3, 2), (4, 2)),
+            ],
+        };
+        let wire = table.encode().unwrap_or_else(|e| panic!("encode: {e}"));
+        let decoded = RingQpTable::decode(&wire, 4).unwrap_or_else(|e| panic!("decode: {e}"));
+        assert_eq!(decoded, table);
+
+        // Rank 0: prev=3 on local port 0 <-> rank 3 port 1; next=1 on local port 1 <-> rank 1 port 0
+        let m0 = match_ring_ports(&decoded, 0).unwrap_or_else(|e| panic!("match 0: {e}"));
+        assert_eq!(
+            m0.prev,
+            RingNeighborMatch {
+                peer: 3,
+                local_port: 0,
+                remote_port: 1
+            }
+        );
+        assert_eq!(
+            m0.next,
+            RingNeighborMatch {
+                peer: 1,
+                local_port: 1,
+                remote_port: 0
+            }
+        );
+
+        // Rank 2: prev=1 on local port 1 <-> rank 1 port 1; next=3 on local port 0 <-> rank 3 port 0
+        let m2 = match_ring_ports(&decoded, 2).unwrap_or_else(|e| panic!("match 2: {e}"));
+        assert_eq!(
+            m2.prev,
+            RingNeighborMatch {
+                peer: 1,
+                local_port: 1,
+                remote_port: 1
+            }
+        );
+        assert_eq!(
+            m2.next,
+            RingNeighborMatch {
+                peer: 3,
+                local_port: 0,
+                remote_port: 0
+            }
+        );
+    }
+
+    #[test]
+    fn ring_port_match_refuses_miscabled_ring() {
+        let make = |rank: usize, p0_sub: u8, p1_sub: u8| RingRankEndpoints {
+            rank,
+            frame_cap: 65536,
+            slot_bytes: 1_048_576,
+            rail_count: 1,
+            arm: ARM_EXCHANGE_RING4,
+            ports: [
+                [
+                    ring_rail(ipv4_gid(10, 200, p0_sub, rank as u8 + 1), 100 + rank as u32),
+                    RankEndpoints::unused_rail(1),
+                ],
+                [
+                    ring_rail(ipv4_gid(10, 200, p1_sub, rank as u8 + 1), 200 + rank as u32),
+                    RankEndpoints::unused_rail(1),
+                ],
+            ],
+        };
+        // Rank 0 shares no subnet with rank 1 (bad cabling).
+        let bad = RingQpTable {
+            world: 4,
+            entries: vec![
+                make(0, 10, 20),
+                make(1, 30, 40),
+                make(2, 40, 50),
+                make(3, 50, 10),
+            ],
+        };
+        assert!(match_ring_ports(&bad, 0).is_err());
     }
 }

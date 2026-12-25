@@ -146,6 +146,7 @@ fn main() -> Result<(), String> {
         timeout: Duration::from_millis(5_000),
         rendezvous: Duration::from_millis(5_000),
         max_frame_bytes: bytes,
+        topology: comm(sparkflash_comm::ExchangeTopology::from_env())?,
     };
     let mut exchange = comm(WriteExchange::open(&config, slab.cast::<c_void>(), layout))?;
     println!(

@@ -698,7 +698,8 @@ fn open<C: AsRef<[u8]>>(
     // Said once, on the arm that took it: a run that reports a switch must report taking it, and
     // this line is the only positive evidence that the collective group was replaced.
     eprintln!(
-        "direct-RDMA exchange: opened rank {rank} of {world} over {:?}, {} x {} -byte rows in a {total} -byte pinned slab at {:#x}, control port {}",
+        "direct-RDMA exchange: opened rank {rank} of {world} ({}) over {:?}, {} x {} -byte rows in a {total} -byte pinned slab at {:#x}, control port {}",
+        config.topology,
         exchange.rail_names(),
         layout.world(),
         layout.row_cap(),
